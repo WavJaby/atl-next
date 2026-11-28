@@ -33,7 +33,7 @@ const HOT_N: i32 = 10_000;
 const OPTIMIZE_THRESHOLD: u32 = 0xffff;
 /// Calls of baseline-coded hot() that spend the budget: ceil(OPTIMIZE_THRESHOLD / HOT_N) = 7.
 const OPTIMIZE_CALLS: u32 = OPTIMIZE_THRESHOLD.div_ceil(HOT_N as u32);
-/// hot()'s calls per loop run (RvArt.java `main`): 200 - OPTIMIZE_CALLS = 193 calls run on the Optimized code. Must exceed OPTIMIZE_CALLS (const assert).
+/// hot()'s calls per loop run (RvArt.java `main`). OPTIMIZE_CALLS of them spend the budget in baseline code; the calls after the Optimized install run the Optimized code. 200 is a margin over OPTIMIZE_CALLS (const assert: REPS > OPTIMIZE_CALLS) for the calls before the baseline install.
 const REPS: u32 = 200;
 const _: () = assert!(REPS > OPTIMIZE_CALLS);
 /// RvArt.java `Xor.apply` / `Add.apply` constants (even / odd i).
