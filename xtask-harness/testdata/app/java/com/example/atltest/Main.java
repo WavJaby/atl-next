@@ -51,6 +51,19 @@ public class Main extends Activity {
     /** The result round trip's request codes (app.rs RESULT): the child's, and the singleTop self-start's, which is cancelled. */
     private static final int REQUEST_CHILD = 7;
     private static final int REQUEST_SELF = 9;
+    /**
+     * AOSP's Build.HW_TIMEOUT_MULTIPLIER (Build.java:1744-1745, `ro.hw_timeout_multiplier`, default 1), what AOSP's tests multiply their waits by; the property atld and the gate's judge scale by.
+     * The field is @hide and not in the SDK this compiles against, so read as it reads it, by reflection. A read that fails ends the app: never a silent x1.
+     */
+    static final int HW_TIMEOUT_MULTIPLIER = hwTimeoutMultiplier();
+
+    private static int hwTimeoutMultiplier() {
+        try {
+            return (Integer) Class.forName("android.os.SystemProperties").getMethod("getInt", String.class, int.class).invoke(null, "ro.hw_timeout_multiplier", 1);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
 
     /**
      * The priority line (app.rs PRIORITY): on a fresh thread, as Firebase's executor and ART's HandlerThread do, Process.setThreadPriority to BACKGROUND, back to the start value, then FOREGROUND;
@@ -671,9 +684,10 @@ public class Main extends Activity {
     static final long SLOW_CALLBACK_MS = 2000;
 
     /**
-     * The slow callback line (app.rs WEBVIEW_SLOW_CALLBACK, WTC S5 row 5): shouldOverrideUrlLoading sleeps SLOW_CALLBACK_MS, then lets an http navigation load (port 9: refused at once). AOSP: the
-     * callback is synchronous (its return value decides the load, WebViewClient.java:33-92), so the load starts only after it returned: `waited=true` = that load's onPageStarted came after the answer.
-     * What follows the refused connection is the engine's (webview-http prints it); the line is logged at that load's onPageFinished.
+     * The slow callback line (app.rs WEBVIEW_SLOW_CALLBACK, WTC S5 row 5): shouldOverrideUrlLoading sleeps SLOW_CALLBACK_MS, then lets an http navigation load (port 49151, IANA-reserved and not on
+     * WHATWG's bad-port list: refused at once; port 9 is a WHATWG bad port that WebKitGTK 2.52 drops before decide-policy). AOSP: the callback is synchronous (its return value decides the load,
+     * WebViewClient.java:33-92), so the load starts only after it returned: `waited=true` = that load's onPageStarted came after the answer. What follows the refused connection is the engine's
+     * (webview-http prints it); the line is logged at that load's onPageFinished.
      */
     private void webViewSlowCallback() {
         try {
@@ -701,7 +715,7 @@ public class Main extends Activity {
                 }
             });
             mThreadViews.add(w);
-            w.loadDataWithBaseURL(NAV_BASE, navPage("slow", "http://127.0.0.1:9/slow"), "text/html", null, null);
+            w.loadDataWithBaseURL(NAV_BASE, navPage("slow", "http://127.0.0.1:49151/slow"), "text/html", null, null);
         } catch (Throwable e) {
             Log.i("AtlTest", "webview-slow-callback: threw=" + e);
         }
@@ -782,6 +796,7 @@ public class Main extends Activity {
      * with each failed check. A watchdog logs `fail` if the run does not end.
      */
     private void webViewCreateWindow() {
+        Log.i("AtlTest", "hw-timeout-multiplier: " + HW_TIMEOUT_MULTIPLIER);
         final CreateWindow cw = new CreateWindow(this);
         cw.start();
         new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
@@ -791,9 +806,14 @@ public class Main extends Activity {
 
     /** webViewCreateWindow's state: the opener, the popup cases, the loopback server and the one verdict. */
     public static final class CreateWindow implements Runnable {
-        static final long WAIT_MS = 10000;
-        static final long WATCHDOG_MS = 60000;
-        static final int RELEASE_TRIES = 1000;
+        /** Base bounds x the host's [`HW_TIMEOUT_MULTIPLIER`], as AOSP's tests scale theirs. A slow host's first web process alone can pass the x1 bound: its host declares the multiplier. */
+        static final long WAIT_MS = 10000L * HW_TIMEOUT_MULTIPLIER;
+        static final long WATCHDOG_MS = 60000L * HW_TIMEOUT_MULTIPLIER;
+        /** release() gives up after WAIT_MS, as the driver waiting on it does. */
+        static final long RELEASE_PERIOD_MS = 10;
+        static final long RELEASE_TRIES = WAIT_MS / RELEASE_PERIOD_MS;
+        /** How long a close that must not come is waited for; scaled too: a slow engine delivers a wrong one later. */
+        static final long NO_CLOSE_MS = 2000L * HW_TIMEOUT_MULTIPLIER;
         static final String POPUP_PAGE = "<html><head><title>popup</title></head><body><script>atl.report(String(window.opener !== null));</script></body></html>";
 
         final android.content.Context ctx;
@@ -919,7 +939,7 @@ public class Main extends Activity {
             oh.post(new Runnable() {
                 @Override public void run() { c6.child.evaluateJavascript("window.close();", null); }
             });
-            if (c6.closed.await(2000, java.util.concurrent.TimeUnit.MILLISECONDS)) failures.add("c6: onCloseWindow after a refused send (the popup was adopted)");
+            if (c6.closed.await(NO_CLOSE_MS, java.util.concurrent.TimeUnit.MILLISECONDS)) failures.add("c6: onCloseWindow after a refused send (the popup was adopted)");
             // 7: multiple windows off, JavaScript opening on: no callback, no request
             Popup c7 = new Popup("c7", Popup.Mode.DECLINE);
             current = c7;
@@ -1314,10 +1334,10 @@ public class Main extends Activity {
                         webViewCookies();
                         webViewDownload();
                         webViewScale();
-                        // a consent page's last step: a custom scheme the app takes; the same declined; an http(s) navigation declined (port 9, discard: refused at once, no network needed)
+                        // a consent page's last step: a custom scheme the app takes; the same declined; an http(s) navigation declined (port 49151, IANA-reserved and not a WHATWG bad port: refused at once, no network needed)
                         webViewNavigation("webview-override", "atl-test://done?x=1", true, false);
                         webViewNavigation("webview-scheme", "atl-test://fail", false, false);
-                        webViewNavigation("webview-http", "http://127.0.0.1:9/next", false, true);
+                        webViewNavigation("webview-http", "http://127.0.0.1:49151/next", false, true);
                         webViewThreads();
                         webViewReenter();
                         webViewSlowCallback();
