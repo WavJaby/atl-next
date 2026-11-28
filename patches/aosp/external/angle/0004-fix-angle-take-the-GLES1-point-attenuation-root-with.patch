@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Sun, 29 Nov 2026 04:08:10 +0800
+Subject: [PATCH] fix(angle): take the GLES1 point attenuation root with sqrt
+
+- GLES1Shaders.inc calcPointSize: pow(attPart, 0.5) -> sqrt(attPart).
+  attPart >= 0 (glPointParameter rejects negative coefficients), so
+  both are defined on the same inputs and mean the same
+
+Upstream-Status: Pending
+Patch-Reason: the shader text is built into libGLESv1/ANGLE, so no
+ loader or environment can change it. The PowerVR AXM-8-256 driver
+ (OpenGL ES 3.2 build 24.2@6643903) evaluates size / pow(1.0, 0.5) as a
+ point of 1 px instead of size px, so GL_POINT_SIZE_ARRAY_OES points
+ draw as one pixel; the same expression with sqrt draws at full size.
+---
+SPDX-License-Identifier: BSD-3-Clause
+ src/libANGLE/GLES1Shaders.inc | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/libANGLE/GLES1Shaders.inc b/src/libANGLE/GLES1Shaders.inc
+index 2ccf38517e99e3ff8f5902615e1ac83d081d4b9b..bf3375616ccc8e4fda987f950886015a4e598741 100644
+--- a/src/libANGLE/GLES1Shaders.inc
++++ b/src/libANGLE/GLES1Shaders.inc
+@@ -307,7 +307,8 @@ float calcPointSize(vec4 ndcPos)
+     float attLinear    = point_distance_attenuation[1];
+     float attQuad      = point_distance_attenuation[2];
+     float attPart      = attConst + attLinear * dist + attQuad * dist * dist;
+-    float attPointSize = pointsize / pow(attPart, 0.5);
++    // sqrt, not pow(attPart, 0.5): PowerVR AXM-8-256 (24.2@6643903) draws size / pow(1.0, 0.5) as a 1 px point
++    float attPointSize = pointsize / sqrt(attPart);
+ 
+     return clamp(attPointSize, point_size_min, point_size_max);
+ }
