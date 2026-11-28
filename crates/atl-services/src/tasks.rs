@@ -36,9 +36,10 @@ pub struct TaskSize {
 }
 
 /// What the services keep per Task: the uid of the app it belongs to (checked by the registry), the package of the launch that made it (the window's app id, TASK_INFO), and its size: the initial bounds at creation, then each SET_BOUNDS.
-struct TaskRecord {
+struct TaskRecord<C> {
     owner: u32,
     package: String,
+    container_token: Option<C>,
     size: TaskSize,
     /// The seq of the override this size makes (config_seq).
     config_seq: i32,
@@ -95,7 +96,7 @@ struct State<C> {
     display: DisplayModel,
     /// the display's rotation under fixed-orientation requests (request_orientation): 0 at start, and only a declared display that obeys requests leaves it
     rotation: i32,
-    tasks: BTreeMap<TaskId, TaskRecord>,
+    tasks: BTreeMap<TaskId, TaskRecord<C>>,
     /// the last TaskId handed out
     last_id: i32,
     /// WindowToken -> Task (an activity token: ActivityRecord.task; a toast token: the caller's Task). A token is an identity: compared by equality.
@@ -253,6 +254,7 @@ impl<C: Clone + PartialEq> Tasks<C> {
             TaskRecord {
                 owner,
                 package: package.to_owned(),
+                container_token: None,
                 size,
                 config_seq: 0,
                 top_orientation: None,
@@ -264,6 +266,13 @@ impl<C: Clone + PartialEq> Tasks<C> {
     /// The uid of the app `task` belongs to; None for no Task.
     pub fn owner(&self, task: TaskId) -> Option<u32> {
         self.lock().tasks.get(&task).map(|t| t.owner)
+    }
+
+    /// The task's Binder identity survives changes to its activity stack.
+    pub fn container_token(&self, task: TaskId, create: impl FnOnce() -> C) -> Option<C> {
+        let mut state = self.lock();
+        let record = state.tasks.get_mut(&task)?;
+        Some(record.container_token.get_or_insert_with(create).clone())
     }
 
     /// The package of the launch that made `task`; None for no Task.

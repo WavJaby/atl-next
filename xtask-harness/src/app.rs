@@ -486,7 +486,9 @@ const SYSANSWERS: &str = "AtlTest: sysanswers: ";
 /// - `memthreshold=226492416 memsized=true`: ProcessList.getMemoryInfo on any host of >= 700 MB (updateOomLevels scale 1): threshold = getMemLevel(HOME_APP_ADJ 600) = the 64-bit-raised
 ///   mOomMinFreeHigh[4], 147456 * 3 / 2 = 221184 KB = 226492416 bytes; total > 0, avail <= total, advertised (roundStorageSize) >= total. Before: the out param untouched, threshold 0, sized false.
 /// - `insets=0,0,0,0`: the desktop display has no system bars or cutout. The unanswered call left an empty InsetsState, the same zeros; the diag counters tell them apart.
-const SYSANSWERS_WANT: &str = "checksums=0 volume=15 max=15 ringer=2 mode=0 installer=null source=null/null errors=null memthreshold=226492416 memsized=true insets=0,0,0,0";
+/// - `ownMemory=true`: ProcessList.java:4180 fills caller identity and top-process importance, leaving name and package list at their defaults.
+/// - `ownRunning=true ownApp=true`: RunningTasks.java:58,141 and RecentTasks.java:928 include the caller's current task and respect the running-task limit.
+const SYSANSWERS_WANT: &str = "checksums=0 volume=15 max=15 ringer=2 mode=0 installer=null source=null/null errors=null memthreshold=226492416 memsized=true insets=0,0,0,0 ownMemory=true ownRunning=true ownApp=true";
 /// Main.settings' line, answered by AOSP SettingsProvider in its own process (`id=<s> again=<b> screen_off=<s> auto_time=<s> rotation=<s>`, [`settings_why`]).
 const SETTINGS: &str = "AtlTest: settings: ";
 /// The line after `id=`: the defaults DatabaseHelper loads from SettingsProvider's res/values/defaults.xml -- def_screen_off_timeout 60000, def_auto_time true (loadBooleanSetting writes "1"),

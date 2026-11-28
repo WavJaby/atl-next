@@ -348,6 +348,11 @@ impl<K: Clone + PartialEq, O: Clone, L, I, R: Cancelled<K>> Machine<K, O, L, I, 
         self.find(token).map(|(task, _)| task)
     }
 
+    /// Active task identities in creation order.
+    pub fn task_ids(&self) -> impl DoubleEndedIterator<Item = TaskId> + '_ {
+        self.tasks.keys().copied()
+    }
+
     pub fn owner_mut(&mut self, token: &K) -> Option<&mut O> {
         self.find_mut(token).map(|(_, r)| &mut r.owner)
     }

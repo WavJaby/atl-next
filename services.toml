@@ -52,6 +52,8 @@ mirrors = [
     "frameworks/base/services/core/java/com/android/server/am/ServiceRecord.java#resetRestartCounter",
     "frameworks/base/core/java/android/app/Service.java",
     "frameworks/base/services/core/java/com/android/server/am/ActivityManagerConstants.java",
+    "frameworks/base/services/core/java/com/android/server/am/ActivityManagerService.java#getMyMemoryState",
+    "frameworks/base/services/core/java/com/android/server/am/ActivityManagerService.java#getTasks",
     "frameworks/base/services/core/java/com/android/server/am/ActivityManagerService.java#getRunningAppProcesses",
     "frameworks/base/services/core/java/com/android/server/am/ProcessList.java#getRunningAppProcessesLOSP",
     "frameworks/base/services/core/java/com/android/server/am/ProcessList.java#fillInProcMemInfoLOSP",
@@ -118,6 +120,12 @@ src = [
 mirrors = [
     "frameworks/base/services/core/java/com/android/server/wm/ActivityTaskManagerService.java#startActivity",
     "frameworks/base/services/core/java/com/android/server/wm/ActivityTaskManagerService.java#getActivityClientController",
+    "frameworks/base/services/core/java/com/android/server/wm/ActivityTaskManagerService.java#getTasks",
+    "frameworks/base/services/core/java/com/android/server/wm/ActivityTaskManagerService.java#getAppTasks",
+    "frameworks/base/services/core/java/com/android/server/wm/RunningTasks.java",
+    "frameworks/base/services/core/java/com/android/server/wm/RecentTasks.java#getAppTasksList",
+    "frameworks/base/services/core/java/com/android/server/wm/AppTaskImpl.java#getTaskInfo",
+    "frameworks/base/core/java/android/app/TaskInfo.java",
     "frameworks/base/services/core/java/com/android/server/wm/ActivityStarter.java#executeRequest",
     "frameworks/base/services/core/java/com/android/server/wm/Task.java#setBounds",
 ]

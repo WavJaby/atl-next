@@ -31,8 +31,8 @@ use atl_parcelables::android::app::servertransaction::ClientTransaction;
 use atl_parcelables::android::app::{
     ActivityManager_MemoryInfo, ActivityManager_PendingIntentInfo,
     ActivityManager_ProcessErrorStateInfo, ActivityManager_RunningAppProcessInfo,
-    ActivityManager_TaskDescription, ApplicationErrorReport_ParcelableCrashInfo,
-    ContentProviderHolder, Notification,
+    ActivityManager_RunningTaskInfo, ActivityManager_TaskDescription,
+    ApplicationErrorReport_ParcelableCrashInfo, ContentProviderHolder, Notification,
 };
 use atl_parcelables::android::content::pm::{ActivityInfo, ProviderInfo, ProviderInfoList};
 use atl_parcelables::android::content::res::{CompatibilityInfo, Configuration};
@@ -2443,6 +2443,51 @@ impl IActivityManager for ActivityManager {
             visible_app_threshold: m.visible_app_threshold,
             foreground_app_threshold: m.foreground_app_threshold,
         });
+        Ok(())
+    }
+
+    /// ActivityManagerService.java:6842 delegates the deprecated entry point to the task service.
+    fn r#getTasks(
+        &self,
+        max_num: i32,
+    ) -> binder::Result<Option<Vec<Option<ActivityManager_RunningTaskInfo>>>> {
+        Ok(Some(self.activity_tasks().running_tasks(
+            ThreadState::get_calling_uid(),
+            max_num,
+            false,
+        )))
+    }
+
+    /// ActivityManagerService.java:10354 and ProcessList.java:4180 fill the fresh out object from the Binder caller's process, leaving process name and package lists unset.
+    fn r#getMyMemoryState(
+        &self,
+        out_info: &mut Option<ActivityManager_RunningAppProcessInfo>,
+    ) -> binder::Result<()> {
+        // ActivityManager.java:4115 initializes a fresh out object to FOREGROUND and IMPORTANT_FOREGROUND.
+        const PROCESS_STATE_IMPORTANT_FOREGROUND: i32 = 6;
+        // ActivityManager.java:3783.
+        const FLAG_HAS_ACTIVITIES: i32 = 1 << 2;
+
+        let pid = ThreadState::get_calling_pid();
+        let st = self.inner.state();
+        let mut info = ActivityManager_RunningAppProcessInfo {
+            importance: running_processes::IMPORTANCE_FOREGROUND,
+            process_state: PROCESS_STATE_IMPORTANT_FOREGROUND,
+            ..Default::default()
+        };
+        if let Some(record) = st.processes.iter().find(|r| r.pid == pid) {
+            let program_pid = record.attached.as_ref().and_then(|a| a.program_pid);
+            let holdings = self.inner.holdings_locked(&st, record);
+            let state = uid_state::process_state(&holdings);
+            info.pid = running_processes::pid_seen_by(record.pid, program_pid, pid);
+            info.uid = record.uid as i32;
+            info.flags = i32::from(holdings.task) * FLAG_HAS_ACTIVITIES;
+            info.importance = running_processes::importance(state);
+            info.process_state = state as i32;
+            // No trim dispatched, OOM adjustment, device TopApp or last-activity clock in this service.
+        }
+        *out_info = Some(info);
+        atl_diag::answered(AM, "getMyMemoryState");
         Ok(())
     }
 

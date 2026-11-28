@@ -1652,7 +1652,34 @@ public class Main extends Activity {
         } catch (Throwable t) {
             errors = t.getClass().getSimpleName();
         }
-        return "checksums=" + checksums() + " " + audio() + " " + installer() + " errors=" + errors + " " + memory() + " " + insets();
+        return "checksums=" + checksums() + " " + audio() + " " + installer() + " errors=" + errors + " " + memory() + " " + insets() + " " + ownActivityState();
+    }
+
+    private String ownActivityState() {
+        String memory;
+        try {
+            android.app.ActivityManager.RunningAppProcessInfo state = new android.app.ActivityManager.RunningAppProcessInfo();
+            android.app.ActivityManager.getMyMemoryState(state);
+            memory = "ownMemory=" + (state.pid == android.os.Process.myPid() && state.uid == android.os.Process.myUid()
+                    && state.importance == android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+                    && state.lastTrimLevel == 0 && state.processName == null && state.pkgList == null);
+        } catch (Throwable t) {
+            memory = "ownMemory=" + t.getClass().getSimpleName();
+        }
+        try {
+            android.app.ActivityManager am = getSystemService(android.app.ActivityManager.class);
+            java.util.List<android.app.ActivityManager.RunningTaskInfo> running = am.getRunningTasks(1);
+            android.content.ComponentName component = getComponentName();
+            boolean ownRunning = am.getRunningTasks(0).isEmpty() && running.size() == 1
+                    && component.equals(running.get(0).baseActivity);
+            boolean ownApp = false;
+            for (android.app.ActivityManager.AppTask task : am.getAppTasks()) {
+                ownApp |= component.equals(task.getTaskInfo().baseActivity);
+            }
+            return memory + " ownRunning=" + ownRunning + " ownApp=" + ownApp;
+        } catch (Throwable t) {
+            return memory + " ownTasks=" + t.getClass().getSimpleName();
+        }
     }
 
     /** ActivityManager.getMemoryInfo: the threshold, and whether the host figures are consistent (total > 0, avail <= total, advertised >= total). */

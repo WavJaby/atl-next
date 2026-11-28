@@ -11,9 +11,14 @@ use atl_aidl::aidl::android::app::IActivityClientController::IActivityClientCont
 use atl_aidl::aidl::android::app::IActivityTaskManager::{
     BnActivityTaskManager, IActivityTaskManager,
 };
+use atl_aidl::aidl::android::app::IAppTask::{BnAppTask, IAppTask};
 use atl_aidl::aidl::android::app::IApplicationThread::IApplicationThread;
 use atl_parcelables::android::app::ProfilerInfo;
 use atl_parcelables::android::app::servertransaction::ClientTransaction;
+use atl_parcelables::android::app::{
+    ActivityManager_RecentTaskInfo, ActivityManager_RunningTaskInfo,
+    ActivityManager_TaskDescription,
+};
 use atl_parcelables::android::content::{ComponentName, Intent};
 use atl_parcelables::android::os::Bundle;
 use atl_parcelables::codecs::android::app::servertransaction::ClientTransaction::ClientTransactionItem;
@@ -21,7 +26,10 @@ use atl_parcelables::parts::{
     ActivityResultItem, DestroyActivityItem, NewIntentItem, PauseActivityItem, ReferrerIntent,
     ResultInfo, StartActivityItem, StopActivityItem,
 };
-use binder::{BinderFeatures, FromIBinder, Interface, SpIBinder, Status, Strong, ThreadState};
+use atl_parcelables::task_info::TaskInfo;
+use binder::{
+    BinderFeatures, ExceptionCode, FromIBinder, Interface, SpIBinder, Status, Strong, ThreadState,
+};
 
 use crate::activity::{
     ActivityManager, configuration_change_item, global_configuration, launch_item, log,
@@ -82,6 +90,8 @@ pub(crate) struct Owner {
     pub pid: i32,
     pub uid: u32,
     pub package: String,
+    /// Original launch intent for the task snapshot when this is its base activity.
+    pub intent: Intent,
     /// the affinity of the activity's task: its taskAffinity, else the package name (see [`affinity_of`])
     pub affinity: String,
     /// the activity's class name (ActivityInfo.name); the services' log names the activity by it
@@ -479,11 +489,22 @@ impl ActivityTasks {
         }
         let token = token::new();
         self.tasks.bind_token(token.clone(), task);
+        let intent = Intent {
+            action: Some(ACTION_MAIN.into()),
+            categories: vec![Some(CATEGORY_LAUNCHER.into())],
+            flags: NEW_TASK,
+            component: Some(ComponentName {
+                package: package.to_owned(),
+                class: decl.component.item.name.clone().unwrap_or_default(),
+            }),
+            ..Default::default()
+        };
         let owner = Owner {
             thread,
             pid,
             uid,
             package: package.to_owned(),
+            intent: intent.clone(),
             affinity: affinity_of(decl, package),
             component: decl.component.item.name.clone().unwrap_or_default(),
             reported: self.launch_config(task),
@@ -503,16 +524,7 @@ impl ActivityTasks {
             package: package.to_owned(),
             decl: decl.clone(),
             ident: self.next_ident(),
-            intent: Intent {
-                action: Some(ACTION_MAIN.into()),
-                categories: vec![Some(CATEGORY_LAUNCHER.into())],
-                flags: NEW_TASK,
-                component: Some(ComponentName {
-                    package: package.to_owned(),
-                    class: decl.component.item.name.clone().unwrap_or_default(),
-                }),
-                ..Default::default()
-            },
+            intent,
         };
         let push = Push {
             no_history: crate::packages::declared(decl).no_history,
@@ -756,6 +768,7 @@ impl ActivityTasks {
             pid: calling_pid,
             uid: calling_uid,
             package: calling_package.to_owned(),
+            intent: intent.clone(),
             affinity: affinity_of(decl, calling_package),
             component: decl.component.item.name.clone().unwrap_or_default(),
             reported: self.launch_config(task),
@@ -1103,9 +1116,102 @@ impl ActivityTasks {
         self.note_settle(&m);
         m.is_empty().then_some(finished)
     }
+
+    /// RunningTasks.java:141 considers leaf tasks with a non-finishing activity and the caller's effective UID.
+    pub(crate) fn running_tasks(
+        &self,
+        uid: u32,
+        max_num: i32,
+        keep_intent_extra: bool,
+    ) -> Vec<Option<ActivityManager_RunningTaskInfo>> {
+        let limit = max_num.max(0) as usize;
+        let m = self.machine();
+        let machine = &*m;
+        let candidates = [true, false].into_iter().flat_map(|visible| {
+            machine
+                .task_ids()
+                .rev()
+                .filter(move |&id| machine.is_visible(id) == visible)
+        });
+        candidates
+            .filter_map(|id| self.task_info(machine, id, uid, !keep_intent_extra))
+            .take(limit)
+            .map(|task| {
+                Some(ActivityManager_RunningTaskInfo {
+                    id: task.task_id,
+                    task,
+                })
+            })
+            .collect()
+    }
+
+    fn task_info(
+        &self,
+        m: &Lifecycle,
+        id: TaskId,
+        uid: u32,
+        strip_extras: bool,
+    ) -> Option<TaskInfo> {
+        if self.tasks.owner(id) != Some(uid) {
+            return None;
+        }
+        let mut records = m
+            .records(id)
+            .filter(|(token, _)| m.is_finishing(token) == Some(false));
+        let (_, base) = records.next()?;
+        let mut top = base;
+        let mut count = 1;
+        for (_, owner) in records {
+            top = owner;
+            count += 1;
+        }
+        let size = self.tasks.size(id)?;
+        let token = self.tasks.container_token(id, token::new)?;
+        let component = |owner: &Owner| ComponentName {
+            package: owner.package.clone(),
+            class: owner.component.clone(),
+        };
+        // Task.java:3365 snapshots the base intent, with cloneFilter for a running-task query.
+        let base_intent = if strip_extras {
+            Intent {
+                action: base.intent.action.clone(),
+                data: base.intent.data.clone(),
+                r#type: base.intent.r#type.clone(),
+                identifier: base.intent.identifier.clone(),
+                flags: base.intent.flags,
+                package: base.intent.package.clone(),
+                component: base.intent.component.clone(),
+                categories: base.intent.categories.clone(),
+                ..Default::default()
+            }
+        } else {
+            base.intent.clone()
+        };
+        let visible = m.is_visible(id);
+        Some(TaskInfo {
+            user_id: atl_services_types::permission::user_id(uid) as i32,
+            task_id: id.raw(),
+            effective_uid: uid as i32,
+            is_running: true,
+            base_intent: Some(base_intent),
+            base_activity: Some(component(base)),
+            top_activity: (top.uid == uid).then(|| component(top)),
+            real_activity: Some(component(base)),
+            num_activities: count,
+            task_description: Some(ActivityManager_TaskDescription {
+                label: top.task_label.clone(),
+                ..Default::default()
+            }),
+            configuration: task_configuration(&self.tasks.display(), self.tasks.locale(), size),
+            token: Some(token),
+            is_visible: visible,
+            is_visible_requested: visible,
+            ..Default::default()
+        })
+    }
 }
 
-/// IActivityTaskManager: startActivity, getActivityClientController and getDeviceConfigurationInfo. Every other method keeps the stub's unimplemented answer (counted).
+/// IActivityTaskManager's activity lifecycle, configuration and caller-owned task queries.
 pub struct ActivityTaskService {
     atm: Arc<ActivityTasks>,
     /// the processes: a start with no caller app starts one (ActivityManager::start_without_caller)
@@ -1161,7 +1267,88 @@ fn assert_package_matches_calling_uid(
     )))
 }
 
+struct AppTask {
+    atm: Arc<ActivityTasks>,
+    id: TaskId,
+    uid: u32,
+}
+
+impl Interface for AppTask {}
+
+impl IAppTask for AppTask {
+    /// AppTaskImpl.java:55,95 restrict the handle to the acquiring UID, system and root.
+    fn r#getTaskInfo(&self) -> binder::Result<Option<ActivityManager_RecentTaskInfo>> {
+        let caller = ThreadState::get_calling_uid();
+        if caller != self.uid && caller != SYSTEM_UID && caller != ROOT_UID {
+            return Err(security("Caller does not own this app task"));
+        }
+        let m = self.atm.machine();
+        let Some(task) = self.atm.task_info(&m, self.id, self.uid, false) else {
+            return Err(Status::new_exception_str(
+                ExceptionCode::ILLEGAL_ARGUMENT,
+                Some(format!("Unable to find task ID {}", self.id.raw())),
+            ));
+        };
+        Ok(Some(ActivityManager_RecentTaskInfo {
+            id: task.task_id,
+            persistent_id: task.task_id,
+            task,
+        }))
+    }
+}
+
 impl IActivityTaskManager for ActivityTaskService {
+    /// RecentTasks.java:928 selects by effective UID and base package.
+    fn r#getAppTasks(
+        &self,
+        calling_package: Option<&str>,
+    ) -> binder::Result<Option<Vec<Option<SpIBinder>>>> {
+        let uid = ThreadState::get_calling_uid();
+        let Some(package) = calling_package else {
+            return Err(security("getAppTasks: no calling package"));
+        };
+        assert_package_matches_calling_uid(&self.atm.packages.snapshot(), uid, package)?;
+        let m = self.atm.machine();
+        let tasks = m
+            .task_ids()
+            .rev()
+            .filter(|&id| {
+                self.atm.tasks.owner(id) == Some(uid)
+                    && self.atm.tasks.package(id).as_deref() == Some(package)
+            })
+            .map(|id| {
+                Some(
+                    BnAppTask::new_binder(
+                        AppTask {
+                            atm: self.atm.clone(),
+                            id,
+                            uid,
+                        },
+                        BinderFeatures::default(),
+                    )
+                    .as_binder(),
+                )
+            })
+            .collect();
+        Ok(Some(tasks))
+    }
+
+    fn r#getTasks(
+        &self,
+        max_num: i32,
+        _filter_only_visible_recents: bool,
+        keep_intent_extra: bool,
+        display_id: i32,
+    ) -> binder::Result<Option<Vec<Option<ActivityManager_RunningTaskInfo>>>> {
+        let tasks = if display_id == -1 || display_id == 0 {
+            self.atm
+                .running_tasks(ThreadState::get_calling_uid(), max_num, keep_intent_extra)
+        } else {
+            Vec::new()
+        };
+        Ok(Some(tasks))
+    }
+
     fn r#startActivity(
         &self,
         caller: Option<&Strong<dyn IApplicationThread>>,
