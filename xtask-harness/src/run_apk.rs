@@ -7,7 +7,7 @@
 //! are settled (`services: activity settled`: no launch, start or lifecycle step unacknowledged), so a Splash that starts Main is judged on Main. Pass: that resume is the last one, a frame is
 //! presented after it (`atl-composer: ui: present`), and no fault in the app log within the watch after it (window::fault_after). The run ends once all of that holds and the watch is over
 //! (--hold: the hold); a run that ends before its watch is over fails.
-//! A row with `min_frames` also requires the sum of `composer: fps presented=` counts stamped at or after the last resume. The resume boundary is approximate to one FPS window (1 s). A type-2 window add is reported on either verdict.
+//! A row with `min_frames` also requires the sum of `composer: fps presented=` counts stamped at or after the last resume. The resume boundary is approximate to one FPS window (1 s nominal, stretched to its closing event). A type-2 window add is reported on either verdict.
 //! Sound: with --hold (the user's launch) the session's routing, as a desktop launch; headless, every stream plays into a null sink of the run's own (audio_pcm.rs Routing), never the session's sink.
 //! `remote run-apk` is muted the same way unless `--audible`: the target makes the run's own null sink (audio_pcm.rs `holder_sh`). Both driven paths judge the route (`audio-route:`, audio_pcm.rs
 //! `stream_routes` over `pw-dump` samples taken during the run): red when an app stream was linked into any node but the run's sink.
@@ -521,14 +521,14 @@ fn scenario_run(
     })
 }
 
-/// The mean of the composer's per-second `presented=` counts over the run; None: no fps line.
+/// The mean of the composer's per-window fps (`window_fps`) over the run; None: no fps line with a rate.
 fn fps_mean(app: &str) -> Option<f64> {
-    let counts: Vec<u64> = app
+    let rates: Vec<f64> = app
         .lines()
-        .filter_map(|l| l.split_once(FPS_LINE))
-        .filter_map(|(_, rest)| rest.split_whitespace().next()?.parse().ok())
+        .filter(|l| l.contains(FPS_LINE))
+        .filter_map(window_fps)
         .collect();
-    (!counts.is_empty()).then(|| counts.iter().sum::<u64>() as f64 / counts.len() as f64)
+    (!rates.is_empty()).then(|| rates.iter().sum::<f64>() / rates.len() as f64)
 }
 
 /// What [`run_on`] got to: the run-apk verdict, the drive's outcome (a script run), the app log.
@@ -1672,37 +1672,48 @@ fn finish(
     }
 }
 
-/// The composer's per-second `composer: fps` lines (atl-composer frame_rate.rs) summarised per buffer size, in first-seen order: `fps buffer=WxH seconds=<n> mean=<f> min=<n> p5=<n>`.
-/// p5 is nearest-rank (the ceil(0.05 n)-th smallest second): an observed second, never interpolated.
+/// The composer's per-window `composer: fps` lines (atl-composer frame_rate.rs) summarised per buffer size, in first-seen order: `fps buffer=WxH seconds=<n> mean=<f> min=<f> p5=<f>`, each value a window's fps (`window_fps`).
+/// p5 is nearest-rank (the ceil(0.05 n)-th smallest window): an observed window, never interpolated.
 fn fps_summary(app: &str) -> Vec<String> {
-    let mut sizes: Vec<(String, Vec<u64>)> = Vec::new();
+    let mut sizes: Vec<(String, Vec<f64>)> = Vec::new();
     for line in app.lines().filter(|l| l.contains("composer: fps ")) {
-        let (Some(n), Some(buffer)) = (
-            crate::composer::field(line, "presented"),
+        let (Some(fps), Some(buffer)) = (
+            window_fps(line),
             line.split_whitespace()
                 .find_map(|w| w.strip_prefix("buffer=")),
         ) else {
             continue;
         };
         match sizes.iter_mut().find(|(b, _)| b == buffer) {
-            Some((_, v)) => v.push(n),
-            None => sizes.push((buffer.to_owned(), vec![n])),
+            Some((_, v)) => v.push(fps),
+            None => sizes.push((buffer.to_owned(), vec![fps])),
         }
     }
     sizes
         .into_iter()
         .map(|(buffer, mut v)| {
-            v.sort_unstable();
+            v.sort_unstable_by(f64::total_cmp);
             let rank = (v.len() * 5).div_ceil(100).max(1);
-            let mean = v.iter().sum::<u64>() as f64 / v.len() as f64;
+            let mean = v.iter().sum::<f64>() / v.len() as f64;
             format!(
-                "fps buffer={buffer} seconds={} mean={mean:.1} min={} p5={}",
+                "fps buffer={buffer} seconds={} mean={mean:.1} min={:.1} p5={:.1}",
                 v.len(),
                 v[0],
                 v[rank - 1]
             )
         })
         .collect()
+}
+
+/// Microseconds per second: the unit of the fps line's `elapsed_us`.
+const US_PER_S: f64 = 1_000_000.0;
+
+/// A composer window's fps: `presented` frames over its `elapsed_us` (window start -> closing event), in frames per second.
+/// None: no positive `elapsed_us` on the line, so it is not a rate sample (the summary and the mean skip it).
+fn window_fps(line: &str) -> Option<f64> {
+    let presented = crate::composer::field(line, "presented")?;
+    let elapsed_us = crate::composer::field(line, "elapsed_us").filter(|&us| us > 0)?;
+    Some(presented as f64 * US_PER_S / elapsed_us as f64)
 }
 
 /// `files` copied into `dir` under their own names: the copies are the run's inputs, so a remote run's bundle takes them.
@@ -1746,7 +1757,7 @@ fn script_wait_ms(script: &str) -> u64 {
         .sum()
 }
 
-/// The per-second summary of presented frames (atl-composer frame_rate.rs): a line only for a second with at least one frame presented.
+/// The per-window summary of presented frames (atl-composer frame_rate.rs): a line only for a window with at least one frame presented.
 pub(crate) const FPS_LINE: &str = "composer: fps presented=";
 
 /// Whether `line` reports a presented frame: a present line (first and power-of-two counts) or an fps line.
@@ -1786,7 +1797,7 @@ fn presented_since(app_log: &str, from_ms: u64) -> usize {
         .count()
 }
 
-/// Sum completed FPS windows stamped at or after resume. One window (1 s) can straddle resume, and an unclosed final window has no line. None: no usable FPS sample in that span.
+/// Sum completed FPS windows stamped at or after resume. One window (1 s nominal) can straddle resume, and an unclosed final window has no line. None: no usable FPS sample in that span.
 fn fps_presented_since(app: &str, resume_ms: u64) -> Option<u64> {
     app.lines()
         .filter(|line| line.contains(FPS_LINE))
@@ -2011,23 +2022,43 @@ mod tests {
         }
     }
 
-    /// Two sizes: 121x175 seconds 45,44,46 -> mean 135/3 = 45.0, min 44, p5 rank ceil(0.15)=1 -> 44; 447x745 seconds 9,8 -> mean 8.5, min 8, p5 8. A line without `buffer=` is skipped.
+    /// Per-window fps: 121x175 windows 45 and 44 frames in 1 s, and 46 frames in 2 s (23.0) -> mean (45+44+23)/3 = 37.3, min 23.0, p5 rank ceil(0.15)=1 -> 23.0.
+    /// 447x745: 9 and 8 frames in 1 s -> mean 8.5, min 8.0, p5 rank ceil(0.1)=1 -> 8.0.
+    /// A line without `buffer=` or without `elapsed_us=` is skipped (the 2.7 s line would add a 100-frame window if it were not).
     #[test]
     fn fps_summary_per_buffer_size() {
         let app = "\
-1.0 INFO composer: fps presented=45 taken=46 buffer=121x175 window=480x800
-2.0 INFO composer: fps presented=44 taken=44 buffer=121x175 window=480x800
+1.0 INFO composer: fps presented=45 taken=46 buffer=121x175 window=480x800 elapsed_us=1000000
+2.0 INFO composer: fps presented=44 taken=44 buffer=121x175 window=480x800 elapsed_us=1000000
 2.5 INFO composer: fps presented=7
-3.0 INFO composer: fps presented=9 taken=9 buffer=447x745 window=480x800
-4.0 INFO composer: fps presented=46 taken=46 buffer=121x175 window=480x800
-5.0 INFO composer: fps presented=8 taken=8 buffer=447x745 window=480x800
+2.7 INFO composer: fps presented=100 taken=100 buffer=121x175 window=480x800
+3.0 INFO composer: fps presented=9 taken=9 buffer=447x745 window=480x800 elapsed_us=1000000
+4.0 INFO composer: fps presented=46 taken=46 buffer=121x175 window=480x800 elapsed_us=2000000
+5.0 INFO composer: fps presented=8 taken=8 buffer=447x745 window=480x800 elapsed_us=1000000
 ";
         assert_eq!(
             fps_summary(app),
             [
-                "fps buffer=121x175 seconds=3 mean=45.0 min=44 p5=44",
-                "fps buffer=447x745 seconds=2 mean=8.5 min=8 p5=8",
+                "fps buffer=121x175 seconds=3 mean=37.3 min=23.0 p5=23.0",
+                "fps buffer=447x745 seconds=2 mean=8.5 min=8.0 p5=8.0",
             ]
+        );
+        // the five rated windows: (45 + 44 + 9 + 23 + 8) / 5
+        assert!((fps_mean(app).expect("rated") - 25.8).abs() < 1e-9);
+    }
+
+    /// The sifive case: 3 frames at 0, 499, 998 ms close at 1497 ms; the old line said `presented=3`. fps = 3 / 1.497 s = 1000 / 499.
+    #[test]
+    fn window_fps_divides_by_elapsed() {
+        let line = "1.5 INFO composer: fps presented=3 taken=3 buffer=447x745 window=480x800 elapsed_us=1497000";
+        assert!((window_fps(line).expect("rated") - 1000.0 / 499.0).abs() < 1e-9);
+        assert_eq!(
+            window_fps("composer: fps presented=2 taken=2 buffer=1x1 window=1x1"),
+            None
+        );
+        assert_eq!(
+            window_fps("composer: fps presented=2 taken=2 buffer=1x1 window=1x1 elapsed_us=0"),
+            None
         );
     }
 
