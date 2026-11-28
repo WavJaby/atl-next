@@ -6,7 +6,7 @@
 //! 1. hello: `RvArt hello` prints its line (runtime start, class init interpreted, libcore natives).
 //! 2. nterp: `RvArt loop` with `-Xusejit:false` prints the sum this file recomputes ([`expected_sum`]), and QEMU translated guest code inside libart's `ExecuteNterpImpl..EndExecuteNterpImpl` (`-d in_asm -dfilter`; libart's load address from a `-strace` run, every run under `setarch -R`: with host ASLR qemu-user's guest mmaps move between runs; each filtered run straces too and must see the same address).
 //!    Control: `-Xint` (interpret-only: ART's switch interpreter, nterp.cc `CanRuntimeUseNterp`) translates no block there, so the probe responds to nterp use.
-//! 3. jit: `RvArt loop` with `-Xusejit:true -verbose:jit` prints the same sum, ART logged `Compiling method` and `Compilation of` for `RvArt.hot` and no `Failed to compile`. A JIT that emits an extension the model lacks ends in SIGILL.
+//! 3. jit: `RvArt loop` with `-Xusejit:true -verbose:jit` prints the same sum, and ART logged an Optimized compile of `RvArt.hot` (`Compiling method ... kind=Optimized`, `Compilation of ... took`, `JIT added (kind=Optimized)`) and no `Failed to compile`. The baseline code's hotness counter requests that compile: hot() makes a call CHA cannot resolve (RvArt.java `OPS`). A JIT that emits an extension the model lacks ends in SIGILL.
 //!
 //! Negative control, by hand: a build whose isa has an extension the model lacks must fail check 1 by SIGILL (proves the model lacks it).
 //! Limit: the property area comes from the build machine's atl-property-service (its abilist is the build machine's); no check here reads the abilist.
@@ -27,9 +27,18 @@ const FIXTURE: &str = "xtask-harness/testdata/rv-art/java";
 const CLASS: &str = "RvArt";
 /// The fixture's hot method as ART's PrettyMethod names it (the `-verbose:jit` lines).
 const HOT: &str = "long RvArt.hot(int)";
-/// hot()'s calls per loop run and its argument (RvArt.java): enough back-edges for the JIT to compile hot() well before the run ends.
-const REPS: u32 = 200;
+/// hot()'s argument (RvArt.java `hot` loop bound): back-edges per call.
 const HOT_N: i32 = 10_000;
+/// ART's default optimize threshold (runtime/jit/jit_options.cc `kJitDefaultOptimizeThreshold`): the baseline hotness budget, one unit per loop back-edge (`MaybeIncrementHotness`); zero enqueues the Optimized compile.
+const OPTIMIZE_THRESHOLD: u32 = 0xffff;
+/// Calls of baseline-coded hot() that spend the budget: ceil(OPTIMIZE_THRESHOLD / HOT_N) = 7.
+const OPTIMIZE_CALLS: u32 = OPTIMIZE_THRESHOLD.div_ceil(HOT_N as u32);
+/// hot()'s calls per loop run (RvArt.java `main`): 200 - OPTIMIZE_CALLS = 193 calls run on the Optimized code. Must exceed OPTIMIZE_CALLS (const assert).
+const REPS: u32 = 200;
+const _: () = assert!(REPS > OPTIMIZE_CALLS);
+/// RvArt.java `Xor.apply` / `Add.apply` constants (even / odd i).
+const XOR_K: i64 = 0x5bd1_e995;
+const ADD_K: i64 = 0x27d4_eb2d;
 /// The deps.toml row of the user-mode emulator.
 const QEMU_ROW: &str = "qemu-user";
 const SETARCH_ROW: &str = "setarch";
@@ -294,16 +303,18 @@ fn ensure_blocks(on: usize, int: usize) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// Check 3's log part: hot() was compiled and none of its compilations failed.
+/// Check 3's log part: an Optimized compile of hot() was requested, finished and committed; no compile of hot() failed.
 fn jit_result(stderr: &str) -> std::result::Result<String, String> {
     let has = |what: &str| stderr.lines().any(|l| l.contains(what));
     let compiling = format!("Compiling method {HOT}");
+    let optimized = format!("{compiling} kind=Optimized");
+    let committed = format!("JIT added (kind=Optimized) {HOT}@");
     if has(&format!("Failed to compile method {HOT}")) {
         return Err(format!("ART logged a failed compilation of {HOT}"));
     }
-    if !has(&compiling) || !has(&format!("Compilation of {HOT} took")) {
+    if !has(&optimized) || !has(&format!("Compilation of {HOT} took")) || !has(&committed) {
         return Err(format!(
-            "no `{compiling}` + `Compilation of {HOT} took` in -verbose:jit output"
+            "no Optimized compile of {HOT}: want `{optimized}`, `Compilation of {HOT} took` and `{committed}` in -verbose:jit output"
         ));
     }
     let kinds: BTreeSet<&str> = stderr
@@ -365,7 +376,7 @@ fn expected_sum() -> i64 {
     (0..REPS).fold(0i64, |r, _| r.wrapping_add(hot(HOT_N)))
 }
 
-/// RvArt.java `hot`, transcribed: `>>>` = logical shift, `+=`/`*` wrap, `Integer.bitCount` = count_ones.
+/// RvArt.java `hot`, transcribed: `>>>` = logical shift, `+=`/`*` wrap, `Integer.bitCount` = count_ones, `OPS[i & 1].apply` = Xor (even i) / Add (odd i).
 fn hot(n: i32) -> i64 {
     let mut a = [0i64; 64];
     let mut s: i64 = 0;
@@ -375,6 +386,11 @@ fn hot(n: i32) -> i64 {
         s = s.rotate_left(7).wrapping_add(i64::from(i.count_ones()));
         let k = (i & 63) as usize;
         a[k] = a[k].wrapping_add(s.max(li).wrapping_sub(s.min(-li)));
+        s = if (i & 1) == 0 {
+            s ^ XOR_K
+        } else {
+            s.wrapping_add(ADD_K)
+        };
     }
     s ^ a.iter().fold(0, |t, v| t ^ v)
 }
@@ -403,17 +419,27 @@ mod tests {
 
     #[test]
     fn jit_lines() {
-        let ok = format!(
-            "I jit: Compiling method {HOT} kind=Baseline\nI jit: Compilation of {HOT} took 3ms\n"
+        let baseline = format!(
+            "I jit: Compiling method {HOT} kind=Baseline\nI jit: JIT added (kind=Baseline) {HOT}@0x7fffdcab1028 ccache_size=3680B\n"
+        );
+        let optimized = format!(
+            "I jit: Compiling method {HOT} kind=Optimized\nI jit: Compilation of {HOT} took 3ms\nI jit: JIT added (kind=Optimized) {HOT}@0x7fffdcab2000 ccache_size=4000B\n"
         );
         assert_eq!(
-            jit_result(&ok).unwrap(),
-            format!("{HOT} compiled (Baseline)")
+            jit_result(&format!("{baseline}{optimized}")).unwrap(),
+            format!("{HOT} compiled (Baseline, Optimized)")
+        );
+        // the pre-fixture shape: a Baseline request that ART commits as Optimized is no Optimized compile
+        assert!(
+            jit_result(&format!(
+                "I jit: Compiling method {HOT} kind=Baseline\nI jit: Compilation of {HOT} took 3ms\nI jit: JIT added (kind=Optimized) {HOT}@0x7fffdcab1028 ccache_size=3680B\n"
+            ))
+            .is_err()
         );
         assert!(jit_result("nothing").is_err());
         assert!(
             jit_result(&format!(
-                "{ok}Failed to compile method {HOT} kind=Optimized\n"
+                "{baseline}{optimized}Failed to compile method {HOT} kind=Optimized\n"
             ))
             .is_err()
         );
@@ -421,7 +447,10 @@ mod tests {
 
     #[test]
     fn hot_matches_hand_steps() {
-        // n = 2 by hand: i=0: s = 0 ^ 0 = 0, rotl 0 + 0 = 0, a[0] += max(0,0) - min(0,0) = 0; i=1: s = 0 + (1 ^ 0) = 1, rotl7 = 128 + 1 = 129, a[1] += 129 - (-1) = 130; result 129 ^ 130 = 3
-        assert_eq!(hot(2), 3);
+        // hot(1) by hand: i=0: s = 0, rotl 0 + 0 = 0, a[0] += 0; even i: s = 0 ^ 0x5bd1e995; result = s ^ 0.
+        assert_eq!(hot(1), 0x5bd1_e995);
+        // hot(2) by hand: i=0 as above; i=1: s = 0x5bd1e995 + (1 ^ (s >>> 3)) = 1733043912, rotl7 + 1 = 221829620737,
+        // a[1] = 221829620738, odd i: s = 222497885998; result = s ^ a[1] = 0x6bfb2b2c. Also shell 64-bit arithmetic (not this code).
+        assert_eq!(hot(2), 0x6bfb_2b2c);
     }
 }
