@@ -81,6 +81,9 @@ const FLAG_RECEIVER_REPLACE_PENDING: i32 = 0x2000_0000;
 
 /// Sends a broadcast as the system to every user, sticky or not (wired to the activity service's `broadcast_as_system` by atl-system-services).
 pub type SystemBroadcast = Arc<dyn Fn(&Intent, bool) + Send + Sync>;
+/// Receives the stable-charging input at each change (charging and not battery-low; false before the first reading), before the broadcasts of the same update: the job scheduler's
+/// charging input.
+pub type StableCharging = Arc<dyn Fn(bool) + Send + Sync>;
 
 /// The HealthInfo fields BatteryService reads (processValuesLocked, sendBatteryChangedIntentLocked).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -230,6 +233,8 @@ struct State {
     sent_low: bool,
     sequence: i32,
     charging: Charging,
+    /// The stable-charging input as last delivered to [`StableCharging`].
+    stable: bool,
 }
 
 impl State {
@@ -299,6 +304,13 @@ impl State {
         out
     }
 
+    /// The stable-charging input now: a reading exists, the charge state says charging (BatteryStatsImpl.mCharging, the state ACTION_CHARGING reports), and battery-not-low (no
+    /// ACTION_BATTERY_LOW sent: JobSchedulerService.isBatteryNotLow). A deferred charge (a level rise below the enforce level) comes due without a HealthInfo; the input moves at the
+    /// next update or isCharging call, not at its due time (no timer: a known gap, up to CHARGED_DELAY late).
+    fn stable_power(&mut self, now: Instant) -> bool {
+        self.values.is_some() && !self.sent_low && self.charging.is_charging(now)
+    }
+
     /// sendBatteryChangedIntentLocked :1005-1035 without `icon-small` (counted by the caller).
     fn battery_changed(&self, v: &Values) -> Intent {
         intent(
@@ -350,6 +362,9 @@ pub struct Battery {
     state: Mutex<State>,
     health: Strong<dyn IHealth>,
     broadcast: SystemBroadcast,
+    stable: StableCharging,
+    /// Orders each update with its deliveries (the stable input, the broadcasts), never held inside `state`.
+    order: Mutex<()>,
 }
 
 impl Battery {
@@ -358,7 +373,20 @@ impl Battery {
     }
 
     fn update(&self, info: &HealthInfo) {
-        let sent = self.state().update(Values::from(info), Instant::now());
+        let _order = self.order.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let (sent, moved) = {
+            let mut st = self.state();
+            let sent = st.update(Values::from(info), now);
+            let stable = st.stable_power(now);
+            let moved = (stable != st.stable).then_some(stable);
+            st.stable = stable;
+            (sent, moved)
+        };
+        // the input before the broadcasts: an app that hears this update must find the job scheduler's input already moved
+        if let Some(stable) = moved {
+            (self.stable)(stable);
+        }
         for (intent, sticky) in sent {
             if intent.action.as_deref() == Some(ACTION_BATTERY_CHANGED) {
                 atl_diag::answered(STATS, "ACTION_BATTERY_CHANGED (icon-small not sent)");
@@ -540,17 +568,22 @@ impl IBatteryStats for BatteryStats {
 }
 
 /// The `batteryproperties` and `batterystats` binders over the HAL `health` (IHealth/default), its callback registered: the HAL calls it at once with the current values (Health::registerCallback),
-/// which sends the first sticky ACTION_BATTERY_CHANGED.
+/// which sends the first sticky ACTION_BATTERY_CHANGED. `stable` gets the stable-charging input: declared here (false) before the callback can run.
 pub fn new_binders(
     health: Strong<dyn IHealth>,
     permissions: Arc<Permissions>,
     broadcast: SystemBroadcast,
+    stable: StableCharging,
 ) -> binder::Result<(SpIBinder, SpIBinder)> {
     let battery = Arc::new(Battery {
         state: Mutex::new(State::default()),
         health,
         broadcast,
+        stable,
+        order: Mutex::new(()),
     });
+    // no reading yet is not stable charging: the input exists from here on, false until the first update
+    (battery.stable)(false);
     let callback =
         BnHealthInfoCallback::new_binder(Callback(Arc::clone(&battery)), BinderFeatures::default());
     battery.health.registerCallback(&callback)?;
@@ -604,6 +637,30 @@ mod tests {
         sent.iter()
             .map(|(i, s)| (i.action.as_deref().unwrap_or(""), *s))
             .collect()
+    }
+
+    /// The stable-charging input (the job scheduler's): no reading is not stable; plugged in at the enforce level is; on battery is not; unplugging loses it.
+    #[test]
+    fn stable_charging_input() {
+        let now = Instant::now();
+        let mut st = State::default();
+        assert!(!st.stable_power(now), "no reading yet");
+        st.update(on_ac(95), now);
+        assert!(st.stable_power(now), "plugged in at the enforce level (90)");
+        st.update(on_battery(94), now);
+        assert!(!st.stable_power(now), "unplugged while charging: lost");
+    }
+
+    /// Battery-not-low is part of stable charging: a sent ACTION_BATTERY_LOW voids it. No HealthInfo path reaches charging with that broadcast still sent (it is only sent on battery),
+    /// so the flag is set directly here.
+    #[test]
+    fn battery_low_voids_stable_charging() {
+        let now = Instant::now();
+        let mut st = State::default();
+        st.update(on_ac(95), now);
+        assert!(st.stable_power(now));
+        st.sent_low = true;
+        assert!(!st.stable_power(now));
     }
 
     /// No battery: the first values force one sticky BATTERY_CHANGED; status UNKNOWN is not on battery, so mCharging keeps its initial true and no low state; equal values send nothing.

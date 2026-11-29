@@ -4,10 +4,12 @@
 //! Jobs and their work items are kept per (uid, namespace, jobId), as JobStore keys them; schedule / enqueue / cancel / the pending-job queries follow JobSchedulerService.
 //! Running follows JobServiceContext: the activity service binds the app's JobService as the system (BIND_AUTO_CREATE), onServiceConnected sends IJobService.startJob(JobParameters) carrying this run's
 //! IJobCallback; acknowledgeStartMessage(false), jobFinished, or dequeueWork finding no work left ends the run (unbind). dequeueWork / completeWork move work items as JobStatus does.
-//! Desktop policy (maintainer behaviour decisions 2/3): a job runs as soon as it is scheduled. No constraint is modelled (charging, battery not low, idle, storage not low, network, minimum latency,
-//! content triggers): each one a started job carries is counted `constraint ignored (runs at once): <name>`. Periodic and rescheduled jobs stay stored after their run and do not run again
-//! (interval and backoff not modelled; counted). A running job that is cancelled gets stopJob and ends at acknowledgeStopMessage; one replaced by a different JobInfo keeps running on the new job's
-//! work (AOSP stops it; counted at its end as cancelled or replaced).
+//! Desktop policy (maintainer behaviour decisions 2/3): a job runs once scheduled while its constraints hold. Network (the default network's capabilities satisfy the job's NetworkRequest:
+//! ConnectivityController.isSatisfied) and charging (stable: charging and not battery-low, BatteryController) are judged from inputs the connectivity and battery services push ([`Scheduler`]).
+//! A run that loses one is stopped with STOP_REASON_CONSTRAINT_*; it stays armed and runs again when the constraint holds, unless the app's onStopJob answer drops it. Every other constraint
+//! (battery not low, idle, storage not low, minimum latency, content triggers), and network or charging while its input is undeclared, is counted `constraint ignored (runs at once): <name>`.
+//! Periodic and rescheduled jobs stay stored after their run and do not run again (interval and backoff not modelled; counted). A running job that is cancelled gets stopJob and ends at
+//! acknowledgeStopMessage; one replaced by a different JobInfo keeps running on the new job's work (AOSP stops it; counted at its end as cancelled or replaced).
 //! Not modelled: persistence across restarts, quotas and the concurrency limit, the per-app 150-job limit (JobSchedulerService MAX_JOBS_PER_APP), user-initiated jobs, timeouts, the canPersistJobs and
 //! network-permission checks.
 //! Counted UNKNOWN (the stub default): getAllPendingJobs (its java.util.Map reply has no codec; JobScheduler.getAllPendingJobs uses getAllPendingJobsInNamespace), scheduleAsPackage, getPendingJobReason(s), getPendingJobReasonsHistory, canRunUserInitiatedJobs, hasRunUserInitiatedJobsPermission, getStartedJobs, getAllJobSnapshots,
@@ -24,10 +26,16 @@ use atl_aidl::aidl::android::app::job::IJobService::IJobService;
 use atl_parcelables::android::app::job::{JobInfo, JobParameters, JobWorkItem};
 use atl_parcelables::android::content::pm::ParceledListSlice;
 use atl_parcelables::android::content::{ComponentName, Intent};
+use atl_parcelables::android::net::NetworkCapabilities;
+use atl_parcelables::codecs::android::net::NetworkCapabilities::{
+    NET_CAPABILITY_NOT_SUSPENDED, bits,
+};
 use binder::{BinderFeatures, ExceptionCode, Interface, SpIBinder, Status, Strong, ThreadState};
 
 use crate::activity::ActivityManager;
 use crate::activity::log;
+use crate::battery::StableCharging;
+use crate::connectivity::NetworkListener;
 use crate::packages::{PackageTable, Permissions};
 use crate::service_records::BIND_AUTO_CREATE;
 
@@ -45,6 +53,8 @@ pub struct Job {
     pub namespace: Option<String>,
     pub info: JobInfo,
     pub work: Vec<JobWorkItem>,
+    /// Eligible to run once its constraints hold: set by schedule, cleared when a run ends rescheduled or periodic (not run again: the desktop policy).
+    pub armed: bool,
 }
 
 /// The job table (JobStore, in memory). Logic only, so it is unit-tested without binder.
@@ -83,6 +93,7 @@ impl JobTable {
             && same(&self.jobs[i].info, &info)
         {
             self.jobs[i].work.push(w.clone());
+            self.jobs[i].armed = true;
             return;
         }
         if let Some(i) = at {
@@ -93,6 +104,7 @@ impl JobTable {
             namespace: namespace.map(str::to_owned),
             info,
             work: work.into_iter().collect(),
+            armed: true,
         });
     }
 
@@ -112,6 +124,11 @@ impl JobTable {
     /// The caller's pending jobs.
     pub fn of(&self, uid: u32) -> impl Iterator<Item = &Job> {
         self.jobs.iter().filter(move |j| j.uid == uid)
+    }
+
+    /// Every job, any owner (the readiness pass).
+    pub fn all(&self) -> impl Iterator<Item = &Job> {
+        self.jobs.iter()
     }
 
     pub fn get(&self, uid: u32, namespace: Option<&str>, job_id: i32) -> Option<&Job> {
@@ -141,11 +158,13 @@ impl JobTable {
 
     /// The end of a run (JobSchedulerService.onJobCompletedLocked, reduced): items still executing go back to the front of the pending work; the job stays when rescheduled, periodic or holding
     /// work, else it is done and leaves the table. Returns whether it should run again now (work left; rescheduled and periodic jobs do not: backoff and intervals are not modelled).
+    /// `constrained`: the system stopped the run for a constraint. Its reschedule keeps the job armed (it runs again when the constraint holds); the app's own reschedule does not.
     pub fn finished(
         &mut self,
         key: (u32, Option<&str>, i32),
         executing: Vec<JobWorkItem>,
         reschedule: bool,
+        constrained: bool,
     ) -> Finished {
         let Some(i) = self.position(key.0, key.1, key.2) else {
             return Finished::Gone;
@@ -153,8 +172,10 @@ impl JobTable {
         let job = &mut self.jobs[i];
         job.work.splice(0..0, executing);
         if reschedule {
+            job.armed = constrained && !job.info.is_periodic;
             Finished::KeptRescheduled
         } else if job.info.is_periodic {
+            job.armed = false;
             Finished::KeptPeriodic
         } else if !job.work.is_empty() {
             Finished::RunAgain
@@ -200,6 +221,8 @@ struct Run {
     params: JobParameters,
     /// JobStatus.executingWork
     executing: Vec<JobWorkItem>,
+    /// Stopped by the system for a constraint: its end keeps the job armed (see [`JobTable::finished`]).
+    constrained: bool,
 }
 
 #[derive(Default)]
@@ -207,6 +230,7 @@ struct State {
     table: JobTable,
     runs: Vec<Run>,
     next_generation: u64,
+    conditions: Conditions,
 }
 
 impl State {
@@ -215,22 +239,64 @@ impl State {
     }
 }
 
-/// JobInfo.CONSTRAINT_FLAG_* (JobInfo.java) with the names the counter uses.
+/// JobInfo.CONSTRAINT_FLAG_CHARGING (JobInfo.java), and the rest of JobInfo.CONSTRAINT_FLAG_* with the names the counter uses.
+const CONSTRAINT_CHARGING: i32 = 1;
 const CONSTRAINT_FLAGS: [(i32, &str); 4] = [
-    (1, "charging"),
+    (CONSTRAINT_CHARGING, "charging"),
     (1 << 1, "battery not low"),
     (1 << 2, "device idle"),
     (1 << 3, "storage not low"),
 ];
+/// JobParameters.STOP_REASON_CONSTRAINT_CHARGING / _CONNECTIVITY (JobParameters.java:230, :237).
+const STOP_REASON_CONSTRAINT_CHARGING: i32 = 6;
+const STOP_REASON_CONSTRAINT_CONNECTIVITY: i32 = 7;
+/// JobParameters.INTERNAL_STOP_REASON_CONSTRAINTS_NOT_SATISFIED (JobParameters.java:66).
+const INTERNAL_STOP_REASON_CONSTRAINTS_NOT_SATISFIED: i32 = 1;
 
-/// The constraints a job carries that the desktop policy ignores.
-fn ignored_constraints(info: &JobInfo) -> Vec<&'static str> {
+/// The readiness inputs, pushed by the connectivity and battery services through [`Scheduler`]; nothing else keeps a copy. None = not declared (its service is omitted, or no health HAL):
+/// the constraint it serves is ignored and counted.
+#[derive(Debug, Default)]
+struct Conditions {
+    /// The default network's capabilities; Some(None) = declared, no default network.
+    network: Option<Option<NetworkCapabilities>>,
+    /// Stable charging (battery.rs `State::stable_power`); false before the first reading.
+    charging: Option<bool>,
+}
+
+/// NetworkRequest.canBeSatisfiedBy (ConnectivityController.isSatisfied; NetworkCapabilities.satisfiedByNetworkCapabilities :2229, satisfiedByTransportTypes :1525): the default network
+/// has every requested capability, none forbidden, and when the request names transports, any one of them; NOT_SUSPENDED is required (isUsable). No default network: not satisfied.
+fn satisfies(req: &NetworkCapabilities, have: Option<&NetworkCapabilities>) -> bool {
+    let Some(have) = have else {
+        return false;
+    };
+    (have.capabilities & bits(&[NET_CAPABILITY_NOT_SUSPENDED])) != 0
+        && (have.capabilities & req.capabilities) == req.capabilities
+        && (req.forbidden & have.capabilities) == 0
+        && (req.transports == 0 || (have.transports & req.transports) != 0)
+}
+
+/// The first supported constraint of `info` that the inputs do not meet: its name and the stop reason it stops a run with. None = ready (or nothing it needs is declared).
+fn unmet(info: &JobInfo, c: &Conditions) -> Option<(&'static str, i32)> {
+    if let (Some(req), Some(have)) = (&info.network_request, &c.network)
+        && !satisfies(&req.capabilities, have.as_ref())
+    {
+        return Some(("network", STOP_REASON_CONSTRAINT_CONNECTIVITY));
+    }
+    if info.constraint_flags & CONSTRAINT_CHARGING != 0 && c.charging == Some(false) {
+        return Some(("charging", STOP_REASON_CONSTRAINT_CHARGING));
+    }
+    None
+}
+
+/// The constraints a started job carries that no input judges: the unsupported ones, and network or charging while its input is undeclared.
+fn ignored_constraints(info: &JobInfo, c: &Conditions) -> Vec<&'static str> {
     let mut v: Vec<&str> = CONSTRAINT_FLAGS
         .iter()
         .filter(|(bit, _)| info.constraint_flags & bit != 0)
+        .filter(|(bit, _)| *bit != CONSTRAINT_CHARGING || c.charging.is_none())
         .map(|(_, name)| *name)
         .collect();
-    if info.network_request.is_some() {
+    if info.network_request.is_some() && c.network.is_none() {
         v.push("network");
     }
     if info.min_latency_millis > 0 {
@@ -277,7 +343,11 @@ impl Inner {
             let Some(service) = info.service.clone() else {
                 return;
             };
-            for c in ignored_constraints(&info) {
+            if let Some((name, _)) = unmet(&info, &st.conditions) {
+                atl_diag::answered(INTERFACE, &format!("job held: constraint not met: {name}"));
+                return;
+            }
+            for c in ignored_constraints(&info, &st.conditions) {
                 atl_diag::answered(
                     INTERFACE,
                     &format!("constraint ignored (runs at once): {c}"),
@@ -317,6 +387,7 @@ impl Inner {
                 service: None,
                 params,
                 executing: Vec::new(),
+                constrained: false,
             });
             let intent = Intent {
                 component: Some(ComponentName {
@@ -343,7 +414,7 @@ impl Inner {
             .iter()
             .any(|r| r.conn.as_binder() == conn.as_binder())
         {
-            // cancelled before the bind was made (stop_cancelled ran between the run's creation and the bind)
+            // cancelled before the bind was made (stop_unrunnable ran between the run's creation and the bind)
             am.unbind_service_as_system(conn);
         }
     }
@@ -386,53 +457,102 @@ impl Inner {
         }
     }
 
-    /// cancelJobImplLocked for running jobs (JobServiceContext.cancelExecutingJobLocked -> doCancelLocked): runs whose job left the table stop. Still binding: the run ends at once; started: stopJob,
+    /// cancelJobImplLocked for running jobs (JobServiceContext.cancelExecutingJobLocked -> doCancelLocked), and the readiness stop: a run whose job left the table stops (cancelled); one whose
+    /// constraint is no longer met stops with that constraint's reason and is marked `constrained` (its job stays armed). Still binding: the run ends at once; started: stopJob,
     /// and the run ends when the app acknowledges (handleCancelLocked -> sendStopMessageLocked).
-    fn stop_cancelled(&self) {
+    fn stop_unrunnable(&self) {
         let (unbound, stops) = {
             let mut st = self.lock();
             let mut unbound = Vec::new();
             let mut stops = Vec::new();
             let st = &mut *st;
-            let table = &st.table;
+            let (table, conditions) = (&st.table, &st.conditions);
             st.runs.retain_mut(|r| {
-                if table.get(r.uid, r.namespace.as_deref(), r.job_id).is_some()
-                    || r.verb == Verb::Stopping
-                {
+                if r.verb == Verb::Stopping {
                     return true;
                 }
+                let stop = match table.get(r.uid, r.namespace.as_deref(), r.job_id) {
+                    None => None,
+                    Some(job) => match unmet(&job.info, conditions) {
+                        None => return true,
+                        Some(hold) => Some(hold),
+                    },
+                };
                 if r.verb == Verb::Binding {
                     unbound.push(r.conn.clone());
                     return false;
                 }
                 r.verb = Verb::Stopping;
-                stops.push((r.generation, r.params.clone()));
+                let mut params = r.params.clone();
+                let label = match stop {
+                    None => "stopJob (job cancelled)".to_owned(),
+                    Some((name, reason)) => {
+                        r.constrained = true;
+                        params.stop_reason = reason;
+                        params.internal_stop_reason =
+                            INTERNAL_STOP_REASON_CONSTRAINTS_NOT_SATISFIED;
+                        params.debug_stop_reason = Some(format!("constraint not met: {name}"));
+                        format!("stopJob (constraint not met: {name})")
+                    }
+                };
+                stops.push((r.generation, params, label, stop.is_some()));
                 true
             });
             (unbound, stops)
         };
         if let Some(am) = &self.runner {
             for conn in unbound {
-                atl_diag::answered(INTERFACE, "running job cancelled while binding");
+                atl_diag::answered(
+                    INTERFACE,
+                    "binding run ended before its start (cancelled or constraint not met)",
+                );
                 am.unbind_service_as_system(conn);
             }
         }
-        for (generation, params) in stops {
+        for (generation, params, label, constrained) in stops {
             let svc = self
                 .lock()
                 .runs
                 .iter()
                 .find(|r| r.generation == generation)
                 .and_then(|r| r.service.clone());
-            atl_diag::answered(INTERFACE, "stopJob (job cancelled)");
+            atl_diag::answered(INTERFACE, &label);
             match svc.map(|s| s.r#stopJob(Some(&params))) {
                 Some(Ok(())) => {}
                 other => {
                     log(format_args!("jobscheduler: stopJob: {other:?}"));
-                    self.finish(generation, false);
+                    self.finish(generation, constrained);
                 }
             }
         }
+    }
+
+    /// A readiness input moved: stop the runs that may no longer run, then start every armed job whose constraints now hold (outside the lock; start checks again).
+    fn reevaluate(&self) {
+        self.stop_unrunnable();
+        let ready: Vec<(u32, Option<String>, i32)> = {
+            let st = self.lock();
+            st.table
+                .all()
+                .filter(|j| j.armed && unmet(&j.info, &st.conditions).is_none())
+                .map(|j| (j.uid, j.namespace.clone(), j.info.job_id))
+                .collect()
+        };
+        for (uid, namespace, job_id) in ready {
+            self.start(uid, namespace.as_deref(), job_id);
+        }
+    }
+
+    /// connectivity's listener: the default network's capabilities (None: no default network). Declares the network input.
+    fn network_changed(&self, caps: Option<NetworkCapabilities>) {
+        self.lock().conditions.network = Some(caps);
+        self.reevaluate();
+    }
+
+    /// battery's listener: stable charging. Declares the charging input.
+    fn charging_changed(&self, stable: bool) {
+        self.lock().conditions.charging = Some(stable);
+        self.reevaluate();
     }
 
     /// closeAndCleanupJobLocked: the run ends, the table decides the job's fate, the service is unbound; work left runs again.
@@ -445,8 +565,12 @@ impl Inner {
                 (run.uid, run.namespace.as_deref(), run.job_id),
                 run.executing,
                 reschedule,
+                run.constrained,
             );
             let what = match outcome {
+                Finished::KeptRescheduled if run.constrained => {
+                    "job stopped for a constraint: rescheduled, runs again when it holds"
+                }
                 Finished::KeptRescheduled => {
                     "job rescheduled: kept, not run again (backoff not modelled)"
                 }
@@ -515,6 +639,7 @@ impl Inner {
             |a, b| matches!((a.wire_bytes(), b.wire_bytes()), (Ok(x), Ok(y)) if x == y),
         );
         atl_diag::answered(INTERFACE, method);
+        self.stop_unrunnable();
         self.start(uid, namespace, job.job_id);
         Ok(RESULT_SUCCESS)
     }
@@ -586,7 +711,7 @@ impl IJobScheduler for JobSchedulerService {
             .table
             .cancel(ThreadState::get_calling_uid(), namespace, job_id);
         atl_diag::answered(INTERFACE, "cancel");
-        self.0.stop_cancelled();
+        self.0.stop_unrunnable();
         Ok(())
     }
 
@@ -596,7 +721,7 @@ impl IJobScheduler for JobSchedulerService {
             .table
             .cancel_all(ThreadState::get_calling_uid(), None);
         atl_diag::answered(INTERFACE, "cancelAll");
-        self.0.stop_cancelled();
+        self.0.stop_unrunnable();
         Ok(())
     }
 
@@ -606,7 +731,7 @@ impl IJobScheduler for JobSchedulerService {
             .table
             .cancel_all(ThreadState::get_calling_uid(), Some(namespace));
         atl_diag::answered(INTERFACE, "cancelAllInNamespace");
-        self.0.stop_cancelled();
+        self.0.stop_unrunnable();
         Ok(())
     }
 
@@ -776,23 +901,44 @@ impl IJobCallback for JobCallback {
     }
 }
 
-/// The service's binder, for `addService`. `runner`: the activity service that binds job services; None is the test-only break `--no-job-runner` (jobs stored, never run).
-pub fn new_binder(
-    packages: Arc<PackageTable>,
-    permissions: Arc<Permissions>,
-    runner: Option<ActivityManager>,
-) -> SpIBinder {
-    BnJobScheduler::new_binder(
-        JobSchedulerService(Arc::new_cyclic(|me| Inner {
+/// The job scheduler: its binder (`addService`) and the listeners that push its readiness inputs. `runner`: the activity service that binds job services; None is the test-only break
+/// `--no-job-runner` (jobs stored, never run).
+pub struct Scheduler(Arc<Inner>);
+
+impl Scheduler {
+    pub fn new(
+        packages: Arc<PackageTable>,
+        permissions: Arc<Permissions>,
+        runner: Option<ActivityManager>,
+    ) -> Scheduler {
+        Scheduler(Arc::new_cyclic(|me| Inner {
             packages,
             permissions,
             state: Mutex::new(State::default()),
             runner,
             me: me.clone(),
-        })),
-        BinderFeatures::default(),
-    )
-    .as_binder()
+        }))
+    }
+
+    pub fn binder(&self) -> SpIBinder {
+        BnJobScheduler::new_binder(
+            JobSchedulerService(Arc::clone(&self.0)),
+            BinderFeatures::default(),
+        )
+        .as_binder()
+    }
+
+    /// For connectivity's `start`: the default network's capabilities at each change.
+    pub fn network_listener(&self) -> NetworkListener {
+        let inner = Arc::clone(&self.0);
+        Arc::new(move |caps| inner.network_changed(caps))
+    }
+
+    /// For battery's `new_binders`: stable charging at each change.
+    pub fn charging_listener(&self) -> StableCharging {
+        let inner = Arc::clone(&self.0);
+        Arc::new(move |stable| inner.charging_changed(stable))
+    }
 }
 
 #[cfg(test)]
@@ -847,9 +993,15 @@ mod tests {
         assert!(a.work_id < b.work_id);
         assert_eq!((a.delivery_count, b.delivery_count), (1, 1));
         assert!(t.dequeue(10, None, 7).is_none());
-        assert_eq!(t.finished((10, None, 7), Vec::new(), false), Finished::Done);
+        assert_eq!(
+            t.finished((10, None, 7), Vec::new(), false, false),
+            Finished::Done
+        );
         assert!(t.get(10, None, 7).is_none());
-        assert_eq!(t.finished((10, None, 7), Vec::new(), false), Finished::Gone);
+        assert_eq!(
+            t.finished((10, None, 7), Vec::new(), false, false),
+            Finished::Gone
+        );
     }
 
     /// Uncompleted items go back to the front and the job runs again; rescheduled and periodic jobs stay without running.
@@ -860,19 +1012,19 @@ mod tests {
         t.schedule(10, None, info(7, 0), Some(item()), same);
         let a = t.dequeue(10, None, 7).expect("first");
         assert_eq!(
-            t.finished((10, None, 7), vec![a.clone()], false),
+            t.finished((10, None, 7), vec![a.clone()], false, false),
             Finished::RunAgain
         );
         assert_eq!(t.get(10, None, 7).expect("job").work[0].work_id, a.work_id);
         assert_eq!(
-            t.finished((10, None, 7), Vec::new(), true),
+            t.finished((10, None, 7), Vec::new(), true, false),
             Finished::KeptRescheduled
         );
         let mut periodic = info(8, 0);
         periodic.is_periodic = true;
         t.schedule(10, None, periodic, None, same);
         assert_eq!(
-            t.finished((10, None, 8), Vec::new(), false),
+            t.finished((10, None, 8), Vec::new(), false, false),
             Finished::KeptPeriodic
         );
     }
@@ -891,5 +1043,187 @@ mod tests {
         t.cancel_all(10, None);
         assert_eq!(t.of(10).count(), 0);
         assert_eq!(t.of(11).count(), 1);
+    }
+
+    use atl_parcelables::android::net::NetworkRequest;
+    use atl_parcelables::codecs::android::net::NetworkCapabilities::{
+        NET_CAPABILITY_INTERNET, NET_CAPABILITY_NOT_RESTRICTED, NET_CAPABILITY_NOT_VPN,
+        NET_CAPABILITY_VALIDATED, TRANSPORT_ETHERNET, TRANSPORT_WIFI,
+    };
+
+    /// Capabilities with `bit_numbers` added to the constructor's defaults (what the Agent of connectivity.rs holds), and the transports given.
+    fn caps(bit_numbers: &[u32], transport_numbers: &[u32]) -> NetworkCapabilities {
+        NetworkCapabilities {
+            capabilities: NetworkCapabilities::new().capabilities | bits(bit_numbers),
+            transports: bits(transport_numbers),
+            ..NetworkCapabilities::new()
+        }
+    }
+
+    /// The NetworkRequest of NETWORK_TYPE_ANY (JobInfo.java:1537-1538): INTERNET and VALIDATED added to the request defaults, NOT_VPN and NOT_RESTRICTED removed.
+    fn any_network_request() -> NetworkRequest {
+        let mut capabilities = NetworkCapabilities::new();
+        capabilities.capabilities |= bits(&[NET_CAPABILITY_INTERNET, NET_CAPABILITY_VALIDATED]);
+        capabilities.capabilities &=
+            !bits(&[NET_CAPABILITY_NOT_VPN, NET_CAPABILITY_NOT_RESTRICTED]);
+        NetworkRequest {
+            capabilities,
+            legacy_type: -1,
+            request_id: 0,
+            request_type: String::new(),
+        }
+    }
+
+    /// A default network with validated internet, not suspended, on Wi-Fi (Agent::of for a fully connected Wi-Fi network).
+    fn wifi_full() -> NetworkCapabilities {
+        caps(
+            &[
+                NET_CAPABILITY_INTERNET,
+                NET_CAPABILITY_VALIDATED,
+                NET_CAPABILITY_NOT_SUSPENDED,
+            ],
+            &[TRANSPORT_WIFI],
+        )
+    }
+
+    /// NetworkRequest.canBeSatisfiedBy: every requested capability held, NOT_SUSPENDED required (isUsable), no default network is not satisfied.
+    #[test]
+    fn network_request_needs_its_capabilities_and_a_default_network() {
+        let req = any_network_request().capabilities;
+        assert!(satisfies(&req, Some(&wifi_full())));
+        let unvalidated = caps(
+            &[NET_CAPABILITY_INTERNET, NET_CAPABILITY_NOT_SUSPENDED],
+            &[TRANSPORT_WIFI],
+        );
+        assert!(
+            !satisfies(&req, Some(&unvalidated)),
+            "no VALIDATED: NETWORK_TYPE_ANY waits"
+        );
+        let suspended = caps(
+            &[NET_CAPABILITY_INTERNET, NET_CAPABILITY_VALIDATED],
+            &[TRANSPORT_WIFI],
+        );
+        assert!(
+            !satisfies(&req, Some(&suspended)),
+            "NOT_SUSPENDED missing (isUsable)"
+        );
+        assert!(!satisfies(&req, None), "no default network");
+    }
+
+    /// satisfiedByTransportTypes (NetworkCapabilities.java:1525): a request naming transports is met by any one of them. The networks are usable (NOT_SUSPENDED), so only the
+    /// transport decides; TRANSPORT_CELLULAR is 0 (NetworkCapabilities.java).
+    #[test]
+    fn requested_transports_match_any_one() {
+        let req = caps(&[], &[TRANSPORT_WIFI, TRANSPORT_ETHERNET]);
+        let usable = |transport: u32| caps(&[NET_CAPABILITY_NOT_SUSPENDED], &[transport]);
+        assert!(satisfies(&req, Some(&usable(TRANSPORT_ETHERNET))));
+        assert!(satisfies(&req, Some(&usable(TRANSPORT_WIFI))));
+        assert!(
+            !satisfies(&req, Some(&usable(0))),
+            "cellular: none of the two"
+        );
+    }
+
+    /// The first unmet constraint decides, with its JobParameters stop reason (6 charging, 7 connectivity); network is judged first.
+    #[test]
+    fn unmet_names_the_first_constraint_that_fails() {
+        let mut both = info(7, 0);
+        both.network_request = Some(any_network_request());
+        both.constraint_flags = CONSTRAINT_CHARGING;
+        let up = Some(Some(wifi_full()));
+        let down = Some(None);
+        let c = |network: Option<Option<NetworkCapabilities>>, charging| Conditions {
+            network,
+            charging,
+        };
+        assert_eq!(unmet(&both, &c(up.clone(), Some(true))), None, "both hold");
+        assert_eq!(
+            unmet(&both, &c(up.clone(), Some(false))),
+            Some(("charging", 6)),
+            "charging lost"
+        );
+        assert_eq!(
+            unmet(&both, &c(down.clone(), Some(true))),
+            Some(("network", 7)),
+            "connectivity lost"
+        );
+        assert_eq!(
+            unmet(&both, &c(down, Some(false))),
+            Some(("network", 7)),
+            "both lost: network first"
+        );
+    }
+
+    /// Undeclared inputs judge nothing: the job is ready and the constraint is counted as ignored; declared inputs are judged and not counted.
+    #[test]
+    fn undeclared_inputs_are_ignored_and_declared_ones_are_judged() {
+        let mut job = info(7, 0);
+        job.network_request = Some(any_network_request());
+        job.constraint_flags = CONSTRAINT_CHARGING;
+        let none = Conditions::default();
+        assert_eq!(unmet(&job, &none), None);
+        assert_eq!(
+            ignored_constraints(&job, &none),
+            vec!["charging", "network"]
+        );
+        let declared = Conditions {
+            network: Some(Some(wifi_full())),
+            charging: Some(true),
+        };
+        assert!(ignored_constraints(&job, &declared).is_empty());
+    }
+
+    /// Stable charging is an input, not an event: a run holds while it says so, and its loss is the unmet decision the stop path takes (reason 6).
+    #[test]
+    fn charging_loss_is_the_unmet_decision_of_a_running_job() {
+        let mut job = info(7, 0);
+        job.constraint_flags = CONSTRAINT_CHARGING;
+        let mut c = Conditions {
+            network: None,
+            charging: Some(true),
+        };
+        assert_eq!(unmet(&job, &c), None, "stable charging: the run holds");
+        c.charging = Some(false);
+        assert_eq!(unmet(&job, &c), Some(("charging", 6)), "noncharging: stop");
+    }
+
+    /// A constraint stop keeps the job armed (it runs again when the constraint holds); the app's own reschedule disarms; a periodic job is never armed by a constraint stop.
+    #[test]
+    fn armed_follows_the_end_of_a_run() {
+        let mut t = JobTable::default();
+        t.schedule(10, None, info(7, 0), None, same);
+        assert!(t.get(10, None, 7).expect("job").armed, "scheduled: armed");
+        assert_eq!(
+            t.finished((10, None, 7), Vec::new(), true, true),
+            Finished::KeptRescheduled
+        );
+        assert!(
+            t.get(10, None, 7).expect("job").armed,
+            "constraint stop: stays armed"
+        );
+        assert_eq!(
+            t.finished((10, None, 7), Vec::new(), true, false),
+            Finished::KeptRescheduled
+        );
+        assert!(
+            !t.get(10, None, 7).expect("job").armed,
+            "app reschedule: not run again"
+        );
+        t.schedule(10, None, info(7, 0), None, same);
+        assert!(
+            t.get(10, None, 7).expect("job").armed,
+            "scheduled again: armed"
+        );
+        let mut periodic = info(8, 0);
+        periodic.is_periodic = true;
+        t.schedule(10, None, periodic, None, same);
+        assert_eq!(
+            t.finished((10, None, 8), Vec::new(), true, true),
+            Finished::KeptRescheduled
+        );
+        assert!(
+            !t.get(10, None, 8).expect("job").armed,
+            "periodic: never armed by a constraint stop"
+        );
     }
 }

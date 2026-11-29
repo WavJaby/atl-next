@@ -19,5 +19,8 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- the job pair's service (Main.scheduleJobs): its own process, so its callbacks run while Main holds its main thread; JobScheduler refuses a service without BIND_JOB_SERVICE -->
+        <service android:name=".AtlNetJob" android:process=":job" android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
     </application>
 </manifest>

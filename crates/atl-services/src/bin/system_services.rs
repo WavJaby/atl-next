@@ -512,6 +512,12 @@ fn main() -> Result<()> {
         atl_services::clipboard::new_binder(Arc::clone(&permissions)),
     )
     .context("addService clipboard")?;
+    // built before the services that push its readiness inputs (connectivity's network, battery's stable charging): their listeners declare the inputs
+    let jobs = atl_services::job_scheduler::Scheduler::new(
+        Arc::clone(&table),
+        Arc::clone(&permissions),
+        (!a.no_job_runner).then(|| activity.clone()),
+    );
     if !a.omit_service.iter().any(|s| s == CONNECTIVITY) {
         // the host's network comes from atld (control `Network`), never from GIO here: inside the sandbox GIO reaches no NetworkManager (DefaultNetwork doc)
         let host_control = Arc::clone(&network_control);
@@ -522,6 +528,7 @@ fn main() -> Result<()> {
             Arc::new(move |intent, max| {
                 sticky_activity.broadcast_as_system_max_api(intent, true, max);
             }),
+            jobs.network_listener(),
         )
         .context("connectivity watch")?;
         binder::add_service(CONNECTIVITY, connectivity).context("addService connectivity")?;
@@ -624,6 +631,7 @@ fn main() -> Result<()> {
                 Arc::new(move |intent, sticky| {
                     system_broadcasts.broadcast_as_system(intent, sticky);
                 }),
+                jobs.charging_listener(),
             )
             .context("registering with the health HAL")?;
             binder::add_service(BATTERY_PROPERTIES, properties)
@@ -677,15 +685,7 @@ fn main() -> Result<()> {
     )
     .context("addService alarm")?;
     if !a.omit_service.iter().any(|s| s == JOB_SCHEDULER) {
-        binder::add_service(
-            JOB_SCHEDULER,
-            atl_services::job_scheduler::new_binder(
-                Arc::clone(&table),
-                Arc::clone(&permissions),
-                (!a.no_job_runner).then(|| activity.clone()),
-            ),
-        )
-        .context("addService jobscheduler")?;
+        binder::add_service(JOB_SCHEDULER, jobs.binder()).context("addService jobscheduler")?;
     }
     if !a.no_sensor_service {
         // the machine's sensors through the platform layer, listed once at start

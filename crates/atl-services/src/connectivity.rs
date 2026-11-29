@@ -65,6 +65,9 @@ const CM: &str = "IConnectivityManager";
 pub type StickyBroadcast = Arc<dyn Fn(&Intent, Option<i32>) + Send + Sync>;
 /// The host's default network as `DefaultNetwork::to_arg` writes it (atld's answer to the control request `Network`); None = no default route.
 pub type HostNetwork = Arc<dyn Fn() -> io::Result<Option<String>> + Send + Sync>;
+/// Receives the host's default network's capabilities (None = no default network) at each change and once at start. Called outside the state lock, before the apps' callbacks of
+/// the same change, in the order of the changes (see [`Shared::apply`]): the job scheduler's network input.
+pub type NetworkListener = Arc<dyn Fn(Option<NetworkCapabilities>) + Send + Sync>;
 
 /// The one agent: the host's default network as the app sees it.
 #[derive(Clone)]
@@ -172,6 +175,9 @@ struct Shared {
     /// The registered callbacks: each request with the Messenger its callbacks go to.
     requests: Mutex<Vec<(NetworkRequest, SpIBinder)>>,
     sticky: StickyBroadcast,
+    /// Orders each change with its deliveries (listener, callbacks, sticky): held across apply and publish, never inside `state` or `requests`.
+    order: Mutex<()>,
+    listener: NetworkListener,
 }
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -276,6 +282,12 @@ impl Shared {
         }
     }
 
+    /// The current snapshot to the listener, in the order of the changes: declares the network input even when the first host read failed.
+    fn publish(&self) {
+        let _order = locked(&self.order);
+        (self.listener)(self.agent().map(|a| a.capabilities));
+    }
+
     /// Asks the host for its network now and applies it. A refused or unreadable answer keeps the current agent.
     fn refresh(&self, host: &HostNetwork) {
         match host() {
@@ -289,6 +301,7 @@ impl Shared {
 
     /// ConnectivityService's transitions for the host's network becoming `next` (module doc). The same network changing its link or capabilities keeps its netId.
     fn apply(&self, next: Option<DefaultNetwork>) {
+        let _order = locked(&self.order);
         let (old, new, requests) = {
             let mut st = locked(&self.state);
             let old = st.agent.clone();
@@ -309,6 +322,8 @@ impl Shared {
             let requests = locked(&self.requests).clone();
             (old, new, requests)
         };
+        // the listener before the callbacks: an app that hears this change must find the job scheduler's input already moved
+        (self.listener)(new.as_ref().map(|a| a.capabilities.clone()));
         match (old, new) {
             (None, None) => {}
             (None, Some(n)) => {
@@ -559,11 +574,12 @@ impl IConnectivityManager for ConnectivityService {
 }
 
 /// The service's binder, registered with `addService`, and its watch. The host's network is read at start, after the watch starts (so a change between the two is seen), and again on each watch burst.
-/// `host` asks atld; `sticky` sends the CONNECTIVITY_ACTION broadcasts through the activity manager.
+/// `host` asks atld; `sticky` sends the CONNECTIVITY_ACTION broadcasts through the activity manager; `listener` gets the network at each change and once at start (subscribe, then snapshot).
 pub fn start(
     permissions: Arc<Permissions>,
     host: HostNetwork,
     sticky: StickyBroadcast,
+    listener: NetworkListener,
 ) -> io::Result<SpIBinder> {
     let shared = Arc::new(Shared {
         permissions,
@@ -574,6 +590,8 @@ pub fn start(
         next_request_id: AtomicI32::new(1),
         requests: Mutex::new(Vec::new()),
         sticky,
+        order: Mutex::new(()),
+        listener,
     });
     let (tx, rx) = std::sync::mpsc::channel();
     match PlatformNetwork.watch(tx) {
@@ -593,6 +611,7 @@ pub fn start(
         }
     }
     shared.refresh(&host);
+    shared.publish();
     Ok(
         BnConnectivityManager::new_binder(
             ConnectivityService { shared },

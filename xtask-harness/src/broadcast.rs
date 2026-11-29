@@ -638,6 +638,12 @@ const NET_STICKY_LOST: &str = "AtlNet: sticky after lost present noConnectivity=
 const NET_STICKY_AGAIN: &str = "AtlNet: sticky after available 2 present noConnectivity=false";
 /// Each step's limit: a route change to its callback under a loaded host.
 const NET_STEP: Duration = Duration::from_secs(60);
+/// The job pair (Main.scheduleJobs, AtlNetJob): the constrained job's pending fence (route absent, the control ran), its one start after the restore, its stop with
+/// STOP_REASON_CONSTRAINT_CONNECTIVITY (7: JobParameters.java:237), and its start after the next restore (rescheduled by its onStopJob answer).
+const JOB_PENDING: &str = "AtlJob: pending fence constrained started false";
+const JOB_RUN_1: &str = "AtlJob: constrained started run 1";
+const JOB_STOP: &str = "AtlJob: constrained stopped reason 7";
+const JOB_RUN_2: &str = "AtlJob: constrained started run 2";
 
 fn connectivity_checks(
     root: &Path,
@@ -663,6 +669,8 @@ fn connectivity_checks(
     rt.set_routed(false);
     let mut atld = started?;
     let app = run.log(&package);
+    // the JobService runs in its own process (AtlNetJob, android:process=":job"): its lines go to that process's log
+    let job = run.log(&format!("{package}:job"));
     let read = atl_diag::logfiles::read;
     // waits up to NET_STEP for the app's log to hold `marker`: one declared wait per step (its record); a late step is false
     let seen = |name: &'static str, marker: &str| -> bool {
@@ -676,15 +684,49 @@ fn connectivity_checks(
         ))
         .is_ok()
     };
+    // waits up to NET_STEP for the job process's log to hold `marker`; a late step is false
+    let seen_job = |name: &'static str, marker: &str| -> bool {
+        let held = || read(&job).contains(marker);
+        until(&Wait::logs(
+            name,
+            format!("no {marker} line"),
+            NET_STEP,
+            LOOP_POLL,
+            &held,
+        ))
+        .is_ok()
+    };
+    // waits for one more `marker` line than `before` (a new start): true only when exactly one arrived
+    let once_more = |name: &'static str, marker: &str, before: usize| -> bool {
+        let held = || count(&read(&job), marker) > before;
+        until(&Wait::logs(
+            name,
+            format!("no new {marker} line"),
+            NET_STEP,
+            LOOP_POLL,
+            &held,
+        ))
+        .is_ok()
+            && count(&read(&job), marker) == before + 1
+    };
     // each step needs the one before it: a failed step leaves the later ones unchecked (false)
     let start_seen = seen("net-start", NET_START);
     let sticky_start = start_seen && seen("net-sticky-start", NET_STICKY_START);
     let lost_seen =
         start_seen && set_default_route(atld.id(), false).is_ok() && seen("net-lost", NET_LOST);
     let sticky_lost = lost_seen && seen("net-sticky-lost", NET_STICKY_LOST);
+    // route absent: the jobs were enqueued at onLost; the control's fence says whether the constrained job is still pending
+    let pending = sticky_lost && seen_job("job-pending-fence", JOB_PENDING);
+    let runs_before = count(&read(&job), JOB_RUN_1);
     let again_seen =
         lost_seen && set_default_route(atld.id(), true).is_ok() && seen("net-again", NET_AGAIN);
     let sticky_again = again_seen && seen("net-sticky-again", NET_STICKY_AGAIN);
+    let started_once = again_seen && pending && once_more("job-run-1", JOB_RUN_1, runs_before);
+    let stopped = started_once
+        && set_default_route(atld.id(), false).is_ok()
+        && seen_job("job-stop", JOB_STOP);
+    let restarted =
+        stopped && set_default_route(atld.id(), true).is_ok() && seen_job("job-run-2", JOB_RUN_2);
     let _ = atld.kill();
     atld.wait()?;
     let checks = vec![
@@ -704,11 +746,31 @@ fn connectivity_checks(
             "restoring the route gave onAvailable again (a new netId), and the sticky was connected",
             again_seen && sticky_again,
         ),
+        (
+            "a network-constrained job stayed pending while the route was absent (the unconstrained control ran before its fence)",
+            pending,
+        ),
+        (
+            "restoring the route started the constrained job exactly once, after its enqueue",
+            started_once,
+        ),
+        (
+            "dropping the route while the job ran stopped it with STOP_REASON_CONSTRAINT_CONNECTIVITY (7)",
+            stopped,
+        ),
+        (
+            "restoring the route after that stop started the job again (run 2, rescheduled by its onStopJob answer)",
+            restarted,
+        ),
     ];
     if checks.iter().any(|(_, ok)| !ok) {
         println!(
             "---- connectivity app log (last {TAIL})\n{}",
             tail(&read(&app), TAIL)
+        );
+        println!(
+            "---- connectivity job log (last {TAIL})\n{}",
+            tail(&read(&job), TAIL)
         );
         println!(
             "---- connectivity services log (last {TAIL})\n{}",
