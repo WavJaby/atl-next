@@ -2303,6 +2303,26 @@ impl Inner {
             let allow_restart = !(rec.kill_reason == Some(KillReason::WindowClosed)
                 && self.window_close_stops_services);
             let (lost, finished) = self.process_out_locked(&mut st, &rec, allow_restart);
+            // cleanUpApplicationRecordLocked (ActivityManagerService.java:13578-13592): a persistent process that dies comes back, unless ATL ended it (window close, empty rule),
+            // it ran instrumentation (its report ends it), its package is frozen, or the daemon stops. A force stop or freeze never gets here: its record left the table before.
+            // Decided before the death line is logged: the harness reads that line as the end of the death (system_scan.rs persistent arms).
+            if rec.kill_reason.is_none()
+                && rec.instr.is_none()
+                && self.persistent_main(&rec.package, &rec.process_name)
+                && !self.stopping.load(Ordering::SeqCst)
+                && !st.frozen.contains_key(&rec.package)
+            {
+                let packages = self.packages.snapshot();
+                if let Some(p) = packages.by_name(&rec.package) {
+                    match self.start_process_locked(&mut st, p, None, false, None) {
+                        Ok(()) => log(format_args!("persistent restart {}", rec.package)),
+                        Err(e) => log(format_args!(
+                            "persistent restart {} failed: {e}",
+                            rec.package
+                        )),
+                    }
+                }
+            }
             log(format_args!(
                 "process {} (pid {pid}) died",
                 rec.process_name
@@ -2324,24 +2344,6 @@ impl Inner {
                 None => Effects::default(),
             };
             fx.lost.extend(lost);
-            // cleanUpApplicationRecordLocked (ActivityManagerService.java:13578-13592): a persistent process that dies comes back, unless ATL ended it (window close, empty rule),
-            // its package is frozen, or the daemon stops. A force stop or freeze never gets here: its record left the table before.
-            if rec.kill_reason.is_none()
-                && self.persistent_main(&rec.package, &rec.process_name)
-                && !self.stopping.load(Ordering::SeqCst)
-                && !st.frozen.contains_key(&rec.package)
-            {
-                let packages = self.packages.snapshot();
-                if let Some(p) = packages.by_name(&rec.package) {
-                    match self.start_process_locked(&mut st, p, None, false, None) {
-                        Ok(()) => log(format_args!("persistent restart {}", rec.package)),
-                        Err(e) => log(format_args!(
-                            "persistent restart {} failed: {e}",
-                            rec.package
-                        )),
-                    }
-                }
-            }
             (fx, finished)
         };
         self.deliver(fx);

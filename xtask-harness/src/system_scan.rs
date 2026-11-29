@@ -12,7 +12,7 @@
 //! - data (an install session, FLAG_SYSTEM off): the boot pass starts nothing; a launch starts it, it ends, and no restart follows.
 
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Child, ExitCode};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -20,7 +20,7 @@ use atl_layout::Layout;
 
 use crate::app::kill_pid;
 use crate::atld_run::{Package, Run, Runtime};
-use crate::wait::{LOOP_POLL, Miss, Wait, judge_checks, stopped_at, until_child, within};
+use crate::wait::{LOOP_POLL, Miss, Wait, judge_checks, stopped_at, until_child};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -48,8 +48,6 @@ const MODULE: &str = "AtlSystemScan";
 /// A cold start (ART without a boot image interprets framework.jar's class init), as `xtask test app`'s limit.
 const LIMIT: Duration = Duration::from_secs(180);
 const TAIL: usize = 30;
-/// Silence a restart would have to break: a restart is one control call taken under the death's own lock, so ten seconds is far past its latency.
-const QUIET: Duration = Duration::from_secs(10);
 
 const READ: &str = "AtlSystemScan: read zip";
 const EROFS: &str = "AtlSystemScan: write EROFS";
@@ -93,6 +91,24 @@ fn launch_free(work: &Path, name: &str, packages: Vec<Package>) -> Run {
         shell: None,
         log_tags: "*:i".into(),
     }
+}
+
+/// atld's `control:` line (main.rs, logged once the control socket is bound). atld binds it after its own poll sees the services' ready line, and the boot marker follows that
+/// line in the services: a control call right after the marker can find no socket (ENOENT), so every arm waits for this line before any control call.
+const CONTROL_UP: &str = "atld: control: ";
+
+/// Waits for [`CONTROL_UP`] in atld's log; false when it does not come within LIMIT.
+fn control_up(atld_log: &Path, atld: &mut Child) -> bool {
+    let up = |t: &str| t.contains(CONTROL_UP);
+    let wait = Wait::log(
+        "system-scan-control",
+        format!("no {CONTROL_UP:?} line within {LIMIT:?}"),
+        LIMIT,
+        atld_log,
+        &up,
+    )
+    .every(LOOP_POLL);
+    until_child(&wait, atld).is_ok()
 }
 
 /// atld's host pids of PACKAGE's starts, in order (`started <process> (package <pkg>): uid <n>, host pid <pid>`).
@@ -281,12 +297,16 @@ fn persistent_system(root: &Path, args: &Args, work: &Path, apk: &Path) -> Resul
         restarted && atl_diag::logfiles::read(&services).contains(&format!("{RESTART} {PACKAGE}")),
     ));
     // the daemon's stop: atld's `stop`, then the log after its stop line must hold no start
+    let up = control_up(&atld_log, &mut atld);
     let _ = run.stop(&mut atld)?;
     let log = std::fs::read_to_string(&atld_log).unwrap_or_default();
     let after_stop = log
         .split_once("control: stop")
         .is_some_and(|(_, after)| started_pids(after).is_empty());
-    checks.push(("daemon stop: no start after the stop", booted && after_stop));
+    checks.push((
+        "daemon stop: no start after the stop",
+        booted && up && after_stop,
+    ));
     judge_arm("persistent-system", &checks, &run, &services)
 }
 
@@ -317,7 +337,8 @@ fn persistent_data(root: &Path, args: &Args, work: &Path, apk: &Path) -> Result<
         "no autostart: the boot pass starts no /data package",
         booted && !autostarted,
     )];
-    let launch = run.control(&format!("start {PACKAGE}/.Main"));
+    let up = booted && control_up(&atld_log, &mut atld);
+    let launch = up && run.control(&format!("start {PACKAGE}/.Main")).is_ok();
     let has_create = |t: &str| t.contains(APP_CREATE);
     let launched = Wait::log(
         "system-scan-launch",
@@ -327,7 +348,7 @@ fn persistent_data(root: &Path, args: &Args, work: &Path, apk: &Path) -> Result<
         &has_create,
     )
     .every(LOOP_POLL);
-    let started = booted && launch.is_ok() && until_child(&launched, &mut atld).is_ok();
+    let started = launch && until_child(&launched, &mut atld).is_ok();
     checks.push(("a launch starts the /data app", started));
     let mut ended_then_quiet = false;
     if let Some(pid) = started_pids(&std::fs::read_to_string(&atld_log).unwrap_or_default())
@@ -344,19 +365,22 @@ fn persistent_data(root: &Path, args: &Args, work: &Path, apk: &Path) -> Result<
         )
         .every(LOOP_POLL);
         let did_end = until_child(&finish, &mut atld).is_ok();
-        let want_restart = |t: &str| started_pids(t).len() > 1;
-        let quiet = Wait::log(
-            "system-scan-no-restart",
-            "a restart after the end",
-            QUIET,
-            &atld_log,
-            &want_restart,
+        // the services' death line: app_died logs any restart before it, so once the line is there the decision is in both logs (no timed quiet window)
+        let is_died =
+            |t: &str| t.contains(&format!("process {PACKAGE} (pid ")) && t.contains(") died");
+        let died = Wait::log(
+            "system-scan-died",
+            format!("no death line for {PACKAGE} within {LIMIT:?}"),
+            LIMIT,
+            &services,
+            &is_died,
         )
         .every(LOOP_POLL);
-        let no_restart = matches!(within(&quiet), Ok(None));
+        let services_done = until_child(&died, &mut atld).is_ok();
         ended_then_quiet = started
             && did_end
-            && no_restart
+            && services_done
+            && started_pids(&std::fs::read_to_string(&atld_log).unwrap_or_default()).len() == 1
             && !atl_diag::logfiles::read(&services).contains(&format!("{RESTART} {PACKAGE}"));
     }
     checks.push(("the ended /data app is not restarted", ended_then_quiet));
