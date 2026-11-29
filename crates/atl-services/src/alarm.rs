@@ -3,6 +3,7 @@
 //! One thread waits on the timers, takes the due alarms under the table lock and delivers them outside it. Every change to the table re-arms the timers under that same lock, so the timers always hold the table's earliest triggers.
 //! A _WAKEUP type delivers like its non-wakeup type: a desktop program does not wake the machine from suspend. An inexact alarm fires at its trigger (the window start); nothing is batched.
 //! An exact PendingIntent alarm at targetSdk S+ needs USE_EXACT_ALARM (install-time grant) or SCHEDULE_EXACT_ALARM (privileged grant at T+, the op's default below T), or an exempt caller: else SecurityException (set, AlarmManagerService.java:2794-2808).
+//! A prioritized alarm (FLAG_PRIORITIZE, kept for a non-core caller) needs SCHEDULE_PRIORITIZED_ALARM (signature|privileged, install-time), listener or operation: else SecurityException (setImpl, AlarmManagerService.java:2752-2755).
 //! The power allow-lists have no store here (device_idle.rs): counted, so no caller is exempt by them. Not modelled: user-set AppOp modes, doze, battery saver, app standby, quota, app-start gating, EXTRA_ALARM_COUNT in the delivered intent (:5359), users other than 0.
 //! A delivery that fails (a listener or an operation whose process is gone) is counted and dropped; no process is started for it.
 //! WorkSource and AlarmManager.AlarmClockInfo have no codec: a non-null one is refused and counted by atl-parcelables, so no alarm clock is ever held and getNextAlarmClock answers null (AOSP would answer the user's next clock, :3703).
@@ -52,6 +53,7 @@ const SDK_CURRENT: i32 = 36;
 const OP_SCHEDULE_EXACT_ALARM: i32 = 107;
 const USE_EXACT_ALARM: &str = "android.permission.USE_EXACT_ALARM";
 const SCHEDULE_EXACT_ALARM: &str = "android.permission.SCHEDULE_EXACT_ALARM";
+const SCHEDULE_PRIORITIZED_ALARM: &str = "android.permission.SCHEDULE_PRIORITIZED_ALARM";
 
 /// Keys are binders: a PendingIntent by its IIntentSender's, a listener by its own (PendingIntent.equals and the listener compare these).
 type Table = AlarmTable<SpIBinder, SpIBinder>;
@@ -245,6 +247,25 @@ impl IAlarmManager for AlarmService {
         let record = packages.by_name(package);
         let target = record.map_or(SDK_CURRENT, |p| p.app().target_sdk_version);
         let prioritized = flags & FLAG_PRIORITIZE != 0 && !core;
+        // :2752-2755: FLAG_PRIORITIZE left after the core clear needs SCHEDULE_PRIORITIZED_ALARM (signature|privileged, install-time), for a listener as for an operation.
+        // Context.enforcePermission's message (ContextImpl.enforce)
+        if prioritized
+            && !self
+                .0
+                .permissions
+                .holds(uid, &[SCHEDULE_PRIORITIZED_ALARM], false)
+        {
+            atl_diag::refused(
+                INTERFACE,
+                "set prioritized (no SCHEDULE_PRIORITIZED_ALARM: SecurityException)",
+            );
+            return Err(Status::new_exception_str(
+                ExceptionCode::SECURITY,
+                Some(format!(
+                    "AlarmManager.setPrioritized: uid {uid} does not have {SCHEDULE_PRIORITIZED_ALARM}."
+                )),
+            ));
+        }
         // needsPermission (:2794-2820): an exact PendingIntent alarm at targetSdk S+ needs USE_EXACT_ALARM or SCHEDULE_EXACT_ALARM, else an exempt caller, which takes
         // no exact grant (:2818). A listener or a prioritized alarm needs none.
         let exact = window_length == 0;

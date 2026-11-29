@@ -18,6 +18,7 @@
 //!
 //! - exact alarm (AlarmManagerService :2794-2808, :2839): the sender holds neither SCHEDULE_EXACT_ALARM nor USE_EXACT_ALARM at targetSdk 36, so its exact PendingIntent alarm is a SecurityException and canScheduleExactAlarms is false;
 //!   its exact listener and inexact alarms are set. The receiver holds USE_EXACT_ALARM and answers canScheduleExactAlarms true before its exact alarm.
+//! - prioritized alarm (AlarmManagerService :2752-2755): the sender, without SCHEDULE_PRIORITIZED_ALARM (signature|privileged), calling the hidden setPrioritized gets a SecurityException and sets no alarm.
 //! - boot (plan S9, decision D2): LOCKED_BOOT_COMPLETED, then BOOT_COMPLETED through its resultTo, reach the opted-in receiver app (`--autostart`) headless; BOOT's receiver starts its service inside the 20 s
 //!   temp allowlist; the sender, not opted in, gets neither at start (counter `boot broadcast skipped`), and BOOT_COMPLETED at its first process start, ahead of its activity (D2 clause 2).
 //!   The receiver's boot receiver exists in its version 2 only, so the first run's restricted-start rows see no boot grant.
@@ -116,6 +117,12 @@ const EXACT_DENIED: &str = "AtlBcast: exact pending denied: Caller com.example.a
 const EXACT_SET: &str = "AtlBcast: exact pending set ok";
 const LISTENER_SET: &str = "AtlBcast: exact listener set ok";
 const INEXACT_SET: &str = "AtlBcast: inexact pending set ok";
+/// The prioritized row (Main.prioritizedRow): AlarmManagerService.setImpl :2752-2755 calls Context.enforcePermission(SCHEDULE_PRIORITIZED_ALARM, pid, uid, "AlarmManager.setPrioritized"), whose message is ContextImpl.enforce's: "<message>: uid <uid> does not have <permission>." The uid is the app's, so the line is judged by its head and tail.
+const PRIORITIZED_DENIED_HEAD: &str =
+    "AtlBcast: prioritized denied: java.lang.SecurityException: AlarmManager.setPrioritized: uid ";
+const PRIORITIZED_DENIED_TAIL: &str =
+    " does not have android.permission.SCHEDULE_PRIORITIZED_ALARM.";
+const PRIORITIZED_SET: &str = "AtlBcast: prioritized set ok";
 const SENDER_CAN_SCHEDULE_FALSE: &str = "AtlBcast: can schedule exact=false";
 const RECEIVER_CAN_SCHEDULE_TRUE: &str = "AtlBcast: can schedule exact=true";
 // the S9 boot rows: BootRecv / BootSvc log lines (testdata receiver and sender), and the skip counter of the opt-in rule (broadcasts_am.rs dispatch_skip)
@@ -588,6 +595,12 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         (
             "the receiver app holding USE_EXACT_ALARM (target 36) answers canScheduleExactAlarms true before its exact alarm",
             r.contains(RECEIVER_CAN_SCHEDULE_TRUE),
+        ),
+        (
+            "an app without SCHEDULE_PRIORITIZED_ALARM calling setPrioritized (FLAG_PRIORITIZE) gets AlarmManagerService's enforcePermission SecurityException, and no alarm is set",
+            s.contains(PRIORITIZED_DENIED_HEAD)
+                && s.contains(PRIORITIZED_DENIED_TAIL)
+                && !s.contains(PRIORITIZED_SET),
         ),
         (
             "the first install recorded both packages as new (the services' install reports)",

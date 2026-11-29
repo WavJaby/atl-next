@@ -251,5 +251,29 @@ public class Main extends Activity {
         } catch (RuntimeException e) {
             Log.i(TAG, "can schedule exact=error " + e.getClass().getName());
         }
+        prioritizedRow(am, at, listener);
+    }
+
+    /**
+     * The prioritized-alarm row (broadcast.rs judges it). AlarmManager.setPrioritized is a hidden SystemApi (FLAG_PRIORITIZE); AlarmManagerService.setImpl enforces
+     * SCHEDULE_PRIORITIZED_ALARM (signature|privileged) for it (:2752-2755), which this app does not hold, so it is a SecurityException. Reached by reflection: the method is not in the public stubs.
+     */
+    void prioritizedRow(AlarmManager am, long at, AlarmManager.OnAlarmListener listener) {
+        try {
+            AlarmManager.class.getMethod("setPrioritized", int.class, long.class, long.class, String.class,
+                    java.util.concurrent.Executor.class, AlarmManager.OnAlarmListener.class)
+                    .invoke(am, AlarmManager.RTC_WAKEUP, at, 0L, "atl-prioritized", new java.util.concurrent.Executor() {
+                        @Override
+                        public void execute(Runnable r) {
+                            r.run();
+                        }
+                    }, listener);
+            Log.i(TAG, "prioritized set ok");
+            am.cancel(listener);
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            Log.i(TAG, "prioritized denied: " + e.getCause());
+        } catch (ReflectiveOperationException e) {
+            Log.i(TAG, "prioritized error " + e);
+        }
     }
 }
