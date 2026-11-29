@@ -89,6 +89,9 @@ pub struct Args {
     /// The system-features break: the run places none of AOSP's static permission files (atld_run.rs FEATURE_FILES), so the always-present feature reads false and the features line must go red.
     #[arg(long)]
     features_break: bool,
+    /// The flag-storage break: the run places nothing in /metadata/aconfig, so the platform's flag reader finds no package and the aconfig line must go red (storage=error).
+    #[arg(long)]
+    aconfig_break: bool,
     /// The WebView provider break: the run does not place the provider package (`<out>/partitions/product/app/webview/webview.apk`), so webviewupdate has no current package and the
     /// webview-package line must go red (null).
     #[arg(long)]
@@ -169,6 +172,7 @@ pub fn remote(root: &Path, a: &crate::remote::TestArgs) -> Result<ExitCode> {
         priority_break: false,
         cpuinfo_break: false,
         features_break: false,
+        aconfig_break: false,
         webview_provider_break: false,
         settings_provider_break: false,
         webview_engine_break: false,
@@ -185,6 +189,8 @@ pub fn remote(root: &Path, a: &crate::remote::TestArgs) -> Result<ExitCode> {
 
 /// The fixture's dir.
 const FIXTURE: &str = "xtask-harness/testdata/app";
+/// The generated sources of android.provider.flags' exported library (gate_goals `app`), below the Java build dir: the fixture compiles them in, as an app links the library.
+const FLAGS_SRCJAR: &str = "device/configinfra_framework_flags_java_exported_lib/gen/configinfra_framework_flags_java_exported_lib.srcjar";
 /// What Main.onCreate logs (tag `AtlTest`), as the launcher's logger writes it (`<tag>: <message>`).
 const MARKER: &str = "AtlTest: onCreate reached";
 /// Main.onCreate's CA line before [`MARKER`]: the default TrustManagerFactory trusts a distro root (atld's /system CA store, cacerts.rs); `cacerts: trusted ...` passes, `cacerts: FAIL ...` says why not.
@@ -890,6 +896,8 @@ struct Line {
 /// sdkext: Main.onCreate's SdkExtensions.getExtensionVersion for R and AD_SERVICES (not a binder callback; logged in onCreate). The values are the build.prop rows
 /// sdkext.go derives as derive_sdk.cpp SetSdkLevels computes them: r stops at 8, the last db version that does not require EXT_SERVICES (not installed in ATL; version 9 is the first that does).
 /// ad_services is AD_SERVICES' module version, 17.
+/// aconfig: Main.aconfig, android.provider.flags' exported accessor and its storage. dump_improvements is declared exported (ConfigInfrastructure framework/flags.aconfig) with no value in the release's value sets, so aconfig's
+/// default, disabled: false from the storage, which the same call with default true would not show without it; accessor=app: the boot classpath holds the framework's own copy under another name (jarjar-rules.txt).
 /// timezone: Main.onCreate's TimeZone.getDefault(), from persist.sys.timezone (RuntimeInit.java:252 reads it; atld sets it to the host zone). None = the run host's zone ([`HostFacts::zone_want`]: the target's on a remote run, never the build host's).
 /// build-display: Main.onCreate's Build.DISPLAY (`ro.build.display.id`). Pass: the pinned BUILD_ID + ` dev-keys`, AOSP's user-build rule `<BuildId> <BuildKeys>` (gen_build_prop.py:193-195) with ATL's testkey tag (keys.rs, not AOSP's testKey).
 /// display: Main.onCreate's Display.getAppVsyncOffsetNanos and getPresentationDeadlineNanos less the period of getRefreshRate: SurfaceFlinger.cpp getDynamicDisplayInfoInternal's appVsyncOffset
@@ -900,7 +908,7 @@ struct Line {
 /// stopService's onDestroy; STOPSELF's stopSelf(1) then onDestroy. The STICKY restart and the NOT_STICKY process are judged by [`StickyCase`], from their own processes' logs.
 /// fgsnotype: Main.foregroundStarts' AtlFgsNoType (targetSdk 36, no foregroundServiceType, main process): startForeground without a type throws `Starting FGS without a type` (AS :2883-2886); the line carries the message's start.
 /// The `fgs` and `fgstimeout` rows are [`ForegroundCase`]'s, from their own processes' logs.
-const LOG_LINES: [Line; 38] = [
+const LOG_LINES: [Line; 39] = [
     START_APP_CONTEXT,
     START_STALE_RESULT_TO,
     Line {
@@ -985,6 +993,12 @@ const LOG_LINES: [Line; 38] = [
         row: "sdkext",
         prefix: "AtlTest: sdkext: ",
         want: Want::Exact("r=8 ad_services=17"),
+        timing: Timing::Create,
+    },
+    Line {
+        row: "aconfig",
+        prefix: "AtlTest: aconfig: ",
+        want: Want::Exact("dumpImprovements=false storage=false accessor=app"),
         timing: Timing::Create,
     },
     Line {
@@ -2414,6 +2428,11 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     } else {
         rt
     };
+    let rt = if args.aconfig_break {
+        rt.without_aconfig_storage()
+    } else {
+        rt
+    };
     let rt = if args.webview_provider_break {
         rt.without_webview_provider()
     } else {
@@ -2471,12 +2490,15 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     )?;
     let assets = work.join("assets");
     write_assets(&assets, deferred)?;
-    let apk = rt.apk.build(
+    let flags = rt.java_out.join(FLAGS_SRCJAR);
+    ensure!(flags.is_file(), "missing input {}", flags.display());
+    let apk = rt.apk.build_with(
         &root.join(FIXTURE),
         &work.join("apk"),
         &[],
         Some(&native),
         Some(&assets),
+        &[flags],
     )?;
     let cert = rt.apk.signer.cert_sha256(&apk)?;
     let m = manifest::read(&rt.apk.aapt2, &apk)?;

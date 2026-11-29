@@ -199,7 +199,12 @@ fn app() -> Goals {
     runtime()
         .with(gralloc())
         .with(nb_guest())
-        .with(Goals::host(&["libaudioprocessing_base", "libaudioutils"]))
+        .with(Goals::host(&[
+            "libaudioprocessing_base",
+            "libaudioutils",
+            // its generated sources are compiled into the app fixture (app.rs FLAGS_SRCJAR)
+            "configinfra_framework_flags_java_exported_lib",
+        ]))
 }
 
 fn runtime_gralloc() -> Goals {

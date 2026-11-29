@@ -775,6 +775,8 @@ fn sdk_level(build_prop: &Path) -> Result<String> {
 pub struct ApkTools {
     pub aapt2: PathBuf,
     pub android_jar: PathBuf,
+    /// The SDK's core-lambda-stubs.jar, on javac's boot class path beside android.jar as Soong and the Android Gradle plugin put it: android.jar has no `java.lang.invoke.LambdaMetafactory`.
+    lambda_stubs: PathBuf,
     pub jdk: PathBuf,
     d8: PathBuf,
     pub signer: Signer,
@@ -795,11 +797,13 @@ impl ApkTools {
                 .join("prebuilts/sdk")
                 .join(sdk_level(&out.join(host_art::BUILD_PROP))?)
                 .join("public/android.jar"),
+            lambda_stubs: tree::shared_tree(&layout)
+                .join("prebuilts/sdk/tools/core-lambda-stubs.jar"),
             signer: Signer::new(&jdk, java_out)?,
             jdk,
             d8,
         };
-        for p in [&t.aapt2, &t.android_jar, &t.d8] {
+        for p in [&t.aapt2, &t.android_jar, &t.lambda_stubs, &t.d8] {
             ensure!(p.is_file(), "missing input {}", p.display());
         }
         ensure!(t.jdk.is_dir(), "missing input {}", t.jdk.display());
@@ -1458,6 +1462,14 @@ impl Runtime {
         self
     }
 
+    /// The run places nothing below /metadata/aconfig ([`aconfig_storage_rows`]), so the app gate's aconfig row must fail.
+    pub fn without_aconfig_storage(mut self) -> Self {
+        let below = format!("{}/", atl_android_paths::ACONFIG_STORAGE);
+        self.platform_files
+            .retain(|(_, at)| !at.starts_with(&below));
+        self
+    }
+
     /// atld without the apps' web-process channel (no `--sandbox-join` / `--flatpak-spawn`): the app gate's WebView sandbox break.
     pub fn without_webspawn(mut self) -> Self {
         self.webspawn = false;
@@ -1721,7 +1733,7 @@ pub struct NativeLibs {
 }
 
 impl ApkTools {
-    /// Builds the APK of `fixture` (AndroidManifest.xml and java/**.java) into `work`; `class_jars` are on javac's and d8's class path besides android.jar; `native` see [`NativeLibs`]; `assets`: a directory whose files become the APK's assets (aapt2 `-A`), `.bin` stored and the rest deflated (`-0 bin`).
+    /// [`Self::build_with`] with no generated sources.
     pub fn build(
         &self,
         fixture: &Path,
@@ -1729,6 +1741,19 @@ impl ApkTools {
         class_jars: &[PathBuf],
         native: Option<&NativeLibs>,
         assets: Option<&Path>,
+    ) -> Result<PathBuf> {
+        self.build_with(fixture, work, class_jars, native, assets, &[])
+    }
+
+    /// Builds the APK of `fixture` (AndroidManifest.xml and java/**.java) into `work`; `class_jars` are on javac's and d8's class path besides android.jar; `native` see [`NativeLibs`]; `assets`: a directory whose files become the APK's assets (aapt2 `-A`), `.bin` stored and the rest deflated (`-0 bin`); `srcjars`: generated Java sources compiled into the app beside its own, as a static library an app links.
+    pub fn build_with(
+        &self,
+        fixture: &Path,
+        work: &Path,
+        class_jars: &[PathBuf],
+        native: Option<&NativeLibs>,
+        assets: Option<&Path>,
+        srcjars: &[PathBuf],
     ) -> Result<PathBuf> {
         if work.exists() {
             std::fs::remove_dir_all(work)?;
@@ -1771,6 +1796,12 @@ impl ApkTools {
             link.arg(&compiled).arg("--java").arg(&gen_dir);
         }
         host_art::exec(&mut link, "aapt2 link")?;
+        for srcjar in srcjars {
+            std::fs::File::open(srcjar)
+                .map_err(anyhow::Error::from)
+                .and_then(|f| Ok(zip::ZipArchive::new(f)?.extract(&gen_dir)?))
+                .with_context(|| format!("unpacking {}", srcjar.display()))?;
+        }
         let mut sources = Vec::new();
         if fixture.join("java").is_dir() {
             host_art::collect(&fixture.join("java"), "java", &mut sources)?;
@@ -1820,7 +1851,11 @@ impl ApkTools {
         class_jars: &[PathBuf],
         sources: &[PathBuf],
     ) -> Result<()> {
-        let classpath = std::env::join_paths(std::iter::once(&self.android_jar).chain(class_jars))?;
+        let classpath = std::env::join_paths(
+            [&self.android_jar, &self.lambda_stubs]
+                .into_iter()
+                .chain(class_jars),
+        )?;
         let jdk_bin = self.jdk.join("bin");
         host_art::exec(
             Command::new(jdk_bin.join("javac"))

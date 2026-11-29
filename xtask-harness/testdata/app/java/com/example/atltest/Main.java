@@ -1309,7 +1309,8 @@ public class Main extends Activity {
         Log.i("AtlTest", "sysanswers: " + sysAnswers());
         Log.i("AtlTest", "settings: " + settings());
         Log.i("AtlTest", "features: " + features());
-        Log.i("AtlTest", "sdkext: r=" + android.os.ext.SdkExtensions.getExtensionVersion(android.os.Build.VERSION_CODES.R)
+        Log.i("AtlTest", "aconfig: " + aconfig());
+        Log.i("AtlTest", "sdkext: r="+ android.os.ext.SdkExtensions.getExtensionVersion(android.os.Build.VERSION_CODES.R)
                 + " ad_services=" + android.os.ext.SdkExtensions.getExtensionVersion(android.os.ext.SdkExtensions.AD_SERVICES));
         android.view.Display shown = getDisplay();
         Log.i("AtlTest", "display: offset=" + shown.getAppVsyncOffsetNanos()
@@ -2513,6 +2514,23 @@ public class Main extends Activity {
         } catch (Throwable t) {
             return "threw " + t;
         }
+    }
+
+    /**
+     * The aconfig line (app.rs LOG_LINES `aconfig`): "dumpImprovements=<bool> storage=<bool|error <code>> accessor=<app|boot>": android.provider.flags' exported accessor (the app's own copy of
+     * configinfra_framework_flags_java_exported_lib, as an app links it: it reads the platform's aconfig storage and answers false when that fails), the same flag read from the storage with default
+     * true, so only a stored value reads false, and whose class loader the accessor came from.
+     */
+    private String aconfig() {
+        String stored;
+        try {
+            stored = String.valueOf(android.os.flagging.AconfigPackage.load("android.provider.flags")
+                    .getBooleanFlagValue("dump_improvements", true));
+        } catch (android.os.flagging.AconfigStorageReadException e) {
+            stored = "error " + e.getErrorCode();
+        }
+        return "dumpImprovements=" + android.provider.flags.Flags.dumpImprovements() + " storage=" + stored
+                + " accessor=" + (android.provider.flags.Flags.class.getClassLoader() == Main.class.getClassLoader() ? "app" : "boot");
     }
 
     /**
