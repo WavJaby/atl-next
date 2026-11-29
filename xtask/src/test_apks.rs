@@ -36,7 +36,7 @@ pub struct Row {
     pub version_name: String,
     pub version_code: u32,
     pub signer_sha256: String,
-    pub min_frames: Option<u64>,
+    pub cadence_fps: Option<u64>,
     pub source: Source,
 }
 
@@ -76,7 +76,7 @@ struct RawRow {
     version_name: String,
     version_code: u32,
     signer_sha256: String,
-    min_frames: Option<u64>,
+    cadence_fps: Option<u64>,
     source: RawSource,
     url: Option<String>,
     sha256: Option<String>,
@@ -135,7 +135,7 @@ fn check_row(name: &str, raw: RawRow) -> Result<Row> {
     );
     ensure!(!raw.version_name.trim().is_empty(), "version_name is empty");
     ensure!(raw.version_code > 0, "version_code must be positive");
-    ensure!(raw.min_frames != Some(0), "min_frames must be positive");
+    ensure!(raw.cadence_fps != Some(0), "cadence_fps must be positive");
     ensure!(
         is_sha256(&raw.signer_sha256),
         "signer_sha256 must be 64 lowercase hex digits"
@@ -149,7 +149,7 @@ fn check_row(name: &str, raw: RawRow) -> Result<Row> {
         version_name: raw.version_name,
         version_code: raw.version_code,
         signer_sha256: raw.signer_sha256,
-        min_frames: raw.min_frames,
+        cadence_fps: raw.cadence_fps,
         source,
     })
 }
@@ -846,23 +846,23 @@ mod tests {
         );
     }
 
-    // Break: require min_frames, drop it from Row, or allow zero.
+    // Break: require cadence_fps, drop it from Row, or allow zero.
     #[test]
-    fn min_frames_is_optional_and_positive() {
-        assert_eq!(row().min_frames, None);
-        let text = format!("{VALID}min_frames = 1\n");
-        assert_eq!(parse(&text).unwrap()["fossify-notes"].min_frames, Some(1));
-        assert!(err(&format!("{VALID}min_frames = 0\n")).contains("min_frames must be positive"));
-        assert!(parse(&format!("{VALID}min_frames = -1\n")).is_err());
+    fn cadence_fps_is_optional_and_positive() {
+        assert_eq!(row().cadence_fps, None);
+        let text = format!("{VALID}cadence_fps = 2\n");
+        assert_eq!(parse(&text).unwrap()["fossify-notes"].cadence_fps, Some(2));
+        assert!(err(&format!("{VALID}cadence_fps = 0\n")).contains("cadence_fps must be positive"));
+        assert!(parse(&format!("{VALID}cadence_fps = -1\n")).is_err());
     }
 
-    // Break: a tracked row without its floor (absent = frames not judged), or a floor edited without re-deriving it in test-apks.toml.
+    // Break: a tracked row losing its cadence (its liveness floor then goes unjudged), or a cadence changed off the 2 Hz blink basis.
     #[test]
-    fn tracked_floors_are_the_derived_values() {
-        // temple-run 14.8 fps x 120 s x 1/2; fossify-notes 2.0 fps x 120 s x 1/2
+    fn tracked_cadence_is_the_blink_basis() {
+        // 2 Hz: AOSP Editor.java BLINK = 500 ms; no lower content-driven cadence measured for temple-run
         let table = parse(include_str!("../../test-apks.toml")).expect("test-apks.toml");
-        assert_eq!(table["temple-run"].min_frames, Some(888));
-        assert_eq!(table["fossify-notes"].min_frames, Some(120));
+        assert_eq!(table["temple-run"].cadence_fps, Some(2));
+        assert_eq!(table["fossify-notes"].cadence_fps, Some(2));
     }
 
     #[test]

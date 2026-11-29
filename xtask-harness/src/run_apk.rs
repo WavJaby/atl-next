@@ -7,7 +7,7 @@
 //! are settled (`services: activity settled`: no launch, start or lifecycle step unacknowledged), so a Splash that starts Main is judged on Main. Pass: that resume is the last one, a frame is
 //! presented after it (`atl-composer: ui: present`), and no fault in the app log within the watch after it (window::fault_after). The run ends once all of that holds and the watch is over
 //! (--hold: the hold); a run that ends before its watch is over fails.
-//! A row with `min_frames` also requires the sum of `composer: fps presented=` counts stamped at or after the last resume, over a --hold (`remote run-apk` always has one; a local run without one watches `window::WINDOW_MS` and is not judged on it). The resume boundary is approximate to one FPS window (1 s nominal, stretched to its closing event). A type-2 window add is reported on either verdict.
+//! A row with `cadence_fps` also requires the frames presented from the last resume (the `presented` counts of the composer's fps windows closed at or after it) to reach `liveness_floor` over the watch: half the cadence's frames, so a short watch gets a short floor. The resume boundary is approximate to one FPS window (1 s nominal, stretched to its closing event). A type-2 window add is reported on either verdict.
 //! Sound: with --hold (the user's launch) the session's routing, as a desktop launch; headless, every stream plays into a null sink of the run's own (audio_pcm.rs Routing), never the session's sink.
 //! `remote run-apk` is muted the same way unless `--audible`: the target makes the run's own null sink (audio_pcm.rs `holder_sh`). Both driven paths judge the route (`audio-route:`, audio_pcm.rs
 //! `stream_routes` over `pw-dump` samples taken during the run): red when an app stream was linked into any node but the run's sink.
@@ -646,7 +646,7 @@ pub(crate) fn run_on(
     let read = atl_diag::logfiles::read;
     let hold_ms = args.hold.map(|s| s * MS_PER_S);
     let watch_ms = hold_ms.unwrap_or(window::WINDOW_MS);
-    let min_frames = floor_over_hold(pin.and_then(|row| row.min_frames), hold_ms);
+    let cadence_fps = pin.and_then(|row| row.cadence_fps);
     // a pointer script runs from the first present: the run lasts at least its waits plus the watch, and faults count from the last resume to the run's end
     let script_ms = args.pointer.as_deref().map_or(0, script_wait_ms);
     let started = Instant::now();
@@ -682,7 +682,7 @@ pub(crate) fn run_on(
         if resumed_at.is_none() && last_resumed(&services).is_some() {
             resumed_at = Some(Instant::now());
         }
-        if presented_at.is_none() && presented_since(&read(&app_log), 0) > 0 {
+        if presented_at.is_none() && presented_after(&read(&app_log), 0) {
             presented_at = Some(Instant::now());
         }
         let scripted = started.elapsed() >= Duration::from_millis(script_ms + watch_ms);
@@ -690,7 +690,7 @@ pub(crate) fn run_on(
             && last_resumed(&services).is_some_and(|r| {
                 window::now_ms() >= r.ms + watch_ms
                     && settled(&services)
-                    && (hold_ms.is_some() || presented_since(&read(&app_log), r.ms) > 0)
+                    && (hold_ms.is_some() || presented_after(&read(&app_log), r.ms))
             });
         if done {
             complete = true;
@@ -782,7 +782,7 @@ pub(crate) fn run_on(
     }
     let leak = route.as_ref().and_then(|r| r.as_ref().err().cloned());
     let outcome = check_delivery(foreign, &m.name, &app)
-        .and_then(|()| judge_ending(&services, &app, &ending, watch_ms, scripted, min_frames))
+        .and_then(|()| judge_ending(&services, &app, &ending, watch_ms, scripted, cadence_fps))
         .and_then(|ok| {
             render_path_check(&read(&run.atld_log()), &app).map(|p| format!("{ok}; {p}"))
         })
@@ -805,7 +805,7 @@ pub(crate) fn run_on(
         &services,
         &run.atld_log(),
         &run.root.join("log"),
-        min_frames,
+        cadence_fps,
     );
     Ok(Ran {
         ok,
@@ -1030,7 +1030,7 @@ pub fn remote(root: &Path, a: &RemoteArgs) -> Result<ExitCode> {
         )),
     };
     let watch_ms = a.hold * MS_PER_S;
-    let min_frames = pin.as_ref().and_then(|row| row.min_frames);
+    let cadence_fps = pin.as_ref().and_then(|row| row.cadence_fps);
     let app_log = run.log(&m.name);
     let services_log = run.log("services");
     let read = atl_diag::logfiles::read;
@@ -1051,7 +1051,7 @@ pub fn remote(root: &Path, a: &RemoteArgs) -> Result<ExitCode> {
             &ending,
             watch_ms,
             a.pointer.is_some(),
-            min_frames,
+            cadence_fps,
         )
     });
     let outcome = outcome.and_then(|ok| {
@@ -1072,7 +1072,7 @@ pub fn remote(root: &Path, a: &RemoteArgs) -> Result<ExitCode> {
         &services,
         &logs.join("atld.log"),
         &logs,
-        min_frames,
+        cadence_fps,
     ))
 }
 
@@ -1498,7 +1498,7 @@ fn judge_ending(
     ending: &Ending,
     watch_ms: u64,
     scripted: bool,
-    min_frames: Option<u64>,
+    cadence_fps: Option<u64>,
 ) -> Result<String, String> {
     let fault_ms = match (scripted, last_resumed(services)) {
         (true, Some(r)) => watch_ms.max(ending.end_ms.saturating_sub(r.ms)),
@@ -1511,7 +1511,7 @@ fn judge_ending(
         ending.atld_exited,
         fault_ms,
         ending.app_end,
-        min_frames,
+        cadence_fps,
     )
 }
 
@@ -1599,10 +1599,10 @@ fn is_summary_line(line: &str) -> bool {
 fn verdict_line(
     outcome: &Result<String, String>,
     services: &str,
-    min_frames: Option<u64>,
+    cadence_fps: Option<u64>,
 ) -> String {
     let mut verdict = match outcome {
-        Ok(s) if min_frames.is_none() => format!("run-apk: ok {s}; frames not judged"),
+        Ok(s) if cadence_fps.is_none() => format!("run-apk: ok {s}; frames not judged"),
         Ok(s) => format!("run-apk: ok {s}"),
         Err(s) => format!("run-apk: FAILED {s}"),
     };
@@ -1636,9 +1636,9 @@ fn finish(
     services: &str,
     atld_log: &Path,
     log_dir: &Path,
-    min_frames: Option<u64>,
+    cadence_fps: Option<u64>,
 ) -> ExitCode {
-    println!("{}", verdict_line(&outcome, services, min_frames));
+    println!("{}", verdict_line(&outcome, services, cadence_fps));
     if outcome.is_err() {
         println!("---- app log tail\n{}", window::tail(app, window::TAIL));
         println!(
@@ -1783,22 +1783,18 @@ pub(crate) fn presented_total(app_log: &str) -> u64 {
     pow2.max(fps)
 }
 
-/// Lines reporting presented frames at or after `from_ms` (a line's stamp is its first field): nonzero once a frame was presented then.
-fn presented_since(app_log: &str, from_ms: u64) -> usize {
-    app_log
-        .lines()
-        .filter(|l| reports_present(l))
-        .filter(|l| {
-            l.split_whitespace()
-                .next()
-                .and_then(parse_stamp)
-                .is_some_and(|t| t >= from_ms)
-        })
-        .count()
+/// Whether a frame was presented at or after `from_ms`: a present or fps report stamped there. A present line is logged only for a presented frame, so one is enough (an fps window closes at a later event, possibly past the watch).
+fn presented_after(app_log: &str, from_ms: u64) -> bool {
+    app_log.lines().filter(|l| reports_present(l)).any(|l| {
+        l.split_whitespace()
+            .next()
+            .and_then(parse_stamp)
+            .is_some_and(|t| t >= from_ms)
+    })
 }
 
-/// Sum completed FPS windows stamped at or after resume. One window (1 s nominal) can straddle resume, and an unclosed final window has no line. None: no usable FPS sample in that span.
-fn fps_presented_since(app: &str, resume_ms: u64) -> Option<u64> {
+/// Frames presented from `resume_ms` on, as the composer counts them: the `presented` of each completed FPS window stamped at or after it. One window (1 s nominal) can straddle resume, and an unclosed final window has no line, so this is a lower bound. None: no completed window in that span.
+fn fps_frames_since(app: &str, resume_ms: u64) -> Option<u64> {
     app.lines()
         .filter(|line| line.contains(FPS_LINE))
         .filter_map(|line| {
@@ -1828,9 +1824,12 @@ fn scene_counts(app: &str) -> String {
     )
 }
 
-/// The row's floor for a run's watch: a floor counts frames over a hold. Without one the watch is `window::WINDOW_MS` (2 s), which no floor fits, so the run is not judged on frames.
-fn floor_over_hold(min_frames: Option<u64>, hold_ms: Option<u64>) -> Option<u64> {
-    min_frames.filter(|_| hold_ms.is_some())
+/// The liveness floor's divisor: a presenter silent for more than half the watch fails.
+const LIVENESS_DIVISOR: u64 = 2;
+
+/// Frames a live presenter at `cadence_fps` must show over `watch_ms`: 1/[`LIVENESS_DIVISOR`] of the cadence's frames, rounded up (2 Hz: 120 over 120 s, 2 over 2 s). Scales with the watch, so a short watch gets its own floor instead of failing a hold-sized one.
+fn liveness_floor(cadence_fps: u64, watch_ms: u64) -> u64 {
+    (cadence_fps * watch_ms).div_ceil(LIVENESS_DIVISOR * MS_PER_S)
 }
 
 /// The run's verdict over its two logs, about the last activity the app resumed: the services are settled (nothing pending after that resume), no fault in the app log within
@@ -1843,7 +1842,7 @@ fn judge(
     atld_exited: bool,
     watch_ms: u64,
     app_end: Option<&str>,
-    min_frames: Option<u64>,
+    cadence_fps: Option<u64>,
 ) -> Result<String, String> {
     let no_self_kill;
     let (app, atld_exited) = match app_end {
@@ -1878,30 +1877,32 @@ fn judge(
             last.class
         ));
     }
-    let presented = if let Some(minimum) = min_frames {
-        let Some(reported) = fps_presented_since(app, last.ms) else {
+    let presented = if let Some(cadence) = cadence_fps {
+        let floor = liveness_floor(cadence, watch_ms);
+        let Some(reported) = fps_frames_since(app, last.ms) else {
             return Err(format!(
-                "frames in the hold >= {minimum} required: 0 reported by fps (no fps lines after {} resumed)",
+                "frames in the watch >= {floor} required: 0 reported by fps (no fps lines after {} resumed)",
                 last.class
             ));
         };
         let evidence = format!("{reported} reported by fps; resume boundary ±1 FPS window (1 s)");
-        if reported < minimum {
+        if reported < floor {
             return Err(format!(
-                "frames in the hold >= {minimum} required: {evidence}"
+                "frames in the watch >= {floor} required: {evidence}"
             ));
         }
-        format!("frames in the hold >= {minimum} ({evidence})")
+        format!("frames in the watch >= {floor} ({evidence})")
+    } else if !presented_after(app, last.ms) {
+        return Err(format!(
+            "no frame presented after {} resumed: the app log has no `{PRESENT_LINE}` line after it; {}",
+            last.class,
+            scene_counts(app)
+        ));
     } else {
-        let frames = presented_since(app, last.ms);
-        if frames == 0 {
-            return Err(format!(
-                "no frame presented after {} resumed: the app log has no `{PRESENT_LINE}` line after it; {}",
-                last.class,
-                scene_counts(app)
-            ));
+        match fps_frames_since(app, last.ms) {
+            Some(frames) => format!("{frames} frame(s) presented after it (closed FPS windows)"),
+            None => "a frame presented after it (no FPS window closed yet)".to_owned(),
         }
-        format!("{frames} frame(s) presented after it")
     };
     let ended = app_end.map_or_else(String::new, |e| format!("; ended: {e}"));
     Ok(format!(
@@ -2207,75 +2208,74 @@ mod tests {
 services: window add org.x/org.x.Main type 2 attrs -2x-2 gravity 0x11 at 0,0 flags 0x820002 dim 0.6 surface_insets Rect { left: 0, top: 0, right: 0, bottom: 0 } task 0,0 480x800\n\
 services: window add org.x/org.x.Consent type 2 attrs -2x-2 gravity 0x11 at 0,0 flags 0x820002 dim 0.6 surface_insets Rect { left: 0, top: 0, right: 0, bottom: 0 } task 0,0 480x800\n";
 
-    // Break: skip the minimum check, or count taken instead of presented (5 takes, 3 presents).
+    // Break: no floor (1 frame passes), or a floor one higher than its cadence gives (2 frames would fail).
     #[test]
-    fn judge_fails_below_min_frames() {
-        let err = judge(RESUME, FPS_AT_RESUME, true, false, 2_000, None, Some(4)).unwrap_err();
+    fn judge_fails_below_the_liveness_floor() {
+        let err = judged_2hz(&fps_windows(2, 1), 2).unwrap_err();
         assert!(
-            err.contains("3 reported by fps") && err.contains(">= 4 required"),
+            err.contains("1 reported by fps") && err.contains(">= 2 required"),
             "{err}"
         );
     }
 
-    // Break: require more than the minimum, or exclude a sample stamped exactly at resume.
+    // Break: exclude a window stamped exactly at resume, or require one frame more than the floor.
     #[test]
-    fn judge_passes_at_min_frames_including_the_resume_stamp() {
-        let ok = judge(RESUME, FPS_AT_RESUME, true, false, 2_000, None, Some(3)).unwrap();
+    fn judge_passes_at_the_liveness_floor_including_the_resume_stamp() {
+        let app = "100.000 I composer: fps presented=2 taken=2 buffer=447x745 window=480x800 elapsed_us=1000000\n";
+        let ok = judged_2hz(app, 2).unwrap();
         assert!(
-            ok.contains("frames in the hold >= 3") && ok.contains("3 reported by fps"),
+            ok.contains("frames in the watch >= 2") && ok.contains("2 reported by fps"),
             "{ok}"
         );
     }
 
-    // Break: require exactly the minimum.
+    // Break: take one window only (3 + 4 frames in two windows make 7).
     #[test]
-    fn judge_passes_above_min_frames() {
-        let ok = judge(RESUME, FPS_AT_RESUME, true, false, 2_000, None, Some(2)).unwrap();
-        assert!(
-            ok.contains("frames in the hold >= 2") && ok.contains("3 reported by fps"),
-            "{ok}"
-        );
+    fn judge_sums_fps_windows_after_the_last_resume() {
+        let app = format!("{FPS_AT_RESUME}{FPS_AFTER_RESUME}");
+        let ok = judged_2hz(&app, 2).unwrap();
+        assert!(ok.contains("7 reported by fps"), "{ok}");
     }
 
-    // Break: include fps from the earlier resume (3 presents + 4 presents would reach 4).
+    // Break: include the windows of the earlier resume (4 + 3 = 7 reported, not 3).
     #[test]
     fn judge_excludes_fps_before_the_last_resume() {
         let services = format!("services: activity resumed org.x.Splash at=99.000\n{RESUME}");
         let earlier = FPS_AFTER_RESUME.replace("101.100", "99.999");
         let app = format!("{earlier}{FPS_AT_RESUME}");
-        let err = judge(&services, &app, true, false, 2_000, None, Some(4)).unwrap_err();
-        assert!(err.contains("3 reported by fps"), "{err}");
+        let ok = judge(&services, &app, true, false, 2_000, None, Some(2)).unwrap();
+        assert!(ok.contains("3 reported by fps"), "{ok}");
     }
 
-    // Break: take one sample, or count reports instead of summing 3 + 4 presents.
+    // Break: fall back to a present report for a row that requires fps windows.
     #[test]
-    fn judge_sums_fps_samples_after_the_last_resume() {
-        let app = format!("{FPS_AT_RESUME}{FPS_AFTER_RESUME}");
-        let ok = judge(RESUME, &app, true, false, 2_000, None, Some(7)).unwrap();
-        assert!(ok.contains("7 reported by fps"), "{ok}");
-    }
-
-    // Break: fall back to a throttled present report for a row that requires fps samples.
-    #[test]
-    fn judge_requires_fps_lines_when_min_frames_is_set() {
-        let err = judge(RESUME, PRESENT, true, false, 2_000, None, Some(1)).unwrap_err();
+    fn judge_requires_fps_lines_when_liveness_is_set() {
+        let err = judged_2hz(PRESENT, 2).unwrap_err();
         assert!(
             err.contains("no fps lines")
                 && err.contains("0 reported by fps")
-                && err.contains(">= 1 required"),
+                && err.contains(">= 2 required"),
             "{err}"
         );
     }
 
     // Break: require fps for an unconfigured row, or omit the status from the printed verdict.
     #[test]
-    fn verdict_says_frames_not_judged_without_min_frames() {
+    fn verdict_says_frames_not_judged_without_cadence() {
         let outcome = judge(RESUME, PRESENT, true, false, 2_000, None, None);
         let line = verdict_line(&outcome, RESUME, None);
         assert!(
             line.starts_with("run-apk: ok ") && line.ends_with("frames not judged"),
             "{line}"
         );
+    }
+
+    // Break: count report lines (a present line and two fps windows: 3) instead of the frames the windows hold (7).
+    #[test]
+    fn verdict_counts_frames_not_report_lines() {
+        let app = format!("{PRESENT}{FPS_AT_RESUME}{FPS_AFTER_RESUME}");
+        let ok = judge(RESUME, &app, true, false, 2_000, None, None).unwrap();
+        assert!(ok.contains("7 frame(s) presented after it"), "{ok}");
     }
 
     /// `windows` one-second composer windows after RESUME (stamped from 101 s), `frames` presented in all, spread evenly: the fps lines the floor sums.
@@ -2289,41 +2289,46 @@ services: window add org.x/org.x.Consent type 2 attrs -2x-2 gravity 0x11 at 0,0 
             .collect()
     }
 
-    // Derived floors (test-apks.toml): temple-run 888 = 14.8 fps x 120 s x 1/2; fossify-notes 120 = 2.0 fps x 120 s x 1/2.
-    // Break: the floor checked with `<=` (fails at the value itself), or against the window count (120) instead of the frame sum.
+    /// `judge` over a `secs` watch of a 2 Hz row: its liveness floor is `secs` frames.
+    fn judged_2hz(app: &str, secs: u64) -> Result<String, String> {
+        judge(RESUME, app, true, false, secs * 1_000, None, Some(2))
+    }
+
+    // Break: a floor fixed in frames (120 at every watch), or a floor judged with `<=` (fails at the floor itself).
     #[test]
-    fn judge_floor_passes_at_the_derived_value_and_fails_one_below() {
-        for floor in [888, 120] {
-            let judged = |frames| {
-                judge(
-                    RESUME,
-                    &fps_windows(120, frames),
-                    true,
-                    false,
-                    120_000,
-                    None,
-                    Some(floor),
-                )
-            };
-            let err = judged(floor - 1).unwrap_err();
+    fn judge_floor_scales_with_the_watch() {
+        for (secs, floor) in [(120, 120), (60, 60), (2, 2)] {
+            let short = judged_2hz(&fps_windows(secs, floor - 1), secs).unwrap_err();
             assert!(
-                err.contains(&format!(">= {floor} required: {} reported", floor - 1)),
-                "{err}"
+                short.contains(&format!(">= {floor} required: {} reported", floor - 1)),
+                "{short}"
             );
-            let ok = judged(floor).unwrap();
+            let at = judged_2hz(&fps_windows(secs, floor), secs).unwrap();
             assert!(
-                ok.contains(&format!("frames in the hold >= {floor} (")),
-                "{ok}"
+                at.contains(&format!("frames in the watch >= {floor} (")),
+                "{at}"
             );
         }
     }
 
-    // Break: a floor judged on a run without --hold (its 2 s watch cannot meet 888 frames), or a floor dropped from a run with one.
+    // Break: a floor of the whole watch (240 frames at 2 Hz over 120 s), which fails a run silent for its second half.
     #[test]
-    fn floor_is_judged_only_over_a_hold() {
-        assert_eq!(floor_over_hold(Some(888), None), None);
-        assert_eq!(floor_over_hold(Some(888), Some(120_000)), Some(888));
-        assert_eq!(floor_over_hold(None, Some(120_000)), None);
+    fn judge_a_stall_of_half_the_watch_passes() {
+        // 120 s watch at 2 Hz: 60 s presenting (2 frames a window) is 120 frames, the floor; 59 s is 118
+        let half = judged_2hz(&fps_windows(60, 120), 120);
+        assert!(half.is_ok(), "{half:?}");
+        let short = judged_2hz(&fps_windows(59, 118), 120).unwrap_err();
+        assert!(short.contains(">= 120 required: 118 reported"), "{short}");
+    }
+
+    // Break: round down (1 Hz over 3 s is 1.5 frames: 2), or drop the half (2 Hz over 120 s is 240 frames: 120).
+    #[test]
+    fn liveness_floor_is_half_the_cadence_frames_rounded_up() {
+        assert_eq!(liveness_floor(2, 120_000), 120);
+        assert_eq!(liveness_floor(2, 60_000), 60);
+        assert_eq!(liveness_floor(2, 2_000), 2);
+        assert_eq!(liveness_floor(1, 3_000), 2);
+        assert_eq!(liveness_floor(3, 1_000), 2);
     }
 
     // Break: stop at the first type-2 add, deduplicate by package, or omit the note on failure.
