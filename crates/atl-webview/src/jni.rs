@@ -1852,22 +1852,42 @@ provider_native!(Java_com_android_webview_chromium_WebViewProviderImpl_loadDataW
     }
 });
 
+/// atl-diag key of a failed evaluateJavascript (counted `refused`).
+const EVALUATE_API: &str = "webview.evaluate-javascript";
+
+/// The app's ValueCallback value: the JSON result, or "null" for a failure (Chromium's value for a script that throws).
+/// A failure counts `refused` with its text as the cause: atl-diag prints it at the first hit and each power of two.
+fn evaluate_reply(r: Result<String, String>) -> String {
+    match r {
+        Ok(json) => json,
+        Err(text) => {
+            // one line: atl-diag's line shape
+            let one_line = text.replace(['\r', '\n'], " ");
+            atl_diag::count(atl_diag::REFUSED, EVALUATE_API, Some(one_line.as_str()));
+            "null".to_owned()
+        }
+    }
+}
+
 provider_native!(Java_com_android_webview_chromium_WebViewProviderImpl_evaluateJavaScript, (env, n, script: Obj, callback: Obj) -> () = (), {
     started(n);
     let script = string(env, script).unwrap_or_default();
     let cb = (!callback.is_null()).then(|| jni_call!(env, NewGlobalRef, callback) as usize);
     let poster = n.poster.clone();
     // the result arrives on the display thread; the callback runs on the WebView's Looper ("made on the UI thread", WebView.java:878; WTC#5)
-    n.view.evaluate_javascript(&script, Box::new(move |r| poster.post(Box::new(move || {
-        let Some(cb) = cb else { return };
-        let Some(env) = env_now() else { return };
-        // a script that throws reports "null", as Chromium's evaluateJavascript does
-        let s = new_string(env, r.as_deref().unwrap_or("null"));
-        call_void(env, cb as Obj, c"onReceiveValue", c"(Ljava/lang/Object;)V", &[l(s)]);
-        raise_uncaught(env);
-        delete_local(env, s);
-        jni_call!(env, DeleteGlobalRef, cb as Obj);
-    }))));
+    n.view.evaluate_javascript(&script, Box::new(move |r| {
+        // counted where it arrives, so the failure text reaches the app log even when the app passed no callback
+        let value = evaluate_reply(r);
+        poster.post(Box::new(move || {
+            let Some(cb) = cb else { return };
+            let Some(env) = env_now() else { return };
+            let s = new_string(env, &value);
+            call_void(env, cb as Obj, c"onReceiveValue", c"(Ljava/lang/Object;)V", &[l(s)]);
+            raise_uncaught(env);
+            delete_local(env, s);
+            jni_call!(env, DeleteGlobalRef, cb as Obj);
+        }));
+    }));
 });
 
 provider_native!(Java_com_android_webview_chromium_WebViewProviderImpl_stopLoading, (env, n) -> () = (), {
@@ -3199,5 +3219,24 @@ mod tests {
         let mut m = Mirror::default();
         m.seed("data:text/html;base64,cA==");
         assert_eq!(m.uri.as_deref(), Some("data:text/html;base64,cA=="));
+    }
+
+    /// A failed evaluateJavascript hands the app "null" (Chromium's value for a script that throws) and counts `refused` once; a result passes through as its JSON.
+    #[test]
+    fn failed_evaluate_reads_null_and_is_counted() {
+        let refused = || {
+            atl_diag::counts()
+                .iter()
+                .find(|(o, a, _)| o == atl_diag::REFUSED && a == super::EVALUATE_API)
+                .map_or(0, |(_, _, n)| *n)
+        };
+        let before = refused();
+        assert_eq!(super::evaluate_reply(Ok("1.5".to_owned())), "1.5");
+        assert_eq!(refused(), before);
+        assert_eq!(
+            super::evaluate_reply(Err("ReferenceError: window is not defined".to_owned())),
+            "null"
+        );
+        assert_eq!(refused(), before + 1);
     }
 }
