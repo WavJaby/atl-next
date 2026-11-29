@@ -85,10 +85,20 @@ public class Recv extends BroadcastReceiver {
         AlarmManager am = (AlarmManager) c.getSystemService(Context.ALARM_SERVICE);
         long at = System.currentTimeMillis() + delayMs;
         if (exact) {
+            Log.i(TAG, "can schedule exact=" + canSchedule(am));
             am.setExact(AlarmManager.RTC_WAKEUP, at, pi);
         } else {
             am.set(AlarmManager.RTC_WAKEUP, at, pi);
         }
         Log.i(TAG, (exact ? "exact" : "inexact") + " alarm set " + action);
+    }
+
+    /** canScheduleExactAlarms as the app asks it; a runtime exception (the service did not answer) is logged, not thrown. */
+    static String canSchedule(AlarmManager am) {
+        try {
+            return String.valueOf(am.canScheduleExactAlarms());
+        } catch (RuntimeException e) {
+            return "error " + e.getClass().getName();
+        }
     }
 }

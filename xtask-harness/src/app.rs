@@ -862,11 +862,12 @@ struct Line {
 /// display: Main.onCreate's Display.getAppVsyncOffsetNanos and getPresentationDeadlineNanos less the period of getRefreshRate: SurfaceFlinger.cpp getDynamicDisplayInfoInternal's appVsyncOffset
 /// and `period - sfVsyncOffset + 1 ms`, with both offsets 0 (the compositor sends app vsync and latches at the tick itself), so 0 and 1 000 000 at any refresh rate.
 /// alarm: Main.alarms: both AlarmManager delivery kinds fire once: the RTC_WAKEUP PendingIntent broadcast reaches the registered receiver, and the ELAPSED_REALTIME OnAlarmListener's onAlarm runs (alarm.rs, pending_intent.rs).
+/// alarmcancel: Main.alarms' cancel before due, on the public Binder path (AlarmManager.cancel -> IAlarmManager.remove): the cancelled alarm (due ALARM_DELAY_MS) never delivers, judged at the later fence broadcast (ALARM_FENCE_MS), which proves the delivery path too.
 /// startservice, stopservice, stopself: Main.started's chain of AtlStarted (active_services.rs, service_records.rs: the start, stopService, stopSelf). START's onStartCommand (startId 1);
 /// stopService's onDestroy; STOPSELF's stopSelf(1) then onDestroy. The STICKY restart and the NOT_STICKY process are judged by [`StickyCase`], from their own processes' logs.
 /// fgsnotype: Main.foregroundStarts' AtlFgsNoType (targetSdk 36, no foregroundServiceType, main process): startForeground without a type throws `Starting FGS without a type` (AS :2883-2886); the line carries the message's start.
 /// The `fgs` and `fgstimeout` rows are [`ForegroundCase`]'s, from their own processes' logs.
-const LOG_LINES: [Line; 36] = [
+const LOG_LINES: [Line; 37] = [
     START_APP_CONTEXT,
     START_STALE_RESULT_TO,
     Line {
@@ -915,6 +916,12 @@ const LOG_LINES: [Line; 36] = [
         row: "alarm",
         prefix: "AtlTest: alarm: ",
         want: Want::Exact("broadcast=1 listener=1"),
+        timing: Timing::Async,
+    },
+    Line {
+        row: "alarmcancel",
+        prefix: "AtlTest: alarmcancel: ",
+        want: Want::Exact("cancelled-fired=0 fence=1"),
         timing: Timing::Async,
     },
     Line {

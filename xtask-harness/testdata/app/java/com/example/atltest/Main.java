@@ -2089,6 +2089,11 @@ public class Main extends Activity {
     private static final long ALARM_DELAY_MS = 100;
     private int alarmBroadcasts;
     private int alarmListeners;
+    /** The cancel row (alarmcancel): this action's alarm is cancelled at once, due ALARM_DELAY_MS after its set; the fence broadcast is due ALARM_FENCE_MS after its set, later than that. */
+    private static final String ALARM_CANCEL_ACTION = "atl.test.ALARM_CANCEL";
+    private static final String ALARM_FENCE_ACTION = "atl.test.ALARM_FENCE";
+    private static final long ALARM_FENCE_MS = 600;
+    private int alarmCancelledFired;
 
     private void alarms() {
         registerReceiver(new android.content.BroadcastReceiver() {
@@ -2112,6 +2117,28 @@ public class Main extends Activity {
                     }
                 },
                 new android.os.Handler(getMainLooper()));
+        // cancel before due, on the public Binder path (AlarmManager.cancel -> IAlarmManager.remove): the cancelled alarm must never deliver. The fence is the absence proof:
+        // a delivery of the cancelled alarm would have come before the fence, which is due later than it.
+        registerReceiver(new android.content.BroadcastReceiver() {
+            @Override
+            public void onReceive(android.content.Context context, Intent intent) {
+                alarmCancelledFired++;
+            }
+        }, new android.content.IntentFilter(ALARM_CANCEL_ACTION), android.content.Context.RECEIVER_NOT_EXPORTED);
+        android.app.PendingIntent cancelled = android.app.PendingIntent.getBroadcast(
+                this, 1, new Intent(ALARM_CANCEL_ACTION), android.app.PendingIntent.FLAG_IMMUTABLE);
+        am.set(android.app.AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + ALARM_DELAY_MS, cancelled);
+        am.cancel(cancelled);
+        // the fence: a later PendingIntent delivery, which also proves this delivery path works; the cancelled alarm's absence is judged when it arrives
+        registerReceiver(new android.content.BroadcastReceiver() {
+            @Override
+            public void onReceive(android.content.Context context, Intent intent) {
+                Log.i("AtlTest", "alarmcancel: cancelled-fired=" + alarmCancelledFired + " fence=1");
+            }
+        }, new android.content.IntentFilter(ALARM_FENCE_ACTION), android.content.Context.RECEIVER_NOT_EXPORTED);
+        android.app.PendingIntent fence = android.app.PendingIntent.getBroadcast(
+                this, 2, new Intent(ALARM_FENCE_ACTION), android.app.PendingIntent.FLAG_IMMUTABLE);
+        am.set(android.app.AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + ALARM_FENCE_MS, fence);
     }
 
     /** The alarm line once both kinds have fired: exactly one delivery of each. */

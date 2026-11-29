@@ -2,10 +2,11 @@
 //! The `alarm` service (Context.ALARM_SERVICE): IAlarmManager. Set alarms are held in a table (alarm_table.rs) and delivered when due (alarm_timer.rs): an operation is sent through its IIntentSender (pending_intent.rs), a listener gets doAlarm with a completion callback, which AlarmManager's ListenerWrapper reports completion through (AlarmManager.java:371-386).
 //! One thread waits on the timers, takes the due alarms under the table lock and delivers them outside it. Every change to the table re-arms the timers under that same lock, so the timers always hold the table's earliest triggers.
 //! A _WAKEUP type delivers like its non-wakeup type: a desktop program does not wake the machine from suspend. An inexact alarm fires at its trigger (the window start); nothing is batched.
-//! Not modelled: doze, battery saver, app standby, quota, the exact-alarm grant (an exact alarm without it throws SecurityException, AlarmManagerService.java:2794-2808), app-start gating, EXTRA_ALARM_COUNT in the delivered intent (:5359).
+//! An exact PendingIntent alarm at targetSdk S+ needs USE_EXACT_ALARM (install-time grant) or SCHEDULE_EXACT_ALARM (privileged grant at T+, the op's default below T), or an exempt caller: else SecurityException (set, AlarmManagerService.java:2794-2808).
+//! The power allow-lists have no store here (device_idle.rs): counted, so no caller is exempt by them. Not modelled: user-set AppOp modes, doze, battery saver, app standby, quota, app-start gating, EXTRA_ALARM_COUNT in the delivered intent (:5359), users other than 0.
 //! A delivery that fails (a listener or an operation whose process is gone) is counted and dropped; no process is started for it.
 //! WorkSource and AlarmManager.AlarmClockInfo have no codec: a non-null one is refused and counted by atl-parcelables, so no alarm clock is ever held and getNextAlarmClock answers null (AOSP would answer the user's next clock, :3703).
-//! Counted UNKNOWN (the stub default): canScheduleExactAlarms, hasScheduleExactAlarm, getNextWakeFromIdleTime, and setTime / setTimeZone / getConfigVersion after their permission check.
+//! Counted UNKNOWN (the stub default): getNextWakeFromIdleTime, and setTime / setTimeZone / getConfigVersion after their permission check.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -28,11 +29,12 @@ use crate::alarm_table::{
     IdleOptions, RTC_WAKEUP, idle_options,
 };
 use crate::alarm_timer::{self, Timers};
+use crate::packages::PackageRecord;
 use crate::packages::PackageTable;
 use crate::packages::Permissions;
 use crate::pending_intent;
 use crate::uid_state;
-use atl_services_types::permission;
+use atl_services_types::{app_ops, permission};
 
 /// The interface name counters use.
 const INTERFACE: &str = "IAlarmManager";
@@ -41,6 +43,15 @@ const INTERFACE: &str = "IAlarmManager";
 const INTERVAL_DAY_MS: i64 = 24 * 60 * 60 * 1000;
 const MIN_INTERVAL_MS: i64 = 60 * 1000;
 const MAX_INTERVAL_MS: i64 = 365 * INTERVAL_DAY_MS;
+
+/// AlarmManager.java :291 ENABLE_USE_EXACT_ALARM and :301 SCHEDULE_EXACT_ALARM_DENIED_BY_DEFAULT (targetSdk T); :266 REQUIRE_EXACT_ALARM_PERMISSION is targetSdk S (uid_state::SDK_S).
+const SDK_T: i32 = 33;
+/// The targetSdk a package the services do not know reads as: the platform's own (the set path's rule).
+const SDK_CURRENT: i32 = 36;
+/// AppOpsManager.OP_SCHEDULE_EXACT_ALARM (app_ops.rs row 107).
+const OP_SCHEDULE_EXACT_ALARM: i32 = 107;
+const USE_EXACT_ALARM: &str = "android.permission.USE_EXACT_ALARM";
+const SCHEDULE_EXACT_ALARM: &str = "android.permission.SCHEDULE_EXACT_ALARM";
 
 /// Keys are binders: a PendingIntent by its IIntentSender's, a listener by its own (PendingIntent.equals and the listener compare these).
 type Table = AlarmTable<SpIBinder, SpIBinder>;
@@ -72,6 +83,59 @@ impl Inner {
             log(format_args!("alarm: timer arm: {e}"));
         }
     }
+
+    /// hasUseExactAlarmInternal (:2627): ENABLE_USE_EXACT_ALARM (targetSdk T) and USE_EXACT_ALARM held. Install-time: a normal permission the package requests; system and root hold everything.
+    fn has_use_exact(&self, uid: u32, target: i32) -> bool {
+        target >= SDK_T && self.permissions.holds(uid, &[USE_EXACT_ALARM], false)
+    }
+
+    /// hasScheduleExactAlarmInternal (:2633-2656): the package requests it (the candidate set) at targetSdk S+. At T+ the permission itself, which only privileged packages hold;
+    /// below T the op's mode, where the default is allowed.
+    fn has_schedule_exact(&self, uid: u32, record: Option<&PackageRecord>) -> bool {
+        let Some(p) = record else {
+            return false;
+        };
+        let target = p.app().target_sdk_version;
+        if !exact_change(target) || !p.requested_permissions().any(|r| r == SCHEDULE_EXACT_ALARM) {
+            return false;
+        }
+        if target >= SDK_T {
+            self.permissions.holds(uid, &[SCHEDULE_EXACT_ALARM], false)
+        } else {
+            matches!(
+                app_ops::mode(OP_SCHEDULE_EXACT_ALARM, |perm| self
+                    .permissions
+                    .runtime_grant(uid, perm)),
+                Some(app_ops::DEFAULT | app_ops::ALLOWED)
+            )
+        }
+    }
+}
+
+/// isExactAlarmChangeEnabled (REQUIRE_EXACT_ALARM_PERMISSION, AlarmManager.java :266): the exact-alarm permission applies from targetSdk S.
+fn exact_change(target: i32) -> bool {
+    target >= uid_state::SDK_S
+}
+
+/// isExemptFromExactAlarmPermissionNoLock (:2670): core uids (UserHandle.isCore). The power allow-lists (device idle, SystemUI's uid) have no store here: counted, not exempt.
+fn exempt(uid: u32) -> bool {
+    if permission::sees_all_packages(uid) {
+        return true;
+    }
+    atl_diag::refused(
+        INTERFACE,
+        "exact alarm: power allow-lists unavailable (not exempt)",
+    );
+    false
+}
+
+fn cannot_query(uid: u32, method: &str, package: &str) -> Status {
+    Status::new_exception_str(
+        ExceptionCode::SECURITY,
+        Some(format!(
+            "Uid {uid} cannot query {method} for package {package}"
+        )),
+    )
 }
 
 struct AlarmService(Arc<Inner>);
@@ -178,17 +242,40 @@ impl IAlarmManager for AlarmService {
         // a package the services do not know reads as the current targetSdk
         let core = permission::sees_all_packages(uid);
         let packages = self.0.packages.snapshot();
-        let exact_change = packages
-            .by_name(package)
-            .is_none_or(|p| p.app().target_sdk_version >= uid_state::SDK_S);
+        let record = packages.by_name(package);
+        let target = record.map_or(SDK_CURRENT, |p| p.app().target_sdk_version);
+        let prioritized = flags & FLAG_PRIORITIZE != 0 && !core;
+        // needsPermission (:2794-2820): an exact PendingIntent alarm at targetSdk S+ needs USE_EXACT_ALARM or SCHEDULE_EXACT_ALARM, else an exempt caller, which takes
+        // no exact grant (:2818). A listener or a prioritized alarm needs none.
+        let exact = window_length == 0;
+        let exact_grant = if operation.is_some() && exact && !prioritized && exact_change(target) {
+            if self.0.has_use_exact(uid, target) || self.0.has_schedule_exact(uid, record) {
+                true
+            } else if exempt(uid) {
+                false
+            } else {
+                atl_diag::refused(
+                    INTERFACE,
+                    "set exact (no SCHEDULE_EXACT_ALARM or USE_EXACT_ALARM: SecurityException)",
+                );
+                return Err(Status::new_exception_str(
+                    ExceptionCode::SECURITY,
+                    Some(format!(
+                        "Caller {package} needs to hold {SCHEDULE_EXACT_ALARM} or {USE_EXACT_ALARM} to set exact alarms."
+                    )),
+                ));
+            }
+        } else {
+            exact
+        };
         let idle = operation
             .is_some()
             .then(|| {
                 idle_options(
-                    window_length == 0,
+                    exact_grant,
                     flags & FLAG_ALLOW_WHILE_IDLE != 0 && !core,
-                    flags & FLAG_PRIORITIZE != 0 && !core,
-                    exact_change,
+                    prioritized,
+                    exact_change(target),
                 )
             })
             .flatten();
@@ -246,6 +333,44 @@ impl IAlarmManager for AlarmService {
     fn r#getNextAlarmClock(&self, _user_id: i32) -> binder::Result<Option<AlarmClockInfo>> {
         atl_diag::answered(INTERFACE, "getNextAlarmClock (null)");
         Ok(None)
+    }
+
+    /// canScheduleExactAlarms (:2839): the package's own uid only, else SecurityException. True below S, for an exempt caller, or with either permission (the set gate's own rights).
+    fn r#canScheduleExactAlarms(&self, package_name: Option<&str>) -> binder::Result<bool> {
+        let uid = ThreadState::get_calling_uid();
+        let package = named(package_name, "canScheduleExactAlarms")?;
+        let packages = self.0.packages.snapshot();
+        if !packages.is_same_app(package, uid) {
+            return Err(cannot_query(uid, "canScheduleExactAlarms", package));
+        }
+        let record = packages.by_name(package);
+        let target = record.map_or(SDK_CURRENT, |p| p.app().target_sdk_version);
+        let answer = !exact_change(target)
+            || self.0.has_use_exact(uid, target)
+            || self.0.has_schedule_exact(uid, record)
+            || exempt(uid);
+        atl_diag::answered(INTERFACE, "canScheduleExactAlarms");
+        Ok(answer)
+    }
+
+    /// hasScheduleExactAlarm (:2856), user 0 only: the package's own uid or a core caller. An unknown package is false to a core caller, refused to any other.
+    fn r#hasScheduleExactAlarm(
+        &self,
+        package_name: Option<&str>,
+        _user_id: i32,
+    ) -> binder::Result<bool> {
+        let uid = ThreadState::get_calling_uid();
+        let package = named(package_name, "hasScheduleExactAlarm")?;
+        let packages = self.0.packages.snapshot();
+        let caller_is_core = permission::sees_all_packages(uid);
+        let answer = match packages.by_name(package) {
+            Some(p) if p.uid == uid || caller_is_core => self.0.has_schedule_exact(p.uid, Some(p)),
+            Some(_) => return Err(cannot_query(uid, "hasScheduleExactAlarm", package)),
+            None if caller_is_core => false,
+            None => return Err(cannot_query(uid, "hasScheduleExactAlarm", package)),
+        };
+        atl_diag::answered(INTERFACE, "hasScheduleExactAlarm");
+        Ok(answer)
     }
 }
 

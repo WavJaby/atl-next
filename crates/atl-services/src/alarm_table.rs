@@ -79,10 +79,11 @@ pub struct IdleOptions {
     pub reason: i32,
 }
 
-/// Which idleOptions AlarmManagerService.setImpl gives an alarm (:2745-2820), reduced. `exact` = windowLength 0 (:2750). `allow_while_idle` and `prioritized` are the flags after
+/// Which idleOptions AlarmManagerService.setImpl gives an alarm (:2745-2820), reduced. `exact` = the exact grant: windowLength 0 and, at S+, the exact-alarm permission held (alarm.rs set; an exempt
+/// caller's exact alarm passes with false, :2818). `allow_while_idle` and `prioritized` are the flags after
 /// the core-caller conversion (:2735-2748: a core caller's both are cleared). `exact_change` = REQUIRE_EXACT_ALARM_PERMISSION applies, i.e. targetSdk >= S (AlarmManager.java :265-266).
 /// With the change on, an exact alarm gets the FGS-allowed grant (mOptsWithFgs) and an inexact allow-while-idle alarm the FGS-not-allowed one, whose REASON_DENIED grants nothing.
-/// With it off, only an allow-while-idle alarm gets the FGS-allowed grant. Not modelled: the exact-alarm grant and the exempt-app branch (:2818), alarm clocks (refused by atl-parcelables).
+/// With it off, only an allow-while-idle alarm gets the FGS-allowed grant. Not modelled: alarm clocks (refused by atl-parcelables).
 pub fn idle_options(
     exact: bool,
     allow_while_idle: bool,

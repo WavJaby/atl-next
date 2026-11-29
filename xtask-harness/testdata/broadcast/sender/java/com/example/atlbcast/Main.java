@@ -2,6 +2,8 @@
 package com.example.atlbcast;
 
 import android.app.Activity;
+import android.app.AlarmManager;
+import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
@@ -33,6 +35,9 @@ public class Main extends Activity {
     static final int INCLUDE_BACKGROUND = 0x0100_0000;
     /** How long onCreate waits for DONE: under the gate's 180 s LIMIT; a cold start of the receiver app takes ~1 s. */
     static final long DONE_WAIT_S = 60;
+    /** The exact-alarm rows' alarm action and delay: every alarm set here is cancelled at once, so the delay only has to be far off. */
+    static final String ALARM_ACTION = "com.example.atlbcast.ALARM";
+    static final long ALARM_FAR_MS = 60_000;
 
     /**
      * The INTERNET rows (judged by broadcast.rs judge_internet): this app has no android.permission.INTERNET, so AOSP refuses its AF_INET socket
@@ -112,6 +117,7 @@ public class Main extends Activity {
         protectedBroadcasts(app);
         // on the DONE thread, not the main looper: the main thread waits for DONE below, and an ordered delivery in flight would hold DONE back in this process's queue
         orderedBroadcasts(app, new Handler(doneThread.getLooper()));
+        exactAlarmRows(app);
         Log.i(TAG, "onCreate done");
         // the not-exported receiver must still be registered when the PING comes: since 3be29e97 a finished last activity ends this process (window-close-esc plan, point 4), and Theme.NoDisplay
         // needs finish() before onResume, so the wait is here
@@ -206,5 +212,38 @@ public class Main extends Activity {
         app.sendOrderedBroadcast(new Intent(ORDER).addFlags(INCLUDE_BACKGROUND), null, resultTo, scheduler, 0, null, null);
         app.sendOrderedBroadcast(new Intent(ABORT).addFlags(INCLUDE_BACKGROUND), null, resultTo, scheduler, 0, null, null);
         app.sendBroadcast(new Intent(IMPLICIT));
+    }
+
+    /**
+     * The exact-alarm rows (broadcast.rs judges them). An exact PendingIntent alarm needs SCHEDULE_EXACT_ALARM or USE_EXACT_ALARM at targetSdk S+ (AlarmManagerService :2794-2808), and
+     * this app holds neither, so it is refused; its exact listener and inexact PendingIntent alarms need no permission and are set. Each set alarm is cancelled at once.
+     */
+    void exactAlarmRows(Context app) {
+        AlarmManager am = (AlarmManager) app.getSystemService(Context.ALARM_SERVICE);
+        long at = System.currentTimeMillis() + ALARM_FAR_MS;
+        PendingIntent pi = PendingIntent.getBroadcast(app, 0,
+                new Intent(ALARM_ACTION).setPackage(getPackageName()), PendingIntent.FLAG_IMMUTABLE);
+        try {
+            am.setExact(AlarmManager.RTC_WAKEUP, at, pi);
+            Log.i(TAG, "exact pending set ok");
+            am.cancel(pi);
+        } catch (SecurityException e) {
+            Log.i(TAG, "exact pending denied: " + e.getMessage());
+        }
+        AlarmManager.OnAlarmListener listener = new AlarmManager.OnAlarmListener() {
+            @Override
+            public void onAlarm() {}
+        };
+        am.setExact(AlarmManager.RTC_WAKEUP, at, "atl-exact-listener", listener, null);
+        am.cancel(listener);
+        Log.i(TAG, "exact listener set ok");
+        am.set(AlarmManager.RTC_WAKEUP, at, pi);
+        am.cancel(pi);
+        Log.i(TAG, "inexact pending set ok");
+        try {
+            Log.i(TAG, "can schedule exact=" + am.canScheduleExactAlarms());
+        } catch (RuntimeException e) {
+            Log.i(TAG, "can schedule exact=error " + e.getClass().getName());
+        }
     }
 }

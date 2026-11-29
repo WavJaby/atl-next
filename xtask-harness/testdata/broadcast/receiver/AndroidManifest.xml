@@ -7,8 +7,9 @@
     android:versionName="1.0">
 
     <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="36" />
-    <!-- the alarm chain's exact alarm (Recv.java ALARM_GRANT): AlarmManagerService :2765-2808 needs it for an exact alarm at targetSdk >= S (AlarmManager.java :265-266) -->
-    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <!-- the alarm chain's exact alarm (Recv.java ALARM_GRANT): an exact PendingIntent alarm at targetSdk >= S needs USE_EXACT_ALARM (AlarmManagerService :2794-2808; AlarmManager.java :291).
+         SCHEDULE_EXACT_ALARM alone is denied by default at targetSdk >= T (AlarmManager.java :301), so it is not declared here. -->
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
     <!-- the boot rows' broadcasts (BootRecv): LOCKED_BOOT_COMPLETED and BOOT_COMPLETED are delivered only to a required RECEIVE_BOOT_COMPLETED holder -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
