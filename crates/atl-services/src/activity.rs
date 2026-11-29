@@ -849,6 +849,8 @@ struct Inner {
     service_calls: active_services::Outbox,
     /// false is the test-only break (`--no-bind-service`): every bindService answers 0 (no such service), so ServiceConnection and the job runner never connect
     bind_services: bool,
+    /// set by ActivityManager::stop_restarts (the daemon's SIGTERM): no persistent restart from then on
+    stopping: AtomicBool,
     /// Removed Tasks whose processes wait for the top's activityDestroyed or the timeout (Task.mKillProcessesOnDestroyed)
     kill_armed: Mutex<std::collections::BTreeSet<TaskId>>,
     /// the sysconfig allow list (SystemConfig.getAllowImplicitBroadcasts, system_config.rs): send_broadcast_locked adds INCLUDE_BACKGROUND to an intent of one of these actions
@@ -1049,6 +1051,7 @@ impl ActivityManager {
                     pending: PendingIntents::new(Arc::new(IntentRoute(inner.clone()))),
                     service_calls: active_services::Outbox::new(),
                     bind_services,
+                    stopping: AtomicBool::new(false),
                     kill_armed: Mutex::default(),
                     implicit_broadcasts,
                     handler: {
@@ -1068,6 +1071,16 @@ impl ActivityManager {
                 }
             }),
         }
+    }
+
+    /// The services' start pass for persistent apps, after their registration (system_services.rs): see `Inner::start_persistent_apps`.
+    pub fn start_persistent_apps(&self) {
+        self.inner.start_persistent_apps();
+    }
+
+    /// The daemon is stopping (SIGTERM): no persistent process is restarted from now on, so the deaths its exit brings bring nothing back.
+    pub fn stop_restarts(&self) {
+        self.inner.stopping.store(true, Ordering::SeqCst);
     }
 
     /// Starts the process of `package`'s launcher activity, which launches once the process has attached: what ActivityTaskManager does for a MAIN / LAUNCHER start (startActivity is not
@@ -1259,7 +1272,12 @@ impl ActivityManager {
 }
 
 /// ApplicationInfo.FLAG_SYSTEM | FLAG_PERSISTENT (ApplicationInfo.java:189, :213; ActivityManagerService.PERSISTENT_MASK): the processes the empty rule never ends, and the callers' persistent check.
-const PERSISTENT_MASK: i32 = crate::packages::FLAG_SYSTEM | 1 << 3;
+const PERSISTENT_MASK: i32 = crate::packages::FLAG_SYSTEM | crate::packages::FLAG_PERSISTENT;
+
+/// The package's main process is persistent (ApplicationInfo carries PERSISTENT_MASK). install.rs clears FLAG_PERSISTENT on a non-system package, so only system packages qualify.
+fn is_persistent(p: &PackageRecord) -> bool {
+    p.app().flags & PERSISTENT_MASK == PERSISTENT_MASK
+}
 
 impl Inner {
     /// activityDestroyed of `token`: false when no destroying record has it. The last record of a Task gone ends its processes: after a removeTask (the wait ends early, as
@@ -1791,16 +1809,73 @@ impl Inner {
                 .iter()
                 .any(|p| p.package == r.package && p.process == r.process_name),
             instrumented: r.instr.is_some(),
-            persistent: self.persistent_app(&r.package),
+            persistent: self.persistent_main(&r.package, &r.process_name),
         }
     }
 
-    /// The package's manifest FLAG_PERSISTENT: its processes are never ended by the empty rule.
-    fn persistent_app(&self, package: &str) -> bool {
-        let packages = self.packages.snapshot();
-        packages
+    /// The main process of a persistent package: its hold (never ended by the empty rule) and its restart. Other processes of the package hold nothing for it: the main-process rule
+    /// of broadcast.rs isCallerSystem (ProcessList.java:3447-3454), kept in one place.
+    fn persistent_main(&self, package: &str, process: &str) -> bool {
+        self.packages
+            .snapshot()
             .by_name(package)
-            .is_some_and(|p| p.app().flags & PERSISTENT_MASK == PERSISTENT_MASK)
+            .is_some_and(|p| is_persistent(p) && p.process_name() == process)
+    }
+
+    /// The package's manifest FLAG_PERSISTENT, for any of its processes: the services' package-level check (ActiveServices background start, active_services.rs).
+    fn persistent_app(&self, package: &str) -> bool {
+        self.packages
+            .snapshot()
+            .by_name(package)
+            .is_some_and(is_persistent)
+    }
+
+    /// ActivityManagerService.startPersistentApps, run once after the services are registered (system_services.rs): each persistent package's main process starts with no launch,
+    /// in table order. Single user 0 is unlocked at boot, so the unlock pass (UserController.java:813) is this same pass. The parse keeps no application-level Direct Boot flag
+    /// (only the component's direct_boot_aware), so no package is in the aware phase: both AOSP phases collapse here.
+    fn start_persistent_apps(&self) {
+        let packages = self.packages.snapshot();
+        let mut st = self.state();
+        for p in packages
+            .all()
+            .iter()
+            .filter(|p| p.name() != "android" && is_persistent(p))
+        {
+            match self.start_process_locked(&mut st, p, None, false, None) {
+                Ok(()) => log(format_args!("persistent start {}", p.name())),
+                Err(e) => log(format_args!("persistent start {} failed: {e}", p.name())),
+            }
+        }
+        log(format_args!("persistent: start pass done"));
+    }
+
+    /// The launch's fixed-orientation turn (AOSP fixed-rotation launch): requested before the process binds; its fan-out to the other Tasks is armed (Timer::LaunchTurn), run after the
+    /// state lock. A failed start keeps the turn: the display did change.
+    fn launch_turn(&self, launcher: Option<&ActivityInfo>, now: u64) {
+        let turn = launcher.map(|a| {
+            self.tasks
+                .request_orientation(a.screen_orientation, "launch")
+        });
+        if let Some(change @ DisplayChange::Config(_)) = turn {
+            self.arm(Timer::LaunchTurn(change), now);
+        }
+    }
+
+    /// The launch's Task, made at the process start (before its attach) at the turned size: the composer asks for its bounds and package at its window's install (TASK_INFO).
+    fn open_launch_task(
+        &self,
+        st: &mut State,
+        p: &PackageRecord,
+        launcher: Option<&ActivityInfo>,
+        now: u64,
+    ) -> Option<TaskId> {
+        let task = launcher.map(|a| {
+            let size = self.tasks.opening_size(&crate::packages::bounds_input(a));
+            self.tasks.new_task(p.uid, p.name(), size)
+        })?;
+        st.open_tasks.insert(task, p.uid);
+        st.uids.on_task_added(p.uid, now);
+        Some(task)
     }
 
     /// The empty-headless end rule (uid_state::ends) over the processes `only` selects: nothing holds the process, its uid is idle, and its grace has run since its last touch.
@@ -1908,12 +1983,27 @@ impl Inner {
         let start_seq = st.proc_start_seq_counter;
         let launcher = packages.launcher(p).filter(|_| launch_activity);
         let now = self.now_ms();
-        // the launcher's fixed orientation turns the display before the process starts (AOSP fixed-rotation launch), so the process binds in the turned configuration. The other Tasks
-        // follow after the state lock (Timer::LaunchTurn): the fan-out takes that lock. A failed start keeps the turn: the display did change.
-        let turn = launcher.map(|a| {
-            self.tasks
-                .request_orientation(a.screen_orientation, "launch")
-        });
+        // a launch of a package whose main process runs (an autostarted persistent app) joins it: one process per name (ProcessList mProcessNames). Its Task is made here; the launch
+        // runs off the state lock (Timer::HeldLaunch) once attached, else at its attach (attach: launch_attached)
+        if launch_activity
+            && let Some(i) = st.processes.iter().position(|r| {
+                r.package == p.name() && r.process_name == process_name && r.uid == p.uid
+            })
+        {
+            if !st.processes[i].launch_activity {
+                self.launch_turn(launcher, now);
+                let task = self.open_launch_task(st, p, launcher, now);
+                let r = &mut st.processes[i];
+                r.launch_activity = true;
+                r.task = task;
+                if r.attached.is_some() {
+                    self.arm(Timer::HeldLaunch(r.start_seq), now);
+                }
+            }
+            return Ok(());
+        }
+        // the launcher's fixed orientation turns the display before the process starts (AOSP fixed-rotation launch), so the process binds in the turned configuration
+        self.launch_turn(launcher, now);
         let started = self.control.start(&StartRequest {
             uid: p.uid,
             process_name: process_name.to_owned(),
@@ -1924,19 +2014,9 @@ impl Inner {
             instruction_set: p.instruction_set.clone(),
             rights: atl_broker::rights_of(self.permissions.granted_names(p.uid).as_slice()),
         });
-        if let Some(change @ DisplayChange::Config(_)) = turn {
-            self.arm(Timer::LaunchTurn(change), now);
-        }
         let pid = started?;
         // the launch's Task exists before the process attaches: the composer asks for its bounds and package at its window's install (registry TASK_INFO); it is made at the turned size
-        let task = launcher.map(|a| {
-            let size = self.tasks.opening_size(&crate::packages::bounds_input(a));
-            self.tasks.new_task(p.uid, p.name(), size)
-        });
-        if let Some(task) = task {
-            st.open_tasks.insert(task, p.uid);
-            st.uids.on_task_added(p.uid, now);
-        }
+        let task = self.open_launch_task(st, p, launcher, now);
         let settle = st.uids.on_process_started(p.uid, now);
         st.processes.push(ProcessRecord {
             package: p.name().to_owned(),
@@ -2244,6 +2324,24 @@ impl Inner {
                 None => Effects::default(),
             };
             fx.lost.extend(lost);
+            // cleanUpApplicationRecordLocked (ActivityManagerService.java:13578-13592): a persistent process that dies comes back, unless ATL ended it (window close, empty rule),
+            // its package is frozen, or the daemon stops. A force stop or freeze never gets here: its record left the table before.
+            if rec.kill_reason.is_none()
+                && self.persistent_main(&rec.package, &rec.process_name)
+                && !self.stopping.load(Ordering::SeqCst)
+                && !st.frozen.contains_key(&rec.package)
+            {
+                let packages = self.packages.snapshot();
+                if let Some(p) = packages.by_name(&rec.package) {
+                    match self.start_process_locked(&mut st, p, None, false, None) {
+                        Ok(()) => log(format_args!("persistent restart {}", rec.package)),
+                        Err(e) => log(format_args!(
+                            "persistent restart {} failed: {e}",
+                            rec.package
+                        )),
+                    }
+                }
+            }
             (fx, finished)
         };
         self.deliver(fx);
@@ -4786,6 +4884,134 @@ mod tests {
             ["com.example.p1", "com.example.p2"],
             "p1's death before finishAttach releases the cold slot so p2 starts immediately"
         );
+    }
+
+    /// A system package whose manifest is persistent, as install.rs keeps it: FLAG_SYSTEM | FLAG_PERSISTENT.
+    fn persistent_system_app(package: &str, uid: u32) -> PackageRecord {
+        let mut p = fixture::record(package);
+        p.uid = uid;
+        if let Some(app) = p.info.application_info.as_mut() {
+            app.flags |= crate::packages::FLAG_SYSTEM | crate::packages::FLAG_PERSISTENT;
+        }
+        p
+    }
+
+    /// attachApplication of the process `pid`: its death is then the attached kind that app_died handles.
+    fn attach_process(am: &ActivityManager, pid: i32) {
+        let (thread, _) = waiting_caller();
+        let mut st = am.inner.state();
+        let r = st
+            .processes
+            .iter_mut()
+            .find(|r| r.pid == pid)
+            .expect("a process with that pid");
+        r.attached = Some(Attached {
+            thread,
+            program_pid: None,
+            _death: DeathRecipient::new(|| {}),
+        });
+    }
+
+    /// startPersistentApps starts the main process with no launch; the attached death of that process starts it again (cleanUpApplicationRecordLocked).
+    #[test]
+    fn a_persistent_system_app_starts_at_boot_and_again_after_its_attached_death() {
+        let control = Arc::new(RecordingProcesses::default());
+        let am = manager_over(
+            control.clone(),
+            vec![persistent_system_app("com.example.sys", 10_100)],
+        );
+        am.start_persistent_apps();
+        let started = control.starts.lock().expect("starts").clone();
+        assert_eq!(started.len(), 1, "one start at boot");
+        let pid = am.inner.state().processes[0].pid;
+        attach_process(&am, pid);
+        am.inner.app_died(pid);
+        assert_eq!(
+            *control.starts.lock().expect("starts"),
+            [started[0].clone(), started[0].clone()],
+            "the death of the attached process restarts it"
+        );
+    }
+
+    /// Both flags are needed: a persistent manifest in a package that is not a system package starts nothing (install.rs drops the flag at the scan; the table here keeps it).
+    #[test]
+    fn a_persistent_flag_outside_a_system_package_starts_nothing_at_boot() {
+        let control = Arc::new(RecordingProcesses::default());
+        let mut app = persistent_system_app("com.example.data", 10_101);
+        if let Some(info) = app.info.application_info.as_mut() {
+            info.flags &= !crate::packages::FLAG_SYSTEM;
+        }
+        let am = manager_over(control.clone(), vec![app]);
+        am.start_persistent_apps();
+        assert!(control.starts.lock().expect("starts").is_empty());
+    }
+
+    /// A force stop or a freeze ends the process with its record, so the death that follows finds no record and restarts nothing; a frozen package starts nothing either.
+    #[test]
+    fn a_force_stop_or_a_freeze_restarts_no_persistent_app() {
+        let control = Arc::new(RecordingProcesses::default());
+        let am = manager_over(
+            control.clone(),
+            vec![persistent_system_app("com.example.sys", 10_100)],
+        );
+        am.start_persistent_apps();
+        let pid = am.inner.state().processes[0].pid;
+        attach_process(&am, pid);
+        am.force_stop_package("com.example.sys");
+        am.inner.app_died(pid);
+        assert_eq!(
+            control.starts.lock().expect("starts").len(),
+            1,
+            "force stop: no restart"
+        );
+
+        let control = Arc::new(RecordingProcesses::default());
+        let am = manager_over(
+            control.clone(),
+            vec![persistent_system_app("com.example.sys", 10_100)],
+        );
+        am.start_persistent_apps();
+        let pid = am.inner.state().processes[0].pid;
+        attach_process(&am, pid);
+        let frozen = am.freeze_package("com.example.sys");
+        am.inner.app_died(pid);
+        am.start_persistent_apps();
+        assert_eq!(
+            control.starts.lock().expect("starts").len(),
+            1,
+            "freeze: no restart, and no start while frozen"
+        );
+        drop(frozen);
+    }
+
+    /// The daemon's stop (SIGTERM): the deaths its exit brings restart nothing.
+    #[test]
+    fn a_daemon_stop_restarts_no_persistent_app() {
+        let control = Arc::new(RecordingProcesses::default());
+        let am = manager_over(
+            control.clone(),
+            vec![persistent_system_app("com.example.sys", 10_100)],
+        );
+        am.start_persistent_apps();
+        let pid = am.inner.state().processes[0].pid;
+        attach_process(&am, pid);
+        am.stop_restarts();
+        am.inner.app_died(pid);
+        assert_eq!(control.starts.lock().expect("starts").len(), 1);
+    }
+
+    /// A process that never attaches ends at its start timeout and is not restarted: a broken app would restart at every timeout (AOSP restarts here; ATL has no backoff).
+    #[test]
+    fn a_persistent_app_that_never_attaches_is_not_restarted() {
+        let control = Arc::new(RecordingProcesses::default());
+        let am = manager_over(
+            control.clone(),
+            vec![persistent_system_app("com.example.sys", 10_100)],
+        );
+        am.start_persistent_apps();
+        let start_seq = am.inner.state().processes[0].start_seq;
+        am.inner.process_start_timed_out(start_seq);
+        assert_eq!(control.starts.lock().expect("starts").len(), 1);
     }
 
     /// A launch copied before its process was force stopped (launch_attached copies the thread, task and `killed` under the state lock, then launches off it) registers no

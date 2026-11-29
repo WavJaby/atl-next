@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 
 /// ApplicationInfo.FLAG_SYSTEM (ApplicationInfo.java:189): every scanned package.
 pub const FLAG_SYSTEM: i32 = 1;
+/// ApplicationInfo.FLAG_PERSISTENT (ApplicationInfo.java:213): a system package's manifest flag; a non-system package never keeps it (install.rs Parsed::record).
+pub const FLAG_PERSISTENT: i32 = 1 << 3;
 /// ApplicationInfo.PRIVATE_FLAG_PRIVILEGED (:535): `priv-app/` (and `/system/framework`).
 pub const PRIVATE_FLAG_PRIVILEGED: i32 = 1 << 3;
 /// ApplicationInfo.PRIVATE_FLAG_PRODUCT (:667).

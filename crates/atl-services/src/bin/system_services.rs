@@ -245,12 +245,14 @@ fn gl_es_version() -> Result<i32> {
 }
 
 /// SIGTERM (atld's stop) or SIGINT: write the exact total of every counter key ([`atl_diag::flush_totals`]), then exit 0, an orderly end. Before the ready line, so a stop after it always flushes.
-fn exit_totals_on_terminate() -> Result<()> {
+fn exit_totals_on_terminate(activity: ActivityManager) -> Result<()> {
     let mut signals = Signals::new([SIGTERM, SIGINT]).context("SIGTERM/SIGINT handler")?;
     std::thread::Builder::new()
         .name("exit-totals".into())
         .spawn(move || {
             if signals.forever().next().is_some() {
+                // no persistent restart in the deaths this exit brings (ActivityManager::stop_restarts)
+                activity.stop_restarts();
                 atl_diag::flush_totals();
                 std::process::exit(0);
             }
@@ -742,8 +744,10 @@ fn main() -> Result<()> {
         ),
     )
     .context("addService compositor registry")?;
-    exit_totals_on_terminate()?;
+    exit_totals_on_terminate(activity.clone())?;
     writeln!(std::io::stderr(), "services: ready")?;
+    // the persistent apps start first (ActivityManagerService.systemReady), then the start-time broadcasts
+    activity.start_persistent_apps();
     // the start-time broadcasts: the install's package broadcasts, then the boot ones (UserController's order); processes are ready here, so no before-boot flag
     activity.package_broadcasts(&installed.reports, &installed.audience);
     activity.boot_completed();

@@ -2975,8 +2975,8 @@ fn last_started_pid(atld: &str, package: &str, proc: &str) -> Option<i32> {
         .ok()
 }
 
-/// SIGKILL to a process atld started, by its host pid: the STICKY case's own end of a process, not a product path.
-fn kill_pid(pid: i32) -> Result<(), String> {
+/// SIGKILL to a process atld started, by its host pid: the STICKY case's own end of a process, not a product path (system_scan.rs's persistent arms share it).
+pub(crate) fn kill_pid(pid: i32) -> Result<(), String> {
     let pid = rustix::process::Pid::from_raw(pid).ok_or_else(|| "pid 0".to_owned())?;
     rustix::process::kill_process(pid, rustix::process::Signal::KILL).map_err(|e| e.to_string())
 }

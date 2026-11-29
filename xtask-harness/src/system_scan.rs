@@ -6,6 +6,10 @@
 //! - its sandbox reads that file (the product partition is bound into every app) and a write there fails EROFS (bound read-only).
 //!
 //! `--break-as-session` installs the same APK as an install session instead (not placed): the FLAG_SYSTEM, sourceDir and EROFS checks must fail.
+//!
+//! The persistent arms (plan play-g8) run the same manifest (persistent) with no launch, so only the services' own starts reach the app:
+//! - system (placed in /product, FLAG_SYSTEM): one start at boot with no Activity; its host pid killed, then a new start; a daemon stop after that starts nothing;
+//! - data (an install session, FLAG_SYSTEM off): the boot pass starts nothing; a launch starts it, it ends, and no restart follows.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -14,8 +18,9 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use atl_layout::Layout;
 
+use crate::app::kill_pid;
 use crate::atld_run::{Package, Run, Runtime};
-use crate::wait::{LOOP_POLL, Miss, Wait, judge_checks, stopped_at, until_child};
+use crate::wait::{LOOP_POLL, Miss, Wait, judge_checks, stopped_at, until_child, within};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -43,19 +48,29 @@ const MODULE: &str = "AtlSystemScan";
 /// A cold start (ART without a boot image interprets framework.jar's class init), as `xtask test app`'s limit.
 const LIMIT: Duration = Duration::from_secs(180);
 const TAIL: usize = 30;
+/// Silence a restart would have to break: a restart is one control call taken under the death's own lock, so ten seconds is far past its latency.
+const QUIET: Duration = Duration::from_secs(10);
 
 const READ: &str = "AtlSystemScan: read zip";
 const EROFS: &str = "AtlSystemScan: write EROFS";
 const DONE: &str = "AtlSystemScan: done";
+/// Application.onCreate of the fixture (AtlApp.java): one line per process start, after its attach.
+const APP_CREATE: &str = "AtlSystemScan: app create";
+/// The launcher Activity's onCreate (Main.java): a window or Task of the app exists only if it ran.
+const MAIN_CREATE: &str = "AtlSystemScan: main create";
+/// The services' log line that ends the boot's persistent start pass (activity.rs `start_persistent_apps`).
+const BOOT_PASS: &str = "persistent: start pass done";
+/// The services' log lines of a persistent start and of a persistent restart (activity.rs), by package.
+const AUTOSTART: &str = "persistent start";
+const RESTART: &str = "persistent restart";
 
 fn tail(text: &str, n: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
     lines[lines.len().saturating_sub(n)..].join("\n")
 }
 
-pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
-    let _ = Layout::of(root)?;
-    let rt = Runtime::new(
+fn fixture_runtime(root: &Path, args: &Args) -> Result<Runtime> {
+    Runtime::new(
         root,
         "system-scan",
         &args.host,
@@ -63,11 +78,62 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         args.java_out.as_deref(),
         "system-scan",
         args.verbose,
-    )?;
-    let work = rt.out.join("system-scan");
-    let apk = rt
-        .apk
-        .build(&root.join(FIXTURE), &work.join("app"), &[], None, None)?;
+    )
+}
+
+/// A run with no launch: the only starts are the services' own (the persistent starts and restarts).
+fn launch_free(work: &Path, name: &str, packages: Vec<Package>) -> Run {
+    let dir = work.join(name);
+    Run {
+        root: dir.join("root"),
+        scratch: dir.join("scratch"),
+        launch: None,
+        packages,
+        libraries: vec![],
+        shell: None,
+        log_tags: "*:i".into(),
+    }
+}
+
+/// atld's host pids of PACKAGE's starts, in order (`started <process> (package <pkg>): uid <n>, host pid <pid>`).
+fn started_pids(atld_log: &str) -> Vec<i32> {
+    let who = format!("(package {PACKAGE})");
+    atld_log
+        .lines()
+        .filter(|l| l.contains("started ") && l.contains(&who))
+        .filter_map(|l| l.rsplit("host pid ").next()?.trim().parse().ok())
+        .collect()
+}
+
+/// atld logged that host pid `pid` ended.
+fn ended(atld_log: &str, pid: i32) -> bool {
+    atld_log
+        .lines()
+        .any(|l| l.contains(&format!("process {pid} ended")))
+}
+
+pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
+    let _ = Layout::of(root)?;
+    let (work, apk) = {
+        let rt = fixture_runtime(root, args)?;
+        let work = rt.out.join("system-scan");
+        let apk = rt
+            .apk
+            .build(&root.join(FIXTURE), &work.join("app"), &[], None, None)?;
+        (work, apk)
+    };
+    let mut code = launch_arm(root, args, &work, &apk)?;
+    if persistent_system(root, args, &work, &apk)? == ExitCode::FAILURE {
+        code = ExitCode::FAILURE;
+    }
+    if persistent_data(root, args, &work, &apk)? == ExitCode::FAILURE {
+        code = ExitCode::FAILURE;
+    }
+    Ok(code)
+}
+
+fn launch_arm(root: &Path, args: &Args, work: &Path, apk: &Path) -> Result<ExitCode> {
+    let rt = fixture_runtime(root, args)?;
     // the platform packages, plus the fixture placed beside them
     let scanned = format!(
         "scan: {} system packages, 0 skipped",
@@ -75,9 +141,9 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     );
     let at = format!("{}/app/{MODULE}/{MODULE}.apk", atl_android_paths::PRODUCT);
     let (rt, packages) = if args.break_as_session {
-        (rt, vec![Package::base(apk)])
+        (rt, vec![Package::base(apk.to_path_buf())])
     } else {
-        (rt.with_fixture_file(apk, &at), vec![])
+        (rt.with_fixture_file(apk.to_path_buf(), &at), vec![])
     };
     let run = Run {
         root: work.join("root"),
@@ -160,5 +226,162 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     println!("---- app log (last {TAIL})\n{}", tail(&text, TAIL));
     println!("---- services log (last {TAIL})\n{}", tail(&services, TAIL));
     println!("{}", crate::verdict::gate("system-scan", &whys));
+    Ok(ExitCode::FAILURE)
+}
+
+/// The system arm: the fixture in /product (FLAG_SYSTEM, nonprivileged), no launch. One start at boot with no Activity; its host pid killed, then a new start, logged as a persistent
+/// restart; a daemon stop after that starts nothing.
+fn persistent_system(root: &Path, args: &Args, work: &Path, apk: &Path) -> Result<ExitCode> {
+    let at = format!("{}/app/{MODULE}/{MODULE}.apk", atl_android_paths::PRODUCT);
+    let rt = fixture_runtime(root, args)?.with_fixture_file(apk.to_path_buf(), &at);
+    let run = launch_free(work, "persistent-system", vec![]);
+    let mut atld = rt.start_atld(&run)?;
+    let (app, atld_log, services) = (run.log(PACKAGE), run.atld_log(), run.log("services"));
+    let has_create = |t: &str| t.contains(APP_CREATE);
+    let autostart = Wait::log(
+        "system-scan-autostart",
+        format!("no {APP_CREATE:?} line within {LIMIT:?}"),
+        LIMIT,
+        &app,
+        &has_create,
+    )
+    .every(LOOP_POLL);
+    let booted = until_child(&autostart, &mut atld).is_ok();
+    let first = started_pids(&std::fs::read_to_string(&atld_log).unwrap_or_default());
+    let single = booted
+        && first.len() == 1
+        && atl_diag::logfiles::read(&app).matches(APP_CREATE).count() == 1;
+    let mut checks = vec![
+        ("autostart: one start at boot, its onCreate once", single),
+        (
+            "no window or Task: no Activity was created",
+            !atl_diag::logfiles::read(&app).contains(MAIN_CREATE),
+        ),
+    ];
+    let killed = match first.first() {
+        Some(&pid) if single => kill_pid(pid).map_err(|e| format!("kill {pid}: {e}")),
+        _ => Err("no single start to kill".to_owned()),
+    };
+    checks.push((
+        "the exact host pid of that start was killed",
+        killed.is_ok(),
+    ));
+    let two_starts = |t: &str| started_pids(t).len() > 1;
+    let restart = Wait::log(
+        "system-scan-restart",
+        format!("no second start within {LIMIT:?}"),
+        LIMIT,
+        &atld_log,
+        &two_starts,
+    )
+    .every(LOOP_POLL);
+    let restarted = killed.is_ok() && until_child(&restart, &mut atld).is_ok();
+    checks.push((
+        "restart: a new process, logged as a persistent restart",
+        restarted && atl_diag::logfiles::read(&services).contains(&format!("{RESTART} {PACKAGE}")),
+    ));
+    // the daemon's stop: atld's `stop`, then the log after its stop line must hold no start
+    let _ = run.stop(&mut atld)?;
+    let log = std::fs::read_to_string(&atld_log).unwrap_or_default();
+    let after_stop = log
+        .split_once("control: stop")
+        .is_some_and(|(_, after)| started_pids(after).is_empty());
+    checks.push(("daemon stop: no start after the stop", booted && after_stop));
+    judge_arm("persistent-system", &checks, &run, &services)
+}
+
+/// The data arm: the same APK as an install session (FLAG_SYSTEM off), so its persistent flag is dropped at the scan. The boot pass starts nothing for it; a launch starts it; it ends and
+/// no restart follows.
+fn persistent_data(root: &Path, args: &Args, work: &Path, apk: &Path) -> Result<ExitCode> {
+    let rt = fixture_runtime(root, args)?;
+    let run = launch_free(
+        work,
+        "persistent-data",
+        vec![Package::base(apk.to_path_buf())],
+    );
+    let mut atld = rt.start_atld(&run)?;
+    let (app, atld_log, services) = (run.log(PACKAGE), run.atld_log(), run.log("services"));
+    let boot_pass = |t: &str| t.contains(BOOT_PASS);
+    let pass = Wait::log(
+        "system-scan-boot-pass",
+        format!("no {BOOT_PASS:?} line within {LIMIT:?}"),
+        LIMIT,
+        &services,
+        &boot_pass,
+    )
+    .every(LOOP_POLL);
+    let booted = until_child(&pass, &mut atld).is_ok();
+    let autostarted =
+        atl_diag::logfiles::read(&services).contains(&format!("{AUTOSTART} {PACKAGE}"));
+    let mut checks = vec![(
+        "no autostart: the boot pass starts no /data package",
+        booted && !autostarted,
+    )];
+    let launch = run.control(&format!("start {PACKAGE}/.Main"));
+    let has_create = |t: &str| t.contains(APP_CREATE);
+    let launched = Wait::log(
+        "system-scan-launch",
+        format!("no {APP_CREATE:?} line within {LIMIT:?}"),
+        LIMIT,
+        &app,
+        &has_create,
+    )
+    .every(LOOP_POLL);
+    let started = booted && launch.is_ok() && until_child(&launched, &mut atld).is_ok();
+    checks.push(("a launch starts the /data app", started));
+    let mut ended_then_quiet = false;
+    if let Some(pid) = started_pids(&std::fs::read_to_string(&atld_log).unwrap_or_default())
+        .last()
+        .copied()
+    {
+        let want_end = move |t: &str| ended(t, pid);
+        let finish = Wait::log(
+            "system-scan-end",
+            format!("host pid {pid} did not end within {LIMIT:?}"),
+            LIMIT,
+            &atld_log,
+            &want_end,
+        )
+        .every(LOOP_POLL);
+        let did_end = until_child(&finish, &mut atld).is_ok();
+        let want_restart = |t: &str| started_pids(t).len() > 1;
+        let quiet = Wait::log(
+            "system-scan-no-restart",
+            "a restart after the end",
+            QUIET,
+            &atld_log,
+            &want_restart,
+        )
+        .every(LOOP_POLL);
+        let no_restart = matches!(within(&quiet), Ok(None));
+        ended_then_quiet = started
+            && did_end
+            && no_restart
+            && !atl_diag::logfiles::read(&services).contains(&format!("{RESTART} {PACKAGE}"));
+    }
+    checks.push(("the ended /data app is not restarted", ended_then_quiet));
+    let _ = run.stop(&mut atld)?;
+    judge_arm("persistent-data", &checks, &run, &services)
+}
+
+/// Prints the arm's verdict: pass, or the failing checks with the tails of atld's, the app's and the services' logs.
+fn judge_arm(arm: &str, checks: &[(&str, bool)], run: &Run, services: &Path) -> Result<ExitCode> {
+    let row = format!("system-scan {arm}");
+    let whys = judge_checks(&row, checks);
+    if whys.is_empty() {
+        println!("system-scan: {arm} pass ({} checks)", checks.len());
+        return Ok(ExitCode::SUCCESS);
+    }
+    let read = atl_diag::logfiles::read;
+    println!("---- atld log\n{}", tail(&read(&run.atld_log()), TAIL));
+    println!(
+        "---- app log (last {TAIL})\n{}",
+        tail(&read(&run.log(PACKAGE)), TAIL)
+    );
+    println!(
+        "---- services log (last {TAIL})\n{}",
+        tail(&read(services), TAIL)
+    );
+    println!("{}", crate::verdict::gate(&row, &whys));
     Ok(ExitCode::FAILURE)
 }

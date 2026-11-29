@@ -600,6 +600,12 @@ impl Parsed {
             private_flags,
         }
         .apply(&mut info);
+        // ScanPackageUtils.java:936-945: a non-system package is never persistent, whatever its manifest says
+        if flags & crate::packages::FLAG_SYSTEM == 0
+            && let Some(app) = info.application_info.as_mut()
+        {
+            app.flags &= !crate::packages::FLAG_PERSISTENT;
+        }
         log(format_args!(
             "install {name}: uid {uid}, code {code_dir}, flags {flags:#x} private {private_flags:#x}, primary-abi {}, isa {isa}",
             primary.as_deref().unwrap_or("none")
