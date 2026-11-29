@@ -574,7 +574,7 @@ pub(in crate::engine) const AAPCS32: HostRules = HostRules {
 };
 
 /// The build's host rules (64-bit hosts with eight fp argument registers: SysV xmm0..7, LP64D fa0..7).
-const HOST: HostRules = {
+pub(super) const HOST: HostRules = {
     use super::qemu::down_abi as p;
     HostRules {
         int_lanes: p::HOST_INT_LANES,
@@ -778,6 +778,89 @@ fn convert(class: Class, value: u64, from: u32, to: u32) -> u64 {
     }
 }
 
+/// Four positional words are already in register order. Keep their low guest-width bits.
+pub(super) fn positional_words(args: &[usize; 4], rules: HostRules) -> [u64; 4] {
+    args.map(|word| convert(Class::Ptr, word as u64, 64, rules.word_bits))
+}
+
+const CALL_REGS: usize = AAPCS64.int_lanes;
+const _: () = assert!(HOST.int_lanes <= CALL_REGS && AAPCS32.int_lanes <= CALL_REGS);
+
+#[derive(Default)]
+pub(super) struct GuestWords {
+    regs: [u64; CALL_REGS],
+    stack: [u64; atl_engine_api::LANE_STACK],
+    regs_used: usize,
+    stack_used: usize,
+}
+
+impl GuestWords {
+    pub(super) fn regs(&self) -> &[u64] {
+        &self.regs[..self.regs_used]
+    }
+
+    pub(super) fn stack(&self) -> &[u64] {
+        &self.stack[..self.stack_used]
+    }
+}
+
+/// Lowers typed arguments into the used integer register and stack prefixes.
+pub(super) fn guest_words(args: &[(Class, u64)], rules: HostRules) -> Option<GuestWords> {
+    let mut words = GuestWords::default();
+    let mut dst = Assign::new(rules);
+    for &(class, value) in args {
+        let value = match class {
+            Class::Ptr if rules.word_bits == 64 || value <= WORD => value,
+            Class::Int { bits: 64, .. } => value,
+            Class::Int {
+                bits: bits @ (8 | 16 | 32),
+                signed,
+            } => {
+                let shift = 64 - bits;
+                let low = value << shift;
+                let extended = if signed {
+                    ((low as i64) >> shift) as u64
+                } else {
+                    low >> shift
+                };
+                if rules.word_bits == 32 {
+                    extended & WORD
+                } else {
+                    extended
+                }
+            }
+            _ => return None,
+        };
+        write_slot(
+            (&mut words.regs, &mut [], &mut words.stack),
+            dst.next(class)?,
+            class,
+            value,
+            rules,
+        );
+    }
+    words.regs_used = dst.x;
+    words.stack_used = dst.stack;
+    Some(words)
+}
+
+fn write_slot(
+    (regs, fp, stack): (&mut [u64], &mut [u64], &mut [u64]),
+    slot: Slot,
+    class: Class,
+    value: u64,
+    rules: HostRules,
+) {
+    match slot {
+        Slot::X(i, n) => write(regs, i, n, value),
+        Slot::V(i) if class == Class::F32 && rules.nan_box_f32 => {
+            fp[i] = value | 0xFFFF_FFFF_0000_0000;
+        }
+        Slot::V(i) => fp[i] = value,
+        Slot::Stack(i, n) => write(stack, i, n, value),
+    }
+}
+
 /// The `to` side's lanes for a call whose arguments have the classes `params`, read from `from`, the `from` side's image (x[0..int_lanes], v[0..fp_lanes], its stack words). One placement for both directions: down = (host rules -> guest rules), up = (guest rules -> host rules), the guest's [`AAPCS64`] or [`AAPCS32`].
 /// Every ABI here takes integers and fp arguments by class in declaration order ([`Assign::next`]: SysV 6 integer registers, LP64D and AAPCS64 8, AAPCS32 4; eight fp registers, none on AAPCS32's base standard). A value crossing between word widths is [`convert`]ed. A float going into an fp register of a `nan_box_f32` side is NaN-boxed (RISC-V: upper 32 bits ones; AArch64 leaves them zero). A pointer at or above 4 GiB going to a 32-bit side cannot be held by its word: refused as a result is ([`ilp32_narrow`]) -- passed null, counted in [`ILP32_REFUSED`], reported. `None` when either side needs more stack words than it carries (R-1): with fp-to-int on one side, the other can need more stack words.
 fn place(
@@ -800,14 +883,13 @@ fn place(
         } else {
             convert(class, value, from_rules.word_bits, to_rules.word_bits)
         };
-        match dst.next(class)? {
-            Slot::X(i, n) => write(&mut to.regs, i, n, value),
-            Slot::V(i) if class == Class::F32 && to_rules.nan_box_f32 => {
-                to.fp[i] = value | 0xFFFF_FFFF_0000_0000;
-            }
-            Slot::V(i) => to.fp[i] = value,
-            Slot::Stack(i, n) => write(&mut to.stack, i, n, value),
-        }
+        write_slot(
+            (&mut to.regs, &mut to.fp, &mut to.stack),
+            dst.next(class)?,
+            class,
+            value,
+            to_rules,
+        );
     }
     Some(to)
 }
@@ -862,6 +944,48 @@ fn refuse_down(target: usize, params: &[Class]) -> ! {
 #[cfg(test)]
 mod place_tests {
     use super::*;
+
+    const U64: Class = Class::Int {
+        bits: 64,
+        signed: false,
+    };
+    const WIDE: u64 = 0x1234_5678_9abc_def0;
+
+    #[test]
+    fn typed_namespace_arguments() {
+        let p = Class::Ptr;
+        let args = [(p, 1), (p, 2), (p, 3), (U64, WIDE), (p, 5), (p, 6), (p, 7)];
+
+        // AAPCS64 C.9: x0..x7, then C.14: stack.
+        let words = guest_words(&args, AAPCS64).unwrap();
+        assert_eq!(words.regs(), [1, 2, 3, WIDE, 5, 6, 7]);
+        assert!(words.stack().is_empty());
+        let mut spilled = args.to_vec();
+        spilled.extend([(p, 8), (p, 9)]);
+        assert_eq!(guest_words(&spilled, AAPCS64).unwrap().stack(), [9]);
+
+        // AAPCS32 C.3 rounds past r3; C.7/C.8 place the doubleword at sp.
+        let words = guest_words(&args, AAPCS32).unwrap();
+        assert_eq!(words.regs(), [1, 2, 3, 0]);
+        assert_eq!(words.stack(), [0x9abc_def0, 0x1234_5678, 5, 6, 7]);
+    }
+
+    #[test]
+    fn typed_doublewords_align_in_registers_and_on_stack() {
+        let p = Class::Ptr;
+        let words = guest_words(&[(p, 1), (U64, WIDE), (p, 2), (U64, WIDE)], AAPCS32).unwrap();
+        assert_eq!(words.regs(), [1, 0, 0x9abc_def0, 0x1234_5678]);
+        assert_eq!(words.stack(), [2, 0, 0x9abc_def0, 0x1234_5678]);
+    }
+
+    #[test]
+    fn typed_args_refuse_overflow_and_unsupported_classes() {
+        assert!(guest_words(&[(Class::Ptr, 1 << 32)], AAPCS32).is_none());
+        assert!(guest_words(&[(Class::F64, 0)], AAPCS64).is_none());
+        // AAPCS32: four core registers plus the engine's sixteen stack words.
+        assert!(guest_words(&[(Class::Ptr, 0); 20], AAPCS32).is_some());
+        assert!(guest_words(&[(Class::Ptr, 0); 21], AAPCS32).is_none());
+    }
 
     /// Argument 5 (an SL callback's 6th, `down_body`; a JNI V slot's lane, `call_object`): AAPCS64 x5; AAPCS32 r0..r3 then the words at sp, so stack word 1 (AAPCS32 2026Q3, base PCS: core registers r0-r3, then the stack in order).
     #[test]

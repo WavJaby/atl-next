@@ -42,6 +42,7 @@ use std::sync::OnceLock;
 
 pub use dispatch::ILP32_REFUSED;
 use image::Image;
+use objects::Class;
 pub use record::HostThread;
 
 /// The host's ISA string (arches.toml key, ART instruction-set name): the identity engine's guest ISA where the core has it.
@@ -449,7 +450,15 @@ impl Active {
         DOWN_SHELLS.lock().map_or(0, |s| s.len())
     }
 
-    /// [`Engine::call`] on this engine.
+    fn call_rules(self) -> dispatch::HostRules {
+        match self {
+            #[cfg(atl_nb_identity)]
+            Self::Identity => dispatch::HOST,
+            Self::Qemu(arch) => arch.rules(),
+        }
+    }
+
+    /// Calls guest code with four guest words, including trailing zeroes.
     ///
     /// # Safety
     /// As [`Engine::call`].
@@ -460,6 +469,27 @@ impl Active {
                 #[cfg(atl_nb_identity)]
                 Active::Identity => identity::CROSSING.call(cpu, tp, f, args),
                 Active::Qemu(_) => qemu::CROSSING.call(cpu, tp, f, args),
+            }
+        }
+    }
+
+    /// # Safety
+    /// The words must match `f`'s guest ABI signature and `cpu` must be this thread's record.
+    unsafe fn call_words(
+        self,
+        cpu: &mut HostThread,
+        tp: Tp,
+        f: usize,
+        words: &dispatch::GuestWords,
+    ) -> usize {
+        // SAFETY: caller contract.
+        unsafe {
+            match self {
+                #[cfg(atl_nb_identity)]
+                Active::Identity => identity::CROSSING.call_words(cpu, tp, f, words),
+                Active::Qemu(_) => {
+                    qemu::CROSSING.call_words(cpu, tp, f, words.regs(), words.stack())
+                }
             }
         }
     }
@@ -588,10 +618,10 @@ pub trait Engine {
     fn attach(&self, req: StackReq) -> Result<Stack, String>;
     /// Takes the calling thread's guest CPU back at thread exit, after its guest destructors ran (thread.rs `detach`). Identity: nothing. QEMU: `atl_engine.detach`.
     fn detach(&self);
-    /// Runs guest `f(args)` on `cpu` with thread pointer `tp`; returns x0. Nests: may run from inside a host function the guest called.
+    /// Runs guest `f(args)` on `cpu` with thread pointer `tp`; returns the first integer result lane. Nests: may run from inside a host function the guest called.
     ///
     /// # Safety
-    /// `f` must be guest code taking up to four integer arguments, pointer arguments valid for it; `cpu` is the calling thread's own.
+    /// `f` must be guest code taking up to four guest words. Pointer arguments must be valid for it; `cpu` is the calling thread's own.
     unsafe fn call(&self, cpu: &mut Self::Cpu, tp: Tp, f: usize, args: &[usize; 4]) -> usize;
     /// From a host function the guest called in the thread's outermost guest call (intercepts.rs `pthread_exit`): ends that guest call at once, `value` becoming its answer; host frames between are skipped, so the caller holds nothing that needs a drop. Refused (Err) when another guest call is nested inside the outermost one. QEMU: arms `atl_engine.end_call`, answers `value`, and the host function's return ends the call. Identity: never returns on success (the stack goes back to the outermost `atl_nb_call_guest`).
     ///
@@ -696,6 +726,20 @@ impl Guest {
     pub unsafe fn call(&mut self, f: usize, a: usize, b: usize, c: usize) -> usize {
         // SAFETY: caller contract; the record is this thread's.
         unsafe { call_guest(&mut *thread::attach_current(), f, a, b, c, 0) }
+    }
+
+    /// Runs guest `f` with typed integer and pointer arguments and returns its first integer result lane. Returns `None` if a class, pointer width or lane count is unsupported.
+    ///
+    /// # Safety
+    /// `f` must be guest code whose signature matches the supplied classes. Each pointer must be valid for the callee.
+    pub unsafe fn call_typed(&mut self, f: usize, args: &[(Class, u64)]) -> Option<usize> {
+        let engine = active();
+        let words = dispatch::guest_words(args, engine.call_rules())?;
+        // SAFETY: caller contract; the record is this thread's.
+        let cpu = unsafe { &mut *thread::attach_current() };
+        let tp = Tp::Guest(cpu.guest_tp());
+        // SAFETY: words were placed for this engine's ABI; caller guarantees the signature and pointers.
+        Some(unsafe { engine.call_words(cpu, tp, f, &words) })
     }
 
     /// The calling thread's record (attached first if needed).

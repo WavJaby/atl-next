@@ -548,10 +548,6 @@ impl super::Engine for Qemu {
         end_call().map(|()| value)
     }
 
-    /// Calls guest `f(a, b, c, d)` on this thread's guest CPU with TPIDR_EL0 = the record's guest thread pointer, and stores back the one the guest returned with (the linker installs its own during `__linker_init`).
-    ///
-    /// # Safety
-    /// As the x86 seam's: `f` is guest code with up to four integer arguments, `cpu` this thread's record.
     unsafe fn call(
         &self,
         cpu: &mut HostThread,
@@ -559,12 +555,32 @@ impl super::Engine for Qemu {
         f: usize,
         args: &[usize; 4],
     ) -> usize {
+        let regs = super::dispatch::positional_words(args, arch().rules());
+        // SAFETY: caller contract; regs hold the four guest-width words.
+        unsafe { self.call_words(cpu, tp, f, &regs, &[]) }
+    }
+}
+
+impl Qemu {
+    /// Calls guest `f` on this thread's guest CPU with the record's guest thread pointer, and stores back the one the guest returned with (the linker installs its own during `__linker_init`).
+    ///
+    /// # Safety
+    /// `regs` and `stack` must match `f`'s guest ABI signature and `cpu` must be this thread's record.
+    pub(super) unsafe fn call_words(
+        &self,
+        cpu: &mut HostThread,
+        tp: super::Tp,
+        f: usize,
+        regs: &[u64],
+        stack: &[u64],
+    ) -> usize {
         cpu.set_guest_tp(match tp {
             super::Tp::Bootstrap => bootstrap_tcb(),
             super::Tp::Guest(t) => t,
         });
         let mut lanes = AtlLanes::default();
-        lanes.regs[..4].copy_from_slice(&args.map(|v| v as u64));
+        lanes.regs[..regs.len()].copy_from_slice(regs);
+        lanes.stack[..stack.len()].copy_from_slice(stack);
         let mut guest_tp = cpu.guest_tp() as u64;
         call_on(&mut guest_tp, f as u64, &mut lanes);
         cpu.set_guest_tp(guest_tp as usize);
