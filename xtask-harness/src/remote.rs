@@ -444,7 +444,7 @@ pub struct RemoteRun {
     dmabuf_probe: bool,
 }
 
-/// A remote run's audio: `sink` = the run's own null sink, made on the target before atld and gone with the run (audio_pcm.rs `holder_sh`); None = an audible run (the session's routing).
+/// A remote run's audio: `sink` = the run's own null sink, made on the target before atld and gone with the run (audio_pcm.rs `holder_sh`); None = no sink of its own, so the streams target NO_SINK (audio_pcm.rs).
 /// Either way `pw-dump` samples the target's graph during the run into the scratch dir's [`PW_SAMPLES`], for the `audio-route:` check (audio_pcm.rs `stream_routes`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct RunAudio {

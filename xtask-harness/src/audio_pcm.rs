@@ -12,8 +12,7 @@
 //! `--break off-target` (the client's stream targets a second null sink, not the recorded one: gates 1-3 fail, so a stream that plays elsewhere is never taken for the gate's).
 //!
 //! Environment: the normal run makes a null sink of its own ([`Routing`], `pw-cli create-node`, removed on every exit path), targets the client's stream at it (`PIPEWIRE_PROPS`
-//! `target.object` + `node.dont-fallback`) and records its monitor with `pw-record`. The session's default sink and other streams are never touched, so gates overlap and the user's
-//! audio keeps playing where it was. Needs pipewire, pw-cli and pw-record on PATH. `no-target` runs its own server in a temporary runtime dir (`PIPEWIRE_RUNTIME_DIR`), so no real sink is reached in either mode.
+//! `target.object` + `node.dont-fallback`) and records its monitor with `pw-record`. The session's default sink stays put while it is a real sink (WSL); on a host whose default is WirePlumber's auto_null fallback (no output device: k3, sifive, rvvm) the run's sink takes the default while it exists, and no output moves. Needs pipewire, pw-cli and pw-record on PATH. `no-target` runs its own server in a temporary runtime dir (`PIPEWIRE_RUNTIME_DIR`), so no real sink is reached in either mode.
 //!
 //! Evidence tier: isolated runtime against the real PipeWire graph; the Arch laptop runs the same gate (it needs no WSLg path).
 
@@ -462,14 +461,15 @@ impl Routing {
     }
 }
 
-/// `{ target.object=<sink> node.dont-fallback=true node.dont-move=true }` in PipeWire's SPA-JSON. WirePlumber 0.5.8 `linking/find-defined-target.lua`: a non-numeric target.object
-/// matches node.name only; dont-fallback -> a missing target destroys the stream (or keeps it waiting), never the default sink; dont-move -> a default-metadata `target.object` (a user's
-/// move, e.g. pavucontrol) is not read, else it replaces the stream's own target.
+/// `{ target.object=<sink> node.dont-fallback=true node.dont-move=true }` in PipeWire's SPA-JSON.
+/// dont-move: a default-metadata `target.object` (a user's move, e.g. pavucontrol) is not read, else it replaces the stream's own target. WirePlumber 0.5.13 refuses a named or serial target without it and links it with it.
+/// dont-fallback: WirePlumber 0.5 refuses a missing target (`defined target not found`); WirePlumber 0.4 ignores it and links a missing target to the default sink (2026-11-29: k3, sifive, rvvm).
 pub(crate) fn stream_props(sink: &str) -> String {
     format!("{{ target.object=\"{sink}\" node.dont-fallback=true node.dont-move=true }}")
 }
 
-/// A sink name no node has: a run with no sink of its own on its host (a remote gate) targets it, so its streams fail (dont-fallback) instead of reaching the session's sink.
+/// A sink name no node has. Not a guard: WirePlumber 0.5 refuses it (aaudio -898 on k3), WirePlumber 0.4 links the stream to the default sink (sifive, rvvm).
+/// Remote runs with no sink of their own still target it (atld_run.rs `OwnSink` on a remote site). Retire it: give those runs their own sink (`RunAudio`); do not extend it.
 pub(crate) const NO_SINK: &str = "atl-no-sink";
 
 impl Drop for Routing {

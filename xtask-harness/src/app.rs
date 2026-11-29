@@ -2535,7 +2535,15 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         let log = dir.join("app.log");
         std::fs::write(&log, "").with_context(|| format!("writing {}", log.display()))?;
-        let rt = rt.with_site(target.run_site(&pushed, REMOTE_LIMIT, log.clone(), display)?);
+        // the run's own muted sink, as remote run-apk makes it (run_apk.rs): NO_SINK is refused on WirePlumber 0.5 and falls back to the default sink on 0.4
+        let sink = format!("atl-run-app-{}", std::process::id());
+        println!("remote app: audio muted: the run's own null sink {sink}");
+        let rt = rt.with_remote_audio_sink(&sink);
+        let rt = rt.with_site(
+            target
+                .run_site(&pushed, REMOTE_LIMIT, log.clone(), display)?
+                .with_audio(crate::remote::RunAudio { sink: Some(sink) }),
+        );
         let child = rt.start_atld(&run)?;
         if display != crate::remote::Display::Headless {
             let (rc, atld_exited, elapsed) = remote_end(&rt, &run, child)?;
