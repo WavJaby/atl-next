@@ -453,6 +453,11 @@ func run(tree, out string, cfg Config, tools Tools, js javaSetup, omit map[strin
 	for _, goal := range goals {
 		// nb:<module>: the module's native bridge variant (a C/C++ library or binary)
 		if name, ok := strings.CutPrefix(goal, nbGoalPrefix); ok {
+			// not a module: the linker config generator (linkerconfig.go), which reports a missing side itself
+			if name == linkerconfigGoal {
+				g.linkerconfig()
+				continue
+			}
 			if cfg.NativeBridge == "" {
 				return fmt.Errorf("goal %s: no -native-bridge side", goal)
 			}
@@ -533,6 +538,7 @@ func run(tree, out string, cfg Config, tools Tools, js javaSetup, omit map[strin
 	if g.sepolicy {
 		ninja.WriteString(g.sepolicyNinja(tools.Sepolicy))
 	}
+	ninja.WriteString(g.linkerconfigNinja())
 	// compat/ has one reader, the device-side compile (ninja.go compileFlags): a plan without one writes nothing and needs no libc provider for api-level.h
 	if g.hasDeviceObjs() {
 		if err := writeCompat(tree, out, provided); err != nil {

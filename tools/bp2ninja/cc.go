@@ -286,7 +286,9 @@ type Graph struct {
 	release *Release
 	// goal atl-sepolicy given (sepolicy.go)
 	sepolicy bool
-	acfg     *aconfigGraph
+	// the tool node of goal atl-linkerconfig (linkerconfig.go)
+	linkerconfigNode *Node
+	acfg             *aconfigGraph
 	// Java modules (java.go)
 	java *javaGraph
 }
