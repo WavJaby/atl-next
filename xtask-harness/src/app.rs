@@ -352,11 +352,12 @@ const SERVICE_LINES: [(&str, &str, Option<&str>); 22] = [
 /// The fixture's package and its desktop id (atl-launch `app_id`: `atl.<package>`): the freedesktop `Notify` arguments name both.
 const FIXTURE_PACKAGE: &str = "com.example.atltest";
 const FIXTURE_APP_ID: &str = "atl.com.example.atltest";
-/// The desktop calls of the notification rows, as the fake desktop service must receive them (notifications plan S1 gate), local runs only (a remote run has no private bus):
+/// The desktop calls of the notification rows, as the fake desktop service must receive them, local runs only (a remote run has no private bus):
 /// Main.channels' id 8 posted ("ATL test" / "posted") -> `Notify` with replaces_id 0, answered id 1 (the fake's first); re-posted ("updated") -> `Notify` replacing 1.
 /// The `fgs` row's notice (AtlFgs, after its startForeground) -> `Notify` answered id 2. Then AtlFgs cancels id 8 -> `CloseNotification(1)`: the fake leaves the bus, so its id 9 post sends nothing.
-/// Hints per N4's baseline column for channel `atl.test` at IMPORTANCE_LOW (2, kept when raised: SERVICE_LINES): urgency 0, suppress-sound; `desktop-entry` the app id.
-/// Not ongoing: no `resident`, expire_timeout -1 (the server's default). The FGS notice is ongoing (FLAG_FOREGROUND_SERVICE -> persistent, notifications.md N4): `resident` true, expire_timeout 0.
+/// Channel `atl.test` is IMPORTANCE_LOW (kept when raised: SERVICE_LINES): quiet, so urgency 0 and suppress-sound; `desktop-entry` the app id.
+/// Not ongoing: no `resident`, expire_timeout -1 (the server's default).
+/// The FGS notice is ongoing: AOSP fixNotification keeps FLAG_FOREGROUND_SERVICE (NotificationManagerService.java :8664-8681), a persistent notice: `resident` true, expire_timeout 0.
 /// app_name: the package (no label reaches atld yet).
 fn notify_calls() -> Vec<crate::session_bus::Call> {
     use crate::session_bus::Call;
