@@ -352,10 +352,12 @@ const SERVICE_LINES: [(&str, &str, Option<&str>); 22] = [
 /// The fixture's package and its desktop id (atl-launch `app_id`: `atl.<package>`): the freedesktop `Notify` arguments name both.
 const FIXTURE_PACKAGE: &str = "com.example.atltest";
 const FIXTURE_APP_ID: &str = "atl.com.example.atltest";
-/// Main.channels' notifications as the fake desktop service must receive them (notifications plan S1 gate), local runs only (a remote run has no private bus):
-/// id 8 posted ("ATL test" / "posted") -> `Notify` with replaces_id 0, answered id 1 (the fake's first); re-posted ("updated") -> `Notify` replacing 1; cancelled -> `CloseNotification(1)`, after which the
-/// fake leaves the bus, so id 9's post sends nothing. Hints per N4's baseline column for channel `atl.test` at IMPORTANCE_LOW (2, kept when raised: SERVICE_LINES): urgency 0, suppress-sound;
-/// `desktop-entry` the app id; not ongoing, so no `resident` and expire_timeout -1 (the server's default). app_name: the package (no label reaches atld yet).
+/// The desktop calls of the notification rows, as the fake desktop service must receive them (notifications plan S1 gate), local runs only (a remote run has no private bus):
+/// Main.channels' id 8 posted ("ATL test" / "posted") -> `Notify` with replaces_id 0, answered id 1 (the fake's first); re-posted ("updated") -> `Notify` replacing 1.
+/// The `fgs` row's notice (AtlFgs, after its startForeground) -> `Notify` answered id 2. Then AtlFgs cancels id 8 -> `CloseNotification(1)`: the fake leaves the bus, so its id 9 post sends nothing.
+/// Hints per N4's baseline column for channel `atl.test` at IMPORTANCE_LOW (2, kept when raised: SERVICE_LINES): urgency 0, suppress-sound; `desktop-entry` the app id.
+/// Not ongoing: no `resident`, expire_timeout -1 (the server's default). The FGS notice is ongoing (FLAG_FOREGROUND_SERVICE -> persistent, notifications.md N4): `resident` true, expire_timeout 0.
+/// app_name: the package (no label reaches atld yet).
 fn notify_calls() -> Vec<crate::session_bus::Call> {
     use crate::session_bus::Call;
     let hints: std::collections::BTreeMap<String, String> = [
@@ -375,7 +377,36 @@ fn notify_calls() -> Vec<crate::session_bus::Call> {
         expire_timeout: -1,
         id: 1,
     };
-    vec![notify(0, "posted"), notify(1, "updated"), Call::Close(1)]
+    let mut fgs_hints = hints.clone();
+    fgs_hints.insert("resident".to_owned(), "true".to_owned());
+    let fgs = Call::Notify {
+        app_name: FIXTURE_PACKAGE.to_owned(),
+        replaces_id: 0,
+        summary: FGS_NOTICE_TITLE.to_owned(),
+        body: FGS_NOTICE_BODY.to_owned(),
+        hints: fgs_hints,
+        expire_timeout: 0,
+        id: 2,
+    };
+    vec![
+        notify(0, "posted"),
+        notify(1, "updated"),
+        fgs,
+        Call::Close(1),
+    ]
+}
+
+/// The `fgs` row's notice: AtlFgs's title and text (AtlFgs.java onStartCommand). Unique among the package's notices, so the desktop record is its marker.
+const FGS_NOTICE_TITLE: &str = "ATL fgs";
+const FGS_NOTICE_BODY: &str = "fgs notice";
+
+/// Whether the fake desktop service recorded the FGS notice, by its title and text (the marker).
+fn is_fgs_notice(c: &crate::session_bus::Call) -> bool {
+    matches!(
+        c,
+        crate::session_bus::Call::Notify { summary, body, .. }
+            if summary.as_str() == FGS_NOTICE_TITLE && body.as_str() == FGS_NOTICE_BODY
+    )
 }
 /// The services' counts of those posts (local runs): shown, updated in place, withdrawn by the app's cancel, and id 9 found no service (the app saw success).
 const NOTIFY_COUNTS: [&str; 4] = [
@@ -3329,11 +3360,28 @@ impl ForegroundCase {
     }
 
     /// One result per row: the pass line, or the reason it failed. `services` is atld's services log: the counters are written at its orderly exit, after the judged run.
-    fn verdicts(&self, services: &str) -> [Result<String, String>; 2] {
-        [self.fgs_verdict(services), self.timeout_verdict(services)]
+    /// `desktop`: the fake desktop service's calls. The FGS notice is gated there first, then the lifecycle.
+    fn verdicts(
+        &self,
+        services: &str,
+        desktop: &[crate::session_bus::Call],
+    ) -> [Result<String, String>; 2] {
+        [
+            self.fgs_verdict(services, desktop),
+            self.timeout_verdict(services),
+        ]
     }
 
-    fn fgs_verdict(&self, services: &str) -> Result<String, String> {
+    fn fgs_verdict(
+        &self,
+        services: &str,
+        desktop: &[crate::session_bus::Call],
+    ) -> Result<String, String> {
+        if !desktop.iter().any(is_fgs_notice) {
+            return Err(format!(
+                "fgs: no desktop notice {FGS_NOTICE_TITLE:?} / {FGS_NOTICE_BODY:?}: the FGS post did not reach the fake desktop service"
+            ));
+        }
         if let Some(e) = &self.kill_failed {
             return Err(format!("fgs: {e}"));
         }
@@ -3449,8 +3497,22 @@ mod foreground_case_tests {
 
     #[test]
     fn a_case_as_logged_passes_both_rows() {
-        let verdicts = passing().verdicts(&services(1, 1));
+        let verdicts = passing().verdicts(&services(1, 1), &notify_calls());
         assert!(verdicts.iter().all(Result::is_ok), "{verdicts:?}");
+    }
+
+    /// The FGS notice's marker is gated before the lifecycle: a desktop without it fails the row by that name, even with the lifecycle as logged.
+    #[test]
+    fn the_fgs_row_needs_its_notice_on_the_desktop() {
+        let without = passing()
+            .fgs_verdict(&services(1, 1), &[crate::session_bus::Call::Close(1)])
+            .unwrap_err();
+        assert!(without.contains("no desktop notice"), "{without}");
+        assert!(
+            passing()
+                .fgs_verdict(&services(1, 1), &notify_calls())
+                .is_ok()
+        );
     }
 
     /// The stop is judged within one slack either side of AOSP's 30 s (ActivityManagerConstants :318): both edges pass, a millisecond past either fails.
@@ -3502,11 +3564,15 @@ mod foreground_case_tests {
         );
         assert!(
             passing()
-                .fgs_verdict(&services(0, 1))
+                .fgs_verdict(&services(0, 1), &notify_calls())
                 .unwrap_err()
                 .contains("foreground state ended")
         );
-        assert!(passing().fgs_verdict(&services(1, 0)).is_ok());
+        assert!(
+            passing()
+                .fgs_verdict(&services(1, 0), &notify_calls())
+                .is_ok()
+        );
     }
 
     /// A kill waits for its own service's first start result: a longer class name's and a later start's are not it.
@@ -3533,7 +3599,7 @@ mod foreground_case_tests {
         assert!(!not_yet.finished(u64::MAX));
         assert!(
             not_yet
-                .fgs_verdict(&services(1, 1))
+                .fgs_verdict(&services(1, 1), &notify_calls())
                 .unwrap_err()
                 .contains("death line")
         );
@@ -3678,7 +3744,7 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
             Err(why) => whys.push(why),
         }
         // the FGS rows (ForegroundCase) run in the same watch, from their own processes' logs
-        for verdict in foreground.verdicts(&services_log) {
+        for verdict in foreground.verdicts(&services_log, desktop.as_deref().unwrap_or_default()) {
             match verdict {
                 Ok(pass) => println!("app: pass {pass}"),
                 Err(why) => whys.push(why),
