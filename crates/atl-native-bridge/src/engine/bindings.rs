@@ -500,6 +500,15 @@ pub fn provider_symbol(name: &CStr) -> Option<usize> {
     symbol(Host::Provider, "", name.to_str().ok()?)
 }
 
+/// The host's application target SDK: the provider's `android_get_application_target_sdk_version`, which the launcher's `set_target_sdk` set. The guest's linker takes it at start (loader.rs `start`). None without the provider. Read on the provider's own handle, not RTLD_DEFAULT: the launcher loads the provider RTLD_LOCAL.
+pub fn host_target_sdk() -> Option<i32> {
+    let f = provider_symbol(c"android_get_application_target_sdk_version")?;
+    // SAFETY: the provider's `int android_get_application_target_sdk_version(void)`, a plain C function.
+    let get: unsafe extern "C" fn() -> std::ffi::c_int = unsafe { std::mem::transmute(f) };
+    // SAFETY: as above; the getter only reads the provider's own state.
+    Some(unsafe { get() })
+}
+
 /// `name` on the system library `soname` of SYSTEM_LIB (ndk.rs shims call the host side of an NDK function through it); None when that library or symbol is not there.
 pub fn system_symbol(soname: &str, name: &str) -> Option<usize> {
     symbol(Host::System, soname, name)

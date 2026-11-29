@@ -12,6 +12,7 @@ use std::os::raw::c_char;
 use std::path::{Path, PathBuf};
 use std::sync::{Barrier, Mutex, PoisonError};
 
+use crate::common::{not_accessible, not_found, not_found_needed_by};
 use atl_native_bridge::engine::Guest;
 use atl_native_bridge::engine::dlfcn::Dlfcn;
 use atl_native_bridge::engine::objects::Class;
@@ -241,10 +242,6 @@ impl Probe {
     }
 }
 
-fn not_found(name: &str) -> String {
-    format!("dlopen failed: library \"{name}\" not found")
-}
-
 fn check(letter: char, result: Result<(), String>) -> bool {
     match result {
         Ok(()) => {
@@ -371,13 +368,9 @@ pub fn run(
         'x',
         p.refused("libns_private.so", &not_found("libns_private.so")),
     );
-    let inaccessible = format!(
-        "dlopen failed: library \"{private}\" needed or dlopened by \"{exe}\" is not accessible for the namespace \"{APP_NS}\""
-    );
+    let inaccessible = not_accessible(&private, &exe, APP_NS);
     ok &= check('a', p.refused(&private, &inaccessible));
-    let missing = format!(
-        "dlopen failed: library \"libns_private.so\" not found: needed by {needs} in namespace {APP_NS}"
-    );
+    let missing = not_found_needed_by("libns_private.so", &needs, APP_NS);
     ok &= check('d', p.refused("libns_needs.so", &missing));
     let marker = own.and_then(|h| p.value(h, "ns_own_marker"));
     ok &= check(

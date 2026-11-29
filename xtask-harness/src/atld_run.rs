@@ -152,6 +152,34 @@ fn nb_lib_file(module: &str) -> String {
     format!("{stem}.so")
 }
 
+/// The native-bridge guest for `isa` at guest pointer width `bits`, read from graph dir `graph` (native::graph_dir): the linker, app_process, libc++ and [`NB_GUEST_LIBS`], each with its Android path. `with_native_bridge_guest` places them; `--callbacks` stages the same closure.
+pub(crate) fn nb_guest_files(graph: &Path, isa: &str, bits: u32) -> Result<Vec<(PathBuf, String)>> {
+    let bin = atl_android_paths::native_bridge_bin(isa);
+    let lib = atl_android_paths::native_bridge_lib(isa, bits);
+    let module = |m: &str, file: &str| crate::native::nb_module_dir(graph, isa, m).join(file);
+    let (linker, exe) = atl_android_paths::native_bridge_exes(bits);
+    let mut files = vec![
+        (module(NB_LINKER, linker), format!("{bin}/{linker}")),
+        (module(NB_EXE, exe), format!("{bin}/{exe}")),
+        (
+            crate::runtimes::shared_libcxx(graph, isa),
+            format!("{lib}/libc++.so"),
+        ),
+    ];
+    for m in NB_GUEST_LIBS {
+        let file = nb_lib_file(m);
+        files.push((module(m, &file), format!("{lib}/{file}")));
+    }
+    for (f, _) in &files {
+        ensure!(
+            f.is_file(),
+            "missing input {} (xtask native --native-bridge {isa})",
+            f.display()
+        );
+    }
+    Ok(files)
+}
+
 /// AOSP's per-feature permission files (PRODUCT_COPY_FILES sources on a device).
 const FEATURE_FILES_DIR: &str = "frameworks/native/data/etc";
 /// The system features every ATL run has, whatever the host: AOSP's own files as-is, placed in /system/etc/permissions where SystemConfig reads them (atl_services_types::system_config).
@@ -1201,34 +1229,12 @@ impl Runtime {
     /// The host ISA's guest serves identity; a foreign ISA's also needs its engine ([`Runtime::with_qemu_engine`]). Each call adds one ISA's guest.
     /// A foreign ISA's files are read from its own graph dir (native::graph_dir); run-apk checks that graph first (build_state::foreign_out).
     pub fn with_native_bridge_guest(mut self, isa: &str) -> Result<Self> {
-        let bin = atl_android_paths::native_bridge_bin(isa);
         let bits = *self
             .guest_bits
             .get(isa)
             .with_context(|| format!("{isa}: no [guest] row in arches.toml"))?;
-        let lib = atl_android_paths::native_bridge_lib(isa, bits);
         let graph = crate::native::graph_dir(&self.out, &self.host, isa);
-        let module = |m: &str, file: &str| crate::native::nb_module_dir(&graph, isa, m).join(file);
-        let (linker, exe) = atl_android_paths::native_bridge_exes(bits);
-        let mut files = vec![
-            (module(NB_LINKER, linker), format!("{bin}/{linker}")),
-            (module(NB_EXE, exe), format!("{bin}/{exe}")),
-            (
-                crate::runtimes::shared_libcxx(&graph, isa),
-                format!("{lib}/libc++.so"),
-            ),
-        ];
-        for m in NB_GUEST_LIBS {
-            let file = nb_lib_file(m);
-            files.push((module(m, &file), format!("{lib}/{file}")));
-        }
-        for (f, _) in &files {
-            ensure!(
-                f.is_file(),
-                "missing input {} (xtask native --native-bridge {isa})",
-                f.display()
-            );
-        }
+        let files = nb_guest_files(&graph, isa, bits)?;
         // the NDK proxies' host sides, where the NativeBridge core loads them (bindings.rs `Host::System`), as the GL fronts are placed; one copy whichever guests are placed
         for m in NDK_PROXIED {
             let host = self.out.join("device").join(m).join(format!("{m}.so"));

@@ -23,6 +23,10 @@ mod loader;
 
 pub use exports::VERSION;
 
+/// The table's type, for the gate that calls the cdylib's `NativeBridgeItf` as libnativebridge does (tests/nb_callbacks.rs). Not a Rust API: the entries are the cdylib's.
+#[doc(hidden)]
+pub use generated::NativeBridgeCallbacks;
+
 /// The file ART opens (`-XX:NativeBridge=`, from property `ro.dalvik.vm.native.bridge`, atl-property-service): cargo's cdylib name for this crate, installed unrenamed (xtask `cdylib::stage`).
 pub const LIBRARY: &str = "libatl_native_bridge.so";
 

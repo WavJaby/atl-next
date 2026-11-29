@@ -85,6 +85,9 @@ pub struct Args {
     /// Only the linker namespace probe and its baseline.
     #[arg(long)]
     pub namespace: bool,
+    /// Only the bridge's namespace callbacks (LN5): libnativeloader's sequence through `NativeBridgeItf` on the cdylib, the guest closure staged at its installed paths, and the exempt-list and baseline runs.
+    #[arg(long)]
+    pub callbacks: bool,
     /// Out dir (default: as for `xtask qemu`).
     #[arg(long)]
     pub out: Option<PathBuf>,
@@ -142,6 +145,9 @@ fn dl_exe_build(root: &Path, target: &NdkTarget, bin: &Path) -> Result<PathBuf> 
 pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     if args.namespace {
         return namespace(root, args);
+    }
+    if args.callbacks {
+        return callbacks(root, args);
     }
     let b = qemu::plan(root, &args.arch, args.out.as_deref(), true)?;
     qemu::execute(root, &b)?;
@@ -383,22 +389,31 @@ const NAMESPACE: Harness = Harness {
 };
 
 /// `--namespace`: the probe, then its baseline, each in its own process.
-fn namespace(root: &Path, args: &Args) -> Result<ExitCode> {
-    // the host's own ISA runs on the identity engine: no QEMU build, no boot executable
-    let identity = args.arch == std::env::consts::ARCH;
-    let (dir, engine) = if identity {
+/// The run dir of a linker probe (`identity_sub` under the out dir for the host's own ISA, else `qemu_sub` under the QEMU build) and, for a foreign ISA, its engine `.so` and boot executable. The host's own ISA runs on the identity engine: no QEMU build, no boot executable.
+fn probe_env(
+    root: &Path,
+    args: &Args,
+    identity_sub: &str,
+    qemu_sub: &str,
+) -> Result<(PathBuf, Option<(PathBuf, PathBuf)>)> {
+    if args.arch == std::env::consts::ARCH {
         let out = crate::out::out_dir(root, args.out.as_deref())?;
-        (out.join("qemu-linker-ns").join(&args.arch), None)
-    } else {
-        let b = qemu::plan(root, &args.arch, args.out.as_deref(), true)?;
-        qemu::execute(root, &b)?;
-        let dir = b.dir.join("qemu-linker");
+        let dir = out.join(identity_sub).join(&args.arch);
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        let so = qemu_spike::engine_so_file(root, &b, &dir.join("engine"))?;
-        let boot = qemu::boot_exe(root, &b, &dir)?;
-        (dir, Some((so, boot)))
-    };
+        return Ok((dir, None));
+    }
+    let b = qemu::plan(root, &args.arch, args.out.as_deref(), true)?;
+    qemu::execute(root, &b)?;
+    let dir = b.dir.join(qemu_sub);
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let so = qemu_spike::engine_so_file(root, &b, &dir.join("engine"))?;
+    let boot = qemu::boot_exe(root, &b, &dir)?;
+    Ok((dir, Some((so, boot))))
+}
+
+fn namespace(root: &Path, args: &Args) -> Result<ExitCode> {
+    let identity = args.arch == std::env::consts::ARCH;
+    let (dir, engine) = probe_env(root, args, "qemu-linker-ns", "qemu-linker")?;
     let (linker, vdso) = nb_images(&args.nb, pointer_bits(root, &args.arch)?)?;
     let ndk = crate::ndk::default_ndk(root)?;
     let target = NdkTarget::new(root, &ndk, &args.arch, GUEST_API)?;
@@ -449,6 +464,233 @@ fn namespace(root: &Path, args: &Args) -> Result<ExitCode> {
     } else {
         ExitCode::FAILURE
     })
+}
+
+/// Harness-level baseline of the callbacks probe (module doc of tests/nb_callbacks.rs, mode `default_entry`).
+const DEFAULT_ENTRY: &str = "default_entry";
+/// The app's `lib/<isa>/` and the link-only `libcutils` stub of the callbacks fixtures, under the run dir.
+const CB_APP: &str = "cb-app";
+const CB_STUB: &str = "cb-stub";
+/// The bridge's namespace callbacks (`nb_callbacks`, mode `ns`): every row of the plain run.
+const CALLBACKS: Harness = Harness {
+    test: "nb_callbacks",
+    prefix: "nb-callbacks",
+    checks: &['i', 'e', 'n', 'p', 'o', 'x', 'a', 'd', 'k', 't'],
+    breaks: &[DEFAULT_ENTRY],
+};
+/// The exempt-list runs (mode `exempt`, SDK 23 and 24): row n and row y.
+const CALLBACKS_EXEMPT: Harness = Harness {
+    test: "nb_callbacks",
+    prefix: "nb-callbacks",
+    checks: &['n', 'y'],
+    breaks: &[],
+};
+
+/// `--callbacks` (LN5): libnativeloader's Android-branch sequence on the bridge cdylib's `NativeBridgeItf` (tests/nb_callbacks.rs). The guest closure is staged at its installed paths under bwrap, so `Config::installed` finds it as on a device. Runs: the plain probe at SDK 24, the exempt list at SDK 23 and 24, and the red baseline (`default_entry`: `loadLibrary`, no namespace).
+fn callbacks(root: &Path, args: &Args) -> Result<ExitCode> {
+    let isa = args.arch.as_str();
+    let (dir, engine) = probe_env(root, args, "qemu-linker-cb", "qemu-linker-cb")?;
+    let bits = pointer_bits(root, isa)?;
+    nb_images(&args.nb, bits)?;
+    // `--nb` is `<graph>/nb/<arch>` (the layout of `native::nb_module_dir`)
+    let graph = args
+        .nb
+        .parent()
+        .and_then(Path::parent)
+        .context("--nb is not <graph>/nb/<arch>")?;
+    let mut files = atld_run::nb_guest_files(graph, isa, bits)?;
+    if let Some((so, boot)) = &engine {
+        files.extend(atld_run::qemu_engine_files(isa, so, boot));
+    }
+    let stage = dir.join("cb-root");
+    if stage.exists() {
+        std::fs::remove_dir_all(&stage).with_context(|| format!("removing {}", stage.display()))?;
+    }
+    for (src, android) in &files {
+        let at = stage.join(android.trim_start_matches('/'));
+        let parent = at.parent().context("staged path has no parent")?;
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+        std::fs::copy(src, &at)
+            .with_context(|| format!("copying {} to {}", src.display(), at.display()))?;
+    }
+    // LP32 bionic aborts above tid 65535: a PID namespace of the run's own, as `small_pids_argv` gives the other harnesses
+    let mut wrap = system_wrap(&stage)?;
+    wrap.insert(1, "--unshare-pid".into());
+    let out = crate::out::out_dir(root, args.out.as_deref())?;
+    let lib = crate::cdylib::stage(
+        root,
+        &out,
+        PACKAGE,
+        "nb-callbacks",
+        atl_native_bridge::LIBRARY,
+    )?
+    .join(atl_native_bridge::LIBRARY);
+    // the bionic provider is the host build's, whichever ISA the guest is (a foreign graph holds none)
+    let provider = out.join("crates/atl-bionic/lib/libatl_bionic.so.0.0.0");
+    let app = dir.join(CB_APP).join("lib").join(isa);
+    let ndk = crate::ndk::default_ndk(root)?;
+    let target = NdkTarget::new(root, &ndk, isa, GUEST_API)?;
+    cb_libs(root, &target, &app, &dir.join(CB_STUB))?;
+    let public = atl_layout::Layout::of(root)?
+        .src()
+        .join("aosp/system/core/rootdir/etc/public.libraries.android.txt");
+    ensure!(
+        public.is_file(),
+        "missing {} (xtask fetch)",
+        public.display()
+    );
+    let identity = if args.arch == std::env::consts::ARCH {
+        "identity"
+    } else {
+        "qemu"
+    };
+    let route = format!("nb-callbacks: route {identity} {isa}");
+    let runs: [(&str, &Harness, &str, u32, Option<&str>); 4] = [
+        ("callbacks", &CALLBACKS, "ns", 24, None),
+        ("exempt23", &CALLBACKS_EXEMPT, "exempt", 23, None),
+        ("exempt24", &CALLBACKS_EXEMPT, "exempt", 24, None),
+        (
+            "default_entry",
+            &CALLBACKS,
+            "default_entry",
+            24,
+            Some(DEFAULT_ENTRY),
+        ),
+    ];
+    let (isa_path, lib, app, public, provider) = (PathBuf::from(isa), lib, app, public, provider);
+    let mut fails = Vec::new();
+    let mut total = 0;
+    for (name, h, mode, sdk, brk) in runs {
+        if brk.is_some() && args.no_breaks {
+            continue;
+        }
+        total += 1;
+        let run_name = format!("nb_callbacks-{name}");
+        let (mode_path, sdk_path) = (PathBuf::from(mode), PathBuf::from(sdk.to_string()));
+        let env: Vec<(&str, &Path)> = vec![
+            ("ATL_NB_ARCH", isa_path.as_path()),
+            ("ATL_NB_CB_PROVIDER", provider.as_path()),
+            ("ATL_NB_CB_LIB", lib.as_path()),
+            ("ATL_NB_CB_APP", app.as_path()),
+            ("ATL_NB_CB_PUBLIC", public.as_path()),
+            ("ATL_NB_CB_MODE", mode_path.as_path()),
+            ("ATL_NB_CB_SDK", sdk_path.as_path()),
+        ];
+        let r = harness_in(
+            root,
+            &dir,
+            h,
+            &env,
+            &dir.join(CB_APP),
+            brk,
+            &run_name,
+            &wrap,
+        )
+        .and_then(|()| cb_rows(&dir.join(format!("{run_name}.log")), &route, mode));
+        if let Err(e) = r {
+            // the run's rows go to the job's output: its log is in the build dir, which only xtask sees
+            let log = dir.join(format!("{run_name}.log"));
+            if let Ok(text) = std::fs::read_to_string(&log) {
+                for l in text.lines().filter(|l| l.starts_with("nb-callbacks:")) {
+                    println!("{l}");
+                }
+            }
+            fails.push(Failure::step(&run_name, format!("{e:#}")));
+        }
+    }
+    let verdict = Verdict {
+        cmd: "qemu-linker",
+        total: Some((total, "runs")),
+        skipped: Vec::new(),
+        failures: fails,
+    };
+    println!("{}", verdict.line());
+    Ok(if verdict.failures.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+/// The callbacks fixtures (LN5): the app's `lib/<isa>/` holds own, sibling and needs (DT_NEEDED own and `libcutils.so`); the platform's `libcutils.so` is a link-only stub in `stub` (never shipped). Each DT_NEEDED is checked before any run.
+fn cb_libs(root: &Path, target: &NdkTarget, app: &Path, stub: &Path) -> Result<()> {
+    for d in [app, stub] {
+        if d.exists() {
+            std::fs::remove_dir_all(d).with_context(|| format!("removing {}", d.display()))?;
+        }
+        std::fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
+    }
+    cb_lib(root, target, stub, "cutils", "PRIVATE", &[], &[])?;
+    cb_lib(root, target, app, "ns_sibling", "SIBLING", &[], &[app])?;
+    cb_lib(root, target, app, "ns_own", "OWN", &["ns_sibling"], &[app])?;
+    cb_lib(
+        root,
+        target,
+        app,
+        "ns_needs",
+        "NEEDS_CUTILS",
+        &["ns_own", "cutils"],
+        &[app, stub],
+    )
+}
+
+/// `ns_lib.c` role `role` as `lib<name>.so` in `dir`, linked with the `-L` dirs `search` and the sonames `needs` (`--no-as-needed`, so a DT_NEEDED the role never references stays); its DT_NEEDED is checked.
+fn cb_lib(
+    root: &Path,
+    target: &NdkTarget,
+    dir: &Path,
+    name: &str,
+    role: &str,
+    needs: &[&str],
+    search: &[&Path],
+) -> Result<()> {
+    let bin = dir.join(format!("lib{name}.so"));
+    let mut flags = vec![
+        "-shared".to_owned(),
+        "-fPIC".to_owned(),
+        "-nostdlib".to_owned(),
+        format!("-Wl,-soname,lib{name}.so"),
+        format!("-DNS_{role}"),
+    ];
+    flags.extend(search.iter().map(|d| format!("-L{}", d.display())));
+    let mut libs: Vec<String> = needs.iter().map(|n| format!("-l{n}")).collect();
+    if !libs.is_empty() {
+        libs.insert(0, "-Wl,--no-as-needed".to_owned());
+    }
+    let flags: Vec<&str> = flags.iter().map(String::as_str).collect();
+    let libs: Vec<&str> = libs.iter().map(String::as_str).collect();
+    guest_build(root, target, "ns_lib", &bin, &flags, &libs)?;
+    let mut got = crate::jni_fixture::shape(&bin)?.needed;
+    got.sort();
+    let mut want: Vec<String> = needs.iter().map(|n| format!("lib{n}.so")).collect();
+    want.sort();
+    ensure!(
+        got == want,
+        "{}: DT_NEEDED {got:?}, expected {want:?}",
+        bin.display()
+    );
+    Ok(())
+}
+
+/// What one callbacks run's log must hold beyond the harness verdict: the route, and in the baseline the controls passing and each denial failing for its own reason (loaded, or the own marker set).
+fn cb_rows(log: &Path, route: &str, mode: &str) -> Result<()> {
+    let text =
+        std::fs::read_to_string(log).with_context(|| format!("reading {}", log.display()))?;
+    let mut want = vec![route.to_owned()];
+    if mode == DEFAULT_ENTRY {
+        want.extend(['p', 'o'].map(|c| format!("nb-callbacks: ({c}) ok")));
+        want.extend(['x', 'a', 'd'].map(|c| format!("nb-callbacks: ({c}) FAIL loaded ")));
+        want.push("nb-callbacks: (k) FAIL own marker 1, expected 0".to_owned());
+    }
+    for w in want {
+        ensure!(
+            text.lines().any(|l| l.starts_with(&w)),
+            "no line `{w}`, log {}",
+            log.display()
+        );
+    }
+    Ok(())
 }
 
 /// What one namespace run's log must hold beyond the harness verdict: the requested route, and in the baseline the controls passing and each denial row failing for its own reason.
@@ -534,7 +776,7 @@ fn skip_relative(so: &Path, out: &Path) -> Result<()> {
 /// Harness-level break of `qemu_staged`: the stage leaves the boot executable out.
 const NO_BOOT_EXE: &str = "no_boot_exe";
 /// Breaks that change the run's files, not the product build: never enabled as a `break-<name>` feature.
-const HARNESS_BREAKS: [&str; 3] = [SKIP_RELOC, NO_BOOT_EXE, DEFAULT_NAMESPACE];
+const HARNESS_BREAKS: [&str; 4] = [SKIP_RELOC, NO_BOOT_EXE, DEFAULT_NAMESPACE, DEFAULT_ENTRY];
 /// The Q6-5 staged boot (module doc).
 const STAGED: Harness = Harness {
     test: "qemu_staged",

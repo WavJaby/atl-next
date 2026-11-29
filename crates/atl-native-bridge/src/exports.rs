@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! The C ABI of `libatl_native_bridge.so`: `NativeBridgeItf` and the functions behind its entries.
 //! The entry shells are generated from native_bridge.h (build.rs, atl-bridgegen `Table`): each has the header's exact signature and calls the function of the same name below inside `catch_unwind`. The functions below turn raw pointers into safe types at their first line (thin-shell pattern, AGENTS.md); their signatures are checked by the compiler at the shells' calls.
-//! `isSupported` classifies, `loadLibrary` / `unloadLibrary` go to the process's guest (loader.rs); the namespace API (v3+) is unused by our libnativeloader (`ART_TARGET_LINUX`: path-only calls, bridge-1 plan section 2) and answers failure.
+//! `isSupported` classifies, `loadLibrary` / `unloadLibrary` go to the process's guest (loader.rs); the namespace API (v3+) forwards to the guest linker's `__loader_android_*` entries (linker-namespaces LN5): the handles are guest pointers, the errors the guest's text.
 //! Names are the header's field names, hence the lint allowance.
 #![allow(non_snake_case)]
 
@@ -56,6 +56,15 @@ fn refused(msg: &str) {
 )]
 fn load_failed(path: &Path, why: &str) {
     eprintln!("atl-native-bridge: load {} failed: {why}", path.display());
+}
+
+/// A failed namespace entry (create, link, exported lookup), said on stderr with its context; the text itself goes to `getError`.
+#[allow(
+    clippy::print_stderr,
+    reason = "the bridge has no logger; the launcher's stderr is the app process's log"
+)]
+fn entry_failed(entry: &str, why: &str) {
+    eprintln!("atl-native-bridge: {entry} failed: {why}");
 }
 
 /// The ELF machine of the process engine's libraries, read once.
@@ -239,48 +248,177 @@ pub unsafe fn getError() -> *const c_char {
     LAST_ERROR.with(|e| e.borrow().as_ptr())
 }
 
-pub unsafe fn isPathSupported(_library_path: *const c_char) -> bool {
-    false
+/// The ABI directory name of guest ISA `isa` (AOSP `Build.SUPPORTED_ABIS`; the rows of atl-property-service abilist.rs).
+fn abi_of(isa: &str) -> Option<&'static str> {
+    match isa {
+        "x86_64" => Some("x86_64"),
+        "arm64" => Some("arm64-v8a"),
+        "arm" => Some("armeabi-v7a"),
+        _ => None,
+    }
+}
+
+/// Whether one `:`-separated entry of a library path names the guest's own ABI dir: a `lib/<isa>` component pair, or a zip entry `!/lib/<abi>`. Whole components only (Berberis's `strstr` would match `/lib/arm` in `/lib/arm64`).
+fn names_own_dir(entry: &str, isa: &str, abi: &str) -> bool {
+    let dir = entry
+        .split('/')
+        .collect::<Vec<_>>()
+        .windows(2)
+        .any(|w| w == ["lib", isa]);
+    let zip = entry.split("!/").skip(1).any(|tail| {
+        tail.strip_prefix("lib/")
+            .is_some_and(|rest| rest.split('/').next() == Some(abi))
+    });
+    dir || zip
+}
+
+/// libnativeloader asks before it creates a namespace (`NativeBridgeIsPathSupported` on the app's search paths): true when an entry names the selected engine's own ABI dir. Never starts the guest.
+///
+/// # Safety
+/// `library_path` is NULL or NUL-terminated (native_bridge.h).
+pub unsafe fn isPathSupported(library_path: *const c_char) -> bool {
+    // SAFETY: the header's contract for `library_path`.
+    let Some(paths) = (unsafe { str_arg(library_path) }).and_then(|p| p.to_str().ok()) else {
+        return false;
+    };
+    let isa = engine::active().guest_isa();
+    let Some(abi) = abi_of(isa) else {
+        return false;
+    };
+    paths.split(':').any(|e| names_own_dir(e, isa, abi))
 }
 
 pub unsafe fn unused_initAnonymousNamespace(_a: *const c_char, _b: *const c_char) -> bool {
     false
 }
 
+/// libnativeloader's `Create` (`native_loader_namespace.cpp`): the guest linker's namespace as a handle; NULL with the guest's text on refusal. A NULL parent is the guest's default namespace.
+///
+/// # Safety
+/// Each string is NULL or NUL-terminated; `parent_ns` is a handle of this bridge or NULL (native_bridge.h).
 pub unsafe fn createNamespace(
-    _name: *const c_char,
-    _ld_library_path: *const c_char,
-    _default_library_path: *const c_char,
-    _type: u64,
-    _permitted_when_isolated_path: *const c_char,
-    _parent_ns: *mut native_bridge_namespace_t,
+    name: *const c_char,
+    ld_library_path: *const c_char,
+    default_library_path: *const c_char,
+    ty: u64,
+    permitted_when_isolated_path: *const c_char,
+    parent_ns: *mut native_bridge_namespace_t,
 ) -> *mut native_bridge_namespace_t {
-    std::ptr::null_mut()
+    // SAFETY: the header's contract for each string.
+    let (name, ld, default, permitted) = unsafe {
+        (
+            str_arg(name),
+            str_arg(ld_library_path),
+            str_arg(default_library_path),
+            str_arg(permitted_when_isolated_path),
+        )
+    };
+    let Some(name) = name else {
+        fail("createNamespace: null name".into());
+        return std::ptr::null_mut();
+    };
+    let parent = (!parent_ns.is_null()).then_some(parent_ns as usize);
+    match loader::create_namespace(name, ld, default, ty, permitted, parent, &Config::installed) {
+        Ok(ns) => ns as *mut native_bridge_namespace_t,
+        Err(e) => {
+            entry_failed("createNamespace", &e);
+            fail(e);
+            std::ptr::null_mut()
+        }
+    }
 }
 
+/// libnativeloader's `Link`: the guest links `from` to `to` (NULL: the default namespace) for the listed sonames.
+///
+/// # Safety
+/// `from` and `to` are handles of this bridge (`to` may be NULL); `shared_libs_sonames` is NULL or NUL-terminated (native_bridge.h).
 pub unsafe fn linkNamespaces(
-    _from: *mut native_bridge_namespace_t,
-    _to: *mut native_bridge_namespace_t,
-    _shared_libs_sonames: *const c_char,
+    from: *mut native_bridge_namespace_t,
+    to: *mut native_bridge_namespace_t,
+    shared_libs_sonames: *const c_char,
 ) -> bool {
-    false
+    // SAFETY: the header's contract for `shared_libs_sonames`.
+    let sonames = unsafe { str_arg(shared_libs_sonames) };
+    if from.is_null() {
+        fail("linkNamespaces: null namespace".into());
+        return false;
+    }
+    let to = (!to.is_null()).then_some(to as usize);
+    match loader::link_namespaces(from as usize, to, sonames, &Config::installed) {
+        Ok(()) => true,
+        Err(e) => {
+            entry_failed("linkNamespaces", &e);
+            fail(e);
+            false
+        }
+    }
 }
 
+/// libnativeloader's `Load` (`NativeBridgeLoadLibraryExt(lib, RTLD_NOW, ns)`): the guest's namespace load; NULL `ns` is the default namespace. The guest's `RTLD_NOW` applies, whatever flag ART passes.
+///
+/// # Safety
+/// As `loadLibrary`; `ns` is a handle of this bridge or NULL.
 pub unsafe fn loadLibraryExt(
     libpath: *const c_char,
-    flag: i32,
-    _ns: *mut native_bridge_namespace_t,
+    _flag: i32,
+    ns: *mut native_bridge_namespace_t,
 ) -> *mut c_void {
-    // SAFETY: same contract as `loadLibrary`.
-    unsafe { loadLibrary(libpath, flag) }
+    // SAFETY: the header's contract for `libpath`.
+    let Some(path) = (unsafe { str_arg(libpath) }) else {
+        fail("loadLibraryExt: null path".into());
+        return std::ptr::null_mut();
+    };
+    let path = Path::new(OsStr::from_bytes(path.to_bytes()));
+    // an `<apk>!/<entry>` the guest linker would refuse: refused here by name, as `loadLibrary` does
+    if let Err(e) = path.to_str().map_or(Ok(()), |p| {
+        apk::check_mappable(p, engine::image::page() as u64)
+    }) {
+        load_failed(path, &e);
+        fail(e);
+        return std::ptr::null_mut();
+    }
+    let ns = (!ns.is_null()).then_some(ns as usize);
+    match loader::load_in(path, ns, &Config::installed) {
+        Ok(h) => h as *mut c_void,
+        Err(e) => {
+            load_failed(path, &e);
+            fail(e);
+            std::ptr::null_mut()
+        }
+    }
 }
 
+/// `getVendorNamespace` is the exported `sphal` (libnativebridge answers it through `getExportedNamespace` below v5).
+///
+/// # Safety
+/// No arguments (native_bridge.h).
 pub unsafe fn getVendorNamespace() -> *mut native_bridge_namespace_t {
-    std::ptr::null_mut()
+    // SAFETY: a NUL-terminated literal.
+    unsafe { getExportedNamespace(c"sphal".as_ptr()) }
 }
 
-pub unsafe fn getExportedNamespace(_name: *const c_char) -> *mut native_bridge_namespace_t {
-    std::ptr::null_mut()
+/// The guest's exported namespace `name` (`system`, `default`, `sphal`): its handle, or NULL. NULL with an empty text when the guest exports none.
+///
+/// # Safety
+/// `name` is NULL or NUL-terminated (native_bridge.h).
+pub unsafe fn getExportedNamespace(name: *const c_char) -> *mut native_bridge_namespace_t {
+    // SAFETY: the header's contract for `name`.
+    let Some(name) = (unsafe { str_arg(name) }) else {
+        fail("getExportedNamespace: null name".into());
+        return std::ptr::null_mut();
+    };
+    match loader::exported_namespace(name, &Config::installed) {
+        Ok(0) => {
+            fail(String::new());
+            std::ptr::null_mut()
+        }
+        Ok(ns) => ns as *mut native_bridge_namespace_t,
+        Err(e) => {
+            entry_failed("getExportedNamespace", &e);
+            fail(e);
+            std::ptr::null_mut()
+        }
+    }
 }
 
 pub unsafe fn preZygoteFork() {}
@@ -361,5 +499,26 @@ mod tests {
             assert!(!itf.isSupported.unwrap()(c"/proc/self/exe".as_ptr()));
             assert!(!itf.isSupported.unwrap()(std::ptr::null()));
         }
+    }
+
+    #[test]
+    fn library_path_names_the_own_abi_dir() {
+        // literal AOSP layouts: the own dir (both forms) is true; the sibling width and "" are false
+        assert!(names_own_dir("/data/app/x/lib/x86_64", "x86_64", "x86_64"));
+        assert!(names_own_dir("/data/app/x/lib/arm64", "arm64", "arm64-v8a"));
+        assert!(names_own_dir(
+            "/data/app/x/base.apk!/lib/arm64-v8a",
+            "arm64",
+            "arm64-v8a"
+        ));
+        assert!(!names_own_dir("/data/app/x/lib/arm", "arm64", "arm64-v8a"));
+        assert!(!names_own_dir(
+            "/data/app/x/lib/arm64",
+            "arm",
+            "armeabi-v7a"
+        ));
+        assert!(!names_own_dir("", "x86_64", "x86_64"));
+        assert_eq!(abi_of("arm64"), Some("arm64-v8a"));
+        assert_eq!(abi_of("riscv64"), None);
     }
 }

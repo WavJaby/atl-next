@@ -22,6 +22,8 @@ use atl_native_bridge::engine::dlfcn::Dlfcn;
 use atl_native_bridge::engine::{self, Active, Config, Guest, ILP32_REFUSED, qemu, vdso};
 use object::{Object, ObjectSymbol};
 
+mod common;
+
 #[path = "qemu_dlopen/namespace.rs"]
 mod namespace;
 

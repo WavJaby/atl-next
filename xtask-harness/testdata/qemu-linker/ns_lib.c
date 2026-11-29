@@ -41,6 +41,12 @@ __attribute__((constructor)) static void needs_ctor(void) {
 int ns_needs_value(void) {
     return ns_private_value() + 2;
 }
+#elif defined(NS_NEEDS_CUTILS)
+/* LN5 (--callbacks): DT_NEEDED is the app's own library and the platform's libcutils.so, linked against a link-only stub (not shipped). Uses nothing from libcutils, so the real guest libcutils satisfies its relocations in the baseline. */
+void ns_own_mark(void);
+__attribute__((constructor)) static void needs_ctor(void) {
+    ns_own_mark();
+}
 #else
 #error "no NS_<ROLE> given"
 #endif

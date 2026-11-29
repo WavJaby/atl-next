@@ -80,13 +80,18 @@ pub fn nb_env() -> Option<Nb> {
     })
 }
 
-/// The bionic provider every ART process has loaded (`libatl_bionic`): the engine binds the guest's property and abort-message stubs to it by name (engine/vdso.rs `PROVIDER`). xtask builds it next to the native-bridge output: `<out>/nb/<arch>` -> `<out>/crates/atl-bionic/lib`.
-fn load_provider(nb: &Path) -> Result<(), String> {
+/// The bionic provider every ART process has loaded (`libatl_bionic`): the engine binds the guest's property and abort-message stubs to it by name (engine/vdso.rs `PROVIDER`). xtask builds it next to the native-bridge output: `<out>/nb/<arch>` -> `<out>/crates/atl-bionic/lib`. The handle: the host symbols the probes call (`android_set_application_target_sdk_version`) are dlsym'd on it.
+pub fn load_provider(nb: &Path) -> Result<*mut std::ffi::c_void, String> {
     let lib = nb
         .ancestors()
         .nth(2)
         .ok_or("ATL_NB is not <out>/nb/<arch>")?
         .join("crates/atl-bionic/lib/libatl_bionic.so.0.0.0");
+    load_provider_at(&lib)
+}
+
+/// The provider at `lib` (`libatl_bionic.so.0.0.0` of the host build), RTLD_GLOBAL; the handle. A foreign ISA's graph dir holds no provider: the host build's does.
+pub fn load_provider_at(lib: &Path) -> Result<*mut std::ffi::c_void, String> {
     let path =
         std::ffi::CString::new(lib.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
     // SAFETY: dlopen of a NUL-terminated path; its constructors are the provider's own.
@@ -94,7 +99,24 @@ fn load_provider(nb: &Path) -> Result<(), String> {
     if h.is_null() {
         return Err(format!("dlopen {}: failed", lib.display()));
     }
-    Ok(())
+    Ok(h)
+}
+
+/// The pinned bionic linker's text for a bare name it cannot find (linker.cpp `load_library`).
+pub fn not_found(name: &str) -> String {
+    format!("dlopen failed: library \"{name}\" not found")
+}
+
+/// The pinned text for a library the namespace may not see (linker.cpp `find_library`): `requester` is the realpath of the library or executable that asked.
+pub fn not_accessible(name: &str, requester: &str, ns: &str) -> String {
+    format!(
+        "dlopen failed: library \"{name}\" needed or dlopened by \"{requester}\" is not accessible for the namespace \"{ns}\""
+    )
+}
+
+/// The pinned text for a DT_NEEDED entry the namespace cannot find (linker.cpp `load_library`, `needed by`): `requester` is the realpath of the needing library.
+pub fn not_found_needed_by(name: &str, requester: &str, ns: &str) -> String {
+    format!("dlopen failed: library \"{name}\" not found: needed by {requester} in namespace {ns}")
 }
 
 /// Loads the provider and starts the guest (linker init through the crossing); the test lib dir, if any, joins the guest search path.
@@ -165,6 +187,10 @@ impl Verdict {
     }
 
     /// Records a stage's result; None is a skipped stage (the stage reported its own skip).
+    #[allow(
+        clippy::print_stderr,
+        reason = "a harness-less gate: a failed stage is printed as it ends"
+    )]
     pub fn stage(&mut self, result: Option<Result<(), String>>) {
         if let Some(Err(e)) = result {
             eprintln!("{}: FAILED: {e}", self.gate);

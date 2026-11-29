@@ -127,6 +127,11 @@ harness = false
 name = "qemu_dlopen"
 harness = false
 
+# LN5 gate: libnativeloader's namespace callbacks through the cdylib's NativeBridgeItf, the guest closure staged at its installed paths (xtask `test qemu-linker --callbacks`); env set by xtask
+[[test]]
+name = "nb_callbacks"
+harness = false
+
 # guest-main gate (phase4-32bit P4b): a guest main creates and joins a thread and returns; the guest's exit reaches the host's through NBS native_bridge_exit; selects the QEMU engine, needs the engine `.so` (ATL_ENGINE_SO)
 [[test]]
 name = "qemu_main"
