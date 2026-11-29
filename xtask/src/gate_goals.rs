@@ -167,6 +167,8 @@ pub fn runtime() -> Goals {
         "android.hardware.health-V4-rust",
         // the compiled policy's context files and service access table: every run places them in /system/etc/selinux (atld picks each spawn's context from plat_seapp_contexts)
         crate::native::SEPOLICY_GOAL,
+        // the flag storage every run places in /metadata/aconfig (atld_run `aconfig_storage_rows`)
+        crate::native::ACONFIG_STORAGE_GOAL,
     ])
     .with(Goals::host(&EXTRACTOR_PLUGINS))
     .with(Goals::host(&FRAMEWORK_JNI))

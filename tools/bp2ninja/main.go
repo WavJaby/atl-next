@@ -471,6 +471,10 @@ func run(tree, out string, cfg Config, tools Tools, js javaSetup, omit map[strin
 			g.sepolicy = true
 			continue
 		}
+		if goal == aconfigStorageGoal {
+			g.aconfigStorage()
+			continue
+		}
 		if goal == bootJniGoal {
 			libs, err := g.bootJniLibs()
 			if err != nil {

@@ -11,6 +11,10 @@ pub const VENDOR: &str = "/vendor";
 pub const PRODUCT: &str = "/product";
 /// The system_ext partition (`Environment.getSystemExtDirectory()`), bound read-only, laid out as [`PRODUCT`].
 pub const SYSTEM_EXT: &str = "/system_ext";
+/// The metadata partition, bound read-only: of its files ATL has [`ACONFIG_STORAGE`].
+pub const METADATA: &str = "/metadata";
+/// The aconfig storage the platform's flag reader maps (ConfigInfrastructure AconfigPackage.java MAP_PATH, BOOT_PATH): `maps/` and `boot/` files per container.
+pub const ACONFIG_STORAGE: &str = "/metadata/aconfig";
 /// The platform's native libraries for the process's pointer width (bionic linker's `/system/lib64` in LP64, `/system/lib` in ILP32): libEGL's Loader.cpp `SYSTEM_LIB_PATH`.
 pub const SYSTEM_LIB: &str = if cfg!(target_pointer_width = "64") {
     "/system/lib64"
@@ -128,6 +132,7 @@ pub const ROOTS: &[&str] = &[
     "/vendor",
     "/odm",
     "/product",
+    "/metadata",
     "/apex",
     "/data",
     "/dev/__properties__",

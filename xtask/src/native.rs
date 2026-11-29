@@ -132,6 +132,8 @@ impl Args {
     }
 }
 
+/// The converter goal that writes the shipped containers' aconfig storage, `<out>/gen/aconfig-storage` laid out as /metadata/aconfig (tools/bp2ninja aconfig.go).
+pub const ACONFIG_STORAGE_GOAL: &str = "atl-aconfig-storage";
 /// A tool flag's value, else the binary of its deps.toml row.
 /// The converter goal that compiles the pinned SELinux policy and derives the service access table (tools/bp2ninja sepolicy.go).
 pub const SEPOLICY_GOAL: &str = "atl-sepolicy";

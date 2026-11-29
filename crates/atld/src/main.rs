@@ -35,9 +35,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use atl_android_paths::valid_package_name;
 use atl_android_paths::{
-    DATA, DATA_APP, DATA_USER, DATA_USER_DE, KEYSTORE_DB, PROC_CPUINFO, PRODUCT, PROPERTY_AREA,
-    PROPERTY_AREA_ENV, SDCARD, SHARED_STORAGE, SYSTEM, SYSTEM_EXT, SYSTEM_FONTS, SYSTEM_FRAMEWORK,
-    VENDOR,
+    DATA, DATA_APP, DATA_USER, DATA_USER_DE, KEYSTORE_DB, METADATA, PROC_CPUINFO, PRODUCT,
+    PROPERTY_AREA, PROPERTY_AREA_ENV, SDCARD, SHARED_STORAGE, SYSTEM, SYSTEM_EXT, SYSTEM_FONTS,
+    SYSTEM_FRAMEWORK, VENDOR,
 };
 use atl_broker::control::{self, Request, Response, StagedName, StartRequest};
 use atl_broker::installer_end::{self, InstallerEnd};
@@ -159,8 +159,8 @@ struct Args {
     /// AOSP's font data dir (frameworks/base/data/fonts): its alias.json and fallback_order.json, read as-is; the fonts themselves are the desktop's.
     #[arg(long)]
     font_data: PathBuf,
-    /// A file of /system, /vendor, /product or /system_ext besides the framework's (repeat): `<host path>=<absolute Android path>`, linked there (the GL driver: /vendor/lib64/egl/<name>; a
-    /// preinstalled package: /product/app/<Name>/<Name>.apk, scanned at start).
+    /// A file of /system, /vendor, /product, /system_ext or /metadata besides the framework's (repeat): `<host path>=<absolute Android path>`, linked there (the GL driver:
+    /// /vendor/lib64/egl/<name>; a preinstalled package: /product/app/<Name>/<Name>.apk, scanned at start).
     #[arg(long = "file", value_parser = partition_file)]
     files: Vec<(PathBuf, PathBuf)>,
     /// A shared library packages may `<uses-library>` (repeat): `<name>=<host jar>[,<dependency name>...]`, linked as /system/framework/<file name> and registered with the package manager
@@ -621,6 +621,10 @@ impl Root {
     fn vendor(&self) -> PathBuf {
         self.root.join("vendor")
     }
+    /// Every partition of [`FILE_PARTITIONS`], each at `/<name>`: host dir and Android path.
+    fn partitions(&self) -> [(PathBuf, &'static str); FILE_PARTITIONS.len()] {
+        FILE_PARTITIONS.map(|at| (self.root.join(at.trim_start_matches('/')), at))
+    }
     /// The partitions holding preinstalled packages beside /system (atl-services-types `system_packages`), each at `/<name>`: host dir and Android path.
     fn package_partitions(&self) -> [(PathBuf, &'static str); 2] {
         [
@@ -814,7 +818,7 @@ fn system_layout(a: &Args, r: &Root) -> Result<Vec<String>> {
     let framework = r.system().join("framework");
     std::fs::create_dir_all(&framework)?;
     // every partition exists, empty or not: each is bound into the sandboxes
-    for (host, _) in r.package_partitions() {
+    for (host, _) in r.partitions() {
         std::fs::create_dir_all(host)?;
     }
     std::fs::copy(&a.build_prop, r.system().join("build.prop"))?;
@@ -923,8 +927,8 @@ fn host_features_layout(r: &Root, features: &[(&str, i32)]) -> Result<()> {
     Ok(())
 }
 
-/// Partitions `--file` may place files in: the root's `system`, `vendor`, `product`, `system_ext` (Root::system, Root::vendor, Root::package_partitions).
-const FILE_PARTITIONS: &[&str] = &["system", "vendor", "product", "system_ext"];
+/// The root's partitions, /system first: `--file` may place files in them; each exists in every root, empty or not, and is bound read-only into every app sandbox (Root::partitions).
+const FILE_PARTITIONS: [&str; 5] = [SYSTEM, VENDOR, PRODUCT, SYSTEM_EXT, METADATA];
 
 /// `--app-env`'s `KEY=VALUE`; the key non-empty.
 fn app_env_var(s: &str) -> Result<(OsString, OsString), String> {
@@ -946,10 +950,11 @@ fn partition_file(s: &str) -> Result<(PathBuf, PathBuf), String> {
         && rel
             .components()
             .all(|c| matches!(c, std::path::Component::Normal(_)))
-        && rel
-            .components()
-            .next()
-            .is_some_and(|p| FILE_PARTITIONS.iter().any(|f| p.as_os_str() == *f));
+        && rel.components().next().is_some_and(|p| {
+            FILE_PARTITIONS
+                .iter()
+                .any(|f| p.as_os_str() == f.trim_start_matches('/'))
+        });
     if !below {
         return Err(format!(
             "{at}: not a file path below a partition ({})",
@@ -1862,20 +1867,19 @@ impl Host {
                 at: Path::new(SYSTEM_FONTS).join(k.to_string()),
                 writable: false,
             }))
-            .chain([
-                // as on Android, apps read /vendor: libEGL loads the GL driver from /vendor/lib64/egl into the app
-                Mount {
-                    host: self.root.vendor(),
-                    at: VENDOR.into(),
-                    writable: false,
-                },
-            ])
-            // the preinstalled packages' partitions: a system app's code is readable by every app (WebView's CONTEXT_INCLUDE_CODE loads the provider's dex), as on a device
-            .chain(self.root.package_partitions().map(|(host, at)| Mount {
-                host,
-                at: at.into(),
-                writable: false,
-            }))
+            // the other partitions, as on Android: libEGL loads the GL driver from /vendor into the app, a system app's code in /product is readable by every app (WebView's
+            // CONTEXT_INCLUDE_CODE loads the provider's dex), the platform's flag reader maps /metadata/aconfig
+            .chain(
+                self.root
+                    .partitions()
+                    .into_iter()
+                    .filter(|(_, at)| *at != SYSTEM)
+                    .map(|(host, at)| Mount {
+                        host,
+                        at: at.into(),
+                        writable: false,
+                    }),
+            )
             // the runtime's shared host paths; the package's own directories come with start_app (package_mounts)
             .chain(self.shared_ro.iter().cloned())
             .chain(self.desktop_ro.iter().cloned())
@@ -3891,6 +3895,26 @@ mod tests {
         assert!(staged_engines(&abis, &[other]).is_empty());
         let twice = ["arm64-v8a=arm64", "arm64-v8a-hwasan=arm64"].map(String::from);
         assert_eq!(staged_engines(&twice, &[engine("arm64")]), ["arm64"]);
+    }
+
+    /// `--file` places files below the root's partitions, /metadata (a device's partition for the flag storage, AconfigPackage.java MAP_PATH) among them, and nowhere else; a partition itself is no file.
+    #[test]
+    fn file_places_below_the_partitions_only() {
+        let at = format!("{}/maps/c.package.map", atl_android_paths::ACONFIG_STORAGE);
+        assert_eq!(
+            partition_file(&format!("/out/x={at}")).expect("a /metadata --file"),
+            (
+                PathBuf::from("/out/x"),
+                PathBuf::from("metadata/aconfig/maps/c.package.map")
+            )
+        );
+        let escape = format!("{METADATA}/../{}", "etc/x");
+        for outside in [METADATA, "/etc/x", &format!("{DATA}/x"), &escape] {
+            assert!(
+                partition_file(&format!("/out/x={outside}")).is_err(),
+                "{outside}"
+            );
+        }
     }
 
     /// A probed ISA's app process gets its cached file read-only at /proc/cpuinfo; the host ISA and a process of no package get none.

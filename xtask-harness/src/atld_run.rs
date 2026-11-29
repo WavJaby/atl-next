@@ -245,6 +245,35 @@ pub(crate) fn sepolicy_rows(out: &Path) -> Result<Vec<(PathBuf, String)>> {
     Ok(rows)
 }
 
+/// The aconfig storage (converter goal atl-aconfig-storage, `<out>/gen/aconfig-storage`, laid out as /metadata/aconfig) where the platform's flag reader maps it: `maps/` and `boot/`, file by file.
+/// Every [`Runtime`] places them.
+fn aconfig_storage_rows(out: &Path) -> Result<Vec<(PathBuf, String)>> {
+    let gen_dir = out.join("gen/aconfig-storage");
+    let mut rows = Vec::new();
+    for dir in ["maps", "boot"] {
+        let built = gen_dir.join(dir);
+        let mut files = std::fs::read_dir(&built)
+            .with_context(|| {
+                format!(
+                    "missing input {} (xtask native builds goal atl-aconfig-storage)",
+                    built.display()
+                )
+            })?
+            .map(|e| Ok(e?.file_name()))
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(!files.is_empty(), "no storage file in {}", built.display());
+        files.sort();
+        for file in files {
+            let name = file.to_str().context("storage file name is not UTF-8")?;
+            rows.push((
+                built.join(name),
+                format!("{}/{dir}/{name}", atl_android_paths::ACONFIG_STORAGE),
+            ));
+        }
+    }
+    Ok(rows)
+}
+
 /// The converter's AOSP SettingsProvider at its Soong install path, as a device's /system always has it: the system scan finds it (priv-app: privileged) and the `settings` authority is served by its
 /// own process, started at the first getContentProvider. Every [`Runtime`] places it (PhoneWindow's constructor reads Settings.Global, so any Activity needs it); not in [`platform_rows`], whose
 /// native-load layout reads no APK.
@@ -948,6 +977,7 @@ impl Runtime {
         platform_files.push(settings_provider_row(&out)?);
         platform_files.push(webview_provider_row(&out)?);
         platform_files.extend(sepolicy_rows(&out)?);
+        platform_files.extend(aconfig_storage_rows(&out)?);
         for (file, _) in tree::KEYBOARD_FILES {
             let path = keychars.join(file);
             ensure!(path.is_file(), "missing input {}", path.display());

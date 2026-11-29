@@ -44,9 +44,14 @@ type aconfigDecl struct {
 	text string
 }
 
-// aconfigStorageContainers: the containers whose storage files ATL stages (plan bp-oi-2); every other container gets none.
-// Paths are the pinned AOSP storage reader's (ConfigInfrastructure framework/java/android/os/flagging/AconfigPackage.java:
-// MAP_PATH /metadata/aconfig/maps/, BOOT_PATH /metadata/aconfig/boot/). Below <gen>/storage/ they mirror that tree, so staging copies it.
+const (
+	aconfigStorageGoal = "atl-aconfig-storage"
+	// aconfigStorageGen: the goal's tree below <out>, laid out as a device's /metadata/aconfig, so staging places it file by file.
+	aconfigStorageGen = "gen/aconfig-storage"
+)
+
+// aconfigStorageContainers: the containers whose storage files ATL ships; every other container gets none.
+// Paths are the pinned AOSP storage reader's (ConfigInfrastructure framework/java/android/os/flagging/AconfigPackage.java: MAP_PATH /metadata/aconfig/maps/, BOOT_PATH /metadata/aconfig/boot/).
 var aconfigStorageContainers = []string{"com.android.configinfrastructure"}
 
 // aconfigStorageFiles: create-storage's --file type and the storage tree path (%s = container) of each file the reader opens.
@@ -75,7 +80,7 @@ rule aconfig_text
   restat = 1
   description = aconfig text $out
 rule aconfig_storage
-  command = $aconfig create-storage --container $container --file $file --cache $in --out $out.tmp && (if cmp -s $out.tmp $out; then rm $out.tmp; else mv $out.tmp $out; fi)
+  command = $aconfig create-storage --container $container --file $file --version $version $caches --out $out.tmp &&(if cmp -s $out.tmp $out; then rm $out.tmp; else mv $out.tmp $out; fi)
   restat = 1
   description = aconfig storage $out
 `
@@ -212,16 +217,52 @@ func (g *Graph) aconfigDeclarations(ref, from string) *aconfigDecl {
 	for _, v := range vars {
 		fmt.Fprintf(&a.b, "  %s = %s\n", v[0], v[1])
 	}
-	// storage files from the same cache and release values as the codegen above (aconfig create-storage)
-	if c := p.str("container"); slices.Contains(aconfigStorageContainers, c) {
-		for _, f := range aconfigStorageFiles {
-			out := filepath.Join(g.out, "aconfig", m.Name, "storage", fmt.Sprintf(f.rel, c))
-			fmt.Fprintf(&a.b, "build %s: aconfig_storage %s | %s\n  container = %s\n  file = %s\n", esc(out), esc(cache), esc(a.tool), c, f.typ)
-		}
-	}
 	d := &aconfigDecl{pkg: pkg, cache: cache, exportable: p.boolean("exportable", false)}
 	a.decls[m.Name] = d
 	return d
+}
+
+// aconfigStorage is goal atl-aconfig-storage: per shipped container, create-storage over the caches of all its declarations (one set, as apex/builder.go buildAconfigFiles builds an APEX's),
+// from the release values the codegen reads; file version as there (2 with RELEASE_FINGERPRINT_ACONFIG_PACKAGES, else 1).
+func (g *Graph) aconfigStorage() {
+	for _, c := range aconfigStorageContainers {
+		var names []string
+		for _, list := range g.mods[Device] {
+			for _, m := range list {
+				if m.Type == "aconfig_declarations" && g.resolveDefaults(m, Device, map[string]bool{}).str("container") == c {
+					names = append(names, m.Name)
+				}
+			}
+		}
+		if len(names) == 0 {
+			g.problem("goal %s: no aconfig_declarations of container %s", aconfigStorageGoal, c)
+			continue
+		}
+		slices.Sort(names)
+		var caches []string
+		for _, name := range names {
+			if d := g.aconfigDeclarations(name, aconfigStorageGoal); d != nil {
+				caches = append(caches, d.cache)
+			}
+		}
+		// a partial set would be a map missing packages
+		if len(caches) != len(names) {
+			continue
+		}
+		a := g.acfg
+		version := "1"
+		if g.release.Bool("RELEASE_FINGERPRINT_ACONFIG_PACKAGES") {
+			version = "2"
+		}
+		var args []string
+		for _, cache := range caches {
+			args = append(args, "--cache", esc(cache))
+		}
+		for _, f := range aconfigStorageFiles {
+			out := filepath.Join(g.out, aconfigStorageGen, fmt.Sprintf(f.rel, c))
+			fmt.Fprintf(&a.b, "build %s: aconfig_storage %s | %s\n  container = %s\n  file = %s\n  version = %s\n  caches = %s\ndefault %s\n", esc(out), join(caches), esc(a.tool), c, f.typ, version, strings.Join(args, " "), esc(out))
+		}
+	}
 }
 
 // aconfigMode: the module's codegen mode (default production); ok=false with a problem for one Soong rejects.
