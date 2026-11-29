@@ -63,8 +63,8 @@ const DELAYED_LINE: &str = "onDestroy delayed ms=";
 const DRAW_AFTER_START_WAIT: Duration = Duration::from_secs(20);
 /// How long the close waits for the services' line: one GTK dispatch plus one binder transaction; generous for a loaded host.
 const CLOSE_WAIT: Duration = Duration::from_secs(10);
-/// How long a probe polls for two captures that agree. One attempt is a spawn, a GET_COMPOSER and a readback of the frame the window shows. It ends inside the gtk and hwui windows
-/// (GTK_WINDOW_MS after the marker), so a window that never settles is reported as the picture's own failure, not as a cut-off control socket.
+/// How long a probe polls for two captures that agree. One attempt is a spawn, a GET_COMPOSER and a readback of the frame the window shows. A window that never settles is the picture's own failure after this long;
+/// the stage's watch waits for the probe (window.rs `watch_end`), so no teardown cuts it off.
 const CAPTURE_WAIT: Duration = Duration::from_secs(6);
 /// The pause between two attempts.
 const ATTEMPT_GAP: Duration = Duration::from_millis(250);

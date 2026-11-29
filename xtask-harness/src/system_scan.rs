@@ -12,7 +12,7 @@
 //! - data (an install session, FLAG_SYSTEM off): the boot pass starts nothing; a launch starts it, it ends, and no restart follows.
 
 use std::path::{Path, PathBuf};
-use std::process::{Child, ExitCode};
+use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -91,24 +91,6 @@ fn launch_free(work: &Path, name: &str, packages: Vec<Package>) -> Run {
         shell: None,
         log_tags: "*:i".into(),
     }
-}
-
-/// atld's `control:` line (main.rs, logged once the control socket is bound). atld binds it after its own poll sees the services' ready line, and the boot marker follows that
-/// line in the services: a control call right after the marker can find no socket (ENOENT), so every arm waits for this line before any control call.
-const CONTROL_UP: &str = "atld: control: ";
-
-/// Waits for [`CONTROL_UP`] in atld's log; false when it does not come within LIMIT.
-fn control_up(atld_log: &Path, atld: &mut Child) -> bool {
-    let up = |t: &str| t.contains(CONTROL_UP);
-    let wait = Wait::log(
-        "system-scan-control",
-        format!("no {CONTROL_UP:?} line within {LIMIT:?}"),
-        LIMIT,
-        atld_log,
-        &up,
-    )
-    .every(LOOP_POLL);
-    until_child(&wait, atld).is_ok()
 }
 
 /// atld's host pids of PACKAGE's starts, in order (`started <process> (package <pkg>): uid <n>, host pid <pid>`).
@@ -253,6 +235,21 @@ fn persistent_system(root: &Path, args: &Args, work: &Path, apk: &Path) -> Resul
     let run = launch_free(work, "persistent-system", vec![]);
     let mut atld = rt.start_atld(&run)?;
     let (app, atld_log, services) = (run.log(PACKAGE), run.atld_log(), run.log("services"));
+    // control readiness has one meaning: the socket takes connections before any child of atld can print a line a harness waits on
+    let spoke = |t: &str| !t.is_empty();
+    let first_line = Wait::log(
+        "system-scan-services-first-line",
+        format!("no services line within {LIMIT:?}"),
+        LIMIT,
+        &services,
+        &spoke,
+    )
+    .every(crate::wait::POLL);
+    let accepts = until_child(&first_line, &mut atld).is_ok() && run.control_accepts();
+    println!(
+        "system-scan: control probe: accepts={accepts}, services ready={}",
+        atl_diag::logfiles::read(&services).contains("services: ready")
+    );
     let has_create = |t: &str| t.contains(APP_CREATE);
     let autostart = Wait::log(
         "system-scan-autostart",
@@ -268,6 +265,10 @@ fn persistent_system(root: &Path, args: &Args, work: &Path, apk: &Path) -> Resul
         && first.len() == 1
         && atl_diag::logfiles::read(&app).matches(APP_CREATE).count() == 1;
     let mut checks = vec![
+        (
+            "the control socket accepts at the services' first line",
+            accepts,
+        ),
         ("autostart: one start at boot, its onCreate once", single),
         (
             "no window or Task: no Activity was created",
@@ -297,16 +298,12 @@ fn persistent_system(root: &Path, args: &Args, work: &Path, apk: &Path) -> Resul
         restarted && atl_diag::logfiles::read(&services).contains(&format!("{RESTART} {PACKAGE}")),
     ));
     // the daemon's stop: atld's `stop`, then the log after its stop line must hold no start
-    let up = control_up(&atld_log, &mut atld);
     let _ = run.stop(&mut atld)?;
     let log = std::fs::read_to_string(&atld_log).unwrap_or_default();
     let after_stop = log
         .split_once("control: stop")
         .is_some_and(|(_, after)| started_pids(after).is_empty());
-    checks.push((
-        "daemon stop: no start after the stop",
-        booted && up && after_stop,
-    ));
+    checks.push(("daemon stop: no start after the stop", booted && after_stop));
     judge_arm("persistent-system", &checks, &run, &services)
 }
 
@@ -337,8 +334,7 @@ fn persistent_data(root: &Path, args: &Args, work: &Path, apk: &Path) -> Result<
         "no autostart: the boot pass starts no /data package",
         booted && !autostarted,
     )];
-    let up = booted && control_up(&atld_log, &mut atld);
-    let launch = up && run.control(&format!("start {PACKAGE}/.Main")).is_ok();
+    let launch = booted && run.control(&format!("start {PACKAGE}/.Main")).is_ok();
     let has_create = |t: &str| t.contains(APP_CREATE);
     let launched = Wait::log(
         "system-scan-launch",

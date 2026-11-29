@@ -583,6 +583,11 @@ impl Run {
         control_at(&self.root, command)
     }
 
+    /// Whether the control socket takes a connection now (nothing is sent: atld answers an empty command `error unknown command` into the closed end).
+    pub fn control_accepts(&self) -> bool {
+        UnixStream::connect(self.root.join(CONTROL_SOCKET)).is_ok()
+    }
+
     /// Ends the run the way it ends (maintainer decision 2026-11-06): `stop` on the control socket, then waits for atld. SIGKILL only when atld does not answer or exit within [`STOP_WAIT`]
     /// (its processes then stay: the caller's stop_apps ends the apps first).
     pub fn stop(&self, atld: &mut Child) -> Result<ExitStatus> {

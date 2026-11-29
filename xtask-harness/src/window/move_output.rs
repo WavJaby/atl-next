@@ -59,7 +59,7 @@ const SETTLED: &str = "settled";
 const MOVED_PROCESS: &str = "moved-process";
 /// The second process's name suffix (window AndroidManifest.xml): its log is the app's with this suffix.
 const MOVED_SUFFIX: &str = ":moved";
-/// From the relaunched instance's frames to the second process's display line: a cold process start (8-20 s under load, window.rs probe_ends_run), with slack.
+/// From the relaunched instance's frames to the second process's display line: a cold process start (8-20 s under load, 2026-11-21), with slack.
 const SECOND_PROCESS_WAIT: Duration = Duration::from_secs(60);
 /// Main.java's last frame callback line prefix (FRAME_CALLBACKS = 31): each instance's resume runs the whole series.
 const LAST_FRAME: &str = "AtlWindow: frame 31 ";

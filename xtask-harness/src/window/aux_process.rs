@@ -17,7 +17,7 @@ use crate::wayland_proxy::{Event as ProxyEvent, Proxy};
 
 /// The fixture's dir (window-aux: the window fixture's java, its own manifest).
 pub(crate) const FIXTURE: &str = "xtask-harness/testdata/window-aux";
-/// The stage's watch after the marker; the probe ends the run (window.rs probe_ends_run), so this only bounds the tail after it.
+/// The stage's watch after the marker; the watch holds while the probe runs (window.rs watch_end) and the probe outlasts this, so the run ends WINDOW_MS (window.rs) after it.
 pub(crate) const WINDOW_MS: u64 = 2_000;
 /// The fixture's lines in the order it logs them (AuxStart, AuxMain); the first before the marker, the rest after it.
 const SEQUENCE: [&str; 6] = [
@@ -36,7 +36,7 @@ const RELEASED: &str = "aux layer released";
 const KILL: &str = "aux kill sent";
 /// Layers the main compositor made before the kill: AuxStart's window's and AuxMain's, one each from the window service's `window_surface`.
 const MIN_LAYERS_BEFORE_KILL: u64 = 2;
-/// From the marker to the dialog's draw: AuxMain's 3 s kill delay, then a cold start of the new `:aux` process (8-20 s under load, window.rs probe_ends_run), with slack.
+/// From the marker to the dialog's draw: AuxMain's 3 s kill delay, then a cold start of the new `:aux` process (8-20 s under load, 2026-11-21), with slack.
 const DIALOG_WAIT: Duration = Duration::from_secs(60);
 /// After the dialog's draw: the composer logs its counters at most once per second (atl-composer host.rs COUNTERS_PERIOD_NS), so two periods hold a line that includes the dialog's layer.
 const COUNTERS_SETTLE: Duration = Duration::from_secs(2);

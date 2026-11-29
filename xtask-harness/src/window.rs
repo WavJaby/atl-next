@@ -401,19 +401,6 @@ impl Stage {
     }
 }
 
-/// The stages whose run ends when their probe is done, not at the watch's end: the ime probe kills the app and relaunches it, a cold start (8-20 s under load, 2026-11-21) the 12 s watch
-/// cut short, so the stop landed anywhere in the relaunch (its bind missing, the death counted from the exit summary, the relaunched process's half-started counters judged). LIMIT still bounds it.
-/// webview-overlay: its probe waits for every answer it judges (the last Esc's back line or decision line), so the rest of its 30 s watch was idle time (rows 49-55 s, 2026-11-21).
-/// aux-process: its probe waits for the dialog after a cold start of the new `:aux` process, as long as the ime relaunch.
-/// webview: the input cases, Esc and the popup phase (two settled pictures, two clicks, each waiting for its fixture line) run 12-25 s past the marker under load; the 12 s watch tore the app
-/// down mid-popup (4-6 of 6 runs red, 2026-11-27: the anchor or child click into a stopping app).
-fn probe_ends_run(stage: Stage) -> bool {
-    matches!(
-        stage,
-        Stage::Ime | Stage::WebViewOverlay | Stage::WebView | Stage::AuxProcess
-    )
-}
-
 /// The stages whose watch ends [`WINDOW_MS`] after their probe is done (never before marker + WINDOW_MS), not at the stage's own watch end: their probe waits for every line or event its
 /// sub-gates judge, so after it the watch only looks for a fault its last input caused, and the resume path's derivation of WINDOW_MS (a failure shows within ms) holds for that input too.
 /// The composer's counters line lags work by at most 1 s (atl-composer host.rs COUNTERS_PERIOD_NS), inside the grace. Per stage (check rows):
@@ -429,7 +416,7 @@ fn probe_bounds_watch(stage: Stage) -> bool {
 /// What ended a window stage's watch; printed on its `window: phases` line, counted by check's gates step (check_gates.rs `WatchTally`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WatchEnd {
-    /// [`WINDOW_MS`] after the probe was done ([`probe_bounds_watch`]), or the probe's own end in a [`probe_ends_run`] stage past the stage's watch.
+    /// [`WINDOW_MS`] after the probe was done: in a [`probe_bounds_watch`] stage, or in any other whose probe ran past the stage's watch.
     Probe,
     /// The stage's watch end, marker + its window (the timeout).
     Window,
@@ -455,28 +442,43 @@ impl WatchEnd {
 /// The phases line's head (`window: phases start->marker=<ms> watch=<ms> teardown=<ms> end=<word>`), parsed by check_gates.rs.
 pub(crate) const PHASES_LINE: &str = "window: phases ";
 
-/// When the watch ends (ms on the log clock) and why, once known; None while a [`probe_ends_run`] probe still runs. `marker_ms`: the marker's stamp; `window_ms`: the stage's watch;
-/// `probe_done_ms`: when the loop saw the probe finished; `bounded`: [`probe_bounds_watch`] (false under `--hold`).
+/// The stage's probe thread, as the watch sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeState {
+    /// The stage runs none (no proxy, or `--hold`).
+    Absent,
+    Running,
+    /// When the loop saw it finished (ms on the log clock).
+    Done(u64),
+}
+
+/// When the watch ends (ms on the log clock) and why, once known. `marker_ms`: the marker's stamp; `window_ms`: the stage's watch; `bounded`: [`probe_bounds_watch`] (false under `--hold`).
+/// None while the probe runs: it drives the app and atld's control socket, so a teardown under it fails its last calls (`no compositor`, then `Connection refused`) and reads as a product failure.
+/// A slow host stretches the probe past any fixed watch; its own waits and [`LIMIT`] bound it. A finished probe leaves at least [`WINDOW_MS`] for a fault its last input caused.
 fn watch_end(
     marker_ms: u64,
     window_ms: u64,
-    probe_done_ms: Option<u64>,
-    ends_run: bool,
+    probe: ProbeState,
     bounded: bool,
 ) -> Option<(u64, WatchEnd)> {
     let window_end = marker_ms + window_ms;
-    match (probe_done_ms, ends_run, bounded) {
-        (None, true, _) => None,
-        (Some(done), _, true) => {
-            let early = (marker_ms + WINDOW_MS).max(done + WINDOW_MS);
-            if ends_run || early < window_end {
-                Some((early, WatchEnd::Probe))
+    match probe {
+        ProbeState::Running => None,
+        ProbeState::Absent => Some((window_end, WatchEnd::Window)),
+        ProbeState::Done(done) => {
+            let floor = if bounded {
+                marker_ms + WINDOW_MS
             } else {
-                Some((window_end, WatchEnd::Window))
-            }
+                window_end
+            };
+            let end = floor.max(done + WINDOW_MS);
+            let why = if bounded || end > window_end {
+                WatchEnd::Probe
+            } else {
+                WatchEnd::Window
+            };
+            Some((end, why))
         }
-        (Some(done), true, false) if done > window_end => Some((done, WatchEnd::Probe)),
-        _ => Some((window_end, WatchEnd::Window)),
     }
 }
 
@@ -3246,9 +3248,11 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
     let splash_png = work.join("splash.png");
     let start_ms = now_ms().saturating_sub(started.elapsed().as_millis() as u64);
     let bounded = args.hold.is_none() && probe_bounds_watch(args.stage);
-    let ends_run = probe_ends_run(args.stage);
-    // when this loop first saw the probe finished (a stage without a probe: never)
-    let mut probe_done_ms = None;
+    // Done carries when this loop first saw the probe finished
+    let mut probe_state = match probe {
+        Some(_) => ProbeState::Running,
+        None => ProbeState::Absent,
+    };
     let mut marker_ms = None;
     // the marker's declared wait: bounded by the run's LIMIT (plus a hold); recorded once the loop ends
     let marker_bound = LIMIT + Duration::from_secs(args.hold.unwrap_or(0));
@@ -3257,13 +3261,13 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
         if matches!(args.stage, Stage::Splash) {
             splash::take(&mut splash_shot, &app, &app_log, nested, &splash_png);
         }
-        if probe_done_ms.is_none() && probe.as_ref().is_some_and(|h| h.is_finished()) {
-            probe_done_ms = Some(now_ms());
+        if probe_state == ProbeState::Running && probe.as_ref().is_some_and(|h| h.is_finished()) {
+            probe_state = ProbeState::Done(now_ms());
         }
         // the window runs from the marker's own stamp, not from when this loop saw the marker
         marker_ms = marker_ms.or_else(|| marker_stamp(&app, marker));
         if let Some((at, why)) = marker_ms
-            .and_then(|t| watch_end(t, window_ms, probe_done_ms, ends_run, bounded))
+            .and_then(|t| watch_end(t, window_ms, probe_state, bounded))
             .filter(|(at, _)| now_ms() >= *at)
         {
             break (at, why);
@@ -3315,10 +3319,10 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
         phase(marker_ms.map(|t| end_ms.saturating_sub(t))),
         teardown.elapsed().as_millis(),
         why.word(),
-        match (bounded, ends_run) {
-            (true, _) => "bounds the watch",
-            (false, true) => "extends the watch",
-            (false, false) => "does not end it",
+        if bounded {
+            "bounds the watch"
+        } else {
+            "holds the watch open"
         }
     );
     Ok(LiveOut {
@@ -5185,7 +5189,7 @@ mod tests {
         const T: u64 = 1_000_000;
         // the probe is done 6 s after the marker: 6 + 2 s ends before surface-view's 10 s watch
         let done = T + 6_000;
-        let (end, why) = watch_end(T, GTK_WINDOW_MS, Some(done), false, true)
+        let (end, why) = watch_end(T, GTK_WINDOW_MS, ProbeState::Done(done), true)
             .expect("an end once the probe is done");
         assert_eq!((end, why), (done + 2_000, WatchEnd::Probe));
         let mark = app_line(T, "liblog/AtlWindow", "onResume reached");
@@ -5205,44 +5209,37 @@ mod tests {
         assert!(!watched(done + 2_100), "a crash after the stop was judged");
     }
 
-    /// The other ends: an unbounded stage keeps its window; a bounded one whose probe has not finished times out at the window; a probe-ended stage waits for its probe and may run past the window;
-    /// a probe done right after the marker still leaves the resume path's WINDOW_MS.
+    /// No end while a probe runs (its last picture can outlast the stage's watch on a loaded host, and teardown under it fails it); a finished probe leaves [`WINDOW_MS`] of watch;
+    /// an unbounded stage keeps at least its window.
     #[test]
     fn watch_end_cases() {
         const T: u64 = 1_000_000;
         let w = GTK_WINDOW_MS;
+        assert_eq!(watch_end(T, w, ProbeState::Running, true), None);
+        assert_eq!(watch_end(T, w, ProbeState::Running, false), None);
         assert_eq!(
-            watch_end(T, w, Some(T + 1_000), false, false),
+            watch_end(T, w, ProbeState::Absent, false),
             Some((T + w, WatchEnd::Window))
         );
         assert_eq!(
-            watch_end(T, w, None, false, true),
+            watch_end(T, w, ProbeState::Done(T + 3_000), false),
             Some((T + w, WatchEnd::Window))
         );
-        // the probe ends 9 s in: 9 + 2 s is past the 10 s window, so the window ends it
+        // the probe ends 9 s in: 9 + 2 s is past the 10 s window, bounded or not
+        for bounded in [true, false] {
+            assert_eq!(
+                watch_end(T, w, ProbeState::Done(T + 9_000), bounded),
+                Some((T + 11_000, WatchEnd::Probe))
+            );
+        }
+        // a relaunch that ends 15 s in runs to 17 s
         assert_eq!(
-            watch_end(T, w, Some(T + 9_000), false, true),
-            Some((T + w, WatchEnd::Window))
-        );
-        assert_eq!(watch_end(T, w, None, true, true), None);
-        assert_eq!(watch_end(T, w, None, true, false), None);
-        // ime-like: a relaunch that ends 15 s in runs to 17 s, past its window
-        assert_eq!(
-            watch_end(T, w, Some(T + 15_000), true, true),
+            watch_end(T, w, ProbeState::Done(T + 15_000), false),
             Some((T + 17_000, WatchEnd::Probe))
-        );
-        // unbounded probe-ended stage (aux-process): its probe's end, or the window, whichever is later
-        assert_eq!(
-            watch_end(T, w, Some(T + 15_000), true, false),
-            Some((T + 15_000, WatchEnd::Probe))
-        );
-        assert_eq!(
-            watch_end(T, w, Some(T + 3_000), true, false),
-            Some((T + w, WatchEnd::Window))
         );
         // a probe done before the marker: the resume path's own WINDOW_MS after the marker
         assert_eq!(
-            watch_end(T, w, Some(T - 500), false, true),
+            watch_end(T, w, ProbeState::Done(T - 500), true),
             Some((T + WINDOW_MS, WatchEnd::Probe))
         );
     }

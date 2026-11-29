@@ -11,6 +11,7 @@
 //!    the broker's sandbox. atld waits for its `services: ready`.
 //! 6. `--run-class`: a command as uid `--run-uid` (the shell), `am instrument` for example; its exit ends the run.
 //! 7. the control socket `<root>/control.sock` (serve_run_control): `stop` ends the run, `start <package>/<class>` is `am start`. An app process ending does not end the run: the services see its death.
+//!    Bound before any child starts, answered from here on: a connect never races a child's output, an early command waits.
 //!    Except with `--exit-with-last-app` (default with `--ui`): the services' `LastAppEnded` after the last app's window closed or it finished / exited 0 ends it ([`Host::last_app_ended`]).
 //!
 //! 8. the end (`stop`, the last app's end, the command's exit, SIGINT/SIGTERM): app processes SIGKILLed; the services, gralloc, servicemanager and step 4's daemons SIGTERMed (then SIGKILLed after `--stop-grace-ms`); binderd by its admin
@@ -2457,6 +2458,10 @@ fn run(a: &Args) -> Result<ExitCode> {
     }
     let r = Root { root, data_root };
     std::fs::create_dir_all(r.root.join("log"))?;
+    // bound before any child exists, served after the last one is ready: whatever line a caller waits on, a connect then succeeds. Binding after `wait_ready` raced callers that acted on the services' or an app's lines
+    let control_path = r.root.join(CONTROL_SOCKET);
+    let listener = UnixListener::bind(&control_path)
+        .with_context(|| format!("binding {}", control_path.display()))?;
     // a staging dir a killed run left is no install's: the device data outlives the run, so they go before any service starts
     let stale = remove_stale_stages(&r.data().join("app"))?;
     log(format_args!(
@@ -3331,10 +3336,7 @@ fn run(a: &Args) -> Result<ExitCode> {
         let pid = host.start(spawn, held, true, None)?;
         log(format_args!("{name}: uid {uid}, host pid {pid}: {class}"));
     }
-    // the control socket is up once everything above is: a `start` reaches running services
-    let control_path = r.root.join(CONTROL_SOCKET);
-    let listener = UnixListener::bind(&control_path)
-        .with_context(|| format!("binding {}", control_path.display()))?;
+    // served once everything above is up: a `start` reaches running services (a command sent earlier has waited in the listen backlog)
     {
         let host = Arc::clone(&host);
         std::thread::Builder::new()

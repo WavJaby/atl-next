@@ -13,7 +13,7 @@
 //! a process started anew); the relaunch sub-gate wants a fresh addClient and bind after the death. Untapped that bind is AOSP's: in touch mode no view takes default focus, the decor is served with no
 //! connection, and IMMS binds for its EditorInfo all the same (config_preventImeStartupUnlessTextEditor false). Then the probe taps the relaunched EditText: the refocus sub-gate wants that untapped focus
 //! gain (decor attached, touch mode, no focused view, a start without a connection), then the tap's focus and a start with the editor's connection.
-//! The run ends when this probe is done (window.rs `probe_ends_run`), and the composer sub-checks judge the first process's part of the shared app log ([`first_process`]): the relaunched one
+//! The run ends once this probe is done (window.rs `watch_end`), and the composer sub-checks judge the first process's part of the shared app log ([`first_process`]): the relaunched one
 //! is stopped wherever its start has got to.
 
 use std::path::{Path, PathBuf};
