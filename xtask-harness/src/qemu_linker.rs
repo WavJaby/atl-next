@@ -515,8 +515,7 @@ fn callbacks(root: &Path, args: &Args) -> Result<ExitCode> {
             .with_context(|| format!("copying {} to {}", src.display(), at.display()))?;
     }
     // LP32 bionic aborts above tid 65535: a PID namespace of the run's own, as `small_pids_argv` gives the other harnesses
-    let mut wrap = system_wrap(&stage)?;
-    wrap.insert(1, "--unshare-pid".into());
+    let wrap = system_wrap_with(&stage, true)?;
     let out = crate::out::out_dir(root, args.out.as_deref())?;
     let lib = crate::cdylib::stage(
         root,
@@ -818,6 +817,11 @@ fn staged(
 
 /// bwrap and its arguments (no closing `--`) for a command that must see `<stage>/system` as `/system` and the host's other top-level entries as they are.
 pub(crate) fn system_wrap(stage: &Path) -> Result<Vec<OsString>> {
+    system_wrap_with(stage, false)
+}
+
+/// [`system_wrap`], with `unshare_pid` when set: the command gets a PID namespace of its own (LP32 bionic needs thread ids below 65535, as `qemu_gate::small_pids_argv` gives the other harnesses).
+pub(crate) fn system_wrap_with(stage: &Path, unshare_pid: bool) -> Result<Vec<OsString>> {
     let system = atl_android_paths::SYSTEM;
     // bwrap's root is a tmpfs, so /system can be made on it; every host top-level entry is bound as it is (devices included: cargo, sccache), except one named /system
     let mut a = bwrap::Args::new();
@@ -830,6 +834,9 @@ pub(crate) fn system_wrap(stage: &Path) -> Result<Vec<OsString>> {
             Ok(target) => a.symlink(target, &path),
             Err(_) => a.dev_bind(&path, &path),
         };
+    }
+    if unshare_pid {
+        a.unshare_pid();
     }
     a.ro_bind(stage.join(system.trim_start_matches('/')), system)
         .die_with_parent();

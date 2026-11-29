@@ -296,14 +296,14 @@ fn row_i(t: &Table, env: &Env, isa: &str) -> Row {
     let app = env.app.display().to_string();
     for p in [
         app,
-        format!("/data/app/x/base.apk!/lib/{abi}"),
-        format!("/data/app/x/lib/{isa}"),
+        format!("app/base.apk!/lib/{abi}"),
+        format!("app/lib/{isa}"),
     ] {
         if !t.is_path_supported(&p) {
             return Err(format!("{p}: not supported, expected supported"));
         }
     }
-    for p in [format!("/data/app/x/lib/{sibling}"), String::new()] {
+    for p in [format!("app/lib/{sibling}"), String::new()] {
         if t.is_path_supported(&p) {
             return Err(format!("{p:?}: supported, expected not"));
         }

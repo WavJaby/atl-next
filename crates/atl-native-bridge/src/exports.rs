@@ -504,19 +504,15 @@ mod tests {
     #[test]
     fn library_path_names_the_own_abi_dir() {
         // literal AOSP layouts: the own dir (both forms) is true; the sibling width and "" are false
-        assert!(names_own_dir("/data/app/x/lib/x86_64", "x86_64", "x86_64"));
-        assert!(names_own_dir("/data/app/x/lib/arm64", "arm64", "arm64-v8a"));
+        assert!(names_own_dir("app/lib/x86_64", "x86_64", "x86_64"));
+        assert!(names_own_dir("app/lib/arm64", "arm64", "arm64-v8a"));
         assert!(names_own_dir(
-            "/data/app/x/base.apk!/lib/arm64-v8a",
+            "app/base.apk!/lib/arm64-v8a",
             "arm64",
             "arm64-v8a"
         ));
-        assert!(!names_own_dir("/data/app/x/lib/arm", "arm64", "arm64-v8a"));
-        assert!(!names_own_dir(
-            "/data/app/x/lib/arm64",
-            "arm",
-            "armeabi-v7a"
-        ));
+        assert!(!names_own_dir("app/lib/arm", "arm64", "arm64-v8a"));
+        assert!(!names_own_dir("app/lib/arm64", "arm", "armeabi-v7a"));
         assert!(!names_own_dir("", "x86_64", "x86_64"));
         assert_eq!(abi_of("arm64"), Some("arm64-v8a"));
         assert_eq!(abi_of("riscv64"), None);
