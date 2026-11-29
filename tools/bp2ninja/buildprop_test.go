@@ -35,6 +35,8 @@ func TestBuildPropFinal(t *testing.T) {
 	}
 	want := []string{
 		"ro.build.id=BP2A.1",
+		// user build, no DISPLAY_BUILD_NUMBER: `<BuildId> <BuildKeys>`, dev-keys for the testkey (gen_build_prop.py:195)
+		"ro.build.display.id=BP2A.1 dev-keys",
 		"ro.build.version.sdk=36",
 		// unset SDK_VERSION_FULL: "<sdk>.0"
 		"ro.build.version.sdk_full=36.0",
@@ -76,6 +78,23 @@ func TestBuildKeys(t *testing.T) {
 	}
 }
 
+// Known release build ID: BUILD_ID of the pinned tree (build/make/core/build_id.mk). ro.build.display.id is AOSP's user-build rule `<BuildId> <BuildKeys>` (gen_build_prop.py:193-195, DisplayBuildNumber unset: ATL numbers no builds).
+// BuildKeys is dev-keys for ATL's testkey (keys.rs), not AOSP's testKey. The sign_target_files_apks.py rewrite that drops the keys suffix runs only at release re-sign, which ATL lacks.
+func TestBuildPropDisplay(t *testing.T) {
+	for keys, want := range map[string]string{
+		"/ws/keys": "BP2A.250605.031.A2 dev-keys",
+		"":         "BP2A.250605.031.A2 test-keys",
+	} {
+		got, err := buildProp(release(nil), "BP2A.250605.031.A2", keys)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(got, "\nro.build.display.id="+want+"\n") {
+			t.Errorf("keys %q: want ro.build.display.id=%s in\n%s", keys, want, got)
+		}
+	}
+}
+
 func TestBuildPropPreview(t *testing.T) {
 	got, err := buildProp(release(map[string]string{
 		"RELEASE_PLATFORM_VERSION_CODENAME":      "Baklava",
@@ -96,6 +115,8 @@ func TestBuildPropPreview(t *testing.T) {
 		"ro.build.version.all_codenames=VanillaIceCream,Baklava",
 		// no key set: get_build_keys' empty default certificate
 		"ro.build.tags=test-keys",
+		// `<BuildId> <BuildKeys>` with the same empty default certificate
+		"ro.build.display.id=X test-keys",
 	} {
 		if !strings.Contains(got, "\n"+line+"\n") {
 			t.Errorf("missing %q in\n%s", line, got)

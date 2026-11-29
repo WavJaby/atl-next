@@ -891,6 +891,7 @@ struct Line {
 /// sdkext.go derives as derive_sdk.cpp SetSdkLevels computes them: r stops at 8, the last db version that does not require EXT_SERVICES (not installed in ATL; version 9 is the first that does).
 /// ad_services is AD_SERVICES' module version, 17.
 /// timezone: Main.onCreate's TimeZone.getDefault(), from persist.sys.timezone (RuntimeInit.java:252 reads it; atld sets it to the host zone). None = the run host's zone ([`HostFacts::zone_want`]: the target's on a remote run, never the build host's).
+/// build-display: Main.onCreate's Build.DISPLAY (`ro.build.display.id`). Pass: the pinned BUILD_ID + ` dev-keys`, AOSP's user-build rule `<BuildId> <BuildKeys>` (gen_build_prop.py:193-195) with ATL's testkey tag (keys.rs, not AOSP's testKey).
 /// display: Main.onCreate's Display.getAppVsyncOffsetNanos and getPresentationDeadlineNanos less the period of getRefreshRate: SurfaceFlinger.cpp getDynamicDisplayInfoInternal's appVsyncOffset
 /// and `period - sfVsyncOffset + 1 ms`, with both offsets 0 (the compositor sends app vsync and latches at the tick itself), so 0 and 1 000 000 at any refresh rate.
 /// alarm: Main.alarms: both AlarmManager delivery kinds fire once: the RTC_WAKEUP PendingIntent broadcast reaches the registered receiver, and the ELAPSED_REALTIME OnAlarmListener's onAlarm runs (alarm.rs, pending_intent.rs).
@@ -899,7 +900,7 @@ struct Line {
 /// stopService's onDestroy; STOPSELF's stopSelf(1) then onDestroy. The STICKY restart and the NOT_STICKY process are judged by [`StickyCase`], from their own processes' logs.
 /// fgsnotype: Main.foregroundStarts' AtlFgsNoType (targetSdk 36, no foregroundServiceType, main process): startForeground without a type throws `Starting FGS without a type` (AS :2883-2886); the line carries the message's start.
 /// The `fgs` and `fgstimeout` rows are [`ForegroundCase`]'s, from their own processes' logs.
-const LOG_LINES: [Line; 37] = [
+const LOG_LINES: [Line; 38] = [
     START_APP_CONTEXT,
     START_STALE_RESULT_TO,
     Line {
@@ -990,6 +991,12 @@ const LOG_LINES: [Line; 37] = [
         row: "timezone",
         prefix: "AtlTest: timezone: ",
         want: Want::Host,
+        timing: Timing::Create,
+    },
+    Line {
+        row: "build-display",
+        prefix: "AtlTest: build-display: ",
+        want: Want::Exact("BP2A.250605.031.A2 dev-keys"),
         timing: Timing::Create,
     },
     WEBVIEW_PACKAGE,

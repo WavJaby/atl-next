@@ -1315,6 +1315,7 @@ public class Main extends Activity {
         Log.i("AtlTest", "display: offset=" + shown.getAppVsyncOffsetNanos()
                 + " deadline_less_period=" + (shown.getPresentationDeadlineNanos() - Math.round(1e9 / shown.getRefreshRate())));
         Log.i("AtlTest", "timezone: id=" + java.util.TimeZone.getDefault().getID() + " raw=" + java.util.TimeZone.getDefault().getRawOffset());
+        Log.i("AtlTest", "build-display: " + android.os.Build.DISPLAY);
         Log.i("AtlTest", "signatures: " + signatures());
         Log.i("AtlTest", "priority: " + priority());
         Log.i("AtlTest", "webview-package: " + webViewPackage());
