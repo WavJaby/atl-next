@@ -856,6 +856,15 @@ mod tests {
         assert!(parse(&format!("{VALID}min_frames = -1\n")).is_err());
     }
 
+    // Break: a tracked row without its floor (absent = frames not judged), or a floor edited without re-deriving it in test-apks.toml.
+    #[test]
+    fn tracked_floors_are_the_derived_values() {
+        // temple-run 14.8 fps x 120 s x 1/2; fossify-notes 2.0 fps x 120 s x 1/2
+        let table = parse(include_str!("../../test-apks.toml")).expect("test-apks.toml");
+        assert_eq!(table["temple-run"].min_frames, Some(888));
+        assert_eq!(table["fossify-notes"].min_frames, Some(120));
+    }
+
     #[test]
     fn refuses_each_bad_field() {
         assert!(

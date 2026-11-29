@@ -7,7 +7,7 @@
 //! are settled (`services: activity settled`: no launch, start or lifecycle step unacknowledged), so a Splash that starts Main is judged on Main. Pass: that resume is the last one, a frame is
 //! presented after it (`atl-composer: ui: present`), and no fault in the app log within the watch after it (window::fault_after). The run ends once all of that holds and the watch is over
 //! (--hold: the hold); a run that ends before its watch is over fails.
-//! A row with `min_frames` also requires the sum of `composer: fps presented=` counts stamped at or after the last resume. The resume boundary is approximate to one FPS window (1 s nominal, stretched to its closing event). A type-2 window add is reported on either verdict.
+//! A row with `min_frames` also requires the sum of `composer: fps presented=` counts stamped at or after the last resume, over a --hold (`remote run-apk` always has one; a local run without one watches `window::WINDOW_MS` and is not judged on it). The resume boundary is approximate to one FPS window (1 s nominal, stretched to its closing event). A type-2 window add is reported on either verdict.
 //! Sound: with --hold (the user's launch) the session's routing, as a desktop launch; headless, every stream plays into a null sink of the run's own (audio_pcm.rs Routing), never the session's sink.
 //! `remote run-apk` is muted the same way unless `--audible`: the target makes the run's own null sink (audio_pcm.rs `holder_sh`). Both driven paths judge the route (`audio-route:`, audio_pcm.rs
 //! `stream_routes` over `pw-dump` samples taken during the run): red when an app stream was linked into any node but the run's sink.
@@ -646,7 +646,7 @@ pub(crate) fn run_on(
     let read = atl_diag::logfiles::read;
     let hold_ms = args.hold.map(|s| s * MS_PER_S);
     let watch_ms = hold_ms.unwrap_or(window::WINDOW_MS);
-    let min_frames = pin.and_then(|row| row.min_frames);
+    let min_frames = floor_over_hold(pin.and_then(|row| row.min_frames), hold_ms);
     // a pointer script runs from the first present: the run lasts at least its waits plus the watch, and faults count from the last resume to the run's end
     let script_ms = args.pointer.as_deref().map_or(0, script_wait_ms);
     let started = Instant::now();
@@ -1828,6 +1828,11 @@ fn scene_counts(app: &str) -> String {
     )
 }
 
+/// The row's floor for a run's watch: a floor counts frames over a hold. Without one the watch is `window::WINDOW_MS` (2 s), which no floor fits, so the run is not judged on frames.
+fn floor_over_hold(min_frames: Option<u64>, hold_ms: Option<u64>) -> Option<u64> {
+    min_frames.filter(|_| hold_ms.is_some())
+}
+
 /// The run's verdict over its two logs, about the last activity the app resumed: the services are settled (nothing pending after that resume), no fault in the app log within
 /// `watch_ms` after it (`atld_exited` is a fault at the window's end), the watch was run to its end (`complete`), and a frame was presented after it.
 /// `app_end` ([`app_end`]): the app ended normally, so the run may end early, atld's exit is that end, and a self-kill line is no fault (a FATAL still is). Ok: the pass line, naming that end; Err: the first failed part.
@@ -2271,6 +2276,54 @@ services: window add org.x/org.x.Consent type 2 attrs -2x-2 gravity 0x11 at 0,0 
             line.starts_with("run-apk: ok ") && line.ends_with("frames not judged"),
             "{line}"
         );
+    }
+
+    /// `windows` one-second composer windows after RESUME (stamped from 101 s), `frames` presented in all, spread evenly: the fps lines the floor sums.
+    fn fps_windows(windows: u64, frames: u64) -> String {
+        (0..windows)
+            .map(|i| (101 + i, frames / windows + u64::from(i < frames % windows)))
+            .filter(|&(_, presented)| presented > 0)
+            .map(|(stamp, presented)| {
+                format!("{stamp}.000 I composer: fps presented={presented} taken={presented} buffer=562x900 window=480x800 elapsed_us=1000000\n")
+            })
+            .collect()
+    }
+
+    // Derived floors (test-apks.toml): temple-run 888 = 14.8 fps x 120 s x 1/2; fossify-notes 120 = 2.0 fps x 120 s x 1/2.
+    // Break: the floor checked with `<=` (fails at the value itself), or against the window count (120) instead of the frame sum.
+    #[test]
+    fn judge_floor_passes_at_the_derived_value_and_fails_one_below() {
+        for floor in [888, 120] {
+            let judged = |frames| {
+                judge(
+                    RESUME,
+                    &fps_windows(120, frames),
+                    true,
+                    false,
+                    120_000,
+                    None,
+                    Some(floor),
+                )
+            };
+            let err = judged(floor - 1).unwrap_err();
+            assert!(
+                err.contains(&format!(">= {floor} required: {} reported", floor - 1)),
+                "{err}"
+            );
+            let ok = judged(floor).unwrap();
+            assert!(
+                ok.contains(&format!("frames in the hold >= {floor} (")),
+                "{ok}"
+            );
+        }
+    }
+
+    // Break: a floor judged on a run without --hold (its 2 s watch cannot meet 888 frames), or a floor dropped from a run with one.
+    #[test]
+    fn floor_is_judged_only_over_a_hold() {
+        assert_eq!(floor_over_hold(Some(888), None), None);
+        assert_eq!(floor_over_hold(Some(888), Some(120_000)), Some(888));
+        assert_eq!(floor_over_hold(None, Some(120_000)), None);
     }
 
     // Break: stop at the first type-2 add, deduplicate by package, or omit the note on failure.
