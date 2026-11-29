@@ -153,8 +153,8 @@ pub fn spawn(
                 .step(now - last, rotation);
             last = now;
             let Some(v) = values else { continue };
-            let ts = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
-            if let Err(e) = injector.inject(ts.tv_sec * 1_000_000_000 + ts.tv_nsec, &v) {
+            let ts = atl_platform_ui::boottime_ns();
+            if let Err(e) = injector.inject(ts, &v) {
                 tracing::warn!("tilt: {e}");
             }
         }

@@ -14,6 +14,8 @@ pub use atl_platform_host_linux::GdkDesktop as PlatformDesktop;
 #[cfg(target_os = "linux")]
 pub use atl_platform_host_linux::HostAlarmTimers as PlatformAlarmTimers;
 #[cfg(target_os = "linux")]
+pub use atl_platform_host_linux::HostBitTube as PlatformBitTube;
+#[cfg(target_os = "linux")]
 pub use atl_platform_host_linux::HostMemoryInfo as PlatformMemory;
 #[cfg(target_os = "linux")]
 pub use atl_platform_host_linux::HostNetwork as PlatformNetwork;
@@ -22,6 +24,9 @@ pub use atl_platform_host_linux::IioSensors as PlatformSensors;
 /// What an app process's UI side reads from the desktop, as host paths the broker shows read-only at their own place: `wayland_socket()` (the compositor's) and `fontconfig_paths()` (config file + font dirs).
 #[cfg(target_os = "linux")]
 pub use atl_platform_host_linux::app_access;
+/// Both clocks read together, in ns, for atld: the alarm and sensor services' read. The app process reads its boot clock through `atl_platform_ui::boottime_ns`: each process group reads the clock through its own platform crate, so the two are not duplicates.
+#[cfg(target_os = "linux")]
+pub use atl_platform_host_linux::now;
 /// Per-app-process PipeWire security contexts + atld as their permission manager; probed into tiers (enforced / write-restricted), `Probe::Unavailable` without SecurityContext or when the probe proves no restriction.
 #[cfg(target_os = "linux")]
 pub use atl_platform_host_linux::pipewire_context;
@@ -59,6 +64,8 @@ fn implements_the_api() {
     notifications::<PlatformNotifications>();
     fn alarm_timers<T: AlarmTimers>() {}
     alarm_timers::<PlatformAlarmTimers>();
+    fn bit_tubes<T: BitTube>() {}
+    bit_tubes::<PlatformBitTube>();
 }
 
 /// The first monitor, from a connection let go at once; `None` where the desktop lists none. `Err`: no desktop answers.

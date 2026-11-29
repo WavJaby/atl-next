@@ -2,7 +2,7 @@
 //! The alarms the `alarm` service holds (alarm.rs): what AlarmManagerService keeps per set alarm, for matching, removal and delivery.
 //! Matching is AlarmManagerService's: an alarm with an operation matches that operation (PendingIntent identity), one without matches its listener (Alarm.java:171-175). A set replaces the alarm already held for its key (setImplLocked:2271).
 //! take_due is the due test and the re-arm of a repeating alarm (AlarmManagerService.java:4228-4243, the recurrence after a delivery). A one-shot leaves the table when it is due.
-//! Clocks: RTC_WAKEUP and RTC triggers are wall-clock ms (CLOCK_REALTIME); ELAPSED_REALTIME(_WAKEUP) are CLOCK_BOOTTIME ms (SystemClock.elapsedRealtime). Both are read live at each take_due, so a clock set moves the RTC alarms with it: a forward set makes them due at once, a backward one holds them.
+//! Clocks: RTC_WAKEUP and RTC triggers are wall-clock ms; ELAPSED_REALTIME(_WAKEUP) are boot-clock ms (SystemClock.elapsedRealtime). Both are read live at each take_due, so a clock set moves the RTC alarms with it: a forward set makes them due at once, a backward one holds them.
 //! Generic over the key types, so the tests run without the binder; alarm.rs keys it by the operation's and the listener's binders.
 
 use atl_platform_host::HostClocks;
@@ -16,9 +16,9 @@ pub const ELAPSED_REALTIME: i32 = 3;
 /// The two time bases an alarm trigger is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Clock {
-    /// CLOCK_REALTIME ms: RTC_WAKEUP, RTC
+    /// wall-clock ms: RTC_WAKEUP, RTC
     Realtime,
-    /// CLOCK_BOOTTIME ms: ELAPSED_REALTIME_WAKEUP, ELAPSED_REALTIME
+    /// boot-clock ms: ELAPSED_REALTIME_WAKEUP, ELAPSED_REALTIME
     Boottime,
 }
 
@@ -31,12 +31,19 @@ pub fn clock_of(kind: i32) -> Option<Clock> {
     }
 }
 
-/// The reading of `clock` in `now`, in ms.
+/// The reading of `clock` in `now`, in ms: the ns reading floored, the unit the alarms have always compared in.
 fn at(now: HostClocks, clock: Clock) -> i64 {
     match clock {
-        Clock::Realtime => now.realtime,
-        Clock::Boottime => now.boottime,
+        Clock::Realtime => floor_ms(now.realtime_ns),
+        Clock::Boottime => floor_ms(now.boottime_ns),
     }
+}
+
+const NS_PER_MS: i64 = 1_000_000;
+
+/// ns floored to whole ms; `div_euclid`, so a negative reading floors rather than truncating toward zero.
+fn floor_ms(ns: i64) -> i64 {
+    ns.div_euclid(NS_PER_MS)
 }
 
 /// One set alarm: the arguments of AlarmManagerService's set (:2684-2688), the creator uid and package, and the keys.
@@ -194,7 +201,9 @@ fn next_recurrence(requested: i64, interval: i64, now: i64) -> i64 {
 /// A trigger on the boot clock: a wall-clock trigger is shifted by the realtime-boottime offset now (AlarmManagerService.convertToElapsed). The order key of take_due, not a deadline.
 fn boot_equivalent<O, L>(now: HostClocks, alarm: &Alarm<O, L>) -> i64 {
     match clock_of(alarm.kind) {
-        Some(Clock::Realtime) => alarm.trigger - (now.realtime - now.boottime),
+        Some(Clock::Realtime) => {
+            alarm.trigger - (floor_ms(now.realtime_ns) - floor_ms(now.boottime_ns))
+        }
         _ => alarm.trigger,
     }
 }
@@ -266,9 +275,31 @@ mod tests {
         }
     }
 
-    /// A boot clock reading with the realtime clock at `realtime`.
+    /// A clock reading given in ms (the alarms' unit), as the ns reading the platform gives.
     fn now(realtime: i64, boottime: i64) -> HostClocks {
-        HostClocks { realtime, boottime }
+        HostClocks {
+            realtime_ns: realtime * NS_PER_MS,
+            boottime_ns: boottime * NS_PER_MS,
+        }
+    }
+
+    /// The ms of a ns reading is its floor, the value the former per-clock read gave (`tv_sec * 1000 + tv_nsec / 1_000_000`), negative readings included.
+    #[test]
+    fn clock_reads_floor_to_the_ms_the_alarms_always_used() {
+        let cases = [
+            (0i64, 0i64),
+            (0, 999_999),
+            (1_700_000_000, 999_999_999),
+            (-1, 999_999_999),
+            (-2, 500_000_000),
+        ];
+        for (sec, nsec) in cases {
+            assert_eq!(
+                floor_ms(sec * 1_000_000_000 + nsec),
+                sec * 1000 + nsec / 1_000_000,
+                "sec {sec} nsec {nsec}"
+            );
+        }
     }
 
     /// Operations of the delivered alarms, in delivery order.

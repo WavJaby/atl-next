@@ -5,7 +5,8 @@
 //! The desktop's fonts ([`FontSource`]): which faces, in what order, for which language; read when atld starts.
 //! The host's network ([`NetworkSource`]): the link its default route leaves through, its resolver, and the system's own verdict on reaching the Internet; atld reads it, the services ask atld at start and on each watch report.
 //! The host's memory ([`MemorySource`]): total and available RAM, read afresh per call.
-//! The alarm service's timers ([`AlarmTimers`]): one absolute deadline per clock (wall and boot), a wait that ends when a deadline passed or the wall clock was set, and both clocks read.
+//! The alarm service's timers ([`AlarmTimers`]): one absolute deadline per clock (wall and boot), a wait that ends when a deadline passed or the wall clock was set. Both clocks come from one static reader ([`HostClocks`], ns) that the alarm, sensor and tilt paths share.
+//! The sensor service's event channel ([`BitTube`]): whole packets to one client, never blocking.
 //! The desktop's notification service ([`Notifications`]): shows, replaces and withdraws notifications atld posts on the apps' behalf; tiers probed per session ([`NotificationTier`]).
 //! No OS or toolkit dependency, no unsafe; core crates use the `atl-platform-host` facade, not this crate or the implementation directly.
 #![forbid(unsafe_code)]
@@ -22,7 +23,9 @@ pub struct HostError(
 /// The value types the app side shares (atld's monitor is the same type a window reports).
 pub use atl_platform_types::{Monitor, PhysSize, Scale};
 
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// A connection to the desktop. Connect where the monitors are read; `monitor` answers from that connection.
 pub trait Desktop: Sized {
@@ -196,13 +199,13 @@ pub struct TimerError(
     pub String,
 );
 
-/// The two clocks alarm triggers are on, read at one instant, in ms: the wall clock (CLOCK_REALTIME) and the boot clock (CLOCK_BOOTTIME, `SystemClock.elapsedRealtime`, which counts suspend).
+/// Both clocks, read at one instant, in ns: the wall clock (ns since the Unix epoch) and the boot clock (ns since boot; it counts suspend, as Android's `elapsedRealtimeNanos` does). atld's reader is `now` (atl-platform-host-linux); the app process reads its boot clock through `atl-platform-ui` (`boottime_ns`): each process group reads the clock through its own platform crate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostClocks {
-    /// Wall clock, ms since the Unix epoch.
-    pub realtime: i64,
-    /// Boot clock, ms since boot.
-    pub boottime: i64,
+    /// Wall clock, ns since the Unix epoch.
+    pub realtime_ns: i64,
+    /// Boot clock, ns since boot.
+    pub boottime_ns: i64,
 }
 
 /// The host's alarm timers: one absolute deadline per clock, and a wait that ends when a deadline has passed or the wall clock was set. Shaped by its one implementation (atl-platform-host-linux).
@@ -211,14 +214,52 @@ pub trait AlarmTimers: Send + Sync + Sized {
     /// Creates both timers; the alarm service calls it once.
     fn create() -> Result<Self, TimerError>;
 
-    /// Both clocks now; each call reads afresh.
-    fn now(&self) -> HostClocks;
-
     /// Arms the boot-clock timer to `boottime` ms and the wall-clock timer to `realtime` ms, each absolute on its clock; `None` disarms that one. A deadline at or before now fires at once.
     fn arm(&self, boottime: Option<i64>, realtime: Option<i64>) -> Result<(), TimerError>;
 
     /// Blocks until a timer has expired or the wall clock was set (which cancels the wall-clock timer), then clears the readable ones. The caller re-evaluates in every case.
     fn wait(&self) -> Result<(), TimerError>;
+}
+
+/// A packet channel could not be opened or used: the kernel refused the call.
+#[derive(Debug, thiserror::Error)]
+#[error("bit tube unavailable: {0}")]
+pub struct BitTubeError(
+    /// The kernel's reason.
+    pub String,
+);
+
+/// What a wait on a [`BitTube`] found. `hangup`: the client closed, or the channel errored or is invalid.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Readiness {
+    /// A packet can be read.
+    pub readable: bool,
+    /// A packet can be sent.
+    pub writable: bool,
+    /// The client closed, or the channel errored or is invalid.
+    pub hangup: bool,
+}
+
+/// The server end of one client's event channel (AOSP's BitTube): whole packets, never blocking, the client end handed out once. Shaped by its one implementation (atl-platform-host-linux: a SOCK_SEQPACKET socket pair), for the sensor service.
+/// The client end is an `OwnedFd`: the binder wire passes it to the client as a file descriptor.
+pub trait BitTube: Send + Sync + Sized {
+    /// Opens a channel: `buffer` bytes of socket buffer toward the client, `return_buffer` the other way.
+    fn open(buffer: usize, return_buffer: usize) -> Result<Self, BitTubeError>;
+
+    /// The client end, once; later calls give None.
+    fn take_client(&self) -> Option<OwnedFd>;
+
+    /// Sends one packet without blocking: Ok(true) sent, Ok(false) no room, Err the client is gone.
+    fn send(&self, packet: &[u8]) -> Result<bool, BitTubeError>;
+
+    /// Receives one packet into `buf` without blocking: Ok(Some(n)) n bytes (0: the client closed), Ok(None) nothing waiting.
+    fn recv(&self, buf: &mut [u8]) -> Result<Option<usize>, BitTubeError>;
+
+    /// Waits until a packet can be read or the channel hangs up; `None` waits without a limit. An interrupted wait reports nothing.
+    fn wait_readable(&self, timeout: Option<Duration>) -> Result<Readiness, BitTubeError>;
+
+    /// Waits until a packet can be sent or the channel hangs up; as [`BitTube::wait_readable`].
+    fn wait_writable(&self, timeout: Option<Duration>) -> Result<Readiness, BitTubeError>;
 }
 
 /// The desktop's font configuration (plan C7: Android's font list follows the desktop). Shaped by its one implementation, fontconfig: a sorted preference list per query and a plain listing; named instances of a variable font are not separate faces.
@@ -295,7 +336,7 @@ impl std::fmt::Display for Tier {
 /// One sample: the frame of [`Sensors`] and the instant it was measured.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Sample {
-    /// CLOCK_BOOTTIME, ns: Android's `elapsedRealtimeNanos`.
+    /// Boot clock, ns: Android's `elapsedRealtimeNanos`.
     pub boottime_ns: i64,
     /// x, y, z in the frame of [`Sensors`], m/s².
     pub values: [f32; 3],

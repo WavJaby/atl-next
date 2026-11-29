@@ -2,12 +2,13 @@
 //! Linux, the host side's implementation of atl-platform-host-api: the desktop's monitors through gtk4-rs (GDK), the accelerometers through IIO (iio/: the kernel buffer or sysfs), the fonts through fontconfig (fonts.rs),
 //! the memory through /proc/meminfo (memory.rs), the network through the kernel's route tables, resolv.conf and GIO's network monitor, its change events through rtnetlink (network.rs), the UI language from the locale variables (locale.rs), the time zone from `TZ` and `/etc/localtime` (timezone.rs), notifications through the session bus's freedesktop notification service (notifications.rs, zbus), per-app Wayland security contexts (wayland_context.rs), per-app PipeWire security contexts + atld as their permission manager (pipewire_context.rs).
 //! GDK reports logical geometry, the refresh rate in milli-Hz and the panel's size in mm (0: unknown); `Monitor::from_desktop` (atl-platform-types) converts them.
-//! The alarm service's timers through timerfd (alarm_timer.rs): a boot-clock and a wall-clock timer, and both clocks read.
+//! The alarm service's timers through timerfd (alarm_timer.rs): a boot-clock and a wall-clock timer. The clocks are read by [`now`]; the sensor event channel is a socket pair (bit_tube.rs).
 // `unsafe` only in pipewire_context.rs `security_context_create`: the SecurityContext extension has no pipewire-rs / pipewire-sys binding, so its bind + create go through the raw method tables
 #![deny(unsafe_code)]
 
 mod alarm_timer;
 pub mod app_access;
+mod bit_tube;
 mod data_dir;
 mod fonts;
 mod iio;
@@ -19,6 +20,7 @@ pub mod pipewire_context;
 mod timezone;
 pub mod wayland_context;
 pub use alarm_timer::HostAlarmTimers;
+pub use bit_tube::HostBitTube;
 pub use data_dir::user_data_root;
 pub use fonts::FcFonts;
 pub use iio::IioSensors;
@@ -30,7 +32,7 @@ pub use timezone::time_zone;
 
 use std::marker::PhantomData;
 
-use atl_platform_host_api::{Desktop, HostError, Monitor};
+use atl_platform_host_api::{Desktop, HostClocks, HostError, Monitor};
 use gtk4::gdk;
 use gtk4::prelude::*;
 
@@ -65,4 +67,19 @@ impl Desktop for GdkDesktop {
             monitor.height_mm(),
         )
     }
+}
+
+/// Both clocks, read back to back (one instant for the caller), in ns: atld's reader, shared by the alarm and sensor services. Each call reads afresh. The app process reads its boot clock through its own platform crate (`atl_platform_ui::boottime_ns`): each process group reads the clock through its own platform crate, so the two are not duplicates.
+pub fn now() -> HostClocks {
+    let realtime = rustix::time::clock_gettime(rustix::time::ClockId::Realtime);
+    let boottime = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+    HostClocks {
+        realtime_ns: ns(realtime),
+        boottime_ns: ns(boottime),
+    }
+}
+
+/// A `timespec` as ns since its clock's zero.
+fn ns(t: rustix::time::Timespec) -> i64 {
+    t.tv_sec * 1_000_000_000 + t.tv_nsec
 }

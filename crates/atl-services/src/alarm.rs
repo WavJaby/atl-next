@@ -405,7 +405,7 @@ fn run(inner: Arc<Inner>) {
         }
         let due = {
             let mut table = inner.lock();
-            let due = table.take_due(inner.timers.now());
+            let due = table.take_due(atl_platform_host::now());
             inner.rearm(&table);
             due
         };

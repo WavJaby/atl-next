@@ -27,6 +27,13 @@ pub use proxy::{
     PlatformTextInput, PlatformUi, PlatformWindow,
 };
 
+/// The boot clock now, in ns (`CLOCK_BOOTTIME`, the base of Android's `elapsedRealtimeNanos`), read by the app process through its own group's platform crate. atld reads both clocks through `atl_platform_host::now()`; each process group reads the clock through its own platform crate, so this is not a duplicate of that read.
+#[cfg(target_os = "linux")]
+pub fn boottime_ns() -> i64 {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+    t.tv_sec * 1_000_000_000 + t.tv_nsec
+}
+
 #[cfg(not(target_os = "linux"))]
 compile_error!("atl-platform-ui has no implementation for this target OS");
 

@@ -6,7 +6,7 @@
 //! - enable: unknown handle -> BAD_VALUE; period clamped to [minDelay, maxDelay] (SensorService.cpp `enable` :2124-2131, `setEventRate` :2244-2247)
 //! - one source read per sensor, at the shortest period any connection asked for, every event to every connection with the sensor enabled (SensorService::threadLoop fans one HAL stream out)
 //! - events are `ASensorEvent` records sent whole on the connection's SOCK_SEQPACKET channel without blocking; a full channel caches them per connection (SensorEventConnection mEventCache: later events queue behind the cache, the oldest dropped past its cap, counted) and the cache is written back once the channel is writable, several events per packet ([`Channel`])
-//! - timestamps on CLOCK_BOOTTIME, the base of SystemClock.elapsedRealtimeNanos (SensorEvent.timestamp docs)
+//! - timestamps on the boot clock, the base of SystemClock.elapsedRealtimeNanos (SensorEvent.timestamp docs)
 //!
 //! Data injection: only HAL_BYPASS_REPLAY_DATA_INJECTION (SensorService.h Mode 4), the one mode that needs no HAL: injected events go to every app with the sensor enabled (SensorDevice::injectSensorData queues them, poll() plays them back, SensorDevice.cpp :370, :799).
 //! - set at start, as AOSP's `dumpsys sensorservice hal_bypass_replay_data_injection <package>` sets it (changeOperatingMode :2430): global, one allow-listed package matched by `contains` (isAllowListedPackage :2538)
@@ -20,8 +20,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use atl_platform_host::{Accelerometer, SampleStream, Sensors};
-use rustix::net::{AddressFamily, SendFlags, SocketFlags, SocketType};
+use atl_platform_host::{
+    Accelerometer, BitTube, BitTubeError, PlatformBitTube, SampleStream, Sensors,
+};
 
 use crate::focus::FocusedProcess;
 use atl_services_wire::sensor::{EVENT_SIZE, TYPE_ACCELEROMETER, encode_event, layout};
@@ -178,37 +179,24 @@ fn log(msg: &str) {
     let _ = writeln!(std::io::stderr(), "sensor: {msg}");
 }
 
-/// CLOCK_BOOTTIME, ns.
+/// The boot clock, ns: atld's read (`atl_platform_host::now`); the app process reads its own through `atl_platform_ui::boottime_ns`.
 fn boottime_ns() -> i64 {
-    let t = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
-    t.tv_sec * 1_000_000_000 + t.tv_nsec
+    atl_platform_host::now().boottime_ns
 }
 
-/// The server end of a client's event channel (BitTube: `socketpair(AF_UNIX, SOCK_SEQPACKET)`, both ends non-blocking, BitTube.cpp `init` :68-85).
+/// The server end of a client's event channel (BitTube: whole packets, both ends non-blocking, BitTube.cpp `init` :68-85, behind [`PlatformBitTube`]).
 #[derive(Debug)]
 pub struct Channel {
-    send: OwnedFd,
-    receive: Mutex<Option<OwnedFd>>,
+    tube: PlatformBitTube,
     dead: AtomicBool,
     /// Events the channel had no room for, oldest first (mEventCache); while non-empty a writer thread waits for the channel to turn writable.
     cache: Mutex<VecDeque<[u8; EVENT_SIZE]>>,
 }
 
 impl Channel {
-    pub fn open() -> rustix::io::Result<Channel> {
-        let (receive, send) = rustix::net::socketpair(
-            AddressFamily::UNIX,
-            SocketType::SEQPACKET,
-            SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
-            None,
-        )?;
-        rustix::net::sockopt::set_socket_recv_buffer_size(&receive, SOCKET_BUFFER_SIZE)?;
-        rustix::net::sockopt::set_socket_send_buffer_size(&send, SOCKET_BUFFER_SIZE)?;
-        rustix::net::sockopt::set_socket_send_buffer_size(&receive, RETURN_BUFFER_SIZE)?;
-        rustix::net::sockopt::set_socket_recv_buffer_size(&send, RETURN_BUFFER_SIZE)?;
+    pub fn open() -> Result<Channel, BitTubeError> {
         Ok(Channel {
-            send,
-            receive: Mutex::new(Some(receive)),
+            tube: PlatformBitTube::open(SOCKET_BUFFER_SIZE, RETURN_BUFFER_SIZE)?,
             dead: AtomicBool::new(false),
             cache: Mutex::new(VecDeque::new()),
         })
@@ -216,34 +204,26 @@ impl Channel {
 
     /// The client end, once: BitTube::writeToParcel closes its copy after the reply took a dup (:131-140), so a second ask has none.
     pub fn take_receive(&self) -> Option<OwnedFd> {
-        // a poisoned lock still holds a plain fd
-        self.receive
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
+        self.tube.take_client()
     }
 
     /// The events an injecting client writes on its end (SensorEventConnection::handleEvent :846-878, ALOOPER_EVENT_INPUT): each whole record to `on_event`, until the client end closes. Blocks: run on its own thread.
     /// A packet of another size (AOSP: a 4-byte wake-lock ack) is skipped.
     pub fn read_injected(&self, mut on_event: impl FnMut(&[u8; EVENT_SIZE])) {
-        use rustix::event::{PollFd, PollFlags};
         let mut buf = [0u8; EVENT_SIZE];
         loop {
-            let mut fds = [PollFd::new(&self.send, PollFlags::IN)];
-            match rustix::event::poll(&mut fds, None) {
-                Ok(_) | Err(rustix::io::Errno::INTR) => {}
-                Err(_) => return,
-            }
-            let revents = fds[0].revents();
-            if revents.contains(PollFlags::IN) {
-                match rustix::net::recv(&self.send, &mut buf, rustix::net::RecvFlags::DONTWAIT) {
-                    Ok((n, _)) if n == EVENT_SIZE => on_event(&buf),
+            let Ok(ready) = self.tube.wait_readable(None) else {
+                return;
+            };
+            if ready.readable {
+                match self.tube.recv(&mut buf) {
+                    Ok(Some(n)) if n == EVENT_SIZE => on_event(&buf),
                     // the client closed its end
-                    Ok((0, _)) => return,
-                    Ok(_) | Err(rustix::io::Errno::AGAIN) => {}
+                    Ok(Some(0)) => return,
+                    Ok(_) => {}
                     Err(_) => return,
                 }
-            } else if revents.intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL) {
+            } else if ready.hangup {
                 return;
             }
         }
@@ -273,15 +253,10 @@ impl Channel {
         self.cache.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// One packet: Ok(true) sent, Ok(false) no room (EAGAIN), Err the client end is gone (marks the channel dead).
+    /// One packet: Ok(true) sent, Ok(false) no room, Err the client end is gone (marks the channel dead).
     fn write(&self, packet: &[u8]) -> Result<bool, ()> {
-        match rustix::net::send(
-            &self.send,
-            packet,
-            SendFlags::DONTWAIT | SendFlags::NOSIGNAL,
-        ) {
-            Ok(_) => Ok(true),
-            Err(rustix::io::Errno::AGAIN) => Ok(false),
+        match self.tube.send(packet) {
+            Ok(sent) => Ok(sent),
             Err(_) => {
                 self.dead.store(true, Ordering::Relaxed);
                 Err(())
@@ -320,27 +295,23 @@ impl Channel {
 
     /// The cache writer (AOSP: the service looper's ALOOPER_EVENT_OUTPUT callback, handleEvent -> sendEventsFromCache): waits for the channel to turn writable and writes the cache, until it is empty, the channel is dead or dropped.
     fn write_cache_when_writable(weak: &Weak<Channel>) {
-        use rustix::event::{PollFd, PollFlags};
-        let timeout = rustix::event::Timespec::try_from(CACHE_POLL).ok();
         loop {
             let Some(ch) = weak.upgrade() else { return };
             if ch.dead.load(Ordering::Relaxed) {
                 ch.lock_cache().clear();
                 return;
             }
-            let mut fds = [PollFd::new(&ch.send, PollFlags::OUT)];
-            match rustix::event::poll(&mut fds, timeout.as_ref()) {
-                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+            let ready = match ch.tube.wait_writable(Some(CACHE_POLL)) {
+                Ok(ready) => ready,
                 // no way to wait any more: a cache nobody writes would hold every later event
                 Err(_) => {
                     ch.dead.store(true, Ordering::Relaxed);
                     continue;
                 }
-            }
-            let revents = fds[0].revents();
-            if revents.intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL) {
+            };
+            if ready.hangup {
                 ch.dead.store(true, Ordering::Relaxed);
-            } else if revents.contains(PollFlags::OUT) && ch.write_cache() {
+            } else if ready.writable && ch.write_cache() {
                 return;
             }
         }
@@ -824,17 +795,25 @@ mod tests {
         }
     }
 
+    /// One read of the client end without blocking, as the app's side reads it: a plain socket read of a dup.
+    fn read_client(fd: &OwnedFd, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::Read;
+        std::os::unix::net::UnixStream::from(fd.try_clone()?).read(buf)
+    }
+
     fn recv_event(ch: &Channel, fd: &OwnedFd) -> [u8; EVENT_SIZE] {
         let _ = ch;
         let mut buf = [0u8; EVENT_SIZE];
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            match rustix::net::recv(fd, &mut buf, rustix::net::RecvFlags::DONTWAIT) {
-                Ok((n, _)) => {
+            match read_client(fd, &mut buf) {
+                Ok(n) => {
                     assert_eq!(n, EVENT_SIZE, "one whole record per packet");
                     return buf;
                 }
-                Err(rustix::io::Errno::AGAIN) if Instant::now() < deadline => {
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
                     std::thread::sleep(Duration::from_millis(2))
                 }
                 Err(e) => panic!("no event: {e}"),
@@ -894,7 +873,7 @@ mod tests {
         hub.inject("other", 5, &record);
         hub.inject("com.example:atl.tilt", 6, &record);
         let mut buf = [0u8; EVENT_SIZE];
-        assert!(rustix::net::recv(&rx, &mut buf, rustix::net::RecvFlags::DONTWAIT).is_err());
+        assert!(read_client(&rx, &mut buf).is_err());
     }
 
     #[test]
@@ -997,8 +976,8 @@ mod tests {
         let mut stamps = Vec::new();
         let mut idle = Instant::now();
         while stamps.len() < want && idle.elapsed() < Duration::from_secs(1) {
-            match rustix::net::recv(fd, &mut buf, rustix::net::RecvFlags::DONTWAIT) {
-                Ok((n, _)) => {
+            match read_client(fd, &mut buf) {
+                Ok(n) => {
                     assert_eq!(n % EVENT_SIZE, 0, "whole records only");
                     stamps.extend(
                         buf[..n]
@@ -1007,7 +986,9 @@ mod tests {
                     );
                     idle = Instant::now();
                 }
-                Err(rustix::io::Errno::AGAIN) => std::thread::sleep(Duration::from_millis(2)),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2))
+                }
                 Err(e) => panic!("recv: {e}"),
             }
         }

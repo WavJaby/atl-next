@@ -8,12 +8,11 @@ use std::io;
 use std::mem::size_of;
 use std::os::fd::OwnedFd;
 
-use atl_platform_host_api::{AlarmTimers, HostClocks, TimerError};
+use atl_platform_host_api::{AlarmTimers, TimerError};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::io::{Errno, read};
 use rustix::time::{
-    ClockId, Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, clock_gettime,
-    timerfd_create, timerfd_settime,
+    Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, timerfd_create, timerfd_settime,
 };
 
 const MS_PER_S: i64 = 1_000;
@@ -37,16 +36,6 @@ impl AlarmTimers for HostAlarmTimers {
             boottime: timerfd_create(TimerfdClockId::Boottime, flags).map_err(timer_error)?,
             realtime: timerfd_create(TimerfdClockId::Realtime, flags).map_err(timer_error)?,
         })
-    }
-
-    /// The two clock_gettime reads are taken back to back; the caller uses them as one instant.
-    fn now(&self) -> HostClocks {
-        let realtime = clock_gettime(ClockId::Realtime);
-        let boottime = clock_gettime(ClockId::Boottime);
-        HostClocks {
-            realtime: realtime.tv_sec * MS_PER_S + realtime.tv_nsec / NS_PER_MS,
-            boottime: boottime.tv_sec * MS_PER_S + boottime.tv_nsec / NS_PER_MS,
-        }
     }
 
     fn arm(&self, boottime: Option<i64>, realtime: Option<i64>) -> Result<(), TimerError> {

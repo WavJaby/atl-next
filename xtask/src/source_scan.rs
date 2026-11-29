@@ -12,7 +12,7 @@ use crate::spdx::Tree;
 type Rule = (&'static str, fn(&Path, &Tree) -> Result<()>);
 
 /// Report order = the old step order.
-pub const RULES: [Rule; 10] = [
+pub const RULES: [Rule; 11] = [
     // SPDX header on every tracked or new, non-ignored file
     ("spdx", crate::spdx::check),
     // libbinder's driver I/O goes only through BinderDriver.h (patches/aosp/frameworks/native 0002), in the AOSP tree this checkout builds (not the tracked tree)
@@ -33,6 +33,8 @@ pub const RULES: [Rule; 10] = [
     ("env-reads", crate::env_reads::check),
     // Linux timer fds (timerfd_*, Timerfd* types) only in the platform crate atl-platform-host-linux; the alarm service takes its timers through atl_platform_host::AlarmTimers
     ("timerfd", timerfd_only_in_the_platform),
+    // the boot clock (CLOCK_BOOTTIME, rustix ClockId::Boottime) only in the -linux platform crates; the rest reads both clocks through atl_platform_host::now()
+    ("boottime", boottime_only_in_the_platform),
 ];
 
 /// Runs every rule over one walk; fails naming each failed rule (`<rule>: <error>`, one per line, the first failed rule first).
@@ -65,22 +67,54 @@ fn run(root: &Path, tree: &Tree, rules: &[Rule]) -> Vec<String> {
 /// Rule `timerfd`: a line naming timerfd (case-insensitive: the calls and the `Timerfd*` types) in a `.rs` file under `crates/`, outside `crates/atl-platform-host-linux/`, fails; comments included.
 /// The alarm service reaches its timers through `atl_platform_host::AlarmTimers`; the Linux implementation is the only timer fd user.
 fn timerfd_only_in_the_platform(_root: &Path, tree: &Tree) -> Result<()> {
+    only_in_the_platform(
+        tree,
+        "timerfd",
+        &["crates/atl-platform-host-linux/"],
+        |line| line.to_ascii_lowercase().contains("timerfd"),
+    )
+}
+
+/// Rule `boottime`: a line naming the boot clock (`CLOCK_BOOTTIME`, rustix `ClockId::Boottime`) in a `.rs` file under `crates/` fails, comments included, unless it is in a platform crate: the `-linux` implementations and the two group facades (AGENTS: host OS behind one platform layer).
+/// Each process group reads the clock through its own platform crate: atld through `atl_platform_host::now()`, the app process through `atl_platform_ui::boottime_ns()`.
+fn boottime_only_in_the_platform(_root: &Path, tree: &Tree) -> Result<()> {
+    only_in_the_platform(
+        tree,
+        "boot clock",
+        &[
+            "crates/atl-platform-host/",
+            "crates/atl-platform-host-linux/",
+            "crates/atl-platform-ui/",
+            "crates/atl-platform-ui-linux/",
+        ],
+        |line| line.contains("CLOCK_BOOTTIME") || line.contains("ClockId::Boottime"),
+    )
+}
+
+/// Fails every line of a `.rs` file under `crates/` outside the `platform` dirs that `hit` matches, named `path:line: text`.
+fn only_in_the_platform(
+    tree: &Tree,
+    what: &str,
+    platform: &[&str],
+    hit: impl Fn(&str) -> bool,
+) -> Result<()> {
     let mut bad = Vec::new();
     let core = |p: &str| {
         p.starts_with("crates/")
             && p.ends_with(".rs")
-            && !p.starts_with("crates/atl-platform-host-linux/")
+            && !platform.iter().any(|dir| p.starts_with(*dir))
     };
     for (path, text) in tree.texts(core)? {
         for (n, line) in text.lines().enumerate() {
-            if line.to_ascii_lowercase().contains("timerfd") {
+            if hit(line) {
                 bad.push(format!("{path}:{}: {}", n + 1, line.trim()));
             }
         }
     }
     if !bad.is_empty() {
         bail!(
-            "timerfd outside crates/atl-platform-host-linux:\n{}",
+            "{what} outside {}:\n{}",
+            platform.join(", "),
             bad.join("\n")
         );
     }
@@ -126,6 +160,36 @@ mod tests {
             timerfd_only_in_the_platform(Path::new("/"), &core).expect_err("core names timerfd");
         assert!(
             format!("{err:#}").contains("crates/atl-services/src/alarm.rs:2"),
+            "{err:#}"
+        );
+    }
+
+    /// The boot clock is the platform crates' alone (the `-linux` implementations and the group facades): the same line passes there and fails, with its line number, in a core crate.
+    #[test]
+    fn boottime_stays_in_the_platform_crates() {
+        let host = Tree::of(&[(
+            "crates/atl-platform-host-linux/src/iio/mod.rs",
+            b"let t = clock_gettime(ClockId::Boottime);",
+        )]);
+        assert!(boottime_only_in_the_platform(Path::new("/"), &host).is_ok());
+        let ui = Tree::of(&[(
+            "crates/atl-platform-ui-linux/src/presentation.rs",
+            b"const CLOCK_BOOTTIME: u32 = 7;",
+        )]);
+        assert!(boottime_only_in_the_platform(Path::new("/"), &ui).is_ok());
+        let facade = Tree::of(&[(
+            "crates/atl-platform-ui/src/lib.rs",
+            b"let t = clock_gettime(ClockId::Boottime);",
+        )]);
+        assert!(boottime_only_in_the_platform(Path::new("/"), &facade).is_ok());
+        let api = Tree::of(&[(
+            "crates/atl-platform-host-api/src/lib.rs",
+            b"let t = 1;\n/// CLOCK_BOOTTIME, ns.\n",
+        )]);
+        let err = boottime_only_in_the_platform(Path::new("/"), &api)
+            .expect_err("the API names the boot clock");
+        assert!(
+            format!("{err:#}").contains("crates/atl-platform-host-api/src/lib.rs:2"),
             "{err:#}"
         );
     }
