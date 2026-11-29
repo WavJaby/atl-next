@@ -31,6 +31,9 @@ public class Main extends Activity {
     static final String ORDER = "com.example.atlbcast.ORDER";
     static final String ABORT = "com.example.atlbcast.ABORT";
     static final String IMPLICIT = "com.example.atlbcast.IMPLICIT";
+    /** The sysconfig allow list rows: ALLOWED is listed by the harness's staged permission file, UNLISTED is not. Both are sent before EXPLICIT, to a cold receiver. */
+    static final String ALLOWED = "com.example.atlbcast.ALLOWED";
+    static final String UNLISTED = "com.example.atlbcast.UNLISTED";
     /** Intent.FLAG_RECEIVER_INCLUDE_BACKGROUND (Intent.java:7660): a hidden API, absent from the public stubs this fixture compiles against, so its value. */
     static final int INCLUDE_BACKGROUND = 0x0100_0000;
     /** How long onCreate waits for DONE: under the gate's 180 s LIMIT; a cold start of the receiver app takes ~1 s. */
@@ -113,6 +116,9 @@ public class Main extends Activity {
             }
         }, new IntentFilter(DONE), null, new Handler(doneThread.getLooper()), Context.RECEIVER_EXPORTED);
 
+        // before EXPLICIT: the receiver is still cold, so ALLOWED's delivery is the cold start, and EXPLICIT's delivery after both is the fence for UNLISTED's absence (one FIFO queue per receiver)
+        sendBroadcast(new Intent(ALLOWED));
+        sendBroadcast(new Intent(UNLISTED));
         sendBroadcast(new Intent(EXPLICIT).setComponent(new ComponentName("com.example.atlbcastrecv", "com.example.atlbcastrecv.Recv")));
         protectedBroadcasts(app);
         // on the DONE thread, not the main looper: the main thread waits for DONE below, and an ordered delivery in flight would hold DONE back in this process's queue

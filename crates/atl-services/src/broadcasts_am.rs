@@ -582,9 +582,9 @@ impl Inner {
             }
         }
         let key = intent_key(spec.intent, spec.resolved_type);
-        // the sysconfig allow list adds INCLUDE_BACKGROUND to its actions (BroadcastController.java:1101-1107)
+        // the sysconfig allow list adds INCLUDE_BACKGROUND to its actions (BroadcastController.java:1101-1107), once, before resolution and dispatch
         let mut intent = std::borrow::Cow::Borrowed(spec.intent);
-        if broadcast::include_background_for(intent.action.as_deref())
+        if broadcast::include_background_for(&self.implicit_broadcasts, intent.action.as_deref())
             && intent.flags & broadcast::FLAG_RECEIVER_INCLUDE_BACKGROUND == 0
         {
             intent.to_mut().flags |= broadcast::FLAG_RECEIVER_INCLUDE_BACKGROUND;

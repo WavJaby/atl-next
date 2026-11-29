@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! The `system_config` service (SystemConfigService's ISystemConfig, frameworks/base/services/java/com/android/server/SystemConfigService.java): SettingsProvider's first-boot defaults
 //! (SettingsProvider.UpgradeController) ask it for the default VR components. getDefaultVrComponents enforces QUERY_ALL_PACKAGES, then answers SystemConfig's `<default-enabled-vr-app>`
-//! entries; no permission file of this runtime declares one (system_config.rs in atl-services-types reads features only; the runtime's sysconfig files are atld's derived feature file), so the
+//! entries; no permission file of this runtime declares one (system_config.rs in atl-services-types reads features, libraries and the implicit-broadcast allow list; the runtime's sysconfig files are atld's derived feature file and AOSP's framework-sysconfig.xml, neither with that tag), so the
 //! list is empty. Every other method stays counted.
 
 use std::sync::Arc;

@@ -167,7 +167,7 @@ const FEATURE_FILES: [&str; 3] = [
 const WEBVIEW_PROVIDER: &str = "app/webview/webview.apk";
 
 /// The /system files of the media stack an app process reads: the extractor plugins (MediaExtractorFactory loads `lib64/extractors`) and AOSP's codec lists (`media_codecs.xml` is the software list; the Codec2 list is `media_codecs_c2.xml`, read from the parser's default search dirs, which include /system/etc).
-/// And the system features' permission files ([`FEATURE_FILES`]).
+/// And the system features' permission files ([`FEATURE_FILES`]) and AOSP's framework-sysconfig.xml (the implicit-broadcast allow list).
 /// One list for every /system placement: atld `--file` rows (every [`Runtime`]) and native-load's test layout (binder.rs `link_rows`). Hard error when a host file is missing: xtask native builds them.
 pub(crate) fn platform_rows(out: &Path, aosp: &Path) -> Result<Vec<(PathBuf, String)>> {
     let data = aosp.join("frameworks/av/media/libstagefright/data");
@@ -202,6 +202,11 @@ pub(crate) fn platform_rows(out: &Path, aosp: &Path) -> Result<Vec<(PathBuf, Str
     rows.push((
         out.join("gen/etc/permissions/org.apache.http.legacy.xml"),
         format!("{system}/etc/permissions/org.apache.http.legacy.xml"),
+    ));
+    // AOSP's framework-sysconfig.xml as-is at its install path (frameworks/base/data/etc/Android.bp prebuilt_etc, sub_dir sysconfig): the implicit-broadcast allow list (atl_services_types::system_config)
+    rows.push((
+        aosp.join("frameworks/base/data/etc/framework-sysconfig.xml"),
+        format!("{system}/etc/sysconfig/framework-sysconfig.xml"),
     ));
     for (host, _) in &rows {
         ensure!(

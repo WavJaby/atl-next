@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
-//! The system features and shared libraries SystemConfig reads (frameworks/base/services/core/java/com/android/server/SystemConfig.java): PackageManagerService answers `hasSystemFeature` / `getSystemAvailableFeatures` from the features, and resolves each `<uses-library>` against the libraries.
-//! Source: every `*.xml` in `<partition>/etc/{sysconfig,permissions}/` of [`PARTITIONS`] (readAllPermissionsFromXml :684-777); each partition's flags allow features, so all count alike.
+//! The system features and shared libraries SystemConfig reads (frameworks/base/services/core/java/com/android/server/SystemConfig.java): PackageManagerService answers `hasSystemFeature` / `getSystemAvailableFeatures` from the features, and resolves each `<uses-library>` against the libraries; and the implicit-broadcast allow list (`allow-implicit-broadcast`), which BroadcastController reads to add INCLUDE_BACKGROUND.
+//! Source: every `*.xml` in `<partition>/etc/{sysconfig,permissions}/` of [`PARTITIONS`] (readAllPermissionsFromXml :684-777); each partition's flags allow features, so all count alike. The masked table is allow-implicit-broadcast: only [`IMPLICIT_BROADCAST_PARTITIONS`] keep its rows.
 //! Per file (readPermissionsFromXml): the root is `<permissions>` or `<config>` (else the file is refused); `<feature name version>` adds the feature, a repeat keeps the higher version (addFeature :1850);
 //! `<library name file dependency>` registers the library, a repeat replaces it (mSharedLibraries.put); `<unavailable-feature name>` removes the feature after every file is read (readAllPermissions :679). Union, max and the final removal commute, so file and directory order (platform.xml last) do not change the set.
+//! `<allow-implicit-broadcast action>` adds the action in a masked partition's file, else the row is ignored (readPermissionsFromXml :1195-1208).
 //! Not modelled: `notLowRam` (only filters when `ro.config.low_ram` is true, which ATL never sets), SKU subdirectories (`ro.boot.product.*.sku` unset), apex dirs (ATL ships no apex permission files), `<apex-library>`.
-//! A file AOSP would log and skip (bad root, unparsable XML, a library without name or file) is an error here: every file under these dirs is ATL's own placement, so a bad one is a build bug, not a device quirk.
+//! A file AOSP would log and skip (bad root, unparsable XML, a library or allow-list row without name or action) is an error here: every file under these dirs is ATL's own placement, so a bad one is a build bug, not a device quirk.
 //! [`permissions_xml`] writes the same format, for the features atld derives from the host at start (vendor partition, as a device's hardware features come from its vendor build).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,13 +19,18 @@ use crate::packages::Library;
 pub const PARTITIONS: [&str; 6] = ["system", "vendor", "odm", "oem", "product", "system_ext"];
 /// The directories of each partition that hold permission files.
 pub const DIRS: [&str; 2] = ["etc/sysconfig", "etc/permissions"];
+/// The partitions whose permission files may declare allow-implicit-broadcast (ALLOW_IMPLICIT_BROADCASTS, SystemConfig.java:100): system and system_ext are ALLOW_ALL (:688, :774), product's mask has the bit (:751).
+/// Not vendor (:696), odm (:720) or oem (:738): their rows are ignored.
+pub const IMPLICIT_BROADCAST_PARTITIONS: [&str; 3] = ["system", "product", "system_ext"];
 
-/// What SystemConfig reads from the permission files: the features and the shared libraries.
+/// What SystemConfig reads from the permission files: the features, the shared libraries and the implicit-broadcast allow list.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SystemConfig {
     pub features: Features,
     /// name -> the library's jar and dependencies (SystemConfig's SharedLibraryEntry).
     pub libraries: BTreeMap<String, Library>,
+    /// SystemConfig.getAllowImplicitBroadcasts: an implicit broadcast of one of these actions gets INCLUDE_BACKGROUND when sent (BroadcastController.java:1101-1107).
+    pub implicit_broadcasts: BTreeSet<String>,
 }
 
 impl SystemConfig {
@@ -32,6 +38,7 @@ impl SystemConfig {
     pub fn read(root: &Path) -> Result<SystemConfig> {
         let mut acc = Accumulator::default();
         for part in PARTITIONS {
+            let implicit = IMPLICIT_BROADCAST_PARTITIONS.contains(&part);
             for dir in DIRS {
                 let d = root.join(part).join(dir);
                 let Ok(entries) = std::fs::read_dir(&d) else {
@@ -45,7 +52,7 @@ impl SystemConfig {
                     }
                     let text = std::fs::read_to_string(&path)
                         .with_context(|| format!("reading {}", path.display()))?;
-                    acc.file(&text)
+                    acc.file(&text, implicit)
                         .with_context(|| format!("permission file {}", path.display()))?;
                 }
             }
@@ -53,11 +60,11 @@ impl SystemConfig {
         Ok(acc.finish())
     }
 
-    /// The set from file texts, as [`SystemConfig::read`] combines them.
+    /// The set from file texts, each a system-partition file (ALLOW_ALL), as [`SystemConfig::read`] combines them.
     pub fn from_texts<'a>(texts: impl IntoIterator<Item = &'a str>) -> Result<SystemConfig> {
         let mut acc = Accumulator::default();
         for t in texts {
-            acc.file(t)?;
+            acc.file(t, true)?;
         }
         Ok(acc.finish())
     }
@@ -102,10 +109,12 @@ struct Accumulator {
     available: BTreeMap<String, i32>,
     unavailable: BTreeSet<String>,
     libraries: BTreeMap<String, Library>,
+    implicit_broadcasts: BTreeSet<String>,
 }
 
 impl Accumulator {
-    fn file(&mut self, text: &str) -> Result<()> {
+    /// `implicit_allowed`: the file's partition has ALLOW_IMPLICIT_BROADCASTS (see [`IMPLICIT_BROADCAST_PARTITIONS`]).
+    fn file(&mut self, text: &str, implicit_allowed: bool) -> Result<()> {
         let doc = roxmltree::Document::parse(text)?;
         let root = doc.root_element();
         let tag = root.tag_name().name();
@@ -151,7 +160,14 @@ impl Accumulator {
                         },
                     );
                 }
-                // privapp lists, permissions, ...: other SystemConfig tables
+                // readPermissionsFromXml :1195-1208: without the flag the row falls to `_`, which skips it (AOSP logs and skips)
+                "allow-implicit-broadcast" if implicit_allowed => {
+                    let action = e
+                        .attribute("action")
+                        .context("<allow-implicit-broadcast> without action")?;
+                    self.implicit_broadcasts.insert(action.to_owned());
+                }
+                // privapp lists, permissions, ...: other SystemConfig tables, and allow-implicit-broadcast rows of a partition without the flag
                 _ => {}
             }
         }
@@ -165,6 +181,7 @@ impl Accumulator {
         SystemConfig {
             features: Features(self.available),
             libraries: self.libraries,
+            implicit_broadcasts: self.implicit_broadcasts,
         }
     }
 }
@@ -326,6 +343,55 @@ mod tests {
             SystemConfig::from_texts([r#"<permissions><library name="a" /></permissions>"#])
                 .is_err()
         );
+    }
+
+    /// An allow-list row names its action (AOSP's `<allow-implicit-broadcast action=...>`, framework-sysconfig.xml:22); one without it is refused, a build bug here.
+    #[test]
+    fn implicit_broadcast_row_names_its_action() {
+        let c = SystemConfig::from_texts([
+            r#"<config><allow-implicit-broadcast action="a.b" /></config>"#,
+        ])
+        .unwrap();
+        assert_eq!(
+            c.implicit_broadcasts
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["a.b"]
+        );
+        assert!(
+            SystemConfig::from_texts([r#"<config><allow-implicit-broadcast /></config>"#]).is_err()
+        );
+    }
+
+    /// The allow list follows each partition's mask (SystemConfig.java:100, :688-777): system, product and system_ext keep their rows; vendor, odm and oem drop theirs.
+    #[test]
+    fn implicit_broadcast_rows_count_in_the_masked_partitions_only() {
+        let root =
+            std::env::temp_dir().join(format!("atl-system-config-implicit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (part, action) in [
+            ("system", "x.system"),
+            ("system_ext", "x.system_ext"),
+            ("product", "x.product"),
+            ("vendor", "x.vendor"),
+            ("odm", "x.odm"),
+            ("oem", "x.oem"),
+        ] {
+            let dir = root.join(part).join("etc/sysconfig");
+            std::fs::create_dir_all(&dir).unwrap();
+            let row = format!(r#"<config><allow-implicit-broadcast action="{action}" /></config>"#);
+            std::fs::write(dir.join("allow.xml"), row).unwrap();
+        }
+        let c = SystemConfig::read(&root).unwrap();
+        assert_eq!(
+            c.implicit_broadcasts
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["x.product", "x.system", "x.system_ext"]
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// The directory walk: partitions and both dirs, non-xml files and missing partitions skipped.

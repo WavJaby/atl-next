@@ -12,6 +12,8 @@
 //!   (:470-472), one for an unprotected action without a flag is a SecurityException (:457-460). The unprotected PING still delivers (the runtime row).
 //! - ordered: two registered receivers (priority 10, 0) and the receiver app's manifest receiver pass a result on; resultTo gets the final code (ORDER); abortBroadcast skips the rest (ABORT);
 //!   an implicit intent is skipped for the restricted manifest receiver (counter `Background execution not allowed`).
+//! - sysconfig allow list (SystemConfig allow-implicit-broadcast, read from the system partition): ALLOWED, staged in /system/etc/sysconfig by this gate, is delivered once to the cold restricted receiver;
+//!   UNLISTED (not staged) is refused, judged once the receiver logged EXPLICIT (the fence: one FIFO queue per receiver). Both are sent before EXPLICIT, so no BOOT or alarm temp allowlist is in play.
 //! - alarm grant (the receiver app sets its own RTC_WAKEUP alarms from Recv.java): an inexact alarm's receiver starts AlarmSvc and the start is refused for the background uid (log `app is in background uid`, counter `startService: background start refused`; AlarmManagerService :2751, :2762 gives an inexact alarm no temp allowlist); an exact alarm set after that refusal grants the start (counter `temp allowlist granted`, AlarmManagerService :2765-2781), and AlarmSvc starts once.
 //!
 //! - exact alarm (AlarmManagerService :2794-2808, :2839): the sender holds neither SCHEDULE_EXACT_ALARM nor USE_EXACT_ALARM at targetSdk 36, so its exact PendingIntent alarm is a SecurityException and canScheduleExactAlarms is false;
@@ -130,6 +132,10 @@ const DOWNGRADE_REFUSED: &str =
 const DOWNGRADE_USER_LINE: &str = "atld: install com.example.atlbcastrecv: refused INSTALL_FAILED_VERSION_DOWNGRADE: versionCode 1 is older than the installed 2; the installed versionCode 2 runs";
 /// The receiver's Show activity in the downgrade run: the installed version 2's code runs.
 const KEPT_V2_RUNS: &str = "AtlBcast: activity onCreate versionCode=2";
+/// The sysconfig allow-list rows: Recv.java logs each action it gets. ALLOWED is listed by the file this gate stages in the system partition's sysconfig dir; UNLISTED is not.
+const ALLOWED_LINE: &str = "AtlBcast: manifest received com.example.atlbcast.ALLOWED";
+const UNLISTED_LINE: &str = "AtlBcast: manifest received com.example.atlbcast.UNLISTED";
+const ALLOW_XML: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<config>\n    <allow-implicit-broadcast action=\"com.example.atlbcast.ALLOWED\" />\n</config>\n";
 
 /// Copies the fixture tree `from` to `to` (the reinstall row's version-2 receiver is the receiver fixture with its versionCode changed; audio_app.rs's ducker is its fixture under another package).
 pub(crate) fn copy_tree(from: &Path, to: &Path) -> Result<()> {
@@ -213,7 +219,16 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     };
     // the boot run has no opt-in (decision D2's default): every boot receiver is skipped. The opt-in run is the reinstall run, after the restriction rows: a boot grant would
     // make the receiver's uid active for 20 s here (AOSP-correct), so the restricted-start rows must not share its window
-    let kept = kept_runtime(&[])?;
+    // the sysconfig allow-list row (the boot run only): the permission file lists ALLOWED in the system partition, where SystemConfig reads it
+    let allow_dir = work.join("allow");
+    std::fs::create_dir_all(&allow_dir)?;
+    let allow_file = allow_dir.join("atl-bcast-allow.xml");
+    std::fs::write(&allow_file, ALLOW_XML)?;
+    let allow_at = format!(
+        "{}/etc/sysconfig/atl-bcast-allow.xml",
+        atl_android_paths::SYSTEM
+    );
+    let kept = kept_runtime(&[])?.with_fixture_file(allow_file, &allow_at);
     let run = Run {
         root: work.join("root"),
         scratch: work.join("scratch"),
@@ -410,6 +425,14 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         (
             "explicit broadcast cold-started the receiver app",
             r.contains(MANIFEST) && counted(COLD_START),
+        ),
+        (
+            "an allow-listed implicit broadcast cold-started the restricted receiver and was delivered once",
+            count(&r, ALLOWED_LINE) == 1,
+        ),
+        (
+            "an unlisted implicit broadcast was refused for the restricted receiver (judged after the explicit delivery, the fence)",
+            r.contains(MANIFEST) && !r.contains(UNLISTED_LINE),
         ),
         (
             "sticky send without BROADCAST_STICKY threw SecurityException",

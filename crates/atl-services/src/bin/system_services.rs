@@ -286,6 +286,8 @@ fn main() -> Result<()> {
         Some(root) => SystemConfig::read(root)?,
         None => SystemConfig::default(),
     };
+    // the allow list goes to the activity service, whose sends add INCLUDE_BACKGROUND to its actions; the libraries below are the rest
+    let implicit_broadcasts = system.implicit_broadcasts;
     let mut libraries: BTreeMap<String, Library> = a.shared_libraries.into_iter().collect();
     for (name, lib) in system.libraries {
         if libraries.insert(name.clone(), lib).is_some() {
@@ -335,6 +337,7 @@ fn main() -> Result<()> {
         a.window_close_stops_services,
         notices.clone(),
         a.hw_timeouts,
+        implicit_broadcasts,
     );
     // the boot's sessions: one batch, published once (Installer::publish); the permissions and the table are the ones the services already hold
     let installed = install::Installer::new(

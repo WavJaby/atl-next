@@ -20,6 +20,9 @@
                 <action android:name="com.example.atlbcast.ORDER" />
                 <action android:name="com.example.atlbcast.ABORT" />
                 <action android:name="com.example.atlbcast.IMPLICIT" />
+                <!-- the sysconfig allow-list rows (Main.java ALLOWED, UNLISTED): ALLOWED is listed by the harness's staged file, UNLISTED is not -->
+                <action android:name="com.example.atlbcast.ALLOWED" />
+                <action android:name="com.example.atlbcast.UNLISTED" />
             </intent-filter>
         </receiver>
         <!-- started by the alarm chain's receiver starts (Recv.java startOrLog); not exported: only this app's explicit intents reach it -->

@@ -851,6 +851,8 @@ struct Inner {
     bind_services: bool,
     /// Removed Tasks whose processes wait for the top's activityDestroyed or the timeout (Task.mKillProcessesOnDestroyed)
     kill_armed: Mutex<std::collections::BTreeSet<TaskId>>,
+    /// the sysconfig allow list (SystemConfig.getAllowImplicitBroadcasts, system_config.rs): send_broadcast_locked adds INCLUDE_BACKGROUND to an intent of one of these actions
+    implicit_broadcasts: std::collections::BTreeSet<String>,
     /// the activity service's delayed messages (am_handler.rs): removeTask's kill, the uid settle sweep, an empty headless process's grace
     handler: AmHandler<Timer, Timer>,
     /// the clock of the delayed messages: uid_state's times are elapsed ms from here ([`Inner::now_ms`])
@@ -990,7 +992,7 @@ impl ActivityManager {
     /// `tasks` is the table the window service and the registry read: the launch binds each activity it starts to its Task there. `agents` are the apps' UI agents: a root Back minimizes through them,
     /// and a turned Task's window is resized through them. `display_callbacks` are the display service's: a display change reaches them.
     /// `back_finish` false is the test-only break (`--no-back-finish`): see [`ActivityClientController::back_finish`]. `root_back`: see [`RootBack`]. `orientation_reshape`: see [`OrientationReshape`]. `bind_services` false is the test-only
-    /// break `--no-bind-service`: every bindService answers 0. `hw`: the multiplier of the process-start and broadcast timers ([`HwTimeouts`]).
+    /// break `--no-bind-service`: every bindService answers 0. `hw`: the multiplier of the process-start and broadcast timers ([`HwTimeouts`]). `implicit_broadcasts`: the sysconfig allow list ([`Inner::implicit_broadcasts`]).
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         packages: Arc<PackageTable>,
@@ -1007,6 +1009,7 @@ impl ActivityManager {
         window_close_stops_services: bool,
         notices: Arc<dyn crate::notification::ForegroundNotices>,
         hw: HwTimeouts,
+        implicit_broadcasts: std::collections::BTreeSet<String>,
     ) -> Self {
         let buckets = Arc::new(ReportedBuckets::default());
         ActivityManager {
@@ -1047,6 +1050,7 @@ impl ActivityManager {
                     service_calls: active_services::Outbox::new(),
                     bind_services,
                     kill_armed: Mutex::default(),
+                    implicit_broadcasts,
                     handler: {
                         let inner = inner.clone();
                         AmHandler::spawn("ActivityHandler", move |timer: Timer| {
@@ -4085,6 +4089,7 @@ mod tests {
             true,
             Arc::new(crate::notification::NoForegroundNotices),
             HwTimeouts::default(),
+            std::collections::BTreeSet::new(),
         )
     }
 
@@ -4571,6 +4576,7 @@ mod tests {
             true,
             Arc::new(crate::notification::NoForegroundNotices),
             HwTimeouts::default(),
+            std::collections::BTreeSet::new(),
         )
     }
 
@@ -4722,6 +4728,7 @@ mod tests {
             true,
             Arc::new(crate::notification::NoForegroundNotices),
             HwTimeouts::default(),
+            std::collections::BTreeSet::new(),
         );
         let receiver = |pkg: &str, uid: u32| crate::broadcast_dispatch::Receiver {
             target: crate::broadcast_dispatch::Target::Manifest(

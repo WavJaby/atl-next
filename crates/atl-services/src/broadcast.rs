@@ -5,11 +5,11 @@
 //! the sender's first-line check (protected broadcasts), the register-time export flags, the per-receiver skip rules, and the per-process FIFO of deliveries waiting for a cold-started process to attach.
 //! Generic over the receiver handle `R` and the intent `I`, so the binder side (activity.rs, broadcast_queue.rs) keeps its types and these rules are unit-tested without the converter.
 //! Lives under the activity service's state lock; nothing here calls out. Whether an action is protected is the caller's answer (packages.rs `Packages::is_protected_broadcast`).
-//! Not modelled (P2 or later): ordered broadcasts, priorities, implicit manifest receivers (the sysconfig allow list applies there: BroadcastController.java:1100-1106 adds FLAG_RECEIVER_INCLUDE_BACKGROUND for
-//! SystemConfig.getAllowImplicitBroadcasts actions, BroadcastSkipPolicy.disallowBackgroundStart:347-354 skips the rest at :241; an explicit-component broadcast never hits it), app ops, instant apps,
-//! BroadcastOptions, multi-user beyond USER_ALL + user 0, ACTION_CLOSE_SYSTEM_DIALOGS' checkCanCloseSystemDialogs (:1391-1398).
+//! Ordered delivery and priorities: broadcast_dispatch.rs. Implicit manifest receivers: skipped for a restricted uid unless disallowBackgroundStart clears it (BroadcastSkipPolicy :229-246, :347-354; broadcasts_am.rs dispatch_skip); an explicit-component broadcast never hits it.
+//! The INCLUDE_BACKGROUND source is the sysconfig allow list (BroadcastController.java:1101-1107): system_config.rs, rows of the system, product and system_ext partitions; the runtime stages AOSP's framework-sysconfig.xml.
+//! Not modelled (P2 or later): app ops, instant apps, BroadcastOptions, multi-user beyond USER_ALL + user 0, ACTION_CLOSE_SYSTEM_DIALOGS' checkCanCloseSystemDialogs (:1391-1398).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use atl_services_types::permission;
 
@@ -599,36 +599,9 @@ pub fn skip_manifest(
     None
 }
 
-/// The sysconfig allow list (`data/etc/framework-sysconfig.xml:22-44`): implicit broadcasts whose receivers may start their process from the background. BroadcastController.java:1101-1107 adds INCLUDE_BACKGROUND to such an intent when it is sent.
-pub const ALLOW_IMPLICIT_BROADCASTS: [&str; 23] = [
-    "android.intent.action.ACTION_DEFAULT_DATA_SUBSCRIPTION_CHANGED",
-    "android.intent.action.ACTION_DEFAULT_VOICE_SUBSCRIPTION_CHANGED",
-    "android.intent.action.DATA_SMS_RECEIVED",
-    "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
-    "android.intent.action.PACKAGE_CHANGED",
-    "android.intent.action.SIM_STATE_CHANGED",
-    "android.media.action.CLOSE_AUDIO_EFFECT_CONTROL_SESSION",
-    "android.media.action.OPEN_AUDIO_EFFECT_CONTROL_SESSION",
-    "android.provider.Telephony.SECRET_CODE",
-    "android.provider.Telephony.SMS_CB_RECEIVED",
-    "android.provider.Telephony.SMS_DELIVER",
-    "android.provider.Telephony.SMS_RECEIVED",
-    "android.provider.Telephony.SMS_REJECTED",
-    "android.provider.Telephony.WAP_PUSH_DELIVER",
-    "android.provider.Telephony.WAP_PUSH_RECEIVED",
-    "android.telephony.action.CARRIER_CONFIG_CHANGED",
-    "android.telephony.action.DEFAULT_SMS_SUBSCRIPTION_CHANGED",
-    "android.telephony.action.DEFAULT_SUBSCRIPTION_CHANGED",
-    "android.telephony.action.MULTI_SIM_CONFIG_CHANGED",
-    "android.telephony.action.SECRET_CODE",
-    "android.telephony.action.SIM_APPLICATION_STATE_CHANGED",
-    "android.telephony.action.SIM_CARD_STATE_CHANGED",
-    "android.telephony.action.SIM_SLOT_STATUS_CHANGED",
-];
-
-/// BroadcastController.java:1101-1107: the sender adds INCLUDE_BACKGROUND for an allow-listed action.
-pub fn include_background_for(action: Option<&str>) -> bool {
-    action.is_some_and(|a| ALLOW_IMPLICIT_BROADCASTS.contains(&a))
+/// BroadcastController.java:1101-1107: the sender adds INCLUDE_BACKGROUND for an action of the sysconfig allow list (SystemConfig.getAllowImplicitBroadcasts, read by system_config.rs).
+pub fn include_background_for(allowed: &BTreeSet<String>, action: Option<&str>) -> bool {
+    action.is_some_and(|a| allowed.contains(a))
 }
 
 /// BroadcastSkipPolicy.disallowBackgroundStart (:347-354). Consulted only when the manifest receiver's start mode is not NORMAL (:229-247), which the caller checks. `explicit` = component or package set; `signature_perms` = isSignaturePerm(requiredPermissions) (:680).
@@ -1502,18 +1475,21 @@ mod tests {
 
     #[test]
     fn sysconfig_allow_list_adds_include_background() {
-        // framework-sysconfig.xml:22 first entry, :26 PACKAGE_CHANGED, :44 last entry
-        assert_eq!(ALLOW_IMPLICIT_BROADCASTS.len(), 23);
-        assert!(include_background_for(Some(
-            "android.intent.action.PACKAGE_CHANGED"
-        )));
-        assert!(include_background_for(Some(
-            "android.telephony.action.SIM_SLOT_STATUS_CHANGED"
-        )));
-        assert!(!include_background_for(Some(
-            "android.intent.action.BATTERY_LOW"
-        )));
-        assert!(!include_background_for(None));
+        // a literal set stands in for SystemConfig's read (system_config.rs tests read the rows themselves)
+        let allowed = BTreeSet::from(["android.intent.action.PACKAGE_CHANGED".to_owned()]);
+        assert!(include_background_for(
+            &allowed,
+            Some("android.intent.action.PACKAGE_CHANGED")
+        ));
+        assert!(!include_background_for(
+            &allowed,
+            Some("android.intent.action.BATTERY_LOW")
+        ));
+        assert!(!include_background_for(&allowed, None));
+        assert!(!include_background_for(
+            &BTreeSet::new(),
+            Some("android.intent.action.PACKAGE_CHANGED")
+        ));
     }
 
     #[test]
