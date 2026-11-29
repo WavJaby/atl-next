@@ -112,6 +112,7 @@ mod abi_check {
         assert!(offset_of!(AtlEngine, map_window) as u64 == l::ATL_OFFSET_ENGINE_MAP_WINDOW);
     const _: () =
         assert!(offset_of!(AtlEngine, unmap_window) as u64 == l::ATL_OFFSET_ENGINE_UNMAP_WINDOW);
+    const _: () = assert!(offset_of!(AtlEngine, fault_pc) as u64 == l::ATL_OFFSET_ENGINE_FAULT_PC);
     const _: () = assert!(size_of::<AtlStack>() as u64 == l::ATL_SIZEOF_STACK);
     const _: () = assert!(offset_of!(AtlStack, size) as u64 == l::ATL_OFFSET_STACK_SIZE);
     const _: () = assert!(offset_of!(AtlStack, guard) as u64 == l::ATL_OFFSET_STACK_GUARD);
@@ -322,6 +323,14 @@ mod capi {
         }
     }
 
+    /// 4.3: the host address of the guest pc a fault on the calling thread interrupted ([`crate::signal::fault_host_pc`]); 0 when unresolved.
+    unsafe extern "C" fn fault_pc(engine: *mut AtlEngineHandle, uc: *mut c_void) -> u64 {
+        if !is_engine(engine) {
+            return 0;
+        }
+        crate::signal::fault_host_pc(uc) as u64
+    }
+
     unsafe extern "C" fn attach_ex(
         engine: *mut AtlEngineHandle,
         stack: *mut AtlStack,
@@ -418,5 +427,6 @@ mod capi {
         end_call: Some(end_call),
         map_window: Some(map_window),
         unmap_window: Some(unmap_window),
+        fault_pc: Some(fault_pc),
     };
 }

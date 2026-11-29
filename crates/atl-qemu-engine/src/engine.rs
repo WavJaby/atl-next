@@ -36,6 +36,10 @@ pub(crate) type InCodeGenBufferFn = unsafe extern "C" fn(*const c_void) -> bool;
 pub(crate) type PageGetFlagsFn = unsafe extern "C" fn(u64) -> c_int;
 pub(crate) type PageSetFlagsFn = unsafe extern "C" fn(u64, u64, c_int, c_int);
 pub(crate) type MmapLockFn = unsafe extern "C" fn();
+/// `bool cpu_restore_state(CPUState *cpu, uintptr_t host_pc)` (accel/tcg/translate-all.c): restores the CPU's guest pc from a host pc in translated code; false when it cannot.
+pub(crate) type CpuRestoreStateFn = unsafe extern "C" fn(*mut u8, usize) -> bool;
+/// `MMUAccessType adjust_signal_pc(uintptr_t *pc, bool is_write)` (accel/tcg/user-exec.c): QEMU's choice of the pc for a host fault. Its access-type result is not needed.
+pub(crate) type AdjustSignalPcFn = unsafe extern "C" fn(*mut usize, bool) -> c_int;
 
 /// QEMU's user-mode page flags (include/exec/page-protection.h:12-16), the `set` argument of [`Guest::map_pages`].
 pub mod page {
@@ -63,6 +67,10 @@ pub(crate) struct Lib {
     /// `mmap_lock` / `mmap_unlock` (linux-user/mmap.c): the lock `page_set_flags` asserts.
     pub(crate) mmap_lock: MmapLockFn,
     pub(crate) mmap_unlock: MmapLockFn,
+    /// `cpu_restore_state` (accel/tcg/translate-all.c): the guest pc of a host pc in translated code ([`crate::signal::fault_host_pc`]).
+    pub(crate) cpu_restore_state: CpuRestoreStateFn,
+    /// `adjust_signal_pc` (accel/tcg/user-exec.c): QEMU's pc choice for a host fault, as its own handler makes it.
+    pub(crate) adjust_signal_pc: AdjustSignalPcFn,
     /// What a host-attached CPU needs from linux-user (attach.rs).
     pub(crate) thread: crate::attach::Api,
     /// Handle of the QEMU library (the spike's, or this engine `.so`): `helper_retaddr` and `thread_cpu` are dlsym'd on it later.
@@ -158,6 +166,8 @@ mod linked_syms {
         pub(super) fn do_sigaltstack();
         pub(super) fn target_mmap();
         pub(super) fn target_munmap();
+        pub(super) fn cpu_restore_state();
+        pub(super) fn adjust_signal_pc();
         pub(super) static tcg_splitwx_diff: isize;
         pub(super) static guest_base: usize;
         pub(super) static guest_addr_max: usize;
@@ -191,6 +201,8 @@ fn linked(name: &[u8]) -> Option<*mut c_void> {
         b"do_sigaltstack" => s::do_sigaltstack as *const (),
         b"target_mmap" => s::target_mmap as *const (),
         b"target_munmap" => s::target_munmap as *const (),
+        b"cpu_restore_state" => s::cpu_restore_state as *const (),
+        b"adjust_signal_pc" => s::adjust_signal_pc as *const (),
         b"tcg_splitwx_diff" => return Some(&raw const s::tcg_splitwx_diff as *mut c_void),
         b"guest_base" => return Some(&raw const s::guest_base as *mut c_void),
         b"guest_addr_max" => return Some(&raw const s::guest_addr_max as *mut c_void),
@@ -453,6 +465,8 @@ fn run_main(handle: usize, args: &[CString], on_trap: OnTrap) -> Result<i32, Str
     let page_set_flags = sym(handle, c"page_set_flags")?;
     let mmap_lock = sym(handle, c"mmap_lock")?;
     let mmap_unlock = sym(handle, c"mmap_unlock")?;
+    let cpu_restore_state = sym(handle, c"cpu_restore_state")?;
+    let adjust_signal_pc = sym(handle, c"adjust_signal_pc")?;
     let lib = Lib {
         // SAFETY: cpu_loop is `void cpu_loop(CPUArchState *)` (include/user/cpu_loop.h with P1).
         cpu_loop: unsafe { std::mem::transmute::<*mut c_void, CpuLoopFn>(cpu_loop) },
@@ -478,6 +492,14 @@ fn run_main(handle: usize, args: &[CString], on_trap: OnTrap) -> Result<i32, Str
         mmap_lock: unsafe { std::mem::transmute::<*mut c_void, MmapLockFn>(mmap_lock) },
         // SAFETY: `void mmap_unlock(void)`, as mmap_lock.
         mmap_unlock: unsafe { std::mem::transmute::<*mut c_void, MmapLockFn>(mmap_unlock) },
+        // SAFETY: `bool cpu_restore_state(CPUState *, uintptr_t)` (accel/tcg/translate-all.c), the 2-argument form of this QEMU.
+        cpu_restore_state: unsafe {
+            std::mem::transmute::<*mut c_void, CpuRestoreStateFn>(cpu_restore_state)
+        },
+        // SAFETY: `MMUAccessType adjust_signal_pc(uintptr_t *, bool)` (accel/tcg/user-exec.c).
+        adjust_signal_pc: unsafe {
+            std::mem::transmute::<*mut c_void, AdjustSignalPcFn>(adjust_signal_pc)
+        },
         thread: crate::attach::Api::resolve(handle)?,
         handle,
         on_trap,

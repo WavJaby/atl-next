@@ -17,7 +17,8 @@ use std::ffi::{c_int, c_void};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use crate::engine::{helper_retaddr_slot, lib};
+use crate::attach::{cpu_env, thread_cpu_slot};
+use crate::engine::{Guest, helper_retaddr_slot, lib};
 
 const SIGNALS: [c_int; 2] = [libc::SIGSEGV, libc::SIGBUS];
 /// QEMU's `PAGE_WRITE_ORG` (include/exec/page-protection.h): the page is writable for the guest; QEMU clears the host write permission while it holds translated code.
@@ -50,6 +51,8 @@ static BOOT_SLOT: AtomicUsize = AtomicUsize::new(0);
 thread_local! {
     /// This thread's `helper_retaddr` instance (dlsym ran on this thread); 0 for a thread that is not a guest thread.
     static SLOT: Cell<usize> = const { Cell::new(0) };
+    /// This thread's `thread_cpu` instance, resolved at [`register_thread`] so the fault path never runs dlsym; 0 for a thread that is not a guest thread.
+    static CPU_SLOT: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Why a fault belongs to QEMU (module doc order).
@@ -128,12 +131,15 @@ pub(crate) fn capture_previous() {
 pub(crate) fn register_thread() -> usize {
     let slot = helper_retaddr_slot().expect("QEMU library exports helper_retaddr") as usize;
     SLOT.with(|s| s.set(slot));
+    let cpu_slot = thread_cpu_slot().expect("QEMU library exports thread_cpu") as usize;
+    CPU_SLOT.with(|s| s.set(cpu_slot));
     slot
 }
 
 /// The calling thread is no guest thread any more (its CPU is detached): its faults are host faults.
 pub(crate) fn unregister_thread() {
     SLOT.with(|s| s.set(0));
+    CPU_SLOT.with(|s| s.set(0));
 }
 
 /// At BOOT, after QEMU's `signal_init`, on the guest thread: registers the BOOT thread, takes QEMU's handlers for [`special`] and restores the previous user action.
@@ -186,6 +192,29 @@ unsafe extern "C" {
 fn host_pc(uc: *mut c_void) -> usize {
     // SAFETY: the kernel's ucontext for this signal (SA_SIGINFO third argument).
     unsafe { atl_host_signal_pc(uc) }
+}
+
+/// ABI 4.3 `fault_pc`: the host address of the guest pc a fault on this thread interrupted, the pc QEMU's own handler restores (`adjust_signal_pc`, then `cpu_restore_state`). 0 when this thread has no guest CPU or the host pc is not in translated code. Signal context; restores the guest CPU's pc as QEMU's handler does, and leaves the rest to it.
+pub(crate) fn fault_host_pc(uc: *mut c_void) -> usize {
+    let slot = CPU_SLOT.with(Cell::get) as *const *mut u8;
+    if slot.is_null() {
+        return 0;
+    }
+    // SAFETY: this thread's thread_cpu instance (register_thread), a plain pointer word.
+    let cpu = unsafe { *slot };
+    if cpu.is_null() {
+        return 0;
+    }
+    let l = lib();
+    let mut pc = host_pc(uc);
+    // SAFETY: QEMU's own pc choice for this fault (reads helper_retaddr on this thread, writes pc); is_write only selects the access type it returns.
+    unsafe { (l.adjust_signal_pc)(&mut pc, false) };
+    // SAFETY: cpu is this thread's CPU; a pc outside the code buffer is declined (false).
+    if !unsafe { (l.cpu_restore_state)(cpu, pc) } {
+        return 0;
+    }
+    let guest = Guest::new(cpu_env(cpu).cast());
+    guest.host_addr(guest.pc())
 }
 
 fn host_is_write(info: *mut libc::siginfo_t, uc: *mut c_void) -> bool {

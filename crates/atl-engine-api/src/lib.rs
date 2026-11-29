@@ -8,7 +8,7 @@ use core::ffi::{c_char, c_int, c_void};
 /// Major version: a host refuses an engine with another major.
 pub const ABI_MAJOR: u32 = 4;
 /// Minor version: additions only, appended to a struct.
-pub const ABI_MINOR: u32 = 2;
+pub const ABI_MINOR: u32 = 3;
 
 /// `ATL_LANE_REGS`: lanes of [`AtlLanes::regs`].
 pub const LANE_REGS: usize = 16;
@@ -142,6 +142,9 @@ pub type MapWindowFn =
 /// `atl_engine::unmap_window` (4.2): gives back part or all of a [`MapWindowFn`] window.
 pub type UnmapWindowFn =
     unsafe extern "C" fn(engine: *mut AtlEngineHandle, start: u64, len: u64) -> c_int;
+/// `atl_engine::fault_pc` (4.3): the host address of the guest pc a fault on this thread interrupted; 0 when unresolved.
+pub type FaultPcFn =
+    unsafe extern "C" fn(engine: *mut AtlEngineHandle, ucontext: *mut c_void) -> u64;
 
 /// `atl_engine`: the table the engine `.so` exports as `atl_engine`.
 #[repr(C)]
@@ -173,6 +176,8 @@ pub struct AtlEngine {
     pub map_window: Option<MapWindowFn>,
     /// 4.2: gives back a window (host unmap + guest page marks cleared).
     pub unmap_window: Option<UnmapWindowFn>,
+    /// 4.3: the host address of the guest pc a fault interrupted (the fault report's module line).
+    pub fault_pc: Option<FaultPcFn>,
 }
 
 /// Admits an engine table this host can drive, or refuses it by name. Refuses another major, a size below this host's table size (minor versions only append, so this also refuses an older minor), and a table missing any entry. The core loader and the gate both call it.
@@ -202,6 +207,7 @@ pub fn check_engine_table(table: &AtlEngine) -> Result<(), String> {
         ("end_call", table.end_call.is_none()),
         ("map_window", table.map_window.is_none()),
         ("unmap_window", table.unmap_window.is_none()),
+        ("fault_pc", table.fault_pc.is_none()),
     ]
     .into_iter()
     .filter_map(|(name, none)| none.then_some(name))
@@ -261,6 +267,9 @@ mod tests {
     extern "C" fn unmap_window(_: *mut AtlEngineHandle, _: u64, _: u64) -> c_int {
         0
     }
+    extern "C" fn fault_pc(_: *mut AtlEngineHandle, _: *mut c_void) -> u64 {
+        0
+    }
 
     /// Every entry set, at `major.minor`.
     fn full(major: u32, minor: u32) -> AtlEngine {
@@ -278,6 +287,7 @@ mod tests {
             end_call: Some(end_call),
             map_window: Some(map_window),
             unmap_window: Some(unmap_window),
+            fault_pc: Some(fault_pc),
         }
     }
 

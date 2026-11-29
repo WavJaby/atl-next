@@ -13,7 +13,7 @@
 #include <stdint.h>
 
 #define ATL_ENGINE_ABI_MAJOR 4
-#define ATL_ENGINE_ABI_MINOR 2
+#define ATL_ENGINE_ABI_MINOR 3
 
 /* Lanes per bank of atl_lanes: the widest guest convention's registers (arm r0..r15 / aarch64 x0..x15 cover every argument register), and a stack window of 16 guest stack slots. */
 #define ATL_LANE_REGS 16
@@ -90,6 +90,8 @@ typedef struct atl_engine {
     int (*map_window)(atl_engine_handle *engine, uint64_t len, uint32_t prot, uint64_t *out);
     /* 4.2: gives back [start, start + len) of a map_window window (len rounded up to pages): host unmap and guest page marks cleared in one step under the engine's mmap lock (the guest's own munmap), so the range is free for the next host or guest mapping. Nothing may run guest code in it after. Any thread after create. 0, or -EINVAL (start not page aligned, empty or outside the guest's range). */
     int (*unmap_window)(atl_engine_handle *engine, uint64_t start, uint64_t len);
+    /* 4.3: the host address of the guest pc that a guest fault on the calling thread interrupted, for the fault report's module line. Signal context, on the faulting thread, from inside the report: restores the guest CPU to the fault's host pc (QEMU's adjust_signal_pc and cpu_restore_state) and answers g2h(pc). 0 when the thread has no guest CPU or the host pc does not resolve to a guest pc. */
+    uint64_t (*fault_pc)(atl_engine_handle *engine, void *ucontext);
 } atl_engine;
 
 #endif /* ATL_ENGINE_H */

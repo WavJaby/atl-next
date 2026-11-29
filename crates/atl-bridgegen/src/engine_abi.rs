@@ -75,6 +75,10 @@ const FACTS: &[(&str, &str)] = &[
         "ATL_OFFSET_ENGINE_UNMAP_WINDOW",
         "offsetof(atl_engine, unmap_window)",
     ),
+    (
+        "ATL_OFFSET_ENGINE_FAULT_PC",
+        "offsetof(atl_engine, fault_pc)",
+    ),
 ];
 
 /// The Rust module (`pub const ATL_...: u64`) of [`FACTS`] for the header at `header`, read by clang for `host`. The C unit goes into `out`.

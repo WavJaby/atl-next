@@ -159,8 +159,13 @@ fn env_cpu(env: *mut u8) -> *mut u8 {
     env.wrapping_sub(SIZEOF_CPUSTATE)
 }
 
+/// The CPUArchState of `cpu`: [`env_cpu`]'s inverse.
+pub(crate) fn cpu_env(cpu: *mut u8) -> *mut u8 {
+    cpu.wrapping_add(SIZEOF_CPUSTATE)
+}
+
 /// `thread_cpu` (linux-user/main.c `__thread CPUState *`) of the calling thread: dlsym of a TLS symbol answers the caller's instance.
-fn thread_cpu_slot() -> Result<*mut *mut u8, String> {
+pub(crate) fn thread_cpu_slot() -> Result<*mut *mut u8, String> {
     sym(lib().handle, c"thread_cpu").map(|p| p.cast())
 }
 

@@ -144,6 +144,7 @@ pub fn boot(arch: Arch, library: &Path, boot_exe: &Path, on_trap: OnTrap) -> Res
 }
 
 /// `atl_host.fault_report`: the engine is about to hand a guest fault to QEMU, which then takes the guest's action (handler or default) -> report first, as identity does before a guest handler. Signal context.
+/// The report ends with the module of the guest pc: the engine restores the guest pc on this thread (`fault_pc`, ABI 4.3); 0 when it cannot.
 unsafe extern "C" fn host_fault_report(
     _: *mut c_void,
     sig: c_int,
@@ -154,6 +155,18 @@ unsafe extern "C" fn host_fault_report(
     unsafe {
         super::fault_report::fault_report("guest fault handed to QEMU", sig, info.cast(), uc, 0)
     };
+    let pc = match ENGINE
+        .get()
+        .and_then(|e| e.table.fault_pc.map(|f| (f, e.handle)))
+    {
+        Some((f, handle)) => {
+            // SAFETY: the engine's own table entry with its handle, on the faulting thread; uc is this delivery's ucontext (ABI).
+            let pc = unsafe { f(handle, uc) };
+            pc as usize
+        }
+        None => 0,
+    };
+    super::fault_report::emit_module(pc);
 }
 
 /// NativeBridge `getSignalHandler` under this engine: [`fault`] for SIGSEGV and SIGBUS, whose guest faults the engine owns; none for any other signal.

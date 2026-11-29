@@ -197,9 +197,142 @@ pub fn emit_mappings(addrs: &[usize]) {
     raw_close(fd);
 }
 
+/// Writes the module line of a guest fault for `addr`, the host address of the guest pc (`atl_engine.fault_pc`; the guest pc at -B 0); 0 when the engine did not resolve it.
+/// `atl-native-bridge: fault module: <name> <class>`: `name` is the base name of the mapping covering `addr` in /proc/self/maps (the process's own view of the paths), or `[anon]` (covered, no path), `[unmapped]` (nothing covers `addr`), `[unresolved]` (addr 0), or a kernel label such as `[vdso]`.
+/// `class`: `ours` (the Android system and vendor trees: our runtime's libraries), `app` (the app's install and data dirs), `other` (any other path), `none` (no file). No offset, no symbol, no backtrace.
+pub fn emit_module(addr: usize) {
+    let mut line = [0u8; 512];
+    let n = match raw_open(c"/proc/self/maps") {
+        fd if fd < 0 => render(&mut line, b"[unreadable]", None),
+        fd => {
+            let n = module_text(|buf| raw_read(fd, buf), addr, &mut line);
+            raw_close(fd);
+            n
+        }
+    };
+    raw_write_stderr(&line[..n]);
+}
+
+/// The module text for `addr` over the maps text `read` streams (`\n`-terminated lines, any read size), into `out`; returns its length. Stops at the first covering line.
+fn module_text(mut read: impl FnMut(&mut [u8]) -> isize, addr: usize, out: &mut [u8]) -> usize {
+    if addr == 0 {
+        return render(out, b"[unresolved]", None);
+    }
+    let mut buf = [0u8; 8192];
+    let mut have = 0;
+    loop {
+        let n = read(&mut buf[have..]);
+        if n <= 0 {
+            break;
+        }
+        have += n as usize;
+        let mut done = 0;
+        while let Some(nl) = buf[done..have].iter().position(|c| *c == b'\n') {
+            if let Some(len) = covering_text(&buf[done..=done + nl], addr, out) {
+                return len;
+            }
+            done += nl + 1;
+        }
+        buf.copy_within(done..have, 0);
+        have -= done;
+    }
+    if let Some(len) = covering_text(&buf[..have], addr, out) {
+        return len;
+    }
+    render(out, b"[unmapped]", None)
+}
+
+/// The module text of the maps line covering `addr`, into `out`; None when `line` does not cover it.
+fn covering_text(line: &[u8], addr: usize, out: &mut [u8]) -> Option<usize> {
+    if !maps_line_covers(line, addr) {
+        return None;
+    }
+    let (name, class) = describe(path_field(line));
+    Some(render(out, name, class))
+}
+
+/// The path of a maps line: the text after its five leading fields (`start-end perms offset dev inode`). Empty for an anonymous mapping.
+fn path_field(line: &[u8]) -> &[u8] {
+    let mut rest = line;
+    for _ in 0..5 {
+        rest = rest.trim_ascii_start();
+        let end = rest
+            .iter()
+            .position(u8::is_ascii_whitespace)
+            .unwrap_or(rest.len());
+        rest = &rest[end..];
+    }
+    rest.trim_ascii()
+}
+
+/// The name and class of a maps path: the base name of a file with its class ([`class_of`]); a `[...]` kernel label is `other`; no path is `[anon]` with no class.
+fn describe(path: &[u8]) -> (&[u8], Option<Class>) {
+    if path.is_empty() {
+        (&b"[anon]"[..], None)
+    } else if path.starts_with(b"[") {
+        (path, Some(Class::Other))
+    } else {
+        let base = path.rsplit(|c| *c == b'/').next().unwrap_or(path);
+        (base, Some(class_of(path)))
+    }
+}
+
+/// Class of a guest fault's module, by its path ([`class_of`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Class {
+    /// Our runtime's files: the Android system and vendor trees.
+    Ours,
+    /// The app's own files: its install and data dirs.
+    App,
+    /// Any other path.
+    Other,
+}
+
+/// What a file is by its path, through the Android paths of `atl_android_paths` (the process's view, see [`emit_module`]): `ours` under the system and vendor partitions, `app` under `/data/app` (install) and `/data/user`, `/data/user_de` (data), else `other`.
+fn class_of(path: &[u8]) -> Class {
+    use atl_android_paths as p;
+    if [p::SYSTEM, p::VENDOR, p::PRODUCT, p::SYSTEM_EXT]
+        .iter()
+        .any(|root| under(path, root))
+    {
+        Class::Ours
+    } else if [p::DATA_APP, p::DATA_USER, p::DATA_USER_DE]
+        .iter()
+        .any(|root| under(path, root))
+    {
+        Class::App
+    } else {
+        Class::Other
+    }
+}
+
+/// Whether `path` lies inside directory `root` (the prefix must end at a `/`).
+fn under(path: &[u8], root: &str) -> bool {
+    path.strip_prefix(root.as_bytes())
+        .is_some_and(|rest| rest.starts_with(b"/"))
+}
+
+/// Writes `atl-native-bridge: fault module: <name> <class>` and a newline into `out`; returns the length written, cut short when `out` is too small. `class` None prints `none`.
+fn render(out: &mut [u8], name: &[u8], class: Option<Class>) -> usize {
+    let total = out.len();
+    let text: &[u8] = match class {
+        Some(Class::Ours) => b"ours",
+        Some(Class::App) => b"app",
+        Some(Class::Other) => b"other",
+        None => b"none",
+    };
+    let mut w = out;
+    let _ = w.write_all(b"atl-native-bridge: fault module: ");
+    let _ = w.write_all(name);
+    let _ = w.write_all(b" ");
+    let _ = w.write_all(text);
+    let _ = w.write_all(b"\n");
+    total - w.len()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::maps_line_covers;
+    use super::{Class, class_of, maps_line_covers, module_text, path_field};
 
     /// proc(5): the range is `start-end`, end exclusive; a line without one covers nothing.
     #[test]
@@ -209,5 +342,101 @@ mod tests {
         assert!(maps_line_covers(line, 0x7f0f));
         assert!(!maps_line_covers(line, 0x7f10));
         assert!(!maps_line_covers(b"not a mapping\n", 0x7f00));
+    }
+
+    /// Fixture `/proc/self/maps` of a process: the platform's files, an app's library, a `/tmp` file, anonymous memory, a kernel label. The Android paths come from `atl_android_paths` (the android-paths gate rejects path literals in tests too).
+    fn maps() -> String {
+        use atl_android_paths as p;
+        [
+            format!("00400000-00401000 r-xp 00000000 08:30 1 {}/bin/linker64", p::SYSTEM),
+            format!("00401000-00402000 rw-p 00001000 08:30 1 {}/bin/linker64", p::SYSTEM),
+            format!("00402000-00403000 r-xp 00000000 08:30 2 {}/com.example-1/lib/arm64/libpairipcore.so", p::DATA_APP),
+            "7f000000-7f001000 rw-p 00000000 00:00 0".to_owned(),
+            "7f001000-7f002000 r-xp 00000000 08:30 3 /tmp/plain.so".to_owned(),
+            format!("7f002000-7f003000 r-xp 00000000 08:30 4 {}/lib64/libc.so", p::SYSTEM),
+            "7f003000-7f004000 r--p 00000000 00:00 0 [vdso]".to_owned(),
+        ]
+        .iter()
+        .map(|line| format!("{line}\n"))
+        .collect()
+    }
+
+    /// `read` for [`module_text`] over `maps`, at most `chunk` bytes a read, so lines split across reads.
+    fn reader<'a>(maps: &'a [u8], chunk: usize) -> impl FnMut(&mut [u8]) -> isize + 'a {
+        let mut at = 0;
+        move |buf: &mut [u8]| {
+            let n = buf.len().min(chunk).min(maps.len() - at);
+            buf[..n].copy_from_slice(&maps[at..at + n]);
+            at += n;
+            n as isize
+        }
+    }
+
+    fn module(addr: usize) -> String {
+        let mut out = [0u8; 512];
+        let text = maps();
+        let n = module_text(reader(text.as_bytes(), 7), addr, &mut out);
+        String::from_utf8_lossy(&out[..n]).into_owned()
+    }
+
+    fn line(name: &str, class: &str) -> String {
+        format!("atl-native-bridge: fault module: {name} {class}\n")
+    }
+
+    /// The covering mapping names the module; ranges are half-open, so a pc at a mapping's end belongs to the next mapping or to none.
+    #[test]
+    fn module_names_the_covering_mapping() {
+        assert_eq!(module(0x0040_0000), line("linker64", "ours"));
+        assert_eq!(module(0x0040_1fff), line("linker64", "ours"));
+        assert_eq!(module(0x0040_2000), line("libpairipcore.so", "app"));
+        assert_eq!(module(0x0040_2fff), line("libpairipcore.so", "app"));
+        assert_eq!(module(0x0040_3000), line("[unmapped]", "none"));
+        assert_eq!(module(0x7f00_0fff), line("[anon]", "none"));
+        assert_eq!(module(0x7f00_1000), line("plain.so", "other"));
+        assert_eq!(module(0x7f00_2abc), line("libc.so", "ours"));
+        assert_eq!(module(0x7f00_3000), line("[vdso]", "other"));
+        assert_eq!(module(0x7e00_0000), line("[unmapped]", "none"));
+    }
+
+    /// Address 0 is the engine's "unresolved" answer, not a mapping.
+    #[test]
+    fn unresolved_pc_is_named_as_such() {
+        assert_eq!(module(0), line("[unresolved]", "none"));
+    }
+
+    /// The class is the path prefix in the Android tree: the system and vendor partitions are ours, the app's install and data dirs are app; a sibling name (`/system2`, `/data/application`) is not inside a root.
+    #[test]
+    fn class_follows_the_android_path_prefix() {
+        use atl_android_paths as p;
+        for path in [
+            format!("{}/lib64/libc.so", p::SYSTEM),
+            format!("{}/lib64/egl/libEGL_atl.so", p::VENDOR),
+            format!("{}/lib64/x.so", p::SYSTEM_EXT),
+        ] {
+            assert_eq!(class_of(path.as_bytes()), Class::Ours, "{path}");
+        }
+        for path in [
+            format!("{}/com.example-1/lib/arm64/libpairipcore.so", p::DATA_APP),
+            format!("{}/0/com.example/files/x.so", p::DATA_USER),
+            format!("{}/0/com.example/x.so", p::DATA_USER_DE),
+        ] {
+            assert_eq!(class_of(path.as_bytes()), Class::App, "{path}");
+        }
+        for path in [
+            format!("{}2/lib64/x.so", p::SYSTEM),
+            format!("{}lication/x.so", p::DATA_APP),
+            format!("{}/misc/keystore/x", p::DATA),
+            "/tmp/plain.so".to_owned(),
+        ] {
+            assert_eq!(class_of(path.as_bytes()), Class::Other, "{path}");
+        }
+    }
+
+    /// The path keeps its inner spaces; the five fields before it do not.
+    #[test]
+    fn path_is_the_text_after_five_fields() {
+        let path = format!("{}/a b/lib x.so", atl_android_paths::DATA_APP);
+        let line = format!("00400000-00401000 r-xp 00000000 08:30 1 {path}\n");
+        assert_eq!(path_field(line.as_bytes()), path.as_bytes());
     }
 }
