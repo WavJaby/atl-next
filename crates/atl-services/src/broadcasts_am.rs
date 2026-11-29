@@ -1270,3 +1270,59 @@ impl ActivityManager {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::packages::Packages;
+    use std::collections::BTreeMap;
+
+    /// The actions of a publish's package sends, in send order. Both tables are empty: order does not depend on the audience.
+    fn actions(reports: &[install::Reported]) -> Vec<String> {
+        let table = Arc::new(Packages::new(vec![], BTreeMap::new()));
+        let audience = install::Audience {
+            before: Arc::clone(&table),
+            after: table,
+        };
+        package_sends(reports, &audience)
+            .iter()
+            .map(|s| s.intent.action.clone().unwrap_or_default())
+            .collect()
+    }
+
+    fn report(package: &str, change: install::Change) -> install::Reported {
+        install::Reported {
+            package: package.to_owned(),
+            uid: 10_003,
+            version: 2,
+            change,
+        }
+    }
+
+    /// AOSP order (BroadcastHelper.sendPackageRemovedBroadcasts :593, then sendPostInstallBroadcasts ADDED :653, REPLACED :693, MY_PACKAGE_REPLACED :714); the literals are AOSP's action names.
+    #[test]
+    fn an_update_sends_removed_added_replaced_then_my_package_replaced() {
+        let got = actions(&[report(
+            "com.example.atlbcastrecv",
+            install::Change::Updated { from: 1 },
+        )]);
+        assert_eq!(
+            got,
+            [
+                "android.intent.action.PACKAGE_REMOVED",
+                "android.intent.action.PACKAGE_ADDED",
+                "android.intent.action.PACKAGE_REPLACED",
+                "android.intent.action.MY_PACKAGE_REPLACED",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_new_package_sends_added_only_and_an_unchanged_one_nothing() {
+        assert_eq!(
+            actions(&[report("com.example.atlbcast", install::Change::New)]),
+            ["android.intent.action.PACKAGE_ADDED"]
+        );
+        assert!(actions(&[report("com.example.atlbcast", install::Change::Unchanged)]).is_empty());
+    }
+}

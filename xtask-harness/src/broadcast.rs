@@ -24,6 +24,9 @@
 //! - reinstall (plan S9): a second atld run over the same data root installs version 2 of the receiver: the services classify it `Updated { from: 1 }` and MY_PACKAGE_REPLACED reaches it alone;
 //!   the sender, unchanged, gets none.
 //! - downgrade (S9b): a third run installs version 1 again: refused INSTALL_FAILED_VERSION_DOWNGRADE (atld says so), yet the installed version 2 stays, its activity runs and atld exits 0.
+//! - package broadcasts (PkgRecv in observer and in receiver; observer is targetSdk 25, not restricted, and sees both packages; receiver is targetSdk 36): on install the observer gets the sender's and the receiver's ADDED
+//!   once each (replacing false, user 0, two uids); the receiver gets none (a target-36 manifest receiver is restricted for implicit PACKAGE_*, and its own ADDED is skipped as its package's own). On update the observer gets the
+//!   receiver's REMOVED, ADDED, REPLACED once each (replacing true, the install's uid), the receiver its MY_PACKAGE_REPLACED once with no data URI; no row about the unchanged sender reaches either app. Absence is judged at the run's end.
 //!
 //! Failure prints the apps' and the services' log tails; the counters are printed always.
 
@@ -57,6 +60,8 @@ pub struct Args {
 
 const SENDER: &str = "xtask-harness/testdata/broadcast/sender";
 const RECEIVER: &str = "xtask-harness/testdata/broadcast/receiver";
+/// The install rows' visible observer: it queries the receiver package and not the sender (see the module doc).
+const OBSERVER: &str = "xtask-harness/testdata/broadcast/observer";
 /// A cold start of each app (ART without a boot image interprets framework.jar's class init), as `xtask test app`'s limit.
 const LIMIT: Duration = Duration::from_secs(180);
 /// The sender's DONE line (Main.java: the DONE receiver, on the looper the PING receiver shares): the absence checks are judged once it is logged, see [`once_before_done`]. A fixed wait would pass a duplicate a starved host delivers late.
@@ -136,6 +141,13 @@ const KEPT_V2_RUNS: &str = "AtlBcast: activity onCreate versionCode=2";
 const ALLOWED_LINE: &str = "AtlBcast: manifest received com.example.atlbcast.ALLOWED";
 const UNLISTED_LINE: &str = "AtlBcast: manifest received com.example.atlbcast.UNLISTED";
 const ALLOW_XML: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<config>\n    <allow-implicit-broadcast action=\"com.example.atlbcast.ALLOWED\" />\n</config>\n";
+/// The package observers' actions (PkgRecv.java in observer and receiver; their rows are read by [`pkg_rows`]). The data URI of a package broadcast is `package:<name>`, MY_PACKAGE_REPLACED's is `null`.
+const PKG_ADDED: &str = "android.intent.action.PACKAGE_ADDED";
+const PKG_REMOVED: &str = "android.intent.action.PACKAGE_REMOVED";
+const PKG_REPLACED: &str = "android.intent.action.PACKAGE_REPLACED";
+const PKG_MY_REPLACED: &str = "android.intent.action.MY_PACKAGE_REPLACED";
+/// Process.FIRST_APPLICATION_UID: an app's uid is at least this.
+const FIRST_APP_UID: i64 = 10_000;
 
 /// Copies the fixture tree `from` to `to` (the reinstall row's version-2 receiver is the receiver fixture with its versionCode changed; audio_app.rs's ducker is its fixture under another package).
 pub(crate) fn copy_tree(from: &Path, to: &Path) -> Result<()> {
@@ -168,6 +180,51 @@ fn once_before_done(sender_log: &str) -> bool {
         .is_some_and(|(before, _)| count(before, RUNTIME) == 1)
 }
 
+/// One package observer row: the action, the data URI (`null` for MY_PACKAGE_REPLACED), the uid, the user handle and the replacing bit, as logged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PkgRow {
+    action: String,
+    data: String,
+    uid: i64,
+    user: i64,
+    replacing: bool,
+}
+
+/// The observer rows of a log, in log order. A line with a missing or unparsable field is dropped, so the check that counts it reads one row fewer and fails.
+fn pkg_rows(log: &str) -> Vec<PkgRow> {
+    log.lines()
+        .filter_map(|l| {
+            let mut fields = l.split_once("AtlBcast: pkg ")?.1.split_whitespace();
+            let mut row = PkgRow {
+                action: fields.next()?.to_owned(),
+                data: String::new(),
+                uid: -1,
+                user: -1,
+                replacing: false,
+            };
+            for field in fields {
+                let (key, value) = field.split_once('=')?;
+                match key {
+                    "data" => row.data = value.to_owned(),
+                    "uid" => row.uid = value.parse().ok()?,
+                    "user" => row.user = value.parse().ok()?,
+                    "replacing" => row.replacing = value.parse().ok()?,
+                    _ => return None,
+                }
+            }
+            Some(row)
+        })
+        .collect()
+}
+
+/// The rows of `log` for `action` about `data` (a `package:` URI, or `null`).
+fn rows_for(log: &str, action: &str, data: &str) -> Vec<PkgRow> {
+    pkg_rows(log)
+        .into_iter()
+        .filter(|p| p.action == action && p.data == data)
+        .collect()
+}
+
 pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let _ = Layout::of(root)?;
     let mut rt = Runtime::new(
@@ -184,7 +241,11 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let mut packages = Vec::new();
     let mut names = Vec::new();
     let mut apk_paths: Vec<PathBuf> = Vec::new();
-    for (fixture, dir) in [(SENDER, "sender"), (RECEIVER, "receiver")] {
+    for (fixture, dir) in [
+        (SENDER, "sender"),
+        (RECEIVER, "receiver"),
+        (OBSERVER, "observer"),
+    ] {
         let apk = rt
             .apk
             .build(&root.join(fixture), &work.join(dir), &[], None, None)?;
@@ -199,7 +260,8 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         packages.push(Package::base(apk));
         names.push(m.name);
     }
-    let (sender, receiver) = (names[0].clone(), names[1].clone());
+    let (sender, receiver, observer) = (names[0].clone(), names[1].clone(), names[2].clone());
+    let (sender_uri, recv_uri) = (format!("package:{sender}"), format!("package:{receiver}"));
     // the device's data root, kept across the boot run and the reinstall run (atld's install record, the package list and the opt-in); the connectivity run below stays fresh
     let data = work.join("data");
     let _ = std::fs::remove_dir_all(&data);
@@ -241,6 +303,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let mut atld = kept.start_atld(&run)?;
     let read = atl_diag::logfiles::read;
     let (sender_log, receiver_log) = (run.log(&sender), run.log(&receiver));
+    let observer_log = run.log(&observer);
     let start = Instant::now();
     let services_log = run.log("services");
     // the PING's line, seen at a poll: the headless end counts only after it (the receiver finishes after its PING)
@@ -257,6 +320,8 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             && read(&services_log).contains(&end_line)
             && read(&sender_log).contains(DONE_RECEIVED)
             && read(&receiver_log).contains(ALARM_SERVICE_STARTED)
+            && !rows_for(&read(&observer_log), PKG_ADDED, &recv_uri).is_empty()
+            && !rows_for(&read(&observer_log), PKG_ADDED, &sender_uri).is_empty()
     };
     // a run end that runs out is not judged here: the checks below read the logs as they are. atld's death is a verdict line
     let ended = match until_child(
@@ -278,6 +343,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         atld.wait()?;
     }
     let (s, r) = (read(&sender_log), read(&receiver_log));
+    let obs1 = read(&observer_log);
     let services = read(&run.log("services"));
     if args.verbose {
         println!("---- sender log\n{s}\n---- receiver log\n{r}");
@@ -315,6 +381,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         packages: vec![
             Package::base(apk_paths[0].clone()),
             Package::base(receiver_v2),
+            Package::base(apk_paths[2].clone()),
         ],
         libraries: vec![],
         shell: None,
@@ -323,10 +390,16 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let opt_in = kept_runtime(&[receiver.as_str()])?;
     let mut atld2 = opt_in.start_atld(&run2)?;
     let (r2_log, s2_log) = (run2.log(&receiver), run2.log(&sender));
+    let obs2_log = run2.log(&observer);
     let start2 = Instant::now();
     // the receiver's MY_PACKAGE_REPLACED, then the sender's silence is read after REINSTALL_SETTLE (what is left of LIMIT at most): a late delivery lands before it.
     // The settle stays a timed wait (see REINSTALL_SETTLE): no fence on the sender's queue exists in this run
-    let replaced = || read(&r2_log).contains(BOOT_MY_REPLACED);
+    let replaced = || {
+        read(&r2_log).contains(BOOT_MY_REPLACED)
+            && [PKG_REMOVED, PKG_ADDED, PKG_REPLACED]
+                .into_iter()
+                .all(|a| !rows_for(&read(&obs2_log), a, &recv_uri).is_empty())
+    };
     let mut atld2_ended = false;
     match until_child(
         &Wait::logs(
@@ -359,6 +432,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         start2.elapsed()
     );
     let (s2, r2) = (read(&s2_log), read(&r2_log));
+    let obs2 = read(&obs2_log);
     let services2 = read(&run2.log("services"));
     for l in counter_lines(&services2) {
         println!("broadcast: reinstall counter {l}");
@@ -372,6 +446,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         packages: vec![
             Package::base(apk_paths[0].clone()),
             Package::base(apk_paths[1].clone()),
+            Package::base(apk_paths[2].clone()),
         ],
         libraries: vec![],
         shell: None,
@@ -409,6 +484,11 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             tail(&services3, TAIL)
         );
     }
+    // the install rows (PkgRecv): the visible observer gets both installs' ADDED; the receiver (targetSdk 36, restricted for implicit PACKAGE_*) gets no package row on install
+    let fresh_sender = rows_for(&obs1, PKG_ADDED, &sender_uri);
+    let fresh_recv = rows_for(&obs1, PKG_ADDED, &recv_uri);
+    let recv_uid = fresh_recv.first().map(|p| p.uid);
+    let receiver_rows = pkg_rows(&r).len();
     let mut checks = vec![
         (
             "runtime receiver got its package's broadcast once",
@@ -515,6 +595,14 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
                 && services.contains("services: install com.example.atlbcastrecv version 1 New"),
         ),
         (
+            "fresh install: the visible observer got the sender's and the receiver's ADDED once each: replacing false, user 0, an app uid, two uids",
+            matches!((fresh_sender.as_slice(), fresh_recv.as_slice()), ([a], [b]) if [a, b].iter().all(|x| !x.replacing && x.user == 0 && x.uid >= FIRST_APP_UID) && a.uid != b.uid),
+        ),
+        (
+            "fresh install: the restricted receiver got no package broadcast (its own ADDED is skipped as its package's own; the others are restricted for a target-36 receiver)",
+            receiver_rows == 0,
+        ),
+        (
             "with no opt-in, the start-time boot broadcasts were skipped for the sender (counter), and the receiver app's version 1 (no boot receiver) got none",
             !r.contains(BOOT_LOCKED) && !r.contains(BOOT_BOOT) && counted(BOOT_SKIPPED),
         ),
@@ -530,8 +618,8 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
                 && counted(LAUNCH_RELEASED),
         ),
         (
-            "BOOT_COMPLETED reached the opted-in receiver app in the opt-in run",
-            r2.contains(BOOT_BOOT),
+            "BOOT_COMPLETED reached the opted-in receiver app exactly once in the opt-in run",
+            count(&r2, BOOT_BOOT) == 1,
         ),
         (
             "LOCKED_BOOT_COMPLETED reached it before BOOT_COMPLETED (the in-process resultTo chain)",
@@ -562,6 +650,24 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         (
             "a same-version reinstall sent the sender no MY_PACKAGE_REPLACED",
             !s2.contains(BOOT_MY_REPLACED),
+        ),
+        (
+            "update: the visible observer got the receiver's REMOVED, ADDED and REPLACED once each: replacing true, user 0, the install's uid",
+            [PKG_REMOVED, PKG_ADDED, PKG_REPLACED].into_iter().all(|a| {
+                matches!(rows_for(&obs2, a, &recv_uri).as_slice(), [x] if x.replacing && x.user == 0 && Some(x.uid) == recv_uid)
+            }),
+        ),
+        (
+            "update: the receiver got its MY_PACKAGE_REPLACED once, with no data URI (replacing false, user 0), and the observer got none",
+            matches!(rows_for(&r2, PKG_MY_REPLACED, "null").as_slice(), [x] if !x.replacing && x.user == 0)
+                && rows_for(&obs2, PKG_MY_REPLACED, "null").is_empty(),
+        ),
+        (
+            "update: no broadcast about the unchanged sender reached the receiver or the observer",
+            pkg_rows(&r2)
+                .into_iter()
+                .chain(pkg_rows(&obs2))
+                .all(|p| p.data != sender_uri),
         ),
         (
             "a lower versionCode over the recorded one was refused INSTALL_FAILED_VERSION_DOWNGRADE, said in atld's one line naming both versionCodes",
@@ -828,5 +934,35 @@ mod tests {
     fn ping_after_done_is_not_judged() {
         let lines = [RUNTIME, DONE_RECEIVED, RUNTIME];
         assert!(once_before_done(&log(&lines)));
+    }
+
+    /// A row with an unparsable field (uid=zz) or no `pkg` marker is dropped, not read as a partial row.
+    #[test]
+    fn pkg_rows_read_each_field_of_an_observer_line() {
+        let rows = pkg_rows(&log(&[
+            "AtlBcast: pkg android.intent.action.PACKAGE_REPLACED data=package:com.example.atlbcastrecv uid=10123 user=0 replacing=true",
+            "AtlBcast: pkg android.intent.action.MY_PACKAGE_REPLACED data=null uid=-1 user=0 replacing=false",
+            "AtlBcast: pkg android.intent.action.PACKAGE_ADDED data=package:x uid=zz user=0 replacing=false",
+            "AtlBcast: runtime received com.example.atlbcast.PING",
+        ]));
+        assert_eq!(
+            rows,
+            vec![
+                PkgRow {
+                    action: "android.intent.action.PACKAGE_REPLACED".into(),
+                    data: "package:com.example.atlbcastrecv".into(),
+                    uid: 10123,
+                    user: 0,
+                    replacing: true,
+                },
+                PkgRow {
+                    action: "android.intent.action.MY_PACKAGE_REPLACED".into(),
+                    data: "null".into(),
+                    uid: -1,
+                    user: 0,
+                    replacing: false,
+                },
+            ]
+        );
     }
 }

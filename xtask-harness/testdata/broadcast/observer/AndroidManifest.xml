@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: MIT -->
+<!-- `xtask test broadcast`: the install rows' visible observer (targetSdk 25, so not restricted for implicit package broadcasts): it gets each package's ADDED/REMOVED/REPLACED. No activity: its process starts only for a broadcast. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.example.atlpkgobs"
+    android:versionCode="1"
+    android:versionName="1.0">
+
+    <!-- targetSdk 25 (below O): the implicit-broadcast restriction (BroadcastSkipPolicy, start mode by targetSdk) does not drop PACKAGE_* to this manifest receiver; a target-36 app is restricted for them -->
+    <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="25" />
+
+    <application android:label="ATL package observer">
+        <!-- PACKAGE_* carry the package: data URI, so their filter names the scheme; MY_PACKAGE_REPLACED has none -->
+        <receiver android:name=".PkgRecv" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.PACKAGE_ADDED" />
+                <action android:name="android.intent.action.PACKAGE_REMOVED" />
+                <action android:name="android.intent.action.PACKAGE_REPLACED" />
+                <data android:scheme="package" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

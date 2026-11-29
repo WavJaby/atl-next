@@ -27,6 +27,18 @@
         </receiver>
         <!-- started by the alarm chain's receiver starts (Recv.java startOrLog); not exported: only this app's explicit intents reach it -->
         <service android:name=".AlarmSvc" android:exported="false" />
+        <!-- the install rows' filtered observer (PkgRecv): no query for the sender package, so none of its package broadcasts; its own ADDED and MY_PACKAGE_REPLACED reach it. PACKAGE_* carry a data URI: the scheme is named -->
+        <receiver android:name=".PkgRecv" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.PACKAGE_ADDED" />
+                <action android:name="android.intent.action.PACKAGE_REMOVED" />
+                <action android:name="android.intent.action.PACKAGE_REPLACED" />
+                <data android:scheme="package" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
         <!-- S9 boot rows: version 2 only (broadcast.rs receiver_v2 uncomments it). Version 1 declares no boot receiver: its first process start would get the boot broadcasts (D2) and their temp allowlist, which the restricted-start rows of the first run must not have.
              Directboot aware, so LOCKED_BOOT_COMPLETED reaches it; MY_PACKAGE_REPLACED is explicit to this package (the reinstall row).
         BOOT_RECEIVER_V2 <receiver android:name=".BootRecv" android:exported="false" android:directBootAware="true">
