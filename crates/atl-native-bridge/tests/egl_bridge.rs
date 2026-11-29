@@ -22,7 +22,7 @@ use std::ffi::{CStr, CString, c_void};
 use std::process::ExitCode;
 
 use atl_native_bridge::engine::Guest;
-use common::{RTLD_NOW, need};
+use common::{need, rtld_now};
 
 const LIB: &CStr = c"libegl-fixture.so";
 const PREFIX: &str = "egl-bridge";
@@ -283,7 +283,7 @@ fn start(env: &common::Nb) -> Result<(Guest, usize, usize), String> {
     let dlopen = need(&g.linker, "__dl___loader_dlopen")?;
     let dlsym = need(&g.linker, "__dl___loader_dlsym")?;
     // SAFETY: __loader_dlopen(const char*, int, const void* caller); the main executable's namespace searches ATL_NB_TESTLIB.
-    let h = unsafe { g.call(dlopen, LIB.as_ptr() as usize, RTLD_NOW, g.exe_entry) };
+    let h = unsafe { g.call(dlopen, LIB.as_ptr() as usize, rtld_now(), g.exe_entry) };
     if h == 0 {
         return Err(format!(
             "guest dlopen({LIB:?}) = NULL: {}",

@@ -17,7 +17,7 @@ use std::ffi::CStr;
 use std::process::ExitCode;
 
 use atl_native_bridge::engine::{Guest, identity};
-use common::{RTLD_NOW, dlerror, host_intact, need};
+use common::{dlerror, host_intact, need, rtld_now};
 
 const LIB: &CStr = c"libatl-jni-test.so";
 const PREFIX: &str = "Java_atl_bridge1_testlib_AtlJniTest_";
@@ -56,7 +56,7 @@ fn run(env: &common::Nb) -> Result<(), String> {
         g.call(
             dlopen,
             c"libatl-no-such-lib.so".as_ptr() as usize,
-            RTLD_NOW,
+            rtld_now(),
             g.exe_entry,
         )
     };
@@ -65,7 +65,7 @@ fn run(env: &common::Nb) -> Result<(), String> {
         return Err("control: dlopen of a missing library answered non-NULL".into());
     }
     // SAFETY: as above; the caller address puts it in the main executable's (default) namespace, whose search path holds ATL_NB_TESTLIB.
-    let h = unsafe { g.call(dlopen, LIB.as_ptr() as usize, RTLD_NOW, g.exe_entry) };
+    let h = unsafe { g.call(dlopen, LIB.as_ptr() as usize, rtld_now(), g.exe_entry) };
     host_intact(&g, self0, host, "dlopen")?;
     if h == 0 {
         return Err(format!("guest dlopen({LIB:?}) = NULL: {}", dlerror(&mut g)));

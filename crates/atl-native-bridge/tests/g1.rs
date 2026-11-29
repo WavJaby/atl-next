@@ -22,7 +22,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use atl_native_bridge::engine::{Engine, Guest, HostThread, Tp, identity, vdso};
-use common::{RTLD_NOW, need, probe};
+use common::{need, probe, rtld_now};
 
 const ABORT_TEXT: &CStr = c"atl g1 abort probe";
 /// Words of the stand-in guest TCB of stage 0: covers glibc's `tcbhead_t` reads (`self` at 0x10) as zeros.
@@ -166,7 +166,14 @@ fn linker_init(env: &common::Nb) -> Result<(), String> {
     let dlopen = need(&g.linker, "__dl___loader_dlopen")?;
     let dlsym = need(&g.linker, "__dl___loader_dlsym")?;
     // SAFETY: __loader_dlopen(const char*, int, const void* caller), caller inside the main executable -> its (default) namespace.
-    let h = unsafe { g.call(dlopen, c"libc.so".as_ptr() as usize, RTLD_NOW, g.exe_entry) };
+    let h = unsafe {
+        g.call(
+            dlopen,
+            c"libc.so".as_ptr() as usize,
+            rtld_now(),
+            g.exe_entry,
+        )
+    };
     probe(self0).map_err(|e| format!("after __loader_dlopen: {e}"))?;
     if h == 0 {
         return Err("guest __loader_dlopen(libc.so) = NULL".into());

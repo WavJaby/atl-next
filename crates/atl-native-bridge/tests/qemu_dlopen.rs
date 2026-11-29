@@ -2,7 +2,7 @@
 //! Q4-5 gate (QEMU bridge plan Q4-5), harness-less: the guest's dlopen path under QEMU. The real arm64 guest linker starts the main executable (`dl_exe.c`, PIE with DT_NEEDED on libc.so and libdl.so); `libc.so` resolves to the stub libc, whose constructor intercepts its stubs. After the start the host calls the executable's functions through the crossing: its `dlopen("libfix.so")` loads a guest library whose DT_NEEDED is `libdep.so`, and `fix_value()` runs through both.
 //! Env (xtask qemu_linker.rs sets it; unset prints SKIP): ATL_ENGINE_SO (the engine `.so`), ATL_NB_BOOT (the engine boot executable, crates/atl-qemu-boot), ATL_NB_DLEXE (dl_exe.c, PIE), ATL_NB_DLLIBS (the directory holding libfix.so and libdep.so; break `skip_reloc` passes a copy of libdep.so with DT_ANDROID_RELRSZ zeroed, so its RELATIVE relocations are not applied), ATL_NB_LINKER, ATL_NB_VDSO (the arm64 NB images, `<nb>/libnative_bridge_guest_libc` among the guest library directories).
 //! Expected values come from the fixtures' C source, never from the engine: libdep.c `table[1]` = 0x51a2 (dep_value, through the RELATIVE relocation of `self_addr`); libfix.c fix_ctor = dep_value() = 0x51a2 (run by the constructor after libdep's), fix_value() = dep_value() + 0x10 = 0x51b2. The function addresses come from the executable's ELF symbol table (`object`) plus the load bias (entry - e_entry).
-//! Checks: (s) started, (i) the stub libc intercepted at least one stub (vdso BOUND > 0), (m) the guest's malloc(64) answered a block -- on a 32-bit guest below 4 GiB with no host pointer refused (`ILP32_REFUSED` = 0) --,(d) dlopen returned a handle, (y) dlsym found fix_value and fix_ctor_value, (c) libfix's constructor saw 0x51a2, (v) fix_value() = 0x51b2.
+//! Checks: (s) started, (i) the stub libc intercepted at least one stub (vdso BOUND > 0), (m) the guest's malloc(64) answered a block -- on a 32-bit guest below 4 GiB with no host pointer refused (`ILP32_REFUSED` = 0) --,(f) the flag the bridge passes is RTLD_NOW of this guest's width (dlfcn.h), (d) dlopen returned a handle, (y) dlsym found fix_value and fix_ctor_value, (c) libfix's constructor saw 0x51a2, (v) fix_value() = 0x51b2.
 //! Output: `qemu-dlopen: (x) ok` per check, `(x) FAIL <why>` otherwise; exit 0 when all pass. A start error prints `qemu-dlopen: (s) FAIL <error>`.
 //! With ATL_NB_NS set (xtask `--namespace`) the same start runs the linker namespace probe instead (qemu_dlopen/namespace.rs: checks, `qemu-ns:` lines, ATL_NB_DLLIBS layout). Its ATL_NB_ARCH may also name the host ISA: the identity engine, without ATL_ENGINE_SO / ATL_NB_BOOT.
 #![allow(clippy::print_stdout, reason = "test harness output is its verdict")]
@@ -18,6 +18,7 @@ use std::process::ExitCode;
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 
+use atl_native_bridge::engine::dlfcn::Dlfcn;
 use atl_native_bridge::engine::{self, Active, Config, Guest, ILP32_REFUSED, qemu, vdso};
 use object::{Object, ObjectSymbol};
 
@@ -105,6 +106,18 @@ fn dl_error(guest: &mut Guest, dlerror: usize) -> String {
         .into_owned()
 }
 
+/// (f) The flag the bridge passes to every guest dlopen is bionic's `RTLD_NOW` for this guest's width (`libc/include/dlfcn.h`): 0x0 on LP32 (the `!__LP64__` block, lines 211-220, where 0x2 is RTLD_GLOBAL), 0x2 on LP64 (line 191). The expected values are the header's, not `Dlfcn::for_bits`'s.
+fn flag_value(pointer_bits: u32) -> Result<(), String> {
+    let want = if pointer_bits == 32 { 0x0 } else { 0x2 };
+    let got = Dlfcn::for_bits(pointer_bits).rtld_now;
+    if got == want {
+        return Ok(());
+    }
+    Err(format!(
+        "RTLD_NOW {got:#x} for a {pointer_bits}-bit guest, dlfcn.h gives {want:#x}"
+    ))
+}
+
 #[path = "common/provider.rs"]
 mod provider;
 use provider::load_provider;
@@ -173,6 +186,7 @@ fn started(r: Result<Guest, String>) -> u64 {
             ))
         },
     );
+    ok &= check('f', flag_value(guest_arch().pointer_bits()));
     ok &= check(
         'd',
         if handle != 0 {

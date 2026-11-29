@@ -9,10 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::engine::Down;
+use crate::engine::dlfcn::Dlfcn;
 use crate::engine::{Config, Guest, active};
-
-/// bionic `RTLD_NOW` (dlfcn.h): what the guest dlopen gets whatever ART's flag; `RTLD_LOCAL` = 0.
-const RTLD_NOW: usize = 2;
 
 struct Process {
     guest: Guest,
@@ -139,8 +137,10 @@ pub fn load(path: &Path, cfg: &dyn Fn() -> Config) -> Result<usize, String> {
             p.add_dir(dir)?;
         }
         let c = GuestBytes::c_str(path.as_os_str().as_encoded_bytes())?;
+        // what the guest dlopen gets whatever ART's flag: RTLD_NOW of this guest's width (engine/dlfcn.rs)
+        let now = Dlfcn::for_bits(active().guest_pointer_bits()).rtld_now;
         // SAFETY: void* __loader_dlopen(const char*, int, const void* caller); the caller address puts the library in the main executable's (default) namespace.
-        let h = unsafe { p.guest.call(p.dlopen, c.at, RTLD_NOW, p.guest.exe_entry) };
+        let h = unsafe { p.guest.call(p.dlopen, c.at, now, p.guest.exe_entry) };
         if h == 0 {
             return Err(format!("guest dlopen {}: {}", path.display(), p.dlerror()));
         }

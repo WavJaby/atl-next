@@ -10,6 +10,7 @@ mod buffers;
 pub mod code_chunk;
 pub mod convert;
 mod dispatch;
+pub mod dlfcn;
 /// The fatal-signal report both engines use (identity's signal paths, QEMU's `atl_host.fault_report`).
 pub mod fault_report;
 pub mod handles;

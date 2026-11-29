@@ -23,7 +23,7 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::process::ExitCode;
 
 use atl_native_bridge::engine::{self, Guest, sles};
-use common::{RTLD_NOW, need};
+use common::{need, rtld_now};
 
 const LIB: &CStr = c"libsles-fixture.so";
 /// The guest proxy the fixture DT_NEEDs.
@@ -167,7 +167,7 @@ fn run(env: &common::Nb) -> Result<(), String> {
     let dlopen = need(&g.linker, "__dl___loader_dlopen")?;
     let dlsym = need(&g.linker, "__dl___loader_dlsym")?;
     // SAFETY: __loader_dlopen(const char*, int, const void* caller); the main executable's namespace searches ATL_NB_TESTLIB.
-    let h = unsafe { g.call(dlopen, LIB.as_ptr() as usize, RTLD_NOW, g.exe_entry) };
+    let h = unsafe { g.call(dlopen, LIB.as_ptr() as usize, rtld_now(), g.exe_entry) };
     if h == 0 {
         return Err(format!(
             "guest dlopen({LIB:?}) = NULL: {}",
@@ -212,7 +212,7 @@ fn run(env: &common::Nb) -> Result<(), String> {
     // h: interposed variables keep the fixture's values; the proxy's own hold the recorder's
     // SAFETY: __loader_dlopen of the already-loaded proxy: its handle, whose dlsym searches the proxy first.
     let ph = unsafe {
-        fx.g.call(dlopen, PROXY.as_ptr() as usize, RTLD_NOW, fx.g.exe_entry)
+        fx.g.call(dlopen, PROXY.as_ptr() as usize, rtld_now(), fx.g.exe_entry)
     };
     let mut h = Vec::new();
     for (name, own) in INTERPOSED {

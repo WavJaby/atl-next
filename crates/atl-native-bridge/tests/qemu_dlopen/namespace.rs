@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Barrier, Mutex, PoisonError};
 
 use atl_native_bridge::engine::Guest;
+use atl_native_bridge::engine::dlfcn::Dlfcn;
 use atl_native_bridge::engine::objects::Class;
 
 /// Fixture dirs under ATL_NB_DLLIBS: the provider namespace's search path; the app namespace's LD search path, default search path and permitted path.
@@ -82,7 +83,7 @@ struct Probe {
     mode: Mode,
     /// The app namespace (scoped mode).
     app: usize,
-    /// bionic dlfcn.h `RTLD_NOW`: 0 on LP32, 2 on LP64.
+    /// `RTLD_NOW` of the guest's pointer width (engine/dlfcn.rs).
     rtld_now: u64,
 }
 
@@ -344,7 +345,7 @@ pub fn run(
         entry,
         mode,
         app: 0,
-        rtld_now: if pointer_bits == 32 { 0 } else { 2 },
+        rtld_now: Dlfcn::for_bits(pointer_bits).rtld_now as u64,
     };
     let mut ok = true;
     if mode == Mode::Scoped {

@@ -192,7 +192,7 @@ fn guest_libc(g: &mut Guest, name: &std::ffi::CStr) -> Result<usize, String> {
         let h = g.call(
             dlopen,
             c"libc.so".as_ptr() as usize,
-            common::RTLD_NOW,
+            common::rtld_now(),
             g.exe_entry,
         );
         g.call(dlsym, h, name.as_ptr() as usize, g.exe_entry)

@@ -7,9 +7,12 @@ use std::path::{Path, PathBuf};
 
 #[cfg(atl_nb_identity)]
 use atl_native_bridge::engine::identity;
-use atl_native_bridge::engine::{Config, Guest, image::Image};
+use atl_native_bridge::engine::{Config, Guest, active, dlfcn::Dlfcn, image::Image};
 
-pub const RTLD_NOW: usize = 2;
+/// The guest linker's `RTLD_NOW` for the active engine's pointer width (engine/dlfcn.rs), the flag the product's loader passes.
+pub fn rtld_now() -> usize {
+    Dlfcn::for_bits(active().guest_pointer_bits()).rtld_now
+}
 
 /// Host-side probe. Errors are static: on a guest thread pointer an allocation would itself crash.
 pub fn probe(self0: libc::pthread_t) -> Result<(), &'static str> {
