@@ -12,7 +12,7 @@ use crate::spdx::Tree;
 type Rule = (&'static str, fn(&Path, &Tree) -> Result<()>);
 
 /// Report order = the old step order.
-pub const RULES: [Rule; 9] = [
+pub const RULES: [Rule; 10] = [
     // SPDX header on every tracked or new, non-ignored file
     ("spdx", crate::spdx::check),
     // libbinder's driver I/O goes only through BinderDriver.h (patches/aosp/frameworks/native 0002), in the AOSP tree this checkout builds (not the tracked tree)
@@ -31,6 +31,8 @@ pub const RULES: [Rule; 9] = [
     ("provider-refusals", crate::provider_refusals::check),
     // product code reads no environment-variable switch; no Cargo.toml enables a `break-*` / `tier-*` feature
     ("env-reads", crate::env_reads::check),
+    // Linux timer fds (timerfd_*, Timerfd* types) only in the platform crate atl-platform-host-linux; the alarm service takes its timers through atl_platform_host::AlarmTimers
+    ("timerfd", timerfd_only_in_the_platform),
 ];
 
 /// Runs every rule over one walk; fails naming each failed rule (`<rule>: <error>`, one per line, the first failed rule first).
@@ -60,6 +62,31 @@ fn run(root: &Path, tree: &Tree, rules: &[Rule]) -> Vec<String> {
     fails
 }
 
+/// Rule `timerfd`: a line naming timerfd (case-insensitive: the calls and the `Timerfd*` types) in a `.rs` file under `crates/`, outside `crates/atl-platform-host-linux/`, fails; comments included.
+/// The alarm service reaches its timers through `atl_platform_host::AlarmTimers`; the Linux implementation is the only timer fd user.
+fn timerfd_only_in_the_platform(_root: &Path, tree: &Tree) -> Result<()> {
+    let mut bad = Vec::new();
+    let core = |p: &str| {
+        p.starts_with("crates/")
+            && p.ends_with(".rs")
+            && !p.starts_with("crates/atl-platform-host-linux/")
+    };
+    for (path, text) in tree.texts(core)? {
+        for (n, line) in text.lines().enumerate() {
+            if line.to_ascii_lowercase().contains("timerfd") {
+                bad.push(format!("{path}:{}: {}", n + 1, line.trim()));
+            }
+        }
+    }
+    if !bad.is_empty() {
+        bail!(
+            "timerfd outside crates/atl-platform-host-linux:\n{}",
+            bad.join("\n")
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -80,6 +107,26 @@ mod tests {
         assert_eq!(
             run(Path::new("/"), &tree, &rules),
             ["one: 2 files seen", "three: 2 files seen"]
+        );
+    }
+
+    /// timerfd is the Linux platform crate's alone: the same line passes there and fails, with its line number, in a core crate.
+    #[test]
+    fn timerfd_stays_in_the_platform_crate() {
+        let platform = Tree::of(&[(
+            "crates/atl-platform-host-linux/src/alarm_timer.rs",
+            b"let fd = timerfd_create(ClockId::Boottime, flags);",
+        )]);
+        assert!(timerfd_only_in_the_platform(Path::new("/"), &platform).is_ok());
+        let core = Tree::of(&[(
+            "crates/atl-services/src/alarm.rs",
+            b"let t = 1;\n// Timerfd_settime here\n",
+        )]);
+        let err =
+            timerfd_only_in_the_platform(Path::new("/"), &core).expect_err("core names timerfd");
+        assert!(
+            format!("{err:#}").contains("crates/atl-services/src/alarm.rs:2"),
+            "{err:#}"
         );
     }
 

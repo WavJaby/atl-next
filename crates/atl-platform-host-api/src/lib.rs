@@ -5,6 +5,7 @@
 //! The desktop's fonts ([`FontSource`]): which faces, in what order, for which language; read when atld starts.
 //! The host's network ([`NetworkSource`]): the link its default route leaves through, its resolver, and the system's own verdict on reaching the Internet; atld reads it, the services ask atld at start and on each watch report.
 //! The host's memory ([`MemorySource`]): total and available RAM, read afresh per call.
+//! The alarm service's timers ([`AlarmTimers`]): one absolute deadline per clock (wall and boot), a wait that ends when a deadline passed or the wall clock was set, and both clocks read.
 //! The desktop's notification service ([`Notifications`]): shows, replaces and withdraws notifications atld posts on the apps' behalf; tiers probed per session ([`NotificationTier`]).
 //! No OS or toolkit dependency, no unsafe; core crates use the `atl-platform-host` facade, not this crate or the implementation directly.
 #![forbid(unsafe_code)]
@@ -185,6 +186,39 @@ pub struct HostMemory {
 pub trait MemorySource: Send + Sync {
     /// The memory figures now; each call reads afresh.
     fn memory(&self) -> Result<HostMemory, MemoryError>;
+}
+
+/// The alarm timers could not be created, armed or waited on: the kernel refused the call.
+#[derive(Debug, thiserror::Error)]
+#[error("alarm timer unavailable: {0}")]
+pub struct TimerError(
+    /// The kernel's reason.
+    pub String,
+);
+
+/// The two clocks alarm triggers are on, read at one instant, in ms: the wall clock (CLOCK_REALTIME) and the boot clock (CLOCK_BOOTTIME, `SystemClock.elapsedRealtime`, which counts suspend).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostClocks {
+    /// Wall clock, ms since the Unix epoch.
+    pub realtime: i64,
+    /// Boot clock, ms since boot.
+    pub boottime: i64,
+}
+
+/// The host's alarm timers: one absolute deadline per clock, and a wait that ends when a deadline has passed or the wall clock was set. Shaped by its one implementation (atl-platform-host-linux).
+/// No suspend wake: a boot-clock deadline does not wake a suspended host, a desktop program does not wake the machine.
+pub trait AlarmTimers: Send + Sync + Sized {
+    /// Creates both timers; the alarm service calls it once.
+    fn create() -> Result<Self, TimerError>;
+
+    /// Both clocks now; each call reads afresh.
+    fn now(&self) -> HostClocks;
+
+    /// Arms the boot-clock timer to `boottime` ms and the wall-clock timer to `realtime` ms, each absolute on its clock; `None` disarms that one. A deadline at or before now fires at once.
+    fn arm(&self, boottime: Option<i64>, realtime: Option<i64>) -> Result<(), TimerError>;
+
+    /// Blocks until a timer has expired or the wall clock was set (which cancels the wall-clock timer), then clears the readable ones. The caller re-evaluates in every case.
+    fn wait(&self) -> Result<(), TimerError>;
 }
 
 /// The desktop's font configuration (plan C7: Android's font list follows the desktop). Shaped by its one implementation, fontconfig: a sorted preference list per query and a plain listing; named instances of a variable font are not separate faces.

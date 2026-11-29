@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! The `alarm` service (Context.ALARM_SERVICE): IAlarmManager. Set alarms are held in a table (alarm_table.rs) and delivered when due (alarm_timer.rs): an operation is sent through its IIntentSender (pending_intent.rs), a listener gets doAlarm with a completion callback, which AlarmManager's ListenerWrapper reports completion through (AlarmManager.java:371-386).
+//! The `alarm` service (Context.ALARM_SERVICE): IAlarmManager. Set alarms are held in a table (alarm_table.rs) and delivered when due (the platform's `AlarmTimers`, atl-platform-host): an operation is sent through its IIntentSender (pending_intent.rs), a listener gets doAlarm with a completion callback, which AlarmManager's ListenerWrapper reports completion through (AlarmManager.java:371-386).
 //! One thread waits on the timers, takes the due alarms under the table lock and delivers them outside it. Every change to the table re-arms the timers under that same lock, so the timers always hold the table's earliest triggers.
 //! A _WAKEUP type delivers like its non-wakeup type: a desktop program does not wake the machine from suspend. An inexact alarm fires at its trigger (the window start); nothing is batched.
 //! An exact PendingIntent alarm at targetSdk S+ needs USE_EXACT_ALARM (install-time grant) or SCHEDULE_EXACT_ALARM (privileged grant at T+, the op's default below T), or an exempt caller: else SecurityException (set, AlarmManagerService.java:2794-2808).
@@ -28,12 +28,12 @@ use crate::alarm_table::{
     Alarm, AlarmTable, Clock, ELAPSED_REALTIME, FLAG_ALLOW_WHILE_IDLE, FLAG_PRIORITIZE,
     IdleOptions, RTC_WAKEUP, idle_options,
 };
-use crate::alarm_timer::{self, Timers};
 use crate::packages::PackageRecord;
 use crate::packages::PackageTable;
 use crate::packages::Permissions;
 use crate::pending_intent;
 use crate::uid_state;
+use atl_platform_host::{AlarmTimers, PlatformAlarmTimers};
 use atl_services_types::{app_ops, permission};
 
 /// The interface name counters use.
@@ -60,7 +60,7 @@ struct Inner {
     packages: Arc<PackageTable>,
     permissions: Arc<Permissions>,
     table: Mutex<Table>,
-    timers: Timers,
+    timers: PlatformAlarmTimers,
 }
 
 impl Inner {
@@ -384,7 +384,7 @@ fn run(inner: Arc<Inner>) {
         }
         let due = {
             let mut table = inner.lock();
-            let due = table.take_due(alarm_timer::now());
+            let due = table.take_due(inner.timers.now());
             inner.rearm(&table);
             due
         };
@@ -477,7 +477,7 @@ impl IAlarmCompleteListener for Completion {
 
 /// The service's binder, for `addService`: the packages decide who owns a package name, the permissions the @EnforcePermission methods. Starts the timer thread (one per service).
 pub fn new_binder(packages: Arc<PackageTable>, permissions: Arc<Permissions>) -> SpIBinder {
-    let timers = Timers::new().expect("alarm timerfd");
+    let timers = PlatformAlarmTimers::create().expect("alarm timers");
     let inner = Arc::new(Inner {
         packages,
         permissions,

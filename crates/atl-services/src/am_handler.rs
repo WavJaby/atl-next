@@ -2,7 +2,7 @@
 //! The activity service's delayed messages: AOSP's Handler.sendMessageAtTime / removeMessages on uptime (ActivityTaskSupervisor's KILL_TASK_PROCESSES_TIMEOUT_MSG is one), run by one thread instead of a sleeper thread per timeout.
 //! [`DelayQueue`] is the rule and reads no clock: deadline order, FIFO at an equal deadline (MessageQueue.enqueueMessage), due when `at <= now` (MessageQueue.next).
 //! [`AmHandler`] is the thread: it pops each message when due and calls `dispatch` with no lock of its own held, so the dispatch may take the service's state lock.
-//! Monotonic time only (`Instant`): alarms need the wall clock and suspend semantics, which alarm_timer.rs owns; AOSP's activity timeouts are uptime too.
+//! Monotonic time only (`Instant`): alarms need the wall clock and suspend semantics, which the platform's alarm timers (atl_platform_host::AlarmTimers) own; AOSP's activity timeouts are uptime too.
 
 use std::collections::BTreeMap;
 use std::io;

@@ -5,6 +5,8 @@
 //! Clocks: RTC_WAKEUP and RTC triggers are wall-clock ms (CLOCK_REALTIME); ELAPSED_REALTIME(_WAKEUP) are CLOCK_BOOTTIME ms (SystemClock.elapsedRealtime). Both are read live at each take_due, so a clock set moves the RTC alarms with it: a forward set makes them due at once, a backward one holds them.
 //! Generic over the key types, so the tests run without the binder; alarm.rs keys it by the operation's and the listener's binders.
 
+use atl_platform_host::HostClocks;
+
 /// AlarmManager's clock types (AlarmManager.java:118-139). setImpl refuses any other type (AlarmManagerService.java:2188).
 pub const RTC_WAKEUP: i32 = 0;
 pub const RTC: i32 = 1;
@@ -29,19 +31,11 @@ pub fn clock_of(kind: i32) -> Option<Clock> {
     }
 }
 
-/// Both clocks read at one instant, in ms.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Now {
-    pub realtime: i64,
-    pub boottime: i64,
-}
-
-impl Now {
-    fn at(self, clock: Clock) -> i64 {
-        match clock {
-            Clock::Realtime => self.realtime,
-            Clock::Boottime => self.boottime,
-        }
+/// The reading of `clock` in `now`, in ms.
+fn at(now: HostClocks, clock: Clock) -> i64 {
+    match clock {
+        Clock::Realtime => now.realtime,
+        Clock::Boottime => now.boottime,
     }
 }
 
@@ -155,7 +149,7 @@ impl<O: PartialEq, L: PartialEq> AlarmTable<O, L> {
         before - self.alarms.len()
     }
 
-    /// The earliest trigger held on `clock`, the next time the timer must wake for it (alarm_timer.rs); None when no alarm is held on it.
+    /// The earliest trigger held on `clock`, the next time the timer must wake for it (the platform's AlarmTimers); None when no alarm is held on it.
     pub fn next_due(&self, clock: Clock) -> Option<i64> {
         self.alarms
             .iter()
@@ -167,7 +161,7 @@ impl<O: PartialEq, L: PartialEq> AlarmTable<O, L> {
 
 impl<O: Clone + PartialEq, L: Clone + PartialEq> AlarmTable<O, L> {
     /// The alarms due at `now`, in the order they fell due (boot-equivalent ms, then set order). A one-shot leaves the table. A repeating one stays, its trigger moved to its next recurrence after `now`; the delivered copy keeps the trigger it was due at.
-    pub fn take_due(&mut self, now: Now) -> Vec<Alarm<O, L>> {
+    pub fn take_due(&mut self, now: HostClocks) -> Vec<Alarm<O, L>> {
         let mut due = Vec::new();
         let mut kept = Vec::with_capacity(self.alarms.len());
         for mut alarm in std::mem::take(&mut self.alarms) {
@@ -175,11 +169,11 @@ impl<O: Clone + PartialEq, L: Clone + PartialEq> AlarmTable<O, L> {
                 kept.push(alarm);
                 continue;
             };
-            if alarm.trigger > now.at(clock) {
+            if alarm.trigger > at(now, clock) {
                 kept.push(alarm);
             } else if alarm.interval > 0 {
                 due.push(alarm.clone());
-                alarm.trigger = next_recurrence(alarm.trigger, alarm.interval, now.at(clock));
+                alarm.trigger = next_recurrence(alarm.trigger, alarm.interval, at(now, clock));
                 kept.push(alarm);
             } else {
                 due.push(alarm);
@@ -198,7 +192,7 @@ fn next_recurrence(requested: i64, interval: i64, now: i64) -> i64 {
 }
 
 /// A trigger on the boot clock: a wall-clock trigger is shifted by the realtime-boottime offset now (AlarmManagerService.convertToElapsed). The order key of take_due, not a deadline.
-fn boot_equivalent<O, L>(now: Now, alarm: &Alarm<O, L>) -> i64 {
+fn boot_equivalent<O, L>(now: HostClocks, alarm: &Alarm<O, L>) -> i64 {
     match clock_of(alarm.kind) {
         Some(Clock::Realtime) => alarm.trigger - (now.realtime - now.boottime),
         _ => alarm.trigger,
@@ -273,8 +267,8 @@ mod tests {
     }
 
     /// A boot clock reading with the realtime clock at `realtime`.
-    fn now(realtime: i64, boottime: i64) -> Now {
-        Now { realtime, boottime }
+    fn now(realtime: i64, boottime: i64) -> HostClocks {
+        HostClocks { realtime, boottime }
     }
 
     /// Operations of the delivered alarms, in delivery order.
