@@ -4,6 +4,7 @@
 //! Expected values come from the fixtures' C source, never from the engine: libdep.c `table[1]` = 0x51a2 (dep_value, through the RELATIVE relocation of `self_addr`); libfix.c fix_ctor = dep_value() = 0x51a2 (run by the constructor after libdep's), fix_value() = dep_value() + 0x10 = 0x51b2. The function addresses come from the executable's ELF symbol table (`object`) plus the load bias (entry - e_entry).
 //! Checks: (s) started, (i) the stub libc intercepted at least one stub (vdso BOUND > 0), (m) the guest's malloc(64) answered a block -- on a 32-bit guest below 4 GiB with no host pointer refused (`ILP32_REFUSED` = 0) --,(d) dlopen returned a handle, (y) dlsym found fix_value and fix_ctor_value, (c) libfix's constructor saw 0x51a2, (v) fix_value() = 0x51b2.
 //! Output: `qemu-dlopen: (x) ok` per check, `(x) FAIL <why>` otherwise; exit 0 when all pass. A start error prints `qemu-dlopen: (s) FAIL <error>`.
+//! With ATL_NB_NS set (xtask `--namespace`) the same start runs the linker namespace probe instead (qemu_dlopen/namespace.rs: checks, `qemu-ns:` lines, ATL_NB_DLLIBS layout). Its ATL_NB_ARCH may also name the host ISA: the identity engine, without ATL_ENGINE_SO / ATL_NB_BOOT.
 #![allow(clippy::print_stdout, reason = "test harness output is its verdict")]
 #![allow(
     unsafe_code,
@@ -17,8 +18,11 @@ use std::process::ExitCode;
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 
-use atl_native_bridge::engine::{Config, Guest, ILP32_REFUSED, qemu, vdso};
+use atl_native_bridge::engine::{self, Active, Config, Guest, ILP32_REFUSED, qemu, vdso};
 use object::{Object, ObjectSymbol};
+
+#[path = "qemu_dlopen/namespace.rs"]
+mod namespace;
 
 /// The dl_exe.c functions the host calls, in the order `SYMBOLS` lists them.
 const SYMBOLS: [&str; 5] = [
@@ -36,10 +40,19 @@ const FIX_OFFSET: u64 = 0x10;
 /// What the checks compare against: the executable's entry and the addresses of its functions, relative to its load bias.
 struct Expected {
     e_entry: u64,
-    /// Symbol values, in `SYMBOLS` order.
+    /// Symbol values, in `SYMBOLS` then [`namespace::SYMBOLS`] order.
     values: Vec<u64>,
 }
 static EXPECTED: OnceLock<Expected> = OnceLock::new();
+
+/// A namespace probe run (ATL_NB_NS).
+struct Namespace {
+    mode: namespace::Mode,
+    pointer_bits: u32,
+    exe: PathBuf,
+    libs: PathBuf,
+}
+static NAMESPACE: OnceLock<Namespace> = OnceLock::new();
 
 /// The guest arch the harness drives: `ATL_NB_ARCH` (an arches.toml ISA, xtask `--arch`), arm64 when unset.
 fn guest_arch() -> qemu::Arch {
@@ -66,7 +79,7 @@ fn expected(exe: &Path) -> Result<Expected, String> {
     let bytes = std::fs::read(exe).map_err(|e| format!("{}: {e}", exe.display()))?;
     let elf = object::File::parse(&*bytes).map_err(|e| e.to_string())?;
     let mut values = Vec::new();
-    for want in SYMBOLS {
+    for want in SYMBOLS.into_iter().chain(namespace::SYMBOLS) {
         let sym = elf
             .symbols()
             .find(|s| s.name().is_ok_and(|n| n == want))
@@ -108,9 +121,27 @@ fn started(r: Result<Guest, String>) -> u64 {
             return 1;
         }
     };
-    println!("qemu-dlopen: (s) ok");
     let bias = (guest.exe_entry as u64).wrapping_sub(x.e_entry);
     let addr = |i: usize| bias.wrapping_add(x.values[i]) as usize;
+    if let Some(ns) = NAMESPACE.get() {
+        let active = engine::active();
+        let route = match active {
+            Active::Qemu(_) => "qemu",
+            #[allow(unreachable_patterns, reason = "a core without the identity engine")]
+            _ => "identity",
+        };
+        println!("qemu-ns: route {route} {}", active.guest_isa());
+        println!("qemu-ns: (s) ok");
+        let first = SYMBOLS.len();
+        let helpers = namespace::Helpers {
+            alloc: addr(first),
+            extinfo: addr(first + 1),
+            errno: addr(first + 2),
+        };
+        let ok = namespace::run(guest, helpers, ns.mode, ns.pointer_bits, &ns.exe, &ns.libs);
+        return u64::from(!ok);
+    }
+    println!("qemu-dlopen: (s) ok");
     let (open, fix_value, ctor_value, dlerror, malloc) =
         (addr(0), addr(1), addr(2), addr(3), addr(4));
     let bound = vdso::BOUND.load(Ordering::Relaxed);
@@ -212,23 +243,30 @@ fn started(r: Result<Guest, String>) -> u64 {
 }
 
 fn main() -> ExitCode {
+    let var = |k| std::env::var_os(k).map(PathBuf::from);
+    let mode = match std::env::var("ATL_NB_NS") {
+        Ok(s) => match namespace::Mode::parse(&s) {
+            Some(m) => Some(m),
+            None => {
+                println!("qemu-dlopen: FAIL ATL_NB_NS={s}: not a mode");
+                return ExitCode::from(2);
+            }
+        },
+        Err(_) => None,
+    };
+    let isa = std::env::var("ATL_NB_ARCH").ok();
+    // the namespace probe's identity route boots no engine library
+    let identity = mode.is_some() && isa.as_deref() == Some(std::env::consts::ARCH);
+    let engine = ["ATL_ENGINE_SO", "ATL_NB_BOOT"].map(var);
     let vars = [
-        "ATL_ENGINE_SO",
-        "ATL_NB_BOOT",
         "ATL_NB_DLEXE",
         "ATL_NB_DLLIBS",
         "ATL_NB_LINKER",
         "ATL_NB_VDSO",
     ]
-    .map(|k| std::env::var_os(k).map(PathBuf::from));
-    let [
-        Some(so),
-        Some(boot),
-        Some(exe),
-        Some(dllibs),
-        Some(linker),
-        Some(vdso_path),
-    ] = vars
+    .map(var);
+    let ([Some(exe), Some(dllibs), Some(linker), Some(vdso_path)], true) =
+        (vars, identity || engine.iter().all(Option::is_some))
     else {
         println!(
             "qemu-dlopen: SKIP (ATL_ENGINE_SO / ATL_NB_BOOT / ATL_NB_DLEXE / ATL_NB_DLLIBS / ATL_NB_LINKER / ATL_NB_VDSO unset)"
@@ -250,22 +288,50 @@ fn main() -> ExitCode {
         .and_then(Path::parent)
         .map(Path::to_path_buf)
         .unwrap_or_default();
+    // what the default namespace searches before the guest libraries: the fixtures, except in a scoped run, where only the created namespaces may find them
+    let mut library_path = match mode {
+        None => vec![dllibs.clone()],
+        Some(namespace::Mode::Default) => namespace::DIRS.map(|d| dllibs.join(d)).to_vec(),
+        Some(namespace::Mode::Scoped) => Vec::new(),
+    };
+    library_path
+        .extend(["libnative_bridge_guest_libc", "libdl", "ld-android", "libm"].map(|d| nb.join(d)));
+    if let Some(mode) = mode {
+        let pointer_bits = match &isa {
+            Some(a) if !identity => qemu::Arch::of_isa(a).map(qemu::Arch::pointer_bits),
+            Some(_) => Some(usize::BITS),
+            None => None,
+        };
+        let Some(pointer_bits) = pointer_bits else {
+            println!(
+                "qemu-dlopen: FAIL ATL_NB_ARCH={isa:?}: the namespace probe needs a guest ISA"
+            );
+            return ExitCode::from(2);
+        };
+        let _ = NAMESPACE.set(Namespace {
+            mode,
+            pointer_bits,
+            exe: exe.clone(),
+            libs: dllibs,
+        });
+    }
     let cfg = Config {
         linker,
         vdso: vdso_path,
         exe,
-        library_path: vec![
-            dllibs,
-            nb.join("libnative_bridge_guest_libc"),
-            nb.join("libdl"),
-            nb.join("ld-android"),
-            nb.join("libm"),
-        ],
+        library_path,
     };
     if let Err(e) = load_provider(&nb) {
         println!("qemu-dlopen: FAIL {e}");
         return ExitCode::from(2);
     }
+    if identity {
+        let guest = engine::select(isa.as_deref()).and_then(|_| Guest::start(&cfg));
+        return ExitCode::from(u8::try_from(started(guest)).unwrap_or(u8::MAX));
+    }
+    let [Some(so), Some(boot)] = engine else {
+        return ExitCode::from(2);
+    };
     let r = qemu::run(guest_arch(), &so, &boot, cfg, started);
     println!("qemu-dlopen: FAIL QEMU main returned {r:?}");
     ExitCode::from(2)

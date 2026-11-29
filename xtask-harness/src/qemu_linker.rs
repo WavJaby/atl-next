@@ -11,6 +11,8 @@
 //! - `qemu_staged` (Q6-5 staging): the engine `.so` and the boot executable placed as a test image places them (atld_run.rs `qemu_engine_files`) into a stage root; the harness runs in a bwrap mount namespace whose `/system` is that root's, and `engine::select` boots from the installed paths, no override. Check b (booted). Break: `no_boot_exe` (harness-level: the stage without the boot executable).
 //!
 //! Pass: every check prints ok and the run exits 0; each break must turn its run red. Output: `<out>/qemu/<target>-linux-user-pic/qemu-linker/`, one log per run.
+//!
+//! `--namespace` (linker-namespaces plan LN4b) runs only the linker namespace probe instead, `qemu_dlopen` with ATL_NB_NS (checks in tests/qemu_dlopen/namespace.rs): `--arch` x86_64 on the identity engine (`--nb <out>/nb/x86_64`, logs in `<out>/qemu-linker-ns/x86_64/`), arm64 / arm under QEMU (output as above). Fixtures `ns_lib.c`, one DSO per role, their DT_NEEDED and placement checked before any run. Baseline `default_namespace` (the fixtures in the default namespace, loaded through `__loader_dlopen`): the controls (s r p o m) must pass, the denial rows (x a d) must fail because their library loaded, and (k) because the constructor set the marker.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -77,9 +79,12 @@ const HARNESSES: [Harness; 4] = [
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// arches.toml guest row whose `qemu_target` is driven: arm64 (all harnesses) or arm (the linker start and dlopen harnesses; `--nb` then the arm NB out dir, linker `linker`).
+    /// arches.toml guest row whose `qemu_target` is driven: arm64 (all harnesses) or arm (the linker start and dlopen harnesses; `--nb` then the arm NB out dir, linker `linker`). With `--namespace` also x86_64, the host's own ISA on the identity engine.
     #[arg(long, default_value = qemu::DEFAULT_ARCH)]
     pub arch: String,
+    /// Only the linker namespace probe and its baseline.
+    #[arg(long)]
+    pub namespace: bool,
     /// Out dir (default: as for `xtask qemu`).
     #[arg(long)]
     pub out: Option<PathBuf>,
@@ -91,34 +96,62 @@ pub struct Args {
     pub no_breaks: bool,
 }
 
+/// arches.toml `pointer_bits` of guest `arch`.
+fn pointer_bits(root: &Path, arch: &str) -> Result<u32> {
+    crate::arches::load(root)?
+        .iter()
+        .find(|(isa, _)| **isa == arch)
+        .map(|(_, a)| a.pointer_bits)
+        .with_context(|| format!("arches.toml has no row {arch}"))
+}
+
+/// The guest linker and vdso of the NB out dir `nb`; fails unless they and the stub libc are there.
+fn nb_images(nb: &Path, bits: u32) -> Result<(PathBuf, PathBuf)> {
+    let linker = nb.join(format!(
+        "native_bridge_guest_linker/{}",
+        atl_android_paths::native_bridge_exes(bits).0
+    ));
+    let vdso = nb.join("libnative_bridge_vdso/libnative_bridge_vdso.so");
+    let stub_libc = nb.join("libnative_bridge_guest_libc/libc.so");
+    ensure!(
+        linker.is_file() && vdso.is_file() && stub_libc.is_file(),
+        "missing {}, {} or {}: build that guest's NB first (nb:libnative_bridge_guest_libc among its goals)",
+        linker.display(),
+        vdso.display(),
+        stub_libc.display()
+    );
+    Ok((linker, vdso))
+}
+
+/// `dl_exe.c` for the guest, against the pinned bionic `<android/dlext.h>`.
+fn dl_exe_build(root: &Path, target: &NdkTarget, bin: &Path) -> Result<PathBuf> {
+    let header = atl_layout::Layout::of(root)?
+        .locate(Path::new("aosp/bionic/libc/include/android/dlext.h"))
+        .dir;
+    let define = format!("-DATL_DLEXT_H=\"{}\"", header.display());
+    guest_build(
+        root,
+        target,
+        "dl_exe",
+        bin,
+        &["-fPIE", "-pie", define.as_str()],
+        &["-ldl"],
+    )
+}
+
 pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
+    if args.namespace {
+        return namespace(root, args);
+    }
     let b = qemu::plan(root, &args.arch, args.out.as_deref(), true)?;
     qemu::execute(root, &b)?;
     let dir = b.dir.join("qemu-linker");
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let so = qemu_spike::engine_so_file(root, &b, &dir.join("engine"))?;
-    let bits = crate::arches::load(root)?
-        .iter()
-        .find(|(isa, _)| **isa == args.arch)
-        .map(|(_, a)| a.pointer_bits)
-        .with_context(|| format!("arches.toml has no row {}", args.arch))?;
+    let bits = pointer_bits(root, &args.arch)?;
     // a 32-bit guest (phase4-32bit P4a/P4b) runs the linker start and the dlopen harness: the placement harness checks aarch64 words; the staged boot goes through `engine::select`, which refuses arm until P5
     let wide = bits == 64;
-    let linker = args.nb.join(format!(
-        "native_bridge_guest_linker/{}",
-        atl_android_paths::native_bridge_exes(bits).0
-    ));
-    let vdso = args
-        .nb
-        .join("libnative_bridge_vdso/libnative_bridge_vdso.so");
-    let stub_libc = args.nb.join("libnative_bridge_guest_libc/libc.so");
-    ensure!(
-        linker.is_file() && vdso.is_file() && stub_libc.is_file(),
-        "missing {}, {} or {}: build the arm64 NB first (nb:libnative_bridge_guest_libc among its goals)",
-        linker.display(),
-        vdso.display(),
-        stub_libc.display()
-    );
+    let (linker, vdso) = nb_images(&args.nb, bits)?;
     let ndk = crate::ndk::default_ndk(root)?;
     let target = NdkTarget::new(root, &ndk, &b.arch, GUEST_API)?;
     // the placement fixture is aarch64 asm: built for the placement harness only
@@ -143,14 +176,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         &["-nostdlib", "-fPIE", "-pie"],
         &[],
     )?;
-    let dl_exe = guest_build(
-        root,
-        &target,
-        "dl_exe",
-        &dir.join("dl_exe"),
-        &["-fPIE", "-pie"],
-        &["-ldl"],
-    )?;
+    let dl_exe = dl_exe_build(root, &target, &dir.join("dl_exe"))?;
     let main_exe = guest_build(
         root,
         &target,
@@ -249,6 +275,202 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     })
 }
 
+/// The namespace probe's fixture dirs (tests/qemu_dlopen/namespace.rs `DIRS`).
+const NS_DIRS: [&str; 4] = ["provider", "app-ld", "app-default", "permitted"];
+
+/// One `ns_lib.c` build: role, its dir in [`NS_DIRS`], soname `lib<name>.so`, and the fixtures it needs (its whole DT_NEEDED).
+struct NsLib {
+    role: &'static str,
+    dir: &'static str,
+    name: &'static str,
+    needs: &'static [&'static str],
+}
+
+/// In link order: each after what it needs.
+const NS_LIBS: [NsLib; 6] = [
+    NsLib {
+        role: "PRIVATE",
+        dir: "provider",
+        name: "ns_private",
+        needs: &[],
+    },
+    NsLib {
+        role: "PUBLIC",
+        dir: "provider",
+        name: "ns_public",
+        needs: &["ns_private"],
+    },
+    NsLib {
+        role: "SIBLING",
+        dir: "app-default",
+        name: "ns_sibling",
+        needs: &[],
+    },
+    NsLib {
+        role: "OWN",
+        dir: "app-ld",
+        name: "ns_own",
+        needs: &["ns_sibling"],
+    },
+    NsLib {
+        role: "PERMITTED",
+        dir: "permitted",
+        name: "ns_permitted",
+        needs: &[],
+    },
+    NsLib {
+        role: "NEEDS",
+        dir: "app-ld",
+        name: "ns_needs",
+        needs: &["ns_own", "ns_private"],
+    },
+];
+
+/// Builds [`NS_LIBS`] into a fresh `libs`, then checks what the probe's rows rest on: each DSO's DT_NEEDED is exactly its row's, and the private library exists in the provider dir alone.
+fn ns_libs(root: &Path, target: &NdkTarget, libs: &Path) -> Result<()> {
+    if libs.exists() {
+        std::fs::remove_dir_all(libs).with_context(|| format!("removing {}", libs.display()))?;
+    }
+    for d in NS_DIRS {
+        let d = libs.join(d);
+        std::fs::create_dir_all(&d).with_context(|| format!("creating {}", d.display()))?;
+    }
+    for lib in &NS_LIBS {
+        let out = libs.join(lib.dir).join(format!("lib{}.so", lib.name));
+        let mut flags = vec![
+            "-shared".to_owned(),
+            "-fPIC".to_owned(),
+            "-nostdlib".to_owned(),
+            format!("-Wl,-soname,lib{}.so", lib.name),
+            format!("-DNS_{}", lib.role),
+        ];
+        flags.extend(
+            NS_DIRS
+                .iter()
+                .map(|d| format!("-L{}", libs.join(d).display())),
+        );
+        let flags: Vec<&str> = flags.iter().map(String::as_str).collect();
+        let needs: Vec<String> = lib.needs.iter().map(|n| format!("-l{n}")).collect();
+        let needs: Vec<&str> = needs.iter().map(String::as_str).collect();
+        guest_build(root, target, "ns_lib", &out, &flags, &needs)?;
+        let mut got = crate::jni_fixture::shape(&out)?.needed;
+        got.sort();
+        let want: Vec<String> = lib.needs.iter().map(|n| format!("lib{n}.so")).collect();
+        ensure!(
+            got == want,
+            "{}: DT_NEEDED {got:?}, expected {want:?}",
+            out.display()
+        );
+    }
+    for d in NS_DIRS {
+        ensure!(
+            libs.join(d).join("libns_private.so").is_file() == (d == "provider"),
+            "{}: libns_private.so must be in the provider dir alone",
+            libs.join(d).display()
+        );
+    }
+    Ok(())
+}
+
+/// Harness-level baseline of the namespace probe (module doc).
+const DEFAULT_NAMESPACE: &str = "default_namespace";
+/// The namespace probe: `qemu_dlopen` with ATL_NB_NS.
+const NAMESPACE: Harness = Harness {
+    test: "qemu_dlopen",
+    prefix: "qemu-ns",
+    checks: &['s', 'r', 'n', 'p', 'o', 'm', 'x', 'a', 'd', 'k', 't'],
+    breaks: &[DEFAULT_NAMESPACE],
+};
+
+/// `--namespace`: the probe, then its baseline, each in its own process.
+fn namespace(root: &Path, args: &Args) -> Result<ExitCode> {
+    // the host's own ISA runs on the identity engine: no QEMU build, no boot executable
+    let identity = args.arch == std::env::consts::ARCH;
+    let (dir, engine) = if identity {
+        let out = crate::out::out_dir(root, args.out.as_deref())?;
+        (out.join("qemu-linker-ns").join(&args.arch), None)
+    } else {
+        let b = qemu::plan(root, &args.arch, args.out.as_deref(), true)?;
+        qemu::execute(root, &b)?;
+        let dir = b.dir.join("qemu-linker");
+        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        let so = qemu_spike::engine_so_file(root, &b, &dir.join("engine"))?;
+        let boot = qemu::boot_exe(root, &b, &dir)?;
+        (dir, Some((so, boot)))
+    };
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let (linker, vdso) = nb_images(&args.nb, pointer_bits(root, &args.arch)?)?;
+    let ndk = crate::ndk::default_ndk(root)?;
+    let target = NdkTarget::new(root, &ndk, &args.arch, GUEST_API)?;
+    let dl_exe = dl_exe_build(root, &target, &dir.join("ns_dl_exe"))?;
+    let libs = dir.join("ns-libs");
+    ns_libs(root, &target, &libs)?;
+    let isa = PathBuf::from(&args.arch);
+    let route = format!(
+        "qemu-ns: route {} {}",
+        if identity { "identity" } else { "qemu" },
+        args.arch
+    );
+    let mut runs: Vec<Option<&str>> = vec![None];
+    if !args.no_breaks {
+        runs.extend(NAMESPACE.breaks.iter().map(|b| Some(*b)));
+    }
+    let mut fails = Vec::new();
+    let total = runs.len();
+    for brk in runs {
+        let name = format!("qemu_ns-{}", brk.unwrap_or("plain"));
+        let mode = PathBuf::from(if brk.is_some() { "default" } else { "scoped" });
+        let mut env: Vec<(&str, &Path)> = vec![
+            ("ATL_NB_ARCH", &isa),
+            ("ATL_NB_NS", &mode),
+            ("ATL_NB_DLEXE", &dl_exe),
+            ("ATL_NB_LINKER", &linker),
+            ("ATL_NB_VDSO", &vdso),
+        ];
+        if let Some((so, boot)) = &engine {
+            env.push(("ATL_ENGINE_SO", so));
+            env.push(("ATL_NB_BOOT", boot));
+        }
+        let r = harness(root, &dir, &NAMESPACE, &env, &libs, brk, &name)
+            .and_then(|()| ns_rows(&dir.join(format!("{name}.log")), &route, brk.is_some()));
+        if let Err(e) = r {
+            fails.push(Failure::step(&name, format!("{e:#}")));
+        }
+    }
+    let verdict = Verdict {
+        cmd: "qemu-linker",
+        total: Some((total, "runs")),
+        skipped: Vec::new(),
+        failures: fails,
+    };
+    println!("{}", verdict.line());
+    Ok(if verdict.failures.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+/// What one namespace run's log must hold beyond the harness verdict: the requested route, and in the baseline the controls passing and each denial row failing for its own reason.
+fn ns_rows(log: &Path, route: &str, baseline: bool) -> Result<()> {
+    let text =
+        std::fs::read_to_string(log).with_context(|| format!("reading {}", log.display()))?;
+    let mut want = vec![route.to_owned()];
+    if baseline {
+        want.extend(['s', 'r', 'p', 'o', 'm'].map(|c| format!("qemu-ns: ({c}) ok")));
+        want.extend(['x', 'a', 'd'].map(|c| format!("qemu-ns: ({c}) FAIL loaded ")));
+        want.push("qemu-ns: (k) FAIL own marker 1, expected 0".to_owned());
+    }
+    for w in want {
+        ensure!(
+            text.lines().any(|l| l.starts_with(&w)),
+            "no line `{w}`, log {}",
+            log.display()
+        );
+    }
+    Ok(())
+}
+
 /// `<TESTDATA>/<stem>.c` built for the guest by the NDK clang: `flags` before the source, `libs` after it, output `bin`.
 pub(crate) fn guest_build(
     root: &Path,
@@ -312,7 +534,7 @@ fn skip_relative(so: &Path, out: &Path) -> Result<()> {
 /// Harness-level break of `qemu_staged`: the stage leaves the boot executable out.
 const NO_BOOT_EXE: &str = "no_boot_exe";
 /// Breaks that change the run's files, not the product build: never enabled as a `break-<name>` feature.
-const HARNESS_BREAKS: [&str; 2] = [SKIP_RELOC, NO_BOOT_EXE];
+const HARNESS_BREAKS: [&str; 3] = [SKIP_RELOC, NO_BOOT_EXE, DEFAULT_NAMESPACE];
 /// The Q6-5 staged boot (module doc).
 const STAGED: Harness = Harness {
     test: "qemu_staged",
