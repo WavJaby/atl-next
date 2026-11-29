@@ -44,6 +44,19 @@ type aconfigDecl struct {
 	text string
 }
 
+// aconfigStorageContainers: the containers whose storage files ATL stages (plan bp-oi-2); every other container gets none.
+// Paths are the pinned AOSP storage reader's (ConfigInfrastructure framework/java/android/os/flagging/AconfigPackage.java:
+// MAP_PATH /metadata/aconfig/maps/, BOOT_PATH /metadata/aconfig/boot/). Below <gen>/storage/ they mirror that tree, so staging copies it.
+var aconfigStorageContainers = []string{"com.android.configinfrastructure"}
+
+// aconfigStorageFiles: create-storage's --file type and the storage tree path (%s = container) of each file the reader opens.
+var aconfigStorageFiles = []struct{ typ, rel string }{
+	{"package_map", "maps/%s.package.map"},
+	{"flag_map", "maps/%s.flag.map"},
+	{"flag_val", "boot/%s.val"},
+	{"flag_info", "boot/%s.info"},
+}
+
 // aconfigModes: the codegen modes Soong accepts (codegen/java_aconfig_library.go aconfigSupportedModes, used by cc and rust too).
 var aconfigModes = []string{"production", "test", "exported", "force-read-only"}
 
@@ -61,6 +74,10 @@ rule aconfig_text
   command = $aconfig dump-cache --dedup --format='{fully_qualified_name}:{permission}={state:bool}' --cache $in --out $out.tmp && (if cmp -s $out.tmp $out; then rm $out.tmp; else mv $out.tmp $out; fi)
   restat = 1
   description = aconfig text $out
+rule aconfig_storage
+  command = $aconfig create-storage --container $container --file $file --cache $in --out $out.tmp && (if cmp -s $out.tmp $out; then rm $out.tmp; else mv $out.tmp $out; fi)
+  restat = 1
+  description = aconfig storage $out
 `
 
 // aconfigJavaRule: written with the Java rules, whose $soongzip it runs.
@@ -194,6 +211,13 @@ func (g *Graph) aconfigDeclarations(ref, from string) *aconfigDecl {
 	fmt.Fprintf(&a.b, "build %s: aconfig_cache %s | %s\n", esc(cache), join(absAll(g, append(append([]string{}, decls...), values...))), esc(a.tool))
 	for _, v := range vars {
 		fmt.Fprintf(&a.b, "  %s = %s\n", v[0], v[1])
+	}
+	// storage files from the same cache and release values as the codegen above (aconfig create-storage)
+	if c := p.str("container"); slices.Contains(aconfigStorageContainers, c) {
+		for _, f := range aconfigStorageFiles {
+			out := filepath.Join(g.out, "aconfig", m.Name, "storage", fmt.Sprintf(f.rel, c))
+			fmt.Fprintf(&a.b, "build %s: aconfig_storage %s | %s\n  container = %s\n  file = %s\n", esc(out), esc(cache), esc(a.tool), c, f.typ)
+		}
 	}
 	d := &aconfigDecl{pkg: pkg, cache: cache, exportable: p.boolean("exportable", false)}
 	a.decls[m.Name] = d
