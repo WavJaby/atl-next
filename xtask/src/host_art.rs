@@ -517,6 +517,13 @@ const TZDATA_FILES: [(&str, &str); 18] = [
     ),
 ];
 
+/// libnativeloader's public list: the pinned AOSP file (relative to the AOSP tree) and its link under the staged ART root, where libnativeloader reads it (`root_dir() + "/etc/public.libraries.txt"`, ANDROID_ROOT = the stage).
+/// Inert until LN7: the Linux branch of native_loader.cpp never reads it (LN6-3).
+pub const PUBLIC_LIBRARIES: (&str, &str) = (
+    "system/core/rootdir/etc/public.libraries.android.txt",
+    "etc/public.libraries.txt",
+);
+
 /// Stages the converter's ART in `out` as an ART root at `art`, laid out as Android installs it and rebuilt every run (links only); returns its library dir.
 /// - lib<64|"">: every shared library the converter linked (<out>/device/*/*.so), one dir as Android's APEX lib dirs. The build tree has none: the launcher dlopens libnativehelper, libnativehelper libart.so and libcore System.loadLibrary's libjavacore by name, found on Android through the linker's default search path, here through LD_LIBRARY_PATH.
 ///   Plus the provided libraries built outside the tree (<out>/crates/*/lib, <out>/upstream/*/prefix/lib: libatl_bionic as libc, BoringSSL), installed beside them as Android installs libc: converter outputs carry no runpath (runpath_gate), so this dir is the only place their needs are found. System providers stay in the distro's default path.
@@ -554,6 +561,14 @@ fn stage_art(out: &Path, art: &Path, tree: &Path, pointer_bits: u32) -> Result<P
         Path::new(atl_android_paths::SYSTEM_CACERTS),
         &art.join("etc/security/cacerts"),
     )?;
+    let (public, public_at) = PUBLIC_LIBRARIES;
+    let public_src = tree.join(public);
+    ensure!(
+        public_src.is_file(),
+        "no {public} in {}: fetch system/core",
+        tree.display()
+    );
+    link(&public_src, &art.join(public_at))?;
     for f in runtime_libs(out)? {
         let name = f.file_name().context("a file name")?;
         link(&f, &lib.join(name))?;
@@ -635,4 +650,17 @@ pub fn build_property_service(root: &Path, target: &Path) -> Result<PathBuf> {
     let bin = target.join("release").join(PROPERTY_SERVICE);
     ensure!(bin.is_file(), "{} missing after cargo build", bin.display());
     Ok(bin)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// LN6-3: the row names the pinned AOSP file and its libnativeloader path, literally.
+    #[test]
+    fn public_list_row_is_the_pinned_file() {
+        let (src, at) = PUBLIC_LIBRARIES;
+        assert_eq!(src, "system/core/rootdir/etc/public.libraries.android.txt");
+        assert_eq!(at, "etc/public.libraries.txt");
+    }
 }

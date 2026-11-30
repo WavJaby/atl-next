@@ -2606,6 +2606,90 @@ static RUNTIME_SINKS: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 mod tests {
     use super::*;
 
+    /// The pinned public list's sonames no guest provides yet, with the slice that provides each (LN6-3). A provider slice deletes its row with its red.
+    /// A reason names its slice, or says none is assigned.
+    const PUBLIC_UNPROVIDED: &[(&str, &str)] = &[
+        ("libamidi.so", "AMidi, media NDK: no slice assigned"),
+        ("libbinder_ndk.so", "binder NDK: no slice assigned"),
+        ("libcamera2ndk.so", "camera NDK: no slice assigned"),
+        (
+            "libclang_rt.hwasan-aarch64-android.so",
+            "hwasan runtime (`64 nopreload`), sanitizer builds only: no slice assigned",
+        ),
+        (
+            "libicu.so",
+            "ICU, APEX com.android.i18n: first APEX provider slice (LN6 r3)",
+        ),
+        (
+            "libicui18n.so",
+            "ICU, APEX com.android.i18n: first APEX provider slice (LN6 r3)",
+        ),
+        (
+            "libicuuc.so",
+            "ICU, APEX com.android.i18n: first APEX provider slice (LN6 r3)",
+        ),
+        (
+            "libnativehelper.so",
+            "ART JNI host, dlopened by the launcher: LN7 (ART integration)",
+        ),
+        (
+            "libneuralnetworks.so",
+            "NNAPI (`nopreload`): no slice assigned",
+        ),
+        ("libOpenMAXAL.so", "OpenMAXAL, wilhelm: no slice assigned"),
+        ("libRS.so", "RenderScript: no slice assigned"),
+        (
+            "libsync.so",
+            "AOSP libsync, GL fence path: no slice assigned",
+        ),
+        (
+            "libvulkan.so",
+            "AOSP libvulkan opening vulkan.atl.so: Vulkan plan V0",
+        ),
+        (
+            "libwebviewchromium_plat_support.so",
+            "WebView platform support: no slice assigned",
+        ),
+    ];
+
+    /// LN6-3: the pinned public list, read literally, partitions into the installed names of [`NB_GUEST_LIBS`] and [`PUBLIC_UNPROVIDED`]: each soname on exactly one side.
+    #[test]
+    fn public_list_is_partitioned() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("repo root");
+        let pinned = tree::shared_tree(&Layout::of(root).expect("layout"))
+            .join("system/core/rootdir/etc/public.libraries.android.txt");
+        let text = std::fs::read_to_string(&pinned).expect("pinned public list");
+        let sonames: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .filter_map(|l| l.split_whitespace().next())
+            .collect();
+        let installed: Vec<String> = NB_GUEST_LIBS.into_iter().map(nb_lib_file).collect();
+        let mut bad = Vec::new();
+        for s in &sonames {
+            let provided = installed.iter().filter(|f| f.as_str() == *s).count();
+            let unprovided = PUBLIC_UNPROVIDED.iter().filter(|(n, _)| *n == *s).count();
+            if provided + unprovided != 1 {
+                bad.push(format!(
+                    "{s}: provided {provided}, unprovided rows {unprovided}"
+                ));
+            }
+        }
+        for (n, _) in PUBLIC_UNPROVIDED {
+            if !sonames.contains(n) {
+                bad.push(format!("{n}: unprovided row not in the pinned list"));
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "public list not partitioned:\n{}",
+            bad.join("\n")
+        );
+    }
+
     /// device_abis over hand-written arches rows (the shape arches.toml has): the riscv64 host lists its arm64 engine only, the x86_64 host its arm64 and arm engines; x86 and riscv64 guests have none.
     #[test]
     fn device_abis_follows_native_bridge() {
