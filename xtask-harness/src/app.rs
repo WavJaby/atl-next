@@ -2507,7 +2507,8 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         let host = list.join(EXT_LIST_FILE);
         std::fs::write(&host, EXT_LIST_TEXT)
             .with_context(|| format!("writing {}", host.display()))?;
-        rt.with_fixture_file(host, &format!("/system/etc/{EXT_LIST_FILE}"))
+        let system = atl_android_paths::SYSTEM;
+        rt.with_fixture_file(host, &format!("{system}/etc/{EXT_LIST_FILE}"))
     };
     // the bridge-1 JNI fixture rides along in lib/<abi>/ (jni_fixture.rs); the NativeBridge core loads it into the guest
     let native = jni_fixture::apk_libs(
