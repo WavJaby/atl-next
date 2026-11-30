@@ -41,13 +41,16 @@ pub struct PlatformManifest {
     pub protected_broadcasts: Vec<String>,
 }
 
-/// A shared library as SystemConfig reads it from `<library name file dependency>` (frameworks/base/data/etc/platform.xml: `android.test.runner` depends on `android.test.base:android.test.mock`).
+/// A shared library as SystemConfig reads it from `<library name file dependency>` (frameworks/base/data/etc/platform.xml: `android.test.runner` depends on `android.test.base:android.test.mock`),
+/// or from a public native list (`native`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Library {
-    /// its jar as the app processes see it
+    /// its jar as the app processes see it; for a native library its soname (SystemConfig.java:2140-2141 passes it as the entry's filename)
     pub file: String,
     /// the libraries it needs, by name: a package that uses it gets them loaded for it too
     pub dependencies: Vec<String>,
+    /// SystemConfig's isNative: a public native library (`public.libraries*.txt`), not a jar
+    pub native: bool,
 }
 
 impl Library {
@@ -66,6 +69,7 @@ impl Library {
             Library {
                 file: file.to_owned(),
                 dependencies: parts.map(str::to_owned).collect(),
+                native: false,
             },
         ))
     }
@@ -132,6 +136,7 @@ mod tests {
         let lib = |file: &str, deps: &[&str]| Library {
             file: file.into(),
             dependencies: deps.iter().map(|d| (*d).to_owned()).collect(),
+            native: false,
         };
         let libraries = BTreeMap::from([
             ("runner".to_owned(), lib("/f/runner.jar", &["base", "mock"])),

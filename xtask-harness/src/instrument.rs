@@ -453,6 +453,7 @@ pub fn libraries(rt: &Runtime) -> Result<Vec<(String, Library)>> {
             Library {
                 file: jar.display().to_string(),
                 dependencies: dependencies.iter().map(|d| (*d).to_owned()).collect(),
+                native: false,
             },
         ));
     }

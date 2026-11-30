@@ -21,7 +21,7 @@ pub struct ComponentIntents {
     pub intents: Vec<ParsedIntentInfo>,
 }
 
-/// One `<uses-library>` as the parse keeps it: a library declared both ways is required only (ParsingPackageUtils.parseUsesLibrary).
+/// One `<uses-library>` or `<uses-native-library>` as the parse keeps it: a library declared both ways is required only (ParsingPackageUtils.parseUsesLibrary, parseUsesNativeLibrary).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsesLibrary {
     pub name: String,
@@ -43,6 +43,8 @@ pub struct Queries {
 pub const ORG_APACHE_HTTP_LEGACY: &str = "org.apache.http.legacy";
 /// Build.VERSION_CODES.P (frameworks/base/core/java/android/os/Build.java:1207): targetSdk below it gets the legacy library implicitly.
 pub const VERSION_CODES_P: i32 = 28;
+/// Build.VERSION_CODES.R (frameworks/base core/java/android/os/Build.java:1241): native `<uses-native-library>`s are enforced for targetSdk above it (SharedLibrariesImpl.java:102-104, `@EnabledAfter(R)`).
+pub const VERSION_CODES_R: i32 = 30;
 
 /// The libraries a package uses with the implicit one of PackageBackwardCompatibility's OrgApacheHttpLegacyUpdater (scan time, ScanPackageUtils.java:978):
 /// an app targeting below P gets `org.apache.http.legacy` first among its required libraries (OrgApacheHttpLegacyUpdater.java:45-47, PackageSharedLibraryUpdater.java:88-97
@@ -133,6 +135,8 @@ pub struct Installed {
     pub intents: Vec<ComponentIntents>,
     /// required ones first, each list in manifest order
     pub libraries: Vec<UsesLibrary>,
+    /// the `<uses-native-library>`s, the same order and rule; enforced by the install for targetSdk above R only
+    pub native_libraries: Vec<UsesLibrary>,
     /// manifest `forceQueryable` (AndroidPackage.isForceQueryable)
     pub force_queryable: bool,
     pub queries: Queries,
@@ -166,7 +170,7 @@ pub enum DecodeError {
     SecondPackageFields {
         frame: usize,
     },
-    /// a uses-library list that is null or holds a null name
+    /// a `<uses-library>` or `<uses-native-library>` list that is null or holds a null name
     NullInLibraries {
         frame: usize,
     },
@@ -228,7 +232,7 @@ impl fmt::Display for DecodeError {
             }
             DecodeError::NullInLibraries { frame } => write!(
                 f,
-                "installer output: frame {frame}: null uses-library list or name"
+                "installer output: frame {frame}: null uses-library or uses-native-library list or name"
             ),
             DecodeError::NullInIntents { frame } => write!(
                 f,
@@ -282,13 +286,9 @@ pub fn decode(data: &[u8]) -> Result<Installed, DecodeError> {
                 }
             }
             Value::Fields(f) => {
-                let mut list = Vec::new();
-                for (names, required) in [(f.required, true), (f.optional, false)] {
-                    for name in names.ok_or(DecodeError::NullInLibraries { frame })? {
-                        let name = name.ok_or(DecodeError::NullInLibraries { frame })?;
-                        list.push(UsesLibrary { name, required });
-                    }
-                }
+                let libraries = declared_libraries(f.required, f.optional, frame)?;
+                let native_libraries =
+                    declared_libraries(f.native_required, f.native_optional, frame)?;
                 let intents = f
                     .query_intents
                     .ok_or(DecodeError::NullInQueries { frame })?
@@ -307,7 +307,13 @@ pub fn decode(data: &[u8]) -> Result<Installed, DecodeError> {
                     .collect::<Option<Vec<_>>>()
                     .ok_or(DecodeError::NullInProtectedBroadcasts { frame })?;
                 if fields
-                    .replace((list, f.force_queryable, queries, protected))
+                    .replace((
+                        libraries,
+                        native_libraries,
+                        f.force_queryable,
+                        queries,
+                        protected,
+                    ))
                     .is_some()
                 {
                     return Err(DecodeError::SecondPackageFields { frame });
@@ -331,7 +337,7 @@ pub fn decode(data: &[u8]) -> Result<Installed, DecodeError> {
         }
     }
     let package = package.ok_or(DecodeError::NoPackage)?;
-    let (libraries, force_queryable, queries, protected_broadcasts) =
+    let (libraries, native_libraries, force_queryable, queries, protected_broadcasts) =
         fields.ok_or(DecodeError::NoPackageFields)?;
     let intents = intents
         .into_iter()
@@ -351,6 +357,7 @@ pub fn decode(data: &[u8]) -> Result<Installed, DecodeError> {
         package,
         intents,
         libraries,
+        native_libraries,
         force_queryable,
         queries,
         protected_broadcasts,
@@ -359,10 +366,34 @@ pub fn decode(data: &[u8]) -> Result<Installed, DecodeError> {
 
 type StringList = Option<Vec<Option<String>>>;
 
+/// One library pair of a PackageFields frame (`<uses-library>` or `<uses-native-library>`, required then optional): a null list or name is refused. The parse's rule
+/// (ParsingPackageUtils.parseUsesLibrary :2772-2797 for natives, the same shape for Java): a name declared both ways is required only, no duplicates, required first.
+fn declared_libraries(
+    required: StringList,
+    optional: StringList,
+    frame: usize,
+) -> Result<Vec<UsesLibrary>, DecodeError> {
+    let mut out: Vec<UsesLibrary> = Vec::new();
+    for (names, is_required) in [(required, true), (optional, false)] {
+        for name in names.ok_or(DecodeError::NullInLibraries { frame })? {
+            let name = name.ok_or(DecodeError::NullInLibraries { frame })?;
+            if !out.iter().any(|l| l.name == name) {
+                out.push(UsesLibrary {
+                    name,
+                    required: is_required,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// The PackageFields parcel's lists and flag, as written.
 struct Fields {
     required: StringList,
     optional: StringList,
+    native_required: StringList,
+    native_optional: StringList,
     force_queryable: bool,
     query_packages: StringList,
     query_providers: StringList,
@@ -384,6 +415,8 @@ fn read(p: &Parcel, kind: Kind) -> Result<Value, StatusCode> {
         Kind::PackageFields => Value::Fields(Fields {
             required: b.read()?,
             optional: b.read()?,
+            native_required: b.read()?,
+            native_optional: b.read()?,
             force_queryable: b.read()?,
             query_packages: b.read()?,
             query_providers: b.read()?,
@@ -490,10 +523,11 @@ mod tests {
         p.marshal().expect("marshal")
     }
 
-    /// A package-fields frame as the installer writes it: two string lists, forceQueryable, the `<queries>` packages, providers and intents, then the `<protected-broadcast>`s.
+    /// A package-fields frame as the installer writes it: the `<uses-library>` pair, the `<uses-native-library>` pair (`natives`), forceQueryable, the `<queries>` packages, providers and intents, then the `<protected-broadcast>`s.
     fn fields_bytes_with(
         required: &[&str],
         optional: &[&str],
+        natives: (&[&str], &[&str]),
         force_queryable: bool,
         queries: &Queries,
         protected: &[&str],
@@ -504,6 +538,8 @@ mod tests {
         let mut p = Parcel::new();
         p.write(&list(required)).expect("required");
         p.write(&list(optional)).expect("optional");
+        p.write(&list(natives.0)).expect("native required");
+        p.write(&list(natives.1)).expect("native optional");
         p.write(&force_queryable).expect("forceQueryable");
         p.write(&strings(&queries.packages))
             .expect("query packages");
@@ -518,6 +554,7 @@ mod tests {
         fields_bytes_with(
             required,
             optional,
+            (&[], &[]),
             force_queryable,
             &Queries::default(),
             &[],
@@ -528,7 +565,14 @@ mod tests {
     fn decodes_protected_broadcasts() {
         let mut out = Vec::new();
         write_frame(&mut out, Kind::Package, &package_bytes()).expect("frame");
-        let fields = fields_bytes_with(&[], &[], false, &Queries::default(), &["a.P", "a.Q"]);
+        let fields = fields_bytes_with(
+            &[],
+            &[],
+            (&[], &[]),
+            false,
+            &Queries::default(),
+            &["a.P", "a.Q"],
+        );
         write_frame(&mut out, Kind::PackageFields, &fields).expect("frame");
         assert_eq!(
             decode(&out).expect("decode").protected_broadcasts,
@@ -567,7 +611,7 @@ mod tests {
         write_frame(
             &mut out,
             Kind::PackageFields,
-            &fields_bytes_with(&[], &[], false, &queries, &[]),
+            &fields_bytes_with(&[], &[], (&[], &[]), false, &queries, &[]),
         )
         .expect("frame");
         let got = decode(&out).expect("decode").queries;
@@ -585,6 +629,8 @@ mod tests {
         let mut p = Parcel::new();
         p.write(&empty).expect("required");
         p.write(&empty).expect("optional");
+        p.write(&empty).expect("native required");
+        p.write(&empty).expect("native optional");
         p.write(&false).expect("forceQueryable");
         p.write(&none).expect("query packages");
         p.write(&none).expect("query providers");
@@ -629,6 +675,67 @@ mod tests {
         assert_eq!(
             got,
             [lib("a.req", true), lib("b.opt", false), lib("c.opt", false)]
+        );
+    }
+
+    /// The `<uses-native-library>` pair follows the `<uses-library>` pair in the frame (PackageImpl.writeToParcel :3204-3205): the Java lists decode as before, and the frame is read whole.
+    #[test]
+    fn decodes_native_libraries_after_the_java_ones() {
+        let mut out = Vec::new();
+        write_frame(&mut out, Kind::Package, &package_bytes()).expect("frame");
+        write_frame(
+            &mut out,
+            Kind::PackageFields,
+            &fields_bytes_with(
+                &["a.req"],
+                &["b.opt"],
+                (&["n.req"], &["n.opt"]),
+                false,
+                &Queries::default(),
+                &[],
+            ),
+        )
+        .expect("frame");
+        let got = decode(&out).expect("decode");
+        let lib = |name: &str, required| UsesLibrary {
+            name: name.to_owned(),
+            required,
+        };
+        assert_eq!(got.libraries, [lib("a.req", true), lib("b.opt", false)]);
+        assert_eq!(
+            got.native_libraries,
+            [lib("n.req", true), lib("n.opt", false)]
+        );
+    }
+
+    /// A name declared both ways is required only, in each pair (ParsingPackageUtils.java:2783-2793: `removeUsesOptionalNativeLibrary` on a required one, a
+    /// repeat kept once); the required ones stay first in their order.
+    #[test]
+    fn a_library_declared_both_ways_is_required_only() {
+        let mut out = Vec::new();
+        write_frame(&mut out, Kind::Package, &package_bytes()).expect("frame");
+        write_frame(
+            &mut out,
+            Kind::PackageFields,
+            &fields_bytes_with(
+                &["j.both"],
+                &["j.both", "j.opt"],
+                (&["n.both", "n.req"], &["n.both", "n.opt", "n.opt"]),
+                false,
+                &Queries::default(),
+                &[],
+            ),
+        )
+        .expect("frame");
+        let got = decode(&out).expect("decode");
+        let lib = |name: &str, required| UsesLibrary {
+            name: name.to_owned(),
+            required,
+        };
+        assert_eq!(got.libraries, [lib("j.both", true), lib("j.opt", false)]);
+        assert_eq!(
+            got.native_libraries,
+            [lib("n.both", true), lib("n.req", true), lib("n.opt", false)]
         );
     }
 

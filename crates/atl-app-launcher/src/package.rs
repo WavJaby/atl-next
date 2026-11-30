@@ -242,7 +242,7 @@ impl Parsed {
         Ok(out)
     }
 
-    /// The package-fields frame (installer_output documents it): the two `<uses-library>` lists, isForceQueryable, the `<queries>` packages, providers and intents, then the `<protected-broadcast>`s.
+    /// The package-fields frame (installer_output documents it): the `<uses-library>` and `<uses-native-library>` lists (required, then optional each), isForceQueryable, the `<queries>` packages, providers and intents, then the `<protected-broadcast>`s.
     fn package_fields(&self, vm: &Vm, out: &mut Vec<u8>) -> Result<()> {
         let android_package = vm.find_class(c"com/android/server/pm/pkg/AndroidPackage")?;
         let parcel_class = vm.find_class(c"android/os/Parcel")?;
@@ -260,9 +260,14 @@ impl Parsed {
         )?;
         let write_bool = vm.method(parcel_class, c"writeBoolean", c"(Z)V", false)?;
         let mut lists = Vec::new();
-        for getter in [c"getUsesLibraries", c"getUsesOptionalLibraries"] {
+        for getter in [
+            c"getUsesLibraries",
+            c"getUsesOptionalLibraries",
+            c"getUsesNativeLibraries",
+            c"getUsesOptionalNativeLibraries",
+        ] {
             let get = vm.method(android_package, getter, c"()Ljava/util/List;", false)?;
-            lists.push(vm.call_object(self.pkg, get, &[], "AndroidPackage uses-library list")?);
+            lists.push(vm.call_object(self.pkg, get, &[], "AndroidPackage library list")?);
         }
         let force_queryable = vm.method(android_package, c"isForceQueryable", c"()Z", false)?;
         let force_queryable =

@@ -45,6 +45,8 @@ pub struct Full {
     pub filters: Vec<Filter>,
     /// (name, required) in output order
     pub uses_libraries: Vec<(String, bool)>,
+    /// (name, required) of the `uses-native-library` lines, in output order
+    pub uses_native_libraries: Vec<(String, bool)>,
     /// the `instrumentation` lines' text
     pub instrumentation: BTreeSet<String>,
 }
@@ -65,6 +67,15 @@ fn list(v: Option<&String>) -> Vec<String> {
     })
 }
 
+/// A `uses-library` / `uses-native-library` line's (name, required): `<name> required=<bool>` (installer_dump.rs).
+fn library_line(rest: &str) -> (String, bool) {
+    let (name, fields) = rest.split_once(' ').unwrap_or((rest, ""));
+    (
+        name.to_owned(),
+        kv(fields).get("required").is_some_and(|r| r == "true"),
+    )
+}
+
 fn hex(v: &str) -> Result<u32> {
     u32::from_str_radix(v.trim_start_matches("0x"), 16).with_context(|| format!("hex {v:?}"))
 }
@@ -76,11 +87,8 @@ impl Full {
             let (key, rest) = line.split_once(' ').unwrap_or((line, ""));
             match key {
                 "uses-permission" => f.uses_permissions.push(rest.to_owned()),
-                "uses-library" => {
-                    let (name, fields) = rest.split_once(' ').unwrap_or((rest, ""));
-                    let required = kv(fields).get("required").is_some_and(|r| r == "true");
-                    f.uses_libraries.push((name.to_owned(), required));
-                }
+                "uses-library" => f.uses_libraries.push(library_line(rest)),
+                "uses-native-library" => f.uses_native_libraries.push(library_line(rest)),
                 "instrumentation" => {
                     f.instrumentation.insert(rest.to_owned());
                 }
@@ -171,6 +179,8 @@ pub struct Oracle {
     pub permissions: BTreeSet<String>,
     /// (name, required), as the parse keeps them (`uses_libraries`)
     pub uses_libraries: Vec<(String, bool)>,
+    /// (name, required) of the `<uses-native-library>`s, the same rule (`uses_libraries`)
+    pub uses_native_libraries: Vec<(String, bool)>,
     /// `<class> target=<targetPackage>`
     pub instrumentation: BTreeSet<String>,
 }
@@ -257,7 +267,7 @@ fn xml_elements(tree: &str) -> Vec<Element> {
     out
 }
 
-/// AOSP's `<uses-library>` rule (ParsingPackageUtils.parseUsesLibrary, PackageImpl.addUsesLibrary): `required` defaults to true; a required name leaves the optional list; an optional name already required is ignored; no duplicates. (name, required), required first.
+/// AOSP's `<uses-library>` rule (ParsingPackageUtils.parseUsesLibrary, PackageImpl.addUsesLibrary), the same for `<uses-native-library>` (parseUsesNativeLibrary :2772-2797): `required` defaults to true; a required name leaves the optional list; an optional name already required is ignored; no duplicates. (name, required), required first.
 fn uses_libraries(declared: &[(String, bool)]) -> Vec<(String, bool)> {
     let mut required: Vec<String> = Vec::new();
     let mut optional: Vec<String> = Vec::new();
@@ -324,14 +334,13 @@ pub fn oracle(aapt2: &Path, apk: &Path, sdk: i32) -> Result<Oracle> {
         "aapt2 dump xmltree",
     )?;
     let mut declared = Vec::new();
+    let mut declared_native = Vec::new();
     for e in xml_elements(&tree) {
-        // AOSP parses `<uses-library>` and `<instrumentation>` only at these places (parseBaseApplication's child tags, parseBaseApkTags)
+        // AOSP parses the library elements and `<instrumentation>` only at these places (parseBaseApplication's child tags, parseBaseApkTags)
         if e.at(&["manifest", "application", "uses-library"]) {
-            let name = e.attrs.get("name").context("uses-library without a name")?;
-            declared.push((
-                name.clone(),
-                e.attrs.get("required").is_none_or(|r| r != "false"),
-            ));
+            declared.push(library_declaration(&e, "uses-library")?);
+        } else if e.at(&["manifest", "application", "uses-native-library"]) {
+            declared_native.push(library_declaration(&e, "uses-native-library")?);
         } else if e.at(&["manifest", "instrumentation"]) {
             let name = e
                 .attrs
@@ -376,7 +385,20 @@ pub fn oracle(aapt2: &Path, apk: &Path, sdk: i32) -> Result<Oracle> {
         }
     }
     o.uses_libraries = uses_libraries(&declared);
+    o.uses_native_libraries = uses_libraries(&declared_native);
     Ok(o)
+}
+
+/// A `<uses-library>` or `<uses-native-library>` element's (name, required): `required` defaults to true (ParsingPackageUtils.parseUsesLibrary, parseUsesNativeLibrary).
+fn library_declaration(e: &Element, tag: &str) -> Result<(String, bool)> {
+    let name = e
+        .attrs
+        .get("name")
+        .with_context(|| format!("{tag} without a name"))?;
+    Ok((
+        name.clone(),
+        e.attrs.get("required").is_none_or(|r| r != "false"),
+    ))
 }
 
 /// Every difference between the installer's parse and the oracle (empty: equal).
@@ -450,6 +472,12 @@ pub fn compare(full: &Full, o: &Oracle) -> Vec<String> {
             full.uses_libraries, o.uses_libraries
         ));
     }
+    if full.uses_native_libraries != o.uses_native_libraries {
+        bad.push(format!(
+            "uses-native-library {:?} != xmltree {:?}",
+            full.uses_native_libraries, o.uses_native_libraries
+        ));
+    }
     if full.instrumentation != o.instrumentation {
         bad.push(format!(
             "instrumentation {:?} != xmltree {:?}",
@@ -502,6 +530,31 @@ mod tests {
         assert_eq!(e[3].attrs["name"], "org.apache.http.legacy");
         assert_eq!(e[3].attrs["required"], "false");
         assert_eq!(e[4].attrs["name"], ".M");
+    }
+
+    /// The dump's `uses-native-library` lines are read apart from the Java ones, and a native mismatch is named as such (the same compare as the Java lists).
+    #[test]
+    fn native_libraries_are_read_and_compared_apart() {
+        let full = super::Full::read(
+            "uses-library a.j required=true\nuses-native-library a.n required=false\n",
+        )
+        .expect("read");
+        assert_eq!(full.uses_libraries, [("a.j".to_owned(), true)]);
+        assert_eq!(full.uses_native_libraries, [("a.n".to_owned(), false)]);
+        let o = super::Oracle {
+            uses_libraries: vec![("a.j".to_owned(), true)],
+            uses_native_libraries: vec![("a.n".to_owned(), true)],
+            ..Default::default()
+        };
+        let bad = super::compare(&full, &o);
+        assert!(
+            bad.iter().any(|b| b.starts_with("uses-native-library")),
+            "{bad:?}"
+        );
+        assert!(
+            !bad.iter().any(|b| b.starts_with("uses-library")),
+            "{bad:?}"
+        );
     }
 
     #[test]

@@ -45,6 +45,8 @@ pub struct PackageRecord {
     pub info: PackageInfo,
     pub intents: Vec<ComponentIntents>,
     pub libraries: Vec<UsesLibrary>,
+    /// `<uses-native-library>`s as the parse keeps them (required first): the install refuses a required one the registry lacks (install.rs); ApplicationInfo does not carry them yet
+    pub native_libraries: Vec<UsesLibrary>,
     /// manifest `forceQueryable` (AndroidPackage.isForceQueryable); honoured for system packages only (`Packages::visible`)
     pub force_queryable: bool,
     /// manifest `<queries>`: what this package may see of others (`Packages::visible`)
@@ -203,6 +205,11 @@ impl Packages {
                 .list
                 .iter()
                 .any(|p| p.protected_broadcasts.iter().any(|a| a == action))
+    }
+
+    /// The SystemConfig library `name` (its jar; for a native one its soname, SystemConfig.java:2140-2141), if the registry holds it.
+    pub fn library(&self, name: &str) -> Option<&Library> {
+        self.libraries.get(name)
     }
 
     /// These packages with `user` as user 0's package state (the services' start: [`PackageUserStates::load`]).
@@ -1017,6 +1024,7 @@ pub mod fixture {
             },
             intents: Vec::new(),
             libraries: Vec::new(),
+            native_libraries: Vec::new(),
             force_queryable: false,
             queries: Queries::default(),
             protected_broadcasts: Vec::new(),

@@ -19,6 +19,10 @@ use crate::packages::Library;
 pub const PARTITIONS: [&str; 6] = ["system", "vendor", "odm", "oem", "product", "system_ext"];
 /// The directories of each partition that hold permission files.
 pub const DIRS: [&str; 2] = ["etc/sysconfig", "etc/permissions"];
+/// The public native list of the vendor partition (readPublicNativeLibrariesList, SystemConfig.java:2114).
+pub const PUBLIC_NATIVE_VENDOR: &str = "vendor/etc/public.libraries.txt";
+/// The directories whose `public.libraries-*.txt` files register native libraries (SystemConfig.java:2115-2116); the platform's `public.libraries.txt` is not among them.
+pub const PUBLIC_NATIVE_DIRS: [&str; 3] = ["system/etc", "system_ext/etc", "product/etc"];
 /// The partitions whose permission files may declare allow-implicit-broadcast (ALLOW_IMPLICIT_BROADCASTS, SystemConfig.java:100): system and system_ext are ALLOW_ALL (:688, :774), product's mask has the bit (:751).
 /// Not vendor (:696), odm (:720) or oem (:738): their rows are ignored.
 pub const IMPLICIT_BROADCAST_PARTITIONS: [&str; 3] = ["system", "product", "system_ext"];
@@ -50,10 +54,30 @@ impl SystemConfig {
                     if path.extension().is_none_or(|x| x != "xml") || !path.is_file() {
                         continue;
                     }
-                    let text = std::fs::read_to_string(&path)
-                        .with_context(|| format!("reading {}", path.display()))?;
+                    let text = read_text(&path)?;
                     acc.file(&text, implicit)
                         .with_context(|| format!("permission file {}", path.display()))?;
+                }
+            }
+        }
+        // readPublicNativeLibrariesList runs after every XML file (SystemConfig.java:667): its entries replace a same-named library
+        let vendor = root.join(PUBLIC_NATIVE_VENDOR);
+        if vendor.is_file() {
+            acc.public_native(&read_text(&vendor)?);
+        }
+        for dir in PUBLIC_NATIVE_DIRS {
+            // a missing folder adds nothing (SystemConfig.java:2117-2120 logs it and goes on)
+            let Ok(entries) = std::fs::read_dir(root.join(dir)) else {
+                continue;
+            };
+            for e in entries {
+                let path = e?.path();
+                let public = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("public.libraries-") && n.ends_with(".txt"));
+                if public && path.is_file() {
+                    acc.public_native(&read_text(&path)?);
                 }
             }
         }
@@ -68,6 +92,11 @@ impl SystemConfig {
         }
         Ok(acc.finish())
     }
+}
+
+/// A permission or public list file's text. An unreadable one is an error: every file under these dirs is ATL's own placement.
+fn read_text(path: &Path) -> Result<String> {
+    std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
 }
 
 /// The available features: name -> version (FeatureInfo.version; 0 when the file gives none).
@@ -157,6 +186,7 @@ impl Accumulator {
                         Library {
                             file: file.to_owned(),
                             dependencies,
+                            native: false,
                         },
                     );
                 }
@@ -172,6 +202,25 @@ impl Accumulator {
             }
         }
         Ok(())
+    }
+
+    /// SystemConfig.readPublicLibrariesListFile (:2131-2150): one `<soname> [abi]` per line, `#` comments and empty lines skipped; the soname is the first token.
+    /// Its entry is native with no dependencies, and its filename is the soname (SharedLibraryEntry(soname, soname, [], true)).
+    fn public_native(&mut self, text: &str) {
+        for line in text.lines() {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let soname = line.trim().split(' ').next().unwrap_or_default();
+            self.libraries.insert(
+                soname.to_owned(),
+                Library {
+                    file: soname.to_owned(),
+                    dependencies: Vec::new(),
+                    native: true,
+                },
+            );
+        }
     }
 
     fn finish(mut self) -> SystemConfig {
@@ -312,6 +361,7 @@ mod tests {
             Some(&Library {
                 file: "/system/framework/org.apache.http.legacy.jar".into(),
                 dependencies: Vec::new(),
+                native: false,
             })
         );
         assert!(c.features.is_empty());
@@ -417,6 +467,80 @@ mod tests {
         assert_eq!(
             c.libraries.keys().collect::<Vec<_>>(),
             ["org.apache.http.legacy"]
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// SystemConfig.readPublicNativeLibrariesList (SystemConfig.java:2113-2150): `/vendor/etc/public.libraries.txt` and `public.libraries-*.txt` in system, system_ext and product register
+    /// native libraries by the first token of each line (comments and blank lines skipped); the platform's `public.libraries.txt` and other `*.txt` names do not.
+    #[test]
+    fn public_native_lists_register_native_libraries() {
+        let root =
+            std::env::temp_dir().join(format!("atl-system-config-native-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in ["vendor/etc", "system/etc", "system_ext/etc", "product/etc"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(
+            root.join("vendor/etc/public.libraries.txt"),
+            "libvendor.so\n# a comment\n\nlibvendor2.so arm64\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("system/etc/public.libraries-acme.txt"),
+            "libacme.so\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("system_ext/etc/public.libraries-ext.txt"),
+            "libext.so\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("product/etc/public.libraries-prod.txt"),
+            "libprod.so\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("system/etc/public.libraries.txt"),
+            "libplatform.so\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("system/etc/foo-acme.txt"), "libfoo.so\n").unwrap();
+        // a permission file's row of the same name: the public list is read after it and replaces it (SystemConfig.java:667)
+        std::fs::create_dir_all(root.join("system/etc/permissions")).unwrap();
+        std::fs::write(
+            root.join("system/etc/permissions/dual.xml"),
+            r#"<permissions><library name="libacme.so" file="/system/framework/acme.jar"/></permissions>"#,
+        )
+        .unwrap();
+        let c = SystemConfig::read(&root).unwrap();
+        assert_eq!(
+            c.libraries.keys().collect::<Vec<_>>(),
+            [
+                "libacme.so",
+                "libext.so",
+                "libprod.so",
+                "libvendor.so",
+                "libvendor2.so"
+            ]
+        );
+        // a native entry: its filename is the soname, no dependencies (SystemConfig.java:2140-2141)
+        assert_eq!(
+            c.libraries["libvendor2.so"],
+            Library {
+                file: "libvendor2.so".into(),
+                dependencies: Vec::new(),
+                native: true,
+            }
+        );
+        assert_eq!(
+            c.libraries["libacme.so"],
+            Library {
+                file: "libacme.so".into(),
+                dependencies: Vec::new(),
+                native: true,
+            }
         );
         std::fs::remove_dir_all(&root).unwrap();
     }

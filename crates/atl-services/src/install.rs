@@ -18,7 +18,7 @@ use atl_services_types::system_packages;
 
 use crate::activity::log;
 use crate::app_id::AppIds;
-use crate::installed::Installed as Decoded;
+use crate::installed::{Installed as Decoded, UsesLibrary, VERSION_CODES_R};
 use crate::package::same_signers;
 use crate::package_state::PackageUserStates;
 use crate::packages::{InstallFields, PackageRecord, PackageTable, Packages, Permissions};
@@ -190,7 +190,11 @@ impl Installer {
         // checked before the commit, so a refused session leaves the installed code as it was (InstallPackageHelper.java :2884-2920 refuses ahead of any file move)
         let version = long_version(&parsed.info);
         let (parsed, version, change) = match change_of(self.state.version_code(&name), version) {
-            Ok(change) => (parsed, version, change),
+            // a kept installed package (below) is not checked again: its libraries were checked when it was installed
+            Ok(change) => {
+                native_refusals(&parsed, &snapshot)?;
+                (parsed, version, change)
+            }
             Err(Downgrade { installed, .. }) if origin == Origin::Session => {
                 return Err(Failure {
                     code: DOWNGRADE,
@@ -287,6 +291,7 @@ impl Installer {
                 format!("Existing package {name} signatures do not match newer version; ignoring!"),
             ));
         }
+        native_refusals(&parsed, &self.table.snapshot())?;
         let names = renames(&parsed, session)?;
         Ok(Checked {
             parsed,
@@ -365,6 +370,9 @@ const DUPLICATE: &str = "INSTALL_FAILED_DUPLICATE_PACKAGE";
 const DOWNGRADE: &str = "INSTALL_FAILED_VERSION_DOWNGRADE";
 const PERMISSION_MODEL: &str = "INSTALL_FAILED_PERMISSION_MODEL_DOWNGRADE";
 const UPDATE_INCOMPATIBLE: &str = "INSTALL_FAILED_UPDATE_INCOMPATIBLE";
+const MISSING_SHARED_LIBRARY: &str = "INSTALL_FAILED_MISSING_SHARED_LIBRARY";
+/// libraryType of the native lists (SharedLibrariesImpl.java:949, :955), named by the refusal text
+const NATIVE_SHARED: &str = "native shared";
 
 /// An installer or control failure: the session fails, nothing of it is committed. Not a refusal: see [`refusal`].
 fn failure(code: &'static str, e: anyhow::Error) -> Failure {
@@ -385,6 +393,46 @@ fn refusal_text(code: &'static str, message: String) -> Failure {
 }
 
 /// The renames the commit takes: the parse's ApplicationInfo names each staged file (`staged_names`); a parse without one is a refusal.
+/// The refusals of a session's native `<uses-native-library>`s (SharedLibrariesImpl.java:945-958): enforced for targetSdk above R only (`@EnabledAfter(R)`), then [`collect_libraries`].
+fn native_refusals(parsed: &Parsed, registry: &Packages) -> Result<(), Failure> {
+    let target = parsed
+        .info
+        .application_info
+        .as_ref()
+        .map_or(0, |a| a.target_sdk_version);
+    if target <= VERSION_CODES_R {
+        return Ok(());
+    }
+    collect_libraries(
+        &parsed.name,
+        &parsed.installed.native_libraries,
+        NATIVE_SHARED,
+        registry,
+    )
+}
+
+/// collectSharedLibraryInfos for one `<uses-*-library>` list of `pkg` (SharedLibrariesImpl.java:995-1044): a required name the registry lacks fails the install with AOSP's text,
+/// `library_type` naming the kind; an optional one is ignored (:1040-1042 logs it only).
+fn collect_libraries(
+    pkg: &str,
+    libraries: &[UsesLibrary],
+    library_type: &str,
+    registry: &Packages,
+) -> Result<(), Failure> {
+    for lib in libraries.iter().filter(|l| l.required) {
+        if registry.library(&lib.name).is_none() {
+            return Err(refusal_text(
+                MISSING_SHARED_LIBRARY,
+                format!(
+                    "Package {pkg} requires unavailable {library_type} library {}; failing!",
+                    lib.name
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn renames(parsed: &Parsed, session: u32) -> Result<Vec<StagedName>, Failure> {
     parsed
         .info
@@ -619,6 +667,7 @@ impl Parsed {
             info,
             intents: installed.intents,
             libraries: crate::installed::with_implicit_libraries(installed.libraries, target_sdk),
+            native_libraries: installed.native_libraries,
             force_queryable: installed.force_queryable,
             queries: installed.queries,
             // ScanPackageUtils.java:936-939: a non-system package cannot mark any broadcast as protected
@@ -675,6 +724,7 @@ mod tests {
     use super::*;
     use crate::packages::Packages;
     use atl_broker::control::{Request, Response};
+    use atl_services_types::packages::Library;
     use std::collections::BTreeMap;
 
     /// The count of the downgrade refusal (change_of's diag line).
@@ -725,17 +775,27 @@ mod tests {
         cert: Option<&[u8]>,
         classes: &[&str],
     ) {
+        let info = package_info(package, version, dir, target_sdk, cert, classes);
+        write_frames(path, &info, (&[], &[]));
+    }
+
+    /// The PackageInfo of an installer output: `package` at `version`, its base at `dir`/base.apk, targetSdk `target_sdk`, one signing certificate (`cert`), the activities `classes`.
+    fn package_info(
+        package: &str,
+        version: i32,
+        dir: &str,
+        target_sdk: i32,
+        cert: Option<&[u8]>,
+        classes: &[&str],
+    ) -> PackageInfo {
         use atl_parcelables::codecs::android::content::pm::PackageInfo::{
             Signature, SigningDetails,
         };
-        use atl_parcelables::parts::Part;
-        use atl_services_types::installer_output::{Kind, write_frame};
-        use binder::binder_impl::Parcel;
         let mut app = ApplicationInfo::default();
         app.item.package_name = Some(package.into());
         app.target_sdk_version = target_sdk;
         app.source_dir = Some(format!("{dir}/base.apk"));
-        let info = PackageInfo {
+        PackageInfo {
             package_name: Some(package.into()),
             version_code: version,
             application_info: Some(app),
@@ -754,13 +814,23 @@ mod tests {
                 past_signing_certificates: None,
             }),
             ..Default::default()
-        };
+        }
+    }
+
+    /// The installer's output for `info`: its PackageInfo frame, then the package-fields frame with the `<uses-library>` pairs empty, the `<uses-native-library>` pair `natives` (required, optional).
+    fn write_frames(path: &Path, info: &PackageInfo, natives: (&[&str], &[&str])) {
+        use atl_parcelables::parts::Part;
+        use atl_services_types::installer_output::{Kind, write_frame};
+        use binder::binder_impl::Parcel;
         let mut p = Parcel::new();
         info.write(&mut p.borrowed()).expect("encode");
+        let list = |v: &[&str]| Some(v.iter().map(|s| Some((*s).to_owned())).collect::<Vec<_>>());
         let mut fields = Parcel::new();
         let none: Option<Vec<Option<String>>> = Some(vec![]);
         fields.write(&none).expect("required");
         fields.write(&none).expect("optional");
+        fields.write(&list(natives.0)).expect("native required");
+        fields.write(&list(natives.1)).expect("native optional");
         fields.write(&false).expect("forceQueryable");
         fields.write(&none).expect("query packages");
         fields.write(&none).expect("query providers");
@@ -1019,6 +1089,17 @@ mod tests {
         freezes: usize,
     }
 
+    /// One test session's package: `package` at `version`, targetSdk `target`, signed by `cert`; its `<uses-native-library>` lists (`natives`: required, optional); the public
+    /// native libraries the registry holds (`registry`).
+    struct Spec<'a> {
+        package: &'a str,
+        version: i32,
+        target: i32,
+        cert: Option<&'a [u8]>,
+        natives: (&'a [&'a str], &'a [&'a str]),
+        registry: &'a [&'a str],
+    }
+
     /// One Session install (session 0) of `package` at `version` (targetSdk `target`, signed by `cert`) over `recorded` (the installed record and its recorded version). The pool
     /// holds the installed uid, as boot leaves it. The fake atld stages, commits and abandons; any other request is an error.
     fn session_over(
@@ -1029,27 +1110,62 @@ mod tests {
         target: i32,
         cert: Option<&[u8]>,
     ) -> Outcome {
+        let spec = Spec {
+            package,
+            version,
+            target,
+            cert,
+            natives: (&[], &[]),
+            registry: &[],
+        };
+        session_with(tag, recorded, &spec)
+    }
+
+    /// [`session_over`] for `spec`: the installer's output carries `spec`'s native lists, the registry holds `spec`'s libraries.
+    fn session_with(tag: &str, recorded: Option<(PackageRecord, i64)>, spec: &Spec) -> Outcome {
         let tmp = std::env::temp_dir().join(format!("atl-install-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).expect("tmp");
         let f0 = tmp.join("0.frames");
-        frames_file_with(
+        write_frames(
             &f0,
-            package,
-            version,
-            &format!("{DATA_APP}/vmdl0.tmp"),
-            target,
-            cert,
-            &[],
+            &package_info(
+                spec.package,
+                spec.version,
+                &format!("{DATA_APP}/vmdl0.tmp"),
+                spec.target,
+                spec.cert,
+                &[],
+            ),
+            spec.natives,
         );
         let f0 = f0.to_string_lossy().into_owned();
         let state = Arc::new(PackageUserStates::default());
         let mut ids = AppIds::new();
+        let libraries: BTreeMap<String, Library> = spec
+            .registry
+            .iter()
+            .map(|n| {
+                (
+                    (*n).to_owned(),
+                    Library {
+                        file: (*n).to_owned(),
+                        dependencies: Vec::new(),
+                        native: true,
+                    },
+                )
+            })
+            .collect();
         let table = match recorded {
             Some((record, from)) => {
                 ids.register(record.uid);
-                table_with(&state, record, from)
+                state.set_version_code(record.name(), from);
+                Arc::new(PackageTable::new(
+                    Packages::new(vec![record], libraries).with_user_state_arc(Arc::clone(&state)),
+                ))
             }
-            None => empty_table(&state),
+            None => Arc::new(PackageTable::new(
+                Packages::new(vec![], libraries).with_user_state_arc(Arc::clone(&state)),
+            )),
         };
         let (control, server) = recording_atld(move |r| match r {
             Request::Install { session: 0 } => Response::Staged { frames: f0.clone() },
@@ -1108,6 +1224,105 @@ mod tests {
         drop(control);
         assert_eq!(server.join().expect("server"), ["Install", "Abandon"]);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// AOSP's refusal text for a required native library the registry lacks (SharedLibrariesImpl.java:1028-1030, libraryType "native shared").
+    const MISSING_NATIVE_TEXT: &str = "Package com.example.app requires unavailable native shared library libmissing.so; failing!";
+
+    /// Above R (targetSdk 31) a required `<uses-native-library>` the registry lacks is refused by AOSP's text, the session dropped, nothing committed (SharedLibrariesImpl.java:102-104).
+    #[test]
+    fn a_missing_required_native_library_is_refused_above_r() {
+        let spec = Spec {
+            package: "com.example.app",
+            version: 1,
+            target: 31,
+            cert: None,
+            natives: (&["libmissing.so"], &[]),
+            registry: &[],
+        };
+        let out = session_with("native-31", None, &spec);
+        assert_eq!(
+            out.result,
+            Err(Failure {
+                code: "INSTALL_FAILED_MISSING_SHARED_LIBRARY",
+                message: MISSING_NATIVE_TEXT.into(),
+            })
+        );
+        assert_eq!(out.requests, ["Install", "Abandon"]);
+        assert_eq!(out.freezes, 0);
+    }
+
+    /// The same declaration at targetSdk 30 installs: the native lists are enforced above R only (`@EnabledAfter(R)`, Build.java:1241).
+    #[test]
+    fn a_missing_required_native_library_installs_at_30() {
+        let spec = Spec {
+            package: "com.example.app",
+            version: 1,
+            target: 30,
+            cert: None,
+            natives: (&["libmissing.so"], &[]),
+            registry: &[],
+        };
+        let out = session_with("native-30", None, &spec);
+        assert!(matches!(out.result, Ok(_)), "{:?}", out.result.err());
+        assert_eq!(out.requests, ["Install", "Commit"]);
+    }
+
+    /// An optional `<uses-native-library>` the registry lacks is ignored (SharedLibrariesImpl.java:1040-1042: a debug line only).
+    #[test]
+    fn an_absent_optional_native_library_installs_above_r() {
+        let spec = Spec {
+            package: "com.example.app",
+            version: 1,
+            target: 31,
+            cert: None,
+            natives: (&[], &["libmissing.so"]),
+            registry: &[],
+        };
+        let out = session_with("native-opt", None, &spec);
+        assert!(matches!(out.result, Ok(_)), "{:?}", out.result.err());
+        assert_eq!(out.requests, ["Install", "Commit"]);
+    }
+
+    /// A required `<uses-native-library>` the registry lists (a public native library) installs above R.
+    #[test]
+    fn a_listed_required_native_library_installs_above_r() {
+        let spec = Spec {
+            package: "com.example.app",
+            version: 1,
+            target: 31,
+            cert: None,
+            natives: (&["libpublic.so"], &[]),
+            registry: &["libpublic.so"],
+        };
+        let out = session_with("native-listed", None, &spec);
+        assert!(matches!(out.result, Ok(_)), "{:?}", out.result.err());
+        assert_eq!(out.requests, ["Install", "Commit"]);
+    }
+
+    /// An update is checked as a fresh install is: a required absent native library of the new version is refused, the installed package and its uid stay (no Commit).
+    #[test]
+    fn a_missing_required_native_library_is_refused_on_update() {
+        let cert = Some(&b"cert-a"[..]);
+        let record = installed_record("native-upd", "com.example.app", 1, 31, cert, 0);
+        let spec = Spec {
+            package: "com.example.app",
+            version: 2,
+            target: 31,
+            cert,
+            natives: (&["libmissing.so"], &[]),
+            registry: &[],
+        };
+        let out = session_with("native-upd", Some((record, 1)), &spec);
+        assert_eq!(
+            out.result,
+            Err(Failure {
+                code: "INSTALL_FAILED_MISSING_SHARED_LIBRARY",
+                message: MISSING_NATIVE_TEXT.into(),
+            })
+        );
+        assert_eq!(out.requests, ["Install", "Abandon"]);
+        assert_eq!(out.freezes, 0);
     }
 
     /// An installed system package is not updated by a running install (D9): refused by name, the session dropped, nothing committed, no freeze.
