@@ -1001,8 +1001,8 @@ impl Gate<'_> {
         let bad = compare(&full, &o);
         if bad.is_empty() {
             println!(
-                "{name}: PASS uses-library {:?} instrumentation {:?} (xmltree, parseUsesLibrary's merge)",
-                full.uses_libraries, full.instrumentation
+                "{name}: PASS uses-library {:?} uses-native-library {:?} instrumentation {:?} (xmltree, parseUsesLibrary's and parseUsesNativeLibrary's merge)",
+                full.uses_libraries, full.uses_native_libraries, full.instrumentation
             );
         } else {
             self.fail(name, bad.join("; "));
