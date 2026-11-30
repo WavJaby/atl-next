@@ -45,7 +45,7 @@ pub struct PackageRecord {
     pub info: PackageInfo,
     pub intents: Vec<ComponentIntents>,
     pub libraries: Vec<UsesLibrary>,
-    /// `<uses-native-library>`s as the parse keeps them (required first): the install refuses a required one the registry lacks (install.rs); ApplicationInfo does not carry them yet
+    /// `<uses-native-library>`s as the parse keeps them (required first): the install refuses a required one the registry lacks (install.rs); used_libraries lists them above targetSdk 30
     pub native_libraries: Vec<UsesLibrary>,
     /// manifest `forceQueryable` (AndroidPackage.isForceQueryable); honoured for system packages only (`Packages::visible`)
     pub force_queryable: bool,
@@ -372,9 +372,14 @@ impl Packages {
             .flat_map(|p| p.instrumentation().map(move |i| (p, i)))
     }
 
-    /// The installed libraries `p` uses (its `<uses-library>`s, required first, as the parse keeps them), dependencies below each.
+    /// The installed libraries `p` uses: its `<uses-library>`s, then its `<uses-native-library>`s above targetSdk 30 (atl_services_types `used_libraries`), dependencies below each.
     pub fn used_libraries(&self, p: &PackageRecord) -> Vec<LibraryNode> {
-        used_libraries(&self.libraries, p.libraries.iter().map(|l| l.name.as_str()))
+        used_libraries(
+            &self.libraries,
+            p.libraries.iter().map(|l| l.name.as_str()),
+            p.native_libraries.iter().map(|l| l.name.as_str()),
+            p.app().target_sdk_version,
+        )
     }
 
     /// What `caller` may see of `package` (ComputerEngine shouldFilterApplication, AppsFilterBase.shouldFilterApplicationInternal in AOSP's order): a caller below the first application uid, an app its own package, a target below it (AppsFilterBase:420-427), a force-queryable system package (AppsFilterImpl.addPackageInternal:602-610; config_forceSystemPackagesQueryable and the device list are AOSP's defaults: false, empty), and any package of the caller's app id that `grants` it (a shared uid pools its members' rules, :433-451).

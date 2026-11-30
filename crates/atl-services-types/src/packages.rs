@@ -83,22 +83,31 @@ impl Library {
     }
 }
 
-/// A library a package uses and the ones it depends on ([`used_libraries`]).
+/// A library a package uses and the ones it depends on ([`used_libraries`]). `native`: the registry entry's isNative (SharedLibraryInfo.isNative); `file` is then the soname.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LibraryNode {
     pub name: String,
     pub file: String,
+    pub native: bool,
     pub dependencies: Vec<LibraryNode>,
 }
 
-/// The libraries named by `uses` (a package's `<uses-library>`s in the parse's order) that are installed, each with the libraries it depends on below it: the shape of ApplicationInfo.sharedLibraryInfos
-/// (ComputerEngine / SharedLibraryUtils.findSharedLibraries), which LoadedApk turns into one class loader per library, dependencies as its delegates. A name with no installed library adds nothing; a
-/// dependency cycle is cut where it closes.
+/// Build.VERSION_CODES.R. ENFORCE_NATIVE_SHARED_LIBRARY_DEPENDENCIES is @EnabledAfter(R): native libraries count above targetSdk 30 only (SharedLibrariesImpl.java:102-104, :945-946; Build.java:1241).
+const VERSION_CODES_R: i32 = 30;
+
+/// The installed libraries a package uses, each with the libraries it depends on below it: the shape of ApplicationInfo.sharedLibraryInfos (SharedLibraryUtils.findSharedLibraries), which LoadedApk
+/// turns into one class loader per library, dependencies as its delegates. `uses` are the `<uses-library>` names in the parse's order; `natives` the `<uses-native-library>` names (required first),
+/// collected only above targetSdk R and after the Java ones (SharedLibrariesImpl.java:928-958). A name with no installed library adds nothing; a dependency cycle is cut where it closes.
 pub fn used_libraries<'a>(
     libraries: &BTreeMap<String, Library>,
     uses: impl IntoIterator<Item = &'a str>,
+    natives: impl IntoIterator<Item = &'a str>,
+    target_sdk: i32,
 ) -> Vec<LibraryNode> {
-    let names: Vec<&str> = uses.into_iter().collect();
+    let mut names: Vec<&str> = uses.into_iter().collect();
+    if target_sdk > VERSION_CODES_R {
+        names.extend(natives);
+    }
     nodes(libraries, &names, &mut Vec::new())
 }
 
@@ -120,6 +129,7 @@ fn nodes<'a>(
         out.push(LibraryNode {
             name: name.to_owned(),
             file: lib.file.clone(),
+            native: lib.native,
             dependencies: nodes(libraries, &deps, path),
         });
         path.pop();
@@ -149,11 +159,12 @@ mod tests {
         let node = |name: &str, file: &str, dependencies: Vec<LibraryNode>| LibraryNode {
             name: name.into(),
             file: file.into(),
+            native: false,
             dependencies,
         };
         // list order; "absent" names no installed library and adds nothing
         assert_eq!(
-            used_libraries(&libraries, ["runner", "absent", "base", "a"]),
+            used_libraries(&libraries, ["runner", "absent", "base", "a"], [], 34),
             vec![
                 node(
                     "runner",
@@ -166,6 +177,56 @@ mod tests {
                 node("base", "/f/base.jar", vec![]),
                 node("a", "/f/a.jar", vec![node("b", "/f/b.jar", vec![])]),
             ]
+        );
+    }
+
+    /// SharedLibrariesImpl.java:928-958: native names follow the Java ones; a native name counts above targetSdk 30 only (:945-946, @EnabledAfter(R)).
+    #[test]
+    fn native_libraries_follow_the_java_ones_above_r() {
+        let libraries = BTreeMap::from([
+            (
+                "runner".to_owned(),
+                Library {
+                    file: "/f/runner.jar".into(),
+                    dependencies: Vec::new(),
+                    native: false,
+                },
+            ),
+            (
+                "libatlext.atltest.so".to_owned(),
+                Library {
+                    file: "libatlext.atltest.so".into(),
+                    dependencies: Vec::new(),
+                    native: true,
+                },
+            ),
+        ]);
+        let java = LibraryNode {
+            name: "runner".into(),
+            file: "/f/runner.jar".into(),
+            native: false,
+            dependencies: Vec::new(),
+        };
+        let native = LibraryNode {
+            name: "libatlext.atltest.so".into(),
+            file: "libatlext.atltest.so".into(),
+            native: true,
+            dependencies: Vec::new(),
+        };
+        // "libatlabsent.atltest.so" names no installed library and adds nothing
+        assert_eq!(
+            used_libraries(
+                &libraries,
+                ["runner"],
+                ["libatlext.atltest.so", "libatlabsent.atltest.so"],
+                36
+            ),
+            vec![java.clone(), native]
+        );
+        // targetSdk 30 is not above R: no native library is collected
+        assert_eq!(
+            used_libraries(&libraries, ["runner"], ["libatlext.atltest.so"], 30),
+            vec![java]
         );
     }
 

@@ -76,10 +76,10 @@ pub(crate) const MATCH_DEFAULT_ONLY: i64 = 0x0001_0000;
 /// Intent.CATEGORY_DEFAULT.
 const CATEGORY_DEFAULT: &str = "android.intent.category.DEFAULT";
 
-/// The ApplicationInfo of `p` for `flags` (PackageInfoUtils.generateApplicationInfo over the stored one): meta-data only with GET_META_DATA, and the shared libraries its `<uses-library>`s name:
-/// `sharedLibraryFiles` (their jars; what ComputerEngine fills for GET_SHARED_LIBRARY_FILES, which STOCK_PM_FLAGS always sets) and `sharedLibraryInfos`, from which LoadedApk builds the libraries' class
-/// loaders. A `<uses-library>` that names no installed library adds nothing. Not applied: the scan-time PackageBackwardCompatibility.modifySharedLibraries (implicit org.apache.http.legacy /
-/// android.test.base for old targetSdk levels).
+/// The ApplicationInfo of `p` for `flags` (PackageInfoUtils.generateApplicationInfo over the stored one): meta-data only with GET_META_DATA, and the shared libraries its `<uses-library>`s and (above targetSdk 30) `<uses-native-library>`s name.
+/// `sharedLibraryFiles` (what ComputerEngine fills for GET_SHARED_LIBRARY_FILES, which STOCK_PM_FLAGS always sets): the jars, and a native library's soname (SharedLibrariesImpl.java:508-510 takes every builtin path; LoadedApk.java:594-598 skips the non-.apk ones).
+/// `sharedLibraryInfos`: LoadedApk builds the class loaders from it and passes the native names to libnativeloader (LoadedApk.java:1034-1039). A library that names no installed library adds nothing. Not applied: the scan-time
+/// PackageBackwardCompatibility.modifySharedLibraries (implicit org.apache.http.legacy / android.test.base for old targetSdk levels).
 pub fn application_info(p: &PackageRecord, packages: &Packages, flags: i64) -> ApplicationInfo {
     let mut a = p.app().clone();
     // PackageInfoUtils.updateApplicationInfo: FLAG_INSTALLED from the user state; every record is installed for the one user
@@ -95,8 +95,8 @@ pub fn application_info(p: &PackageRecord, packages: &Packages, flags: i64) -> A
     a
 }
 
-/// The SharedLibraryInfo of a builtin library (SystemConfig `<library>`, as PackageManagerService registers it: a path, no package, VERSION_UNDEFINED, TYPE_BUILTIN), its dependencies below it.
-/// The declaring package (the platform) is not modelled.
+/// The SharedLibraryInfo of a builtin library (SystemConfig `<library>` or a public native list entry, as PackageManagerService registers it: a path, no package, VERSION_UNDEFINED, TYPE_BUILTIN, isNative).
+/// A native one's path is its soname (SharedLibrariesImpl.java:757-761). Its dependencies below it. The declaring package (the platform) is not modelled.
 fn library_info(l: &LibraryNode) -> SharedLibraryInfo {
     SharedLibraryInfo {
         path: Some(l.file.clone()),
@@ -109,6 +109,7 @@ fn library_info(l: &LibraryNode) -> SharedLibraryInfo {
                 .map(|d| Some(library_info(d)))
                 .collect()
         }),
+        is_native: l.native,
         ..Default::default()
     }
 }
@@ -1573,11 +1574,12 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+    use crate::installed::UsesLibrary;
     use crate::package_state::COMPONENT_ENABLED_STATE_ENABLED;
     use crate::packages::MATCH_DISABLED_COMPONENTS;
     use crate::packages::fixture::*;
     use atl_parcelables::android::os::Bundle;
-    use atl_services_types::packages::PermissionDecl;
+    use atl_services_types::packages::{Library, PermissionDecl};
 
     /// One package: `<application>` meta-data `app.key`, activity `a.Native` with NativeActivity's `android.app.lib_name`, activity `a.Bare` with none, disabled activity `a.Off`.
     fn packages() -> Packages {
@@ -1597,6 +1599,52 @@ mod tests {
         off.component.enabled = false;
         r.info.activities = Some(vec![Some(native), Some(activity("a", "a.Bare")), Some(off)]);
         Packages::new(vec![r], BTreeMap::new())
+    }
+
+    /// SharedLibrariesImpl.java:757-761: a public native library is a builtin info, path = its soname, isNative. :508-510 adds every builtin path to sharedLibraryFiles.
+    /// Its `<uses-native-library>` counts above targetSdk 30 only (:945-946).
+    #[test]
+    fn native_libraries_are_builtin_infos_above_r() {
+        let mut above = record("a");
+        above.native_libraries = vec![UsesLibrary {
+            name: "libatlext.atltest.so".into(),
+            required: false,
+        }];
+        let libraries = BTreeMap::from([(
+            "libatlext.atltest.so".to_owned(),
+            Library {
+                file: "libatlext.atltest.so".into(),
+                dependencies: Vec::new(),
+                native: true,
+            },
+        )]);
+        let packages = Packages::new(vec![above.clone()], libraries.clone());
+        let p = packages.by_name("a").expect("a");
+        let app = application_info(p, &packages, 0);
+        assert_eq!(
+            app.shared_library_files,
+            Some(vec![Some("libatlext.atltest.so".to_owned())])
+        );
+        let infos = app.shared_library_infos.expect("infos");
+        assert_eq!(infos.len(), 1);
+        let info = infos[0].as_ref().expect("info");
+        assert_eq!(info.name.as_deref(), Some("libatlext.atltest.so"));
+        assert_eq!(info.path.as_deref(), Some("libatlext.atltest.so"));
+        assert!(info.is_native);
+        // SharedLibraryInfo.TYPE_BUILTIN (SharedLibraryInfo.java:60), VERSION_UNDEFINED
+        assert_eq!(info.kind, 0);
+        assert_eq!(info.version, -1);
+        // targetSdk 30 is not above R
+        let mut old = above;
+        old.info
+            .application_info
+            .as_mut()
+            .expect("app")
+            .target_sdk_version = 30;
+        let packages = Packages::new(vec![old], libraries);
+        let app = application_info(packages.by_name("a").expect("a"), &packages, 0);
+        assert_eq!(app.shared_library_files, None);
+        assert_eq!(app.shared_library_infos, None);
     }
 
     /// PackageInfoUtils.generateActivityInfo:590-595: GET_META_DATA keeps the `<activity>`'s meta-data, without it null; the ApplicationInfo inside follows the same flags (:381). A disabled activity
