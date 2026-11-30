@@ -1317,6 +1317,7 @@ public class Main extends Activity {
                 + " deadline_less_period=" + (shown.getPresentationDeadlineNanos() - Math.round(1e9 / shown.getRefreshRate())));
         Log.i("AtlTest", "timezone: id=" + java.util.TimeZone.getDefault().getID() + " raw=" + java.util.TimeZone.getDefault().getRawOffset());
         Log.i("AtlTest", "build-display: " + android.os.Build.DISPLAY);
+        Log.i("AtlTest", "native-libs: " + nativeLibs());
         Log.i("AtlTest", "signatures: " + signatures());
         Log.i("AtlTest", "priority: " + priority());
         Log.i("AtlTest", "webview-package: " + webViewPackage());
@@ -2694,6 +2695,31 @@ public class Main extends Activity {
             return new String(out.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
         } catch (java.io.IOException e) {
             return "threw " + e;
+        }
+    }
+
+    /**
+     * ApplicationInfo.sharedLibraryInfos' native rows (app.rs NATIVE_LIBS): `<name> native=<isNative> type=<getType()>` each, `; `-joined; `none` without one.
+     * The field and SharedLibraryInfo's accessors are @hide: read by reflection, as the identity line reads primaryCpuAbi.
+     */
+    private String nativeLibs() {
+        try {
+            android.content.pm.ApplicationInfo ai = getApplicationInfo();
+            Object infos = ai.getClass().getField("sharedLibraryInfos").get(ai);
+            StringBuilder out = new StringBuilder();
+            if (infos != null) {
+                for (Object info : (java.util.List<?>) infos) {
+                    boolean nat = (Boolean) info.getClass().getMethod("isNative").invoke(info);
+                    if (!nat) continue;
+                    if (out.length() > 0) out.append("; ");
+                    out.append(info.getClass().getMethod("getName").invoke(info))
+                            .append(" native=").append(nat)
+                            .append(" type=").append(info.getClass().getMethod("getType").invoke(info));
+                }
+            }
+            return out.length() == 0 ? "none" : out.toString();
+        } catch (ReflectiveOperationException e) {
+            return "threw-" + e.getClass().getSimpleName();
         }
     }
 

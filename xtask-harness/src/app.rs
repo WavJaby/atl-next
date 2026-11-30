@@ -110,6 +110,9 @@ pub struct Args {
     /// A GL driver break (repeat; atl-egl-driver build.rs `BREAKS`, e.g. `no_config_filter`, which must fail the config row): the run places a driver built with feature `break-<name>`.
     #[arg(long = "egl-break", value_name = "NAME")]
     egl_break: Vec<String>,
+    /// The public-list break (LN6a-2): the run places no test-only `/system/etc/public.libraries-atltest.txt`, so `libatlext.atltest.so` is no native library of the registry and ApplicationInfo lists no native row; the native-libs line must go red.
+    #[arg(long)]
+    drop_ext_list: bool,
     /// Set by `remote test app` ([`remote`]): the run goes to this target, headless.
     #[arg(skip)]
     remote: Option<RemoteTest>,
@@ -143,7 +146,7 @@ const REMOTE_SKIPPED: [(&str, &str); 4] = [
         "WebKitSettings needs a GDK display: no compositor on a headless run",
     ),
     (
-        "fonts, cacerts, soundpool, mediaplayer, media.player, services, async and result rows, signatures, pendingintent, processes, settings, webview-package, features, priority, counters, prop rows",
+        "fonts, cacerts, soundpool, mediaplayer, media.player, services, async and result rows, signatures, pendingintent, processes, settings, webview-package, features, native-libs, priority, counters, prop rows",
         "outside the headless subset (start, onCreate/onResume, no fault, guest JNI rows); the local gate judges them",
     ),
 ];
@@ -161,6 +164,7 @@ pub fn remote(root: &Path, a: &crate::remote::TestArgs) -> Result<ExitCode> {
         fixture_api: jni_fixture::EMULATED_TLS_API,
         fixture_arch: a.fixture_arch.clone(),
         drop_nb_lib: None,
+        drop_ext_list: false,
         soundpool_break: false,
         mediaplayer_break: false,
         omit_service: Vec::new(),
@@ -500,6 +504,12 @@ const PENDING_INTENT: (&str, &str) = (
     "AtlTest: pendingintent: ",
     "package=com.example.atltest self=true immutable=true broadcast=true mutable=true",
 );
+/// Main.onCreate's native rows of ApplicationInfo.sharedLibraryInfos (LN6a-2, Main.nativeLibs): `<name> native=<isNative> type=<getType()>` each, `; `-joined, `none` without one.
+const NATIVE_LIBS: &str = "AtlTest: native-libs: ";
+/// The run's test-only public native list (LN6a-2): SystemConfig reads `system/etc/public.libraries-*.txt` (system_config.rs PUBLIC_NATIVE_DIRS; SystemConfig.java:2115-2116), so its soname is public in this run's registry.
+const EXT_LIST_FILE: &str = "public.libraries-atltest.txt";
+/// The list's one soname. The fixture also declares `libatlabsent.atltest.so` (optional), which no list gives: SharedLibrariesImpl.java:1040-1042 skips an absent optional native library.
+const EXT_LIST_TEXT: &str = "libatlext.atltest.so\n";
 /// Main.features' line (platform-fidelity row 4): `landscape=<b> touchscreen=<b> aep=<b> gl-aep=<b> listed=<b> gles=<hex> config=<hex>` ([`features_why`]).
 const FEATURES: &str = "AtlTest: features: ";
 /// Main.priority's line: `start=<n> background=<r>/<nice> restore=<r>/<nice> foreground=<r>/<nice>`, r = `ok` or the throwable's simple name ([`priority_why`]).
@@ -900,6 +910,8 @@ struct Line {
 /// default, disabled: false from the storage, which the same call with default true would not show without it; accessor=app: the boot classpath holds the framework's own copy under another name (jarjar-rules.txt).
 /// timezone: Main.onCreate's TimeZone.getDefault(), from persist.sys.timezone (RuntimeInit.java:252 reads it; atld sets it to the host zone). None = the run host's zone ([`HostFacts::zone_want`]: the target's on a remote run, never the build host's).
 /// build-display: Main.onCreate's Build.DISPLAY (`ro.build.display.id`). Pass: the pinned BUILD_ID + ` dev-keys`, AOSP's user-build rule `<BuildId> <BuildKeys>` (gen_build_prop.py:193-195) with ATL's testkey tag (keys.rs, not AOSP's testKey).
+/// native-libs: Main.onCreate's nativeLibs() of ApplicationInfo.sharedLibraryInfos (LN6a-2): exactly `libatlext.atltest.so`, native, TYPE_BUILTIN (0): the registry's public-list row, path = soname (SharedLibrariesImpl.java:757, :761).
+/// A declared native library the list does not give (`libatlabsent.atltest.so`) is absent: no row, and the install did not fail (optional).
 /// display: Main.onCreate's Display.getAppVsyncOffsetNanos and getPresentationDeadlineNanos less the period of getRefreshRate: SurfaceFlinger.cpp getDynamicDisplayInfoInternal's appVsyncOffset
 /// and `period - sfVsyncOffset + 1 ms`, with both offsets 0 (the compositor sends app vsync and latches at the tick itself), so 0 and 1 000 000 at any refresh rate.
 /// alarm: Main.alarms: both AlarmManager delivery kinds fire once: the RTC_WAKEUP PendingIntent broadcast reaches the registered receiver, and the ELAPSED_REALTIME OnAlarmListener's onAlarm runs (alarm.rs, pending_intent.rs).
@@ -908,7 +920,7 @@ struct Line {
 /// stopService's onDestroy; STOPSELF's stopSelf(1) then onDestroy. The STICKY restart and the NOT_STICKY process are judged by [`StickyCase`], from their own processes' logs.
 /// fgsnotype: Main.foregroundStarts' AtlFgsNoType (targetSdk 36, no foregroundServiceType, main process): startForeground without a type throws `Starting FGS without a type` (AS :2883-2886); the line carries the message's start.
 /// The `fgs` and `fgstimeout` rows are [`ForegroundCase`]'s, from their own processes' logs.
-const LOG_LINES: [Line; 39] = [
+const LOG_LINES: [Line; 40] = [
     START_APP_CONTEXT,
     START_STALE_RESULT_TO,
     Line {
@@ -1011,6 +1023,12 @@ const LOG_LINES: [Line; 39] = [
         row: "build-display",
         prefix: "AtlTest: build-display: ",
         want: Want::Exact("BP2A.250605.031.A2 dev-keys"),
+        timing: Timing::Create,
+    },
+    Line {
+        row: "native-libs",
+        prefix: NATIVE_LIBS,
+        want: Want::Exact("libatlext.atltest.so native=true type=0"),
         timing: Timing::Create,
     },
     WEBVIEW_PACKAGE,
@@ -2479,6 +2497,17 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         let nested = crate::nested_wayland::NestedCompositor::start(&work.join("nested"))?;
         let rt = rt.with_ui("gtk").with_wayland(&nested.socket);
         (Some(nested), rt)
+    };
+    // LN6a-2: the run's public native list holds the fixture's declared soname; the optional one it also declares is not public, so it is absent
+    let rt = if args.drop_ext_list {
+        rt
+    } else {
+        let list = work.join("public-libraries");
+        std::fs::create_dir_all(&list).with_context(|| format!("creating {}", list.display()))?;
+        let host = list.join(EXT_LIST_FILE);
+        std::fs::write(&host, EXT_LIST_TEXT)
+            .with_context(|| format!("writing {}", host.display()))?;
+        rt.with_fixture_file(host, &format!("/system/etc/{EXT_LIST_FILE}"))
     };
     // the bridge-1 JNI fixture rides along in lib/<abi>/ (jni_fixture.rs); the NativeBridge core loads it into the guest
     let native = jni_fixture::apk_libs(

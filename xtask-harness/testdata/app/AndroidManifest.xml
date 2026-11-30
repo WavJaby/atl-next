@@ -21,6 +21,9 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
 
     <application android:label="ATL test">
+        <!-- app.rs NATIVE_LIBS: the run places a public native list with libatlext.atltest.so (not libatlabsent.atltest.so), so the first is in ApplicationInfo.sharedLibraryInfos and the second is absent: both optional, the install goes on -->
+        <uses-native-library android:name="libatlext.atltest.so" android:required="false" />
+        <uses-native-library android:name="libatlabsent.atltest.so" android:required="false" />
         <activity android:name=".Main" android:exported="true" android:launchMode="singleTop">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
