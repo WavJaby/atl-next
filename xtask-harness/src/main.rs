@@ -137,6 +137,9 @@ enum Command {
         step: CheckStep,
         #[arg(long)]
         out: PathBuf,
+        /// The gates step's `--gpu-starved-ok` (check.rs): undecided-by-GPU rows are not judged.
+        #[arg(long)]
+        gpu_starved_ok: bool,
     },
     /// The window gate's live half on a remote target (window.rs `agent`), started by `remote test window`'s run script; needs no checkout.
     #[command(hide = true)]
@@ -575,7 +578,11 @@ fn main() -> Result<ExitCode> {
         Command::Test {
             test: Test::HostLoad(args),
         } => host_load::run(&args),
-        Command::CheckStep { step, out } => check_step(&root, step, &out),
+        Command::CheckStep {
+            step,
+            out,
+            gpu_starved_ok,
+        } => check_step(&root, step, &out, gpu_starved_ok),
         Command::WindowLive(_)
         | Command::DisplayProbe
         | Command::HostLoadChild(_)
@@ -619,12 +626,17 @@ fn main() -> Result<ExitCode> {
 }
 
 /// Runs check step `step` on build dir `out`; a skip is printed for check (xtask harness.rs `check_step`) and exits 0.
-fn check_step(root: &std::path::Path, step: CheckStep, out: &std::path::Path) -> Result<ExitCode> {
+fn check_step(
+    root: &std::path::Path,
+    step: CheckStep,
+    out: &std::path::Path,
+    gpu_starved_ok: bool,
+) -> Result<ExitCode> {
     let skipped = match step {
         CheckStep::Gates => {
             let arches = arches::load(root)?;
             let (arch, _) = arches::build_machine(root, &arches)?;
-            let ran = check_gates::run(root, arch, out)?;
+            let ran = check_gates::run(root, arch, out, gpu_starved_ok)?;
             for gate in ran.undecided {
                 println!(
                     "{}{}",

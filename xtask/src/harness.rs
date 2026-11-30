@@ -163,18 +163,20 @@ impl From<Option<String>> for StepDone {
 }
 
 /// Runs harness check step `step` on build dir `out`: its skip and undecided gates, an error with its output when it failed.
+/// `gpu_starved_ok`: the gates step's `--gpu-starved-ok` (check.rs), passed only when set.
 /// The harness's stderr (its phase report, lock waits, cargo's lines) shows as it arrives, so the check log has it; a failure's error carries it too.
-pub fn check_step(root: &Path, step: &str, out: &Path) -> Result<StepDone> {
+pub fn check_step(root: &Path, step: &str, out: &Path, gpu_starved_ok: bool) -> Result<StepDone> {
     let built = Instant::now();
-    let mut cmd = command(
-        root,
-        [
-            OsString::from("check-step"),
-            step.into(),
-            "--out".into(),
-            out.into(),
-        ],
-    )?;
+    let mut argv = vec![
+        OsString::from("check-step"),
+        step.into(),
+        "--out".into(),
+        out.into(),
+    ];
+    if gpu_starved_ok {
+        argv.push("--gpu-starved-ok".into());
+    }
+    let mut cmd = command(root, argv)?;
     let build_took = built.elapsed();
     let started = Instant::now();
     let mut child = cmd
@@ -310,6 +312,13 @@ impl fmt::Display for Ruling {
 pub struct Undecided {
     pub row: String,
     pub ruling: Option<Ruling>,
+    /// `--gpu-starved-ok` excused the row (its final ruling names host GPU starvation): named, not counted toward the ceiling, not a failure. Serialized only when set: the stdout line keeps its bytes without the flag.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub not_judged: bool,
+}
+
+fn is_false(flag: &bool) -> bool {
+    !*flag
 }
 
 impl Undecided {
@@ -609,6 +618,7 @@ mod tests {
         let row = Undecided {
             row: "window-slow-display".to_owned(),
             ruling: Some(Ruling::starved(Supply::Gpu, "render max 205 ms > 100 ms")),
+            not_judged: false,
         };
         assert_eq!(
             row.to_string(),
@@ -620,9 +630,32 @@ mod tests {
         let bare = Undecided {
             row: "drive-tap".to_owned(),
             ruling: None,
+            not_judged: false,
         };
         assert_eq!(bare.to_string(), "drive-tap undecided (no verdict line)");
         assert_eq!(bare.supply(), None);
+    }
+
+    /// `--gpu-starved-ok` marks a row in the JSON line only when set: the default line keeps its bytes, the excused row adds `not_judged`.
+    #[test]
+    fn undecided_line_carries_not_judged_only_when_set() {
+        let row = Undecided {
+            row: "window-slow-display".to_owned(),
+            ruling: None,
+            not_judged: false,
+        };
+        assert_eq!(
+            serde_json::to_string(&row).expect("json"),
+            r#"{"row":"window-slow-display","ruling":null}"#
+        );
+        let excused = Undecided {
+            not_judged: true,
+            ..row
+        };
+        assert_eq!(
+            serde_json::to_string(&excused).expect("json"),
+            r#"{"row":"window-slow-display","ruling":null,"not_judged":true}"#
+        );
     }
 
     /// Each counter sits in its own field of the line; a rerun on the whole pool is `quiet`, any other grant `shared`.

@@ -22,7 +22,7 @@ use xtask::red_logs;
 use xtask::resource_ledger;
 
 use crate::gate_build::{self, Group, Moved, Snapshot};
-use crate::verdict::{Outcome, UNDECIDED_WORD};
+use crate::verdict::{Outcome, UNDECIDED_WORD, not_judged_note};
 use crate::window::{PHASES_LINE, WatchEnd};
 
 /// When a row runs: beside other rows, each under its own pool grant, or alone after the parallel lane drained (a timing assertion that other rows' load would turn undecided or red).
@@ -410,6 +410,24 @@ fn ceiling_note(streaks: &BTreeMap<String, Vec<String>>, row: &str) -> Option<St
     ))
 }
 
+/// The failure summary's open note, as check's verdict line names it: ` (<n> undecided: <rows>; gpu-starved, not judged: <rows>)`; empty when none.
+fn open_summary(undecided: &[Undecided]) -> String {
+    let (named, counted): (Vec<&Undecided>, Vec<&Undecided>) =
+        undecided.iter().partition(|u| u.not_judged);
+    let mut notes: Vec<String> = Vec::new();
+    if !counted.is_empty() {
+        let rows: Vec<String> = counted.iter().map(|u| u.to_string()).collect();
+        notes.push(format!("{} undecided: {}", counted.len(), rows.join("; ")));
+    }
+    let named: Vec<String> = named.iter().map(|u| u.row.clone()).collect();
+    notes.extend(not_judged_note(&named));
+    if notes.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", notes.join("; "))
+    }
+}
+
 /// What a gates step's rows ended as: the failure notes (red rows, rows at the ceiling, a ledger that could not be kept), the rows left undecided, the starvation counters.
 struct Judged {
     failed: Vec<String>,
@@ -418,7 +436,15 @@ struct Judged {
 }
 
 /// Ledgers the rows' outcomes (`task`, red_logs.rs), then judges them with the ledger's streaks. A ledger error fails the step after its rows' notes, never in their place.
-fn judge_rows(task: &Path, run: &str, commit: &str, names: &[String], done: &[Done]) -> Judged {
+/// `gpu_starved_ok` (`--gpu-starved-ok`): an undecided row whose final ruling names host GPU starvation is named `not_judged`: not counted toward the ceiling, never failed.
+fn judge_rows(
+    task: &Path,
+    run: &str,
+    commit: &str,
+    names: &[String],
+    done: &[Done],
+    gpu_starved_ok: bool,
+) -> Judged {
     let entries: Vec<red_logs::Entry<'_>> = done
         .iter()
         .zip(names)
@@ -433,8 +459,10 @@ fn judge_rows(task: &Path, run: &str, commit: &str, names: &[String], done: &[Do
             supply: d.first.as_deref().and_then(Done::supply),
         })
         .collect();
-    let ledger =
-        red_logs::ledger_append(task, &entries).and_then(|()| red_logs::trailing_undecided(task));
+    // `--gpu-starved-ok`: the streak skips earlier gpu-starved lines, never this run's own (red_logs.rs `trailing_undecided`)
+    let gpu_ok_run = gpu_starved_ok.then_some(run);
+    let ledger = red_logs::ledger_append(task, &entries)
+        .and_then(|()| red_logs::trailing_undecided(task, gpu_ok_run));
     let mut broken: Vec<String> = Vec::new();
     let trailing = match ledger {
         Ok(trailing) => trailing,
@@ -459,6 +487,15 @@ fn judge_rows(task: &Path, run: &str, commit: &str, names: &[String], done: &[Do
             Outcome::Pass => {}
             // the path leads: check quotes its first error at 160 chars (verdict.rs FIRST_ERROR_CHARS), and the verdict line lands in it
             Outcome::Fail => failed.push(d.note.clone()),
+            // --gpu-starved-ok: a final ruling that names host GPU starvation is not judged (named, not counted, not failed); a cpu or unnamed supply counts as before
+            Outcome::Undecided if gpu_starved_ok && d.supply() == Some(Supply::Gpu) => {
+                let excused = Undecided {
+                    row: name.clone(),
+                    ruling: d.verdict.clone(),
+                    not_judged: true,
+                };
+                undecided.push(excused);
+            }
             Outcome::Undecided => match ceiling_note(&trailing.streaks, name) {
                 Some(note) => {
                     starvation.ceiling += 1;
@@ -467,6 +504,7 @@ fn judge_rows(task: &Path, run: &str, commit: &str, names: &[String], done: &[Do
                 None => undecided.push(Undecided {
                     row: name.clone(),
                     ruling: d.verdict.clone(),
+                    not_judged: false,
                 }),
             },
         }
@@ -555,7 +593,7 @@ fn skip_line(text: &str, outcome: Outcome) -> Option<String> {
         .map(str::to_owned)
 }
 
-pub fn run(root: &Path, host: &str, out: &Path) -> Result<Ran> {
+pub fn run(root: &Path, host: &str, out: &Path, gpu_starved_ok: bool) -> Result<Ran> {
     let exe = std::env::current_exe().context("the harness's own path")?;
     let ws = Layout::of(root)?.workspace().to_owned();
     let logs = out.join("check-gates");
@@ -685,7 +723,7 @@ pub fn run(root: &Path, host: &str, out: &Path) -> Result<Ran> {
         mut failed,
         undecided,
         starvation,
-    } = judge_rows(&task, &run, commit.trim(), &names, &done);
+    } = judge_rows(&task, &run, commit.trim(), &names, &done, gpu_starved_ok);
     // the resource ledger (gate_need.rs): every passing row's deciding attempt's quiet waits, machine-wide, after the step's rows ended
     let pairs: Vec<(&Row, &Done)> = ROWS.iter().zip(&done).collect();
     let records = need_records(&run, &pairs);
@@ -729,12 +767,7 @@ pub fn run(root: &Path, host: &str, out: &Path) -> Result<Ran> {
             .collect();
         return Ok(Ran { undecided, skipped });
     }
-    let open = if undecided.is_empty() {
-        String::new()
-    } else {
-        let notes: Vec<String> = undecided.iter().map(ToString::to_string).collect();
-        format!(" ({} undecided: {})", undecided.len(), notes.join("; "))
-    };
+    let open = open_summary(&undecided);
     let summary = format!(
         "{} of {} gates failed{open}: {}",
         failed.len(),
@@ -1669,6 +1702,7 @@ mod tests {
         let note = Undecided {
             row: row.name(),
             ruling: undecided_verdict(&text).expect("readable"),
+            not_judged: false,
         };
         assert_eq!(
             note.to_string(),
@@ -1872,7 +1906,7 @@ mod tests {
             Done::bare(Outcome::Fail, String::new(), "app: FAILED".to_owned()),
             Done::bare(Outcome::Undecided, String::new(), String::new()),
         ];
-        let judged = judge_rows(&task, "r1", "c0ffee", &names, &done);
+        let judged = judge_rows(&task, "r1", "c0ffee", &names, &done, false);
         std::fs::remove_file(&task).expect("cleanup");
         assert_eq!(judged.failed.len(), 3, "{:?}", judged.failed);
         assert_eq!(judged.failed[0], "app: FAILED");
@@ -2281,7 +2315,7 @@ mod tests {
         let row = "window-slow-display";
         let step = |entries: &[red_logs::Entry<'_>]| -> Option<String> {
             red_logs::ledger_append(&task, entries).expect("ledger");
-            let trailing = red_logs::trailing_undecided(&task).expect("streaks");
+            let trailing = red_logs::trailing_undecided(&task, None).expect("streaks");
             ceiling_note(&trailing.streaks, row)
         };
         assert_eq!(step(&[entry("r1", row, Outcome::Undecided)]), None);
@@ -2302,5 +2336,115 @@ mod tests {
             )
         );
         std::fs::remove_dir_all(&task).expect("cleanup");
+    }
+
+    /// A run that ended undecided, its verdict naming `supply` as starved.
+    fn undecided_run(supply: Supply) -> Done {
+        Done {
+            verdict: Some(Ruling::starved(supply, "render median 197 ms > 100 ms")),
+            ..Done::bare(Outcome::Undecided, String::new(), String::new())
+        }
+    }
+
+    /// A row undecided on its first attempt (`first`) and on its rerun (`last`): the row's verdict is the rerun's; the ledger keeps the first attempt's supply.
+    fn reran_undecided(first: Supply, last: Supply) -> Done {
+        Done {
+            first: Some(Box::new(undecided_run(first))),
+            ..undecided_run(last)
+        }
+    }
+
+    /// One test's scratch checkout dir (`xtask-gates-<test>-<pid>`), emptied first.
+    fn scratch(test: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("xtask-gates-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// `--gpu-starved-ok`: a row whose final verdict names host GPU starvation is not failed and not counted toward the ceiling (four runs in a row, no ceiling); it is named `not_judged`, and its ledger line stays `undecided`.
+    #[test]
+    fn gpu_starved_undecided_is_not_judged_with_the_flag() {
+        let task = scratch("gpu-ok");
+        let names = ["window-slow-display".to_owned()];
+        for run in ["r1", "r2", "r3", "r4"] {
+            let done = [reran_undecided(Supply::Gpu, Supply::Gpu)];
+            let judged = judge_rows(&task, run, "c0ffee", &names, &done, true);
+            assert!(judged.failed.is_empty(), "{run}: {:?}", judged.failed);
+            assert_eq!(judged.undecided.len(), 1, "{run}");
+            assert!(judged.undecided[0].not_judged, "{run}");
+        }
+        let ledger = std::fs::read_to_string(task.join(red_logs::LEDGER)).expect("ledger");
+        assert!(
+            ledger
+                .lines()
+                .all(|l| l.split('\t').nth(3) == Some("undecided")),
+            "{ledger}"
+        );
+        std::fs::remove_dir_all(&task).expect("cleanup");
+    }
+
+    /// `--gpu-starved-ok` excuses undecided rows only: a red row stays red even when its verdict names the GPU, and an excused row beside it stays excused.
+    #[test]
+    fn red_stays_red_with_the_flag() {
+        let task = scratch("gpu-red");
+        let names = ["window-slow-display".to_owned(), "app".to_owned()];
+        let red = Done {
+            verdict: Some(Ruling::starved(
+                Supply::Gpu,
+                "render median 197 ms > 100 ms",
+            )),
+            ..Done::bare(Outcome::Fail, String::new(), "app: FAILED".to_owned())
+        };
+        let done = [reran_undecided(Supply::Gpu, Supply::Gpu), red];
+        let judged = judge_rows(&task, "r1", "c0ffee", &names, &done, true);
+        std::fs::remove_dir_all(&task).expect("cleanup");
+        assert_eq!(judged.failed, ["app: FAILED"]);
+        assert_eq!(judged.undecided.len(), 1);
+        assert!(judged.undecided[0].not_judged);
+    }
+
+    /// `--gpu-starved-ok` leaves a cpu-starved row as before: counted, and the ceiling fails it on the third run. The third run's own line counts although its ledger supply is its first attempt's (gpu): judge_rows holds its verdict.
+    #[test]
+    fn cpu_starved_undecided_still_counts_with_the_flag() {
+        let task = scratch("gpu-cpu");
+        let names = ["window-slow-display".to_owned()];
+        for run in ["r1", "r2"] {
+            let done = [reran_undecided(Supply::Cpu, Supply::Cpu)];
+            let judged = judge_rows(&task, run, "c0ffee", &names, &done, true);
+            assert!(judged.failed.is_empty(), "{run}: {:?}", judged.failed);
+            assert!(!judged.undecided[0].not_judged, "{run}");
+        }
+        let done = [reran_undecided(Supply::Gpu, Supply::Cpu)];
+        let judged = judge_rows(&task, "r3", "c0ffee", &names, &done, true);
+        std::fs::remove_dir_all(&task).expect("cleanup");
+        assert_eq!(
+            judged.failed,
+            [
+                "window-slow-display undecided in 3 consecutive runs of this checkout (r1, r2, r3): the ceiling fails the step"
+            ]
+        );
+        assert!(judged.undecided.is_empty());
+    }
+
+    /// Flag off: a gpu-starved row is judged as before, and the ceiling fails it on the third run in a row.
+    #[test]
+    fn gpu_starved_undecided_hits_the_ceiling_without_the_flag() {
+        let task = scratch("gpu-off");
+        let names = ["window-slow-display".to_owned()];
+        for run in ["r1", "r2"] {
+            let done = [reran_undecided(Supply::Gpu, Supply::Gpu)];
+            let judged = judge_rows(&task, run, "c0ffee", &names, &done, false);
+            assert!(judged.failed.is_empty(), "{run}: {:?}", judged.failed);
+            assert!(!judged.undecided[0].not_judged, "{run}");
+        }
+        let done = [reran_undecided(Supply::Gpu, Supply::Gpu)];
+        let judged = judge_rows(&task, "r3", "c0ffee", &names, &done, false);
+        std::fs::remove_dir_all(&task).expect("cleanup");
+        assert_eq!(
+            judged.failed,
+            [
+                "window-slow-display undecided in 3 consecutive runs of this checkout (r1, r2, r3): the ceiling fails the step"
+            ]
+        );
     }
 }

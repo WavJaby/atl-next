@@ -153,7 +153,8 @@ pub struct Trailing {
 }
 
 /// The ledger's streaks. A pass or a fail ends the row's streak; other rows' lines do not. No ledger: empty.
-pub fn trailing_undecided(task: &Path) -> Result<Trailing> {
+/// `gpu_ok_run` (`--gpu-starved-ok`: the current check run's name): an undecided history line whose supply is gpu is skipped (neither extends nor ends a streak). `run`'s own line is never skipped: its supply column holds the first attempt's supply, while judge_rows holds its verdict.
+pub fn trailing_undecided(task: &Path, gpu_ok_run: Option<&str>) -> Result<Trailing> {
     let path = task.join(LEDGER);
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
@@ -167,6 +168,13 @@ pub fn trailing_undecided(task: &Path) -> Result<Trailing> {
         let undecided = cols.get(3) == Some(&word(Outcome::Undecided));
         if cols.len() != COLUMNS || !(undecided || decided.contains(&cols[3])) {
             trailing.malformed += 1;
+            continue;
+        }
+        // --gpu-starved-ok: a history line that starved on the gpu neither counts nor ends a streak; `run`'s own line always counts (see the doc)
+        let excused = undecided
+            && cols[7] == Supply::Gpu.word()
+            && gpu_ok_run.is_some_and(|run| run != cols[0]);
+        if excused {
             continue;
         }
         let streak = trailing.streaks.entry(cols[2].to_owned()).or_default();
@@ -557,22 +565,46 @@ mod tests {
             text.lines().next(),
             Some("r1\tc0ffee\tapp\tundecided\tundecided\t-\tharness\tgpu")
         );
-        let streaks = trailing_undecided(&ws).expect("streaks").streaks;
+        let streaks = trailing_undecided(&ws, None).expect("streaks").streaks;
         assert_eq!(streaks["app"], ["r1", "r2"]);
         assert!(streaks["ime"].is_empty());
         ledger_append(&ws, &[entry("r3", "app", Outcome::Pass)]).expect("r3");
         ledger_append(&ws, &[entry("r4", "app", Outcome::Undecided)]).expect("r4");
         let path = ws.join(LEDGER);
-        let trailing = trailing_undecided(&ws).expect("streaks");
+        let trailing = trailing_undecided(&ws, None).expect("streaks");
         assert_eq!(trailing.streaks["app"], ["r4"]);
         assert_eq!(trailing.malformed, 0);
         // a truncated line, a seven-column line and an unknown outcome are counted, and end or extend no streak
         let bad = "r5\tc0ffee\tapp\nr6\tc0ffee\tapp\tpass\t-\t-\tharness\nr7\tc0ffee\tapp\tred\t-\t-\tharness\t-\n";
         fs::write(&path, fs::read_to_string(&path).expect("ledger") + bad).expect("bad lines");
-        let trailing = trailing_undecided(&ws).expect("streaks");
+        let trailing = trailing_undecided(&ws, None).expect("streaks");
         assert_eq!(trailing.streaks["app"], ["r4"]);
         assert_eq!(trailing.malformed, 3);
         fs::remove_dir_all(&ws).expect("cleanup");
+    }
+
+    /// `--gpu-starved-ok` streak: a gpu history line neither extends nor ends the streak; the current run's own line counts whatever its supply column says (its verdict is judge_rows', its column the first attempt's).
+    #[test]
+    fn gpu_starved_history_is_skipped_and_the_current_line_counts() {
+        let ws = std::env::temp_dir().join(format!("xtask-red-logs-gpu-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(&ws).expect("task dir");
+        let line = |run: &str, supply: &str| {
+            format!("{run}\tc0ffee\tapp\tundecided\tundecided\t-\tharness\t{supply}\n")
+        };
+        let text = [
+            line("r1", "cpu"),
+            line("r2", "gpu"),
+            line("r3", "cpu"),
+            line("r4", "gpu"),
+        ]
+        .concat();
+        fs::write(ws.join(LEDGER), text).expect("ledger");
+        let plain = trailing_undecided(&ws, None).expect("streaks");
+        let gpu = trailing_undecided(&ws, Some("r4")).expect("streaks");
+        fs::remove_dir_all(&ws).expect("cleanup");
+        assert_eq!(plain.streaks["app"], ["r1", "r2", "r3", "r4"]);
+        assert_eq!(gpu.streaks["app"], ["r1", "r3", "r4"]);
     }
 
     fn wait_entry(attempt: &str, wait: &str, bound_ms: u64) -> WaitEntry {

@@ -47,6 +47,9 @@ pub struct Args {
     /// Internal: the cleanup stage's child (`cleanup_execute`); runs only the cleanup. Needs `--execute`.
     #[arg(long, hide = true, requires = "execute")]
     cleanup: bool,
+    /// The check's `--gpu-starved-ok` (check.rs): gates the host GPU starved are not judged. Passed to the land worktree's `cargo xtask check`.
+    #[arg(long)]
+    gpu_starved_ok: bool,
     /// Internal: the preflight's child in the branch's worktree (`facts_child`); prints what the branch's tables say, read-only.
     #[arg(long, hide = true, conflicts_with_all = ["execute", "cleanup"])]
     facts: bool,
@@ -242,10 +245,11 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         );
         return Ok(ExitCode::SUCCESS);
     }
+    let check = |dir: &Path| check_verdict(dir, args.gpu_starved_ok);
     let runner = Runner {
         facts: &facts_child,
         edit: &edit_execute,
-        check: &check_verdict,
+        check: &check,
         fetch: &fetch_execute,
         cleanup: &cleanup_execute,
         native: &native_execute,
@@ -1112,10 +1116,13 @@ fn edit_execute(wt: &Path, up: &str) -> Result<String> {
     Ok(format!("task copy of {up}"))
 }
 
-/// `cargo xtask check` in `dir`, run by that checkout's own xtask: its verdict line, or an error carrying it when the check did not pass.
-fn check_verdict(dir: &Path) -> Result<String> {
+/// `cargo xtask check` in `dir`, run by that checkout's own xtask: its verdict line, or an error carrying it when the check did not pass. `gpu_starved_ok`: check's `--gpu-starved-ok`, passed when set.
+fn check_verdict(dir: &Path, gpu_starved_ok: bool) -> Result<String> {
     let mut cmd = crate::cargo_command();
     cmd.args(["xtask", "check"]).current_dir(dir);
+    if gpu_starved_ok {
+        cmd.arg("--gpu-starved-ok");
+    }
     let run = unit_use::run(&mut cmd, Units::Plain, Echo::Both)
         .with_context(|| format!("running cargo xtask check in {}", dir.display()))?;
     let line = verdict::last_line(&run.stdout, "check")

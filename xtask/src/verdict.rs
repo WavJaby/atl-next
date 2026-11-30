@@ -47,6 +47,20 @@ fn undecided_note(undecided: &[String]) -> Option<String> {
     })
 }
 
+/// `gpu-starved, not judged: <a>, <b>`; None when none. Names only: such a row is not judged, so there is no why to print.
+pub fn not_judged_note(rows: &[String]) -> Option<String> {
+    (!rows.is_empty()).then(|| format!("gpu-starved, not judged: {}", rows.join(", ")))
+}
+
+/// The open note of a verdict: the undecided note, then the not-judged note, `; `-joined; None when neither.
+fn open_note(undecided: &[String], not_judged: &[String]) -> Option<String> {
+    let notes: Vec<String> = undecided_note(undecided)
+        .into_iter()
+        .chain(not_judged_note(not_judged))
+        .collect();
+    (!notes.is_empty()).then(|| notes.join("; "))
+}
+
 /// One failed check: `step` names it when the run knows the name; `text` is its error, of which the first line is quoted.
 pub struct Failure {
     pub step: Option<String>,
@@ -80,13 +94,13 @@ pub struct Verdict<'a> {
 
 impl Verdict<'_> {
     pub fn line(&self) -> String {
-        self.line_with(&[])
+        self.line_with(&[], &[])
     }
 
-    /// The line naming `undecided`: gates that could not judge their property (`<gate> <why>`, [`Outcome::Undecided`]); neither passed nor failed, so they never turn ok into FAILED.
-    pub fn line_with(&self, undecided: &[String]) -> String {
+    /// The line naming the open gates: `undecided` (`<gate> <why>`, [`Outcome::Undecided`]) and `not_judged` (row names, `--gpu-starved-ok`, [`not_judged_note`]). Neither passed nor failed, so they never turn ok into FAILED.
+    pub fn line_with(&self, undecided: &[String], not_judged: &[String]) -> String {
         let skip = self.skip_note();
-        let open = undecided_note(undecided);
+        let open = open_note(undecided, not_judged);
         let Some(first) = self.failures.first() else {
             let counts = self.total.map(|(n, unit)| format!("{n} {unit}"));
             let parts: Vec<String> = counts.into_iter().chain(skip).collect();
@@ -244,10 +258,10 @@ mod tests {
             failures: vec![],
         };
         assert_eq!(
-            ok.line_with(&starved),
+            ok.line_with(&starved, &[]),
             "check: ok (29 steps; 1 gate undecided: window-slow-display host GPU starved (render max 205 ms > 100 ms))"
         );
-        assert_eq!(ok.line_with(&[]), "check: ok (29 steps)");
+        assert_eq!(ok.line_with(&[], &[]), "check: ok (29 steps)");
         let two = ["a x".to_owned(), "b y".to_owned()];
         let skipped = Verdict {
             cmd: "check",
@@ -256,7 +270,7 @@ mod tests {
             failures: vec![],
         };
         assert_eq!(
-            skipped.line_with(&two),
+            skipped.line_with(&two, &[]),
             "check: ok (3 steps, 1 skipped: gates; 2 gates undecided: a x; b y)"
         );
         let plain = Verdict {
@@ -266,7 +280,7 @@ mod tests {
             failures: vec![],
         };
         assert_eq!(
-            plain.line_with(&two[..1]),
+            plain.line_with(&two[..1], &[]),
             "gates: ok (1 gate undecided: a x)"
         );
         let failed = Verdict {
@@ -276,7 +290,7 @@ mod tests {
             failures: vec![Failure::step("fmt", "diff")],
         };
         assert_eq!(
-            failed.line_with(&two[..1]),
+            failed.line_with(&two[..1], &[]),
             "check: FAILED 1 of 29 steps (1 gate undecided: a x): fmt; first error (fmt): \"diff\""
         );
         assert_eq!(Outcome::of_exit(Some(0)), Outcome::Pass);
@@ -286,6 +300,41 @@ mod tests {
         );
         assert_eq!(Outcome::of_exit(Some(1)), Outcome::Fail);
         assert_eq!(Outcome::of_exit(None), Outcome::Fail);
+    }
+
+    /// `--gpu-starved-ok`: a row the host GPU starved is named after the undecided note, never failed; a FAILED line carries it beside its skips.
+    #[test]
+    fn gpu_starved_rows_are_named_not_judged() {
+        let gpu = ["window-slow-display".to_owned()];
+        let ok = Verdict {
+            cmd: "check",
+            total: Some((29, "steps")),
+            skipped: vec![],
+            failures: vec![],
+        };
+        assert_eq!(
+            ok.line_with(&[], &gpu),
+            "check: ok (29 steps; gpu-starved, not judged: window-slow-display)"
+        );
+        let two = ["a".to_owned(), "b".to_owned()];
+        assert_eq!(
+            ok.line_with(&[], &two),
+            "check: ok (29 steps; gpu-starved, not judged: a, b)"
+        );
+        assert_eq!(
+            ok.line_with(&["x y".to_owned()], &gpu),
+            "check: ok (29 steps; 1 gate undecided: x y; gpu-starved, not judged: window-slow-display)"
+        );
+        let failed = Verdict {
+            cmd: "check",
+            total: Some((29, "steps")),
+            skipped: vec![],
+            failures: vec![Failure::step("fmt", "diff")],
+        };
+        assert_eq!(
+            failed.line_with(&[], &gpu),
+            "check: FAILED 1 of 29 steps (gpu-starved, not judged: window-slow-display): fmt; first error (fmt): \"diff\""
+        );
     }
 
     #[test]

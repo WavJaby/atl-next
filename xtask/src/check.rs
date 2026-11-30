@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 
 use crate::build_pool::{self, Class};
-use crate::harness::StepDone;
+use crate::harness::{StepDone, Undecided};
 use crate::timing::{self, PoolWaits, Timings};
 use crate::unit_use::{self, Echo, Units};
 use crate::verdict::{self, Failure, Verdict};
@@ -28,6 +28,9 @@ pub struct Args {
     /// Native build directory for converter-packages (default: this checkout's build dir, see `xtask out`); without its graph.json that step is skipped.
     #[arg(long)]
     out: Option<PathBuf>,
+    /// Gates undecided by host GPU starvation (a window render over the hold bound) are not judged: no failure, not counted toward the undecided ceiling, named on the verdict line. Off by default.
+    #[arg(long)]
+    gpu_starved_ok: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -151,7 +154,7 @@ impl Step {
     }
 
     /// Runs the step; `skipped` when it checked only part of its input (named skipped, as [`Step::skip`]), `undecided` its gates that could not judge on this host.
-    fn run(self, root: &Path, out: &Path) -> Result<StepDone> {
+    fn run(self, root: &Path, out: &Path, gpu_starved_ok: bool) -> Result<StepDone> {
         if self == Step::Keepset {
             // reads the checkout's own build dir (keepset.rs own_graph), not an explicit --out
             return crate::keepset::check_own(root).map(Into::into);
@@ -162,7 +165,7 @@ impl Step {
         if self == Step::Tables {
             self.run_whole(root)?;
             // the scenario scripts' parser is the harness's (drive.rs), which this definition-only tool cannot link: its half runs as a harness step; reads no build dir
-            return crate::harness::check_step(root, "scenarios", out);
+            return crate::harness::check_step(root, "scenarios", out, false);
         }
         if self == Step::ConverterPackages {
             // the packages link the build dir's converter rlibs: a build from before a rebase fails late (E0432 on main's new parcelables), so refuse it by name, as the runtime gates do
@@ -180,7 +183,7 @@ impl Step {
         if self == Step::Gates {
             // runs the built runtime: a build from another source state would test stale binaries
             crate::build_state::ensure_current(root, out)?;
-            return crate::harness::check_step(root, "gates", out);
+            return crate::harness::check_step(root, "gates", out, gpu_starved_ok);
         }
         if self == Step::CrossBionic {
             return cross_bionic(root).map(Into::into);
@@ -305,6 +308,8 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let mut skipped = Vec::new();
     // gates that could not judge on this host: named on the verdict line, neither pass nor fail (verdict.rs Outcome::Undecided)
     let mut undecided: Vec<String> = Vec::new();
+    // `--gpu-starved-ok` rows: named, not counted, not failed
+    let mut not_judged: Vec<String> = Vec::new();
     let mut failures = Vec::new();
     let mut times = Timings::default();
     eprintln!("check: cpu from {}", timing::cpu_source());
@@ -326,7 +331,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         } else {
             // one grant per step, around its own work only: check itself holds nothing between steps (no hold-and-wait)
             let run = match step.class() {
-                None => step.run(root, &out),
+                None => step.run(root, &out, args.gpu_starved_ok),
                 Some(class) => build_pool::acquire(&ws, root, class).and_then(|grant| {
                     // the clock starts at the grant: a class step's queue time is outside its seconds
                     started = Instant::now();
@@ -337,20 +342,17 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
                         grant.cpu,
                         grant.cpu_of
                     );
-                    step.run(root, &out)
+                    step.run(root, &out, args.gpu_starved_ok)
                 }),
             };
             match run {
                 Ok(done) => {
                     harness_waits = done.pool_waits;
                     harness_rows = done.row_cpu;
-                    let n = done.undecided.len();
-                    undecided.extend(done.undecided.iter().map(ToString::to_string));
-                    let open = if n == 0 {
-                        String::new()
-                    } else {
-                        format!(" ({n} undecided)")
-                    };
+                    let (counted, named) = split_undecided(done.undecided);
+                    let open = step_open(counted.len(), named.len());
+                    undecided.extend(counted);
+                    not_judged.extend(named);
                     match done.skipped {
                         None => format!("ok{open}"),
                         Some(why) => {
@@ -391,12 +393,38 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         skipped,
         failures,
     };
-    println!("{}", verdict.line_with(&undecided));
+    println!("{}", verdict.line_with(&undecided, &not_judged));
     Ok(if verdict.failures.is_empty() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     })
+}
+
+/// A gates step's undecided rows for the verdict: the counted rows as their notes, the `--gpu-starved-ok` rows by name.
+fn split_undecided(rows: Vec<Undecided>) -> (Vec<String>, Vec<String>) {
+    let (named, counted): (Vec<Undecided>, Vec<Undecided>) =
+        rows.into_iter().partition(|u| u.not_judged);
+    (
+        counted.iter().map(ToString::to_string).collect(),
+        named.into_iter().map(|u| u.row).collect(),
+    )
+}
+
+/// A step's open note on its line: ` (<n> undecided, <m> gpu-starved, not judged)`; empty when neither.
+fn step_open(undecided: usize, not_judged: usize) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if undecided > 0 {
+        parts.push(format!("{undecided} undecided"));
+    }
+    if not_judged > 0 {
+        parts.push(format!("{not_judged} gpu-starved, not judged"));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts.join(", "))
+    }
 }
 
 /// One independent table check of [`tables`]: its `tables:` lines on a pass.
@@ -584,6 +612,26 @@ fn cargo_with(root: &Path, args: &[&str], units: Units, env: &[(String, String)]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `--gpu-starved-ok` rows leave the counted notes and are named by row; the others keep their note.
+    #[test]
+    fn gpu_starved_rows_are_split_off_the_counted_ones() {
+        use crate::harness::{Ruling, Supply};
+        let row = |name: &str, not_judged| Undecided {
+            row: name.to_owned(),
+            ruling: Some(Ruling::starved(
+                Supply::Gpu,
+                "render median 197 ms > 100 ms",
+            )),
+            not_judged,
+        };
+        let (counted, named) = split_undecided(vec![row("a", false), row("b", true)]);
+        assert_eq!(
+            counted,
+            ["a host GPU starved (render median 197 ms > 100 ms)"]
+        );
+        assert_eq!(named, ["b"]);
+    }
 
     #[test]
     fn converter_packages_skips_only_without_a_graph() {
