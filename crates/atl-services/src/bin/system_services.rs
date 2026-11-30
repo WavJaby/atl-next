@@ -272,18 +272,7 @@ fn main() -> Result<()> {
     let config = install::Config {
         abis: a.abis.clone(),
     };
-    // one appId pool across the system scan and the sessions, system packages first (PMS's boot order)
-    let mut ids = AppIds::new();
-    let scanned: Vec<PackageRecord> = match &a.partitions {
-        Some(root) => install::scan(&control, root, &mut ids, &config)?,
-        None => Vec::new(),
-    };
-    // user 0's package state as the last run left it: the recorded install versions (install::change_of) and the boot opt-ins; entries of packages no longer installed go after the install
-    let state = Arc::new(match &a.system_dir {
-        Some(dir) => PackageUserStates::load(dir),
-        None => PackageUserStates::default(),
-    });
-    // the runtime's permission files (SystemConfig's <library> rows, system_config.rs) and the --shared-library rows make one registry; a name given by both is an error
+    // the runtime's permission files (SystemConfig's <library> rows, system_config.rs) and the --shared-library rows make one registry, read before the scan (PMS reads SystemConfig before it scans); a name given by both is an error
     let system = match &a.partitions {
         Some(root) => SystemConfig::read(root)?,
         None => SystemConfig::default(),
@@ -296,6 +285,17 @@ fn main() -> Result<()> {
             bail!("shared library {name}: given by --shared-library and by a permission file");
         }
     }
+    // one appId pool across the system scan and the sessions, system packages first (PMS's boot order)
+    let mut ids = AppIds::new();
+    let scanned: Vec<PackageRecord> = match &a.partitions {
+        Some(root) => install::scan(&control, root, &mut ids, &config, &libraries)?,
+        None => Vec::new(),
+    };
+    // user 0's package state as the last run left it: the recorded install versions (install::change_of) and the boot opt-ins; entries of packages no longer installed go after the install
+    let state = Arc::new(match &a.system_dir {
+        Some(dir) => PackageUserStates::load(dir),
+        None => PackageUserStates::default(),
+    });
     let platform: PlatformManifest = match &a.platform_manifest {
         Some(p) => read_json(p)?,
         None => PlatformManifest::default(),

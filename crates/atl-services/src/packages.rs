@@ -207,9 +207,9 @@ impl Packages {
                 .any(|p| p.protected_broadcasts.iter().any(|a| a == action))
     }
 
-    /// The SystemConfig library `name` (its jar; for a native one its soname, SystemConfig.java:2140-2141), if the registry holds it.
-    pub fn library(&self, name: &str) -> Option<&Library> {
-        self.libraries.get(name)
+    /// The SystemConfig libraries the packages may use, by name (a native one's file is its soname, SystemConfig.java:2140-2141).
+    pub fn libraries(&self) -> &BTreeMap<String, Library> {
+        &self.libraries
     }
 
     /// These packages with `user` as user 0's package state (the services' start: [`PackageUserStates::load`]).

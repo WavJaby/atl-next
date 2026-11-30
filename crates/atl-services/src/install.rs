@@ -5,6 +5,7 @@
 //! All or nothing: any session that fails (installer exit, decode, commit) fails the install, and no package is registered. One exception, as PMS: a session refused as a downgrade
 //! ([`change_of`]) fails alone, and the installed package is registered as it is (control `Reinstate`).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -13,6 +14,7 @@ use atl_android_paths::{DATA_APP, DATA_USER, DATA_USER_DE};
 use atl_broker::control::StagedName;
 use atl_parcelables::android::content::pm::{ApplicationInfo, PackageInfo};
 use atl_services_types::native_libs::{SupportedAbi, instruction_set};
+use atl_services_types::packages::Library;
 use atl_services_types::permission::TARGET_SDK_RUNTIME_PERMISSIONS;
 use atl_services_types::system_packages;
 
@@ -95,16 +97,23 @@ impl Installer {
         }
     }
 
-    /// Boot's sessions as one batch: a refusal fails the start (the boot scan's refusals always did), so nothing is published.
+    /// Boot's sessions as one batch: a refusal fails the start (the boot scan's refusals always did), so nothing is published. The exception is a missing required native library:
+    /// that package is not installed, its failure logged, and the boot goes on (AOSP's wholesale pass deletes a non-system package this way, SharedLibrariesImpl.java:731-740).
     pub fn boot(&self, sessions: &[u32]) -> Result<Published> {
         ensure!(!self.config.abis.is_empty(), "no device ABI");
         let mut ids = self.ids.lock().unwrap_or_else(|e| e.into_inner());
         let mut batch = Vec::with_capacity(sessions.len());
         for &session in sessions {
-            let accepted = self
-                .install_one(&mut ids, session, Origin::Boot, &batch)
-                .map_err(|f| anyhow::Error::msg(f.message))?;
-            batch.push(accepted);
+            match self.install_one(&mut ids, session, Origin::Boot, &batch) {
+                Ok(accepted) => batch.push(accepted),
+                Err(f) if f.code == MISSING_SHARED_LIBRARY => {
+                    log(format_args!(
+                        "updateAllSharedLibrariesLPw failed: {}",
+                        f.message
+                    ));
+                }
+                Err(f) => return Err(anyhow::Error::msg(f.message)),
+            }
         }
         Ok(self.publish(batch))
     }
@@ -192,7 +201,26 @@ impl Installer {
         let (parsed, version, change) = match change_of(self.state.version_code(&name), version) {
             // a kept installed package (below) is not checked again: its libraries were checked when it was installed
             Ok(change) => {
-                native_refusals(&parsed, &snapshot)?;
+                let target = parsed
+                    .info
+                    .application_info
+                    .as_ref()
+                    .map_or(0, |a| a.target_sdk_version);
+                if let Some(message) = native_unmet(
+                    &name,
+                    target,
+                    &parsed.installed.native_libraries,
+                    snapshot.libraries(),
+                ) {
+                    return Err(match origin {
+                        // a boot package is not installed and the boot goes on: boot() logs it (AOSP's wholesale pass, SharedLibrariesImpl.java:731-740)
+                        Origin::Boot => Failure {
+                            code: MISSING_SHARED_LIBRARY,
+                            message,
+                        },
+                        Origin::Session => refusal_text(MISSING_SHARED_LIBRARY, message),
+                    });
+                }
                 (parsed, version, change)
             }
             Err(Downgrade { installed, .. }) if origin == Origin::Session => {
@@ -291,7 +319,15 @@ impl Installer {
                 format!("Existing package {name} signatures do not match newer version; ignoring!"),
             ));
         }
-        native_refusals(&parsed, &self.table.snapshot())?;
+        let registry = self.table.snapshot();
+        if let Some(message) = native_unmet(
+            &name,
+            now,
+            &parsed.installed.native_libraries,
+            registry.libraries(),
+        ) {
+            return Err(refusal_text(MISSING_SHARED_LIBRARY, message));
+        }
         let names = renames(&parsed, session)?;
         Ok(Checked {
             parsed,
@@ -392,47 +428,39 @@ fn refusal_text(code: &'static str, message: String) -> Failure {
     Failure { code, message }
 }
 
-/// The renames the commit takes: the parse's ApplicationInfo names each staged file (`staged_names`); a parse without one is a refusal.
-/// The refusals of a session's native `<uses-native-library>`s (SharedLibrariesImpl.java:945-958): enforced for targetSdk above R only (`@EnabledAfter(R)`), then [`collect_libraries`].
-fn native_refusals(parsed: &Parsed, registry: &Packages) -> Result<(), Failure> {
-    let target = parsed
-        .info
-        .application_info
-        .as_ref()
-        .map_or(0, |a| a.target_sdk_version);
-    if target <= VERSION_CODES_R {
-        return Ok(());
-    }
-    collect_libraries(
-        &parsed.name,
-        &parsed.installed.native_libraries,
-        NATIVE_SHARED,
-        registry,
-    )
-}
-
-/// collectSharedLibraryInfos for one `<uses-*-library>` list of `pkg` (SharedLibrariesImpl.java:995-1044): a required name the registry lacks fails the install with AOSP's text,
-/// `library_type` naming the kind; an optional one is ignored (:1040-1042 logs it only).
+/// collectSharedLibraryInfos for one `<uses-*-library>` list of `package` (SharedLibrariesImpl.java:995-1044): the first required name `registry` lacks, as AOSP's text;
+/// `library_type` names the kind ("native shared"). An optional name is ignored (:1040-1042 logs it only).
 fn collect_libraries(
-    pkg: &str,
+    package: &str,
     libraries: &[UsesLibrary],
     library_type: &str,
-    registry: &Packages,
-) -> Result<(), Failure> {
-    for lib in libraries.iter().filter(|l| l.required) {
-        if registry.library(&lib.name).is_none() {
-            return Err(refusal_text(
-                MISSING_SHARED_LIBRARY,
-                format!(
-                    "Package {pkg} requires unavailable {library_type} library {}; failing!",
-                    lib.name
-                ),
-            ));
-        }
-    }
-    Ok(())
+    registry: &BTreeMap<String, Library>,
+) -> Option<String> {
+    libraries
+        .iter()
+        .find(|l| l.required && !registry.contains_key(&l.name))
+        .map(|l| {
+            format!(
+                "Package {package} requires unavailable {library_type} library {}; failing!",
+                l.name
+            )
+        })
 }
 
+/// A package's `<uses-native-library>` refusal against `registry`, enforced for targetSdk above R only (SharedLibrariesImpl.java:945-958, `@EnabledAfter(R)`, Build.java:1241).
+fn native_unmet(
+    package: &str,
+    target_sdk: i32,
+    libraries: &[UsesLibrary],
+    registry: &BTreeMap<String, Library>,
+) -> Option<String> {
+    if target_sdk <= VERSION_CODES_R {
+        return None;
+    }
+    collect_libraries(package, libraries, NATIVE_SHARED, registry)
+}
+
+/// The renames the commit takes: the parse's ApplicationInfo names each staged file (`staged_names`); a parse without one is a refusal.
 fn renames(parsed: &Parsed, session: u32) -> Result<Vec<StagedName>, Failure> {
     parsed
         .info
@@ -540,11 +568,14 @@ pub fn long_version(info: &PackageInfo) -> i64 {
 /// A dir that names a package already scanned is skipped too (PMS's addForInitLI "Failed to scan"). Any other end fails the scan: a killed or verdict-less installer, output that does not decode.
 /// AOSP's "Unexpected exception occurred while parsing" fails the start in the same way, not the package. The start stops there: `main` returns the error before `services: ready`.
 /// An appId is taken only for an accepted package, so a skipped one moves no id.
+/// Once every dir is scanned, each package's required native libraries are checked against `libraries` (AOSP's wholesale pass, PackageManagerService.java:2333-2336):
+/// a system package with one absent stays installed and its failure is logged (SharedLibrariesImpl.java:731, :740).
 pub fn scan(
     control: &ControlSocket,
     root: &Path,
     ids: &mut AppIds,
     c: &Config,
+    libraries: &BTreeMap<String, Library>,
 ) -> Result<Vec<PackageRecord>> {
     ensure!(!c.abis.is_empty(), "no device ABI");
     let found =
@@ -589,6 +620,18 @@ pub fn scan(
             .scan_commit(&dir, &parsed.name, uid)
             .with_context(|| format!("committing scanned {}", parsed.name))?;
         records.push(parsed.record(uid, &dir, false, (d.flags, d.private_flags), c));
+    }
+    for r in &records {
+        if let Some(message) = native_unmet(
+            r.name(),
+            r.app().target_sdk_version,
+            &r.native_libraries,
+            libraries,
+        ) {
+            log(format_args!(
+                "updateAllSharedLibrariesLPw failed: {message}"
+            ));
+        }
     }
     log(format_args!(
         "scan: {} system packages, {skipped} skipped",
@@ -724,8 +767,6 @@ mod tests {
     use super::*;
     use crate::packages::Packages;
     use atl_broker::control::{Request, Response};
-    use atl_services_types::packages::Library;
-    use std::collections::BTreeMap;
 
     /// The count of the downgrade refusal (change_of's diag line).
     fn downgrades() -> u64 {
@@ -1325,6 +1366,94 @@ mod tests {
         assert_eq!(out.freezes, 0);
     }
 
+    /// A boot session whose required native library is absent (targetSdk 31) is not installed, and the boot goes on: the other session installs. AOSP's wholesale pass deletes a
+    /// non-system package this way and logs it (SharedLibrariesImpl.java:731-740); nothing fails the start.
+    #[test]
+    fn a_boot_package_with_a_missing_required_native_library_is_not_installed() {
+        let tmp =
+            std::env::temp_dir().join(format!("atl-install-boot-native-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).expect("tmp");
+        let (f0, f1) = (tmp.join("0.frames"), tmp.join("1.frames"));
+        write_frames(
+            &f0,
+            &package_info(
+                "com.example.one",
+                1,
+                &format!("{DATA_APP}/vmdl0.tmp"),
+                31,
+                None,
+                &[],
+            ),
+            (&["libmissing.so"], &[]),
+        );
+        frames_file(&f1, "com.example.two", 1, &format!("{DATA_APP}/vmdl1.tmp"));
+        let (f0, f1) = (
+            f0.to_string_lossy().into_owned(),
+            f1.to_string_lossy().into_owned(),
+        );
+        let state = Arc::new(PackageUserStates::default());
+        let table = empty_table(&state);
+        let (control, server) = recording_atld(move |r| match r {
+            Request::Install { session: 0 } => Response::Staged { frames: f0.clone() },
+            Request::Install { session: 1 } => Response::Staged { frames: f1.clone() },
+            Request::Commit { .. } => Response::Committed,
+            Request::Abandon { session: 0 } => Response::Abandoned,
+            other => Response::Error {
+                message: format!("unexpected {other:?}"),
+            },
+        });
+        let installer = installer_over(&control, &table, &state);
+        let reports = installer.boot(&[0, 1]).expect("the boot goes on").reports;
+        drop(installer);
+        drop(control);
+        let requests = server.join().expect("server");
+        assert_eq!(
+            reports
+                .iter()
+                .map(|r| r.package.as_str())
+                .collect::<Vec<_>>(),
+            ["com.example.two"]
+        );
+        assert_eq!(
+            table
+                .snapshot()
+                .all()
+                .iter()
+                .map(|r| r.name())
+                .collect::<Vec<_>>(),
+            ["com.example.two"]
+        );
+        assert_eq!(requests, ["Install", "Abandon", "Install", "Commit"]);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A system package with a required native library absent (targetSdk 31) is scanned and stays installed: AOSP's wholesale pass deletes only a non-system package
+    /// (SharedLibrariesImpl.java:731) and logs the failure (:740).
+    #[test]
+    fn a_system_package_with_a_missing_required_native_library_stays_installed() {
+        let root = partition("native", "Native");
+        let frames = root.join("frames");
+        write_frames(
+            &frames,
+            &package_info("Native", 1, &format!("{DATA_APP}/vmdl0.tmp"), 31, None, &[]),
+            (&["libmissing.so"], &[]),
+        );
+        let records = scan_with_installer(&root, "exit 0", &frames.to_string_lossy())
+            .expect("the scan goes on");
+        assert_eq!(
+            records.iter().map(|r| r.name()).collect::<Vec<_>>(),
+            ["Native"]
+        );
+        assert_eq!(
+            records[0].native_libraries,
+            [UsesLibrary {
+                name: "libmissing.so".into(),
+                required: true,
+            }]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// An installed system package is not updated by a running install (D9): refused by name, the session dropped, nothing committed, no freeze.
     #[test]
     fn a_system_package_is_not_updated() {
@@ -1687,6 +1816,7 @@ mod tests {
                     InstallerEnd::of(&out.status, &stderr, Path::new("atl-installer"))
                         .scan_reply(&dir, &frames)
                 }
+                Request::ScanCommit { .. } => Response::Committed,
                 other => Response::Error {
                     message: format!("unexpected {other:?}"),
                 },
@@ -1700,7 +1830,13 @@ mod tests {
                 isa: "x86_64".into(),
             }],
         };
-        let result = scan(&control, root, &mut AppIds::new(), &config);
+        let result = scan(
+            &control,
+            root,
+            &mut AppIds::new(),
+            &config,
+            &BTreeMap::new(),
+        );
         drop(control);
         server.join().expect("server");
         result
