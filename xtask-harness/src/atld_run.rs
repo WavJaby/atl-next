@@ -180,6 +180,34 @@ pub(crate) fn nb_guest_files(graph: &Path, isa: &str, bits: u32) -> Result<Vec<(
     Ok(files)
 }
 
+/// The guest linker config of `isa` in graph dir `graph` (`native::graph_dir`): `ld.config.<isa>.txt` of goal `atl-linkerconfig` (LN6-1).
+pub(crate) fn linker_config_file(graph: &Path, isa: &str) -> PathBuf {
+    crate::native::nb_module_dir(graph, isa, crate::native::LINKERCONFIG_GOAL)
+        .join(format!("ld.config.{isa}.txt"))
+}
+
+/// The staged row of guest `isa`'s linker config in graph dir `graph`: the file, and the path bionic reads it from ([`atl_android_paths::ld_config_abi`]).
+/// Refused unless the graph has no APEX library (`apex.libraries.config.txt` empty): the APEX staging and namespace design comes with the first APEX guest library (LN6 r3).
+pub(crate) fn nb_linker_config_row(graph: &Path, isa: &str) -> Result<(PathBuf, String)> {
+    let src = linker_config_file(graph, isa);
+    ensure!(
+        src.is_file(),
+        "missing {} (xtask native --native-bridge {isa})",
+        src.display()
+    );
+    let apex = crate::native::nb_module_dir(graph, isa, crate::native::LINKERCONFIG_GOAL)
+        .join("apex.libraries.config.txt");
+    let len = std::fs::metadata(&apex)
+        .with_context(|| format!("reading {}", apex.display()))?
+        .len();
+    ensure!(
+        len == 0,
+        "{} is not empty: a guest APEX library needs its staging and namespace design first (LN6)",
+        apex.display()
+    );
+    Ok((src, atl_android_paths::ld_config_abi(isa)))
+}
+
 /// AOSP's per-feature permission files (PRODUCT_COPY_FILES sources on a device).
 const FEATURE_FILES_DIR: &str = "frameworks/native/data/etc";
 /// The system features every ATL run has, whatever the host: AOSP's own files as-is, placed in /system/etc/permissions where SystemConfig reads them (atl_services_types::system_config).

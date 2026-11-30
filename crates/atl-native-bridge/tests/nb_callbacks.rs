@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
-//! The namespace callbacks of `libatl_native_bridge.so` (linker-namespaces plan LN5). libnativeloader's Android-branch sequence (`native_loader_namespace.cpp` `Create`, `Link`, `Load`) runs through the cdylib's `NativeBridgeItf`, reached as libnativebridge reaches it (`dlopen`, `dlsym`, then `initialize`). The guest closure is staged at its installed paths (xtask `test qemu-linker --callbacks`).
-//! Env (unset prints SKIP): ATL_NB_CB_PROVIDER (the host build's `libatl_bionic.so.0.0.0`), ATL_NB_ARCH (guest ISA), ATL_NB_CB_LIB (the cdylib), ATL_NB_CB_APP (`lib/<isa>/` holding libns_own.so, libns_sibling.so, libns_needs.so), ATL_NB_CB_PUBLIC (pinned public.libraries.android.txt), ATL_NB_CB_SDK (the host target SDK), ATL_NB_CB_MODE: `ns` (rows i e n p o x a d k t), `exempt` (rows n y), `default_entry` (red baseline, loads through `loadLibrary`: p o pass, x a d k fail).
-//! Expected texts are the pinned linker.cpp formats built in `common`, never read from the bridge. Rows: (i) path classification, (e) exported namespaces NULL, (n) create and link, (p) liblog through its trampoline, (o) own library and its sibling callable, (x) bare private name denied, (a) its absolute path denied, (d) needs-private denied, (k) its constructor marker clear, (t) two threads fail differently and each reads its own error, (y) exempt list by SDK.
+//! The namespace callbacks of `libatl_native_bridge.so` (linker-namespaces plan LN5, LN6-2). libnativeloader's Android-branch sequence (`native_loader_namespace.cpp` `Create`, `Link`, `Load`) runs through the cdylib's `NativeBridgeItf`, reached as libnativebridge reaches it (`dlopen`, `dlsym`, then `initialize`). The guest closure is staged at its installed paths (xtask `test qemu-linker --callbacks`).
+//! Env (unset prints SKIP): ATL_NB_CB_PROVIDER (the host build's `libatl_bionic.so.0.0.0`), ATL_NB_ARCH (guest ISA), ATL_NB_CB_LIB (the cdylib), ATL_NB_CB_APP (`lib/<isa>/` holding libns_own.so, libns_sibling.so, libns_needs.so), ATL_NB_CB_PUBLIC (pinned public.libraries.android.txt), ATL_NB_CB_SDK (the host target SDK), ATL_NB_CB_MODE: `ns` (rows i e n p o x a d k t), `exempt` (rows n y), `graph` (rows e2 n p o x a d k t g v, on the generated graph), `default_entry` (red baseline, loads through `loadLibrary`: p o pass, x a d k fail).
+//! Expected texts are the pinned linker.cpp formats built in `common`, never read from the bridge. Rows: (i) path classification, (e) exported namespaces NULL, (e2) exported names of the generated graph, (n) create and link, (p) liblog through its trampoline, (o) own library and its sibling callable, (x) bare private name denied, (a) its absolute path denied, (d) needs-private denied, (k) its constructor marker clear, (t) two threads fail differently and each reads its own error, (y) exempt list by SDK, (g) `default` isolated, (v) a load through `sphal` by name.
 
 #![allow(
     clippy::print_stdout,
@@ -28,6 +28,11 @@ const NAMESPACE: &str = "clns-1";
 const CRITICAL_NATIVE: u32 = 2;
 /// ns_lib.c's values: own = sibling (0x51b1) + 1; the marker stays clear unless the needs-private constructor ran.
 const OWN_VALUE: c_int = 0x51b2;
+/// The vendor fixture (ns_lib.c NS_SIBLING, staged in the vendor partition's NB lib dir) and its `ns_sibling_value` (row v).
+const VENDOR_LIB: &str = "libns_vendor.so";
+const VENDOR_VALUE: c_int = 0x51b1;
+/// bionic's name of the default namespace as its errors print it (pinned linker.cpp: `g_default_namespace.set_name("(default)")`).
+const DEFAULT_NS: &str = "(default)";
 /// ANDROID_LOG_ERROR (log.h), set and read back through liblog's minimum priority.
 const LOG_PRIORITY: c_int = 6;
 
@@ -38,6 +43,7 @@ enum Mode {
     Ns,
     Exempt,
     Default,
+    Graph,
 }
 
 struct Env {
@@ -66,6 +72,7 @@ fn read_env() -> Result<Option<Env>, String> {
     let mode = match mode.as_str() {
         "ns" => Mode::Ns,
         "exempt" => Mode::Exempt,
+        "graph" => Mode::Graph,
         "default_entry" => Mode::Default,
         other => return Err(format!("ATL_NB_CB_MODE={other}: not a mode")),
     };
@@ -182,11 +189,12 @@ impl Table {
         default: &str,
         ty: u64,
         permitted: &str,
+        parent: usize,
     ) -> usize {
         let (name, default, permitted) = (cstr(name), cstr(default), cstr(permitted));
         let ld = ld.map(cstr);
         let ld = ld.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
-        // SAFETY: NUL-terminated strings or NULL; the parent is NULL, the linker's default namespace.
+        // SAFETY: NUL-terminated strings or NULL; the parent is a namespace handle, or NULL = the linker's default namespace.
         unsafe {
             (self.0.createNamespace.expect("createNamespace"))(
                 name.as_ptr(),
@@ -194,7 +202,7 @@ impl Table {
                 default.as_ptr(),
                 ty,
                 permitted.as_ptr(),
-                std::ptr::null_mut(),
+                parent as _,
             ) as usize
         }
     }
@@ -329,14 +337,46 @@ fn row_e(t: &Table) -> Row {
     Ok(())
 }
 
-/// (n): the isolated app namespace, default search path and permitted path both the app's dir, its parent the default namespace; linked with the public list.
-fn row_n(t: &Table, app: &Path, ty: u64, sonames: &str) -> Result<usize, String> {
+/// Exported names of the generated `[system]` section (LN6-1 facts: `section/system.cc` `BuildSystemSection`, `namespace/{sphal,rs,productdefault}.cc`): `default`, `sphal`, `rs`, `product` visible. No `system` namespace (libnativeloader's parent is `default`); no VNDK or APEX, so `vndk` and `com_android_art` have none. The last name is no namespace at all.
+const EXPORTED: [(&str, bool); 8] = [
+    ("default", true),
+    ("sphal", true),
+    ("rs", true),
+    ("product", true),
+    ("system", false),
+    ("vndk", false),
+    ("com_android_art", false),
+    ("no_such_namespace", false),
+];
+
+/// (e2): the exported names of the generated graph (EXPORTED): a namespace where one is visible, NULL where none is.
+fn row_e2(t: &Table) -> Row {
+    for (name, visible) in EXPORTED {
+        let ns = t.exported(name);
+        if (ns != 0) != visible {
+            let want = if visible { "a namespace" } else { "NULL" };
+            return Err(format!("{name}: namespace {ns:#x}, expected {want}"));
+        }
+    }
+    Ok(())
+}
+
+/// libnativeloader's parent (`native_loader_namespace.cpp` `Create`): the exported `system`, else `default`.
+fn app_parent(t: &Table) -> usize {
+    match t.exported("system") {
+        0 => t.exported("default"),
+        system => system,
+    }
+}
+
+/// (n): the isolated app namespace, default search path and permitted path both the app's dir, its parent `parent` (0 = the linker's default namespace); linked with the public list.
+fn row_n(t: &Table, app: &Path, ty: u64, sonames: &str, parent: usize) -> Result<usize, String> {
     let app = app.display().to_string();
-    let ns = t.create(NAMESPACE, None, &app, ty, &app);
+    let ns = t.create(NAMESPACE, None, &app, ty, &app, parent);
     if ns == 0 {
         return Err(format!("createNamespace {NAMESPACE}: {}", t.error()));
     }
-    if !t.link(ns, 0, sonames) {
+    if !t.link(ns, parent, sonames) {
         return Err(format!("linkNamespaces: {}", t.error()));
     }
     Ok(ns)
@@ -435,24 +475,49 @@ fn row_y(t: &Table, ns: usize, sdk: c_int) -> Row {
     )
 }
 
-fn check(letter: char, row: Row) -> bool {
+/// (g): `default` is isolated: the vendor library is not found by name there, and its absolute path is not accessible for `default`. The namespace-scoped call: loadLibrary's add_dir would make the directory accessible. Runs before (v) loads the library anywhere.
+fn row_g(t: &Table, default: usize, exe: &str, vendor: &str) -> Row {
+    let route = Route::Scoped(default);
+    denied(t, route, VENDOR_LIB, &not_found(VENDOR_LIB))?;
+    denied(t, route, vendor, &not_accessible(vendor, exe, DEFAULT_NS))
+}
+
+/// (v): a load through `sphal` by name: the vendor library loads, and its sibling value answers (ns_lib.c NS_SIBLING).
+fn row_v(t: &Table) -> Row {
+    let sphal = t.vendor();
+    if sphal == 0 {
+        return Err("getVendorNamespace: NULL, expected sphal".into());
+    }
+    let h = t.load_ext(VENDOR_LIB, sphal);
+    if h == 0 {
+        return Err(format!("{VENDOR_LIB}: {}", t.error()));
+    }
+    match value(t, h, "ns_sibling_value")? {
+        VENDOR_VALUE => Ok(()),
+        v => Err(format!(
+            "ns_sibling_value {v:#x}, expected {VENDOR_VALUE:#x}"
+        )),
+    }
+}
+
+fn check(label: impl std::fmt::Display, row: Row) -> bool {
     match row {
         Ok(()) => {
-            println!("nb-callbacks: ({letter}) ok");
+            println!("nb-callbacks: ({label}) ok");
             true
         }
         Err(why) => {
-            println!("nb-callbacks: ({letter}) FAIL {why}");
+            println!("nb-callbacks: ({label}) FAIL {why}");
             false
         }
     }
 }
 
 /// A row that yields a value: the check's verdict and the value (0 when it failed).
-fn checked<T: Default>(letter: char, r: Result<T, String>) -> (bool, T) {
+fn checked<T: Default>(label: impl std::fmt::Display, r: Result<T, String>) -> (bool, T) {
     match r {
-        Ok(v) => (check(letter, Ok(())), v),
-        Err(e) => (check(letter, Err(e)), T::default()),
+        Ok(v) => (check(label, Ok(())), v),
+        Err(e) => (check(label, Err(e)), T::default()),
     }
 }
 
@@ -461,6 +526,8 @@ struct Paths {
     exe: String,
     cutils: PathBuf,
     needs: PathBuf,
+    /// The vendor fixture's installed path (graph mode; not canonical, the stage has no links).
+    vendor: String,
 }
 
 /// The installed paths of guest `isa` (atl-android-paths, as the cdylib's `Config::installed` takes them). This process's own engine state is not the cdylib's, so the ISA decides here.
@@ -476,10 +543,15 @@ fn paths(app: &Path, isa: &str) -> Result<Paths, String> {
     let lib = PathBuf::from(atl_android_paths::native_bridge_lib(isa, bits));
     let cutils = real(lib.join("libcutils.so"))?;
     let needs = real(app.join("libns_needs.so"))?;
+    let vendor = format!(
+        "{}/{VENDOR_LIB}",
+        atl_android_paths::native_bridge_lib_in(atl_android_paths::VENDOR, isa, bits)
+    );
     Ok(Paths {
         exe: exe.display().to_string(),
         cutils,
         needs,
+        vendor,
     })
 }
 
@@ -513,6 +585,7 @@ fn run(env: &Env) -> Result<bool, String> {
     let ok = match env.mode {
         Mode::Ns => ns_rows(&t, env, isa, &p, &public),
         Mode::Exempt => exempt_rows(&t, env, &public),
+        Mode::Graph => graph_rows(&t, env, &p, &public),
         Mode::Default => default_rows(&t, env, &p),
     };
     Ok(ok)
@@ -521,11 +594,23 @@ fn run(env: &Env) -> Result<bool, String> {
 fn ns_rows(t: &Table, env: &Env, isa: &str, p: &Paths, public: &str) -> bool {
     let mut ok = check('i', row_i(t, env, isa));
     ok &= check('e', row_e(t));
+    ok &= app_rows(t, env, p, public, 0);
+    ok
+}
+
+/// The app namespace's rows, shared by `ns` and `graph`: (n) create and link under `parent` (0 = the linker's default), then (p) (o) (x) (a) (d) (k) (t).
+fn app_rows(t: &Table, env: &Env, p: &Paths, public: &str, parent: usize) -> bool {
     let (n, ns) = checked(
         'n',
-        row_n(t, &env.app, ISOLATED | ALSO_USED_AS_ANONYMOUS, public),
+        row_n(
+            t,
+            &env.app,
+            ISOLATED | ALSO_USED_AS_ANONYMOUS,
+            public,
+            parent,
+        ),
     );
-    ok &= n;
+    let mut ok = n;
     let route = Route::Scoped(ns);
     ok &= check('p', row_p(t, route));
     let (o, own) = row_o(t, route, &env.app);
@@ -547,8 +632,18 @@ fn ns_rows(t: &Table, env: &Env, isa: &str, p: &Paths, public: &str) -> bool {
 
 fn exempt_rows(t: &Table, env: &Env, public: &str) -> bool {
     let ty = ISOLATED | ALSO_USED_AS_ANONYMOUS | EXEMPT_LIST_ENABLED;
-    let (n, ns) = checked('n', row_n(t, &env.app, ty, public));
+    let (n, ns) = checked('n', row_n(t, &env.app, ty, public, 0));
     n & check('y', row_y(t, ns, env.sdk))
+}
+
+/// Mode `graph` (LN6-2): the exported names, the app namespace under the generated graph's parent, then (g) and (v). (g) must run before anything loads the vendor library.
+fn graph_rows(t: &Table, env: &Env, p: &Paths, public: &str) -> bool {
+    let mut ok = check("e2", row_e2(t));
+    ok &= app_rows(t, env, p, public, app_parent(t));
+    let default = t.exported("default");
+    ok &= check("g", row_g(t, default, &p.exe, &p.vendor));
+    ok &= check("v", row_v(t));
+    ok
 }
 
 /// The red baseline: the same fixtures through `loadLibrary`, the default namespace: p and o load, x a d k load too (their own failures).

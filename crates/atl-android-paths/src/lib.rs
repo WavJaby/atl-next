@@ -36,12 +36,18 @@ pub const SELINUX_CONTEXT: &str = "/dev/atl/selinux_context";
 /// Guest native libraries of native-bridge ISA `isa` at guest pointer width `pointer_bits`: Soong installs a `native_bridge_supported` module's bridge variant under
 /// `lib<bits>/<NativeBridgeRelativePath>` by the module's own width (`lib` for 32-bit, `lib64` for 64-bit), whatever the host's: the guest linker's default search path.
 pub fn native_bridge_lib(isa: &str, pointer_bits: u32) -> String {
-    let dir = if pointer_bits == 32 {
-        "/system/lib"
-    } else {
-        "/system/lib64"
-    };
-    format!("{dir}/{isa}")
+    native_bridge_lib_in(SYSTEM, isa, pointer_bits)
+}
+
+/// [`native_bridge_lib`] under partition `partition` (`SYSTEM`, `VENDOR`, ...): the same Soong layout on any partition (LN6-2's vendor fixture).
+pub fn native_bridge_lib_in(partition: &str, isa: &str, pointer_bits: u32) -> String {
+    let dir = if pointer_bits == 32 { "lib" } else { "lib64" };
+    format!("{partition}/{dir}/{isa}")
+}
+
+/// The linker config bionic reads for guest ISA `isa` (`get_ld_config_file_path`: `/system/etc/ld.config.<ABI_STRING>.txt` before `/linkerconfig/ld.config.txt`).
+pub fn ld_config_abi(isa: &str) -> String {
+    format!("{SYSTEM}/etc/ld.config.{isa}.txt")
 }
 
 /// Guest executables of native-bridge ISA `isa` (`bin/<NativeBridgeRelativePath>`): its linker and app_process ([`native_bridge_exes`]).
@@ -152,13 +158,32 @@ pub fn valid_package_name(package: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{native_bridge_exes, valid_package_name};
+    use super::{
+        VENDOR, ld_config_abi, native_bridge_exes, native_bridge_lib, native_bridge_lib_in,
+        valid_package_name,
+    };
 
     /// Soong's install names (frameworks/libs/native_bridge_support android_api/linker and app_process Android.bp): `stem` + the lib64-only `suffix: "64"`; no lib32 suffix on either.
     #[test]
     fn guest_exes_take_soong_install_names() {
         assert_eq!(native_bridge_exes(64), ("linker64", "app_process64"));
         assert_eq!(native_bridge_exes(32), ("linker", "app_process"));
+    }
+
+    /// Literal paths: `lib` for 32-bit, `lib64` for 64-bit, the ISA dir last, on the system and on any partition; the config is named by the ABI string.
+    #[test]
+    fn native_bridge_dirs_take_the_soong_layout() {
+        assert_eq!(native_bridge_lib("arm64", 64), "/system/lib64/arm64");
+        assert_eq!(native_bridge_lib("arm", 32), "/system/lib/arm");
+        assert_eq!(
+            native_bridge_lib_in(VENDOR, "x86_64", 64),
+            "/vendor/lib64/x86_64"
+        );
+        assert_eq!(native_bridge_lib_in(VENDOR, "arm", 32), "/vendor/lib/arm");
+        assert_eq!(
+            ld_config_abi("riscv64"),
+            "/system/etc/ld.config.riscv64.txt"
+        );
     }
 
     /// Each example is one clause of the rule: charset, leading `.`, separator, empty, non-ASCII.

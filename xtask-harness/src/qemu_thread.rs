@@ -33,7 +33,7 @@ const UNSET: &str = "atl.qt.unset";
 const HARNESS: Harness = Harness {
     test: "qemu_thread",
     prefix: "qemu-thread",
-    checks: &['s', 'p', 'j', 'd', 'k', 'm', 'x', 'r', 'q', 'c', 'g', 'i'],
+    checks: &["s", "p", "j", "d", "k", "m", "x", "r", "q", "c", "g", "i"],
     breaks: &[
         "qt_handle_glibc",
         "qt_exit_resume",

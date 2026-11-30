@@ -19,13 +19,13 @@ use crate::verdict::{Failure, Verdict};
 
 /// The check letters a run must print ok. `q` (the fp-tail row, tests/qemu_jni.rs) is checked only where the host has the SysV `%al` convention, so riscv64 runs do not expect it.
 #[cfg(target_arch = "x86_64")]
-const CHECKS: &[char] = &[
-    's', 'v', 'e', 'c', 'j', 't', 'd', 'f', 'a', 'p', 'q', 'V', 'o', 'm', 'x', 'n', 'r', 'l', 'g',
-    'R',
+const CHECKS: &[&str] = &[
+    "s", "v", "e", "c", "j", "t", "d", "f", "a", "p", "q", "V", "o", "m", "x", "n", "r", "l", "g",
+    "R",
 ];
 #[cfg(not(target_arch = "x86_64"))]
-const CHECKS: &[char] = &[
-    's', 'v', 'e', 'c', 'j', 't', 'd', 'f', 'a', 'p', 'V', 'o', 'm', 'x', 'n', 'r', 'l', 'g', 'R',
+const CHECKS: &[&str] = &[
+    "s", "v", "e", "c", "j", "t", "d", "f", "a", "p", "V", "o", "m", "x", "n", "r", "l", "g", "R",
 ];
 const TESTDATA: &str = "xtask-harness/testdata/qemu-jni";
 const HARNESS: Harness = Harness {

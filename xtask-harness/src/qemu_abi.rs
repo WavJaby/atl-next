@@ -20,7 +20,7 @@ const TESTDATA: &str = "xtask-harness/testdata/qemu-abi";
 const HARNESS: Harness = Harness {
     test: "qemu_abi",
     prefix: "qemu-abi",
-    checks: &['s', 'x', 'v', 'k', 'r', 'd', 'e', 'z', 'f'],
+    checks: &["s", "x", "v", "k", "r", "d", "e", "z", "f"],
     breaks: &["qa_stack_off", "qa_v_lane", "qa_x_lane"],
 };
 /// The engine's breaks (atl-qemu-engine build.rs `BREAKS`): each runs against its own engine `.so`.

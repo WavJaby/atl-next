@@ -40,7 +40,7 @@ const SKIP_RELOC: &str = "skip_reloc";
 pub(crate) struct Harness {
     pub(crate) test: &'static str,
     pub(crate) prefix: &'static str,
-    pub(crate) checks: &'static [char],
+    pub(crate) checks: &'static [&'static str],
     pub(crate) breaks: &'static [&'static str],
 }
 
@@ -48,25 +48,25 @@ const HARNESSES: [Harness; 4] = [
     Harness {
         test: "qemu_linker",
         prefix: "qemu-linker",
-        checks: &['p', 'r', 't', 'a', 's'],
+        checks: &["p", "r", "t", "a", "s"],
         breaks: &["qe_site", "qe_nomap", "qe_id"],
     },
     Harness {
         test: "qemu_start",
         prefix: "qemu-start",
-        checks: &['s', 'e', 't', 'h', 'g'],
+        checks: &["s", "e", "t", "h", "g"],
         breaks: &["qe_no_tls"],
     },
     Harness {
         test: "qemu_dlopen",
         prefix: "qemu-dlopen",
-        checks: &['s', 'i', 'm', 'f', 'd', 'y', 'c', 'v'],
+        checks: &["s", "i", "m", "f", "d", "y", "c", "v"],
         breaks: &[SKIP_RELOC],
     },
     Harness {
         test: "qemu_main",
         prefix: "qemu-main",
-        checks: &['s', 'c', 'k', 'n', 'e', 'v', 'd', 'l', 'r'],
+        checks: &["s", "c", "k", "n", "e", "v", "d", "l", "r"],
         breaks: &[
             "shorty_swap",
             "main_exit_unbound",
@@ -85,7 +85,7 @@ pub struct Args {
     /// Only the linker namespace probe and its baseline.
     #[arg(long)]
     pub namespace: bool,
-    /// Only the bridge's namespace callbacks (LN5): libnativeloader's sequence through `NativeBridgeItf` on the cdylib, the guest closure staged at its installed paths, and the exempt-list and baseline runs.
+    /// Only the bridge's namespace callbacks (LN5, LN6-2): libnativeloader's sequence through `NativeBridgeItf` on the cdylib, the guest closure staged at its installed paths; the exempt-list and baseline runs, then the generated-graph run and its `abi_swap` break. The graph runs need a second guest's linker config in the build dir (`xtask native --native-bridge <arch>`).
     #[arg(long)]
     pub callbacks: bool,
     /// Out dir (default: as for `xtask qemu`).
@@ -384,7 +384,7 @@ const DEFAULT_NAMESPACE: &str = "default_namespace";
 const NAMESPACE: Harness = Harness {
     test: "qemu_dlopen",
     prefix: "qemu-ns",
-    checks: &['s', 'r', 'n', 'p', 'o', 'm', 'x', 'a', 'd', 'k', 't'],
+    checks: &["s", "r", "n", "p", "o", "m", "x", "a", "d", "k", "t"],
     breaks: &[DEFAULT_NAMESPACE],
 };
 
@@ -468,25 +468,39 @@ fn namespace(root: &Path, args: &Args) -> Result<ExitCode> {
 
 /// Harness-level baseline of the callbacks probe (module doc of tests/nb_callbacks.rs, mode `default_entry`).
 const DEFAULT_ENTRY: &str = "default_entry";
-/// The app's `lib/<isa>/` and the link-only `libcutils` stub of the callbacks fixtures, under the run dir.
+/// Harness-level break of the graph runs (LN6-2): the own linker config is replaced by another ABI's.
+const ABI_SWAP: &str = "abi_swap";
+/// The app's `lib/<isa>/`, the link-only `libcutils` stub and the vendor fixture's dir of the callbacks fixtures, under the run dir.
 const CB_APP: &str = "cb-app";
 const CB_STUB: &str = "cb-stub";
+const CB_VENDOR: &str = "cb-vendor";
+/// The vendor fixture (`ns_lib.c` role SIBLING, LN6-2): staged in the vendor partition's NB lib dir for the graph runs.
+const VENDOR_LIB: &str = "libns_vendor.so";
 /// The bridge's namespace callbacks (`nb_callbacks`, mode `ns`): every row of the plain run.
 const CALLBACKS: Harness = Harness {
     test: "nb_callbacks",
     prefix: "nb-callbacks",
-    checks: &['i', 'e', 'n', 'p', 'o', 'x', 'a', 'd', 'k', 't'],
+    checks: &["i", "e", "n", "p", "o", "x", "a", "d", "k", "t"],
     breaks: &[DEFAULT_ENTRY],
 };
 /// The exempt-list runs (mode `exempt`, SDK 23 and 24): row n and row y.
 const CALLBACKS_EXEMPT: Harness = Harness {
     test: "nb_callbacks",
     prefix: "nb-callbacks",
-    checks: &['n', 'y'],
+    checks: &["n", "y"],
     breaks: &[],
 };
+/// The generated graph (LN6-2, mode `graph`): the exported names, the app namespace under the graph's parent, `default` isolated, a load through `sphal`.
+const CALLBACKS_GRAPH: Harness = Harness {
+    test: "nb_callbacks",
+    prefix: "nb-callbacks",
+    checks: &["e2", "n", "p", "o", "x", "a", "d", "k", "t", "g", "v"],
+    breaks: &[ABI_SWAP],
+};
 
-/// `--callbacks` (LN5): libnativeloader's Android-branch sequence on the bridge cdylib's `NativeBridgeItf` (tests/nb_callbacks.rs). The guest closure is staged at its installed paths under bwrap, so `Config::installed` finds it as on a device. Runs: the plain probe at SDK 24, the exempt list at SDK 23 and 24, and the red baseline (`default_entry`: `loadLibrary`, no namespace).
+/// `--callbacks` (LN5, LN6-2): libnativeloader's Android-branch sequence on the bridge cdylib's `NativeBridgeItf` (tests/nb_callbacks.rs). The guest closure is staged at its installed paths under bwrap, so `Config::installed` finds it as on a device.
+/// Config-free stage: the plain probe at SDK 24, the exempt list at SDK 23 and 24, the red baseline (`default_entry`: `loadLibrary`, no namespace).
+/// Graph stages: `graph` (every built guest's `ld.config.<arch>.txt` at its path, the vendor fixture) and its break `abi_swap` (own config replaced by another ABI's).
 fn callbacks(root: &Path, args: &Args) -> Result<ExitCode> {
     let isa = args.arch.as_str();
     let (dir, engine) = probe_env(root, args, "qemu-linker-cb", "qemu-linker-cb")?;
@@ -502,21 +516,12 @@ fn callbacks(root: &Path, args: &Args) -> Result<ExitCode> {
     if let Some((so, boot)) = &engine {
         files.extend(atld_run::qemu_engine_files(isa, so, boot));
     }
-    let stage = dir.join("cb-root");
-    if stage.exists() {
-        std::fs::remove_dir_all(&stage).with_context(|| format!("removing {}", stage.display()))?;
-    }
-    for (src, android) in &files {
-        let at = stage.join(android.trim_start_matches('/'));
-        let parent = at.parent().context("staged path has no parent")?;
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-        std::fs::copy(src, &at)
-            .with_context(|| format!("copying {} to {}", src.display(), at.display()))?;
-    }
-    // LP32 bionic aborts above tid 65535: a PID namespace of the run's own, as `small_pids_argv` gives the other harnesses
-    let wrap = system_wrap_with(&stage, true)?;
     let out = crate::out::out_dir(root, args.out.as_deref())?;
+    // the config-free stage: no linker config is staged, as in LN5
+    let plain = dir.join("cb-root");
+    stage_files(&plain, &files)?;
+    // LP32 bionic aborts above tid 65535: a PID namespace of the run's own, as `small_pids_argv` gives the other harnesses
+    let plain_wrap = system_wrap_with(&plain, true)?;
     let lib = crate::cdylib::stage(
         root,
         &out,
@@ -530,7 +535,13 @@ fn callbacks(root: &Path, args: &Args) -> Result<ExitCode> {
     let app = dir.join(CB_APP).join("lib").join(isa);
     let ndk = crate::ndk::default_ndk(root)?;
     let target = NdkTarget::new(root, &ndk, isa, GUEST_API)?;
-    cb_libs(root, &target, &app, &dir.join(CB_STUB))?;
+    cb_libs(
+        root,
+        &target,
+        &app,
+        &dir.join(CB_STUB),
+        &dir.join(CB_VENDOR),
+    )?;
     let public = atl_layout::Layout::of(root)?
         .src()
         .join("aosp/system/core/rootdir/etc/public.libraries.android.txt");
@@ -539,28 +550,120 @@ fn callbacks(root: &Path, args: &Args) -> Result<ExitCode> {
         "missing {} (xtask fetch)",
         public.display()
     );
+    // the graph stages (LN6-2): every built guest's linker config at its path, the own one the bionic reads; `abi_swap` stages another ABI's config at the own path
+    let host = std::env::consts::ARCH;
+    let own = atld_run::nb_linker_config_row(graph, isa)?;
+    let others = other_graphs(root, &out, host, isa)?;
+    let partner = others
+        .iter()
+        .min_by_key(|(_, other_bits, _)| *other_bits != bits)
+        .with_context(|| {
+            format!(
+                "no other guest's linker config under {}: the graph runs need another ABI; build one with `cargo xtask native --host {host} --native-bridge <arch> --for app`",
+                out.display()
+            )
+        })?;
+    let partner_src = atld_run::nb_linker_config_row(&partner.2, &partner.0)?.0;
+    let mut rows = vec![own.clone()];
+    for (other, _, other_graph) in &others {
+        rows.push(atld_run::nb_linker_config_row(other_graph, other)?);
+    }
+    let vendor = (
+        dir.join(CB_VENDOR).join(VENDOR_LIB),
+        format!(
+            "{}/{VENDOR_LIB}",
+            atl_android_paths::native_bridge_lib_in(atl_android_paths::VENDOR, isa, bits)
+        ),
+    );
+    let mut swap_rows = rows.clone();
+    swap_rows[0] = (partner_src, own.1.clone());
+    let graph_files: Vec<(PathBuf, String)> = files
+        .iter()
+        .cloned()
+        .chain(rows)
+        .chain([vendor.clone()])
+        .collect();
+    let swap_files: Vec<(PathBuf, String)> = files
+        .iter()
+        .cloned()
+        .chain(swap_rows)
+        .chain([vendor])
+        .collect();
+    let graph_stage = dir.join("cb-root-graph");
+    let swap_stage = dir.join("cb-root-swap");
+    stage_files(&graph_stage, &graph_files)?;
+    stage_files(&swap_stage, &swap_files)?;
+    let graph_wrap = system_wrap_with(&graph_stage, true)?;
+    let swap_wrap = system_wrap_with(&swap_stage, true)?;
     let identity = if args.arch == std::env::consts::ARCH {
         "identity"
     } else {
         "qemu"
     };
     let route = format!("nb-callbacks: route {identity} {isa}");
-    let runs: [(&str, &Harness, &str, u32, Option<&str>); 4] = [
-        ("callbacks", &CALLBACKS, "ns", 24, None),
-        ("exempt23", &CALLBACKS_EXEMPT, "exempt", 23, None),
-        ("exempt24", &CALLBACKS_EXEMPT, "exempt", 24, None),
+    // (run name, harness, mode, SDK, break, the stage's bwrap wrapper)
+    type CbRun<'a> = (
+        &'a str,
+        &'a Harness,
+        &'a str,
+        u32,
+        Option<&'a str>,
+        &'a [OsString],
+    );
+    let runs: [CbRun<'_>; 6] = [
+        (
+            "callbacks",
+            &CALLBACKS,
+            "ns",
+            24,
+            None,
+            plain_wrap.as_slice(),
+        ),
+        (
+            "exempt23",
+            &CALLBACKS_EXEMPT,
+            "exempt",
+            23,
+            None,
+            plain_wrap.as_slice(),
+        ),
+        (
+            "exempt24",
+            &CALLBACKS_EXEMPT,
+            "exempt",
+            24,
+            None,
+            plain_wrap.as_slice(),
+        ),
         (
             "default_entry",
             &CALLBACKS,
             "default_entry",
             24,
             Some(DEFAULT_ENTRY),
+            plain_wrap.as_slice(),
+        ),
+        (
+            "graph",
+            &CALLBACKS_GRAPH,
+            "graph",
+            24,
+            None,
+            graph_wrap.as_slice(),
+        ),
+        (
+            "abi_swap",
+            &CALLBACKS_GRAPH,
+            "graph",
+            24,
+            Some(ABI_SWAP),
+            swap_wrap.as_slice(),
         ),
     ];
     let (isa_path, lib, app, public, provider) = (PathBuf::from(isa), lib, app, public, provider);
     let mut fails = Vec::new();
     let mut total = 0;
-    for (name, h, mode, sdk, brk) in runs {
+    for (name, h, mode, sdk, brk, wrap) in runs {
         if brk.is_some() && args.no_breaks {
             continue;
         }
@@ -576,17 +679,8 @@ fn callbacks(root: &Path, args: &Args) -> Result<ExitCode> {
             ("ATL_NB_CB_MODE", mode_path.as_path()),
             ("ATL_NB_CB_SDK", sdk_path.as_path()),
         ];
-        let r = harness_in(
-            root,
-            &dir,
-            h,
-            &env,
-            &dir.join(CB_APP),
-            brk,
-            &run_name,
-            &wrap,
-        )
-        .and_then(|()| cb_rows(&dir.join(format!("{run_name}.log")), &route, mode));
+        let r = harness_in(root, &dir, h, &env, &dir.join(CB_APP), brk, &run_name, wrap)
+            .and_then(|()| cb_rows(&dir.join(format!("{run_name}.log")), &route, mode, brk));
         if let Err(e) = r {
             // the run's rows go to the job's output: its log is in the build dir, which only xtask sees
             let log = dir.join(format!("{run_name}.log"));
@@ -612,15 +706,52 @@ fn callbacks(root: &Path, args: &Args) -> Result<ExitCode> {
     })
 }
 
-/// The callbacks fixtures (LN5): the app's `lib/<isa>/` holds own, sibling and needs (DT_NEEDED own and `libcutils.so`); the platform's `libcutils.so` is a link-only stub in `stub` (never shipped). Each DT_NEEDED is checked before any run.
-fn cb_libs(root: &Path, target: &NdkTarget, app: &Path, stub: &Path) -> Result<()> {
-    for d in [app, stub] {
+/// Stages `files` (source, installed path) under `stage`, replacing an earlier stage there.
+fn stage_files(stage: &Path, files: &[(PathBuf, String)]) -> Result<()> {
+    if stage.exists() {
+        std::fs::remove_dir_all(stage).with_context(|| format!("removing {}", stage.display()))?;
+    }
+    for (src, android) in files {
+        let at = stage.join(android.trim_start_matches('/'));
+        let parent = at.parent().context("staged path has no parent")?;
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+        std::fs::copy(src, &at)
+            .with_context(|| format!("copying {} to {}", src.display(), at.display()))?;
+    }
+    Ok(())
+}
+
+/// The other guests whose graph dir holds a linker config (`native::graph_dir` per arches.toml `[guest]`): (arch, pointer bits, graph dir).
+fn other_graphs(
+    root: &Path,
+    out: &Path,
+    host: &str,
+    isa: &str,
+) -> Result<Vec<(String, u32, PathBuf)>> {
+    let mut found = Vec::new();
+    for (arch, row) in crate::arches::load(root)?.iter() {
+        if arch == isa || row.guest.is_none() {
+            continue;
+        }
+        let graph = crate::native::graph_dir(out, host, arch);
+        if atld_run::linker_config_file(&graph, arch).is_file() {
+            found.push((arch.clone(), row.pointer_bits, graph));
+        }
+    }
+    Ok(found)
+}
+
+/// The callbacks fixtures (LN5): the app's `lib/<isa>/` holds own, sibling and needs (DT_NEEDED own and `libcutils.so`); the platform's `libcutils.so` is a link-only stub in `stub` (never shipped); the vendor fixture (LN6-2, role SIBLING) in `vendor`. Each DT_NEEDED is checked before any run.
+fn cb_libs(root: &Path, target: &NdkTarget, app: &Path, stub: &Path, vendor: &Path) -> Result<()> {
+    for d in [app, stub, vendor] {
         if d.exists() {
             std::fs::remove_dir_all(d).with_context(|| format!("removing {}", d.display()))?;
         }
         std::fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
     }
     cb_lib(root, target, stub, "cutils", "PRIVATE", &[], &[])?;
+    cb_lib(root, target, vendor, "ns_vendor", "SIBLING", &[], &[])?;
     cb_lib(root, target, app, "ns_sibling", "SIBLING", &[], &[app])?;
     cb_lib(root, target, app, "ns_own", "OWN", &["ns_sibling"], &[app])?;
     cb_lib(
@@ -673,7 +804,7 @@ fn cb_lib(
 }
 
 /// What one callbacks run's log must hold beyond the harness verdict: the route, and in the baseline the controls passing and each denial failing for its own reason (loaded, or the own marker set).
-fn cb_rows(log: &Path, route: &str, mode: &str) -> Result<()> {
+fn cb_rows(log: &Path, route: &str, mode: &str, brk: Option<&str>) -> Result<()> {
     let text =
         std::fs::read_to_string(log).with_context(|| format!("reading {}", log.display()))?;
     let mut want = vec![route.to_owned()];
@@ -681,6 +812,16 @@ fn cb_rows(log: &Path, route: &str, mode: &str) -> Result<()> {
         want.extend(['p', 'o'].map(|c| format!("nb-callbacks: ({c}) ok")));
         want.extend(['x', 'a', 'd'].map(|c| format!("nb-callbacks: ({c}) FAIL loaded ")));
         want.push("nb-callbacks: (k) FAIL own marker 1, expected 0".to_owned());
+    }
+    if brk == Some(ABI_SWAP) {
+        // the swapped config names the same namespaces, so (e2) holds; the vendor library is missing from the swapped search path, so (v) fails for its own reason
+        want.push("nb-callbacks: (e2) ok".to_owned());
+        ensure!(
+            text.lines()
+                .any(|l| l.starts_with("nb-callbacks: (v) FAIL ") && l.contains("not found")),
+            "no `(v) FAIL ... not found` row, log {}",
+            log.display()
+        );
     }
     for w in want {
         ensure!(
@@ -775,12 +916,18 @@ fn skip_relative(so: &Path, out: &Path) -> Result<()> {
 /// Harness-level break of `qemu_staged`: the stage leaves the boot executable out.
 const NO_BOOT_EXE: &str = "no_boot_exe";
 /// Breaks that change the run's files, not the product build: never enabled as a `break-<name>` feature.
-const HARNESS_BREAKS: [&str; 4] = [SKIP_RELOC, NO_BOOT_EXE, DEFAULT_NAMESPACE, DEFAULT_ENTRY];
+const HARNESS_BREAKS: [&str; 5] = [
+    SKIP_RELOC,
+    NO_BOOT_EXE,
+    DEFAULT_NAMESPACE,
+    DEFAULT_ENTRY,
+    ABI_SWAP,
+];
 /// The Q6-5 staged boot (module doc).
 const STAGED: Harness = Harness {
     test: "qemu_staged",
     prefix: "qemu-staged",
-    checks: &['b'],
+    checks: &["b"],
     breaks: &[NO_BOOT_EXE],
 };
 
@@ -823,11 +970,17 @@ pub(crate) fn system_wrap(stage: &Path) -> Result<Vec<OsString>> {
 /// [`system_wrap`], with `unshare_pid` when set: the command gets a PID namespace of its own (LP32 bionic needs thread ids below 65535, as `qemu_gate::small_pids_argv` gives the other harnesses).
 pub(crate) fn system_wrap_with(stage: &Path, unshare_pid: bool) -> Result<Vec<OsString>> {
     let system = atl_android_paths::SYSTEM;
-    // bwrap's root is a tmpfs, so /system can be made on it; every host top-level entry is bound as it is (devices included: cargo, sccache), except one named /system
+    // the stage's top-level dirs replace the host's entries of those names: `system` as `/system`, the others (`vendor`, LN6-2) likewise
+    let mut tops = Vec::new();
+    for entry in std::fs::read_dir(stage).with_context(|| format!("listing {}", stage.display()))? {
+        tops.push(entry?.file_name());
+    }
+    // bwrap's root is a tmpfs, so /system can be made on it; every host top-level entry is bound as it is (devices included: cargo, sccache), except those the stage replaces
     let mut a = bwrap::Args::new();
     for entry in std::fs::read_dir("/").context("listing /")? {
         let path = entry?.path();
-        if path == Path::new(system) {
+        if path == Path::new(system) || tops.iter().any(|t| path.file_name() == Some(t.as_os_str()))
+        {
             continue;
         }
         match std::fs::read_link(&path) {
@@ -840,6 +993,12 @@ pub(crate) fn system_wrap_with(stage: &Path, unshare_pid: bool) -> Result<Vec<Os
     }
     a.ro_bind(stage.join(system.trim_start_matches('/')), system)
         .die_with_parent();
+    for top in tops
+        .iter()
+        .filter(|t| t.as_os_str() != OsStr::new("system"))
+    {
+        a.ro_bind(stage.join(top), Path::new("/").join(top));
+    }
     let mut wrap: Vec<OsString> = vec![bwrap::PROGRAM.into()];
     wrap.extend(a.end());
     // drop bwrap's closing `--`: unit_use inserts cargo's --message-format before the first `--` it finds, which must be cargo's; the command (cargo) is never taken for an option
@@ -968,10 +1127,10 @@ pub(crate) fn harness_in(
         [run.stdout.as_bytes(), run.stderr.as_bytes()].concat(),
     )?;
     let text = &run.stdout;
-    let ok = |c: char| text.lines().any(|l| l == format!("{}: ({c}) ok", h.prefix));
+    let ok = |c: &str| text.lines().any(|l| l == format!("{}: ({c}) ok", h.prefix));
     match brk {
         None => {
-            let red: Vec<char> = h.checks.iter().copied().filter(|&c| !ok(c)).collect();
+            let red: Vec<&str> = h.checks.iter().copied().filter(|&c| !ok(c)).collect();
             ensure!(
                 red.is_empty() && run.status.success(),
                 "checks {red:?} not ok ({}), log {}",

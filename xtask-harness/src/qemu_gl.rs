@@ -28,7 +28,7 @@ const HARNESS: Harness = Harness {
     test: "qemu_gl",
     prefix: "qemu-gl",
     checks: &[
-        's', 'b', 'c', 'u', 'd', 't', 'a', 'i', 'j', 'k', 'n', 'e', 'f', 'g', 'h', 'p',
+        "s", "b", "c", "u", "d", "t", "a", "i", "j", "k", "n", "e", "f", "g", "h", "p",
     ],
     breaks: &["v_drop", "drop_stack", "ret_int", "egl_raw", "egl_nodedup"],
 };
