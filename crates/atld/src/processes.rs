@@ -76,10 +76,10 @@ impl<T> Processes<T> {
         gone
     }
 
-    /// `f` on each live record with its host pid.
-    pub fn each(&self, mut f: impl FnMut(i32, &T)) {
+    /// `f` on each record not ended yet: its host pid, whether the services' kill went out (dying, not left running), the record.
+    pub fn each(&self, mut f: impl FnMut(i32, bool, &T)) {
         for (pid, l) in self.lock().iter() {
-            f(*pid, &l.record);
+            f(*pid, l.killed, &l.record);
         }
     }
 

@@ -269,6 +269,12 @@ fn kill_ends_the_app_cgroup(zygote: &Zygote, app: &AppProcess) -> Result<Vec<Str
     if app.group.populated()? {
         fails.push(format!("{} still populated", app.group.dir().display()));
     }
+    // as atld ends an app (ProcessList.killProcessGroup): the leaf goes, or the cgroup atld runs in cannot be removed
+    if let Err(e) = app.group.end() {
+        fails.push(format!("{}: not removed: {e}", app.group.dir().display()));
+    } else if app.group.dir().exists() {
+        fails.push(format!("{} left after its end", app.group.dir().display()));
+    }
     println!(
         "{CHECK}: {} (exit {:?}, helper {:?})",
         if fails.is_empty() { "PASS" } else { "FAIL" },

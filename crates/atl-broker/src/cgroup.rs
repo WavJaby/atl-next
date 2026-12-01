@@ -8,8 +8,12 @@
 use std::fs;
 use std::io;
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
 use crate::other;
 
@@ -70,8 +74,50 @@ impl AppGroup {
     /// Whether any process is left in it (`cgroup.events` `populated`).
     pub fn populated(&self) -> io::Result<bool> {
         let events = fs::read_to_string(self.dir.join("cgroup.events"))?;
-        Ok(events.lines().any(|l| l == "populated 1"))
+        Ok(is_populated(&events))
     }
+
+    /// libprocessgroup `KillProcessGroup` (processgroup.cpp): `cgroup.kill`, a wait for `populated 0` (poll on `cgroup.events`), then the leaf removed; again while the removal is EBUSY (a fork that
+    /// joined late), all within [`END_LIMIT`]. A leaf left behind keeps its parent from being removed: the unit or scope atld runs in could not be released. An ended leaf is left as it is.
+    pub fn end(&self) -> io::Result<()> {
+        let until = Instant::now() + END_LIMIT;
+        let events = match fs::File::open(self.dir.join("cgroup.events")) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            r => r?,
+        };
+        let populated = || -> io::Result<bool> {
+            let mut buf = [0u8; 256];
+            let n = events.read_at(&mut buf, 0)?;
+            Ok(is_populated(&String::from_utf8_lossy(&buf[..n])))
+        };
+        loop {
+            self.kill()?;
+            while populated()? {
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                let ts = Timespec::try_from(left).map_err(|_| other("limit out of range"))?;
+                // cgroup.events notifies a change as POLLPRI (cgroup-v2.rst)
+                poll(&mut [PollFd::new(&events, PollFlags::PRI)], Some(&ts))?;
+            }
+            match fs::remove_dir(&self.dir) {
+                Err(e) if e.raw_os_error() == Some(EBUSY) && Instant::now() < until => {}
+                r => return r,
+            }
+        }
+    }
+}
+
+/// libprocessgroup's kill bound (processgroup.cpp `KillProcessGroup`): 2200 ms, from its former 40 kill and 400 removal retries at 5 ms.
+pub const END_LIMIT: Duration = Duration::from_millis(2200);
+
+/// errno EBUSY (asm-generic/errno-base.h): rmdir of a cgroup that still has processes.
+const EBUSY: i32 = 16;
+
+/// `cgroup.events` text says processes are left.
+fn is_populated(events: &str) -> bool {
+    events.lines().any(|l| l == "populated 1")
 }
 
 impl Drop for AppGroup {

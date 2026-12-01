@@ -51,6 +51,12 @@ const ALLOWED: &[(&str, &str, Class, &str)] = &[
         "base dir of the Wayland and PipeWire sockets (XDG base dirs)",
     ),
     (
+        "crates/atl-platform-host-linux/src/cgroup_scope.rs",
+        "XDG_RUNTIME_DIR",
+        Class::Platform,
+        "the systemd user bus at $XDG_RUNTIME_DIR/bus (sd-bus's user bus address), for the delegated scope",
+    ),
+    (
         "crates/atl-platform-host-linux/src/app_access.rs",
         "PIPEWIRE_RUNTIME_DIR",
         Class::Platform,

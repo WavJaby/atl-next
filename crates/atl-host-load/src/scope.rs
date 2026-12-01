@@ -653,7 +653,19 @@ fn drain(tree: &Tree) -> Result<(), String> {
         }
         std::thread::sleep(POLL);
     }
-    fs::remove_dir(&tree.workload).map_err(|e| format!("leaf not released: {e}"))
+    trim(&tree.workload).map_err(|e| format!("leaf not released: {e}"))
+}
+
+/// Removes an unpopulated cgroup with the child cgroups its workload made below it (atld's app leaves), deepest first, as systemd trims a `Delegate=yes` unit's subtree when it stops it (cg_trim):
+/// a workload killed before its own cleanup leaves them, and a cgroup with children refuses rmdir (EBUSY).
+fn trim(dir: &Path) -> std::io::Result<()> {
+    for e in fs::read_dir(dir)? {
+        let e = e?;
+        if e.file_type()?.is_dir() {
+            trim(&e.path())?;
+        }
+    }
+    fs::remove_dir(dir)
 }
 
 /// The processes that are not in the workload's leaf and are not this supervisor: none by construction, so any is a membership failure.

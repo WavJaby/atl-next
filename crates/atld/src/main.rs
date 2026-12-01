@@ -2052,7 +2052,7 @@ impl Host {
 
     /// The zygote reaped a child (its exit message, [`Zygote::recv_exit`]): the message's uid is the zygote's own (every app uid maps onto it), so the app is found by pid, as AOSP's
     /// AppExitInfoTracker.handleZygoteSigChld (AppExitInfoTracker.java:367, from ProcessList.handleZygoteMessages :5484) and ProcessList.noteAppKill (`mPidsSelfLocked.get(pid)`, :5688) key on it.
-    /// Anything left in its cgroup leaf (a web process) is killed with it: nothing an app started outlives it.
+    /// Anything left in its cgroup leaf (a web process) is killed with it and the leaf removed (ProcessList.killProcessGroup): nothing an app started outlives it.
     /// `pid`: in the zygote's namespace; `wait_status`: as waitpid gives it.
     fn app_ended(&self, pid: i32, wait_status: i32) {
         let Some((host_pid, app)) = self.processes.ended(|a| a.process.pid == pid) else {
@@ -2063,7 +2063,7 @@ impl Host {
         };
         let status = <ExitStatus as std::os::unix::process::ExitStatusExt>::from_raw(wait_status);
         log(format_args!("process {host_pid} ended: {status}"));
-        if let Err(e) = app.process.group.kill() {
+        if let Err(e) = app.process.group.end() {
             log(format_args!("process {host_pid}: its cgroup leaf: {e}"));
         }
         self.exits
@@ -2181,11 +2181,19 @@ impl Host {
             .with_context(|| format!("pid {pid} is not a live process the services started"))
     }
 
-    /// Kills every live app process (the run's end), as AOSP kills an app process: its cgroup leaf.
+    /// Kills every live app process (the run's end), as AOSP kills an app process: its cgroup leaf, then removes the leaves once empty (their exit messages may not come: the zygote ends too).
     fn kill_apps(&self) {
-        self.processes.each(|pid, app| {
-            log(format_args!("left at the end: {pid}"));
+        self.processes.each(|pid, killed, app| {
+            // a killed one is dying already: its exit message has not come yet
+            if !killed {
+                log(format_args!("left at the end: {pid}"));
+            }
             let _ = app.process.kill();
+        });
+        self.processes.each(|pid, _, app| {
+            if let Err(e) = app.process.group.end() {
+                log(format_args!("process {pid}: its cgroup leaf: {e}"));
+            }
         });
     }
 
