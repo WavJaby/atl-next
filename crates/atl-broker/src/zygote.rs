@@ -250,7 +250,8 @@ fn resolver_files(conf: &Path) -> io::Result<(Vec<PlanFile>, Vec<PlanLink>)> {
     Ok((files, links.into_iter().map(|l| (l.at, l.target)).collect()))
 }
 
-/// The zygote's sandbox (prefork plan S3 "zygote's own sandbox"), as bwrap's arguments: every capability in a user namespace whose maps the broker writes ([`id_maps`], `block_fd`), its own pid namespace, the view its children's binds come from, the host's network (a child without INTERNET leaves it).
+/// The zygote's sandbox (prefork plan S3 "zygote's own sandbox"), as bwrap's arguments: every capability in a user namespace whose maps the broker writes ([`id_maps`], `block_fd`), its own pid namespace, the view its children's binds come from, the broker's own network namespace (a child without INTERNET leaves it).
+/// As AOSP: init.zygote64.rc gives zygote no `namespace net` / `enter_namespace net` (service_parser.cpp ParseNamespace, ParseEnterNamespace), so zygote, its children and system_server share init's.
 /// No Landlock, no seccomp and no binder of its own: it runs framework code only, and each child confines itself (atl-specialize) before any app code.
 /// Not bwrap's `--uid`: that nests a second user namespace below the one owning the pid namespace, and the zygote's own /proc mount then fails (EPERM).
 fn zygote_args(spawn: &Spawn, root: &[RootEntry], info_fd: i32, block_fd: i32) -> Vec<OsString> {

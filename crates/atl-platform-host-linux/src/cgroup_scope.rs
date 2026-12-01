@@ -69,13 +69,33 @@ fn property(bus: &Connection, path: &str, iface: &str, name: &str) -> io::Result
         .map_err(|e| err(name, e))
 }
 
+/// The uid EXTERNAL authentication names: `euid` as the parent user namespace sees it (`uid_map` lines `inside outside count`), which is what the bus daemon reads from SO_PEERCRED.
+/// Without it a process in a user namespace of its own (`unshare -Ur`: uid 0 inside) sends 0 and is rejected. One level only: a bus two namespaces up is out of reach of `uid_map`.
+fn bus_uid(uid_map: &str, euid: u32) -> u32 {
+    uid_map
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace().map(str::parse::<u32>);
+            Some((f.next()?.ok()?, f.next()?.ok()?, f.next()?.ok()?))
+        })
+        .find(|&(inside, _, count)| euid.checked_sub(inside).is_some_and(|o| o < count))
+        .map_or(euid, |(inside, outside, _)| outside + (euid - inside))
+}
+
 /// Makes sure this process may make cgroups below its own (see the module doc). Call before starting any thread or child that should share the subtree.
 pub fn ensure_delegated() -> io::Result<Delegation> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR")
         .ok_or_else(|| io::Error::other("XDG_RUNTIME_DIR unset: no user bus"))?;
     let address = format!("unix:path={}/bus", runtime.to_string_lossy());
-    let bus = zbus::block_on(zbus::connection::Builder::address(address.as_str()).build())
-        .map_err(|e| err(&format!("the user bus {address}"), e))?;
+    let bus = zbus::block_on(
+        zbus::connection::Builder::address(address.as_str())
+            .user_id(bus_uid(
+                &std::fs::read_to_string("/proc/self/uid_map")?,
+                rustix::process::geteuid().as_raw(),
+            ))
+            .build(),
+    )
+    .map_err(|e| err(&format!("the user bus {address}"), e))?;
     let pid = std::process::id();
     let unit: OwnedObjectPath = call(&bus, SYSTEMD_PATH, MANAGER, "GetUnitByPID", &(pid,))?
         .body()
@@ -132,5 +152,15 @@ mod tests {
         assert!(delegate_interface("run-r1.scope").is_some());
         assert!(delegate_interface("atld.service").is_some());
         assert_eq!(delegate_interface("app.slice"), None);
+    }
+
+    /// `unshare -Ur` by uid 1000: inside 0 is outside 1000; the initial namespace's identity map and an unmapped uid keep the uid.
+    #[test]
+    fn the_bus_sees_the_parent_namespace_uid() {
+        assert_eq!(bus_uid("         0       1000          1\n", 0), 1000);
+        assert_eq!(bus_uid("         0          0 4294967295\n", 1000), 1000);
+        assert_eq!(bus_uid("0 100000 1000\n1000 1000 1\n", 1000), 1000);
+        assert_eq!(bus_uid("0 100000 65536\n", 5), 100005);
+        assert_eq!(bus_uid("", 7), 7);
     }
 }
