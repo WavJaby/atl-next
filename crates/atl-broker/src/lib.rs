@@ -308,6 +308,11 @@ fn key(e: &RootEntry) -> &str {
     }
 }
 
+/// The desktop's variables an app process inherits (app_env::APP_ENV), as the broker has them.
+fn host_env() -> Vec<(OsString, OsString)> {
+    app_env::forwarded(|k| std::env::var_os(k))
+}
+
 /// Whether the host root's entry `name` is left out of `spawn`'s view: `/dev` and `/proc` are made fresh, and a mount or link at exactly its path replaces it (adb's /bin -> /system/bin); a mount below it is bound over it, after it.
 fn covered(spawn: &Spawn, name: &str) -> bool {
     let at = Path::new("/").join(name);
@@ -1065,7 +1070,7 @@ impl Broker {
         }
         args.extend(spawn.args.iter().cloned());
         // the desktop's variables the sandbox reads (app_env::APP_ENV), then the spawn's own (later winning on a clash); nothing else of atld's environment
-        let mut env = app_env::forwarded(|k| std::env::var_os(k));
+        let mut env = host_env();
         env.extend(spawn.env);
         env.push((CONTROL_ENV.into(), theirs.as_raw_fd().to_string().into()));
         let mut inherit: Vec<OwnedFd> = vec![theirs, info_w.into(), context];

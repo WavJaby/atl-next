@@ -75,7 +75,7 @@ impl Stage<'_> {
     /// The services' start request, as atld's start_app answers it, through the zygote route.
     fn start(&self, req: &StartRequest) -> Result<Started> {
         let log = std::fs::File::create(self.app_log)?;
-        let data = format!("/data/user/0/{APP}");
+        let data = format!("{}/0/{APP}", atl_android_paths::DATA_USER);
         let at = |dir: &str, at: &str, writable: bool| Mount {
             host: self.work.join(dir),
             at: at.into(),
@@ -83,9 +83,17 @@ impl Stage<'_> {
         };
         let mut mounts = self.view.to_vec();
         mounts.extend([
-            at("install/pkg", &format!("/data/app/{APP}"), false),
+            at(
+                "install/pkg",
+                &format!("{}/{APP}", atl_android_paths::DATA_APP),
+                false,
+            ),
             at("apps/data", &data, true),
-            at("apps/data_de", &format!("/data/user_de/0/{APP}"), true),
+            at(
+                "apps/data_de",
+                &format!("{}/0/{APP}", atl_android_paths::DATA_USER_DE),
+                true,
+            ),
         ]);
         let t0 = super::monotonic_ns();
         let begun = Instant::now();
@@ -181,7 +189,7 @@ pub fn run(
     let mut rows = atld_run::platform_rows(out, &aosp)?;
     rows.push((
         out.join("device/framework-res/framework-res.apk"),
-        "/system/framework/framework-res.apk".into(),
+        format!("{}/framework-res.apk", atl_android_paths::SYSTEM_FRAMEWORK),
     ));
     binder::link_rows(&work, &rows)?;
     // the least AOSP's SystemFonts takes (handleBindApplication -> Typeface.loadPreinstalledSystemFontMap): one default family, a pinned test font
@@ -247,7 +255,7 @@ pub fn run(
     let mut art = host.art_command(
         &host.launcher,
         &["--zygote"],
-        Path::new("/data"),
+        Path::new(atl_android_paths::DATA),
         (&fixture.area.0, &fixture.area.1),
     );
     art.arg("com.android.internal.os.ZygoteInit")

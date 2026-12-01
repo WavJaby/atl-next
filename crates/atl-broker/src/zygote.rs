@@ -19,7 +19,7 @@ use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 
 use crate::{
     BinderPids, Broker, CONTROL_ENV, HOST_NULL, HWBINDER, Launch, Link, Mount, Process, Profile,
-    Right, RootEntry, SOCKET_DIR, Spawn, app_env, bind_view, bwrap, complete_mounts, covered,
+    Right, RootEntry, SOCKET_DIR, Spawn, bind_view, bwrap, complete_mounts, covered, host_env,
     host_root, innermost_pid, launch, other, program_host_pid, registration_error, seccomp,
 };
 
@@ -370,10 +370,7 @@ impl Broker {
         };
         let plan = plan(&spawn, &host_root()?, program, self.app_seccomp);
         let mut env = Vec::new();
-        for (k, v) in app_env::forwarded(|k| std::env::var_os(k))
-            .into_iter()
-            .chain(spawn.env)
-        {
+        for (k, v) in host_env().into_iter().chain(spawn.env) {
             let text = |s: OsString| {
                 s.into_string()
                     .map_err(|s| other(format!("{s:?}: not UTF-8 in an app's environment")))
