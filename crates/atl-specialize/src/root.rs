@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use rustix::fs::StatVfsMountFlags as Vfs;
 use rustix::mount::{MountFlags, MountPropagationFlags, UnmountFlags};
 
-use crate::{Error, Grant, Mount, Step};
+use crate::{Error, Grant, Plan, Step};
 
 /// Where the old root sits between `pivot_root` and its detach.
 const OLD_ROOT: &str = ".old-root";
@@ -36,7 +36,8 @@ fn kept_flags(path: &Path) -> rustix::io::Result<MountFlags> {
     Ok(m)
 }
 
-pub(crate) fn build(stage: &Path, mounts: &[Mount], tmpfs: &[PathBuf]) -> Result<(), Error> {
+pub(crate) fn build(plan: &Plan) -> Result<(), Error> {
+    let stage = plan.stage.as_path();
     // nothing below propagates back to the zygote's view
     rustix::mount::mount_change(
         "/",
@@ -51,7 +52,7 @@ pub(crate) fn build(stage: &Path, mounts: &[Mount], tmpfs: &[PathBuf]) -> Result
         c"mode=0755",
     )
     .step("root tmpfs")?;
-    for m in mounts {
+    for m in &plan.mounts {
         let target = inside(stage, &m.at);
         if m.host.is_dir() {
             fs::create_dir_all(&target).step("bind target dir")?;
@@ -72,7 +73,7 @@ pub(crate) fn build(stage: &Path, mounts: &[Mount], tmpfs: &[PathBuf]) -> Result
             .step("remount bind ro")?;
         }
     }
-    for t in tmpfs {
+    for t in &plan.tmpfs {
         let target = inside(stage, t);
         fs::create_dir_all(&target).step("tmpfs dir")?;
         rustix::mount::mount(
@@ -83,6 +84,20 @@ pub(crate) fn build(stage: &Path, mounts: &[Mount], tmpfs: &[PathBuf]) -> Result
             c"mode=1777",
         )
         .step("tmpfs")?;
+    }
+    for (at, content) in &plan.files {
+        let target = inside(stage, at);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).step("file parent")?;
+        }
+        fs::write(&target, content).step("file")?;
+    }
+    for (at, to) in &plan.links {
+        let target = inside(stage, at);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).step("link parent")?;
+        }
+        std::os::unix::fs::symlink(to, &target).step("link")?;
     }
     let old = stage.join(OLD_ROOT);
     fs::create_dir(&old).step("old root dir")?;

@@ -10,11 +10,12 @@
 )]
 
 use std::io::{Read, Write};
+use std::os::fd::{AsFd, FromRawFd};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use atl_specialize::{Grant, Mount, Plan, specialize};
+use atl_specialize::{FdRole, Grant, Mount, Plan, Request, specialize};
 
 const CASES: &[&str] = &[
     "child_sees_only_its_package_dirs",
@@ -22,7 +23,12 @@ const CASES: &[&str] = &[
     "child_runs_as_app_uid",
     "child_cannot_unshare_or_mount_again",
     "child_proc_hides_siblings",
+    "child_has_its_files_and_links",
+    "child_adopts_its_descriptors",
 ];
+/// The case files' path: neutral, as [`DATA`].
+const CONTEXT: &str = "/ctx/context";
+const FD_VAR: &str = "AFTER_FORK_FD";
 /// Two app uids: AOSP's first application uid (Process.FIRST_APPLICATION_UID = 10000) + app ids 123 / 124, arbitrary.
 const UID_A: u32 = 10123;
 const UID_B: u32 = 10124;
@@ -62,6 +68,8 @@ fn plan(uid: u32, pkg: &str, net: bool, extra: Vec<Mount>) -> Plan {
         stage: STAGE.into(),
         mounts,
         tmpfs: vec!["/tmp".into()],
+        links: vec![("/self".into(), "/proc/self".into())],
+        files: vec![(CONTEXT.into(), "u:r:a:s0".to_owned())],
         net,
         nice: true,
         seccomp: atl_broker::seccomp_filter(atl_broker::Profile::App, net)
@@ -154,6 +162,12 @@ fn loopback_only() -> Check {
     if devs != ["lo"] {
         return Err(format!("interfaces {devs:?}, want [\"lo\"]"));
     }
+    // an up loopback has its local route (the kernel's inetdev_event adds 127.0.0.1/8 at NETDEV_UP)
+    let routes =
+        std::fs::read_to_string("/proc/net/fib_trie").map_err(|e| format!("fib_trie: {e}"))?;
+    if !routes.contains("127.0.0.1") {
+        return Err("lo is down".into());
+    }
     match std::net::UdpSocket::bind("127.0.0.1:0") {
         Ok(_) => Err("AF_INET socket created without INTERNET".into()),
         Err(e) if e.raw_os_error() == Some(EPERM) => Ok(()),
@@ -235,6 +249,73 @@ fn cannot_unshare_or_mount_again() -> Check {
     Ok(())
 }
 
+fn has_its_files_and_links() -> Check {
+    let got = std::fs::read_to_string(CONTEXT).map_err(|e| format!("{CONTEXT}: {e}"))?;
+    if got != "u:r:a:s0" {
+        return Err(format!("{CONTEXT}: {got:?}"));
+    }
+    if std::fs::write(CONTEXT, "x").is_ok() {
+        return Err(format!("{CONTEXT} is writable"));
+    }
+    match std::fs::read_link("/self") {
+        Ok(to) if to == Path::new("/proc/self") => Ok(()),
+        other => Err(format!("/self: {other:?}")),
+    }
+}
+
+/// The request with one named descriptor (a pipe's write end) over a plan channel, adopted in a fork: the child writes to the number its variable names, and has the request's variable.
+fn adopts_its_descriptors(case: &str) -> Result<bool, String> {
+    let io = |e: std::io::Error| e.to_string();
+    let (ours, zygote) = rustix::net::socketpair(
+        rustix::net::AddressFamily::UNIX,
+        rustix::net::SocketType::SEQPACKET,
+        rustix::net::SocketFlags::CLOEXEC,
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+    let (mut r, w) = std::io::pipe().map_err(io)?;
+    let request = Request {
+        nice_name: "a".into(),
+        plan: plan(UID_A, "a", true, vec![]),
+        env: vec![("AFTER_FORK_VAR".into(), "v".into())],
+        fds: vec![FdRole::Env(FD_VAR.into())],
+    };
+    if atl_specialize::send(&ours, &request, &[]).is_ok() {
+        return Err("a request without its descriptor was sent".into());
+    }
+    atl_specialize::send(&ours, &request, &[w.as_fd()]).map_err(io)?;
+    drop(w);
+    let (request, fds) = atl_specialize::recv(&zygote).map_err(io)?;
+    let plan = request.plan.clone();
+    // SAFETY: single-threaded zygote mode, as fork_child
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        let line = match atl_specialize::adopt(&request, fds)
+            .and_then(|()| specialize(&plan))
+            .map_err(|e| e.to_string())
+            .and_then(|()| {
+                let n = std::env::var(FD_VAR).map_err(|e| e.to_string())?;
+                let var = std::env::var("AFTER_FORK_VAR").map_err(|e| e.to_string())?;
+                let n: i32 = n.parse().map_err(|_| format!("fd {n}"))?;
+                // SAFETY: the number this process was given for this pipe
+                let mut f = unsafe { std::fs::File::from_raw_fd(n) };
+                f.write_all(var.as_bytes()).map_err(|e| e.to_string())
+            }) {
+            Ok(()) => format!("{case}: pass"),
+            Err(e) => format!("{case}: FAIL {e}"),
+        };
+        say(&line);
+        std::process::exit(0);
+    }
+    drop(fds);
+    let mut got = String::new();
+    r.read_to_string(&mut got).map_err(io)?;
+    if got != "v" {
+        return Err(format!("the pipe got {got:?}, want \"v\""));
+    }
+    Ok(wait(pid))
+}
+
 fn hides(sibling: i32) -> Check {
     let own = std::process::id().to_string();
     let pids: Vec<String> = names("/proc")?
@@ -294,6 +375,12 @@ fn zygote(case: &str, arg: Option<&str>) -> Result<bool, String> {
             &plan(UID_A, "a", true, vec![]),
             cannot_unshare_or_mount_again,
         )),
+        "child_has_its_files_and_links" => wait(fork_child(
+            case,
+            &plan(UID_A, "a", true, vec![]),
+            has_its_files_and_links,
+        )),
+        "child_adopts_its_descriptors" => adopts_its_descriptors(case)?,
         "child_proc_hides_siblings" => {
             let (mut ready_r, mut ready_w) = std::io::pipe().map_err(|e| e.to_string())?;
             // the sibling holds its own copy of hold_w (fork), so it waits for a byte, not for EOF

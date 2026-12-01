@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 landlock.workspace = true
+# SIOCSIFFLAGS and struct ifreq (`lo` up)
+libc.workspace = true
 rustix.workspace = true
 seccompiler.workspace = true
 # the plan channel's message form (`Request`)
@@ -18,7 +20,6 @@ serde_json.workspace = true
 [dev-dependencies]
 atl-broker = { path = "../atl-broker" }
 atl-bwrap = { path = "../atl-bwrap" }
-libc.workspace = true
 
 # harness = false: each case forks; libtest's threads would make the parent multi-threaded, and the case runs in its own bwrap zygote-like sandbox
 [[test]]

@@ -12,7 +12,8 @@
 //!
 //! Break (`--break thread`): the launcher starts a thread before the VM; ART's PreZygoteFork must refuse the fork, and no child may reach main.
 //! Break (`--break hook`): the launcher attaches AndroidRuntime without the hook (`--break-zygote-init-hook`); check 0 must fail for both children.
-//! Logs: `<out>/zygote/zygote.{out,err}` (`zygote-break.*`, `zygote-break-hook.*` for the breaks).
+//! Break (`--break stdio`): the requests carry no descriptors; no child's line is in its own log, so every child must fail.
+//! Logs: `<out>/zygote/zygote.{out,err}` (`zygote-break.*`, `zygote-break-hook.*` for the breaks), each child's own `zygote-<tag>.log` (its stdout and stderr, the plan's descriptors).
 
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
@@ -22,7 +23,7 @@ use std::process::{Child, Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use atl_specialize::{Grant, Mount, Plan, Request};
+use atl_specialize::{FdRole, Grant, Mount, Plan, Request};
 
 use crate::host_art::HostArt;
 use crate::verdict;
@@ -54,8 +55,8 @@ pub struct Args {
     /// Native build directory (default: this checkout's build dir).
     #[arg(long)]
     out: Option<PathBuf>,
-    /// Deliberate break that must turn the gate red: `thread`, `hook`.
-    #[arg(long, value_parser = ["thread", "hook"])]
+    /// Deliberate break that must turn the gate red: `thread`, `hook`, `stdio`.
+    #[arg(long, value_parser = ["thread", "hook", "stdio"])]
     r#break: Option<String>,
     /// Boot the zygote without the boot image (A/B baseline; default boots from it, as AOSP's zygote).
     #[arg(long)]
@@ -162,7 +163,10 @@ fn plan(uid: u32, work: &Path, build: &[PathBuf]) -> Result<Plan> {
         uid,
         stage: work.join("stage"),
         mounts,
-        tmpfs: vec!["/tmp".into()],
+        // /dev/socket: each child's own, as its liblog sink binds logdw there (the zygote's /dev is one bind all children share)
+        tmpfs: vec!["/tmp".into(), "/dev/socket".into()],
+        links: vec![],
+        files: vec![],
         net: false,
         nice: true,
         seccomp: atl_broker::seccomp_filter(atl_broker::Profile::App, false)
@@ -188,17 +192,34 @@ struct Target<'a> {
     isa: &'a str,
     work: &'a Path,
     build: &'a [PathBuf],
+    /// false under `--break stdio`
+    stdio: bool,
+}
+
+/// The log of the child `tag`: its stdout and stderr, sent with its plan.
+fn child_log(work: &Path, tag: &str) -> PathBuf {
+    work.join(format!("zygote-{tag}.log"))
 }
 
 fn request(t: &Target<'_>, uid: u32, tag: &str, limit: Duration) -> Result<i32> {
     let (zygote, plans, isa, data) = (t.socket, t.plans, t.isa, t.work);
     let nice = format!("zygote.hello.{tag}");
+    // the child's own log, as atld gives each app process one
+    let log = std::fs::File::create(child_log(data, tag))?;
+    let own = [log.as_fd(), log.as_fd()];
     atl_specialize::send(
         plans,
         &Request {
             nice_name: nice.clone(),
             plan: plan(uid, data, t.build)?,
+            env: vec![],
+            fds: if t.stdio {
+                vec![FdRole::Stdout, FdRole::Stderr]
+            } else {
+                vec![]
+            },
         },
+        if t.stdio { &own } else { &[] },
     )
     .context("plan channel")?;
     let mut s = UnixStream::connect(zygote).context("connecting to the zygote socket")?;
@@ -364,14 +385,17 @@ impl Zygote {
     }
 }
 
-/// The children's lines in the zygote's output (stdout before a child redirects System.out, the log on stderr after) once every tag has one, or what came by `limit`.
-fn wait_lines(z: &Zygote, tags: &[&str], limit: Duration) -> Vec<(String, Hello)> {
+/// Each child's line in its own log once every tag has one, or what came by `limit`. A line elsewhere (the zygote's output) does not count: the request's descriptors must be the child's stdout and stderr.
+fn wait_lines(work: &Path, tags: &[&str], limit: Duration) -> Vec<(String, Hello)> {
     let until = Instant::now() + limit;
     loop {
-        let text = [&z.out, &z.err]
-            .map(|f| std::fs::read_to_string(f).unwrap_or_default())
-            .concat();
-        let lines: Vec<(String, Hello)> = text.lines().filter_map(parse).collect();
+        let lines: Vec<(String, Hello)> = tags
+            .iter()
+            .filter_map(|tag| {
+                let text = std::fs::read_to_string(child_log(work, tag)).unwrap_or_default();
+                text.lines().filter_map(parse).find(|(t, _)| t == tag)
+            })
+            .collect();
         if tags.iter().all(|t| lines.iter().any(|(tag, _)| tag == t)) || Instant::now() > until {
             return lines;
         }
@@ -421,13 +445,21 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             .iter()
             .filter_map(|b| b.parent().map(Path::to_path_buf)),
     );
-    fn target<'a>(z: &'a Zygote, isa: &'a str, work: &'a Path, build: &'a [PathBuf]) -> Target<'a> {
+    let stdio = args.r#break.as_deref() != Some("stdio");
+    fn target<'a>(
+        z: &'a Zygote,
+        isa: &'a str,
+        work: &'a Path,
+        build: &'a [PathBuf],
+        stdio: bool,
+    ) -> Target<'a> {
         Target {
             socket: &z.socket,
             plans: &z.plans,
             isa,
             work,
             build,
+            stdio,
         }
     }
 
@@ -443,12 +475,12 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             args.verbose,
         )?;
         let replied = request(
-            &target(&z, &isa, &work, &build),
+            &target(&z, &isa, &work, &build, stdio),
             FIRST_APPLICATION_UID + 1,
             "break",
             BOOT_LIMIT,
         );
-        let lines = wait_lines(&z, &["break"], Duration::from_secs(2));
+        let lines = wait_lines(&work, &["break"], Duration::from_secs(2));
         let (_, err) = z.stop()?;
         let refused = err
             .lines()
@@ -480,7 +512,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             let uid = FIRST_APPLICATION_UID + 1 + i as u32;
             let t0 = monotonic_ns();
             let limit = if i == 0 { BOOT_LIMIT } else { MAIN_LIMIT };
-            match request(&target(&z, &isa, &work, &build), uid, tag, limit) {
+            match request(&target(&z, &isa, &work, &build, stdio), uid, tag, limit) {
                 Ok(pid) => {
                     if i == 0 {
                         // the first reply waits for the zygote's boot + preload (its socket is bound before start)
@@ -496,7 +528,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             }
         }
         let tags: Vec<&str> = sent.iter().map(|s| s.0).collect();
-        let lines = wait_lines(&z, &tags, MAIN_LIMIT);
+        let lines = wait_lines(&work, &tags, MAIN_LIMIT);
         let (zout, zerr) = z.stop()?;
         if args.verbose {
             println!("{zout}{zerr}");
@@ -511,10 +543,8 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
                 continue;
             };
             let mut bad = Vec::new();
-            if !zerr.contains(&format!(
-                "{HOOK_LINE} pid={pid}
-"
-            )) {
+            let own = std::fs::read_to_string(child_log(&work, tag)).unwrap_or_default();
+            if !own.contains(&format!("{HOOK_LINE} pid={pid}\n")) {
                 bad.push(format!(
                     "no onZygoteInit hook line (`{HOOK_LINE} pid={pid}`)"
                 ));

@@ -26,5 +26,31 @@ pub(crate) fn enter(uid: u32, net: bool) -> Result<(), Error> {
     // no user namespace below this one: the kernel limit bwrap's `--disable-userns` uses, set in the new namespace while it still holds CAP_SYS_RESOURCE there (later dropped, so it stays);
     // here through the zygote's own /proc, before the new root's binds may remount it read-only
     std::fs::write(MAX_USER_NAMESPACES, "0").step("max_user_namespaces")?;
+    if !net {
+        loopback_up().step("lo up")?;
+    }
+    Ok(())
+}
+
+/// Brings the new network namespace's `lo` up (netdevice(7) SIOCSIFFLAGS; the namespace is fresh, so its flags are none to keep), as an Android device's always is; CAP_NET_ADMIN over it is the new user namespace's.
+#[allow(unsafe_code)]
+fn loopback_up() -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let socket = rustix::net::socket_with(
+        rustix::net::AddressFamily::INET,
+        rustix::net::SocketType::DGRAM,
+        rustix::net::SocketFlags::CLOEXEC,
+        None,
+    )?;
+    // SAFETY: ifreq is plain C data, valid as zeroes
+    let mut req: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (to, from) in req.ifr_name.iter_mut().zip(b"lo") {
+        *to = *from as libc::c_char;
+    }
+    req.ifr_ifru.ifru_flags = libc::IFF_UP as libc::c_short;
+    // SAFETY: an open socket and a live ifreq, SIOCSIFFLAGS's argument
+    if unsafe { libc::ioctl(socket.as_raw_fd(), libc::SIOCSIFFLAGS, &raw const req) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
     Ok(())
 }

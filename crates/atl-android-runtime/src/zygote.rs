@@ -13,7 +13,7 @@
 use core::ffi::{CStr, c_char, c_int, c_void};
 use std::ffi::CString;
 use std::io::Write as _;
-use std::os::fd::{BorrowedFd, RawFd};
+use std::os::fd::{BorrowedFd, OwnedFd, RawFd};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
 
@@ -241,8 +241,11 @@ fn pre_initialize_native_bridge(env: Env, app_data_dir: Option<&str>) {
     }
 }
 
+/// A request and the descriptors that came with it.
+type Received = (atl_specialize::Request, Vec<OwnedFd>);
+
 /// The next plan from the plan channel.
-fn recv_plan(env: Env) -> atl_specialize::Request {
+fn recv_plan(env: Env) -> Received {
     let fd = PLAN_SOCKET.load(Ordering::Relaxed);
     if fd < 0 {
         failure(env, "no plan channel (nativeInitNativeState found none)");
@@ -256,10 +259,10 @@ fn recv_plan(env: Env) -> atl_specialize::Request {
 }
 
 /// The next plan, checked against the request's uid and nice name.
-fn next_plan(env: Env, uid: i32, nice_name: Option<&str>) -> atl_specialize::Plan {
-    let request = recv_plan(env);
-    check_plan(env, &request, uid, nice_name);
-    request.plan
+fn next_plan(env: Env, uid: i32, nice_name: Option<&str>) -> Received {
+    let received = recv_plan(env);
+    check_plan(env, &received.0, uid, nice_name);
+    received
 }
 
 /// Ends the zygote when `request` is not for the request with `uid` and `nice_name`.
@@ -280,7 +283,7 @@ fn check_plan(env: Env, request: &atl_specialize::Request, uid: i32, nice_name: 
 }
 
 /// The plan of the fork in progress, read by the parent before the fork; the child's copy is what `nativeSpecializeAppProcess` specializes with (AOSP's child path for a SYSTEM_UID peer: forkSimpleApps -> childMain -> specializeAppProcess).
-static FORKED_PLAN: Mutex<Option<atl_specialize::Request>> = Mutex::new(None);
+static FORKED_PLAN: Mutex<Option<Received>> = Mutex::new(None);
 
 /// Zygote.cpp `ForkCommon` (non-system_server): the fork with SIGCHLD blocked around it; the child's copies of `close` become /dev/null. Returns fork's result.
 /// Every child also loses the plan channel (ATL's: only the zygote reads plans).
@@ -309,17 +312,19 @@ fn fork_common(env: Env, close: &[i32]) -> i32 {
     pid
 }
 
-/// Zygote.cpp `SpecializeCommon`, the specialization by atl-specialize: sandbox, native bridge, thread name, post-fork hooks.
+/// Zygote.cpp `SpecializeCommon`, the specialization by atl-specialize: the request's environment and descriptors, sandbox, native bridge, thread name, post-fork hooks.
 fn specialize_common(
     env: Env,
-    plan: &atl_specialize::Plan,
+    (request, fds): Received,
     nice: Option<&str>,
     data_dir: Option<&str>,
     runtime_flags: i32,
     is_child_zygote: u8,
     instruction_set: JObject,
 ) {
-    if let Err(e) = atl_specialize::specialize(plan) {
+    if let Err(e) = atl_specialize::adopt(&request, fds)
+        .and_then(|()| atl_specialize::specialize(&request.plan))
+    {
         failure(env, &e.to_string());
     }
     pre_initialize_native_bridge(env, data_dir);
@@ -393,7 +398,7 @@ extern "C" fn native_fork_and_specialize(
     }
     specialize_common(
         env,
-        &plan,
+        plan,
         nice.as_deref(),
         data_dir.as_deref(),
         runtime_flags,
@@ -515,11 +520,11 @@ extern "C" fn native_specialize_app_process(
         );
     };
     let nice = string(env, nice_name);
-    check_plan(env, &plan, uid, nice.as_deref());
+    check_plan(env, &plan.0, uid, nice.as_deref());
     let data_dir = string(env, app_data_dir);
     specialize_common(
         env,
-        &plan.plan,
+        plan,
         nice.as_deref(),
         data_dir.as_deref(),
         runtime_flags,
@@ -929,9 +934,9 @@ extern "C" fn cb_get_count(env: Env, _: JObject, handle: i64) -> i32 {
 /// One fork of `nativeForkRepeatedly`: the buffered command's plan read, the fork (Zygote.cpp `forkApp` with known args: the zygote, USAP pool and session sockets closed in the child). The child keeps the plan in [`FORKED_PLAN`].
 fn fork_app(env: Env, b: &CommandBuffer) -> i32 {
     let (uid, nice) = b.ids();
-    let request = recv_plan(env);
-    check_plan(env, &request, uid, nice.as_deref());
-    *FORKED_PLAN.lock().unwrap_or_else(|e| e.into_inner()) = Some(request);
+    let received = recv_plan(env);
+    check_plan(env, &received.0, uid, nice.as_deref());
+    *FORKED_PLAN.lock().unwrap_or_else(|e| e.into_inner()) = Some(received);
     let close = [
         ZYGOTE_SOCKET.load(Ordering::Relaxed),
         USAP_POOL_SOCKET.load(Ordering::Relaxed),
@@ -939,7 +944,7 @@ fn fork_app(env: Env, b: &CommandBuffer) -> i32 {
     ];
     let pid = fork_common(env, &close);
     if pid != 0 {
-        // the parent's copy is spent: the next fork reads its own
+        // the parent's copy is spent, its descriptors with it (a child's log pipe ends when the child does): the next fork reads its own
         FORKED_PLAN.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
     pid
