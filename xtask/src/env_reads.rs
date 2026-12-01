@@ -27,6 +27,12 @@ enum Class {
 /// (file, variable name or the unresolved argument text, class, why).
 const ALLOWED: &[(&str, &str, Class, &str)] = &[
     (
+        "crates/atl-android-runtime/src/zygote.rs",
+        "format!(\"{ANDROID_SOCKET_ENV_PREFIX}{name}\")",
+        Class::Handoff,
+        "cutils android_get_control_socket: the zygote's sockets (zygote, usap pool, plan channel) as fd numbers its starter passes, init's convention",
+    ),
+    (
         "crates/atl-platform-host-linux/src/timezone.rs",
         "TZ",
         Class::Platform,
