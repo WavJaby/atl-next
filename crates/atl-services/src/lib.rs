@@ -23,6 +23,7 @@ pub mod activity_stack;
 pub mod activity_start;
 pub mod alarm_table;
 pub mod am_handler;
+pub mod app_errors;
 pub mod app_id;
 pub mod audio_focus;
 pub mod broadcast;

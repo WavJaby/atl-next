@@ -60,6 +60,7 @@ use binder::{
 use crate::activity_start::{self, Refusal};
 use crate::activity_task::{ActivityTasks, Back};
 use crate::am_handler::AmHandler;
+use crate::app_errors::StartOrigin;
 use crate::broadcast::{
     self, BroadcastFilter, Broadcasts, ExportRefusal, IntentKey, StickyRefusal,
 };
@@ -526,11 +527,13 @@ struct ProcessRecord {
     killed: Arc<AtomicBool>,
 }
 
-/// Why the activity service ended a process it started: a window's close (removeTask, M29), or the empty-headless end rule (uid_state::ends).
+/// Why the activity service ended a process it started: a window's close (removeTask, M29), the empty-headless end rule (uid_state::ends), or a crash that made it bad
+/// (AppErrors removeProcessLocked(app, false, tryAgain): its services restart only if `try_again`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum KillReason {
     WindowClosed,
     EmptyHeadless,
+    Bad { try_again: bool },
 }
 
 /// AMC DEFAULT_SERVICE_START_FOREGROUND_TIMEOUT_MS (ActivityManagerConstants.java:318, 30 s): a startForegroundService's service must call startForeground within it.
@@ -598,6 +601,8 @@ struct State {
     frozen: std::collections::BTreeMap<String, u32>,
     /// the packages that got the boot broadcasts at a first process start this run (D2 clause 2, broadcast::first_start_boot)
     booted: std::collections::BTreeSet<String>,
+    /// AppErrors' crash times, crash counts and bad processes (app_errors.rs)
+    app_errors: crate::app_errors::AppErrors,
     /// processes (by start_seq) whose activity launch waits for their package's first-start BOOT_COMPLETED to finish (broadcasts_am.rs release_held_launches_locked)
     held_launches: std::collections::BTreeSet<i64>,
 }
@@ -2002,6 +2007,11 @@ impl Inner {
             }
             return Ok(());
         }
+        // an activity launch is a user start (no FLAG_FROM_BACKGROUND): the process's crashes are forgotten and it is good again (ProcessList :2665-2681)
+        if launch_activity {
+            st.app_errors
+                .may_start(process_name, p.uid, StartOrigin::User);
+        }
         // the launcher's fixed orientation turns the display before the process starts (AOSP fixed-rotation launch), so the process binds in the turned configuration
         self.launch_turn(launcher, now);
         let started = self.control.start(&StartRequest {
@@ -2119,7 +2129,7 @@ impl Inner {
         if own {
             atl_diag::answered(AM, "getContentProvider: waits for its running process");
         } else {
-            match self.start_headless_locked(st, p.name(), &process, p.uid) {
+            match self.start_headless_locked(st, p.name(), &process, p.uid, StartOrigin::User) {
                 Ok(true) => {
                     atl_diag::answered(AM, "provider cold start (getContentProviderImpl)");
                     log(format_args!(
@@ -2193,7 +2203,7 @@ impl Inner {
             } else {
                 // no binder death comes for an unattached process: its end is the one shared with the start timeout (unattached_ended_locked), whose providers are the unpublished ones only
                 fx.lost.extend(self.unattached_ended_locked(st, &rec));
-                self.services_died(st, rec.pid, false);
+                self.services_died(st, rec.pid, &rec.package, false);
                 if let Some(task) = rec.task {
                     self.task_gone_locked(st, task);
                 }
@@ -2281,11 +2291,44 @@ impl Inner {
             self.task_gone_locked(st, task);
         }
         self.broadcasts_died_locked(st, rec);
-        self.services_died(st, rec.pid, allow_restart);
+        self.services_died(st, rec.pid, &rec.package, allow_restart);
         self.uid_gone_locked(st, rec.uid);
         self.touch_all_locked(st);
         let lost = Self::remove_providers_of_process(st, &rec.package, &rec.process_name, |_| true);
         (lost, last_app)
+    }
+
+    /// AppErrors.handleAppCrashLSPB (:888-1000) for the attached process `pid`: its services count the crash (incServiceCrashCountLocked -> tryAgain), then the process's crash
+    /// times decide. Too many (a quick crash or the 12 h limit) and not persistent: the process is bad and removed now (removeProcessLocked(app, false, tryAgain) :955 -> its
+    /// death restarts its services only if tryAgain). Otherwise the crash is recorded and the process ends by itself, as an ordinary death.
+    fn app_crashed(&self, pid: i32) {
+        let now = self.services_now();
+        let mut st = self.state();
+        let Some(i) = st
+            .processes
+            .iter()
+            .position(|r| r.pid == pid && r.attached.is_some())
+        else {
+            return;
+        };
+        let (name, uid, package) = {
+            let r = &st.processes[i];
+            (r.process_name.clone(), r.uid, r.package.clone())
+        };
+        let try_again = st.services.crashed(pid, now);
+        let persistent = self.persistent_main(&package, &name);
+        if !st.app_errors.crash(&name, uid, persistent, now) {
+            return;
+        }
+        log(format_args!(
+            "Process {name} has crashed too many times, killing! (bad, services restart {try_again})"
+        ));
+        st.processes[i].kill_reason = Some(KillReason::Bad { try_again });
+        drop(st);
+        self.deliver(Effects {
+            pids: vec![pid],
+            lost: Vec::new(),
+        });
     }
 
     /// AppDeathRecipient.binderDied -> appDiedLocked -> handleAppDiedLocked (:3347-3367): the record leaves the table, and an instrumentation it ran ends CANCELED with "Process crashed.".
@@ -2300,8 +2343,11 @@ impl Inner {
                 return;
             };
             let mut rec = st.processes.remove(i);
-            let allow_restart = !(rec.kill_reason == Some(KillReason::WindowClosed)
-                && self.window_close_stops_services);
+            let allow_restart = match rec.kill_reason {
+                Some(KillReason::WindowClosed) => !self.window_close_stops_services,
+                Some(KillReason::Bad { try_again }) => try_again,
+                Some(KillReason::EmptyHeadless) | None => true,
+            };
             let (lost, finished) = self.process_out_locked(&mut st, &rec, allow_restart);
             // cleanUpApplicationRecordLocked (ActivityManagerService.java:13578-13592): a persistent process that dies comes back, unless ATL ended it (window close, empty rule),
             // it ran instrumentation (its report ends it), its package is frozen, or the daemon stops. A force stop or freeze never gets here: its record left the table before.
@@ -2479,8 +2525,8 @@ impl IActivityManager for ActivityManager {
         })
     }
 
-    /// ActivityManagerService.handleApplicationCrash (AppErrors shows and records the report in AOSP): an app's uncaught exception as its process dies (RuntimeInit's
-    /// KillApplicationHandler, which kills the process itself afterwards). Logged here with the process it came from; nothing else, as the process is already going down.
+    /// ActivityManagerService.handleApplicationCrash: an app's uncaught exception as its process dies (RuntimeInit's KillApplicationHandler, which kills the process itself afterwards).
+    /// Logged with the process it came from, then AppErrors' bookkeeping (Inner::app_crashed). No dialog: the crash dialog and its activity finishing are not modelled.
     fn r#handleApplicationCrash(
         &self,
         app: Option<&SpIBinder>,
@@ -2489,7 +2535,7 @@ impl IActivityManager for ActivityManager {
         let Some(crash) = crash else {
             return Ok(());
         };
-        let who = {
+        let pid = {
             let st = self.inner.state();
             st.processes
                 .iter()
@@ -2498,11 +2544,12 @@ impl IActivityManager for ActivityManager {
                         .as_ref()
                         .is_some_and(|a| app.is_some_and(|b| a.thread.as_binder() == *b))
                 })
-                .map_or_else(
-                    || "an unknown process".to_owned(),
-                    |r| format!("{} (pid {})", r.process_name, r.pid),
-                )
+                .map(|r| (r.pid, r.process_name.clone()))
         };
+        let who = pid.as_ref().map_or_else(
+            || "an unknown process".to_owned(),
+            |(pid, name)| format!("{name} (pid {pid})"),
+        );
         log(format_args!(
             "crash report from {who}: {}: {}; thrown at {}.{}({}:{})",
             crash.exception_class_name.as_deref().unwrap_or("?"),
@@ -2512,6 +2559,9 @@ impl IActivityManager for ActivityManager {
             crash.throw_file_name.as_deref().unwrap_or("?"),
             crash.throw_line_number,
         ));
+        if let Some((pid, _)) = pid {
+            self.inner.app_crashed(pid);
+        }
         Ok(())
     }
 

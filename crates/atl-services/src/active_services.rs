@@ -25,6 +25,7 @@ use super::{
     AM, Effects, Inner, LostWaiter, ProcessRecord, SERVICE_START_FOREGROUND_ANR_DELAY_MS,
     SERVICE_START_FOREGROUND_TIMEOUT_MS, State, Timer, intent_key, log, security,
 };
+use crate::app_errors::StartOrigin;
 use crate::broadcast_dispatch::ProcKey;
 use crate::notification_display::FLAG_FOREGROUND_SERVICE;
 use crate::package;
@@ -362,14 +363,20 @@ impl Inner {
     }
 
     /// The one headless process start (ProcessList.startProcessLocked with no activity launch), shared by services (bringUpServiceLocked) and manifest receivers (a broadcast's cold start).
-    /// Nothing starts while a record of (process, uid) exists, attached or starting: Ok(false). Ok(true) = a process was started.
+    /// Nothing starts while a record of (process, uid) exists, attached or starting: Ok(false). Ok(true) = a process was started. `origin`: a broadcast's start is Background, refused
+    /// for a bad process; a service's or provider's is User, which forgets its crashes (ProcessList :2654-2681).
     pub(crate) fn start_headless_locked(
         &self,
         st: &mut State,
         package: &str,
         process: &str,
         uid: u32,
+        origin: StartOrigin,
     ) -> Result<bool, String> {
+        if !st.app_errors.may_start(process, uid, origin) {
+            atl_diag::refused(AM, "background start refused: bad process");
+            return Err(format!("{process} is a bad process"));
+        }
         if st
             .processes
             .iter()
@@ -400,7 +407,7 @@ impl Inner {
         if need != Host::NeedsProcess {
             return Ok(());
         }
-        match self.start_headless_locked(st, package, process, uid) {
+        match self.start_headless_locked(st, package, process, uid, StartOrigin::User) {
             Ok(false) => Ok(()),
             Ok(true) => {
                 atl_diag::answered(AM, "service cold start (bringUpServiceLocked)");
@@ -695,18 +702,40 @@ impl Inner {
 
     /// killServicesLocked + the client half of cleanUpApplicationRecordLocked for a dead or killed process. `allow_restart` false: the process was ended with its window
     /// (`--window-close-stops-services`); AOSP restarts STICKY services only when it is true (killServicesLocked :7202, allowRestart). Each restart gets its am_handler timer at its time.
-    pub(crate) fn services_died(&self, st: &mut State, pid: i32, allow_restart: bool) {
+    /// `package`: the dead process's package; its FLAG_PERSISTENT exempts its services from the crash-retry stop (:7334-7342).
+    pub(crate) fn services_died(
+        &self,
+        st: &mut State,
+        pid: i32,
+        package: &str,
+        allow_restart: bool,
+    ) {
         let mut calls = Vec::new();
-        let restarts =
-            st.services
-                .process_died(pid, allow_restart, self.services_now(), &mut calls);
+        let now = self.services_now();
+        let persistent = self.persistent_app(package);
+        let restarts = st
+            .services
+            .process_died(pid, allow_restart, persistent, now, &mut calls);
         self.services_out(st, calls);
+        for ((pkg, class), crashes) in st.services.take_crashed_out() {
+            atl_diag::answered(AM, "Service crashed too many times");
+            log(format_args!(
+                "Service crashed {crashes} times, stopping: {pkg}/{class}"
+            ));
+        }
         for restart in restarts {
             atl_diag::answered(AM, "service restart scheduled (am_handler timer)");
             // the harness's not-sticky fence reads this line before the death line app_died logs after this call
             log(format_args!(
                 "restart of {}/{} scheduled (am_handler timer)",
                 restart.component.0, restart.component.1
+            ));
+            // read by the harness's crash row: the delay the backoff chose
+            log(format_args!(
+                "restart of {}/{} in {} ms",
+                restart.component.0,
+                restart.component.1,
+                restart.at - now
             ));
             let at = u64::try_from(restart.at).unwrap_or(0);
             self.arm(Timer::Restart(restart.component), at);

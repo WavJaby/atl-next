@@ -6,7 +6,7 @@
 //! A record waiting for its process (`pending`, AS mPendingServices) is not brought down by a stop or an unbind; attach starts it and drops it if nothing needs it any more (AS bringDownServiceIfNeededLocked :6290, attachApplicationLocked :6914-6925).
 //! Foreground (S7): the fgRequired wait is armed when the start is delivered to an attached process (AS sendServiceArgsLocked :6199-6204), not at startForegroundService. A foreground
 //! state's end (bring-down, a death without restart, stopForeground) is queued and read once by [`Services::take_foreground`]: its uid's FGS reason and its notification go with it.
-//! Not modelled: instanceName / isolated / sdk-sandbox services, per-client AppBindRecord (a binding's clients are its connections), crash counts (BOUND_SERVICE_MAX_CRASH_RETRY, crashCount), short FGS (canStopIfKilled's isShortFgs), restartCount (dump only), mEarliestRestartTime and the reschedule of pending restarts (memory-pressure delay: normal level, 0), per-package backoff off (always on), delayed stops and the background-caller delayed start (mDelayedStartList, counted in active_services.rs), startCommandResult, ANR timeouts (serviceDoneExecuting is accepted, not waited for), oom-adj and process-state accounting.
+//! Not modelled: instanceName / isolated / sdk-sandbox services, per-client AppBindRecord (a binding's clients are its connections), the bound-foreground process state in tryAgain, short FGS (canStopIfKilled's isShortFgs), restartCount (dump only), mEarliestRestartTime and the reschedule of pending restarts (memory-pressure delay: normal level, 0), per-package backoff off (always on), delayed stops and the background-caller delayed start (mDelayedStartList, counted in active_services.rs), startCommandResult, ANR timeouts (serviceDoneExecuting is accepted, not waited for), oom-adj and process-state accounting.
 
 use crate::broadcast::IntentKey;
 
@@ -38,6 +38,10 @@ const SERVICE_RESTART_DURATION_FACTOR: i64 = 4;
 const SERVICE_MIN_RESTART_TIME_BETWEEN: i64 = 10_000;
 /// DEFAULT_EXTRA_SERVICE_RESTART_DELAY_ON_NORMAL_MEM (:296): no memory-pressure model, so the normal level's extra delay.
 const EXTRA_RESTART_DELAY: i64 = 0;
+/// DEFAULT_BOUND_SERVICE_CRASH_RESTART_DURATION (ActivityManagerConstants.java:230): the restart delay per crash past the first (scheduleServiceRestartLocked :5344-5346).
+const BOUND_SERVICE_CRASH_RESTART_DURATION: i64 = 30 * 60_000;
+/// DEFAULT_BOUND_SERVICE_CRASH_MAX_RETRY (:231): crashes after which a non-persistent app's service is not restarted (killServicesLocked :7334-7342); also the tryAgain bound.
+const BOUND_SERVICE_MAX_CRASH_RETRY: u32 = 16;
 /// ServiceRecord.MAX_DELIVERY_COUNT (ServiceRecord.java:85): deliveries of one start before it is cancelled.
 const MAX_DELIVERY_COUNT: u32 = 3;
 /// ServiceRecord.MAX_DONE_EXECUTING_COUNT (:88): failed results of one start before it is cancelled.
@@ -216,6 +220,8 @@ struct Record<K: Kinds> {
     restart_time: i64,
     /// nextRestartTime: when the pending restart fires
     next_restart_time: i64,
+    /// crashCount: crashes of its process while it ran (incServiceCrashCountLocked); never reset to 0, back to 1 after a quiet MIN_CRASH_INTERVAL
+    crash_count: u32,
     /// mPendingServices: brought up, waiting for the process to attach (the record's app is None until then)
     pending: bool,
     /// fgRequired: startForegroundService (AS :1202); startForeground is due before the start timeout
@@ -256,6 +262,7 @@ impl<K: Kinds> Record<K> {
             restart_delay: 0,
             restart_time: 0,
             next_restart_time: 0,
+            crash_count: 0,
             pending: false,
             fg_required: false,
             fg_waiting: false,
@@ -435,6 +442,8 @@ pub struct Services<K: Kinds> {
     /// uids of foreground records whose process died with a restart scheduled, and of those brought up again, until take_foreground
     fg_paused: Vec<u32>,
     fg_resumed: Vec<u32>,
+    /// records brought down at a death for crashing too often (AM_SERVICE_CRASHED_TOO_MUCH), with their crash count, until take_crashed_out
+    crashed_out: Vec<((String, String), u32)>,
 }
 
 impl<K: Kinds> Default for Services<K> {
@@ -446,6 +455,7 @@ impl<K: Kinds> Default for Services<K> {
             fg_ends: Vec::new(),
             fg_paused: Vec::new(),
             fg_resumed: Vec::new(),
+            crashed_out: Vec::new(),
         }
     }
 }
@@ -949,10 +959,14 @@ impl<K: Kinds> Services<K> {
         if r.can_stop_if_killed(canceled) && !r.has_auto_create() {
             return false;
         }
-        r.restart_delay = if r.restart_delay != 0 && now <= r.restart_time + reset_time {
-            (r.restart_delay * SERVICE_RESTART_DURATION_FACTOR).max(min_duration)
-        } else {
+        r.restart_delay = if r.restart_delay == 0 {
             min_duration
+        } else if r.crash_count > 1 {
+            BOUND_SERVICE_CRASH_RESTART_DURATION * i64::from(r.crash_count - 1)
+        } else if now > r.restart_time + reset_time {
+            min_duration
+        } else {
+            (r.restart_delay * SERVICE_RESTART_DURATION_FACTOR).max(min_duration)
         };
         let key = r.component.clone();
         let mut next = now + r.restart_delay;
@@ -1172,11 +1186,39 @@ impl<K: Kinds> Services<K> {
             .map(|r| r.component.clone())
     }
 
-    /// killServicesLocked + the client half of cleanUpApplicationRecordLocked for a dead or killed process: clients hear dead, and each hosted record is restarted (`allow_restart`) or brought down. Returns the restarts scheduled, in record order.
+    /// The records the last deaths brought down for crashing too often ("Service crashed N times, stopping"), read once.
+    pub fn take_crashed_out(&mut self) -> Vec<((String, String), u32)> {
+        std::mem::take(&mut self.crashed_out)
+    }
+
+    /// incServiceCrashCountLocked (ProcessServiceRecord.java:643-665) for a crash of process `pid`: each record it runs counts the crash, back to 1 when the record was (re)created over
+    /// MIN_CRASH_INTERVAL ago. True (tryAgain) = a foreground one is still under BOUND_SERVICE_MAX_CRASH_RETRY (the bound-foreground process state is not modelled).
+    pub fn crashed(&mut self, pid: i32, now: i64) -> bool {
+        let mut try_again = false;
+        for r in self
+            .records
+            .iter_mut()
+            .filter(|r| r.app.as_ref().is_some_and(|(p, _)| *p == pid))
+        {
+            r.crash_count = if now > r.restart_time + crate::app_errors::MIN_CRASH_INTERVAL {
+                1
+            } else {
+                r.crash_count + 1
+            };
+            if r.crash_count < BOUND_SERVICE_MAX_CRASH_RETRY && r.foreground.is_some() {
+                try_again = true;
+            }
+        }
+        try_again
+    }
+
+    /// killServicesLocked + the client half of cleanUpApplicationRecordLocked for a dead or killed process: clients hear dead, and each hosted record is restarted (`allow_restart`) or brought down.
+    /// A record that crashed BOUND_SERVICE_MAX_CRASH_RETRY times is brought down unless its app is `persistent` (FLAG_PERSISTENT, :7334-7342). Returns the restarts scheduled, in record order.
     pub fn process_died(
         &mut self,
         pid: i32,
         allow_restart: bool,
+        persistent: bool,
         now: i64,
         out: &mut Vec<Call<K>>,
     ) -> Vec<Restart> {
@@ -1204,7 +1246,17 @@ impl<K: Kinds> Services<K> {
                 b.received = false;
                 b.has_bound = false;
             }
-            if allow_restart && self.records[i].needed() && self.schedule_restart(i, now) {
+            let crashed_out =
+                self.records[i].crash_count >= BOUND_SERVICE_MAX_CRASH_RETRY && !persistent;
+            if crashed_out && allow_restart {
+                let r = &self.records[i];
+                self.crashed_out.push((r.component.clone(), r.crash_count));
+            }
+            if allow_restart
+                && !crashed_out
+                && self.records[i].needed()
+                && self.schedule_restart(i, now)
+            {
                 let r = &self.records[i];
                 if r.foreground.is_some() {
                     self.fg_paused.push(r.uid);
@@ -1358,7 +1410,7 @@ mod tests {
     /// Kills the process (pid 60) hosting "S" at `died`; returns the restart time.
     fn kill(s: &mut Services<T>, died: i64) -> i64 {
         let mut out = Vec::new();
-        let restarts = s.process_died(60, true, died, &mut out);
+        let restarts = s.process_died(60, true, false, died, &mut out);
         assert_eq!(restarts.len(), 1);
         restarts[0].at
     }
@@ -1522,7 +1574,7 @@ mod tests {
         );
         s.publish(&9, &key("a"), Some("svc"), &mut out);
         out.clear();
-        let restarts = s.process_died(60, true, 0, &mut out);
+        let restarts = s.process_died(60, true, false, 0, &mut out);
         assert_eq!(
             restarts,
             [Restart {
@@ -1533,7 +1585,7 @@ mod tests {
         assert_eq!(trace(&out), ["connected 1 None dead=true"]);
         out.clear();
         // the client dies: the restarting record goes (no client left), nothing to send (no process)
-        assert!(s.process_died(50, true, 0, &mut out).is_empty());
+        assert!(s.process_died(50, true, false, 0, &mut out).is_empty());
         assert!(out.is_empty());
         assert_eq!(s.host_of(&9), None);
     }
@@ -1552,7 +1604,7 @@ mod tests {
         );
         s.publish(&9, &key("a"), Some("svc"), &mut out);
         out.clear();
-        assert!(s.process_died(60, false, 0, &mut out).is_empty());
+        assert!(s.process_died(60, false, false, 0, &mut out).is_empty());
         assert_eq!(trace(&out), ["connected 1 None dead=true"]);
         assert_eq!(s.host_of(&9), None);
     }
@@ -1571,7 +1623,7 @@ mod tests {
             s.attach(60, "p", 10_001, &"t", 200, &mut out);
             assert_eq!(s.done_executing_start(&9, 1, START_STICKY), Ok(()));
             out.clear();
-            let restarts = s.process_died(60, allow_restart, 5_000, &mut out);
+            let restarts = s.process_died(60, allow_restart, false, 5_000, &mut out);
             if allow_restart {
                 assert_eq!(
                     restarts,
@@ -1586,6 +1638,92 @@ mod tests {
                 assert_eq!(s.process_of(&component("S")), None);
             }
         }
+    }
+
+    /// A STICKY started "S" created in pid 60 at 200 (restartTime 200).
+    fn sticky_at_200() -> Services<T> {
+        let mut s = Services::<T>::default();
+        let mut out = Vec::new();
+        s.start(start_req("S", "a"), None, || 9, 0, &mut out);
+        s.attach(60, "p", 10_001, &"t", 200, &mut out);
+        assert_eq!(s.done_executing_start(&9, 1, START_STICKY), Ok(()));
+        s
+    }
+
+    /// Crash of pid 60 at `at`, then its death: the restart time, None when brought down.
+    fn crash(s: &mut Services<T>, at: i64, persistent: bool) -> Option<i64> {
+        let mut out = Vec::new();
+        s.crashed(60, at);
+        s.process_died(60, true, persistent, at, &mut out)
+            .first()
+            .map(|r| r.at)
+    }
+
+    /// The restart timer of "S" fires at `at` in pid 60 (restartTime = at).
+    fn restart_s(s: &mut Services<T>, at: i64) {
+        let mut out = Vec::new();
+        assert_eq!(
+            s.restart(&component("S"), Some((60, "t")), at, &mut out),
+            Host::Ready
+        );
+    }
+
+    /// scheduleServiceRestartLocked :5341-5346: the first crash restarts after SERVICE_RESTART_DURATION (1 s, ActivityManagerConstants.java:223); a second crash within MIN_CRASH_INTERVAL (2 min)
+    /// of the restart has crashCount 2 and waits BOUND_SERVICE_CRASH_RESTART_DURATION x 1 = 30 min (:230), not the factor-4 backoff (4 s).
+    #[test]
+    fn a_repeated_crash_waits_the_crash_restart_duration() {
+        let mut s = sticky_at_200();
+        assert_eq!(crash(&mut s, 1_000, false), Some(2_000));
+        restart_s(&mut s, 2_000);
+        assert_eq!(crash(&mut s, 3_000, false), Some(3_000 + 30 * 60 * 1000));
+        restart_s(&mut s, 3_000 + 30 * 60 * 1000);
+        // third crash 1 s after: crashCount 3 -> 2 x 30 min
+        let t = 3_000 + 30 * 60 * 1000 + 1_000;
+        assert_eq!(crash(&mut s, t, false), Some(t + 2 * 30 * 60 * 1000));
+    }
+
+    /// incServiceCrashCountLocked :652-657: a crash more than MIN_CRASH_INTERVAL (2 min) after the record's creation counts 1 again, and the delay falls back to the reset rule (1 s).
+    #[test]
+    fn a_crash_after_a_quiet_interval_counts_one() {
+        let mut s = sticky_at_200();
+        assert_eq!(crash(&mut s, 1_000, false), Some(2_000));
+        restart_s(&mut s, 2_000);
+        let t = 2_000 + 2 * 60 * 1000 + 1;
+        assert_eq!(crash(&mut s, t, false), Some(t + 1_000));
+    }
+
+    /// killServicesLocked :7334-7342: at BOUND_SERVICE_MAX_CRASH_RETRY (16, ActivityManagerConstants.java:231) crashes a non-persistent app's service is brought down; a FLAG_PERSISTENT one restarts.
+    #[test]
+    fn sixteen_crashes_stop_a_service_unless_persistent() {
+        for persistent in [false, true] {
+            let mut s = sticky_at_200();
+            let mut t = 1_000;
+            for n in 1..16 {
+                let at =
+                    crash(&mut s, t, persistent).unwrap_or_else(|| panic!("crash {n} restarts"));
+                restart_s(&mut s, at);
+                t = at + 1_000;
+            }
+            let last = crash(&mut s, t, persistent);
+            let out = s.take_crashed_out();
+            if persistent {
+                assert!(last.is_some());
+                assert!(out.is_empty());
+            } else {
+                assert_eq!(last, None);
+                assert_eq!(out, [(component("S"), 16)]);
+                assert_eq!(s.process_of(&component("S")), None);
+            }
+        }
+    }
+
+    /// incServiceCrashCountLocked :660-663: tryAgain only for a foreground service (bound-foreground process state not modelled).
+    #[test]
+    fn try_again_only_for_a_foreground_service() {
+        let mut s = sticky_at_200();
+        assert!(!s.crashed(60, 1_000));
+        assert!(s.set_foreground(&9, Foreground { id: 1, ty: 1 }).is_some());
+        assert!(s.crashed(60, 1_100));
     }
 
     /// processStartTimedOutLocked (ActiveServices :6969, failed to attach, also a process that died before attach): the services waiting in that process
@@ -1653,7 +1791,7 @@ mod tests {
             &mut out,
         );
         out.clear();
-        let restarts = s.process_died(60, true, 20_000, &mut out);
+        let restarts = s.process_died(60, true, false, 20_000, &mut out);
         assert_eq!(
             restarts.iter().map(|r| r.at).collect::<Vec<_>>(),
             [21_000, 31_000]
@@ -1672,7 +1810,7 @@ mod tests {
         assert_eq!(trace(&out), ["create", "args 1/0/a"]);
         assert_eq!(s.done_executing_start(&9, 1, START_STICKY), Ok(()));
         out.clear();
-        let restarts = s.process_died(60, true, 5_000, &mut out);
+        let restarts = s.process_died(60, true, false, 5_000, &mut out);
         assert_eq!(
             restarts,
             [Restart {
@@ -1689,7 +1827,7 @@ mod tests {
         let mut out = Vec::new();
         s.start(start_req("S", "a"), Some((60, "t")), || 9, 1_000, &mut out);
         assert_eq!(s.done_executing_start(&9, 1, START_NOT_STICKY), Ok(()));
-        assert!(s.process_died(60, true, 5_000, &mut out).is_empty());
+        assert!(s.process_died(60, true, false, 5_000, &mut out).is_empty());
         assert_eq!(s.host_of(&9), None);
     }
 
@@ -1703,7 +1841,7 @@ mod tests {
             s.done_executing_start(&9, 1, START_REDELIVER_INTENT),
             Ok(())
         );
-        let restarts = s.process_died(60, true, 5_000, &mut out);
+        let restarts = s.process_died(60, true, false, 5_000, &mut out);
         assert_eq!(
             restarts,
             [Restart {
@@ -1727,7 +1865,7 @@ mod tests {
         s.start(start_req("S", "a"), Some((60, "t")), || 9, 0, &mut out);
         assert_eq!(trace(&out), ["create", "args 1/0/a"]);
         out.clear();
-        let restarts = s.process_died(60, true, 500, &mut out);
+        let restarts = s.process_died(60, true, false, 500, &mut out);
         assert_eq!(restarts[0].at, 1_500);
         assert_eq!(
             s.restart(&component("S"), Some((61, "t")), 1_500, &mut out),
@@ -1743,7 +1881,10 @@ mod tests {
         let mut out = Vec::new();
         s.start(start_req("S", "a"), Some((60, "t")), || 9, 1_000, &mut out);
         assert_eq!(s.done_executing_start(&9, 1, START_STICKY), Ok(()));
-        assert_eq!(s.process_died(60, true, 5_000, &mut out)[0].at, 6_000);
+        assert_eq!(
+            s.process_died(60, true, false, 5_000, &mut out)[0].at,
+            6_000
+        );
         out.clear();
         assert_eq!(
             s.restart(&component("S"), Some((61, "t")), 6_000, &mut out),
@@ -1932,7 +2073,7 @@ mod tests {
         let mut out = Vec::new();
         s.start(start_req("S", "a"), Some((60, "t")), || 9, 0, &mut out);
         s.set_foreground(&9, Foreground { id: 1, ty: 1 });
-        let restarts = s.process_died(60, true, 1_000, &mut out);
+        let restarts = s.process_died(60, true, false, 1_000, &mut out);
         assert_eq!(restarts.len(), 1);
         let fx = s.take_foreground();
         assert!(fx.ends.is_empty(), "a restart keeps the foreground state");
@@ -1961,7 +2102,7 @@ mod tests {
         );
         s.start(start_req("T", "b"), Some((70, "u")), || 10, 3_000, &mut out);
         s.set_foreground(&10, Foreground { id: 2, ty: 1 });
-        s.process_died(70, false, 4_000, &mut out);
+        s.process_died(70, false, false, 4_000, &mut out);
         assert_eq!(
             s.take_foreground().ends,
             [ForegroundEnd {
@@ -1985,7 +2126,7 @@ mod tests {
             if done {
                 assert_eq!(s.done_executing_start(&9, 1, START_NOT_STICKY), Ok(()));
             }
-            let restarts = s.process_died(60, true, 100, &mut out).len();
+            let restarts = s.process_died(60, true, false, 100, &mut out).len();
             (restarts, s.take_foreground())
         };
         let (restarts, fx) = killed(false);
@@ -2002,11 +2143,11 @@ mod tests {
         let mut out = Vec::new();
         s.start(start_req("S", "a"), Some((60, "t")), || 9, 0, &mut out);
         s.set_foreground(&9, Foreground { id: 1, ty: 1 });
-        s.process_died(60, true, 100, &mut out);
+        s.process_died(60, true, false, 100, &mut out);
         assert_eq!(s.take_foreground().paused, [10_001]);
         s.attach(61, "p", 10_001, &"t", 200, &mut out);
         assert_eq!(s.take_foreground().resumed, [10_001]);
-        s.process_died(61, true, 300, &mut out);
+        s.process_died(61, true, false, 300, &mut out);
         assert_eq!(s.take_foreground().paused, [10_001]);
         s.stop_service(&component("S"), &mut out);
         assert_eq!(
@@ -2070,7 +2211,7 @@ mod tests {
         );
         s.publish(&9, &key("a"), Some("svc"), &mut out);
         out.clear();
-        assert_eq!(s.process_died(60, true, 10_000, &mut out).len(), 1);
+        assert_eq!(s.process_died(60, true, false, 10_000, &mut out).len(), 1);
         out.clear();
         assert_eq!(
             s.bind(
@@ -2090,7 +2231,10 @@ mod tests {
         );
         assert!(out.is_empty());
         // the other uid reset the backoff: a kill now restarts after the first delay, not 4 000 ms
-        assert_eq!(s.process_died(61, true, 20_000, &mut out)[0].at, 21_000);
+        assert_eq!(
+            s.process_died(61, true, false, 20_000, &mut out)[0].at,
+            21_000
+        );
     }
 
     /// Another process of the same process name and uid attaches while a restart waits: the waiting service starts there, and its own restart timer does nothing.
@@ -2107,7 +2251,7 @@ mod tests {
         );
         s.publish(&9, &key("a"), Some("svc"), &mut out);
         out.clear();
-        assert_eq!(s.process_died(60, true, 10_000, &mut out).len(), 1);
+        assert_eq!(s.process_died(60, true, false, 10_000, &mut out).len(), 1);
         out.clear();
         s.attach(61, "p", 10_001, &"t", 10_200, &mut out);
         assert_eq!(trace(&out), ["create", "bind a rebind=false"]);

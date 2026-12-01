@@ -186,7 +186,14 @@ impl Inner {
                     }
                 }
                 Action::StartProcess { key, component } => {
-                    match self.start_headless_locked(st, &component.package, &key.name, key.uid) {
+                    // BroadcastQueueImpl :1023: a receiver's start is FLAG_FROM_BACKGROUND
+                    match self.start_headless_locked(
+                        st,
+                        &component.package,
+                        &key.name,
+                        key.uid,
+                        StartOrigin::Background,
+                    ) {
                         Ok(true) => {
                             atl_diag::answered(
                                 AM,
