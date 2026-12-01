@@ -10,6 +10,7 @@
 //! 2. the native bridge stays loaded for the host ISA under `-Xforce-nb-testing` (patches/aosp/art 0009: without it postForkChild unloads it);
 //! 3. measured: request -> main per child (the plan written -> the child's System.nanoTime, one clock).
 //! 4. stage `broker_spawn_app_uses_the_zygote` (zygote/app.rs): the broker forks an installed package's process from its own zygote, to bindApplication.
+//! 5. stage `startup-order` (zygote/app.rs): the same in UI mode; the starting window is painted before bindApplication. Break (`--break window`): no `ro.atl.ui`; the stage must fail.
 //!
 //! Break (`--break thread`): the launcher starts a thread before the VM; ART's PreZygoteFork must refuse the fork, and no child may reach main.
 //! Break (`--break hook`): the launcher attaches AndroidRuntime without the hook (`--break-zygote-init-hook`); check 0 must fail for both children.
@@ -58,8 +59,8 @@ pub struct Args {
     /// Native build directory (default: this checkout's build dir).
     #[arg(long)]
     out: Option<PathBuf>,
-    /// Deliberate break that must turn the gate red: `thread`, `hook`, `stdio`.
-    #[arg(long, value_parser = ["thread", "hook", "stdio"])]
+    /// Deliberate break that must turn the gate red: `thread`, `hook`, `stdio`, `window`.
+    #[arg(long, value_parser = ["thread", "hook", "stdio", "window"])]
     r#break: Option<String>,
     /// Boot the zygote without the boot image (A/B baseline; default boots from it, as AOSP's zygote).
     #[arg(long)]
@@ -583,7 +584,28 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             fails.push(format!("children have different parents: {ppids:?}"));
         }
         if args.r#break.is_none() {
-            fails.extend(app::run(root, &out, &args.host, &host, &fixture, &abi)?);
+            fails.extend(app::run(
+                root,
+                &out,
+                &args.host,
+                &host,
+                &fixture,
+                &abi,
+                app::Mode::Headless,
+            )?);
+        }
+        if matches!(args.r#break.as_deref(), None | Some("window")) {
+            fails.extend(app::run(
+                root,
+                &out,
+                &args.host,
+                &host,
+                &fixture,
+                &abi,
+                app::Mode::Window {
+                    broken: args.r#break.is_some(),
+                },
+            )?);
         }
     }
     if !fails.is_empty() && args.r#break.as_deref() != Some("thread") {

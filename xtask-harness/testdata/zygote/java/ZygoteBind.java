@@ -12,7 +12,8 @@ public final class ZygoteBind extends Application {
         super.onCreate();
         StackTraceElement[] stack = Thread.currentThread().getStackTrace();
         StackTraceElement bottom = stack[stack.length - 1];
-        System.out.println("zygote-bind: nanos=" + nanos + " package=" + getPackageName() + " uid="
+        System.out.println("zygote-bind: nanos=" + nanos
+                + " bind_ms=" + Process.getStartUptimeMillis() + " package=" + getPackageName() + " uid="
                 + Process.myUid() + " pid=" + Process.myPid() + " bottom=" + bottom.getClassName()
                 + "." + bottom.getMethodName());
     }

@@ -47,6 +47,7 @@ mod opening;
 mod rotation;
 mod slow_display;
 mod splash;
+pub(crate) use splash::BACKGROUND as SPLASH_BACKGROUND;
 mod surface_view;
 mod suspended;
 mod ui_block;
@@ -1757,22 +1758,28 @@ fn is_art_line(line: &str) -> bool {
     })
 }
 
-/// Stage `gtk` sub-gate `startup-order` (display-thread plan S5d, proof 4): the display thread exists and owns the toolkit before ART boots, so no Java can reach the module first: the module's attach record, naming thread `atl-display`, precedes the first ART record in the app log.
-fn startup_order_check(app: &str) -> Result<String, String> {
-    let lines: Vec<&str> = app.lines().collect();
-    let attached = lines
-        .iter()
-        .position(|l| l.contains(ATTACHED_ON_DISPLAY))
+/// The index of the module's attach line in `app`, which must name the display thread.
+pub(crate) fn attached_on_display(app: &str) -> Result<usize, String> {
+    let (at, line) = app
+        .lines()
+        .enumerate()
+        .find(|(_, l)| l.contains(ATTACHED_ON_DISPLAY))
         .ok_or("no module attach line in the app log")?;
-    if !lines[attached].contains(DISPLAY_THREAD) {
+    if !line.contains(DISPLAY_THREAD) {
         return Err(format!(
             "the attach line names no display thread: {}",
-            lines[attached].trim()
+            line.trim()
         ));
     }
-    let art = lines
-        .iter()
-        .position(|l| is_art_line(l))
+    Ok(at)
+}
+
+/// Stage `gtk` sub-gate `startup-order` (display-thread plan S5d, proof 4): the display thread exists and owns the toolkit before ART boots, so no Java can reach the module first: the module's attach record, naming thread `atl-display`, precedes the first ART record in the app log.
+fn startup_order_check(app: &str) -> Result<String, String> {
+    let attached = attached_on_display(app)?;
+    let art = app
+        .lines()
+        .position(is_art_line)
         .ok_or("no ART line in the app log")?;
     if attached < art {
         Ok(format!(

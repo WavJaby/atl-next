@@ -2,24 +2,29 @@
 //! `xtask test zygote` stage `broker_spawn_app_uses_the_zygote` (prefork plan P3a-2): the system services (binderd, AOSP servicemanager, atl-system-services) start the launcher activity of an installed test package, the harness in atld's place;
 //! its Start answer is `Broker::spawn_app`, so the process is a fork of `Broker::start_zygote`'s zygote. Passes when the package's Application.onCreate runs (inside ActivityThread.handleBindApplication, reached only through a binder connection binderd registered for the child)
 //! with ZygoteInit.main as the bottom frame, the package's uid, and the pid the zygote replied. Measured: spawn_app -> onCreate and spawn_app's own time, the zygote booted before.
-//! The package is code-less: its Application (testdata/zygote/java/ZygoteBind.java) is on the boot class path. Headless: no display property, so no window.
-//! Logs: `<out>/zygote/broker/` (binderd, servicemanager, services, zygote, app).
+//! The package is code-less: its Application (testdata/zygote/java/ZygoteBind.java) is on the boot class path. This run is headless: no display property, so no window.
+//! Stage `startup-order` runs it again in UI mode (`ro.atl.ui`, `ro.atl.splash`) on a nested compositor, where the fork opens the app's window itself: [`startup_order`].
+//! Break (`--break window`): the property area has no `ro.atl.ui`; `startup-order` must fail.
+//! Logs: `<out>/zygote/broker/`, `<out>/zygote/broker-ui/` (binderd, servicemanager, services, zygote, app; `nested/` labwc).
 
+use std::ffi::OsString;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{Sender, channel};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use atl_broker::control::{self, Request, Response, StartRequest};
 use atl_broker::{AppProcess, AppSpawn, Broker, Mount, Zygote, ZygoteSpawn};
+use atl_property_service::LinearTier;
+use atl_services_types::compositor_registry::{SPLASH_PROPERTY, Splash, UI_PROPERTY};
 use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
 
 use crate::host_art::{HostArt, JavaFixture};
-use crate::{atld_run, binder, packages};
+use crate::nested_wayland::NestedCompositor;
+use crate::{atld_run, binder, packages, window};
 
-pub const STAGE: &str = "broker_spawn_app_uses_the_zygote";
 const APP: &str = "com.example.atltest";
 const APPLICATION: &str = "com.example.atltest.ZygoteBind";
 /// The only package, so the services' allocator gives it its first id.
@@ -31,6 +36,36 @@ const ACCEPTING: &str = "Accepting command socket connections";
 /// How long a wait lasts before the stage fails: ActivityManagerService.PROC_START_TIMEOUT (10 s) three times over, for a loaded machine; the measured steps are under a second.
 const LIMIT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(10);
+/// How long after spawn_app's call the starting window may be painted: the launcher's SPLASH_PAINT_WAIT, the delay it lets the window add to the app's start.
+const WINDOW_BOUND_MS: u64 = 500;
+/// The composer's line at the starting window's first paint (atl-composer ui_window.rs).
+const SHOWN: &str = "splash: shown after=";
+
+/// How the stage runs the app.
+#[derive(Clone, Copy)]
+pub enum Mode {
+    Headless,
+    /// With the app's window; `broken`: no `ro.atl.ui` in the area.
+    Window {
+        broken: bool,
+    },
+}
+
+impl Mode {
+    fn name(self) -> &'static str {
+        match self {
+            Mode::Headless => "broker_spawn_app_uses_the_zygote",
+            Mode::Window { .. } => "startup-order",
+        }
+    }
+
+    fn dir(self) -> &'static str {
+        match self {
+            Mode::Headless => "broker",
+            Mode::Window { .. } => "broker-ui",
+        }
+    }
+}
 
 fn manifest() -> String {
     format!(
@@ -63,12 +98,15 @@ fn field<'a>(line: &'a str, key: &str) -> &'a str {
 type Started = (AppProcess, u64, Duration);
 
 struct Stage<'a> {
+    name: &'static str,
     broker: &'a Broker,
     zygote: &'a Zygote,
     /// the app's common read-only view
     view: &'a [Mount],
     work: &'a Path,
     app_log: &'a Path,
+    /// the app's environment beyond the broker's
+    env: Vec<(OsString, OsString)>,
 }
 
 impl Stage<'_> {
@@ -118,7 +156,7 @@ impl Stage<'_> {
                 app_data_dir: data,
                 class: req.entry_point.clone(),
                 args: req.args.clone(),
-                env: vec![],
+                env: self.env.clone(),
                 stdout: log.try_clone()?.into(),
                 stderr: log.into(),
             },
@@ -149,7 +187,7 @@ fn serve(stage: &Stage<'_>, control: OwnedFd, frames: &Path, started: Sender<Res
             session: 0, uid, ..
         } if uid == APP_UID => Response::Committed,
         other => Response::Error {
-            message: format!("the {STAGE} stage does not serve {other:?}"),
+            message: format!("the {} stage does not serve {other:?}", stage.name),
         },
     };
     // the services ending their end is how the loop stops
@@ -167,10 +205,71 @@ fn verdict(line: &str, pid: i32) -> Vec<String> {
     ] {
         let got = field(line, key);
         if got != want {
-            fails.push(format!("{STAGE}: {key} {got} (want {want})"));
+            fails.push(format!("{key} {got} (want {want})"));
         }
     }
     fails
+}
+
+/// CLOCK_MONOTONIC ms of a log line's wall stamp, by the two clocks read now.
+fn uptime_ms(line: &str) -> Option<u64> {
+    let stamp = line
+        .split_whitespace()
+        .find_map(atl_diag::summary::parse_stamp)?;
+    let wall = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_millis();
+    let ago = u64::try_from(wall).ok()?.checked_sub(stamp)?;
+    (super::monotonic_ns() / 1_000_000).checked_sub(ago)
+}
+
+/// Stage `startup-order` on the zygote route. ART is booted before the fork, so the window's order is against the app's start: the display thread owns the toolkit, and the starting window is painted before bindApplication and within [`WINDOW_BOUND_MS`] of the spawn request.
+/// `app`: the app log; `spawn`, `bind` (handleBindApplication's start, Process.getStartUptimeMillis) and what `uptime` makes of a line's stamp are CLOCK_MONOTONIC ms.
+fn startup_order(
+    app: &str,
+    spawn: u64,
+    bind: u64,
+    uptime: impl Fn(&str) -> Option<u64>,
+) -> Result<String, String> {
+    window::attached_on_display(app)?;
+    let line = app
+        .lines()
+        .find(|l| l.contains(SHOWN))
+        .ok_or("no starting window before Application.onCreate")?;
+    let shown = uptime(line).ok_or_else(|| format!("no stamp: {line}"))?;
+    if shown >= bind {
+        return Err(format!(
+            "the starting window was painted {} ms after bindApplication began",
+            shown - bind
+        ));
+    }
+    let took = shown.saturating_sub(spawn);
+    if took > WINDOW_BOUND_MS {
+        return Err(format!(
+            "spawn->window {took} ms, over {WINDOW_BOUND_MS} ms"
+        ));
+    }
+    Ok(format!(
+        "spawn->window {took} ms, spawn->bindApplication {} ms",
+        bind.saturating_sub(spawn)
+    ))
+}
+
+/// The UI run's property area: the defaults, the UI mode and the starting window.
+fn ui_area(host: &HostArt, file: &Path, broken: bool) -> Result<()> {
+    let text = std::fs::read_to_string(&host.build_prop)
+        .with_context(|| format!("reading {}", host.build_prop.display()))?;
+    let mut props = atl_property_service::defaults(&text, LinearTier::probe())?;
+    if !broken {
+        props.push((UI_PROPERTY.to_owned(), "gtk".to_owned()));
+    }
+    let splash = Splash {
+        background: window::SPLASH_BACKGROUND,
+    };
+    props.push((SPLASH_PROPERTY.to_owned(), splash.to_arg()));
+    std::fs::write(file, atl_property_service::area(&props)?)
+        .with_context(|| format!("writing {}", file.display()))
 }
 
 /// Runs the stage; prints its verdict line, returns its failures.
@@ -181,10 +280,39 @@ pub fn run(
     host: &HostArt,
     fixture: &JavaFixture,
     abi: &str,
+    mode: Mode,
 ) -> Result<Vec<String>> {
-    let work = fixture.work.join("broker");
+    let name = mode.name();
+    let work = fixture.work.join(mode.dir());
     binder::fresh_layout(&work)?;
+    let mut host = host.clone();
+    let mut area = PathBuf::from(&fixture.area.1);
+    let mut nested = None;
+    let mut env: Vec<(OsString, OsString)> = Vec::new();
     let layout = atl_layout::Layout::of(root)?;
+    if let Mode::Window { broken } = mode {
+        // the platform module, which the launcher's facade opens by name
+        let module = crate::gate_build::ensure(root, out, &[crate::gate_build::Group::Release])?
+            .staged_dir(crate::ui_module::DIR);
+        host.lib_path = PathBuf::from(
+            std::env::join_paths(std::env::split_paths(&host.lib_path).chain([module]))
+                .context("joining the library path")?,
+        );
+        area = work.join("properties");
+        ui_area(&host, &area, broken)?;
+        let n = NestedCompositor::start(&work.join("nested"))?;
+        let fonts =
+            crate::test_fonts::stage(&layout, &work.join("fonts"), crate::test_fonts::ROBOTO.2)?;
+        env.extend([
+            ("WAYLAND_DISPLAY".into(), n.socket.clone().into_os_string()),
+            // the gates' pinned fonts: the host's would be scanned whole, uncached in the sandbox
+            ("FONTCONFIG_FILE".into(), fonts.conf.into_os_string()),
+            // the stage measures the spawn route: GSK's first GL paint is the host driver's shader compile, not the route's
+            // (dev host: spawn->window 79-123 ms here, 962-1280 ms GL on llvmpipe, 1600-1751 ms on d3d12, so the bound holds for no GL renderer there)
+            ("GSK_RENDERER".into(), "cairo".into()),
+        ]);
+        nested = Some(n);
+    }
     let aosp = layout.src().join("aosp");
     let mut rows = atld_run::platform_rows(out, &aosp)?;
     rows.push((
@@ -194,17 +322,17 @@ pub fn run(
     binder::link_rows(&work, &rows)?;
     // the least AOSP's SystemFonts takes (handleBindApplication -> Typeface.loadPreinstalledSystemFontMap): one default family, a pinned test font
     let font = crate::test_fonts::file(&layout, crate::test_fonts::ROBOTO);
-    let name = font
+    let font_name = font
         .file_name()
         .and_then(|n| n.to_str())
         .context("the pinned font has no name")?;
     std::fs::create_dir_all(work.join("system/fonts"))?;
-    std::fs::copy(&font, work.join("system/fonts").join(name))?;
+    std::fs::copy(&font, work.join("system/fonts").join(font_name))?;
     for xml in ["fonts.xml", "font_fallback.xml"] {
         std::fs::write(
             work.join("system/etc").join(xml),
             format!(
-                "<familyset version=\"23\"><family name=\"sans-serif\"><font weight=\"400\" style=\"normal\">{name}</font></family></familyset>
+                "<familyset version=\"23\"><family name=\"sans-serif\"><font weight=\"400\" style=\"normal\">{font_name}</font></family></familyset>
 "
             ),
         )?;
@@ -276,7 +404,7 @@ pub fn run(
         .start_zygote(ZygoteSpawn {
             mounts: zygote_view,
             devices: vec![],
-            property_area: PathBuf::from(&fixture.area.1),
+            property_area: area,
             program: host.launcher.clone(),
             args: art.get_args().map(Into::into).collect(),
             env: art
@@ -294,7 +422,7 @@ pub fn run(
     if wait_line(&zygote_log, ACCEPTING).is_none() {
         let _ = zygote.process.kill();
         return Ok(vec![format!(
-            "{STAGE}: the zygote did not reach its socket in {LIMIT:?}: {}",
+            "{name}: the zygote did not reach its socket in {LIMIT:?}: {}",
             zygote_log.display()
         )]);
     }
@@ -310,6 +438,9 @@ pub fn run(
     cmd.args(["--session", "0"]);
     for a in atld_run::device_abis(&arches, host_arch)? {
         cmd.arg("--abi").arg(format!("{}={}", a.abi, a.isa));
+    }
+    if let Some(n) = &nested {
+        cmd.arg("--monitor").arg(n.display().to_arg());
     }
     cmd.arg("--keychars")
         .arg(&keychars)
@@ -333,11 +464,13 @@ pub fn run(
         atl_broker::to_log(std::fs::File::create(work.join("services.log"))?)?;
     let app_log = work.join("app.log");
     let stage = Stage {
+        name,
         broker: &broker,
         zygote: &zygote,
         view: &view,
         work: &work,
         app_log: &app_log,
+        env,
     };
     let (tx, rx) = channel();
     let fails = std::thread::scope(|scope| -> Result<Vec<String>> {
@@ -346,12 +479,12 @@ pub fn run(
             .spawn(services)
             .context("starting atl-system-services")?;
         let fails = match rx.recv_timeout(LIMIT) {
-            Err(e) => vec![format!("{STAGE}: the services asked for no process: {e}")],
-            Ok(Err(e)) => vec![format!("{STAGE}: spawn_app: {e:#}")],
+            Err(e) => vec![format!("{name}: the services asked for no process: {e}")],
+            Ok(Err(e)) => vec![format!("{name}: spawn_app: {e:#}")],
             Ok(Ok((process, t0, took))) => {
                 let fails = match wait_line(&app_log, "zygote-bind: ") {
                     None => vec![format!(
-                        "{STAGE}: Application.onCreate did not run in {LIMIT:?}; app log tail: {}",
+                        "{name}: Application.onCreate did not run in {LIMIT:?}; app log tail: {}",
                         std::fs::read_to_string(&app_log)
                             .unwrap_or_default()
                             .lines()
@@ -359,17 +492,26 @@ pub fn run(
                             .unwrap_or("(empty)")
                     )],
                     Some(line) => {
-                        let fails = verdict(&line, process.pid);
-                        let bind = field(&line, "nanos").parse::<u64>().unwrap_or(0);
+                        let mut fails = verdict(&line, process.pid);
+                        let mut order = String::new();
+                        if let Mode::Window { .. } = mode {
+                            let app = std::fs::read_to_string(&app_log)?;
+                            let bind = field(&line, "bind_ms").parse().unwrap_or(0);
+                            match startup_order(&app, t0 / 1_000_000, bind, uptime_ms) {
+                                Ok(said) => order = format!(", {said}"),
+                                Err(why) => fails.push(why),
+                            }
+                        }
+                        let created = field(&line, "nanos").parse::<u64>().unwrap_or(0);
                         println!(
-                            "{STAGE}: {} spawn_app {:.1} ms, spawn->bind (Application.onCreate) {:.1} ms (host pid {}, pid {})",
+                            "{name}: {} spawn_app {:.1} ms, spawn->bind (Application.onCreate) {:.1} ms{order} (host pid {}, pid {})",
                             if fails.is_empty() { "PASS" } else { "FAIL" },
                             took.as_secs_f64() * 1e3,
-                            bind.saturating_sub(t0) as f64 / 1e6,
+                            created.saturating_sub(t0) as f64 / 1e6,
                             process.host_pid,
                             process.pid
                         );
-                        fails
+                        fails.into_iter().map(|f| format!("{name}: {f}")).collect()
                     }
                 };
                 process.kill()?;
@@ -396,7 +538,7 @@ mod tests {
 
     #[test]
     fn the_line_must_be_the_zygote_childs() {
-        let line = "zygote-bind: nanos=5 package=com.example.atltest uid=10001 pid=9 bottom=com.android.internal.os.ZygoteInit.main";
+        let line = "zygote-bind: nanos=5 bind_ms=4 package=com.example.atltest uid=10001 pid=9 bottom=com.android.internal.os.ZygoteInit.main";
         assert!(verdict(line, 9).is_empty());
         assert_eq!(verdict(line, 8).len(), 1);
         // a process started by exec has another bottom frame
@@ -405,5 +547,24 @@ mod tests {
             "android.app.ActivityThread.main",
         );
         assert_eq!(verdict(&exec, 9).len(), 1);
+    }
+
+    /// In order only when the display thread painted the window before bindApplication and in time.
+    #[test]
+    fn startup_order_wants_the_window_before_bind_and_in_time() {
+        let app = "1.000 atl-platform-ui: module attached: GTK 4.18.0 on thread atl-display\n1.050 splash: shown after=40 background=#FF206090\n";
+        let at = |ms: u64| move |_: &str| Some(ms);
+        // spawned at 1000
+        assert!(startup_order(app, 1000, 1200, at(1100)).is_ok());
+        assert!(
+            startup_order(app, 1000, 1200, at(1201))
+                .is_err_and(|e| e.contains("1 ms after bindApplication"))
+        );
+        // in order, but 501 ms after the spawn
+        assert!(startup_order(app, 1000, 1700, at(1501)).is_err_and(|e| e.contains("over 500 ms")));
+        let unpainted = app.lines().next().unwrap();
+        assert!(startup_order(unpainted, 1000, 1200, at(1100)).is_err());
+        let elsewhere = app.replace("atl-display", "main");
+        assert!(startup_order(&elsewhere, 1000, 1200, at(1100)).is_err());
     }
 }
