@@ -28,7 +28,8 @@ const UID_A: u32 = 10123;
 const UID_B: u32 = 10124;
 const STAGE: &str = "/tmp/stage";
 const APPS: &str = "/tmp/apps";
-const DATA: &str = "/data/data";
+/// The packages' dirs in the new root: a neutral path, the test models no Android layout
+const DATA: &str = "/pkg";
 /// The bench plan's bind count: about an app profile's (root entries + runtime tree + data dirs), not measured from one.
 const BENCH_BINDS: usize = 40;
 /// errno values (asm-generic/errno-base.h, errno.h): EPERM 1, ENOSPC 28 (user namespace limit reached).
@@ -115,14 +116,14 @@ fn wait(pid: i32) -> bool {
 }
 
 fn sees_only_its_package_dirs() -> Check {
-    // by path, not by listing: Landlock grants no ReadDir on `/` or `/data/data` (as the stub's bwrap sandbox), while lookup needs no right
-    for p in ["/data/data/a", "/dev/null", "/proc/self", "/tmp"] {
+    // by path, not by listing: Landlock grants no ReadDir on `/` or `/pkg` (as the stub's bwrap sandbox), while lookup needs no right
+    for p in ["/pkg/a", "/dev/null", "/proc/self", "/tmp"] {
         if !Path::new(p).exists() {
             return Err(format!("{p} missing"));
         }
     }
     // the sibling's dir, the zygote's view of every package, and host trees the plan does not bind
-    for p in ["/data/data/b", APPS, "/usr", "/etc", "/home"] {
+    for p in ["/pkg/b", APPS, "/usr", "/etc", "/home"] {
         if Path::new(p).exists() {
             return Err(format!("{p} visible"));
         }
