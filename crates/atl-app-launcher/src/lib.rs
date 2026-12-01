@@ -5,7 +5,7 @@
 //!    Then what bionic sets up on Android before any code runs: the main thread's alternate signal stack (`ffi::install_signal_stack`), and debuggerd_init's crash-signal disposition, so a crash ends the process with its own signal (`ffi::install_crash_handler`; no tombstone).
 //! 1. refuse to start without a property area: bionic's `__system_properties_init` maps `$ATL_PROP_AREA` (atl-android-paths `PROPERTY_AREA_ENV`), else `/dev/__properties__`; without it every property reads unset and the runtime runs on defaults no Android process sees.
 //!    Then (step 1b) the process's view of servicemanager (atl-service-view, feature `converter`): libbinder's default service manager, answering the names this process serves itself (its SurfaceFlinger) and forwarding the rest; it must precede any `defaultServiceManager()`.
-//!    Then (step 1d, app mode, UI mode) the Task's window, opened before ART boots and showing the starting window (`ro.atl.splash`) until the app's first frame (`open_window`); its toolkit is step 5b''.
+//!    Then (step 1c) the media services. App mode runs 1b and 1c at onZygoteInit ([`AppProcess::start`]), then (step 1d, UI mode) opens the Task's window, showing the starting window (`ro.atl.splash`) until the app's first frame (`open_window`; its toolkit is step 5b''), then 5b and 5b'.
 //! 2. `JNI_CreateJavaVM` through libnativehelper's JniInvocation, the VM options as dalvikvm takes them (`args`).
 //! 3. our logger via `__android_log_set_logger`, after the VM exists: ART's InitLogging (ART_TARGET_LINUX) installs libbase's StderrLogger through the same call (system/libbase/logging.cpp SetLogger), replacing any earlier one. The logger turns each message into a C6 record (`log`); liblog filters before calling it.
 //!
@@ -129,23 +129,22 @@ enum OpenWindow {}
 /// Step 5b'. The compositor lives as long as the process (its clock or deliver thread holds it); a start that fails is reported and the app starts without one, and waits at its first libgui call.
 /// `window`: UI mode's window (step 1d), which the compositor shows.
 #[cfg(feature = "converter")]
-fn start_compositor(vm: &ffi::Vm, window: Option<OpenWindow>) {
+fn start_compositor(vm: ffi::VmHandle, window: Option<OpenWindow>) {
     use std::io::Write;
-    if let Err(e) = atl_composer::start(std::sync::Arc::new(VmServices(vm.handle())), window) {
+    if let Err(e) = atl_composer::start(std::sync::Arc::new(VmServices(vm)), window) {
         let _ = writeln!(std::io::stderr(), "atl-app-launcher: no compositor: {e}");
     }
 }
 
 #[cfg(not(feature = "converter"))]
-fn start_compositor(_vm: &ffi::Vm, _window: Option<OpenWindow>) {}
+fn start_compositor(_vm: ffi::VmHandle, _window: Option<OpenWindow>) {}
 
 /// The line the hook writes first; the zygote gate counts it per child.
 const ZYGOTE_INIT_LINE: &str = "atl-app-launcher: onZygoteInit";
 
 /// The runtime's onZygoteInit (fw/base patch 0003 `InvokedRuntime`), reached from `ZygoteInit.zygoteInit` -> `nativeZygoteInit` in a zygote child (handleChildProc) and in app mode's step 5c alike,
 /// on the main thread after AndroidRuntime's attach and before any app code: where AOSP starts a child's process threads (app_main.cpp AppRuntime::onZygoteInit: the binder thread pool).
-/// Runs logdw (3'). Every binder user (service view 1b, media services 1c, thread pool 5b, and window 1d + compositor 5b', whose start asks the system's registry for the display over binder) stays in app mode
-/// before it until a zygote child has a binder connection (libbinder aborts without a driver, ProcessState.cpp `open_driver`), which the zygote's spawn path brings.
+/// Runs logdw (3') and, in a process with an [`AppProcess`], its threads ([`AppProcess::start`]).
 extern "C" fn on_zygote_init() {
     use std::io::Write;
     let _ = writeln!(
@@ -161,6 +160,41 @@ extern "C" fn on_zygote_init() {
             logdw::PATH
         );
     }
+    if let Some(app) = APP.get()
+        && let Err(e) = app.start()
+    {
+        let _ = writeln!(std::io::stderr(), "atl-app-launcher: {e:#}");
+        // a hook has no result, and the app must not run without its services; as ProcessState aborts without a driver
+        std::process::abort();
+    }
+}
+
+/// What an app process's threads are started from (onZygoteInit): set before its ZygoteInit runs; a zygote has none.
+static APP: std::sync::OnceLock<AppProcess> = std::sync::OnceLock::new();
+
+struct AppProcess {
+    launch: args::Launch,
+    rt: ffi::Runtime,
+    vm: ffi::VmHandle,
+    android: ffi::AndroidRuntime,
+    started: std::time::Instant,
+}
+
+impl AppProcess {
+    /// Steps 1b, 1c, 1d, 5b, 5b' in AppRuntime::onZygoteInit's place (app_main.cpp). The view first: libbinder aborts if it comes after a `defaultServiceManager()`.
+    /// The media services are AOSP's separate audioserver / mediaserver / media.extractor processes, in this process here: found by the same names; their threads start after the fork, as a zygote may have none.
+    fn start(&self) -> Result<()> {
+        install_service_view()?;
+        serve_media_services(&self.launch)?;
+        let window = if self.rt.property(c"ro.atl.ui").as_deref() == Some("gtk") {
+            open_window(&self.rt, self.started)
+        } else {
+            None
+        };
+        self.android.start_thread_pool();
+        start_compositor(self.vm, window);
+        Ok(())
+    }
 }
 
 /// AndroidRuntime (5a) around `vm` with the onZygoteInit hook, or without it under `--break-zygote-init-hook`; the loaded runtime for 5b.
@@ -172,13 +206,13 @@ fn attach_runtime(launch: &args::Launch, vm: &ffi::Vm) -> Result<ffi::AndroidRun
     Ok(android)
 }
 
-/// How long step 1d waits for the starting window's first paint before ART boots anyway: the desktop maps and paints a new toplevel within a few frames,
+/// How long step 1d waits for the starting window's first paint before the app starts anyway: the desktop maps and paints a new toplevel within a few frames,
 /// so this bounds only a desktop that never maps it (a hidden workspace), which must not delay the app's start by more than a blink. Not an Android value: AOSP's system_server draws the splash in another process.
 #[cfg(feature = "converter")]
 const SPLASH_PAINT_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// Step 1d. UI mode's window before ART boots: the toolkit (step 5b''), the Task's window with the starting window in it (atl-composer `open_window`: the window stays on the display thread, this thread holds its Send token), and a wait until the display thread set the token's painted flag,
-/// so the desktop shows the starting window before ART's boot takes the CPU. During ART's boot the display thread keeps showing that frame.
+/// Step 1d. UI mode's window before any app code: the toolkit (step 5b''), the Task's window with the starting window in it (atl-composer `open_window`: the window stays on the display thread, this thread holds its Send token), and a wait until the display thread set the token's painted flag,
+/// so the desktop shows the starting window before the app's start takes the CPU; the display thread keeps showing that frame meanwhile.
 /// A process with no Task, or a window that fails to open, gets none (said on stderr) and runs as headless.
 #[cfg(feature = "converter")]
 fn open_window(rt: &ffi::Runtime, started: std::time::Instant) -> Option<OpenWindow> {
@@ -198,7 +232,7 @@ fn open_window(rt: &ffi::Runtime, started: std::time::Instant) -> Option<OpenWin
     if !window.wait_painted(SPLASH_PAINT_WAIT) {
         let _ = writeln!(
             std::io::stderr(),
-            "splash: not painted within {} ms; ART boots",
+            "splash: not painted within {} ms; the app starts",
             SPLASH_PAINT_WAIT.as_millis()
         );
     }
@@ -210,7 +244,7 @@ fn open_window(_rt: &ffi::Runtime, _started: std::time::Instant) -> Option<OpenW
     None
 }
 
-/// Step 1b. The process's view of servicemanager (atl-service-view), before `JNI_CreateJavaVM`: nothing has called libbinder's `defaultServiceManager()` yet (the launcher reaches libbinder only from step 5b on),
+/// Step 1b. The process's view of servicemanager (atl-service-view): nothing has called libbinder's `defaultServiceManager()` yet (app mode: the first step of [`AppProcess::start`], before step 5b; else before `JNI_CreateJavaVM`),
 /// and libbinder aborts if the view comes after it. Every process gets it; one that never asks for a service never opens the driver.
 #[cfg(feature = "converter")]
 fn install_service_view() -> Result<()> {
@@ -388,13 +422,11 @@ fn run(argv: Vec<std::ffi::OsString>) -> Result<i32> {
     if launch.zygote {
         return run_zygote(&launch, &rt);
     }
-    install_service_view()?;
-    serve_media_services(&launch)?;
-    let window = if launch.app && rt.property(c"ro.atl.ui").as_deref() == Some("gtk") {
-        open_window(&rt, started)
-    } else {
-        None
-    };
+    if !launch.app {
+        // no ZygoteInit runs, so no onZygoteInit
+        install_service_view()?;
+        serve_media_services(&launch)?;
+    }
     let mut vm_options = launch.vm_options.clone();
     if launch.app {
         vm_options.extend(native_bridge_options(
@@ -405,7 +437,7 @@ fn run(argv: Vec<std::ffi::OsString>) -> Result<i32> {
     let vm = rt.create_vm(&vm_options)?;
     rt.install_logger();
     rt.set_target_sdk(launch.target_sdk);
-    let Some(class) = &launch.class else {
+    let Some(class) = launch.class.clone() else {
         bail!("Class name required");
     };
     let rc = if launch.app {
@@ -413,11 +445,17 @@ fn run(argv: Vec<std::ffi::OsString>) -> Result<i32> {
         if let Some(isa) = launch.instruction_set.as_deref() {
             vm.answer_process_width(isa)?;
         }
-        attach_runtime(&launch, &vm)?.start_thread_pool();
-        start_compositor(&vm, window);
-        vm.run_zygote_init(launch.target_sdk, class, &launch.args)
+        let android = attach_runtime(&launch, &vm)?;
+        let app = APP.get_or_init(|| AppProcess {
+            launch,
+            rt,
+            vm: vm.handle(),
+            android,
+            started,
+        });
+        vm.run_zygote_init(app.launch.target_sdk, &class, &app.launch.args)
     } else {
-        vm.run_main(class, &launch.args)
+        vm.run_main(&class, &launch.args)
     };
     vm.shut_down()?;
     Ok(rc)

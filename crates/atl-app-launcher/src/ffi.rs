@@ -287,15 +287,13 @@ pub struct Vm {
 }
 
 /// The created VM's `JavaVM*`, which any thread may use (JNI invocation API: a JavaVM is shared between threads, a JNIEnv is not). Only the compositor's threads (feature `converter`) use it.
-#[cfg(feature = "converter")]
 #[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "converter"), allow(dead_code))]
 pub struct VmHandle(*mut *const jni::JNIInvokeInterface);
 
 // SAFETY: the JNI specification makes the JavaVM pointer valid and usable on every thread for the VM's life, which is the process's
-#[cfg(feature = "converter")]
 unsafe impl Send for VmHandle {}
 // SAFETY: as above: the invocation interface is thread-safe
-#[cfg(feature = "converter")]
 unsafe impl Sync for VmHandle {}
 
 #[cfg(feature = "converter")]
@@ -1362,7 +1360,6 @@ impl Vm {
     }
 
     /// The VM, for threads other than this one.
-    #[cfg(feature = "converter")]
     pub fn handle(&self) -> VmHandle {
         VmHandle(self.vm)
     }
