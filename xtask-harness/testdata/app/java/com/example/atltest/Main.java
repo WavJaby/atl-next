@@ -1303,6 +1303,7 @@ public class Main extends Activity {
         Log.i("AtlTest", "processes: " + processes());
         started();
         stickyStart();
+        crashStart();
         // Posted, not inline: a service's create waits for this UI thread, and the rest of onCreate runs ~40 s on the riscv64 VM, past AOSP's 30 s start-foreground window (ActivityManagerConstants.java:318; the pin does not HW-scale it).
         final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
         ui.post(new Runnable() { @Override public void run() { foregroundStarts(); } });
@@ -2153,6 +2154,11 @@ public class Main extends Activity {
     private void stickyStart() {
         startService(new Intent(this, AtlSticky.class).setAction("atl.test.STICKY"));
         startService(new Intent(this, AtlNotSticky.class).setAction("atl.test.NOTSTICKY"));
+    }
+
+    /** Main.crashStart: starts AtlCrash (`:crash`), which crashes at every start; app.rs's CRASH case reads the services' restart delays. */
+    private void crashStart() {
+        startService(new Intent(this, AtlCrash.class).setAction("atl.test.CRASH"));
     }
 
     /** Main.foregroundStarts: starts AtlFgs (dataSync, `:fgs`), AtlFgsNoType (no type, main process) and AtlFgsSilent (never startForeground, `:fgstimeout`); app.rs's FGS rows read what follows. */

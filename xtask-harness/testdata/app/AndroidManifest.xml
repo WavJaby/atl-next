@@ -61,6 +61,8 @@
         <!-- Main.stickyStart's services (app.rs STICKY case): each in its own process, whose log the gate reads as log/<pkg>:<process>.log -->
         <service android:name=".AtlSticky" android:process=":sticky" android:exported="false" />
         <service android:name=".AtlNotSticky" android:process=":notsticky" android:exported="false" />
+        <!-- Main.crashStart's service (app.rs CRASH case): crashes at every start, in its own process -->
+        <service android:name=".AtlCrash" android:process=":crash" android:exported="false" />
         <!-- Main.foregroundStarts' services (app.rs FGS rows): AtlFgs declares dataSync (`:fgs`); AtlFgsNoType declares no type (main process); AtlFgsSilent never calls startForeground (`:fgstimeout`) -->
         <service android:name=".AtlFgs" android:process=":fgs" android:foregroundServiceType="dataSync" android:exported="false" />
         <service android:name=".AtlFgsNoType" android:exported="false" />

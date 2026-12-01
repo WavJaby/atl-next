@@ -2697,7 +2697,9 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             let now = sticky_wall_ms();
             sticky.borrow_mut().poll(&run, &m.name);
             foreground.borrow_mut().poll(&run, &m.name, now);
-            let steps = sticky.borrow().steps() + foreground.borrow().steps();
+            let crashes =
+                crash_restarts(&atl_diag::logfiles::read(&run.log("services")), &m.name).len();
+            let steps = sticky.borrow().steps() + foreground.borrow().steps() + crashes;
             let (got, all) = awaited_logged(&read(&app_log));
             if got + steps > seen.get() {
                 seen.set(got + steps);
@@ -2705,7 +2707,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             }
             let (s, f) = (sticky.borrow(), foreground.borrow());
             (
-                got < all || !s.finished() || !f.finished(now),
+                got < all || !s.finished() || !f.finished(now) || crashes < 2,
                 f.timer_running(now),
             )
         };
@@ -2952,6 +2954,40 @@ fn logged_hw(atld: &str) -> Result<HwTimeouts, String> {
     HwTimeouts::parse_arg(value).map_err(|e| format!("atld's multiplier: {e}"))
 }
 
+/// The CRASH case (G1b): AtlCrash in `:crash` throws at every start. ActivityManagerConstants.java:230 DEFAULT_BOUND_SERVICE_CRASH_RESTART_DURATION: the restart delay x (crashCount - 1)
+/// once a service crashed again inside MIN_CRASH_INTERVAL of its restart (ActiveServices.scheduleServiceRestartLocked :5344-5346).
+const BOUND_SERVICE_CRASH_RESTART_DURATION_MS: u64 = 30 * 60_000;
+const CRASH_CLASS: &str = "AtlCrash";
+
+/// The restart delays the services logged for AtlCrash (active_services.rs services_died: `restart of <pkg>/<class> in <ms> ms`), in order.
+fn crash_restarts(services: &str, package: &str) -> Vec<u64> {
+    let key = format!("restart of {package}/{package}.{CRASH_CLASS} in ");
+    services
+        .lines()
+        .filter_map(|l| l.split_once(&key))
+        .filter_map(|(_, rest)| rest.strip_suffix(" ms")?.parse().ok())
+        .collect()
+}
+
+/// The CRASH verdict: the first crash restarts after the normal delay (at least SERVICE_RESTART_DURATION, ActivityManagerConstants.java:223), the second after exactly
+/// BOUND_SERVICE_CRASH_RESTART_DURATION x 1 (crashCount 2), and nothing restarts it within the run after that.
+fn crash_verdict(services: &str, package: &str) -> Result<String, String> {
+    match crash_restarts(services, package).as_slice() {
+        [first, second]
+            if *first >= SERVICE_RESTART_DURATION_MS
+                && *first < BOUND_SERVICE_CRASH_RESTART_DURATION_MS
+                && *second == BOUND_SERVICE_CRASH_RESTART_DURATION_MS =>
+        {
+            Ok(format!(
+                "crash: restarts after {first} ms, then {second} ms (crashCount 2)"
+            ))
+        }
+        delays => Err(format!(
+            "crash: AtlCrash restart delays {delays:?}, want [>= {SERVICE_RESTART_DURATION_MS}, {BOUND_SERVICE_CRASH_RESTART_DURATION_MS}] (crash backoff)"
+        )),
+    }
+}
+
 /// The watch's stall for this run: [`RESULT_STALL_BASE_MS`] x the multiplier atld logged ([`logged_hw`], the sticky bound's reader). Before the line is logged: x1 (AOSP's unset value).
 /// atld logs it at startup, before the marker the watch starts after, so x1 holds only for an unflushed log; the next step reads the logged value. A refused value is Err, not x1.
 fn result_stall(atld: &str) -> Result<Duration, String> {
@@ -3101,6 +3137,19 @@ mod sticky_case_tests {
             ..case(11_000)
         };
         assert!(!no_restart.finished(), "the sticky restart line is missing");
+    }
+
+    /// CRASH: a first delay >= 1 s then exactly 30 min (ActivityManagerConstants.java:223, :230) passes; the factor-4 backoff (4 s), one restart only, or a third restart fail.
+    #[test]
+    fn crash_verdict_wants_the_crash_restart_duration() {
+        let pkg = "com.example.atltest";
+        let line = |ms: u64| format!("services: restart of {pkg}/{pkg}.AtlCrash in {ms} ms\n");
+        assert!(crash_verdict(&(line(1_000) + &line(1_800_000)), pkg).is_ok());
+        assert!(crash_verdict(&(line(1_000) + &line(4_000)), pkg).is_err());
+        assert!(crash_verdict(&line(1_000), pkg).is_err());
+        let three = line(1_000) + &line(1_800_000) + &line(3_600_000);
+        assert!(crash_verdict(&three, pkg).is_err());
+        assert!(crash_verdict(&(line(999) + &line(1_800_000)), pkg).is_err());
     }
 
     /// The fence is the death line in the services log: without it nothing is judged, and a decision for AtlNotSticky before it is the restart.
@@ -3808,6 +3857,10 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
     // the STICKY case runs only in the local watch; a remote run has no watch and judges nothing here
     if passed && !remote {
         match sticky.verdict(&atld_log, &services_log, app_name) {
+            Ok(pass) => println!("app: pass {pass}"),
+            Err(why) => whys.push(why),
+        }
+        match crash_verdict(&services_log, app_name) {
             Ok(pass) => println!("app: pass {pass}"),
             Err(why) => whys.push(why),
         }
