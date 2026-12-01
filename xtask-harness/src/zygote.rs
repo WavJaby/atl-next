@@ -36,7 +36,7 @@ const FIRST_APPLICATION_UID: u32 = 10000;
 const SYSTEM_UID: u32 = 1000;
 /// The child's bottom frame: ZygoteInit.main runs the child's caller (ZygoteInit.java main).
 const BOTTOM: &str = "com.android.internal.os.ZygoteInit.main";
-/// How long the zygote may take from start to the first reply: VM boot + ZygoteInit's preload, interpreted (no boot image yet, plan P2); well above the measured run, so a hang ends the gate, not a slow host.
+/// How long the zygote may take from start to the first reply: VM boot + ZygoteInit's preload (interpreted with --no-image); well above the measured run, so a hang ends the gate, not a slow host.
 const BOOT_LIMIT: Duration = Duration::from_secs(300);
 /// The launcher's onZygoteInit hook line (atl-app-launcher lib.rs `ZYGOTE_INIT_LINE`), followed by ` pid=<pid>`.
 const HOOK_LINE: &str = "atl-app-launcher: onZygoteInit";
@@ -57,6 +57,9 @@ pub struct Args {
     /// Deliberate break that must turn the gate red: `thread`, `hook`.
     #[arg(long, value_parser = ["thread", "hook"])]
     r#break: Option<String>,
+    /// Boot the zygote without the boot image (A/B baseline; default boots from it, as AOSP's zygote).
+    #[arg(long)]
+    no_image: bool,
     /// Print the zygote's command and its output.
     #[arg(long)]
     verbose: bool,
@@ -393,6 +396,9 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     host.lib_path = PathBuf::from(
         std::env::join_paths([&host.lib_path, &nb_dir]).context("joining the library path")?,
     );
+    if !args.no_image {
+        host.use_boot_image(root, &out, &args.host)?;
+    }
     let work = out.join(CMD);
     let fixture = host.compile(&root.join(FIXTURE), &work)?;
     // ZygoteInit's child path loads main through the boot class loader (ZygoteConnection.handleChildProc: no class loader): the fixture joins the boot class path, as a jar (libcore opens every entry as a zip for its resources)
@@ -467,6 +473,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         } else {
             ("zygote", &[])
         };
+        let booting = Instant::now();
         let z = start(&host, &fixture, &work, name, &abi, breaks, args.verbose)?;
         let mut sent = Vec::new();
         for (i, tag) in ["child-1", "child-2"].into_iter().enumerate() {
@@ -474,7 +481,17 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             let t0 = monotonic_ns();
             let limit = if i == 0 { BOOT_LIMIT } else { MAIN_LIMIT };
             match request(&target(&z, &isa, &work, &build), uid, tag, limit) {
-                Ok(pid) => sent.push((tag, uid, t0, pid)),
+                Ok(pid) => {
+                    if i == 0 {
+                        // the first reply waits for the zygote's boot + preload (its socket is bound before start)
+                        println!(
+                            "zygote boot: start->first reply {:.1} ms (image {})",
+                            booting.elapsed().as_secs_f64() * 1e3,
+                            !args.no_image
+                        );
+                    }
+                    sent.push((tag, uid, t0, pid))
+                }
                 Err(e) => fails.push(format!("{tag}: request: {e:#}")),
             }
         }

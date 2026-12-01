@@ -231,10 +231,8 @@ fn binder() -> Goals {
 
 /// Host ART with the boot classpath and its JNI libraries: what nb-isa runs, and native-load's base.
 /// libandroid: host_art.rs `stage_art` refuses to stage an ART root without it (libhwui dlopens it by name), so every HostArt gate needs it.
-/// dex2oat: host_art.rs `boot_image`, the boot image every build-machine-ISA ART start maps.
-const HOST_ART: [&str; 10] = [
+const HOST_ART: [&str; 9] = [
     "platform-bootclasspath",
-    "dex2oat",
     "libart",
     "libnativehelper",
     "libjavacore",
@@ -354,7 +352,10 @@ pub const GATES: &[(&str, GoalsOf)] = &[
     ("instrument", instrument_gate),
     ("native-load", native_load),
     ("nb-isa", || Goals::host(&HOST_ART)),
-    ("zygote", || Goals::host(&HOST_ART)),
+    // dex2oat: the zygote boots from the boot image (host_art.rs `use_boot_image`)
+    ("zygote", || {
+        Goals::host(&HOST_ART).with(Goals::host(&["dex2oat"]))
+    }),
     ("parcel", || {
         native_load().with(Goals::host(&[
             "libbinder_rs",

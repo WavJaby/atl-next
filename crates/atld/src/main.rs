@@ -1647,15 +1647,6 @@ enum End {
     Signal(i32),
 }
 
-/// `-Ximage:` of the boot image staged in ART root `art` (xtask host_art `boot_image`: `<art>/framework/<isa>/boot.art`); None when the stage has none (an ISA the build machine cannot compile for) -> imageless, as before.
-/// Explicit because `-Xbootclasspath` turns off ART's default image location (parsed_options.cc: use_default_bootclasspath); the path is that default's (file_utils.cc GetPrebuiltPrimaryBootImageDir).
-fn boot_image_option(art: &Path) -> Option<String> {
-    let framework = art.join("framework");
-    framework
-        .is_dir()
-        .then(|| format!("-Ximage:{}", framework.join("boot.art").display()))
-}
-
 /// ANDROID_ROOT & co. and the library path: the environment of an ART process (the converter's staged ART root `art`); app processes and the installer.
 fn art_env(
     art: &Path,
@@ -1852,7 +1843,6 @@ impl Host {
                     format!("-Xbootclasspath-locations:{boot}"),
                     "-Xnoimage-dex2oat".to_owned(),
                 ])
-                .chain(boot_image_option(&self.art_root))
                 .chain(package.map(|p| format!("-Xnative-bridge-app-data-dir:{}", app_data_dir(p))))
                 .chain([class.to_owned()])
                 .chain(args.iter().cloned())
@@ -3147,7 +3137,6 @@ fn run(a: &Args) -> Result<ExitCode> {
                     format!("-Djava.class.path={}", a.installer_class_path.display()),
                 ]
                 .into_iter()
-                .chain(boot_image_option(&a.art_root))
                 .map(OsString::from)
                 .collect()
             },
