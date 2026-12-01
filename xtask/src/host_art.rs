@@ -158,13 +158,21 @@ impl HostArt {
         let lib_path = crate::timing::phase("host art: stage ART", || {
             stage_art(out, &art, &tree::shared_tree(&layout), arch.pointer_bits)
         })?;
+        let boot = boot_jars(&java_out)?;
+        let (build, _) = arches::build_machine(root, &arches)?;
+        // dex2oat runs here: only a runtime of the build machine's own ISA gets an image (a cross host's dex2oat cannot run here) -> others boot imageless, as before
+        if build == host {
+            crate::timing::phase("host art: boot image", || {
+                boot_image(out, host, &art, &lib_path, &boot)
+            })?;
+        }
         let h = HostArt {
             art,
             lib_path,
             launcher: packages::bin(root, out, LAUNCHER, LAUNCHER)?,
             property_service: property_service.to_owned(),
             build_prop: out.join(BUILD_PROP),
-            boot: boot_jars(&java_out)?,
+            boot,
             javac_boot: javac_boot(&java_out),
             d8,
             jdk,
@@ -282,6 +290,13 @@ impl HostArt {
             .arg(format!("-Xbootclasspath:{boot}"))
             .arg(format!("-Xbootclasspath-locations:{boot}"))
             .arg("-Xnoimage-dex2oat")
+            // -Xbootclasspath turns off ART's default image location: name boot_image's (as atld boot_image_option)
+            .args(
+                self.art
+                    .join("framework")
+                    .is_dir()
+                    .then(|| format!("-Ximage:{}/framework/boot.art", self.art.display())),
+            )
             .env("ANDROID_ROOT", &self.art)
             .env("ANDROID_ART_ROOT", self.art.join("com.android.art"))
             .env("ANDROID_I18N_ROOT", self.art.join("com.android.i18n"))
@@ -597,6 +612,78 @@ fn stage_art(out: &Path, art: &Path, tree: &Path, pointer_bits: u32) -> Result<P
         link(&from, &at)?;
     }
     Ok(lib)
+}
+
+/// The converter's dex2oat (goal `dex2oat`), run on the build machine.
+const DEX2OAT: &str = "device/dex2oat/dex2oat64";
+/// Where the boot image is generated, per ISA, under the build dir; reused while its inputs are unchanged ([`BOOT_IMAGE_STAMP`]).
+const BOOT_IMAGE: &str = "boot-image";
+const BOOT_IMAGE_STAMP: &str = "inputs.txt";
+
+/// Generates the boot image of `boot` for `isa` (cached under `<out>/boot-image/<isa>`) and links it as `<art>/framework/<isa>`: ART's prebuilt primary boot image dir (file_utils.cc GetDefaultBootImageLocationSafe -> `<ANDROID_ROOT>/framework/boot.art`, ISA dir per image_space.cc FindImageFilenameImpl).
+/// The APEX-data path ART checks first (`/data/misc/apexdata/com.android.art/dalvik-cache`) is odrefresh's on-device output, not a build-time image's.
+/// Flags = Soong dexpreopt_bootjars.go buildBootImageVariant; Xms/Xmx = default_art_config.mk dalvik.vm.image-dex2oat-Xms/Xmx 64m.
+/// Do not raise Xmx: the region space is 2 x Xmx (heap.cc RegionSpace::CreateMemMap(capacity_ * 2)) mapped low_4gb (region_space.cc) -> 2g = 4 GiB aborts.
+fn boot_image(out: &Path, isa: &str, art: &Path, lib: &Path, boot: &[PathBuf]) -> Result<()> {
+    let dex2oat = out.join(DEX2OAT);
+    ensure!(
+        dex2oat.is_file(),
+        "no {} in {}: build goal dex2oat (cargo xtask native ... dex2oat)",
+        DEX2OAT,
+        out.display()
+    );
+    let dir = out.join(BOOT_IMAGE).join(isa);
+    // staleness key: path, size, mtime of dex2oat and every jar, in order
+    let mut stamp = String::new();
+    for f in std::iter::once(&dex2oat).chain(boot) {
+        let m = std::fs::metadata(f).with_context(|| format!("stat {}", f.display()))?;
+        let mtime = m.modified()?.duration_since(std::time::UNIX_EPOCH)?;
+        stamp.push_str(&format!(
+            "{} {} {}\n",
+            f.display(),
+            m.len(),
+            mtime.as_nanos()
+        ));
+    }
+    let stamp_file = dir.join(BOOT_IMAGE_STAMP);
+    if std::fs::read_to_string(&stamp_file).ok().as_deref() != Some(stamp.as_str()) {
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)?;
+        }
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data)?;
+        let mut cmd = Command::new(&dex2oat);
+        cmd.env("LD_LIBRARY_PATH", lib)
+            .env("ANDROID_ROOT", art)
+            .env("ANDROID_DATA", &data)
+            .env("ANDROID_LOG_TAGS", "*:e")
+            .args(["--runtime-arg", "-Xms64m", "--runtime-arg", "-Xmx64m"])
+            .arg("--base=0x70000000");
+        for j in boot {
+            cmd.arg(format!("--dex-file={}", j.display()))
+                .arg(format!("--dex-location={}", j.display()));
+        }
+        cmd.arg("--generate-build-id")
+            .arg("--image-format=lz4hc")
+            .arg(format!("--oat-file={}", dir.join("boot.oat").display()))
+            .arg(format!("--oat-location=/system/framework/{isa}/boot.oat"))
+            .arg(format!("--image={}", dir.join("boot.art").display()))
+            .arg(format!("--instruction-set={isa}"))
+            .arg(format!("--android-root={}", art.display()))
+            .args([
+                "--no-inline-from=core-oj.jar",
+                "--force-determinism",
+                "--abort-on-hard-verifier-error",
+                "--compiler-filter=verify",
+            ]);
+        exec(&mut cmd, "dex2oat (boot image)")?;
+        std::fs::remove_dir_all(&data)?;
+        std::fs::write(&stamp_file, &stamp)?;
+    }
+    let framework = art.join("framework");
+    std::fs::create_dir_all(&framework)?;
+    std::os::unix::fs::symlink(&dir, framework.join(isa))
+        .with_context(|| format!("linking {}/{isa}", framework.display()))
 }
 
 pub fn collect(dir: &Path, ext: &str, into: &mut Vec<PathBuf>) -> Result<()> {

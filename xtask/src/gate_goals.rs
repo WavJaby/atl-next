@@ -231,8 +231,10 @@ fn binder() -> Goals {
 
 /// Host ART with the boot classpath and its JNI libraries: what nb-isa runs, and native-load's base.
 /// libandroid: host_art.rs `stage_art` refuses to stage an ART root without it (libhwui dlopens it by name), so every HostArt gate needs it.
-const HOST_ART: [&str; 9] = [
+/// dex2oat: host_art.rs `boot_image`, the boot image every build-machine-ISA ART start maps.
+const HOST_ART: [&str; 10] = [
     "platform-bootclasspath",
+    "dex2oat",
     "libart",
     "libnativehelper",
     "libjavacore",
