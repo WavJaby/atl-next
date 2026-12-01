@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! The new root: a tmpfs on the stage dir, the plan's binds from the zygote's view (recursive: the zygote's mounts are locked in the new user namespace, and a locked tree binds only whole), fresh tmpfs dirs, then `pivot_root` and the old root detached.
+//! The new root: a tmpfs on the stage dir, the plan's binds from the zygote's view (recursive: the zygote's mounts are locked in the new user namespace, and a locked tree binds only whole), fresh tmpfs dirs and devpts instances, then `pivot_root` and the old root detached.
 //! A read-only bind is remounted with the source's locked flags kept (nosuid, nodev, noexec, atime): a remount that clears one is refused (EPERM) in a user namespace.
 
 use std::fs;
@@ -87,6 +87,19 @@ pub(crate) fn build(plan: &Plan) -> Result<(), Error> {
             c"mode=1777",
         )
         .step("tmpfs")?;
+    }
+    for d in &plan.devpts {
+        let target = inside(stage, d);
+        fs::create_dir_all(&target).step("devpts dir")?;
+        // bwrap's `--dev` options (bubblewrap.c SETUP_MOUNT_DEV): no tty group in the namespace, so no gid=
+        rustix::mount::mount(
+            "devpts",
+            &target,
+            "devpts",
+            MountFlags::NOSUID | MountFlags::NOEXEC,
+            c"newinstance,ptmxmode=0666,mode=620",
+        )
+        .step("devpts")?;
     }
     for (at, content) in &plan.files {
         let target = inside(stage, at);

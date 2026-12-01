@@ -50,6 +50,8 @@ static ZYGOTE_SOCKET: AtomicI32 = AtomicI32::new(-1);
 static USAP_POOL_SOCKET: AtomicI32 = AtomicI32::new(-1);
 /// The plan channel's zygote end (module doc).
 static PLAN_SOCKET: AtomicI32 = AtomicI32::new(-1);
+/// AOSP `gSystemServerSocketFd`: the exit channel ([`atl_specialize::EXIT_SOCKET`]), -1 when atld passed none; closed in every child.
+static EXIT_SOCKET: AtomicI32 = AtomicI32::new(-1);
 
 /// AOSP `PROCESS_PRIORITY_MAX` / `_DEFAULT` (com_android_internal_os_Zygote.cpp): the forking thread's nice values around a fork.
 const PROCESS_PRIORITY_MAX: c_int = -20;
@@ -107,13 +109,30 @@ fn ints(env: Env, a: JObject) -> Option<Vec<i32>> {
     }
 }
 
-/// Zygote.cpp `SigChldHandler`: reaps every exited child. Only async-signal-safe calls; AOSP's per-child log line needs its async-safe logger, which this process lacks.
-extern "C" fn sig_chld(_: c_int, _: *mut libc::siginfo_t, _: *mut c_void) {
-    // SAFETY: errno and waitpid are async-signal-safe; errno is restored as the handler found it
+/// Zygote.cpp `SigChldHandler`: reaps every exited child and reports each on the exit channel (`sendSigChildStatus`). Only async-signal-safe calls; AOSP's per-child log line needs its async-safe logger, which this process lacks.
+extern "C" fn sig_chld(_: c_int, info: *mut libc::siginfo_t, _: *mut c_void) {
+    // SAFETY: errno, waitpid and send are async-signal-safe; errno is restored as the handler found it; `info` is the kernel's for this delivery (SA_SIGINFO)
     unsafe {
         let saved = *libc::__errno_location();
+        let uid = if info.is_null() { 0 } else { (*info).si_uid() };
+        let socket = EXIT_SOCKET.load(Ordering::Relaxed);
         let mut status = 0;
-        while libc::waitpid(-1, &mut status, libc::WNOHANG) > 0 {}
+        loop {
+            let pid = libc::waitpid(-1, &mut status, libc::WNOHANG);
+            if pid <= 0 {
+                break;
+            }
+            if socket >= 0 {
+                let m = atl_specialize::ChildExit { pid, uid, status }.encode();
+                // non-blocking as AOSP's SOCK_NONBLOCK: a full queue loses the message, never stalls the zygote
+                libc::send(
+                    socket,
+                    m.as_ptr().cast(),
+                    m.len(),
+                    libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                );
+            }
+        }
         *libc::__errno_location() = saved;
     }
 }
@@ -315,6 +334,11 @@ fn fork_common(env: Env, close: &[i32]) -> i32 {
         set_priority(PROCESS_PRIORITY_MAX);
         let mut all = close.to_vec();
         all.push(PLAN_SOCKET.load(Ordering::Relaxed));
+        // AOSP's child resets gSystemServerSocketFd and closes it (Zygote.cpp ForkCommon, fds_to_close)
+        let exits = EXIT_SOCKET.swap(-1, Ordering::Relaxed);
+        if exits >= 0 {
+            all.push(exits);
+        }
         detach(env, &all);
     } else if pid < 0 {
         let _ = writeln!(
@@ -444,6 +468,11 @@ extern "C" fn native_init_native_state(env: Env, _class: JObject, is_primary: u8
     };
     ZYGOTE_SOCKET.store(control_socket(zygote).unwrap_or(-1), Ordering::Relaxed);
     USAP_POOL_SOCKET.store(control_socket(usap).unwrap_or(-1), Ordering::Relaxed);
+    // AOSP initUnsolSocketToSystemServer (Zygote.cpp nativeInitNativeState): optional, as AOSP's zygote runs on when its socket cannot be made
+    EXIT_SOCKET.store(
+        control_socket(atl_specialize::EXIT_SOCKET).unwrap_or(-1),
+        Ordering::Relaxed,
+    );
     match control_socket(atl_specialize::PLAN_SOCKET) {
         Some(fd) => PLAN_SOCKET.store(fd, Ordering::Relaxed),
         None => failure(
@@ -588,9 +617,38 @@ extern "C" fn native_boost_usap_priority(_: Env, _: JObject) {
     set_priority(PROCESS_PRIORITY_MAX);
 }
 
-/// AOSP parses system_server's unsolicited SIGCHLD messages; ATL's zygote has no such socket: -1 = not a message (AOSP's answer to bad input).
-extern "C" fn native_parse_sig_chld(_: Env, _: JObject, _: JObject, _: i32, _: JObject) -> i32 {
-    -1
+/// Zygote.cpp `nativeParseSigChld`: `out` = pid, uid, status of one exit-channel message ([`atl_specialize::ChildExit`]); returns 3, or -1 for anything else (AOSP's answer to bad input).
+extern "C" fn native_parse_sig_chld(
+    env: Env,
+    _: JObject,
+    input: JObject,
+    len: i32,
+    out: JObject,
+) -> i32 {
+    if input.is_null() || out.is_null() {
+        return -1;
+    }
+    let Ok(n) = usize::try_from(len) else {
+        return -1;
+    };
+    if n != atl_specialize::ChildExit::LEN {
+        return -1;
+    }
+    let mut bytes = [0i8; atl_specialize::ChildExit::LEN];
+    // SAFETY: live arrays of this env; the region copies are bounded by the checked lengths (a short array raises, as AOSP's IllegalArgumentException)
+    unsafe {
+        if jni_call!(env, GetArrayLength, input) < len || jni_call!(env, GetArrayLength, out) != 3 {
+            return -1;
+        }
+        jni_call!(env, GetByteArrayRegion, input, 0, len, bytes.as_mut_ptr());
+        let bytes = bytes.map(|b| b.to_ne_bytes()[0]);
+        let Some(e) = atl_specialize::ChildExit::parse(&bytes) else {
+            return -1;
+        };
+        let v = [e.pid, e.uid.cast_signed(), e.status];
+        jni_call!(env, SetIntArrayRegion, out, 0, 3, v.as_ptr());
+    }
+    3
 }
 
 /// Heap tagging (MTE, TBI) is a bionic malloc feature; glibc's has none.

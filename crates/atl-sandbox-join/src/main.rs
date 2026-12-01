@@ -2,7 +2,7 @@
 //! atl-sandbox-join: the broker's stage that starts a sandbox *inside* an app sandbox's pid namespace (a WebKit web process: WebKit takes its child's pid from SCM credentials and
 //! asserts it non-zero, which holds only for a process its own pid namespace can see).
 //!
-//! `atl-sandbox-join --pidns FD --mntns FD -- PROGRAM ARGS...`: FD = the app sandbox's pid and mount namespaces (the broker opens `/proc/<sandbox pid 1>/ns/{pid,mnt}` and lets this
+//! `atl-sandbox-join --pidns FD --mntns FD [--cgroup FD] -- PROGRAM ARGS...` (`--cgroup`: [`Join::cgroup`]): FD = the app sandbox's pid and mount namespaces (the broker opens `/proc/<sandbox pid 1>/ns/{pid,mnt}` and lets this
 //! process inherit them). Joins, in this order: the user namespace that owns the pid namespace, the pid namespace, the mount namespace; then runs PROGRAM (bwrap) as its child and exits with its status.
 //! - owner, not `/proc/<pid>/ns/user`: bwrap nests a second user namespace for `--uid` when it mounts devpts (`--dev`), so the app's processes sit one below the owner; setns(pid) needs
 //!   CAP_SYS_ADMIN over the owner (kernel pidns_install), which joining it gives the broker's uid (its creator).
@@ -26,12 +26,14 @@ const NS_GET_USERNS: libc::c_ulong = 0xb701;
 struct Join {
     pidns: i32,
     mntns: i32,
+    /// `--cgroup FD`: the app's cgroup leaf's `cgroup.procs` (opened for writing by the broker), joined first, so PROGRAM and all it starts end with the app (atl-broker cgroup.rs).
+    cgroup: Option<i32>,
     program: OsString,
     args: Vec<OsString>,
 }
 
 fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Join, String> {
-    let (mut pidns, mut mntns) = (None, None);
+    let (mut pidns, mut mntns, mut cgroup) = (None, None, None);
     let fd = |v: Option<OsString>, flag: &str| -> Result<i32, String> {
         v.and_then(|v| v.to_str()?.parse().ok())
             .filter(|n| *n > 2)
@@ -41,6 +43,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Join, String> {
         match args.next().as_ref().and_then(|a| a.to_str()) {
             Some("--pidns") => pidns = Some(fd(args.next(), "--pidns")?),
             Some("--mntns") => mntns = Some(fd(args.next(), "--mntns")?),
+            Some("--cgroup") => cgroup = Some(fd(args.next(), "--cgroup")?),
             Some("--") => break,
             other => return Err(format!("unexpected argument {other:?}")),
         }
@@ -49,6 +52,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Join, String> {
     Ok(Join {
         pidns: pidns.ok_or("no --pidns")?,
         mntns: mntns.ok_or("no --mntns")?,
+        cgroup,
         program,
         args: args.collect(),
     })
@@ -132,6 +136,10 @@ fn is_mount_root(at: &str) -> Result<bool, String> {
 }
 
 fn run(j: Join) -> Result<ExitCode, String> {
+    if let Some(n) = j.cgroup {
+        // "0" = this process (cgroup v2 cgroup.procs); before the fork, so the child is born in the leaf
+        rustix::io::write(adopt(n)?, b"0").map_err(|e| format!("joining the app's cgroup: {e}"))?;
+    }
     let pidns = adopt(j.pidns)?;
     let mntns = adopt(j.mntns)?;
     let owner = owner_userns(&pidns)?;
@@ -198,9 +206,14 @@ mod tests {
             "--x",
         ]))
         .expect("parse");
-        assert_eq!((j.pidns, j.mntns), (5, 6));
+        assert_eq!((j.pidns, j.mntns, j.cgroup), (5, 6, None));
         assert_eq!(j.program, "/usr/bin/bwrap");
         assert_eq!(j.args, vec![OsString::from("--x")]);
+        let j = parse(args(&[
+            "--pidns", "5", "--mntns", "6", "--cgroup", "7", "--", "p",
+        ]))
+        .expect("parse");
+        assert_eq!(j.cgroup, Some(7));
     }
 
     /// `/` is always a mount root; a plain file under it is not.

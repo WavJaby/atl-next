@@ -46,6 +46,7 @@ fn landlock(plan: &Plan) -> Result<(), Error> {
         .iter()
         .map(|m| (m.grant, m.at.as_path()))
         .chain(plan.tmpfs.iter().map(|t| (Grant::Rw, t.as_path())))
+        .chain(plan.devpts.iter().map(|d| (Grant::Rw, d.as_path())))
         .chain(plan.files.iter().map(|(at, _)| (Grant::Ro, at.as_path())));
     for (grant, at) in rules {
         let rights = match grant {

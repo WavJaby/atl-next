@@ -10,7 +10,9 @@
 
 pub mod adb;
 pub mod app_env;
-
+mod cgroup;
+pub use atl_specialize::ChildExit;
+pub use cgroup::AppGroup;
 pub mod control;
 pub mod gpu;
 pub mod installer_end;
@@ -835,6 +837,14 @@ struct WebSpawner {
     web: WebSpawnHost,
     app_seccomp: bool,
     spawning: Arc<Mutex<()>>,
+    /// The app's leaf's `cgroup.procs` (zygote route): each web process joins it, as it shares no pid namespace of the app's own to die with.
+    cgroup: Option<OwnedFd>,
+}
+
+/// The pid and mount namespaces of the process `host_pid`, for atl-sandbox-join; the caller makes sure `host_pid` still names its process after the open.
+fn app_namespaces(host_pid: i32) -> io::Result<(OwnedFd, OwnedFd)> {
+    let ns = |kind: &str| File::open(format!("/proc/{host_pid}/ns/{kind}")).map(OwnedFd::from);
+    Ok((ns("pid")?, ns("mnt")?))
 }
 
 fn other(what: impl std::fmt::Display) -> io::Error {
@@ -1013,19 +1023,7 @@ impl Broker {
     pub fn spawn(&self, mut spawn: Spawn) -> io::Result<Process> {
         // a panic elsewhere leaves nothing half-done here: the guard only orders spawns
         let _one_at_a_time = self.spawning.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(web) = &self.webspawn {
-            spawn.mounts.push(Mount {
-                host: web.shim.clone(),
-                at: webspawn::SHIM_AT.into(),
-                writable: false,
-            });
-            // share-sound's socket: the web sandbox is built from the app's view, so the app's view shows it too (at its own path, read-only as the PipeWire socket; connect needs no write to the mount)
-            spawn.mounts.extend(web.pulse.iter().map(|p| Mount {
-                host: p.clone(),
-                at: p.clone(),
-                writable: false,
-            }));
-        }
+        spawn.mounts.extend(self.web_mounts());
         complete_mounts(&mut spawn)?;
         let (ours, theirs) = socketpair(
             AddressFamily::UNIX,
@@ -1037,6 +1035,8 @@ impl Broker {
         let (info_r, info_w) = io::pipe()?;
         // the app's seccomp program, read by bwrap from this fd before the program runs
         let inet = spawn.inet();
+        // the web-process channel's view of this app, before the spawn's fields move
+        let view = self.web_view(&spawn, inet);
         let seccomp = Some(app_seccomp_memfd(Profile::App, inet, self.app_seccomp)?);
         let (mut bwrap_args, mut grants) = bwrap_args(
             &spawn,
@@ -1085,21 +1085,6 @@ impl Broker {
             inherit.extend([app_end, info]);
             broker_end = Some(ours);
         }
-        // the web-process channel's view of this app, before the spawn's fields move
-        let view = webspawn::AppView {
-            uid: spawn.uid,
-            context: spawn.context.clone(),
-            devices: spawn.devices.clone(),
-            writable: spawn
-                .mounts
-                .iter()
-                .filter(|m| m.writable)
-                .cloned()
-                .collect(),
-            pulse: self.webspawn.as_ref().and_then(|w| w.pulse.clone()),
-            app_id: spawn.app_id.clone(),
-            inet,
-        };
         let Process {
             child,
             host_pid,
@@ -1130,7 +1115,9 @@ impl Broker {
         )
         .map_err(|e| registration_error(host_pid, e))?;
         if let (Some(channel), Some(web)) = (broker_end, &self.webspawn) {
-            self.serve_webspawn(channel, view, host_pid, web.clone())?;
+            // opened while the broker's own child holds the sandbox: no pid reuse can redirect a start
+            let ns = app_namespaces(host_pid)?;
+            self.serve_webspawn(channel, view, host_pid, ns, None, web.clone())?;
         }
         Ok(Process {
             child,
@@ -1139,24 +1126,62 @@ impl Broker {
         })
     }
 
-    /// Serves the web-process channel of the sandbox whose pid 1 is `host_pid` on a thread of its own until the app's end closes. Its namespaces are opened now, while the broker's own child holds the
-    /// sandbox: the thread then never names it by pid again (no pid reuse can redirect a start).
+    /// What every app view adds for the web-process channel: the shim, and share-sound's socket (the web sandbox is built from the app's view, so the app's view shows it too, at its own path,
+    /// read-only as the PipeWire socket; connect needs no write to the mount). None without the channel.
+    fn web_mounts(&self) -> Vec<Mount> {
+        let Some(web) = &self.webspawn else {
+            return vec![];
+        };
+        let mut v = vec![Mount {
+            host: web.shim.clone(),
+            at: webspawn::SHIM_AT.into(),
+            writable: false,
+        }];
+        v.extend(web.pulse.iter().map(|p| Mount {
+            host: p.clone(),
+            at: p.clone(),
+            writable: false,
+        }));
+        v
+    }
+
+    /// The web-process channel's view of the app `spawn` describes (its mounts completed).
+    fn web_view(&self, spawn: &Spawn, inet: bool) -> webspawn::AppView {
+        webspawn::AppView {
+            uid: spawn.uid,
+            context: spawn.context.clone(),
+            devices: spawn.devices.clone(),
+            writable: spawn
+                .mounts
+                .iter()
+                .filter(|m| m.writable)
+                .cloned()
+                .collect(),
+            pulse: self.webspawn.as_ref().and_then(|w| w.pulse.clone()),
+            app_id: spawn.app_id.clone(),
+            inet,
+        }
+    }
+
+    /// Serves an app's web-process channel on a thread of its own until the app's end closes. `ns`: the app's pid and mount namespaces ([`app_namespaces`]); `cgroup`: the app's leaf's
+    /// `cgroup.procs` ([`cgroup::AppGroup`]), which each web process joins; `label`: the app's host pid, for the thread's name.
     fn serve_webspawn(
         &self,
         channel: OwnedFd,
         app: webspawn::AppView,
-        host_pid: i32,
+        label: i32,
+        (pidns, mntns): (OwnedFd, OwnedFd),
+        cgroup: Option<OwnedFd>,
         web: WebSpawnHost,
     ) -> io::Result<()> {
-        let ns = |kind: &str| File::open(format!("/proc/{host_pid}/ns/{kind}")).map(OwnedFd::from);
-        let (pidns, mntns) = (ns("pid")?, ns("mnt")?);
         let spawner = WebSpawner {
             web,
             app_seccomp: self.app_seccomp,
             spawning: Arc::clone(&self.spawning),
+            cgroup,
         };
         std::thread::Builder::new()
-            .name(format!("webspawn-{host_pid}"))
+            .name(format!("webspawn-{label}"))
             .spawn(move || {
                 let _ = webspawn::serve(&channel, &app, |plan, fds| {
                     match spawner.start(&app, plan, &pidns, &mntns, fds) {
@@ -1255,16 +1280,21 @@ impl WebSpawner {
         ]);
         // per-start copies: launch clears close-on-exec on what it inherits and closes it after the spawn, and the channel keeps the originals
         let (pidns, mntns) = (pidns.try_clone()?, mntns.try_clone()?);
-        let via = vec![
+        let mut via = vec![
             self.web.join.clone().into_os_string(),
             "--pidns".into(),
             pidns.as_raw_fd().to_string().into(),
             "--mntns".into(),
             mntns.as_raw_fd().to_string().into(),
-            "--".into(),
         ];
+        let cgroup = self.cgroup.as_ref().map(OwnedFd::try_clone).transpose()?;
+        if let Some(c) = &cgroup {
+            via.extend(["--cgroup".into(), c.as_raw_fd().to_string().into()]);
+        }
+        via.push("--".into());
         let mut inherit: Vec<OwnedFd> = vec![socket, info_w.into(), pidns, mntns, info];
         inherit.extend(seccomp);
+        inherit.extend(cgroup);
         let (mut child, app_pid) = run_bwrap(
             Some(via),
             Launch {

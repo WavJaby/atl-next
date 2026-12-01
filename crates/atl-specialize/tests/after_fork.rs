@@ -25,6 +25,7 @@ const CASES: &[&str] = &[
     "child_proc_hides_siblings",
     "child_has_its_files_and_links",
     "child_adopts_its_descriptors",
+    "child_has_its_own_devpts",
 ];
 /// The case files' path: neutral, as [`DATA`].
 const CONTEXT: &str = "/ctx/context";
@@ -68,6 +69,7 @@ fn plan(uid: u32, pkg: &str, net: bool, extra: Vec<Mount>) -> Plan {
         stage: STAGE.into(),
         mounts,
         tmpfs: vec!["/tmp".into()],
+        devpts: vec![],
         links: vec![("/self".into(), "/proc/self".into())],
         files: vec![(CONTEXT.into(), "u:r:a:s0".to_owned())],
         net,
@@ -317,6 +319,25 @@ fn adopts_its_descriptors(case: &str) -> Result<bool, String> {
     Ok(wait(pid))
 }
 
+/// The zygote's terminals are not listed, and the child can open a terminal of its own.
+fn own_devpts() -> Check {
+    let before = names("/dev/pts")?;
+    if before != ["ptmx"] {
+        return Err(format!("/dev/pts lists {before:?}, want only ptmx"));
+    }
+    // held: a closed master frees its terminal
+    let _master = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/ptmx")
+        .map_err(|e| format!("/dev/ptmx: {e}"))?;
+    let after = names("/dev/pts")?;
+    if after != ["0", "ptmx"] {
+        return Err(format!("after an open /dev/pts lists {after:?}"));
+    }
+    Ok(())
+}
+
 fn hides(sibling: i32) -> Check {
     let own = std::process::id().to_string();
     let pids: Vec<String> = names("/proc")?
@@ -382,6 +403,19 @@ fn zygote(case: &str, arg: Option<&str>) -> Result<bool, String> {
             has_its_files_and_links,
         )),
         "child_adopts_its_descriptors" => adopts_its_descriptors(case)?,
+        "child_has_its_own_devpts" => {
+            // a terminal of the zygote's instance, held open: a child sharing that instance lists it
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/pts/ptmx")
+                .map_err(|e| format!("zygote ptmx: {e}"))?;
+            let mut p = plan(UID_A, "a", true, vec![]);
+            p.devpts.push("/dev/pts".into());
+            let ok = wait(fork_child(case, &p, own_devpts));
+            drop(held);
+            ok
+        }
         "child_proc_hides_siblings" => {
             let (mut ready_r, mut ready_w) = std::io::pipe().map_err(|e| e.to_string())?;
             // the sibling holds its own copy of hold_w (fork), so it waits for a byte, not for EOF

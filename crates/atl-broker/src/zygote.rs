@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! The zygote route (prefork plan S3): the zygote in its own sandbox ([`zygote_args`]), and an app process as its fork, specialized in-process (atl-specialize) from the plan built here out of the same view a bwrap app gets ([`program_mounts`] once per zygote, [`complete_with`],[`host_root`], [`covered`]).
 //! Wire: the plan and its descriptors on the plan channel, then the arguments on the zygote socket in ZygoteProcess's form (ZygoteProcess.java zygoteSendArgsAndGetResult); the zygote reads one plan per fork, in order, so one request runs at a time.
-//! Not here yet: the web-process channel ([`crate::webspawn`]): its host side joins a sandbox by its pid namespace, which zygote children share.
+//! Each child joins a cgroup leaf of its own ([`AppGroup`]), which its web processes ([`crate::webspawn`]) join too: children share the zygote's pid namespace, so the leaf is what ends an app.
+//! The zygote reaps its children and reports each exit on the exit channel ([`Zygote::recv_exit`]), as AOSP's zygote does to system_server.
 
 use std::ffi::OsString;
 use std::fs;
@@ -11,17 +12,19 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use atl_android_paths::PROPERTY_AREA;
-use atl_specialize::{FdRole, Grant, Plan, Request};
-use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
+use atl_specialize::{ChildExit, FdRole, Grant, Plan, Request};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::net::{AddressFamily, RecvFlags, SocketFlags, SocketType, recv, socketpair};
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 
 use crate::{
-    BinderPids, Broker, CONTROL_ENV, HOST_NULL, HWBINDER, Launch, Link, Mount, Process, Profile,
-    Right, RootEntry, SOCKET_DIR, Spawn, bind_view, bwrap, complete_with, covered, host_env,
-    host_root, innermost_pid, launch, other, program_host_pid, program_mounts, registration_error,
-    seccomp,
+    AppGroup, BinderPids, Broker, CONTROL_ENV, HOST_NULL, HWBINDER, Launch, Link, Mount, Process,
+    Profile, Right, RootEntry, SOCKET_DIR, Spawn, app_namespaces, bind_view, bwrap, complete_with,
+    covered, host_env, host_root, innermost_pid, launch, other, program_host_pid, program_mounts,
+    registration_error, seccomp, webspawn,
 };
 
 /// The empty directory of the zygote's view each child mounts its new root on (its own mount namespace, so all share it).
@@ -30,8 +33,8 @@ pub(crate) const STAGE: &str = "/.atl-stage";
 const SYSTEM_UID: u32 = 1000;
 /// cutils sockets.h `ANDROID_SOCKET_ENV_PREFIX`: how init passes a service its sockets.
 const ANDROID_SOCKET_ENV_PREFIX: &str = "ANDROID_SOCKET_";
-/// The nodes of bwrap's `--dev` a child sees, each its own bind: `/dev` itself is the child's, so nothing written there reaches another app.
-const DEV_NODES: [&str; 7] = ["null", "zero", "full", "random", "urandom", "tty", "pts"];
+/// The nodes of bwrap's `--dev` a child sees, each its own bind: `/dev` itself is the child's, so nothing written there reaches another app. `pts` is a devpts instance of the child's own ([`plan`]).
+const DEV_NODES: [&str; 6] = ["null", "zero", "full", "random", "urandom", "tty"];
 /// The links of bwrap's `--dev` (bubblewrap.c setup_newroot SETUP_MOUNT_DEV).
 const DEV_LINKS: [(&str, &str); 5] = [
     ("fd", "/proc/self/fd"),
@@ -68,6 +71,23 @@ pub struct Zygote {
     /// Held from a plan's send to its reply: the zygote reads plans in fork order.
     order: Mutex<()>,
     view: ChildView,
+    /// The exit channel's broker end ([`atl_specialize::EXIT_SOCKET`]).
+    exits: OwnedFd,
+}
+
+impl Zygote {
+    /// The next child the zygote reaped (AOSP ProcessList `handleZygoteMessages`): its pid in the zygote's namespace ([`AppProcess::pid`]), uid, wait status. None when `timeout` passes first.
+    pub fn recv_exit(&self, timeout: Duration) -> io::Result<Option<ChildExit>> {
+        let ts = Timespec::try_from(timeout).map_err(|_| other("timeout out of range"))?;
+        let mut fds = [PollFd::new(&self.exits, PollFlags::IN)];
+        if poll(&mut fds, Some(&ts))? == 0 {
+            return Ok(None);
+        }
+        // one byte more than a message: a longer datagram is not one and is dropped, as AOSP's parse does
+        let mut buf = [0u8; ChildExit::LEN + 1];
+        let (n, _) = recv(&self.exits, &mut buf, RecvFlags::DONTWAIT)?;
+        Ok(ChildExit::parse(&buf[..n.min(buf.len())]))
+    }
 }
 
 /// What every child of a zygote runs and sees for it: fixed at the zygote's start. A child maps the zygote's libraries and its binds' sources are paths of the zygote's view, so the library walk of a start cannot change while the zygote lives.
@@ -115,11 +135,13 @@ pub struct AppSpawn {
     pub class: String,
     pub args: Vec<String>,
     pub env: Vec<(OsString, OsString)>,
+    /// Its desktop identity for the web processes it asks for ([`Spawn::app_id`]).
+    pub app_id: Option<String>,
     pub stdout: OwnedFd,
     pub stderr: OwnedFd,
 }
 
-/// An app process the zygote forked: the zygote's child, not the broker's, so it has no exit status here.
+/// An app process the zygote forked: the zygote's child, not the broker's; its exit comes on [`Zygote::recv_exit`].
 #[derive(Debug)]
 pub struct AppProcess {
     /// The tag binderd reports as the calling pid.
@@ -128,14 +150,17 @@ pub struct AppProcess {
     pub pid: i32,
     /// Names that process, never a later one with its pid; readable once it exits.
     pub pidfd: OwnedFd,
+    /// Its cgroup leaf: it and every process it started (web processes included).
+    pub group: AppGroup,
 }
 
 impl AppProcess {
-    /// SIGKILL through the pidfd; a process that already ended is left alone.
+    /// SIGKILL to the leaf (AOSP ProcessList.killProcessGroup), and to the process through its pidfd: it joins the leaf as its first step after the fork, so the pidfd covers a kill before that.
     pub fn kill(&self) -> io::Result<()> {
+        let leaf = self.group.kill();
         match pidfd_send_signal(&self.pidfd, Signal::KILL) {
-            Err(rustix::io::Errno::SRCH) => Ok(()),
-            r => r.map_err(io::Error::from),
+            Err(rustix::io::Errno::SRCH) => leaf,
+            r => leaf.and(r.map_err(io::Error::from)),
         }
     }
 }
@@ -192,6 +217,8 @@ fn plan(spawn: &Spawn, root: &[RootEntry], seccomp: Vec<u8>, nice: bool) -> Plan
         stage: STAGE.into(),
         mounts,
         tmpfs: ["/tmp", "/dev/shm", SOCKET_DIR].map(PathBuf::from).into(),
+        // the zygote's instance would list every app's terminals
+        devpts: vec!["/dev/pts".into()],
         links,
         files: vec![(
             atl_android_paths::SELINUX_CONTEXT.into(),
@@ -287,12 +314,25 @@ impl Broker {
             SocketFlags::CLOEXEC,
             None,
         )?;
+        // datagrams, as AOSP's unsolicited socket: one message per reaped child
+        let (exits, exits_theirs) = socketpair(
+            AddressFamily::UNIX,
+            SocketType::DGRAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )?;
+        let mut mounts = z.mounts;
+        // a child's binds come from this view: the web channel's shim and socket at their own paths
+        mounts.extend(self.web_mounts().into_iter().map(|m| Mount {
+            at: m.host.clone(),
+            ..m
+        }));
         let mut spawn = Spawn {
             uid: SYSTEM_UID,
             context_manager: false,
             binder_pids: BinderPids::Sandbox,
             context: String::new(),
-            mounts: z.mounts,
+            mounts,
             links: vec![],
             devices: z.devices,
             property_area: Some(z.property_area),
@@ -321,6 +361,7 @@ impl Broker {
             ("zygote", &listener),
             ("usap_pool_primary", &usap_listener),
             (atl_specialize::PLAN_SOCKET, &theirs),
+            (atl_specialize::EXIT_SOCKET, &exits_theirs),
         ] {
             env.push((
                 format!("{ANDROID_SOCKET_ENV_PREFIX}{name}").into(),
@@ -343,6 +384,7 @@ impl Broker {
                 listener,
                 usap_listener,
                 theirs,
+                exits_theirs,
                 info_w.into(),
                 block_r.into(),
             ],
@@ -357,6 +399,7 @@ impl Broker {
             plans,
             order: Mutex::new(()),
             view,
+            exits,
         })
     }
 
@@ -373,7 +416,7 @@ impl Broker {
             devices: app.devices,
             property_area: None,
             rights: Some(app.rights),
-            app_id: None,
+            app_id: app.app_id,
             program: zygote.view.program.clone(),
             args: vec![],
             env: app.env,
@@ -382,6 +425,7 @@ impl Broker {
             stdout: Stdio::null(),
             stderr: Stdio::null(),
         };
+        spawn.mounts.extend(self.web_mounts());
         zygote.view.complete(&mut spawn)?;
         let inet = spawn.inet();
         let program = if self.app_seccomp {
@@ -389,7 +433,31 @@ impl Broker {
         } else {
             seccomp::inet_filter(Profile::App, inet)?
         };
-        let plan = plan(&spawn, &host_root()?, program, self.app_seccomp);
+        let mut plan = plan(&spawn, &host_root()?, program, self.app_seccomp);
+        let group = AppGroup::new()?;
+        let mut fds = vec![
+            FdRole::Cgroup,
+            FdRole::Stdout,
+            FdRole::Stderr,
+            FdRole::Env(CONTROL_ENV.into()),
+        ];
+        // the web-process channel (as Broker::spawn gives it): the app's end, the shim on PATH, an empty /.flatpak-info
+        let web = match &self.webspawn {
+            Some(w) => {
+                let (ours, app_end) = socketpair(
+                    AddressFamily::UNIX,
+                    SocketType::SEQPACKET,
+                    SocketFlags::CLOEXEC,
+                    None,
+                )?;
+                spawn.env.push(("PATH".into(), webspawn::APP_PATH.into()));
+                plan.files
+                    .push((webspawn::FLATPAK_INFO.into(), String::new()));
+                fds.push(FdRole::Env(webspawn::FD_ENV.into()));
+                Some((ours, app_end, w.clone(), self.web_view(&spawn, inet)))
+            }
+            None => None,
+        };
         let mut env = Vec::new();
         for (k, v) in host_env().into_iter().chain(spawn.env) {
             let text = |s: OsString| {
@@ -422,22 +490,24 @@ impl Broker {
             nice_name: app.nice_name,
             plan,
             env,
-            fds: vec![
-                FdRole::Stdout,
-                FdRole::Stderr,
-                FdRole::Env(CONTROL_ENV.into()),
-            ],
+            fds,
             launch: Some(app.launch),
         };
+        let procs = group.procs()?;
+        let mut sent = vec![
+            procs.as_fd(),
+            app.stdout.as_fd(),
+            app.stderr.as_fd(),
+            theirs.as_fd(),
+        ];
+        if let Some((_, app_end, ..)) = &web {
+            sent.push(app_end.as_fd());
+        }
         let pid = {
             let _in_order = zygote.order.lock().unwrap_or_else(|e| e.into_inner());
             let mut s = UnixStream::connect(&zygote.socket)
                 .map_err(|e| other(format!("connecting to the zygote: {e}")))?;
-            atl_specialize::send(
-                &zygote.plans,
-                &request,
-                &[app.stdout.as_fd(), app.stderr.as_fd(), theirs.as_fd()],
-            )?;
+            atl_specialize::send(&zygote.plans, &request, &sent)?;
             s.write_all(command.as_bytes())?;
             // ZygoteConnection.handleParentProc: int pid, boolean usingWrapper
             let mut reply = [0u8; 5];
@@ -453,6 +523,7 @@ impl Broker {
             host_pid,
             pid,
             pidfd,
+            group,
         };
         if let Err(e) = atl_binderd::server::register(
             self.admin.as_fd(),
@@ -467,6 +538,24 @@ impl Broker {
         ) {
             let _ = process.kill();
             return Err(registration_error(host_pid, e));
+        }
+        if let Some((ours, _app_end, w, view)) = web {
+            let served = (|| {
+                // the namespaces named by pid, then the pidfd asked whether that process still lives: a pid reused in between is refused here
+                let ns = app_namespaces(host_pid)?;
+                let mut alive = [PollFd::new(&process.pidfd, PollFlags::IN)];
+                if poll(&mut alive, Some(&Timespec::default()))? != 0 {
+                    return Err(other(format!(
+                        "app {host_pid} ended before its web channel"
+                    )));
+                }
+                let procs = process.group.procs()?;
+                self.serve_webspawn(ours, view, host_pid, ns, Some(procs), w)
+            })();
+            if let Err(e) = served {
+                let _ = process.kill();
+                return Err(e);
+            }
         }
         Ok(process)
     }

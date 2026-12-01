@@ -45,6 +45,50 @@ pub enum FdRole {
     Stderr,
     /// Kept open, its number in this environment variable, close-on-exec clear.
     Env(String),
+    /// A cgroup's `cgroup.procs`, opened for writing by the broker: the process moves itself there before anything else and closes it (AOSP SpecializeCommon `createProcessGroup`),
+    /// so every process it starts later is in that cgroup. The move is checked against the opener's credentials (kernel 5.16+), so it needs no right of the child's own.
+    Cgroup,
+}
+
+/// The control-socket name of the zygote's exit channel (as [`PLAN_SOCKET`]): a connected `SOCK_DGRAM` socket on which the zygote reports each child it reaps, AOSP's unsolicited zygote socket
+/// (com_android_internal_os_Zygote.cpp `sendSigChildStatus`, which sends to ProcessList's `/data/system/unsolzygotesocket`; ATL's zygote has no path to system_server's data, so atld passes a connected end).
+pub const EXIT_SOCKET: &str = "atl_zygote_exits";
+
+/// AOSP `UNSOLICITED_ZYGOTE_MESSAGE_TYPE_SIGCHLD`.
+const MESSAGE_TYPE_SIGCHLD: u32 = 1;
+
+/// One reaped child, AOSP's `UnsolicitedZygoteMessageSigChld`: pid in the zygote's pid namespace, `si_uid` of the SIGCHLD, the wait status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChildExit {
+    pub pid: i32,
+    pub uid: u32,
+    pub status: i32,
+}
+
+impl ChildExit {
+    /// The message's size: header (type) + pid, uid, status, native-endian 32-bit fields, as AOSP's struct.
+    pub const LEN: usize = 16;
+
+    /// The message bytes. Allocation-free: the zygote sends it from its SIGCHLD handler.
+    pub fn encode(&self) -> [u8; Self::LEN] {
+        let mut b = [0u8; Self::LEN];
+        b[0..4].copy_from_slice(&MESSAGE_TYPE_SIGCHLD.to_ne_bytes());
+        b[4..8].copy_from_slice(&self.pid.to_ne_bytes());
+        b[8..12].copy_from_slice(&self.uid.to_ne_bytes());
+        b[12..16].copy_from_slice(&self.status.to_ne_bytes());
+        b
+    }
+
+    /// AOSP `nativeParseSigChld`: None for any other length or type.
+    pub fn parse(b: &[u8]) -> Option<Self> {
+        let b: &[u8; Self::LEN] = b.try_into().ok()?;
+        let word = |i: usize| [b[i], b[i + 1], b[i + 2], b[i + 3]];
+        (u32::from_ne_bytes(word(0)) == MESSAGE_TYPE_SIGCHLD).then(|| Self {
+            pid: i32::from_ne_bytes(word(4)),
+            uid: u32::from_ne_bytes(word(8)),
+            status: i32::from_ne_bytes(word(12)),
+        })
+    }
 }
 
 /// The largest message [`recv`] takes: far above a plan's size (tens of binds + a seccomp program of a few KiB, as JSON).
@@ -134,6 +178,8 @@ pub fn adopt(request: &Request, fds: Vec<OwnedFd>) -> Result<(), Error> {
     }
     for (role, fd) in request.fds.iter().zip(fds) {
         match role {
+            // "0": the writing process (cgroup v2 cgroup.procs); single-threaded, so its whole thread group
+            FdRole::Cgroup => rustix::io::write(&fd, b"0").map(drop).step("join cgroup")?,
             FdRole::Stdout => rustix::stdio::dup2_stdout(&fd).step("stdout")?,
             FdRole::Stderr => rustix::stdio::dup2_stderr(&fd).step("stderr")?,
             FdRole::Env(name) => {
@@ -177,6 +223,8 @@ pub struct Plan {
     pub mounts: Vec<Mount>,
     /// Fresh tmpfs mounts (writable, granted Rw) at these absolute paths of the new root.
     pub tmpfs: Vec<PathBuf>,
+    /// Fresh devpts instances (`newinstance`, granted Rw) at these paths, after the binds: no app sees another's `/dev/pts/N` (bwrap's `--dev` mounts one per sandbox the same way).
+    pub devpts: Vec<PathBuf>,
     /// Symlinks of the new root: the link's path and its target.
     pub links: Vec<(PathBuf, PathBuf)>,
     /// Small files of the new root's own tmpfs (read-only with it, granted Ro): path and content.
@@ -233,4 +281,23 @@ pub fn specialize(plan: &Plan) -> Result<(), Error> {
     ns::enter(plan.uid, plan.net)?;
     root::build(plan)?;
     confine::confine(plan)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ChildExit;
+
+    #[test]
+    fn a_child_exit_round_trips_and_nothing_else_parses() {
+        let e = ChildExit {
+            pid: 7,
+            uid: 10_123,
+            status: 9,
+        };
+        assert_eq!(ChildExit::parse(&e.encode()), Some(e));
+        assert_eq!(ChildExit::parse(&e.encode()[..12]), None);
+        let mut other = e.encode();
+        other[0] = 0;
+        assert_eq!(ChildExit::parse(&other), None);
+    }
 }

@@ -169,6 +169,7 @@ fn plan(uid: u32, work: &Path, build: &[PathBuf]) -> Result<Plan> {
         mounts,
         // /dev/socket: each child's own, as its liblog sink binds logdw there (the zygote's /dev is one bind all children share)
         tmpfs: vec!["/tmp".into(), "/dev/socket".into()],
+        devpts: vec![],
         links: vec![],
         files: vec![],
         net: false,

@@ -3,12 +3,14 @@
 //! its Start answer is `Broker::spawn_app`, so the process is a fork of `Broker::start_zygote`'s zygote. Passes when the package's Application.onCreate runs (inside ActivityThread.handleBindApplication, reached only through a binder connection binderd registered for the child)
 //! with ZygoteInit.main as the bottom frame, the package's uid, and the pid the zygote replied. Measured: spawn_app -> onCreate and spawn_app's own time, the zygote booted before.
 //! The package is code-less: its Application (testdata/zygote/java/ZygoteBind.java) is on the boot class path. This run is headless: no display property, so no window.
+//! Then [`kill_ends_the_app_cgroup`]: the kill ends the app's whole cgroup leaf, and the zygote reports the death on its exit channel.
 //! Stage `startup-order` runs it again in UI mode (`ro.atl.ui`, `ro.atl.splash`) on a nested compositor, where the fork opens the app's window itself: [`startup_order`].
 //! Break (`--break window`): the property area has no `ro.atl.ui`; `startup-order` must fail.
 //! Logs: `<out>/zygote/broker/`, `<out>/zygote/broker-ui/` (binderd, servicemanager, services, zygote, app; `nested/` labwc).
 
 use std::ffi::OsString;
 use std::os::fd::OwnedFd;
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{Sender, channel};
@@ -157,6 +159,7 @@ impl Stage<'_> {
                 class: req.entry_point.clone(),
                 args: req.args.clone(),
                 env: self.env.clone(),
+                app_id: None,
                 stdout: log.try_clone()?.into(),
                 stderr: log.into(),
             },
@@ -209,6 +212,70 @@ fn verdict(line: &str, pid: i32) -> Vec<String> {
         }
     }
     fails
+}
+
+/// Check `kill_ends_the_app_cgroup` (prefork plan P3a-3): a process the app started (a stand-in for its web process, which zygote children no longer kill with a pid namespace of their own),
+/// moved into the app's leaf, ends with [`AppProcess::kill`]; the leaf is then empty, and the zygote reports the app's death as SIGKILL on its exit channel. Kills the app either way.
+fn kill_ends_the_app_cgroup(zygote: &Zygote, app: &AppProcess) -> Result<Vec<String>> {
+    const CHECK: &str = "kill_ends_the_app_cgroup";
+    let mut fails = Vec::new();
+    let mut helper = Command::new("sleep").arg("600").spawn()?;
+    let joined = std::fs::write(
+        app.group.dir().join("cgroup.procs"),
+        helper.id().to_string(),
+    );
+    let killed = app.kill();
+    if let Err(e) = joined.and(killed) {
+        let _ = helper.kill();
+        helper.wait()?;
+        return Ok(vec![format!("{CHECK}: {e}")]);
+    }
+    let end = Instant::now() + LIMIT;
+    let exit = loop {
+        let left = end.saturating_duration_since(Instant::now());
+        match zygote.recv_exit(left)? {
+            Some(e) if e.pid == app.pid => break Some(e),
+            Some(_) => {}
+            None => break None,
+        }
+    };
+    match exit {
+        None => fails.push(format!(
+            "no exit of pid {} on the zygote's exit channel in {LIMIT:?}",
+            app.pid
+        )),
+        Some(e)
+            if std::process::ExitStatus::from_raw(e.status).signal()
+                != Some(rustix::process::Signal::KILL.as_raw()) =>
+        {
+            fails.push(format!("exit status {:#x}, want SIGKILL", e.status));
+        }
+        Some(_) => {}
+    }
+    // the helper is this process's child: reaped here once the kill reached it
+    let mut helper_ended = None;
+    while Instant::now() < end {
+        if let Some(s) = helper.try_wait()? {
+            helper_ended = Some(s);
+            break;
+        }
+        std::thread::sleep(POLL);
+    }
+    if helper_ended.is_none() {
+        fails.push("a process in the app's cgroup outlived the app's kill".into());
+        let _ = helper.kill();
+        helper.wait()?;
+    }
+    if app.group.populated()? {
+        fails.push(format!("{} still populated", app.group.dir().display()));
+    }
+    println!(
+        "{CHECK}: {} (exit {:?}, helper {:?})",
+        if fails.is_empty() { "PASS" } else { "FAIL" },
+        exit,
+        helper_ended
+    );
+    Ok(fails.into_iter().map(|f| format!("{CHECK}: {f}")).collect())
 }
 
 /// CLOCK_MONOTONIC ms of a log line's wall stamp, by the two clocks read now.
@@ -514,7 +581,8 @@ pub fn run(
                         fails.into_iter().map(|f| format!("{name}: {f}")).collect()
                     }
                 };
-                process.kill()?;
+                let mut fails = fails;
+                fails.extend(kill_ends_the_app_cgroup(&zygote, &process)?);
                 fails
             }
         };
