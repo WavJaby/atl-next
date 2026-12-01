@@ -354,7 +354,10 @@ pub const GATES: &[(&str, GoalsOf)] = &[
     ("nb-isa", || Goals::host(&HOST_ART)),
     // dex2oat: the zygote boots from the boot image (host_art.rs `use_boot_image`)
     ("zygote", || {
-        Goals::host(&HOST_ART).with(Goals::host(&["dex2oat"]))
+        // the broker stage: the services and the installer's fixture (binder), the app process's media stack (native_load), its resources
+        Goals::host(&["dex2oat", "framework-res"])
+            .with(binder())
+            .with(native_load())
     }),
     ("parcel", || {
         native_load().with(Goals::host(&[

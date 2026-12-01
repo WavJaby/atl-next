@@ -279,6 +279,7 @@ fn adopts_its_descriptors(case: &str) -> Result<bool, String> {
         plan: plan(UID_A, "a", true, vec![]),
         env: vec![("AFTER_FORK_VAR".into(), "v".into())],
         fds: vec![FdRole::Env(FD_VAR.into())],
+        launch: None,
     };
     if atl_specialize::send(&ours, &request, &[]).is_ok() {
         return Err("a request without its descriptor was sent".into());

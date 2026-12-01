@@ -60,7 +60,10 @@ pub(crate) fn build(plan: &Plan) -> Result<(), Error> {
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent).step("bind target parent")?;
             }
-            fs::File::create(&target).step("bind target file")?;
+            // an earlier bind may show the file already (read-only, or the app's own): created only when missing, never truncated
+            if fs::symlink_metadata(&target).is_err() {
+                fs::File::create(&target).step("bind target file")?;
+            }
         }
         rustix::mount::mount_bind_recursive(&m.host, &target).step("bind")?;
         if m.grant == Grant::Ro {

@@ -14,8 +14,8 @@ use core::ffi::{CStr, c_char, c_int, c_void};
 use std::ffi::CString;
 use std::io::Write as _;
 use std::os::fd::{BorrowedFd, OwnedFd, RawFd};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 #[allow(
     dead_code,
@@ -285,6 +285,24 @@ fn check_plan(env: Env, request: &atl_specialize::Request, uid: i32, nice_name: 
 /// The plan of the fork in progress, read by the parent before the fork; the child's copy is what `nativeSpecializeAppProcess` specializes with (AOSP's child path for a SYSTEM_UID peer: forkSimpleApps -> childMain -> specializeAppProcess).
 static FORKED_PLAN: Mutex<Option<Received>> = Mutex::new(None);
 
+/// This child's launcher options ([`atl_specialize::Request::launch`]), each NUL-terminated, in order; set once, by specialize_common.
+static LAUNCH: OnceLock<Vec<u8>> = OnceLock::new();
+
+/// The launcher options of this zygote child, for atl-app-launcher's onZygoteInit hook (found by dlsym): the bytes ([`LAUNCH`]), their count in `*len`; null in a process that is no zygote child or whose request had none. Valid for the process's life.
+///
+/// # Safety
+/// `len` is a valid pointer to a `usize`.
+// SAFETY: a name nothing else in the process defines
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn atl_zygote_child_launch(len: *mut usize) -> *const u8 {
+    let Some(bytes) = LAUNCH.get() else {
+        return core::ptr::null();
+    };
+    // SAFETY: the caller's contract
+    unsafe { *len = bytes.len() };
+    bytes.as_ptr()
+}
+
 /// Zygote.cpp `ForkCommon` (non-system_server): the fork with SIGCHLD blocked around it; the child's copies of `close` become /dev/null. Returns fork's result.
 /// Every child also loses the plan channel (ATL's: only the zygote reads plans).
 fn fork_common(env: Env, close: &[i32]) -> i32 {
@@ -326,6 +344,16 @@ fn specialize_common(
         .and_then(|()| atl_specialize::specialize(&request.plan))
     {
         failure(env, &e.to_string());
+    }
+    if let Some(launch) = &request.launch {
+        let mut bytes = Vec::new();
+        for option in launch {
+            bytes.extend_from_slice(option.as_bytes());
+            bytes.push(0);
+        }
+        if LAUNCH.set(bytes).is_err() {
+            failure(env, "a second launch section in one process");
+        }
     }
     pre_initialize_native_bridge(env, data_dir);
     if let Some(n) = nice {

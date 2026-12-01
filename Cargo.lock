@@ -230,6 +230,7 @@ dependencies = [
  "atl-binderd",
  "atl-bwrap",
  "atl-diag",
+ "atl-specialize",
  "libc",
  "object",
  "rustix",

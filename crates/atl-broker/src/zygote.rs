@@ -1,0 +1,467 @@
+// SPDX-License-Identifier: MIT
+//! The zygote route (prefork plan S3): the zygote in its own sandbox ([`zygote_args`]), and an app process as its fork, specialized in-process (atl-specialize) from the plan built here out of the same view a bwrap app gets ([`complete_mounts`], [`host_root`], [`covered`]).
+//! Wire: the plan and its descriptors on the plan channel, then the arguments on the zygote socket in ZygoteProcess's form (ZygoteProcess.java zygoteSendArgsAndGetResult); the zygote reads one plan per fork, in order, so one request runs at a time.
+//! Not here yet: the web-process channel ([`crate::webspawn`]): its host side joins a sandbox by its pid namespace, which zygote children share.
+
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Read as _, Write as _};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Mutex;
+
+use atl_android_paths::PROPERTY_AREA;
+use atl_specialize::{FdRole, Grant, Plan, Request};
+use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
+use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
+
+use crate::{
+    BinderPids, Broker, CONTROL_ENV, HOST_NULL, HWBINDER, Launch, Link, Mount, Process, Profile,
+    Right, RootEntry, SOCKET_DIR, Spawn, app_env, bind_view, bwrap, complete_mounts, covered,
+    host_root, innermost_pid, launch, other, program_host_pid, registration_error, seccomp,
+};
+
+/// The empty directory of the zygote's view each child mounts its new root on (its own mount namespace, so all share it).
+pub(crate) const STAGE: &str = "/.atl-stage";
+/// Process.SYSTEM_UID: the only peer ZygoteConnection serves (ZygoteConnection.java:95); the broker has system_server's role.
+const SYSTEM_UID: u32 = 1000;
+/// cutils sockets.h `ANDROID_SOCKET_ENV_PREFIX`: how init passes a service its sockets.
+const ANDROID_SOCKET_ENV_PREFIX: &str = "ANDROID_SOCKET_";
+/// The nodes of bwrap's `--dev` a child sees, each its own bind: `/dev` itself is the child's, so nothing written there reaches another app.
+const DEV_NODES: [&str; 7] = ["null", "zero", "full", "random", "urandom", "tty", "pts"];
+/// The links of bwrap's `--dev` (bubblewrap.c setup_newroot SETUP_MOUNT_DEV).
+const DEV_LINKS: [(&str, &str); 5] = [
+    ("fd", "/proc/self/fd"),
+    ("stdin", "/proc/self/fd/0"),
+    ("stdout", "/proc/self/fd/1"),
+    ("stderr", "/proc/self/fd/2"),
+    ("ptmx", "pts/ptmx"),
+];
+
+/// What to start the zygote from. `mounts` is its view, and a child's bind sources are paths of that view, so it shows every host path a later [`AppSpawn`] binds, at that same path (writable where any child's is).
+#[derive(Debug)]
+pub struct ZygoteSpawn {
+    pub mounts: Vec<Mount>,
+    /// Device nodes its children may be given.
+    pub devices: Vec<PathBuf>,
+    /// The run's property area: the zygote maps it, children inherit the mapping.
+    pub property_area: PathBuf,
+    /// atl-app-launcher, its arguments (`--zygote` ...) and environment.
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
+    pub env: Vec<(OsString, OsString)>,
+    /// A host directory of the caller's own for the zygote's sockets.
+    pub sockets: PathBuf,
+    pub stdout: Stdio,
+    pub stderr: Stdio,
+}
+
+/// A running zygote.
+#[derive(Debug)]
+pub struct Zygote {
+    pub process: Process,
+    socket: PathBuf,
+    plans: OwnedFd,
+    /// Held from a plan's send to its reply: the zygote reads plans in fork order.
+    order: Mutex<()>,
+    /// What its children run: the launcher and its library path.
+    program: PathBuf,
+    lib_path: Option<(OsString, OsString)>,
+}
+
+/// An app process to fork from a zygote: ProcessList's `Process.start` arguments and its sandbox.
+#[derive(Debug)]
+pub struct AppSpawn {
+    pub uid: u32,
+    pub nice_name: String,
+    /// Its SELinux context ([`Spawn::context`]).
+    pub context: String,
+    pub mounts: Vec<Mount>,
+    pub links: Vec<Link>,
+    pub devices: Vec<PathBuf>,
+    pub rights: Vec<Right>,
+    /// atl-app-launcher's options for an app process ([`Request::launch`]).
+    pub launch: Vec<String>,
+    pub target_sdk: i32,
+    pub instruction_set: String,
+    pub app_data_dir: String,
+    /// The entry point and its arguments.
+    pub class: String,
+    pub args: Vec<String>,
+    pub env: Vec<(OsString, OsString)>,
+    pub stdout: OwnedFd,
+    pub stderr: OwnedFd,
+}
+
+/// An app process the zygote forked: the zygote's child, not the broker's, so it has no exit status here.
+#[derive(Debug)]
+pub struct AppProcess {
+    /// The tag binderd reports as the calling pid.
+    pub host_pid: i32,
+    /// Its pid in the zygote's pid namespace: its own Process.myPid().
+    pub pid: i32,
+    /// Names that process, never a later one with its pid; readable once it exits.
+    pub pidfd: OwnedFd,
+}
+
+impl AppProcess {
+    /// SIGKILL through the pidfd; a process that already ended is left alone.
+    pub fn kill(&self) -> io::Result<()> {
+        match pidfd_send_signal(&self.pidfd, Signal::KILL) {
+            Err(rustix::io::Errno::SRCH) => Ok(()),
+            r => r.map_err(io::Error::from),
+        }
+    }
+}
+
+/// ZygoteProcess's wire form: the count, then one argument per line; an argument with a line break would be more than one, so it is refused, as ZygoteProcess does.
+fn command(args: &[String]) -> io::Result<String> {
+    let mut s = format!("{}\n", args.len());
+    for a in args {
+        if a.contains(['\n', '\r', '\0']) {
+            return Err(other(format!("{a:?}: a line break in a zygote argument")));
+        }
+        s.push_str(a);
+        s.push('\n');
+    }
+    Ok(s)
+}
+
+/// The sandbox plan of `spawn` (its mounts completed) over `root`, as [`crate::bwrap_args`] lays an app's view out.
+fn plan(spawn: &Spawn, root: &[RootEntry], seccomp: Vec<u8>, nice: bool) -> Plan {
+    let own = |p: &Path, grant: Grant| atl_specialize::Mount {
+        host: p.to_owned(),
+        at: p.to_owned(),
+        grant,
+    };
+    let mut mounts = vec![own(Path::new("/proc"), Grant::Ro)];
+    mounts.extend(
+        DEV_NODES
+            .iter()
+            .map(|n| own(&Path::new("/dev").join(n), Grant::Rw)),
+    );
+    mounts.push(own(Path::new(HWBINDER), Grant::Rw));
+    let mut links: Vec<(PathBuf, PathBuf)> = DEV_LINKS
+        .iter()
+        .map(|(n, to)| (Path::new("/dev").join(n), PathBuf::from(to)))
+        .collect();
+    for e in root.iter().filter(|e| !covered(spawn, crate::key(e))) {
+        match e {
+            RootEntry::Dir(n) => mounts.push(own(&Path::new("/").join(n), Grant::Ro)),
+            RootEntry::Symlink { name, target } => {
+                links.push((Path::new("/").join(name), target.clone()));
+            }
+        }
+    }
+    mounts.extend(spawn.mounts.iter().map(|m| atl_specialize::Mount {
+        host: m.host.clone(),
+        at: m.at.clone(),
+        grant: if m.writable { Grant::Rw } else { Grant::Ro },
+    }));
+    mounts.extend(spawn.devices.iter().map(|d| own(d, Grant::Device)));
+    mounts.push(own(Path::new(PROPERTY_AREA), Grant::Ro));
+    links.extend(spawn.links.iter().map(|l| (l.at.clone(), l.target.clone())));
+    Plan {
+        uid: spawn.uid,
+        stage: STAGE.into(),
+        mounts,
+        tmpfs: ["/tmp", "/dev/shm", SOCKET_DIR].map(PathBuf::from).into(),
+        links,
+        files: vec![(
+            atl_android_paths::SELINUX_CONTEXT.into(),
+            format!("{}\n", spawn.context),
+        )],
+        net: spawn.has_right(Right::Net),
+        nice,
+        seccomp,
+    }
+}
+
+/// The zygote's sandbox (prefork plan S3 "zygote's own sandbox"), as bwrap's arguments: every capability in a user namespace whose maps the broker writes ([`id_maps`], `block_fd`), its own pid namespace, the view its children's binds come from, the host's network (a child without INTERNET leaves it).
+/// No Landlock, no seccomp and no binder of its own: it runs framework code only, and each child confines itself (atl-specialize) before any app code.
+/// Not bwrap's `--uid`: that nests a second user namespace below the one owning the pid namespace, and the zygote's own /proc mount then fails (EPERM).
+fn zygote_args(spawn: &Spawn, root: &[RootEntry], info_fd: i32, block_fd: i32) -> Vec<OsString> {
+    let mut a = bwrap::Args::new();
+    a.unshare_user()
+        .userns_block_fd(block_fd)
+        .cap_add("ALL")
+        .unshare_pid()
+        .die_with_parent()
+        .info_fd(info_fd)
+        .tmpfs("/")
+        .dev("/dev")
+        .dir(SOCKET_DIR)
+        .dev_bind(HOST_NULL, HWBINDER)
+        .proc("/proc")
+        .tmpfs("/tmp")
+        .dir(STAGE);
+    bind_view(&mut a, spawn, root);
+    a.ro_bind(&spawn.program, &spawn.program).chdir("/");
+    a.end()
+}
+
+/// Maps the caller's uid and gid to SYSTEM_UID in the user namespace of `pid`; setgroups denied, as an unprivileged single-id gid map requires.
+/// An unprivileged user namespace maps one host uid, so the zygote and the broker share it and SO_PEERCRED reads the broker as system_server.
+fn id_maps(pid: i32) -> io::Result<()> {
+    let proc = PathBuf::from(format!("/proc/{pid}"));
+    fs::write(
+        proc.join("uid_map"),
+        format!("{SYSTEM_UID} {} 1", rustix::process::getuid().as_raw()),
+    )?;
+    fs::write(proc.join("setgroups"), "deny")?;
+    fs::write(
+        proc.join("gid_map"),
+        format!("{SYSTEM_UID} {} 1", rustix::process::getgid().as_raw()),
+    )
+}
+
+/// The host pid of `zygote`'s child whose pid in its own namespace is `pid`, and its pidfd; the pid is read again after the pidfd is open, so the descriptor names that process.
+fn child_of(zygote: i32, pid: i32) -> io::Result<(i32, OwnedFd)> {
+    let children = fs::read_to_string(format!("/proc/{zygote}/task/{zygote}/children"))?;
+    let is = |host: i32| {
+        fs::read_to_string(format!("/proc/{host}/status"))
+            .is_ok_and(|s| innermost_pid(&s) == Some(pid))
+    };
+    let gone = || {
+        other(format!(
+            "zygote child {pid} ended at once (its log says why)"
+        ))
+    };
+    let host = children
+        .split_whitespace()
+        .filter_map(|c| c.parse().ok())
+        .find(|&c| is(c))
+        .ok_or_else(gone)?;
+    let fd = pidfd_open(Pid::from_raw(host).ok_or_else(gone)?, PidfdFlags::empty())?;
+    if is(host) {
+        Ok((host, fd))
+    } else {
+        Err(gone())
+    }
+}
+
+impl Broker {
+    /// Starts the zygote. Returns at once: its sockets are bound here, so a first [`Broker::spawn_app`] waits for its boot.
+    pub fn start_zygote(&self, z: ZygoteSpawn) -> io::Result<Zygote> {
+        let _one_at_a_time = self.spawning.lock().unwrap_or_else(|e| e.into_inner());
+        let socket = z.sockets.join("zygote");
+        let usap = z.sockets.join("usap_pool_primary");
+        for p in [&socket, &usap] {
+            if let Err(e) = fs::remove_file(p)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                return Err(e);
+            }
+        }
+        let listener = OwnedFd::from(UnixListener::bind(&socket)?);
+        let usap_listener = OwnedFd::from(UnixListener::bind(&usap)?);
+        let (plans, theirs) = socketpair(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )?;
+        let mut spawn = Spawn {
+            uid: SYSTEM_UID,
+            context_manager: false,
+            binder_pids: BinderPids::Sandbox,
+            context: String::new(),
+            mounts: z.mounts,
+            links: vec![],
+            devices: z.devices,
+            property_area: Some(z.property_area),
+            rights: None,
+            app_id: None,
+            program: z.program,
+            args: z.args,
+            env: z.env,
+            cwd: None,
+            stdin: None,
+            stdout: z.stdout,
+            stderr: z.stderr,
+        };
+        complete_mounts(&mut spawn)?;
+        let (info_r, info_w) = io::pipe()?;
+        let (block_r, mut block_w) = io::pipe()?;
+        let bwrap_args = zygote_args(
+            &spawn,
+            &host_root()?,
+            info_w.as_raw_fd(),
+            block_r.as_raw_fd(),
+        );
+        let mut env = spawn.env;
+        let lib_path = env.iter().find(|(k, _)| k == "LD_LIBRARY_PATH").cloned();
+        for (name, fd) in [
+            ("zygote", &listener),
+            ("usap_pool_primary", &usap_listener),
+            (atl_specialize::PLAN_SOCKET, &theirs),
+        ] {
+            env.push((
+                format!("{ANDROID_SOCKET_ENV_PREFIX}{name}").into(),
+                fd.as_raw_fd().to_string().into(),
+            ));
+        }
+        let process = launch(
+            Launch {
+                bwrap_args,
+                program: &spawn.program,
+                args: &spawn.args,
+                env,
+                stdin: Stdio::null(),
+                stdout: spawn.stdout,
+                stderr: spawn.stderr,
+            },
+            info_r,
+            // only the zygote keeps its ends: one that died refuses the connection instead of leaving a request unanswered
+            vec![
+                listener,
+                usap_listener,
+                theirs,
+                info_w.into(),
+                block_r.into(),
+            ],
+        )?;
+        if let Err(e) = id_maps(process.host_pid).and_then(|()| block_w.write_all(b"1")) {
+            let _ = process.kill();
+            return Err(other(format!("the zygote's id maps: {e}")));
+        }
+        Ok(Zygote {
+            process,
+            socket,
+            plans,
+            order: Mutex::new(()),
+            program: spawn.program,
+            lib_path,
+        })
+    }
+
+    /// Starts `app` as a fork of `zygote` and registers its control connection with binderd.
+    pub fn spawn_app(&self, zygote: &Zygote, app: AppSpawn) -> io::Result<AppProcess> {
+        // what an exec'd launcher would be given, so the view is completed by the one function
+        let mut spawn = Spawn {
+            uid: app.uid,
+            context_manager: false,
+            binder_pids: BinderPids::Sandbox,
+            context: app.context,
+            mounts: app.mounts,
+            links: app.links,
+            devices: app.devices,
+            property_area: None,
+            rights: Some(app.rights),
+            app_id: None,
+            program: zygote.program.clone(),
+            args: vec![],
+            env: app.env,
+            cwd: None,
+            stdin: None,
+            stdout: Stdio::null(),
+            stderr: Stdio::null(),
+        };
+        // the zygote's libraries are mapped already; those a child loads later come from its library path
+        spawn.env.extend(zygote.lib_path.clone());
+        complete_mounts(&mut spawn)?;
+        let inet = spawn.inet();
+        let program = if self.app_seccomp {
+            seccomp::filter(Profile::App, inet)?
+        } else {
+            seccomp::inet_filter(Profile::App, inet)?
+        };
+        let plan = plan(&spawn, &host_root()?, program, self.app_seccomp);
+        let mut env = Vec::new();
+        for (k, v) in app_env::forwarded(|k| std::env::var_os(k))
+            .into_iter()
+            .chain(spawn.env)
+        {
+            let text = |s: OsString| {
+                s.into_string()
+                    .map_err(|s| other(format!("{s:?}: not UTF-8 in an app's environment")))
+            };
+            env.push((text(k)?, text(v)?));
+        }
+        let (ours, theirs) = socketpair(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )?;
+        let mut args = vec![
+            "--runtime-args".to_owned(),
+            format!("--setuid={}", app.uid),
+            format!("--setgid={}", app.uid),
+            "--runtime-flags=0".to_owned(),
+            format!("--target-sdk-version={}", app.target_sdk),
+            format!("--nice-name={}", app.nice_name),
+            format!("--instruction-set={}", app.instruction_set),
+            format!("--app-data-dir={}", app.app_data_dir),
+            app.class,
+        ];
+        args.extend(app.args);
+        // checked before the plan is sent: a plan with no request would be the next request's
+        let command = command(&args)?;
+        let request = Request {
+            nice_name: app.nice_name,
+            plan,
+            env,
+            fds: vec![
+                FdRole::Stdout,
+                FdRole::Stderr,
+                FdRole::Env(CONTROL_ENV.into()),
+            ],
+            launch: Some(app.launch),
+        };
+        let pid = {
+            let _in_order = zygote.order.lock().unwrap_or_else(|e| e.into_inner());
+            let mut s = UnixStream::connect(&zygote.socket)
+                .map_err(|e| other(format!("connecting to the zygote: {e}")))?;
+            atl_specialize::send(
+                &zygote.plans,
+                &request,
+                &[app.stdout.as_fd(), app.stderr.as_fd(), theirs.as_fd()],
+            )?;
+            s.write_all(command.as_bytes())?;
+            // ZygoteConnection.handleParentProc: int pid, boolean usingWrapper
+            let mut reply = [0u8; 5];
+            s.read_exact(&mut reply)
+                .map_err(|e| other(format!("the zygote's reply (its log says why): {e}")))?;
+            i32::from_be_bytes([reply[0], reply[1], reply[2], reply[3]])
+        };
+        if pid <= 0 {
+            return Err(other(format!("the zygote replied pid {pid}")));
+        }
+        let (host_pid, pidfd) = child_of(program_host_pid(zygote.process.host_pid)?, pid)?;
+        let process = AppProcess {
+            host_pid,
+            pid,
+            pidfd,
+        };
+        if let Err(e) = atl_binderd::server::register(
+            self.admin.as_fd(),
+            ours.as_fd(),
+            &atl_binderd::server::Registration {
+                uid: spawn.uid,
+                host_pid,
+                sandboxed: true,
+                context_manager: false,
+                context: spawn.context,
+            },
+        ) {
+            let _ = process.kill();
+            return Err(registration_error(host_pid, e));
+        }
+        Ok(process)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_zygote_argument_is_one_line() {
+        assert_eq!(command(&["--a".into(), "b".into()]).unwrap(), "2\n--a\nb\n");
+        // an embedded line would be a second argument, e.g. another --setuid
+        assert!(command(&["--nice-name=x\n--setuid=1000".into()]).is_err());
+    }
+}

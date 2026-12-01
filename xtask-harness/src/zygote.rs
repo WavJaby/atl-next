@@ -9,11 +9,14 @@
 //! 1. each reaches main: its line, with `ZygoteInit.main` as the bottom frame (the zygote's stack, AOSP's), its pid = the pid the zygote replied, its uid = the request's, one ppid for both;
 //! 2. the native bridge stays loaded for the host ISA under `-Xforce-nb-testing` (patches/aosp/art 0009: without it postForkChild unloads it);
 //! 3. measured: request -> main per child (the plan written -> the child's System.nanoTime, one clock).
+//! 4. stage `broker_spawn_app_uses_the_zygote` (zygote/app.rs): the broker forks an installed package's process from its own zygote, to bindApplication.
 //!
 //! Break (`--break thread`): the launcher starts a thread before the VM; ART's PreZygoteFork must refuse the fork, and no child may reach main.
 //! Break (`--break hook`): the launcher attaches AndroidRuntime without the hook (`--break-zygote-init-hook`); check 0 must fail for both children.
 //! Break (`--break stdio`): the requests carry no descriptors; no child's line is in its own log, so every child must fail.
 //! Logs: `<out>/zygote/zygote.{out,err}` (`zygote-break.*`, `zygote-break-hook.*` for the breaks), each child's own `zygote-<tag>.log` (its stdout and stderr, the plan's descriptors).
+
+mod app;
 
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
@@ -218,6 +221,7 @@ fn request(t: &Target<'_>, uid: u32, tag: &str, limit: Duration) -> Result<i32> 
             } else {
                 vec![]
             },
+            launch: None,
         },
         if t.stdio { &own } else { &[] },
     )
@@ -577,6 +581,9 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         ppids.dedup();
         if ppids.len() > 1 {
             fails.push(format!("children have different parents: {ppids:?}"));
+        }
+        if args.r#break.is_none() {
+            fails.extend(app::run(root, &out, &args.host, &host, &fixture, &abi)?);
         }
     }
     if !fails.is_empty() && args.r#break.as_deref() != Some("thread") {

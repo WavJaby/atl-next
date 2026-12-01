@@ -16,6 +16,9 @@ pub mod gpu;
 pub mod installer_end;
 mod seccomp;
 pub mod webspawn;
+mod zygote;
+pub use zygote::{AppProcess, AppSpawn, Zygote, ZygoteSpawn};
+
 pub use seccomp::{
     NiceTiers, death as seccomp_death, deaths as seccomp_deaths, filter as seccomp_filter,
     granted_nice, inet_filter as seccomp_inet_filter, newer as seccomp_newer,
@@ -305,6 +308,42 @@ fn key(e: &RootEntry) -> &str {
     }
 }
 
+/// Whether the host root's entry `name` is left out of `spawn`'s view: `/dev` and `/proc` are made fresh, and a mount or link at exactly its path replaces it (adb's /bin -> /system/bin); a mount below it is bound over it, after it.
+fn covered(spawn: &Spawn, name: &str) -> bool {
+    let at = Path::new("/").join(name);
+    name == "dev"
+        || name == "proc"
+        || spawn.mounts.iter().any(|m| m.at == at)
+        || spawn.links.iter().any(|l| l.at == at)
+}
+
+/// `spawn`'s view over `root`: the host's root entries it does not cover, its mounts, links, devices and property area.
+fn bind_view(a: &mut bwrap::Args, spawn: &Spawn, root: &[RootEntry]) {
+    for e in root.iter().filter(|e| !covered(spawn, key(e))) {
+        match e {
+            RootEntry::Dir(n) => {
+                let p = format!("/{n}");
+                a.ro_bind(&p, &p);
+            }
+            RootEntry::Symlink { name, target } => {
+                a.symlink(target, format!("/{name}"));
+            }
+        }
+    }
+    for m in &spawn.mounts {
+        a.mount(&m.host, &m.at, m.writable);
+    }
+    for l in &spawn.links {
+        a.symlink(&l.target, &l.at);
+    }
+    for d in &spawn.devices {
+        a.dev_bind(d, d);
+    }
+    if let Some(area) = &spawn.property_area {
+        a.ro_bind(area, PROPERTY_AREA);
+    }
+}
+
 /// The sandbox's bwrap arguments for `spawn` in `profile` over `root` (up to and including `--`), info on fd `info_fd`, the seccomp program on `seccomp_fd` when given, and the stub `stub` and the program bound read-only to be exec'd.
 /// Returns the grants with them: every bind and fresh mount, which `stub_args` turns into the stub's Landlock rules, so no path is visible without one.
 /// A root entry a mount covers (its first path component) is left out, as are `/dev` and `/proc`, which the sandbox gets fresh.
@@ -360,38 +399,7 @@ pub fn bwrap_args(
     if let Some(fd) = seccomp_fd {
         a.seccomp(fd);
     }
-    // a root dir is left out only when a mount or link sits at exactly its path (adb's /bin -> /system/bin); a mount below it is bound over it, after it
-    let covered = |name: &str| {
-        let at = Path::new("/").join(name);
-        name == "dev"
-            || name == "proc"
-            || spawn.mounts.iter().any(|m| m.at == at)
-            || spawn.links.iter().any(|l| l.at == at)
-    };
-    for e in root {
-        match e {
-            RootEntry::Dir(n) if !covered(n) => {
-                let p = format!("/{n}");
-                a.ro_bind(&p, &p);
-            }
-            RootEntry::Symlink { name, target } if !covered(name) => {
-                a.symlink(target, format!("/{name}"));
-            }
-            _ => {}
-        }
-    }
-    for m in &spawn.mounts {
-        a.mount(&m.host, &m.at, m.writable);
-    }
-    for l in &spawn.links {
-        a.symlink(&l.target, &l.at);
-    }
-    for d in &spawn.devices {
-        a.dev_bind(d, d);
-    }
-    if let Some(area) = &spawn.property_area {
-        a.ro_bind(area, PROPERTY_AREA);
-    }
+    bind_view(&mut a, spawn, root);
     // last: a directory mounted after these would shadow the files. The stub is exec'd by bwrap before it restricts itself, the program by the stub after: both read-only.
     // The stub sits at SANDBOX_STUB_AT, which no host mount can cover (its host path lies under build trees that other mounts show).
     a.ro_bind(stub, SANDBOX_STUB_AT);

@@ -161,9 +161,11 @@ extern "C" fn on_zygote_init() {
             logdw::PATH
         );
     }
-    if let Some(app) = APP.get()
-        && let Err(e) = app.start()
-    {
+    let started = match ZYGOTE.get() {
+        Some(zygote) => zygote.start_child(),
+        None => APP.get().map_or(Ok(()), AppProcess::start),
+    };
+    if let Err(e) = started {
         let _ = writeln!(std::io::stderr(), "atl-app-launcher: {e:#}");
         // a hook has no result, and the app must not run without its services; as ProcessState aborts without a driver
         std::process::abort();
@@ -172,6 +174,47 @@ extern "C" fn on_zygote_init() {
 
 /// What an app process's threads are started from (onZygoteInit): set before its ZygoteInit runs; a zygote has none.
 static APP: std::sync::OnceLock<AppProcess> = std::sync::OnceLock::new();
+
+/// The zygote's own state, kept for its children (each inherits it by the fork); unset in a process that is no zygote.
+static ZYGOTE: std::sync::OnceLock<ZygoteProcess> = std::sync::OnceLock::new();
+
+struct ZygoteProcess {
+    rt: ffi::Runtime,
+    vm: ffi::VmHandle,
+    android: ffi::AndroidRuntime,
+}
+
+impl ZygoteProcess {
+    /// A child's onZygoteInit: what app mode does before and at ZygoteInit, from the request's launcher options (broker `spawn_app`): step 1b, the target SDK, 1d (UI mode), 1c, 5b, 5b'.
+    /// The window opens after ART's boot, which a fork does not repeat, and before ActivityThread attaches, so before bindApplication: the starting window's purpose (shown while the app starts) holds.
+    /// A 32-bit guest's process width is not answered here: Build is initialised before the fork, so such an app needs the second zygote (prefork plan P4).
+    fn start_child(&self) -> Result<()> {
+        let started = std::time::Instant::now();
+        let Some(options) = self.android.zygote_child_launch() else {
+            return Ok(());
+        };
+        let launch = args::parse(
+            std::iter::once(std::ffi::OsString::from("atl-app-launcher")).chain(options),
+        )
+        .map_err(|e| anyhow!("launch section: {e}"))?;
+        if let Some(isa) = launch.instruction_set.as_deref()
+            && pointer_bits(isa) == Some(32)
+        {
+            bail!("{isa}: a 32-bit app in a 64-bit zygote");
+        }
+        install_service_view()?;
+        self.rt.set_target_sdk(launch.target_sdk);
+        let window = if self.rt.property(c"ro.atl.ui").as_deref() == Some("gtk") {
+            open_window(&self.rt, started)
+        } else {
+            None
+        };
+        serve_media_services(&launch)?;
+        self.android.start_thread_pool();
+        start_compositor(self.vm, window);
+        Ok(())
+    }
+}
 
 struct AppProcess {
     launch: args::Launch,
@@ -365,7 +408,7 @@ fn load_runtime() -> Result<ffi::Runtime> {
 }
 
 /// Zygote mode (module doc).
-fn run_zygote(launch: &args::Launch, rt: &ffi::Runtime) -> Result<i32> {
+fn run_zygote(launch: &args::Launch, rt: ffi::Runtime) -> Result<i32> {
     // the zygote's own /proc (prefork plan S3 zygote profile): its pid namespace's, other apps' entries hidden; mounted here, not by bwrap, so /proc/sys is writable where each child's specialization writes
     {
         use rustix::mount::MountFlags;
@@ -401,7 +444,12 @@ fn run_zygote(launch: &args::Launch, rt: &ffi::Runtime) -> Result<i32> {
     let Some(class) = &launch.class else {
         bail!("Class name required");
     };
-    attach_runtime(launch, &vm)?;
+    let android = attach_runtime(launch, &vm)?;
+    ZYGOTE.get_or_init(|| ZygoteProcess {
+        rt,
+        vm: vm.handle(),
+        android,
+    });
     // AndroidRuntime::start: the class name is main's first argument (ZygoteInit.main reads options from index 1)
     let args: Vec<std::ffi::CString> = std::iter::once(std::ffi::CString::new(class.as_str())?)
         .chain(launch.args.iter().cloned())
@@ -416,7 +464,7 @@ fn run(argv: Vec<std::ffi::OsString>) -> Result<i32> {
     let launch = args::parse(argv).map_err(|e| anyhow!(e))?;
     let rt = load_runtime()?;
     if launch.zygote {
-        return run_zygote(&launch, &rt);
+        return run_zygote(&launch, rt);
     }
     install_service_view()?;
     if !launch.app {

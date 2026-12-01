@@ -33,6 +33,9 @@ pub struct Request {
     pub env: Vec<(String, String)>,
     /// What each descriptor sent with the request becomes in the child, in the order sent.
     pub fds: Vec<FdRole>,
+    /// The app process's launcher options (atl-app-launcher `args`: `--target-sdk=`, `--instruction-set=`, `--package=`, `--pipewire-socket=`, the media flags), the form an exec'd launcher takes them in, so one parser reads both;
+    /// the launcher's onZygoteInit hook starts the process's services from them. None: a child with no launcher services (no binder).
+    pub launch: Option<Vec<String>>,
 }
 
 /// A descriptor's use in the child: an exec'd process inherits these, a forked one gets them by the request.

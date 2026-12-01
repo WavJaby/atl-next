@@ -177,6 +177,7 @@ const ANDROID_RUNTIME: &CStr = c"libandroid_runtime.so";
 pub struct AndroidRuntime {
     attach: invoked_vm::AndroidRuntimeAttachInvokedVm,
     start_thread_pool: binder_process::ABinderProcess_startThreadPool,
+    zygote_child_launch: unsafe extern "C" fn(*mut usize) -> *const u8,
 }
 
 impl AndroidRuntime {
@@ -195,6 +196,8 @@ impl AndroidRuntime {
             Ok(AndroidRuntime {
                 attach: sym(h, c"AndroidRuntimeAttachInvokedVm")?,
                 start_thread_pool: sym(h, c"ABinderProcess_startThreadPool")?,
+                // atl-android-runtime zygote.rs, linked into libandroid_runtime: no header declares it
+                zygote_child_launch: sym(h, c"atl_zygote_child_launch")?,
             })
         }
     }
@@ -221,6 +224,26 @@ impl AndroidRuntime {
             "AndroidRuntimeAttachInvokedVm returned {rc} (startReg failed?)"
         );
         Ok(())
+    }
+
+    /// This zygote child's launcher options (atl-android-runtime `atl_zygote_child_launch`); None in a process without them.
+    pub fn zygote_child_launch(&self) -> Option<Vec<std::ffi::OsString>> {
+        use std::os::unix::ffi::OsStringExt;
+        let mut len = 0;
+        // SAFETY: a writable out pointer, the function's contract
+        let p = unsafe { (self.zygote_child_launch)(&mut len) };
+        if p.is_null() {
+            return None;
+        }
+        // SAFETY: the callee's bytes, `len` of them, never changed and valid for the process's life
+        let bytes = unsafe { core::slice::from_raw_parts(p, len) };
+        Some(
+            bytes
+                .split_inclusive(|&b| b == 0)
+                .map(|o| o.strip_suffix(b"\0").unwrap_or(o))
+                .map(|o| std::ffi::OsString::from_vec(o.to_vec()))
+                .collect(),
+        )
     }
 
     /// libbinder's thread pool (AppRuntime::onZygoteInit); idempotent in libbinder.
