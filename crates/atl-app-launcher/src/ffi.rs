@@ -733,6 +733,48 @@ impl Vm {
         }
     }
 
+    /// `AndroidKeyStoreProvider.install()`: zygote's preload installs the AndroidKeyStore JCA provider every app inherits (ZygoteInit.warmUpJcaProviders); its warm-up loop only shares work
+    /// across forks, so skipped. A failure is fatal, as in zygote; its exception is described here.
+    pub fn install_keystore_provider(&self) -> Result<(), String> {
+        // SAFETY: JNI calls on this thread's env with NUL-terminated names and signatures, and the references they return; each result is checked before use
+        unsafe {
+            let provider = jni_call!(
+                self.env,
+                FindClass,
+                c"android/security/keystore2/AndroidKeyStoreProvider".as_ptr()
+            );
+            if provider.is_null() {
+                return Err(
+                    "Unable to locate class 'android/security/keystore2/AndroidKeyStoreProvider'"
+                        .into(),
+                );
+            }
+            let install = jni_call!(
+                self.env,
+                GetStaticMethodID,
+                provider,
+                c"install".as_ptr(),
+                c"()V".as_ptr()
+            );
+            if install.is_null() {
+                return Err("Unable to find AndroidKeyStoreProvider.install".into());
+            }
+            jni_call!(
+                self.env,
+                CallStaticVoidMethodA,
+                provider,
+                install,
+                core::ptr::null()
+            );
+            if jni_call!(self.env, ExceptionCheck) != 0 {
+                jni_call!(self.env, ExceptionDescribe);
+                return Err("AndroidKeyStoreProvider.install failed".into());
+            }
+            jni_call!(self.env, DeleteLocalRef, provider);
+        }
+        Ok(())
+    }
+
     /// App mode's Java start (lib.rs 5c), as zygote's child: `ZygoteInit.zygoteInit(targetSdk, new long[0], [class, args...], null).run()`. The exit status as `run_main`'s: an app's
     /// ActivityThread.main loops until the process ends, so a return is a failure (its "Main thread loop unexpectedly exited" exception, or an earlier one).
     pub fn run_zygote_init(&self, target_sdk: i32, class: &str, args: &[CString]) -> i32 {
@@ -754,41 +796,11 @@ impl Vm {
             Ok(a) => a,
             Err(e) => return fail(e),
         };
+        if let Err(e) = self.install_keystore_provider() {
+            return fail(e);
+        }
         // SAFETY: JNI calls on the main thread's env with NUL-terminated names and signatures, and the references they return; each result is checked before use
         unsafe {
-            // zygote's preload installs the AndroidKeyStore JCA provider every app inherits (ZygoteInit.warmUpJcaProviders); its warm-up loop only shares work across forks, so skipped.
-            // A failure is fatal, as in zygote
-            let provider = jni_call!(
-                self.env,
-                FindClass,
-                c"android/security/keystore2/AndroidKeyStoreProvider".as_ptr()
-            );
-            if provider.is_null() {
-                return fail(
-                    "Unable to locate class 'android/security/keystore2/AndroidKeyStoreProvider'"
-                        .into(),
-                );
-            }
-            let install = jni_call!(
-                self.env,
-                GetStaticMethodID,
-                provider,
-                c"install".as_ptr(),
-                c"()V".as_ptr()
-            );
-            if install.is_null() {
-                return fail("Unable to find AndroidKeyStoreProvider.install".into());
-            }
-            jni_call!(
-                self.env,
-                CallStaticVoidMethodA,
-                provider,
-                install,
-                core::ptr::null()
-            );
-            if jni_call!(self.env, ExceptionCheck) != 0 {
-                return fail("AndroidKeyStoreProvider.install failed".into());
-            }
             let zygote_init = jni_call!(
                 self.env,
                 FindClass,

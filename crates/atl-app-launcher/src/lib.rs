@@ -23,7 +23,7 @@
 //! 5c. `ZygoteInit.zygoteInit(targetSdk, no disabled changes, [class, args...], boot class loader)` and the Runnable it returns (RuntimeInit.applicationInit -> `class.main(args)`), as zygote runs it; an app's class is android.app.ActivityThread with `seq=<startSeq>`.
 //!
 //! Zygote mode (`--zygote`) is app_process's `--zygote` start (frameworks/base/cmds/app_process app_main.cpp, AndroidRuntime::start): steps 0-1 and 3 only, so no thread exists before the first fork (ART PreZygoteFork needs exactly one);
-//! the VM made with `-Xzygote` and the native bridge options without an ISA (the bridge loads before fork, each child initialises it for its ISA: ZygoteHooks postForkChild, patches/aosp/art 0009), libandroid_runtime around it (5a),
+//! the VM made with `-Xzygote` and the native bridge options without an ISA (the bridge loads before fork, each child initialises it for its ISA: ZygoteHooks postForkChild, patches/aosp/art 0009), libandroid_runtime around it (5a), 5c' (the lazy-preload zygote skips ZygoteInit.preload),
 //! then `ZygoteInit.main([class, args...])` as AndroidRuntime::start passes it. Each forked child runs the onZygoteInit hook (3') on ZygoteInit's child path, returns from main after its own, and ends as dalvikvm does.
 //!
 //! The library holds all of it, built as cdylib `libatl_app_runtime.so` with one C entry (`ffi::atl_app_main`); the executable (`src/main.rs`, feature `converter`) is its loader, `dlopen`ing it `RTLD_LOCAL`, so no AOSP object enters global scope and host objects loaded later
@@ -445,6 +445,8 @@ fn run_zygote(launch: &args::Launch, rt: ffi::Runtime) -> Result<i32> {
         bail!("Class name required");
     };
     let android = attach_runtime(launch, &vm)?;
+    // the lazy-preload zygote's share of ZygoteInit.preload (5c'), inherited by every child as on AOSP
+    vm.install_keystore_provider().map_err(|e| anyhow!(e))?;
     ZYGOTE.get_or_init(|| ZygoteProcess {
         rt,
         vm: vm.handle(),
