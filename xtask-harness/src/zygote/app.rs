@@ -586,7 +586,7 @@ pub fn run(
                 fails
             }
         };
-        let _ = atl_broker::kill_sandbox(services.host_pid);
+        let _ = services.kill();
         services.child.wait()?;
         Ok(fails)
     })?;

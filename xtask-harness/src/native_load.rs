@@ -680,17 +680,18 @@ impl Env {
             mounts,
         )
         .and_then(|p| {
-            // Kills the sandbox (kill_sandbox, as atld stops one), not bwrap: a hung run ends at MEDIA_LIMIT with SIGKILL, and a finished one cancels the timer.
+            // Kills the sandbox's init through its pidfd (Process::kill), not bwrap: a hung run ends at MEDIA_LIMIT with SIGKILL, and a finished one cancels the timer.
             let (done, ended) = std::sync::mpsc::channel::<()>();
-            let host_pid = p.host_pid;
+            let atl_broker::Process { child, pidfd, .. } = p;
             std::thread::spawn(move || {
                 if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
                     ended.recv_timeout(MEDIA_LIMIT)
                 {
-                    let _ = atl_broker::kill_sandbox(host_pid);
+                    let _ =
+                        rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL);
                 }
             });
-            let run = self.host.finish(&what, p.child);
+            let run = self.host.finish(&what, child);
             drop(done);
             run
         });

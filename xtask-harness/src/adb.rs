@@ -375,7 +375,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         let _ = wait_limited("exit-adb-serve", &mut p.child, Duration::from_secs(secs))?;
     }
     let _ = client(&adb_client, &home, server_port, &["kill-server"]);
-    let _ = atl_broker::kill_sandbox(p.host_pid);
+    let _ = p.kill();
     let _ = p.child.wait();
     drop(b);
     let _ = wait_limited("exit-adb-binderd", &mut binderd.child, RUN_LIMIT)?;

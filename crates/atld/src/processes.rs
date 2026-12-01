@@ -1,42 +1,63 @@
 // SPDX-License-Identifier: MIT
-//! The processes atld started for the services, by host pid (binderd tags them with it). A kill and a program-pid request are for these only.
-//! `killed`: the services' kill went out, the process is dying and not left running at the end of the run. `reaped`: its wait thread ended, the pid is gone.
-//! `wait_gone`: an update of a package waits until every one of its processes is reaped. A kill only signals, so a killed process still counts as alive.
+//! The live app processes atld started for the services, one record each, by host pid: the pid the services know (binderd tags them with it), as ProcessList's `mPidsSelfLocked` keys its records by pid.
+//! A kill and a program-pid request are for these only. `killed`: the services' kill went out, the process is dying and not left running at the end of the run. `ended`: the zygote reported its exit, the record goes.
+//! `wait_gone`: an update of a package waits until every one of its processes ended. A kill only signals, so a killed process still counts as alive.
 
 use anyhow::{Result, bail};
 use std::collections::BTreeMap;
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// A started process not yet reaped: its package, and whether the services' kill went out.
-struct Live {
+/// A started process not yet ended: its package, whether the services' kill went out, and what atld holds for it.
+struct Live<T> {
     package: String,
     killed: bool,
+    record: T,
 }
 
-/// The started processes not yet reaped, by host pid.
-#[derive(Default)]
-pub struct Processes {
-    live: Mutex<BTreeMap<i32, Live>>,
-    /// notified at each reap, for `wait_gone`
+/// The started processes not yet ended, by host pid.
+pub struct Processes<T> {
+    live: Mutex<BTreeMap<i32, Live<T>>>,
+    /// notified at each end, for `wait_gone`
     ended: Condvar,
 }
 
-impl Processes {
-    /// A process `start` made for the services of `package`: controlled until its reap.
-    pub fn started(&self, pid: i32, package: &str) {
-        self.lock().insert(
+impl<T> Default for Processes<T> {
+    fn default() -> Self {
+        Self {
+            live: Mutex::new(BTreeMap::new()),
+            ended: Condvar::new(),
+        }
+    }
+}
+
+impl<T> Processes<T> {
+    /// Starts a process for the services of `package` with `start` (its host pid and record) and keeps it until its end. The registry stays locked while `start` runs:
+    /// the end of a process that dies at once ([`Processes::ended`]) waits for its record.
+    pub fn start<E>(
+        &self,
+        package: &str,
+        start: impl FnOnce() -> Result<(i32, T), E>,
+    ) -> Result<i32, E> {
+        let mut live = self.lock();
+        let (pid, record) = start()?;
+        live.insert(
             pid,
             Live {
                 package: package.to_owned(),
                 killed: false,
+                record,
             },
         );
+        Ok(pid)
     }
 
-    /// The services may still query or kill a pid they started: started, and its kill not gone out yet.
-    pub fn may_kill(&self, pid: i32) -> bool {
-        self.lock().get(&pid).is_some_and(|l| !l.killed)
+    /// `f` on the record of `pid` while the services may still query or kill it (started, its kill not gone out yet); None otherwise.
+    pub fn controlled<R>(&self, pid: i32, f: impl FnOnce(&T) -> R) -> Option<R> {
+        self.lock()
+            .get(&pid)
+            .filter(|l| !l.killed)
+            .map(|l| f(&l.record))
     }
 
     /// The services' kill went out: the process is dying.
@@ -46,13 +67,23 @@ impl Processes {
         }
     }
 
-    /// The wait thread ended (`Ok` or `Err`): the process is gone.
-    pub fn reaped(&self, pid: i32) {
-        self.lock().remove(&pid);
+    /// The process whose record matches `is` ended: its host pid and record, removed.
+    pub fn ended(&self, is: impl Fn(&T) -> bool) -> Option<(i32, T)> {
+        let mut live = self.lock();
+        let pid = *live.iter().find(|(_, l)| is(&l.record))?.0;
+        let gone = live.remove(&pid).map(|l| (pid, l.record));
         self.ended.notify_all();
+        gone
     }
 
-    /// Returns once every process of `package` is reaped. Killed counts as alive. After `limit`: error naming the pids still there.
+    /// `f` on each live record with its host pid.
+    pub fn each(&self, mut f: impl FnMut(i32, &T)) {
+        for (pid, l) in self.lock().iter() {
+            f(*pid, &l.record);
+        }
+    }
+
+    /// Returns once every process of `package` ended. Killed counts as alive. After `limit`: error naming the pids still there.
     pub fn wait_gone(&self, package: &str, limit: Duration) -> Result<()> {
         let deadline = Instant::now() + limit;
         let mut live = self.lock();
@@ -76,7 +107,7 @@ impl Processes {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<i32, Live>> {
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<i32, Live<T>>> {
         self.live.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -88,27 +119,47 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
+    /// A record whose zygote pid is `z`, started as host pid `pid` for `package`.
+    fn start(p: &Processes<i32>, pid: i32, z: i32, package: &str) {
+        p.start(package, || Ok::<_, ()>((pid, z))).expect("started");
+    }
+
     #[test]
     fn a_started_process_may_be_killed_once() {
         let processes = Processes::default();
-        processes.started(41, "com.a");
-        assert!(processes.may_kill(41), "a started process may be killed");
+        start(&processes, 41, 2, "com.a");
+        assert_eq!(
+            processes.controlled(41, |z| *z),
+            Some(2),
+            "a started process may be killed"
+        );
         assert!(
-            !processes.may_kill(42),
+            processes.controlled(42, |_| ()).is_none(),
             "a pid the services did not start may not be killed"
         );
         processes.killed(41);
         assert!(
-            !processes.may_kill(41),
+            processes.controlled(41, |_| ()).is_none(),
             "a killed process may not be killed again"
         );
     }
 
-    /// An update waits for the reap, not for the kill. The reaper sets its flag before it reaps, so a return before the reap shows as the flag not set.
+    /// The zygote reports by its own pid: the record is found by it, the host pid comes back.
     #[test]
-    fn wait_gone_returns_after_the_reap_not_after_the_kill() {
+    fn an_end_finds_its_record_by_the_zygote_pid() {
+        let processes = Processes::default();
+        start(&processes, 41, 2, "com.a");
+        start(&processes, 43, 3, "com.a");
+        assert_eq!(processes.ended(|z| *z == 3), Some((43, 3)));
+        assert!(processes.ended(|z| *z == 3).is_none(), "ended once");
+        assert!(processes.controlled(41, |_| ()).is_some());
+    }
+
+    /// An update waits for the end, not for the kill. The reaper sets its flag before the end, so a return before it shows as the flag not set.
+    #[test]
+    fn wait_gone_returns_after_the_end_not_after_the_kill() {
         let processes = Arc::new(Processes::default());
-        processes.started(41, "com.a");
+        start(&processes, 41, 2, "com.a");
         processes.killed(41);
         let reaped = Arc::new(AtomicBool::new(false));
         let reaper = {
@@ -117,15 +168,15 @@ mod tests {
                 // killed, not gone: the waiter has to stay until here
                 std::thread::sleep(Duration::from_millis(100));
                 reaped.store(true, Ordering::SeqCst);
-                processes.reaped(41);
+                processes.ended(|z| *z == 2);
             })
         };
         processes
             .wait_gone("com.a", Duration::from_secs(10))
-            .expect("the reap comes within the limit");
+            .expect("the end comes within the limit");
         assert!(
             reaped.load(Ordering::SeqCst),
-            "wait_gone returned before the reap: a killed process counted as gone"
+            "wait_gone returned before the end: a killed process counted as gone"
         );
         reaper.join().expect("the reaper");
     }
@@ -133,7 +184,7 @@ mod tests {
     #[test]
     fn wait_gone_times_out_naming_the_pid() {
         let processes = Processes::default();
-        processes.started(42, "com.a");
+        start(&processes, 42, 2, "com.a");
         let err = processes
             .wait_gone("com.a", Duration::from_millis(20))
             .expect_err("pid 42 is not reaped");
@@ -146,7 +197,7 @@ mod tests {
     #[test]
     fn wait_gone_ignores_other_packages() {
         let processes = Processes::default();
-        processes.started(41, "com.b");
+        start(&processes, 41, 2, "com.b");
         processes
             .wait_gone("com.a", Duration::from_millis(20))
             .expect("no process of com.a is alive");

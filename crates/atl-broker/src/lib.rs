@@ -239,7 +239,7 @@ impl Process {
         Ok(poll(&mut fds, Some(&t))? > 0)
     }
 
-    /// SIGKILL to the sandbox's init through its pidfd ([`kill_sandbox`]'s effect): a sandbox that already ended is left alone (ESRCH), and no other process can receive it.
+    /// SIGKILL to the sandbox's init (pid 1 of its pid namespace, so every process in it dies with it) through its pidfd: a sandbox that already ended is left alone (ESRCH), and no other process can receive it.
     pub fn kill(&self) -> io::Result<()> {
         match pidfd_send_signal(&self.pidfd, Signal::KILL) {
             Err(rustix::io::Errno::SRCH) => Ok(()),
@@ -776,13 +776,6 @@ pub fn child_pid(info: &[u8]) -> Option<i32> {
     i32::try_from(v.get("child-pid")?.as_i64()?).ok()
 }
 
-/// Kills the sandbox whose first process is `host_pid` (a [`Process::host_pid`]): that process is pid 1 of the sandbox's pid namespace, so every process in it dies with it.
-pub fn kill_sandbox(host_pid: i32) -> io::Result<()> {
-    let pid =
-        Pid::from_raw(host_pid).ok_or_else(|| other(format!("{host_pid}: not a process id")))?;
-    kill_process(pid, Signal::KILL).map_err(io::Error::from)
-}
-
 /// The host pid of the program of the sandbox whose first process is `host_pid`: bwrap's init is that first process (pid 1; no `--as-pid-1`) and forks the program as its one child, which the stub
 /// execs into. Read from the kernel: the init's children (`/proc/<pid>/task/<pid>/children`).
 fn program_host_pid(host_pid: i32) -> io::Result<i32> {
@@ -795,13 +788,6 @@ fn program_host_pid(host_pid: i32) -> io::Result<i32> {
             "sandbox {host_pid}: init has children {all:?}, want one"
         ))),
     }
-}
-
-/// The pid the program of the sandbox whose first process is `host_pid` has in its own pid namespace (its getpid(), Process.myPid()): [`program_host_pid`]'s process, its `NSpid` (innermost last).
-pub fn program_pid(host_pid: i32) -> io::Result<i32> {
-    let child = program_host_pid(host_pid)?;
-    let status = fs::read_to_string(format!("/proc/{child}/status"))?;
-    innermost_pid(&status).ok_or_else(|| other(format!("sandbox {host_pid}: no NSpid for {child}")))
 }
 
 /// The last pid of a `/proc/<pid>/status` `NSpid:` line: the pid in the process's own namespace (proc(5)).
@@ -1425,7 +1411,7 @@ impl Broker {
             vec![info_w.into(), block_r.into(), seccomp, context],
         )?;
         if let Err(e) = adb::write_maps(process.host_pid, maps) {
-            let _ = kill_sandbox(process.host_pid);
+            let _ = process.kill();
             return Err(e);
         }
         // readable = maps written: bwrap's first process goes on
@@ -1455,10 +1441,17 @@ fn installer_refusal(spawn: &Spawn) -> Option<&'static str> {
 /// bionic's sysconf(_SC_NPROCESSORS_CONF/ONLN) reads its `possible` / `online` and answers 1 without them (sysinfo.cpp), so an engine sizing its worker pool by them ran one worker.
 pub const CPU_SYSFS: &str = "/sys/devices/system/cpu";
 
-/// What every sandbox shows beyond its caller's mounts: its program's part ([`program_mounts`]) and its own ([`complete_with`]).
+/// What every sandbox shows beyond its caller's mounts: its program's part ([`program_mounts`]), its own ([`complete_with`]) and, with INTERNET, the host's resolver configuration where /etc links it
+/// out of the shown root ([`resolver_view`]), read at each spawn: the chain moves with the network (the zygote route's copy: zygote.rs `resolver_files`).
 fn complete_mounts(spawn: &mut Spawn) -> io::Result<()> {
     let program = program_mounts(&spawn.program, &spawn.env)?;
-    complete_with(spawn, &program)
+    complete_with(spawn, &program)?;
+    if spawn.has_right(Right::Net) {
+        let (mounts, links) = resolver_view(Path::new(RESOLV_CONF))?;
+        spawn.mounts.extend(mounts);
+        spawn.links.extend(links);
+    }
+    Ok(())
 }
 
 /// What a sandbox shows for its program and environment alone, the same for every process started from them: the libraries its loader finds through RUNPATH, the CPU topology ([`CPU_SYSFS`]), the trees of its LD_LIBRARY_PATH.
@@ -1478,7 +1471,7 @@ fn program_mounts(program: &Path, env: &[(OsString, OsString)]) -> io::Result<Ve
     Ok(mounts)
 }
 
-/// `spawn`'s view over `program` (its [`program_mounts`]): with the sysfs of its DRM nodes and, with INTERNET, the resolver configuration.
+/// `spawn`'s view over `program` (its [`program_mounts`]): with the sysfs of its DRM nodes.
 /// A path the root already shows read-only at the same place, or one already mounted, is dropped.
 fn complete_with(spawn: &mut Spawn, program: &[Mount]) -> io::Result<()> {
     spawn.mounts.extend_from_slice(program);
@@ -1486,12 +1479,6 @@ fn complete_with(spawn: &mut Spawn, program: &[Mount]) -> io::Result<()> {
     let (sys_mounts, sys_links) = drm_sysfs(&spawn.devices)?;
     spawn.mounts.extend(sys_mounts);
     spawn.links.extend(sys_links);
-    // INTERNET: the host's resolver configuration, where /etc links it out of the shown root (resolver_view)
-    if spawn.has_right(Right::Net) {
-        let (mounts, links) = resolver_view(Path::new(RESOLV_CONF))?;
-        spawn.mounts.extend(mounts);
-        spawn.links.extend(links);
-    }
     let mut seen = std::collections::BTreeSet::new();
     spawn.mounts.retain(|m| {
         let in_root = m.host == m.at
@@ -2005,35 +1992,6 @@ mod tests {
         );
         assert_eq!(innermost_pid("NSpid:\t77\n"), Some(77));
         assert_eq!(innermost_pid("Pid:\t77\n"), None);
-    }
-
-    /// A shell standing in for bwrap's init, its one child for the program: with no pid namespace of their own, the child's NSpid is the pid the shell printed (`$!`, after the fork).
-    #[test]
-    #[expect(
-        clippy::disallowed_types,
-        reason = "a test: an unsandboxed process tree stands in for a sandbox's"
-    )]
-    fn program_pid_of_a_live_tree() {
-        let mut init = std::process::Command::new("sh")
-            .args(["-c", "sleep 5 & echo $!; wait"])
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("sh");
-        let mut line = String::new();
-        io::BufRead::read_line(
-            &mut io::BufReader::new(init.stdout.take().expect("stdout")),
-            &mut line,
-        )
-        .expect("read");
-        let got = program_pid(i32::try_from(init.id()).expect("pid"));
-        let _ = init.kill();
-        let _ = init.wait();
-        // init's kill leaves its background `sleep` (the program) running: end it here, not at its 5 s
-        let _ = std::process::Command::new("kill").arg(line.trim()).status();
-        assert_eq!(
-            got.expect("program_pid"),
-            line.trim().parse::<i32>().expect("$!")
-        );
     }
 
     #[test]

@@ -212,6 +212,8 @@ fn plan(spawn: &Spawn, root: &[RootEntry], seccomp: Vec<u8>, nice: bool) -> Plan
     }));
     mounts.extend(spawn.devices.iter().map(|d| own(d, Grant::Device)));
     mounts.push(own(Path::new(PROPERTY_AREA), Grant::Ro));
+    // last, as bwrap_args binds it: the launcher at its own path; without its Landlock rule the child cannot open /proc/self/exe (EACCES), where the native bridge reads the host machine
+    mounts.push(own(&spawn.program, Grant::Ro));
     links.extend(spawn.links.iter().map(|l| (l.at.clone(), l.target.clone())));
     Plan {
         uid: spawn.uid,
@@ -229,6 +231,23 @@ fn plan(spawn: &Spawn, root: &[RootEntry], seccomp: Vec<u8>, nice: bool) -> Plan
         nice,
         seccomp,
     }
+}
+
+/// A [`Plan::files`] entry: path and content.
+type PlanFile = (PathBuf, String);
+/// A [`Plan::links`] entry: the link's path and its target.
+type PlanLink = (PathBuf, PathBuf);
+
+/// INTERNET on the zygote route: the resolver chain of `conf` as it is at this spawn ([`resolver_view`]), its links and its final files as the plan's own files, read now.
+/// Not binds: a bind's source is a path of the zygote's view, which holds the chain as it was at the zygote's start, so a chain that moved since (another network) would be missing.
+/// A copy at the start is what a bwrap app's file bind gives too when the host replaces the file by rename (systemd-resolved, NetworkManager).
+fn resolver_files(conf: &Path) -> io::Result<(Vec<PlanFile>, Vec<PlanLink>)> {
+    let (mounts, links) = resolver_view(conf)?;
+    let files = mounts
+        .into_iter()
+        .map(|m| Ok((m.at, fs::read_to_string(&m.host)?)))
+        .collect::<io::Result<_>>()?;
+    Ok((files, links.into_iter().map(|l| (l.at, l.target)).collect()))
 }
 
 /// The zygote's sandbox (prefork plan S3 "zygote's own sandbox"), as bwrap's arguments: every capability in a user namespace whose maps the broker writes ([`id_maps`], `block_fd`), its own pid namespace, the view its children's binds come from, the host's network (a child without INTERNET leaves it).
@@ -361,9 +380,6 @@ impl Broker {
             stdout: z.stdout,
             stderr: z.stderr,
         };
-        // a child with INTERNET binds the resolver configuration from this view (complete_with); where the host's chain moves later (another network), a child's bind of the new target fails
-        let (resolver, _) = resolver_view(Path::new(RESOLV_CONF))?;
-        spawn.mounts.extend(resolver);
         let view = ChildView::new(&spawn.program, &spawn.env)?;
         complete_with(&mut spawn, &view.mounts)?;
         let (info_r, info_w) = io::pipe()?;
@@ -478,6 +494,11 @@ impl Broker {
             }
             None => None,
         };
+        if inet {
+            let (files, links) = resolver_files(Path::new(RESOLV_CONF))?;
+            plan.files.extend(files);
+            plan.links.extend(links);
+        }
         let mut env = Vec::new();
         for (k, v) in host_env().into_iter().chain(spawn.env) {
             let text = |s: OsString| {
@@ -634,6 +655,30 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(got, [true, true, false], "early, own, late");
         assert!(spawn.env.contains(&env[0]));
+    }
+
+    /// The host's chain moves between two spawns (another link target, as a network change makes it): each spawn gets the file the chain names then, with its content.
+    #[test]
+    fn a_moved_resolver_chain_reaches_the_next_spawn() {
+        let dir = std::env::temp_dir().join(format!("atl-broker-resolv-{}", std::process::id()));
+        let (one, two) = (dir.join("one"), dir.join("two"));
+        fs::create_dir_all(&one).unwrap();
+        fs::create_dir_all(&two).unwrap();
+        fs::write(one.join("r"), "nameserver 1\n").unwrap();
+        fs::write(two.join("r"), "nameserver 2\n").unwrap();
+        let conf = dir.join("conf");
+        std::os::unix::fs::symlink(one.join("r"), &conf).unwrap();
+        let first = resolver_files(&conf);
+        fs::remove_file(&conf).unwrap();
+        std::os::unix::fs::symlink(two.join("r"), &conf).unwrap();
+        let second = resolver_files(&conf);
+        fs::remove_dir_all(&dir).unwrap();
+        let (files, links) = first.unwrap();
+        assert_eq!(files, [(one.join("r"), "nameserver 1\n".to_owned())]);
+        assert_eq!(links, [(conf.clone(), one.join("r"))]);
+        let (files, links) = second.unwrap();
+        assert_eq!(files, [(two.join("r"), "nameserver 2\n".to_owned())]);
+        assert_eq!(links, [(conf, two.join("r"))]);
     }
 
     #[test]

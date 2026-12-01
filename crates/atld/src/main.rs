@@ -1658,8 +1658,6 @@ struct Host {
     zygote: Zygote,
     /// Its bwrap's pidfd: readable once the zygote is gone, which ends the run (every app process was its child).
     zygote_ended: std::os::fd::OwnedFd,
-    /// The zygote's live children, by their pid in its namespace (the pid its exit message carries).
-    apps: Mutex<BTreeMap<i32, AppRecord>>,
     /// test only: each app's launcher gets `--no-audio-service` (the audio gate's break)
     no_audio_service: bool,
     /// test only: each app's launcher gets `--break-cblk` (the audio gate's second break)
@@ -1668,8 +1666,8 @@ struct Host {
     no_media_player_service: bool,
     /// test only: each app's launcher gets `--break-mix` (the audio gate's third break)
     break_mix: bool,
-    /// the processes the services started and may kill, by host pid (binderd tags them with it)
-    processes: Processes,
+    /// the live app processes: the zygote's children the services started and may kill, by host pid (binderd tags them with it)
+    processes: Processes<AppRecord>,
     /// each reaped process's exit status, by host pid: a `LastAppEnded` of a live app ends the run only when its process exited 0
     exits: Mutex<BTreeMap<i32, ExitStatus>>,
     /// `--exit-with-last-app`, resolved
@@ -2057,13 +2055,12 @@ impl Host {
     /// Anything left in its cgroup leaf (a web process) is killed with it: nothing an app started outlives it.
     /// `pid`: in the zygote's namespace; `wait_status`: as waitpid gives it.
     fn app_ended(&self, pid: i32, wait_status: i32) {
-        let Some(app) = self.apps().remove(&pid) else {
+        let Some((host_pid, app)) = self.processes.ended(|a| a.process.pid == pid) else {
             log(format_args!(
                 "zygote child {pid} ended (status {wait_status:#x}): not an app process atld started"
             ));
             return;
         };
-        let host_pid = app.process.host_pid;
         let status = <ExitStatus as std::os::unix::process::ExitStatusExt>::from_raw(wait_status);
         log(format_args!("process {host_pid} ended: {status}"));
         if let Err(e) = app.process.group.kill() {
@@ -2073,11 +2070,6 @@ impl Host {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(host_pid, status);
-        self.processes.reaped(host_pid);
-    }
-
-    fn apps(&self) -> std::sync::MutexGuard<'_, BTreeMap<i32, AppRecord>> {
-        self.apps.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The services' start request: ProcessList.startProcessLocked's Process.start, as a fork of the zygote.
@@ -2152,19 +2144,17 @@ impl Host {
             stdout,
             stderr,
         };
-        // held across the fork: the exit message of a child that dies at once finds its record
-        let mut apps = self.apps();
-        let process = self.broker.spawn_app(&self.zygote, app)?;
-        let pid = process.host_pid;
-        self.processes.started(pid, &req.package);
-        apps.insert(
-            process.pid,
-            AppRecord {
-                process,
-                _held: held,
-            },
-        );
-        drop(apps);
+        // the registry is held across the fork: the exit message of a child that dies at once finds its record
+        let pid = self.processes.start(&req.package, || {
+            let process = self.broker.spawn_app(&self.zygote, app)?;
+            anyhow::Ok((
+                process.host_pid,
+                AppRecord {
+                    process,
+                    _held: held,
+                },
+            ))
+        })?;
         let _ = self.first_app_ms.set(wall_ms());
         log(format_args!(
             "started {} (package {}): uid {}, host pid {pid}",
@@ -2175,16 +2165,9 @@ impl Host {
 
     /// The services' kill request: only for a process they started.
     fn kill(&self, pid: i32) -> Result<()> {
-        ensure!(
-            self.processes.may_kill(pid),
-            "pid {pid} is not a process the services started"
-        );
-        self.apps()
-            .values()
-            .find(|a| a.process.host_pid == pid)
-            .with_context(|| format!("pid {pid}: no live app process"))?
-            .process
-            .kill()?;
+        self.processes
+            .controlled(pid, |a| a.process.kill())
+            .with_context(|| format!("pid {pid} is not a live process the services started"))??;
         log(format_args!("killed process {pid}"));
         // dying: the zygote reports it a moment later, and what is killed is not "left running" at the end of the run
         self.processes.killed(pid);
@@ -2193,23 +2176,17 @@ impl Host {
 
     /// The services' program-pid request: only for a process they started. Its pid as it sees itself (Process.myPid): its pid in the zygote's namespace.
     fn program_pid(&self, pid: i32) -> Result<i32> {
-        ensure!(
-            self.processes.may_kill(pid),
-            "pid {pid} is not a process the services started"
-        );
-        self.apps()
-            .values()
-            .find(|a| a.process.host_pid == pid)
-            .map(|a| a.process.pid)
-            .with_context(|| format!("pid {pid}: no live app process"))
+        self.processes
+            .controlled(pid, |a| a.process.pid)
+            .with_context(|| format!("pid {pid} is not a live process the services started"))
     }
 
     /// Kills every live app process (the run's end), as AOSP kills an app process: its cgroup leaf.
     fn kill_apps(&self) {
-        for app in self.apps().values() {
-            log(format_args!("left at the end: {}", app.process.host_pid));
+        self.processes.each(|pid, app| {
+            log(format_args!("left at the end: {pid}"));
             let _ = app.process.kill();
-        }
+        });
     }
 
     /// Whether the zygote is gone.
@@ -3318,7 +3295,6 @@ fn run(a: &Args) -> Result<ExitCode> {
         app_view: view,
         zygote,
         zygote_ended,
-        apps: Mutex::new(BTreeMap::new()),
         no_audio_service: a.no_audio_service,
         break_cblk: a.break_cblk,
         no_media_player_service: a.no_media_player_service,

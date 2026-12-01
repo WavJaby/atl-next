@@ -67,10 +67,20 @@ fn entry_failed(entry: &str, why: &str) {
     eprintln!("atl-native-bridge: {entry} failed: {why}");
 }
 
-/// The ELF machine of the process engine's libraries, read once.
+/// The ELF machine of the process engine's libraries, read once. None (said once, with the reason): `isSupported` takes no library, so glibc's error is the app's.
 fn engine_machine() -> Option<obj_elf::Machine> {
     static MACHINE: OnceLock<Option<obj_elf::Machine>> = OnceLock::new();
-    *MACHINE.get_or_init(|| engine::active().machine().ok())
+    *MACHINE.get_or_init(|| {
+        engine::active()
+            .machine()
+            .map_err(|e| {
+                entry_failed(
+                    "isSupported",
+                    &format!("no engine machine, no library is taken: {e}"),
+                )
+            })
+            .ok()
+    })
 }
 
 /// # Safety

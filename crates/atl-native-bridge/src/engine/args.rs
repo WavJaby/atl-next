@@ -8,11 +8,36 @@ use std::os::unix::ffi::OsStrExt;
 use super::Config;
 use super::image::Image;
 
-/// This process's auxv (`/proc/self/auxv`), AT_NULL dropped: the identity guest's kernel auxv.
+#[cfg(atl_nb_identity)]
+unsafe extern "C" {
+    /// glibc's (ld.so, GLIBC_2.1): the initial stack pointer the kernel gave `_start`, at `argc` (`_dl_sysdep_start`: `DL_STACK_END (start_argptr)`).
+    static __libc_stack_end: *const usize;
+}
+
+/// This process's auxv, AT_NULL dropped: the identity guest's kernel auxv, the vector the kernel put on the initial stack after argv and envp (`create_elf_tables`), in its order.
+/// Not `/proc/self/auxv`: a zygote child is not dumpable (atl-specialize confine, as an AOSP app after its setresuid), so its /proc/self files are root's and auxv (mode 0400) is refused.
+/// Not `getauxval`: glibc answers AT_HWCAP / AT_HWCAP2 from its own `dl_hwcap`, which x86 rewrites. The pointer arrays stay as the kernel wrote them: setenv replaces `environ`, not the stack's array.
 #[cfg(atl_nb_identity)]
 pub fn process_auxv() -> Result<Vec<(usize, usize)>, String> {
-    let raw = std::fs::read("/proc/self/auxv").map_err(|e| format!("/proc/self/auxv: {e}"))?;
-    Ok(read_auxv(&raw, std::mem::size_of::<usize>()))
+    // SAFETY: ld.so set it before any code of ours ran; the block it points at lives for the process
+    unsafe {
+        let mut p = __libc_stack_end;
+        if p.is_null() {
+            return Err("no initial stack (__libc_stack_end is null)".into());
+        }
+        // argc, argv[0..argc], NULL
+        p = p.add(*p + 2);
+        while *p != 0 {
+            p = p.add(1);
+        }
+        p = p.add(1);
+        let mut auxv = Vec::new();
+        while *p != libc::AT_NULL as usize {
+            auxv.push((*p, *p.add(1)));
+            p = p.add(2);
+        }
+        Ok(auxv)
+    }
 }
 
 /// AT_NULL-terminated auxv pairs of `word`-byte native-endian words (a 32-bit process's are 4 bytes each), AT_NULL and anything after dropped.
@@ -183,5 +208,14 @@ mod tests {
             .flat_map(|w| w.to_ne_bytes())
             .collect();
         assert_eq!(read_auxv(&raw, 4), vec![(6, 4096), (3, 0x40)]);
+    }
+
+    /// The stack's vector is the kernel's: in a dumpable process (this test's), the pairs /proc/self/auxv gives, in its order.
+    #[cfg(atl_nb_identity)]
+    #[test]
+    fn process_auxv_is_the_kernels() {
+        let raw = std::fs::read("/proc/self/auxv").expect("/proc/self/auxv");
+        let kernel = read_auxv(&raw, std::mem::size_of::<usize>());
+        assert_eq!(process_auxv().expect("auxv"), kernel);
     }
 }

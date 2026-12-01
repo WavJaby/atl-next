@@ -230,6 +230,7 @@ fn thread_name(name: &str) -> CString {
 
 /// Zygote.cpp `PreInitializeNativeBridge` at SpecializeCommon: libnativebridge's pre-initialization with the app's data dir, when ART loaded a bridge.
 /// The ISA goes as null: the plan's sandbox already holds the app's cpuinfo, as ART's `-Xnative-bridge-app-data-dir` start assumes (patches/aosp/art).
+/// Skipped as AOSP skips it (no bridge loaded: NativeBridgeAvailable false); said on stderr when that is a failed load (NativeBridgeError), not an unconfigured bridge.
 fn pre_initialize_native_bridge(env: Env, app_data_dir: Option<&str>) {
     // SAFETY: dlopen with RTLD_NOLOAD only finds the copy ART loaded; the symbols have native_bridge.h's C signatures
     unsafe {
@@ -238,18 +239,36 @@ fn pre_initialize_native_bridge(env: Env, app_data_dir: Option<&str>) {
             libc::RTLD_NOW | libc::RTLD_NOLOAD,
         );
         if lib.is_null() {
+            let e = libc::dlerror();
+            let why = if e.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(e).to_string_lossy().into_owned()
+            };
+            let _ = writeln!(
+                std::io::stderr(),
+                "zygote: no native bridge: libnativebridge.so is not loaded ({why})"
+            );
             return;
         }
         let available = libc::dlsym(lib, c"NativeBridgeAvailable".as_ptr());
+        let error = libc::dlsym(lib, c"NativeBridgeError".as_ptr());
         let pre = libc::dlsym(lib, c"PreInitializeNativeBridge".as_ptr());
-        if available.is_null() || pre.is_null() {
+        if available.is_null() || error.is_null() || pre.is_null() {
             failure(
                 env,
-                "libnativebridge lacks NativeBridgeAvailable / PreInitializeNativeBridge",
+                "libnativebridge lacks NativeBridgeAvailable / NativeBridgeError / PreInitializeNativeBridge",
             );
         }
         let available: extern "C" fn() -> bool = core::mem::transmute(available);
         if !available() {
+            let error: extern "C" fn() -> bool = core::mem::transmute(error);
+            if error() {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "zygote: no native bridge: the zygote's load of it failed (NativeBridgeError)"
+                );
+            }
             return;
         }
         let pre: extern "C" fn(*const c_char, *const c_char) -> bool = core::mem::transmute(pre);
