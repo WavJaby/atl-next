@@ -288,7 +288,14 @@ impl HostArt {
         let mut cmd = Command::new(exe);
         cmd.args(own)
             .arg(format!("-Xbootclasspath:{boot}"))
-            .arg(format!("-Xbootclasspath-locations:{boot}"))
+            .arg(format!(
+                "-Xbootclasspath-locations:{}",
+                self.boot
+                    .iter()
+                    .map(|j| boot_location(j))
+                    .collect::<Vec<_>>()
+                    .join(":")
+            ))
             .arg("-Xnoimage-dex2oat")
             // -Xbootclasspath turns off ART's default image location: name boot_image's (as atld boot_image_option)
             .args(
@@ -620,6 +627,12 @@ const DEX2OAT: &str = "device/dex2oat/dex2oat64";
 const BOOT_IMAGE: &str = "boot-image";
 const BOOT_IMAGE_STAMP: &str = "inputs.txt";
 
+/// A boot jar's location as the device and atld name it, `/system/framework/<file name>` (atld mounts each boot jar there): the image's dex locations, which ART matches against -Xbootclasspath-locations.
+fn boot_location(jar: &Path) -> String {
+    let name = jar.file_name().unwrap_or_default().to_string_lossy();
+    format!("{}/{name}", atl_android_paths::SYSTEM_FRAMEWORK)
+}
+
 /// Generates the boot image of `boot` for `isa` (cached under `<out>/boot-image/<isa>`) and links it as `<art>/framework/<isa>`: ART's prebuilt primary boot image dir (file_utils.cc GetDefaultBootImageLocationSafe -> `<ANDROID_ROOT>/framework/boot.art`, ISA dir per image_space.cc FindImageFilenameImpl).
 /// The APEX-data path ART checks first (`/data/misc/apexdata/com.android.art/dalvik-cache`) is odrefresh's on-device output, not a build-time image's.
 /// Flags = Soong dexpreopt_bootjars.go buildBootImageVariant; Xms/Xmx = default_art_config.mk dalvik.vm.image-dex2oat-Xms/Xmx 64m.
@@ -633,8 +646,37 @@ fn boot_image(out: &Path, isa: &str, art: &Path, lib: &Path, boot: &[PathBuf]) -
         out.display()
     );
     let dir = out.join(BOOT_IMAGE).join(isa);
-    // staleness key: path, size, mtime of dex2oat and every jar, in order
-    let mut stamp = String::new();
+    // ANDROID_ROOT / --android-root: an empty dir, as Soong's out/empty (the image reads nothing from it)
+    let (data, empty) = (dir.join("data"), dir.join("empty"));
+    let mut cmd = Command::new(&dex2oat);
+    cmd.env("LD_LIBRARY_PATH", lib)
+        .env("ANDROID_ROOT", &empty)
+        .env("ANDROID_DATA", &data)
+        .env("ANDROID_LOG_TAGS", "*:e")
+        .args(["--runtime-arg", "-Xms64m", "--runtime-arg", "-Xmx64m"])
+        .arg("--base=0x70000000");
+    for j in boot {
+        cmd.arg(format!("--dex-file={}", j.display()))
+            .arg(format!("--dex-location={}", boot_location(j)));
+    }
+    cmd.arg("--generate-build-id")
+        .arg("--image-format=lz4hc")
+        .arg(format!("--oat-file={}", dir.join("boot.oat").display()))
+        .arg(format!(
+            "--oat-location={}/{isa}/boot.oat",
+            atl_android_paths::SYSTEM_FRAMEWORK
+        ))
+        .arg(format!("--image={}", dir.join("boot.art").display()))
+        .arg(format!("--instruction-set={isa}"))
+        .arg(format!("--android-root={}", empty.display()))
+        .args([
+            "--no-inline-from=core-oj.jar",
+            "--force-determinism",
+            "--abort-on-hard-verifier-error",
+            "--compiler-filter=verify",
+        ]);
+    // staleness key: the arguments, then path, size, mtime of dex2oat and every jar
+    let mut stamp = format!("{:?}\n", cmd.get_args().collect::<Vec<_>>());
     for f in std::iter::once(&dex2oat).chain(boot) {
         let m = std::fs::metadata(f).with_context(|| format!("stat {}", f.display()))?;
         let mtime = m.modified()?.duration_since(std::time::UNIX_EPOCH)?;
@@ -650,32 +692,8 @@ fn boot_image(out: &Path, isa: &str, art: &Path, lib: &Path, boot: &[PathBuf]) -
         if dir.exists() {
             std::fs::remove_dir_all(&dir)?;
         }
-        let data = dir.join("data");
         std::fs::create_dir_all(&data)?;
-        let mut cmd = Command::new(&dex2oat);
-        cmd.env("LD_LIBRARY_PATH", lib)
-            .env("ANDROID_ROOT", art)
-            .env("ANDROID_DATA", &data)
-            .env("ANDROID_LOG_TAGS", "*:e")
-            .args(["--runtime-arg", "-Xms64m", "--runtime-arg", "-Xmx64m"])
-            .arg("--base=0x70000000");
-        for j in boot {
-            cmd.arg(format!("--dex-file={}", j.display()))
-                .arg(format!("--dex-location={}", j.display()));
-        }
-        cmd.arg("--generate-build-id")
-            .arg("--image-format=lz4hc")
-            .arg(format!("--oat-file={}", dir.join("boot.oat").display()))
-            .arg(format!("--oat-location=/system/framework/{isa}/boot.oat"))
-            .arg(format!("--image={}", dir.join("boot.art").display()))
-            .arg(format!("--instruction-set={isa}"))
-            .arg(format!("--android-root={}", art.display()))
-            .args([
-                "--no-inline-from=core-oj.jar",
-                "--force-determinism",
-                "--abort-on-hard-verifier-error",
-                "--compiler-filter=verify",
-            ]);
+        std::fs::create_dir_all(&empty)?;
         exec(&mut cmd, "dex2oat (boot image)")?;
         std::fs::remove_dir_all(&data)?;
         std::fs::write(&stamp_file, &stamp)?;
