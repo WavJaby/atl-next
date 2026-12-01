@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! `xtask test zygote` (prefork plan P1): AOSP's ZygoteInit under atl-app-launcher `--zygote` on the converter's ART forks app children through ATL's Zygote natives (atl-android-runtime zygote.rs);
 //! each child specializes with atl-specialize from the plan this gate sends on the plan channel, runs AOSP's child path (ZygoteConnection.handleChildProc -> ZygoteInit.zygoteInit) and reaches the fixture's main.
-//! The zygote runs as atld will start it (plan S3 zygote profile): bwrap's own user namespace as uid 0 with every capability, its own pid namespace, the host root read-only, its work dir writable;
+//! The zygote runs as atld will start it (plan S3 zygote profile): bwrap's own user namespace with the caller's uid mapped to SYSTEM_UID (so the caller is a system_server peer) and every capability, its own pid namespace, the host root read-only, its work dir writable;
 //! its sockets come as init passes them (`ANDROID_SOCKET_zygote`, `_usap_pool_primary`, `_atl_zygote_plan`), the requests in ZygoteProcess's wire form.
 //!
 //! Checks, two children of two app uids:
@@ -30,6 +30,8 @@ const FIXTURE: &str = "xtask-harness/testdata/zygote/java";
 const CLASS: &str = "ZygoteHello";
 /// Process.java FIRST_APPLICATION_UID: the children are apps 1 and 2.
 const FIRST_APPLICATION_UID: u32 = 10000;
+/// Process.java SYSTEM_UID: the only peer ZygoteConnection serves.
+const SYSTEM_UID: u32 = 1000;
 /// The child's bottom frame: ZygoteInit.main runs the child's caller (ZygoteInit.java main).
 const BOTTOM: &str = "com.android.internal.os.ZygoteInit.main";
 /// How long the zygote may take from start to the first reply: VM boot + ZygoteInit's preload, interpreted (no boot image yet, plan P2); well above the measured run, so a hang ends the gate, not a slow host.
@@ -212,6 +214,31 @@ fn request(t: &Target<'_>, uid: u32, tag: &str, limit: Duration) -> Result<i32> 
     Ok(i32::from_be_bytes([reply[0], reply[1], reply[2], reply[3]]))
 }
 
+/// Maps the caller's uid and gid to SYSTEM_UID in the user namespace of the sandbox bwrap reports on `info` (`child-pid`); setgroups denied, as an unprivileged single-id gid map requires.
+fn id_maps(mut info: std::io::PipeReader) -> Result<()> {
+    let mut text = Vec::new();
+    let mut buf = [0u8; 512];
+    let pid = loop {
+        let n = info.read(&mut buf)?;
+        anyhow::ensure!(n > 0, "bwrap closed --info-fd before reporting its child");
+        text.extend_from_slice(&buf[..n]);
+        if let Some(pid) = atl_broker::child_pid(&text) {
+            break pid;
+        }
+    };
+    let proc = PathBuf::from(format!("/proc/{pid}"));
+    std::fs::write(
+        proc.join("uid_map"),
+        format!("{SYSTEM_UID} {} 1", rustix::process::getuid().as_raw()),
+    )?;
+    std::fs::write(proc.join("setgroups"), "deny")?;
+    std::fs::write(
+        proc.join("gid_map"),
+        format!("{SYSTEM_UID} {} 1", rustix::process::getgid().as_raw()),
+    )?;
+    Ok(())
+}
+
 /// The zygote started as the module doc says; its stdout and stderr in `<work>/<name>.{out,err}`.
 struct Zygote {
     child: Child,
@@ -268,8 +295,14 @@ fn start(
             inherit(&zygote_plans)?.to_string(),
         );
     let mut a = atl_bwrap::Args::new();
+    // ZygoteConnection.<init> (ZygoteConnection.java:95) serves only a Process.SYSTEM_UID peer: system_server, whose role atld (here the gate) has.
+    // An unprivileged user namespace maps one host uid, so the zygote and its peer share it; mapped to SYSTEM_UID, SO_PEERCRED reads the peer as system_server (the check stays as AOSP's).
+    // The map is written here (id_maps), not by bwrap's `--uid`: that nests a second user namespace below the one owning the pid namespace, and the zygote's own /proc mount then fails (EPERM).
+    let (info_r, info_w) = std::io::pipe()?;
+    let (block_r, mut block_w) = std::io::pipe()?;
     a.unshare_user()
-        .ids(0)
+        .userns_block_fd(inherit(&block_r)?)
+        .info_fd(inherit(&info_w)?)
         .cap_add("ALL")
         .unshare_pid()
         .die_with_parent()
@@ -296,9 +329,14 @@ fn start(
     if verbose {
         println!("---- {cmd:?}");
     }
-    let child = cmd.spawn().context("starting the zygote")?;
+    let mut child = cmd.spawn().context("starting the zygote")?;
     // only the zygote holds its ends now: a zygote that died refuses the connection instead of leaving a request unanswered
-    drop((listener, usap_listener, zygote_plans));
+    drop((listener, usap_listener, zygote_plans, info_w, block_r));
+    if let Err(e) = id_maps(info_r).and_then(|()| Ok(block_w.write_all(b"1")?)) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e.context("the zygote's id maps"));
+    }
     Ok(Zygote {
         child,
         out,

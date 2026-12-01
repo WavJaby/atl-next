@@ -3,9 +3,10 @@
 //! AOSP's specialization is SELinux, storage mounts, setresuid and its own seccomp in the device's one namespace set; ATL's child builds its sandbox in-process with atl-specialize from a plan atld sends.
 //! AOSP's Java (ZygoteInit.main, ZygoteServer, ZygoteConnection, ZygoteArguments) runs as-is above these.
 //!
-//! The plan channel (prefork plan S3 "request channel"): a `SOCK_SEQPACKET` control socket found as init passes sockets (`ANDROID_SOCKET_<atl_specialize::PLAN_SOCKET>`); `nativeForkAndSpecialize` reads one plan per request,
-//! in order, before the fork, and refuses one whose uid or nice name is not the request's.
-//! What only system_server, child zygotes or the USAP pool use (pool off: ZygoteConfig `USAP_POOL_ENABLED_DEFAULT`; atld is ATL's system_server and never a SYSTEM_UID peer) ends the zygote as AOSP's `ZygoteFailure` does, naming why.
+//! The plan channel (prefork plan S3 "request channel"): a `SOCK_SEQPACKET` control socket found as init passes sockets (`ANDROID_SOCKET_<atl_specialize::PLAN_SOCKET>`); each fork reads one plan, in order, before the fork,
+//! and refuses one whose uid or nice name is not the request's. atld is ATL's system_server, a SYSTEM_UID peer: its requests take AOSP's `nativeForkRepeatedly` -> `childMain` -> `nativeSpecializeAppProcess` path,
+//! the plan carried across the fork in [`FORKED_PLAN`]; `nativeForkAndSpecialize` serves the rest.
+//! What only system_server's own fork, child zygotes or the USAP pool use (pool off: ZygoteConfig `USAP_POOL_ENABLED_DEFAULT`) ends the zygote as AOSP's `ZygoteFailure` does, naming why.
 //! Boundary module (JNI, fork, signals): the `unsafe` of this crate.
 #![allow(unsafe_code)]
 
@@ -13,6 +14,7 @@ use core::ffi::{CStr, c_char, c_int, c_void};
 use std::ffi::CString;
 use std::io::Write as _;
 use std::os::fd::{BorrowedFd, RawFd};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
 
 #[allow(
@@ -42,6 +44,8 @@ macro_rules! jni_call {
 /// Zygote.java's class (global reference) and `callPostForkChildHooks`, cached at registration as AOSP's `gZygoteClass` / `gCallPostForkChildHooks`.
 static ZYGOTE_CLASS: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static POST_FORK_CHILD: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+/// AOSP `gZygoteSocketFD`: the listening socket, closed in every child forkRepeatedly makes.
+static ZYGOTE_SOCKET: AtomicI32 = AtomicI32::new(-1);
 /// AOSP `gUsapPoolSocketFD`: closed in every child.
 static USAP_POOL_SOCKET: AtomicI32 = AtomicI32::new(-1);
 /// The plan channel's zygote end (module doc).
@@ -237,18 +241,29 @@ fn pre_initialize_native_bridge(env: Env, app_data_dir: Option<&str>) {
     }
 }
 
-/// The plan for this request from the plan channel, checked against the request's uid and nice name.
-fn next_plan(env: Env, uid: i32, nice_name: Option<&str>) -> atl_specialize::Plan {
+/// The next plan from the plan channel.
+fn recv_plan(env: Env) -> atl_specialize::Request {
     let fd = PLAN_SOCKET.load(Ordering::Relaxed);
     if fd < 0 {
         failure(env, "no plan channel (nativeInitNativeState found none)");
     }
     // SAFETY: the channel's descriptor stays open for the zygote's life
     let socket = unsafe { BorrowedFd::borrow_raw(fd) };
-    let request = match atl_specialize::recv(socket) {
+    match atl_specialize::recv(socket) {
         Ok(r) => r,
         Err(e) => failure(env, &format!("plan channel: {e}")),
-    };
+    }
+}
+
+/// The next plan, checked against the request's uid and nice name.
+fn next_plan(env: Env, uid: i32, nice_name: Option<&str>) -> atl_specialize::Plan {
+    let request = recv_plan(env);
+    check_plan(env, &request, uid, nice_name);
+    request.plan
+}
+
+/// Ends the zygote when `request` is not for the request with `uid` and `nice_name`.
+fn check_plan(env: Env, request: &atl_specialize::Request, uid: i32, nice_name: Option<&str>) {
     if u32::try_from(uid).ok() != Some(request.plan.uid)
         || nice_name != Some(request.nice_name.as_str())
     {
@@ -262,10 +277,79 @@ fn next_plan(env: Env, uid: i32, nice_name: Option<&str>) -> atl_specialize::Pla
             ),
         );
     }
-    request.plan
 }
 
-/// Zygote.cpp `nativeForkAndSpecialize` = `ForkCommon` + `SpecializeCommon`, specialization by atl-specialize.
+/// The plan of the fork in progress, read by the parent before the fork; the child's copy is what `nativeSpecializeAppProcess` specializes with (AOSP's child path for a SYSTEM_UID peer: forkSimpleApps -> childMain -> specializeAppProcess).
+static FORKED_PLAN: Mutex<Option<atl_specialize::Request>> = Mutex::new(None);
+
+/// Zygote.cpp `ForkCommon` (non-system_server): the fork with SIGCHLD blocked around it; the child's copies of `close` become /dev/null. Returns fork's result.
+/// Every child also loses the plan channel (ATL's: only the zygote reads plans).
+fn fork_common(env: Env, close: &[i32]) -> i32 {
+    set_priority(PROCESS_PRIORITY_MAX);
+    set_signal_handlers();
+    mask(libc::SIG_BLOCK, libc::SIGCHLD);
+    // SAFETY: the zygote is single-threaded here (ZygoteHooks.preFork stopped the daemons; ART checks it); the child runs only native code of this module until Java resumes
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        set_priority(PROCESS_PRIORITY_MAX);
+        let mut all = close.to_vec();
+        all.push(PLAN_SOCKET.load(Ordering::Relaxed));
+        detach(env, &all);
+    } else if pid < 0 {
+        let _ = writeln!(
+            std::io::stderr(),
+            "zygote: Failed to fork child process: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    mask(libc::SIG_UNBLOCK, libc::SIGCHLD);
+    if pid != 0 {
+        set_priority(PROCESS_PRIORITY_DEFAULT);
+    }
+    pid
+}
+
+/// Zygote.cpp `SpecializeCommon`, the specialization by atl-specialize: sandbox, native bridge, thread name, post-fork hooks.
+fn specialize_common(
+    env: Env,
+    plan: &atl_specialize::Plan,
+    nice: Option<&str>,
+    data_dir: Option<&str>,
+    runtime_flags: i32,
+    is_child_zygote: u8,
+    instruction_set: JObject,
+) {
+    if let Err(e) = atl_specialize::specialize(plan) {
+        failure(env, &e.to_string());
+    }
+    pre_initialize_native_bridge(env, data_dir);
+    if let Some(n) = nice {
+        let name = thread_name(n);
+        // SAFETY: the current thread and a NUL-terminated name of at most 15 bytes
+        unsafe { libc::pthread_setname_np(libc::pthread_self(), name.as_ptr()) };
+    }
+    unset_chld_handler();
+    // SAFETY: the class and method cached at registration; arguments as callPostForkChildHooks(IZZLjava/lang/String;)V
+    unsafe {
+        jni_call!(
+            env,
+            CallStaticVoidMethod,
+            ZYGOTE_CLASS.load(Ordering::Relaxed),
+            POST_FORK_CHILD.load(Ordering::Relaxed).cast(),
+            runtime_flags,
+            0 as c_int,
+            c_int::from(is_child_zygote),
+            instruction_set
+        );
+    }
+    set_priority(PROCESS_PRIORITY_DEFAULT);
+    // SAFETY: this thread's env
+    if unsafe { jni_call!(env, ExceptionCheck) } != 0 {
+        failure(env, "Error calling post fork hooks.");
+    }
+}
+
+/// Zygote.cpp `nativeForkAndSpecialize` = `ForkCommon` + `SpecializeCommon`: ZygoteConnection's path for a request forkSimpleApps does not take.
 #[allow(clippy::too_many_arguments)]
 extern "C" fn native_fork_and_specialize(
     env: Env,
@@ -303,67 +387,29 @@ extern "C" fn native_fork_and_specialize(
     let nice = string(env, nice_name);
     let data_dir = string(env, app_data_dir);
     let plan = next_plan(env, uid, nice.as_deref());
-
-    // ForkCommon
-    set_priority(PROCESS_PRIORITY_MAX);
-    set_signal_handlers();
-    mask(libc::SIG_BLOCK, libc::SIGCHLD);
-    // SAFETY: the zygote is single-threaded here (ZygoteHooks.preFork stopped the daemons; ART checks it); the child runs only this function's code until Java resumes
-    let pid = unsafe { libc::fork() };
-    if pid == 0 {
-        set_priority(PROCESS_PRIORITY_MAX);
-        detach(env, &close);
-    } else if pid < 0 {
-        let _ = writeln!(
-            std::io::stderr(),
-            "zygote: Failed to fork child process: {}",
-            std::io::Error::last_os_error()
-        );
-    }
-    mask(libc::SIG_UNBLOCK, libc::SIGCHLD);
+    let pid = fork_common(env, &close);
     if pid != 0 {
-        set_priority(PROCESS_PRIORITY_DEFAULT);
         return pid;
     }
-
-    // SpecializeCommon
-    if let Err(e) = atl_specialize::specialize(&plan) {
-        failure(env, &e.to_string());
-    }
-    pre_initialize_native_bridge(env, data_dir.as_deref());
-    if let Some(n) = &nice {
-        let name = thread_name(n);
-        // SAFETY: the current thread and a NUL-terminated name of at most 15 bytes
-        unsafe { libc::pthread_setname_np(libc::pthread_self(), name.as_ptr()) };
-    }
-    unset_chld_handler();
-    // SAFETY: the class and method cached at registration; arguments as callPostForkChildHooks(IZZLjava/lang/String;)V
-    unsafe {
-        jni_call!(
-            env,
-            CallStaticVoidMethod,
-            ZYGOTE_CLASS.load(Ordering::Relaxed),
-            POST_FORK_CHILD.load(Ordering::Relaxed).cast(),
-            runtime_flags,
-            0 as c_int,
-            c_int::from(is_child_zygote),
-            instruction_set
-        );
-    }
-    set_priority(PROCESS_PRIORITY_DEFAULT);
-    // SAFETY: this thread's env
-    if unsafe { jni_call!(env, ExceptionCheck) } != 0 {
-        failure(env, "Error calling post fork hooks.");
-    }
+    specialize_common(
+        env,
+        &plan,
+        nice.as_deref(),
+        data_dir.as_deref(),
+        runtime_flags,
+        is_child_zygote,
+        instruction_set,
+    );
     0
 }
 
 extern "C" fn native_init_native_state(env: Env, _class: JObject, is_primary: u8) {
-    let usap = if is_primary != 0 {
-        "usap_pool_primary"
+    let (zygote, usap) = if is_primary != 0 {
+        ("zygote", "usap_pool_primary")
     } else {
-        "usap_pool_secondary"
+        ("zygote_secondary", "usap_pool_secondary")
     };
+    ZYGOTE_SOCKET.store(control_socket(zygote).unwrap_or(-1), Ordering::Relaxed);
     USAP_POOL_SOCKET.store(control_socket(usap).unwrap_or(-1), Ordering::Relaxed);
     match control_socket(atl_specialize::PLAN_SOCKET) {
         Some(fd) => PLAN_SOCKET.store(fd, Ordering::Relaxed),
@@ -433,32 +479,53 @@ extern "C" fn native_remove_usap_table_entry(_: i32) -> u8 {
     0
 }
 
+/// Zygote.cpp `nativeSpecializeAppProcess` = `SpecializeCommon`, in a child `nativeForkRepeatedly` made (Zygote.childMain): specializes with the plan read for this fork, checked again against the parsed request.
 #[allow(clippy::too_many_arguments)]
 extern "C" fn native_specialize_app_process(
     env: Env,
-    _: JObject,
-    _: i32,
-    _: i32,
-    _: JObject,
-    _: i32,
-    _: JObject,
-    _: i32,
-    _: JObject,
-    _: JObject,
-    _: u8,
-    _: JObject,
-    _: JObject,
-    _: u8,
-    _: JObject,
-    _: JObject,
-    _: u8,
-    _: u8,
-    _: u8,
+    _class: JObject,
+    uid: i32,
+    _gid: i32,
+    _gids: JObject,
+    runtime_flags: i32,
+    _rlimits: JObject,
+    _mount_external: i32,
+    _se_info: JObject,
+    nice_name: JObject,
+    is_child_zygote: u8,
+    instruction_set: JObject,
+    app_data_dir: JObject,
+    _is_top_app: u8,
+    _pkg_data_info_list: JObject,
+    _allowlisted_data_info_list: JObject,
+    _mount_data_dirs: u8,
+    _mount_storage_dirs: u8,
+    _mount_sysprop_overrides: u8,
 ) {
-    failure(
+    if is_child_zygote != 0 {
+        failure(
+            env,
+            "child zygotes (app / webview zygote) are not part of ATL",
+        );
+    }
+    let Some(plan) = FORKED_PLAN.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        failure(
+            env,
+            "specialization without a forked plan: the USAP pool and child zygotes are not in ATL",
+        );
+    };
+    let nice = string(env, nice_name);
+    check_plan(env, &plan, uid, nice.as_deref());
+    let data_dir = string(env, app_data_dir);
+    specialize_common(
         env,
-        "specialization without fork is the USAP pool's and child zygotes'; neither is in ATL",
-    )
+        &plan.plan,
+        nice.as_deref(),
+        data_dir.as_deref(),
+        runtime_flags,
+        is_child_zygote,
+        instruction_set,
+    );
 }
 
 extern "C" fn native_get_usap_pipe_fds(env: Env, _: JObject) -> JObject {
@@ -514,8 +581,100 @@ extern "C" fn native_allow_files_opened_by_preload(_: Env, _: JObject) {}
 
 /// ZygoteCommandBuffer.cpp `MAX_COMMAND_BYTES`.
 const MAX_COMMAND_BYTES: usize = 32768;
+/// ZygoteCommandBuffer.cpp `NICE_NAME_BYTES`: the recorded nice name keeps at most 127 bytes.
+const NICE_NAME_BYTES: usize = 128;
 /// ZygoteCommandBuffer.cpp `buffersAllocd`: one live buffer per process.
 static BUFFER_LIVE: AtomicBool = AtomicBool::new(false);
+/// The arguments isSimpleForkCommand reads values of.
+const SETUID: &[u8] = b"--setuid=";
+const SETGID: &[u8] = b"--setgid=";
+const NICE_NAME: &[u8] = b"--nice-name=";
+
+/// ZygoteCommandBuffer.cpp `digitsVal`: decimal digits only, no sign, within i32; -1 otherwise.
+fn digits_val(s: &[u8]) -> i32 {
+    let mut r: i32 = 0;
+    for &b in s {
+        if !b.is_ascii_digit() {
+            return -1;
+        }
+        r = match r
+            .checked_mul(10)
+            .and_then(|r| r.checked_add(i32::from(b - b'0')))
+        {
+            Some(r) => r,
+            None => return -1,
+        };
+    }
+    r
+}
+
+/// ZygoteCommandBuffer.cpp `haveWrapProperty`: a `wrap.<nice name>` system property exists (the app wants a wrapper process, which only the Java path starts).
+/// The property API is bionic's, which atl-bionic provides in this process; without it the zygote cannot answer, so it ends.
+fn have_wrap_property(env: Env, nice: &str) -> bool {
+    let Ok(name) = CString::new(format!("wrap.{nice}")) else {
+        return false;
+    };
+    // SAFETY: dlsym on the global scope; the symbol has bionic's `const prop_info* __system_property_find(const char*)` signature
+    unsafe {
+        let f = libc::dlsym(libc::RTLD_DEFAULT, c"__system_property_find".as_ptr());
+        if f.is_null() {
+            failure(env, "__system_property_find not loaded (atl-bionic)");
+        }
+        let f: extern "C" fn(*const c_char) -> *const c_void = core::mem::transmute(f);
+        !f(name.as_ptr()).is_null()
+    }
+}
+
+/// SO_PEERCRED's uid of `fd` (ZygoteCommandBuffer.cpp `getSocketPeerUid`).
+fn peer_uid(env: Env, fd: RawFd) -> u32 {
+    let mut cred: libc::ucred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = core::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: getsockopt writes at most `len` bytes into `cred`
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast(),
+            &mut len,
+        )
+    };
+    if rc == -1 || len as usize != core::mem::size_of::<libc::ucred>() {
+        failure(
+            env,
+            &format!(
+                "Failed to get socket credentials, {}",
+                std::io::Error::last_os_error()
+            ),
+        );
+    }
+    cred.uid
+}
+
+/// `getsockopt` / `setsockopt` of a `timeval` option (the session socket's timeouts).
+fn timeout(fd: RawFd, opt: c_int, set: Option<libc::timeval>) -> std::io::Result<libc::timeval> {
+    let mut tv = set.unwrap_or(libc::timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    });
+    let mut len = core::mem::size_of::<libc::timeval>() as libc::socklen_t;
+    // SAFETY: the option value is a timeval of `len` bytes
+    let rc = unsafe {
+        if set.is_some() {
+            libc::setsockopt(fd, libc::SOL_SOCKET, opt, (&raw const tv).cast(), len)
+        } else {
+            libc::getsockopt(fd, libc::SOL_SOCKET, opt, (&raw mut tv).cast(), &mut len)
+        }
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(tv)
+}
 
 /// ZygoteCommandBuffer.cpp `NativeCommandBuffer`: the command's lines as read from the session socket.
 struct CommandBuffer {
@@ -524,6 +683,8 @@ struct CommandBuffer {
     end: usize,
     next: usize,
     lines_left: i64,
+    /// `mNiceName`: the last simple fork command's nice name.
+    nice_name: String,
 }
 
 impl CommandBuffer {
@@ -616,6 +777,90 @@ impl CommandBuffer {
         n as i32
     }
 
+    /// `reset`: the next read starts again at the command's count line.
+    fn reset(&mut self) {
+        self.next = 0;
+    }
+
+    /// `readAllLines`: the rest of the current command buffered, nothing past it read.
+    fn read_all_lines(&mut self, env: Env) {
+        while self.lines_left > 0 {
+            self.read_line(env);
+        }
+    }
+
+    /// `clear`: empty, for the next command.
+    fn clear(&mut self) {
+        self.reset();
+        self.nice_name.clear();
+        self.end = 0;
+    }
+
+    /// The buffered command's arguments (count line skipped), as far as buffered.
+    fn args(&self) -> impl Iterator<Item = &[u8]> {
+        let mut lines = self.buf[..self.end].split(|&b| b == b'\n');
+        let count = lines
+            .next()
+            .and_then(|l| std::str::from_utf8(l).ok())
+            .and_then(|l| l.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        lines.take(count)
+    }
+
+    /// The buffered command's `--setuid=` and `--nice-name=` values: what its plan is checked against.
+    fn ids(&self) -> (i32, Option<String>) {
+        let mut uid = -1;
+        let mut nice = None;
+        for a in self.args() {
+            if let Some(v) = a.strip_prefix(SETUID) {
+                uid = digits_val(v);
+            } else if let Some(v) = a.strip_prefix(NICE_NAME) {
+                nice = Some(String::from_utf8_lossy(v).into_owned());
+            }
+        }
+        (uid, nice)
+    }
+
+    /// `isSimpleForkCommand` (ZygoteCommandBuffer.cpp): from after the count line, whether the command is an app fork forkRepeatedly may serve:
+    /// `--runtime-args`, `--setuid` >= `min_uid` and `--setgid` present; no `--invoke-with`, `--start-child-zygote`, `--capabilities`, nor a `wrap.<nice name>` property. Records the nice name.
+    fn is_simple_fork_command(&mut self, env: Env, min_uid: i32) -> bool {
+        if self.lines_left <= 0 || self.lines_left >= (MAX_COMMAND_BYTES / 2) as i64 {
+            return false;
+        }
+        let (mut setuid, mut setgid, mut runtime_args) = (false, false, false);
+        while self.lines_left > 0 {
+            let Some((s, e)) = self.read_line(env) else {
+                return false;
+            };
+            let arg = &self.buf[s..e];
+            if arg == b"--runtime-args" {
+                runtime_args = true;
+            } else if let Some(v) = arg.strip_prefix(NICE_NAME) {
+                let v = &v[..v.len().min(NICE_NAME_BYTES - 1)];
+                self.nice_name = String::from_utf8_lossy(v).into_owned();
+                if have_wrap_property(env, &self.nice_name) {
+                    return false;
+                }
+            } else if arg == b"--invoke-with"
+                || arg == b"--start-child-zygote"
+                || arg.starts_with(b"--capabilities")
+            {
+                return false;
+            } else if let Some(v) = arg.strip_prefix(SETUID) {
+                if digits_val(v) < min_uid {
+                    return false;
+                }
+                setuid = true;
+            } else if let Some(v) = arg.strip_prefix(SETGID) {
+                if digits_val(v) == -1 {
+                    return false;
+                }
+                setgid = true;
+            }
+        }
+        runtime_args && setuid && setgid
+    }
+
     /// `insert`: a line appended to a socket-less buffer.
     fn insert(&mut self, env: Env, line: &[u8]) {
         if self.end + line.len() >= MAX_COMMAND_BYTES {
@@ -643,6 +888,7 @@ extern "C" fn cb_get_native_buffer(env: Env, _: JObject, fd: i32) -> i64 {
         end: 0,
         next: 0,
         lines_left: 0,
+        nice_name: String::new(),
     });
     Box::into_raw(b) as usize as i64
 }
@@ -672,29 +918,204 @@ extern "C" fn cb_next_arg(env: Env, _: JObject, handle: i64) -> JObject {
 
 extern "C" fn cb_read_fully_and_reset(env: Env, _: JObject, handle: i64) {
     let b = buffer(handle);
-    while b.lines_left > 0 {
-        b.read_line(env);
-    }
-    b.next = 0;
+    b.read_all_lines(env);
+    b.reset();
 }
 
 extern "C" fn cb_get_count(env: Env, _: JObject, handle: i64) -> i32 {
     buffer(handle).count(env)
 }
 
+/// One fork of `nativeForkRepeatedly`: the buffered command's plan read, the fork (Zygote.cpp `forkApp` with known args: the zygote, USAP pool and session sockets closed in the child). The child keeps the plan in [`FORKED_PLAN`].
+fn fork_app(env: Env, b: &CommandBuffer) -> i32 {
+    let (uid, nice) = b.ids();
+    let request = recv_plan(env);
+    check_plan(env, &request, uid, nice.as_deref());
+    *FORKED_PLAN.lock().unwrap_or_else(|e| e.into_inner()) = Some(request);
+    let close = [
+        ZYGOTE_SOCKET.load(Ordering::Relaxed),
+        USAP_POOL_SOCKET.load(Ordering::Relaxed),
+        b.fd,
+    ];
+    let pid = fork_common(env, &close);
+    if pid != 0 {
+        // the parent's copy is spent: the next fork reads its own
+        FORKED_PLAN.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+    pid
+}
+
+/// ZygoteCommandBuffer.cpp `nativeForkRepeatedly` (Zygote.forkSimpleApps, a SYSTEM_UID peer with the pool off): fork the buffered command, reply its pid on the session socket, and repeat while the next command on this
+/// or a new session of the same peer uid is a simple fork. true in each child (Java runs childMain); false in the parent with the command it cannot serve buffered and reset.
 extern "C" fn cb_fork_repeatedly(
     env: Env,
     _: JObject,
-    _: i64,
-    _: i32,
-    _: i32,
-    _: i32,
-    _: JObject,
+    handle: i64,
+    zygote_socket: i32,
+    expected_uid: i32,
+    min_uid: i32,
+    _first_nice_name: JObject,
 ) -> u8 {
-    failure(
-        env,
-        "forkRepeatedly serves a SYSTEM_UID peer; atld never is one",
-    )
+    let b = buffer(handle);
+    let session = b.fd;
+    let Ok(tv) = timeout(session, libc::SO_RCVTIMEO, None) else {
+        failure(env, "Failed to retrieve session socket timeout");
+    };
+    if i64::from(peer_uid(env, session)) != i64::from(expected_uid) {
+        return 0;
+    }
+    loop {
+        b.read_all_lines(env);
+        b.reset();
+        let pid = fork_app(env, b);
+        if pid == 0 {
+            return 1;
+        }
+        // the parent's reply: big-endian pid, then "not wrapped"
+        let mut reply = [0u8; 5];
+        reply[..4].copy_from_slice(&pid.to_be_bytes());
+        let n = loop {
+            // SAFETY: writing the 5-byte reply to the session socket
+            let n = unsafe { libc::write(session, reply.as_ptr().cast(), reply.len()) };
+            if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break n;
+        };
+        if n != 5 {
+            failure(
+                env,
+                &format!("Pid write error {n}: {}", std::io::Error::last_os_error()),
+            );
+        }
+        next_session(env, b, zygote_socket, expected_uid, tv);
+        if !b.is_simple_fork_command(env, min_uid) {
+            break;
+        }
+    }
+    let _ = writeln!(
+        std::io::stderr(),
+        "zygote: forkRepeatedly terminated due to non-simple command"
+    );
+    b.reset();
+    0
+}
+
+/// `nativeForkRepeatedly`'s wait for the next command: on the session socket, or on a new connection of the same peer uid that takes the session's descriptor number (so Java's ZygoteConnection stays valid).
+/// Returns with the next command's count read.
+fn next_session(
+    env: Env,
+    b: &mut CommandBuffer,
+    zygote_socket: RawFd,
+    expected_uid: i32,
+    tv: libc::timeval,
+) {
+    let session = b.fd;
+    loop {
+        let mut valid = true;
+        b.clear();
+        let mut fds = [
+            libc::pollfd {
+                fd: zygote_socket,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: session,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let rc = loop {
+            // SAFETY: two pollfds on the stack
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+            if rc < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break rc;
+        };
+        if rc < 0 {
+            failure(
+                env,
+                &format!("Poll failed: {}", std::io::Error::last_os_error()),
+            );
+        }
+        if fds[1].revents & libc::POLLIN != 0 {
+            if b.count(env) != 0 {
+                return;
+            }
+            // session disconnected
+            valid = false;
+            // SAFETY: the session descriptor, reused below by dup2
+            unsafe { libc::close(session) };
+        } else if rc == 0 || fds[0].revents & libc::POLLIN == 0 {
+            failure(
+                env,
+                &format!("Poll returned with no descriptors ready! Poll returned {rc}"),
+            );
+        }
+        let new_fd = loop {
+            // SAFETY: accept on the listening socket, no address wanted
+            let fd = unsafe {
+                libc::accept(zygote_socket, core::ptr::null_mut(), core::ptr::null_mut())
+            };
+            if fd == -1 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                failure(
+                    env,
+                    &format!(
+                        "Accept({zygote_socket}) failed: {}",
+                        std::io::Error::last_os_error()
+                    ),
+                );
+            }
+            if i64::from(peer_uid(env, fd)) != i64::from(expected_uid) {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "zygote: Dropping new connection with a mismatched uid"
+                );
+                // SAFETY: the connection just accepted
+                unsafe { libc::close(fd) };
+                if valid {
+                    break -1;
+                }
+                continue;
+            }
+            if valid {
+                // SAFETY: the old session, replaced by dup2 below
+                unsafe { libc::close(session) };
+            }
+            break fd;
+        };
+        if new_fd == -1 {
+            continue;
+        }
+        if new_fd != session {
+            // SAFETY: moves the new connection onto the session's number, then drops the extra descriptor
+            unsafe {
+                if libc::dup2(new_fd, session) != session {
+                    failure(
+                        env,
+                        &format!(
+                            "Failed to move fd {new_fd} to {session}: {}",
+                            std::io::Error::last_os_error()
+                        ),
+                    );
+                }
+                libc::close(new_fd);
+            }
+        }
+        for opt in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
+            if let Err(e) = timeout(session, opt, Some(tv)) {
+                failure(
+                    env,
+                    &format!("Failed to set timeout for socket {session}: {e}"),
+                );
+            }
+        }
+    }
 }
 
 /// AOSP preloads Android's HALs in the zygote; an ATL process has none.
@@ -861,6 +1282,32 @@ pub(crate) fn register_zygote_init(env: Env) -> c_int {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn digits_val_is_picky() {
+        // ZygoteCommandBuffer.cpp digitsVal: digits only, no sign, i32 range
+        assert_eq!(digits_val(b"10001"), 10001);
+        assert_eq!(digits_val(b"-1"), -1);
+        assert_eq!(digits_val(b"12a"), -1);
+        assert_eq!(digits_val(b"2147483647"), i32::MAX);
+        assert_eq!(digits_val(b"2147483648"), -1);
+    }
+
+    #[test]
+    fn ids_read_the_buffered_command_only() {
+        let text = b"3\n--setuid=10001\n--nice-name=a.b\nMain\n2\n--setuid=7\n";
+        let mut buf = vec![0; MAX_COMMAND_BYTES];
+        buf[..text.len()].copy_from_slice(text);
+        let b = CommandBuffer {
+            fd: -1,
+            buf,
+            end: text.len(),
+            next: 0,
+            lines_left: 0,
+            nice_name: String::new(),
+        };
+        assert_eq!(b.ids(), (10001, Some("a.b".to_owned())));
+    }
 
     #[test]
     fn thread_name_follows_set_thread_name() {
