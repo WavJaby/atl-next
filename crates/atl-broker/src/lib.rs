@@ -1419,27 +1419,37 @@ fn installer_refusal(spawn: &Spawn) -> Option<&'static str> {
 /// bionic's sysconf(_SC_NPROCESSORS_CONF/ONLN) reads its `possible` / `online` and answers 1 without them (sysinfo.cpp), so an engine sizing its worker pool by them ran one worker.
 pub const CPU_SYSFS: &str = "/sys/devices/system/cpu";
 
-/// What every sandbox shows beyond its caller's mounts: the libraries its loader finds through RUNPATH, the CPU topology ([`CPU_SYSFS`]), the sysfs of its DRM nodes, the trees of its LD_LIBRARY_PATH.
-/// A path the root already shows read-only at the same place, or one already mounted, is dropped.
+/// What every sandbox shows beyond its caller's mounts: its program's part ([`program_mounts`]) and its own ([`complete_with`]).
 fn complete_mounts(spawn: &mut Spawn) -> io::Result<()> {
-    // the libraries its loader finds through RUNPATH are part of the program's view (runpath_mounts)
-    spawn.mounts.extend(runpath_mounts(&spawn.program)?);
-    // the CPU topology every Android domain reads (CPU_SYSFS)
-    spawn.mounts.push(Mount {
+    let program = program_mounts(&spawn.program, &spawn.env)?;
+    complete_with(spawn, &program)
+}
+
+/// What a sandbox shows for its program and environment alone, the same for every process started from them: the libraries its loader finds through RUNPATH, the CPU topology ([`CPU_SYSFS`]), the trees of its LD_LIBRARY_PATH.
+fn program_mounts(program: &Path, env: &[(OsString, OsString)]) -> io::Result<Vec<Mount>> {
+    let mut mounts = runpath_mounts(program)?;
+    mounts.push(Mount {
         host: PathBuf::from(CPU_SYSFS),
         at: PathBuf::from(CPU_SYSFS),
         writable: false,
     });
+    // a library the loader finds in LD_LIBRARY_PATH loads its own RUNPATH dirs too (library_path_mounts)
+    for (k, v) in env {
+        if k == "LD_LIBRARY_PATH" {
+            mounts.extend(library_path_mounts(v)?);
+        }
+    }
+    Ok(mounts)
+}
+
+/// `spawn`'s view over `program` (its [`program_mounts`]): with the sysfs of its DRM nodes and, with INTERNET, the resolver configuration.
+/// A path the root already shows read-only at the same place, or one already mounted, is dropped.
+fn complete_with(spawn: &mut Spawn, program: &[Mount]) -> io::Result<()> {
+    spawn.mounts.extend_from_slice(program);
     // the sysfs of its DRM nodes only (drm_sysfs)
     let (sys_mounts, sys_links) = drm_sysfs(&spawn.devices)?;
     spawn.mounts.extend(sys_mounts);
     spawn.links.extend(sys_links);
-    // the trees of the LD_LIBRARY_PATH the process starts with: a library the loader finds there loads its own RUNPATH dirs too (library_path_mounts)
-    for (k, v) in &spawn.env {
-        if k == "LD_LIBRARY_PATH" {
-            spawn.mounts.extend(library_path_mounts(v)?);
-        }
-    }
     // INTERNET: the host's resolver configuration, where /etc links it out of the shown root (resolver_view)
     if spawn.has_right(Right::Net) {
         let (mounts, links) = resolver_view(Path::new(RESOLV_CONF))?;

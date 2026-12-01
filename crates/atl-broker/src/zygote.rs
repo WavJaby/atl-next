@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! The zygote route (prefork plan S3): the zygote in its own sandbox ([`zygote_args`]), and an app process as its fork, specialized in-process (atl-specialize) from the plan built here out of the same view a bwrap app gets ([`complete_mounts`], [`host_root`], [`covered`]).
+//! The zygote route (prefork plan S3): the zygote in its own sandbox ([`zygote_args`]), and an app process as its fork, specialized in-process (atl-specialize) from the plan built here out of the same view a bwrap app gets ([`program_mounts`] once per zygote, [`complete_with`],[`host_root`], [`covered`]).
 //! Wire: the plan and its descriptors on the plan channel, then the arguments on the zygote socket in ZygoteProcess's form (ZygoteProcess.java zygoteSendArgsAndGetResult); the zygote reads one plan per fork, in order, so one request runs at a time.
 //! Not here yet: the web-process channel ([`crate::webspawn`]): its host side joins a sandbox by its pid namespace, which zygote children share.
 
@@ -19,8 +19,9 @@ use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 
 use crate::{
     BinderPids, Broker, CONTROL_ENV, HOST_NULL, HWBINDER, Launch, Link, Mount, Process, Profile,
-    Right, RootEntry, SOCKET_DIR, Spawn, bind_view, bwrap, complete_mounts, covered, host_env,
-    host_root, innermost_pid, launch, other, program_host_pid, registration_error, seccomp,
+    Right, RootEntry, SOCKET_DIR, Spawn, bind_view, bwrap, complete_with, covered, host_env,
+    host_root, innermost_pid, launch, other, program_host_pid, program_mounts, registration_error,
+    seccomp,
 };
 
 /// The empty directory of the zygote's view each child mounts its new root on (its own mount namespace, so all share it).
@@ -66,9 +67,32 @@ pub struct Zygote {
     plans: OwnedFd,
     /// Held from a plan's send to its reply: the zygote reads plans in fork order.
     order: Mutex<()>,
-    /// What its children run: the launcher and its library path.
+    view: ChildView,
+}
+
+/// What every child of a zygote runs and sees for it: fixed at the zygote's start. A child maps the zygote's libraries and its binds' sources are paths of the zygote's view, so the library walk of a start cannot change while the zygote lives.
+#[derive(Debug)]
+struct ChildView {
     program: PathBuf,
     lib_path: Option<(OsString, OsString)>,
+    mounts: Vec<Mount>,
+}
+
+impl ChildView {
+    fn new(program: &Path, env: &[(OsString, OsString)]) -> io::Result<Self> {
+        Ok(Self {
+            program: program.to_owned(),
+            lib_path: env.iter().find(|(k, _)| k == "LD_LIBRARY_PATH").cloned(),
+            mounts: program_mounts(program, env)?,
+        })
+    }
+
+    /// The per-app part of a child's view; its own LD_LIBRARY_PATH is not walked, as the loader read the zygote's at its exec.
+    fn complete(&self, spawn: &mut Spawn) -> io::Result<()> {
+        // the zygote's libraries are mapped already; those a child loads later come from its library path
+        spawn.env.extend(self.lib_path.clone());
+        complete_with(spawn, &self.mounts)
+    }
 }
 
 /// An app process to fork from a zygote: ProcessList's `Process.start` arguments and its sandbox.
@@ -282,7 +306,8 @@ impl Broker {
             stdout: z.stdout,
             stderr: z.stderr,
         };
-        complete_mounts(&mut spawn)?;
+        let view = ChildView::new(&spawn.program, &spawn.env)?;
+        complete_with(&mut spawn, &view.mounts)?;
         let (info_r, info_w) = io::pipe()?;
         let (block_r, mut block_w) = io::pipe()?;
         let bwrap_args = zygote_args(
@@ -292,7 +317,6 @@ impl Broker {
             block_r.as_raw_fd(),
         );
         let mut env = spawn.env;
-        let lib_path = env.iter().find(|(k, _)| k == "LD_LIBRARY_PATH").cloned();
         for (name, fd) in [
             ("zygote", &listener),
             ("usap_pool_primary", &usap_listener),
@@ -332,14 +356,13 @@ impl Broker {
             socket,
             plans,
             order: Mutex::new(()),
-            program: spawn.program,
-            lib_path,
+            view,
         })
     }
 
     /// Starts `app` as a fork of `zygote` and registers its control connection with binderd.
     pub fn spawn_app(&self, zygote: &Zygote, app: AppSpawn) -> io::Result<AppProcess> {
-        // what an exec'd launcher would be given, so the view is completed by the one function
+        // what an exec'd launcher would be given, so the view is completed by the same functions
         let mut spawn = Spawn {
             uid: app.uid,
             context_manager: false,
@@ -351,7 +374,7 @@ impl Broker {
             property_area: None,
             rights: Some(app.rights),
             app_id: None,
-            program: zygote.program.clone(),
+            program: zygote.view.program.clone(),
             args: vec![],
             env: app.env,
             cwd: None,
@@ -359,9 +382,7 @@ impl Broker {
             stdout: Stdio::null(),
             stderr: Stdio::null(),
         };
-        // the zygote's libraries are mapped already; those a child loads later come from its library path
-        spawn.env.extend(zygote.lib_path.clone());
-        complete_mounts(&mut spawn)?;
+        zygote.view.complete(&mut spawn)?;
         let inet = spawn.inet();
         let program = if self.app_seccomp {
             seccomp::filter(Profile::App, inet)?
@@ -454,6 +475,54 @@ impl Broker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The library walk runs at the zygote's start only: a library that comes later is in no child's view (it is not in the zygote's either, which the binds come from), while a child's own mounts are.
+    #[test]
+    fn a_childs_library_mounts_are_the_zygotes() {
+        let dir = std::env::temp_dir().join(format!("atl-broker-view-{}", std::process::id()));
+        let libs = dir.join("lib");
+        fs::create_dir_all(&libs).unwrap();
+        let link = |name: &str| {
+            let real = dir.join(name);
+            fs::write(&real, "").unwrap();
+            std::os::unix::fs::symlink(&real, libs.join(name)).unwrap();
+            real
+        };
+        let early = link("early.so");
+        let env = [("LD_LIBRARY_PATH".into(), libs.clone().into_os_string())];
+        let view = ChildView::new(Path::new("/bin/true"), &env).unwrap();
+        let late = link("late.so");
+        let own = dir.join("own");
+        let mut spawn = Spawn {
+            uid: 10_123,
+            context_manager: false,
+            binder_pids: BinderPids::Sandbox,
+            context: String::new(),
+            mounts: vec![Mount {
+                host: own.clone(),
+                at: own.clone(),
+                writable: true,
+            }],
+            links: vec![],
+            devices: vec![],
+            property_area: None,
+            rights: Some(vec![]),
+            app_id: None,
+            program: view.program.clone(),
+            args: vec![],
+            env: vec![],
+            cwd: None,
+            stdin: None,
+            stdout: Stdio::null(),
+            stderr: Stdio::null(),
+        };
+        view.complete(&mut spawn).unwrap();
+        let shown = |p: &Path| spawn.mounts.iter().any(|m| m.host == p);
+        let got = [shown(&early), shown(&own), shown(&late)];
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got, [true, true, false], "early, own, late");
+        assert!(spawn.env.contains(&env[0]));
+    }
 
     #[test]
     fn a_zygote_argument_is_one_line() {
