@@ -729,9 +729,10 @@ pub unsafe extern "C" fn Java_ParcelTruth_rustHasFileDescriptors(
     }
 }
 
-/// libandroid_runtime's soname and `android::AndroidRuntime::startReg(JNIEnv*)` (a static member: the C ABI of `int(JNIEnv*)`), Itanium-mangled.
+/// libandroid_runtime's soname and its invoked-VM entry (patches/aosp/frameworks/base 0003, `int(JNIEnv*, char*, size_t)`): AndroidRuntime's JavaVM, then startReg.
+/// Not startReg alone: it installs javaCreateThreadEtc, whose threads (libbinder's pool) attach through AndroidRuntime::mJavaVM -> null -> SIGSEGV in javaThreadShell; AOSP sets the VM first (AndroidRuntime::start: startVm(&mJavaVM), then startReg).
 const RUNTIME: &CStr = c"libandroid_runtime.so";
-const START_REG: &CStr = c"_ZN7android14AndroidRuntime8startRegEP7_JNIEnv";
+const ATTACH: &CStr = c"AndroidRuntimeAttachInvokedVm";
 const RTLD_NOW: i32 = 2;
 const RTLD_NOLOAD: i32 = 4;
 
@@ -761,13 +762,18 @@ pub(crate) unsafe fn start_reg(env: JniEnv) -> i32 {
         if h.is_null() {
             return -100;
         }
-        dlsym(h, START_REG.as_ptr())
+        dlsym(h, ATTACH.as_ptr())
     };
     if sym.is_null() {
         return -100;
     }
-    // SAFETY: the symbol is AndroidRuntime::startReg, int(JNIEnv*); env is this thread's JNIEnv
-    unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn(JniEnv) -> i32>(sym)(env) }
+    // no argv block: a driver never renames its process (setArgv0 copies at most 0 bytes)
+    // SAFETY: the symbol is AndroidRuntimeAttachInvokedVm, int(JNIEnv*, char*, size_t); env is this thread's JNIEnv
+    unsafe {
+        std::mem::transmute::<*mut c_void, unsafe extern "C" fn(JniEnv, *mut c_char, usize) -> i32>(
+            sym,
+        )(env, std::ptr::null_mut(), 0)
+    }
 }
 
 /// `static native String lastError()`.
