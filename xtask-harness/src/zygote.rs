@@ -5,12 +5,14 @@
 //! its sockets come as init passes them (`ANDROID_SOCKET_zygote`, `_usap_pool_primary`, `_atl_zygote_plan`), the requests in ZygoteProcess's wire form.
 //!
 //! Checks, two children of two app uids:
+//! 0. each runs the launcher's onZygoteInit hook (fw/base patch 0003 `InvokedRuntime::onZygoteInit`, reached through ZygoteInit.zygoteInit -> nativeZygoteInit): its line with the child's pid;
 //! 1. each reaches main: its line, with `ZygoteInit.main` as the bottom frame (the zygote's stack, AOSP's), its pid = the pid the zygote replied, its uid = the request's, one ppid for both;
 //! 2. the native bridge stays loaded for the host ISA under `-Xforce-nb-testing` (patches/aosp/art 0009: without it postForkChild unloads it);
 //! 3. measured: request -> main per child (the plan written -> the child's System.nanoTime, one clock).
 //!
 //! Break (`--break thread`): the launcher starts a thread before the VM; ART's PreZygoteFork must refuse the fork, and no child may reach main.
-//! Logs: `<out>/zygote/zygote.{out,err}` (`zygote-break.*` for the break).
+//! Break (`--break hook`): the launcher attaches AndroidRuntime without the hook (`--break-zygote-init-hook`); check 0 must fail for both children.
+//! Logs: `<out>/zygote/zygote.{out,err}` (`zygote-break.*`, `zygote-break-hook.*` for the breaks).
 
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
@@ -36,6 +38,8 @@ const SYSTEM_UID: u32 = 1000;
 const BOTTOM: &str = "com.android.internal.os.ZygoteInit.main";
 /// How long the zygote may take from start to the first reply: VM boot + ZygoteInit's preload, interpreted (no boot image yet, plan P2); well above the measured run, so a hang ends the gate, not a slow host.
 const BOOT_LIMIT: Duration = Duration::from_secs(300);
+/// The launcher's onZygoteInit hook line (atl-app-launcher lib.rs `ZYGOTE_INIT_LINE`), followed by ` pid=<pid>`.
+const HOOK_LINE: &str = "atl-app-launcher: onZygoteInit";
 /// How long a forked child may take to print its line after the reply.
 const MAIN_LIMIT: Duration = Duration::from_secs(60);
 
@@ -50,8 +54,8 @@ pub struct Args {
     /// Native build directory (default: this checkout's build dir).
     #[arg(long)]
     out: Option<PathBuf>,
-    /// Deliberate break that must turn the gate red: `thread`.
-    #[arg(long, value_parser = ["thread"])]
+    /// Deliberate break that must turn the gate red: `thread`, `hook`.
+    #[arg(long, value_parser = ["thread", "hook"])]
     r#break: Option<String>,
     /// Print the zygote's command and its output.
     #[arg(long)]
@@ -254,7 +258,7 @@ fn start(
     work: &Path,
     name: &str,
     abi: &str,
-    broken: bool,
+    breaks: &[&str],
     verbose: bool,
 ) -> Result<Zygote> {
     let socket = work.join(format!("{name}.sock"));
@@ -271,7 +275,7 @@ fn start(
         None,
     )?;
     let own: Vec<&str> = std::iter::once("--zygote")
-        .chain(broken.then_some("--break-thread-before-fork"))
+        .chain(breaks.iter().copied())
         .collect();
     let mut art = host.art_command(
         &host.launcher,
@@ -429,7 +433,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             &work,
             "zygote-break",
             &abi,
-            true,
+            &["--break-thread-before-fork"],
             args.verbose,
         )?;
         let replied = request(
@@ -458,7 +462,12 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             }
         }
     } else {
-        let z = start(&host, &fixture, &work, "zygote", &abi, false, args.verbose)?;
+        let (name, breaks): (&str, &[&str]) = if args.r#break.as_deref() == Some("hook") {
+            ("zygote-break-hook", &["--break-zygote-init-hook"])
+        } else {
+            ("zygote", &[])
+        };
+        let z = start(&host, &fixture, &work, name, &abi, breaks, args.verbose)?;
         let mut sent = Vec::new();
         for (i, tag) in ["child-1", "child-2"].into_iter().enumerate() {
             let uid = FIRST_APPLICATION_UID + 1 + i as u32;
@@ -485,6 +494,14 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
                 continue;
             };
             let mut bad = Vec::new();
+            if !zerr.contains(&format!(
+                "{HOOK_LINE} pid={pid}
+"
+            )) {
+                bad.push(format!(
+                    "no onZygoteInit hook line (`{HOOK_LINE} pid={pid}`)"
+                ));
+            }
             if h.bottom != BOTTOM {
                 bad.push(format!("bottom frame {} (want {BOTTOM})", h.bottom));
             }
@@ -501,7 +518,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             let ms = h.nanos.saturating_sub(*t0) as f64 / 1e6;
             if bad.is_empty() {
                 println!(
-                    "{tag}: PASS main reached, request->main {ms:.1} ms (pid {pid}, uid {uid}, ppid {}, bridge kept)",
+                    "{tag}: PASS onZygoteInit hook ran, main reached, request->main {ms:.1} ms (pid {pid}, uid {uid}, ppid {}, bridge kept)",
                     h.ppid
                 );
             } else {
@@ -515,7 +532,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             fails.push(format!("children have different parents: {ppids:?}"));
         }
     }
-    if !fails.is_empty() && args.r#break.is_none() {
+    if !fails.is_empty() && args.r#break.as_deref() != Some("thread") {
         for f in &fails {
             println!("FAIL {f}");
         }

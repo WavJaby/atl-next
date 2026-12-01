@@ -81,7 +81,8 @@ fn run(argv: Vec<OsString>) -> Result<()> {
     let vm = rt.create_vm(&options)?;
     rt.install_logger();
     let android = ffi::AndroidRuntime::load()?;
-    android.attach(&vm)?;
+    // no ZygoteInit runs here, so no onZygoteInit
+    android.attach(&vm, None)?;
     let vm_ms = start.elapsed().as_millis();
     let lite_start = Instant::now();
     let cluster = vm.parse_cluster(&dir)?;

@@ -5,25 +5,25 @@
 //!    Then what bionic sets up on Android before any code runs: the main thread's alternate signal stack (`ffi::install_signal_stack`), and debuggerd_init's crash-signal disposition, so a crash ends the process with its own signal (`ffi::install_crash_handler`; no tombstone).
 //! 1. refuse to start without a property area: bionic's `__system_properties_init` maps `$ATL_PROP_AREA` (atl-android-paths `PROPERTY_AREA_ENV`), else `/dev/__properties__`; without it every property reads unset and the runtime runs on defaults no Android process sees.
 //!    Then (step 1b) the process's view of servicemanager (atl-service-view, feature `converter`): libbinder's default service manager, answering the names this process serves itself (its SurfaceFlinger) and forwarding the rest; it must precede any `defaultServiceManager()`.
-//!    Then (step 1d, app mode, UI mode) the Task's window, opened before ART boots and showing the starting window (`ro.atl.splash`) until the app's first frame (`open_window`); its toolkit is step 5b''.
+//!    Step 1d (app mode, UI mode): the Task's window showing the starting window (`ro.atl.splash`) until the app's first frame (`open_window`); its toolkit is step 5b''. It opens at onZygoteInit (`on_zygote_init`), after ART's boot: a zygote child's ART is booted already, and app mode runs the same hook.
 //! 2. `JNI_CreateJavaVM` through libnativehelper's JniInvocation, the VM options as dalvikvm takes them (`args`).
 //! 3. our logger via `__android_log_set_logger`, after the VM exists: ART's InitLogging (ART_TARGET_LINUX) installs libbase's StderrLogger through the same call (system/libbase/logging.cpp SetLogger), replacing any earlier one. The logger turns each message into a C6 record (`log`); liblog filters before calling it.
 //!
-//! 3'. app mode: `/dev/socket/logdw` served into the same sink (`logdw`), for the native-bridge guest's own liblog, which writes to logd.
+//! 3'. app mode: `/dev/socket/logdw` served into the same sink (`logdw`), for the native-bridge guest's own liblog, which writes to logd; at onZygoteInit (`on_zygote_init`).
 //! 4. `android_set_application_target_sdk_version` (bionic's compat checks); ART calls it from VMRuntime.setTargetSdkVersion only under ART_TARGET_ANDROID.
 //! 5. `main(String[])` of the class, then detach + DestroyJavaVM and `_exit` with dalvikvm's status.
 //!
 //! App mode (`--app`, an app process the broker starts) replaces step 5 with what zygote's child takes (ZygoteConnection.handleChildProc), app_process's native side included:
 //! 5a. libandroid_runtime around this VM (`AndroidRuntimeAttachInvokedVm`, patches/aosp/frameworks/base): the process's AndroidRuntime, its JavaVM, the framework's natives (startReg);
 //! 5b. libbinder's thread pool (`ABinderProcess_startThreadPool`, what AppRuntime::onZygoteInit does): after 5a, so its threads are made by javaCreateThreadEtc and attached to the VM, before any Java code can make a binder call;
-//! 5b'. the process's SurfaceFlinger (`atl_composer::start`, feature `converter`): the compositor libgui looks up by name, created before any Java code runs and served by the process's service view (step 1b); its UI agent goes to the system process's registry; a process atld did not
+//! 5b'. the process's SurfaceFlinger (`atl_composer::start`, feature `converter`), at onZygoteInit (`on_zygote_init`): the compositor libgui looks up by name, created before any app code runs and served by the process's service view (step 1b); its UI agent goes to the system process's registry; a process atld did not
 //!      give the display property has none and starts without, saying so;
 //! 5c'. `AndroidKeyStoreProvider.install()`, what zygote's preload did for every app (ZygoteInit.warmUpJcaProviders): the AndroidKeyStore JCA provider; fatal on an exception, as in zygote;
 //! 5c. `ZygoteInit.zygoteInit(targetSdk, no disabled changes, [class, args...], boot class loader)` and the Runnable it returns (RuntimeInit.applicationInit -> `class.main(args)`), as zygote runs it; an app's class is android.app.ActivityThread with `seq=<startSeq>`.
 //!
 //! Zygote mode (`--zygote`) is app_process's `--zygote` start (frameworks/base/cmds/app_process app_main.cpp, AndroidRuntime::start): steps 0-1 and 3 only, so no thread exists before the first fork (ART PreZygoteFork needs exactly one);
 //! the VM made with `-Xzygote` and the native bridge options without an ISA (the bridge loads before fork, each child initialises it for its ISA: ZygoteHooks postForkChild, patches/aosp/art 0009), libandroid_runtime around it (5a),
-//! then `ZygoteInit.main([class, args...])` as AndroidRuntime::start passes it. Each forked child returns from it after its own main, and ends as dalvikvm does.
+//! then `ZygoteInit.main([class, args...])` as AndroidRuntime::start passes it. Each forked child runs the onZygoteInit hook (3', 1d, 5b') on ZygoteInit's child path, returns from main after its own, and ends as dalvikvm does.
 //!
 //! The library holds all of it, built as cdylib `libatl_app_runtime.so` with one C entry (`ffi::atl_app_main`); the executable (`src/main.rs`, feature `converter`) is its loader, `dlopen`ing it `RTLD_LOCAL`, so no AOSP object enters global scope and host objects loaded later
 //! (the UI module) resolve among themselves. The executable needs a link no plain cargo build can make: DT_NEEDED on the converter's libsigchain ahead of libc, as the converter links dalvikvm's device variant, so `sigaction` / `signal` of every library loaded later, in either group,
@@ -129,15 +129,86 @@ enum OpenWindow {}
 /// Step 5b'. The compositor lives as long as the process (its clock or deliver thread holds it); a start that fails is reported and the app starts without one, and waits at its first libgui call.
 /// `window`: UI mode's window (step 1d), which the compositor shows.
 #[cfg(feature = "converter")]
-fn start_compositor(vm: &ffi::Vm, window: Option<OpenWindow>) {
+fn start_compositor(vm: ffi::VmHandle, window: Option<OpenWindow>) {
     use std::io::Write;
-    if let Err(e) = atl_composer::start(std::sync::Arc::new(VmServices(vm.handle())), window) {
+    if let Err(e) = atl_composer::start(std::sync::Arc::new(VmServices(vm)), window) {
         let _ = writeln!(std::io::stderr(), "atl-app-launcher: no compositor: {e}");
     }
 }
 
-#[cfg(not(feature = "converter"))]
-fn start_compositor(_vm: &ffi::Vm, _window: Option<OpenWindow>) {}
+/// What the onZygoteInit hook needs, set once before AndroidRuntime's attach (a zygote child inherits it across fork).
+struct ZygoteInitState {
+    rt: &'static ffi::Runtime,
+    /// The process's start, for the starting window's timing.
+    started: std::time::Instant,
+    #[cfg(feature = "converter")]
+    vm: ffi::VmHandle,
+}
+
+static ZYGOTE_INIT: std::sync::OnceLock<ZygoteInitState> = std::sync::OnceLock::new();
+
+/// The line the hook writes first; the zygote gate counts it per child.
+const ZYGOTE_INIT_LINE: &str = "atl-app-launcher: onZygoteInit";
+
+/// The runtime's onZygoteInit (fw/base patch 0003 `InvokedRuntime`), reached from `ZygoteInit.zygoteInit` -> `nativeZygoteInit` in a zygote child (handleChildProc) and in app mode's step 5c alike,
+/// on the main thread after AndroidRuntime's attach and before any app code: AOSP starts a child's process threads here (app_main.cpp AppRuntime::onZygoteInit: the binder thread pool).
+/// Runs logdw (3'), the window (1d) and the compositor (5b'). The binder side (service view 1b, media services 1c, thread pool 5b) stays before it in app mode until a zygote child has a binder connection
+/// (libbinder aborts without a driver, ProcessState.cpp `open_driver`), which the zygote's spawn path brings.
+extern "C" fn on_zygote_init() {
+    use std::io::Write;
+    let _ = writeln!(
+        std::io::stderr(),
+        "{ZYGOTE_INIT_LINE} pid={}",
+        std::process::id()
+    );
+    let Some(state) = ZYGOTE_INIT.get() else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "atl-app-launcher: onZygoteInit before its state was set"
+        );
+        return;
+    };
+    // before any app code, so the guest's liblog finds the socket on its first write
+    if let Err(e) = logdw::start() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "atl-app-launcher: no {}: {e:#}; liblog writes from the native-bridge guest are lost",
+            logdw::PATH
+        );
+    }
+    let window = if state.rt.property(c"ro.atl.ui").as_deref() == Some("gtk") {
+        open_window(state.rt, state.started)
+    } else {
+        None
+    };
+    #[cfg(feature = "converter")]
+    start_compositor(state.vm, window);
+    #[cfg(not(feature = "converter"))]
+    let _ = window;
+}
+
+/// Sets the hook's state for `vm` and attaches AndroidRuntime (5a) with the hook, or without it under `--break-zygote-init-hook`; the loaded runtime for 5b.
+fn attach_runtime(
+    launch: &args::Launch,
+    rt: &'static ffi::Runtime,
+    vm: &ffi::Vm,
+    started: std::time::Instant,
+) -> Result<ffi::AndroidRuntime> {
+    let state = ZygoteInitState {
+        rt,
+        started,
+        #[cfg(feature = "converter")]
+        vm: vm.handle(),
+    };
+    if ZYGOTE_INIT.set(state).is_err() {
+        bail!("AndroidRuntime attached twice");
+    }
+    let hook: Option<unsafe extern "C" fn()> =
+        (!launch.break_zygote_init_hook).then_some(on_zygote_init as unsafe extern "C" fn());
+    let android = ffi::AndroidRuntime::load()?;
+    android.attach(vm, hook)?;
+    Ok(android)
+}
 
 /// How long step 1d waits for the starting window's first paint before ART boots anyway: the desktop maps and paints a new toplevel within a few frames,
 /// so this bounds only a desktop that never maps it (a hidden workspace), which must not delay the app's start by more than a blink. Not an Android value: AOSP's system_server draws the splash in another process.
@@ -302,7 +373,11 @@ fn load_runtime() -> Result<ffi::Runtime> {
 }
 
 /// Zygote mode (module doc).
-fn run_zygote(launch: &args::Launch, rt: &ffi::Runtime) -> Result<i32> {
+fn run_zygote(
+    launch: &args::Launch,
+    rt: &'static ffi::Runtime,
+    started: std::time::Instant,
+) -> Result<i32> {
     // the zygote's own /proc (prefork plan S3 zygote profile): its pid namespace's, other apps' entries hidden; mounted here, not by bwrap, so /proc/sys is writable where each child's specialization writes
     {
         use rustix::mount::MountFlags;
@@ -338,7 +413,7 @@ fn run_zygote(launch: &args::Launch, rt: &ffi::Runtime) -> Result<i32> {
     let Some(class) = &launch.class else {
         bail!("Class name required");
     };
-    ffi::AndroidRuntime::load()?.attach(&vm)?;
+    attach_runtime(launch, rt, &vm, started)?;
     // AndroidRuntime::start: the class name is main's first argument (ZygoteInit.main reads options from index 1)
     let args: Vec<std::ffi::CString> = std::iter::once(std::ffi::CString::new(class.as_str())?)
         .chain(launch.args.iter().cloned())
@@ -351,17 +426,13 @@ fn run_zygote(launch: &args::Launch, rt: &ffi::Runtime) -> Result<i32> {
 fn run(argv: Vec<std::ffi::OsString>) -> Result<i32> {
     let started = std::time::Instant::now();
     let launch = args::parse(argv).map_err(|e| anyhow!(e))?;
-    let rt = load_runtime()?;
+    // the process's: the onZygoteInit hook reads properties through it
+    let rt: &'static ffi::Runtime = Box::leak(Box::new(load_runtime()?));
     if launch.zygote {
-        return run_zygote(&launch, &rt);
+        return run_zygote(&launch, rt, started);
     }
     install_service_view()?;
     serve_media_services(&launch)?;
-    let window = if launch.app && rt.property(c"ro.atl.ui").as_deref() == Some("gtk") {
-        open_window(&rt, started)
-    } else {
-        None
-    };
     let mut vm_options = launch.vm_options.clone();
     if launch.app {
         vm_options.extend(native_bridge_options(
@@ -371,30 +442,16 @@ fn run(argv: Vec<std::ffi::OsString>) -> Result<i32> {
     }
     let vm = rt.create_vm(&vm_options)?;
     rt.install_logger();
-    if launch.app {
-        // before any app code, so the guest's liblog finds the socket on its first write
-        if let Err(e) = logdw::start() {
-            use std::io::Write as _;
-            let _ = writeln!(
-                std::io::stderr(),
-                "atl-app-launcher: no {}: {e:#}; liblog writes from the native-bridge guest are lost",
-                logdw::PATH
-            );
-        }
-    }
     rt.set_target_sdk(launch.target_sdk);
     let Some(class) = &launch.class else {
         bail!("Class name required");
     };
     let rc = if launch.app {
-        let android = ffi::AndroidRuntime::load()?;
         // before AndroidRuntime's attach, which initialises Build (measured: after it, CPU_ABI came from the 64-bit list)
         if let Some(isa) = launch.instruction_set.as_deref() {
             vm.answer_process_width(isa)?;
         }
-        android.attach(&vm)?;
-        android.start_thread_pool();
-        start_compositor(&vm, window);
+        attach_runtime(&launch, rt, &vm, started)?.start_thread_pool();
         vm.run_zygote_init(launch.target_sdk, class, &launch.args)
     } else {
         vm.run_main(class, &launch.args)

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! The command line: `atl-app-launcher [--target-sdk=<n>] [--app | --zygote] [--break-thread-before-fork] [--instruction-set=<isa>] [--package=<name>] [--pipewire-socket=<path>] [--no-audio-service] [--break-cblk] [--no-media-extractor-service] [--no-media-player-service] [--break-mix] <VM option>... <class> [<arg>...]`.
+//! The command line: `atl-app-launcher [--target-sdk=<n>] [--app | --zygote] [--break-thread-before-fork] [--break-zygote-init-hook] [--instruction-set=<isa>] [--package=<name>] [--pipewire-socket=<path>] [--no-audio-service] [--break-cblk] [--no-media-extractor-service] [--no-media-player-service] [--break-mix] <VM option>... <class> [<arg>...]`.
 //! VM options are dalvikvm's (art/dalvikvm/dalvikvm.cc): every argument up to the first not starting with `-` goes to `JNI_CreateJavaVM`, `-cp` / `-classpath` taking the next one with it; the class follows, then main's arguments.
 //! Launcher options start with `--` and come first; ART takes no option of that form.
 
@@ -18,6 +18,8 @@ pub struct Launch {
     pub zygote: bool,
     /// Test only: zygote mode starts a thread before the VM exists, the zygote gate's break: ART's PreZygoteFork must refuse to fork a process with two threads.
     pub break_thread_before_fork: bool,
+    /// Test only: the runtime gets no onZygoteInit hook (lib.rs `on_zygote_init`), the zygote gate's deliberate break: no child may log the hook's line.
+    pub break_zygote_init_hook: bool,
     /// The app's instruction set (arches.toml row key), as zygote's `--instruction-set` carries it from the package's `primaryCpuAbi`; the broker passes it for every app process, the bridge's
     /// ISA (lib.rs `native_bridge_options`). None: a process of no package; ART runs its own ISA.
     pub instruction_set: Option<String>,
@@ -45,6 +47,7 @@ const TARGET_SDK: &str = "--target-sdk=";
 const APP: &str = "--app";
 const ZYGOTE: &str = "--zygote";
 const BREAK_THREAD_BEFORE_FORK: &str = "--break-thread-before-fork";
+const BREAK_ZYGOTE_INIT_HOOK: &str = "--break-zygote-init-hook";
 const INSTRUCTION_SET: &str = "--instruction-set=";
 const PACKAGE: &str = "--package=";
 const PIPEWIRE_SOCKET: &str = "--pipewire-socket=";
@@ -64,6 +67,7 @@ pub fn parse(argv: impl IntoIterator<Item = OsString>) -> Result<Launch, String>
         app: false,
         zygote: false,
         break_thread_before_fork: false,
+        break_zygote_init_hook: false,
         instruction_set: None,
         package: None,
         pipewire_socket: None,
@@ -91,6 +95,11 @@ pub fn parse(argv: impl IntoIterator<Item = OsString>) -> Result<Launch, String>
         }
         if text == BREAK_THREAD_BEFORE_FORK {
             launch.break_thread_before_fork = true;
+            pending = it.next().transpose()?;
+            continue;
+        }
+        if text == BREAK_ZYGOTE_INIT_HOOK {
+            launch.break_zygote_init_hook = true;
             pending = it.next().transpose()?;
             continue;
         }
@@ -230,11 +239,12 @@ mod tests {
         let l = p(&[
             "--zygote",
             "--break-thread-before-fork",
+            "--break-zygote-init-hook",
             "com.android.internal.os.ZygoteInit",
             "--abi-list=x86_64",
         ])
         .unwrap();
-        assert!(l.zygote && l.break_thread_before_fork && !l.app);
+        assert!(l.zygote && l.break_thread_before_fork && l.break_zygote_init_hook && !l.app);
         assert_eq!(l.args, [c("--abi-list=x86_64")]);
         assert!(!p(&["Main"]).unwrap().zygote);
         assert!(p(&["--app", "--zygote", "Main"]).is_err());

@@ -201,7 +201,8 @@ impl AndroidRuntime {
 
     /// `AndroidRuntimeAttachInvokedVm` for `vm`, with argv's memory as app_main computes it (computeArgBlockSize: argv[0] to the end of the last argument), which setArgv0 rewrites
     /// to the process name. argv[0] is glibc's `program_invocation_name`; the arguments are contiguous there, each NUL-terminated.
-    pub fn attach(&self, vm: &Vm) -> Result<()> {
+    /// `on_zygote_init`: what the runtime's onZygoteInit runs (patch 0003; lib.rs `on_zygote_init`), None: nothing.
+    pub fn attach(&self, vm: &Vm, on_zygote_init: Option<unsafe extern "C" fn()>) -> Result<()> {
         let soname = CString::new(lib_names::LIBC_SO).context("libc soname")?;
         // SAFETY: a NUL-terminated soname and the header's flag values; RTLD_NOLOAD only finds the libc already mapped
         let libc = unsafe { dlopen(soname.as_ptr(), dlfcn::RTLD_LAZY | dlfcn::RTLD_NOLOAD) };
@@ -214,7 +215,7 @@ impl AndroidRuntime {
         ensure!(!start.is_null(), "no argv[0]");
         let len: usize = std::env::args_os().map(|a| a.len() + 1).sum();
         // SAFETY: the main thread's JNIEnv, as the patch's declaration takes it (its own JNIEnv type, the same jni.h); the argument block is argv's, writable for the process's life
-        let rc = unsafe { (self.attach)(vm.env.cast(), start, len) };
+        let rc = unsafe { (self.attach)(vm.env.cast(), start, len, on_zygote_init) };
         ensure!(
             rc == 0,
             "AndroidRuntimeAttachInvokedVm returned {rc} (startReg failed?)"
