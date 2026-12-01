@@ -5,7 +5,7 @@
 //! A waiter tries again on every slot release or queue change ([`watch`]), not on a clock: the head is served the moment it fits, and its grant (its ticket leaving) wakes the next.
 //! Light work takes a free CPU slot at once when the queue head could not use it (`bypass_allowed`); otherwise it queues like heavy work.
 //! Reserved slot (maintainer 2026-11-18, option B): one CPU slot beyond `cpu_slots` plus the `light` class's memory carved out of `mem_gib`, taken only by interactive-tier light work ([`try_reserved`]), so the maintainer's play launch never waits behind agents' full natives. Its grant prints `granted the reserved slot` and counts in [`RESERVED_GRANTS`].
-//! A grant takes CPU elastically (the free slots up to the class max, at least its min); the count is the tool's job count (ninja `-j`, cargo `CARGO_BUILD_JOBS`).
+//! A grant takes CPU elastically: whole slots up to the class max and the free CPU (`Snapshot::cpu_free`: free slots less running demands' cores), at least its min; the count is the tool's job count (ninja `-j`, cargo `CARGO_BUILD_JOBS`).
 //! Nested admission is refused: a thread holding a grant, or a process with a holder among its ancestors, would wait for slots its own holder keeps.
 //! Sizes and weights: `[pool]` in `workspace.toml` (ws_config.rs); the defaults and their derivation are on [`Class::default_weight`].
 
@@ -206,7 +206,7 @@ impl Class {
     }
 }
 
-/// What one test binary asks the pool: `mem_gib` whole memory slots it reserves, and `cores` of CPU it is expected to use. CPU is soft: no CPU slot is held (`cpu_fits`).
+/// What one test binary asks the pool: `mem_gib` whole memory slots it reserves (the holder record on them carries `cores`, so every admission counts it), and `cores` of CPU it is expected to use. CPU is a claim, not a slot: no CPU slot is held; `cpu_fits` checks it against `Snapshot::cpu_free`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Demand {
     pub mem_gib: u32,
@@ -218,19 +218,22 @@ fn mem_fits(budget: u32, held: u32, want: u32) -> bool {
     held.saturating_add(want) <= budget
 }
 
-/// Soft CPU: a claim of `cores` fits when the running claims' cores plus it stay within `free` CPU; a lane with nothing running always progresses, so the target alone cannot stall it.
-fn cpu_fits(free: f64, running_cores: f64, running: usize, cores: f64) -> bool {
-    running == 0 || running_cores + cores <= free
+/// Soft CPU: `cores` fits the free CPU of `Snapshot::cpu_free`. No idle escape: a claim above the free CPU waits (`try_demand_grant` clamps it to the pool, so an idle pool always fits it).
+fn cpu_fits(free: f64, cores: f64) -> bool {
+    cores <= free + CPU_EPS
 }
+
+/// f64 slack on CPU sums: claims are recorded in full precision (`demand_record`), so only the subtraction rounds.
+const CPU_EPS: f64 = 1e-9;
 
 /// Demand grants made by this process, numbered: a holder record names one grant. `snapshot` keys holders by record, so grants that shared one (checkout, pid, class) were counted once.
 static DEMAND_GRANTS: AtomicU64 = AtomicU64::new(0);
 
-/// The holder record of a demand: the holder's record, the grant's number and its cores (`record_cores` reads them back).
+/// The holder record of a demand: the holder's record, the grant's number and its cores (`record_cores` reads them back). Cores in shortest round-trip form: the snapshot reads back the exact claim.
 fn demand_record(who: &Path, cores: f64) -> String {
     let grant = DEMAND_GRANTS.fetch_add(1, Ordering::Relaxed);
     format!(
-        "{} grant {grant} cores {cores:.2}",
+        "{} grant {grant} cores {cores}",
         holder_record(who, Class::Test.name())
     )
 }
@@ -381,8 +384,12 @@ pub fn acquire_demand(ws: &Path, who: &Path, d: Demand) -> Result<Grant> {
     enqueue_demand(ws, who, d)?.wait(POLL, &mut |line| eprintln!("{line}"))
 }
 
-/// Takes `d`'s place for checkout `who` in workspace `ws` without waiting ([`Tier::of`] `who`): the queue serves places in the order taken, as for the classes. A demand larger than the pool's shared memory is refused.
+/// Takes `d`'s place for checkout `who` in workspace `ws` without waiting ([`Tier::of`] `who`): the queue serves places in the order taken, as for the classes. A demand larger than the pool's shared memory is refused, and so is one reserving no memory: its cores live only in its memory slots' holder records.
 pub fn enqueue_demand(ws: &Path, who: &Path, d: Demand) -> Result<Queued> {
+    ensure!(
+        d.mem_gib >= 1,
+        "pool: a demand reserves at least 1 GiB (its cores are seen only through its memory slots)"
+    );
     enqueue_with(ws, who, Class::Test, Tier::of(who), Some(d))
 }
 
@@ -561,7 +568,7 @@ fn wait_place(queued: Queued, poll: Duration, report: &mut dyn FnMut(&str)) -> R
     }
 }
 
-/// Every slot of the pool without waiting: a quiet window (no leaf build runs while it is held). `Err(line)` names the holders when any slot is taken; the slots taken are released again.
+/// Every slot of the pool without waiting: a quiet window (no leaf build runs while it is held). `Err(line)` names the holders when any slot is taken; the slots taken are released again. A running demand holds memory slots, so its cores refuse the window too.
 pub fn try_take_all(ws: &Path, who: &Path) -> Result<std::result::Result<Grant, String>> {
     let pool = ws_config::load(ws)?.pool;
     let dir = dir(ws);
@@ -857,13 +864,15 @@ fn probe(path: &Path) -> Result<Option<String>> {
     }
 }
 
-/// The whole request at once, or nothing: `mem_gib` memory slots, then CPU slots up to `cpu_max`, at least `cpu_min`. A partial take is released.
+/// The whole request at once, or nothing: `mem_gib` memory slots, then CPU slots up to `cpu_max` and the free CPU (`Snapshot::class_cpu`), at least `cpu_min`. A partial take is released.
 fn try_grant(
     dir: &Path,
     pool: &PoolConfig,
     w: ClassWeight,
     record: &str,
 ) -> Result<Option<(u32, Vec<Slot>)>> {
+    // one snapshot before any take: running demands' cores come off the free slots
+    let cap = w.cpu_max.min(snapshot(dir, pool)?.class_cpu());
     let mut files = Vec::new();
     let mut mem = 0;
     for i in 1..=shared_mem(pool) {
@@ -880,7 +889,7 @@ fn try_grant(
     }
     let mut cpu = 0;
     for i in 1..=pool.cpu_slots.value {
-        if cpu == w.cpu_max {
+        if cpu == cap {
             break;
         }
         if let Some(f) = try_take(&slot(dir, "cpu", i), record)? {
@@ -908,7 +917,7 @@ fn granted(
     }
 }
 
-/// The memory slots at once when the CPU target fits beside the running claims (`cpu_fits`, one snapshot). The CPU count is the claim's cores rounded up (the tool's job count); no CPU slot is held.
+/// The memory slots at once when the claim fits the free CPU (`cpu_fits` on `Snapshot::cpu_free`, one snapshot). A claim above the pool is clamped to it. The CPU count is the clamped cores rounded up (the tool's job count); no CPU slot is held.
 fn try_demand_grant(
     dir: &Path,
     pool: &PoolConfig,
@@ -916,11 +925,11 @@ fn try_demand_grant(
     record: &str,
 ) -> Result<Option<(u32, Vec<Slot>)>> {
     let snap = snapshot(dir, pool)?;
-    let (running_cores, running) = snap.running_cores();
-    if !cpu_fits(f64::from(snap.free_cpu), running_cores, running, d.cores) {
+    let cores = d.cores.min(f64::from(pool.cpu_slots.value));
+    if !cpu_fits(snap.cpu_free(), cores) {
         return Ok(None);
     }
-    Ok(try_demand(dir, pool, d, record)?.map(|files| (d.cores.ceil().max(1.0) as u32, files)))
+    Ok(try_demand(dir, pool, d, record)?.map(|files| (cores.ceil().max(1.0) as u32, files)))
 }
 
 /// `d.mem_gib` memory slots at once, or none. Free slots are counted first, so a refused demand takes none; a take that loses a race is released with the rest.
@@ -956,12 +965,19 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    /// The running demands' cores and their count: each holder record once, however many memory slots it holds.
-    fn running_cores(&self) -> (f64, usize) {
-        self.held
-            .keys()
-            .filter_map(|rec| record_cores(rec))
-            .fold((0.0, 0), |(cores, n), c| (cores + c, n + 1))
+    /// The running demands' cores: each holder record once, however many memory slots it holds.
+    fn running_cores(&self) -> f64 {
+        self.held.keys().filter_map(|rec| record_cores(rec)).sum()
+    }
+
+    /// Free CPU for admission: free CPU slots less the running demands' cores. The one reader of held CPU: class grants (`try_grant`), demand fits (`try_demand_grant`), light's bypass (`may_bypass`) and the wait line read it.
+    fn cpu_free(&self) -> f64 {
+        f64::from(self.free_cpu) - self.running_cores()
+    }
+
+    /// Whole CPU slots a class grant may take: `cpu_free`, floored.
+    fn class_cpu(&self) -> u32 {
+        (self.cpu_free() + CPU_EPS).floor().max(0.0) as u32
     }
 
     fn held_list(&self) -> String {
@@ -978,7 +994,7 @@ impl Snapshot {
 
 /// Light may take a free CPU slot past the queue head only when the head could not use it: its memory is short, or it still keeps `cpu_min` free after the take.
 fn may_bypass(head: ClassWeight, snap: &Snapshot) -> bool {
-    head.mem_gib > snap.free_mem || snap.free_cpu > head.cpu_min
+    head.mem_gib > snap.free_mem || snap.class_cpu() > head.cpu_min
 }
 
 /// Times this process queued light behind a head ticket whose class it could not read (`bypass_allowed`); printed in that line.
@@ -1047,7 +1063,7 @@ fn wait_line(
         class.name(),
         w.cpu_min,
         w.mem_gib,
-        snap.free_cpu,
+        snap.class_cpu(),
         pool.cpu_slots.value,
         snap.free_mem,
         shared_mem(pool),
@@ -1145,15 +1161,17 @@ mod demand_tests {
         assert!(!mem_fits(10, 6, 5));
     }
 
-    /// The CPU target is soft: a claim waits only while other claims run and their cores plus it exceed the free CPU; an idle lane always progresses.
+    /// The CPU claim is checked against the free CPU alone, busy or idle: an exact fit fits, a claim above it waits (no idle escape). The float sum is exact within CPU_EPS.
+    /// Derivation: 4 free admits 1 and 4 cores, refuses 4.5 and 9; 16 - 7.84 = 8.16 by hand.
     #[test]
-    fn a_soft_cpu_mismatch_defers_only_while_busy() {
-        assert!(!cpu_fits(4.0, 3.5, 1, 1.0), "busy: 3.5 + 1.0 > 4.0");
-        assert!(cpu_fits(4.0, 3.5, 1, 0.5), "exactly the free CPU fits");
-        assert!(cpu_fits(4.0, 0.0, 0, 1.0), "an idle lane progresses");
+    fn a_demand_fits_the_free_cpu_only() {
+        assert!(cpu_fits(4.0, 1.0));
+        assert!(cpu_fits(4.0, 4.0), "exact fit");
+        assert!(!cpu_fits(4.0, 4.5), "4.5 cores on 4 free wait");
+        assert!(!cpu_fits(4.0, 9.0), "9 cores on 4 free wait");
         assert!(
-            cpu_fits(4.0, 0.0, 0, 9.0),
-            "an idle lane progresses past the free CPU"
+            cpu_fits(16.0 - 7.84, 8.16),
+            "16 - 7.84 = 8.16 free: exact fit"
         );
     }
 
@@ -1193,7 +1211,7 @@ mod demand_tests {
         .expect("probe")
         .expect("2 fits");
         let snap = snapshot(&dir, &pool).expect("snapshot");
-        assert_eq!(snap.running_cores(), (3.5, 1));
+        assert_eq!(snap.running_cores(), 3.5);
         drop(held);
         std::fs::remove_dir_all(&ws).expect("cleanup");
     }
@@ -1230,8 +1248,108 @@ mod demand_tests {
             .expect("2 more fit"),
         ];
         let snap = snapshot(&dir, &pool).expect("snapshot");
-        assert_eq!(snap.running_cores(), (7.0, 2));
+        assert_eq!(snap.running_cores(), 7.0);
         drop(held);
+        std::fs::remove_dir_all(&ws).expect("cleanup");
+    }
+
+    /// One accounting, demand -> class: a running demand's cores come off the CPU a class grant takes. 16 slots less 7.5 cores leave 8.5: a class wanting up to 15 takes 8, one needing 9 waits.
+    #[test]
+    fn a_demand_holding_cores_cuts_a_class_grant() {
+        let (ws, pool) = pool("demand-cuts-class", 16, 10);
+        let dir = dir(&ws);
+        let held = try_demand(
+            &dir,
+            &pool,
+            Demand {
+                mem_gib: 1,
+                cores: 7.5,
+            },
+            &demand_record(Path::new("/nowhere/checkout"), 7.5),
+        )
+        .expect("probe")
+        .expect("1 GiB fits");
+        let (cpu, files) = try_grant(
+            &dir,
+            &pool,
+            ClassWeight {
+                cpu_min: 4,
+                cpu_max: 15,
+                mem_gib: 0,
+            },
+            "class",
+        )
+        .expect("probe")
+        .expect("4 slots fit 8.5 free");
+        assert_eq!(cpu, 8, "16 - 7.5 = 8.5 free: 8 whole slots");
+        drop(files);
+        let refused = try_grant(
+            &dir,
+            &pool,
+            ClassWeight {
+                cpu_min: 9,
+                cpu_max: 15,
+                mem_gib: 0,
+            },
+            "wide",
+        )
+        .expect("probe");
+        assert!(refused.is_none(), "9 whole slots do not fit 8.5 free");
+        drop(held);
+        std::fs::remove_dir_all(&ws).expect("cleanup");
+    }
+
+    /// One accounting, class -> demand: a demand fits only the CPU the running classes leave, with or without a running demand (the old idle escape let a 7-core demand fit beside 10 class slots). 16 - 10 = 6: 7 cores are refused, 6 fit exactly.
+    #[test]
+    fn a_class_grant_cuts_what_a_demand_fits() {
+        let (ws, pool) = pool("class-cuts-demand", 16, 10);
+        let dir = dir(&ws);
+        let (cpu, class) = try_grant(
+            &dir,
+            &pool,
+            ClassWeight {
+                cpu_min: 10,
+                cpu_max: 10,
+                mem_gib: 0,
+            },
+            "class",
+        )
+        .expect("probe")
+        .expect("10 slots fit 16");
+        assert_eq!(cpu, 10);
+        let fit = |cores: f64| {
+            try_demand_grant(
+                &dir,
+                &pool,
+                Demand { mem_gib: 1, cores },
+                &demand_record(Path::new("/nowhere/demand"), cores),
+            )
+            .expect("probe")
+        };
+        assert!(fit(7.0).is_none(), "16 - 10 = 6 free: 7 cores do not fit");
+        let exact = fit(6.0).expect("6 cores fit 6 free");
+        drop(exact);
+        drop(class);
+        assert!(fit(7.0).is_some(), "with the classes gone, 7 cores fit 16");
+        std::fs::remove_dir_all(&ws).expect("cleanup");
+    }
+
+    /// A demand's cores are seen only through its memory slots (holder records), so a demand reserving no memory would be invisible to every admission: refused at enqueue.
+    #[test]
+    fn a_demand_without_memory_is_refused() {
+        let (ws, _pool) = pool("no-mem", 16, 10);
+        let refused = enqueue_demand(
+            &ws,
+            Path::new("zero"),
+            Demand {
+                mem_gib: 0,
+                cores: 4.0,
+            },
+        );
+        assert!(
+            refused.is_err(),
+            "0 GiB demand: its 4 cores would be invisible"
+        );
         std::fs::remove_dir_all(&ws).expect("cleanup");
     }
 }
@@ -1299,22 +1417,26 @@ mod tests {
         }
     }
 
-    /// A thread that takes a demand as checkout `who`, reports its grant as `mem N`, and holds it until `release` is sent (or dropped).
+    /// A thread that takes a 1-core demand as checkout `who`, reports its grant as `mem N`, and holds it until `release` is sent (or dropped).
     fn demand_contender(ws: &Path, who: &'static str, mem_gib: u32) -> Contender {
+        demand_contender_of(
+            ws,
+            who,
+            Demand {
+                mem_gib,
+                cores: 1.0,
+            },
+        )
+    }
+
+    /// [`demand_contender`] for the demand given: its cores are the test's.
+    fn demand_contender_of(ws: &Path, who: &'static str, d: Demand) -> Contender {
         let (_no_waits, waits) = mpsc::channel();
         let (gtx, granted) = mpsc::channel();
         let (release, rrx) = mpsc::channel::<()>();
         let ws = ws.to_owned();
         std::thread::spawn(move || {
-            let grant = acquire_demand(
-                &ws,
-                Path::new(who),
-                Demand {
-                    mem_gib,
-                    cores: 1.0,
-                },
-            )
-            .expect("acquire_demand");
+            let grant = acquire_demand(&ws, Path::new(who), d).expect("acquire_demand");
             let _ = gtx.send(format!("mem {}", grant.mem_gib));
             let _ = rrx.recv();
             drop(grant);
@@ -1479,6 +1601,59 @@ mod tests {
             .expect("served once the blocked ticket left");
         drop(release);
         drop(holder);
+    }
+
+    /// Queue order, blocked on CPU: a ticket behind a head that cannot fit waits, though it would fit by itself. 16 slots less 15 held cores leave 1 free: a 4-core head waits, and a 1-core ticket behind it, which fits that 1, still waits. Both are served once the holder leaves.
+    /// Derivation: 16 - 15 = 1; 4 > 1 blocks the head; 1 <= 1 fits the ticket behind.
+    #[test]
+    fn a_fitting_ticket_waits_behind_a_head_blocked_on_cpu() {
+        let ws = scratch_ws("behind-cpu", Some("[pool]\ncpu_slots = 16\nmem_gib = 20\n"));
+        let holder = demand_contender_of(
+            &ws,
+            "holder",
+            Demand {
+                mem_gib: 1,
+                cores: 15.0,
+            },
+        );
+        assert_eq!(holder.granted.recv_timeout(WAIT).expect("holder"), "mem 1");
+        let head = enqueue_demand(
+            &ws,
+            Path::new("head"),
+            Demand {
+                mem_gib: 1,
+                cores: 4.0,
+            },
+        )
+        .expect("head's place");
+        let behind = enqueue_demand(
+            &ws,
+            Path::new("behind"),
+            Demand {
+                mem_gib: 1,
+                cores: 1.0,
+            },
+        )
+        .expect("behind's place");
+        let (head_release, head_rx) = mpsc::channel();
+        let (head_refused, head_granted) = waiter(head, head_rx);
+        head_refused.recv_timeout(WAIT).expect("head queued");
+        let (behind_release, behind_rx) = mpsc::channel();
+        let (behind_refused, behind_granted) = waiter(behind, behind_rx);
+        behind_refused.recv_timeout(WAIT).expect("behind queued");
+        assert!(
+            behind_granted.recv_timeout(STILL_WAITING).is_err(),
+            "the 1-core ticket took the CPU its blocked head waits for"
+        );
+        drop(holder);
+        head_granted
+            .recv_timeout(BACKSTOP + WAIT)
+            .expect("head served once the holder left");
+        behind_granted
+            .recv_timeout(BACKSTOP + WAIT)
+            .expect("behind served once the head is");
+        drop((head_release, behind_release));
+        std::fs::remove_dir_all(&ws).expect("cleanup");
     }
 
     /// A queued demand grant adds its queue time to the pool's tally, and its grant line prints that same value; a grant that finds the slots free adds nothing.
