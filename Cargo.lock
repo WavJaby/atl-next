@@ -839,6 +839,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "atl-specialize"
+version = "0.0.0"
+dependencies = [
+ "atl-broker",
+ "atl-bwrap",
+ "landlock",
+ "libc",
+ "rustix",
+ "seccompiler",
+]
+
+[[package]]
 name = "atl-vulkan-driver"
 version = "0.0.0"
 dependencies = [

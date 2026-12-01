@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: MIT
+//! The new root: a tmpfs on the stage dir, the plan's binds from the zygote's view (recursive: the zygote's mounts are locked in the new user namespace, and a locked tree binds only whole), fresh tmpfs dirs, then `pivot_root` and the old root detached.
+//! A read-only bind is remounted with the source's locked flags kept (nosuid, nodev, noexec, atime): a remount that clears one is refused (EPERM) in a user namespace.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use rustix::fs::StatVfsMountFlags as Vfs;
+use rustix::mount::{MountFlags, MountPropagationFlags, UnmountFlags};
+
+use crate::{Error, Grant, Mount, Step};
+
+/// Where the old root sits between `pivot_root` and its detach.
+const OLD_ROOT: &str = ".old-root";
+
+fn inside(stage: &Path, at: &Path) -> PathBuf {
+    stage.join(at.strip_prefix("/").unwrap_or(at))
+}
+
+/// The mount flags of `path`'s mount that a bind remount must repeat.
+fn kept_flags(path: &Path) -> rustix::io::Result<MountFlags> {
+    let f = rustix::fs::statvfs(path)?.f_flag;
+    let mut m = MountFlags::empty();
+    for (v, mf) in [
+        (Vfs::NOSUID, MountFlags::NOSUID),
+        (Vfs::NODEV, MountFlags::NODEV),
+        (Vfs::NOEXEC, MountFlags::NOEXEC),
+        (Vfs::NOATIME, MountFlags::NOATIME),
+        (Vfs::NODIRATIME, MountFlags::NODIRATIME),
+        (Vfs::RELATIME, MountFlags::RELATIME),
+    ] {
+        if f.contains(v) {
+            m |= mf;
+        }
+    }
+    Ok(m)
+}
+
+pub(crate) fn build(stage: &Path, mounts: &[Mount], tmpfs: &[PathBuf]) -> Result<(), Error> {
+    // nothing below propagates back to the zygote's view
+    rustix::mount::mount_change(
+        "/",
+        MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
+    )
+    .step("make / private")?;
+    rustix::mount::mount(
+        "tmpfs",
+        stage,
+        "tmpfs",
+        MountFlags::NOSUID | MountFlags::NODEV,
+        c"mode=0755",
+    )
+    .step("root tmpfs")?;
+    for m in mounts {
+        let target = inside(stage, &m.at);
+        if m.host.is_dir() {
+            fs::create_dir_all(&target).step("bind target dir")?;
+        } else {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).step("bind target parent")?;
+            }
+            fs::File::create(&target).step("bind target file")?;
+        }
+        rustix::mount::mount_bind_recursive(&m.host, &target).step("bind")?;
+        if m.grant == Grant::Ro {
+            let flags = kept_flags(&target).step("statvfs bind")?;
+            rustix::mount::mount_remount(
+                &target,
+                MountFlags::BIND | MountFlags::RDONLY | flags,
+                "",
+            )
+            .step("remount bind ro")?;
+        }
+    }
+    for t in tmpfs {
+        let target = inside(stage, t);
+        fs::create_dir_all(&target).step("tmpfs dir")?;
+        rustix::mount::mount(
+            "tmpfs",
+            &target,
+            "tmpfs",
+            MountFlags::NOSUID | MountFlags::NODEV,
+            c"mode=1777",
+        )
+        .step("tmpfs")?;
+    }
+    let old = stage.join(OLD_ROOT);
+    fs::create_dir(&old).step("old root dir")?;
+    rustix::process::pivot_root(stage, &old).step("pivot_root")?;
+    std::env::set_current_dir("/").step("chdir /")?;
+    let old = Path::new("/").join(OLD_ROOT);
+    rustix::mount::unmount(&old, UnmountFlags::DETACH).step("detach old root")?;
+    fs::remove_dir(&old).step("remove old root dir")?;
+    // the root tmpfs itself read-only: only binds and tmpfs dirs are writable
+    let flags = kept_flags(Path::new("/")).step("statvfs /")?;
+    rustix::mount::mount_remount("/", MountFlags::RDONLY | flags, "").step("remount / ro")?;
+    Ok(())
+}

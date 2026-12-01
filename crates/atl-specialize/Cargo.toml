@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "atl-specialize"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+landlock.workspace = true
+rustix.workspace = true
+seccompiler.workspace = true
+
+[dev-dependencies]
+atl-broker = { path = "../atl-broker" }
+atl-bwrap = { path = "../atl-bwrap" }
+libc.workspace = true
+
+# harness = false: each case forks; libtest's threads would make the parent multi-threaded, and the case runs in its own bwrap zygote-like sandbox
+[[test]]
+name = "after_fork"
+harness = false
+
+[lints]
+workspace = true
