@@ -15,5 +15,15 @@ capi = []
 [package.metadata.capi.header]
 generation = false
 
+[dependencies]
+# the zygote child's sandbox and the plan channel it reads before each fork (zygote.rs)
+atl-specialize = { path = "../atl-specialize" }
+# fork, signals, descriptors and dlopen of the zygote natives (zygote.rs)
+libc.workspace = true
+
+[build-dependencies]
+anyhow.workspace = true
+atl-bridgegen = { path = "../atl-bridgegen" }
+
 [lints]
 workspace = true

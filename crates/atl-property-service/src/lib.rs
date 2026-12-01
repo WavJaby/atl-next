@@ -58,6 +58,8 @@ const CONSTANTS: &[(&str, &str)] = &[
     ("apex.all.ready", "true"),
     // base_system.mk PRODUCT_SYSTEM_PROPERTIES: in every device's /system/build.prop (atrace: no tags on). The converter's build.prop does not read product makefiles
     ("debug.atrace.tags.enableflags", "0"),
+    // a product without RenderScript (no libRS, no libcompiler_rt in ATL's build): ZygoteInit.preloadSharedLibraries loads libcompiler_rt unless it is set, as products that drop RenderScript set it; RenderScript.java's own check reads it too
+    ("config.disable_renderscript", "1"),
     // ActivityTaskManagerService retrieveSettings writes DisplayProperties.debug_force_rtl from Settings.Global development_force_rtl at system start; ATL has no such setting, so its default 0 -> "false"
     ("debug.force_rtl", "false"),
     // this device's bootloader state: unlocked, with no verified boot (manager 2026-11-23). "orange" = Unverified; "green" would claim a verified boot ATL cannot back. hal/lib.rs get_boot_info maps orange to Unverified (:53-59); adbd reads orange as unlocked (packages/modules/adb/daemon/main.cpp:221)

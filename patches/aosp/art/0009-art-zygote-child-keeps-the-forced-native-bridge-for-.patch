@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Tue, 1 Dec 2026 18:33:39 +0800
+Subject: [PATCH] art: zygote child keeps the forced native bridge for the
+ runtime ISA
+
+nativePostForkChild unloads the native bridge whenever the app ISA is
+the runtime ISA, even under -Xforce-nb-testing, which the non-zygote
+branch of Runtime::Init honours.
+
+Upstream-Status: Pending
+Patch-Reason: ATL runs same-ISA bionic code through the identity bridge; a zygote child picks the bridge action here from the ISA alone, and no launcher or environment input reaches this choice
+---
+SPDX-License-Identifier: Apache-2.0
+ runtime/native/dalvik_system_ZygoteHooks.cc | 2 +-
+ runtime/runtime.h                           | 3 +++
+ 2 files changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/runtime/native/dalvik_system_ZygoteHooks.cc b/runtime/native/dalvik_system_ZygoteHooks.cc
+index 3af197866bf1f5a8fb2a0061f2bf2bd1f4ecc255..e36d20b9b70181cf930b3b45635d822b5b129ba9 100644
+--- a/runtime/native/dalvik_system_ZygoteHooks.cc
++++ b/runtime/native/dalvik_system_ZygoteHooks.cc
+@@ -428,7 +428,7 @@ static void ZygoteHooks_nativePostForkChild(JNIEnv* env,
+     ScopedUtfChars isa_string(env, instruction_set);
+     InstructionSet isa = GetInstructionSetFromString(isa_string.c_str());
+     Runtime::NativeBridgeAction action = Runtime::NativeBridgeAction::kUnload;
+-    if (isa != InstructionSet::kNone && isa != kRuntimeISA) {
++    if (isa != InstructionSet::kNone && (isa != kRuntimeISA || runtime->IsNativeBridgeForced())) {
+       action = Runtime::NativeBridgeAction::kInitialize;
+     }
+     runtime->InitNonZygoteOrPostFork(env, is_system_server, is_zygote, action, isa_string.c_str());
+diff --git a/runtime/runtime.h b/runtime/runtime.h
+index 42fc0e3b768220a238895db771eb582a7f82719c..4e6dee612368249b2bebebf155d4cfce302636b7 100644
+--- a/runtime/runtime.h
++++ b/runtime/runtime.h
+@@ -588,6 +588,9 @@ class Runtime {
+     kInitialize
+   };
+ 
++  // -Xforce-nb-testing: the native bridge stays for an app of the runtime's own ISA.
++  bool IsNativeBridgeForced() const { return force_native_bridge_; }
++
+   jit::Jit* GetJit() const {
+     return jit_.get();
+   }

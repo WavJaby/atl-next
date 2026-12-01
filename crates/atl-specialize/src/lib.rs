@@ -11,10 +11,55 @@ mod root;
 
 use std::fmt;
 use std::io;
+use std::os::fd::AsFd;
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
+
+/// The plan channel's control-socket name: the zygote finds its end as init passes sockets, in `ANDROID_SOCKET_<name>` (cutils sockets.h `ANDROID_SOCKET_ENV_PREFIX`), next to `zygote` and `usap_pool_primary`.
+pub const PLAN_SOCKET: &str = "atl_zygote_plan";
+
+/// One fork request's plan, sent on the plan channel (a `SOCK_SEQPACKET` socket, one message each) before its AOSP argument list goes to the zygote socket: the zygote reads them in order, one per fork, and refuses a plan whose `uid` and `nice_name` are not the request's.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Request {
+    /// The request's `--nice-name`.
+    pub nice_name: String,
+    pub plan: Plan,
+}
+
+/// The largest message [`recv`] takes: far above a plan's size (tens of binds + a seccomp program of a few KiB, as JSON).
+const MAX_REQUEST: usize = 1 << 20;
+
+/// Sends `request` as one message on the plan channel.
+pub fn send(socket: impl AsFd, request: &Request) -> io::Result<()> {
+    let bytes = serde_json::to_vec(request).map_err(io::Error::other)?;
+    let n = rustix::net::send(socket, &bytes, rustix::net::SendFlags::empty())?;
+    if n != bytes.len() {
+        return Err(io::Error::other(format!(
+            "plan channel took {n} of {} bytes",
+            bytes.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Receives the next request from the plan channel; blocks until one comes. A closed channel or a truncated message is an error.
+pub fn recv(socket: impl AsFd) -> io::Result<Request> {
+    let mut buf = vec![0u8; MAX_REQUEST];
+    let (n, len) = rustix::net::recv(socket, &mut buf[..], rustix::net::RecvFlags::TRUNC)?;
+    if len == 0 {
+        return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+    }
+    if len > n {
+        return Err(io::Error::other(format!(
+            "plan message of {len} bytes over {MAX_REQUEST}"
+        )));
+    }
+    serde_json::from_slice(&buf[..n]).map_err(io::Error::other)
+}
+
 /// One recursive bind from the zygote's view into the new root.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mount {
     /// Path in the zygote's view.
     pub host: PathBuf,
@@ -24,7 +69,7 @@ pub struct Mount {
 }
 
 /// What the process may do under a bind, as Landlock rights (atl-sandbox-stub's `--ro` / `--rw` / `--device`); `Ro` binds are also remounted read-only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Grant {
     /// read, list, execute
     Ro,
@@ -35,7 +80,7 @@ pub enum Grant {
 }
 
 /// What one app process becomes.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Plan {
     /// The uid and gid inside the new user namespace, mapped onto the zygote's own (the appId model: every app uid is one host uid).
     pub uid: u32,

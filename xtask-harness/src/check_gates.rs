@@ -130,6 +130,7 @@ pub const ROWS: &[Row] = &[
     // its --out is its own output dir (default under the workspace, never the build dir); runs on the host's ICD (lavapipe on WSL)
     Row::new(&["vk-driver"], false, false),
     Row::new(&["nb-isa"], true, true),
+    Row::new(&["zygote"], true, true),
     Row::new(&["ui-module"], false, true),
     // ping-to-pong time bounds
     Row::new(&["platform-ui"], false, false).serial(),

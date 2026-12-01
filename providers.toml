@@ -106,7 +106,7 @@ reason = "Adobe DNG SDK: its patent licence is limited to reading/writing DNG (f
 
 ["libandroid_runtime"]
 provider = "crate:atl-android-runtime"
-reason = "DngCreator's JNI needs libdng_sdk (none: its licence); the Zygote JNI serves a zygote ATL v1 does not have (atld starts each app); the crate's register_* return 0 for them"
+reason = "DngCreator's JNI needs libdng_sdk (none: its licence); the Zygote JNI (Zygote, ZygoteCommandBuffer, ZygoteInit) is replaced by the crate's zygote.rs (rung 5): AOSP's specialization is SELinux, storage mounts and setresuid in the device's one namespace set, which Linux cannot give a desktop user (rungs 1-4 fail), and ATL's child builds its sandbox in-process with atl-specialize from atld's plan; the crate's register_* return 0 for DngCreator"
 srcs = [
     "android_hardware_camera2_DngCreator.cpp",
     "com_android_internal_os_Zygote.cpp",

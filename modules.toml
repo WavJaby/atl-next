@@ -29,9 +29,9 @@ uses = ["bionic", "android-paths", "layout"]
 [broker]
 # atl-sandbox-stub: the in-child stage bwrap runs before the program (Landlock, then exec); atl-sandbox-probe: what an app process reaches (`xtask test sandbox`);
 # atl-sandbox-join: runs a web process's bwrap inside its app's pid and mount namespaces; atl-flatpak-spawn: the `flatpak-spawn` shim every app sandbox shows, webspawn's client;
-# atl-specialize: the in-process sandbox builder a zygote child runs after fork (prefork plan P0; not wired yet)
+# atl-specialize: the in-process sandbox builder a zygote child runs after fork, and the plan channel's message form (exported: android-runtime's zygote natives run it)
 crates = ["atl-broker", "atl-sandbox-stub", "atl-sandbox-probe", "atl-sandbox-join", "atl-flatpak-spawn", "atl-specialize"]
-exports = ["atl-broker"]
+exports = ["atl-broker", "atl-specialize"]
 uses = ["binder", "android-paths", "bwrap", "diag"]
 
 # the Android filesystem layout inside the sandbox: the only home of Android path literals (xtask check source rule android-paths)
@@ -110,9 +110,10 @@ crates = ["atl-composer"]
 exports = ["atl-composer"]
 uses = ["aidl", "compositor", "libgui-parcel", "ime", "libinput", "platform-ui", "scene-buffer", "services-wire", "services-types", "generators", "android-paths", "service-view", "gralloc", "diag", "launch", "looper"]
 
-# framework natives (libandroid_runtime) ATL implements itself instead of building their AOSP sources
+# framework natives (libandroid_runtime) ATL implements itself instead of building their AOSP sources; broker: the zygote child's sandbox builder and plan channel (atl-specialize); generators: jni.h's layout (build)
 [android-runtime]
 crates = ["atl-android-runtime"]
+uses = ["broker", "generators"]
 
 # API outcomes counted per process: the aidl patch's reply hook, hand-written dispatchers, the native bridge's refusals (a leaf; converter-built AIDL crates and atl-parcelables link it as rust_library libatl_diag)
 [diag]

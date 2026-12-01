@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! The command line: `atl-app-launcher [--target-sdk=<n>] [--app] [--instruction-set=<isa>] [--package=<name>] [--pipewire-socket=<path>] [--no-audio-service] [--break-cblk] [--no-media-extractor-service] [--no-media-player-service] [--break-mix] <VM option>... <class> [<arg>...]`.
+//! The command line: `atl-app-launcher [--target-sdk=<n>] [--app | --zygote] [--break-thread-before-fork] [--instruction-set=<isa>] [--package=<name>] [--pipewire-socket=<path>] [--no-audio-service] [--break-cblk] [--no-media-extractor-service] [--no-media-player-service] [--break-mix] <VM option>... <class> [<arg>...]`.
 //! VM options are dalvikvm's (art/dalvikvm/dalvikvm.cc): every argument up to the first not starting with `-` goes to `JNI_CreateJavaVM`, `-cp` / `-classpath` taking the next one with it; the class follows, then main's arguments.
 //! Launcher options start with `--` and come first; ART takes no option of that form.
 
@@ -14,6 +14,10 @@ pub struct Launch {
     pub target_sdk: i32,
     /// An app process (lib.rs app mode): the class runs as zygote's child runs it, not as dalvikvm's main.
     pub app: bool,
+    /// The zygote (lib.rs zygote mode): the VM made with `-Xzygote`, and the class (`com.android.internal.os.ZygoteInit`) run as app_process runs it, its class name first in main's arguments.
+    pub zygote: bool,
+    /// Test only: zygote mode starts a thread before the VM exists, the zygote gate's break: ART's PreZygoteFork must refuse to fork a process with two threads.
+    pub break_thread_before_fork: bool,
     /// The app's instruction set (arches.toml row key), as zygote's `--instruction-set` carries it from the package's `primaryCpuAbi`; the broker passes it for every app process, the bridge's
     /// ISA (lib.rs `native_bridge_options`). None: a process of no package; ART runs its own ISA.
     pub instruction_set: Option<String>,
@@ -39,6 +43,8 @@ pub struct Launch {
 
 const TARGET_SDK: &str = "--target-sdk=";
 const APP: &str = "--app";
+const ZYGOTE: &str = "--zygote";
+const BREAK_THREAD_BEFORE_FORK: &str = "--break-thread-before-fork";
 const INSTRUCTION_SET: &str = "--instruction-set=";
 const PACKAGE: &str = "--package=";
 const PIPEWIRE_SOCKET: &str = "--pipewire-socket=";
@@ -56,6 +62,8 @@ pub fn parse(argv: impl IntoIterator<Item = OsString>) -> Result<Launch, String>
     let mut launch = Launch {
         target_sdk: 0,
         app: false,
+        zygote: false,
+        break_thread_before_fork: false,
         instruction_set: None,
         package: None,
         pipewire_socket: None,
@@ -73,6 +81,16 @@ pub fn parse(argv: impl IntoIterator<Item = OsString>) -> Result<Launch, String>
         let text = arg.to_string_lossy();
         if text == APP {
             launch.app = true;
+            pending = it.next().transpose()?;
+            continue;
+        }
+        if text == ZYGOTE {
+            launch.zygote = true;
+            pending = it.next().transpose()?;
+            continue;
+        }
+        if text == BREAK_THREAD_BEFORE_FORK {
+            launch.break_thread_before_fork = true;
             pending = it.next().transpose()?;
             continue;
         }
@@ -147,6 +165,9 @@ pub fn parse(argv: impl IntoIterator<Item = OsString>) -> Result<Launch, String>
         pending = it.next().transpose()?;
     }
     launch.args = it.collect::<Result<_, _>>()?;
+    if launch.app && launch.zygote {
+        return Err(format!("{APP} and {ZYGOTE}: a process is one or the other"));
+    }
     Ok(launch)
 }
 
@@ -202,6 +223,21 @@ mod tests {
         let l = p(&["--break-mix", "Main"]).unwrap();
         assert!(l.break_mix && !l.break_cblk);
         assert!(!p(&["Main"]).unwrap().break_mix);
+    }
+
+    #[test]
+    fn zygote_is_a_launcher_option() {
+        let l = p(&[
+            "--zygote",
+            "--break-thread-before-fork",
+            "com.android.internal.os.ZygoteInit",
+            "--abi-list=x86_64",
+        ])
+        .unwrap();
+        assert!(l.zygote && l.break_thread_before_fork && !l.app);
+        assert_eq!(l.args, [c("--abi-list=x86_64")]);
+        assert!(!p(&["Main"]).unwrap().zygote);
+        assert!(p(&["--app", "--zygote", "Main"]).is_err());
     }
 
     #[test]

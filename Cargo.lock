@@ -109,6 +109,12 @@ version = "0.0.0"
 [[package]]
 name = "atl-android-runtime"
 version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "atl-bridgegen",
+ "atl-specialize",
+ "libc",
+]
 
 [[package]]
 name = "atl-app-launcher"
@@ -848,6 +854,8 @@ dependencies = [
  "libc",
  "rustix",
  "seccompiler",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3128,6 +3136,7 @@ dependencies = [
  "atl-sepolicy",
  "atl-services-types",
  "atl-sigaction-hook",
+ "atl-specialize",
  "atl-wayland-wire",
  "clap",
  "object",

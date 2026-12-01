@@ -21,6 +21,10 @@
 //! 5c'. `AndroidKeyStoreProvider.install()`, what zygote's preload did for every app (ZygoteInit.warmUpJcaProviders): the AndroidKeyStore JCA provider; fatal on an exception, as in zygote;
 //! 5c. `ZygoteInit.zygoteInit(targetSdk, no disabled changes, [class, args...], boot class loader)` and the Runnable it returns (RuntimeInit.applicationInit -> `class.main(args)`), as zygote runs it; an app's class is android.app.ActivityThread with `seq=<startSeq>`.
 //!
+//! Zygote mode (`--zygote`) is app_process's `--zygote` start (frameworks/base/cmds/app_process app_main.cpp, AndroidRuntime::start): steps 0-1 and 3 only, so no thread exists before the first fork (ART PreZygoteFork needs exactly one);
+//! the VM made with `-Xzygote` and the native bridge options without an ISA (the bridge loads before fork, each child initialises it for its ISA: ZygoteHooks postForkChild, patches/aosp/art 0009), libandroid_runtime around it (5a),
+//! then `ZygoteInit.main([class, args...])` as AndroidRuntime::start passes it. Each forked child returns from it after its own main, and ends as dalvikvm does.
+//!
 //! The library holds all of it, built as cdylib `libatl_app_runtime.so` with one C entry (`ffi::atl_app_main`); the executable (`src/main.rs`, feature `converter`) is its loader, `dlopen`ing it `RTLD_LOCAL`, so no AOSP object enters global scope and host objects loaded later
 //! (the UI module) resolve among themselves. The executable needs a link no plain cargo build can make: DT_NEEDED on the converter's libsigchain ahead of libc, as the converter links dalvikvm's device variant, so `sigaction` / `signal` of every library loaded later, in either group,
 //! bind to the loader's interposer, which forwards to libsigchain (then lets the native bridge wrap the new handler, loader.rs), and a game engine's or crash reporter's own SIGSEGV handler is chained behind ART's fault handler instead of replacing it. `xtask native` builds both (build.rs says how) and installs the library on the runtime library path (xtask packages.rs).
@@ -297,10 +301,60 @@ fn load_runtime() -> Result<ffi::Runtime> {
     Ok(rt)
 }
 
+/// Zygote mode (module doc).
+fn run_zygote(launch: &args::Launch, rt: &ffi::Runtime) -> Result<i32> {
+    // the zygote's own /proc (prefork plan S3 zygote profile): its pid namespace's, other apps' entries hidden; mounted here, not by bwrap, so /proc/sys is writable where each child's specialization writes
+    {
+        use rustix::mount::MountFlags;
+        rustix::mount::mount(
+            "proc",
+            "/proc",
+            "proc",
+            MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+            c"hidepid=invisible",
+        )
+        .context(
+            "mounting the zygote's /proc (the zygote runs in its own user and pid namespace)",
+        )?;
+    }
+    if launch.break_thread_before_fork {
+        std::thread::Builder::new()
+            .name("break-fork".into())
+            .spawn(|| {
+                loop {
+                    std::thread::park();
+                }
+            })
+            .context("starting the break thread")?;
+    }
+    let mut vm_options = launch.vm_options.clone();
+    vm_options.push(c"-Xzygote".to_owned());
+    vm_options.extend(native_bridge_options(
+        rt.property(c"ro.dalvik.vm.native.bridge"),
+        None,
+    ));
+    let vm = rt.create_vm(&vm_options)?;
+    rt.install_logger();
+    let Some(class) = &launch.class else {
+        bail!("Class name required");
+    };
+    ffi::AndroidRuntime::load()?.attach(&vm)?;
+    // AndroidRuntime::start: the class name is main's first argument (ZygoteInit.main reads options from index 1)
+    let args: Vec<std::ffi::CString> = std::iter::once(std::ffi::CString::new(class.as_str())?)
+        .chain(launch.args.iter().cloned())
+        .collect();
+    let rc = vm.run_main(class, &args);
+    vm.shut_down()?;
+    Ok(rc)
+}
+
 fn run(argv: Vec<std::ffi::OsString>) -> Result<i32> {
     let started = std::time::Instant::now();
     let launch = args::parse(argv).map_err(|e| anyhow!(e))?;
     let rt = load_runtime()?;
+    if launch.zygote {
+        return run_zygote(&launch, &rt);
+    }
     install_service_view()?;
     serve_media_services(&launch)?;
     let window = if launch.app && rt.property(c"ro.atl.ui").as_deref() == Some("gtk") {

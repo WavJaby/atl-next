@@ -352,6 +352,7 @@ pub const GATES: &[(&str, GoalsOf)] = &[
     ("instrument", instrument_gate),
     ("native-load", native_load),
     ("nb-isa", || Goals::host(&HOST_ART)),
+    ("zygote", || Goals::host(&HOST_ART)),
     ("parcel", || {
         native_load().with(Goals::host(&[
             "libbinder_rs",

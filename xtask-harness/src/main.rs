@@ -85,6 +85,7 @@ mod vk_driver;
 mod wait;
 mod wayland_proxy;
 mod window;
+mod zygote;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -194,6 +195,8 @@ enum Test {
     NativeLoad(native_load::Args),
     /// ART's `-Xnative-bridge-isa:<isa>` (patches/aosp/art 0004) under atl-app-launcher with the bridge loaded: `arm64` with no arm64 engine staged reaches the bridge's `initialize`, which refuses naming it; an unknown ISA is refused at parse. `--break delivery|parse` must each turn its check red. Logs: stdout.
     NbIsa(nb_isa::Args),
+    /// AOSP's ZygoteInit on host ART under atl-app-launcher `--zygote` (prefork plan P1): two app children forked through ATL's Zygote natives, each specialized by atl-specialize from the plan channel, reach a test main through AOSP's child path with the native bridge kept; prints request->main per child. `--break thread` (a thread before fork) must be refused by ART. Logs: <out>/zygote.
+    Zygote(zygote::Args),
     /// The installer process (atl-installer, plan item 4b M1-M5): AOSP's ApkLiteParseUtils, ParsingPackageUtils and NativeLibraryHelper over a package dir on host ART, every run through the broker's installer profile (its own uid, read-only runtime and package, one output dir, no network, the measured seccomp filter); package, versionCode, splits, components and natives equal aapt2 and the zip. Prints the VM start, parse and natives times and the seccomp denials of the run. `--break` names each turn the gate red with the refusal named (installer.rs).
     Installer(installer::Args),
     /// AOSP servicemanager + `service list` / `check` through atl-binderd on libbinder's driver seam; binderd's counters must show the expected driver paths firing.
@@ -416,6 +419,9 @@ fn main() -> Result<ExitCode> {
         Command::Test {
             test: Test::NbIsa(args),
         } => nb_isa::run(&root, &args),
+        Command::Test {
+            test: Test::Zygote(args),
+        } => zygote::run(&root, &args),
         Command::Test {
             test: Test::RvQemu(args),
         } => rv_qemu::run(&root, &args),
@@ -679,6 +685,7 @@ fn verdict_name(command: &Command) -> Option<&'static str> {
         Command::Test { test } => match test {
             Test::NativeLoad(_) => "native-load",
             Test::NbIsa(_) => "nb-isa",
+            Test::Zygote(_) => "zygote",
             Test::Installer(_) => "installer",
             Test::Signing(_) => "signing",
             Test::Parcel(_) => "parcel",
