@@ -646,8 +646,20 @@ fn boot_image(out: &Path, isa: &str, art: &Path, lib: &Path, boot: &[PathBuf]) -
         out.display()
     );
     let dir = out.join(BOOT_IMAGE).join(isa);
+    // parallel gates stage at once: one generates under the lock into <isa>.tmp, renamed into place -> no gate sees a half-written image
+    let tmp = dir.with_extension("tmp");
+    std::fs::create_dir_all(out.join(BOOT_IMAGE))?;
+    let lock_path = dir.with_extension("lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("opening {}", lock_path.display()))?;
+    let _lock = crate::flock::Flock::take(lock_file, crate::flock::Mode::Exclusive)
+        .with_context(|| format!("flock {}", lock_path.display()))?;
     // ANDROID_ROOT / --android-root: an empty dir, as Soong's out/empty (the image reads nothing from it)
-    let (data, empty) = (dir.join("data"), dir.join("empty"));
+    let (data, empty) = (tmp.join("data"), tmp.join("empty"));
     let mut cmd = Command::new(&dex2oat);
     cmd.env("LD_LIBRARY_PATH", lib)
         .env("ANDROID_ROOT", &empty)
@@ -661,12 +673,12 @@ fn boot_image(out: &Path, isa: &str, art: &Path, lib: &Path, boot: &[PathBuf]) -
     }
     cmd.arg("--generate-build-id")
         .arg("--image-format=lz4hc")
-        .arg(format!("--oat-file={}", dir.join("boot.oat").display()))
+        .arg(format!("--oat-file={}", tmp.join("boot.oat").display()))
         .arg(format!(
             "--oat-location={}/{isa}/boot.oat",
             atl_android_paths::SYSTEM_FRAMEWORK
         ))
-        .arg(format!("--image={}", dir.join("boot.art").display()))
+        .arg(format!("--image={}", tmp.join("boot.art").display()))
         .arg(format!("--instruction-set={isa}"))
         .arg(format!("--android-root={}", empty.display()))
         .args([
@@ -689,14 +701,18 @@ fn boot_image(out: &Path, isa: &str, art: &Path, lib: &Path, boot: &[PathBuf]) -
     }
     let stamp_file = dir.join(BOOT_IMAGE_STAMP);
     if std::fs::read_to_string(&stamp_file).ok().as_deref() != Some(stamp.as_str()) {
-        if dir.exists() {
-            std::fs::remove_dir_all(&dir)?;
+        if tmp.exists() {
+            std::fs::remove_dir_all(&tmp)?;
         }
         std::fs::create_dir_all(&data)?;
         std::fs::create_dir_all(&empty)?;
         exec(&mut cmd, "dex2oat (boot image)")?;
         std::fs::remove_dir_all(&data)?;
-        std::fs::write(&stamp_file, &stamp)?;
+        std::fs::write(tmp.join(BOOT_IMAGE_STAMP), &stamp)?;
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)?;
+        }
+        std::fs::rename(&tmp, &dir)?;
     }
     let framework = art.join("framework");
     std::fs::create_dir_all(&framework)?;
