@@ -52,15 +52,6 @@ impl Processes {
         self.ended.notify_all();
     }
 
-    /// The started processes not killed: the run's teardown list.
-    pub fn running(&self) -> Vec<i32> {
-        self.lock()
-            .iter()
-            .filter(|(_, l)| !l.killed)
-            .map(|(pid, _)| *pid)
-            .collect()
-    }
-
     /// Returns once every process of `package` is reaped. Killed counts as alive. After `limit`: error naming the pids still there.
     pub fn wait_gone(&self, package: &str, limit: Duration) -> Result<()> {
         let deadline = Instant::now() + limit;
@@ -111,21 +102,6 @@ mod tests {
             !processes.may_kill(41),
             "a killed process may not be killed again"
         );
-    }
-
-    #[test]
-    fn running_is_the_started_pids_not_killed_or_reaped() {
-        let processes = Processes::default();
-        processes.started(41, "com.a");
-        processes.started(42, "com.a");
-        processes.killed(41);
-        assert_eq!(
-            processes.running(),
-            [42],
-            "41 is killed: dying, not left running"
-        );
-        processes.reaped(42);
-        assert!(processes.running().is_empty(), "42 is reaped: gone");
     }
 
     /// An update waits for the reap, not for the kill. The reaper sets its flag before it reaps, so a return before the reap shows as the flag not set.

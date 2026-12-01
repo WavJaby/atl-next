@@ -9,6 +9,7 @@
 mod alarm_timer;
 pub mod app_access;
 mod bit_tube;
+pub mod cgroup_scope;
 mod data_dir;
 mod fonts;
 mod iio;

@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: MIT
 //! atld, M2 wiring: starts the system the Android way, each process through the broker, then serves the services' process control until the run ends (step 7).
-//! 1. the runtime root `--root` (made fresh): `properties` (the default property area, atl-property-service; `properties.d/` one area per app process: the defaults plus the properties only that process has, [`Host::process_properties`]), `system/` (build.prop, `framework/` = the boot jars and shared libraries),
+//! 0. a cgroup subtree of its own (atl_platform_host::cgroup_scope): each app process gets a leaf there.
+//! 1. the runtime root `--root` (made fresh): `properties` (the property area of the processes started before the probes, atl-property-service), `properties.d/system` (the run's area after the probes: the services', the zygote's and so every app's, the shell command's),
+//!    `system/` (build.prop, `framework/` = the boot jars and shared libraries),
 //!    `install/` (the installer's frames of each session, read by the services), `log/<process>.log` (each process's stdout + stderr). The data root (`--data-root`, default the user's `$XDG_DATA_HOME/atl`, kept across runs): `apps/<package>/{apk,data,data_de,external}` and `device/data/{system,dalvik-cache}` ([`host_layout`]).
 //! 2. the install sessions: each `--package` (its APK files) is a session the services install at their start (maintainer option I, 2026-11-13): they own the package list; atld does installd's
 //!    file work on their request (control `Install`: stage under session names (hard links where possible) + run atl-installer in the broker's installer profile; `Commit`: rename each file by its
 //!    parsed split (`base.apk`, `split_<name>.apk`), then the dir to `/data/app/<package>`, create the data dirs).
 //! 3. atl-binderd, its admin connection on stdin; the broker holds the other end.
 //! 4. AOSP servicemanager as uid 1000 (AID_SYSTEM), the one process that may become context manager. With `--health`: AOSP's health HAL (AID_SYSTEM) on the host's power-supply sysfs. With `--keystore2`: AOSP's KeyMint HAL (uid AID_NOBODY), then keystore2 (AID_KEYSTORE) with its database dir.
-//! 5. atl-system-services as uid 1000 with the packages and, as its stdin, the process-control connection (atl_broker::control): it starts app processes (ActivityManager's ProcessList) and kills them, here, through
-//!    the broker's sandbox. atld waits for its `services: ready`.
+//! 5. the zygote (AOSP init's `zygote` service: ZygoteInit with BOOTCLASSPATH from the environment, so ART boots from the boot image where `<ANDROID_ROOT>/framework/<isa>` holds one), then atl-system-services as uid 1000 with the packages and,
+//!    as its stdin, the process-control connection (atl_broker::control): it starts app processes (ActivityManager's ProcessList) as forks of the zygote and kills them, here. atld waits for its `services: ready`.
 //! 6. `--run-class`: a command as uid `--run-uid` (the shell), `am instrument` for example; its exit ends the run.
 //! 7. the control socket `<root>/control.sock` (serve_run_control): `stop` ends the run, `start <package>/<class>` is `am start`. An app process ending does not end the run: the services see its death.
 //!    Bound before any child starts, answered from here on: a connect never races a child's output, an early command waits.
@@ -24,6 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -42,15 +45,15 @@ use atl_android_paths::{
 use atl_broker::control::{self, Request, Response, StagedName, StartRequest};
 use atl_broker::installer_end::{self, InstallerEnd};
 use atl_broker::{
-    BinderPids, Broker, INSTALLER_UID, Link, Mount, Process, Right, Spawn, gpu, kill_sandbox,
-    to_log, tree_mounts,
+    AppProcess, AppSpawn, BinderPids, Broker, INSTALLER_UID, Link, Mount, Process, Right, Spawn,
+    Zygote, ZygoteSpawn, gpu, to_log, tree_mounts,
 };
 use atl_gralloc::node::{self, AllocatorTier, NodeSource, UDMABUF_DEVICE};
 use atl_gralloc::vintf;
 use atl_platform_host::pipewire_context;
 use atl_platform_host::wayland_context::{self, AppContext};
 
-/// A process's desktop contexts ([`Host::app_spawn`]), held until it is reaped ([`Host::start`]): the compositor and PipeWire serve its sockets exactly while it lives.
+/// A process's desktop contexts ([`Host::contexts`]), held until it ends: the compositor and PipeWire serve its sockets exactly while it lives.
 type Held = (Option<AppContext>, Option<pipewire_context::AppContext>);
 
 /// PipeWire contexts made this run (the `contexts=<n>` counter of `pipewire: security context applied`).
@@ -643,11 +646,9 @@ impl Root {
     fn properties(&self) -> PathBuf {
         self.root.join("properties")
     }
-    /// The area of the app process `name` of `uid`; a name's `:` and `/` cannot sit in a file name.
-    fn process_properties(&self, uid: u32, name: &str) -> PathBuf {
-        self.root
-            .join("properties.d")
-            .join(format!("{uid}-{}", name.replace([':', '/'], "_")))
+    /// The run's area after the probes: the services', the zygote's (so every app process's) and the shell command's.
+    fn run_properties(&self) -> PathBuf {
+        self.root.join("properties.d").join("system")
     }
     fn log(&self, name: &str) -> PathBuf {
         self.root.join("log").join(format!("{name}.log"))
@@ -1514,6 +1515,131 @@ fn property_area(
     Ok(props)
 }
 
+/// A live app process: the zygote's child and its desktop contexts, held until its exit message ([`Host::app_ended`]).
+struct AppRecord {
+    process: AppProcess,
+    _held: Held,
+}
+
+/// What every app process and the shell's command see: /system with the desktop's font dirs inside it (font_layout), the other partitions, the runtime's shared host paths, with `--ui` the desktop's (`desktop_ro`).
+/// The other partitions as on Android: libEGL loads the GL driver from /vendor into the app, a system app's code in /product is readable by every app (WebView's CONTEXT_INCLUDE_CODE loads the provider's dex),
+/// the platform's flag reader maps /metadata/aconfig. A package's own directories come with its start ([`Host::package_mounts`]).
+fn app_view(
+    root: &Root,
+    fonts: &[PathBuf],
+    shared_ro: &[Mount],
+    desktop_ro: &[Mount],
+) -> Vec<Mount> {
+    let at = |host: PathBuf, at: PathBuf| Mount {
+        host,
+        at,
+        writable: false,
+    };
+    std::iter::once(at(root.system(), SYSTEM.into()))
+        .chain(
+            fonts
+                .iter()
+                .enumerate()
+                .map(|(k, host)| at(host.clone(), Path::new(SYSTEM_FONTS).join(k.to_string()))),
+        )
+        .chain(
+            root.partitions()
+                .into_iter()
+                .filter(|(_, p)| *p != SYSTEM)
+                .map(|(host, p)| at(host, p.into())),
+        )
+        .chain(shared_ro.iter().cloned())
+        .chain(desktop_ro.iter().cloned())
+        .collect()
+}
+
+/// What the zygote is started from ([`start_zygote`]).
+struct ZygoteSetup<'a> {
+    /// The app processes' view ([`app_view`]).
+    app_view: &'a [Mount],
+    /// The boot classpath as the sandbox sees it.
+    boot: &'a [String],
+    abis: &'a [String],
+    devices: &'a [PathBuf],
+    /// Host paths a child's per-app binds come from beyond the view: the packages' dirs, /data/system, the guest cpuinfo files, the desktop context sockets' dirs.
+    sources: Vec<Mount>,
+    env: Vec<(OsString, OsString)>,
+}
+
+/// Starts the zygote, as init starts AOSP's `zygote` service before system_server (init.zygote64.rc: `app_process64 -Xzygote /system/bin --zygote --start-system-server --socket-name=zygote`;
+/// atld has system_server's role, so no `--start-system-server`). Its environment carries BOOTCLASSPATH as init exports it (derive_classpath.cpp WriteClasspathExports -> init.rc `load_exports`),
+/// with no `-Xbootclasspath`: ART then boots from the default image location (parsed_options.cc), `<ANDROID_ROOT>/framework/<isa>/boot.art`, or without an image where none is there (`-Xnoimage-dex2oat`: never compiled in process).
+/// Locations = the image's dex locations, `/system/framework/<jar>`. Its view = the app processes' view, plus each per-app bind's host source at its own path (a child binds from the zygote's view).
+/// Lazy preload, as the zygote gate's: the full preload needs Cronet.
+fn start_zygote(r: &Root, broker: &Broker, launcher: &Path, s: ZygoteSetup<'_>) -> Result<Zygote> {
+    let boot = s.boot.join(":");
+    let abi_list = s
+        .abis
+        .iter()
+        .map(|a| a.split_once('=').map_or(a.as_str(), |(abi, _)| abi))
+        .collect::<Vec<_>>()
+        .join(",");
+    let args: Vec<OsString> = [
+        "--zygote".to_owned(),
+        format!("-Xbootclasspath-locations:{boot}"),
+        "-Xnoimage-dex2oat".to_owned(),
+        "com.android.internal.os.ZygoteInit".to_owned(),
+        format!("--abi-list={abi_list}"),
+        "--enable-lazy-preload".to_owned(),
+        "--socket-name=zygote".to_owned(),
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    let mut mounts = s.app_view.to_vec();
+    mounts.extend(
+        s.app_view
+            .iter()
+            .filter(|m| m.host != m.at)
+            .map(|m| ro_at_own_path(&m.host)),
+    );
+    mounts.extend(s.sources);
+    let sockets = r.root.join("zygote");
+    std::fs::create_dir_all(&sockets)?;
+    let (stdout, stderr) = to_log(std::fs::File::create(r.log("zygote"))?)?;
+    let zygote = broker
+        .start_zygote(ZygoteSpawn {
+            mounts,
+            devices: s.devices.to_vec(),
+            property_area: r.run_properties(),
+            program: launcher.to_owned(),
+            args,
+            env: s
+                .env
+                .into_iter()
+                .chain([(OsString::from("BOOTCLASSPATH"), OsString::from(&boot))])
+                .collect(),
+            sockets,
+            stdout,
+            stderr,
+        })
+        .context("starting the zygote")?;
+    log(format_args!("zygote: host pid {}", zygote.process.host_pid));
+    Ok(zygote)
+}
+
+/// How long one wait for a zygote exit message lasts: the exit thread checks between waits whether atld still runs.
+const EXIT_POLL: Duration = Duration::from_millis(500);
+
+/// Reads the zygote's exit messages until atld's host is gone or the channel fails ([`Host::app_ended`]).
+fn serve_app_exits(host: std::sync::Weak<Host>) {
+    while let Some(h) = host.upgrade() {
+        match h.zygote.recv_exit(EXIT_POLL) {
+            Ok(Some(exit)) => h.app_ended(exit.pid, exit.status),
+            Ok(None) => {}
+            Err(e) => {
+                log(format_args!("zygote exit channel: {e}"));
+                return;
+            }
+        }
+    }
+}
+
 /// What spawning a process takes beyond the process itself: everything the apps share, and the table of the processes the services started.
 struct Host {
     /// The image's plat_seapp_contexts: each app process's context ([`Host::app_context`]).
@@ -1526,16 +1652,14 @@ struct Host {
     art_root: PathBuf,
     /// the boot classpath as the sandbox sees it
     boot: Vec<String>,
-    /// the desktop's font dirs, dir k bound at /system/fonts/<k> (font_layout)
-    fonts: Vec<PathBuf>,
-    /// the default property set: what [`Host::process_properties`] builds an app process's area from
-    defaults: Vec<Property>,
-    /// the headless pointer script; pushed to each app process as `ro.atl.headless.pointer`
-    headless_pointer: Option<String>,
-    /// the UI mode; pushed to each app process as `ro.atl.ui`
-    ui: Option<String>,
-    /// the desktop input adaptations (`--mouse-touch`, `--tilt-keys`); pushed to each app process as `ro.atl.desktop-input`
-    desktop_input: compositor_registry::DesktopInput,
+    /// What every app process and the shell's command see ([`app_view`]).
+    app_view: Vec<Mount>,
+    /// The zygote every app process is forked from ([`start_zygote`]).
+    zygote: Zygote,
+    /// Its bwrap's pidfd: readable once the zygote is gone, which ends the run (every app process was its child).
+    zygote_ended: std::os::fd::OwnedFd,
+    /// The zygote's live children, by their pid in its namespace (the pid its exit message carries).
+    apps: Mutex<BTreeMap<i32, AppRecord>>,
     /// test only: each app's launcher gets `--no-audio-service` (the audio gate's break)
     no_audio_service: bool,
     /// test only: each app's launcher gets `--break-cblk` (the audio gate's second break)
@@ -1556,10 +1680,6 @@ struct Host {
     am: Option<PathBuf>,
     /// atl-screencap (`--screencap`): what the control command `capture` runs
     screencap: Option<PathBuf>,
-    /// The host paths every process of the runtime reads, at the same paths (ro_at_own_path): the LD_LIBRARY_PATH dirs, the ART root, the host files /system and /vendor link to.
-    shared_ro: Vec<Mount>,
-    /// With `--ui`: fontconfig's file and font dirs each app's GTK side reads, read-only at their own paths (atl_platform_host::app_access). Headless: none.
-    desktop_ro: Vec<Mount>,
     /// With `--ui`: the compositor an app's GTK side connects to. Headless: None.
     wayland: Option<Wayland>,
     /// The desktop's PipeWire ([`PipeWire`]): every app process gets its context socket (or, without SecurityContext, the socket as-is) read-only at the socket's path and names that path to its launcher
@@ -1569,8 +1689,6 @@ struct Host {
     app_devices: Vec<PathBuf>,
     /// Variables only app processes get, after the runtime's own: the chosen render path's ([`choose_render_path`]), then `--app-env` (later wins). Never the allocator's or the services'.
     app_env: Vec<(OsString, OsString)>,
-    /// The run's GPU: gralloc's DRM node and how it was chosen, pushed to each app process (atl_gralloc::node). None: no gralloc in this run.
-    gpu: Option<(String, NodeSource)>,
     /// The guest cpuinfo of each translated ISA (`--cpuinfo-probe`): bound over /proc/cpuinfo of that ISA's app processes ([`cpuinfo_mount`]).
     cpuinfo: BTreeMap<String, PathBuf>,
     /// installd's role: the sessions' files, the installer, what is staged and installed (an app process mounts its package's own directories, package_mounts).
@@ -1645,6 +1763,8 @@ enum End {
     LastApp,
     /// atld got SIGINT or SIGTERM (its number): the run stops as after `stop`
     Signal(i32),
+    /// the zygote exited: no app process can start, and the ones there were its children (AOSP: system_server restarts with the zygote)
+    Zygote,
 }
 
 /// ANDROID_ROOT & co. and the library path: the environment of an ART process (the converter's staged ART root `art`); app processes and the installer.
@@ -1670,7 +1790,7 @@ fn art_env(
 impl Host {
     /// stdout + stderr of an app process: one pipe atld copies into `log/<name>.log` + its tail ring (appended) under [`Host::log_limits`] ([`applog`]); a drop also gives one atld line when the
     /// pipe ends.
-    fn bounded_log(&self, name: &str) -> Result<(std::process::Stdio, std::process::Stdio)> {
+    fn bounded_log(&self, name: &str) -> Result<(OwnedFd, OwnedFd)> {
         let (writer, copier) = bounded_copier(name, &self.root.log(name), self.log_limits)?;
         self.app_logs
             .lock()
@@ -1683,43 +1803,7 @@ impl Host {
         art_env(&self.art_root, &self.lib, &self.log_tags)
     }
 
-    /// The property area of the app process `name` of `uid`: the defaults plus what only this process has. `ro.atl.headless.pointer` is the input script, present only
-    /// with `--headless-pointer`. The display is not here: the compositor asks the services (registry GET_DISPLAY), which own it.
-    fn process_properties(&self, uid: u32, name: &str) -> Result<PathBuf> {
-        let mut props = self.defaults.clone();
-        if let Some(script) = &self.headless_pointer {
-            props.push((
-                compositor_registry::POINTER_PROPERTY.to_owned(),
-                script.clone(),
-            ));
-        }
-        if let Some(mode) = &self.ui {
-            props.push((compositor_registry::UI_PROPERTY.to_owned(), mode.clone()));
-        }
-        props.push((
-            compositor_registry::DESKTOP_INPUT_PROPERTY.to_owned(),
-            self.desktop_input.to_arg(),
-        ));
-        if let Some((node, source)) = &self.gpu {
-            props.push((node::RENDER_NODE_PROPERTY.to_owned(), node.clone()));
-            props.push((
-                node::NODE_SOURCE_PROPERTY.to_owned(),
-                source.name().to_owned(),
-            ));
-        }
-        let path = self.root.process_properties(uid, name);
-        std::fs::write(&path, atl_property_service::area(&props)?)
-            .with_context(|| format!("writing {}", path.display()))?;
-        Ok(path)
-    }
-
-    /// The launcher running `class` as zygote's child runs it (`--app`), as `uid`, in the sandbox with /system, /data and its property area; its log is `log/<name>.log` (appended to: a process
-    /// that starts again keeps the earlier run's lines). `instruction_set`: an app package's ([`InstructionSets`]), passed as zygote args carry it; None for a process of no package (the shell's), which runs
-    /// the runtime's own ISA. `package`: the app's, whose data dir ([`app_data_dir`]) ART's native bridge gets as zygote's specialization hands it (`-Xnative-bridge-app-data-dir`, patches/aosp/art 0004: its code cache there, no
-    /// mount namespace or cpuinfo mount of ART's own; the sandbox gives both); ignored by ART when no bridge is loaded.
-    /// With `--ui` the sandbox shows the compositor socket's path; where the compositor has security contexts, that path is this process's own context socket, returned for [`Host::start`] to hold.
-    /// Likewise the PipeWire socket's path shows this process's PipeWire context where PipeWire has SecurityContext; `rights` (the process's [`Right`]s) decide its audio / video source grants.
-    /// The context of a process [`Host::app_spawn`] starts, keyed on what the process hosts: an app uid's from plat_seapp_contexts ([`atl_sepolicy::Seapp::app_context`]; seinfo `default`);
+    /// The context of a process atld starts as an app process or the shell's command, keyed on what the process hosts: an app uid's from plat_seapp_contexts ([`atl_sepolicy::Seapp::app_context`]; seinfo `default`);
     /// the system uid's process named [`SYSTEM_PROCESS`] (SettingsProvider's `android:process="system"`) is system_server's own process on AOSP -> `system_server`; any other system uid package
     /// process (shared user android.uid.system, platform-signed) `system_app` (`user=system seinfo=platform domain=system_app`); the shell's commands (`--run-class` as AID_SHELL) `shell`.
     fn app_context(
@@ -1746,20 +1830,15 @@ impl Host {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn app_spawn(
+    /// The desktop sockets of the process `name`: with `--ui` its view shows the compositor socket's path; where the compositor has security contexts, that path is this process's own context socket.
+    /// Likewise the PipeWire socket's path shows this process's PipeWire context where PipeWire has SecurityContext; `rights` (the process's [`Right`]s) decide its audio / video source grants.
+    /// The contexts are returned for the caller to hold while the process lives.
+    fn contexts(
         &self,
-        uid: u32,
         name: &str,
-        target_sdk: i32,
-        instruction_set: Option<&str>,
-        package: Option<&str>,
-        boot: &[String],
-        class: &str,
-        args: &[String],
+        app_id: Option<&str>,
         rights: &[Right],
-    ) -> Result<(Spawn, Held)> {
-        let app_id = package.map(atl_launch::app_id).transpose()?;
+    ) -> Result<(Vec<Mount>, Held)> {
         let (pipewire_mount, pipewire) = match &self.pipewire {
             None => (None, None),
             Some(PipeWire {
@@ -1775,7 +1854,7 @@ impl Host {
                     camera: rights.contains(&Right::Camera),
                 };
                 let ctx = m
-                    .create(app_id.as_deref(), grants)
+                    .create(app_id, grants)
                     .with_context(|| format!("{name}: PipeWire security context"))?;
                 let n = PIPEWIRE_CONTEXTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 match m.tier() {
@@ -1806,7 +1885,7 @@ impl Host {
                 contexts: Some(c),
             }) => {
                 let ctx = c
-                    .create(app_id.as_deref())
+                    .create(app_id)
                     .with_context(|| format!("{name}: Wayland security context"))?;
                 log(format_args!("wayland: security context applied ({name})"));
                 let m = Mount {
@@ -1817,83 +1896,79 @@ impl Host {
                 (Some(m), Some(ctx))
             }
         };
+        Ok((
+            wayland_mount.into_iter().chain(pipewire_mount).collect(),
+            (wayland, pipewire),
+        ))
+    }
+
+    /// atl-app-launcher's own options for a process of `package` (None: the shell's command, which runs the runtime's own ISA): app mode, the target SDK, the ISA as zygote args carry it, the PipeWire socket, the test breaks.
+    fn launch_options(
+        &self,
+        target_sdk: i32,
+        instruction_set: Option<&str>,
+        package: Option<&str>,
+    ) -> Vec<String> {
+        [format!("--target-sdk={target_sdk}"), "--app".to_owned()]
+            .into_iter()
+            .chain(instruction_set.map(|isa| format!("--instruction-set={isa}")))
+            .chain(package.map(|p| format!("--package={p}")))
+            .chain(
+                self.pipewire
+                    .iter()
+                    .map(|p| format!("--pipewire-socket={}", p.socket.display())),
+            )
+            .chain(
+                self.no_audio_service
+                    .then(|| "--no-audio-service".to_owned()),
+            )
+            .chain(self.break_cblk.then(|| "--break-cblk".to_owned()))
+            .chain(
+                self.no_media_player_service
+                    .then(|| "--no-media-player-service".to_owned()),
+            )
+            .chain(self.break_mix.then(|| "--break-mix".to_owned()))
+            .collect()
+    }
+
+    /// The `--run-class` command: the launcher running `class` as `uid` (the shell's), exec'd in the sandbox with the app processes' view and the run's property area, not a zygote child (on a device the shell's
+    /// `app_process` is no zygote fork either). Its log is `log/<name>.log`. `boot`: the boot classpath plus the run's own jars.
+    fn run_class_spawn(
+        &self,
+        uid: u32,
+        name: &str,
+        boot: &[String],
+        class: &str,
+        args: &[String],
+    ) -> Result<(Spawn, Held)> {
+        let (sockets, held) = self.contexts(name, None, &[])?;
         let boot = boot.join(":");
-        let launcher_args: Vec<OsString> =
-            [format!("--target-sdk={target_sdk}"), "--app".to_owned()]
-                .into_iter()
-                .chain(instruction_set.map(|isa| format!("--instruction-set={isa}")))
-                .chain(package.map(|p| format!("--package={p}")))
-                .chain(
-                    self.pipewire
-                        .iter()
-                        .map(|p| format!("--pipewire-socket={}", p.socket.display())),
-                )
-                .chain(
-                    self.no_audio_service
-                        .then(|| "--no-audio-service".to_owned()),
-                )
-                .chain(self.break_cblk.then(|| "--break-cblk".to_owned()))
-                .chain(
-                    self.no_media_player_service
-                        .then(|| "--no-media-player-service".to_owned()),
-                )
-                .chain(self.break_mix.then(|| "--break-mix".to_owned()))
-                .chain([
-                    format!("-Xbootclasspath:{boot}"),
-                    format!("-Xbootclasspath-locations:{boot}"),
-                    "-Xnoimage-dex2oat".to_owned(),
-                ])
-                .chain(package.map(|p| format!("-Xnative-bridge-app-data-dir:{}", app_data_dir(p))))
-                .chain([class.to_owned()])
-                .chain(args.iter().cloned())
-                .map(OsString::from)
-                .collect();
+        let launcher_args: Vec<OsString> = self
+            .launch_options(PLATFORM_SDK, None, None)
+            .into_iter()
+            .chain([
+                format!("-Xbootclasspath:{boot}"),
+                format!("-Xbootclasspath-locations:{boot}"),
+                "-Xnoimage-dex2oat".to_owned(),
+                class.to_owned(),
+            ])
+            .chain(args.iter().cloned())
+            .map(OsString::from)
+            .collect();
         let (stdout, stderr) = self.bounded_log(name)?;
         Ok((
             Spawn {
                 uid,
                 context_manager: false,
                 binder_pids: BinderPids::Sandbox,
-                context: self.app_context(uid, name, package, target_sdk)?,
-                mounts: [Mount {
-                host: self.root.system(),
-                at: SYSTEM.into(),
-                writable: false,
-            }]
-            .into_iter()
-            // the desktop's font dirs inside /system, after it (font_layout)
-            .chain(self.fonts.iter().enumerate().map(|(k, host)| Mount {
-                host: host.clone(),
-                at: Path::new(SYSTEM_FONTS).join(k.to_string()),
-                writable: false,
-            }))
-            // the other partitions, as on Android: libEGL loads the GL driver from /vendor into the app, a system app's code in /product is readable by every app (WebView's
-            // CONTEXT_INCLUDE_CODE loads the provider's dex), the platform's flag reader maps /metadata/aconfig
-            .chain(
-                self.root
-                    .partitions()
-                    .into_iter()
-                    .filter(|(_, at)| *at != SYSTEM)
-                    .map(|(host, at)| Mount {
-                        host,
-                        at: at.into(),
-                        writable: false,
-                    }),
-            )
-            // the runtime's shared host paths; the package's own directories come with start_app (package_mounts)
-            .chain(self.shared_ro.iter().cloned())
-            .chain(self.desktop_ro.iter().cloned())
-            .chain(wayland_mount)
-            .chain(pipewire_mount)
-            // a translated app's host readers see the guest's CPU, as on a device (libnativebridge MountCpuinfo); the broker binds it after the fresh /proc
-            .chain(cpuinfo_mount(&self.cpuinfo, instruction_set))
-            .collect(),
+                context: self.app_context(uid, name, None, PLATFORM_SDK)?,
+                mounts: self.app_view.iter().cloned().chain(sockets).collect(),
                 links: vec![],
                 devices: self.app_devices.clone(),
-                property_area: Some(self.process_properties(uid, name)?),
-                // an app process (a package) holds the rights its request carries; run_class's uid has no package, so it keeps INTERNET as a non-app process
-                rights: package.map(|_| rights.to_vec()),
-                app_id,
+                property_area: Some(self.root.run_properties()),
+                // no package: it keeps INTERNET as a non-app process
+                rights: None,
+                app_id: None,
                 program: self.launcher.clone(),
                 args: launcher_args,
                 env: self
@@ -1903,10 +1978,10 @@ impl Host {
                     .collect(),
                 cwd: None,
                 stdin: None,
-                stdout,
-                stderr,
+                stdout: stdout.into(),
+                stderr: stderr.into(),
             },
-            (wayland, pipewire),
+            held,
         ))
     }
 
@@ -1930,49 +2005,35 @@ impl Host {
 
     /// A package's own external dirs (`apps/<package>/external/{data,obb}`), bound at Android/{data,obb}/<package> under the shared storage root, with /sdcard linked to that root: no permission needed,
     /// never the root itself (plan Storage/SAF).
-    fn external_storage(&self, spawn: &mut Spawn, package: &str) {
+    fn external_storage(&self, package: &str) -> ([Mount; 2], Link) {
         let external = self.root.package(package, host_layout::Item::External);
         let shared = PathBuf::from(SHARED_STORAGE);
-        spawn.mounts.push(Mount {
-            host: external.join("data"),
-            at: shared.join("Android/data").join(package),
-            writable: true,
-        });
-        spawn.mounts.push(Mount {
-            host: external.join("obb"),
-            at: shared.join("Android/obb").join(package),
-            writable: true,
-        });
-        spawn.links.push(Link {
-            target: shared,
-            at: SDCARD.into(),
-        });
+        (
+            ["data", "obb"].map(|d| Mount {
+                host: external.join(d),
+                at: shared.join("Android").join(d).join(package),
+                writable: true,
+            }),
+            Link {
+                target: shared,
+                at: SDCARD.into(),
+            },
+        )
     }
 
-    /// Starts `spawn`; a thread reaps it. `held`: the process's security contexts ([`Host::app_spawn`]), held until the process is reaped, so the compositor and PipeWire serve its sockets exactly while it lives.
-    /// `main`: the `--run-class` command, whose end is the run's (`done`). `package`: the app whose process the services control ([`Processes`]); None for the run command.
-    fn start(
-        self: &Arc<Self>,
-        spawn: Spawn,
-        held: Held,
-        main: bool,
-        package: Option<&str>,
-    ) -> Result<i32> {
+    /// Starts the `--run-class` command; a thread reaps it, and its end is the run's (`done`). `held`: its security contexts ([`Host::contexts`]), held until it is reaped.
+    fn start_command(self: &Arc<Self>, spawn: Spawn, held: Held) -> Result<i32> {
         let Process {
             mut child,
             host_pid,
             ..
         } = self.broker.spawn(spawn)?;
-        if let Some(package) = package {
-            self.processes.started(host_pid, package);
-        }
         let host = Arc::clone(self);
         std::thread::Builder::new()
             .name(format!("reap-{host_pid}"))
             .spawn(move || {
                 let status = child.wait();
                 drop(held);
-                host.processes.reaped(host_pid);
                 match status {
                     Ok(status) => {
                         // bwrap, the sandbox's pid 1, reports a child killed by signal N as exit 128 + N
@@ -1983,13 +2044,7 @@ impl Host {
                             )),
                             None => log(format_args!("process {host_pid} ended: {status}")),
                         }
-                        host.exits
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(host_pid, status);
-                        if main {
-                            let _ = host.done.send(End::Command(status));
-                        }
+                        let _ = host.done.send(End::Command(status));
                     }
                     Err(e) => log(format_args!("waiting for process {host_pid}: {e}")),
                 }
@@ -1997,7 +2052,35 @@ impl Host {
         Ok(host_pid)
     }
 
-    /// The services' start request: ProcessList.startProcessLocked's Process.start, as an app process in the sandbox.
+    /// The zygote reaped a child (its exit message, [`Zygote::recv_exit`]): the message's uid is the zygote's own (every app uid maps onto it), so the app is found by pid, as AOSP's
+    /// AppExitInfoTracker.handleZygoteSigChld (AppExitInfoTracker.java:367, from ProcessList.handleZygoteMessages :5484) and ProcessList.noteAppKill (`mPidsSelfLocked.get(pid)`, :5688) key on it.
+    /// Anything left in its cgroup leaf (a web process) is killed with it: nothing an app started outlives it.
+    /// `pid`: in the zygote's namespace; `wait_status`: as waitpid gives it.
+    fn app_ended(&self, pid: i32, wait_status: i32) {
+        let Some(app) = self.apps().remove(&pid) else {
+            log(format_args!(
+                "zygote child {pid} ended (status {wait_status:#x}): not an app process atld started"
+            ));
+            return;
+        };
+        let host_pid = app.process.host_pid;
+        let status = <ExitStatus as std::os::unix::process::ExitStatusExt>::from_raw(wait_status);
+        log(format_args!("process {host_pid} ended: {status}"));
+        if let Err(e) = app.process.group.kill() {
+            log(format_args!("process {host_pid}: its cgroup leaf: {e}"));
+        }
+        self.exits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(host_pid, status);
+        self.processes.reaped(host_pid);
+    }
+
+    fn apps(&self) -> std::sync::MutexGuard<'_, BTreeMap<i32, AppRecord>> {
+        self.apps.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The services' start request: ProcessList.startProcessLocked's Process.start, as a fork of the zygote.
     fn start_app(self: &Arc<Self>, req: &StartRequest) -> Result<i32> {
         let Committed { uid, system } = self
             .installd
@@ -2020,33 +2103,68 @@ impl Host {
             req.package,
             self.root.data_root.display()
         );
-        let (mut spawn, held) = self.app_spawn(
-            req.uid,
-            &req.process_name,
-            req.target_sdk,
-            Some(&req.instruction_set),
-            Some(&req.package),
-            &self.boot,
-            &req.entry_point,
-            &req.args,
-            &req.rights,
-        )?;
-        self.external_storage(&mut spawn, &req.package);
-        spawn
-            .mounts
-            .extend(self.package_mounts(&req.package, system));
+        let name = &req.process_name;
+        let app_id = atl_launch::app_id(&req.package)?;
+        let (sockets, held) = self.contexts(name, Some(&app_id), &req.rights)?;
+        let (external, sdcard) = self.external_storage(&req.package);
+        let mut mounts: Vec<Mount> = self.app_view.iter().cloned().chain(sockets).collect();
+        // a translated app's host readers see the guest's CPU, as on a device (libnativebridge MountCpuinfo); bound after the fresh /proc
+        mounts.extend(cpuinfo_mount(&self.cpuinfo, Some(&req.instruction_set)));
+        mounts.extend(external);
+        mounts.extend(self.package_mounts(&req.package, system));
         // /data/system is the system uid's (init.rc `mkdir /data/system 0775 system system`): a process of that uid (SettingsProvider, shared user android.uid.system) writes its state
-        // there (Environment.getUserSystemDirectory: /data/system/users/<user>); no other uid sees it
+        // there (Environment.getUserSystemDirectory: /data/system/users/<user>); no other uid sees it. The zygote's view has it ([`start_zygote`]).
         if atl_services_types::permission::app_id(req.uid) == AID_SYSTEM {
-            let host = self.root.data().join("system");
-            std::fs::create_dir_all(&host)?;
-            spawn.mounts.push(Mount {
-                host,
+            mounts.push(Mount {
+                host: self.root.data().join("system"),
                 at: PathBuf::from(format!("{DATA}/system")),
                 writable: true,
             });
         }
-        let pid = self.start(spawn, held, false, Some(&req.package))?;
+        let (stdout, stderr) = self.bounded_log(name)?;
+        let app = AppSpawn {
+            uid: req.uid,
+            nice_name: name.clone(),
+            context: self.app_context(req.uid, name, Some(&req.package), req.target_sdk)?,
+            mounts,
+            links: vec![sdcard],
+            devices: self.app_devices.clone(),
+            rights: req.rights.clone(),
+            launch: self.launch_options(
+                req.target_sdk,
+                Some(&req.instruction_set),
+                Some(&req.package),
+            ),
+            target_sdk: req.target_sdk,
+            instruction_set: req.instruction_set.clone(),
+            // ART's native bridge gets it as zygote's specialization hands it (patches/aosp/art 0004: its code cache there); ignored when no bridge is loaded
+            app_data_dir: app_data_dir(&req.package),
+            class: req.entry_point.clone(),
+            args: req.args.clone(),
+            // the runtime's own variables are the zygote's already; the library path is the zygote's (the broker adds it)
+            env: self
+                .art_env()
+                .into_iter()
+                .filter(|(k, _)| *k != self.lib.0)
+                .chain(self.app_env.iter().cloned())
+                .collect(),
+            app_id: Some(app_id),
+            stdout,
+            stderr,
+        };
+        // held across the fork: the exit message of a child that dies at once finds its record
+        let mut apps = self.apps();
+        let process = self.broker.spawn_app(&self.zygote, app)?;
+        let pid = process.host_pid;
+        self.processes.started(pid, &req.package);
+        apps.insert(
+            process.pid,
+            AppRecord {
+                process,
+                _held: held,
+            },
+        );
+        drop(apps);
         let _ = self.first_app_ms.set(wall_ms());
         log(format_args!(
             "started {} (package {}): uid {}, host pid {pid}",
@@ -2061,20 +2179,46 @@ impl Host {
             self.processes.may_kill(pid),
             "pid {pid} is not a process the services started"
         );
-        kill_sandbox(pid)?;
+        self.apps()
+            .values()
+            .find(|a| a.process.host_pid == pid)
+            .with_context(|| format!("pid {pid}: no live app process"))?
+            .process
+            .kill()?;
         log(format_args!("killed process {pid}"));
-        // dying: bwrap reports it a moment later, and what is killed is not "left running" at the end of the run
+        // dying: the zygote reports it a moment later, and what is killed is not "left running" at the end of the run
         self.processes.killed(pid);
         Ok(())
     }
 
-    /// The services' program-pid request: only for a process they started.
+    /// The services' program-pid request: only for a process they started. Its pid as it sees itself (Process.myPid): its pid in the zygote's namespace.
     fn program_pid(&self, pid: i32) -> Result<i32> {
         ensure!(
             self.processes.may_kill(pid),
             "pid {pid} is not a process the services started"
         );
-        Ok(atl_broker::program_pid(pid)?)
+        self.apps()
+            .values()
+            .find(|a| a.process.host_pid == pid)
+            .map(|a| a.process.pid)
+            .with_context(|| format!("pid {pid}: no live app process"))
+    }
+
+    /// Kills every live app process (the run's end), as AOSP kills an app process: its cgroup leaf.
+    fn kill_apps(&self) {
+        for app in self.apps().values() {
+            log(format_args!("left at the end: {}", app.process.host_pid));
+            let _ = app.process.kill();
+        }
+    }
+
+    /// Whether the zygote is gone.
+    fn zygote_ended(&self) -> Result<bool> {
+        let mut fds = [rustix::event::PollFd::new(
+            &self.zygote_ended,
+            rustix::event::PollFlags::IN,
+        )];
+        Ok(rustix::event::poll(&mut fds, Some(&rustix::event::Timespec::default()))? != 0)
     }
 
     /// The services' `LastAppEnded`: with `--exit-with-last-app` the run ends when the app finished (window closed, or its last activity finished), or when it died with a live activity
@@ -2424,6 +2568,17 @@ fn wait_ready(
 
 fn run(a: &Args) -> Result<ExitCode> {
     let started_ms = wall_ms();
+    // first, before any thread or child: they share the subtree the app processes' cgroup leaves go in (atl_broker AppGroup)
+    match atl_platform_host::cgroup_scope::ensure_delegated()
+        .context("a delegated cgroup for the app processes' leaves")?
+    {
+        atl_platform_host::cgroup_scope::Delegation::Inherited(unit) => {
+            log(format_args!("cgroup: delegated unit {unit}"));
+        }
+        atl_platform_host::cgroup_scope::Delegation::Scope(scope) => {
+            log(format_args!("cgroup: moved into delegated scope {scope}"));
+        }
+    }
     let root = std::path::absolute(&a.root)?;
     let data_root = match &a.data_root {
         Some(d) => std::path::absolute(d)?,
@@ -3055,19 +3210,104 @@ fn run(a: &Args) -> Result<ExitCode> {
         }
     }
     host_features_layout(&r, &host_features)?;
-    // the services' area: the defaults with what the probes above added (ActivityTaskManagerService reads ro.opengles.version); the processes started before the probes keep the first area
-    let system_area = r.root.join("properties.d").join("system");
+    // the desktop input adaptations (`--mouse-touch`, `--tilt-keys`): the apps' `ro.atl.desktop-input`, the services' `--desktop-input`
+    let desktop_input = compositor_registry::DesktopInput {
+        mouse_touch: a.mouse_touch,
+        esc_back: a.esc_back,
+        tilt: a.tilt_keys.then(|| {
+            let d = compositor_registry::TiltConfig::default();
+            compositor_registry::TiltConfig {
+                max_deg: a.tilt_max_deg.unwrap_or(d.max_deg),
+                ramp_ms: a.tilt_ramp_ms.unwrap_or(d.ramp_ms),
+                period_ms: a.tilt_period_ms.unwrap_or(d.period_ms),
+                probe_unfocused: a.tilt_probe_unfocused,
+            }
+        }),
+    };
+    // the run's area, one for every process started from here (AOSP: one property service): the defaults with what the probes above added (ActivityTaskManagerService reads ro.opengles.version),
+    // and the run's settings the app processes read: the input script (`--headless-pointer`), the UI mode, the desktop input, the GPU node and how it was chosen. The display is not here: the
+    // compositor asks the services (registry GET_DISPLAY), which own it. The processes started before the probes keep the first area.
+    defaults.extend(
+        a.headless_pointer
+            .iter()
+            .map(|s| (compositor_registry::POINTER_PROPERTY.to_owned(), s.clone()))
+            .chain(
+                a.ui.iter()
+                    .map(|m| (compositor_registry::UI_PROPERTY.to_owned(), m.clone())),
+            )
+            .chain([(
+                compositor_registry::DESKTOP_INPUT_PROPERTY.to_owned(),
+                desktop_input.to_arg(),
+            )])
+            .chain(gpu.iter().flat_map(|(n, source): &(String, NodeSource)| {
+                [
+                    (node::RENDER_NODE_PROPERTY.to_owned(), n.clone()),
+                    (
+                        node::NODE_SOURCE_PROPERTY.to_owned(),
+                        source.name().to_owned(),
+                    ),
+                ]
+            })),
+    );
+    let system_area = r.run_properties();
     std::fs::write(&system_area, atl_property_service::area(&defaults)?)?;
     // AOSP's ro.hw_timeout_multiplier (Build.java:1744): the services scale their timers by it; the host file's value, when set, is the one in `defaults`
     let (hw, source) = host_props::hw_multiplier(&defaults, &host_vendor.props);
     log(format_args!("hw timeouts: x{} {source}", hw.to_arg()));
     app_env.extend(a.app_env.iter().cloned());
     log(format_args!("apps' devices {app_devices:?}"));
+    let desktop_ro = if a.ui.is_some() {
+        font_mounts()?
+    } else {
+        vec![]
+    };
+    let wayland = a.ui.is_some().then(Wayland::probe).transpose()?;
+    let pipewire = PipeWire::probe();
+    let view = app_view(&r, &fonts, &shared_ro, &desktop_ro);
+    // the host sources of the per-app binds, at their own paths in the zygote's view: the packages' dirs (writable), /data/system, the guest cpuinfo files, the sockets an app sees at the desktop's socket paths
+    let packages_dir = r.data_root.join("apps");
+    let data_system = r.data().join("system");
+    for d in [&packages_dir, &data_system] {
+        std::fs::create_dir_all(d)?;
+    }
+    let mut sources: Vec<Mount> = [packages_dir, data_system]
+        .into_iter()
+        .map(|d| Mount {
+            host: d.clone(),
+            at: d,
+            writable: true,
+        })
+        .collect();
+    sources.extend(cpuinfo.values().map(|f| ro_at_own_path(f)));
+    if let Some(w) = &wayland {
+        sources.push(ro_at_own_path(&w.socket));
+        sources.extend(w.contexts.as_ref().map(|c| ro_at_own_path(c.dir())));
+    }
+    if let Some(p) = &pipewire {
+        sources.push(ro_at_own_path(&p.socket));
+        sources.extend(p.manager.as_ref().map(|m| ro_at_own_path(m.dir())));
+    }
+    let zygote = start_zygote(
+        &r,
+        &broker,
+        &a.launcher,
+        ZygoteSetup {
+            app_view: &view,
+            boot: &boot,
+            abis: &a.abis,
+            devices: &app_devices,
+            sources,
+            env: art_env(&a.art_root, &lib, &a.log_tags),
+        },
+    )?;
+    let zygote_ended = rustix::process::pidfd_open(
+        rustix::process::Pid::from_raw(zygote.process.host_pid).context("the zygote's pid")?,
+        rustix::process::PidfdFlags::empty(),
+    )?;
     let host = Arc::new(Host {
         seapp: load_seapp(&a.files)?,
         app_env,
         app_devices,
-        gpu,
         cpuinfo,
         broker,
         launcher: a.launcher.clone(),
@@ -3075,23 +3315,10 @@ fn run(a: &Args) -> Result<ExitCode> {
         log_tags: a.log_tags.clone(),
         art_root: a.art_root.clone(),
         boot,
-        fonts,
-        defaults,
-        headless_pointer: a.headless_pointer.clone(),
-        ui: a.ui.clone(),
-        desktop_input: compositor_registry::DesktopInput {
-            mouse_touch: a.mouse_touch,
-            esc_back: a.esc_back,
-            tilt: a.tilt_keys.then(|| {
-                let d = compositor_registry::TiltConfig::default();
-                compositor_registry::TiltConfig {
-                    max_deg: a.tilt_max_deg.unwrap_or(d.max_deg),
-                    ramp_ms: a.tilt_ramp_ms.unwrap_or(d.ramp_ms),
-                    period_ms: a.tilt_period_ms.unwrap_or(d.period_ms),
-                    probe_unfocused: a.tilt_probe_unfocused,
-                }
-            }),
-        },
+        app_view: view,
+        zygote,
+        zygote_ended,
+        apps: Mutex::new(BTreeMap::new()),
         no_audio_service: a.no_audio_service,
         break_cblk: a.break_cblk,
         no_media_player_service: a.no_media_player_service,
@@ -3102,14 +3329,8 @@ fn run(a: &Args) -> Result<ExitCode> {
         done: done_tx,
         am: a.am.clone(),
         screencap: a.screencap.clone(),
-        shared_ro: shared_ro.clone(),
-        desktop_ro: if a.ui.is_some() {
-            font_mounts()?
-        } else {
-            vec![]
-        },
-        wayland: a.ui.is_some().then(Wayland::probe).transpose()?,
-        pipewire: PipeWire::probe(),
+        wayland,
+        pipewire,
         first_app_ms: OnceLock::new(),
         log_limits: log_limits(a),
         app_logs: Mutex::new(Vec::new()),
@@ -3183,6 +3404,12 @@ fn run(a: &Args) -> Result<ExitCode> {
     // the control server answers from the moment the services exist: a start request may come with their first breath (--launch)
     // the connection ends with the services (their end closes): the teardown waits for its serving side and lane within the stop grace
     let (control_ended, control_done) = std::sync::mpsc::channel::<()>();
+    {
+        let host = Arc::downgrade(&host);
+        std::thread::Builder::new()
+            .name("app-exits".into())
+            .spawn(move || serve_app_exits(host))?;
+    }
     {
         let host = Arc::clone(&host);
         std::thread::Builder::new()
@@ -3263,7 +3490,7 @@ fn run(a: &Args) -> Result<ExitCode> {
         services_args.push("--no-sensor-focus-check".into());
     }
     // the same adaptations the app processes get (`ro.atl.desktop-input`): the input service serves the keyboard map they select
-    services_args.extend(["--desktop-input".into(), host.desktop_input.to_arg().into()]);
+    services_args.extend(["--desktop-input".into(), desktop_input.to_arg().into()]);
     // the key maps are /system files (`--file`, usr/keychars); the services read them where they lie in the root
     services_args.extend([
         "--keychars".into(),
@@ -3326,18 +3553,8 @@ fn run(a: &Args) -> Result<ExitCode> {
 
     if let (Some(class), Some(uid), Some(name)) = (&a.run_class, a.run_uid, &a.run_name) {
         let boot: Vec<String> = host.boot.iter().cloned().chain(run_boot).collect();
-        let (spawn, held) = host.app_spawn(
-            uid,
-            name,
-            PLATFORM_SDK,
-            None,
-            None,
-            &boot,
-            class,
-            &a.run_args,
-            &[],
-        )?;
-        let pid = host.start(spawn, held, true, None)?;
+        let (spawn, held) = host.run_class_spawn(uid, name, &boot, class, &a.run_args)?;
+        let pid = host.start_command(spawn, held)?;
         log(format_args!("{name}: uid {uid}, host pid {pid}: {class}"));
     }
     // served once everything above is up: a `start` reaches running services (a command sent earlier has waited in the listen backlog)
@@ -3356,6 +3573,9 @@ fn run(a: &Args) -> Result<ExitCode> {
             Err(RecvTimeoutError::Timeout) => {
                 if let Some(s) = services.child.try_wait()? {
                     break End::Services(s);
+                }
+                if host.zygote_ended()? {
+                    break End::Zygote;
                 }
                 reap_died(
                     system_processes(&mut sm, gralloc.as_mut(), &mut daemons),
@@ -3384,15 +3604,17 @@ fn run(a: &Args) -> Result<ExitCode> {
             log(format_args!("signal {sig}: stopping"));
             None
         }
+        End::Zygote => {
+            log(format_args!("zygote ended: no app process can start"));
+            None
+        }
     };
     // what the services started dies with the run, SIGKILLed as AOSP kills an app process; then the system processes stop the Linux way (SIGTERM, the grace, SIGKILL; maintainer decision 3), each
     // writing its exit totals, and binderd last, by its admin connection, printing its own counters
     let grace = Duration::from_millis(a.stop_grace_ms);
-    let left = host.processes.running();
-    for pid in left {
-        log(format_args!("left at the end: {pid}"));
-        let _ = kill_sandbox(pid);
-    }
+    host.kill_apps();
+    // its children are gone; the zygote goes with the system processes
+    let _ = host.zygote.process.kill();
     // a daemon seen dead mid-run was reaped already: nothing to stop
     let mut stopping = system_processes(&mut sm, gralloc.as_mut(), &mut daemons);
     stopping.retain(|(name, _)| !died.iter().any(|(n, _)| n == name));

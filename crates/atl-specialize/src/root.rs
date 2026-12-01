@@ -65,7 +65,13 @@ pub(crate) fn build(plan: &Plan) -> Result<(), Error> {
                 fs::File::create(&target).step("bind target file")?;
             }
         }
-        rustix::mount::mount_bind_recursive(&m.host, &target).step("bind")?;
+        // the source named: a missing one is a path the zygote's view lacks
+        rustix::mount::mount_bind_recursive(&m.host, &target)
+            .map_err(|e| {
+                let e = std::io::Error::from(e);
+                std::io::Error::new(e.kind(), format!("{}: {e}", m.host.display()))
+            })
+            .step("bind")?;
         if m.grant == Grant::Ro {
             let flags = kept_flags(&target).step("statvfs bind")?;
             rustix::mount::mount_remount(

@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: MIT
+//! A cgroup subtree of this process's own, the systemd way (systemd.io CGROUP_DELEGATION: a program that makes cgroups below its own runs in a unit with `Delegate=yes`; nothing else may write there).
+//! Already in a delegated unit (a service with `Delegate=yes`, a `systemd-run --user --scope -p Delegate=yes` scope): kept. Otherwise the user manager moves this process into a transient scope of its own with
+//! `Delegate=true` (`StartTransientUnit` with `PIDs`, as podman's rootless `RunUnderSystemdScope` does): no unit file, no root, no host config. Its children started later inherit the scope.
+//! The user manager is reached on the user bus at its fixed address `$XDG_RUNTIME_DIR/bus` (sd-bus `bus_set_address_user`, what `systemctl --user` falls back to), not `DBUS_SESSION_BUS_ADDRESS`: that may name another bus (a test's).
+//! Not systemd's private socket: its replies carry a well-known name as sender, which zbus refuses as a direct peer's. No user bus or manager: an error naming the address.
+
+use std::io;
+use std::time::{Duration, Instant};
+
+use zbus::{Connection, OwnedObjectPath, OwnedVariant, Variant};
+
+const SYSTEMD: &str = "org.freedesktop.systemd1";
+const SYSTEMD_PATH: &str = "/org/freedesktop/systemd1";
+const MANAGER: &str = "org.freedesktop.systemd1.Manager";
+const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+/// How long the move may take: the manager answers with a job, and the job moves the pid.
+const MOVE_WAIT: Duration = Duration::from_secs(5);
+const MOVE_POLL: Duration = Duration::from_millis(5);
+
+/// Where this process's cgroup subtree comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Delegation {
+    /// The unit it was started in is delegated already.
+    Inherited(String),
+    /// A transient scope made for it.
+    Scope(String),
+}
+
+fn err(what: &str, e: impl std::fmt::Display) -> io::Error {
+    io::Error::other(format!("{what}: {e}"))
+}
+
+/// This process's cgroup v2 path (`0::` line of /proc/self/cgroup).
+fn own_cgroup() -> io::Result<String> {
+    let text = std::fs::read_to_string("/proc/self/cgroup")?;
+    text.lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .map(str::to_owned)
+        .ok_or_else(|| io::Error::other("/proc/self/cgroup: no cgroup v2 line"))
+}
+
+/// The systemd interface carrying `Delegate` for a unit of this name's type; slices and the rest have none.
+fn delegate_interface(unit: &str) -> Option<&'static str> {
+    if unit.ends_with(".scope") {
+        Some("org.freedesktop.systemd1.Scope")
+    } else if unit.ends_with(".service") {
+        Some("org.freedesktop.systemd1.Service")
+    } else {
+        None
+    }
+}
+
+fn call(
+    bus: &Connection,
+    path: &str,
+    iface: &str,
+    method: &str,
+    body: &(impl zbus::export::serde::Serialize + zbus::Type),
+) -> io::Result<zbus::Message> {
+    zbus::block_on(bus.call_method(Some(SYSTEMD), path, Some(iface), method, body))
+        .map_err(|e| err(&format!("systemd {method}"), e))
+}
+
+fn property(bus: &Connection, path: &str, iface: &str, name: &str) -> io::Result<OwnedVariant> {
+    call(bus, path, PROPERTIES, "Get", &(iface, name))?
+        .body()
+        .deserialize::<OwnedVariant>()
+        .map_err(|e| err(name, e))
+}
+
+/// Makes sure this process may make cgroups below its own (see the module doc). Call before starting any thread or child that should share the subtree.
+pub fn ensure_delegated() -> io::Result<Delegation> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .ok_or_else(|| io::Error::other("XDG_RUNTIME_DIR unset: no user bus"))?;
+    let address = format!("unix:path={}/bus", runtime.to_string_lossy());
+    let bus = zbus::block_on(zbus::connection::Builder::address(address.as_str()).build())
+        .map_err(|e| err(&format!("the user bus {address}"), e))?;
+    let pid = std::process::id();
+    let unit: OwnedObjectPath = call(&bus, SYSTEMD_PATH, MANAGER, "GetUnitByPID", &(pid,))?
+        .body()
+        .deserialize()
+        .map_err(|e| err("GetUnitByPID", e))?;
+    let id = String::try_from(property(
+        &bus,
+        unit.as_str(),
+        "org.freedesktop.systemd1.Unit",
+        "Id",
+    )?)
+    .map_err(|e| err("Id", e))?;
+    if let Some(iface) = delegate_interface(&id)
+        && bool::try_from(property(&bus, unit.as_str(), iface, "Delegate")?)
+            .map_err(|e| err("Delegate", e))?
+    {
+        return Ok(Delegation::Inherited(id));
+    }
+    let scope = format!("atld-{pid}.scope");
+    let props: Vec<(&str, Variant<'_>)> = vec![
+        ("Description", Variant::from("atld")),
+        ("PIDs", Variant::from(vec![pid])),
+        ("Delegate", Variant::from(true)),
+    ];
+    let aux: Vec<(&str, Vec<(&str, Variant<'_>)>)> = vec![];
+    call(
+        &bus,
+        SYSTEMD_PATH,
+        MANAGER,
+        "StartTransientUnit",
+        &(scope.as_str(), "fail", props, aux),
+    )?;
+    // the reply is the job; the move is done when the cgroup file names the scope
+    let deadline = Instant::now() + MOVE_WAIT;
+    loop {
+        if own_cgroup()?.ends_with(&format!("/{scope}")) {
+            return Ok(Delegation::Scope(scope));
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::other(format!(
+                "systemd did not move pid {pid} into {scope} within {MOVE_WAIT:?}"
+            )));
+        }
+        std::thread::sleep(MOVE_POLL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_scopes_and_services_carry_delegate() {
+        assert!(delegate_interface("run-r1.scope").is_some());
+        assert!(delegate_interface("atld.service").is_some());
+        assert_eq!(delegate_interface("app.slice"), None);
+    }
+}

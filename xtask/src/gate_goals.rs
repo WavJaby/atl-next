@@ -140,6 +140,8 @@ pub fn runtime() -> Goals {
         "webview",
         "Vending",
         "platform-bootclasspath",
+        // atld's zygote boots from the boot image (atld_run `Runtime::new` -> host_art.rs `use_boot_image`)
+        "dex2oat",
         // the APEX jars' JNI libraries (libframework-connectivity-tiramisu-jni: TrafficStats' static init aborts ZygoteInit without it)
         "platform-bootclasspath-jni",
         "libart",

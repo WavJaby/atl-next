@@ -22,9 +22,9 @@ use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 
 use crate::{
     AppGroup, BinderPids, Broker, CONTROL_ENV, HOST_NULL, HWBINDER, Launch, Link, Mount, Process,
-    Profile, Right, RootEntry, SOCKET_DIR, Spawn, app_namespaces, bind_view, bwrap, complete_with,
-    covered, host_env, host_root, innermost_pid, launch, other, program_host_pid, program_mounts,
-    registration_error, seccomp, webspawn,
+    Profile, RESOLV_CONF, Right, RootEntry, SANDBOX_STUB_AT, SOCKET_DIR, Spawn, app_namespaces,
+    bind_view, bwrap, complete_with, covered, host_env, host_root, innermost_pid, launch, other,
+    program_host_pid, program_mounts, registration_error, resolver_view, seccomp, webspawn,
 };
 
 /// The empty directory of the zygote's view each child mounts its new root on (its own mount namespace, so all share it).
@@ -185,7 +185,8 @@ fn plan(spawn: &Spawn, root: &[RootEntry], seccomp: Vec<u8>, nice: bool) -> Plan
         at: p.to_owned(),
         grant,
     };
-    let mut mounts = vec![own(Path::new("/proc"), Grant::Ro)];
+    // writable as bwrap's `--proc`: a web process's bwrap writes its uid_map through it; what the app's uid may not write stays refused by procfs itself
+    let mut mounts = vec![own(Path::new("/proc"), Grant::Rw)];
     mounts.extend(
         DEV_NODES
             .iter()
@@ -294,6 +295,15 @@ fn child_of(zygote: i32, pid: i32) -> io::Result<(i32, OwnedFd)> {
 }
 
 impl Broker {
+    /// The stub at [`SANDBOX_STUB_AT`] in a child's view when it has the web channel: a web process's bwrap runs in the app's mount namespace and binds the stub from there, as bwrap's app view shows it ([`crate::bwrap_args`]).
+    fn web_stub(&self) -> Option<Mount> {
+        self.webspawn.as_ref().map(|_| Mount {
+            host: self.stub.clone(),
+            at: SANDBOX_STUB_AT.into(),
+            writable: false,
+        })
+    }
+
     /// Starts the zygote. Returns at once: its sockets are bound here, so a first [`Broker::spawn_app`] waits for its boot.
     pub fn start_zygote(&self, z: ZygoteSpawn) -> io::Result<Zygote> {
         let _one_at_a_time = self.spawning.lock().unwrap_or_else(|e| e.into_inner());
@@ -322,11 +332,16 @@ impl Broker {
             None,
         )?;
         let mut mounts = z.mounts;
-        // a child's binds come from this view: the web channel's shim and socket at their own paths
-        mounts.extend(self.web_mounts().into_iter().map(|m| Mount {
-            at: m.host.clone(),
-            ..m
-        }));
+        // a child's binds come from this view: the web channel's shim, socket and the stub at their own paths
+        mounts.extend(
+            self.web_mounts()
+                .into_iter()
+                .chain(self.web_stub())
+                .map(|m| Mount {
+                    at: m.host.clone(),
+                    ..m
+                }),
+        );
         let mut spawn = Spawn {
             uid: SYSTEM_UID,
             context_manager: false,
@@ -346,6 +361,9 @@ impl Broker {
             stdout: z.stdout,
             stderr: z.stderr,
         };
+        // a child with INTERNET binds the resolver configuration from this view (complete_with); where the host's chain moves later (another network), a child's bind of the new target fails
+        let (resolver, _) = resolver_view(Path::new(RESOLV_CONF))?;
+        spawn.mounts.extend(resolver);
         let view = ChildView::new(&spawn.program, &spawn.env)?;
         complete_with(&mut spawn, &view.mounts)?;
         let (info_r, info_w) = io::pipe()?;
@@ -425,7 +443,9 @@ impl Broker {
             stdout: Stdio::null(),
             stderr: Stdio::null(),
         };
-        spawn.mounts.extend(self.web_mounts());
+        spawn
+            .mounts
+            .extend(self.web_mounts().into_iter().chain(self.web_stub()));
         zygote.view.complete(&mut spawn)?;
         let inet = spawn.inet();
         let program = if self.app_seccomp {
@@ -541,14 +561,17 @@ impl Broker {
         }
         if let Some((ours, _app_end, w, view)) = web {
             let served = (|| {
-                // the namespaces named by pid, then the pidfd asked whether that process still lives: a pid reused in between is refused here
-                let ns = app_namespaces(host_pid)?;
-                let mut alive = [PollFd::new(&process.pidfd, PollFlags::IN)];
-                if poll(&mut alive, Some(&Timespec::default()))? != 0 {
-                    return Err(other(format!(
-                        "app {host_pid} ended before its web channel"
-                    )));
-                }
+                // opened at each start, not here: the child unshares its mount namespace after the zygote's reply, and a web process asked for runs app code, which runs only after that.
+                // The namespaces named by pid, then the pidfd asked whether that process still lives: a pid reused in between is refused.
+                let pidfd = process.pidfd.try_clone()?;
+                let ns: crate::AppNamespaces = Box::new(move || {
+                    let ns = app_namespaces(host_pid)?;
+                    let mut alive = [PollFd::new(&pidfd, PollFlags::IN)];
+                    if poll(&mut alive, Some(&Timespec::default()))? != 0 {
+                        return Err(other(format!("app {host_pid} has ended")));
+                    }
+                    Ok(ns)
+                });
                 let procs = process.group.procs()?;
                 self.serve_webspawn(ours, view, host_pid, ns, Some(procs), w)
             })();

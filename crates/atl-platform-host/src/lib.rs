@@ -24,6 +24,9 @@ pub use atl_platform_host_linux::IioSensors as PlatformSensors;
 /// What an app process's UI side reads from the desktop, as host paths the broker shows read-only at their own place: `wayland_socket()` (the compositor's) and `fontconfig_paths()` (config file + font dirs).
 #[cfg(target_os = "linux")]
 pub use atl_platform_host_linux::app_access;
+/// A cgroup subtree of atld's own for its app processes' leaves: kept when atld's unit is delegated, else a transient delegated scope from the user's service manager (`ensure_delegated`).
+#[cfg(target_os = "linux")]
+pub use atl_platform_host_linux::cgroup_scope;
 /// Both clocks read together, in ns, for atld: the alarm and sensor services' read. The app process reads its boot clock through `atl_platform_ui::boottime_ns`: each process group reads the clock through its own platform crate, so the two are not duplicates.
 #[cfg(target_os = "linux")]
 pub use atl_platform_host_linux::now;

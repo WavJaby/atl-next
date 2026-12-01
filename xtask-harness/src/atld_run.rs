@@ -976,7 +976,7 @@ impl Runtime {
         };
         let stage = format!("{key}-art");
         let property_service = crate::gate_build::property_service(root, &out)?;
-        let art = xtask::timing::phase("runtime: host art", || {
+        let mut art = xtask::timing::phase("runtime: host art", || {
             HostArt::new(
                 root,
                 host,
@@ -987,6 +987,10 @@ impl Runtime {
                 verbose,
             )
         })?;
+        // atld's zygote boots from the boot image at <art>/framework/<isa> (atld start_zygote); dex2oat runs on the build machine only, so a cross host's zygote boots without one
+        if xtask::native::cross_host_of(root, &out)?.is_none() {
+            art.use_boot_image(root, &out, host)?;
+        }
         let servicemanager = out.join("device/servicemanager/servicemanager");
         ensure!(
             servicemanager.is_file(),

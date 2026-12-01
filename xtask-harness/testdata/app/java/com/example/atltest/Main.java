@@ -1301,6 +1301,9 @@ public class Main extends Activity {
         bindMissing();
         Log.i("AtlTest", "pendingintent: " + pendingIntent());
         Log.i("AtlTest", "processes: " + processes());
+        StackTraceElement[] frames = Thread.currentThread().getStackTrace();
+        StackTraceElement bottom = frames[frames.length - 1];
+        Log.i("AtlTest", "zygote-child: bottom=" + bottom.getClassName() + "." + bottom.getMethodName());
         started();
         stickyStart();
         crashStart();

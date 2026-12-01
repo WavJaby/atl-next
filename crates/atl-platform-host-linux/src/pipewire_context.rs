@@ -183,6 +183,11 @@ impl Manager {
         self.probe
     }
 
+    /// The dir every context socket is made in: a sandbox that shows a later context must see this dir.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// A new context for one app process: `app_id` (None: a process of no package), instance id `<atld pid>.<n>`. Returns once PipeWire has taken the listener (a core sync after create).
     pub fn create(&self, app_id: Option<&str>, grants: Grants) -> io::Result<AppContext> {
         let n = self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

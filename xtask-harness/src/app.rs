@@ -920,9 +920,16 @@ struct Line {
 /// stopService's onDestroy; STOPSELF's stopSelf(1) then onDestroy. The STICKY restart and the NOT_STICKY process are judged by [`StickyCase`], from their own processes' logs.
 /// fgsnotype: Main.foregroundStarts' AtlFgsNoType (targetSdk 36, no foregroundServiceType, main process): startForeground without a type throws `Starting FGS without a type` (AS :2883-2886); the line carries the message's start.
 /// The `fgs` and `fgstimeout` rows are [`ForegroundCase`]'s, from their own processes' logs.
-const LOG_LINES: [Line; 40] = [
+const LOG_LINES: [Line; 41] = [
     START_APP_CONTEXT,
     START_STALE_RESULT_TO,
+    // the app process is a fork of atld's zygote (prefork plan P3a-4): its main thread's bottom frame is ZygoteInit.main, as on a device, not the launcher's own entry
+    Line {
+        row: "zygote-child",
+        prefix: "AtlTest: zygote-child: ",
+        want: Want::Exact("bottom=com.android.internal.os.ZygoteInit.main"),
+        timing: Timing::Create,
+    },
     Line {
         row: "display",
         prefix: "AtlTest: display: ",

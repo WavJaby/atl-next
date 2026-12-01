@@ -97,6 +97,11 @@ impl Contexts {
         }))
     }
 
+    /// The dir every context socket is made in: a sandbox that shows a later context must see this dir.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// A new context for one app process: `app_id` (None: a process of no package) and an instance id unique among this atld's contexts (`<atld pid>.<n>`).
     /// Returns once the compositor has taken the listener (a roundtrip after `commit`), so the app may connect at once; a protocol error is returned, never a socket the compositor does not serve.
     pub fn create(&self, app_id: Option<&str>) -> io::Result<AppContext> {

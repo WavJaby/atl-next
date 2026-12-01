@@ -842,6 +842,9 @@ struct WebSpawner {
 }
 
 /// The pid and mount namespaces of the process `host_pid`, for atl-sandbox-join; the caller makes sure `host_pid` still names its process after the open.
+/// Gives an app's pid and mount namespaces when a web process starts ([`Broker::serve_webspawn`]).
+type AppNamespaces = Box<dyn Fn() -> io::Result<(OwnedFd, OwnedFd)> + Send>;
+
 fn app_namespaces(host_pid: i32) -> io::Result<(OwnedFd, OwnedFd)> {
     let ns = |kind: &str| File::open(format!("/proc/{host_pid}/ns/{kind}")).map(OwnedFd::from);
     Ok((ns("pid")?, ns("mnt")?))
@@ -1116,7 +1119,8 @@ impl Broker {
         .map_err(|e| registration_error(host_pid, e))?;
         if let (Some(channel), Some(web)) = (broker_end, &self.webspawn) {
             // opened while the broker's own child holds the sandbox: no pid reuse can redirect a start
-            let ns = app_namespaces(host_pid)?;
+            let (pidns, mntns) = app_namespaces(host_pid)?;
+            let ns: AppNamespaces = Box::new(move || Ok((pidns.try_clone()?, mntns.try_clone()?)));
             self.serve_webspawn(channel, view, host_pid, ns, None, web.clone())?;
         }
         Ok(Process {
@@ -1163,14 +1167,14 @@ impl Broker {
         }
     }
 
-    /// Serves an app's web-process channel on a thread of its own until the app's end closes. `ns`: the app's pid and mount namespaces ([`app_namespaces`]); `cgroup`: the app's leaf's
-    /// `cgroup.procs` ([`cgroup::AppGroup`]), which each web process joins; `label`: the app's host pid, for the thread's name.
+    /// Serves an app's web-process channel on a thread of its own until the app's end closes. `ns`: gives the app's pid and mount namespaces ([`app_namespaces`]) at each start, when the app runs its own code
+    /// (a zygote child unshares its mount namespace after the zygote's reply); `cgroup`: the app's leaf's `cgroup.procs` ([`cgroup::AppGroup`]), which each web process joins; `label`: the app's host pid, for the thread's name.
     fn serve_webspawn(
         &self,
         channel: OwnedFd,
         app: webspawn::AppView,
         label: i32,
-        (pidns, mntns): (OwnedFd, OwnedFd),
+        ns: AppNamespaces,
         cgroup: Option<OwnedFd>,
         web: WebSpawnHost,
     ) -> io::Result<()> {
@@ -1184,7 +1188,9 @@ impl Broker {
             .name(format!("webspawn-{label}"))
             .spawn(move || {
                 let _ = webspawn::serve(&channel, &app, |plan, fds| {
-                    match spawner.start(&app, plan, &pidns, &mntns, fds) {
+                    match ns()
+                        .and_then(|(pidns, mntns)| spawner.start(&app, plan, &pidns, &mntns, fds))
+                    {
                         Ok(pid) => webspawn::Reply::Started { pid },
                         Err(e) => webspawn::Reply::Failed {
                             message: e.to_string(),
