@@ -1491,6 +1491,22 @@ impl ComponentChanges {
     }
 }
 
+/// Lowercase hex SHA-256 of each current signer cert of `d`, in signer order (the set [`same_signers`] compares); empty when unsigned or UNKNOWN.
+pub fn signer_digests(d: Option<&SigningDetails>) -> Vec<String> {
+    use sha2::{Digest, Sha256};
+    d.and_then(signers)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|s| s.bytes.as_deref())
+        .map(|cert| {
+            Sha256::digest(cert)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        })
+        .collect()
+}
+
 /// The signers of `d`: none for UNKNOWN (SigningDetails.UNKNOWN has null signatures).
 fn signers(d: &SigningDetails) -> Option<Vec<&Signature>> {
     match d {
@@ -2005,6 +2021,17 @@ mod tests {
             past_signing_certificates: (!past.is_empty())
                 .then(|| past.iter().map(|b| sig(*b)).collect()),
         }
+    }
+
+    /// Only current signers are digested, not the lineage; expected = the published SHA-256 of "a" (FIPS 180-2 test vectors' one-byte input, well-known value).
+    #[test]
+    fn signer_digests_are_sha256_of_current_signers() {
+        assert_eq!(
+            signer_digests(Some(&signed(b"a", b"b"))),
+            ["ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb"]
+        );
+        assert!(signer_digests(None).is_empty());
+        assert!(signer_digests(Some(&SigningDetails::Unknown)).is_empty());
     }
 
     /// Expected values: PackageManagerServiceUtils.compareSignatureArrays (set equality) and ComputerEngine.checkSignaturesInternal (the oldest lineage signer on a mismatch).

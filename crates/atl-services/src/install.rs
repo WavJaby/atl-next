@@ -81,6 +81,7 @@ impl Identity {
                 long_version_code: version,
                 flags: i64::from(app.flags),
                 private_flags: i64::from(app.private_flags),
+                signers: crate::package::signer_digests(record.info.signing_info.as_ref()),
             },
         );
         if let Some(shared) = record.info.shared_user_id.as_deref() {
@@ -1237,6 +1238,7 @@ mod tests {
                 long_version_code: version,
                 flags: 0,
                 private_flags: 0,
+                signers: Vec::new(),
             },
         );
     }
@@ -1264,6 +1266,20 @@ mod tests {
         let parsed = Parsed::read(&path.to_string_lossy()).expect("installed frames");
         let _ = std::fs::remove_file(&path);
         parsed.record(10_001, &dir, false, (flags, 0), &test_config())
+    }
+
+    /// A recorded row carries the package's signer digests (packages.xml `<sigs>`): SHA-256 of the one cert b"a" (published value).
+    #[test]
+    fn record_stores_signer_digests() {
+        let r = installed_record("sigs", "com.sig", 3, 30, Some(b"a"), 0);
+        let mut identity = Identity::fresh();
+        identity.record(&r, &format!("{DATA_APP}/com.sig"), 3);
+        let e = &identity.settings.packages["com.sig"];
+        assert_eq!((e.app_id, e.long_version_code), (10_001, 3));
+        assert_eq!(
+            e.signers,
+            ["ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb"]
+        );
     }
 
     /// What one Session install did: its report or refusal, the requests the control saw in order, and the freezes taken.

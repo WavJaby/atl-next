@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! packages.xml's role (AOSP Settings.writeLPr: `<version>` Settings.java:2838, `<shared-user>` :2875, `<updated-package>` :3166): per package name its appId, code path, longVersionCode, flags,
-//! private flags; per shared user name its appId. One file, `system/packages.json` in the data root (the services' `--system-dir`), version 1, written through [`state_file::save`] after every publish.
-//! Not yet stored: signer digests (SP4-1 follow-up), the fingerprint (SP4-4), updated system packages (SP4-2).
+//! private flags, signer digests; per shared user name its appId. One file, `system/packages.json` in the data root (the services' `--system-dir`), version 1, written through [`state_file::save`] after every publish.
+//! Not yet stored: the fingerprint (SP4-4), updated system packages (SP4-2).
 //! Load drops a /data entry atld no longer lists (its base APK is gone: PMS forgets such a package): its appId is then not registered ([`crate::app_id::AppIds::from_settings`]).
 
 use std::collections::BTreeMap;
@@ -25,6 +25,8 @@ pub struct Entry {
     pub long_version_code: i64,
     pub flags: i64,
     pub private_flags: i64,
+    /// Lowercase hex SHA-256 of each current signer cert (packages.xml `<sigs>`; [`crate::package::signer_digests`]).
+    pub signers: Vec<String>,
 }
 
 /// The stored identity of every package and shared user; `BTreeMap` keeps the file's order stable.
@@ -56,6 +58,7 @@ impl PackageSettings {
 /// The highest app uid keystore2 holds a key for (`persistent.keyentry`, domain APP = 0 (Domain.aidl), namespace = caller uid) in the root's
 /// `persistent.sqlite` (`keystore_db_host`). None = no database or no app-domain row. Read-only: the root is never written.
 /// `namespace >= 10000` not `BETWEEN ..19999`: the floor only rises, so an app uid above 19999 cannot slip under it.
+/// Journal: keystore2 sets none (rollback journal) -> plain ro open works on atld's ro bind; a hot journal or a WAL DB it cannot recover there is Err (loud).
 /// Plain build (no `converter`): no reader; a present database is Err, so the caller refuses to assign ids rather than guess.
 pub fn keystore_top(data_root: &Path) -> Result<Option<u32>, String> {
     let db = atl_android_paths::keystore_db_host(data_root);
@@ -112,6 +115,7 @@ mod tests {
             long_version_code: (1_i64 << 32) | 7,
             flags: 1,
             private_flags: 0,
+            signers: vec!["00ff".to_owned()],
         }
     }
 
@@ -199,6 +203,52 @@ mod tests {
         .expect("rows");
         drop(c);
         assert_eq!(keystore_top(&d), Ok(Some(10_007)));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// keystore DB in journal `mode` (PRAGMA journal_mode) inside a dir it cannot write (atld's ro bind) -> (scratch, keystore_top).
+    #[cfg(feature = "converter")]
+    fn read_only_keystore(
+        tag: &str,
+        mode: &str,
+    ) -> (std::path::PathBuf, Result<Option<u32>, String>) {
+        use std::os::unix::fs::PermissionsExt;
+        let d = scratch(tag);
+        let db = atl_android_paths::keystore_db_host(&d);
+        let dir = db.parent().expect("keystore dir").to_owned();
+        std::fs::create_dir_all(&dir).expect("keystore dir");
+        let c = rusqlite::Connection::open(&db).expect("create");
+        let got: String = c
+            .query_row(&format!("PRAGMA journal_mode = {mode}"), [], |r| r.get(0))
+            .expect("mode");
+        assert_eq!(got, mode.to_lowercase());
+        c.execute_batch(
+            "CREATE TABLE keyentry (id INTEGER PRIMARY KEY, key_type INTEGER, domain INTEGER, namespace INTEGER);
+             INSERT INTO keyentry (key_type, domain, namespace) VALUES (0, 0, 10005);",
+        )
+        .expect("rows");
+        drop(c); // last close checkpoints WAL and removes -wal/-shm
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).expect("ro dir");
+        let r = keystore_top(&d);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("rw dir");
+        (d, r)
+    }
+
+    /// keystore2 sets no journal_mode (database.rs make_connection; AOSP sqlite has no WAL default) -> rollback journal; reads through a ro bind.
+    #[cfg(feature = "converter")]
+    #[test]
+    fn keystore_top_reads_a_rollback_journal_database_in_a_read_only_dir() {
+        let (d, r) = read_only_keystore("ks-ro-delete", "DELETE");
+        assert_eq!(r, Ok(Some(10_005)));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A WAL database (not what keystore2 writes) in a ro dir: the right top or an error, never a silent "no keys".
+    #[cfg(feature = "converter")]
+    #[test]
+    fn keystore_top_of_a_wal_database_in_a_read_only_dir_is_right_or_loud() {
+        let (d, r) = read_only_keystore("ks-ro-wal", "WAL");
+        assert!(matches!(r, Ok(Some(10_005)) | Err(_)), "{r:?}");
         std::fs::remove_dir_all(&d).ok();
     }
 }

@@ -188,6 +188,7 @@ mod tests {
                 long_version_code: 1,
                 flags: 0,
                 private_flags: 0,
+                signers: Vec::new(),
             },
         );
         s.shared_users.insert("android.uid.system".into(), 1_000);

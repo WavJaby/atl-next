@@ -74,6 +74,7 @@ rustix.workspace = true
 signal-hook.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 
 [build-dependencies]
 anyhow.workspace = true
