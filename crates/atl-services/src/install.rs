@@ -6,7 +6,7 @@
 //! ([`change_of`]) fails alone, and the installed package is registered as it is (control `Reinstate`).
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, ensure};
@@ -22,6 +22,7 @@ use crate::activity::log;
 use crate::app_id::AppIds;
 use crate::installed::{Installed as Decoded, UsesLibrary, VERSION_CODES_R};
 use crate::package::same_signers;
+use crate::package_settings::{Entry, PackageSettings};
 use crate::package_state::PackageUserStates;
 use crate::packages::{InstallFields, PackageRecord, PackageTable, Packages, Permissions};
 use crate::process_control::{ControlSocket, ScanReply};
@@ -35,10 +36,77 @@ pub struct Config {
     pub abis: Vec<SupportedAbi>,
 }
 
-/// Where a session comes from: boot's (`Boot`: a downgrade reinstates the installed code) or a running install (`Session`: a downgrade is refused).
+/// The install lock's state, as AOSP's Settings holds the appId map with the packages it was rebuilt from: the id pool, the stored package settings, and their file (None: memory only).
+pub struct Identity {
+    pub ids: AppIds,
+    pub settings: PackageSettings,
+    pub file: Option<PathBuf>,
+}
+
+impl Identity {
+    /// A pool with nothing stored and no file (tests, a services instance given no state dir).
+    pub fn fresh() -> Self {
+        Identity {
+            ids: AppIds::new(),
+            settings: PackageSettings::default(),
+            file: None,
+        }
+    }
+
+    /// The stored longVersionCode of `name` (PackageSetting.versionCode).
+    fn version_code(&self, name: &str) -> Option<i64> {
+        self.settings
+            .packages
+            .get(name)
+            .map(|e| e.long_version_code)
+    }
+
+    /// The stored appId of a /data package `name`: an install of it keeps the id its last run had.
+    fn stored_data_id(&self, name: &str) -> Option<u32> {
+        self.settings
+            .packages
+            .get(name)
+            .filter(|e| e.code_path == format!("{DATA_APP}/{name}"))
+            .map(|e| e.app_id)
+    }
+
+    /// Records `record` installed at `code_path` with `version` (Settings.writeLPr's per-package row).
+    fn record(&mut self, record: &PackageRecord, code_path: &str, version: i64) {
+        let app = record.app();
+        self.settings.packages.insert(
+            record.name().to_owned(),
+            Entry {
+                app_id: record.uid,
+                code_path: code_path.to_owned(),
+                long_version_code: version,
+                flags: i64::from(app.flags),
+                private_flags: i64::from(app.private_flags),
+            },
+        );
+        if let Some(shared) = record.info.shared_user_id.as_deref() {
+            self.settings
+                .shared_users
+                .insert(shared.to_owned(), record.uid);
+        }
+    }
+
+    /// Writes the settings (Settings.writeLPr); a failed save is logged, the install stands (as the package state's save).
+    pub fn save(&self) {
+        if let Some(file) = &self.file
+            && let Err(e) = self.settings.save(file)
+        {
+            log(format_args!(
+                "install: package settings not saved in {}: {e}",
+                file.display()
+            ));
+        }
+    }
+}
+
+/// Where a session comes from: boot's (`Boot`: a downgrade keeps the installed code) or a running install (`Session`: a downgrade is refused).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
-    /// sessions of this start: stand in for the boot scan until P7
+    /// `--package` sessions of this start, after the boot scans; only the trigger of an install until shared-atld G2
     Boot,
     /// a session on running services
     Session,
@@ -68,8 +136,8 @@ pub trait PackageStops: Send + Sync {
 pub struct Installer {
     control: Arc<ControlSocket>,
     config: Config,
-    /// the install lock: the app id pool, held from `install_one` to the end of `publish`
-    ids: Mutex<AppIds>,
+    /// the install lock: the app id pool and the package settings, held from `install_one` to the end of `publish`
+    identity: Mutex<Identity>,
     table: Arc<PackageTable>,
     permissions: Arc<Permissions>,
     state: Arc<PackageUserStates>,
@@ -80,7 +148,7 @@ impl Installer {
     pub fn new(
         control: Arc<ControlSocket>,
         config: Config,
-        ids: AppIds,
+        identity: Identity,
         table: Arc<PackageTable>,
         permissions: Arc<Permissions>,
         state: Arc<PackageUserStates>,
@@ -89,7 +157,7 @@ impl Installer {
         Installer {
             control,
             config,
-            ids: Mutex::new(ids),
+            identity: Mutex::new(identity),
             table,
             permissions,
             state,
@@ -99,12 +167,13 @@ impl Installer {
 
     /// Boot's sessions as one batch: a refusal fails the start (the boot scan's refusals always did), so nothing is published. The exception is a missing required native library:
     /// that package is not installed, its failure logged, and the boot goes on (AOSP's wholesale pass deletes a non-system package this way, SharedLibrariesImpl.java:731-740).
+    /// A downgrade of an installed package fails that session alone: the installed one stays. The settings are saved also for an empty batch: the boot scans recorded the ids.
     pub fn boot(&self, sessions: &[u32]) -> Result<Published> {
         ensure!(!self.config.abis.is_empty(), "no device ABI");
-        let mut ids = self.ids.lock().unwrap_or_else(|e| e.into_inner());
+        let mut identity = self.identity.lock().unwrap_or_else(|e| e.into_inner());
         let mut batch = Vec::with_capacity(sessions.len());
         for &session in sessions {
-            match self.install_one(&mut ids, session, Origin::Boot, &batch) {
+            match self.install_one(&mut identity, session, Origin::Boot, &batch) {
                 Ok(accepted) => batch.push(accepted),
                 Err(f) if f.code == MISSING_SHARED_LIBRARY => {
                     log(format_args!(
@@ -112,17 +181,20 @@ impl Installer {
                         f.message
                     ));
                 }
+                Err(f) if f.code == DOWNGRADE => {
+                    log(format_args!("install session {session}: {}", f.message));
+                }
                 Err(f) => return Err(anyhow::Error::msg(f.message)),
             }
         }
-        Ok(self.publish(batch))
+        Ok(self.publish(&mut identity, batch))
     }
 
     /// One session up to its commit: control `install`, then `check` (the refusals), the freeze, control `commit`. A refusal drops the staged session (control `abandon`); a failed
     /// commit is atld's to clean up (its staging dir and entry go) and releases a fresh uid. The caller holds the install lock; nothing is published.
     fn install_one(
         &self,
-        ids: &mut AppIds,
+        identity: &mut Identity,
         session: u32,
         origin: Origin,
         pending: &[Installed],
@@ -140,7 +212,7 @@ impl Installer {
             uid,
             fresh,
         } = self
-            .check(ids, session, &frames, origin, pending)
+            .check(identity, session, &frames, origin, pending)
             .map_err(|f| self.abandon(session, f))?;
         let name = parsed.name.clone();
         // PackageFreezer (commitInstallPackages :1373-1386, after reconcile): frozen from here to the publish, so no start of the package crosses the swap; a failed commit unfreezes at the return
@@ -151,7 +223,7 @@ impl Installer {
             .with_context(|| format!("committing {name}"))
         {
             if fresh {
-                ids.release(uid);
+                identity.ids.release(uid);
             }
             return Err(failure(INTERNAL, e));
         }
@@ -169,11 +241,11 @@ impl Installer {
         })
     }
 
-    /// The refusals of one staged session, each a [`refusal`]; the session takes no uid unless it passes. A Session of an installed name is an update ([`Installer::update`]);
-    /// any other name must be new (a Boot session also refuses a name the table holds: boot's batch is the only source of installed packages there).
+    /// The refusals of one staged session, each a [`refusal`]; the session takes no fresh uid unless it passes. A session of an installed name (the table: the boot scans' or an
+    /// earlier install's) is an update ([`Installer::update`]); a name twice in one batch is a duplicate. A new name whose /data entry is stored keeps that entry's appId.
     fn check(
         &self,
-        ids: &mut AppIds,
+        identity: &mut Identity,
         session: u32,
         frames: &str,
         origin: Origin,
@@ -185,20 +257,19 @@ impl Installer {
         let name = parsed.name.clone();
         let snapshot = self.table.snapshot();
         let old = snapshot.by_name(&name);
-        if pending.iter().any(|i| i.record.name() == name)
-            || (origin == Origin::Boot && old.is_some())
-        {
+        if pending.iter().any(|i| i.record.name() == name) {
             return Err(refusal_text(
                 DUPLICATE,
                 format!("two packages named {name}"),
             ));
         }
-        if let (Origin::Session, Some(old)) = (origin, old) {
-            return self.update(session, parsed, old);
+        let recorded = identity.version_code(&name);
+        if let Some(old) = old {
+            return self.update(session, parsed, old, recorded, origin);
         }
         // checked before the commit, so a refused session leaves the installed code as it was (InstallPackageHelper.java :2884-2920 refuses ahead of any file move)
         let version = long_version(&parsed.info);
-        let (parsed, version, change) = match change_of(self.state.version_code(&name), version) {
+        let (parsed, version, change) = match change_of(recorded, version) {
             // a kept installed package (below) is not checked again: its libraries were checked when it was installed
             Ok(change) => {
                 let target = parsed
@@ -255,26 +326,36 @@ impl Installer {
             }
         };
         let names = renames(&parsed, session)?;
-        let uid = ids
-            .acquire()
-            .ok_or_else(|| refusal_text(INTERNAL, "no application id left".into()))?;
+        // a stored /data entry is registered already (AppIds::from_settings): its id is the package's, not fresh
+        let (uid, fresh) = match identity.stored_data_id(&name) {
+            Some(uid) => (uid, false),
+            None => (
+                identity
+                    .ids
+                    .acquire()
+                    .ok_or_else(|| refusal_text(INTERNAL, "no application id left".into()))?,
+                true,
+            ),
+        };
         Ok(Checked {
             parsed,
             version,
             change,
             names,
             uid,
-            fresh: true,
+            fresh,
         })
     }
 
-    /// A running install of `old`, the installed package of its name (P4c, PMS's replace): its refusals in the table's order, then the update. The uid is `old`'s: the pool gives none.
-    /// An equal version is an update too (Boot's equal version stays Unchanged, in [`Installer::check`]).
+    /// An install of `old`, the installed package of its name (P4c, PMS's replace): its refusals in the table's order, then the update. The uid is `old`'s: the pool gives none.
+    /// `recorded` = the stored version. A Session's equal version is an update; a Boot's is Unchanged (the same code given again), and a Boot downgrade fails that session alone ([`Installer::boot`]).
     fn update(
         &self,
         session: u32,
         parsed: Parsed,
         old: &PackageRecord,
+        recorded: Option<i64>,
+        origin: Origin,
     ) -> Result<Checked, Failure> {
         let name = parsed.name.clone();
         if old.app().flags & crate::packages::FLAG_SYSTEM != 0 {
@@ -284,17 +365,20 @@ impl Installer {
             ));
         }
         let version = long_version(&parsed.info);
-        // the recorded version (P7 takes it from the code); a lower one is a Downgrade, counted by change_of
-        let from = self
-            .state
-            .version_code(&name)
-            .unwrap_or_else(|| long_version(&old.info));
-        if let Err(Downgrade { installed, .. }) = change_of(Some(from), version) {
-            return Err(Failure {
-                code: DOWNGRADE,
-                message: format!("Update version code {version} is older than current {installed}"),
-            });
-        }
+        // the stored version, else the installed code's; a lower one is a Downgrade, counted by change_of
+        let from = recorded.unwrap_or_else(|| long_version(&old.info));
+        let change = match change_of(Some(from), version) {
+            Err(Downgrade { installed, .. }) => {
+                return Err(Failure {
+                    code: DOWNGRADE,
+                    message: format!(
+                        "Update version code {version} is older than current {installed}"
+                    ),
+                });
+            }
+            Ok(Change::Unchanged) if origin == Origin::Boot => Change::Unchanged,
+            Ok(_) => Change::Updated { from },
+        };
         let was = old.app().target_sdk_version;
         let now = parsed
             .info
@@ -332,7 +416,7 @@ impl Installer {
         Ok(Checked {
             parsed,
             version,
-            change: Change::Updated { from },
+            change,
             names,
             uid: old.uid,
             fresh: false,
@@ -349,11 +433,12 @@ impl Installer {
         f
     }
 
-    /// The batch becomes visible at once, under the install lock: its permission states, then the table, then each recorded version, its component overrides pruned, and the state
-    /// saved. Before the table publish nothing of it was visible.
-    fn publish(&self, batch: Vec<Installed>) -> Published {
+    /// The batch becomes visible at once, under the install lock: its permission states, then the table, then each package's settings row (appId, version, flags) and its component
+    /// overrides pruned, then both files saved. Before the table publish nothing of it was visible. An empty batch still saves the settings: the boot scans recorded their ids there.
+    fn publish(&self, identity: &mut Identity, batch: Vec<Installed>) -> Published {
         let snapshot = self.table.snapshot();
         if batch.is_empty() {
+            identity.save();
             return Published {
                 reports: Vec::new(),
                 audience: Audience {
@@ -377,13 +462,14 @@ impl Installer {
         // restoreComponentSettings (IPH :590-596): an override of a component the new version no longer has goes
         let published = self.table.snapshot();
         for r in &reports {
-            self.state.set_version_code(&r.package, r.version);
             if let Some(p) = published.by_name(&r.package) {
+                identity.record(p, &format!("{DATA_APP}/{}", r.package), r.version);
                 self.state
                     .retain_components(&r.package, |c| p.has_component(c));
             }
         }
         // one save per publish (D6); a failed save is logged and the install stands (D7), as boot's save in system_services
+        identity.save();
         if let Err(e) = self.state.save() {
             log(format_args!("install: package state not saved: {e}"));
         }
@@ -568,28 +654,46 @@ pub fn long_version(info: &PackageInfo) -> i64 {
 /// A dir that names a package already scanned is skipped too (PMS's addForInitLI "Failed to scan"). Any other end fails the scan: a killed or verdict-less installer, output that does not decode.
 /// AOSP's "Unexpected exception occurred while parsing" fails the start in the same way, not the package. The start stops there: `main` returns the error before `services: ready`.
 /// An appId is taken only for an accepted package, so a skipped one moves no id.
+/// Then the /data scan (InitAppsHelper.java:317-350, then scanDirTracedLI(/data/app)): each name of `data` (atld's `apps/<name>/apk` dirs holding a base APK, name order) parsed in place at
+/// `/data/app/<name>`, skipped and refused as a system dir is.
+/// A package whose settings row is stored keeps its appId (registered by [`AppIds::from_settings`]); any other takes a new one. Each scanned package's row is recorded in `identity`.
 /// Once every dir is scanned, each package's required native libraries are checked against `libraries` (AOSP's wholesale pass, PackageManagerService.java:2333-2336):
-/// a system package with one absent stays installed and its failure is logged (SharedLibrariesImpl.java:731, :740).
+/// a package with one absent stays installed and its failure is logged (SharedLibrariesImpl.java:731, :740; AOSP deletes a /data one, not modelled: its install checked them).
 pub fn scan(
     control: &ControlSocket,
-    root: &Path,
-    ids: &mut AppIds,
+    root: Option<&Path>,
+    data: &[String],
+    identity: &mut Identity,
     c: &Config,
     libraries: &BTreeMap<String, Library>,
 ) -> Result<Vec<PackageRecord>> {
     ensure!(!c.abis.is_empty(), "no device ABI");
-    let found =
-        system_packages::scan(root).with_context(|| format!("scanning {}", root.display()))?;
-    let mut skipped = found.skipped.len();
-    for s in &found.skipped {
-        log(format_args!(
-            "scan {}: skipped: not a package dir",
-            s.display()
-        ));
+    let mut skipped = 0;
+    // (android dir, flags, private flags, uniform names): system dirs keep their files' names, /data dirs hold the install's base.apk / split_*.apk
+    let mut dirs: Vec<(String, i32, i32, bool)> = Vec::new();
+    if let Some(root) = root {
+        let found =
+            system_packages::scan(root).with_context(|| format!("scanning {}", root.display()))?;
+        skipped += found.skipped.len();
+        for s in &found.skipped {
+            log(format_args!(
+                "scan {}: skipped: not a package dir",
+                s.display()
+            ));
+        }
+        dirs.extend(
+            found
+                .dirs
+                .iter()
+                .map(|d| (d.android_path(), d.flags, d.private_flags, false)),
+        );
     }
+    dirs.extend(
+        data.iter()
+            .map(|name| (format!("{DATA_APP}/{name}"), 0, 0, true)),
+    );
     let mut records: Vec<PackageRecord> = Vec::new();
-    for d in &found.dirs {
-        let dir = d.android_path();
+    for (dir, flags, private_flags, uniform) in dirs {
         let frames = match control.scan(&dir)? {
             ScanReply::Staged(frames) => frames,
             ScanReply::Refused(verdict) => {
@@ -610,16 +714,25 @@ pub fn scan(
             ));
             continue;
         }
-        // a shared user's package runs under the shared user's id (ScanPackageUtils: the PackageSetting's appId is its SharedUserSetting's)
-        let uid = match parsed.info.shared_user_id.as_deref() {
-            Some(shared) => ids.shared_user(shared),
-            None => ids.acquire(),
+        // a shared user's package runs under the shared user's id (ScanPackageUtils: the PackageSetting's appId is its SharedUserSetting's); else the stored id (Settings.readLPw), else a new one
+        let stored = identity
+            .settings
+            .packages
+            .get(&parsed.name)
+            .map(|e| e.app_id);
+        let uid = match (parsed.info.shared_user_id.as_deref(), stored) {
+            (Some(shared), _) => identity.ids.shared_user(shared),
+            (None, Some(id)) => Some(id),
+            (None, None) => identity.ids.acquire(),
         }
         .context("no application id left")?;
         control
             .scan_commit(&dir, &parsed.name, uid)
             .with_context(|| format!("committing scanned {}", parsed.name))?;
-        records.push(parsed.record(uid, &dir, false, (d.flags, d.private_flags), c));
+        let version = long_version(&parsed.info);
+        let record = parsed.record(uid, &dir, uniform, (flags, private_flags), c);
+        identity.record(&record, &dir, version);
+        records.push(record);
     }
     for r in &records {
         if let Some(message) = native_unmet(
@@ -633,10 +746,17 @@ pub fn scan(
             ));
         }
     }
+    let on_data = records
+        .iter()
+        .filter(|r| r.app().flags & crate::packages::FLAG_SYSTEM == 0)
+        .count();
     log(format_args!(
         "scan: {} system packages, {skipped} skipped",
-        records.len()
+        records.len() - on_data
     ));
+    if !data.is_empty() {
+        log(format_args!("scan: {on_data} /data packages"));
+    }
     Ok(records)
 }
 
@@ -968,10 +1088,15 @@ mod tests {
                 .expect("seen")
         });
         let state = Arc::new(PackageUserStates::default());
-        state.set_version_code("com.example.app", 2);
         let table = empty_table(&state);
         let control = Arc::new(ControlSocket::new(ours));
         let installer = installer_over(&control, &table, &state);
+        stored(
+            &mut installer.identity.lock().expect("identity"),
+            "com.example.app",
+            10_001,
+            2,
+        );
         let reports = installer
             .boot(&[0])
             .expect("the boot goes on with the installed package")
@@ -1043,7 +1168,7 @@ mod tests {
         Installer::new(
             Arc::clone(control),
             test_config(),
-            AppIds::new(),
+            Identity::fresh(),
             Arc::clone(table),
             permissions,
             Arc::clone(state),
@@ -1101,13 +1226,23 @@ mod tests {
         (Arc::new(ControlSocket::new(ours)), server)
     }
 
-    /// A table holding `record`, recorded at `version`, over `state`.
-    fn table_with(
-        state: &Arc<PackageUserStates>,
-        record: PackageRecord,
-        version: i64,
-    ) -> Arc<PackageTable> {
-        state.set_version_code(record.name(), version);
+    /// `name`'s settings row as an earlier install stored it: /data code at `version`, appId `uid` registered.
+    fn stored(identity: &mut Identity, name: &str, uid: u32, version: i64) {
+        identity.ids.register(uid);
+        identity.settings.packages.insert(
+            name.to_owned(),
+            Entry {
+                app_id: uid,
+                code_path: format!("{DATA_APP}/{name}"),
+                long_version_code: version,
+                flags: 0,
+                private_flags: 0,
+            },
+        );
+    }
+
+    /// A table holding `record` over `state`.
+    fn table_with(state: &Arc<PackageUserStates>, record: PackageRecord) -> Arc<PackageTable> {
         Arc::new(PackageTable::new(
             Packages::new(vec![record], BTreeMap::new()).with_user_state_arc(Arc::clone(state)),
         ))
@@ -1189,7 +1324,7 @@ mod tests {
         );
         let f0 = f0.to_string_lossy().into_owned();
         let state = Arc::new(PackageUserStates::default());
-        let mut ids = AppIds::new();
+        let mut identity = Identity::fresh();
         let libraries: BTreeMap<String, Library> = spec
             .registry
             .iter()
@@ -1206,8 +1341,7 @@ mod tests {
             .collect();
         let table = match recorded {
             Some((record, from)) => {
-                ids.register(record.uid);
-                state.set_version_code(record.name(), from);
+                stored(&mut identity, &record.name().to_owned(), record.uid, from);
                 Arc::new(PackageTable::new(
                     Packages::new(vec![record], libraries).with_user_state_arc(Arc::clone(&state)),
                 ))
@@ -1232,7 +1366,7 @@ mod tests {
             Arc::new(CountingStops(Arc::clone(&freezes))),
         );
         let result = installer
-            .install_one(&mut ids, 0, Origin::Session, &[])
+            .install_one(&mut identity, 0, Origin::Session, &[])
             .map(|i| i.reported);
         drop(installer);
         drop(control);
@@ -1263,9 +1397,9 @@ mod tests {
             },
         });
         let installer = installer_over(&control, &table, &state);
-        let mut ids = AppIds::new();
+        let mut identity = Identity::fresh();
         let err = installer
-            .install_one(&mut ids, 0, Origin::Session, &[])
+            .install_one(&mut identity, 0, Origin::Session, &[])
             .err()
             .expect("an empty output is refused");
         assert_eq!(err.code, "INSTALL_FAILED_INVALID_APK");
@@ -1633,7 +1767,7 @@ mod tests {
         assert!(format!("{err:#}").contains("commit refused"), "{err:#}");
         assert_eq!(table.snapshot().all().len(), 0);
         assert!(
-            installer.ids.lock().expect("ids").register(10_001),
+            installer.identity.lock().expect("ids").ids.register(10_001),
             "the failed commit's uid is free again"
         );
         drop(installer);
@@ -1665,14 +1799,14 @@ mod tests {
             },
         });
         let installer = installer_over(&control, &table, &state);
-        let mut ids = AppIds::new();
+        let mut identity = Identity::fresh();
         assert!(
             installer
-                .install_one(&mut ids, 0, Origin::Session, &[])
+                .install_one(&mut identity, 0, Origin::Session, &[])
                 .is_err()
         );
         let second = installer
-            .install_one(&mut ids, 1, Origin::Session, &[])
+            .install_one(&mut identity, 1, Origin::Session, &[])
             .expect("the second session installs");
         assert_eq!(second.reported.uid, 10_001);
         drop(installer);
@@ -1716,7 +1850,7 @@ mod tests {
             .expect("v1 frames")
             .record(10_001, &dir, false, (0, 0), &test_config());
         let state = Arc::new(PackageUserStates::load(&tmp));
-        let table = table_with(&state, record, 1);
+        let table = table_with(&state, record);
         state.set_component("com.example.app", ".Main", COMPONENT_ENABLED_STATE_DISABLED);
         state.set_component("com.example.app", ".Gone", COMPONENT_ENABLED_STATE_DISABLED);
         let v2 = v2.to_string_lossy().into_owned();
@@ -1728,12 +1862,12 @@ mod tests {
             },
         });
         let installer = installer_over(&control, &table, &state);
-        let mut ids = AppIds::new();
-        ids.register(10_001);
+        let mut identity = Identity::fresh();
+        stored(&mut identity, "com.example.app", 10_001, 1);
         let accepted = installer
-            .install_one(&mut ids, 0, Origin::Session, &[])
+            .install_one(&mut identity, 0, Origin::Session, &[])
             .expect("the update is accepted");
-        let reports = installer.publish(vec![accepted]).reports;
+        let reports = installer.publish(&mut identity, vec![accepted]).reports;
         drop(installer);
         drop(control);
         server.join().expect("server");
@@ -1776,11 +1910,11 @@ mod tests {
             },
         });
         let installer = installer_over(&control, &table, &state);
-        let mut ids = AppIds::new();
+        let mut identity = Identity::fresh();
         let accepted = installer
-            .install_one(&mut ids, 0, Origin::Session, &[])
+            .install_one(&mut identity, 0, Origin::Session, &[])
             .expect("the install is accepted");
-        let reports = installer.publish(vec![accepted]).reports;
+        let reports = installer.publish(&mut identity, vec![accepted]).reports;
         drop(installer);
         drop(control);
         server.join().expect("server");
@@ -1840,8 +1974,9 @@ mod tests {
         };
         let result = scan(
             &control,
-            root,
-            &mut AppIds::new(),
+            Some(root),
+            &[],
+            &mut Identity::fresh(),
             &config,
             &BTreeMap::new(),
         );

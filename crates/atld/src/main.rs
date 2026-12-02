@@ -1002,6 +1002,8 @@ struct Installd {
     session_mounts: Vec<Mount>,
     /// a system scan's installer view besides `mounts`: /system, /product, /system_ext read-only at their Android paths and the host files their links name at their own
     scan_mounts: Vec<Mount>,
+    /// the installed /data packages passed as `--data-package` (installed_code::data_packages): the only `/data/app/<name>` dirs a `Scan` may name
+    data_packages: BTreeSet<String>,
     /// staged sessions -> the uid they were staged for, and where
     staged: Mutex<BTreeMap<u32, Staged>>,
     /// scanned package dirs (Android paths) the installer parsed, not yet committed
@@ -1405,35 +1407,82 @@ impl Host {
         Ok(())
     }
 
-    /// Request `Scan`: runs the installer over the preinstalled package dir `dir` (an Android path), which must be one atl-services-types `system_packages::scan` finds in the root: parse only, in
-    /// place (no staging, no native-library root). The answer is the installer's end ([`InstallerEnd::scan_reply`]): the frames file, the parse verdict (`Refused`), or an error naming the package.
+    /// Request `Scan`: runs the installer over package dir `dir` (an Android path) where it lies: a preinstalled dir atl-services-types `system_packages::scan` finds in the root (parse only, no
+    /// native-library root), or `/data/app/<name>` of a listed installed package (the boot-scan mode `--installed`, as an unchanged session: the install's ABI, no library copied).
+    /// The answer is the installer's end ([`InstallerEnd::scan_reply`]): the frames file, the parse verdict (`Refused`), or an error naming the package.
     fn scan(&self, dir: &str) -> Result<Response> {
-        let found = system_packages::scan(&self.root.root)?;
-        let index = found
-            .dirs
-            .iter()
-            .position(|d| d.android_path() == dir)
-            .with_context(|| format!("{dir}: not a preinstalled package dir"))?;
         let i = &self.installd;
+        let data = dir
+            .strip_prefix(DATA_APP)
+            .and_then(|n| n.strip_prefix('/'))
+            .filter(|n| i.data_packages.contains(*n));
+        let (tag, mounts, args): (String, Vec<Mount>, Vec<OsString>) = match data {
+            Some(name) => {
+                let host_dir = self.root.package(name, host_layout::Item::Apk);
+                let lib = Path::new(dir).join(LIB_DIR_NAME);
+                std::fs::create_dir_all(host_dir.join(LIB_DIR_NAME))?;
+                (
+                    format!("data-{name}"),
+                    i.mounts
+                        .iter()
+                        .chain(&i.session_mounts)
+                        .cloned()
+                        .chain([
+                            Mount {
+                                host: host_dir.clone(),
+                                at: dir.into(),
+                                writable: false,
+                            },
+                            // the native-library root as an unchanged session's (run_session_installer); `--installed` copies nothing into it
+                            Mount {
+                                host: host_dir.join(LIB_DIR_NAME),
+                                at: lib.clone(),
+                                writable: true,
+                            },
+                        ])
+                        .collect(),
+                    [OsString::from("--installed")]
+                        .into_iter()
+                        .chain(i.vm.iter().cloned())
+                        .chain([OsString::from(dir), lib.into_os_string()])
+                        .collect(),
+                )
+            }
+            None => {
+                let found = system_packages::scan(&self.root.root)?;
+                let index = found
+                    .dirs
+                    .iter()
+                    .position(|d| d.android_path() == dir)
+                    .with_context(|| {
+                        format!("{dir}: not a preinstalled package dir nor a listed /data package")
+                    })?;
+                (
+                    index.to_string(),
+                    i.mounts.iter().chain(&i.scan_mounts).cloned().collect(),
+                    i.vm.iter().cloned().chain([OsString::from(dir)]).collect(),
+                )
+            }
+        };
         let frames = self
             .root
             .root
             .join("install")
-            .join(format!("scan-{index}.frames"));
-        let log_path = self.root.log(&format!("installer-scan-{index}"));
+            .join(format!("scan-{tag}.frames"));
+        let log_path = self.root.log(&format!("installer-scan-{tag}"));
         let spawn = Spawn {
             uid: INSTALLER_UID,
             context_manager: false,
             binder_pids: BinderPids::Sandbox,
             context: INSTALLER_CONTEXT.to_owned(),
-            mounts: i.mounts.iter().chain(&i.scan_mounts).cloned().collect(),
+            mounts,
             links: vec![],
             devices: vec![],
             property_area: Some(self.root.properties()),
             rights: None,
             app_id: None,
             program: i.installer.clone(),
-            args: i.vm.iter().cloned().chain([OsString::from(dir)]).collect(),
+            args,
             env: i.env.clone(),
             cwd: None,
             stdin: None,
@@ -1489,6 +1538,18 @@ impl Host {
                 .contains_key(package),
             "{package}: already installed"
         );
+        // a /data package is its dir's name at an application uid, as a session's commit; a later session of it is an update (`system: false`)
+        let on_data = dir.starts_with(&format!("{DATA_APP}/"));
+        if on_data {
+            ensure!(
+                dir.strip_prefix(DATA_APP).and_then(|n| n.strip_prefix('/')) == Some(package),
+                "{dir}: parsed as {package}"
+            );
+            ensure!(
+                uid > INSTALLER_UID,
+                "uid {uid}: at or below the installer's ({INSTALLER_UID}); package uids start above it"
+            );
+        }
         // AOSP makes no app data dir for `android` (its dataDir is /data/system, PackageInfoUtils.initForUser)
         if package != atl_services_types::permission::PLATFORM_PACKAGE {
             self.create_app_data(package)?;
@@ -1496,7 +1557,13 @@ impl Host {
         i.committed
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(package.to_owned(), Committed { uid, system: true });
+            .insert(
+                package.to_owned(),
+                Committed {
+                    uid,
+                    system: !on_data,
+                },
+            );
         log(format_args!("scanned {package}: uid {uid}, code {dir}"));
         Ok(())
     }
@@ -2603,6 +2670,8 @@ fn run(a: &Args) -> Result<ExitCode> {
         root.display()
     );
     log(format_args!("data root {}", data_root.display()));
+    // one atld per data root, for this run's life (shared-atld T3): before anything in the root is read or moved
+    let _data_root_lock = host_layout::lock(&data_root)?;
     // before anything installs or creates package dirs: the old tree's package dirs move into apps/<package>/
     let migration = host_layout::migrate(&data_root)?;
     for (package, items) in &migration.moved {
@@ -3283,6 +3352,8 @@ fn run(a: &Args) -> Result<ExitCode> {
     let view = app_view(&r, &fonts, &shared_ro, &desktop_ro);
     // the host sources of the per-app binds, at their own paths in the zygote's view: the packages' dirs (writable), /data/system, the guest cpuinfo files, the sockets an app sees at the desktop's socket paths
     let packages_dir = r.data_root.join("apps");
+    // read before the services start: their sessions add packages only after the boot scan
+    let data_packages = installed_code::data_packages(&r.data_root);
     let data_system = r.data().join("system");
     for d in [&packages_dir, &data_system] {
         std::fs::create_dir_all(d)?;
@@ -3408,6 +3479,7 @@ fn run(a: &Args) -> Result<ExitCode> {
                 .chain(std::iter::once(ro_at_own_path(&a.framework_res)))
                 .chain(a.files.iter().map(|(host, _)| ro_at_own_path(host)))
                 .collect(),
+            data_packages: data_packages.iter().cloned().collect(),
             staged: Mutex::new(BTreeMap::new()),
             scanned: Mutex::new(BTreeSet::new()),
             committed: Mutex::new(BTreeMap::new()),
@@ -3519,6 +3591,10 @@ fn run(a: &Args) -> Result<ExitCode> {
     let system_dir = host_layout::system_dir(&r.data_root);
     std::fs::create_dir_all(&system_dir)?;
     services_args.extend(["--system-dir".into(), system_dir.clone().into_os_string()]);
+    // the installed /data packages, scanned in place by the services after the system packages (PMS's boot order)
+    for p in &data_packages {
+        services_args.extend(["--data-package".into(), p.into()]);
+    }
     let mut services_spawn = system_spawn(
         "services",
         &a.services,

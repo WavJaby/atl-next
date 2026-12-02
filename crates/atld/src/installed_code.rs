@@ -18,6 +18,26 @@ use crate::host_layout::{Item, package_dir};
 /// Compare buffer: two of these live at once, one per file.
 const CHUNK: usize = 1 << 20;
 
+/// The installed /data packages the services' boot scan parses in place (`--data-package`): every `apps/<name>` whose code dir holds a base APK, in name order.
+/// A system package's dir holds no `apk` (its code lies in a partition), so it is not listed.
+pub fn data_packages(data_root: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(data_root.join("apps")) else {
+        return Vec::new();
+    };
+    let mut packages: Vec<String> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| valid_package_name(n))
+        .filter(|n| {
+            package_dir(data_root, n, Item::Apk)
+                .join("base.apk")
+                .is_file()
+        })
+        .collect();
+    packages.sort();
+    packages
+}
+
 /// The installed package under `data_root` whose code dir holds exactly `files` (the session's APKs), each once, by content; None when no package does. Packages are tried in name order.
 pub fn unchanged(data_root: &Path, files: &[PathBuf]) -> Result<Option<String>> {
     let Ok(entries) = std::fs::read_dir(data_root.join("apps")) else {

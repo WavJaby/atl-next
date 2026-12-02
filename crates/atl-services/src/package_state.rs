@@ -43,16 +43,13 @@ pub fn is_enabled(package_enabled: bool, component_enabled: bool, state: i32, fl
     }
 }
 
-/// One package's record: its overrides (PackageUserStateImpl mEnabledComponents / mDisabledComponents, a class in at most one set), the installed version and the boot opt-in.
+/// One package's record: its overrides (PackageUserStateImpl mEnabledComponents / mDisabledComponents, a class in at most one set) and the boot opt-in. The installed version is packages.xml data (package_settings.rs).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Overrides {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     enabled: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     disabled: BTreeSet<String>,
-    /// The longVersionCode the install recorded (PMS's packages.xml version): the start-time install compares the session's to it (install.rs change_of).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    version_code: Option<i64>,
     /// D2: the boot broadcasts reach this package at start (per-app "start at login", default off).
     #[serde(default, skip_serializing_if = "is_off")]
     autostart: bool,
@@ -64,10 +61,7 @@ fn is_off(on: &bool) -> bool {
 
 impl Overrides {
     fn is_empty(&self) -> bool {
-        self.enabled.is_empty()
-            && self.disabled.is_empty()
-            && self.version_code.is_none()
-            && !self.autostart
+        self.enabled.is_empty() && self.disabled.is_empty() && !self.autostart
     }
 }
 
@@ -110,19 +104,6 @@ impl PackageUserStates {
             atl_diag::answered(DIAG, "load: entry of a package not installed dropped");
             log(&format!("{p} is not installed: its state dropped"));
         }
-    }
-
-    /// The installed longVersionCode recorded for `package`; None when none was recorded.
-    pub fn version_code(&self, package: &str) -> Option<i64> {
-        self.packages().get(package).and_then(|o| o.version_code)
-    }
-
-    /// Records `package`'s installed longVersionCode (saved by [`Self::save`]).
-    pub fn set_version_code(&self, package: &str, version: i64) {
-        self.packages()
-            .entry(package.to_owned())
-            .or_default()
-            .version_code = Some(version);
     }
 
     /// D2: whether the boot broadcasts reach `package` at start.
@@ -309,30 +290,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The version record and the boot opt-in survive a save; `set_autostart` opts out every other package; a record holding only them is kept by a component reset.
+    /// The boot opt-in survives a save; `set_autostart` opts out every other package; a record holding only it is kept by a component reset.
     #[test]
-    fn version_and_autostart_round_trip_and_prune() {
-        let dir = scratch("version-autostart");
+    fn autostart_round_trip_and_prune() {
+        let dir = scratch("autostart");
         let s = PackageUserStates::load(&dir);
-        s.set_version_code("a", 1);
-        s.set_version_code("b", (2_i64 << 32) | 7);
         s.set_autostart(&["a".to_owned()]);
         assert!(s.set_component("a", "A", COMPONENT_ENABLED_STATE_DISABLED));
         assert!(s.set_component("a", "A", COMPONENT_ENABLED_STATE_DEFAULT));
         s.save().expect("save");
         let back = PackageUserStates::load(&dir);
-        assert_eq!(back.version_code("a"), Some(1));
-        assert_eq!(back.version_code("b"), Some((2_i64 << 32) | 7));
-        assert_eq!(back.version_code("c"), None);
         assert!(back.autostart("a"));
         assert!(!back.autostart("b"));
         back.set_autostart(&["b".to_owned()]);
         assert!(!back.autostart("a"));
         assert!(back.autostart("b"));
-        back.prune(|p| p == "a");
-        assert_eq!(back.version_code("b"), None);
-        assert!(!back.autostart("b"));
-        assert_eq!(back.version_code("a"), Some(1));
+        back.prune(|p| p == "b");
+        assert!(back.autostart("b"));
+        assert!(!back.autostart("a"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

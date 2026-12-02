@@ -4,8 +4,11 @@
 //!   `data_de` (device-protected `/data/user_de/0/<package>`), `external/{data,obb}` (`/storage/emulated/0/Android/{data,obb}/<package>`). System packages' data lives here like any package's.
 //! - `device/data/`: what is not yet per package: `system/` (SettingsProvider's /data/system), `dalvik-cache/`, `app/vmdl<session>.tmp` install staging (same filesystem as `apps/`, so commit is a rename).
 //!   Later slices move them (system state -> `system/`, regenerable state -> the XDG cache root).
-//! - `system/`: the services' own state, no Android path (atl-services `--system-dir`): `shortcut_service/`, user 0's shortcuts (atl_services::shortcut); `package-state.json`, user 0's component enabled settings (atl_services::package_state).
+//! - `system/`: the services' own state, no Android path (atl-services `--system-dir`): `shortcut_service/`, user 0's shortcuts (atl_services::shortcut); `package-state.json`, user 0's component enabled settings (atl_services::package_state);
+//!   `packages.json`, every package's appId, code path, version and flags and the shared users' appIds (atl_services::package_settings, packages.xml's role).
+//! - `.lock`: held by the one atld using the root ([`lock`]), its pid inside.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -51,6 +54,34 @@ pub fn package_dir(data_root: &Path, package: &str, item: Item) -> PathBuf {
 /// The tree not yet split per package: `device/data`, Android's /data minus the packages' dirs.
 pub fn device_data(data_root: &Path) -> PathBuf {
     data_root.join("device").join("data")
+}
+
+/// The data root's lock (shared-atld T3): `flock(LOCK_EX | LOCK_NB)` on `<data_root>/.lock`, held while the returned file lives (the kernel drops it with the process: a crash leaves no stale lock).
+/// The holder's pid is written into the file; a second atld on the root fails naming it.
+pub fn lock(data_root: &Path) -> Result<std::fs::File> {
+    use rustix::fs::{FlockOperation, flock};
+    std::fs::create_dir_all(data_root)?;
+    let path = data_root.join(".lock");
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    if flock(&file, FlockOperation::NonBlockingLockExclusive).is_err() {
+        let holder = std::fs::read_to_string(&path).unwrap_or_default();
+        anyhow::bail!(
+            "data root {}: in use by atld pid {} ({} is locked)",
+            data_root.display(),
+            holder.trim(),
+            path.display()
+        );
+    }
+    file.set_len(0)?;
+    write!(file, "{}", std::process::id())?;
+    file.flush()?;
+    Ok(file)
 }
 
 /// `system`: the services' state dir (`--system-dir`), seen by no app.

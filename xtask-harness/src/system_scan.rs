@@ -11,6 +11,10 @@
 //! The persistent arms (plan play-g8) run the same manifest (persistent) with no launch, so only the services' own starts reach the app:
 //! - system (placed in /product, FLAG_SYSTEM): one start at boot with no Activity; its host pid killed, then a new start; a daemon stop after that starts nothing;
 //! - data (an install session, FLAG_SYSTEM off): the boot pass starts nothing; a launch starts it, it ends, and no restart follows.
+//!
+//! The identity arm (shared-atld P7): three runs on one data root R. Run 1 installs A and B as sessions; run 2 gives no session: A and B are there (the /data boot scan) at run 1's uids;
+//! run 3 gives B then A: the same uids. Uids are read from atld's log (`installed|scanned <pkg>: uid N`), never predicted. Lock row: a second atld on R while run 2 holds it exits non-zero
+//! naming the holder's pid. `--break-no-store` removes R's `system/packages.json` after run 1: run 2's uids must differ.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -39,6 +43,9 @@ pub struct Args {
     /// Install the fixture as a session instead of placing it in /product (deliberate break): the system, sourceDir and EROFS checks must fail.
     #[arg(long)]
     break_as_session: bool,
+    /// Remove the stored package settings after the identity arm's first run (deliberate break): its uid checks must fail.
+    #[arg(long)]
+    break_no_store: bool,
     /// Print the app's whole log.
     #[arg(long, short)]
     verbose: bool,
@@ -132,7 +139,156 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     if persistent_data(root, args, &work, &apk)? == ExitCode::FAILURE {
         code = ExitCode::FAILURE;
     }
+    if identity(root, args, &work, &apk)? == ExitCode::FAILURE {
+        code = ExitCode::FAILURE;
+    }
     Ok(code)
+}
+
+/// The second package of the identity arm (any fixture with another package name).
+const OTHER_FIXTURE: &str = "xtask-harness/testdata/app";
+const OTHER_PACKAGE: &str = "com.example.atltest";
+
+/// The uid atld last gave `package` in `atld_log`: a commit (`installed <pkg>: uid N`) or a boot scan (`scanned <pkg>: uid N, code ...`).
+fn uid_of(atld_log: &str, package: &str) -> Option<u32> {
+    let (installed, scanned) = (
+        format!("installed {package}: uid "),
+        format!("scanned {package}: uid "),
+    );
+    atld_log.lines().rev().find_map(|l| {
+        let rest = l
+            .split_once(&installed)
+            .or_else(|| l.split_once(&scanned))?
+            .1;
+        rest.split(|c: char| !c.is_ascii_digit())
+            .next()?
+            .parse()
+            .ok()
+    })
+}
+
+/// One identity run on data root `data`: starts atld with `packages`, waits for `services: ready`; `during` runs while it is up. The uids of both packages, then atld stopped.
+fn identity_run(
+    rt: Runtime,
+    work: &Path,
+    name: &str,
+    packages: Vec<Package>,
+    during: impl FnOnce() -> bool,
+) -> Result<(Option<u32>, Option<u32>, bool)> {
+    let run = launch_free(work, name, packages);
+    let mut atld = rt.start_atld(&run)?;
+    let services = run.log("services");
+    let is_ready = |t: &str| t.contains("services: ready");
+    let ready = Wait::log(
+        "system-scan-identity-ready",
+        format!("no services: ready within {LIMIT:?}"),
+        LIMIT,
+        &services,
+        &is_ready,
+    )
+    .every(LOOP_POLL);
+    let up = until_child(&ready, &mut atld).is_ok();
+    let extra = up && during();
+    let _ = run.stop(&mut atld)?;
+    let log = std::fs::read_to_string(run.atld_log()).unwrap_or_default();
+    Ok((uid_of(&log, PACKAGE), uid_of(&log, OTHER_PACKAGE), extra))
+}
+
+/// The identity and lock rows (module doc).
+fn identity(root: &Path, args: &Args, work: &Path, apk: &Path) -> Result<ExitCode> {
+    let other = fixture_runtime(root, args)?.apk.build(
+        &root.join(OTHER_FIXTURE),
+        &work.join("other-app"),
+        &[],
+        None,
+        None,
+    )?;
+    let dir = work.join("identity");
+    let data = dir.join("data");
+    if data.exists() {
+        std::fs::remove_dir_all(&data)?;
+    }
+    std::fs::create_dir_all(&data)?;
+    let a = || Package::base(apk.to_path_buf());
+    let b = || Package::base(other.clone());
+    let rt = || -> Result<Runtime> { Ok(fixture_runtime(root, args)?.with_data_root(&data)) };
+    let first = identity_run(rt()?, &dir, "run1", vec![a(), b()], || true)?;
+    if args.break_no_store {
+        std::fs::remove_file(data.join("system").join("packages.json"))?;
+    }
+    // while run 2 holds R: a second atld on R must exit non-zero naming the holder's pid (the pid atld wrote into R/.lock)
+    let mut lock_why = String::new();
+    let second = identity_run(rt()?, &dir, "run2", vec![], || {
+        let holder = std::fs::read_to_string(data.join(".lock")).unwrap_or_default();
+        let probe = launch_free(&dir, "lock-probe", vec![]);
+        let refused = match rt().and_then(|r| r.start_atld(&probe)) {
+            Ok(mut c) => match c.wait() {
+                Ok(s) => !s.success(),
+                Err(_) => false,
+            },
+            Err(e) => {
+                lock_why = format!("{e:#}");
+                false
+            }
+        };
+        let log = std::fs::read_to_string(probe.atld_log()).unwrap_or_default();
+        let named = !holder.trim().is_empty() && log.contains(&format!("pid {}", holder.trim()));
+        if !(refused && named) {
+            lock_why = format!(
+                "{lock_why} refused={refused} holder={holder:?}; {}",
+                tail(&log, 5)
+            );
+        }
+        refused && named
+    })?;
+    let third = identity_run(rt()?, &dir, "run3", vec![b(), a()], || true)?;
+    println!(
+        "system-scan: identity uids run1 {:?} run2 {:?} run3 {:?}",
+        (first.0, first.1),
+        (second.0, second.1),
+        (third.0, third.1)
+    );
+    let both = |r: &(Option<u32>, Option<u32>, bool)| r.0.is_some() && r.1.is_some();
+    let checks = [
+        ("run 1 installs A and B", both(&first)),
+        (
+            "run 2 (no session) has A and B: the /data boot scan",
+            both(&second),
+        ),
+        (
+            "run 2 keeps run 1's uids",
+            both(&first) && (second.0, second.1) == (first.0, first.1),
+        ),
+        (
+            "run 3 (B then A) keeps run 1's uids",
+            both(&first) && (third.0, third.1) == (first.0, first.1),
+        ),
+    ];
+    let mut code = judge_rows("identity", &checks, &dir);
+    let lock = [(
+        "a second atld on the data root exits naming the holder's pid",
+        second.2,
+    )];
+    if !second.2 {
+        println!("system-scan lock: {lock_why}");
+    }
+    if judge_rows("lock", &lock, &dir) == ExitCode::FAILURE {
+        code = ExitCode::FAILURE;
+    }
+    Ok(code)
+}
+
+/// A row's verdict without a single run's log tails (the identity runs' logs are under `dir`).
+fn judge_rows(arm: &str, checks: &[(&str, bool)], dir: &Path) -> ExitCode {
+    let row = format!("system-scan {arm}");
+    let whys = judge_checks(&row, checks);
+    if whys.is_empty() {
+        println!("system-scan: {arm} pass ({} checks)", checks.len());
+        return ExitCode::SUCCESS;
+    }
+    println!("system-scan {arm}: logs under {}", dir.display());
+    println!("{}", crate::verdict::gate(&row, &whys));
+    ExitCode::FAILURE
 }
 
 fn launch_arm(root: &Path, args: &Args, work: &Path, apk: &Path) -> Result<ExitCode> {

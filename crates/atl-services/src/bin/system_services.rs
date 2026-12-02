@@ -21,10 +21,11 @@ use anyhow::{Context, Result, bail};
 use atl_aidl::aidl::android::app::IActivityManager::BnActivityManager;
 use atl_aidl::aidl::android::content::pm::IPackageManager::BnPackageManager;
 use atl_services::activity::{ActivityManager, OrientationReshape, RootBack};
-use atl_services::app_id::AppIds;
+use atl_services::app_id::{AppIds, legacy_floor};
 use atl_services::install;
 use atl_services::key_attestation;
 use atl_services::package::PackageManager;
+use atl_services::package_settings::{self, PackageSettings, keystore_top};
 use atl_services::package_state::PackageUserStates;
 use atl_services::packages::{PackageRecord, PackageTable, Packages, Permissions};
 use atl_services::process_control::ControlSocket;
@@ -46,6 +47,9 @@ struct Args {
     /// package, its uid the appId allocator's (atl_services::app_id).
     #[arg(long = "session")]
     sessions: Vec<u32>,
+    /// An installed /data package (repeat, name order): atld's `apps/<name>/apk` holding a base APK. Scanned in place at `/data/app/<name>` after the system packages, before the sessions.
+    #[arg(long = "data-package")]
+    data_packages: Vec<String>,
     /// A device ABI with its instruction set (repeat, preferred first): `<abi>=<isa>` (ro.product.cpu.abilist with arches.toml row keys).
     #[arg(long = "abi", value_parser = parse_abi)]
     abis: Vec<SupportedAbi>,
@@ -255,6 +259,41 @@ fn exit_totals_on_terminate(activity: ActivityManager) -> Result<()> {
     Ok(())
 }
 
+/// The install lock's state at start: `<--system-dir>/packages.json` with the pool rebuilt from it; no state dir -> nothing stored, memory only.
+/// M2 (pre-P7 root: no packages.json, N = `apps/*` dirs > 0): ids up to [`legacy_floor`] are taken, so no new id is one that root's runs or keys used; a keystore the build cannot read fails the start.
+fn identity(system_dir: Option<&std::path::Path>) -> Result<install::Identity> {
+    let Some(dir) = system_dir else {
+        return Ok(install::Identity::fresh());
+    };
+    // the data root is the system dir's parent (atld: `<data root>/system`)
+    let root = dir.parent().context("--system-dir has no parent")?;
+    let apps = root.join("apps");
+    let file = dir.join(package_settings::FILE);
+    let settings = PackageSettings::load(&file, &apps);
+    let mut ids = AppIds::from_settings(&settings);
+    if !file.exists() {
+        let n = std::fs::read_dir(&apps).map_or(0, |d| {
+            d.filter(|e| e.as_ref().is_ok_and(|e| e.path().is_dir()))
+                .count()
+        });
+        if n > 0 {
+            let top = keystore_top(root).map_err(anyhow::Error::msg)?;
+            let floor = legacy_floor(u32::try_from(n)?, top);
+            ids.reserve_through(floor);
+            writeln!(
+                std::io::stderr(),
+                "services: no {}: {n} installed apps, keystore top {top:?}: ids through {floor} taken",
+                package_settings::FILE
+            )?;
+        }
+    }
+    Ok(install::Identity {
+        ids,
+        settings,
+        file: Some(file),
+    })
+}
+
 fn main() -> Result<()> {
     let a = Args::parse();
     let monitor = a.monitor.unwrap_or_default();
@@ -280,12 +319,16 @@ fn main() -> Result<()> {
             bail!("shared library {name}: given by --shared-library and by a permission file");
         }
     }
-    // one appId pool across the system scan and the sessions, system packages first (PMS's boot order)
-    let mut ids = AppIds::new();
-    let scanned: Vec<PackageRecord> = match &a.partitions {
-        Some(root) => install::scan(&control, root, &mut ids, &config, &libraries)?,
-        None => Vec::new(),
-    };
+    // one appId pool across the scans and the sessions, system packages first (PMS's boot order), rebuilt from packages.json (Settings.readLPw)
+    let mut identity = identity(a.system_dir.as_deref())?;
+    let scanned: Vec<PackageRecord> = install::scan(
+        &control,
+        a.partitions.as_deref(),
+        &a.data_packages,
+        &mut identity,
+        &config,
+        &libraries,
+    )?;
     // user 0's package state as the last run left it: the recorded install versions (install::change_of) and the boot opt-ins; entries of packages no longer installed go after the install
     let state = Arc::new(match &a.system_dir {
         Some(dir) => PackageUserStates::load(dir),
@@ -339,7 +382,7 @@ fn main() -> Result<()> {
     let installed = install::Installer::new(
         control,
         config,
-        ids,
+        identity,
         Arc::clone(&table),
         Arc::clone(&permissions),
         Arc::clone(&state),
