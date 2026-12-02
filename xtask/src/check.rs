@@ -49,7 +49,7 @@ enum Step {
     LauncherClosure,
     /// modules.toml equals the real cross-module crate graph
     Modules,
-    /// a fresh checkout builds xtask: its build closure is definition crates only, and it builds offline under bwrap with src, src-wt and out hidden while a control crate that reads the tree fails there (bootstrap_gate.rs)
+    /// a fresh checkout builds xtask: its build closure is definition crates only, and it builds offline in a tree::Stage (util-linux unshare) with src, src-wt and out hidden while a control crate that reads the tree fails there (bootstrap_gate.rs)
     Bootstrap,
     /// fetched upstream checkouts match their pins and patches/ (no unexported or uncommitted work)
     Drift,
