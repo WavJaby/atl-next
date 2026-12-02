@@ -37,9 +37,12 @@ impl ControlSocket {
         }
     }
 
-    /// Drops staged session `session` after the services refused it ([`Request::Abandon`]).
-    pub fn abandon(&self, session: u32) -> io::Result<()> {
-        match self.call(&Request::Abandon { session })? {
+    /// Drops staged session `session` after the services refused it with `refusal` (`CODE: message`, [`Request::Abandon`]).
+    pub fn abandon(&self, session: u32, refusal: &str) -> io::Result<()> {
+        match self.call(&Request::Abandon {
+            session,
+            refusal: refusal.to_owned(),
+        })? {
             Response::Abandoned => Ok(()),
             Response::Error { message } => Err(io::Error::other(message)),
             other => Err(io::Error::other(format!("abandon answered {other:?}"))),
@@ -72,26 +75,6 @@ impl ControlSocket {
             Response::Committed => Ok(()),
             Response::Error { message } => Err(io::Error::other(message)),
             other => Err(io::Error::other(format!("commit answered {other:?}"))),
-        }
-    }
-
-    /// Session `session` was refused as a downgrade (`version` below `installed`): the installer parses `package`'s installed code in place under it instead; the frames file's host path.
-    pub fn reinstate(
-        &self,
-        session: u32,
-        package: &str,
-        version: i64,
-        installed: i64,
-    ) -> io::Result<String> {
-        match self.call(&Request::Reinstate {
-            session,
-            package: package.to_owned(),
-            version,
-            installed,
-        })? {
-            Response::Staged { frames } => Ok(frames),
-            Response::Error { message } => Err(io::Error::other(message)),
-            other => Err(io::Error::other(format!("reinstate answered {other:?}"))),
         }
     }
 

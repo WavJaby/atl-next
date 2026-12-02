@@ -24,7 +24,8 @@
 //!   The receiver's boot receiver exists in its version 2 only, so the first run's restricted-start rows see no boot grant.
 //! - reinstall (plan S9): a second atld run over the same data root installs version 2 of the receiver: the services classify it `Updated { from: 1 }` and MY_PACKAGE_REPLACED reaches it alone;
 //!   the sender, unchanged, gets none.
-//! - downgrade (S9b): a third run installs version 1 again: refused INSTALL_FAILED_VERSION_DOWNGRADE (atld says so), yet the installed version 2 stays, its activity runs and atld exits 0.
+//! - downgrade (S9b): a third run installs version 1 again: refused INSTALL_FAILED_VERSION_DOWNGRADE (atld says so), yet the installed version 2 stays (the /data boot scan registered it),
+//!   its activity runs and atld exits 0.
 //! - package broadcasts (PkgRecv in observer and in receiver; observer is targetSdk 25, not restricted, and sees both packages; receiver is targetSdk 36): on install the observer gets the sender's and the receiver's ADDED
 //!   once each (replacing false, user 0, two uids); the receiver gets none (a target-36 manifest receiver is restricted for implicit PACKAGE_*, and its own ADDED is skipped as its package's own). On update the observer gets the
 //!   receiver's REMOVED, ADDED, REPLACED once each (replacing true, the install's uid), the receiver its MY_PACKAGE_REPLACED once with no data URI; no row about the unchanged sender reaches either app. Absence is judged at the run's end.
@@ -140,8 +141,9 @@ const LAUNCH_RELEASED: &str = "launch released after first-start boot broadcasts
 /// install.rs change_of's refusal text (PackageManagerServiceUtils.checkDowngrade :1427-1429), version 1 over the recorded 2.
 const DOWNGRADE_REFUSED: &str =
     "INSTALL_FAILED_VERSION_DOWNGRADE: Update version code 1 is older than current 2";
-/// atld's user line for that refusal (main.rs Host::reinstate): both versionCodes, and that the installed one runs.
-const DOWNGRADE_USER_LINE: &str = "atld: install com.example.atlbcastrecv: refused INSTALL_FAILED_VERSION_DOWNGRADE: versionCode 1 is older than the installed 2; the installed versionCode 2 runs";
+/// atld's user line for that refusal (main.rs Host::abandon): the services' refusal, both versionCodes.
+const DOWNGRADE_USER_LINE: &str =
+    ": refused INSTALL_FAILED_VERSION_DOWNGRADE: Update version code 1 is older than current 2";
 /// The receiver's Show activity in the downgrade run: the installed version 2's code runs.
 const KEPT_V2_RUNS: &str = "AtlBcast: activity onCreate versionCode=2";
 /// The sysconfig allow-list rows: Recv.java logs each action it gets. ALLOWED is listed by the file this gate stages in the system partition's sysconfig dir; UNLISTED is not.
@@ -482,8 +484,9 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let atld3_log = read(&run3.atld_log());
     let r3 = read(&run3.log(&receiver));
     let refused3 = services3.contains(DOWNGRADE_REFUSED) && atld3_log.contains(DOWNGRADE_USER_LINE);
-    let kept3 = services3.contains(&format!("services: install {receiver} version 2 Unchanged"))
-        && r3.contains(KEPT_V2_RUNS);
+    // the installed version 2 is the /data boot scan's, not a session's
+    let kept3 =
+        atld3_log.contains(&format!("atld: scanned {receiver}: uid ")) && r3.contains(KEPT_V2_RUNS);
     if !(refused3 && kept3) {
         println!(
             "---- downgrade run atld log (last {TAIL})\n{}\n---- services log (last {TAIL})\n{}",
@@ -687,7 +690,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             refused3,
         ),
         (
-            "after the refusal the installed version 2 stayed (Unchanged), ran (its activity's onCreate) and atld exited 0 with its last app",
+            "after the refusal the installed version 2 stayed (the /data boot scan's), ran (its activity's onCreate) and atld exited 0 with its last app",
             kept3 && ended3.is_some_and(|s| s.success()),
         ),
     ];

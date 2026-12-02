@@ -1162,49 +1162,6 @@ impl Host {
         }
     }
 
-    /// Request `Reinstate`: session `session`, staged in its staging dir, was refused as a downgrade (`version` below `installed`). The staging dir goes; the installer parses `package`'s
-    /// installed code in place (as [`Host::install`]'s unchanged session) and the session is staged in place, so its commit registers the installed package unchanged. Logs the one user line.
-    fn reinstate(
-        &self,
-        session: u32,
-        package: &str,
-        version: i64,
-        installed: i64,
-    ) -> Result<String> {
-        ensure!(
-            valid_package_name(package),
-            "{package:?}: not a package name"
-        );
-        let i = &self.installd;
-        {
-            let mut staged = i.staged.lock().unwrap_or_else(|e| e.into_inner());
-            match staged.get(&session) {
-                Some(s) if s.in_place.is_none() => {}
-                _ => bail!("session {session}: not staged in a staging dir"),
-            }
-            staged.remove(&session);
-        }
-        let _ = std::fs::remove_dir_all(self.root.data().join("app").join(staging_name(session)));
-        let host_dir = self.root.package(package, host_layout::Item::Apk);
-        ensure!(host_dir.is_dir(), "{package}: no installed code to keep");
-        let frames = self.run_session_installer(
-            session,
-            &host_dir,
-            &Path::new(DATA_APP).join(package),
-            true,
-        )?;
-        i.staged.lock().unwrap_or_else(|e| e.into_inner()).insert(
-            session,
-            Staged {
-                in_place: Some(package.to_owned()),
-            },
-        );
-        log(format_args!(
-            "install {package}: refused INSTALL_FAILED_VERSION_DOWNGRADE: versionCode {version} is older than the installed {installed}; the installed versionCode {installed} runs"
-        ));
-        Ok(frames)
-    }
-
     /// The installer over session `session`'s code at `host_dir` (Android path `at`), its native-library root `<at>/lib` writable; `installed`: the boot-scan mode (`--installed`, no library copied).
     /// The frames file; a failed run's error carries the installer's stderr.
     fn run_session_installer(
@@ -1287,9 +1244,10 @@ impl Host {
         }
     }
 
-    /// Request `Abandon`: staged session `session` was refused by the services: its staging dir goes, then its staged entry (a session parsed in place keeps the installed code).
+    /// Request `Abandon`: staged session `session` was refused by the services (`refusal`, logged as the user line, e.g. a boot downgrade naming both versionCodes): its staging dir goes,
+    /// then its staged entry (a session parsed in place keeps the installed code).
     /// The dir goes first: a failed removal keeps the entry, so a second Abandon retries. Abandon runs on the installer lane, so no other request changes the entry between the two lock sections.
-    fn abandon(&self, session: u32) -> Result<()> {
+    fn abandon(&self, session: u32, refusal: &str) -> Result<()> {
         let i = &self.installd;
         let in_place = i
             .staged
@@ -1308,7 +1266,7 @@ impl Host {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&session);
-        log(format_args!("install session {session}: abandoned"));
+        log(format_args!("install session {session}: refused {refusal}"));
         Ok(())
     }
 
@@ -2567,15 +2525,9 @@ fn answerer(host: Arc<Host>) -> impl FnMut(Request) -> Response + Send + 'static
             } => host
                 .commit(session, &package, uid, &names)
                 .map(|()| Response::Committed),
-            Request::Abandon { session } => host.abandon(session).map(|()| Response::Abandoned),
-            Request::Reinstate {
-                session,
-                package,
-                version,
-                installed,
-            } => host
-                .reinstate(session, &package, version, installed)
-                .map(|frames| Response::Staged { frames }),
+            Request::Abandon { session, refusal } => host
+                .abandon(session, &refusal)
+                .map(|()| Response::Abandoned),
             Request::Scan { dir } => host.scan(&dir),
             Request::ScanCommit { dir, package, uid } => host
                 .scan_commit(&dir, &package, uid)

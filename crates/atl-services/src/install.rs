@@ -2,8 +2,8 @@
 //! The services' install (maintainer option I, 2026-11-13): PackageManagerService's half. The host does the file work (atld: staging, the installer run, the rename, the data dirs; installd's role) over the
 //! control socket; here the installer's frames are decoded ([`crate::installed`]) into the package's record: PMS's per-install fields (uid, code and data paths) set on its PackageInfo, its instruction
 //! set from `primaryCpuAbi`. Permission states are the PermissionManager's (`packages::Permissions`), made from these records.
-//! All or nothing: any session that fails (installer exit, decode, commit) fails the install, and no package is registered. One exception, as PMS: a session refused as a downgrade
-//! ([`change_of`]) fails alone, and the installed package is registered as it is (control `Reinstate`).
+//! All or nothing: any session that fails (installer exit, decode, commit) fails the install, and no package is registered. One exception, as PMS: a boot session refused as a downgrade
+//! ([`change_of`]) fails alone; the installed package stays as the /data boot scan registered it.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -295,35 +295,14 @@ impl Installer {
                 }
                 (parsed, version, change)
             }
-            Err(Downgrade { installed, .. }) if origin == Origin::Session => {
+            // PMS fails this install only; boot() lets a Boot one fail alone
+            Err(Downgrade { installed, .. }) => {
                 return Err(Failure {
                     code: DOWNGRADE,
                     message: format!(
                         "Update version code {version} is older than current {installed}"
                     ),
                 });
-            }
-            // PMS fails this install only (the installer's session result); the installed package stays as it was and runs: its code is parsed in place and committed unchanged
-            Err(Downgrade { installed, .. }) => {
-                let frames = self
-                    .control
-                    .reinstate(session, &name, version, installed)
-                    .with_context(|| format!("keeping installed {name}"))
-                    .map_err(|e| failure(INTERNAL, e))?;
-                let kept = Parsed::read(&frames)
-                    .with_context(|| format!("installed {name}"))
-                    .map_err(|e| failure(INTERNAL, e))?;
-                let kept_version = long_version(&kept.info);
-                if kept.name != name || kept_version != installed {
-                    return Err(failure(
-                        INTERNAL,
-                        anyhow::anyhow!(
-                            "installed {name}: parses as {} versionCode {kept_version}, recorded {installed}",
-                            kept.name
-                        ),
-                    ));
-                }
-                (kept, installed, Change::Unchanged)
             }
         };
         let names = renames(&parsed, session)?;
@@ -426,7 +405,10 @@ impl Installer {
 
     /// Refused staged `session` (`f`): atld drops the session (control `abandon`). A failed abandon is logged; the refusal stands.
     fn abandon(&self, session: u32, f: Failure) -> Failure {
-        if let Err(e) = self.control.abandon(session) {
+        if let Err(e) = self
+            .control
+            .abandon(session, &format!("{}: {}", f.code, f.message))
+        {
             log(format_args!(
                 "install session {session}: abandon failed: {e}"
             ));
@@ -1021,26 +1003,20 @@ mod tests {
         std::fs::write(path, out).expect("frames");
     }
 
-    /// A session at version 1 over the installed (recorded) 2: refused, yet the install goes on with the installed package: atld is asked to reinstate it (both versionCodes), its in-place parse
-    /// is committed under its own names, and the report is version 2 Unchanged (no package broadcast). A refusal of any other kind keeps failing (installer errors stay errors).
+    /// A boot session at version 1 over the recorded 2: that session alone is refused (INSTALL_FAILED_VERSION_DOWNGRADE, both versionCodes, carried to atld on `Abandon` for its user line),
+    /// the boot goes on and reports nothing for it: the installed package stays as the /data boot scan registered it.
     #[test]
-    fn a_refused_downgrade_keeps_the_installed_package() {
+    fn a_refused_boot_downgrade_fails_that_session_alone() {
         use atl_broker::control::{self, Request, Response};
         use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
         let tmp = std::env::temp_dir().join(format!("atl-install-test-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).expect("tmp");
-        let (session_frames, kept_frames) = (tmp.join("0.frames"), tmp.join("0-kept.frames"));
+        let session_frames = tmp.join("0.frames");
         frames_file(
             &session_frames,
             "com.example.app",
             1,
             &format!("{DATA_APP}/vmdl0.tmp"),
-        );
-        frames_file(
-            &kept_frames,
-            "com.example.app",
-            2,
-            &format!("{DATA_APP}/com.example.app"),
         );
         let (ours, theirs) = socketpair(
             AddressFamily::UNIX,
@@ -1049,26 +1025,21 @@ mod tests {
             None,
         )
         .expect("socketpair");
-        let (sf, kf) = (
-            session_frames.to_string_lossy().into_owned(),
-            kept_frames.to_string_lossy().into_owned(),
-        );
+        let sf = session_frames.to_string_lossy().into_owned();
         let server = std::thread::spawn(move || {
             let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let record = std::sync::Arc::clone(&seen);
             let answer = move |r: Request| {
                 let answer = match &r {
                     Request::Install { session: 0, .. } => Response::Staged { frames: sf.clone() },
-                    Request::Reinstate {
+                    Request::Abandon {
                         session: 0,
-                        package,
-                        version: 1,
-                        installed: 2,
-                        ..
-                    } if package == "com.example.app" => Response::Staged { frames: kf.clone() },
-                    Request::Commit {
-                        session: 0, names, ..
-                    } if names.len() == 1 && names[0].staged == "base.apk" => Response::Committed,
+                        refusal,
+                    } if refusal
+                        == "INSTALL_FAILED_VERSION_DOWNGRADE: Update version code 1 is older than current 2" =>
+                    {
+                        Response::Abandoned
+                    }
                     other => Response::Error {
                         message: format!("unexpected {other:?}"),
                     },
@@ -1100,26 +1071,12 @@ mod tests {
         );
         let reports = installer
             .boot(&[0])
-            .expect("the boot goes on with the installed package")
+            .expect("the boot goes on without the refused session")
             .reports;
         drop(installer);
         drop(control);
-        assert_eq!(
-            server.join().expect("server"),
-            ["Install", "Reinstate", "Commit"]
-        );
-        let installed = table.snapshot();
-        assert_eq!(installed.all().len(), 1);
-        assert_eq!(long_version(&installed.all()[0].info), 2);
-        assert_eq!(
-            reports,
-            [Reported {
-                package: "com.example.app".into(),
-                uid: reports[0].uid,
-                version: 2,
-                change: Change::Unchanged,
-            }]
-        );
+        assert_eq!(server.join().expect("server"), ["Install", "Abandon"]);
+        assert!(reports.is_empty(), "{reports:?}");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -1369,7 +1326,7 @@ mod tests {
         let (control, server) = recording_atld(move |r| match r {
             Request::Install { session: 0 } => Response::Staged { frames: f0.clone() },
             Request::Commit { .. } => Response::Committed,
-            Request::Abandon { session: 0 } => Response::Abandoned,
+            Request::Abandon { session: 0, .. } => Response::Abandoned,
             other => Response::Error {
                 message: format!("unexpected {other:?}"),
             },
@@ -1407,7 +1364,7 @@ mod tests {
         let table = empty_table(&state);
         let (control, server) = recording_atld(move |r| match r {
             Request::Install { session: 0 } => Response::Staged { frames: f0.clone() },
-            Request::Abandon { session: 0 } => Response::Abandoned,
+            Request::Abandon { session: 0, .. } => Response::Abandoned,
             other => Response::Error {
                 message: format!("unexpected {other:?}"),
             },
@@ -1555,7 +1512,7 @@ mod tests {
             Request::Install { session: 0 } => Response::Staged { frames: f0.clone() },
             Request::Install { session: 1 } => Response::Staged { frames: f1.clone() },
             Request::Commit { .. } => Response::Committed,
-            Request::Abandon { session: 0 } => Response::Abandoned,
+            Request::Abandon { session: 0, .. } => Response::Abandoned,
             other => Response::Error {
                 message: format!("unexpected {other:?}"),
             },

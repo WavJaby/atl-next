@@ -95,19 +95,12 @@ pub enum Request {
         uid: u32,
         names: Vec<StagedName>,
     },
-    /// The services refused staged session `session` as INSTALL_FAILED_VERSION_DOWNGRADE (`version` below the installed `installed`): its staging dir goes and the installer
-    /// parses `package`'s installed `/data/app/<package>` in place (as an unchanged session, `--installed`) under the same session, so the session's `Commit` registers the installed package as it
-    /// is (PMS refuses that install only; the installed package stays and runs). atld says so in one line naming both versionCodes. Answered [`Response::Staged`]; a failed run answers its stderr.
-    Reinstate {
-        session: u32,
-        package: String,
-        version: i64,
-        installed: i64,
-    },
     /// Drop staged session `session` after the services refused it (a refusal before its `Commit`): its staged entry goes, and its staging dir with it (a session parsed in place keeps the
-    /// installed code). Answered [`Response::Abandoned`]; a session atld does not hold is an `Error`. An installer op: the staging dir is file work, on the lane like the session's install.
+    /// installed code). `refusal`: the install result (`CODE: message`, e.g. a downgrade naming both versionCodes); atld logs it for the user. Answered [`Response::Abandoned`]; a session
+    /// atld does not hold is an `Error`. An installer op: the staging dir is file work, on the lane like the session's install.
     Abandon {
         session: u32,
+        refusal: String,
     },
     /// PMS's system scan of one preinstalled package dir (`dir`: its Android path, one of atl-services-types `system_packages::scan`'s dirs, e.g. `/product/app/Fixture`): the installer parses it
     /// where it lies (read-only partition, no staging, no native-library copy). No uid yet: PMS assigns the appId only to a package the scan accepts. Answered [`Response::Staged`]; a failed run
@@ -150,7 +143,6 @@ impl Request {
     pub fn is_installer_op(&self) -> bool {
         match self {
             Request::Install { .. }
-            | Request::Reinstate { .. }
             | Request::Scan { .. }
             | Request::Commit { .. }
             | Request::ScanCommit { .. }
@@ -871,11 +863,9 @@ mod tests {
         let client = Client::new(client).expect("client");
         let calls = vec![
             Request::Install { session: 1 },
-            Request::Reinstate {
+            Request::Abandon {
                 session: 1,
-                package: "com.example".into(),
-                version: 2,
-                installed: 3,
+                refusal: "INSTALL_FAILED_VERSION_DOWNGRADE: Update version code 2 is older than current 3".into(),
             },
             Request::Scan {
                 dir: "scanned-dir".into(),
