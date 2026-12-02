@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 
 use atl_services_types::permission::{FIRST_APPLICATION_UID, LAST_APPLICATION_UID, SYSTEM_UID};
 
+use crate::package_settings::PackageSettings;
+
 /// The shared users PackageManagerService's constructor adds before any scan (PackageManagerService.java:2048-2065 addSharedUserLPw), with their fixed system uids. Rows are added when a
 /// scanned package first declares one; the rest of AOSP's list (phone, log, nfc, bluetooth, shell, se, networkstack, uwb) has no package here yet.
 const PREDEFINED_SHARED_USERS: &[(&str, u32)] = &[("android.uid.system", SYSTEM_UID)];
@@ -82,11 +84,40 @@ impl AppIds {
         self.first_available = self.first_available.max(id + 1);
     }
 
+    /// The pool a boot starts from (AOSP AppIdSettingMap rebuilt from packages.xml, Settings.readLPw): the installer's id, then every stored id and shared user, taken as stored.
+    /// `first_available` stays FIRST_APPLICATION_UID (AOSP does not persist it).
+    pub fn from_settings(s: &PackageSettings) -> Self {
+        let mut ids = Self::new();
+        for e in s.packages.values() {
+            ids.register(e.app_id);
+        }
+        for (name, &id) in &s.shared_users {
+            ids.register(id);
+            ids.shared.insert(name.clone(), id);
+        }
+        ids
+    }
+
+    /// Takes 10001..=`top` as registered: the M2 floor of [`legacy_floor`]. The installer's 10000 is already taken.
+    pub fn reserve_through(&mut self, top: u32) {
+        for id in FIRST_APPLICATION_UID + 1..=top {
+            self.register(id);
+        }
+    }
+
     fn index(id: u32) -> Option<usize> {
         (FIRST_APPLICATION_UID..=LAST_APPLICATION_UID)
             .contains(&id)
             .then(|| (id - FIRST_APPLICATION_UID) as usize)
     }
+}
+
+/// M2 (A7, manager 2026-11-25): the top id a root with `apps/*` but no packages.json (pre-P7) reserves, so no new id is one it may have used. `apps` = count of `apps/*` dirs.
+/// Derivation: floor = max(10000 + apps, keystore_top); ids 10001..=floor are taken, the next acquire is floor + 1.
+/// The count alone is not a bound: a pre-P7 run also acquired ids for system packages (`install::scan`) and shared users before its sessions, so the count undercounts.
+/// `keystore_top`: the highest app uid keystore2 holds a key for (`keyentry.namespace`, domain APP = 0, in `persistent.sqlite`); None = no reader yet, the bound is the count alone.
+pub fn legacy_floor(apps: u32, keystore_top: Option<u32>) -> u32 {
+    (FIRST_APPLICATION_UID + apps).max(keystore_top.unwrap_or(0))
 }
 
 #[cfg(test)]
@@ -143,6 +174,44 @@ mod tests {
         assert_eq!(ids.shared_user("com.example.shared"), Some(10_001));
         assert_eq!(ids.shared_user("com.example.shared"), Some(10_001));
         assert_eq!(ids.acquire(), Some(10_002));
+    }
+
+    /// Stored ids are registered as taken: 10003 is skipped; a shared user's id 1000 is not an application id, so it takes no pool slot.
+    #[test]
+    fn from_settings_registers_stored_ids() {
+        let mut s = PackageSettings::default();
+        s.packages.insert(
+            "com.a".into(),
+            crate::package_settings::Entry {
+                app_id: 10_003,
+                code_path: format!("{}/com.a", atl_android_paths::DATA_APP),
+                long_version_code: 1,
+                flags: 0,
+                private_flags: 0,
+            },
+        );
+        s.shared_users.insert("android.uid.system".into(), 1_000);
+        let mut ids = AppIds::from_settings(&s);
+        assert_eq!(ids.shared_user("android.uid.system"), Some(1_000));
+        assert_eq!(ids.acquire(), Some(10_001));
+        assert_eq!(ids.acquire(), Some(10_002));
+        assert_eq!(ids.acquire(), Some(10_004));
+    }
+
+    /// M2 with no keystore key: 3 `apps/*` dirs reserve 10001..=10003, so the first new id is 10004.
+    #[test]
+    fn legacy_root_with_three_apps_starts_at_10004() {
+        let mut ids = AppIds::new();
+        ids.reserve_through(legacy_floor(3, None));
+        assert_eq!(ids.acquire(), Some(10_004));
+    }
+
+    /// M2 red test, keystore part: a keystore top of 10003 (= 10000 + 2 + 1) with 2 apps must give no id <= 10003 -- needs the keystore reader (not in this change).
+    #[test]
+    fn keystore_top_above_the_app_count_raises_the_floor() {
+        let mut ids = AppIds::new();
+        ids.reserve_through(legacy_floor(2, Some(10_003)));
+        assert_eq!(ids.acquire(), Some(10_004));
     }
 
     /// Break check: an allocator that hands out a taken id (here the installer's) fails here, since `register` refuses it and `acquire` would return None or a duplicate.
