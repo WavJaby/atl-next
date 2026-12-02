@@ -2177,7 +2177,7 @@ impl Host {
             ),
             target_sdk: req.target_sdk,
             instruction_set: req.instruction_set.clone(),
-            // ART's native bridge gets it as zygote's specialization hands it (patches/aosp/art 0004: its code cache there); ignored when no bridge is loaded
+            // ART's native bridge gets it as zygote's specialization hands it (patches/aosp/art 0003: its code cache there); ignored when no bridge is loaded
             app_data_dir: app_data_dir(&req.package),
             class: req.entry_point.clone(),
             args: req.args.clone(),

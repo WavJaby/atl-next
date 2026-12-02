@@ -23,7 +23,7 @@
 //! 5c. `ZygoteInit.zygoteInit(targetSdk, no disabled changes, [class, args...], boot class loader)` and the Runnable it returns (RuntimeInit.applicationInit -> `class.main(args)`), as zygote runs it; an app's class is android.app.ActivityThread with `seq=<startSeq>`.
 //!
 //! Zygote mode (`--zygote`) is app_process's `--zygote` start (frameworks/base/cmds/app_process app_main.cpp, AndroidRuntime::start): steps 0-1 and 3 only, so no thread exists before the first fork (ART PreZygoteFork needs exactly one);
-//! the VM made with `-Xzygote` and the native bridge options without an ISA (the bridge loads before fork, each child initialises it for its ISA: ZygoteHooks postForkChild, patches/aosp/art 0009), libandroid_runtime around it (5a), 5c' (the lazy-preload zygote skips ZygoteInit.preload),
+//! the VM made with `-Xzygote` and the native bridge options without an ISA (the bridge loads before fork, each child initialises it for its ISA: ZygoteHooks postForkChild, patches/aosp/art 0008), libandroid_runtime around it (5a), 5c' (the lazy-preload zygote skips ZygoteInit.preload),
 //! then `ZygoteInit.main([class, args...])` as AndroidRuntime::start passes it. Each forked child runs the onZygoteInit hook (3') on ZygoteInit's child path, returns from main after its own, and ends as dalvikvm does.
 //!
 //! The library holds all of it, built as cdylib `libatl_app_runtime.so` with one C entry (`ffi::atl_app_main`); the executable (`src/main.rs`, feature `converter`) is its loader, `dlopen`ing it `RTLD_LOCAL`, so no AOSP object enters global scope and host objects loaded later
@@ -364,7 +364,7 @@ impl atl_platform_ui::LooperPoster for MainPoster {
 
 /// AndroidRuntime::startVm's NativeBridge option from `ro.dalvik.vm.native.bridge` (unset, empty or "0": none), plus `-Xforce-nb-testing`: a non-zygote ART unloads the bridge unless forced
 /// (runtime.cc `InitNonZygoteOrPostFork` action kUnload), and our app processes are not zygote forks; bridge 1 runs same-ISA bionic code through it (bridge-1 plan section 2, R4).
-/// With `isa` (`--instruction-set`, every app process) also `-Xnative-bridge-isa:<isa>` (patches/aosp/art 0004), host ISA included: ART hands it to the bridge's `initialize`, which picks identity or a
+/// With `isa` (`--instruction-set`, every app process) also `-Xnative-bridge-isa:<isa>` (patches/aosp/art 0003), host ISA included: ART hands it to the bridge's `initialize`, which picks identity or a
 /// translator, the one route the app's ISA takes. No bridge: no option (ART would refuse a foreign ISA with nothing to run it).
 /// A 32-bit ISA also gets `-Xopaque-jni-ids:true`: method and field ids become small indices (ART `JniIdType::kIndices`) instead of 64-bit `ArtMethod*` / `ArtField*`, so the guest's 32-bit word holds them; ART fixes the id type at VM creation, before any app code. 64-bit apps keep ART's default, as AOSP's.
 fn native_bridge_options(property: Option<String>, isa: Option<&str>) -> Vec<std::ffi::CString> {

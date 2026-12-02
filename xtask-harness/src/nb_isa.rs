@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! `xtask test nb-isa`: ART's `-Xnative-bridge-isa:<isa>` (patches/aosp/art 0004) on the converter's ART, started by atl-app-launcher with the launcher's bridge options (`-XX:NativeBridge=libatl_native_bridge.so -Xforce-nb-testing`, passed by this gate since the class is no `--app`) and libatl_native_bridge on the library path.
+//! `xtask test nb-isa`: ART's `-Xnative-bridge-isa:<isa>` (patches/aosp/art 0003) on the converter's ART, started by atl-app-launcher with the launcher's bridge options (`-XX:NativeBridge=libatl_native_bridge.so -Xforce-nb-testing`, passed by this gate since the class is no `--app`) and libatl_native_bridge on the library path.
 //!
 //! Checks:
 //! 1. delivery: `-Xnative-bridge-isa:arm64` with no arm64 engine staged -> the bridge's `initialize` refuses, naming `arm64` (its stderr line: the option reached it through `InitNonZygoteOrPostFork`), and libnativebridge's cpuinfo mount names `cpuinfo.arm64` (through `PreInitializeNativeBridge`).

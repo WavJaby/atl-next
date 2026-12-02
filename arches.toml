@@ -100,7 +100,7 @@ module = "libskia"
 flags = ["-mno-relax"]
 reason = "measured 2026-11-13 / 2026-11-15: with relaxation (clang-21), .gcc_except_table relocations keep libskia's dead SkFontMgr_android_ndk.cpp code alive in libhwui's --gc-sections link (12 undefined AFont_* from libskia.a); clang-21 + -mno-relax on libskia's objects links"
 
-# maintainer 2026-11-25 (M82): host `riscv64-gc` for boards without Zba/Zbb/Zbs/V (Andes AX45: rv64imafdc). ART runs there through patches/aosp/art 0007 (asm) + 0008 (JIT), gated by `xtask test rv-art --host riscv64-gc`.
+# maintainer 2026-11-25 (M82): host `riscv64-gc` for boards without Zba/Zbb/Zbs/V (Andes AX45: rv64imafdc). ART runs there through patches/aosp/art 0006 (asm) + 0007 (JIT), gated by `xtask test rv-art --host riscv64-gc`.
 [riscv64.host.variants.gc]
 isa = "rv64gc"
 

@@ -7,7 +7,7 @@
 //! Checks, two children of two app uids:
 //! 0. each runs the launcher's onZygoteInit hook (fw/base patch 0003 `InvokedRuntime::onZygoteInit`, reached through ZygoteInit.zygoteInit -> nativeZygoteInit): its line with the child's pid;
 //! 1. each reaches main: its line, with `ZygoteInit.main` as the bottom frame (the zygote's stack, AOSP's), its pid = the pid the zygote replied, its uid = the request's, one ppid for both;
-//! 2. the native bridge stays loaded for the host ISA under `-Xforce-nb-testing` (patches/aosp/art 0009: without it postForkChild unloads it);
+//! 2. the native bridge stays loaded for the host ISA under `-Xforce-nb-testing` (patches/aosp/art 0008: without it postForkChild unloads it);
 //! 3. measured: request -> main per child (the plan written -> the child's System.nanoTime, one clock).
 //! 4. stage `broker_spawn_app_uses_the_zygote` (zygote/app.rs): the broker forks an installed package's process from its own zygote, to bindApplication.
 //! 5. stage `startup-order` (zygote/app.rs): the same in UI mode; the starting window is painted before bindApplication. Break (`--break window`): no `ro.atl.ui`; the stage must fail.
@@ -631,7 +631,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
                 bad.push(format!("uid {} (want {uid})", h.uid));
             }
             if !h.bridge {
-                bad.push("native bridge unloaded (art 0009)".to_owned());
+                bad.push("native bridge unloaded (art 0008)".to_owned());
             }
             ppids.push(h.ppid.clone());
             let ms = h.nanos.saturating_sub(*t0) as f64 / 1e6;

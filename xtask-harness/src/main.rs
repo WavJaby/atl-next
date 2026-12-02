@@ -196,7 +196,7 @@ enum Test {
     /// Duplicate libraries (libbase, liblog, libnativehelper, ICU, libc++) warn; --strict-copies fails on them, for an ART built by the converter.
     /// The fixture (Java declarations + JNI shim in Rust) is built into <out>/native-load on every run with the Java pipeline's JDK and d8 and the repo's rustc.
     NativeLoad(native_load::Args),
-    /// ART's `-Xnative-bridge-isa:<isa>` (patches/aosp/art 0004) under atl-app-launcher with the bridge loaded: `arm64` with no arm64 engine staged reaches the bridge's `initialize`, which refuses naming it; an unknown ISA is refused at parse. `--break delivery|parse` must each turn its check red. Logs: stdout.
+    /// ART's `-Xnative-bridge-isa:<isa>` (patches/aosp/art 0003) under atl-app-launcher with the bridge loaded: `arm64` with no arm64 engine staged reaches the bridge's `initialize`, which refuses naming it; an unknown ISA is refused at parse. `--break delivery|parse` must each turn its check red. Logs: stdout.
     NbIsa(nb_isa::Args),
     /// AOSP's ZygoteInit on host ART under atl-app-launcher `--zygote` (prefork plan P1): two app children forked through ATL's Zygote natives, each specialized by atl-specialize from the plan channel, reach a test main through AOSP's child path with the native bridge kept; prints request->main per child. `--break thread` (a thread before fork) must be refused by ART. Logs: <out>/zygote.
     Zygote(zygote::Args),

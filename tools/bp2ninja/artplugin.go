@@ -495,10 +495,12 @@ func lists(kv ...any) *Obj {
 // false would be ART_TARGET_ANDROID, which needs all of those from the platform. The NativeBridge trampoline of RegisterNatives (jni_internal.cc GenerateNativeBridgeTrampoline) is ART_TARGET_ANDROID-only upstream; patches/aosp/art widens it to ART_TARGET.
 const artTargetLinux = true
 
-// androidBranchModules: ART modules built with ART_TARGET_ANDROID although artTargetLinux; each still gets ART_TARGET_LINUX from art_defaults, and its guards test ART_TARGET_ANDROID only, so Android wins.
+// androidBranchModules: ART modules built with ART_TARGET_ANDROID although artTargetLinux; each still gets ART_TARGET_LINUX from art_defaults, and its guards test ART_TARGET_ANDROID first, so Android wins.
 // libnativebridge: its Android branch's OpenSystemLibrary loads through android_dlopen_ext in the system namespace (the device route, so atl-bionic maps bionic's public names); its Linux branch
 // calls dlopen directly. Its other Android-only parts: dlext_namespaces.h and libdl_android (atl-bionic).
-var androidBranchModules = map[string]bool{"libnativebridge": true}
+// libnativeloader: its Android branch is the linker-namespace loader (public list, clns-N namespaces through the native bridge), which ATL runs as on a device; its Linux branch loads every library
+// into one unenforced namespace. Its other target deps (libdl_android, libPlatformProperties) build on Linux as-is.
+var androidBranchModules = map[string]bool{"libnativebridge": true, "libnativeloader": true}
 
 // implicitFlags: addImplicitFlags of module m for artTargetLinux, unless m is in androidBranchModules.
 func (a *artPlugin) implicitFlags(m *Module) *Obj {
