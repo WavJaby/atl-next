@@ -1376,6 +1376,7 @@ public class Main extends Activity {
             bridge1Calls(jni);
             bridge1 = jni;
         }
+        linkerNamespaces(jni, new java.io.File(getApplicationInfo().nativeLibraryDir).getName());
         bridge1Legacy();
         resultToSecurity();
         Log.i("AtlTest", "onCreate reached");
@@ -2774,6 +2775,68 @@ public class Main extends Activity {
             v = "threw " + t;
         }
         Log.i("AtlTest", "bridge1 call " + label + " = " + v);
+    }
+
+    /** A private platform library (LN3 row 1): present in the guest's lib dir, so a refusal is the namespace's, not a missing file. */
+    private static final String PRIVATE_LIB = "libcutils.so";
+
+    /** One LN3 Java load row (app.rs NS_ROWS): "ns <label> = ok", or "threw <the error>". */
+    private static void nsLoad(String label, Runnable load) {
+        String v;
+        try {
+            load.run();
+            v = "ok";
+        } catch (Throwable t) {
+            v = "threw " + t;
+        }
+        Log.i("AtlTest", "ns " + label + " = " + v);
+    }
+
+    /**
+     * LN3 rows 1-3 (linker namespaces, app.rs NS_ROWS): a modern unbundled app's classloader namespace refuses private platform libraries by name and by path, from Java and from its JNI code, and an own
+     * library whose DT_NEEDED is private (libatl_needs_private.so: its constructor's marker must not run); public liblog/libz and the own sibling stay loadable. `jni` null: the JNI rows are skipped.
+     * `isa`: the app's instruction set (its nativeLibraryDir's last part); the private path is the guest's own copy in the native-bridge lib dir `<lib>/<isa>` (NBS layout), which exists on a device with that bridge.
+     */
+    private static void linkerNamespaces(Class<?> jni, String isa) {
+        final String privatePath = (android.os.Process.is64Bit() ? "/system/lib64/" : "/system/lib/") + isa + "/" + PRIVATE_LIB;
+        nsLoad("loadLibraryPrivate", new Runnable() {
+            @Override
+            public void run() {
+                System.loadLibrary("cutils");
+            }
+        });
+        nsLoad("loadPrivatePath", new Runnable() {
+            @Override
+            public void run() {
+                System.load(privatePath);
+            }
+        });
+        nsLoad("loadNeedsPrivate", new Runnable() {
+            @Override
+            public void run() {
+                System.loadLibrary("atl_needs_private");
+            }
+        });
+        if (jni == null) {
+            return;
+        }
+        String[][] rows = {
+            {"dlopenPrivateName", PRIVATE_LIB},
+            {"dlopenPrivatePath", privatePath},
+            {"dlopenPublicLog", "liblog.so"},
+            {"dlopenPublicZ", "libz.so"},
+        };
+        for (String[] r : rows) {
+            String v;
+            try {
+                v = String.valueOf(jni.getMethod("nsDlopen", String.class).invoke(null, r[1]));
+            } catch (java.lang.reflect.InvocationTargetException e) {
+                v = "threw " + e.getCause();
+            } catch (Throwable t) {
+                v = "threw " + t;
+            }
+            Log.i("AtlTest", "ns " + r[0] + " = " + v);
+        }
     }
 
     /** Order matters: tlsCounter is per thread, so threadSum's worker and a fresh Java thread must leave the main thread's count alone. */

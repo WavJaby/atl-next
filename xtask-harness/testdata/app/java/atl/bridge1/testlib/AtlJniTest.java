@@ -44,6 +44,9 @@ public final class AtlJniTest {
     /** C++ throw/catch of std::runtime_error through libc++. */
     public static native int cppThrowCatch();
 
+    /** dlopen(name) from this library's namespace: "ok", or "null errno <errno> <dlerror>" (LN3 rows 1-2). */
+    public static native String nsDlopen(String name);
+
     /** dlopen("libatl-jni-sibling.so") + dlsym + call. */
     public static native int dlopenSibling();
 

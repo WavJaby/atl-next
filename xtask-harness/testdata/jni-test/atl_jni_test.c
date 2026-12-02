@@ -451,6 +451,25 @@ JNI_FN(jint, dlopenSibling)(JNIEnv *env, jclass cls)
     return v;
 }
 
+// LN3 rows 1-2 (linker namespaces): dlopen of `name` from this library's namespace. "ok" (then closed), else "null errno <errno before dlerror> <dlerror>".
+JNI_FN(jstring, nsDlopen)(JNIEnv *env, jclass cls, jstring name)
+{
+    const char *n = (*env)->GetStringUTFChars(env, name, NULL);
+    errno = 0;
+    void *h = dlopen(n, RTLD_NOW | RTLD_LOCAL);
+    int e = errno;
+    (*env)->ReleaseStringUTFChars(env, name, n);
+    char buf[512];
+    if (h != NULL) {
+        dlclose(h);
+        snprintf(buf, sizeof buf, "ok");
+    } else {
+        const char *err = dlerror();
+        snprintf(buf, sizeof buf, "null errno %d %s", e, err != NULL ? err : "(no dlerror)");
+    }
+    return (*env)->NewStringUTF(env, buf);
+}
+
 static sigjmp_buf segv_env;
 static volatile sig_atomic_t segv_armed;
 

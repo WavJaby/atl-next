@@ -50,6 +50,10 @@ const CXX_SHARED: &str = "libc++_shared.so";
 /// The C12 legacy fixture (atl_jni_legacy.cpp): C and C++ calls old NDK binaries make, linked to the guest's libstdc++.so and libz.so instead of libc++.
 /// Its libc is an empty unversioned stub, as old NDK platforms shipped: no GNU verneed, imports left undefined for the loader (Happy Jump's libndksetup.so has this shape).
 const LEGACY: &str = "libatl-jni-legacy.so";
+/// LN3 row 3 fixture (atl_needs_private.c): an own library whose DT_NEEDED names a private platform library the APK does not carry.
+const NEEDS_PRIVATE: &str = "libatl_needs_private.so";
+/// Its private dependency: libcutils, private since Android N (linker.cpp `is_exempt_lib` lists it for SDK < 24 only).
+const NEEDS_PRIVATE_DEP: &str = "libcutils.so";
 /// DT_NEEDED the legacy fixture names: the guest libraries that answer its calls (atld_run.rs NB_LIBS rows).
 const LEGACY_NEEDED: [&str; 2] = ["libstdc++.so", "libz.so"];
 /// Imports the legacy fixture carries, each one a call its source makes at run time: a folded call drops its import, and the check fails.
@@ -255,13 +259,38 @@ pub fn build(
     )?;
     std::fs::remove_file(&legacy_obj)?;
     std::fs::remove_dir_all(&stubs)?;
+    let needs_private = dir.join(NEEDS_PRIVATE);
+    let private_stubs = dir.join("private-stubs");
+    std::fs::create_dir_all(&private_stubs)?;
+    host_art::exec(
+        t.cmd("clang")
+            .args(["-shared", "-nostdlib"])
+            .arg(format!("-Wl,-soname,{NEEDS_PRIVATE_DEP}"))
+            .args(["-x", "c", "/dev/null", "-o"])
+            .arg(private_stubs.join(NEEDS_PRIVATE_DEP)),
+        "NDK clang private stub",
+    )?;
+    // the stub defines nothing: --no-as-needed keeps its DT_NEEDED; the stub itself is not packaged
+    host_art::exec(
+        t.cmd("clang")
+            .arg("-shared")
+            .args(CFLAGS)
+            .arg(src.join("atl_needs_private.c"))
+            .arg(format!("-L{}", private_stubs.display()))
+            .args(["-Wl,--no-as-needed", "-lcutils", "-Wl,--as-needed", "-llog"])
+            .arg(format!("-Wl,-soname,{NEEDS_PRIVATE}"))
+            .arg("-o")
+            .arg(&needs_private),
+        "NDK clang needs-private link",
+    )?;
+    std::fs::remove_dir_all(&private_stubs)?;
     let cxx = t.sysroot_lib.join(CXX_SHARED);
     let cxx_copy = dir.join(CXX_SHARED);
     std::fs::copy(&cxx, &cxx_copy).with_context(|| format!("copying {}", cxx.display()))?;
     Ok(Built {
         api,
         dir,
-        libs: vec![lib, sibling, cxx_copy, legacy],
+        libs: vec![lib, sibling, cxx_copy, legacy, needs_private],
     })
 }
 
@@ -848,6 +877,17 @@ fn lib_named<'a>(libs: &'a [PathBuf], name: &str) -> Result<&'a PathBuf> {
 pub fn shape_failures(libs: &[PathBuf]) -> Result<Vec<String>> {
     let lib = lib_named(libs, LIB)?;
     let mut whys = legacy_shape_failures(&shape(lib_named(libs, LEGACY)?)?);
+    whys.extend(calls_failures(
+        NEEDS_PRIVATE,
+        &shape(lib_named(libs, NEEDS_PRIVATE)?)?,
+        &[NEEDS_PRIVATE_DEP],
+        &[],
+    ));
+    if lib_named(libs, NEEDS_PRIVATE_DEP).is_ok() {
+        whys.push(format!(
+            "{NEEDS_PRIVATE}: the APK bundles {NEEDS_PRIVATE_DEP}"
+        ));
+    }
     let s = shape(lib)?;
     whys.extend(calls_failures(LIB, &s, &NDK_NEEDED, &NDK_IMPORTS));
     whys.extend(calls_failures(LIB, &s, &[ES1_LIB], &[]));

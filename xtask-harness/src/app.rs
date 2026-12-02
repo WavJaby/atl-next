@@ -1593,6 +1593,82 @@ const QEMU_DEFERRED: &[&str] = &[
     "legacyNew",
     "zRoundTrip",
 ];
+/// Main.linkerNamespaces' lines: `AtlTest: ns <label> = <value>`.
+const NS_LINE: &str = "AtlTest: ns ";
+/// LN3 rows 1-3 (plan linker-namespaces LN3), as the pinned bionic linker words them for a modern (target SDK 36) app's classloader namespace `clns-<N>` (linker.cpp: `library "%s" not found`,
+/// `library "%s" ("%s") needed or dlopened by "%s" is not accessible for the namespace "%s"`, a dependency's miss `... not found: needed by <requester> in namespace <ns>`): (label, fragments the value must
+/// all hold). A native bare name is `not found` (the name is not in `clns`' search path nor shared from `default`); an existing private path is `not accessible`; `System.loadLibrary("cutils")` is a path
+/// too, since BaseDexClassLoader.findLibrary searches `java.library.path` (the system lib dirs) after the app's and hands the found file to the linker; libatl_needs_private.so names its private
+/// dependency and itself as requester. Public liblog/libz load (`ok`). Exact text past the fragments (install paths, the `N` of clns-N) is normalised away, as LN3 says.
+const NS_ROWS: &[(&str, &[&str])] = &[
+    (
+        "loadLibraryPrivate",
+        &[
+            "threw java.lang.UnsatisfiedLinkError",
+            "libcutils.so\" needed or dlopened by ",
+            "is not accessible for the namespace \"clns-",
+        ],
+    ),
+    (
+        "loadPrivatePath",
+        &[
+            "threw java.lang.UnsatisfiedLinkError",
+            "libcutils.so",
+            "is not accessible for the namespace \"clns-",
+        ],
+    ),
+    (
+        "loadNeedsPrivate",
+        &[
+            "threw java.lang.UnsatisfiedLinkError",
+            "\"libcutils.so\" not found: needed by ",
+            "libatl_needs_private.so",
+        ],
+    ),
+    (
+        "dlopenPrivateName",
+        &["null errno ", "\"libcutils.so\" not found"],
+    ),
+    (
+        "dlopenPrivatePath",
+        &[
+            "null errno ",
+            "libcutils.so",
+            "is not accessible for the namespace \"clns-",
+        ],
+    ),
+    ("dlopenPublicLog", &["ok"]),
+    ("dlopenPublicZ", &["ok"]),
+];
+/// atl_needs_private.c's constructor line: present = the refused library was initialised.
+const NEEDS_PRIVATE_MARKER: &str = "AtlNeedsPrivate: constructor ran";
+
+/// Every [`NS_ROWS`] row whose line is missing or lacks a fragment (an `ok` row must be exactly `ok`), and the needs-private marker. `jni`: the bridge-1 fixture loaded (else its dlopen rows are not logged).
+fn ns_failures(app: &str, jni: bool) -> Vec<String> {
+    let got = |name: &str| {
+        app.lines().find_map(|l| {
+            let (_, r) = l.split_once(NS_LINE)?;
+            let (n, v) = r.split_once(" = ")?;
+            (n == name).then(|| v.trim_end().to_owned())
+        })
+    };
+    let mut whys: Vec<String> = NS_ROWS
+        .iter()
+        .filter(|(name, _)| jni || !name.starts_with("dlopen"))
+        .filter_map(|&(name, want)| match got(name) {
+            Some(v) if want == ["ok"] && v == "ok" => None,
+            Some(v) if want != ["ok"] && want.iter().all(|f| v.contains(f)) => None,
+            other => Some(format!("ns {name}: want {want:?}, got {other:?}")),
+        })
+        .collect();
+    if app.lines().any(|l| l.contains(NEEDS_PRIVATE_MARKER)) {
+        whys.push(format!(
+            "ns loadNeedsPrivate: {NEEDS_PRIVATE_MARKER:?} logged: the refused library was initialised"
+        ));
+    }
+    whys
+}
+
 /// Main.logIdentity's line: `key=value` fields, space-separated.
 const IDENTITY: &str = "AtlTest: identity ";
 
@@ -1642,6 +1718,22 @@ fn identity_failures(app: &str, isa: &str, pointer_bits: u32, primary_abi: &str)
 #[cfg(test)]
 mod identity_tests {
     use super::*;
+
+    /// The rows over the Linux-branch base's measured lines (LN7-2 red, x86_64 identity): every private load succeeded and the marker ran -> 5 rows + the marker fail; the public rows pass.
+    #[test]
+    fn ns_rows_fail_on_the_unenforced_base() {
+        let red = "I AtlTest: ns loadLibraryPrivate = ok\nI AtlTest: ns loadPrivatePath = ok\nW AtlNeedsPrivate: constructor ran\nI AtlTest: ns loadNeedsPrivate = ok\nI AtlTest: ns dlopenPrivateName = ok\nI AtlTest: ns dlopenPrivatePath = ok\nI AtlTest: ns dlopenPublicLog = ok\nI AtlTest: ns dlopenPublicZ = ok\n";
+        assert_eq!(ns_failures(red, true).len(), 6);
+        let green = "I AtlTest: ns loadLibraryPrivate = threw java.lang.UnsatisfiedLinkError: dlopen failed: library \"/system/lib64/libcutils.so\" needed or dlopened by \"z\" is not accessible for the namespace \"clns-1\"\nI AtlTest: ns loadPrivatePath = threw java.lang.UnsatisfiedLinkError: dlopen failed: library \"/system/lib64/x86_64/libcutils.so\" needed or dlopened by \"x\" is not accessible for the namespace \"clns-1\"\nI AtlTest: ns loadNeedsPrivate = threw java.lang.UnsatisfiedLinkError: dlopen failed: library \"libcutils.so\" not found: needed by /data/app/p/lib/x86_64/libatl_needs_private.so in namespace clns-1\nI AtlTest: ns dlopenPrivateName = null errno 0 dlopen failed: library \"libcutils.so\" not found\nI AtlTest: ns dlopenPrivatePath = null errno 0 dlopen failed: library \"/system/lib64/x86_64/libcutils.so\" needed or dlopened by \"y\" is not accessible for the namespace \"clns-1\"\nI AtlTest: ns dlopenPublicLog = ok\nI AtlTest: ns dlopenPublicZ = ok\n";
+        assert_eq!(ns_failures(green, true), Vec::<String>::new());
+        // without the fixture class only the Java rows are judged
+        let java_only: String = green
+            .lines()
+            .filter(|l| !l.contains("ns dlopen"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_eq!(ns_failures(&java_only, false), Vec::<String>::new());
+    }
 
     /// An arm app on a 64-bit device with abilist64 "x86_64,arm64-v8a" and abilist32 "armeabi-v7a,armeabi" (hand-written, as board_config.mk builds them): a 32-bit process takes CPU_ABI / CPU_ABI2 from the 32-bit list (Build.java:320-326). The 64-bit answers -- what ART's own `is64Bit` gives without the launcher -- fail on is64, cpu_abi and cpu_abi2.
     #[test]
@@ -4221,6 +4313,9 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
         ));
     }
     let mut es1_compared = None;
+    if passed {
+        whys.extend(ns_failures(&app, bridge1_ok));
+    }
     if passed && bridge1_ok {
         whys.extend(bridge1_call_failures(&app, deferred, foreign, &facts));
         // sigsegvRecover's fault reaches the fixture's own handler through the bridge, which reports it first: the report's only gate in a real app process
@@ -4412,6 +4507,7 @@ fn remote_verdict(
                 app.lines().find(|l| l.contains("AtlTest: bridge1"))
             )),
             Some(line) => {
+                whys.extend(ns_failures(&app, true));
                 whys.extend(bridge1_call_failures(
                     &app,
                     deferred,
