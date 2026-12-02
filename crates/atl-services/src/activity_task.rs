@@ -527,7 +527,7 @@ impl ActivityTasks {
             intent,
         };
         let push = Push {
-            no_history: crate::packages::declared(decl).no_history,
+            no_history: crate::packages::declared(decl, uid).no_history,
             ..Push::default()
         };
         let commands = m.push_with(task, token.clone(), owner, launch, push);
@@ -584,7 +584,9 @@ impl ActivityTasks {
         });
         let package = component.and_then(|(p, _)| packages.by_name(p));
         let info = component.and_then(|(_, class)| package.and_then(|p| p.activity(class)));
-        let declared = info.map(crate::packages::declared);
+        let declared = info
+            .zip(package)
+            .map(|(a, p)| crate::packages::declared(a, p.uid));
         let call = Call {
             calling_uid,
             calling_package,
@@ -667,6 +669,10 @@ impl ActivityTasks {
         let target = Target {
             process: package.map_or("", |p| p.process_name()),
             decl: declared.as_ref(),
+            holds_permission: declared
+                .as_ref()
+                .and_then(|d| d.permission.as_deref())
+                .is_none_or(|p| self.permissions.check(calling_uid, Some(p))),
             task: source_task.map(|_| view.as_slice()),
         };
         let (decl, plan) = match activity_start::decide(&call, target) {
@@ -1981,9 +1987,10 @@ mod tests {
             let class = format!("{OTHER}.View");
             let mut o = crate::packages::fixture::record(OTHER);
             o.uid = UID + 1;
-            o.info.activities = Some(vec![Some(crate::packages::fixture::activity(
-                OTHER, &class,
-            ))]);
+            // exported: another app's filtered activity (manifest android:exported="true"), so the start passes checkStartAnyActivityPermission
+            let mut view = crate::packages::fixture::activity(OTHER, &class);
+            view.component.exported = true;
+            o.info.activities = Some(vec![Some(view)]);
             o.intents = vec![viewer(&class)];
             records.push(o);
         }

@@ -12,7 +12,7 @@
 
 use atl_services_types::permission::{SHELL_UID, SYSTEM_UID};
 
-/// What a start's check reads of the activity it starts (the installed ActivityInfo's, crate::packages::declared): its class, launch mode, process, task affinity and noHistory.
+/// What a start's check reads of the activity it starts (the installed ActivityInfo's, crate::packages::declared): its class, launch mode, process, task affinity, noHistory and access.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Declared {
     pub name: String,
@@ -24,6 +24,12 @@ pub struct Declared {
     pub task_affinity: Option<String>,
     /// ActivityInfo.FLAG_NO_HISTORY (manifest android:noHistory)
     pub no_history: bool,
+    /// ActivityInfo.permission: what a caller of another uid must hold to start it
+    pub permission: Option<String>,
+    /// ComponentInfo.exported
+    pub exported: bool,
+    /// The owning package's uid (applicationInfo.uid)
+    pub uid: u32,
 }
 
 /// ActivityManager.START_SUCCESS: the activity is started (the record is pushed and its launch sent).
@@ -202,6 +208,8 @@ pub struct Target<'a> {
     /// The calling package's process (`<application android:process>`, else the package name).
     pub process: &'a str,
     pub decl: Option<&'a Declared>,
+    /// The caller holds `decl`'s permission (true when it names none). START_ANY_ACTIVITY is not read: signature|installer, no app holds it.
+    pub holds_permission: bool,
     /// The Task: the source's; with no source the caller's Task whose root has the activity's affinity (findTask). None with no source and no such Task.
     pub task: Option<&'a [Rec<'a>]>,
 }
@@ -273,6 +281,24 @@ pub fn decide<'a>(call: &Call<'_>, target: Target<'a>) -> Result<(&'a Declared, 
         ));
     };
     if package != call.calling_package {
+        // checkStartAnyActivityPermission -> checkComponentPermission (ActivityTaskSupervisor.java:1167-1212, ActivityManager.checkComponentPermission): root / system and the owner's
+        // uid pass; else !exported -> denied; else a named permission the caller lacks -> denied. A denial throws SecurityException (Instrumentation: START_PERMISSION_DENIED)
+        if let Some(d) = target.decl.filter(|d| d.name == class)
+            && call.calling_uid != 0
+            && call.calling_uid != SYSTEM_UID
+            && call.calling_uid != d.uid
+        {
+            if !d.exported {
+                return Err(Refusal::Security(
+                    "Permission Denial: starting an activity not exported from its uid",
+                ));
+            }
+            if !target.holds_permission {
+                return Err(Refusal::Security(
+                    "Permission Denial: starting an activity requires its permission",
+                ));
+            }
+        }
         return Err(refused(START_CANCELED, "another package's activity", 0));
     }
     let Some(decl) = target.decl.filter(|d| d.name == class) else {
@@ -514,6 +540,9 @@ mod tests {
             process: Some(PACKAGE.to_owned()),
             task_affinity: None,
             no_history: false,
+            permission: None,
+            exported: false,
+            uid: UID,
         }
     }
 
@@ -550,6 +579,7 @@ mod tests {
         Target {
             process: PACKAGE,
             decl: Some(main),
+            holds_permission: true,
             task: Some(task),
         }
     }
@@ -842,6 +872,45 @@ mod tests {
         };
         assert_eq!(
             code_of(decide(&c, target(&main, SPLASH_TASK))),
+            canceled("another package's activity", 0)
+        );
+    }
+
+    /// checkStartAnyActivityPermission (ActivityTaskSupervisor.java:1167-1212) for another uid's activity: REBOOT-shaped (exported, permission not held) and not exported -> SecurityException;
+    /// exported + held passes the check and reaches the cross-package refusal.
+    #[test]
+    fn another_uids_activity_checks_export_and_permission_first() {
+        // any uid but the caller's, root's and system's
+        const OTHER_UID: u32 = UID + 1;
+        let c = Call {
+            component: Some((OTHER_PACKAGE, MAIN)),
+            ..call()
+        };
+        let shutdown = Declared {
+            permission: Some("android.permission.SHUTDOWN".to_owned()),
+            exported: true,
+            uid: OTHER_UID,
+            ..decl(MAIN)
+        };
+        let hidden = Declared {
+            exported: false,
+            ..shutdown.clone()
+        };
+        for (d, held, want) in [
+            (&shutdown, false, "requires its permission"),
+            (&hidden, true, "not exported"),
+        ] {
+            let t = Target {
+                holds_permission: held,
+                ..target(d, SPLASH_TASK)
+            };
+            assert!(
+                matches!(code_of(decide(&c, t)), Refusal::Security(m) if m.contains(want)),
+                "{want}"
+            );
+        }
+        assert_eq!(
+            code_of(decide(&c, target(&shutdown, SPLASH_TASK))),
             canceled("another package's activity", 0)
         );
     }

@@ -1967,7 +1967,8 @@ impl Inner {
                 p.name()
             )));
         }
-        // package `android` (framework-res) has components only for system_server's process (android:process="system"), which does not exist here -> refused, counted
+        // package `android` (framework-res): its components run in process "system" (`<application android:process="system">`) or "android:ui" (`:ui` components); neither exists here
+        // -> refused, counted. System-only guard: app starts into `android` stop earlier (activity_start::decide, active_services may_bind; no providers, no launcher)
         if p.name() == atl_services_types::permission::PLATFORM_PACKAGE {
             atl_diag::refused(AM, "start refused: package android runs in system_server");
             return Err(std::io::Error::other(

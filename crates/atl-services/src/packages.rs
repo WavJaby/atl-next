@@ -825,13 +825,17 @@ pub fn bounds_input(a: &ActivityInfo) -> ActivityInput {
 }
 
 /// What a start's check reads of the activity it starts (activity_start, which runs without the converter's types).
-pub fn declared(a: &ActivityInfo) -> Declared {
+/// `uid`: the owning package's (its record's: the one uid the services assign; the parsed applicationInfo.uid is not relied on).
+pub fn declared(a: &ActivityInfo, uid: u32) -> Declared {
     Declared {
         name: a.component.item.name.clone().unwrap_or_default(),
         launch_mode: a.launch_mode,
         process: a.component.process_name.clone(),
         task_affinity: a.task_affinity.clone(),
         no_history: a.flags & FLAG_NO_HISTORY != 0,
+        permission: a.permission.clone(),
+        exported: a.component.exported,
+        uid,
     }
 }
 
