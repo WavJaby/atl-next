@@ -26,5 +26,10 @@ atl-bwrap = { path = "../atl-bwrap" }
 name = "after_fork"
 harness = false
 
+# binderd's sandbox probe (D2-4): its own main, no libtest calls outside binderd's allow-list
+[[test]]
+name = "binderd_domain"
+harness = false
+
 [lints]
 workspace = true

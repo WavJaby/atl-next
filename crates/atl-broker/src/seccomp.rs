@@ -124,7 +124,6 @@ pub fn program(profile: Profile, app_inet: bool) -> io::Result<BpfProgram> {
 const DOMAIN_ARG: u8 = 0;
 
 /// binderd's filter: an allow-list ([`arch::BINDERD_SYSCALLS`], measured), socketpair only for AF_UNIX, anything else kills the process (SECCOMP_RET_KILL_PROCESS: the run then fails on "binderd ended", never on a half-working daemon).
-/// Covers bwrap's pid 1 in the sandbox too (it waits for binderd), since bwrap installs the filter before it forks it.
 fn binderd_program() -> io::Result<BpfProgram> {
     allow_list(
         arch::BINDERD_SYSCALLS,

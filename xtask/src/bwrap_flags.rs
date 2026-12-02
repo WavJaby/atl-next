@@ -15,11 +15,6 @@ const BUILDER: &str = "crates/atl-bwrap/src/lib.rs";
 const SELF: &str = "xtask/src/bwrap_flags.rs";
 /// (file, function, reason) allowed to hold a flag literal.
 const EXEMPT: &[(&str, &str, &str)] = &[
-    (
-        "crates/atl-broker/src/lib.rs",
-        "binderd_shape",
-        "golden argv",
-    ),
     ("xtask/src/tree.rs", "namespace_argv", "golden argv"),
     (
         "xtask/src/android_paths.rs",
@@ -163,13 +158,12 @@ mod tests {
     fn finds_outside_exempt() {
         const EX: &[(&str, &str, &str)] = &[
             ("crates/atl-broker/src/lib.rs", "sandbox_shape", "t"),
-            ("crates/atl-broker/src/lib.rs", "binderd_shape", "t"),
             ("xtask/src/tree.rs", "namespace_argv", "t"),
         ];
         let flags = set(&["--ro-bind", "--tmpfs", "--bind"]);
         let text = |f: &str| {
             Some(match f {
-                "crates/atl-broker/src/lib.rs" => "fn sandbox_shape() {\n let a = \"--tmpfs / --ro-bind\";\n}\nfn binderd_shape() {\n \"--ro-bind\";\n}\n".to_owned(),
+                "crates/atl-broker/src/lib.rs" => "fn sandbox_shape() {\n let a = \"--tmpfs / --ro-bind\";\n}\n".to_owned(),
                 "xtask/src/tree.rs" => "fn namespace_argv() { [\"--tmpfs\"] }\nfn run() {\n cmd.arg(\"--ro-bind\");\n sh(\"mount --bind a b\");\n}\n".to_owned(),
                 _ => String::new(),
             })

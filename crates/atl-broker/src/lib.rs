@@ -417,23 +417,36 @@ pub fn bwrap_args(
     (a.end(), grants)
 }
 
-/// bwrap's arguments for binderd ([`Profile::BinderDaemon`]): `files` (its executable's ELF closure, [`elf_closure`]) read-only at their own paths on an empty root, info on `info_fd`, the seccomp program on `seccomp_fd`, up to and including `--`.
-/// No /dev, no /proc: binderd's only fds are its admin socket (stdin), stderr, and the sockets it creates or receives.
-pub fn binderd_args(files: &[PathBuf], info_fd: i32, seccomp_fd: i32) -> Vec<OsString> {
-    let mut a = bwrap::Args::new();
-    a.unshare_all()
-        .unshare_user()
-        .ids(BINDERD_ID)
-        .die_with_parent()
-        .new_session()
-        .cap_drop_all()
-        .info_fd(info_fd)
-        .seccomp(seccomp_fd)
-        .tmpfs("/");
-    for f in files {
-        a.ro_bind(f, f);
-    }
-    a.end()
+/// binderd's plan ([`Profile::BinderDaemon`]): `files` (its executable's ELF closure, [`elf_closure`]) read-only at their own paths on an empty root (tmpfs at `stage`), Landlock over exactly those.
+/// Its own user namespace as nobody (65534), every namespace but net (its admin socket is stdin), a new session, no capability, no /proc or /dev: its only fds are the admin socket, stderr, and the sockets it creates or receives.
+fn binderd_plan(files: &[PathBuf], stage: &Path) -> io::Result<atl_specialize::Plan> {
+    Ok(atl_specialize::Plan {
+        uid: BINDERD_ID,
+        id_map: atl_specialize::IdMap::Single,
+        stage: stage.to_owned(),
+        mounts: files
+            .iter()
+            .map(|f| atl_specialize::Mount {
+                host: f.clone(),
+                at: f.clone(),
+                grant: atl_specialize::Grant::Ro,
+            })
+            .collect(),
+        tmpfs: vec![],
+        devpts: vec![],
+        links: vec![],
+        files: vec![],
+        net: false,
+        isolate: true,
+        new_session: true,
+        nested_userns: false,
+        keep_caps: 0,
+        proc: false,
+        nice: false,
+        landlock: true,
+        seccomp: Some(seccomp::filter(Profile::BinderDaemon, true)?),
+        cwd: None,
+    })
 }
 
 /// The sandbox stub's argv after its path: each grant as `--ro` / `--rw` / `--device` PATH, then `-- program`. The stub restricts itself with Landlock to exactly those grants and execs `program`, which inherits the domain.
@@ -1067,11 +1080,9 @@ fn host_program(name: &str) -> io::Result<PathBuf> {
 }
 
 impl Broker {
-    /// Starts binderd (`program`) in [`Profile::BinderDaemon`] with its admin connection on stdin and its stderr (counters) to `log`, and the broker over the other end of that connection.
-    /// bwrap runs `stub` (atl-sandbox-stub), which applies Landlock (read + execute on binderd's ELF closure only) and execs binderd; both closures are bound, so the stub's own files are visible but not in the domain.
-    /// Order: bwrap installs seccomp, then execs the stub, so the seccomp filter sees the stub's calls (landlock_*, prctl) as well as binderd's.
-    /// Dropping the Broker closes admin, which ends binderd; the returned process is bwrap, which exits with binderd's status. `sandbox` is atl-sandbox, kept for [`launch_sandbox`] runs;
-    /// `stage` its root's mount point (made here, kept empty: no bind source may lie under it).
+    /// Starts binderd (`program`) on atl-sandbox `sandbox` in [`Profile::BinderDaemon`] ([`binderd_plan`]) with its admin connection on stdin and its stderr (counters) to `log`, and the broker over the other end of that connection.
+    /// Dropping the Broker closes admin, which ends binderd; the returned process is the launcher, which exits with binderd's status.
+    /// `stub` (atl-sandbox-stub) is only kept for adbd and the web process, which still launch through it (D2-5/D2-6). `stage`: the root's mount point, made here and kept empty (no bind source may lie under it).
     pub fn start(
         program: &Path,
         stub: &Path,
@@ -1086,32 +1097,20 @@ impl Broker {
             SocketFlags::CLOEXEC,
             None,
         )?;
-        let (info_r, info_w) = io::pipe()?;
-        let seccomp = seccomp_memfd(Profile::BinderDaemon, true)?;
-        let allow = elf_closure(program)?;
-        let mut files = allow.clone();
-        for f in elf_closure(stub)? {
-            if !files.contains(&f) {
-                files.push(f);
-            }
-        }
-        let bwrap_args = binderd_args(&files, info_w.as_raw_fd(), seccomp.as_raw_fd());
-        let grants: Vec<(Access, PathBuf)> =
-            allow.iter().map(|f| (Access::Ro, f.clone())).collect();
-        let args = stub_args(&grants, program);
-        let process = launch(
-            Launch {
-                bwrap_args,
-                program: stub,
-                args: &args,
+        let plan = binderd_plan(&elf_closure(program)?, stage)?;
+        let process = launch_sandbox(
+            sandbox,
+            SandboxLaunch {
+                plan: &plan,
+                program,
+                args: &[],
                 // binderd reads no variable
                 env: vec![],
                 stdin: theirs.into(),
                 stdout: Stdio::null(),
                 stderr: log.into(),
             },
-            info_r,
-            vec![info_w.into(), seccomp],
+            vec![],
         )
         .map_err(|e| other(format!("starting binderd {}: {e}", program.display())))?;
         Ok((Broker::new(admin, stub, sandbox, stage), process))
@@ -1925,15 +1924,35 @@ mod tests {
         );
     }
 
-    /// Golden argv of Profile::BinderDaemon, written from its spec (plan F1.2 B.3): every namespace incl. net, its own user namespace as nobody (65534), gone with the broker, its own session (no terminal ioctls), no capabilities;
-    /// info fd; the seccomp program (always: no unfiltered binderd); an empty root holding only the given files read-only at their paths; no /dev, no /proc.
+    /// binderd's plan (Profile::BinderDaemon, plan F1.2 B.3), written from its spec: every namespace but net, its own user namespace as nobody (65534), its own session, no capabilities, no /proc or /dev;
+    /// an empty root holding only the given files read-only at their paths; Landlock; the seccomp program (always: no unfiltered binderd).
     #[test]
-    fn binderd_shape() {
+    fn binderd_plan_shape() {
         let files: Vec<PathBuf> = vec!["/b/atl-binderd".into(), "/lib64/ld.so".into()];
+        let p = binderd_plan(&files, Path::new("/s")).expect("plan");
         assert_eq!(
-            s(&binderd_args(&files, 9, 8)).join(" "),
-            "--unshare-all --unshare-user --uid 65534 --gid 65534 --die-with-parent --new-session --cap-drop ALL --info-fd 9 --seccomp 8 --tmpfs / --ro-bind /b/atl-binderd /b/atl-binderd --ro-bind /lib64/ld.so /lib64/ld.so --"
+            (p.uid, p.id_map),
+            (BINDERD_ID, atl_specialize::IdMap::Single)
         );
+        assert!(p.isolate && p.new_session && p.landlock && p.seccomp.is_some());
+        assert!(!p.net && !p.nested_userns && !p.proc && !p.nice && p.keep_caps == 0);
+        assert!(
+            p.cwd.is_none()
+                && p.tmpfs.is_empty()
+                && p.devpts.is_empty()
+                && p.links.is_empty()
+                && p.files.is_empty()
+        );
+        let mounts: Vec<_> = p
+            .mounts
+            .iter()
+            .map(|m| (m.host.clone(), m.at.clone(), m.grant))
+            .collect();
+        let want: Vec<_> = files
+            .iter()
+            .map(|f| (f.clone(), f.clone(), atl_specialize::Grant::Ro))
+            .collect();
+        assert_eq!(mounts, want);
     }
 
     /// R7-4: a synthetic supply carrying a known serial in `serial_number` and `uevent` (as a host battery does): the HAL's view holds the link and only BatteryMonitor's attributes,

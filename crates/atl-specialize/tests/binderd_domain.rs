@@ -1,16 +1,14 @@
 // SPDX-License-Identifier: MIT
-//! binderd runs inside the stub's Landlock domain (plan F1.2 B4 gate): `Broker::start` launches this test binary in binderd's place -- same bwrap argv, seccomp filter and stub -- and the probe reports what it can open.
-//! The stub executable is bound into binderd's root (bwrap must exec it) but is not in the `--ro` grants, so only the domain can refuse it: probe `own=ok` (it answers at all) and `stub=err:EACCES`.
-//! Deliberate break: the broker also grants `--ro /` -> the stub opens -> this fails.
-//! Probe mode = `CARGO` unset: cargo sets it for every test run; Broker::start clears the environment (bwrap then adds only PWD). The probe stays inside binderd's seccomp allow-list: open, read, write, close, exit -- no stat (std's fs::read would statx).
+//! binderd runs in its exec-time sandbox (atl-sandbox, plan D2-4): `Broker::start` launches this test binary in binderd's place -- same plan, seccomp filter and launcher -- and the probe reports what it can see.
+//! The root holds only the binary's ELF closure, so the launcher is absent (`sandbox=err:2`), and the launcher logs its Landlock ABI (`atl-sandbox: landlock abi=`): the domain applied.
+//! Deliberate break: the plan also binds the launcher -> `sandbox` opens -> this fails.
+//! Probe mode = `CARGO` unset: cargo sets it for every test run; Broker::start clears the environment. The probe stays inside binderd's seccomp allow-list: open, read, write, close, exit -- no stat (std's fs::read would statx).
 //! harness = false: a libtest harness would add calls outside that list.
 
 use std::io::{Read, Write};
 use std::process::ExitCode;
 
-const STUB: &str = env!("CARGO_BIN_EXE_atl-sandbox-stub");
-/// EACCES (asm-generic/errno-base.h: 13), Landlock's refusal.
-const EACCES: i32 = 13;
+const SANDBOX: &str = env!("CARGO_BIN_EXE_atl-sandbox");
 
 fn outcome(path: &std::path::Path) -> String {
     let mut buf = [0u8; 16];
@@ -21,12 +19,12 @@ fn outcome(path: &std::path::Path) -> String {
 }
 
 fn probe() -> ExitCode {
-    // argv[0]: the path the stub exec'd (current_exe would readlink /proc, absent and outside the filter)
+    // argv[0]: the path the launcher exec'd (current_exe would readlink /proc, absent and outside the filter)
     let own = std::env::args_os()
         .next()
         .map_or_else(|| "no-argv0".into(), |p| outcome(p.as_ref()));
-    let stub = outcome(std::path::Path::new(STUB));
-    let _ = writeln!(std::io::stderr(), "probe: own={own} stub={stub}");
+    let sandbox = outcome(std::path::Path::new(SANDBOX));
+    let _ = writeln!(std::io::stderr(), "probe: own={own} sandbox={sandbox}");
     ExitCode::SUCCESS
 }
 
@@ -35,20 +33,21 @@ fn gate() -> std::io::Result<ExitCode> {
     let log_path =
         std::env::temp_dir().join(format!("atl-binderd-domain-{}.log", std::process::id()));
     let log = std::fs::File::create(&log_path)?;
-    // nothing spawned here, so atl-sandbox is never run and the stage stays unused
+    // nothing spawned here, so the stage stays unused
     let stage = log_path.with_extension("stage");
+    // the stub argument is only stored (adbd and web still launch through it until D2-5/D2-6): binderd itself runs under SANDBOX alone
     let (broker, mut process) =
-        atl_broker::Broker::start(&exe, STUB.as_ref(), "atl-sandbox".as_ref(), &stage, log)?;
+        atl_broker::Broker::start(&exe, SANDBOX.as_ref(), SANDBOX.as_ref(), &stage, log)?;
     let status = process.child.wait()?;
     drop(broker);
     let _ = std::fs::remove_dir(&stage);
     let text = std::fs::read_to_string(&log_path)?;
     std::fs::remove_file(&log_path)?;
-    let want = format!("probe: own=ok stub=err:{EACCES}");
+    let want = "probe: own=ok sandbox=err:2";
     let ok = status.success()
         && text
             .lines()
-            .any(|l| l.starts_with("sandbox-stub: landlock abi="))
+            .any(|l| l.starts_with("atl-sandbox: landlock abi="))
         && text.lines().any(|l| l == want);
     let mut err = std::io::stderr();
     if ok {

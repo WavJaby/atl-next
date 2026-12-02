@@ -64,6 +64,7 @@ fn probe() {
         Some("rows-web-internet") => web_rows_probe(),
         Some("rows-web-no-priority-internet") => web_inet_only_probe(),
         Some("denied") => denied_probe(),
+        Some("binderd-landlock") => binderd_landlock_probe(),
         Some("table-installer") => table_probe(Profile::Installer, |r| r.installer),
         Some("table-binderd") => table_probe(Profile::BinderDaemon, |r| r.binderd),
         #[cfg(target_arch = "riscv64")]
@@ -292,6 +293,14 @@ fn denied_probe() -> ! {
     finish("mode=denied survived=1")
 }
 
+/// Under binderd's filter, landlock_create_ruleset (444) with LANDLOCK_CREATE_RULESET_VERSION and no attr: no effect, the ABI number or an errno. Prints only if the kernel ran it.
+fn binderd_landlock_probe() -> ! {
+    apply(Profile::BinderDaemon);
+    // SAFETY: a null attr with size 0 and flag 1 (LANDLOCK_CREATE_RULESET_VERSION): the kernel returns the ABI version and creates nothing
+    let rc = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, 0_i64, 0_i64, 1_i64) };
+    finish(&format!("mode=binderd-landlock rc={rc}"))
+}
+
 /// Under `profile`'s filter, every row issued with arguments the kernel rejects (-1 fd / command, null pointers, size 0): prints `<name>=<enosys>:<errno>` per row. An Allow row reaches the
 /// kernel (never a kill), an Enosys row gets ENOSYS from the filter; a row the filter kills ends the child before the line.
 fn table_probe(profile: Profile, answer: fn(&Row) -> Answer) -> ! {
@@ -386,4 +395,12 @@ fn a_denied_call_is_reported_and_counted() {
     assert!(seccomp_death(Profile::Installer, &bwrap).is_some());
     assert!(seccomp_death(Profile::Installer, &ExitStatus::from_raw(0)).is_none());
     assert_eq!(seccomp_deaths(Profile::Installer), before + 2);
+}
+
+/// binderd's list holds no Landlock call: confine() applies the domain before the filter, and the list's Landlock rows were the stub's. A kept row lets the call run (the child exits 0 with its line).
+#[test]
+fn binderd_filter_refuses_landlock_create_ruleset() {
+    use std::os::unix::process::ExitStatusExt;
+    let (status, text) = run("binderd-landlock", &[]);
+    assert_eq!(status.signal(), Some(libc::SIGSYS), "{status}: {text}");
 }
