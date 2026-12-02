@@ -2646,10 +2646,6 @@ mod tests {
             "ICU, APEX com.android.i18n: first APEX provider slice (LN6 r3)",
         ),
         (
-            "libnativehelper.so",
-            "ART JNI host, dlopened by the launcher: LN7 (ART integration)",
-        ),
-        (
             "libneuralnetworks.so",
             "NNAPI (`nopreload`): no slice assigned",
         ),

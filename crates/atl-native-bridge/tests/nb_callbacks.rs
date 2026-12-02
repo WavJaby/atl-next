@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! The namespace callbacks of `libatl_native_bridge.so` (linker-namespaces plan LN5, LN6-2). libnativeloader's Android-branch sequence (`native_loader_namespace.cpp` `Create`, `Link`, `Load`) runs through the cdylib's `NativeBridgeItf`, reached as libnativebridge reaches it (`dlopen`, `dlsym`, then `initialize`). The guest closure is staged at its installed paths (xtask `test qemu-linker --callbacks`).
-//! Env (unset prints SKIP): ATL_NB_CB_PROVIDER (the host build's `libatl_bionic.so.0.0.0`), ATL_NB_ARCH (guest ISA), ATL_NB_CB_LIB (the cdylib), ATL_NB_CB_APP (`lib/<isa>/` holding libns_own.so, libns_sibling.so, libns_needs.so), ATL_NB_CB_PUBLIC (pinned public.libraries.android.txt), ATL_NB_CB_SDK (the host target SDK), ATL_NB_CB_MODE: `ns` (rows i e n p o x a d k t), `exempt` (rows n y), `graph` (rows e2 n p o x a d k t g v, on the generated graph), `default_entry` (red baseline, loads through `loadLibrary`: p o pass, x a d k fail).
-//! Expected texts are the pinned linker.cpp formats built in `common`, never read from the bridge. Rows: (i) path classification, (e) exported namespaces NULL, (e2) exported names of the generated graph, (n) create and link, (p) liblog through its trampoline, (o) own library and its sibling callable, (x) bare private name denied, (a) its absolute path denied, (d) needs-private denied, (k) its constructor marker clear, (t) two threads fail differently and each reads its own error, (y) exempt list by SDK, (g) `default` isolated, (v) a load through `sphal` by name.
+//! Env (unset prints SKIP): ATL_NB_CB_PROVIDER (the host build's `libatl_bionic.so.0.0.0`), ATL_NB_ARCH (guest ISA), ATL_NB_CB_LIB (the cdylib), ATL_NB_CB_APP (`lib/<isa>/` holding libns_own.so, libns_sibling.so, libns_needs.so), ATL_NB_CB_PUBLIC (pinned public.libraries.android.txt), ATL_NB_CB_SDK (the host target SDK), ATL_NB_CB_MODE: `ns` (rows i e n p j o x a d k t), `exempt` (rows n y), `graph` (rows e2 n p j o x a d k t g v, on the generated graph), `default_entry` (red baseline, loads through `loadLibrary`: p o pass, x a d k fail).
+//! Expected texts are the pinned linker.cpp formats built in `common`, never read from the bridge. Rows: (i) path classification, (e) exported namespaces NULL, (e2) exported names of the generated graph, (n) create and link, (p) liblog through its trampoline, (j) libnativehelper through the public link, (o) own library and its sibling callable, (x) bare private name denied, (a) its absolute path denied, (d) needs-private denied, (k) its constructor marker clear, (t) two threads fail differently and each reads its own error, (y) exempt list by SDK, (g) `default` isolated, (v) a load through `sphal` by name.
 
 #![allow(
     clippy::print_stdout,
@@ -284,6 +284,14 @@ fn denied(t: &Table, route: Route, path: &str, want: &str) -> Row {
     } else {
         Err(format!("error {got:?}, expected {want:?}"))
     }
+}
+
+/// (j): libnativehelper, a public library, loads through the public link: the guest closure stages its proxy (LN7-1b). Its bound rows all take a JNIEnv, which this process has none of, so only the load is checked.
+fn row_j(t: &Table, route: Route) -> Row {
+    if route.load(t, "libnativehelper.so") == 0 {
+        return Err(format!("libnativehelper.so: {}", t.error()));
+    }
+    Ok(())
 }
 
 /// `symbol()` of a loaded library: an `int (void)`, called through its trampoline.
@@ -598,7 +606,7 @@ fn ns_rows(t: &Table, env: &Env, isa: &str, p: &Paths, public: &str) -> bool {
     ok
 }
 
-/// The app namespace's rows, shared by `ns` and `graph`: (n) create and link under `parent` (0 = the linker's default), then (p) (o) (x) (a) (d) (k) (t).
+/// The app namespace's rows, shared by `ns` and `graph`: (n) create and link under `parent` (0 = the linker's default), then (p) (j) (o) (x) (a) (d) (k) (t).
 fn app_rows(t: &Table, env: &Env, p: &Paths, public: &str, parent: usize) -> bool {
     let (n, ns) = checked(
         'n',
@@ -613,6 +621,7 @@ fn app_rows(t: &Table, env: &Env, p: &Paths, public: &str, parent: usize) -> boo
     let mut ok = n;
     let route = Route::Scoped(ns);
     ok &= check('p', row_p(t, route));
+    ok &= check('j', row_j(t, route));
     let (o, own) = row_o(t, route, &env.app);
     ok &= check('o', o);
     ok &= check(

@@ -98,8 +98,8 @@ pub const NDK_FRONTS: [&str; 2] = ["libOpenSLES", "libaaudio"];
 /// The native-bridge guest's linker and main executable (NBS modules; `app_process64` = argv[1] of the guest linker, atl-native-bridge engine/mod.rs).
 pub const NB_LINKER: &str = "native_bridge_guest_linker";
 pub const NB_EXE: &str = "native_bridge_guest_app_process";
-/// The guest libraries `app_process64`'s closure needs (its and their `DT_NEEDED`), by module: NBS's guest libc and linker helpers, AOSP's guest libcutils / libutils / liblog (NBS `NATIVE_BRIDGE_ORIG_GUEST_LIBS`), the GL / window proxies (`libnative_bridge_guest_*`, installed under their stems) that route GL calls to the host fronts (GS2), AOSP's guest zlib and libstdc++ (C12: DT_NEEDED of the legacy fixture, not of app_process), and the NDK proxies libandroid, libandroid_runtime, libjnigraphics (C3: DT_NEEDED of the fixtures' asset and bitmap calls) and libmediandk (G6b: DT_NEEDED of every Unity libunity.so), the audio proxies libOpenSLES and libaaudio (Unity FMOD dlopens libaaudio first and fails init without it), and the vdso. libc++.so comes from the runtimes build (runtimes.rs `shared_libcxx`). Installed file names: atld_run `nb_lib_file`.
-pub const NB_GUEST_LIBS: [&str; 24] = [
+/// The guest libraries `app_process64`'s closure needs (its and their `DT_NEEDED`), by module: NBS's guest libc and linker helpers, AOSP's guest libcutils / libutils / liblog (NBS `NATIVE_BRIDGE_ORIG_GUEST_LIBS`), the GL / window proxies (`libnative_bridge_guest_*`, installed under their stems) that route GL calls to the host fronts (GS2), AOSP's guest zlib and libstdc++ (C12: DT_NEEDED of the legacy fixture, not of app_process), and the NDK proxies libandroid, libandroid_runtime, libjnigraphics (C3: DT_NEEDED of the fixtures' asset and bitmap calls) and libmediandk (G6b: DT_NEEDED of every Unity libunity.so), the audio proxies libOpenSLES and libaaudio (Unity FMOD dlopens libaaudio first and fails init without it), the libnativehelper proxy (LN7-1b: a public library, its NDK `AFileDescriptor_*` bound to the ART root's host libnativehelper), and the vdso. libc++.so comes from the runtimes build (runtimes.rs `shared_libcxx`). Installed file names: atld_run `nb_lib_file`.
+pub const NB_GUEST_LIBS: [&str; 25] = [
     "libnative_bridge_guest_libc",
     "libm",
     "libdl",
@@ -123,6 +123,7 @@ pub const NB_GUEST_LIBS: [&str; 24] = [
     "libnative_bridge_guest_libOpenSLES",
     "libnative_bridge_guest_libaaudio",
     "libnative_bridge_guest_libmediandk",
+    "libnative_bridge_guest_libnativehelper",
     "libnative_bridge_vdso",
 ];
 

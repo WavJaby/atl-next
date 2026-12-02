@@ -320,6 +320,9 @@ const ILP32_CALLBACKS: &[(&str, Option<&str>, &str)] = &[
 /// NDK functions with JNI types in their prototype, bound lane-mapped (`Entry::Mapped`, engine/ndk.rs `call_mapped`: the guest's `JNIEnv*` mapped to the host's, the rest passed as int lanes; references are the host's already). A generic row would hand the host library the guest's env (tr-first blocker 3: `ANativeWindow_fromSurface` -> SEGV in `android_view_Surface_getSurface`), so a JNI-typed prototype missing here fails the build naming it (`atl_bridgegen::jni::route`), and a name here without one is stale.
 const ENV_SHIMS: &[&str] = &[
     "AAssetManager_fromJava",
+    "AFileDescriptor_create",
+    "AFileDescriptor_getFd",
+    "AFileDescriptor_setFd",
     "AHardwareBuffer_fromHardwareBuffer",
     "AHardwareBuffer_toHardwareBuffer",
     "AInputEvent_toJava",
@@ -631,6 +634,8 @@ const PROXY_LIBS: &[(&str, &str)] = &[
     ("libmediandk.so", "libmediandk"),
     // aaudio-guest-route: Unity FMOD's AAudio output; host side AOSP libaaudio (gate_goals `NDK_FRONTS`, `NDK_PROXIED`)
     ("libaaudio.so", "libaaudio"),
+    // LN7-1b: a public library (public.libraries.android.txt); host side the ART root's libnativehelper (host_art `stage_art`)
+    ("libnativehelper.so", "libnativehelper"),
 ];
 /// The guest libc's stub list (NBS) of guest ISA `isa`: x86_64 for the identity guest (patch 0003 adds sigaction / sigaction64); the QEMU guests' have no sigaction stub (their guest libc's own syscall reaches QEMU's signal emulation) and, with patch 0006, no setjmp-family stubs (bionic's setjmp.S saves and restores guest registers in the guest). arm's also lacks `clock_*` / `gettimeofday` / `time` / `__get_h_errno`.
 fn libc_stubs(isa: &str) -> String {
@@ -773,6 +778,11 @@ const NDK_HEADERS: &[(&str, &[&str])] = &[
     (
         "frameworks/av/media/libaaudio/include",
         &["aaudio/AAudio.h"],
+    ),
+    // libnativehelper's NDK functions besides jni.h's invocation API (map.txt LIBNATIVEHELPER_S): all JNIEnv-typed -> ENV_SHIMS
+    (
+        "libnativehelper/include",
+        &["android/file_descriptor_jni.h"],
     ),
 ];
 /// bionic's availability header, copied into the host view's compat dir ([`host_compat`]).
@@ -1339,6 +1349,10 @@ fn missing_prototype(soname: &str) -> &'static str {
             "unbound: platform API, no NDK header declares it"
         }
         "libandroid_runtime.so" => "unbound: C++ internals",
+        // JNI_* (jni.h invocation API, JavaVM**: no shim class) and the platform-only jni* / JniInvocation* / JniConstants_* helpers, which Berberis traps too (DoBadTrampoline)
+        "libnativehelper.so" => {
+            "unbound: invocation API or platform helper, no NDK header of its own declares it"
+        }
         _ => "unbound: no prototype in the EGL/GLES headers",
     }
 }
