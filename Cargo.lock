@@ -3097,7 +3097,6 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "atl-android-paths",
- "atl-bwrap",
  "atl-exec-fixture",
  "atl-fonts-table",
  "atl-layout",

@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: MIT
 //! The AOSP tree a repo checkout builds from: always `src/aosp`. A task with AOSP task copies builds inside a mount namespace where each task copy is bind-mounted over its `src/aosp/<project>`
-//! ([`enter`]: xtask re-executes itself under `bwrap --dev-bind / /`), so every path, canonical or not, is the one a plain build sees.
+//! ([`enter`]: xtask re-executes itself in a [`Stage`], util-linux `unshare` + `mount`), so every path, canonical or not, is the one a plain build sees.
+//! [`Stage`] is the one namespace form of the build tools: this tree, delta.rs's overlay (same stage, mounted first), the bootstrap gate's hidden dirs, the harness's staged `/system` and small-pid runs.
 //! Why not a link farm (removed): javac checks `--patch-module` membership by canonical path (a farm's libcore resolved into `src-wt/` -> "package exists in another module: java.base"), and `#include "../.."` leaving an edited project resolved physically.
 //! Only AOSP task copies are bound: the other upstreams (llvm-project, qemu, boringssl …) are built by their own build systems from `Layout::locate`'s real directory, so no path is resolved through another tree.
 //! Plus one repo bind in every checkout: the repo's [`VENDOR_SRC`] at `src/aosp/`[`VENDOR_PROJECT`], AOSP's place for product code outside the platform tree, so our `Android.bp` modules are converted, signed and installed like the tree's. Its mount point is an empty dir xtask makes in the shared tree (no checkout holds `vendor/`, so the drift test never sees it); no build writes below it.
 //! Remaining risk: `ninja` run by hand outside the namespace reads the unpatched `src/aosp`; `cargo xtask native --shell` opens a shell inside it.
 
+use std::ffi::{OsStr, OsString};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use anyhow::{Context, Result, bail, ensure};
-use atl_bwrap as bwrap;
 use atl_layout::Layout;
 
 use crate::sources::{Checkout, Pin};
@@ -98,14 +99,142 @@ pub fn bound(project: &str) -> Option<PathBuf> {
         .find_map(|e| e.strip_prefix(&prefix).map(PathBuf::from))
 }
 
-/// bubblewrap options for the build namespace: the host's `/` as is (devices too), each task copy bound over its target. Not a sandbox: it isolates nothing, it only changes which tree a path shows; it shares the broker's flag spelling, not its profiles.
-pub fn namespace_args(overlays: &[Overlay]) -> bwrap::Args {
-    let mut a = bwrap::Args::new();
-    a.dev_bind("/", "/").die_with_parent();
-    for o in overlays {
-        a.bind(&o.copy, &o.target);
+/// One mount of a [`Stage`], made in order by uid 0 of the stage's user namespace.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Mount {
+    /// `src` recursively bound at `dst` (made when missing: a dir for a dir, else an empty file); `ro` = the top mount read-only.
+    Bind {
+        src: PathBuf,
+        dst: PathBuf,
+        ro: bool,
+    },
+    /// An empty tmpfs at the path.
+    Tmpfs(PathBuf),
+    /// overlayfs with these `-o` options at `dst` (delta.rs).
+    Overlay { options: String, dst: PathBuf },
+    /// A symlink `link` -> `target` (on a tmpfs the stage mounted).
+    Symlink { target: PathBuf, link: PathBuf },
+}
+
+/// A command's namespace, util-linux only: `unshare --user --map-root-user --mount` runs `sh`, which makes [`Mount`]s as uid 0 there, then `exec unshare --user --map-user=<uid> --map-group=<gid>`
+/// runs the command as the caller's ids again (no capabilities: as a plain run). Not a sandbox: the host's `/` stays as is (devices too); only the listed mounts change what a path shows.
+/// No `--` closes the stage's own argv: the command follows `sh`'s `$0`, so a harness inserting cargo options before the first `--` finds cargo's.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Stage {
+    pub mounts: Vec<Mount>,
+    /// An empty network namespace (loopback down): offline proof.
+    pub net: bool,
+    /// A pid namespace of its own (`--fork`, ended with the stage): LP32 bionic needs thread ids <= 65535.
+    pub pid: bool,
+    /// chroot into this dir after the mounts (a tmpfs the stage filled).
+    pub root: Option<PathBuf>,
+    /// Working directory, set after the mounts (a cwd inherited across them names the dir under a bind); None = the caller's.
+    pub wd: Option<PathBuf>,
+}
+
+/// `s` as one single-quoted sh word.
+fn quote(s: &OsStr) -> Result<String> {
+    let s = s
+        .to_str()
+        .with_context(|| format!("{s:?} is not UTF-8: cannot pass it to sh"))?;
+    Ok(format!("'{}'", s.replace('\'', r"'\''")))
+}
+
+impl Stage {
+    /// The build namespace: each overlay's copy bound over its target.
+    pub fn binding(overlays: &[Overlay]) -> Stage {
+        Stage {
+            mounts: overlays
+                .iter()
+                .map(|o| Mount::Bind {
+                    src: o.copy.clone(),
+                    dst: o.target.clone(),
+                    ro: false,
+                })
+                .collect(),
+            ..Stage::default()
+        }
     }
-    a
+
+    /// The stage's argv (program first) for caller ids `uid`/`gid`; the command's argv follows it.
+    pub fn argv_as(&self, uid: u32, gid: u32) -> Result<Vec<OsString>> {
+        let mut script = String::from("set -e\n");
+        for m in &self.mounts {
+            let line = match m {
+                Mount::Bind { src, dst, ro } => {
+                    let (s, d) = (quote(src.as_os_str())?, quote(dst.as_os_str())?);
+                    let mut l = format!(
+                        "if [ ! -e {d} ]; then if [ -d {s} ]; then mkdir -p {d}; else mkdir -p \"$(dirname {d})\"; : > {d}; fi; fi\nmount --rbind {s} {d}\n"
+                    );
+                    if *ro {
+                        l.push_str(&format!("mount -o remount,bind,ro {d}\n"));
+                    }
+                    l
+                }
+                Mount::Tmpfs(p) => {
+                    let p = quote(p.as_os_str())?;
+                    format!("mkdir -p {p}\nmount -t tmpfs tmpfs {p}\n")
+                }
+                Mount::Overlay { options, dst } => format!(
+                    "mount -t overlay overlay -o {} {}\n",
+                    quote(OsStr::new(options))?,
+                    quote(dst.as_os_str())?
+                ),
+                Mount::Symlink { target, link } => format!(
+                    "ln -s {} {}\n",
+                    quote(target.as_os_str())?,
+                    quote(link.as_os_str())?
+                ),
+            };
+            script.push_str(&line);
+        }
+        script.push_str(&format!(
+            "exec unshare --user --map-user={uid} --map-group={gid}"
+        ));
+        if self.pid {
+            script.push_str(" --pid --fork --kill-child");
+        }
+        if let Some(r) = &self.root {
+            script.push_str(&format!(" --root={}", quote(r.as_os_str())?));
+        }
+        if let Some(w) = &self.wd {
+            script.push_str(&format!(" --wd={}", quote(w.as_os_str())?));
+        }
+        script.push_str(" -- \"$@\"\n");
+        let mut argv: Vec<OsString> = [
+            "unshare",
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "--propagation",
+            "private",
+        ]
+        .map(OsString::from)
+        .to_vec();
+        if self.net {
+            argv.push("--net".into());
+        }
+        argv.extend(["sh", "-c"].map(OsString::from));
+        argv.push(script.into());
+        argv.push("sh".into());
+        Ok(argv)
+    }
+
+    /// [`Stage::argv_as`] with this process's ids.
+    pub fn argv(&self) -> Result<Vec<OsString>> {
+        self.argv_as(
+            rustix::process::getuid().as_raw(),
+            rustix::process::getgid().as_raw(),
+        )
+    }
+
+    /// The stage as a command; the caller adds the program and its arguments.
+    pub fn command(&self) -> Result<Command> {
+        let argv = self.argv()?;
+        let mut cmd = Command::new(&argv[0]);
+        cmd.args(&argv[1..]);
+        Ok(cmd)
+    }
 }
 
 /// Every overlay is in effect: its target is the task copy's directory (same device + inode). Fails outside the namespace, or with the wrong copy bound.
@@ -147,6 +276,11 @@ pub fn overlays_of(root: &Path) -> Result<Vec<Overlay>> {
 
 /// Every bind of the build namespace ([`enter`], [`verify`]): the task copies, the repo bind, then the checkout's build dir at the canonical build path (`out::build_bind`, which makes the dir on first use). A pinned project at or below the repo bind's path is refused: the bind would hide it.
 pub fn binds_of(root: &Path) -> Result<Vec<Overlay>> {
+    binds_with(root, crate::out::build_bind(root)?)
+}
+
+/// [`binds_of`] with the build dir's bind `build` as given: the outer process names a ram dir by path only (its contents exist only inside delta's mount).
+fn binds_with(root: &Path, build: Overlay) -> Result<Vec<Overlay>> {
     let layout = Layout::of(root)?;
     let checkouts = crate::sources::load(root)?.checkouts(None);
     let mut out = overlays(&layout, &checkouts)?;
@@ -157,7 +291,7 @@ pub fn binds_of(root: &Path) -> Result<Vec<Overlay>> {
         bail!("{q} is a pinned project below the repo bind {VENDOR_PROJECT}");
     }
     out.push(vendor_overlay(&layout, root));
-    out.push(crate::out::build_bind(root)?);
+    out.push(build);
     Ok(out)
 }
 
@@ -175,28 +309,66 @@ pub fn build_file(root: &Path, rel: &str) -> Result<PathBuf> {
         .unwrap_or_else(|| shared_tree(&layout).join(rel)))
 }
 
-/// Run the rest of this xtask invocation where the AOSP task copies are bound over `src/aosp`: Some(exit code) = re-executed inside the namespace, the caller returns it; None = continue here
-/// (no task copies, or already inside, the overlays verified). `shell` = the namespace's command is `$SHELL` instead (for `ninja` by hand), `env` goes into the namespace command's environment either way (`native::shell_env`, `out::pending_target`).
-pub fn enter(
-    overlays: &[Overlay],
-    shell: bool,
-    env: &[(&'static str, std::ffi::OsString)],
-) -> Result<Option<ExitCode>> {
-    let want = describe(overlays);
-    match std::env::var(ENV) {
-        Ok(had) => {
-            ensure!(
-                had == want,
-                "entered the task-copy namespace with [{had}], the checkout now has [{want}]"
-            );
-            verify(overlays)?;
-            if !shell {
-                return Ok(None);
-            }
-        }
-        Err(_) if overlays.is_empty() && !shell => return Ok(None),
-        Err(_) => {}
+/// xtask re-executed in a [`Stage`] for the checkout at `root`: `first` (delta's overlay at the build dir's real path) mounted before anything else; with `tree` Some, then every bind of [`binds_of`], [`ENV`]
+/// naming them and `tree`'s variables in the re-executed xtask's environment. `tree` None = `first` only (delta's own namespace for a command outside the tree's).
+pub fn stage_command(
+    root: &Path,
+    first: Option<Mount>,
+    tree: Option<&[(&'static str, OsString)]>,
+) -> Result<Command> {
+    let mut stage = Stage {
+        wd: Some(std::env::current_dir()?),
+        ..Stage::default()
+    };
+    stage.mounts.extend(first);
+    let mut vars: Vec<(&'static str, OsString)> = Vec::new();
+    if let Some(env) = tree {
+        let binds = binds_with(root, crate::out::build_path(root)?)?;
+        mount_points(&binds)?;
+        stage.mounts.extend(Stage::binding(&binds).mounts);
+        let want = describe(&binds);
+        println!("tree: bound: {want}");
+        vars.push((ENV, want.into()));
+        vars.extend(env.iter().cloned());
     }
+    let mut cmd = stage.command()?;
+    cmd.arg(std::env::current_exe().context("finding xtask's executable")?)
+        .args(std::env::args_os().skip(1))
+        .envs(vars);
+    Ok(cmd)
+}
+
+/// `status`'s exit code, as the command's own (killed -> failure).
+pub fn exit_code(status: std::process::ExitStatus) -> ExitCode {
+    match status.code() {
+        Some(c) => ExitCode::from(u8::try_from(c).unwrap_or(1)),
+        None => ExitCode::FAILURE,
+    }
+}
+
+/// Run the rest of this xtask invocation in the build namespace (task copies, repo bind, build dir; [`binds_of`]): Some(exit code) = re-executed there (pool tier: delta.rs entered none), the caller returns it;
+/// None = already inside, every bind verified. `env` goes into the re-executed xtask's environment (`out::pending_target`).
+pub fn enter(root: &Path, env: &[(&'static str, OsString)]) -> Result<Option<ExitCode>> {
+    if let Ok(had) = std::env::var(ENV) {
+        let binds = binds_of(root)?;
+        let want = describe(&binds);
+        ensure!(
+            had == want,
+            "entered the task-copy namespace with [{had}], the checkout now has [{want}]"
+        );
+        verify(&binds)?;
+        return Ok(None);
+    }
+    // a pool dir is made before it is bound (a ram dir is delta's, made before its stage)
+    crate::out::ensure(root)?;
+    let status = stage_command(root, None, Some(env))?
+        .status()
+        .context("running unshare (build namespace)")?;
+    Ok(Some(exit_code(status)))
+}
+
+/// Makes the mount points xtask owns and checks the others exist.
+fn mount_points(overlays: &[Overlay]) -> Result<()> {
     for o in overlays {
         // the repo bind's mount point is xtask's to make: an empty dir in the shared tree; a task copy's is its src/ checkout
         if o.project == VENDOR_PROJECT {
@@ -216,23 +388,7 @@ pub fn enter(
             o.target.display()
         );
     }
-    let mut cmd = Command::new(bwrap::PROGRAM);
-    cmd.args(namespace_args(overlays).end())
-        .env(ENV, &want)
-        .envs(env.iter().cloned());
-    if shell {
-        cmd.arg(std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into()));
-    } else {
-        cmd.arg(std::env::current_exe().context("finding xtask's executable")?)
-            .args(std::env::args_os().skip(1))
-            .current_dir(std::env::current_dir()?);
-    }
-    println!("tree: bound: {want}");
-    let status = cmd.status().context("running bwrap")?;
-    Ok(Some(match status.code() {
-        Some(c) => ExitCode::from(u8::try_from(c).unwrap_or(1)),
-        None => ExitCode::FAILURE,
-    }))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -275,26 +431,106 @@ mod tests {
         ws
     }
 
-    /// Golden argv, written from the namespace's spec: the host's / as is with devices (`--dev-bind / /`: builds open /dev/null, sccache its socket), gone with xtask (`--die-with-parent`);
-    /// per overlay one bind of the task copy over its target, nothing for git (the git dir lives in the store, outside the bound tree).
+    /// Golden argv, written from the stage's spec: outer `unshare` root-mapped with its own mount namespace, `sh` mounting in order, then the caller's ids again (uid 1000 / gid 100 here), cwd after the mounts;
+    /// per overlay one recursive bind of the task copy over its target, nothing for git (the git dir lives in the store, outside the bound tree); the command follows `$0` with no `--` of the stage's own.
     #[test]
-    fn namespace_argv() {
-        assert_eq!(
-            namespace_args(&[]).end(),
-            ["--dev-bind", "/", "/", "--die-with-parent", "--"]
-        );
+    fn stage_argv() {
         let o = Overlay {
             project: "a/b".into(),
-            copy: "/c".into(),
+            copy: "/c it's".into(),
             target: "/t".into(),
         };
-        let want = "--dev-bind / / --die-with-parent --bind /c /t --";
-        let got: Vec<String> = namespace_args(&[o])
-            .end()
-            .iter()
-            .map(|w| w.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(got.join(" "), want);
+        let mut s = Stage::binding(&[o]);
+        s.wd = Some("/w".into());
+        let argv = s.argv_as(1000, 100).unwrap();
+        let words: Vec<&str> = argv.iter().map(|w| w.to_str().unwrap()).collect();
+        assert_eq!(
+            words[..8],
+            [
+                "unshare",
+                "--user",
+                "--map-root-user",
+                "--mount",
+                "--propagation",
+                "private",
+                "sh",
+                "-c"
+            ]
+        );
+        assert_eq!(words[9], "sh");
+        assert_eq!(words.len(), 10);
+        assert!(!words.contains(&"--"), "{words:?}");
+        let want = "set -e\n\
+            if [ ! -e '/t' ]; then if [ -d '/c it'\\''s' ]; then mkdir -p '/t'; else mkdir -p \"$(dirname '/t')\"; : > '/t'; fi; fi\n\
+            mount --rbind '/c it'\\''s' '/t'\n\
+            exec unshare --user --map-user=1000 --map-group=100 --wd='/w' -- \"$@\"\n";
+        assert_eq!(words[8], want);
+        // the other stage forms: offline, own pids, a filled root
+        let s = Stage {
+            mounts: vec![
+                Mount::Tmpfs("/r".into()),
+                Mount::Symlink {
+                    target: "usr/lib".into(),
+                    link: "/r/lib".into(),
+                },
+                Mount::Bind {
+                    src: "/s".into(),
+                    dst: "/r/system".into(),
+                    ro: true,
+                },
+                Mount::Overlay {
+                    options: "lowerdir=/l".into(),
+                    dst: "/d".into(),
+                },
+            ],
+            net: true,
+            pid: true,
+            root: Some("/r".into()),
+            wd: None,
+        };
+        let argv = s.argv_as(1, 2).unwrap();
+        assert_eq!(argv[6], "--net");
+        let script = argv[9].to_str().unwrap();
+        for line in [
+            "mkdir -p '/r'\nmount -t tmpfs tmpfs '/r'\n",
+            "ln -s 'usr/lib' '/r/lib'\n",
+            "mount --rbind '/s' '/r/system'\nmount -o remount,bind,ro '/r/system'\n",
+            "mount -t overlay overlay -o 'lowerdir=/l' '/d'\n",
+            "exec unshare --user --map-user=1 --map-group=2 --pid --fork --kill-child --root='/r' -- \"$@\"\n",
+        ] {
+            assert!(script.contains(line), "{line:?} not in {script:?}");
+        }
+    }
+
+    /// The stage really binds: a dir bound over another shows the source's file at the target, as the caller's own uid (Linux with util-linux and unprivileged user namespaces; the gates run here).
+    #[test]
+    fn stage_binds_as_the_caller() {
+        let ws = std::env::temp_dir().join(format!("xtask-stage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(ws.join("dst")).unwrap();
+        std::fs::write(ws.join("src/mark"), "copy").unwrap();
+        let s = Stage::binding(&[Overlay {
+            project: "p".into(),
+            copy: ws.join("src"),
+            target: ws.join("dst"),
+        }]);
+        let o = s
+            .command()
+            .unwrap()
+            .args(["sh", "-c", "cat \"$1\"/mark; id -u", "sh"])
+            .arg(ws.join("dst"))
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&o.stdout);
+        assert!(
+            o.status.success(),
+            "{text} {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        let uid = rustix::process::getuid().as_raw();
+        assert_eq!(text, format!("copy{uid}\n"));
+        std::fs::remove_dir_all(&ws).unwrap();
     }
 
     /// The repo bind: the checkout's java/ at src/aosp/vendor/atl (AOSP's vendor/<name> place), whatever the task.

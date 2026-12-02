@@ -25,9 +25,9 @@ use crate::atld_run;
 use crate::ndk::NdkTarget;
 use crate::qemu::{self, GUEST_API};
 use crate::qemu_spike;
+use crate::tree::{Mount, Stage};
 use crate::unit_use::{self, Echo, Units};
 use crate::verdict::{Failure, Verdict};
-use atl_bwrap as bwrap;
 
 const TESTDATA: &str = "xtask-harness/testdata/qemu-linker";
 const PACKAGE: &str = "atl-native-bridge";
@@ -973,51 +973,69 @@ fn staged(
     harness_in(root, dir, &STAGED, &env, dir, brk, name, &wrap)
 }
 
-/// bwrap and its arguments (no closing `--`) for a command that must see `<stage>/system` as `/system` and the host's other top-level entries as they are.
+/// A tree::Stage argv (program first, no `--` of its own) for a command that must see `<stage>/system` as `/system` and the host's other top-level entries as they are.
 pub(crate) fn system_wrap(stage: &Path) -> Result<Vec<OsString>> {
     system_wrap_with(stage, false)
 }
 
 /// [`system_wrap`], with `unshare_pid` when set: the command gets a PID namespace of its own (LP32 bionic needs thread ids below 65535, as `qemu_gate::small_pids_argv` gives the other harnesses).
+/// No `--`: unit_use inserts cargo's --message-format before the first `--` it finds, which must be cargo's.
 pub(crate) fn system_wrap_with(stage: &Path, unshare_pid: bool) -> Result<Vec<OsString>> {
-    let system = atl_android_paths::SYSTEM;
-    // the stage's top-level dirs replace the host's entries of those names: `system` as `/system`, the others (`vendor`, LN6-2) likewise
+    Stage::argv(&system_stage(stage, unshare_pid)?)
+}
+
+/// The stage of [`system_wrap_with`]: a tmpfs root `<stage>.root` (so /system can be made on it) holding every host top-level entry as it is
+/// (bound recursively, devices included: cargo, sccache; a symlink as a symlink) except those the stage replaces, then the stage's top-level dirs read-only at their names (`system` as `/system`, `vendor`, LN6-2), chrooted there.
+fn system_stage(stage: &Path, unshare_pid: bool) -> Result<Stage> {
+    let host = Path::new("/");
     let mut tops = Vec::new();
     for entry in std::fs::read_dir(stage).with_context(|| format!("listing {}", stage.display()))? {
         tops.push(entry?.file_name());
     }
-    // bwrap's root is a tmpfs, so /system can be made on it; every host top-level entry is bound as it is (devices included: cargo, sccache), except those the stage replaces
-    let mut a = bwrap::Args::new();
-    for entry in std::fs::read_dir("/").context("listing /")? {
-        let path = entry?.path();
-        if path == Path::new(system) || tops.iter().any(|t| path.file_name() == Some(t.as_os_str()))
-        {
+    tops.sort();
+    ensure!(
+        tops.iter()
+            .any(|t| t == OsStr::new(atl_android_paths::SYSTEM.trim_start_matches('/'))),
+        "{} has no system/",
+        stage.display()
+    );
+    let root = stage.with_extension("root");
+    std::fs::create_dir_all(&root).with_context(|| format!("making {}", root.display()))?;
+    let mut mounts = vec![Mount::Tmpfs(root.clone())];
+    let mut hosts: Vec<PathBuf> = std::fs::read_dir(host)
+        .with_context(|| format!("listing {}", host.display()))?
+        .map(|e| e.map(|e| e.path()))
+        .collect::<std::io::Result<_>>()?;
+    hosts.sort();
+    for path in hosts {
+        let name = path.file_name().context("a top-level entry has no name")?;
+        if tops.iter().any(|t| t == name) {
             continue;
         }
-        match std::fs::read_link(&path) {
-            Ok(target) => a.symlink(target, &path),
-            Err(_) => a.dev_bind(&path, &path),
-        };
+        let at = root.join(name);
+        mounts.push(match std::fs::read_link(&path) {
+            Ok(target) => Mount::Symlink { target, link: at },
+            Err(_) => Mount::Bind {
+                src: path.clone(),
+                dst: at,
+                ro: false,
+            },
+        });
     }
-    if unshare_pid {
-        a.unshare_pid();
+    for top in &tops {
+        mounts.push(Mount::Bind {
+            src: stage.join(top),
+            dst: root.join(top),
+            ro: true,
+        });
     }
-    a.ro_bind(stage.join(system.trim_start_matches('/')), system)
-        .die_with_parent();
-    for top in tops
-        .iter()
-        .filter(|t| t.as_os_str() != OsStr::new("system"))
-    {
-        a.ro_bind(stage.join(top), Path::new("/").join(top));
-    }
-    let mut wrap: Vec<OsString> = vec![bwrap::PROGRAM.into()];
-    wrap.extend(a.end());
-    // drop bwrap's closing `--`: unit_use inserts cargo's --message-format before the first `--` it finds, which must be cargo's; the command (cargo) is never taken for an option
-    ensure!(
-        wrap.pop().as_deref() == Some(OsStr::new("--")),
-        "bwrap::Args::end did not close with --"
-    );
-    Ok(wrap)
+    Ok(Stage {
+        mounts,
+        pid: unshare_pid,
+        wd: Some(std::env::current_dir()?),
+        root: Some(root),
+        ..Stage::default()
+    })
 }
 
 /// atl-diag api prefix of a host pointer refused to a 32-bit guest (native-bridge dispatch.rs `REFUSED_*`): `report_refused` counts each report once in `ILP32_REFUSED` too, so (r) and this line's sum read the same quantity.
@@ -1083,10 +1101,10 @@ pub(crate) fn harness(
     name: &str,
 ) -> Result<()> {
     let mut wrap = crate::qemu_gate::small_pids_argv();
-    // drop bwrap's closing `--` (as `system_wrap`): unit_use inserts cargo's --message-format before the first `--`
+    // drop the closing `--`: unit_use inserts cargo's --message-format before the first `--`
     ensure!(
         wrap.pop().as_deref() == Some(OsStr::new("--")),
-        "bwrap::Args::end did not close with --"
+        "small_pids_argv did not close with --"
     );
     harness_in(root, dir, h, env, dllibs, brk, name, &wrap)
 }

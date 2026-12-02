@@ -22,11 +22,20 @@ fn hello_expected(target: &str) -> String {
     format!("hello from static {target}: sum=5050\n")
 }
 
-/// bwrap argv (program first, closing `--` last) giving the guest a PID namespace of its own: LP32 bionic aborts at startup when its thread id is above 65535 ("32-bit pthread_mutex_t only supports pids <= 65535", measured with pids 133253 and 1042196), and a desktop's pid_max is far higher; an app process gets the same from its sandbox (atl-broker runs bwrap --unshare-pid). Used for every target: one path, harmless for LP64.
+/// util-linux argv (program first, closing `--` last) giving the guest a PID namespace of its own, ended with the stage: LP32 bionic aborts at startup when its thread id is above 65535 ("32-bit pthread_mutex_t only supports pids <= 65535", measured with pids 133253 and 1042196), and a desktop's pid_max is far higher; an app process gets the same from its sandbox. Used for every target: one path, harmless for LP64.
+/// No mounts, so no tree::Stage: the caller's uid mapped onto itself is enough for a pid namespace.
 pub(crate) fn small_pids_argv() -> Vec<std::ffi::OsString> {
-    let mut a = atl_bwrap::Args::new();
-    a.dev_bind("/", "/").unshare_pid().die_with_parent();
-    std::iter::once("bwrap".into()).chain(a.end()).collect()
+    [
+        "unshare",
+        "--user",
+        "--map-current-user",
+        "--pid",
+        "--fork",
+        "--kill-child",
+        "--",
+    ]
+    .map(Into::into)
+    .to_vec()
 }
 
 /// Per `qemu_target`: QEMU's tests/tcg programs run here (each by its `run-<name>` rule; each passes on the pin with the NDK guest compiler), and those that fail on the pin, reported as skipped rather than run (each goes back into the run list when its condition clears).

@@ -10,7 +10,6 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 atl-android-paths = { path = "../crates/atl-android-paths" }
-atl-bwrap = { path = "../crates/atl-bwrap" }
 atl-fonts-table = { path = "../crates/atl-fonts-table" }
 atl-layout = { path = "../crates/atl-layout" }
 atl-services-types = { path = "../crates/atl-services-types" }

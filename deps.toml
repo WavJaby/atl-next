@@ -718,7 +718,7 @@ binary = "unshare"
 min = "2.41.5"
 min_reason = "observed 2026-11-07; older is untested"
 scope = ["runtime", "test"]
-used_by = ["xtask:run-apk"]
+used_by = ["xtask:run-apk", "xtask:check", "xtask:native", "xtask:cross", "xtask:qemu", "xtask:isa-gate", "xtask:keepset", "xtask:deps", "xtask:test", "xtask:remote"]
 
 # Soong's .asm rule is yasm (cc/builder.go, a prebuilt there); its -f/-m flags are yasm syntax. libjpeg-turbo's x86 SIMD sources.
 [yasm]

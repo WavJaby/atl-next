@@ -62,7 +62,7 @@ enum Command {
     /// this checkout's build dir (`xtask out`); failures are summarised per module (`ninja -k 0`) against the goals: which failed modules each goal reaches, those with no failed dependency first (most modules waiting on them first), each with its cause (compiler `error:` lines, a link's undefined symbols).
     /// Gates over what was built, each failing the run: the provided gate (provided libraries win symbol lookup) and the licence gate (every source and header linked into a device artifact has a licence licenses.toml allows in the runtime).
     /// Preflight: every AOSP checkout and every upstream built for providers.toml must be its pin + patches/ (the drift test), since the build compiles checkouts as they are and never writes patches/.
-    /// Task copies (`xtask patch --edit`) replace their src/ checkout. With AOSP ones, `native` and `check` re-execute inside a mount namespace (`bwrap --dev-bind / /`) where each is bind-mounted over src/aosp/<project>, so the tree path is always src/aosp; the build dir's `built-from` record names each bound copy and its state.
+    /// Task copies (`xtask patch --edit`) replace their src/ checkout. With AOSP ones, `native` and `check` re-execute inside a mount namespace (util-linux `unshare`, tree.rs `Stage`) where each is bind-mounted over src/aosp/<project>, so the tree path is always src/aosp; the build dir's `built-from` record names each bound copy and its state.
     /// Risk: `ninja` run by hand outside the namespace reads the unpatched src/aosp; `native --shell <goal> --host <h>` opens $SHELL inside it.
     Native(native::Args),
     /// The key set product APKs are signed with (keys.rs): per Soong certificate role (`platform`, `testkey`) `<role>.x509.pem` + `<role>.pk8`.
@@ -133,6 +133,77 @@ struct Passthrough {
     args: Vec<std::ffi::OsString>,
 }
 
+/// Where a command runs, from what it reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Namespace {
+    /// The build namespace (tree.rs; a ram dir's overlay mounted first, delta.rs): it reads or writes the build dir at `out/build` or the AOSP tree as the build sees it. `shell` = `native --shell`'s $SHELL inside.
+    Build { shell: bool },
+    /// The host's view: it reads neither, or it changes what the namespace binds (a bind would redirect its writes), or it orchestrates checkouts that enter their own.
+    Outside,
+    /// cargo's test runner: a test binary's cwd and environment, nothing of this command line.
+    Runner,
+}
+
+/// The per-command table: where each subcommand runs and why (what it reads). Exhaustive: a new subcommand does not compile without its row; the harness's commands (`test`, `run-apk`, `remote`) are one row each, every gate reading its build dir.
+fn namespace(command: &Command) -> (Namespace, &'static str) {
+    use Namespace::*;
+    const B: Namespace = Build { shell: false };
+    match command {
+        Command::Check(_) => (B, "builds into and gates the build dir"),
+        Command::Native(a) => (
+            Build { shell: a.shell },
+            "builds the bound AOSP tree into the build dir",
+        ),
+        Command::Cross(_) => (
+            B,
+            "cargo into the build dir's target, libc++ from the build dir (out::libcxx_dir)",
+        ),
+        Command::Qemu(_) => (B, "builds into the build dir (native::host_out)"),
+        Command::IsaGate(_) => (B, "reads the build dir's ELF outputs (out::out_dir)"),
+        Command::Keepset(_) => (B, "reads the build dirs' build.ninja and deps logs"),
+        Command::Deps(_) => (B, "reads src/aosp as the build sees it (deps.rs tree rows)"),
+        Command::LicenceGate(_) => (
+            B,
+            "a ninja edge of the build: runs inside, judges the build dir's link outputs",
+        ),
+        Command::Test(_) | Command::RunApk(_) | Command::Remote(_) => (
+            B,
+            "harness gates read their build dir (build_state::gate_out)",
+        ),
+        Command::Keys(_) => (Outside, "the workspace's key dir only"),
+        Command::GateNeed => (
+            Outside,
+            "the pool's resource ledger and the checkout's tables only",
+        ),
+        Command::Licence(_) => (
+            Outside,
+            "upstream checkouts at their real dirs (Layout::locate)",
+        ),
+        Command::UpgradeDiff(_) => (
+            Outside,
+            "git objects of src/aosp checkouts at named revisions",
+        ),
+        Command::Aosp(_) => (Outside, "the manifest index cache and the git store"),
+        Command::Fetch(_) => (
+            Outside,
+            "writes src/: a bind would redirect the write into a task copy",
+        ),
+        Command::Patch(_) => (
+            Outside,
+            "writes src/ and src-wt/: a bind would redirect the write",
+        ),
+        Command::Out { .. } => (
+            Outside,
+            "copies and deletes build dirs; a ram dir's prune enters delta's namespace itself",
+        ),
+        Command::Land(_) => (
+            Outside,
+            "orchestrates other checkouts; its children enter their own",
+        ),
+        Command::RecordTest(_) => (Runner, "runs before any namespace decision"),
+    }
+}
+
 /// Parses the command line and runs the subcommand; the binary's whole `main`.
 pub fn main() -> Result<ExitCode> {
     let cli = Cli::parse();
@@ -152,14 +223,7 @@ pub fn main() -> Result<ExitCode> {
         println!("{line}");
     }
     let name = verdict_name(&cli.command);
-    // every command that builds or runs from the out dir sees the task copies, the repo bind and its build dir at the canonical build path (tree.rs, out::CANONICAL).
-    // Outside stay the ones that change what the namespace binds or that orchestrate other checkouts: fetch and patch write src/ (a bind would redirect the write into a task copy), out copies and deletes build dirs, land's children enter their own.
-    let shell = match &cli.command {
-        Command::Native(a) => Some(a.shell),
-        Command::Fetch(_) | Command::Patch(_) | Command::Out { .. } | Command::Land(_) => None,
-        _ => Some(false),
-    };
-    if let Some(shell) = shell {
+    if let Namespace::Build { shell } = namespace(&cli.command).0 {
         // before the bind: the refresh replaces the dir the namespace would bind; inside the namespace (the re-exec) the dir is bound and stays
         if matches!(cli.command, Command::Native(_))
             && tree::bound(crate::out::CANONICAL).is_none()
@@ -181,34 +245,39 @@ pub fn main() -> Result<ExitCode> {
             Command::Cross(_) => (crate::delta::Class::Cross, None),
             _ => (crate::delta::Class::Small, None),
         };
-        if let Some(code) = crate::delta::enter(&root, Some(class), cross_host)? {
+        // until settle_target links `target/` (at the end), cargo builds go to the build dir's target, never the checkout's real one
+        let mut env = Vec::new();
+        if outer && let Some(target) = crate::out::pending_target(&root)? {
+            env.push(("CARGO_TARGET_DIR", target.into_os_string()));
+        }
+        // ram tier: one stage mounts the overlay, then the binds (delta.rs); pool tier: the binds only (tree::enter). The outer process settles `target/`: the re-exec inside skips it (tree::ENV); without this a checkout that only builds never gets its link
+        let entered = match crate::delta::enter(&root, Some(class), cross_host, Some(&env))? {
+            Some(code) => Some(code),
+            None => tree::enter(&root, &env)?,
+        };
+        if let Some(code) = entered {
             if let Err(e) = crate::out::settle_target(&root) {
                 eprintln!("out: target: {e:#}");
             }
             return Ok(code);
         }
+        // inside, binds verified
         let overlays = tree::binds_of(&root)?;
-        // what the build scripts' resolution reads (atl-layout resolution_input), written into the dir about to be bound, before any build in it
+        // what the build scripts' resolution reads (atl-layout resolution_input), written into the bound dir before any build in it
         if let Some(build) = overlays.iter().find(|o| o.project == crate::out::CANONICAL) {
             atl_layout::Layout::of(&root)?.write_resolution_stamp(&build.copy)?;
         }
-        // `native --shell`: the shell gets the compiler-cache variables of its own source view, as each ninja run does
-        let mut env = match &cli.command {
-            Command::Native(a) if a.shell => {
-                native::shell_env(a, &root, &tree::describe(&tree::overlays_of(&root)?))?
-            }
-            _ => Vec::new(),
-        };
-        // until settle_target links `target/` (at the end), cargo builds go to the build dir's target, never the checkout's real one
-        if let Some(target) = crate::out::pending_target(&root)? {
-            env.push(("CARGO_TARGET_DIR", target.into_os_string()));
-        }
-        if let Some(code) = tree::enter(&overlays, shell, &env)? {
-            // the outer process settles: the re-exec inside skips it (tree::ENV); without this a checkout that only builds never gets its link
-            if let Err(e) = crate::out::settle_target(&root) {
-                eprintln!("out: target: {e:#}");
-            }
-            return Ok(code);
+        // `native --shell`: $SHELL inside, with the compiler-cache variables of its own source view, as each ninja run gets
+        if let Command::Native(a) = &cli.command
+            && shell
+        {
+            let env = native::shell_env(a, &root, &tree::describe(&tree::overlays_of(&root)?))?;
+            let status = std::process::Command::new(
+                std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into()),
+            )
+            .envs(env)
+            .status()?;
+            return Ok(tree::exit_code(status));
         }
     }
     // commands whose cargo builds write the checkout's target dir: their stale incremental sessions go when they end (out::after_build)
@@ -290,4 +359,79 @@ pub fn subcommands() -> BTreeSet<String> {
         .get_subcommands()
         .map(|c| c.get_name().to_owned())
         .collect()
+}
+
+/// The [`namespace`] row of the command line `argv` (program name first): the harness checks its own commands against the table.
+pub fn namespace_of<I, T>(argv: I) -> Result<Namespace>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    Ok(namespace(&Cli::try_parse_from(argv)?.command).0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every subcommand's row, written from what each reads (not from `namespace`): the build dir or the bound tree -> Build; neither, or writes a bind would redirect -> Outside.
+    /// A subcommand missing here fails: its row needs a decision.
+    #[test]
+    fn every_subcommand_has_its_namespace() {
+        let b = Namespace::Build { shell: false };
+        let o = Namespace::Outside;
+        let rows: &[(&[&str], Namespace)] = &[
+            (&["check"], b),
+            (&["deps", "--check"], b),
+            (&["cross", "--arch", "a", "--", "build"], b),
+            (&["isa-gate", "--arch", "a"], b),
+            (&["fetch"], o),
+            (&["aosp"], o),
+            (&["keepset"], b),
+            (&["native", "--host", "h", "g"], b),
+            (
+                &["native", "--host", "h", "--shell"],
+                Namespace::Build { shell: true },
+            ),
+            (&["keys"], o),
+            (&["gate-need"], o),
+            (&["qemu"], b),
+            (&["out", "show"], o),
+            (&["patch"], o),
+            (&["land", "b"], o),
+            (&["licence", "u"], o),
+            (
+                &[
+                    "licence-gate",
+                    "--out",
+                    "o",
+                    "--artifacts",
+                    "a",
+                    "--report",
+                    "r",
+                    "--depfile",
+                    "d",
+                ],
+                b,
+            ),
+            (&["upgrade-diff", "a", "b"], o),
+            (&["record-test", "d", "x"], Namespace::Runner),
+            (&["run-apk", "x"], b),
+            (&["remote", "x"], b),
+            (&["test", "x"], b),
+        ];
+        let mut seen = BTreeSet::new();
+        let mut wrong = Vec::new();
+        for (args, want) in rows {
+            let argv = std::iter::once("xtask").chain(args.iter().copied());
+            match namespace_of(argv) {
+                Ok(got) if got == *want => {}
+                Ok(got) => wrong.push(format!("{args:?}: {got:?}, want {want:?}")),
+                Err(e) => wrong.push(format!("{args:?}: {e}")),
+            }
+            seen.insert(args[0].to_owned());
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        assert_eq!(seen, subcommands());
+    }
 }

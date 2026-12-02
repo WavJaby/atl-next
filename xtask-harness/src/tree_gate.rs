@@ -11,11 +11,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use anyhow::{Context, Result, bail, ensure};
-use atl_bwrap as bwrap;
 use atl_layout::Layout;
 
 use crate::native::CompilerCache;
-use crate::tree::{self, Overlay};
+use crate::tree::{self, Overlay, Stage};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -85,20 +84,20 @@ fn checks(root: &Path, scratch: &Path, args: &Args) -> Result<()> {
     std::fs::create_dir_all(&farm_root)?;
     std::os::unix::fs::symlink(&copy, farm_root.join("lib"))?;
     let javac_in = |cwd: &Path, ns: Option<&Path>| -> Result<(bool, String)> {
-        let mut a = match ns {
-            Some(bound) => tree::namespace_args(&[overlay(bound, &target)]),
-            None => tree::namespace_args(&[]),
+        let mut s = match ns {
+            Some(bound) => Stage::binding(&[overlay(bound, &target)]),
+            None => Stage::binding(&[]),
         };
-        a.chdir(cwd);
-        let o = Command::new(bwrap::PROGRAM)
-            .args(a.end())
+        s.wd = Some(cwd.to_owned());
+        let o = s
+            .command()?
             .arg(&javac)
             .arg("--patch-module=java.base=.")
             .arg("-d")
             .arg(scratch.join(format!("classes-{}", ns.is_some())))
             .arg("lib/java/lang/Probe.java")
             .output()
-            .context("running javac under bwrap")?;
+            .context("running javac in the stage")?;
         Ok((
             o.status.success(),
             String::from_utf8_lossy(&o.stderr).into_owned(),
@@ -120,12 +119,13 @@ fn checks(root: &Path, scratch: &Path, args: &Args) -> Result<()> {
 
     let exe = std::env::current_exe()?;
     let verify_in = |bound: Option<&Path>| -> Result<bool> {
-        let a = match bound {
-            Some(b) => tree::namespace_args(&[overlay(b, &target)]),
-            None => tree::namespace_args(&[]),
+        let mut s = match bound {
+            Some(b) => Stage::binding(&[overlay(b, &target)]),
+            None => Stage::binding(&[]),
         };
-        let o = Command::new(bwrap::PROGRAM)
-            .args(a.end())
+        s.wd = Some(root.to_owned());
+        let o = s
+            .command()?
             .arg(&exe)
             .args(["test", "task-bind", "--verify-only"])
             .args([&copy, &target])
@@ -201,8 +201,8 @@ fn checks(root: &Path, scratch: &Path, args: &Args) -> Result<()> {
     let git_in = |o: &Overlay| -> Result<bool> {
         let mut ok = true;
         for dir in [&o.target, &o.copy] {
-            ok &= Command::new(bwrap::PROGRAM)
-                .args(tree::namespace_args(std::slice::from_ref(o)).end())
+            ok &= Stage::binding(std::slice::from_ref(o))
+                .command()?
                 .args(["git", "-C"])
                 .arg(dir)
                 .args(["status", "--porcelain"])
@@ -280,8 +280,7 @@ fn compiler_cache(scratch: &Path, target: &Path, copy: &Path) -> Result<()> {
         // the plain build's server, started outside the namespace
         plain.start()?;
         let compile = |cache: &CompilerCache, ns: bool, obj: &str| -> Result<String> {
-            let mut cmd = Command::new(bwrap::PROGRAM);
-            cmd.args(tree::namespace_args(if ns { &task_ov } else { &[] }).end());
+            let mut cmd = Stage::binding(if ns { &task_ov } else { &[] }).command()?;
             let out = scratch.join(obj);
             let o = cmd
                 .args(["sccache", "cc", "-c"])
@@ -290,7 +289,7 @@ fn compiler_cache(scratch: &Path, target: &Path, copy: &Path) -> Result<()> {
                 .arg(&out)
                 .envs(cache.env())
                 .output()
-                .context("running sccache cc under bwrap")?;
+                .context("running sccache cc in the stage")?;
             ensure!(
                 o.status.success(),
                 "sccache cc: {}",

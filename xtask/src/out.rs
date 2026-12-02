@@ -580,11 +580,16 @@ pub const CANONICAL: &str = atl_layout::BUILD;
 
 /// The build namespace's bind of the checkout's build dir (made if missing) over [`CANONICAL`].
 pub fn build_bind(root: &Path) -> Result<crate::tree::Overlay> {
+    ensure(root)?;
+    build_path(root)
+}
+
+/// [`build_bind`] by path only, the dir not touched: the outer process of a ram dir names it (its contents exist only inside delta's mount).
+pub fn build_path(root: &Path) -> Result<crate::tree::Overlay> {
     let ws = Layout::of(root)?.workspace().to_owned();
-    let (_, dir) = ensure(root)?;
     Ok(crate::tree::Overlay {
         project: CANONICAL.into(),
-        copy: dir,
+        copy: dir_of(&ws, &checkout_id(root)?),
         target: ws.join(CANONICAL),
     })
 }
@@ -863,8 +868,8 @@ pub fn describe_step(step: &Step) -> String {
 /// The build dir's target while `<checkout>/target` is not yet the link [`settle_target`] makes (a new worktree's first command: `cargo xtask` compiled xtask into a real `target/`); None once linked.
 /// The caller hands it to the command's cargo runs as `CARGO_TARGET_DIR`: without it the first command's whole build lands in the real dir on the checkout's disk and is discarded at settle.
 pub fn pending_target(root: &Path) -> Result<Option<PathBuf>> {
-    let (_, dir) = ensure(root)?;
-    let want = target_of(&dir);
+    // by path: the outer process of a ram dir computes it, where the dir is its empty mount point
+    let want = target_of(&build_path(root)?.copy);
     Ok(if link_steps(&root.join(TARGET), &want)?.is_empty() {
         None
     } else {
@@ -1505,7 +1510,7 @@ fn part(root: &Path, ws: &Path, arch: &str, execute: bool) -> Result<ExitCode> {
 fn part_prune(root: &Path, ws: &Path, arch: &str, execute: bool) -> Result<ExitCode> {
     let id = checkout_id(root)?;
     // deletes only: no admission (delta::enter None)
-    if let Some(code) = crate::delta::enter(root, None, None)? {
+    if let Some(code) = crate::delta::enter(root, None, None, None)? {
         return Ok(code);
     }
     let inside = crate::delta::stage().is_some();

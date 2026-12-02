@@ -750,3 +750,28 @@ fn verdict_name(command: &Command) -> Option<&'static str> {
         | Command::TestBinary(_) => return None,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    /// Every `cargo xtask test|run-apk|remote` command runs in the build namespace (xtask cli.rs `namespace`): each reads its gate's build dir, which a ram dir shows only there. Walks every subcommand, so a new gate is covered by construction.
+    #[test]
+    fn every_harness_command_runs_in_the_build_namespace() {
+        let build = xtask::cli::Namespace::Build { shell: false };
+        let cli = Cli::command();
+        let mut n = 0;
+        for top in ["test", "remote"] {
+            let sub = cli.find_subcommand(top).expect(top);
+            for c in sub.get_subcommands() {
+                let got = xtask::cli::namespace_of(["xtask", top, c.get_name()]).unwrap();
+                assert_eq!(got, build, "{top} {}", c.get_name());
+                n += 1;
+            }
+        }
+        assert!(n > 10, "only {n} harness subcommands found");
+        let got = xtask::cli::namespace_of(["xtask", "run-apk", "row"]).unwrap();
+        assert_eq!(got, build);
+    }
+}

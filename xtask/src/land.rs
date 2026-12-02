@@ -191,7 +191,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     }
     if args.build_dir {
         // the build record lies in the build dir: a ram dir shows it only inside its namespace; a read grows nothing, so it is not admitted
-        if let Some(code) = crate::delta::enter(root, None, None)? {
+        if let Some(code) = crate::delta::enter(root, None, None, None)? {
             return Ok(code);
         }
         match crate::build_state::build_dir_staleness(root, None)? {
@@ -1023,7 +1023,7 @@ fn prune_units_child(land: &Path) -> Result<()> {
 /// ws/land's unit prune (`out_prune::prune_land`), in its namespace when ws/land is a ram dir. It deletes only, so it enters with no admission (`delta::enter` None). Some(code) = ran there.
 fn prune_units(root: &Path, plan_only: bool) -> Result<Option<ExitCode>> {
     // ws/land on ram shows its trees only inside its namespace (outside: the empty mount point)
-    if let Some(code) = crate::delta::enter(root, None, None)? {
+    if let Some(code) = crate::delta::enter(root, None, None, None)? {
         return Ok(Some(code));
     }
     let ws = Layout::of(root)?.workspace().to_owned();

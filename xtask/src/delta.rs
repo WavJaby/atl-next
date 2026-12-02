@@ -4,7 +4,7 @@
 //! Every checkout may use `ram`, main and land included: land publishes a ram dir without mounting it (lower reflinked + upper applied, delta_publish.rs) and lays its dir again after each publish or reset (out::relay_land). A dir made before keeps its tier. The decision is recorded once: a ram dir's mount point `out/pool/ws/<id>` holds only [`RECORD`]; a pool dir has none.
 //! Every outer build command prints `out: delta ram|pool (<reason>)` and counts `pool/delta-<outcome>.count`.
 //!
-//! Mount (unprivileged; plan ram-delta D4): the outer command re-executes as `unshare --user --map-root-user --mount` (stage `mount`: uid 0 in that userns mounts the overlay at the real dir path), which runs `unshare --user --map-user=<uid>` (stage `in`: the caller's uid, no capabilities, as bwrap demands) and continues into the build namespace (tree.rs), whose bind of the dir over `out/build` then shows the overlay.
+//! Mount (unprivileged; plan ram-delta D4): the outer command re-executes xtask in one tree::Stage whose first mount is the overlay at the real dir path (uid 0 of the stage's userns), then, for a build command, the build namespace's binds (tree.rs), whose bind of the dir over `out/build` shows the overlay; xtask runs as the caller's uid again (stage `in`).
 //! One mount per upper: two overlays on one upper are undefined (the kernel only warns with index=off), so the outer command holds an exclusive flock whose fd every process of the namespace inherits; a second command of the checkout waits (the line names the holders).
 //! A process still holding it when the command returns (a daemon a build spawned: sccache server, gradle, kotlin) may still use the overlay, so the outer command ends it ([`end_holders`]): the mount and everything using it end with the command.
 //! Only this process tree sees the dir: outside, `ws/<id>` is the empty mount point. Cargo's bootstrap of xtask (before xtask runs) stays on `pool/boot/<id>`, the checkout's `target` link; cargo runs inside get the dir's target as `CARGO_TARGET_DIR` (out::pending_target).
@@ -25,7 +25,7 @@ use crate::ws_config::DeltaConfig;
 
 /// In a ram dir's mount point (outside every namespace): `base=<commit>` and `store=<path>`.
 pub const RECORD: &str = ".delta";
-/// Set on the re-executed xtask: `mount:<uid>:<gid>` (stage mount) or `in` (inside, mounted). Like tree::ENV, internal plumbing between xtask's own processes.
+/// Set on the xtask re-executed inside the mounted namespace: `in`, or `in:<FRESH marker path>` for a fresh dir's first mount (inside, the overlay hides the record that names the store). Like tree::ENV, internal plumbing between xtask's own processes.
 pub const ENV: &str = "ATL_XTASK_DELTA";
 /// In `<store>/<id>/`: the dir was just made; the first mount forgets the base's units reading a path this checkout's builds do not see (out::forget_runs_reading), then removes it.
 const FRESH: &str = "fresh";
@@ -40,25 +40,16 @@ const TMPFS_MAGIC: i64 = 0x0102_1994;
 /// zram's ratio is measured once the device holds this much original data; below it the configured default stands (a few MiB of metadata compress far better than a build).
 const RATIO_MIN_ORIG: u64 = GIB;
 
-/// Where this process runs.
+/// Where this process runs: the mounting is tree::Stage's, so the only stage xtask itself sees is inside.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
-    /// uid 0 in the mount userns, about to mount: carries the caller's uid and gid.
-    Mount(u32, u32),
     /// inside the mounted namespace.
     In,
 }
 
 pub fn stage() -> Option<Stage> {
     let v = std::env::var(ENV).ok()?;
-    if v == "in" {
-        return Some(Stage::In);
-    }
-    let mut it = v.strip_prefix("mount:")?.split(':');
-    Some(Stage::Mount(
-        it.next()?.parse().ok()?,
-        it.next()?.parse().ok()?,
-    ))
+    (v == "in" || v.starts_with("in:")).then_some(Stage::In)
 }
 
 /// Build classes: the upper growth a command reserves (`delta.peak_<key>_gib`).
@@ -1359,15 +1350,16 @@ fn own_at(
 /// The outer side of every build command: decides the tier, admits, and for `ram` runs the rest of the command inside the mounted namespace. Some(code) = ran there; None = continue here (pool tier, or already inside).
 /// `class` None: a command that grows no upper (a prune deletes, a status read changes nothing). It enters an existing ram dir with no admission ([`admit_command`]): no reservation, never queued or refused. No record yet: nothing to enter, None.
 /// `cross_host`: the host a cross build writes (`upper/<host>`, [`own_bytes`]); None for every other command.
+/// `tree`: Some(variables) = the stage also makes the build namespace (tree::stage_command), the variables in xtask's environment there; None = the overlay only (a command outside the tree's namespace).
 pub fn enter(
     root: &Path,
     class: Option<Class>,
     cross_host: Option<&str>,
+    tree: Option<&[(&'static str, std::ffi::OsString)]>,
 ) -> Result<Option<ExitCode>> {
-    match stage() {
-        Some(Stage::Mount(uid, gid)) => return mount_stage(root, uid, gid).map(Some),
-        Some(Stage::In) => return Ok(None),
-        None => {}
+    if stage() == Some(Stage::In) {
+        forget_if_fresh(root)?;
+        return Ok(None);
     }
     if std::env::var_os(crate::tree::ENV).is_some() {
         return Ok(None);
@@ -1486,20 +1478,18 @@ pub fn enter(
     let mut lock = std::mem::ManuallyDrop::new(lock);
     rustix::io::fcntl_setfd(&*lock.file(), rustix::io::FdFlags::empty())
         .context("keeping the mount lock across exec")?;
-    let uid = rustix::process::getuid().as_raw();
-    let gid = rustix::process::getgid().as_raw();
-    let mut cmd = Command::new("unshare");
-    cmd.args([
-        "--user",
-        "--map-root-user",
-        "--mount",
-        "--propagation",
-        "private",
-        "--",
-    ])
-    .arg(std::env::current_exe().context("finding xtask's executable")?)
-    .args(std::env::args_os().skip(1))
-    .env(ENV, format!("mount:{uid}:{gid}"));
+    let rec = record(&dir)?.with_context(|| format!("{} has no {RECORD}", dir.display()))?;
+    let overlay = crate::tree::Mount::Overlay {
+        options: mount_options(&ws, &id, &rec)?,
+        dst: dir.clone(),
+    };
+    let fresh = rec.dir(&id).join(FRESH);
+    let mut cmd = crate::tree::stage_command(root, Some(overlay), tree)?;
+    if fresh.exists() {
+        cmd.env(ENV, format!("in:{}", fresh.display()));
+    } else {
+        cmd.env(ENV, "in");
+    }
     // the growth sample: own part of the upper before and after, the reservation still held (a build only)
     let before = class
         .map(|c| own_bytes(&upper, c, cross_host, &dirs))
@@ -1792,24 +1782,17 @@ pub fn mount_options(ws: &Path, id: &str, rec: &Record) -> Result<String> {
     ))
 }
 
-/// Stage mount: uid 0 in a fresh user + mount namespace; mounts the overlay at the dir's real path, forgets a fresh dir's units reading foreign paths (out::foreign_paths; counter `delta-forget` per pass), then runs the command as `uid`/`gid` again (stage in).
-fn mount_stage(root: &Path, uid: u32, gid: u32) -> Result<ExitCode> {
+/// Stage in, mounted: a fresh dir's units reading foreign paths forgotten (out::foreign_paths; counter `delta-forget` per pass), once. The marker's path comes in [`ENV`]: the record naming the store is under the overlay here.
+fn forget_if_fresh(root: &Path) -> Result<()> {
+    let Some(fresh) = std::env::var_os(ENV)
+        .and_then(|v| v.into_string().ok())
+        .and_then(|v| v.strip_prefix("in:").map(PathBuf::from))
+    else {
+        return Ok(());
+    };
     let ws = Layout::of(root)?.workspace().to_owned();
     let id = out::checkout_id(root)?;
     let dir = out::dir_of(&ws, &id);
-    let rec = record(&dir)?.with_context(|| format!("{} has no {RECORD}", dir.display()))?;
-    let status = Command::new("mount")
-        .args(["-t", "overlay", "overlay", "-o"])
-        .arg(mount_options(&ws, &id, &rec)?)
-        .arg(&dir)
-        .status()
-        .context("running mount")?;
-    ensure!(
-        status.success(),
-        "mounting the overlay at {} failed: {status}",
-        dir.display()
-    );
-    let fresh = rec.dir(&id).join(FRESH);
     if fresh.exists() {
         let n = out::forget_runs_reading(&dir, &out::foreign_paths(&ws, &id, true))?;
         std::fs::remove_file(&fresh).with_context(|| format!("removing {}", fresh.display()))?;
@@ -1819,27 +1802,12 @@ fn mount_stage(root: &Path, uid: u32, gid: u32) -> Result<ExitCode> {
             "out: ws/{id}: {n} test/bin unit(s) reading a path this checkout's builds do not see forgotten"
         );
     }
-    let mut cmd = Command::new("unshare");
-    cmd.args(["--user", "--map-user"])
-        .arg(uid.to_string())
-        .arg("--map-group")
-        .arg(gid.to_string())
-        .arg("--")
-        .arg(std::env::current_exe().context("finding xtask's executable")?)
-        .args(std::env::args_os().skip(1))
-        .env(ENV, "in");
-    run(cmd, "unshare (delta caller uid)")
+    Ok(())
 }
 
 fn run(mut cmd: Command, what: &str) -> Result<ExitCode> {
-    let status = cmd
-        .current_dir(std::env::current_dir()?)
-        .status()
-        .with_context(|| format!("running {what}"))?;
-    Ok(match status.code() {
-        Some(c) => ExitCode::from(u8::try_from(c).unwrap_or(1)),
-        None => ExitCode::FAILURE,
-    })
+    let status = cmd.status().with_context(|| format!("running {what}"))?;
+    Ok(crate::tree::exit_code(status))
 }
 
 #[cfg(test)]

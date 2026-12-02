@@ -2,18 +2,17 @@
 //! Check step `bootstrap`: a fresh checkout builds `xtask` without product crates or fetched trees.
 //!
 //! Two halves. Structural: every member in xtask's build closure (cargo metadata, non-dev edges) is a definition crate -- no build script, and only definition crates below it; derived from metadata, no hand list.
-//! Sandbox: `cargo build -p xtask` offline under bwrap with tmpfs over `src`, `src-wt` and `out` and no network, into the checkout's bootstrap target bound back in place over `out` (see [`sandbox`]); a control build of [`CONTROL`] in the same sandbox must fail on a hidden path, else the sandbox hides nothing and the green build proves nothing.
+//! Sandbox: `cargo build -p xtask` offline in a tree::Stage with tmpfs over `src`, `src-wt` and `out` and no network, into the checkout's bootstrap target bound back in place over `out` (see [`sandbox`]); a control build of [`CONTROL`] in the same sandbox must fail on a hidden path, else the sandbox hides nothing and the green build proves nothing.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Context, Result, bail, ensure};
-use atl_bwrap as bwrap;
 use atl_layout::Layout;
 
 use crate::modules;
 use crate::out;
+use crate::tree::{Mount, Stage};
 use crate::unit_use::{self, Echo, Units};
 use crate::workspace::{self, Workspace};
 
@@ -145,16 +144,20 @@ fn state_dir(dir: &Path) -> PathBuf {
     dir.join(out::BOOTSTRAP_DIR)
 }
 
-/// The sandbox options: tmpfs over each hidden dir, then `target` bound back in place. bwrap applies them in order, so the bind lands inside the tmpfs when `target` sits under a hidden dir.
-fn sandbox(root: &Path, hidden: &[PathBuf], target: &Path) -> bwrap::Args {
-    let mut a = bwrap::Args::new();
-    a.dev_bind("/", "/").unshare_net().die_with_parent();
-    for h in hidden {
-        a.tmpfs(h);
+/// The sandbox: no network, tmpfs over each hidden dir, then `target` bound back in place. The stage mounts in order, so the bind lands inside the tmpfs when `target` sits under a hidden dir.
+fn sandbox(root: &Path, hidden: &[PathBuf], target: &Path) -> Stage {
+    let mut mounts: Vec<Mount> = hidden.iter().map(|h| Mount::Tmpfs(h.clone())).collect();
+    mounts.push(Mount::Bind {
+        src: target.to_owned(),
+        dst: target.to_owned(),
+        ro: false,
+    });
+    Stage {
+        mounts,
+        net: true,
+        wd: Some(root.to_owned()),
+        ..Stage::default()
     }
-    a.bind(target, target);
-    a.chdir(root);
-    a
 }
 
 /// (success, combined output) of `cargo build -p <krate>` in the sandbox.
@@ -166,11 +169,10 @@ fn sandboxed_build(
 ) -> Result<(bool, String)> {
     std::fs::create_dir_all(target).with_context(|| target.display().to_string())?;
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let mut cmd = Command::new(bwrap::PROGRAM);
+    let mut cmd = sandbox(root, hidden, target).command()?;
     // the step's grant reaches the sandboxed cargo through the environment
     crate::grant_jobs(&mut cmd);
-    cmd.args(sandbox(root, hidden, target).end())
-        .arg(cargo)
+    cmd.arg(cargo)
         .args([
             "build",
             "--offline",
@@ -184,7 +186,7 @@ fn sandboxed_build(
         .env_remove("CARGO_TARGET_DIR")
         .current_dir(root);
     let out = unit_use::run(&mut cmd, Units::Plain, Echo::Nothing)
-        .with_context(|| format!("spawning {} for cargo build -p {krate}", bwrap::PROGRAM))?;
+        .with_context(|| format!("spawning unshare for cargo build -p {krate}"))?;
     Ok((
         out.status.success(),
         format!("{}{}", out.stdout, out.stderr),
@@ -266,27 +268,28 @@ mod tests {
         );
     }
 
-    /// Golden argv: bwrap applies options in order, so the bind back of the target follows the tmpfs over `out`; reversed, the target is an empty dir in the sandbox.
+    /// The stage mounts in order, so the bind back of the target follows the tmpfs over `out`; reversed, the target is an empty dir in the sandbox. Offline, cwd the checkout.
     #[test]
     fn sandbox_binds_the_target_after_the_hidden_dirs() {
         let ws = Path::new("/home/u/atl-next");
         let hidden = [ws.join("out")];
         let target = state_dir(&out::dir_of(ws, "repo"));
-        let argv: Vec<String> = sandbox(ws, &hidden, &target)
-            .options()
-            .iter()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        let out_dir = "/home/u/atl-next/out";
-        let bootstrap = "/home/u/atl-next/out/pool/ws/repo/bootstrap";
-        let tmpfs = argv
-            .windows(2)
-            .position(|w| w[0] == "--tmpfs" && w[1] == out_dir)
-            .expect("tmpfs over out");
-        let bind = argv
-            .windows(3)
-            .position(|w| w[0] == "--bind" && w[1] == bootstrap && w[2] == bootstrap)
-            .expect("target bound back");
-        assert!(tmpfs < bind, "tmpfs at {tmpfs}, bind at {bind}: {argv:?}");
+        let bootstrap = PathBuf::from("/home/u/atl-next/out/pool/ws/repo/bootstrap");
+        assert_eq!(
+            sandbox(ws, &hidden, &target),
+            Stage {
+                mounts: vec![
+                    Mount::Tmpfs("/home/u/atl-next/out".into()),
+                    Mount::Bind {
+                        src: bootstrap.clone(),
+                        dst: bootstrap,
+                        ro: false
+                    },
+                ],
+                net: true,
+                wd: Some(ws.to_owned()),
+                ..Stage::default()
+            }
+        );
     }
 }
