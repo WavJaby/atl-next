@@ -118,13 +118,13 @@ fn launch(plan: &Plan, script: &str, block: Option<&OwnedFd>) -> Launch {
     let (info_r, info_w) = std::io::pipe().unwrap();
     inheritable(&info_w);
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_atl-sandbox"));
-    cmd.arg("--plan-fd")
+    cmd.arg("--plan")
         .arg(memfd.as_raw_fd().to_string())
-        .arg("--info-fd")
+        .arg("--info")
         .arg(info_w.as_raw_fd().to_string());
     if let Some(b) = block {
         inheritable(b);
-        cmd.arg("--block-fd").arg(b.as_raw_fd().to_string());
+        cmd.arg("--block").arg(b.as_raw_fd().to_string());
     }
     let child = cmd
         .args(["--", "/bin/sh", "-c", script])

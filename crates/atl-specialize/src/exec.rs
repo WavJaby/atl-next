@@ -6,7 +6,7 @@
 //! AOSP init's shape (system/core/init): `Service::Start` forks the service (service.cpp:686-688), whose child enters namespaces and sets ids and caps before `execv` (`RunService` service.cpp:530-581);
 //! a pid namespace gets its own init that forks once more and reaps until its child is gone (service_utils.cpp `SetUpPidNamespace` :123-150, from `EnterNamespaces` :253), with /proc remounted (:81).
 //! Here the init exits as soon as P ends (bwrap's rule): the namespace's other processes die with it, as they would on a device when the service's init exits.
-//! Usage: `atl-sandbox --plan-fd N [--info-fd N] [--block-fd N] -- PROGRAM [ARGS]...`; the plan is a [`Plan`] as JSON (a memfd: read from its start). The program inherits the launcher's environment.
+//! Usage: `atl-sandbox --plan N [--info N] [--block N] -- PROGRAM [ARGS]...`; the plan is a [`Plan`] as JSON (a memfd: read from its start). The program inherits the launcher's environment.
 //! Exit: the program's status, 128+n on signal n, [`SETUP_FAILED`] when the sandbox could not be built, [`EXEC_FAILED`] when the program could not be exec'd.
 
 use std::ffi::OsString;
@@ -73,22 +73,22 @@ fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Args, String> {
             break;
         }
         let slot = match flag.to_str() {
-            Some("--plan-fd") => &mut plan,
-            Some("--info-fd") => &mut info,
-            Some("--block-fd") => &mut block,
+            Some("--plan") => &mut plan,
+            Some("--info") => &mut info,
+            Some("--block") => &mut block,
             _ => return Err(format!("unknown argument {flag:?}")),
         };
         let n = it.next().ok_or_else(|| format!("{flag:?} needs a fd"))?;
         *slot = Some(adopt(&n)?);
     }
-    let mut file = std::fs::File::from(plan.ok_or("missing --plan-fd")?);
+    let mut file = std::fs::File::from(plan.ok_or("missing --plan")?);
     let mut json = Vec::new();
     file.rewind()
         .and_then(|_| file.read_to_end(&mut json))
         .map_err(|e| format!("plan fd: {e}"))?;
     let plan: Plan = serde_json::from_slice(&json).map_err(|e| format!("plan: {e}"))?;
     if (plan.id_map == IdMap::External) != block.is_some() {
-        return Err("--block-fd goes with external id maps, and only with them".into());
+        return Err("--block goes with external id maps, and only with them".into());
     }
     Ok(Args {
         plan,
