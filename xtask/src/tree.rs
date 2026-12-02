@@ -159,54 +159,79 @@ impl Stage {
 
     /// The stage's argv (program first) for caller ids `uid`/`gid`; the command's argv follows it.
     /// A bind source below an earlier tmpfs or overlay is opened as fd 3..=9 before any mount and bound through `/proc/self/fd/<n>`: by path the earlier mount hides it (the bootstrap gate binds its target back under the tmpfs over `out`).
+    /// A failed mount step exits [`STAGE_FAILED`] after `build namespace: <step> failed` on stderr ([`stage_exit_code`]); the held fds are closed before the command runs.
     pub fn argv_as(&self, uid: u32, gid: u32) -> Result<Vec<OsString>> {
-        let mut script = String::from("set -e\n");
+        let mut script = format!(
+            "set -e\nfail() {{ echo \"build namespace: $1 failed\" >&2; exit {STAGE_FAILED}; }}\n"
+        );
+        // only a tmpfs hides: an overlay's dst is meant to be read through its view, by path after it
         let mut covers: Vec<&Path> = Vec::new();
         let mut held = Vec::new();
         for m in &self.mounts {
             match m {
-                Mount::Tmpfs(p) | Mount::Overlay { dst: p, .. } => covers.push(p),
+                Mount::Tmpfs(p) => covers.push(p),
                 Mount::Bind { src, .. } if covers.iter().any(|c| src.starts_with(c)) => {
                     let fd = 3 + held.len();
                     ensure!(fd <= 9, "more than 7 bind sources below earlier mounts");
-                    script.push_str(&format!("exec {fd}< {}\n", quote(src.as_os_str())?));
+                    let s = quote(src.as_os_str())?;
+                    // exec's own redirection error ends sh before any `||`: test first
+                    script.push_str(&format!(
+                        "[ -r {s} ] || fail {}\nexec {fd}< {s}\n",
+                        quote(OsStr::new(&format!("open {}", src.display())))?
+                    ));
                     held.push(src);
                 }
                 _ => {}
             }
         }
         for m in &self.mounts {
-            let line = match m {
+            let (what, line) = match m {
                 Mount::Bind { src, dst, ro } => {
-                    let s = match held.iter().position(|h| *h == src) {
-                        Some(i) => format!("/proc/self/fd/{}", 3 + i),
-                        None => quote(src.as_os_str())?,
+                    // util-linux canonicalizes a source path: /proc/self/fd/N would resolve back to the hidden path, now the dir made under the tmpfs
+                    let (s, opt) = match held.iter().position(|h| *h == src) {
+                        Some(i) => (format!("/proc/self/fd/{}", 3 + i), " --no-canonicalize"),
+                        None => (quote(src.as_os_str())?, ""),
                     };
                     let d = quote(dst.as_os_str())?;
                     let mut l = format!(
-                        "if [ ! -e {d} ]; then if [ -d {s} ]; then mkdir -p {d}; else mkdir -p \"$(dirname {d})\"; : > {d}; fi; fi\nmount --rbind {s} {d}\n"
+                        "{{ if [ ! -e {d} ]; then if [ -d {s} ]; then mkdir -p {d}; else mkdir -p \"$(dirname {d})\"; : > {d}; fi; fi && mount{opt} --rbind {s} {d}"
                     );
                     if *ro {
-                        l.push_str(&format!("mount -o remount,bind,ro {d}\n"));
+                        l.push_str(&format!(" && mount -o remount,bind,ro {d}"));
                     }
-                    l
+                    l.push_str("; }");
+                    (format!("bind {} -> {}", src.display(), dst.display()), l)
                 }
                 Mount::Tmpfs(p) => {
-                    let p = quote(p.as_os_str())?;
-                    format!("mkdir -p {p}\nmount -t tmpfs tmpfs {p}\n")
+                    let q = quote(p.as_os_str())?;
+                    (
+                        format!("tmpfs {}", p.display()),
+                        format!("{{ mkdir -p {q} && mount -t tmpfs tmpfs {q}; }}"),
+                    )
                 }
-                Mount::Overlay { options, dst } => format!(
-                    "mount -t overlay overlay -o {} {}\n",
-                    quote(OsStr::new(options))?,
-                    quote(dst.as_os_str())?
+                Mount::Overlay { options, dst } => (
+                    format!("overlay {}", dst.display()),
+                    format!(
+                        "mount -t overlay overlay -o {} {}",
+                        quote(OsStr::new(options))?,
+                        quote(dst.as_os_str())?
+                    ),
                 ),
-                Mount::Symlink { target, link } => format!(
-                    "ln -s {} {}\n",
-                    quote(target.as_os_str())?,
-                    quote(link.as_os_str())?
+                Mount::Symlink { target, link } => (
+                    format!("symlink {}", link.display()),
+                    format!(
+                        "ln -s {} {}",
+                        quote(target.as_os_str())?,
+                        quote(link.as_os_str())?
+                    ),
                 ),
             };
-            script.push_str(&line);
+            script.push_str(&format!("{line} || fail {}\n", quote(OsStr::new(&what))?));
+        }
+        // the held fds stay out of the command
+        if !held.is_empty() {
+            let close: Vec<String> = (0..held.len()).map(|i| format!("{}<&-", 3 + i)).collect();
+            script.push_str(&format!("exec {}\n", close.join(" ")));
         }
         script.push_str(&format!(
             "exec unshare --user --map-user={uid} --map-group={gid}"
@@ -368,6 +393,18 @@ pub fn exit_code(status: std::process::ExitStatus) -> ExitCode {
     }
 }
 
+/// A [`Stage`] script's exit code when one of its mount steps failed (sh's 126/127 = command not runnable; 125 is what util-linux and coreutils wrappers keep for their own failure).
+pub const STAGE_FAILED: u8 = 125;
+
+/// A staged command's `status` as its exit code; [`STAGE_FAILED`] = the stage's own failure, an error naming the build namespace (the step is on stderr above). A command exiting 125 itself reads as a stage failure.
+pub fn stage_exit_code(status: std::process::ExitStatus) -> Result<ExitCode> {
+    ensure!(
+        status.code() != Some(STAGE_FAILED.into()),
+        "build namespace: setting it up failed (exit {STAGE_FAILED}; the failed step is named above), the command did not run"
+    );
+    Ok(exit_code(status))
+}
+
 /// Run the rest of this xtask invocation in the build namespace (task copies, repo bind, build dir; [`binds_of`]): Some(exit code) = re-executed there (pool tier: delta.rs entered none), the caller returns it;
 /// None = already inside, every bind verified. `env` goes into the re-executed xtask's environment (`out::pending_target`).
 pub fn enter(root: &Path, env: &[(&'static str, OsString)]) -> Result<Option<ExitCode>> {
@@ -386,7 +423,7 @@ pub fn enter(root: &Path, env: &[(&'static str, OsString)]) -> Result<Option<Exi
     let status = stage_command(root, None, Some(env))?
         .status()
         .context("running unshare (build namespace)")?;
-    Ok(Some(exit_code(status)))
+    Ok(Some(stage_exit_code(status)?))
 }
 
 /// Makes the mount points xtask owns and checks the others exist.
@@ -483,8 +520,9 @@ mod tests {
         assert_eq!(words.len(), 10);
         assert!(!words.contains(&"--"), "{words:?}");
         let want = "set -e\n\
-            if [ ! -e '/t' ]; then if [ -d '/c it'\\''s' ]; then mkdir -p '/t'; else mkdir -p \"$(dirname '/t')\"; : > '/t'; fi; fi\n\
-            mount --rbind '/c it'\\''s' '/t'\n\
+            fail() { echo \"build namespace: $1 failed\" >&2; exit 125; }\n\
+            { if [ ! -e '/t' ]; then if [ -d '/c it'\\''s' ]; then mkdir -p '/t'; else mkdir -p \"$(dirname '/t')\"; : > '/t'; fi; fi \
+            && mount --rbind '/c it'\\''s' '/t'; } || fail 'bind /c it'\\''s -> /t'\n\
             exec unshare --user --map-user=1000 --map-group=100 -- unshare --user --map-current-user --wd='/w' -- \"$@\"\n";
         assert_eq!(words[8], want);
         // the other stage forms: offline, own pids, a filled root
@@ -514,10 +552,10 @@ mod tests {
         assert_eq!(argv[6], "--net");
         let script = argv[9].to_str().unwrap();
         for line in [
-            "mkdir -p '/r'\nmount -t tmpfs tmpfs '/r'\n",
-            "ln -s 'usr/lib' '/r/lib'\n",
-            "mount --rbind '/s' '/r/system'\nmount -o remount,bind,ro '/r/system'\n",
-            "mount -t overlay overlay -o 'lowerdir=/l' '/d'\n",
+            "{ mkdir -p '/r' && mount -t tmpfs tmpfs '/r'; } || fail 'tmpfs /r'\n",
+            "ln -s 'usr/lib' '/r/lib' || fail 'symlink /r/lib'\n",
+            "&& mount --rbind '/s' '/r/system' && mount -o remount,bind,ro '/r/system'; } || fail 'bind /s -> /r/system'\n",
+            "mount -t overlay overlay -o 'lowerdir=/l' '/d' || fail 'overlay /d'\n",
             "exec unshare --user --map-user=1 --map-group=2 --pid --fork --kill-child -- unshare --user --map-current-user --root='/r' -- \"$@\"\n",
         ] {
             assert!(script.contains(line), "{line:?} not in {script:?}");
@@ -546,14 +584,157 @@ mod tests {
         let argv = s.argv_as(1, 2).unwrap();
         let script = argv[8].to_str().unwrap();
         assert!(
-            script.starts_with("set -e\nexec 3< '/o/t'\nmkdir -p '/o'\n"),
+            script.contains("\nexec 3< '/o/t'\n{ mkdir -p '/o'"),
             "{script}"
         );
+        // the canonical form of /proc/self/fd/3 is the hidden path again: the tmpfs's empty dir
         assert!(
-            script.contains("mount --rbind /proc/self/fd/3 '/o/t'\n"),
+            script.contains("&& mount --no-canonicalize --rbind /proc/self/fd/3 '/o/t'; }"),
             "{script}"
         );
-        assert!(script.contains("mount --rbind '/x' '/y'\n"), "{script}");
+        assert!(script.contains("&& mount --rbind '/x' '/y'; }"), "{script}");
+        assert!(script.contains("\nexec 3<&-\nexec unshare "), "{script}");
+    }
+
+    /// `script` (sh, `$1` = `arg`) run in `mounts`' stage.
+    fn run_in(mounts: Vec<Mount>, script: &str, arg: &Path) -> std::process::Output {
+        Stage {
+            mounts,
+            ..Stage::default()
+        }
+        .command()
+        .unwrap()
+        .args(["sh", "-c", script, "sh"])
+        .arg(arg)
+        .output()
+        .unwrap()
+    }
+
+    /// `cat <path>/mark` run in `mounts`' stage: (success, stdout, stderr).
+    fn read_mark(mounts: Vec<Mount>, path: &Path) -> (bool, String, String) {
+        let o = run_in(mounts, "cat \"$1\"/mark", path);
+        let s = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        (o.status.success(), s(&o.stdout), s(&o.stderr))
+    }
+
+    /// A failed mount step names itself and the build namespace, and [`stage_exit_code`] turns it into an error; the command's own failure stays its exit code.
+    #[test]
+    fn stage_failure_names_its_step() {
+        let ws = scratch("fail");
+        let bad = vec![Mount::Bind {
+            src: ws.join("missing"),
+            dst: ws.join("d"),
+            ro: false,
+        }];
+        let o = run_in(bad, "echo ran", &ws);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(STAGE_FAILED.into()), "{err}");
+        assert!(o.stdout.is_empty());
+        let step = format!(
+            "build namespace: bind {} -> {} failed",
+            ws.join("missing").display(),
+            ws.join("d").display()
+        );
+        assert!(err.contains(&step), "{err}");
+        let e = format!("{:#}", stage_exit_code(o.status).unwrap_err());
+        assert!(e.contains("build namespace: setting it up failed"), "{e}");
+        // the command's own failure: its code, no stage line
+        let o = run_in(Vec::new(), "exit 3", &ws);
+        assert!(!String::from_utf8_lossy(&o.stderr).contains("build namespace"));
+        assert_eq!(o.status.code(), Some(3));
+        assert!(stage_exit_code(o.status).is_ok());
+        std::fs::remove_dir_all(&ws).unwrap();
+    }
+
+    /// The fds held for hidden sources are closed before the command: it sees no fd 3.
+    #[test]
+    fn stage_held_fds_stay_out_of_the_command() {
+        let ws = scratch("fds");
+        std::fs::create_dir_all(ws.join("o/t")).unwrap();
+        let o = run_in(
+            vec![
+                Mount::Tmpfs(ws.join("o")),
+                Mount::Bind {
+                    src: ws.join("o/t"),
+                    dst: ws.join("o/t"),
+                    ro: false,
+                },
+            ],
+            "if [ -e /proc/self/fd/3 ]; then echo open; else echo closed; fi",
+            &ws,
+        );
+        std::fs::remove_dir_all(&ws).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout),
+            "closed\n",
+            "{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+
+    /// Scratch dir `xtask-stage-<name>-<pid>` in the temp dir, emptied.
+    fn scratch(name: &str) -> PathBuf {
+        let ws = std::env::temp_dir().join(format!("xtask-stage-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        ws
+    }
+
+    /// A source hidden by an earlier tmpfs really binds (by fd): its file shows at the target inside that tmpfs (the bootstrap gate's target under `out`).
+    #[test]
+    fn stage_binds_a_hidden_source_for_real() {
+        let ws = scratch("hidden");
+        std::fs::create_dir_all(ws.join("o/t")).unwrap();
+        std::fs::write(ws.join("o/t/mark"), "hidden").unwrap();
+        let (ok, out, err) = read_mark(
+            vec![
+                Mount::Tmpfs(ws.join("o")),
+                Mount::Bind {
+                    src: ws.join("o/t"),
+                    dst: ws.join("o/t"),
+                    ro: false,
+                },
+            ],
+            &ws.join("o/t"),
+        );
+        std::fs::remove_dir_all(&ws).unwrap();
+        assert!(ok && out == "hidden", "{out:?} {err}");
+    }
+
+    /// A source below an earlier overlay binds through the overlay's view (by path, after it): delta's overlay at the build dir, bound to the canonical build path.
+    #[test]
+    fn stage_binds_an_overlay_through_its_view() {
+        let ws = scratch("overlay");
+        for d in ["lower", "upper", "work", "d", "e"] {
+            std::fs::create_dir_all(ws.join(d)).unwrap();
+        }
+        std::fs::write(ws.join("lower/mark"), "lower").unwrap();
+        let options = format!(
+            "lowerdir={},upperdir={},workdir={}",
+            ws.join("lower").display(),
+            ws.join("upper").display(),
+            ws.join("work").display()
+        );
+        let (ok, out, err) = read_mark(
+            vec![
+                Mount::Overlay {
+                    options,
+                    dst: ws.join("d"),
+                },
+                Mount::Bind {
+                    src: ws.join("d"),
+                    dst: ws.join("e"),
+                    ro: false,
+                },
+            ],
+            &ws.join("e"),
+        );
+        // overlayfs leaves workdir/work mode 000
+        use std::os::unix::fs::PermissionsExt;
+        let _ =
+            std::fs::set_permissions(ws.join("work/work"), std::fs::Permissions::from_mode(0o700));
+        std::fs::remove_dir_all(&ws).unwrap();
+        assert!(ok && out == "lower", "{out:?} {err}");
     }
 
     /// The stage really binds: a dir bound over another shows the source's file at the target, as the caller's own uid (Linux with util-linux and unprivileged user namespaces; the gates run here).

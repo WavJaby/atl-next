@@ -1494,7 +1494,7 @@ pub fn enter(
     let before = class
         .map(|c| own_bytes(&upper, c, cross_host, &dirs))
         .transpose()?;
-    let code = run(cmd, "unshare (delta mount namespace)")?;
+    let status = run(cmd, "unshare (delta mount namespace)")?;
     // the namespace's processes may still use the overlay (a daemon a build spawned: sccache server, gradle, ...); the mount ends with the command, so they do too
     end_holders(&ws, &id, &lock_path, std::process::id())?;
     let after = class
@@ -1511,7 +1511,7 @@ pub fn enter(
         }
     }
     drop(reservation);
-    Ok(Some(code))
+    Ok(Some(crate::tree::stage_exit_code(status)?))
 }
 
 /// The verdict of a build that admission does not admit. A new dir takes the pool: nothing to keep, one line. An existing ram dir reaches here only on NeverFits, or on Refuse / Held inside land's queue ([`admit_keeping`] queues every other case). It is never dropped here: its upper holds the outputs and the `built-from` record of the checkout's last build, and a pool dir from base starts without them (check then refuses it as built from another source state). The build is refused (exit 1) and the dir stays, counted `delta-refused`; the line names the verdict and whether a running command holds the dir. Drops stay explicit: `out tier`, a lost store dir, a rebase's refresh.
@@ -1805,9 +1805,8 @@ fn forget_if_fresh(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn run(mut cmd: Command, what: &str) -> Result<ExitCode> {
-    let status = cmd.status().with_context(|| format!("running {what}"))?;
-    Ok(crate::tree::exit_code(status))
+fn run(mut cmd: Command, what: &str) -> Result<std::process::ExitStatus> {
+    cmd.status().with_context(|| format!("running {what}"))
 }
 
 #[cfg(test)]
