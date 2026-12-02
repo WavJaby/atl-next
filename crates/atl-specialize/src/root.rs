@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-//! The new root: a tmpfs on the stage dir, the plan's binds from the zygote's view (recursive: the zygote's mounts are locked in the new user namespace, and a locked tree binds only whole), fresh tmpfs dirs and devpts instances, then `pivot_root` and the old root detached.
+//! The new root: a tmpfs on the stage dir; a fresh procfs, tmpfs dirs, devpts instances and the plan's binds from the zygote's view, ancestors before descendants ([`ordered`]; binds recursive: the zygote's mounts are locked in the new user namespace, and a locked tree binds only whole);
+//! then `pivot_root` and the old root detached.
 //! A read-only bind is remounted with the source's locked flags kept (nosuid, nodev, noexec, atime): a remount that clears one is refused (EPERM) in a user namespace.
 
 use std::fs;
@@ -54,21 +55,86 @@ pub(crate) fn build(plan: &Plan) -> Result<(), Error> {
         c"mode=0755",
     )
     .step("root tmpfs")?;
-    if plan.proc {
-        // first, as bwrap's `--proc` before its binds: a file bound over a /proc entry (atld's guest cpuinfo) then covers the kernel's, not the reverse.
-        // The caller's own pid namespace's procfs, owned by the new user namespace (AOSP init SetUpMountNamespace remounts /proc the same way, service_utils.cpp:81)
-        let target = inside(stage, Path::new(PROC));
-        fs::create_dir_all(&target).step("proc dir")?;
-        rustix::mount::mount(
-            "proc",
-            &target,
-            "proc",
-            MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
-            c"",
-        )
-        .step("proc")?;
+    for op in ordered(plan) {
+        match op {
+            Op::Proc => {
+                // the caller's own pid namespace's procfs, owned by the new user namespace (AOSP init SetUpMountNamespace remounts /proc the same way, service_utils.cpp:81)
+                let target = inside(stage, Path::new(PROC));
+                fs::create_dir_all(&target).step("proc dir")?;
+                rustix::mount::mount(
+                    "proc",
+                    &target,
+                    "proc",
+                    MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+                    c"",
+                )
+                .step("proc")?;
+            }
+            Op::Tmpfs(t) => {
+                let target = inside(stage, t);
+                fs::create_dir_all(&target).step("tmpfs dir")?;
+                rustix::mount::mount(
+                    "tmpfs",
+                    &target,
+                    "tmpfs",
+                    MountFlags::NOSUID | MountFlags::NODEV,
+                    c"mode=1777",
+                )
+                .step("tmpfs")?;
+            }
+            Op::Devpts(d) => {
+                let target = inside(stage, d);
+                fs::create_dir_all(&target).step("devpts dir")?;
+                // bwrap's `--dev` options (bubblewrap.c SETUP_MOUNT_DEV): no tty group in the namespace, so no gid=
+                rustix::mount::mount(
+                    "devpts",
+                    &target,
+                    "devpts",
+                    MountFlags::NOSUID | MountFlags::NOEXEC,
+                    c"newinstance,ptmxmode=0666,mode=620",
+                )
+                .step("devpts")?;
+            }
+            Op::Bind(m) => bind(stage, m)?,
+        }
     }
-    for m in &plan.mounts {
+    files_and_links(plan, stage)?;
+    finish(plan, stage)
+}
+
+/// One mount of the new root.
+enum Op<'a> {
+    Proc,
+    Tmpfs(&'a Path),
+    Devpts(&'a Path),
+    Bind(&'a crate::Mount),
+}
+
+/// Every mount, a target's ancestors before it (stable sort by path depth; at one depth fresh filesystems before binds, binds in plan order): a mount never hides a deeper one.
+/// So a file bound over a /proc entry (atld's guest cpuinfo) covers the fresh procfs's, nodes bound into a /dev tmpfs sit in a dir the process may list, a devpts instance covers a bound /dev's.
+fn ordered(plan: &Plan) -> Vec<Op<'_>> {
+    let proc = plan.proc.then_some(Op::Proc);
+    let mut ops: Vec<Op<'_>> = proc
+        .into_iter()
+        .chain(plan.tmpfs.iter().map(|t| Op::Tmpfs(t)))
+        .chain(plan.devpts.iter().map(|d| Op::Devpts(d)))
+        .chain(plan.mounts.iter().map(Op::Bind))
+        .collect();
+    ops.sort_by_key(|op| {
+        match op {
+            Op::Proc => Path::new(PROC),
+            Op::Tmpfs(p) | Op::Devpts(p) => p,
+            Op::Bind(m) => m.at.as_path(),
+        }
+        .components()
+        .count()
+    });
+    ops
+}
+
+/// One recursive bind, remounted read-only for [`Grant::Ro`].
+fn bind(stage: &Path, m: &crate::Mount) -> Result<(), Error> {
+    {
         let target = inside(stage, &m.at);
         if m.host.is_dir() {
             fs::create_dir_all(&target).step("bind target dir")?;
@@ -98,31 +164,11 @@ pub(crate) fn build(plan: &Plan) -> Result<(), Error> {
             .step("remount bind ro")?;
         }
     }
-    for t in &plan.tmpfs {
-        let target = inside(stage, t);
-        fs::create_dir_all(&target).step("tmpfs dir")?;
-        rustix::mount::mount(
-            "tmpfs",
-            &target,
-            "tmpfs",
-            MountFlags::NOSUID | MountFlags::NODEV,
-            c"mode=1777",
-        )
-        .step("tmpfs")?;
-    }
-    for d in &plan.devpts {
-        let target = inside(stage, d);
-        fs::create_dir_all(&target).step("devpts dir")?;
-        // bwrap's `--dev` options (bubblewrap.c SETUP_MOUNT_DEV): no tty group in the namespace, so no gid=
-        rustix::mount::mount(
-            "devpts",
-            &target,
-            "devpts",
-            MountFlags::NOSUID | MountFlags::NOEXEC,
-            c"newinstance,ptmxmode=0666,mode=620",
-        )
-        .step("devpts")?;
-    }
+    Ok(())
+}
+
+/// The plan's files and links, written on the root tmpfs.
+fn files_and_links(plan: &Plan, stage: &Path) -> Result<(), Error> {
     for (at, content) in &plan.files {
         let target = inside(stage, at);
         if let Some(parent) = target.parent() {
@@ -137,6 +183,11 @@ pub(crate) fn build(plan: &Plan) -> Result<(), Error> {
         }
         std::os::unix::fs::symlink(to, &target).step("link")?;
     }
+    Ok(())
+}
+
+/// `pivot_root` into `stage`, the old root detached, the root tmpfs read-only, the plan's cwd.
+fn finish(plan: &Plan, stage: &Path) -> Result<(), Error> {
     let old = stage.join(OLD_ROOT);
     fs::create_dir(&old).step("old root dir")?;
     rustix::process::pivot_root(stage, &old).step("pivot_root")?;

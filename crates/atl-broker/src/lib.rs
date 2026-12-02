@@ -479,11 +479,12 @@ fn plan_of(
     let installer = profile == Profile::Installer;
     let hwbinder = if installer { None } else { src.hwbinder };
     let (mounts, links) = zygote::view(spawn, root, hwbinder, src.area);
+    // /dev a tmpfs of its own, as bwrap's `--dev`: the process lists it (gralloc reads /dev/dri for its nodes) and the bound nodes sit in it;
     // init's /dev/socket (first_stage_init.cpp `mkdir("/dev/socket", 0755)`): the process's own liblog sink binds `logdw` there (atl-app-launcher logdw.rs)
     let tmpfs: &[&str] = if installer {
-        &["/dev/shm", SOCKET_DIR]
+        &["/dev", "/dev/shm", SOCKET_DIR]
     } else {
-        &["/tmp", "/dev/shm", SOCKET_DIR]
+        &["/dev", "/tmp", "/dev/shm", SOCKET_DIR]
     };
     atl_specialize::Plan {
         uid: spawn.uid,
@@ -1883,6 +1884,7 @@ mod tests {
         assert_eq!(
             p.tmpfs,
             [
+                Path::new("/dev"),
                 Path::new("/tmp"),
                 Path::new("/dev/shm"),
                 Path::new(SOCKET_DIR)
@@ -2055,7 +2057,14 @@ mod tests {
                 .map(|(a, g)| (a.to_owned(), g)),
         );
         assert_eq!(binds(&p), want);
-        assert_eq!(p.tmpfs, [Path::new("/dev/shm"), Path::new(SOCKET_DIR)]);
+        assert_eq!(
+            p.tmpfs,
+            [
+                Path::new("/dev"),
+                Path::new("/dev/shm"),
+                Path::new(SOCKET_DIR)
+            ]
+        );
         assert_eq!(p.uid, INSTALLER_UID);
         assert!(p.proc && !p.net && p.new_session && p.landlock && p.seccomp.is_some());
     }

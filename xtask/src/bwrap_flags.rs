@@ -17,28 +17,8 @@ const SELF: &str = "xtask/src/bwrap_flags.rs";
 const EXEMPT: &[(&str, &str, &str)] = &[
     (
         "crates/atl-broker/src/lib.rs",
-        "sandbox_shape",
-        "golden argv",
-    ),
-    (
-        "crates/atl-broker/src/lib.rs",
         "binderd_shape",
         "golden argv",
-    ),
-    (
-        "crates/atl-broker/src/lib.rs",
-        "installer_shape",
-        "golden argv of the installer profile",
-    ),
-    (
-        "crates/atl-broker/src/lib.rs",
-        "links_follow_the_mounts",
-        "golden argv tail",
-    ),
-    (
-        "crates/atl-broker/src/lib.rs",
-        "nested_mount_keeps_the_root_dir",
-        "golden argv: a mount below a root dir",
     ),
     ("xtask/src/tree.rs", "namespace_argv", "golden argv"),
     (
