@@ -1579,7 +1579,7 @@ mod tests {
     use crate::packages::MATCH_DISABLED_COMPONENTS;
     use crate::packages::fixture::*;
     use atl_parcelables::android::os::Bundle;
-    use atl_services_types::packages::{Library, PermissionDecl};
+    use atl_services_types::packages::Library;
 
     /// One package: `<application>` meta-data `app.key`, activity `a.Native` with NativeActivity's `android.app.lib_name`, activity `a.Bare` with none, disabled activity `a.Off`.
     fn packages() -> Packages {
@@ -1719,7 +1719,7 @@ mod tests {
         let packages = table.snapshot();
         let pm = PackageManager::new(
             Arc::clone(&table),
-            Arc::new(Permissions::new(&packages, &[])),
+            Arc::new(Permissions::new(&packages)),
             Features::default(),
             0,
         );
@@ -1889,7 +1889,7 @@ mod tests {
         let packages = table.snapshot();
         let pm = PackageManager::new(
             Arc::clone(&table),
-            Arc::new(Permissions::new(&packages, &[])),
+            Arc::new(Permissions::new(&packages)),
             Features::default(),
             0,
         );
@@ -1924,16 +1924,13 @@ mod tests {
         if let Some(a) = r.info.application_info.as_mut() {
             a.target_sdk_version = 36;
         }
-        let table = Arc::new(PackageTable::new(Packages::new(vec![r], BTreeMap::new())));
+        let table = Arc::new(PackageTable::new(Packages::new(
+            vec![framework(&[(INTERNET, 0x0), (POST_NOTIFICATIONS, 0x1)]), r],
+            BTreeMap::new(),
+        )));
         let packages = table.snapshot();
-        let platform =
-            [(INTERNET, 0x0), (POST_NOTIFICATIONS, 0x1)].map(|(name, level)| PermissionDecl {
-                name: name.into(),
-                protection_level: level,
-            });
         let permissions = Arc::new(Permissions::with_defaults(
             &packages,
-            &platform,
             atl_services_types::permission::InstallDefaults {
                 grant_notifications: true,
             },
@@ -1962,14 +1959,12 @@ mod tests {
         r.info.requested_permissions =
             Some(vec![Some(INTERNET.into()), Some(POST_NOTIFICATIONS.into())]);
         r.info.requested_permissions_flags = Some(vec![1, 1]);
-        let table = Arc::new(PackageTable::new(Packages::new(vec![r], BTreeMap::new())));
+        let table = Arc::new(PackageTable::new(Packages::new(
+            vec![framework(&[(INTERNET, 0x0), (POST_NOTIFICATIONS, 0x1)]), r],
+            BTreeMap::new(),
+        )));
         let packages = table.snapshot();
-        let platform =
-            [(INTERNET, 0x0), (POST_NOTIFICATIONS, 0x1)].map(|(name, level)| PermissionDecl {
-                name: name.into(),
-                protection_level: level,
-            });
-        let permissions = Arc::new(Permissions::new(&packages, &platform));
+        let permissions = Arc::new(Permissions::new(&packages));
         let pm = PackageManager::new(
             Arc::clone(&table),
             Arc::clone(&permissions),
@@ -2058,7 +2053,7 @@ mod tests {
         .expect("features");
         let pm = PackageManager::new(
             Arc::clone(&table),
-            Arc::new(Permissions::new(&packages, &[])),
+            Arc::new(Permissions::new(&packages)),
             features,
             0x30002,
         );
@@ -2131,7 +2126,7 @@ mod tests {
         let events = Arc::new(Recorded::default());
         let pm = PackageManager::new(
             Arc::clone(table),
-            Arc::new(Permissions::new(&table.snapshot(), &[])),
+            Arc::new(Permissions::new(&table.snapshot())),
             Features::default(),
             0,
         )

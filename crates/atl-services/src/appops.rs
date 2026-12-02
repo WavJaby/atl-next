@@ -456,7 +456,7 @@ mod tests {
             vec![crate::packages::fixture::record("org.app")],
             std::collections::BTreeMap::new(),
         )));
-        let permissions = Arc::new(Permissions::new(&table.snapshot(), &[]));
+        let permissions = Arc::new(Permissions::new(&table.snapshot()));
         let top: UidViews = Arc::new(|_| view(Some(ProcessState::Top), None, 0));
         let cached: UidViews = Arc::new(|_| view(Some(ProcessState::CachedEmpty), None, 0));
         let foreground = AppOps::new(Arc::clone(&permissions), Arc::clone(&table), top);

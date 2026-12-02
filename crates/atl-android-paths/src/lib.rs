@@ -112,6 +112,8 @@ pub const SYSTEM_GENERIC_KEY_LAYOUT: &str = "/system/usr/keylayout/Generic.kl";
 pub const DATA: &str = "/data";
 /// Installed packages (`Environment.getDataAppDirectory`): `<DATA_APP>/<package>/base.apk`.
 pub const DATA_APP: &str = "/data/app";
+/// The system data dir (`Environment.getDataSystemDirectory`): dataDir of package `android` (PackageInfoUtils.initForUser :1062-1068).
+pub const DATA_SYSTEM: &str = "/data/system";
 /// Credential-encrypted user data (`Environment.getDataUserCeDirectory`): `<DATA_USER>/<user>/<package>`.
 pub const DATA_USER: &str = "/data/user";
 /// Device-encrypted user data (`Environment.getDataUserDeDirectory`): `<DATA_USER_DE>/<user>/<package>`.

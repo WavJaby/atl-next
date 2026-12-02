@@ -57,9 +57,8 @@ pub fn new_binder(permissions: Arc<Permissions>) -> SpIBinder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::packages::Packages;
-    use crate::packages::fixture::record;
-    use atl_services_types::packages::PermissionDecl;
+    use crate::packages::fixture::{framework, record};
+    use crate::packages::{PackageRecord, Packages};
     use std::collections::BTreeMap;
 
     const READ_PRIVILEGED_PHONE_STATE: &str = "android.permission.READ_PRIVILEGED_PHONE_STATE";
@@ -75,15 +74,12 @@ mod tests {
     /// Process.INVALID_UID.
     const INVALID_UID: i32 = -1;
 
-    fn platform() -> [PermissionDecl; 2] {
-        [
-            (READ_PRIVILEGED_PHONE_STATE, SIGNATURE_PRIVILEGED),
-            (INTERNET, NORMAL),
-        ]
-        .map(|(name, protection_level)| PermissionDecl {
-            name: name.into(),
-            protection_level,
-        })
+    /// framework-res's two definitions in these tests (package `android`, scanned first).
+    fn platform() -> PackageRecord {
+        framework(&[
+            (READ_PRIVILEGED_PHONE_STATE, SIGNATURE_PRIVILEGED as i32),
+            (INTERNET, NORMAL as i32),
+        ])
     }
 
     /// The refusal counter's current value (atl-diag counts are process-wide: a test asserts it moved by at least its own refusals).
@@ -100,8 +96,8 @@ mod tests {
     /// A null name is denied for them too: ActivityManagerService.checkPermission returns DENIED before the uid check (:6195-6196).
     #[test]
     fn root_and_system_hold_every_permission_but_a_null_name() {
-        let packages = Packages::new(vec![record("org.x")], BTreeMap::new());
-        let permissions = Permissions::new(&packages, &platform());
+        let packages = Packages::new(vec![platform(), record("org.x")], BTreeMap::new());
+        let permissions = Permissions::new(&packages);
         assert!(check(
             &permissions,
             Some(READ_PRIVILEGED_PHONE_STATE),
@@ -124,8 +120,8 @@ mod tests {
             Some(READ_PRIVILEGED_PHONE_STATE.into()),
             Some(INTERNET.into()),
         ]);
-        let packages = Packages::new(vec![r], BTreeMap::new());
-        let permissions = Permissions::new(&packages, &platform());
+        let packages = Packages::new(vec![platform(), r], BTreeMap::new());
+        let permissions = Permissions::new(&packages);
         assert!(check(&permissions, Some(INTERNET), APP_UID));
         let before = refusals();
         assert!(!check(
@@ -139,8 +135,8 @@ mod tests {
     /// A negative uid and an app id with no package are refused and counted: two refusals, so the counter moves by at least two.
     #[test]
     fn negative_and_unknown_uids_are_refused_and_counted() {
-        let packages = Packages::new(vec![record("org.x")], BTreeMap::new());
-        let permissions = Permissions::new(&packages, &platform());
+        let packages = Packages::new(vec![platform(), record("org.x")], BTreeMap::new());
+        let permissions = Permissions::new(&packages);
         let before = refusals();
         assert!(!check(&permissions, Some(INTERNET), INVALID_UID));
         assert!(!check(&permissions, Some(INTERNET), APP_UID + 1));

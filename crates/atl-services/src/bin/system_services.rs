@@ -33,7 +33,7 @@ use atl_services_types::compositor_registry;
 use atl_services_types::display_model::{Declaration, DisplayModel};
 use atl_services_types::hw_timeouts::HwTimeouts;
 use atl_services_types::native_libs::SupportedAbi;
-use atl_services_types::packages::{Library, PlatformManifest};
+use atl_services_types::packages::Library;
 use atl_services_types::system_config::SystemConfig;
 use binder::{BinderFeatures, ProcessState};
 use clap::Parser;
@@ -49,10 +49,6 @@ struct Args {
     /// A device ABI with its instruction set (repeat, preferred first): `<abi>=<isa>` (ro.product.cpu.abilist with arches.toml row keys).
     #[arg(long = "abi", value_parser = parse_abi)]
     abis: Vec<SupportedAbi>,
-    /// framework-res's manifest as a JSON `PlatformManifest`: its permission definitions (the grant rule's platform half) and protected broadcasts. Omitted: no platform permission is granted and only
-    /// system packages' broadcasts are protected.
-    #[arg(long)]
-    platform_manifest: Option<PathBuf>,
     /// The services' own state dir, writable (atld: `<data root>/system`): user 0's shortcuts (`shortcut_service/`, atl_services::shortcut) and package state (`package-state.json`, atl_services::package_state) are read at start and written on each change.
     /// Omitted: that state is kept in memory only and starts empty.
     #[arg(long)]
@@ -214,11 +210,6 @@ fn parse_abi(s: &str) -> Result<SupportedAbi, String> {
     })
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(p: &std::path::Path) -> Result<T> {
-    let text = std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
-    serde_json::from_str(&text).with_context(|| format!("parsing {}", p.display()))
-}
-
 /// `--root-back`'s values.
 fn parse_root_back(s: &str) -> Result<RootBack, String> {
     match s {
@@ -300,18 +291,11 @@ fn main() -> Result<()> {
         Some(dir) => PackageUserStates::load(dir),
         None => PackageUserStates::default(),
     });
-    let platform: PlatformManifest = match &a.platform_manifest {
-        Some(p) => read_json(p)?,
-        None => PlatformManifest::default(),
-    };
-    let packages = Packages::new(scanned, libraries)
-        .with_platform_broadcasts(platform.protected_broadcasts)
-        .with_user_state_arc(Arc::clone(&state));
+    let packages = Packages::new(scanned, libraries).with_user_state_arc(Arc::clone(&state));
     let table = Arc::new(PackageTable::new(packages));
-    // the permission states every service checks callers against: framework-res's definitions first, then the packages' (permission::initial_states, then runtime grants)
+    // the permission states every service checks callers against: the packages' definitions in scan order (framework-res's first), then their requests (permission::initial_states, then runtime grants)
     let permissions = Arc::new(Permissions::with_defaults(
         &table.snapshot(),
-        &platform.permissions,
         atl_services_types::permission::InstallDefaults {
             grant_notifications: a.grant_notifications,
         },

@@ -3,9 +3,10 @@
 //! checks a scan request names one) and by the services (which ask for each and set the flags).
 //! Order = InitAppsHelper.scanSystemDirs (services/core/java/com/android/server/pm/InitAppsHelper.java:317-350): per partition in PackagePartitions.SYSTEM_PARTITIONS order
 //! (core/java/android/content/pm/PackagePartitions.java:68-87), `priv-app/` (SCAN_AS_PRIVILEGED) then `app/`; within a dir by name (AOSP's listFiles order is unspecified; sorted = the same ids every run).
-//! Rows only where a consumer needs one (system, product, system_ext); vendor, odm and oem hold no APKs here. `/system/framework` (package `android`) is not scanned yet: its permission
-//! definitions are a separate services input until it is.
-//! Entries are directories `<partition>/{priv-app,app}/<Name>/` as Soong installs them (`<Name>/<Name>.apk` + splits); a bare `.apk` file (which scanDir also accepts) is skipped and counted.
+//! `/system/framework` comes first (InitAppsHelper.scanSystemDirs :317-350, SCAN_AS_PRIVILEGED, no dex): each `*.apk` file there is a package (framework-res = package `android`, S2.3); its
+//! boot jars and other files are not packages. Rows only where a consumer needs one (system, product, system_ext); vendor, odm and oem hold no APKs here.
+//! Entries are directories `<partition>/{priv-app,app}/<Name>/` as Soong installs them (`<Name>/<Name>.apk` + splits), or the framework's APK files; a bare `.apk` file in a partition folder
+//! (which scanDir also accepts) is skipped and counted.
 
 use std::path::{Path, PathBuf};
 
@@ -42,10 +43,13 @@ pub const PARTITIONS: [Partition; 3] = [
     },
 ];
 
-/// One package dir to scan.
+/// The framework folder, first in the scan (its `*.apk` files are packages; InitAppsHelper :317-350).
+pub const FRAMEWORK: &str = "system/framework";
+
+/// One package to scan: a dir, or a framework APK file (`system/framework/<name>.apk`, parsed in place).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanDir {
-    /// Below the runtime root, e.g. `product/app/Fixture`; its Android path is `/` + this.
+    /// Below the runtime root, e.g. `product/app/Fixture` or `system/framework/framework-res.apk`; its Android path is `/` + this.
     pub rel: PathBuf,
     /// ApplicationInfo.flags to add.
     pub flags: i32,
@@ -67,9 +71,27 @@ pub struct Scan {
     pub skipped: Vec<PathBuf>,
 }
 
-/// The package dirs under the runtime root `root` (host path), in scan order. A missing partition or folder adds nothing. Symlinks are followed (atld `--file` places links).
+/// The packages under the runtime root `root` (host path), in scan order: the framework's APK files, then the partitions' dirs. A missing partition or folder adds nothing.
+/// Symlinks are followed (atld `--file` places links). Non-APK framework files are not packages and are not counted as skipped.
 pub fn scan(root: &Path) -> std::io::Result<Scan> {
     let mut out = Scan::default();
+    if let Ok(entries) = std::fs::read_dir(root.join(FRAMEWORK)) {
+        let mut names = Vec::new();
+        for e in entries {
+            names.push(e?.file_name());
+        }
+        names.sort();
+        for n in names {
+            let rel = Path::new(FRAMEWORK).join(&n);
+            if n.to_string_lossy().ends_with(".apk") && root.join(&rel).is_file() {
+                out.dirs.push(ScanDir {
+                    rel,
+                    flags: FLAG_SYSTEM,
+                    private_flags: PRIVATE_FLAG_PRIVILEGED,
+                });
+            }
+        }
+    }
     for p in &PARTITIONS {
         for (folder, privileged) in [("priv-app", PRIVATE_FLAG_PRIVILEGED), ("app", 0)] {
             let rel = Path::new(p.name).join(folder);
@@ -102,7 +124,8 @@ pub fn scan(root: &Path) -> std::io::Result<Scan> {
 mod tests {
     use super::*;
 
-    /// Order and flags follow InitAppsHelper.scanSystemDirs: system before product before system_ext, priv-app before app, by name within a folder; a file entry is skipped.
+    /// Order and flags follow InitAppsHelper.scanSystemDirs: the framework's APKs first, then system before product before system_ext, priv-app before app, by name within a folder;
+    /// a bare APK in a partition folder is skipped, a framework jar is no package.
     #[test]
     fn scan_order_and_flags() {
         let root = std::env::temp_dir().join(format!("atl-scan-{}", std::process::id()));
@@ -118,6 +141,9 @@ mod tests {
             std::fs::create_dir_all(root.join(d)).expect("mkdir");
         }
         std::fs::write(root.join("product/app/loose.apk"), b"").expect("file");
+        std::fs::create_dir_all(root.join(FRAMEWORK)).expect("mkdir");
+        std::fs::write(root.join("system/framework/framework-res.apk"), b"").expect("file");
+        std::fs::write(root.join("system/framework/core-oj.jar"), b"").expect("file");
         let s = scan(&root).expect("scan");
         let got: Vec<(String, i32, i32)> = s
             .dirs
@@ -126,6 +152,7 @@ mod tests {
             .collect();
         // flag values: ApplicationInfo.java FLAG_SYSTEM 1<<0, PRIVATE_FLAG_PRIVILEGED 1<<3, PRODUCT 1<<19, SYSTEM_EXT 1<<21
         let want = [
+            ("system/framework/framework-res.apk", 1, 1 << 3),
             ("system/app/S", 1, 0),
             ("product/priv-app/P", 1, (1 << 3) | (1 << 19)),
             ("product/app/A", 1, 1 << 19),

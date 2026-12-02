@@ -104,7 +104,7 @@ fn apk_digest(java: &Path, jar: &Path, apk: &Path) -> Result<String> {
 }
 
 /// SHA-256 (lower-case hex, as apksigner prints it) of the role certificate's DER: `openssl x509 -outform DER`, then `openssl dgst -sha256 -r`.
-fn role_digest(dir: &Path, role: &str) -> Result<String> {
+pub(crate) fn role_digest(dir: &Path, role: &str) -> Result<String> {
     let (pem, _) = keys::role_files(dir, role);
     let der = Command::new("openssl")
         .args(["x509", "-outform", "DER", "-in"])

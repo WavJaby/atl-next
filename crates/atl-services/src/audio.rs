@@ -954,7 +954,7 @@ mod tests {
             packages,
             BTreeMap::new(),
         )));
-        let permissions = Arc::new(Permissions::new(&table.snapshot(), &[]));
+        let permissions = Arc::new(Permissions::new(&table.snapshot()));
         let (players, focus) = players_and_focus();
         AudioService {
             appops: AppOps::new(Arc::clone(&permissions), table, uids),

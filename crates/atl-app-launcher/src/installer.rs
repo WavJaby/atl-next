@@ -5,7 +5,7 @@
 //! `--feature=<name>`: a feature this device declares (PMS hasSystemFeature, the parse's `hasFeature`); the spawner passes the set atld's PackageManager answers with.
 //! `--installed`: the dir is an installed package's code and the root its own library root (PMS's boot scan of an installed package): no library is copied, the ABI is the install's choice (`Cluster::install_natives`).
 //! Steps: the app process's start up to the VM (lib.rs steps 0-3), plus `-Xhidden-api-policy:just-warn` (installer VM only: it calls `@hide` framework code from JNI); libandroid_runtime around the VM (step 5a: the framework's natives, ApkAssets and NativeLibraryHelper among them);
-//! then `ApkLiteParseUtils.parseClusterPackageLite` over the dir (`ffi::Vm::parse_cluster`, M1), the full parse (`package::parse`, M3), then the install path's native code (`Cluster::install_natives`, M2).
+//! then `ApkLiteParseUtils.parsePackageLite` over the dir or APK file (`ffi::Vm::parse_lite`, M1), the full parse (`package::parse`, M3), then the install path's native code (`Cluster::install_natives`, M2).
 //! Output on stdout: the frames of atl-services-types `installer_output` (the PackageInfo parcel with the ABI choice on its ApplicationInfo, the components' intent filters); on stderr after them
 //! `time-ms vm <n> lite <n> parse <n> natives <n>`.
 //! Errors: stderr `parse error <code>: <message>` (PackageManager INSTALL_PARSE_FAILED_* code) or `native error <code>: <name>` (INSTALL_FAILED_* code), exit 1.
@@ -85,7 +85,7 @@ fn run(argv: Vec<OsString>) -> Result<()> {
     android.attach(&vm, None)?;
     let vm_ms = start.elapsed().as_millis();
     let lite_start = Instant::now();
-    let cluster = vm.parse_cluster(&dir)?;
+    let cluster = vm.parse_lite(&dir)?;
     let lite_ms = lite_start.elapsed().as_millis();
     let parse_start = Instant::now();
     let parsed = package::parse(&vm, &dir, &package::Device { features })?;

@@ -1488,7 +1488,7 @@ mod tests {
         )));
         ActivityTasks::new(
             Arc::clone(&packages),
-            Arc::new(Permissions::new(&packages.snapshot(), &[])),
+            Arc::new(Permissions::new(&packages.snapshot())),
             Arc::new(Tasks::new(DisplayModel::default(), None, None).expect("the default display")),
             token::new(),
         )
@@ -1587,7 +1587,7 @@ mod tests {
         };
         let atm = ActivityTasks::new(
             Arc::clone(&packages),
-            Arc::new(Permissions::new(&packages.snapshot(), &[])),
+            Arc::new(Permissions::new(&packages.snapshot())),
             Arc::new(Tasks::new(display, None, None).expect("the test display")),
             token::new(),
         );
@@ -1651,7 +1651,7 @@ mod tests {
         };
         let atm = ActivityTasks::new(
             Arc::clone(&packages),
-            Arc::new(Permissions::new(&packages.snapshot(), &[])),
+            Arc::new(Permissions::new(&packages.snapshot())),
             Arc::new(Tasks::new(display, None, None).expect("the test display")),
             token::new(),
         );
@@ -1901,7 +1901,7 @@ mod tests {
         );
         let atm = ActivityTasks::new(
             Arc::clone(&packages),
-            Arc::new(Permissions::new(&packages.snapshot(), &[])),
+            Arc::new(Permissions::new(&packages.snapshot())),
             Arc::new(Tasks::new(DisplayModel::default(), None, None).expect("the default display")),
             token::new(),
         );
@@ -1990,7 +1990,7 @@ mod tests {
         let packages = Arc::new(PackageTable::new(Packages::new(records, BTreeMap::new())));
         ActivityTasks::new(
             Arc::clone(&packages),
-            Arc::new(Permissions::new(&packages.snapshot(), &[])),
+            Arc::new(Permissions::new(&packages.snapshot())),
             Arc::new(Tasks::new(DisplayModel::default(), None, None).expect("the default display")),
             token::new(),
         )

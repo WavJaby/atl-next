@@ -204,8 +204,7 @@ pub fn new_binder(packages: Arc<PackageTable>, permissions: Arc<Permissions>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::packages::fixture::record;
-    use atl_services_types::packages::PermissionDecl;
+    use crate::packages::fixture::{framework, record};
     use std::collections::BTreeMap;
 
     const POST_NOTIFICATIONS: &str = "android.permission.POST_NOTIFICATIONS";
@@ -221,17 +220,13 @@ mod tests {
             Some(POST_NOTIFICATIONS.into()),
             Some(ACCESS_FINE_LOCATION.into()),
         ]);
-        let platform = [
-            POST_NOTIFICATIONS,
-            ACCESS_COARSE_LOCATION,
-            ACCESS_FINE_LOCATION,
-        ]
-        .map(|name| PermissionDecl {
-            name: name.into(),
-            protection_level: 0x1,
-        });
-        let packages = Arc::new(Packages::new(vec![r.clone()], BTreeMap::new()));
-        let permissions = Permissions::new(&packages, &platform);
+        let android = framework(&[
+            (POST_NOTIFICATIONS, 0x1),
+            (ACCESS_COARSE_LOCATION, 0x1),
+            (ACCESS_FINE_LOCATION, 0x1),
+        ]);
+        let packages = Arc::new(Packages::new(vec![android, r.clone()], BTreeMap::new()));
+        let permissions = Permissions::new(&packages);
         let c = |perm: Option<&str>, pkg: Option<&str>, user| {
             check(&packages, &permissions, pkg, perm, user)
         };

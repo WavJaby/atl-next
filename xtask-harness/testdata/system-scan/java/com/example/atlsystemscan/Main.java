@@ -14,6 +14,7 @@ import java.io.FileDescriptor;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 
 /** `xtask test system-scan` (xtask-harness/src/system_scan.rs reads the AtlSystemScan lines): its own ApplicationInfo through PackageManager, a read of its sourceDir, and a write there. */
 public class Main extends Activity {
@@ -46,8 +47,35 @@ public class Main extends Activity {
         } catch (PackageManager.NameNotFoundException e) {
             Log.i(TAG, "lookup failed " + e);
         }
+        Log.i(TAG, platform());
         Log.i(TAG, "done");
         finish(); // Theme.NoDisplay requires it before onResume
+    }
+
+    /**
+     * Package `android` (framework-res) as PackageManager answers it, for xtask system-scan row `platform`: uid, FLAG_SYSTEM, sourceDir and the signer's full SHA-256.
+     * PRIVILEGED is not read here: ApplicationInfo.privateFlags is hidden API, absent from the fixture's javac classpath; atl-services-types system_packages' unit test covers it.
+     */
+    private String platform() {
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo("android", PackageManager.GET_SIGNING_CERTIFICATES);
+            ApplicationInfo ai = pi.applicationInfo;
+            return "platform uid " + ai.uid
+                + " system " + ((ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0)
+                + " source " + ai.sourceDir
+                + " signer " + sha256Hex(pi.signingInfo.getApkContentsSigners()[0].toByteArray());
+        } catch (Exception e) {
+            return "platform lookup failed " + e;
+        }
+    }
+
+    /** Lower-case hex SHA-256 of `der` (a certificate's DER bytes: the digest apksigner and openssl print). */
+    private static String sha256Hex(byte[] der) throws NoSuchAlgorithmException {
+        StringBuilder hex = new StringBuilder();
+        for (byte b : MessageDigest.getInstance("SHA-256").digest(der)) {
+            hex.append(String.format("%02x", b));
+        }
+        return hex.toString();
     }
 
     /** First 16 hex digits of SHA-256 over the first signing certificate PackageManager reports; "none" when it reports none. */
@@ -57,11 +85,7 @@ public class Main extends Activity {
             if (pi.signatures == null || pi.signatures.length == 0) {
                 return "none";
             }
-            StringBuilder hex = new StringBuilder();
-            for (byte b : MessageDigest.getInstance("SHA-256").digest(pi.signatures[0].toByteArray())) {
-                hex.append(String.format("%02x", b));
-            }
-            return hex.substring(0, 16);
+            return sha256Hex(pi.signatures[0].toByteArray()).substring(0, 16);
         } catch (Exception e) {
             return "error " + e;
         }

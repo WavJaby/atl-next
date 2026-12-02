@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use atl_parcelables::parts::{ComponentInfo, ParsedIntentInfo};
 use atl_services_types::installer_output::Kind;
-use atl_services_types::packages::{Library, LibraryNode, PermissionDecl, used_libraries};
+use atl_services_types::packages::{Library, LibraryNode, used_libraries};
 use atl_services_types::permission::{self, PermissionState};
 
 use crate::activity::{filter_of, intent_key};
@@ -169,8 +169,6 @@ const PROTECTED_BROADCAST_PREFIXES: [&str; 4] = [
 pub struct Packages {
     list: Vec<PackageRecord>,
     libraries: BTreeMap<String, Library>,
-    /// framework-res's `<protected-broadcast>`s: package `android` is not scanned (atl-services-types system_packages), so its manifest's list comes as a services input ([`Self::with_platform_broadcasts`])
-    platform_broadcasts: BTreeSet<String>,
     /// the table's state, shared by every list of one table: [`PackageTable::publish`] refuses a list that does not carry it
     user: Arc<PackageUserStates>,
 }
@@ -181,18 +179,11 @@ impl Packages {
         Packages {
             list,
             libraries,
-            platform_broadcasts: BTreeSet::new(),
             user: Arc::new(PackageUserStates::default()),
         }
     }
 
-    /// The platform's (framework-res's) protected broadcasts, added as PMS adds a scanned system package's (InstallPackageHelper.java:642-647).
-    pub fn with_platform_broadcasts(mut self, actions: impl IntoIterator<Item = String>) -> Self {
-        self.platform_broadcasts.extend(actions);
-        self
-    }
-
-    /// PackageManagerService.isProtectedBroadcast (:5526-5540): the prefix rules, then mProtectedBroadcasts = framework-res's and every system package's `<protected-broadcast>`s. A null action is not protected.
+    /// PackageManagerService.isProtectedBroadcast (:5526-5540): the prefix rules, then mProtectedBroadcasts = every package's `<protected-broadcast>`s (framework-res's: package `android`). A null action is not protected.
     pub fn is_protected_broadcast(&self, action: Option<&str>) -> bool {
         let Some(action) = action else {
             return false;
@@ -200,7 +191,6 @@ impl Packages {
         PROTECTED_BROADCAST_PREFIXES
             .iter()
             .any(|p| action.starts_with(p))
-            || self.platform_broadcasts.contains(action)
             || self
                 .list
                 .iter()
@@ -225,7 +215,7 @@ impl Packages {
         Packages { user, ..self }
     }
 
-    /// These packages with `records` in place: each replaces the stored record of its name, a new name is appended. Libraries, platform broadcasts and the user state are kept
+    /// These packages with `records` in place: each replaces the stored record of its name, a new name is appended. Libraries and the user state are kept
     /// (the list is cloned: tens of packages).
     pub fn with_records(&self, records: Vec<PackageRecord>) -> Packages {
         let mut list = self.list.clone();
@@ -238,7 +228,6 @@ impl Packages {
         Packages {
             list,
             libraries: self.libraries.clone(),
-            platform_broadcasts: self.platform_broadcasts.clone(),
             user: Arc::clone(&self.user),
         }
     }
@@ -545,32 +534,18 @@ struct Table {
 
 impl Permissions {
     /// AOSP's states: [`Permissions::with_defaults`] with no desktop default.
-    pub fn new(packages: &Packages, platform: &[PermissionDecl]) -> Self {
-        Self::with_defaults(packages, platform, permission::InstallDefaults::default())
+    pub fn new(packages: &Packages) -> Self {
+        Self::with_defaults(packages, permission::InstallDefaults::default())
     }
 
-    /// `platform` = framework-res's `<permission>` definitions, registered before every package's. `defaults`: the desktop adaptations of the states created here and by install batches.
-    pub fn with_defaults(
-        packages: &Packages,
-        platform: &[PermissionDecl],
-        defaults: permission::InstallDefaults,
-    ) -> Self {
-        let registry = permission::registry(
-            platform
-                .iter()
-                .map(|d| {
-                    (
-                        permission::PLATFORM_PACKAGE,
-                        d.name.as_str(),
-                        d.protection_level,
-                    )
-                })
-                .chain(packages.all().iter().flat_map(|o| {
-                    o.permission_decls().filter_map(move |d| {
-                        Some((o.name(), d.item.name.as_deref()?, d.protection_level as u32))
-                    })
-                })),
-        );
+    /// The registry: every package's `<permission>`s in scan order, so framework-res (package `android`, scanned first) defines the platform's. `defaults`: the desktop adaptations of the states
+    /// created here and by install batches.
+    pub fn with_defaults(packages: &Packages, defaults: permission::InstallDefaults) -> Self {
+        let registry = permission::registry(packages.all().iter().flat_map(|o| {
+            o.permission_decls().filter_map(move |d| {
+                Some((o.name(), d.item.name.as_deref()?, d.protection_level as u32))
+            })
+        }));
         let mut states: BTreeMap<u32, BTreeMap<String, PermissionState>> = BTreeMap::new();
         for p in packages.all() {
             let uid_states = states.entry(permission::app_id(p.uid)).or_default();
@@ -894,8 +869,8 @@ pub struct InstallFields<'a> {
     pub isa: &'a str,
     /// `/data/user/0/<package>`
     pub data_dir: &'a str,
-    /// `/data/user_de/0/<package>`
-    pub device_protected_data_dir: &'a str,
+    /// `/data/user_de/0/<package>`; with it the CE dir = `data_dir`. None for package `android`: PackageInfoUtils.initForUser sets dataDir only, CE and DE stay null
+    pub device_protected_data_dir: Option<&'a str>,
     /// The APK paths: PackageInstallerSession's uniform names below `code_dir` (an install), or the parse's own (a system scan: the partition's files keep their names).
     pub uniform_names: bool,
     /// ApplicationInfo.flags / privateFlags to add (the system scan's, by location: atl-services-types `system_packages`); 0 for an install.
@@ -987,8 +962,10 @@ impl InstallFields<'_> {
             a.native_library_root_requires_isa = true;
         }
         a.data_dir = Some(self.data_dir.to_owned());
-        a.credential_protected_data_dir = Some(self.data_dir.to_owned());
-        a.device_protected_data_dir = Some(self.device_protected_data_dir.to_owned());
+        a.credential_protected_data_dir = self
+            .device_protected_data_dir
+            .map(|_| self.data_dir.to_owned());
+        a.device_protected_data_dir = self.device_protected_data_dir.map(str::to_owned);
     }
 }
 
@@ -1042,6 +1019,31 @@ pub mod fixture {
             }),
             ..Default::default()
         }
+    }
+
+    /// framework-res as a scanned package (package `android`, uid 1000, FLAG_SYSTEM; scanned first): its `<permission>`s `defines` (name, protectionLevel).
+    pub fn framework(defines: &[(&str, i32)]) -> PackageRecord {
+        let mut r = record("android");
+        r.uid = 1000;
+        if let Some(a) = r.info.application_info.as_mut() {
+            a.flags |= FLAG_SYSTEM;
+        }
+        r.info.permissions = Some(
+            defines
+                .iter()
+                .map(|&(name, level)| {
+                    Some(PermissionInfo {
+                        item: PackageItemInfo {
+                            name: Some(name.to_owned()),
+                            ..Default::default()
+                        },
+                        protection_level: level,
+                        ..Default::default()
+                    })
+                })
+                .collect(),
+        );
+        r
     }
 
     pub fn record(package: &str) -> PackageRecord {
@@ -1334,13 +1336,14 @@ mod tests {
         }
     }
 
-    /// PackageManagerService.isProtectedBroadcast (:5526-5540): the platform's list, a (system) package's list as the install kept it, the hard-coded prefixes; null and others are not protected.
+    /// PackageManagerService.isProtectedBroadcast (:5526-5540): every package's list as the install kept it (framework-res's: package `android`), the hard-coded prefixes; null and others are not protected.
     #[test]
-    fn protected_broadcasts_are_the_platforms_the_system_packages_and_the_prefixes() {
+    fn protected_broadcasts_are_the_packages_and_the_prefixes() {
+        let mut android = framework(&[]);
+        android.protected_broadcasts = vec!["android.intent.action.BATTERY_CHANGED".into()];
         let mut bt = record("com.android.bluetooth");
         bt.protected_broadcasts = vec!["android.bluetooth.adapter.action.STATE_CHANGED".into()];
-        let packages = Packages::new(vec![bt, record("org.app")], BTreeMap::new())
-            .with_platform_broadcasts(["android.intent.action.BATTERY_CHANGED".to_owned()]);
+        let packages = Packages::new(vec![android, bt, record("org.app")], BTreeMap::new());
         for (action, want) in [
             (Some("android.intent.action.BATTERY_CHANGED"), true),
             (Some("android.bluetooth.adapter.action.STATE_CHANGED"), true),
@@ -1366,15 +1369,9 @@ mod tests {
         if let Some(a) = r.info.application_info.as_mut() {
             a.target_sdk_version = target_sdk;
         }
-        let platform =
-            [(INTERNET, 0x0), (POST_NOTIFICATIONS, 0x1), (CAMERA, 0x1)].map(|(name, level)| {
-                PermissionDecl {
-                    name: name.into(),
-                    protection_level: level,
-                }
-            });
-        let packages = Arc::new(Packages::new(vec![r.clone()], BTreeMap::new()));
-        (Permissions::new(&packages, &platform), r)
+        let framework = framework(&[(INTERNET, 0x0), (POST_NOTIFICATIONS, 0x1), (CAMERA, 0x1)]);
+        let packages = Arc::new(Packages::new(vec![framework, r.clone()], BTreeMap::new()));
+        (Permissions::new(&packages), r)
     }
 
     /// A package of the install-order tests: uid, targetSdk, FLAG_SYSTEM when `system`, its `<permission>`s (name, protectionLevel) and its `<uses-permission>`s.
@@ -1424,12 +1421,9 @@ mod tests {
         ]
     }
 
-    /// framework-res's one permission in these tests: `org.p0`, normal.
-    fn platform_decls() -> [PermissionDecl; 1] {
-        [PermissionDecl {
-            name: "org.p0".into(),
-            protection_level: 0,
-        }]
+    /// The framework of most tests: one normal permission, `org.p0`.
+    fn framework_record() -> PackageRecord {
+        framework(&[("org.p0", 0)])
     }
 
     fn names(list: &[&str]) -> Vec<String> {
@@ -1449,9 +1443,12 @@ mod tests {
     /// runs here (no package outside the batch); `a_definition_after_its_requester_is_not_granted` covers it.
     #[test]
     fn packages_added_equals_a_start_with_all() {
-        let all = Packages::new(install_order_set().to_vec(), BTreeMap::new());
-        let start = Permissions::new(&all, &platform_decls());
-        let batch = Permissions::new(&Packages::new(vec![], BTreeMap::new()), &platform_decls());
+        let all = Packages::new(
+            [vec![framework_record()], install_order_set().to_vec()].concat(),
+            BTreeMap::new(),
+        );
+        let start = Permissions::new(&all);
+        let batch = Permissions::new(&Packages::new(vec![framework_record()], BTreeMap::new()));
         batch.packages_added(&all, &names(&["org.s", "org.a", "org.b"]));
         assert_eq!(batch.table().states, start.table().states);
         assert_eq!(batch.table().registry, start.table().registry);
@@ -1471,10 +1468,13 @@ mod tests {
     #[test]
     fn a_definition_after_its_requester_is_not_granted() {
         let [s, a, b] = install_order_set();
-        let table = Permissions::new(&Packages::new(vec![], BTreeMap::new()), &platform_decls());
-        let first = Packages::new(vec![s.clone(), a.clone()], BTreeMap::new());
+        let table = Permissions::new(&Packages::new(vec![framework_record()], BTreeMap::new()));
+        let first = Packages::new(
+            vec![framework_record(), s.clone(), a.clone()],
+            BTreeMap::new(),
+        );
         table.packages_added(&first, &names(&["org.s", "org.a"]));
-        let second = Packages::new(vec![s, a, b], BTreeMap::new());
+        let second = Packages::new(vec![framework_record(), s, a, b], BTreeMap::new());
         table.packages_added(&second, &names(&["org.b"]));
         assert_eq!(view(&table, 1000, "org.m"), (true, 0, None));
         assert_eq!(view(&table, 10_001, "org.m"), (false, 0, None));
@@ -1487,13 +1487,13 @@ mod tests {
     fn an_update_keeps_runtime_grants() {
         let v1 = pkg("org.a", 10_001, 30, false, &[("org.d", 1)], &["org.d"]);
         let v2 = pkg("org.a", 10_001, 30, false, &[("org.d", 1)], &["org.d"]);
-        let p = Permissions::new(
-            &Packages::new(vec![v1.clone()], BTreeMap::new()),
-            &platform_decls(),
-        );
+        let p = Permissions::new(&Packages::new(
+            vec![framework_record(), v1.clone()],
+            BTreeMap::new(),
+        ));
         p.grant_runtime(&v1, "org.d").expect("requested");
         p.packages_added(
-            &Packages::new(vec![v2], BTreeMap::new()),
+            &Packages::new(vec![framework_record(), v2], BTreeMap::new()),
             &names(&["org.a"]),
         );
         assert_eq!(view(&p, 10_001, "org.d"), (true, 0, Some(true)));
@@ -1511,13 +1511,13 @@ mod tests {
             &["org.d", "org.p0"],
         );
         let v2 = pkg("org.a", 10_001, 30, false, &[("org.d", 1)], &["org.p0"]);
-        let p = Permissions::new(
-            &Packages::new(vec![v1.clone()], BTreeMap::new()),
-            &platform_decls(),
-        );
+        let p = Permissions::new(&Packages::new(
+            vec![framework_record(), v1.clone()],
+            BTreeMap::new(),
+        ));
         p.grant_runtime(&v1, "org.d").expect("requested");
         p.packages_added(
-            &Packages::new(vec![v2], BTreeMap::new()),
+            &Packages::new(vec![framework_record(), v2], BTreeMap::new()),
             &names(&["org.a"]),
         );
         assert_eq!(view(&p, 10_001, "org.d"), (false, 0, None));
@@ -1530,14 +1530,14 @@ mod tests {
         let a1 = pkg("org.a", 10_001, 30, false, &[("org.d", 1)], &["org.d"]);
         let b = pkg("org.b", 10_002, 30, false, &[], &["org.d"]);
         let a2 = pkg("org.a", 10_001, 30, false, &[], &[]);
-        let p = Permissions::new(
-            &Packages::new(vec![a1.clone(), b.clone()], BTreeMap::new()),
-            &platform_decls(),
-        );
+        let p = Permissions::new(&Packages::new(
+            vec![framework_record(), a1.clone(), b.clone()],
+            BTreeMap::new(),
+        ));
         p.grant_runtime(&a1, "org.d").expect("requested");
         p.grant_runtime(&b, "org.d").expect("requested");
         p.packages_added(
-            &Packages::new(vec![a2, b], BTreeMap::new()),
+            &Packages::new(vec![framework_record(), a2, b], BTreeMap::new()),
             &names(&["org.a"]),
         );
         assert_eq!(view(&p, 10_001, "org.d"), (false, 0, None));
@@ -1551,13 +1551,13 @@ mod tests {
         let a1 = pkg("org.a", 10_001, 30, false, &[("org.n", 0)], &["org.n"]);
         let b = pkg("org.b", 10_002, 30, false, &[], &["org.n"]);
         let a2 = pkg("org.a", 10_001, 30, false, &[("org.n", 1)], &["org.n"]);
-        let p = Permissions::new(
-            &Packages::new(vec![a1, b.clone()], BTreeMap::new()),
-            &platform_decls(),
-        );
+        let p = Permissions::new(&Packages::new(
+            vec![framework_record(), a1, b.clone()],
+            BTreeMap::new(),
+        ));
         assert_eq!(view(&p, 10_002, "org.n"), (true, 0, None));
         p.packages_added(
-            &Packages::new(vec![a2, b], BTreeMap::new()),
+            &Packages::new(vec![framework_record(), a2, b], BTreeMap::new()),
             &names(&["org.a"]),
         );
         assert_eq!(view(&p, 10_001, "org.n"), (false, 0, Some(false)));
@@ -1571,13 +1571,13 @@ mod tests {
         let a1 = pkg("org.a", 10_001, 30, false, &[("org.n", 0)], &["org.n"]);
         let b = pkg("org.b", 10_002, 30, false, &[], &["org.n"]);
         let a2 = pkg("org.a", 10_001, 30, false, &[("org.n", 2)], &["org.n"]);
-        let p = Permissions::new(
-            &Packages::new(vec![a1, b.clone()], BTreeMap::new()),
-            &platform_decls(),
-        );
+        let p = Permissions::new(&Packages::new(
+            vec![framework_record(), a1, b.clone()],
+            BTreeMap::new(),
+        ));
         assert_eq!(view(&p, 10_002, "org.n"), (true, 0, None));
         p.packages_added(
-            &Packages::new(vec![a2, b], BTreeMap::new()),
+            &Packages::new(vec![framework_record(), a2, b], BTreeMap::new()),
             &names(&["org.a"]),
         );
         assert_eq!(view(&p, 10_002, "org.n"), (false, 0, None));
@@ -1588,16 +1588,7 @@ mod tests {
     /// (evaluatePermissionState :1103-1110); a grant of the app's own permission (no flags) is kept.
     #[test]
     fn a_review_required_grant_does_not_carry_into_a_modern_update() {
-        let platform = [
-            PermissionDecl {
-                name: "org.p0".into(),
-                protection_level: 0,
-            },
-            PermissionDecl {
-                name: "org.pd".into(),
-                protection_level: 1,
-            },
-        ];
+        let android = framework(&[("org.p0", 0), ("org.pd", 1)]);
         let v1 = pkg(
             "org.a",
             10_001,
@@ -1614,11 +1605,11 @@ mod tests {
             &[("org.d", 1)],
             &["org.pd", "org.d"],
         );
-        let p = Permissions::new(&Packages::new(vec![v1], BTreeMap::new()), &platform);
+        let p = Permissions::new(&Packages::new(vec![android.clone(), v1], BTreeMap::new()));
         assert_eq!(view(&p, 10_001, "org.pd"), (true, 0x48, Some(true)));
         assert_eq!(view(&p, 10_001, "org.d"), (true, 0, Some(true)));
         p.packages_added(
-            &Packages::new(vec![v2], BTreeMap::new()),
+            &Packages::new(vec![android, v2], BTreeMap::new()),
             &names(&["org.a"]),
         );
         assert_eq!(view(&p, 10_001, "org.pd"), (false, 0, Some(false)));
@@ -1665,14 +1656,11 @@ mod tests {
     /// `initial_states` call). A targetSdk 36 batch member's POST_NOTIFICATIONS starts granted as GRANTED_BY_DEFAULT (0x20, PackageManager.java:5320); the batch's trim keeps it (not a REVIEW_REQUIRED grant).
     #[test]
     fn install_batch_applies_notification_default() {
-        let platform =
-            [(INTERNET, 0x0), (POST_NOTIFICATIONS, 0x1)].map(|(name, level)| PermissionDecl {
-                name: name.into(),
-                protection_level: level,
-            });
         let p = Permissions::with_defaults(
-            &Packages::new(Vec::new(), BTreeMap::new()),
-            &platform,
+            &Packages::new(
+                vec![framework(&[(INTERNET, 0x0), (POST_NOTIFICATIONS, 0x1)])],
+                BTreeMap::new(),
+            ),
             permission::InstallDefaults {
                 grant_notifications: true,
             },
@@ -1900,7 +1888,7 @@ mod tests {
             code_dir: "/code/a",
             isa: "x86_64",
             data_dir: "/ce/a",
-            device_protected_data_dir: "/de/a",
+            device_protected_data_dir: Some("/de/a"),
             uniform_names: true,
             flags: 0,
             private_flags: 0,
@@ -1933,7 +1921,7 @@ mod tests {
             code_dir: "/product/app/webview",
             isa: "x86_64",
             data_dir: "/ce/w",
-            device_protected_data_dir: "/de/w",
+            device_protected_data_dir: Some("/de/w"),
             uniform_names: false,
             flags,
             private_flags: 0,
@@ -1980,7 +1968,7 @@ mod tests {
             code_dir: "/part/app/A",
             isa: "x86_64",
             data_dir: "/ce/a",
-            device_protected_data_dir: "/de/a",
+            device_protected_data_dir: Some("/de/a"),
             uniform_names: false,
             flags: FLAG_SYSTEM,
             private_flags: PRIVATE_FLAG_PRIVILEGED,

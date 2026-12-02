@@ -23,7 +23,7 @@ use crate::gate_goals::{
 };
 use crate::host_art::{self, HostArt};
 use crate::nested_wayland::dying_with_parent;
-use crate::{manifest, out, packages, remote, tree};
+use crate::{out, packages, remote, tree};
 
 /// The keystore modules (gate_goals.rs `keystore`), each installed at `<out>/device/<module>/<module>`.
 const KEYSTORE2: &str = "keystore2";
@@ -1562,10 +1562,10 @@ impl Runtime {
         FIRST_APP_UID + u32::try_from(own).expect("a handful of platform rows")
     }
 
-    /// The platform packages this runtime places ([`PACKAGE_ROWS`]), each a system package of the boot scan (PackageManagerService scanSystemDirs): with the default rows the settings provider and the
-    /// WebView provider, 2. A gate's own placed fixture APKs come on top.
+    /// The platform packages of the boot scan (PackageManagerService scanSystemDirs) this runtime places: framework-res (package `android`, every run) + [`PACKAGE_ROWS`] (by default the settings
+    /// provider and the WebView provider) = 3. A gate's own placed fixture APKs come on top.
     pub fn platform_packages(&self) -> usize {
-        self.placed(&PACKAGE_ROWS)
+        1 + self.placed(&PACKAGE_ROWS)
     }
 
     /// How many of `rows` (install paths below a partition) the run places.
@@ -2454,17 +2454,6 @@ impl Runtime {
             written.push(file.clone());
             cmd.arg("--package").arg(file);
         }
-        // framework-res's manifest, read as an app's is (aapt2): the install grants from its permission definitions, the broadcast sender check from its protected broadcasts
-        let platform = run.scratch.join("platform-manifest.json");
-        std::fs::write(
-            &platform,
-            serde_json::to_vec_pretty(&manifest::read_platform(
-                &self.apk.aapt2,
-                &self.framework_res,
-            )?)?,
-        )?;
-        written.push(platform.clone());
-        cmd.arg("--platform-manifest").arg(platform);
         for (name, lib) in &run.libraries {
             cmd.arg("--shared-library").arg(lib.to_arg(name, &lib.file));
         }

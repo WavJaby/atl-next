@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 //! `xtask test system-scan`: a preinstalled package (plan system-packages SP2). Fixture xtask-harness/testdata/system-scan, placed by atld `--file` at `/product/app/AtlSystemScan/AtlSystemScan.apk`
 //! and launched; checks are lines of its log (tag AtlSystemScan) and of the services' log:
-//! - the services' scan accepted the fixture beside the platform packages every run places (`scan: <n> system packages, 0 skipped`, n = `Runtime::platform_packages` + 1: since f63030b3 every run places the WebView provider too);
+//! - the services' scan accepted the fixture beside the platform packages every run places (`scan: <n> system packages, 0 skipped`, n = `Runtime::platform_packages` (framework-res included) + 1);
 //! - PackageManager's ApplicationInfo of it has FLAG_SYSTEM and its sourceDir is the /product path (the parse's own name, not `base.apk`);
-//! - its sandbox reads that file (the product partition is bound into every app) and a write there fails EROFS (bound read-only).
+//! - its sandbox reads that file (the product partition is bound into every app) and a write there fails EROFS (bound read-only);
+//! - row `platform`: package `android` (framework-res, scanned from /system/framework) is uid 1000, FLAG_SYSTEM, at that path, signed by the platform role (`getPackageInfo("android", GET_SIGNING_CERTIFICATES)` in the fixture).
 //!
 //! `--break-as-session` installs the same APK as an install session instead (not placed): the FLAG_SYSTEM, sourceDir and EROFS checks must fail.
 //!
@@ -20,6 +21,8 @@ use atl_layout::Layout;
 
 use crate::app::kill_pid;
 use crate::atld_run::{Package, Run, Runtime};
+use crate::keys;
+use crate::signing;
 use crate::wait::{LOOP_POLL, Miss, Wait, judge_checks, stopped_at, until_child};
 
 #[derive(clap::Args)]
@@ -48,6 +51,8 @@ const MODULE: &str = "AtlSystemScan";
 /// A cold start (ART without a boot image interprets framework.jar's class init), as `xtask test app`'s limit.
 const LIMIT: Duration = Duration::from_secs(180);
 const TAIL: usize = 30;
+/// Process.SYSTEM_UID (AOSP): the uid of package android (framework-res) and of its shared user android.uid.system.
+const SYSTEM_UID: u32 = 1000;
 
 const READ: &str = "AtlSystemScan: read zip";
 const EROFS: &str = "AtlSystemScan: write EROFS";
@@ -180,6 +185,12 @@ fn launch_arm(root: &Path, args: &Args, work: &Path, apk: &Path) -> Result<ExitC
         println!("---- app log\n{text}");
     }
     let identity = format!("AtlSystemScan: system true source {at}");
+    // package android: framework-res scanned from /system/framework as the system uid, FLAG_SYSTEM, signed by the platform role's certificate
+    let keys = keys::dev_dir(&Layout::of(root)?);
+    let framework = format!(
+        "AtlSystemScan: platform uid {SYSTEM_UID} system true source /system/framework/framework-res.apk signer {}",
+        signing::role_digest(&keys, "platform")?
+    );
     let checks = [
         (
             "the services scanned the fixture beside the platform packages",
@@ -188,6 +199,10 @@ fn launch_arm(root: &Path, args: &Args, work: &Path, apk: &Path) -> Result<ExitC
         (
             "PackageManager: FLAG_SYSTEM, sourceDir in /product",
             text.contains(&identity),
+        ),
+        (
+            "row platform: package android is framework-res in /system/framework (uid 1000, FLAG_SYSTEM, the platform signer)",
+            text.contains(&framework),
         ),
         ("the app sandbox reads the APK", text.contains(READ)),
         ("a write there fails EROFS", text.contains(EROFS)),

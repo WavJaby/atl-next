@@ -383,7 +383,7 @@ impl VmHandle {
 
 const EXIT_FAILURE: i32 = 1;
 
-/// A package dir as AOSP's PackageLite describes it (`Vm::parse_cluster`): the PackageLite object `install_natives` reads (the split names reach the output in the PackageInfo).
+/// A package dir or APK file as AOSP's PackageLite describes it (`Vm::parse_lite`): the PackageLite object `install_natives` reads (the split names reach the output in the PackageInfo).
 /// `lite` is a local reference of the main thread: valid until the VM is shut down, so the caller drops this first.
 pub struct Cluster<'vm> {
     vm: &'vm Vm,
@@ -1295,14 +1295,15 @@ impl Vm {
         Ok(value)
     }
 
-    /// Installer slice M1: `ApkLiteParseUtils.parseClusterPackageLite(parse_input(), new File(dir), 0)`, which reads every APK in `dir` through ApkAssets and refuses a split whose package or versionCode differs.
+    /// Installer slice M1: `ApkLiteParseUtils.parsePackageLite(parse_input(), new File(path), 0)`, PMS's own dispatch: a dir is a cluster (every APK in it, through ApkAssets; a split whose
+    /// package or versionCode differs is refused), a file one monolithic APK (framework-res, scanned in place at /system/framework).
     /// Flags 0: no certificates collected. An error result as `parse_result`'s.
-    pub fn parse_cluster(&self, dir: &Path) -> Result<Cluster<'_>> {
-        let file = self.file(dir)?;
+    pub fn parse_lite(&self, path: &Path) -> Result<Cluster<'_>> {
+        let file = self.file(path)?;
         let utils = self.find_class(c"android/content/pm/parsing/ApkLiteParseUtils")?;
         let parse = self.method(
             utils,
-            c"parseClusterPackageLite",
+            c"parsePackageLite",
             c"(Landroid/content/pm/parsing/result/ParseInput;Ljava/io/File;I)Landroid/content/pm/parsing/result/ParseResult;",
             true,
         )?;
@@ -1312,13 +1313,9 @@ impl Vm {
             jni::jvalue { l: file },
             jni::jvalue { i: 0 },
         ];
-        let result = self.call_static_object(
-            utils,
-            parse,
-            &args,
-            "ApkLiteParseUtils.parseClusterPackageLite",
-        )?;
-        let lite = self.parse_result(result, "ApkLiteParseUtils.parseClusterPackageLite")?;
+        let result =
+            self.call_static_object(utils, parse, &args, "ApkLiteParseUtils.parsePackageLite")?;
+        let lite = self.parse_result(result, "ApkLiteParseUtils.parsePackageLite")?;
         Ok(Cluster { vm: self, lite })
     }
 

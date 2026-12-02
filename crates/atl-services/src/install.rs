@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, ensure};
-use atl_android_paths::{DATA_APP, DATA_USER, DATA_USER_DE};
+use atl_android_paths::{DATA_APP, DATA_SYSTEM, DATA_USER, DATA_USER_DE};
 use atl_broker::control::StagedName;
 use atl_parcelables::android::content::pm::{ApplicationInfo, PackageInfo};
 use atl_services_types::native_libs::{SupportedAbi, instruction_set};
@@ -680,12 +680,20 @@ impl Parsed {
             .as_ref()
             .and_then(|a| a.primary_cpu_abi.clone());
         let isa = instruction_set(primary.as_deref(), &c.abis).to_owned();
+        // PackageInfoUtils.initForUser (AOSP :1062-1068): package `android` keeps dataDir = /data/system, with no device-protected dir
+        let system = name == atl_services_types::permission::PLATFORM_PACKAGE;
+        let data_dir = if system {
+            DATA_SYSTEM.to_owned()
+        } else {
+            format!("{DATA_USER}/0/{name}")
+        };
+        let device_dir = (!system).then(|| format!("{DATA_USER_DE}/0/{name}"));
         InstallFields {
             uid,
             code_dir,
             isa: &isa,
-            data_dir: &format!("{DATA_USER}/0/{name}"),
-            device_protected_data_dir: &format!("{DATA_USER_DE}/0/{name}"),
+            data_dir: &data_dir,
+            device_protected_data_dir: device_dir.as_deref(),
             uniform_names,
             flags,
             private_flags,
@@ -1031,7 +1039,7 @@ mod tests {
         state: &Arc<PackageUserStates>,
         stops: Arc<dyn PackageStops>,
     ) -> Installer {
-        let permissions = Arc::new(Permissions::new(&table.snapshot(), &[]));
+        let permissions = Arc::new(Permissions::new(&table.snapshot()));
         Installer::new(
             Arc::clone(control),
             test_config(),

@@ -1967,6 +1967,13 @@ impl Inner {
                 p.name()
             )));
         }
+        // package `android` (framework-res) has components only for system_server's process (android:process="system"), which does not exist here -> refused, counted
+        if p.name() == atl_services_types::permission::PLATFORM_PACKAGE {
+            atl_diag::refused(AM, "start refused: package android runs in system_server");
+            return Err(std::io::Error::other(
+                "package android: no system_server process",
+            ));
+        }
         // the record is read under the state lock: a caller's snapshot may predate an update published while it waited for the lock
         let packages = self.packages.snapshot();
         let Some(p) = packages.by_name(p.name()) else {
@@ -4223,7 +4230,7 @@ mod tests {
     /// A manager whose live table holds `list`, its processes going through `control`.
     fn manager_over(control: Arc<dyn ProcessControl>, list: Vec<PackageRecord>) -> ActivityManager {
         let packages = Arc::new(PackageTable::new(Packages::new(list, Default::default())));
-        let permissions = Arc::new(Permissions::new(&packages.snapshot(), &[]));
+        let permissions = Arc::new(Permissions::new(&packages.snapshot()));
         ActivityManager::new(
             packages,
             permissions,
@@ -4710,7 +4717,7 @@ mod tests {
             vec![package],
             Default::default(),
         )));
-        let permissions = Arc::new(Permissions::new(&packages.snapshot(), &[]));
+        let permissions = Arc::new(Permissions::new(&packages.snapshot()));
         ActivityManager::new(
             packages,
             permissions,
@@ -4862,7 +4869,7 @@ mod tests {
             vec![p1, p2],
             Default::default(),
         )));
-        let permissions = Arc::new(Permissions::new(&packages.snapshot(), &[]));
+        let permissions = Arc::new(Permissions::new(&packages.snapshot()));
         let am = ActivityManager::new(
             packages,
             permissions,
