@@ -1765,22 +1765,20 @@ fn reports_present(line: &str) -> bool {
     line.contains(PRESENT_LINE) || line.contains(FPS_LINE)
 }
 
-/// Frames presented so far, a lower bound: the larger of the last present line's `n=` and the sum of the fps lines' `presented=` (the compositor logs neither per frame).
+/// Scenes presented to the host: the last `composer: counters` line's `scenes_taken` - `presents_refused` (taken = presented + refused, mailbox.rs).
+/// Running totals, flushed when the clock parks and at each counters period's end (host.rs `deliver_frame`, `Composer::run`): the last line is the state after the last work, at most one period late.
+/// A line logged mid-take counts that scene early (transient). Not read: the sampled `ui: present` debug lines and the per-window fps lines. No counters line, or no field: 0.
 pub(crate) fn presented_total(app_log: &str) -> u64 {
-    let field = |l: &str, key: &str| -> Option<u64> {
-        let (_, rest) = l.split_once(key)?;
-        rest.split_whitespace().next()?.parse().ok()
+    let Some(line) = crate::composer::last_counters(app_log) else {
+        return 0;
     };
-    let mut pow2 = 0;
-    let mut fps = 0;
-    for l in app_log.lines() {
-        if l.contains(PRESENT_LINE) {
-            pow2 = pow2.max(field(l, " n=").unwrap_or(0));
-        } else if l.contains(FPS_LINE) {
-            fps += field(l, "presented=").unwrap_or(0);
-        }
+    match (
+        crate::composer::field(line, "scenes_taken"),
+        crate::composer::field(line, "presents_refused"),
+    ) {
+        (Some(taken), Some(refused)) => taken.saturating_sub(refused),
+        _ => 0,
     }
-    pow2.max(fps)
 }
 
 /// Whether a frame was presented at or after `from_ms`: a present or fps report stamped there. A present line is logged only for a presented frame, so one is enough (an fps window closes at a later event, possibly past the watch).
@@ -1807,7 +1805,7 @@ fn fps_frames_since(app: &str, resume_ms: u64) -> Option<u64> {
         .reduce(u64::saturating_add)
 }
 
-/// Where the frames stopped, from the composer's last counters line: buffers latched from the app, scenes published, and scenes the window took (each take is one present line).
+/// Where the frames stopped, from the composer's last counters line: buffers latched from the app, scenes published, and scenes the window took (each take is presented or refused).
 /// Buffers without scenes = the clock never composed; scenes without takes = the window's frame clock never took one (unmapped, or not ticking).
 fn scene_counts(app: &str) -> String {
     let Some(line) = crate::composer::last_counters(app) else {
@@ -2358,15 +2356,36 @@ services: window add org.x/org.x.Consent type 2 attrs -2x-2 gravity 0x11 at 0,0 
         assert_eq!(line, "run-apk: ok settled; frames not judged");
     }
 
-    /// Present lines at 1, 2, 4, 8 and fps lines of 5 + 6 frames: the total is the larger bound, 11; before the fps lines, the last power of two.
+    /// Composer counters, fps and paint lines of three red runs and of one run cut at its first present (testdata/present-count: the lines as window-tiled.log keeps them).
+    const RED_RUN_LAND: &str = include_str!("../testdata/present-count/red-land-q260.log");
+    const RED_RUN_D21_A: &str = include_str!("../testdata/present-count/red-d21-034250.log");
+    const RED_RUN_D21_B: &str = include_str!("../testdata/present-count/red-d21-035821.log");
+    const ONE_PRESENT_RUN: &str =
+        include_str!("../testdata/present-count/one-present-land-q260.log");
+
+    /// The red runs' last counters line says `scenes_taken=3 presents_refused=0`: expected 3 is that log text. The old max-of-two read `fps presented=1` there; a sum of the counters lines would give 5.
     #[test]
-    fn presented_total_takes_the_larger_bound() {
-        let pow2 = "1 D atl-composer: ui: present n=1 time_ns=1\n2 D atl-composer: ui: present n=2 time_ns=2\n\
-                    3 D atl-composer: ui: present n=4 time_ns=4\n4 D atl-composer: ui: present n=8 time_ns=8\n";
-        assert_eq!(presented_total(pow2), 8);
-        let fps = "5 I composer: fps presented=5 taken=5 buffer=1x1 window=1x1\n\
-                   6 I composer: fps presented=6 taken=6 buffer=1x1 window=1x1\n";
-        assert_eq!(presented_total(&format!("{pow2}{fps}")), 11);
+    fn presented_total_reads_the_last_counters_line() {
+        for log in [RED_RUN_LAND, RED_RUN_D21_A, RED_RUN_D21_B] {
+            assert_eq!(presented_total(log), 3);
+        }
+        // a run cut at its first present: its last counters line says `scenes_taken=1 presents_refused=0`
+        assert_eq!(presented_total(ONE_PRESENT_RUN), 1);
+    }
+
+    /// `taken` counts every scene the window took, `presents_refused` the ones it could not present: presented = taken - refused (mailbox.rs `take`, `refused`).
+    #[test]
+    fn presented_total_is_taken_minus_refused() {
+        let line = "1.0  INFO composer: counters ticks=3 scenes_taken=5 scenes_dropped=0 presents_refused=2\n";
+        assert_eq!(presented_total(line), 3);
+    }
+
+    /// Debug `n=` present lines and fps windows are not counted: with no counters line the total is 0.
+    #[test]
+    fn presented_total_ignores_the_sampled_and_window_lines() {
+        let other = "1 D atl-composer: ui: present n=8 time_ns=8\n\
+                     2 I composer: fps presented=11 taken=11 buffer=1x1 window=1x1 elapsed_us=1000000\n";
+        assert_eq!(presented_total(other), 0);
         assert_eq!(presented_total(""), 0);
     }
 

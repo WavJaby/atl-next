@@ -4286,6 +4286,29 @@ fn opening_size_i32(display: DisplayModel) -> (i32, i32) {
 mod tests {
     use super::*;
 
+    /// The app log's mapped line; the kept excerpt (testdata/present-count, verbatim composer lines) drops it, so the test prepends it.
+    const MAPPED: &str = "atl-composer: ui: first frame mapped=true";
+
+    /// The gate reads the composer's presented scenes: the three red runs had 3 (the old max-of-two read 1), one present stays red, and 2 passes (threshold unchanged).
+    #[test]
+    fn gtk_window_check_counts_the_composer_presents() {
+        let red = include_str!("../testdata/present-count/red-land-q260.log");
+        assert_eq!(
+            gtk_window_check(&format!("{MAPPED}\n{red}")),
+            Ok("mapped, 3 scenes presented".to_owned())
+        );
+        let one = include_str!("../testdata/present-count/one-present-land-q260.log");
+        assert_eq!(
+            gtk_window_check(&format!("{MAPPED}\n{one}")),
+            Err("1 scenes presented, 2 wanted".to_owned())
+        );
+        let two = "1.0  INFO composer: counters ticks=2 scenes_taken=2 scenes_dropped=0 presents_refused=0\n";
+        assert_eq!(
+            gtk_window_check(&format!("{MAPPED}\n{two}")),
+            Ok("mapped, 2 scenes presented".to_owned())
+        );
+    }
+
     /// Lines as the app log has them (step1-webview run, 2026-11-22): the module's attach record, then ART's first libbase record.
     const ATTACH: &str =
         "1795287835.463  INFO atl-platform-ui: module attached: GTK 4.18.6 on thread atl-display";

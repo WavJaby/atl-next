@@ -942,7 +942,7 @@ impl Driver<'_> {
         Ok(())
     }
 
-    /// Frames presented so far (a lower bound: run_apk::presented_total), so a frame count may lag up to the fps line's second.
+    /// Scenes presented so far (run_apk::presented_total): a count lags the last work by up to one counters period (1 s).
     fn presents(&self) -> u64 {
         crate::run_apk::presented_total(&atl_diag::logfiles::read(self.t.app_log))
     }
@@ -1184,7 +1184,8 @@ impl Driver<'_> {
             ensure!((self.t.alive)(), "the app ended measuring fps");
             std::thread::sleep(POLL);
         }
-        let fps = (self.presents() - first) as f64 / start.elapsed().as_secs_f64();
+        // presented_total can dip by a transient in-flight take: no underflow
+        let fps = self.presents().saturating_sub(first) as f64 / start.elapsed().as_secs_f64();
         println!("drive: fps {fps:.1} over {ms} ms (tier {tier}, floor {floor})");
         ensure!(
             fps >= floor,
