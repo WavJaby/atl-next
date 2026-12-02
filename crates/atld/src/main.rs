@@ -656,6 +656,10 @@ impl Root {
     fn log(&self, name: &str) -> PathBuf {
         self.root.join("log").join(format!("{name}.log"))
     }
+    /// The empty dir every atl-sandbox launch mounts its root on (atl_broker `Broker::start`).
+    fn stage(&self) -> PathBuf {
+        self.root.join("stage")
+    }
     /// atld's private copies of the helper executables the broker binds or runs ([`pin_helper`]).
     fn helpers(&self) -> PathBuf {
         self.root.join("helpers")
@@ -2665,6 +2669,7 @@ fn run(a: &Args) -> Result<ExitCode> {
         &a.binderd,
         &stub,
         &sandbox,
+        &r.stage(),
         std::fs::File::create(r.log("binderd"))?,
     )?;
     let broker = if a.no_app_seccomp {
@@ -3975,8 +3980,8 @@ mod tests {
         assert!(atl_diag::summary::parse_stamp(stamp).is_some(), "{l}");
         assert!(kernel_line("<4>t: w").contains(" W kmsg/t: w"));
         assert_eq!(
-            kernel_line("sandbox-stub: landlock abi=3"),
-            "sandbox-stub: landlock abi=3\n"
+            kernel_line("atl-sandbox: landlock abi=3"),
+            "atl-sandbox: landlock abi=3\n"
         );
     }
 

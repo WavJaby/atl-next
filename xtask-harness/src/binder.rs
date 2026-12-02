@@ -189,6 +189,8 @@ pub(crate) fn start_binderd(root: &Path, out: &Path, log: &Path) -> Result<(Brok
         &built.bin("atl-binderd"),
         &built.bin("atl-sandbox-stub"),
         &built.bin("atl-sandbox"),
+        // beside the log: a dir of the gate's own, never a bind source
+        &log.with_extension("stage"),
         std::fs::File::create(log)?,
     )
     .context("starting atl-binderd")

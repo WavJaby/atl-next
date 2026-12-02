@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: MIT
-//! The sandboxes' seccomp filters, one per [`Profile`]. bwrap installs it (`--seccomp FD`) before the sandboxed program runs, so every thread inherits it.
+//! The sandboxes' seccomp filters, one per [`Profile`]. The launcher installs it (atl-sandbox last before its exec, bwrap `--seccomp FD`) before the sandboxed program runs, so every thread inherits it.
 //! BinderDaemon: a measured allow-list, everything else kills ([`binderd_program`]; derivation in arch.rs).
 //! App: the INTERNET rule (socket(AF_INET | AF_INET6) -> EPERM unless the process holds Net, [`inet_rules`]), io_uring_setup -> EACCES, then the thread-priority rule (seccompiler 0.5); every other syscall is allowed.
 //! Installer: a measured allow-list like BinderDaemon's ([`arch::INSTALLER_SYSCALLS`]), socket only for AF_UNIX; anything else kills the process.
 //! Both allow-lists add newer.rs's rows (calls newer glibc / Rust std / kernels substitute), each answered Allow or ENOSYS per profile: a hand-written prefix returns ENOSYS before seccompiler's
 //! program runs (seccompiler 0.5 has one match action per filter). A kill is reported by [`death`]: the parent's error names SIGSYS and the audit record, and counts it per profile.
-//! App rule (thread priority, two capability tiers chosen by the host's RLIMIT_NICE hard limit H, [`granted_nice`]): the stub raises the soft limit to H ([`NiceTiers`]), so a nice the kernel then accepts from any
+//! App rule (thread priority, two capability tiers chosen by the host's RLIMIT_NICE hard limit H, [`granted_nice`]): the sandbox raises the soft limit to H (atl_specialize `Plan::nice`) ([`NiceTiers`]), so a nice the kernel then accepts from any
 //! current value (n >= 20 - H, kernel `can_nice`) reaches it and takes effect ("host-nice"); a lower one is answered 0 and changes nothing ("baseline"). getpriority keeps reporting the kernel's real value.
 //! Condition defended: Android grants every app RLIMIT_NICE 40/40 (init.rc `setrlimit nice 40 40`), so its apps never see setpriority fail on their own threads; Process.setThreadPriority turns EACCES into
 //! SecurityException (android_util_Process.cpp), which kills e.g. Firebase's executor threads and ART's queued-work looper. Hosts grant less (WSL 0, a GameMode host 30). Retires when H >= 40 (the rule then matches nothing).
 //! One static floor, not the kernel's "raising is always allowed": seccomp cannot see the current nice, and a floor keeps lower/restore pairs consistent (both applied, or both ignored).
-//! seccomp cannot count: the per-process evidence is the stub's `sandbox-stub: nice` line, the test below, and `xtask test app`'s priority row with and without `--no-app-seccomp`.
+//! seccomp cannot count: the evidence is the test below and `xtask test app`'s priority row with and without `--no-app-seccomp`, which prints the tier line ([`NiceTiers::describe`]).
 
 mod arch;
 pub mod newer;
@@ -84,7 +84,7 @@ impl NiceTiers {
         })
     }
 
-    /// The stub's log line for this process ([`stub_args`](crate::stub_args) `--nice`).
+    /// The tier as one line (the priority row's evidence).
     pub fn describe(self) -> String {
         let tier = match self.floor {
             f if f > MAX_NICE => "baseline",
@@ -205,7 +205,7 @@ fn allow_list(
     Ok(p)
 }
 
-/// bwrap ends with 128 + the signal when its child dies by one (observed: the installer's SIGSYS as exit 159); a process killed outside bwrap reports the signal itself.
+/// The launcher (atl-sandbox, bwrap) ends with 128 + the signal when its program dies by one (observed: the installer's SIGSYS as exit 159); a process killed outside a launcher reports the signal itself.
 const SIGNAL_EXIT_BASE: i32 = 128;
 
 /// Seccomp kills per profile this process saw ([`death`]), indexed by [`profile_index`].
@@ -221,9 +221,9 @@ fn profile_index(profile: Profile) -> usize {
     }
 }
 
-/// Whether `status` of a process sandboxed in `profile` is a seccomp kill (SIGSYS, directly or as bwrap's 128 + SIGSYS): then counts it and returns the line naming it and where the denied call is recorded.
+/// Whether `status` of a process sandboxed in `profile` is a seccomp kill (SIGSYS, directly or as the launcher's 128 + SIGSYS): then counts it and returns the line naming it and where the denied call is recorded.
 /// The filter's action is SECCOMP_RET_KILL_PROCESS, which the kernel logs by default (`/proc/sys/kernel/seccomp/actions_logged` holds kill_process) as an audit record naming the call; the parent cannot
-/// learn the number otherwise (the kill leaves no handler to run, and bwrap execs the program, so no handler of ours survives).
+/// learn the number otherwise (the kill leaves no handler to run, and the launcher execs the program, so no handler of ours survives).
 pub fn death(profile: Profile, status: &std::process::ExitStatus) -> Option<String> {
     use std::os::unix::process::ExitStatusExt;
     let sys = status.signal() == Some(libc::SIGSYS)

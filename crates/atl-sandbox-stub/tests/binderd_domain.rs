@@ -35,11 +35,13 @@ fn gate() -> std::io::Result<ExitCode> {
     let log_path =
         std::env::temp_dir().join(format!("atl-binderd-domain-{}.log", std::process::id()));
     let log = std::fs::File::create(&log_path)?;
-    // no zygote here, so atl-sandbox is never run
+    // nothing spawned here, so atl-sandbox is never run and the stage stays unused
+    let stage = log_path.with_extension("stage");
     let (broker, mut process) =
-        atl_broker::Broker::start(&exe, STUB.as_ref(), "atl-sandbox".as_ref(), log)?;
+        atl_broker::Broker::start(&exe, STUB.as_ref(), "atl-sandbox".as_ref(), &stage, log)?;
     let status = process.child.wait()?;
     drop(broker);
+    let _ = std::fs::remove_dir(&stage);
     let text = std::fs::read_to_string(&log_path)?;
     std::fs::remove_file(&log_path)?;
     let want = format!("probe: own=ok stub=err:{EACCES}");

@@ -212,6 +212,42 @@ fn program_is_pid_2_under_its_init() {
 }
 
 #[test]
+fn broker_finds_the_program_under_the_init() {
+    let p = plan("program-pid");
+    let mut l = launch(&p, "read x", None);
+    let c = l.init_pid();
+    let deadline = Instant::now() + POLL_LIMIT;
+    let kids = loop {
+        let k = children(c);
+        if !k.is_empty() || Instant::now() > deadline {
+            break k;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let found = atl_broker::program_host_pid(c);
+    let (_, code, err) = l.finish();
+    let _ = std::fs::remove_dir(&p.stage);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(vec![found.unwrap()], kids);
+}
+
+/// A file bound over a /proc entry (atld's guest cpuinfo) covers the fresh procfs's file, as bwrap's `--proc` before its binds did.
+#[test]
+fn proc_file_bind_covers_the_fresh_proc() {
+    let mut p = plan("proc-file");
+    let file = p.stage.with_extension("cpuinfo");
+    std::fs::write(&file, "guest cpuinfo\n").unwrap();
+    p.mounts.push(Mount {
+        host: file.clone(),
+        at: "/proc/cpuinfo".into(),
+        grant: Grant::Ro,
+    });
+    let (out, code, err) = run(&p, "cat /proc/cpuinfo | head -1");
+    let _ = std::fs::remove_file(&file);
+    assert_eq!((out.as_str(), code), ("guest cpuinfo\n", Some(0)), "{err}");
+}
+
+#[test]
 fn killed_program_exits_128_plus_signal() {
     let p = plan("kill");
     assert_eq!(

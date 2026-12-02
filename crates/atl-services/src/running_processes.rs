@@ -174,7 +174,7 @@ mod tests {
 
     #[test]
     fn pid_in_the_callers_namespace() {
-        // own sandbox: the program's pid there (bwrap's program is pid 2 under its init); another sandbox: not in the caller's namespace
+        // own sandbox: the program's pid there (the launcher's program is pid 2 under its init); another sandbox: not in the caller's namespace
         assert_eq!(pid_seen_by(1_113_415, Some(2), 1_113_415), 2);
         assert_eq!(pid_seen_by(1_113_415, Some(2), 1_200_000), 0);
         assert_eq!(pid_seen_by(1_113_415, None, 1_113_415), 0);

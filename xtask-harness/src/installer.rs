@@ -379,7 +379,7 @@ impl Show {
     }
 }
 
-/// The signal that ended a sandboxed process: bwrap exits with 128 + the signal when its child is killed (the child's own signal is not its status).
+/// The signal that ended a sandboxed process: atl-sandbox exits with 128 + the signal when its program is killed (the child's own signal is not its status).
 fn killed_by(status: std::process::ExitStatus) -> Option<i32> {
     status.signal().or_else(|| {
         status
@@ -634,7 +634,7 @@ impl Gate<'_> {
             .broker
             .spawn_installer(spawn)
             .context("starting the installer in its profile")?;
-        // the broker's share of the wall time: mounts, the ELF closure of the runtime, bwrap's set-up, before the installer runs
+        // the broker's share of the wall time: mounts, the ELF closure of the runtime, atl-sandbox's set-up, before the installer runs
         println!("{stem}: profile spawn {} ms", start.elapsed().as_millis());
         let status = binder::wait_limited("exit-installer-run", &mut p.child, RUN_LIMIT)?;
         let wall = start.elapsed().as_millis();

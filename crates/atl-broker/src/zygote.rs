@@ -22,9 +22,10 @@ use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 
 use crate::{
     AppGroup, BinderPids, Broker, CONTROL_ENV, HOST_NULL, HWBINDER, Link, Mount, Process, Profile,
-    RESOLV_CONF, Right, RootEntry, SANDBOX_STUB_AT, SOCKET_DIR, SandboxLaunch, Spawn,
-    app_namespaces, complete_with, covered, host_env, host_root, innermost_pid, launch_sandbox,
-    other, program_host_pid, program_mounts, registration_error, resolver_view, seccomp, webspawn,
+    RESOLV_CONF, Right, RootEntry, SANDBOX_STUB_AT, SOCKET_DIR, SandboxLaunch, Sources, Spawn,
+    app_namespaces, app_seccomp, complete_with, covered, host_env, host_root, innermost_pid,
+    launch_sandbox, other, plan_of, program_host_pid, program_mounts, registration_error,
+    resolver_view, webspawn,
 };
 
 /// The empty directory of the zygote's view each child mounts its new root on (its own mount namespace, so all share it).
@@ -186,37 +187,22 @@ fn own(p: &Path, grant: Grant) -> atl_specialize::Mount {
     }
 }
 
-/// The sandbox plan of `spawn` (its mounts completed) over `root`, as [`crate::bwrap_args`] lays an app's view out.
+/// The sandbox plan of zygote child `spawn` (its mounts completed) over `root`: an exec'd app's plan ([`crate::plan_of`]) with the zygote's view as bind sources, and what a fork differs in.
 fn plan(spawn: &Spawn, root: &[RootEntry], seccomp: Vec<u8>, nice: bool) -> Plan {
-    // writable as bwrap's `--proc`: a web process's bwrap writes its uid_map through it; what the app's uid may not write stays refused by procfs itself
-    let mut mounts = vec![own(Path::new("/proc"), Grant::Rw)];
-    let (view, links) = view(spawn, root, Path::new(HWBINDER), Path::new(PROPERTY_AREA));
-    mounts.extend(view);
-    Plan {
-        uid: spawn.uid,
-        stage: STAGE.into(),
-        mounts,
-        tmpfs: ["/tmp", "/dev/shm", SOCKET_DIR].map(PathBuf::from).into(),
-        // the zygote's instance would list every app's terminals
-        devpts: vec!["/dev/pts".into()],
-        links,
-        files: vec![(
-            atl_android_paths::SELINUX_CONTEXT.into(),
-            format!("{}\n", spawn.context),
-        )],
-        net: spawn.has_right(Right::Net),
-        nice,
-        seccomp: Some(seccomp),
-        id_map: atl_specialize::IdMap::Single,
-        isolate: false,
-        new_session: false,
-        nested_userns: false,
-        keep_caps: 0,
-        // the zygote's own hidepid /proc, bound above: a zygote child has no pid namespace of its own
-        proc: false,
-        landlock: true,
-        cwd: None,
-    }
+    let src = Sources {
+        stage: Path::new(STAGE),
+        hwbinder: Some(Path::new(HWBINDER)),
+        area: Some(Path::new(PROPERTY_AREA)),
+    };
+    let mut plan = plan_of(spawn, Profile::App, root, &src, seccomp, nice);
+    // no pid namespace of its own: the zygote's hidepid /proc, writable as bwrap's `--proc` (a web process's bwrap writes its uid_map through it; what the app's uid may not write stays refused by procfs itself)
+    plan.proc = false;
+    plan.mounts.insert(0, own(Path::new("/proc"), Grant::Rw));
+    // the zygote keeps the broker's network: a child without INTERNET leaves it
+    plan.net = spawn.has_right(Right::Net);
+    // the zygote's cwd is no app's business
+    plan.cwd = None;
+    plan
 }
 
 /// The zygote's sandbox (prefork plan S3 "zygote's own sandbox"), run by atl-sandbox: every capability in a user namespace that maps the broker's uid and gid to SYSTEM_UID, its own pid namespace and /proc,
@@ -231,7 +217,7 @@ fn zygote_plan(spawn: &Spawn, root: &[RootEntry], stage: &Path) -> Plan {
         .property_area
         .as_deref()
         .unwrap_or(Path::new(PROPERTY_AREA));
-    let (mounts, links) = view(spawn, root, Path::new(HOST_NULL), area);
+    let (mounts, links) = view(spawn, root, Some(Path::new(HOST_NULL)), Some(area));
     Plan {
         uid: SYSTEM_UID,
         id_map: atl_specialize::IdMap::Single,
@@ -257,22 +243,24 @@ fn zygote_plan(spawn: &Spawn, root: &[RootEntry], stage: &Path) -> Plan {
 }
 
 /// `spawn`'s view over `root` as a plan's binds and links, every source a path of the launching side's view: bwrap's `--dev` nodes, `/dev/hwbinder` from `hwbinder`, the root entries no mount covers,
-/// the mounts, devices, the property area from `area`, and the program (last, as bwrap_args binds it); no /proc.
-fn view(
+/// the mounts, devices, the property area from `area`, and the program (last); no /proc. The one view builder of every atl-sandbox plan and zygote child.
+pub(crate) fn view(
     spawn: &Spawn,
     root: &[RootEntry],
-    hwbinder: &Path,
-    area: &Path,
+    hwbinder: Option<&Path>,
+    area: Option<&Path>,
 ) -> (Vec<atl_specialize::Mount>, Vec<PlanLink>) {
     let mut mounts: Vec<atl_specialize::Mount> = DEV_NODES
         .iter()
         .map(|n| own(&Path::new("/dev").join(n), Grant::Rw))
         .collect();
-    mounts.push(atl_specialize::Mount {
-        host: hwbinder.to_owned(),
+    // a device's binderfs always has hwbinder; libhidl decides "no hwservicemanager" (NoHwServiceManager) only after access(/dev/hwbinder, R|W) succeeds and returns null without it
+    // (ServiceManagement.cpp defaultServiceManager1_2), which getAllHalInstanceNames dereferences (keystore2's shared-secret negotiation). Nothing opens it: hwservicemanager is not installed.
+    mounts.extend(hwbinder.map(|h| atl_specialize::Mount {
+        host: h.to_owned(),
         at: HWBINDER.into(),
         grant: Grant::Rw,
-    });
+    }));
     let mut links: Vec<(PathBuf, PathBuf)> = DEV_LINKS
         .iter()
         .map(|(n, to)| (Path::new("/dev").join(n), PathBuf::from(to)))
@@ -291,12 +279,12 @@ fn view(
         grant: if m.writable { Grant::Rw } else { Grant::Ro },
     }));
     mounts.extend(spawn.devices.iter().map(|d| own(d, Grant::Device)));
-    mounts.push(atl_specialize::Mount {
-        host: area.to_owned(),
+    mounts.extend(area.map(|a| atl_specialize::Mount {
+        host: a.to_owned(),
         at: PROPERTY_AREA.into(),
         grant: Grant::Ro,
-    });
-    // last, as bwrap_args binds it: the launcher at its own path; without its Landlock rule the child cannot open /proc/self/exe (EACCES), where the native bridge reads the host machine
+    }));
+    // last: the program at its own path; without its Landlock rule the child cannot open /proc/self/exe (EACCES), where the native bridge reads the host machine
     mounts.push(own(&spawn.program, Grant::Ro));
     links.extend(spawn.links.iter().map(|l| (l.at.clone(), l.target.clone())));
     (mounts, links)
@@ -413,10 +401,7 @@ impl Broker {
         };
         let view = ChildView::new(&spawn.program, &spawn.env)?;
         complete_with(&mut spawn, &view.mounts)?;
-        // the launcher's stage: an empty directory of the broker's own, mounted over only in the sandbox's mount namespace
-        let stage = z.sockets.join("root");
-        fs::create_dir_all(&stage)?;
-        let plan = zygote_plan(&spawn, &host_root()?, &stage);
+        let plan = zygote_plan(&spawn, &host_root()?, &self.stage);
         let mut env = spawn.env;
         for (name, fd) in [
             ("zygote", &listener),
@@ -481,11 +466,7 @@ impl Broker {
             .extend(self.web_mounts().into_iter().chain(self.web_stub()));
         zygote.view.complete(&mut spawn)?;
         let inet = spawn.inet();
-        let program = if self.app_seccomp {
-            seccomp::filter(Profile::App, inet)?
-        } else {
-            seccomp::inet_filter(Profile::App, inet)?
-        };
+        let program = app_seccomp(Profile::App, inet, self.app_seccomp)?;
         let mut plan = plan(&spawn, &host_root()?, program, self.app_seccomp);
         let group = AppGroup::new()?;
         let mut fds = vec![

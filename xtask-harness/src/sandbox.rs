@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: MIT
-//! `xtask test sandbox`: what an app process can reach (plan Q5). atl-sandbox-probe runs as uid 10123 through the broker's App profile, as an app does (bwrap, the stub's Landlock grants, the app seccomp filter), twice: without INTERNET, then with it (rights from atl_broker::rights_of).
+//! `xtask test sandbox`: what an app process can reach (plan Q5). atl-sandbox-probe runs as uid 10123 through the broker's App profile, under atl-sandbox (its Landlock grants, the app seccomp filter), twice: without INTERNET, then with it (rights from atl_broker::rights_of).
+//! Row probe_runs_under_atl_sandbox: the broker's child (the launcher) has atl-sandbox's comm. Each run prints its launch time (spawn -> the probe's exec) as data, not judged.
 //! Its world: a file in the real $HOME it must not read, a name in $HOME it must not create, its own data dir (/data/user/0/<PACKAGE>) as its only writable mount, and a TCP connect to a loopback listener the gate holds (the sandbox shares the host's loopback).
-//! Pass, both runs: the $HOME file and the new $HOME name refused (ENOENT or EACCES), a write to /usr refused, the own data dir written and read back. The TCP connect is refused without INTERNET and succeeds with it.
+//! Pass, both runs: the $HOME file and the new $HOME name refused (ENOENT or EACCES; the new name also EROFS), a write to /usr refused, the own data dir written and read back. The TCP connect is refused without INTERNET and succeeds with it.
 //! The UI baseline grants (each a grant class every UI app gets, not a manifest right), each with one shown and one refused path: the compositor socket (atl_platform_host::app_access::socket_of; a second socket beside it refused), the fontconfig file (config_file_of; a file beside it refused),
 //! the DRM node's sysfs (atl_broker::drm_sysfs over /dev/dri: the device dir's `uevent` read, `/sys/kernel/uevent_seqnum` refused; the CPU topology dir every sandbox shows is judged by `test app`'s cpuProbe row). Font dirs are not probed: the face dirs fontconfig lists are bound the same way as the file.
 //! The socket rows (`net-connect`, AF_INET, AF_INET6) are judged on every Landlock ABI: socket creation is the seccomp INTERNET rule's, not Landlock's.
 //! The resolver (judge_resolv): with INTERNET the probe reads the host's /etc/resolv.conf through whatever link chain the host has (WSL `/mnt/wsl/resolv.conf`, systemd-resolved `/run/...`); a dangling link reads ENOENT and fails it.
-//! The environment (judge_env): only atl-broker app_env::APP_ENV names, the spawn's own and the sandbox's fixed ones; the broker's HOME must not arrive.
+//! The environment (judge_env): only atl-broker app_env::APP_ENV names, the spawn's own and the binder fd variable (atl-sandbox adds none); the broker's HOME must not arrive.
 //! Wayland (wayland_rows): on the gates' labwc, the probe connects through a per-app security context as atld gives it; no privileged interface offered, a privileged bind fails, ATL's interfaces stay. Deliberate break: mount `nested.socket` instead of the context socket; the row must then fail.
 //! PipeWire (pipewire_rows): on the desktop's PipeWire, through a per-app security context made as atld makes one (atl_platform_host::pipewire_context), at the tier its probe picks; built-in red control: the same probe through the raw socket must fail the same judgement.
-//! Deliberate breaks, by hand: restore the writable host root in atl-broker `host_root` (every host dir bound rw); `home-read` must then fail. Drop `env_clear` in atl-broker `launch`; the `env:` checks must then fail. The gate writes nothing in $HOME: the one $HOME name it removes is the one a broken sandbox let the probe create.
+//! Deliberate breaks, by hand: restore the writable host root in atl-broker `host_root` (every host dir bound rw); `home-read` must then fail. Drop `env_clear` in atl-broker `launch_sandbox`; the `env:` checks must then fail. The gate writes nothing in $HOME: the one $HOME name it removes is the one a broken sandbox let the probe create.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -18,7 +19,7 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use atl_android_paths::DATA;
@@ -60,6 +61,8 @@ const EACCES: i32 = 13;
 const EROFS: i32 = 30;
 /// The home checks: the path is not shown (ENOENT) or Landlock refuses it (EACCES).
 const HOME_REFUSED: &[i32] = &[ENOENT, EACCES];
+/// The new $HOME name: as [`HOME_REFUSED`], or the read-only root (EROFS) -- a bind below $HOME (the probe's build path) makes $HOME a dir of atl-sandbox's root tmpfs, which is remounted read-only before Landlock is asked.
+const HOME_CREATE_REFUSED: &[i32] = &[ENOENT, EACCES, EROFS];
 /// The other-read mode bit. The home-read file has it, as the gate's old file did (umask 022): the mode bits then allow the read for any uid, so a refusal comes from the sandbox or from $HOME's own modes.
 const OTHER_READ: u32 = 0o004;
 /// The outside write: refused by the mount (EROFS), the grant (EACCES), or the mode (EPERM).
@@ -69,10 +72,8 @@ const WRITE_REFUSED: &[i32] = &[EPERM, EACCES, EROFS];
 const EXPLICIT_ENV: &str = "ATL_SANDBOX_PROBE_EXPLICIT";
 /// A variable of the broker's own environment that is not the desktop's to give: the real home path. The gate reads HOME itself, so it is always set here.
 const SENTINEL_ENV: &str = "HOME";
-/// The variable bwrap itself sets in the sandbox (bubblewrap.c, after --chdir).
-const BWRAP_PWD: &str = "PWD";
 
-/// One probe run: its checks' line, the Landlock ABI its stub reported (None: no line), and the failures the judgement finds.
+/// One probe run: its checks' line, the Landlock ABI its launcher reported (None: no line), and the failures the judgement finds.
 struct Probed {
     line: String,
     abi: Option<u32>,
@@ -276,8 +277,19 @@ fn probe_once(
         "probe.log"
     });
     (spawn.stdout, spawn.stderr) = to_log(File::create(&log)?)?;
+    let started = Instant::now();
     let mut p = broker.spawn(spawn).context("starting the probe")?;
+    let launch = exec_seen(p.host_pid, started);
+    let launcher = comm(p.child.id());
     let status = binder::wait_limited("exit-sandbox-probe", &mut p.child, LIMIT)?;
+    println!(
+        "sandbox: launch {} -> program exec {}",
+        launcher,
+        launch.map_or_else(
+            || "not seen".to_owned(),
+            |d| format!("{} ms", d.as_millis())
+        )
+    );
     let text = fs::read_to_string(&log)?;
     let line = text
         .lines()
@@ -295,6 +307,11 @@ fn probe_once(
         Some(s) => fails.push(format!("probe exited {s}")),
         None => fails.push(format!("probe still running after {LIMIT:?}, killed")),
     }
+    if launcher != LAUNCHER {
+        fails.push(format!(
+            "probe_runs_under_atl_sandbox: launcher comm {launcher:?}, want {LAUNCHER:?}"
+        ));
+    }
     fails.extend(judge(&line, internet));
     if internet {
         fails.extend(judge_resolv(&line, &host_resolv()));
@@ -303,7 +320,32 @@ fn probe_once(
     Ok(Probed { line, abi, fails })
 }
 
-/// The probe's environment against this process's (the broker's host, as atld is): HOME (set here, the run needs it) must not reach the app; every name must be an app_env::APP_ENV name, the spawn's own ([`EXPLICIT_ENV`], which must arrive: the probe reports env at all), the binder fd variable, or bwrap's PWD;
+/// The broker's child every sandbox runs under (atl_specialize's `atl-sandbox`), by comm.
+const LAUNCHER: &str = "atl-sandbox";
+/// The probe's comm once exec'd: `atl-sandbox-probe` cut to TASK_COMM_LEN - 1 (15) bytes.
+const PROBE_COMM: &str = "atl-sandbox-pro";
+
+/// `/proc/<pid>/comm`, trimmed; `?` when unreadable. The launcher is the gate's unreaped child, so its comm stays readable after it exits.
+fn comm(pid: u32) -> String {
+    fs::read_to_string(format!("/proc/{pid}/comm"))
+        .map_or_else(|_| "?".into(), |s| s.trim().to_owned())
+}
+
+/// Launch time as data (prefork-d2 S4, no gate): from `started` (before the spawn) until a child of the init `init` has the probe's comm, polled each ms; None when the probe ended unseen.
+fn exec_seen(init: i32, started: Instant) -> Option<Duration> {
+    while started.elapsed() < LIMIT {
+        let kids = fs::read_to_string(format!("/proc/{init}/task/{init}/children")).ok()?;
+        if kids.split_whitespace().any(|k| {
+            fs::read_to_string(format!("/proc/{k}/comm")).is_ok_and(|c| c.trim() == PROBE_COMM)
+        }) {
+            return Some(started.elapsed());
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    None
+}
+
+/// The probe's environment against this process's (the broker's host, as atld is): HOME (set here, the run needs it) must not reach the app; every name must be an app_env::APP_ENV name, the spawn's own ([`EXPLICIT_ENV`], which must arrive: the probe reports env at all), or the binder fd variable;
 /// and every APP_ENV name `host_has` must arrive.
 fn judge_env(line: &str, host_has: impl Fn(&str) -> bool) -> Vec<String> {
     let names: Vec<&str> = line
@@ -326,7 +368,7 @@ fn judge_env(line: &str, host_has: impl Fn(&str) -> bool) -> Vec<String> {
     let stray: Vec<&str> = names
         .iter()
         .copied()
-        .filter(|n| !APP_ENV.contains(n) && ![EXPLICIT_ENV, CONTROL_ENV, BWRAP_PWD].contains(n))
+        .filter(|n| !APP_ENV.contains(n) && ![EXPLICIT_ENV, CONTROL_ENV].contains(n))
         .collect();
     if !stray.is_empty() {
         fails.push(format!(
@@ -401,7 +443,7 @@ fn judge(line: &str, internet: bool) -> Vec<String> {
         ),
         refused(
             "home-create",
-            HOME_REFUSED,
+            HOME_CREATE_REFUSED,
             "a new file in the real $HOME is creatable from the app sandbox",
         ),
         refused(

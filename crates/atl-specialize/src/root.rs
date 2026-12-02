@@ -54,6 +54,20 @@ pub(crate) fn build(plan: &Plan) -> Result<(), Error> {
         c"mode=0755",
     )
     .step("root tmpfs")?;
+    if plan.proc {
+        // first, as bwrap's `--proc` before its binds: a file bound over a /proc entry (atld's guest cpuinfo) then covers the kernel's, not the reverse.
+        // The caller's own pid namespace's procfs, owned by the new user namespace (AOSP init SetUpMountNamespace remounts /proc the same way, service_utils.cpp:81)
+        let target = inside(stage, Path::new(PROC));
+        fs::create_dir_all(&target).step("proc dir")?;
+        rustix::mount::mount(
+            "proc",
+            &target,
+            "proc",
+            MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+            c"",
+        )
+        .step("proc")?;
+    }
     for m in &plan.mounts {
         let target = inside(stage, &m.at);
         if m.host.is_dir() {
@@ -122,19 +136,6 @@ pub(crate) fn build(plan: &Plan) -> Result<(), Error> {
             fs::create_dir_all(parent).step("link parent")?;
         }
         std::os::unix::fs::symlink(to, &target).step("link")?;
-    }
-    if plan.proc {
-        // the caller's own pid namespace's procfs, owned by the new user namespace (AOSP init SetUpMountNamespace remounts /proc the same way, service_utils.cpp:81)
-        let target = inside(stage, Path::new(PROC));
-        fs::create_dir_all(&target).step("proc dir")?;
-        rustix::mount::mount(
-            "proc",
-            &target,
-            "proc",
-            MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
-            c"",
-        )
-        .step("proc")?;
     }
     let old = stage.join(OLD_ROOT);
     fs::create_dir(&old).step("old root dir")?;
