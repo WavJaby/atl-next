@@ -139,6 +139,8 @@ pub fn run(plan: &Plan, fds: Fds, program: &OsString, args: &[OsString]) -> ! {
 }
 
 fn outer(plan: &Plan, fds: Fds, program: &OsString, args: &[OsString]) -> Result<i32, Error> {
+    // H dies with its launcher too, and the init with H (bwrap's --die-with-parent kills the whole chain)
+    rustix::process::set_parent_process_death_signal(Some(Signal::KILL)).step("pdeathsig")?;
     ns::enter(
         plan,
         Some(ns::Exec {

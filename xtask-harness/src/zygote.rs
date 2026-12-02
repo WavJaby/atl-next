@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! `xtask test zygote` (prefork plan P1): AOSP's ZygoteInit under atl-app-launcher `--zygote` on the converter's ART forks app children through ATL's Zygote natives (atl-android-runtime zygote.rs);
 //! each child specializes with atl-specialize from the plan this gate sends on the plan channel, runs AOSP's child path (ZygoteConnection.handleChildProc -> ZygoteInit.zygoteInit) and reaches the fixture's main.
-//! The zygote runs as atld will start it (plan S3 zygote profile): bwrap's own user namespace with the caller's uid mapped to SYSTEM_UID (so the caller is a system_server peer) and every capability, its own pid namespace, the host root read-only, its work dir writable;
+//! The zygote runs as atld starts it (plan S3 zygote profile), under atl-sandbox ([`zygote_plan`]): its own user namespace with the caller's uid mapped to SYSTEM_UID (so the caller is a system_server peer) and every capability, its own pid namespace, the host root read-only, its work dir writable;
 //! its sockets come as init passes them (`ANDROID_SOCKET_zygote`, `_usap_pool_primary`, `_atl_zygote_plan`), the requests in ZygoteProcess's wire form.
 //!
 //! Checks, two children of two app uids:
@@ -258,31 +258,6 @@ fn request(t: &Target<'_>, uid: u32, tag: &str, limit: Duration) -> Result<i32> 
     Ok(i32::from_be_bytes([reply[0], reply[1], reply[2], reply[3]]))
 }
 
-/// Maps the caller's uid and gid to SYSTEM_UID in the user namespace of the sandbox bwrap reports on `info` (`child-pid`); setgroups denied, as an unprivileged single-id gid map requires.
-fn id_maps(mut info: std::io::PipeReader) -> Result<()> {
-    let mut text = Vec::new();
-    let mut buf = [0u8; 512];
-    let pid = loop {
-        let n = info.read(&mut buf)?;
-        anyhow::ensure!(n > 0, "bwrap closed --info-fd before reporting its child");
-        text.extend_from_slice(&buf[..n]);
-        if let Some(pid) = atl_broker::child_pid(&text) {
-            break pid;
-        }
-    };
-    let proc = PathBuf::from(format!("/proc/{pid}"));
-    std::fs::write(
-        proc.join("uid_map"),
-        format!("{SYSTEM_UID} {} 1", rustix::process::getuid().as_raw()),
-    )?;
-    std::fs::write(proc.join("setgroups"), "deny")?;
-    std::fs::write(
-        proc.join("gid_map"),
-        format!("{SYSTEM_UID} {} 1", rustix::process::getgid().as_raw()),
-    )?;
-    Ok(())
-}
-
 /// The zygote started as the module doc says; its stdout and stderr in `<work>/<name>.{out,err}`.
 struct Zygote {
     child: Child,
@@ -292,7 +267,83 @@ struct Zygote {
     plans: OwnedFd,
 }
 
+/// The zygote's own sandbox (atl-sandbox, built on `stage`): every host root entry read-only but /proc, /dev and /tmp, which it gets as its own (procfs of its pid namespace, bwrap's `--dev` layout, a tmpfs),
+/// its work dir writable; every capability, user namespaces below its own, the caller's network. As bwrap's `--ro-bind / /` view, without the host's /proc.
+fn zygote_plan(work: &Path, stage: &Path) -> Result<Plan> {
+    let (mut mounts, mut links) = (Vec::new(), Vec::new());
+    for e in std::fs::read_dir("/")? {
+        let e = e?;
+        let path = e.path();
+        if ["/proc", "/dev", "/tmp"]
+            .iter()
+            .any(|p| path == Path::new(p))
+        {
+            continue;
+        }
+        let kind = e.file_type()?;
+        if kind.is_symlink() {
+            links.push((path.clone(), std::fs::read_link(&path)?));
+        } else if kind.is_dir() {
+            mounts.push(Mount {
+                host: path.clone(),
+                at: path,
+                grant: Grant::Ro,
+            });
+        }
+    }
+    // bwrap's `--dev` (bubblewrap.c SETUP_MOUNT_DEV): the nodes, links and a devpts of its own; /dev/socket exists so a child's tmpfs there needs no write to this /dev (read-only with the root)
+    for n in ["null", "zero", "full", "random", "urandom", "tty"] {
+        let p = Path::new("/dev").join(n);
+        mounts.push(Mount {
+            host: p.clone(),
+            at: p,
+            grant: Grant::Device,
+        });
+    }
+    for (n, to) in [
+        ("fd", "/proc/self/fd"),
+        ("stdin", "/proc/self/fd/0"),
+        ("stdout", "/proc/self/fd/1"),
+        ("stderr", "/proc/self/fd/2"),
+        ("ptmx", "pts/ptmx"),
+    ] {
+        links.push((Path::new("/dev").join(n), to.into()));
+    }
+    mounts.push(Mount {
+        host: work.into(),
+        at: work.into(),
+        grant: Grant::Rw,
+    });
+    Ok(Plan {
+        uid: SYSTEM_UID,
+        id_map: atl_specialize::IdMap::Single,
+        stage: stage.into(),
+        mounts,
+        tmpfs: ["/tmp", "/dev/shm", "/dev/socket"]
+            .map(PathBuf::from)
+            .into(),
+        devpts: vec!["/dev/pts".into()],
+        links,
+        files: vec![],
+        net: true,
+        isolate: false,
+        new_session: false,
+        nested_userns: true,
+        keep_caps: u64::MAX,
+        proc: true,
+        nice: false,
+        landlock: false,
+        seccomp: None,
+        cwd: None,
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the gate's fixed parts and one zygote's own"
+)]
 fn start(
+    sandbox: &Path,
     host: &HostArt,
     fixture: &crate::host_art::JavaFixture,
     work: &Path,
@@ -338,25 +389,24 @@ fn start(
             format!("ANDROID_SOCKET_{}", atl_specialize::PLAN_SOCKET),
             inherit(&zygote_plans)?.to_string(),
         );
-    let mut a = atl_bwrap::Args::new();
     // ZygoteConnection.<init> (ZygoteConnection.java:95) serves only a Process.SYSTEM_UID peer: system_server, whose role atld (here the gate) has.
     // An unprivileged user namespace maps one host uid, so the zygote and its peer share it; mapped to SYSTEM_UID, SO_PEERCRED reads the peer as system_server (the check stays as AOSP's).
-    // The map is written here (id_maps), not by bwrap's `--uid`: that nests a second user namespace below the one owning the pid namespace, and the zygote's own /proc mount then fails (EPERM).
-    let (info_r, info_w) = std::io::pipe()?;
-    let (block_r, mut block_w) = std::io::pipe()?;
-    a.unshare_user()
-        .userns_block_fd(inherit(&block_r)?)
-        .info_fd(inherit(&info_w)?)
-        .cap_add("ALL")
-        .unshare_pid()
-        .die_with_parent()
-        .ro_bind("/", "/")
-        .dev("/dev")
-        .proc("/proc")
-        .tmpfs("/tmp")
-        .bind(work, work);
-    let mut cmd = Command::new(atl_bwrap::PROGRAM);
-    cmd.args(a.end())
+    // The launcher writes that one-line map on its own namespace: one level, so that namespace owns the pid namespace and the zygote's own /proc mount works.
+    let stage = work.join(format!("{name}-root"));
+    std::fs::create_dir_all(&stage)?;
+    let plan = {
+        let json = serde_json::to_vec(&zygote_plan(work, &stage)?)?;
+        let mut f = std::fs::File::from(rustix::fs::memfd_create(
+            "atl-zygote-plan",
+            rustix::fs::MemfdFlags::CLOEXEC,
+        )?);
+        f.write_all(&json)?;
+        OwnedFd::from(f)
+    };
+    let mut cmd = Command::new(sandbox);
+    cmd.arg("--plan")
+        .arg(inherit(&plan)?.to_string())
+        .arg("--")
         .arg(art.get_program())
         .args(art.get_args());
     for (k, v) in art.get_envs() {
@@ -373,14 +423,9 @@ fn start(
     if verbose {
         println!("---- {cmd:?}");
     }
-    let mut child = cmd.spawn().context("starting the zygote")?;
+    let child = cmd.spawn().context("starting the zygote")?;
     // only the zygote holds its ends now: a zygote that died refuses the connection instead of leaving a request unanswered
-    drop((listener, usap_listener, zygote_plans, info_w, block_r));
-    if let Err(e) = id_maps(info_r).and_then(|()| Ok(block_w.write_all(b"1")?)) {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(e.context("the zygote's id maps"));
-    }
+    drop((listener, usap_listener, zygote_plans, plan));
     Ok(Zygote {
         child,
         out,
@@ -431,8 +476,9 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         &property_service,
         args.verbose,
     )?;
-    let nb_dir = crate::gate_build::ensure(root, &out, &[crate::gate_build::Group::Release])?
-        .staged_dir(crate::gate_build::NB_ISA_DIR);
+    let built = crate::gate_build::ensure(root, &out, &[crate::gate_build::Group::Release])?;
+    let nb_dir = built.staged_dir(crate::gate_build::NB_ISA_DIR);
+    let sandbox = built.bin("atl-sandbox");
     host.lib_path = PathBuf::from(
         std::env::join_paths([&host.lib_path, &nb_dir]).context("joining the library path")?,
     );
@@ -482,6 +528,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let mut fails = Vec::new();
     if args.r#break.as_deref() == Some("thread") {
         let z = start(
+            &sandbox,
             &host,
             &fixture,
             &work,
@@ -522,7 +569,16 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             ("zygote", &[])
         };
         let booting = Instant::now();
-        let z = start(&host, &fixture, &work, name, &abi, breaks, args.verbose)?;
+        let z = start(
+            &sandbox,
+            &host,
+            &fixture,
+            &work,
+            name,
+            &abi,
+            breaks,
+            args.verbose,
+        )?;
         let mut sent = Vec::new();
         for (i, tag) in ["child-1", "child-2"].into_iter().enumerate() {
             let uid = FIRST_APPLICATION_UID + 1 + i as u32;

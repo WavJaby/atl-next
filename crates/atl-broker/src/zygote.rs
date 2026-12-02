@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! The zygote route (prefork plan S3): the zygote in its own sandbox ([`zygote_args`]), and an app process as its fork, specialized in-process (atl-specialize) from the plan built here out of the same view a bwrap app gets ([`program_mounts`] once per zygote, [`complete_with`],[`host_root`], [`covered`]).
+//! The zygote route (prefork plan S3): the zygote in its own sandbox under atl-sandbox ([`zygote_plan`]), and an app process as its fork, specialized in-process (atl-specialize) from the plan built here out of the same view a bwrap app gets ([`program_mounts`] once per zygote, [`complete_with`],[`host_root`], [`covered`]).
 //! Wire: the plan and its descriptors on the plan channel, then the arguments on the zygote socket in ZygoteProcess's form (ZygoteProcess.java zygoteSendArgsAndGetResult); the zygote reads one plan per fork, in order, so one request runs at a time.
 //! Each child joins a cgroup leaf of its own ([`AppGroup`]), which its web processes ([`crate::webspawn`]) join too: children share the zygote's pid namespace, so the leaf is what ends an app.
 //! The zygote reaps its children and reports each exit on the exit channel ([`Zygote::recv_exit`]), as AOSP's zygote does to system_server.
@@ -21,10 +21,10 @@ use rustix::net::{AddressFamily, RecvFlags, SocketFlags, SocketType, recv, socke
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 
 use crate::{
-    AppGroup, BinderPids, Broker, CONTROL_ENV, HOST_NULL, HWBINDER, Launch, Link, Mount, Process,
-    Profile, RESOLV_CONF, Right, RootEntry, SANDBOX_STUB_AT, SOCKET_DIR, Spawn, app_namespaces,
-    bind_view, bwrap, complete_with, covered, host_env, host_root, innermost_pid, launch, other,
-    program_host_pid, program_mounts, registration_error, resolver_view, seccomp, webspawn,
+    AppGroup, BinderPids, Broker, CONTROL_ENV, HOST_NULL, HWBINDER, Link, Mount, Process, Profile,
+    RESOLV_CONF, Right, RootEntry, SANDBOX_STUB_AT, SOCKET_DIR, SandboxLaunch, Spawn,
+    app_namespaces, complete_with, covered, host_env, host_root, innermost_pid, launch_sandbox,
+    other, program_host_pid, program_mounts, registration_error, resolver_view, seccomp, webspawn,
 };
 
 /// The empty directory of the zygote's view each child mounts its new root on (its own mount namespace, so all share it).
@@ -178,43 +178,20 @@ fn command(args: &[String]) -> io::Result<String> {
     Ok(s)
 }
 
-/// The sandbox plan of `spawn` (its mounts completed) over `root`, as [`crate::bwrap_args`] lays an app's view out.
-fn plan(spawn: &Spawn, root: &[RootEntry], seccomp: Vec<u8>, nice: bool) -> Plan {
-    let own = |p: &Path, grant: Grant| atl_specialize::Mount {
+fn own(p: &Path, grant: Grant) -> atl_specialize::Mount {
+    atl_specialize::Mount {
         host: p.to_owned(),
         at: p.to_owned(),
         grant,
-    };
+    }
+}
+
+/// The sandbox plan of `spawn` (its mounts completed) over `root`, as [`crate::bwrap_args`] lays an app's view out.
+fn plan(spawn: &Spawn, root: &[RootEntry], seccomp: Vec<u8>, nice: bool) -> Plan {
     // writable as bwrap's `--proc`: a web process's bwrap writes its uid_map through it; what the app's uid may not write stays refused by procfs itself
     let mut mounts = vec![own(Path::new("/proc"), Grant::Rw)];
-    mounts.extend(
-        DEV_NODES
-            .iter()
-            .map(|n| own(&Path::new("/dev").join(n), Grant::Rw)),
-    );
-    mounts.push(own(Path::new(HWBINDER), Grant::Rw));
-    let mut links: Vec<(PathBuf, PathBuf)> = DEV_LINKS
-        .iter()
-        .map(|(n, to)| (Path::new("/dev").join(n), PathBuf::from(to)))
-        .collect();
-    for e in root.iter().filter(|e| !covered(spawn, crate::key(e))) {
-        match e {
-            RootEntry::Dir(n) => mounts.push(own(&Path::new("/").join(n), Grant::Ro)),
-            RootEntry::Symlink { name, target } => {
-                links.push((Path::new("/").join(name), target.clone()));
-            }
-        }
-    }
-    mounts.extend(spawn.mounts.iter().map(|m| atl_specialize::Mount {
-        host: m.host.clone(),
-        at: m.at.clone(),
-        grant: if m.writable { Grant::Rw } else { Grant::Ro },
-    }));
-    mounts.extend(spawn.devices.iter().map(|d| own(d, Grant::Device)));
-    mounts.push(own(Path::new(PROPERTY_AREA), Grant::Ro));
-    // last, as bwrap_args binds it: the launcher at its own path; without its Landlock rule the child cannot open /proc/self/exe (EACCES), where the native bridge reads the host machine
-    mounts.push(own(&spawn.program, Grant::Ro));
-    links.extend(spawn.links.iter().map(|l| (l.at.clone(), l.target.clone())));
+    let (view, links) = view(spawn, root, Path::new(HWBINDER), Path::new(PROPERTY_AREA));
+    mounts.extend(view);
     Plan {
         uid: spawn.uid,
         stage: STAGE.into(),
@@ -242,6 +219,89 @@ fn plan(spawn: &Spawn, root: &[RootEntry], seccomp: Vec<u8>, nice: bool) -> Plan
     }
 }
 
+/// The zygote's sandbox (prefork plan S3 "zygote's own sandbox"), run by atl-sandbox: every capability in a user namespace that maps the broker's uid and gid to SYSTEM_UID, its own pid namespace and /proc,
+/// the view its children's binds come from, the broker's own network namespace (a child without INTERNET leaves it), and user namespaces below its own (each child unshares one).
+/// As AOSP: init.zygote64.rc gives zygote no `namespace net` / `enter_namespace net` (service_parser.cpp ParseNamespace, ParseEnterNamespace), so zygote, its children and system_server share init's.
+/// No Landlock, no seccomp and no binder of its own: it runs framework code only, and each child confines itself (atl-specialize) before any app code.
+/// The map is one level, written by the launcher itself (unprivileged: one host uid), so the zygote and the broker share a host uid and SO_PEERCRED reads the broker as system_server;
+/// a uid switch in a second user namespace would not own the pid namespace, and the zygote's own /proc mount then fails (EPERM).
+/// `stage` is an empty host directory the launcher builds the root on; [`STAGE`] is the zygote's own, for its children.
+fn zygote_plan(spawn: &Spawn, root: &[RootEntry], stage: &Path) -> Plan {
+    let area = spawn
+        .property_area
+        .as_deref()
+        .unwrap_or(Path::new(PROPERTY_AREA));
+    let (mounts, links) = view(spawn, root, Path::new(HOST_NULL), area);
+    Plan {
+        uid: SYSTEM_UID,
+        id_map: atl_specialize::IdMap::Single,
+        stage: stage.to_owned(),
+        mounts,
+        tmpfs: ["/tmp", "/dev/shm", SOCKET_DIR, STAGE]
+            .map(PathBuf::from)
+            .into(),
+        devpts: vec!["/dev/pts".into()],
+        links,
+        files: vec![],
+        net: true,
+        isolate: false,
+        new_session: false,
+        nested_userns: true,
+        keep_caps: u64::MAX,
+        proc: true,
+        nice: false,
+        landlock: false,
+        seccomp: None,
+        cwd: None,
+    }
+}
+
+/// `spawn`'s view over `root` as a plan's binds and links, every source a path of the launching side's view: bwrap's `--dev` nodes, `/dev/hwbinder` from `hwbinder`, the root entries no mount covers,
+/// the mounts, devices, the property area from `area`, and the program (last, as bwrap_args binds it); no /proc.
+fn view(
+    spawn: &Spawn,
+    root: &[RootEntry],
+    hwbinder: &Path,
+    area: &Path,
+) -> (Vec<atl_specialize::Mount>, Vec<PlanLink>) {
+    let mut mounts: Vec<atl_specialize::Mount> = DEV_NODES
+        .iter()
+        .map(|n| own(&Path::new("/dev").join(n), Grant::Rw))
+        .collect();
+    mounts.push(atl_specialize::Mount {
+        host: hwbinder.to_owned(),
+        at: HWBINDER.into(),
+        grant: Grant::Rw,
+    });
+    let mut links: Vec<(PathBuf, PathBuf)> = DEV_LINKS
+        .iter()
+        .map(|(n, to)| (Path::new("/dev").join(n), PathBuf::from(to)))
+        .collect();
+    for e in root.iter().filter(|e| !covered(spawn, crate::key(e))) {
+        match e {
+            RootEntry::Dir(n) => mounts.push(own(&Path::new("/").join(n), Grant::Ro)),
+            RootEntry::Symlink { name, target } => {
+                links.push((Path::new("/").join(name), target.clone()));
+            }
+        }
+    }
+    mounts.extend(spawn.mounts.iter().map(|m| atl_specialize::Mount {
+        host: m.host.clone(),
+        at: m.at.clone(),
+        grant: if m.writable { Grant::Rw } else { Grant::Ro },
+    }));
+    mounts.extend(spawn.devices.iter().map(|d| own(d, Grant::Device)));
+    mounts.push(atl_specialize::Mount {
+        host: area.to_owned(),
+        at: PROPERTY_AREA.into(),
+        grant: Grant::Ro,
+    });
+    // last, as bwrap_args binds it: the launcher at its own path; without its Landlock rule the child cannot open /proc/self/exe (EACCES), where the native bridge reads the host machine
+    mounts.push(own(&spawn.program, Grant::Ro));
+    links.extend(spawn.links.iter().map(|l| (l.at.clone(), l.target.clone())));
+    (mounts, links)
+}
+
 /// A [`Plan::files`] entry: path and content.
 type PlanFile = (PathBuf, String);
 /// A [`Plan::links`] entry: the link's path and its target.
@@ -257,45 +317,6 @@ fn resolver_files(conf: &Path) -> io::Result<(Vec<PlanFile>, Vec<PlanLink>)> {
         .map(|m| Ok((m.at, fs::read_to_string(&m.host)?)))
         .collect::<io::Result<_>>()?;
     Ok((files, links.into_iter().map(|l| (l.at, l.target)).collect()))
-}
-
-/// The zygote's sandbox (prefork plan S3 "zygote's own sandbox"), as bwrap's arguments: every capability in a user namespace whose maps the broker writes ([`id_maps`], `block_fd`), its own pid namespace, the view its children's binds come from, the broker's own network namespace (a child without INTERNET leaves it).
-/// As AOSP: init.zygote64.rc gives zygote no `namespace net` / `enter_namespace net` (service_parser.cpp ParseNamespace, ParseEnterNamespace), so zygote, its children and system_server share init's.
-/// No Landlock, no seccomp and no binder of its own: it runs framework code only, and each child confines itself (atl-specialize) before any app code.
-/// Not bwrap's `--uid`: that nests a second user namespace below the one owning the pid namespace, and the zygote's own /proc mount then fails (EPERM).
-fn zygote_args(spawn: &Spawn, root: &[RootEntry], info_fd: i32, block_fd: i32) -> Vec<OsString> {
-    let mut a = bwrap::Args::new();
-    a.unshare_user()
-        .userns_block_fd(block_fd)
-        .cap_add("ALL")
-        .unshare_pid()
-        .die_with_parent()
-        .info_fd(info_fd)
-        .tmpfs("/")
-        .dev("/dev")
-        .dir(SOCKET_DIR)
-        .dev_bind(HOST_NULL, HWBINDER)
-        .proc("/proc")
-        .tmpfs("/tmp")
-        .dir(STAGE);
-    bind_view(&mut a, spawn, root);
-    a.ro_bind(&spawn.program, &spawn.program).chdir("/");
-    a.end()
-}
-
-/// Maps the caller's uid and gid to SYSTEM_UID in the user namespace of `pid`; setgroups denied, as an unprivileged single-id gid map requires.
-/// An unprivileged user namespace maps one host uid, so the zygote and the broker share it and SO_PEERCRED reads the broker as system_server.
-fn id_maps(pid: i32) -> io::Result<()> {
-    let proc = PathBuf::from(format!("/proc/{pid}"));
-    fs::write(
-        proc.join("uid_map"),
-        format!("{SYSTEM_UID} {} 1", rustix::process::getuid().as_raw()),
-    )?;
-    fs::write(proc.join("setgroups"), "deny")?;
-    fs::write(
-        proc.join("gid_map"),
-        format!("{SYSTEM_UID} {} 1", rustix::process::getgid().as_raw()),
-    )
 }
 
 /// The host pid of `zygote`'s child whose pid in its own namespace is `pid`, and its pidfd; the pid is read again after the pidfd is open, so the descriptor names that process.
@@ -392,14 +413,10 @@ impl Broker {
         };
         let view = ChildView::new(&spawn.program, &spawn.env)?;
         complete_with(&mut spawn, &view.mounts)?;
-        let (info_r, info_w) = io::pipe()?;
-        let (block_r, mut block_w) = io::pipe()?;
-        let bwrap_args = zygote_args(
-            &spawn,
-            &host_root()?,
-            info_w.as_raw_fd(),
-            block_r.as_raw_fd(),
-        );
+        // the launcher's stage: an empty directory of the broker's own, mounted over only in the sandbox's mount namespace
+        let stage = z.sockets.join("root");
+        fs::create_dir_all(&stage)?;
+        let plan = zygote_plan(&spawn, &host_root()?, &stage);
         let mut env = spawn.env;
         for (name, fd) in [
             ("zygote", &listener),
@@ -412,9 +429,10 @@ impl Broker {
                 fd.as_raw_fd().to_string().into(),
             ));
         }
-        let process = launch(
-            Launch {
-                bwrap_args,
+        let process = launch_sandbox(
+            &self.sandbox,
+            SandboxLaunch {
+                plan: &plan,
                 program: &spawn.program,
                 args: &spawn.args,
                 env,
@@ -422,21 +440,10 @@ impl Broker {
                 stdout: spawn.stdout,
                 stderr: spawn.stderr,
             },
-            info_r,
             // only the zygote keeps its ends: one that died refuses the connection instead of leaving a request unanswered
-            vec![
-                listener,
-                usap_listener,
-                theirs,
-                exits_theirs,
-                info_w.into(),
-                block_r.into(),
-            ],
-        )?;
-        if let Err(e) = id_maps(process.host_pid).and_then(|()| block_w.write_all(b"1")) {
-            let _ = process.kill();
-            return Err(other(format!("the zygote's id maps: {e}")));
-        }
+            vec![listener, usap_listener, theirs, exits_theirs],
+        )
+        .map_err(|e| other(format!("the zygote's sandbox: {e}")))?;
         Ok(Zygote {
             process,
             socket,

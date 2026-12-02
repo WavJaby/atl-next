@@ -219,7 +219,7 @@ pub const INSTALLER_UID: u32 = 10_000;
 /// A started sandbox.
 #[derive(Debug)]
 pub struct Process {
-    /// bwrap, the broker's child.
+    /// The launcher (bwrap or atl-sandbox), the broker's child.
     pub child: Child,
     /// The tag binderd reports as the calling pid.
     pub host_pid: i32,
@@ -805,6 +805,8 @@ pub struct Broker {
     app_seccomp: bool,
     /// The sandbox stub every app process runs under (bwrap execs it, it restricts itself and execs the program).
     stub: PathBuf,
+    /// atl-sandbox, the exec-time launcher ([`launch_sandbox`]): the zygote runs under it.
+    sandbox: PathBuf,
     /// The web-process channel's host side ([`Broker::with_webspawn`]); None: app sandboxes get no channel, no shim and no `/.flatpak-info`.
     webspawn: Option<WebSpawnHost>,
 }
@@ -926,6 +928,76 @@ fn run_bwrap(
     }
 }
 
+/// One atl-sandbox run ([`launch_sandbox`]): the program, its arguments and whole environment (the launcher passes it on), its stdio.
+struct SandboxLaunch<'a> {
+    plan: &'a atl_specialize::Plan,
+    program: &'a Path,
+    args: &'a [OsString],
+    env: Vec<(OsString, OsString)>,
+    stdin: Stdio,
+    stdout: Stdio,
+    stderr: Stdio,
+}
+
+/// Runs `l` under atl-sandbox `sandbox` as the broker's child (atl_specialize::exec's shape: the reported init is a host pid, its pidfd opened at once). `inherit`: the fds the program alone gets, as [`run_bwrap`].
+/// Single id maps only: the launcher writes its own (no `--block`; an external-map plan is refused by atl-sandbox).
+fn launch_sandbox(
+    sandbox: &Path,
+    l: SandboxLaunch<'_>,
+    inherit: Vec<OwnedFd>,
+) -> io::Result<Process> {
+    let plan = memfd_of(&serde_json::to_vec(l.plan).map_err(io::Error::other)?)?;
+    let (info_r, info_w) = io::pipe()?;
+    let own: [OsString; 4] = [
+        "--plan".into(),
+        plan.as_raw_fd().to_string().into(),
+        "--info".into(),
+        info_w.as_raw_fd().to_string().into(),
+    ];
+    let mut inherit = inherit;
+    inherit.extend([plan, OwnedFd::from(info_w)]);
+    for fd in &inherit {
+        fcntl_setfd(fd, FdFlags::empty())?;
+    }
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the broker's launcher of atl-sandbox: the sandbox is built in the child, from the plan"
+    )]
+    let child = std::process::Command::new(sandbox)
+        .env_clear()
+        .args(own)
+        .arg("--")
+        .arg(l.program)
+        .args(l.args)
+        .envs(l.env)
+        .stdin(l.stdin)
+        .stdout(l.stdout)
+        .stderr(l.stderr)
+        .spawn();
+    drop(inherit);
+    let mut child = child.map_err(|e| other(format!("starting {}: {e}", sandbox.display())))?;
+    let started = (|| {
+        let host_pid = read_info(info_r)?;
+        let pid = Pid::from_raw(host_pid)
+            .ok_or_else(|| other(format!("{host_pid}: not a process id")))?;
+        let pidfd = pidfd_open(pid, PidfdFlags::empty())
+            .map_err(|e| other(format!("pidfd of sandbox {host_pid}: {e}")))?;
+        Ok::<_, io::Error>((host_pid, pidfd))
+    })();
+    match started {
+        Ok((host_pid, pidfd)) => Ok(Process {
+            child,
+            host_pid,
+            pidfd,
+        }),
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(e)
+        }
+    }
+}
+
 /// `name`'s path in the broker's own PATH (the first directory holding it).
 fn host_program(name: &str) -> io::Result<PathBuf> {
     std::env::var_os("PATH")
@@ -940,8 +1012,13 @@ impl Broker {
     /// Starts binderd (`program`) in [`Profile::BinderDaemon`] with its admin connection on stdin and its stderr (counters) to `log`, and the broker over the other end of that connection.
     /// bwrap runs `stub` (atl-sandbox-stub), which applies Landlock (read + execute on binderd's ELF closure only) and execs binderd; both closures are bound, so the stub's own files are visible but not in the domain.
     /// Order: bwrap installs seccomp, then execs the stub, so the seccomp filter sees the stub's calls (landlock_*, prctl) as well as binderd's.
-    /// Dropping the Broker closes admin, which ends binderd; the returned process is bwrap, which exits with binderd's status.
-    pub fn start(program: &Path, stub: &Path, log: File) -> io::Result<(Broker, Process)> {
+    /// Dropping the Broker closes admin, which ends binderd; the returned process is bwrap, which exits with binderd's status. `sandbox` is atl-sandbox, kept for [`launch_sandbox`] runs.
+    pub fn start(
+        program: &Path,
+        stub: &Path,
+        sandbox: &Path,
+        log: File,
+    ) -> io::Result<(Broker, Process)> {
         let (admin, theirs) = socketpair(
             AddressFamily::UNIX,
             SocketType::SEQPACKET,
@@ -976,7 +1053,7 @@ impl Broker {
             vec![info_w.into(), seccomp],
         )
         .map_err(|e| other(format!("starting binderd {}: {e}", program.display())))?;
-        Ok((Broker::new(admin, stub), process))
+        Ok((Broker::new(admin, stub, sandbox), process))
     }
 
     /// Ends binderd the way its admin contract says (atl-binderd main: it exits on a closed admin connection and prints its counters), while threads still hold this Broker: shuts the
@@ -985,12 +1062,13 @@ impl Broker {
         rustix::net::shutdown(&self.admin, rustix::net::Shutdown::Both).map_err(io::Error::from)
     }
 
-    fn new(admin: OwnedFd, stub: &Path) -> Self {
+    fn new(admin: OwnedFd, stub: &Path, sandbox: &Path) -> Self {
         Broker {
             admin,
             spawning: Arc::new(Mutex::new(())),
             app_seccomp: true,
             stub: stub.to_path_buf(),
+            sandbox: sandbox.to_path_buf(),
             webspawn: None,
         }
     }
@@ -1615,7 +1693,7 @@ fn read_info(mut f: io::PipeReader) -> io::Result<i32> {
         let n = f.read(&mut chunk)?;
         if n == 0 {
             return Err(other(format!(
-                "{BWRAP} ended before reporting its child: {:?}",
+                "the launcher ({BWRAP} or atl-sandbox) ended before reporting its child: {:?}",
                 OsStr::from_bytes(&buf)
             )));
         }

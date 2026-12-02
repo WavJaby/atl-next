@@ -13,18 +13,20 @@ use xtask::prebuilt::{self, Record};
 
 use crate::{cargo_command, cdylib, unit_use};
 
-/// The release binaries (`<out>/cargo/release/<name>`, package = bin name): the broker's helpers and atld (atld_run), binderd and the stub (binder.rs), the gates' probes.
-const BINS: [&str; 9] = [
-    "atl-binderd",
-    "atl-sandbox-stub",
-    "atl-sandbox-join",
-    "atl-flatpak-spawn",
-    "atld",
-    "atl-sandbox-probe",
-    "atl-egl-probe",
-    "atl-engine-cpuinfo",
+/// The release binaries (`<out>/cargo/release/<name>`) as (package, bin name): the broker's helpers and atld (atld_run), binderd and the stub (binder.rs), the gates' probes.
+const BINS: [(&str, &str); 10] = [
+    ("atl-binderd", "atl-binderd"),
+    ("atl-sandbox-stub", "atl-sandbox-stub"),
+    // the exec-time launcher the zygote runs under (atl_broker zygote_plan)
+    ("atl-specialize", "atl-sandbox"),
+    ("atl-sandbox-join", "atl-sandbox-join"),
+    ("atl-flatpak-spawn", "atl-flatpak-spawn"),
+    ("atld", "atld"),
+    ("atl-sandbox-probe", "atl-sandbox-probe"),
+    ("atl-egl-probe", "atl-egl-probe"),
+    ("atl-engine-cpuinfo", "atl-engine-cpuinfo"),
     // the labwc setup a remote test run starts on its target beside its labwc (remote.rs `nested_headless_script`)
-    "atl-labwc-setup",
+    ("atl-labwc-setup", "atl-labwc-setup"),
 ];
 
 /// atld runs: the native bridge's dir on every app's library path (atld_run).
@@ -131,7 +133,10 @@ pub struct Products {
 impl Products {
     /// Release binary `name` ([`BINS`]).
     pub fn bin(&self, name: &str) -> PathBuf {
-        debug_assert!(BINS.contains(&name), "{name} is not a gate binary");
+        debug_assert!(
+            BINS.iter().any(|(_, b)| *b == name),
+            "{name} is not a gate binary"
+        );
         self.release.join(name)
     }
 
@@ -161,7 +166,7 @@ impl Products {
 
     /// Every file a group built or staged: cargo's outputs, the staged copies and the record's files.
     pub fn files(&self) -> Vec<PathBuf> {
-        let mut f: Vec<PathBuf> = BINS.iter().map(|b| self.release.join(b)).collect();
+        let mut f: Vec<PathBuf> = BINS.iter().map(|(_, b)| self.release.join(b)).collect();
         for (package, dir, name) in staged() {
             f.push(self.release.join(lib_file(package)));
             f.push(self.out.join(dir).join(name));
@@ -179,7 +184,7 @@ fn lib_file(package: &str) -> String {
 
 /// The package set of [`Group::Release`], the same for every host.
 fn packages(staged: &[(&'static str, &'static str, String)]) -> Vec<&'static str> {
-    let mut packages = BINS.to_vec();
+    let mut packages: Vec<&'static str> = BINS.iter().map(|(p, _)| *p).collect();
     for (p, _, _) in staged {
         if !packages.contains(p) {
             packages.push(p);

@@ -214,6 +214,48 @@ fn verdict(line: &str, pid: i32) -> Vec<String> {
     fails
 }
 
+/// Check `zygote_runs_under_atl_sandbox` (prefork-d2 D2-2): the zygote's launcher chain, from its sandbox's init up to this process, is atl-sandbox's (H, then the init), and no bwrap is in it.
+fn zygote_runs_under_atl_sandbox(zygote: &Zygote) -> Vec<String> {
+    const CHECK: &str = "zygote_runs_under_atl_sandbox";
+    let me = std::process::id();
+    let mut chain = Vec::new();
+    let mut pid = zygote.process.host_pid.unsigned_abs();
+    while pid != me {
+        // comm is between the first `(` and the last `)`; the ppid is the second field after it (proc_pid_stat(5))
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        let parsed = stat
+            .split_once('(')
+            .and_then(|(_, r)| r.rsplit_once(')'))
+            .and_then(|(comm, rest)| {
+                Some((
+                    comm.to_owned(),
+                    rest.split_whitespace().nth(1)?.parse::<u32>().ok()?,
+                ))
+            });
+        let Some((comm, ppid)) = parsed else {
+            return vec![format!(
+                "{CHECK}: /proc/{pid}/stat unreadable (chain so far {chain:?})"
+            )];
+        };
+        chain.push(comm);
+        if ppid <= 1 {
+            return vec![format!(
+                "{CHECK}: the chain {chain:?} does not reach the gate ({me})"
+            )];
+        }
+        pid = ppid;
+    }
+    let sandbox = chain.iter().filter(|c| *c == "atl-sandbox").count();
+    if sandbox == 2 && !chain.iter().any(|c| c == "bwrap") {
+        println!("{CHECK}: PASS (chain {chain:?})");
+        vec![]
+    } else {
+        vec![format!(
+            "{CHECK}: chain {chain:?}, want atl-sandbox's init and H only, no bwrap"
+        )]
+    }
+}
+
 /// Check `kill_ends_the_app_cgroup` (prefork plan P3a-3): a process the app started (a stand-in for its web process, which zygote children no longer kill with a pid namespace of their own),
 /// moved into the app's leaf, ends with [`AppProcess::kill`]; the leaf is then empty, and the zygote reports the app's death as SIGKILL on its exit channel. Kills the app either way.
 fn kill_ends_the_app_cgroup(zygote: &Zygote, app: &AppProcess) -> Result<Vec<String>> {
@@ -499,6 +541,7 @@ pub fn run(
             zygote_log.display()
         )]);
     }
+    let under_sandbox = zygote_runs_under_atl_sandbox(&zygote);
 
     let keychars = crate::tree::keyboards(&layout);
     let arches = crate::arches::load(root)?;
@@ -596,6 +639,8 @@ pub fn run(
         services.child.wait()?;
         Ok(fails)
     })?;
+    let mut fails = fails;
+    fails.extend(under_sandbox);
     let mut zygote = zygote;
     zygote.process.kill()?;
     zygote.process.child.wait()?;

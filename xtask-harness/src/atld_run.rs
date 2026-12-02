@@ -459,6 +459,8 @@ pub struct Runtime {
     screencap: PathBuf,
     binderd: PathBuf,
     sandbox_stub: PathBuf,
+    /// atl-sandbox, atld's `--sandbox`: the zygote's launcher
+    sandbox: PathBuf,
     /// atl-sandbox-join and the `flatpak-spawn` shim: atld's `--sandbox-join` / `--flatpak-spawn` (the apps' web-process channel, atl_broker::webspawn)
     sandbox_join: PathBuf,
     flatpak_spawn: PathBuf,
@@ -699,9 +701,9 @@ impl Run {
     }
 }
 
-/// The program names every process atld starts runs as, the broker's stages: bwrap ([`atl_bwrap::PROGRAM`]), and atl-sandbox-join, which runs bwrap for a web process inside its app's
-/// namespaces (atl_broker::webspawn). The broker launches nothing else.
-const BROKER_CHILD_PROGRAMS: [&str; 2] = [atl_bwrap::PROGRAM, "atl-sandbox-join"];
+/// The program names every process atld starts runs as, the broker's stages: bwrap ([`atl_bwrap::PROGRAM`]), atl-sandbox (the zygote's launcher), and atl-sandbox-join, which runs bwrap for
+/// a web process inside its app's namespaces (atl_broker::webspawn). The broker launches nothing else.
+const BROKER_CHILD_PROGRAMS: [&str; 3] = [atl_bwrap::PROGRAM, "atl-sandbox", "atl-sandbox-join"];
 
 /// The kernel's comm of a program name: its first TASK_COMM_LEN - 1 = 15 bytes (linux/sched.h TASK_COMM_LEN 16, the NUL included).
 fn comm_of(program: &str) -> &str {
@@ -1015,6 +1017,7 @@ impl Runtime {
         let built = crate::gate_build::ensure(root, &out, &[crate::gate_build::Group::Release])?;
         let binderd = built.bin("atl-binderd");
         let sandbox_stub = built.bin("atl-sandbox-stub");
+        let sandbox = built.bin("atl-sandbox");
         let sandbox_join = built.bin("atl-sandbox-join");
         // shown in the sandbox as flatpak-spawn (atl_broker::webspawn::SHIM_AT), the name WebKit runs
         let flatpak_spawn = built.bin("atl-flatpak-spawn");
@@ -1080,6 +1083,7 @@ impl Runtime {
             screencap,
             binderd,
             sandbox_stub,
+            sandbox,
             sandbox_join,
             flatpak_spawn,
             labwc_setup,
@@ -1993,6 +1997,7 @@ impl Runtime {
             self.screencap.clone(),
             self.binderd.clone(),
             self.sandbox_stub.clone(),
+            self.sandbox.clone(),
             self.sandbox_join.clone(),
             self.flatpak_spawn.clone(),
             self.labwc_setup.clone(),
@@ -2282,7 +2287,9 @@ impl Runtime {
             .arg("--binderd")
             .arg(&self.binderd)
             .arg("--sandbox-stub")
-            .arg(&self.sandbox_stub);
+            .arg(&self.sandbox_stub)
+            .arg("--sandbox")
+            .arg(&self.sandbox);
         let data_root = self
             .data_root
             .clone()

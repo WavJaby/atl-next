@@ -100,6 +100,9 @@ struct Args {
     /// atl-sandbox-stub executable: the in-child stage that applies Landlock before binderd runs.
     #[arg(long)]
     sandbox_stub: PathBuf,
+    /// atl-sandbox executable: the exec-time sandbox launcher the zygote runs under.
+    #[arg(long)]
+    sandbox: PathBuf,
     /// atl-sandbox-join executable: starts a web process an app asks for inside the app's pid namespace (atl_broker::webspawn). Given with `--flatpak-spawn`; both omitted: apps get no
     /// web-process channel, and WebKit's own sandbox then cannot start inside theirs (it aborts at the first page load).
     #[arg(long, requires = "flatpak_spawn")]
@@ -2657,8 +2660,13 @@ fn run(a: &Args) -> Result<ExitCode> {
         sessions.push(source.files);
     }
     let stub = pin_helper(&r.helpers(), &a.sandbox_stub)?;
-    let (broker, mut binderd) =
-        Broker::start(&a.binderd, &stub, std::fs::File::create(r.log("binderd"))?)?;
+    let sandbox = pin_helper(&r.helpers(), &a.sandbox)?;
+    let (broker, mut binderd) = Broker::start(
+        &a.binderd,
+        &stub,
+        &sandbox,
+        std::fs::File::create(r.log("binderd"))?,
+    )?;
     let broker = if a.no_app_seccomp {
         broker.without_app_seccomp()
     } else {

@@ -1455,11 +1455,12 @@ fn new_intent_check(app: &str, services: &str) -> Result<String, String> {
 
 /// The app processes atld started: the zygote's children (any cmdline: a child may rename itself). Not the zygote, whose end ends atld (as init's zygote restart takes system_server down).
 pub(crate) fn app_pids(atld: u32) -> Vec<u32> {
-    // the launcher in `--zygote` mode itself, not the bwrap whose command it is
+    // the launcher in `--zygote` mode itself, not the atl-sandbox (or bwrap) processes whose command line names it
     let zygote = |pid: u32| {
         std::fs::read(format!("/proc/{pid}/cmdline"))
             .is_ok_and(|c| runs_launcher(&c) && c.split(|&b| b == 0).any(|a| a == b"--zygote"))
-            && std::fs::read(format!("/proc/{pid}/comm")).is_ok_and(|c| c.trim_ascii() != b"bwrap")
+            && std::fs::read(format!("/proc/{pid}/comm"))
+                .is_ok_and(|c| !matches!(c.trim_ascii(), b"bwrap" | b"atl-sandbox"))
     };
     std::fs::read_dir("/proc")
         .into_iter()

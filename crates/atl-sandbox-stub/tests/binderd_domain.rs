@@ -35,7 +35,9 @@ fn gate() -> std::io::Result<ExitCode> {
     let log_path =
         std::env::temp_dir().join(format!("atl-binderd-domain-{}.log", std::process::id()));
     let log = std::fs::File::create(&log_path)?;
-    let (broker, mut process) = atl_broker::Broker::start(&exe, STUB.as_ref(), log)?;
+    // no zygote here, so atl-sandbox is never run
+    let (broker, mut process) =
+        atl_broker::Broker::start(&exe, STUB.as_ref(), "atl-sandbox".as_ref(), log)?;
     let status = process.child.wait()?;
     drop(broker);
     let text = std::fs::read_to_string(&log_path)?;
