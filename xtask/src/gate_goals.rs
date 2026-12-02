@@ -190,7 +190,7 @@ pub fn gralloc() -> Goals {
         ]))
 }
 
-/// atld_run `with_native_bridge_guest`: the guest linker, app_process and [`NB_GUEST_LIBS`], plus the host side that loads them; and the guest linker's generated platform graph, which no run places yet.
+/// atld_run `with_native_bridge_guest`: the guest linker, app_process and [`NB_GUEST_LIBS`], plus the host side that loads them; and the guest linker's generated platform graph.
 pub fn nb_guest() -> Goals {
     let mut nb = vec![NB_LINKER, NB_EXE, crate::native::LINKERCONFIG_GOAL];
     nb.extend(NB_GUEST_LIBS);

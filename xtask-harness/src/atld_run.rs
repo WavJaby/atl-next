@@ -1276,7 +1276,9 @@ impl Runtime {
             .get(isa)
             .with_context(|| format!("{isa}: no [guest] row in arches.toml"))?;
         let graph = crate::native::graph_dir(&self.out, &self.host, isa);
-        let files = nb_guest_files(&graph, isa, bits)?;
+        let mut files = nb_guest_files(&graph, isa, bits)?;
+        // the guest linker's platform graph (LN6-1), where its bionic reads it: app classloader namespaces link to its `default` namespace (libnativeloader's Android branch, LN7-2)
+        files.push(nb_linker_config_row(&graph, isa)?);
         // the NDK proxies' host sides, where the NativeBridge core loads them (bindings.rs `Host::System`), as the GL fronts are placed; one copy whichever guests are placed
         for m in NDK_PROXIED {
             let host = self.out.join("device").join(m).join(format!("{m}.so"));
@@ -2628,54 +2630,12 @@ static RUNTIME_SINKS: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 mod tests {
     use super::*;
 
-    /// The pinned public list's sonames no guest provides yet, with the slice that provides each (LN6-3). A provider slice deletes its row with its red.
-    /// A reason names its slice, or says none is assigned.
-    const PUBLIC_UNPROVIDED: &[(&str, &str)] = &[
-        ("libamidi.so", "AMidi, media NDK: no slice assigned"),
-        ("libbinder_ndk.so", "binder NDK: no slice assigned"),
-        ("libcamera2ndk.so", "camera NDK: no slice assigned"),
-        (
-            "libclang_rt.hwasan-aarch64-android.so",
-            "hwasan runtime (`64 nopreload`), sanitizer builds only: no slice assigned",
-        ),
-        (
-            "libicu.so",
-            "ICU, APEX com.android.i18n: first APEX provider slice (LN6 r3)",
-        ),
-        (
-            "libicui18n.so",
-            "ICU, APEX com.android.i18n: first APEX provider slice (LN6 r3)",
-        ),
-        (
-            "libicuuc.so",
-            "ICU, APEX com.android.i18n: first APEX provider slice (LN6 r3)",
-        ),
-        (
-            "libneuralnetworks.so",
-            "NNAPI (`nopreload`): no slice assigned",
-        ),
-        ("libOpenMAXAL.so", "OpenMAXAL, wilhelm: no slice assigned"),
-        ("libRS.so", "RenderScript: no slice assigned"),
-        (
-            "libsync.so",
-            "AOSP libsync, GL fence path: no slice assigned",
-        ),
-        (
-            "libvulkan.so",
-            "AOSP libvulkan opening vulkan.atl.so: Vulkan plan V0",
-        ),
-        (
-            "libwebviewchromium_plat_support.so",
-            "WebView platform support: no slice assigned",
-        ),
-    ];
-
     /// LN7-1 (D1 (a)): every preloadable name of the staged list loads on the host, as the Android-branch zygote preloads each and aborts on the first miss (public_libraries.cpp
     /// `preloadable_public_libraries`, library_namespaces.cpp `Initialize`). The misses are LN7-0's measured U1 rows (`dlopen` through atl-bionic in the zygote's env): each must be mapped by
-    /// atl-bionic `linker::host_name` (`MAPPED`; its unit test pins the targets) or dropped by `PUBLIC_HOST_UNPROVIDED`, and a dropped row is a guest-unprovided row too (D1: no provider anywhere).
+    /// atl-bionic `linker::host_name` (`MAPPED`; its unit test pins the targets) or dropped as a host_art `PUBLIC_UNPROVIDED` row (D1: no provider anywhere).
     #[test]
     fn public_list_host_preload() {
-        use crate::host_art::{PUBLIC_HOST_UNPROVIDED, staged_public_list};
+        use crate::host_art::staged_public_list;
         // atl-bionic linker.rs PUBLIC_SONAMES' public names; not a dependency: the crate would put a second bionic state in the test binary
         const MAPPED: [&str; 4] = ["libc.so", "libdl.so", "libm.so", "libstdc++.so"];
         const U1_MISSES: [&str; 9] = [
@@ -2707,19 +2667,14 @@ mod tests {
                 bad.push(format!("{soname}: preloaded, no host provider"));
             }
         }
-        for s in PUBLIC_HOST_UNPROVIDED {
-            if !PUBLIC_UNPROVIDED.iter().any(|(n, _)| *n == s) {
-                bad.push(format!(
-                    "{s}: dropped from the host list but a guest provides it"
-                ));
-            }
-        }
         assert!(bad.is_empty(), "host preload misses:\n{}", bad.join("\n"));
     }
 
-    /// LN6-3: the pinned public list, read literally, partitions into the installed names of [`NB_GUEST_LIBS`] and [`PUBLIC_UNPROVIDED`]: each soname on exactly one side.
+    /// LN6-3: the pinned public list, read literally, partitions into the installed names of [`NB_GUEST_LIBS`] and host_art `PUBLIC_UNPROVIDED`: each soname on exactly one side.
+    /// So the staged list (pinned minus the unprovided rows, D1 (a)) names only libraries the guest has.
     #[test]
     fn public_list_is_partitioned() {
+        use crate::host_art::PUBLIC_UNPROVIDED;
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("repo root");
@@ -2744,7 +2699,7 @@ mod tests {
             }
         }
         for (n, _) in PUBLIC_UNPROVIDED {
-            if !sonames.contains(n) {
+            if !sonames.contains(&n) {
                 bad.push(format!("{n}: unprovided row not in the pinned list"));
             }
         }

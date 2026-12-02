@@ -561,24 +561,57 @@ pub const PUBLIC_LIBRARIES: (&str, &str) = (
     "etc/public.libraries.txt",
 );
 
-/// Public sonames no host provider exists for: dropped from the staged list, else the Android-branch zygote's preload aborts on the first (manager D1 (a), 2026-12-02). An app sees `not found` either way.
-/// A provider slice deletes its row.
-pub const PUBLIC_HOST_UNPROVIDED: [&str; 5] = [
-    "libamidi.so",
-    "libcamera2ndk.so",
-    "libOpenMAXAL.so",
-    "libRS.so",
-    "libwebviewchromium_plat_support.so",
+/// The pinned public list's sonames no native-bridge guest provides yet, with the slice that provides each (LN6-3). Dropped from the staged list (manager D1 (a), 2026-12-02): one list serves the host
+/// preload (the Android-branch zygote aborts on the first host miss) and the guest link (app namespaces share its names with the guest `default`), and an app sees `not found` either way.
+/// A provider slice deletes its row with its red. A reason names its slice, or says none is assigned.
+pub const PUBLIC_UNPROVIDED: [(&str, &str); 13] = [
+    ("libamidi.so", "AMidi, media NDK: no slice assigned"),
+    ("libbinder_ndk.so", "binder NDK: no slice assigned"),
+    ("libcamera2ndk.so", "camera NDK: no slice assigned"),
+    (
+        "libclang_rt.hwasan-aarch64-android.so",
+        "hwasan runtime (`64 nopreload`), sanitizer builds only: no slice assigned",
+    ),
+    (
+        "libicu.so",
+        "ICU, APEX com.android.i18n: first APEX provider slice (LN6 r3)",
+    ),
+    (
+        "libicui18n.so",
+        "ICU, APEX com.android.i18n: first APEX provider slice (LN6 r3)",
+    ),
+    (
+        "libicuuc.so",
+        "ICU, APEX com.android.i18n: first APEX provider slice (LN6 r3)",
+    ),
+    (
+        "libneuralnetworks.so",
+        "NNAPI (`nopreload`): no slice assigned",
+    ),
+    ("libOpenMAXAL.so", "OpenMAXAL, wilhelm: no slice assigned"),
+    ("libRS.so", "RenderScript: no slice assigned"),
+    (
+        "libsync.so",
+        "AOSP libsync, GL fence path: no slice assigned",
+    ),
+    (
+        "libvulkan.so",
+        "AOSP libvulkan opening vulkan.atl.so: Vulkan plan V0",
+    ),
+    (
+        "libwebviewchromium_plat_support.so",
+        "WebView platform support: no slice assigned",
+    ),
 ];
 
-/// The staged public list: the pinned file's lines minus the rows of [`PUBLIC_HOST_UNPROVIDED`], comments and options kept.
+/// The staged public list: the pinned file's lines minus the rows of [`PUBLIC_UNPROVIDED`], comments and options kept.
 pub fn staged_public_list(pinned: &str) -> String {
     pinned
         .lines()
         .filter(|l| {
             l.split_whitespace()
                 .next()
-                .is_none_or(|s| !PUBLIC_HOST_UNPROVIDED.contains(&s))
+                .is_none_or(|s| !PUBLIC_UNPROVIDED.iter().any(|(n, _)| *n == s))
         })
         .map(|l| format!("{l}\n"))
         .collect()
@@ -826,14 +859,13 @@ mod tests {
         assert_eq!(at, "etc/public.libraries.txt");
     }
 
-    /// LN7-1 / D1 (a): only the host-unprovided rows leave; options and comments stay.
+    /// D1 (a): only the unprovided rows leave (libamidi, libneuralnetworks with its option, libRS); other rows, options and comments stay.
     #[test]
-    fn staged_public_list_drops_host_unprovided_rows() {
-        let pinned =
-            "# c\nlibandroid.so\nlibamidi.so\nlibneuralnetworks.so nopreload\nlibRS.so\nlibz.so\n";
+    fn staged_public_list_drops_unprovided_rows() {
+        let pinned = "# c\nlibandroid.so\nlibamidi.so\nlibneuralnetworks.so nopreload\nlibRS.so\nlibz.so\nlibfoo.so nopreload\n";
         assert_eq!(
             staged_public_list(pinned),
-            "# c\nlibandroid.so\nlibneuralnetworks.so nopreload\nlibz.so\n"
+            "# c\nlibandroid.so\nlibz.so\nlibfoo.so nopreload\n"
         );
     }
 }
