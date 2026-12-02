@@ -151,6 +151,9 @@ enum Command {
     /// The worker and burner processes of `test host-load` (host_load.rs `child`); no checkout, no gate scope.
     #[command(hide = true)]
     HostLoadChild(host_load::ChildArgs),
+    /// `test adb`'s run outside every namespace (adb.rs `host`): binderd and adbd from a staged run dir, started as a user service; no checkout.
+    #[command(hide = true)]
+    AdbHost(adb::HostArgs),
     /// The supervisor of a managed row (atl-host-load `supervise`): the main process of the row's scope. It runs the workload through the placer and appends the workload's `scope-record:` line to `--record`; exit 3 when that record is incomplete. No checkout, no gate.
     #[command(hide = true)]
     ScopeSupervise {
@@ -387,6 +390,7 @@ fn main() -> Result<ExitCode> {
         Command::WindowLive(args) => return window::agent(args),
         Command::DisplayProbe => return window::display_probe(),
         Command::HostLoadChild(args) => return host_load::child(args),
+        Command::AdbHost(args) => return adb::host(args),
         Command::ScopeSupervise {
             record,
             memory_max,
@@ -592,6 +596,7 @@ fn main() -> Result<ExitCode> {
         Command::WindowLive(_)
         | Command::DisplayProbe
         | Command::HostLoadChild(_)
+        | Command::AdbHost(_)
         | Command::ScopeSupervise { .. }
         | Command::ScopeEnter { .. }
         | Command::TestBinary(_) => {
@@ -745,6 +750,7 @@ fn verdict_name(command: &Command) -> Option<&'static str> {
         | Command::WindowLive(_)
         | Command::DisplayProbe
         | Command::HostLoadChild(_)
+        | Command::AdbHost(_)
         | Command::ScopeSupervise { .. }
         | Command::ScopeEnter { .. }
         | Command::TestBinary(_) => return None,

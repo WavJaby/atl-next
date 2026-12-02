@@ -364,14 +364,7 @@ pub fn bwrap_args(
 ) -> (Vec<OsString>, Vec<(Access, PathBuf)>) {
     let mut a = bwrap::Args::new();
     a.unshare_user();
-    if profile == Profile::Adb {
-        // the maps come from newuidmap/newgidmap (adb.rs), the ids with them; the caller adds --userns-block-fd
-        for cap in adb::ADBD_CAPS {
-            a.cap_add(cap);
-        }
-    } else {
-        a.ids(spawn.uid);
-    }
+    a.ids(spawn.uid);
     a.unshare_pid()
         .die_with_parent()
         .info_fd(info_fd)
@@ -913,7 +906,7 @@ fn other(what: impl std::fmt::Display) -> io::Error {
     io::Error::other(what.to_string())
 }
 
-/// One bwrap run ([`launch`], [`run_bwrap`]): its arguments up to `--`, then the program; `env` its whole environment (bwrap adds PWD); `inherit` = the fds the child alone gets (cleared close-on-exec just before the spawn, closed right after it).
+/// One bwrap run ([`run_bwrap`]): its arguments up to `--`, then the program; `env` its whole environment (bwrap adds PWD); `inherit` = the fds the child alone gets (cleared close-on-exec just before the spawn, closed right after it).
 struct Launch<'a> {
     bwrap_args: Vec<OsString>,
     program: &'a Path,
@@ -922,26 +915,6 @@ struct Launch<'a> {
     stdin: Stdio,
     stdout: Stdio,
     stderr: Stdio,
-}
-
-/// A sandbox bwrap runs as the broker's child: [`run_bwrap`] with no stage, so the pid bwrap reports is a host pid, and its pidfd is opened at once (the init runs: it waits for its child).
-fn launch(l: Launch<'_>, info_r: io::PipeReader, inherit: Vec<OwnedFd>) -> io::Result<Process> {
-    let (mut child, host_pid) = run_bwrap(None, l, info_r, inherit)?;
-    let opened = Pid::from_raw(host_pid)
-        .ok_or_else(|| other(format!("{host_pid}: not a process id")))
-        .and_then(|p| pidfd_open(p, PidfdFlags::empty()).map_err(io::Error::from));
-    match opened {
-        Ok(pidfd) => Ok(Process {
-            child,
-            host_pid,
-            pidfd,
-        }),
-        Err(e) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            Err(other(format!("pidfd of sandbox {host_pid}: {e}")))
-        }
-    }
 }
 
 /// Runs `l`: bwrap itself, or `via` (a stage that runs bwrap for us: atl-sandbox-join and its options, up to its `--`). Returns the spawned child and the pid bwrap reports on `info_r`, which is
@@ -1011,21 +984,31 @@ struct SandboxLaunch<'a> {
 }
 
 /// Runs `l` under atl-sandbox `sandbox` as the broker's child (atl_specialize::exec's shape: the reported init is a host pid, its pidfd opened at once). `inherit`: the fds the program alone gets, as [`run_bwrap`].
-/// Single id maps only: the launcher writes its own (no `--block`; an external-map plan is refused by atl-sandbox).
+/// `maps`: an [`atl_specialize::IdMap::External`] plan's; the launcher gets `--block`, reports `{"unshared": true}`, and goes on once they are written on its pid ([`adb::write_maps`]).
 fn launch_sandbox(
     sandbox: &Path,
     l: SandboxLaunch<'_>,
     inherit: Vec<OwnedFd>,
+    maps: Option<&adb::IdMaps>,
 ) -> io::Result<Process> {
     let plan = memfd_of(&serde_json::to_vec(l.plan).map_err(io::Error::other)?)?;
     let (info_r, info_w) = io::pipe()?;
-    let own: [OsString; 4] = [
+    let mut own: Vec<OsString> = vec![
         "--plan".into(),
         plan.as_raw_fd().to_string().into(),
         "--info".into(),
         info_w.as_raw_fd().to_string().into(),
     ];
     let mut inherit = inherit;
+    let block_w = match maps {
+        Some(_) => {
+            let (block_r, block_w) = io::pipe()?;
+            own.extend(["--block".into(), block_r.as_raw_fd().to_string().into()]);
+            inherit.push(block_r.into());
+            Some(block_w)
+        }
+        None => None,
+    };
     inherit.extend([plan, OwnedFd::from(info_w)]);
     for fd in &inherit {
         fcntl_setfd(fd, FdFlags::empty())?;
@@ -1048,7 +1031,22 @@ fn launch_sandbox(
     drop(inherit);
     let mut child = child.map_err(|e| other(format!("starting {}: {e}", sandbox.display())))?;
     let started = (|| {
-        let host_pid = read_info(info_r)?;
+        let mut info = io::BufReader::new(info_r);
+        if let (Some(maps), Some(mut block_w)) = (maps, block_w) {
+            let line = info_line(&mut info)?;
+            if !line.contains("\"unshared\"") {
+                return Err(other(format!(
+                    "atl-sandbox: {line:?}, want the unshared line"
+                )));
+            }
+            let h = i32::try_from(child.id()).map_err(io::Error::other)?;
+            adb::write_maps(h, maps)?;
+            // a byte = maps written: the launcher goes on
+            block_w.write_all(b"1")?;
+        }
+        let line = info_line(&mut info)?;
+        let host_pid = child_pid(line.as_bytes())
+            .ok_or_else(|| other(format!("atl-sandbox info {line:?}")))?;
         let pid = Pid::from_raw(host_pid)
             .ok_or_else(|| other(format!("{host_pid}: not a process id")))?;
         let pidfd = pidfd_open(pid, PidfdFlags::empty())
@@ -1111,6 +1109,7 @@ impl Broker {
                 stderr: log.into(),
             },
             vec![],
+            None,
         )
         .map_err(|e| other(format!("starting binderd {}: {e}", program.display())))?;
         Ok((Broker::new(admin, stub, sandbox, stage), process))
@@ -1221,6 +1220,7 @@ impl Broker {
                 stderr: spawn.stderr,
             },
             inherit,
+            None,
         )?;
         atl_binderd::server::register(
             self.admin.as_fd(),
@@ -1482,12 +1482,14 @@ impl Broker {
                 stderr: spawn.stderr,
             },
             vec![],
+            None,
         )
     }
 }
 
 impl Broker {
-    /// Starts adbd in [`Profile::Adb`]: bwrap blocks its first process until `maps` are written into the new user namespace ([`adb::write_maps`] on the reported pid), then runs the stub and adbd (its seccomp program allows INET: it listens on TCP) as namespace [`adb::AID_SHELL`] with [`adb::ADBD_CAPS`].
+    /// Starts adbd in [`Profile::Adb`] on atl-sandbox with external id maps: the launcher blocks after its unshare until `maps` are written ([`adb::write_maps`] on the launcher's own pid), then runs adbd
+    /// (its seccomp program allows INET: it listens on TCP) as namespace [`adb::AID_SHELL`] keeping [`adb::ADBD_CAPS`]. The app view otherwise ([`plan_of`]: own pid namespace, /proc, Landlock).
     /// `spawn.uid` must be AID_SHELL (the id the maps give the caller); its environment is `spawn.env` alone (init's, as adbd's on a device); no binderd registration. Maps that fail to write end the sandbox.
     pub fn spawn_adbd(&self, mut spawn: Spawn, maps: &adb::IdMaps) -> io::Result<Process> {
         if spawn.uid != adb::AID_SHELL || spawn.context_manager || !spawn.devices.is_empty() {
@@ -1497,43 +1499,30 @@ impl Broker {
         }
         let _one_at_a_time = self.spawning.lock().unwrap_or_else(|e| e.into_inner());
         complete_mounts(&mut spawn)?;
-        let (info_r, info_w) = io::pipe()?;
-        let (block_r, mut block_w) = io::pipe()?;
-        let seccomp = seccomp_memfd(Profile::Adb, true)?;
-        let (mut bwrap_args, mut grants) = bwrap_args(
+        let mut plan = plan_of(
             &spawn,
             Profile::Adb,
             &host_root()?,
-            &self.stub,
-            info_w.as_raw_fd(),
-            Some(seccomp.as_raw_fd()),
+            &self.sources(&spawn),
+            seccomp::filter(Profile::Adb, true)?,
+            false,
         );
-        let context = context_file(&mut bwrap_args, &mut grants, &spawn.context)?;
-        let mut block = bwrap::Args::new();
-        block.userns_block_fd(block_r.as_raw_fd());
-        bwrap_args.splice(0..0, block.options());
-        let mut args = stub_args(&grants, &spawn.program);
-        args.extend(spawn.args.iter().cloned());
-        let process = launch(
-            Launch {
-                bwrap_args,
-                program: Path::new(SANDBOX_STUB_AT),
-                args: &args,
+        plan.id_map = atl_specialize::IdMap::External;
+        plan.keep_caps = adb::ADBD_CAPS;
+        launch_sandbox(
+            &self.sandbox,
+            SandboxLaunch {
+                plan: &plan,
+                program: &spawn.program,
+                args: &spawn.args,
                 env: spawn.env,
                 stdin: spawn.stdin.map_or_else(Stdio::null, Stdio::from),
                 stdout: spawn.stdout,
                 stderr: spawn.stderr,
             },
-            info_r,
-            vec![info_w.into(), block_r.into(), seccomp, context],
-        )?;
-        if let Err(e) = adb::write_maps(process.host_pid, maps) {
-            let _ = process.kill();
-            return Err(e);
-        }
-        // readable = maps written: bwrap's first process goes on
-        block_w.write_all(b"1")?;
-        Ok(process)
+            vec![],
+            Some(maps),
+        )
     }
 }
 
@@ -1684,29 +1673,6 @@ fn flatpak_info(
     Ok(info)
 }
 
-/// The sandbox's SELinux context file (`atl_android_paths::SELINUX_CONTEXT`, read by atl-selinux's getcon): `context` in a memfd, rewound, bound read-only by `--ro-bind-data` spliced before
-/// bwrap's `--`, its grant added. Every Android process the broker starts gets one, as every process on a device has a context.
-fn context_file(
-    bwrap_args: &mut Vec<OsString>,
-    grants: &mut Vec<(Access, PathBuf)>,
-    context: &str,
-) -> io::Result<OwnedFd> {
-    let mut file = File::from(memfd_create("atl-selinux-context", MemfdFlags::CLOEXEC)?);
-    writeln!(file, "{context}")?;
-    file.rewind()?;
-    let mut data = bwrap::Args::new();
-    data.ro_bind_data(file.as_raw_fd(), atl_android_paths::SELINUX_CONTEXT);
-    grants.extend(data.grants().iter().cloned());
-    let at = bwrap_args.len() - 1;
-    bwrap_args.splice(at..at, data.options());
-    Ok(file.into())
-}
-
-/// `profile`'s seccomp program in a memfd, rewound: bwrap reads it from `--seccomp`. `app_inet`: the app holds INTERNET ([`seccomp::filter`] gives the process's right).
-fn seccomp_memfd(profile: Profile, app_inet: bool) -> io::Result<OwnedFd> {
-    memfd_of(&seccomp::filter(profile, app_inet)?)
-}
-
 /// An app profile's program: the full app program, or with `priority` off (`--no-app-seccomp`) the INTERNET rules alone ([`seccomp::inet_filter`]). `app_inet`: the app holds INTERNET.
 fn app_seccomp(profile: Profile, app_inet: bool, priority: bool) -> io::Result<Vec<u8>> {
     if priority {
@@ -1727,6 +1693,17 @@ fn memfd_of(bytes: &[u8]) -> io::Result<OwnedFd> {
     file.write_all(bytes)?;
     file.rewind()?;
     Ok(file.into())
+}
+
+/// One line of atl-sandbox's info (each report is one JSON line, exec.rs); EOF first = the launcher failed (its stderr is in the log).
+fn info_line(f: &mut impl io::BufRead) -> io::Result<String> {
+    let mut line = String::new();
+    if f.read_line(&mut line)? == 0 {
+        return Err(other(
+            "atl-sandbox ended before reporting its child (its line above names why)",
+        ));
+    }
+    Ok(line)
 }
 
 /// Reads bwrap's info until it parses: bwrap writes it once the sandbox's first process exists; EOF before that = bwrap failed (its stderr is in the log).

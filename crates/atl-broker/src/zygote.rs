@@ -427,6 +427,7 @@ impl Broker {
             },
             // only the zygote keeps its ends: one that died refuses the connection instead of leaving a request unanswered
             vec![listener, usap_listener, theirs, exits_theirs],
+            None,
         )
         .map_err(|e| other(format!("the zygote's sandbox: {e}")))?;
         Ok(Zygote {

@@ -122,6 +122,8 @@ pub const ROWS: &[Row] = &[
     // the starvation rule's own gate: a starved wait undecided, every real red still red (about 10 s on one CPU)
     Row::new(&["host-load"], false, false).self_test(),
     Row::new(&["sandbox"], true, true),
+    // adbd runs as a user service outside xtask's namespace (adb.rs `host`), on a free loopback port
+    Row::new(&["adb"], true, true),
     Row::new(&["signing"], true, true),
     Row::new(&["sepolicy"], true, true),
     Row::new(&["gl-dispatch"], false, true),

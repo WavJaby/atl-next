@@ -391,7 +391,6 @@ pub const GATES: &[(&str, GoalsOf)] = &[
 
 /// Native-goal names without a row in the runtime gate matrix, with the reason for each.
 pub const OUTSIDE_CHECK_ROWS: &[(&str, &str)] = &[
-    ("adb", "No reason recorded: candidate for check."),
     ("audio-app", "No reason recorded: candidate for check."),
     ("binder", "No reason recorded: candidate for check."),
     (

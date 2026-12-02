@@ -1,18 +1,24 @@
 // SPDX-License-Identifier: MIT
 //! `xtask test adb` (plan adbd S2): AOSP's adbd, unpatched, in the broker's [`Profile::Adb`](atl_broker::Profile::Adb), answering AOSP's own host `adb` client over TCP on loopback.
 //!
-//! adbd reads only what its environment gives (plan adbd A3): ATL's property area (+ `service.adb.listen_addrs=tcp:localhost:5555`, a loopback listener by property), a device view with `/system/bin/{sh,toolbox,getprop -> toolbox}` and `/bin -> /system/bin`,
+//! adbd reads only what its environment gives (plan adbd A3): ATL's property area (+ `service.adb.listen_addrs=tcp:localhost:<port>`, a loopback listener by property, a free port per run), a device view with `/system/bin/{sh,toolbox,getprop -> toolbox}` and `/bin -> /system/bin`,
 //! `/data/misc/adb/adb_keys` holding the client's public key, init's environment. `ro.debuggable=0` (a user build) keeps auth required, as on a phone.
-//! Gate: `adb -s 127.0.0.1:5555 shell getprop ro.build.version.sdk` prints the build.prop's value (the source the property service loads, read here independently); the only listener on the port is 127.0.0.1 (`/proc/net/tcp{,6}`, what `ss -ltn` reads); the shell's `/proc/self/status` shows uid/gid 2000 and exactly drop_privileges' 14 groups.
+//! Gate: `adb -s 127.0.0.1:<port> shell getprop ro.build.version.sdk` prints the build.prop's value (the source the property service loads, read here independently); the only listener on the port is 127.0.0.1 (`/proc/net/tcp{,6}`, what `ss -ltn` reads); the shell's `/proc/self/status` shows uid/gid 2000 and exactly drop_privileges' 14 groups.
+//! Row `adbd_runs_under_atl_sandbox`: adbd's host ancestors include atl-sandbox and no bwrap.
 //! Break `--break-auth`: no adb_keys -> the client's device state is `unauthorized` and the shell never runs.
+//!
+//! Where it runs: adbd's maps need setuid `newuidmap`, which writes them only where host uid 0 is mapped, and every gate runs in xtask's build namespace (an unprivileged userns; a ram build dir exists only there).
+//! So the gate stages adbd's run files into the checkout's run dir (a plain dir, visible outside: xtask out_run.rs), and [`host`] (hidden `adb-host`) runs binderd + the broker's adbd from there as a `systemd-run --user`
+//! transient service, outside every namespace as atld's user service would be. A service, not `--scope`: a scope keeps the caller's namespaces. The client checks stay here: the namespace shares the host's network.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use atl_android_paths::{DATA, SDCARD, SYSTEM, SYSTEM_BIN};
-use atl_broker::{Link, Mount, Spawn, adb, to_log};
+use atl_broker::{Broker, Link, Mount, Spawn, adb, to_log};
 
 use crate::binder::{spawn_of, wait_limited};
 use crate::stage_env::lib_env;
@@ -39,8 +45,32 @@ pub struct Args {
     client: Option<PathBuf>,
 }
 
-/// adbd's TCP port (adb's DEFAULT_ADB_LOCAL_TRANSPORT_PORT, adb.h) and the listen spec adbd reads first (daemon/main.cpp `adbd_main`: `service.adb.listen_addrs`; socket_spec.cpp: `tcp:localhost:N` = a loopback listener).
-const PORT: u16 = 5555;
+/// [`host`]'s arguments.
+#[derive(clap::Args)]
+pub struct HostArgs {
+    /// The staged run dir ([`stage`]'s layout).
+    #[arg(long)]
+    dir: PathBuf,
+}
+
+/// The staged run dir's layout, shared by the gate and [`host`]: programs, adbd's libraries, the device view, the property area, logs, and the state file [`host`] appends one line per event to.
+const BIN: &str = "bin";
+const LIB: &str = "lib";
+const VIEW: &str = "view";
+const AREA: &str = "properties";
+const ADBD_LOG: &str = "adbd.log";
+const BINDERD_LOG: &str = "binderd.log";
+const HOST_LOG: &str = "host.log";
+const STATE: &str = "host.state";
+/// The gate binaries [`host`] runs (gate_build.rs `BINS`); the stub only because `Broker::start` still takes it (web process, until D2-6).
+const STAGED_BINS: [&str; 3] = ["atl-binderd", "atl-sandbox", "atl-sandbox-stub"];
+/// State lines: `ready <comm of adbd> <comm of each ancestor up to host>`, `exited <status>`, `error <why>`.
+const READY: &str = "ready";
+const EXITED: &str = "exited";
+const ERROR: &str = "error";
+
+/// The listen spec adbd reads first (daemon/main.cpp `adbd_main`: `service.adb.listen_addrs`; socket_spec.cpp: `tcp:localhost:N` = a loopback listener). The port is a free one per run, not adb's default 5555
+/// (DEFAULT_ADB_LOCAL_TRANSPORT_PORT, adb.h): `check` runs this gate in several checkouts at once.
 const LISTEN_PROP: &str = "service.adb.listen_addrs";
 /// The property the gate reads through `adb shell getprop`.
 const SDK_PROP: &str = "ro.build.version.sdk";
@@ -104,17 +134,17 @@ fn listeners(text: &str, port: u16) -> Vec<String> {
         .collect()
 }
 
-/// 127.0.0.1:PORT in /proc/net/tcp form (little-endian host order on x86_64 / riscv64 / aarch64).
+/// 127.0.0.1:`port` in /proc/net/tcp form (little-endian host order on x86_64 / riscv64 / aarch64).
 fn loopback(port: u16) -> String {
     format!("0100007F:{port:04X}")
 }
 
-/// The device view under `dir`: system/bin with sh, toolbox and getprop -> toolbox (the phone's layout), data/misc/adb with `keys` concatenated as adb_keys (none: no key file).
+/// The device view under `dir`: system/bin with copies of sh and toolbox and getprop -> toolbox (the phone's layout), data/misc/adb with `keys` concatenated as adb_keys (none: no key file).
 fn device_view(dir: &Path, device: &Path, keys: &[PathBuf]) -> Result<()> {
     let bin = dir.join("system/bin");
     std::fs::create_dir_all(&bin)?;
-    std::os::unix::fs::symlink(device.join("sh/sh"), bin.join("sh"))?;
-    std::os::unix::fs::symlink(device.join("toolbox/toolbox"), bin.join("toolbox"))?;
+    std::fs::copy(device.join("sh/sh"), bin.join("sh"))?;
+    std::fs::copy(device.join("toolbox/toolbox"), bin.join("toolbox"))?;
     std::os::unix::fs::symlink("toolbox", bin.join("getprop"))?;
     let misc = dir.join("data/misc/adb");
     std::fs::create_dir_all(&misc)?;
@@ -177,6 +207,229 @@ fn free_port() -> Result<u16> {
         .port())
 }
 
+/// The libraries `programs` load from `dirs` (searched in order, as LD_LIBRARY_PATH), transitively by DT_NEEDED; a name in none of them is the host's (glibc): not staged.
+fn library_closure(programs: &[PathBuf], dirs: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    let mut queue = programs.to_vec();
+    while let Some(obj) = queue.pop() {
+        let (_, needed) = atl_broker::elf_deps(&obj).with_context(|| obj.display().to_string())?;
+        for name in needed {
+            if let Some(lib) = dirs.iter().map(|d| d.join(&name)).find(|p| p.is_file())
+                && !found.contains(&lib)
+            {
+                found.push(lib.clone());
+                queue.push(lib);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Copies what [`host`] runs into run dir `dir`: this harness binary, [`STAGED_BINS`] and adbd in `bin`, adbd's library closure from `out`'s library dirs in `lib` (the build dir may be a ram delta, visible only in this namespace).
+fn stage(dir: &Path, out: &Path, built: &crate::gate_build::Products) -> Result<()> {
+    let (bin, lib) = (dir.join(BIN), dir.join(LIB));
+    std::fs::create_dir_all(&bin)?;
+    std::fs::create_dir_all(&lib)?;
+    let adbd = out.join("device/adbd/adbd");
+    let mut copies = vec![
+        (std::env::current_exe()?, bin.join(HARNESS)),
+        (adbd.clone(), bin.join("adbd")),
+    ];
+    copies.extend(STAGED_BINS.map(|b| (built.bin(b), bin.join(b))));
+    let dirs: Vec<PathBuf> = lib_env(out)?
+        .iter()
+        .filter(|(k, _)| k == "LD_LIBRARY_PATH")
+        .flat_map(|(_, v)| std::env::split_paths(v).collect::<Vec<_>>())
+        .collect();
+    let device = out.join("device");
+    for l in library_closure(
+        &[adbd, device.join("sh/sh"), device.join("toolbox/toolbox")],
+        &dirs,
+    )? {
+        let name = l.file_name().context("library without a name")?.to_owned();
+        copies.push((l, lib.join(name)));
+    }
+    for (from, to) in copies {
+        std::fs::copy(&from, &to).with_context(|| format!("staging {}", from.display()))?;
+    }
+    Ok(())
+}
+
+/// The staged harness binary's name.
+const HARNESS: &str = "xtask-harness";
+
+/// [`host`] as a transient user service (`systemd-run --user`, run by the user's manager: outside every namespace of this process). Stopping the unit ends its cgroup: broker, binderd, adbd. Dropped = stopped.
+struct HostUnit {
+    name: String,
+}
+
+impl HostUnit {
+    fn start(dir: &Path) -> Result<Self> {
+        let name = format!("atl-adb-{}", std::process::id());
+        let log = dir.join(HOST_LOG);
+        let status = Command::new("systemd-run")
+            .args(["--user", "--collect", "--quiet", "--unit", &name])
+            .arg(format!(
+                "--property=StandardOutput=append:{}",
+                log.display()
+            ))
+            .arg(format!("--property=StandardError=append:{}", log.display()))
+            .arg("--")
+            .arg(dir.join(BIN).join(HARNESS))
+            .arg("adb-host")
+            .arg("--dir")
+            .arg(dir)
+            .stdin(Stdio::null())
+            .status()
+            .context("running systemd-run")?;
+        ensure!(
+            status.success(),
+            "systemd-run --user {status}: adbd's maps need a process outside xtask's user namespace, started by the user's systemd"
+        );
+        Ok(Self { name })
+    }
+
+    fn stop(self) -> Result<()> {
+        let status = Command::new("systemctl")
+            .args(["--user", "stop", &self.name])
+            .status()?;
+        // an ended unit is gone already (--collect): stop then answers "not loaded"; only a unit still running is a failure
+        let active = Command::new("systemctl")
+            .args(["--user", "is-active", "--quiet", &self.name])
+            .status()?
+            .success();
+        let name = self.name.clone();
+        std::mem::forget(self);
+        ensure!(
+            status.success() || !active,
+            "systemctl --user stop {name}: {status}, unit still active"
+        );
+        Ok(())
+    }
+}
+
+impl Drop for HostUnit {
+    fn drop(&mut self) {
+        let _ = Command::new("systemctl")
+            .args(["--user", "stop", &self.name])
+            .status();
+    }
+}
+
+/// Why `ancestry` (adbd's comm, then each ancestor's) is not adbd under atl-sandbox: a bwrap ancestor, or no atl-sandbox one. None = under atl-sandbox.
+fn sandbox_refusal(ancestry: &[String]) -> Option<String> {
+    let above = ancestry.get(1..).unwrap_or_default();
+    if above.iter().any(|c| c == "bwrap") {
+        Some(format!("bwrap among adbd's ancestors {ancestry:?}"))
+    } else if !above.iter().any(|c| c == "atl-sandbox") {
+        Some(format!(
+            "no atl-sandbox among adbd's ancestors {ancestry:?}"
+        ))
+    } else {
+        None
+    }
+}
+
+/// `pid`'s comm, then each ancestor's up to (not including) this process: `/proc/<pid>/stat` field 4 is the parent.
+fn ancestry(pid: i32) -> Result<Vec<String>> {
+    let me = i32::try_from(std::process::id())?;
+    let mut chain = Vec::new();
+    let mut p = pid;
+    while p > 1 && p != me {
+        let stat = std::fs::read_to_string(format!("/proc/{p}/stat"))?;
+        // comm sits in parentheses and may hold spaces: the fields after the last `)` are fixed
+        let (head, tail) = stat.rsplit_once(')').context("stat without comm")?;
+        chain.push(head.split_once('(').map_or("", |(_, c)| c).to_owned());
+        p = tail
+            .split_whitespace()
+            .nth(1)
+            .and_then(|f| f.parse().ok())
+            .context("stat without ppid")?;
+    }
+    Ok(chain)
+}
+
+fn append(file: &Path, line: &str) -> Result<()> {
+    let mut f = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(file)?;
+    f.write_all(format!("{line}\n").as_bytes())?;
+    Ok(())
+}
+
+/// `adb-host`: binderd and adbd from staged run dir `dir`, outside every namespace (started by [`HostUnit`]); its state lines go to [`STATE`]. Ends when adbd does (the gate stops the unit).
+pub fn host(args: &HostArgs) -> Result<ExitCode> {
+    let state = args.dir.join(STATE);
+    if let Err(e) = serve(&args.dir, &state) {
+        append(&state, &format!("{ERROR} {e:#}"))?;
+        return Err(e);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn serve(dir: &Path, state: &Path) -> Result<()> {
+    let uid_map = std::fs::read_to_string("/proc/self/uid_map")?;
+    ensure!(
+        maps_host_root(&uid_map),
+        "adb-host runs in a user namespace that does not map host uid 0 (uid_map {:?}): setuid {} cannot write adbd's maps here",
+        uid_map.trim(),
+        MAP_HELPERS[0]
+    );
+    let bin = dir.join(BIN);
+    let (b, mut binderd) = Broker::start(
+        &bin.join("atl-binderd"),
+        &bin.join("atl-sandbox-stub"),
+        &bin.join("atl-sandbox"),
+        &dir.join("binderd.stage"),
+        std::fs::File::create(dir.join(BINDERD_LOG))?,
+    )
+    .context("starting atl-binderd")?;
+    let view = dir.join(VIEW);
+    let mut cmd = Command::new(bin.join("adbd"));
+    cmd.env("LD_LIBRARY_PATH", dir.join(LIB))
+        .envs(INIT_ENV.iter().copied());
+    // atld spawns adbd in shell's domain too (spawn_adbd)
+    let mut s: Spawn = spawn_of(&cmd, adb::AID_SHELL, atl_sepolicy::domains::SHELL)?;
+    for d in ["system", "data"] {
+        s.mounts.push(Mount {
+            host: view.join(d),
+            at: PathBuf::from("/").join(d),
+            writable: false,
+        });
+        s.mounts
+            .extend(atl_broker::tree_mounts(&view.join(d))?.into_iter().skip(1));
+    }
+    s.links.push(Link {
+        target: SYSTEM_BIN.into(),
+        at: "/bin".into(),
+    });
+    s.property_area = Some(dir.join(AREA));
+    (s.stdout, s.stderr) = to_log(std::fs::File::create(dir.join(ADBD_LOG))?)?;
+    let maps = adb::host_maps()?;
+    let mut p = b.spawn_adbd(s, &maps).context("starting adbd")?;
+    // the init forks the program at once; its pid shows in the init's children a moment later
+    let start = Instant::now();
+    let program = loop {
+        // a sandbox that already ended (adbd refused at start) has no program to find: report its end at once
+        if let Some(status) = p.child.try_wait()? {
+            append(state, &format!("{EXITED} {status}"))?;
+            return Ok(());
+        }
+        match atl_broker::program_host_pid(p.host_pid) {
+            Ok(pid) => break pid,
+            Err(e) if start.elapsed() > START_LIMIT => return Err(e).context("adbd's host pid"),
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    append(state, &format!("{READY} {}", ancestry(program)?.join(" ")))?;
+    let status = p.child.wait()?;
+    append(state, &format!("{EXITED} {status}"))?;
+    drop(b);
+    let _ = wait_limited("exit-adb-binderd", &mut binderd.child, RUN_LIMIT)?;
+    Ok(())
+}
+
 pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let out = crate::build_state::gate_out(root, args.out.as_deref(), &args.host, "adb")?;
     let device = out.join("device");
@@ -214,17 +467,13 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         );
         return Ok(ExitCode::SUCCESS);
     }
-    let uid_map = std::fs::read_to_string("/proc/self/uid_map")?;
-    ensure!(
-        maps_host_root(&uid_map),
-        "this process runs in a user namespace that does not map host uid 0 (uid_map {:?}): setuid {} cannot write adbd's maps here. `cargo xtask` runs `test` inside its tree namespace (xtask tree.rs `enter`, an unprivileged util-linux `unshare` user namespace)",
-        uid_map.trim(),
-        MAP_HELPERS[0]
-    );
-    let test = out.join("adb-test");
-    if test.exists() {
-        std::fs::remove_dir_all(&test)?;
-    }
+    // held shared for the run: the run dir stays while adbd runs from it
+    let (test, _held) = xtask::out_run::fresh_root(root, "adb")?;
+    stage(
+        &test,
+        &out,
+        &crate::gate_build::ensure(root, &out, &[crate::gate_build::Group::Release])?,
+    )?;
     let home = test.join("home");
     std::fs::create_dir_all(&home)?;
     let server_port = free_port()?;
@@ -252,68 +501,61 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let base = std::fs::read_to_string(out.join(crate::host_art::BUILD_PROP))?;
     let want_sdk = prop_of(&base, SDK_PROP).context("build.prop has no ro.build.version.sdk")?;
     let build_prop = test.join("build.prop");
+    let port = free_port()?;
     std::fs::write(
         &build_prop,
-        format!("{base}\n{LISTEN_PROP}=tcp:localhost:{PORT}\n"),
+        format!("{base}\n{LISTEN_PROP}=tcp:localhost:{port}\n"),
     )?;
     let service = crate::host_art::build_property_service(root, &out.join("cargo"))?;
-    let area = test.join("properties");
     let status = Command::new(&service)
         .arg("--build-prop")
         .arg(&build_prop)
         .arg("--out")
-        .arg(&area)
+        .arg(test.join(AREA))
         .status()?;
     ensure!(status.success(), "atl-property-service failed ({status})");
+    device_view(&test.join(VIEW), &device, &keys)?;
 
-    let view = test.join("view");
-    device_view(&view, &device, &keys)?;
-    let (b, mut binderd) = crate::binder::start_binderd(root, &out, &test.join("binderd.log"))?;
-    let mut cmd = Command::new(&adbd);
-    cmd.envs(lib_env(&out)?).envs(INIT_ENV.iter().copied());
-    // atld spawns adbd in shell's domain too (spawn_adbd)
-    let mut s: Spawn = spawn_of(&cmd, adb::AID_SHELL, atl_sepolicy::domains::SHELL)?;
-    for d in ["system", "data"] {
-        s.mounts.push(Mount {
-            host: view.join(d),
-            at: PathBuf::from("/").join(d),
-            writable: false,
-        });
-        s.mounts
-            .extend(atl_broker::tree_mounts(&view.join(d))?.into_iter().skip(1));
-    }
-    s.links.push(Link {
-        target: SYSTEM_BIN.into(),
-        at: "/bin".into(),
-    });
-    s.property_area = Some(area);
-    let adbd_log = test.join("adbd.log");
-    (s.stdout, s.stderr) = to_log(std::fs::File::create(&adbd_log)?)?;
-    let maps = adb::host_maps()?;
-    let mut p = b.spawn_adbd(s, &maps).context("starting adbd")?;
-
+    let unit = HostUnit::start(&test)?;
+    let adbd_log = test.join(ADBD_LOG);
     let mut fails = Vec::new();
     let start = Instant::now();
+    let mut ancestry = None;
     let found = loop {
-        let mut l = listeners(&std::fs::read_to_string("/proc/net/tcp")?, PORT);
-        l.extend(listeners(&std::fs::read_to_string("/proc/net/tcp6")?, PORT));
-        if !l.is_empty() || start.elapsed() > START_LIMIT {
-            break l;
+        let state = std::fs::read_to_string(test.join(STATE)).unwrap_or_default();
+        for l in state.lines() {
+            if let Some(chain) = l.strip_prefix(READY) {
+                ancestry = Some(
+                    chain
+                        .split_whitespace()
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>(),
+                );
+            } else if l.starts_with(EXITED) || l.starts_with(ERROR) {
+                bail!(
+                    "adb-host: {l} before adbd listened\nhost log:\n{}\nadbd log:\n{}",
+                    std::fs::read_to_string(test.join(HOST_LOG)).unwrap_or_default(),
+                    std::fs::read_to_string(&adbd_log).unwrap_or_default()
+                );
+            }
         }
-        if let Some(st) = p.child.try_wait()? {
-            bail!(
-                "adbd exited {st} before listening:\n{}",
-                std::fs::read_to_string(&adbd_log)?
-            );
+        let mut l = listeners(&std::fs::read_to_string("/proc/net/tcp")?, port);
+        l.extend(listeners(&std::fs::read_to_string("/proc/net/tcp6")?, port));
+        if (!l.is_empty() && ancestry.is_some()) || start.elapsed() > START_LIMIT {
+            break l;
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    if found != [loopback(PORT)] {
+    println!("adb: adbd ancestry: {ancestry:?}");
+    if let Some(why) = sandbox_refusal(ancestry.as_deref().unwrap_or_default()) {
+        fails.push(format!("adbd_runs_under_atl_sandbox: {why}"));
+    }
+    if found != [loopback(port)] {
         fails.push(format!(
-            "listeners on port {PORT}: {found:?}, want only 127.0.0.1"
+            "listeners on port {port}: {found:?}, want only 127.0.0.1"
         ));
     }
-    let serial = format!("127.0.0.1:{PORT}");
+    let serial = format!("127.0.0.1:{port}");
     let (conn, _) = client(&adb_client, &home, server_port, &["connect", &serial])?;
     println!("adb: connect: {}", conn.trim());
     let (sdk, sdk_ok) = client(
@@ -359,7 +601,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let pass = fails.is_empty();
     if pass {
         println!(
-            "adb: pass ({} via AOSP adb -> adbd on 127.0.0.1:{PORT})",
+            "adb: pass ({} via AOSP adb -> adbd on 127.0.0.1:{port})",
             if args.break_auth {
                 "unauthorized without adb_keys"
             } else {
@@ -372,13 +614,17 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     }
     if let Some(secs) = args.serve {
         println!("adb: serving on {serial} for {secs} s");
-        let _ = wait_limited("exit-adb-serve", &mut p.child, Duration::from_secs(secs))?;
+        let until = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < until
+            && !std::fs::read_to_string(test.join(STATE))?
+                .lines()
+                .any(|l| l.starts_with(EXITED))
+        {
+            std::thread::sleep(Duration::from_millis(500));
+        }
     }
     let _ = client(&adb_client, &home, server_port, &["kill-server"]);
-    let _ = p.kill();
-    let _ = p.child.wait();
-    drop(b);
-    let _ = wait_limited("exit-adb-binderd", &mut binderd.child, RUN_LIMIT)?;
+    unit.stop()?;
     Ok(if pass {
         ExitCode::SUCCESS
     } else {

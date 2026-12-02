@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: MIT
 //! [`Profile::Adb`](crate::Profile::Adb): AOSP's adbd, unpatched (plan adbd D1 rung 2). adbd starts with the rights its `drop_privileges` needs (setgroups to its 14 AID groups, then uid/gid AID_SHELL and a capability drop: minijail aborts on any failure),
-//! so its user namespace maps more than one id: the setuid `newuidmap`/`newgidmap` write the maps from the user's `/etc/subuid` / `/etc/subgid` range (rootless podman's model), bwrap waiting on `--userns-block-fd` until they are written.
+//! so its user namespace maps more than one id: the setuid `newuidmap`/`newgidmap` write the maps from the user's `/etc/subuid` / `/etc/subgid` range (rootless podman's model), atl-sandbox blocking after its unshare until they are written
+//! (atl-specialize `IdMap::External`). They run where host uid 0 is mapped: a caller inside an unprivileged user namespace cannot write them.
 //! Map: namespace AID_SHELL -> the desktop user (adbd after its drop and every `adb shell` process: their files are the user's); every other namespace id up to the range's end -> a subordinate id, so namespace root and the AID groups own nothing of the user's.
-//! The sandbox's first process runs as namespace AID_SHELL (bwrap's block mode keeps the caller's ids, mapped) with only [`ADBD_CAPS`]; drop_privileges then sets the groups and drops them.
+//! The sandbox's program runs as namespace AID_SHELL (the caller's ids, mapped) with only [`ADBD_CAPS`]; drop_privileges then sets the groups and drops them.
 
 use std::ffi::OsString;
 use std::io;
 use std::path::Path;
+
+use rustix::thread::CapabilitySet;
 
 use crate::other;
 
@@ -17,8 +20,12 @@ pub const AID_SHELL: u32 = 2000;
 const HIGHEST_ADBD_ID: u32 = 3012;
 
 /// What the sandbox's first process keeps: minijail's set_supplementary_gids needs CAP_SETGID, change_uid CAP_SETUID, its bounding-set drop CAP_SETPCAP, and drop_caps raises the caps adbd keeps (daemon/main.cpp `minijail_use_caps`: SETUID | SETGID | SYS_NICE) into permitted, so one missing = "can't apply initial cleaned capset" abort.
-/// All are namespace capabilities: none reaches the host (CAP_SYS_NICE over the init namespace's tasks is checked against the init user namespace).
-pub const ADBD_CAPS: &[&str] = &["CAP_SETUID", "CAP_SETGID", "CAP_SETPCAP", "CAP_SYS_NICE"];
+/// All are namespace capabilities: none reaches the host (CAP_SYS_NICE over the init namespace's tasks is checked against the init user namespace). Bit n = capability n (atl-specialize `Plan::keep_caps`).
+pub const ADBD_CAPS: u64 = CapabilitySet::SETUID
+    .union(CapabilitySet::SETGID)
+    .union(CapabilitySet::SETPCAP)
+    .union(CapabilitySet::SYS_NICE)
+    .bits();
 
 /// The setuid helpers that write a child's maps from the caller's subordinate ranges (shadow-utils / uidmap package).
 const NEWUIDMAP: &str = "newuidmap";
