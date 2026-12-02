@@ -117,7 +117,8 @@ pub enum Mount {
 }
 
 /// A command's namespace, util-linux only: `unshare --user --map-root-user --mount` runs `sh`, which makes [`Mount`]s as uid 0 there, then `exec unshare --user --map-user=<uid> --map-group=<gid>`
-/// runs the command as the caller's ids again (no capabilities: as a plain run). Not a sandbox: the host's `/` stays as is (devices too); only the listed mounts change what a path shows.
+/// runs the command as the caller's ids again (no capabilities: as a plain run), last through `unshare --user --map-current-user`: the command's own uid_map is the identity `<uid> <uid> 1`, as one plain user namespace shows it.
+/// Do not drop that level: a process translating its uid through one uid_map level (atld's D-Bus EXTERNAL uid, atl-platform-host-linux cgroup_scope `bus_uid`) would send 0, and the user bus rejects it. Not a sandbox: the host's `/` stays as is (devices too); only the listed mounts change what a path shows.
 /// No `--` closes the stage's own argv: the command follows `sh`'s `$0`, so a harness inserting cargo options before the first `--` finds cargo's.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Stage {
@@ -219,7 +220,7 @@ impl Stage {
         if let Some(w) = &self.wd {
             script.push_str(&format!(" --wd={}", quote(w.as_os_str())?));
         }
-        script.push_str(" -- \"$@\"\n");
+        script.push_str(" -- unshare --user --map-current-user -- \"$@\"\n");
         let mut argv: Vec<OsString> = [
             "unshare",
             "--user",
@@ -482,7 +483,7 @@ mod tests {
         let want = "set -e\n\
             if [ ! -e '/t' ]; then if [ -d '/c it'\\''s' ]; then mkdir -p '/t'; else mkdir -p \"$(dirname '/t')\"; : > '/t'; fi; fi\n\
             mount --rbind '/c it'\\''s' '/t'\n\
-            exec unshare --user --map-user=1000 --map-group=100 --wd='/w' -- \"$@\"\n";
+            exec unshare --user --map-user=1000 --map-group=100 --wd='/w' -- unshare --user --map-current-user -- \"$@\"\n";
         assert_eq!(words[8], want);
         // the other stage forms: offline, own pids, a filled root
         let s = Stage {
@@ -515,7 +516,7 @@ mod tests {
             "ln -s 'usr/lib' '/r/lib'\n",
             "mount --rbind '/s' '/r/system'\nmount -o remount,bind,ro '/r/system'\n",
             "mount -t overlay overlay -o 'lowerdir=/l' '/d'\n",
-            "exec unshare --user --map-user=1 --map-group=2 --pid --fork --kill-child --root='/r' -- \"$@\"\n",
+            "exec unshare --user --map-user=1 --map-group=2 --pid --fork --kill-child --root='/r' -- unshare --user --map-current-user -- \"$@\"\n",
         ] {
             assert!(script.contains(line), "{line:?} not in {script:?}");
         }
@@ -569,7 +570,12 @@ mod tests {
         let o = s
             .command()
             .unwrap()
-            .args(["sh", "-c", "cat \"$1\"/mark; id -u", "sh"])
+            .args([
+                "sh",
+                "-c",
+                "cat \"$1\"/mark; id -u; tr -s ' ' < /proc/self/uid_map",
+                "sh",
+            ])
             .arg(ws.join("dst"))
             .output()
             .unwrap();
@@ -580,7 +586,8 @@ mod tests {
             String::from_utf8_lossy(&o.stderr)
         );
         let uid = rustix::process::getuid().as_raw();
-        assert_eq!(text, format!("copy{uid}\n"));
+        // the command's uid_map is the identity (one plain user namespace's view: atld's bus uid reads one level)
+        assert_eq!(text, format!("copy{uid}\n {uid} {uid} 1\n"));
         std::fs::remove_dir_all(&ws).unwrap();
     }
 

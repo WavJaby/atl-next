@@ -15,7 +15,6 @@ const BUILDER: &str = "crates/atl-bwrap/src/lib.rs";
 const SELF: &str = "xtask/src/bwrap_flags.rs";
 /// (file, function, reason) allowed to hold a flag literal.
 const EXEMPT: &[(&str, &str, &str)] = &[
-    ("xtask/src/tree.rs", "namespace_argv", "golden argv"),
     (
         "xtask/src/android_paths.rs",
         "android_path_is_a_root_or_below_it",
