@@ -531,6 +531,8 @@ impl std::fmt::Display for GrantError {
 /// `permission::initial_states` of its packages (a shared uid's packages pool theirs, as PMS's shared user does), then changed by runtime grants. One user (0); not persisted (plan S6).
 /// Registry and states sit under one lock: a batch of installs changes both at once ([`Permissions::packages_added`]).
 pub struct Permissions {
+    /// The desktop adaptations of every state this table creates (boot's and install batches'), set at construction.
+    defaults: permission::InstallDefaults,
     table: Mutex<Table>,
 }
 
@@ -542,8 +544,17 @@ struct Table {
 }
 
 impl Permissions {
-    /// `platform` = framework-res's `<permission>` definitions, registered before every package's.
+    /// AOSP's states: [`Permissions::with_defaults`] with no desktop default.
     pub fn new(packages: &Packages, platform: &[PermissionDecl]) -> Self {
+        Self::with_defaults(packages, platform, permission::InstallDefaults::default())
+    }
+
+    /// `platform` = framework-res's `<permission>` definitions, registered before every package's. `defaults`: the desktop adaptations of the states created here and by install batches.
+    pub fn with_defaults(
+        packages: &Packages,
+        platform: &[PermissionDecl],
+        defaults: permission::InstallDefaults,
+    ) -> Self {
         let registry = permission::registry(
             platform
                 .iter()
@@ -568,11 +579,13 @@ impl Permissions {
                 p.app().target_sdk_version,
                 p.requested_permissions(),
                 &registry,
+                defaults,
             ) {
                 uid_states.entry(s.name.clone()).or_insert(s);
             }
         }
         Permissions {
+            defaults,
             table: Mutex::new(Table { registry, states }),
         }
     }
@@ -634,6 +647,7 @@ impl Permissions {
                 p.app().target_sdk_version,
                 p.requested_permissions(),
                 registry,
+                self.defaults,
             ) {
                 uid_states.entry(s.name.clone()).or_insert(s);
             }
@@ -674,9 +688,13 @@ impl Permissions {
                 .collect();
             let system = p.app().flags & FLAG_SYSTEM != 0;
             let uid_states = states.entry(permission::app_id(p.uid)).or_default();
-            for s in
-                permission::initial_states(p.name(), p.app().target_sdk_version, wanted, registry)
-            {
+            for s in permission::initial_states(
+                p.name(),
+                p.app().target_sdk_version,
+                wanted,
+                registry,
+                self.defaults,
+            ) {
                 if s.granted && !s.runtime && !system {
                     continue;
                 }
@@ -1635,6 +1653,37 @@ mod tests {
         assert_eq!(p.flags(r.uid, POST_NOTIFICATIONS), 0x48);
         assert_eq!(p.grant_runtime(&r, POST_NOTIFICATIONS), Ok(()));
         assert_eq!(p.flags(r.uid, POST_NOTIFICATIONS), 0x48);
+    }
+
+    /// PN1 (OD5): the desktop default applies where a state is first created, here by an install batch (`packages_added`, the install-order step; boot's `with_defaults` makes the same
+    /// `initial_states` call). A targetSdk 36 batch member's POST_NOTIFICATIONS starts granted as GRANTED_BY_DEFAULT (0x20, PackageManager.java:5320); the batch's trim keeps it (not a REVIEW_REQUIRED grant).
+    #[test]
+    fn install_batch_applies_notification_default() {
+        let platform =
+            [(INTERNET, 0x0), (POST_NOTIFICATIONS, 0x1)].map(|(name, level)| PermissionDecl {
+                name: name.into(),
+                protection_level: level,
+            });
+        let p = Permissions::with_defaults(
+            &Packages::new(Vec::new(), BTreeMap::new()),
+            &platform,
+            permission::InstallDefaults {
+                grant_notifications: true,
+            },
+        );
+        let mut r = record("org.x");
+        r.info.requested_permissions =
+            Some(vec![Some(INTERNET.into()), Some(POST_NOTIFICATIONS.into())]);
+        if let Some(a) = r.info.application_info.as_mut() {
+            a.target_sdk_version = 36;
+        }
+        p.packages_added(
+            &Packages::new(vec![r.clone()], BTreeMap::new()),
+            &[r.name().to_owned()],
+        );
+        assert!(p.granted(r.uid, POST_NOTIFICATIONS));
+        assert_eq!(p.flags(r.uid, POST_NOTIFICATIONS), 0x20);
+        assert_eq!(p.granted_names(r.uid), [INTERNET, POST_NOTIFICATIONS]);
     }
 
     const MAIN: &[&str] = &[ACTION_MAIN];

@@ -76,6 +76,10 @@ pub struct Args {
     /// The job-runner break: the jobscheduler stores jobs and never runs them (atld `--no-job-runner`), so AtlJob.onStartJob never runs and the jobrun line must go red.
     #[arg(long)]
     job_runner_break: bool,
+    /// The switch-off run (atld `--grant-notifications false`, OD5's off = AOSP): POST_NOTIFICATIONS starts denied, so the app's request is dismissed (PERMISSION_DISMISSED).
+    /// On (default): the grant is the state (PERMISSION_GRANTED_BY_DEFAULT), and the notification rows judge the on mode.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    grant_notifications: bool,
     /// The routing break: the legacy fixture is linked without DT_NEEDED `libc.so`, so the NativeBridge core refuses it, glibc's dlerror surfaces and the legacy rows must go red.
     #[arg(long)]
     legacy_no_libc: bool,
@@ -172,6 +176,7 @@ pub fn remote(root: &Path, a: &crate::remote::TestArgs) -> Result<ExitCode> {
         result_break: false,
         bind_break: false,
         job_runner_break: false,
+        grant_notifications: true,
         legacy_no_libc: false,
         priority_break: false,
         cpuinfo_break: false,
@@ -227,7 +232,7 @@ const MEDIAPLAYER_START: &str = "MediaPlayerNative: start called in state 1";
 /// trust: Main.keyguard: KeyguardManager's constructor needs `trust` (getServiceOrThrow) and the window service's keyguard calls; with no lock-screen credential the manager is non-null and isDeviceLocked, isKeyguardLocked, isDeviceSecure, isKeyguardSecure are all false.
 /// jobscheduler: Main.jobs: each enqueue answers RESULT_SUCCESS (1); the second, of an equal JobInfo, joins the first job (JobSchedulerService.scheduleAsPackage), so one job is pending; cancel removes it;
 /// a job whose service is an activity fails enforceValidJobRequest ("non-existent component") -> IllegalArgumentException.
-/// appops: Main.appOps (AppOpsManager.MODE_ALLOWED 0, MODE_IGNORED 1, MODE_ERRORED 2): POST_NOTIFICATION's permission is requested and denied -> PermissionPolicyService's MODE_IGNORED; COARSE_LOCATION's is not
+/// appops: Main.appOps (AppOpsManager.MODE_ALLOWED 0, MODE_IGNORED 1, MODE_ERRORED 2): POST_NOTIFICATION's mode (`{post}`) follows the run's switch: granted -> MODE_ALLOWED, denied -> MODE_IGNORED (PermissionPolicyService's sync); COARSE_LOCATION's is not
 /// requested -> the op's default MODE_ALLOWED, noted the same; noted for `android` (not the fixture's uid) -> MODE_ERRORED (noteOperationUnchecked); checkPackage passes for the fixture, throws for `android`.
 /// queryservices: Main.queryServices: PackageManager.queryIntentServices of action atl.test.BIND scoped to the fixture finds its one `<service>` with that filter (AtlBound; ComputerEngine
 /// queryIntentServicesInternalBody), and of Play billing's Intent (action ...InAppBillingService.BIND, package com.android.vending, not installed) an empty list. A service without the method
@@ -356,7 +361,7 @@ const SERVICE_LINES: [(&str, &str, Option<&str>); 22] = [
     (
         "appops",
         "AtlTest: appops: ",
-        Some("post=1 coarse=0 noted=0 noted-foreign=2 own=ok foreign=SecurityException"),
+        Some("post={post} coarse=0 noted=0 noted-foreign=2 own=ok foreign=SecurityException"),
     ),
 ];
 /// The fixture's package and its desktop id (atl-launch `app_id`: `atl.<package>`): the freedesktop `Notify` arguments name both.
@@ -1061,8 +1066,10 @@ const LOG_LINES: [Line; 41] = [
 ];
 
 /// A [`SERVICE_LINES`] expectation: the fixed value, or this host's (None): [`connectivity_want`], [`battery_want`].
-fn service_want(service: &str, fixed: Option<&str>) -> String {
+/// appops' `{post}` = POST_NOTIFICATION's mode, which the run's switch decides (granted -> MODE_ALLOWED 0, denied -> MODE_IGNORED 1).
+fn service_want(service: &str, fixed: Option<&str>, grant: bool) -> String {
     match (fixed, service) {
+        (Some(f), "appops") => f.replace("{post}", if grant { "0" } else { "1" }),
         (Some(f), _) => f.to_owned(),
         (None, "batterystats") => battery_want(),
         (None, "connectivity") => connectivity_want(),
@@ -1355,6 +1362,9 @@ const MAIN_NEW_INTENT: &str = "AtlTest: main new intent";
 const PERMISSION_REQUEST: &str = "AtlTest: permission-request ";
 const PERMISSION_DISMISSED: &str =
     "request=11 names=[android.permission.POST_NOTIFICATIONS] results=[-1] self=-1";
+/// PN1 (OD5, default on): the grant is the state (GRANTED_BY_DEFAULT), so checkPermission answers PackageManager.PERMISSION_GRANTED (0) and the request is answered granted.
+const PERMISSION_GRANTED_BY_DEFAULT: &str =
+    "request=11 names=[android.permission.POST_NOTIFICATIONS] results=[0] self=0";
 /// Base of the stall: how long the watch after the marker waits for the next awaited line ([`awaited_logged`]) once WINDOW_MS has passed, scaled by the run's multiplier ([`result_stall`]).
 /// Each awaited line that arrives restarts it, so a chain of rows logged seconds apart (Flags.java: 5-10 s per scenario under load) is bounded by its progress, not by one budget for the whole chain;
 /// a stalled chain, broken round trip or missing callback line fails this long after the last line that came. 30 s x1: each single step fits many times over. Scaled: a legal product timer on a slow
@@ -2276,6 +2286,30 @@ fn drawing_cache_failures(app: &str) -> Vec<String> {
 /// The round trip's lines against what Main.java and ResultChild.java log, one reason per missing or wrong line. The child's result carries its code and extra. Main's first
 /// result or resume after the child finished is that result: a pending result goes out before the resume (ActivityResultItem, TaskFragment.java:1665-1693). The self-start's
 /// cancel comes before its new intent (ActivityStarter.java:2469).
+/// The permission request's answer (Main.onNewIntent) for the run's switch: the grant the default makes (`[0]`), or AOSP's dismissal with the switch off (`[-1]`).
+/// Judged apart from [`result_failures`]: the round trip's lines do not depend on the switch.
+fn permission_failures(app: &str, grant: bool) -> Vec<String> {
+    let want = permission_want(grant);
+    let permission = app
+        .lines()
+        .find_map(|l| l.split_once(PERMISSION_REQUEST).map(|(_, r)| r.trim_end()));
+    if permission == Some(want) {
+        return Vec::new();
+    }
+    vec![format!(
+        "permission request: want {want:?}, got {permission:?}"
+    )]
+}
+
+/// The permission request's expected line for the run's switch ([`permission_failures`]); also the pass line's text.
+fn permission_want(grant: bool) -> &'static str {
+    if grant {
+        PERMISSION_GRANTED_BY_DEFAULT
+    } else {
+        PERMISSION_DISMISSED
+    }
+}
+
 fn result_failures(app: &str) -> Vec<String> {
     let lines: Vec<&str> = app.lines().collect();
     let results: Vec<(usize, &str)> = lines
@@ -2324,14 +2358,6 @@ fn result_failures(app: &str) -> Vec<String> {
         )),
         (_, None) => whys.push(format!("main new intent: no {MAIN_NEW_INTENT:?} line")),
         _ => {}
-    }
-    let permission = app
-        .lines()
-        .find_map(|l| l.split_once(PERMISSION_REQUEST).map(|(_, r)| r.trim_end()));
-    if permission != Some(PERMISSION_DISMISSED) {
-        whys.push(format!(
-            "permission request: want {PERMISSION_DISMISSED:?}, got {permission:?}"
-        ));
     }
     for (prefix, want) in [
         (CALLING, CALLING_MAIN),
@@ -2427,6 +2453,11 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         rt.without_job_runner()
     } else {
         rt
+    };
+    let rt = if args.grant_notifications {
+        rt
+    } else {
+        rt.without_grant_notifications()
     };
     let rt = if args.result_break {
         rt.without_activity_result()
@@ -2637,6 +2668,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
                 sticky: &StickyCase::default(),
                 foreground: &ForegroundCase::default(),
                 desktop: None,
+                grant_notifications: args.grant_notifications,
             })?;
             println!("remote test app: transcript {}", log.display());
             return Ok(code);
@@ -2798,6 +2830,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         sticky: &sticky,
         foreground: &foreground,
         desktop: Some(fake.calls()),
+        grant_notifications: args.grant_notifications,
     })
 }
 
@@ -3776,6 +3809,8 @@ struct AppJudge<'a> {
     local: Option<Option<Vec<String>>>,
     /// What the fake notification service on the run's private bus received ([`NOTIFY_CALLS`]); None = a remote run (no private bus there: atld's tier is none).
     desktop: Option<Vec<crate::session_bus::Call>>,
+    /// The run's switch (`--grant-notifications`): the permission request's expected answer ([`permission_failures`]).
+    grant_notifications: bool,
 }
 
 /// The checks a remote UI run (app.rs `remote` with a target display) does not claim, each with why (printed as `app: SKIP`); every other row of the local gate is judged from the logs that came back.
@@ -3816,6 +3851,7 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
         ref no_marker,
         ref local,
         ref desktop,
+        grant_notifications,
     } = *j;
     let read = atl_diag::logfiles::read;
     let app = read(&run.log(app_name));
@@ -3924,7 +3960,7 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
         .iter()
         .filter(|(_, _, w)| !remote || w.is_some())
     {
-        let want = service_want(service, *want);
+        let want = service_want(service, *want, grant_notifications);
         let got = app
             .lines()
             .find_map(|l| l.split_once(prefix).map(|(_, r)| r.to_owned()));
@@ -4120,6 +4156,7 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
     // startActivityForResult round trip (Main.java, ResultChild.java): the result, its order against Main's resume, and the singleTop self-start's cancel
     if passed {
         whys.extend(result_failures(&app));
+        whys.extend(permission_failures(&app, grant_notifications));
         whys.extend(identity_failures(&app, isa, pointer_bits, primary_abi));
     }
     if passed && !bridge1_ok {
@@ -4184,7 +4221,10 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
             .iter()
             .filter(|(_, _, w)| !remote || w.is_some())
         {
-            println!("app: pass {service} {}", service_want(service, *want));
+            println!(
+                "app: pass {service} {}",
+                service_want(service, *want, grant_notifications)
+            );
         }
         println!("app: pass processes {PROCESSES_WANT}");
         println!("app: pass sysanswers {SYSANSWERS_WANT}");
@@ -4221,7 +4261,8 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
             "app: pass mediaplayer-reset {MEDIA_RESET_ROUNDS} resets with a seek pending, each within {MEDIA_ROUND_BOUND_MS} ms"
         );
         println!(
-            "app: pass result {RESULT_CHILD}; {RESULT_CANCELED} before main new intent; permission-request {PERMISSION_DISMISSED}"
+            "app: pass result {RESULT_CHILD}; {RESULT_CANCELED} before main new intent; permission-request {}",
+            permission_want(grant_notifications)
         );
         if let Some(n) = es1_compared {
             println!(
@@ -4978,22 +5019,24 @@ mod tests {
                 .iter()
                 .any(|w| w.starts_with("result 9: want"))
         );
-        // a request answered as RESULT_CANCELED with no data (empty arrays) or granted is not AOSP's dismissal
-        for got in [
-            "names=[] results=[] self=-1",
-            "names=[android.permission.POST_NOTIFICATIONS] results=[0] self=0",
-        ] {
-            let other = ROUND_TRIP.replace(
-                "names=[android.permission.POST_NOTIFICATIONS] results=[-1] self=-1",
-                got,
-            );
-            assert!(
-                result_failures(&other)
-                    .iter()
-                    .any(|w| w.starts_with("permission request: want")),
-                "{got}"
-            );
-        }
+        // PN1: each run judges its own answer (switch off: the dismissal, on: the grant); an answer with no data is neither
+        let empty = ROUND_TRIP.replace(
+            PERMISSION_DISMISSED,
+            "request=11 names=[] results=[] self=-1",
+        );
+        assert!(
+            !permission_failures(&empty, false).is_empty()
+                && !permission_failures(&empty, true).is_empty()
+        );
+        let granted = ROUND_TRIP.replace(PERMISSION_DISMISSED, PERMISSION_GRANTED_BY_DEFAULT);
+        assert!(
+            permission_failures(&granted, true).is_empty()
+                && !permission_failures(&granted, false).is_empty()
+        );
+        assert!(
+            permission_failures(ROUND_TRIP, false).is_empty()
+                && !permission_failures(ROUND_TRIP, true).is_empty()
+        );
         // a null caller (getCallingActivity unanswered) and a start that did not throw ANFE are each named
         for (from, to, why) in [
             (
@@ -5014,7 +5057,8 @@ mod tests {
             );
         }
         // nothing logged after the marker: all six required lines are reported
-        assert_eq!(result_failures("AtlTest: onCreate reached\n").len(), 6);
+        // 5: the permission line is judged by permission_failures (PN1), so no entry here for it
+        assert_eq!(result_failures("AtlTest: onCreate reached\n").len(), 5);
     }
 
     /// Lines in the shapes Main.java and atl-diag write; each half missing gives its own reason.

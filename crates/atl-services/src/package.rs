@@ -1911,6 +1911,47 @@ mod tests {
         );
     }
 
+    /// PN1 (OD5): the default grant reaches the app's view with no grant call: POST_NOTIFICATIONS is granted from install (GRANTED_BY_DEFAULT, PackageManager.java:5320), so its GRANTED
+    /// bit (2) is set beside REQUIRED (1) = 3, as INTERNET's is.
+    #[test]
+    fn requested_flags_carry_the_default_grant() {
+        const INTERNET: &str = "android.permission.INTERNET";
+        const POST_NOTIFICATIONS: &str = "android.permission.POST_NOTIFICATIONS";
+        let mut r = record("g");
+        r.info.requested_permissions =
+            Some(vec![Some(INTERNET.into()), Some(POST_NOTIFICATIONS.into())]);
+        r.info.requested_permissions_flags = Some(vec![1, 1]);
+        if let Some(a) = r.info.application_info.as_mut() {
+            a.target_sdk_version = 36;
+        }
+        let table = Arc::new(PackageTable::new(Packages::new(vec![r], BTreeMap::new())));
+        let packages = table.snapshot();
+        let platform =
+            [(INTERNET, 0x0), (POST_NOTIFICATIONS, 0x1)].map(|(name, level)| PermissionDecl {
+                name: name.into(),
+                protection_level: level,
+            });
+        let permissions = Arc::new(Permissions::with_defaults(
+            &packages,
+            &platform,
+            atl_services_types::permission::InstallDefaults {
+                grant_notifications: true,
+            },
+        ));
+        let pm = PackageManager::new(
+            Arc::clone(&table),
+            Arc::clone(&permissions),
+            Features::default(),
+            0,
+        );
+        let p = packages.by_name("g").expect("g");
+        assert_eq!(
+            pm.package_info(&packages, p, GET_PERMISSIONS)
+                .requested_permissions_flags,
+            Some(vec![3, 3])
+        );
+    }
+
     /// PackageInfoUtils.generate: the parse's REQUIRED (1, every uses-permission) plus GRANTED (2) for what the uid holds: INTERNET (normal 0x0) from install, POST_NOTIFICATIONS (dangerous 0x1)
     /// only after grantRuntimePermission. Without GET_PERMISSIONS no flags at all.
     #[test]

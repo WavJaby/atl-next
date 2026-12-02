@@ -66,6 +66,10 @@ const PROTECTION_SIGNATURE: u32 = 2;
 /// PackageManager.FLAG_PERMISSION_REVOKED_COMPAT (= FLAG_PERMISSION_REVOKE_ON_UPGRADE, 1 << 3) and FLAG_PERMISSION_REVIEW_REQUIRED (1 << 6).
 pub const FLAG_PERMISSION_REVOKED_COMPAT: u32 = 1 << 3;
 pub const FLAG_PERMISSION_REVIEW_REQUIRED: u32 = 1 << 6;
+/// PackageManager.FLAG_PERMISSION_GRANTED_BY_DEFAULT (1 << 5), PackageManager.java:5320: granted by the platform (DefaultPermissionGrantPolicy), not by the user.
+pub const FLAG_PERMISSION_GRANTED_BY_DEFAULT: u32 = 1 << 5;
+/// Manifest.permission.POST_NOTIFICATIONS: dangerous (framework-res 0x1). Runtime from targetSdk 33; for targetSdk 23-32 an implicit request (ParsingPackageUtils.convertCompatPermissions :3132-3142).
+pub const POST_NOTIFICATIONS: &str = "android.permission.POST_NOTIFICATIONS";
 /// Build.VERSION_CODES.M: the first targetSdk that supports runtime permissions.
 pub const TARGET_SDK_RUNTIME_PERMISSIONS: i32 = 23;
 /// PermissionManagerServiceImpl.PLATFORM_PACKAGE_NAME: the defining package of framework-res's permissions.
@@ -162,16 +166,25 @@ pub struct PermissionState {
     pub flags: u32,
 }
 
+/// The desktop adaptations applied where a package's permission state is first created (atld `--grant-notifications`). `default()` = exact AOSP.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InstallDefaults {
+    /// POST_NOTIFICATIONS of a runtime-model app starts granted with GRANTED_BY_DEFAULT (OD5). Off = AOSP: denied until the user grants it.
+    pub grant_notifications: bool,
+}
+
 /// The first permission state of `package` after its install (PermissionManagerServiceImpl.restorePermissionState with no previous state; install-time half: maintainer decision 2026-11-05, interim rule A).
 /// - Install permission: granted when NORMAL, or SIGNATURE and defined by `package` itself (same package -> same certificate); a signature permission of another signer gets no state.
 /// - Runtime (DANGEROUS) permission: targetSdk >= M -> not granted, flags 0 (the user grants it through PermissionController); legacy targetSdk < M -> granted, and a platform-defined one carries
 ///   REVIEW_REQUIRED | REVOKED_COMPAT (the review the user confirms once).
+/// - `defaults` (OD5, atld `--grant-notifications`): on -> a runtime POST_NOTIFICATIONS starts granted, GRANTED_BY_DEFAULT (0x20, PackageManager.java:5320); `InstallDefaults::default()` = AOSP.
 /// - An undefined permission gets no state. Not modelled: restricted permissions (hard/soft restriction flags), privileged / role / development permissions, split permissions.
 pub fn initial_states<'a>(
     package: &str,
     target_sdk: i32,
     requested: impl IntoIterator<Item = &'a str>,
     registry: &Registry,
+    defaults: InstallDefaults,
 ) -> Vec<PermissionState> {
     let legacy = target_sdk < TARGET_SDK_RUNTIME_PERMISSIONS;
     requested
@@ -187,6 +200,11 @@ pub fn initial_states<'a>(
             match d.base {
                 PROTECTION_NORMAL => Some(state(false, true, 0)),
                 PROTECTION_SIGNATURE if d.owner == package => Some(state(false, true, 0)),
+                PROTECTION_DANGEROUS
+                    if !legacy && defaults.grant_notifications && p == POST_NOTIFICATIONS =>
+                {
+                    Some(state(true, true, FLAG_PERMISSION_GRANTED_BY_DEFAULT))
+                }
                 PROTECTION_DANGEROUS if !legacy => Some(state(true, false, 0)),
                 PROTECTION_DANGEROUS if d.owner == PLATFORM_PACKAGE => Some(state(
                     true,
@@ -254,17 +272,22 @@ mod tests {
         "org.z.UNDEFINED",
     ];
 
-    /// (name, runtime, granted, flags) of `initial_states("org.x", target_sdk, REQUESTED)`.
-    fn states(target_sdk: i32) -> Vec<(String, bool, bool, u32)> {
+    /// (name, runtime, granted, flags) of `initial_states("org.x", target_sdk, REQUESTED, registry, defaults)`.
+    fn states_with(target_sdk: i32, defaults: InstallDefaults) -> Vec<(String, bool, bool, u32)> {
         let defs = platform_and_apps();
         let registry = registry(defs.iter().flat_map(|(owner, list)| {
             list.iter()
                 .map(move |d| (*owner, d.name.as_str(), d.protection_level))
         }));
-        initial_states("org.x", target_sdk, REQUESTED, &registry)
+        initial_states("org.x", target_sdk, REQUESTED, &registry, defaults)
             .into_iter()
             .map(|s| (s.name, s.runtime, s.granted, s.flags))
             .collect()
+    }
+
+    /// AOSP's states (no desktop default).
+    fn states(target_sdk: i32) -> Vec<(String, bool, bool, u32)> {
+        states_with(target_sdk, InstallDefaults::default())
     }
 
     fn row(name: &str, runtime: bool, granted: bool, flags: u32) -> (String, bool, bool, u32) {
@@ -310,6 +333,32 @@ mod tests {
             ]
         );
         assert_eq!(states(23), states(36));
+    }
+
+    /// (granted, flags) of POST_NOTIFICATIONS in `states_with(target_sdk, defaults)`.
+    fn post_notifications(target_sdk: i32, defaults: InstallDefaults) -> (bool, u32) {
+        let state = states_with(target_sdk, defaults)
+            .into_iter()
+            .find(|s| s.0 == "android.permission.POST_NOTIFICATIONS")
+            .expect("POST_NOTIFICATIONS has a state");
+        (state.2, state.3)
+    }
+
+    /// PN1 (OD5, desktop default): with `grant_notifications`, a runtime-model app's POST_NOTIFICATIONS starts granted as GRANTED_BY_DEFAULT = 0x20 (PackageManager.java:5320, 1 << 5),
+    /// implicit (targetSdk 31) or explicit. Off = AOSP's denied state (`modern_app_runtime_permissions_start_denied`). targetSdk < M keeps its review grant 0x48 both ways.
+    /// DANGER stays denied: the default names POST_NOTIFICATIONS only.
+    #[test]
+    fn post_notifications_granted_by_default_when_on() {
+        let on = InstallDefaults {
+            grant_notifications: true,
+        };
+        let off = InstallDefaults::default();
+        assert_eq!(post_notifications(36, on), (true, 0x20));
+        assert_eq!(post_notifications(31, on), (true, 0x20));
+        assert_eq!(post_notifications(36, off), (false, 0));
+        assert_eq!(post_notifications(22, on), (true, 0x48));
+        assert_eq!(post_notifications(22, off), (true, 0x48));
+        assert!(states_with(36, on).contains(&row("org.x.DANGER", true, false, 0)));
     }
 
     #[test]

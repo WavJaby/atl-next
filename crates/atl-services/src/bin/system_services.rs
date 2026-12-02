@@ -115,6 +115,10 @@ struct Args {
     /// A window's close ends its processes' services with no restart (atld `--window-close-stops-services`); false: AOSP restarts STICKY services of a killed process.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     window_close_stops_services: bool,
+    /// Desktop default (OD5, atld `--grant-notifications`): POST_NOTIFICATIONS starts granted with GRANTED_BY_DEFAULT for each runtime-model app whose state is created at boot or install.
+    /// Off: AOSP, denied until the user grants it. A switch flipped later does not change states already made.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    grant_notifications: bool,
     /// A package that gets LOCKED_BOOT_COMPLETED and BOOT_COMPLETED at start (atld `--autostart`, repeat; decision D2, per-app "start at login", default off). The setting is per run: packages not listed are opted out.
     #[arg(long = "autostart", value_name = "PACKAGE")]
     autostart: Vec<String>,
@@ -305,7 +309,13 @@ fn main() -> Result<()> {
         .with_user_state_arc(Arc::clone(&state));
     let table = Arc::new(PackageTable::new(packages));
     // the permission states every service checks callers against: framework-res's definitions first, then the packages' (permission::initial_states, then runtime grants)
-    let permissions = Arc::new(Permissions::new(&table.snapshot(), &platform.permissions));
+    let permissions = Arc::new(Permissions::with_defaults(
+        &table.snapshot(),
+        &platform.permissions,
+        atl_services_types::permission::InstallDefaults {
+            grant_notifications: a.grant_notifications,
+        },
+    ));
     ProcessState::start_thread_pool();
     // the UI agents the registry takes in REGISTER, read by the window service at each window's first relayout
     let agents = Arc::new(UiAgents::default());

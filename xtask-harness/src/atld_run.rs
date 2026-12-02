@@ -557,6 +557,8 @@ pub struct Runtime {
     bind_service: bool,
     /// The jobscheduler runs jobs unless this is cleared (`--no-job-runner`, the app gate's job-runner break).
     job_runner: bool,
+    /// POST_NOTIFICATIONS starts granted (atld `--grant-notifications`, the desktop default on) unless this is cleared: the app gate's switch-off run, AOSP's denied state.
+    grant_notifications: bool,
     /// An unhandled Back finishes an activity unless this is cleared (`--no-back-finish`, the dialog gate's back sub-gate's deliberate break).
     back_finish: bool,
     /// An unhandled Back on the root closes it instead of minimizing (atld `--root-back close`, the dialog gate's minimize sub-gate's deliberate break).
@@ -1129,6 +1131,7 @@ impl Runtime {
             activity_result: true,
             bind_service: true,
             job_runner: true,
+            grant_notifications: true,
             back_finish: true,
             root_back_close: false,
             orientation_unresizeable: false,
@@ -1626,6 +1629,12 @@ impl Runtime {
     /// The jobscheduler never runs a job (atld `--no-job-runner`): the app gate's jobscheduler line must then fail.
     pub fn without_job_runner(mut self) -> Self {
         self.job_runner = false;
+        self
+    }
+
+    /// atld `--grant-notifications false`: POST_NOTIFICATIONS starts denied (AOSP). The app gate's switch-off run expects the dismissed request (`[-1]`).
+    pub fn without_grant_notifications(mut self) -> Self {
+        self.grant_notifications = false;
         self
     }
 
@@ -2411,6 +2420,14 @@ impl Runtime {
         if !self.job_runner {
             cmd.arg("--no-job-runner");
         }
+        cmd.args([
+            "--grant-notifications",
+            if self.grant_notifications {
+                "true"
+            } else {
+                "false"
+            },
+        ]);
         if !self.back_finish {
             cmd.arg("--no-back-finish");
         }

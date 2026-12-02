@@ -293,6 +293,10 @@ struct Args {
     /// Passed to the services.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     window_close_stops_services: bool,
+    /// Desktop adaptation (OD5): POST_NOTIFICATIONS starts granted (GRANTED_BY_DEFAULT) for each runtime-model app whose permission state is created (boot, install). `false` = AOSP: denied until the user grants it.
+    /// Passed to the services; a switch flipped later does not change states already made.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    grant_notifications: bool,
     /// Decision D2 (per-app "start at login", default off): a package named here gets LOCKED_BOOT_COMPLETED and BOOT_COMPLETED when the services start (repeat). A package not named is
     /// opted out for this run. Passed to the services.
     #[arg(long = "autostart", value_name = "PACKAGE")]
@@ -3467,6 +3471,10 @@ fn run(a: &Args) -> Result<ExitCode> {
     services_args.extend([
         "--window-close-stops-services".into(),
         a.window_close_stops_services.to_string().into(),
+    ]);
+    services_args.extend([
+        "--grant-notifications".into(),
+        a.grant_notifications.to_string().into(),
     ]);
     for package in &a.autostart {
         services_args.extend(["--autostart".into(), package.clone().into()]);
