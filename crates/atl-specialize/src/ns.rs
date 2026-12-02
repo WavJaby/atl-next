@@ -15,6 +15,8 @@ const MAX_USER_NAMESPACES: &str = "/proc/sys/user/max_user_namespaces";
 /// The exec shape's extras: a new pid namespace (moves only the caller's children, pid_namespaces(7)), and the fd an external map writer unblocks.
 pub(crate) struct Exec<'a> {
     pub block: Option<BorrowedFd<'a>>,
+    /// Gets `{"unshared": true}` before the block: the writer's cue that H's maps exist to write.
+    pub info: Option<BorrowedFd<'a>>,
 }
 
 pub(crate) fn enter(plan: &Plan, exec: Option<Exec<'_>>) -> Result<(), Error> {
@@ -47,6 +49,16 @@ pub(crate) fn enter(plan: &Plan, exec: Option<Exec<'_>>) -> Result<(), Error> {
                 step: "block fd",
                 source: std::io::Error::other("external id maps need a block fd"),
             })?;
+            let info = exec.as_ref().and_then(|e| e.info).ok_or_else(|| Error {
+                step: "info fd",
+                source: std::io::Error::other("external id maps need an info fd"),
+            })?;
+            rustix::io::write(
+                info,
+                b"{\"unshared\": true}
+",
+            )
+            .step("info fd")?;
             // one byte (or EOF) once the writer is done; until then the namespace has no ids, so nothing else may run
             let mut byte = [0u8; 1];
             rustix::io::read(block, &mut byte).step("block fd")?;

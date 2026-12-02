@@ -27,7 +27,7 @@ const SIGNAL_BASE: i32 = 128;
 
 /// The launcher's descriptors besides the plan.
 pub struct Fds {
-    /// Gets `{"child-pid": N}`: the init's host pid.
+    /// Gets `{"child-pid": N}`: the init's host pid; with [`IdMap::External`] first `{"unshared": true}`, once H's maps may be written.
     pub info: Option<OwnedFd>,
     /// [`IdMap::External`]: read until a byte or EOF, once the launching side wrote the maps on H's pid.
     pub block: Option<OwnedFd>,
@@ -90,6 +90,9 @@ fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Args, String> {
     if (plan.id_map == IdMap::External) != block.is_some() {
         return Err("--block goes with external id maps, and only with them".into());
     }
+    if block.is_some() && info.is_none() {
+        return Err("--block needs --info: the maps' writer waits for its unshared line".into());
+    }
     Ok(Args {
         plan,
         fds: Fds { info, block },
@@ -145,6 +148,7 @@ fn outer(plan: &Plan, fds: Fds, program: &OsString, args: &[OsString]) -> Result
         plan,
         Some(ns::Exec {
             block: fds.block.as_ref().map(AsFd::as_fd),
+            info: fds.info.as_ref().map(AsFd::as_fd),
         }),
     )?;
     drop(fds.block);
@@ -212,6 +216,16 @@ fn program_main(plan: &Plan, program: &OsString, args: &[OsString]) -> Error {
             let uid = rustix::process::Uid::from_raw(plan.uid);
             rustix::thread::set_thread_res_gid(gid, gid, gid).step("setresgid")?;
             rustix::thread::set_thread_res_uid(uid, uid, uid).step("setresuid")?;
+            // 0 -> nonzero clears effective (capabilities(7)); confine's bounding-set drop needs CAP_SETPCAP effective, so raise permitted back
+            let sets = rustix::thread::capabilities(None).step("capget")?;
+            rustix::thread::set_capabilities(
+                None,
+                rustix::thread::CapabilitySets {
+                    effective: sets.permitted,
+                    ..sets
+                },
+            )
+            .step("capset effective")?;
         }
         let confined = confine::confine(plan)?;
         if let Some(abi) = confined.landlock_abi {

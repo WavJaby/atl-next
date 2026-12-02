@@ -259,31 +259,131 @@ fn killed_program_exits_128_plus_signal() {
     assert_eq!(code, Some(128 + SIGKILL), "{err}");
 }
 
-#[test]
-fn external_maps_wait_for_the_block_fd() {
-    let mut p = plan("external");
+impl Launch {
+    /// The next info line, or a panic after [`POLL_LIMIT`]: a launcher that never writes it hangs the case otherwise.
+    fn info_line(&mut self) -> String {
+        let fd = self.info.get_ref().as_fd();
+        let mut poll = [rustix::event::PollFd::new(
+            &fd,
+            rustix::event::PollFlags::IN,
+        )];
+        if self.info.buffer().is_empty() {
+            let limit = rustix::event::Timespec::try_from(POLL_LIMIT).unwrap();
+            let n = rustix::event::poll(&mut poll, Some(&limit)).unwrap();
+            assert!(n > 0, "no info line within {POLL_LIMIT:?}");
+        }
+        let mut line = String::new();
+        self.info.read_line(&mut line).unwrap();
+        line
+    }
+}
+
+/// External maps: H says it unshared on the info fd before it blocks (the maps' writer waits for that line), then the init's pid as usual.
+fn external(
+    mut p: Plan,
+    uid: u32,
+    script: &str,
+    write_maps: impl FnOnce(&str),
+) -> (String, Option<i32>, String) {
     p.id_map = IdMap::External;
+    p.uid = uid;
     let (block_r, mut block_w) = std::io::pipe().unwrap();
     let block_r = OwnedFd::from(block_r);
-    let l = launch(&p, "id -u; id -g", Some(&block_r));
+    let mut l = launch(&p, script, Some(&block_r));
     drop(block_r);
     let h = l.child.id().to_string();
-    let deadline = Instant::now() + POLL_LIMIT;
-    while ns(&h, "user") == ns("self", "user") {
-        assert!(Instant::now() < deadline, "launcher never unshared");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    let first = l.info_line();
+    assert_eq!(
+        first,
+        "{\"unshared\": true}
+"
+    );
+    assert_ne!(
+        ns(&h, "user"),
+        ns("self", "user"),
+        "signalled before unshare"
+    );
     // unshared and unmapped: no init yet
     assert_eq!(children(h.parse().unwrap()), Vec::<i32>::new());
+    write_maps(&h);
+    block_w.write_all(b"x").unwrap();
+    assert!(l.info_line().contains("child-pid"));
+    let r = l.finish();
+    let _ = std::fs::remove_dir(&p.stage);
+    r
+}
+
+#[test]
+fn external_maps_signal_then_wait_for_the_block_fd() {
     let uid = rustix::process::getuid().as_raw();
     let gid = rustix::process::getgid().as_raw();
-    std::fs::write(format!("/proc/{h}/setgroups"), "deny").unwrap();
-    std::fs::write(format!("/proc/{h}/uid_map"), format!("0 {uid} 1")).unwrap();
-    std::fs::write(format!("/proc/{h}/gid_map"), format!("0 {gid} 1")).unwrap();
-    block_w.write_all(b"x").unwrap();
-    let (out, code, err) = l.finish();
-    let _ = std::fs::remove_dir(&p.stage);
-    assert_eq!((out.as_str(), code), ("0\n0\n", Some(0)), "{err}");
+    let (out, code, err) = external(plan("external"), 0, "id -u; id -g", |h| {
+        std::fs::write(format!("/proc/{h}/setgroups"), "deny").unwrap();
+        std::fs::write(format!("/proc/{h}/uid_map"), format!("0 {uid} 1")).unwrap();
+        std::fs::write(format!("/proc/{h}/gid_map"), format!("0 {gid} 1")).unwrap();
+    });
+    assert_eq!(
+        (out.as_str(), code),
+        (
+            "0
+0
+",
+            Some(0)
+        ),
+        "{err}"
+    );
+}
+
+/// adbd's shape: H is root in its namespace, the program switches to `uid` and keeps `keep_caps` (AOSP adbd keeps CAP_SETUID/SETGID among others, then drops).
+/// Two mapped ids need setuid newuidmap/newgidmap writing from a namespace that maps host root; xtask's tree namespace does not (D2-7 moves `test` out of it): run with `--ignored` outside.
+#[test]
+#[ignore = "needs newuidmap with host root mapped; xtask's tree namespace lacks it until D2-7"]
+fn external_maps_switch_uid_keeping_caps() {
+    const CAP_NET_RAW: u32 = 13;
+    const APP_UID: u32 = 1000;
+    let me = rustix::process::getuid().as_raw();
+    let gme = rustix::process::getgid().as_raw();
+    let sub = |file: &str| -> u32 {
+        let name = std::env::var("USER").unwrap();
+        let text = std::fs::read_to_string(file).unwrap();
+        let line = text
+            .lines()
+            .find(|l| l.starts_with(&format!("{name}:")))
+            .unwrap();
+        line.split(':').nth(1).unwrap().parse().unwrap()
+    };
+    let (su, sg) = (sub("/etc/subuid"), sub("/etc/subgid"));
+    let script = "id -u; grep CapEff /proc/self/status";
+    let write_maps = |h: &str| {
+        for (tool, own, base) in [("newuidmap", me, su), ("newgidmap", gme, sg)] {
+            let st = Command::new(tool)
+                .args([
+                    h,
+                    "0",
+                    &own.to_string(),
+                    "1",
+                    &APP_UID.to_string(),
+                    &base.to_string(),
+                    "1",
+                ])
+                .status()
+                .unwrap();
+            assert!(st.success(), "{tool} failed");
+        }
+    };
+    let mut p = plan("keepcaps");
+    p.keep_caps = 1 << CAP_NET_RAW;
+    let (out, code, err) = external(p, APP_UID, script, write_maps);
+    assert_eq!(
+        (out.as_str(), code),
+        (
+            "1000
+CapEff:	0000000000002000
+",
+            Some(0)
+        ),
+        "{err}"
+    );
 }
 
 #[test]
