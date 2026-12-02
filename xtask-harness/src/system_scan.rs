@@ -222,10 +222,23 @@ fn identity(root: &Path, args: &Args, work: &Path, apk: &Path) -> Result<ExitCod
         let holder = std::fs::read_to_string(data.join(".lock")).unwrap_or_default();
         let probe = launch_free(&dir, "lock-probe", vec![]);
         let refused = match rt().and_then(|r| r.start_atld(&probe)) {
-            Ok(mut c) => match c.wait() {
-                Ok(s) => !s.success(),
-                Err(_) => false,
-            },
+            // bounded: an atld without the lock (main before P7) runs on, so an unbounded wait hangs the gate
+            Ok(mut c) => {
+                let exit = Wait::exit(
+                    "system-scan-lock-probe",
+                    "the second atld still runs",
+                    LIMIT,
+                    LOOP_POLL,
+                );
+                match until_child(&exit, &mut c) {
+                    Ok(_) => c.wait().is_ok_and(|s| !s.success()),
+                    Err(miss) => {
+                        lock_why = miss.text();
+                        let _ = probe.stop(&mut c);
+                        false
+                    }
+                }
+            }
             Err(e) => {
                 lock_why = format!("{e:#}");
                 false
