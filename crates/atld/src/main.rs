@@ -3606,6 +3606,14 @@ fn run(a: &Args) -> Result<ExitCode> {
     // what the install reads by host path: the sessions' manifests and the installer's frames, the platform's permission definitions
     services_spawn.mounts.push(ro_at_own_path(&install_dir));
     services_spawn.mounts.push(ro_at_own_path(&r.vendor()));
+    // M2: a pre-P7 root (installed /data packages, no packages.json) has its id floor read from keystore2's database (atl_services::package_settings::keystore_top), read-only
+    let keystore_db = atl_android_paths::keystore_db_host(&r.data_root);
+    if !data_packages.is_empty()
+        && !system_dir.join("packages.json").exists()
+        && let Some(dir) = keystore_db.parent().filter(|_| keystore_db.exists())
+    {
+        services_spawn.mounts.push(ro_at_own_path(dir));
+    }
     services_spawn.mounts.push(Mount {
         host: system_dir.clone(),
         at: system_dir,

@@ -260,22 +260,19 @@ fn exit_totals_on_terminate(activity: ActivityManager) -> Result<()> {
 }
 
 /// The install lock's state at start: `<--system-dir>/packages.json` with the pool rebuilt from it; no state dir -> nothing stored, memory only.
-/// M2 (pre-P7 root: no packages.json, N = `apps/*` dirs > 0): ids up to [`legacy_floor`] are taken, so no new id is one that root's runs or keys used; a keystore the build cannot read fails the start.
-fn identity(system_dir: Option<&std::path::Path>) -> Result<install::Identity> {
+/// M2 (pre-P7 root: no packages.json, N = the /data packages atld lists (`data`) > 0): ids up to [`legacy_floor`] are taken, so no new id is one that root's runs or keys used; a keystore
+/// the build cannot read fails the start. atld binds the keystore dir read-only for this read.
+fn identity(system_dir: Option<&std::path::Path>, data: &[String]) -> Result<install::Identity> {
     let Some(dir) = system_dir else {
         return Ok(install::Identity::fresh());
     };
     // the data root is the system dir's parent (atld: `<data root>/system`)
     let root = dir.parent().context("--system-dir has no parent")?;
-    let apps = root.join("apps");
     let file = dir.join(package_settings::FILE);
-    let settings = PackageSettings::load(&file, &apps);
+    let settings = PackageSettings::load(&file, data);
     let mut ids = AppIds::from_settings(&settings);
     if !file.exists() {
-        let n = std::fs::read_dir(&apps).map_or(0, |d| {
-            d.filter(|e| e.as_ref().is_ok_and(|e| e.path().is_dir()))
-                .count()
-        });
+        let n = data.len();
         if n > 0 {
             let top = keystore_top(root).map_err(anyhow::Error::msg)?;
             let floor = legacy_floor(u32::try_from(n)?, top);
@@ -320,7 +317,7 @@ fn main() -> Result<()> {
         }
     }
     // one appId pool across the scans and the sessions, system packages first (PMS's boot order), rebuilt from packages.json (Settings.readLPw)
-    let mut identity = identity(a.system_dir.as_deref())?;
+    let mut identity = identity(a.system_dir.as_deref(), &a.data_packages)?;
     let scanned: Vec<PackageRecord> = install::scan(
         &control,
         a.partitions.as_deref(),

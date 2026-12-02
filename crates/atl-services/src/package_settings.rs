@@ -2,7 +2,7 @@
 //! packages.xml's role (AOSP Settings.writeLPr: `<version>` Settings.java:2838, `<shared-user>` :2875, `<updated-package>` :3166): per package name its appId, code path, longVersionCode, flags,
 //! private flags; per shared user name its appId. One file, `system/packages.json` in the data root (the services' `--system-dir`), version 1, written through [`state_file::save`] after every publish.
 //! Not yet stored: signer digests (SP4-1 follow-up), the fingerprint (SP4-4), updated system packages (SP4-2).
-//! Load drops a /data entry whose base APK is gone (PMS forgets such a package): its appId is then not registered ([`crate::app_id::AppIds::from_settings`]).
+//! Load drops a /data entry atld no longer lists (its base APK is gone: PMS forgets such a package): its appId is then not registered ([`crate::app_id::AppIds::from_settings`]).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -35,15 +35,13 @@ pub struct PackageSettings {
 }
 
 impl PackageSettings {
-    /// Missing or unreadable file -> empty (state_file logs the latter). `apps` = `<data root>/apps`: a /data entry whose `<apps>/<name>/apk/base.apk` is gone is dropped.
-    pub fn load(file: &Path, apps: &Path) -> Self {
+    /// Missing or unreadable file -> empty (state_file logs the latter). `data` = the /data packages whose code atld holds (`--data-package`: `apps/<name>/apk` with a base APK); a stored
+    /// /data entry not among them is dropped. atld lists them: the services' sandbox does not see `apps/`.
+    pub fn load(file: &Path, data: &[String]) -> Self {
         let mut s: Self = state_file::load(file, VERSION, DIAG).unwrap_or_default();
-        // a /data package's code dir is `<DATA_APP>/<name>`, its base APK `<apps>/<name>/apk/base.apk` on the host
         s.packages.retain(
             |name, e| match e.code_path.strip_prefix(atl_android_paths::DATA_APP) {
-                Some(rest) if rest.starts_with('/') => {
-                    apps.join(name).join("apk").join("base.apk").is_file()
-                }
+                Some(rest) if rest.starts_with('/') => data.contains(name),
                 _ => true,
             },
         );
@@ -117,14 +115,11 @@ mod tests {
         }
     }
 
-    /// A /data package keeps its entry while its base APK is there; a system entry needs no file.
+    /// A /data package keeps its entry while atld lists it; a system entry needs no listing.
     #[test]
     fn round_trip_keeps_present_entries() {
         let d = scratch("round");
-        let apps = d.join("apps");
-        let apk = apps.join("com.a").join("apk");
-        std::fs::create_dir_all(&apk).expect("apk dir");
-        std::fs::write(apk.join("base.apk"), b"x").expect("base");
+        let listed = ["com.a".to_owned()];
         let mut s = PackageSettings::default();
         s.packages
             .insert("com.a".into(), entry(10_001, &format!("{DATA_APP}/com.a")));
@@ -135,7 +130,7 @@ mod tests {
         s.shared_users.insert("android.uid.shared".into(), 10_003);
         let file = d.join(FILE);
         s.save(&file).expect("save");
-        assert_eq!(PackageSettings::load(&file, &apps), s);
+        assert_eq!(PackageSettings::load(&file, &listed), s);
         std::fs::remove_dir_all(&d).ok();
     }
 
@@ -143,7 +138,7 @@ mod tests {
     fn missing_file_is_empty() {
         let d = scratch("missing");
         assert_eq!(
-            PackageSettings::load(&d.join(FILE), &d.join("apps")),
+            PackageSettings::load(&d.join(FILE), &[]),
             PackageSettings::default()
         );
         std::fs::remove_dir_all(&d).ok();
@@ -164,7 +159,7 @@ mod tests {
         );
         let file = d.join(FILE);
         s.save(&file).expect("save");
-        let back = PackageSettings::load(&file, &d.join("apps"));
+        let back = PackageSettings::load(&file, &[]);
         assert!(!back.packages.contains_key("com.gone"));
         assert_eq!(back.packages.get("com.sys").map(|e| e.app_id), Some(10_002));
         std::fs::remove_dir_all(&d).ok();

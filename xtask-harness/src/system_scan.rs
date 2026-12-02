@@ -146,8 +146,8 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
 }
 
 /// The second package of the identity arm (any fixture with another package name).
-const OTHER_FIXTURE: &str = "xtask-harness/testdata/app";
-const OTHER_PACKAGE: &str = "com.example.atltest";
+const OTHER_FIXTURE: &str = "xtask-harness/testdata/provider";
+const OTHER_PACKAGE: &str = "com.example.atlprovider";
 
 /// The uid atld last gave `package` in `atld_log`: a commit (`installed <pkg>: uid N`) or a boot scan (`scanned <pkg>: uid N, code ...`).
 fn uid_of(atld_log: &str, package: &str) -> Option<u32> {
