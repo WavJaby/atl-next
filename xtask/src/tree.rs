@@ -214,13 +214,15 @@ impl Stage {
         if self.pid {
             script.push_str(" --pid --fork --kill-child");
         }
+        // chroot on the last level, after its user namespace is made: the kernel refuses CLONE_NEWUSER to a chrooted process
+        script.push_str(" -- unshare --user --map-current-user");
         if let Some(r) = &self.root {
             script.push_str(&format!(" --root={}", quote(r.as_os_str())?));
         }
         if let Some(w) = &self.wd {
             script.push_str(&format!(" --wd={}", quote(w.as_os_str())?));
         }
-        script.push_str(" -- unshare --user --map-current-user -- \"$@\"\n");
+        script.push_str(" -- \"$@\"\n");
         let mut argv: Vec<OsString> = [
             "unshare",
             "--user",
@@ -483,7 +485,7 @@ mod tests {
         let want = "set -e\n\
             if [ ! -e '/t' ]; then if [ -d '/c it'\\''s' ]; then mkdir -p '/t'; else mkdir -p \"$(dirname '/t')\"; : > '/t'; fi; fi\n\
             mount --rbind '/c it'\\''s' '/t'\n\
-            exec unshare --user --map-user=1000 --map-group=100 --wd='/w' -- unshare --user --map-current-user -- \"$@\"\n";
+            exec unshare --user --map-user=1000 --map-group=100 -- unshare --user --map-current-user --wd='/w' -- \"$@\"\n";
         assert_eq!(words[8], want);
         // the other stage forms: offline, own pids, a filled root
         let s = Stage {
@@ -516,7 +518,7 @@ mod tests {
             "ln -s 'usr/lib' '/r/lib'\n",
             "mount --rbind '/s' '/r/system'\nmount -o remount,bind,ro '/r/system'\n",
             "mount -t overlay overlay -o 'lowerdir=/l' '/d'\n",
-            "exec unshare --user --map-user=1 --map-group=2 --pid --fork --kill-child --root='/r' -- unshare --user --map-current-user -- \"$@\"\n",
+            "exec unshare --user --map-user=1 --map-group=2 --pid --fork --kill-child -- unshare --user --map-current-user --root='/r' -- \"$@\"\n",
         ] {
             assert!(script.contains(line), "{line:?} not in {script:?}");
         }
