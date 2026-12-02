@@ -19,6 +19,36 @@ literal = "/data/app/lib/x86_64/libatl-jni-test.so"
 reason = "test input of the native bridge's path classifier: a library path as libnativeloader passes one, never opened"
 
 [[allow]]
+file = "crates/atl-native-bridge/src/exports.rs"
+literal = "/product/app/webview/lib/x86_64"
+reason = "test input of the path classifier: the WebView provider's old dir as LN7-0 measured it in product-clns-2"
+
+[[allow]]
+file = "crates/atl-native-bridge/src/exports.rs"
+literal = "/system/lib64:/product/lib64:/system/product/lib64"
+reason = "test input of the path classifier: the WebView provider's library path with the platform lib dir, as libnativeloader builds it"
+
+[[allow]]
+file = "crates/atl-services/src/packages.rs"
+literal = "/product/app/webview"
+reason = "test input: the provider's code dir, any partition path serves"
+
+[[allow]]
+file = "crates/atl-services/src/packages.rs"
+literal = "/system/lib64"
+reason = "test's expected value, Android's 64-bit platform lib dir, independent of SYSTEM_LIB under test"
+
+[[allow]]
+file = "crates/atl-services/src/packages.rs"
+literal = "/system/lib"
+reason = "test's expected value, Android's 32-bit platform lib dir, independent of SYSTEM_LIB under test"
+
+[[allow]]
+file = "crates/atl-services/src/packages.rs"
+literal = "/product/app/webview/lib/x86_64"
+reason = "test's expected value: PMS's <code>/lib/<isa> for a non-system copy of the provider"
+
+[[allow]]
 file = "xtask-harness/src/adb.rs"
 literal = "/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin:/vendor/xbin"
 reason = "init's PATH quoted from init.environ.rc.in: the shell's search order, a device value no layout constant composes"

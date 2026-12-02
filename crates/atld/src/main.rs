@@ -850,12 +850,17 @@ fn system_layout(a: &Args, r: &Root) -> Result<Vec<String>> {
         .map(|jar| link_into_framework(r, jar))
         .collect::<Result<Vec<_>>>()?;
     cacerts::write_store(&cacerts::distro_bundle()?, &r.system().join(CACERTS))?;
-    for (host, at) in &a.files {
-        let at = r.root.join(at);
+    for (host, rel) in &a.files {
+        let at = r.root.join(rel);
         ensure!(!at.exists(), "two files at {}", at.display());
         std::fs::create_dir_all(at.parent().context("a path below a partition")?)?;
-        // a regular file, as on a device: libnativeloader reads its lists (public.libraries-*.txt) O_NOFOLLOW and aborts on a link (ELOOP)
-        stage_file(host, &at)?;
+        // <partition>/etc/ config: a regular file, as on a device; libnativeloader reads its lists (public.libraries-*.txt) O_NOFOLLOW and aborts on a link (ELOOP).
+        // Anything else stays a link: a copied ANGLE ES1 library no longer finds its siblings (app gate es1Version 0).
+        if rel.components().nth(1).is_some_and(|c| c.as_os_str() == "etc") {
+            stage_file(host, &at)?;
+        } else {
+            std::os::unix::fs::symlink(std::path::absolute(host)?, &at)?;
+        }
     }
     Ok(boot)
 }
