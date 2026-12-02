@@ -1,32 +1,63 @@
 // SPDX-License-Identifier: MIT
-//! The namespaces: user + mount, and net without INTERNET; `uid` mapped onto the caller's own uid and gid (an unprivileged single-line map, no newuidmap).
+//! The namespaces: user + mount, net without INTERNET, ipc + uts + cgroup when isolated, pid in the exec shape. `uid` mapped onto the caller's own uid and gid (an unprivileged single-line map),
+//! or by the launching side while the launcher blocks ([`crate::IdMap::External`]).
 //! After unshare the process holds every capability in its new user namespace, until confine drops them; no exec happens, so nothing resets them earlier.
+
+use std::os::fd::BorrowedFd;
 
 use rustix::process::{getgid, getuid};
 use rustix::thread::UnshareFlags;
 
-use crate::{Error, Step};
+use crate::{Error, IdMap, Plan, Step};
 
 const MAX_USER_NAMESPACES: &str = "/proc/sys/user/max_user_namespaces";
 
-pub(crate) fn enter(uid: u32, net: bool) -> Result<(), Error> {
+/// The exec shape's extras: a new pid namespace (moves only the caller's children, pid_namespaces(7)), and the fd an external map writer unblocks.
+pub(crate) struct Exec<'a> {
+    pub block: Option<BorrowedFd<'a>>,
+}
+
+pub(crate) fn enter(plan: &Plan, exec: Option<Exec<'_>>) -> Result<(), Error> {
     let outer_uid = getuid().as_raw();
     let outer_gid = getgid().as_raw();
     let mut flags = UnshareFlags::NEWUSER | UnshareFlags::NEWNS;
-    if !net {
+    if !plan.net {
         flags |= UnshareFlags::NEWNET;
     }
+    if plan.isolate {
+        flags |= UnshareFlags::NEWIPC | UnshareFlags::NEWUTS | UnshareFlags::NEWCGROUP;
+    }
+    if exec.is_some() {
+        flags |= UnshareFlags::NEWPID;
+    }
     #[allow(unsafe_code)]
-    // SAFETY: no FILES flag: the fd table stays shared with nothing (the caller is single-threaded after fork), which is the hazard unshare_unsafe names.
+    // SAFETY: no FILES flag: the fd table stays shared with nothing (the caller is single-threaded), which is the hazard unshare_unsafe names.
     unsafe { rustix::thread::unshare_unsafe(flags) }.step("unshare")?;
-    // setgroups must be denied before an unprivileged gid_map (user_namespaces(7))
-    std::fs::write("/proc/self/setgroups", "deny").step("setgroups deny")?;
-    std::fs::write("/proc/self/uid_map", format!("{uid} {outer_uid} 1")).step("uid_map")?;
-    std::fs::write("/proc/self/gid_map", format!("{uid} {outer_gid} 1")).step("gid_map")?;
+    match plan.id_map {
+        IdMap::Single => {
+            // setgroups must be denied before an unprivileged gid_map (user_namespaces(7))
+            std::fs::write("/proc/self/setgroups", "deny").step("setgroups deny")?;
+            std::fs::write("/proc/self/uid_map", format!("{} {outer_uid} 1", plan.uid))
+                .step("uid_map")?;
+            std::fs::write("/proc/self/gid_map", format!("{} {outer_gid} 1", plan.uid))
+                .step("gid_map")?;
+        }
+        IdMap::External => {
+            let block = exec.as_ref().and_then(|e| e.block).ok_or_else(|| Error {
+                step: "block fd",
+                source: std::io::Error::other("external id maps need a block fd"),
+            })?;
+            // one byte (or EOF) once the writer is done; until then the namespace has no ids, so nothing else may run
+            let mut byte = [0u8; 1];
+            rustix::io::read(block, &mut byte).step("block fd")?;
+        }
+    }
     // no user namespace below this one: the kernel limit bwrap's `--disable-userns` uses, set in the new namespace while it still holds CAP_SYS_RESOURCE there (later dropped, so it stays);
-    // here through the zygote's own /proc, before the new root's binds may remount it read-only
-    std::fs::write(MAX_USER_NAMESPACES, "0").step("max_user_namespaces")?;
-    if !net {
+    // the sysctl table is the caller's user namespace's whichever procfs is used (ucount.c set_lookup), here the caller's /proc before the new root may hide it
+    if !plan.nested_userns {
+        std::fs::write(MAX_USER_NAMESPACES, "0").step("max_user_namespaces")?;
+    }
+    if !plan.net {
         loopback_up().step("lo up")?;
     }
     Ok(())

@@ -1,0 +1,305 @@
+// SPDX-License-Identifier: MIT
+//! The exec shape (`atl-sandbox`, atl_specialize::exec) as the broker will run it: each case launches `/bin/sh -c SCRIPT` under a plan over the host's `/usr`, reads what the shell prints,
+//! and checks the process shape from outside through the info fd and /proc (H = the spawned child, C = init = pid 1, P = the program = pid 2).
+#![expect(
+    clippy::disallowed_types,
+    reason = "a test: it runs the launcher binary under test"
+)]
+#![expect(
+    clippy::unwrap_used,
+    reason = "a test: the helpers' failures are the case's"
+)]
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use atl_specialize::{Grant, IdMap, Mount, Plan};
+
+/// Top-level names a merged-/usr host links into `/usr` (or, unmerged, holds as dirs): the shell and its libraries need them.
+const ROOT_LIBS: [&str; 6] = ["bin", "sbin", "lib", "lib32", "lib64", "libx32"];
+/// The init's comm: the launcher binary's name.
+const LAUNCHER: &str = "atl-sandbox";
+/// SIGKILL's number (signal(7), every Linux architecture).
+const SIGKILL: i32 = 9;
+/// How long a case waits for the launcher to reach a state it polls for: far above a launch (S1 measured bwrap at 300-430 ms), only a hang reaches it.
+const POLL_LIMIT: Duration = Duration::from_secs(10);
+
+/// A stage dir of its own per case: launches run in parallel.
+fn stage(case: &str) -> PathBuf {
+    let p = std::env::temp_dir().join(format!("atl-sandbox-{}-{case}", std::process::id()));
+    std::fs::create_dir_all(&p).unwrap();
+    p
+}
+
+/// `/usr` read-only and the host's top-level library links, a fresh /tmp and /proc; no Landlock, no seccomp (the cases that test those turn them on).
+fn plan(case: &str) -> Plan {
+    let mut mounts = vec![Mount {
+        host: "/usr".into(),
+        at: "/usr".into(),
+        grant: Grant::Ro,
+    }];
+    let mut links = Vec::new();
+    for name in ROOT_LIBS {
+        let p = Path::new("/").join(name);
+        match std::fs::read_link(&p) {
+            Ok(to) => links.push((p, to)),
+            Err(_) if p.is_dir() => mounts.push(Mount {
+                host: p.clone(),
+                at: p,
+                grant: Grant::Ro,
+            }),
+            Err(_) => {}
+        }
+    }
+    Plan {
+        uid: 0,
+        id_map: IdMap::Single,
+        stage: stage(case),
+        mounts,
+        tmpfs: vec!["/tmp".into()],
+        devpts: vec![],
+        links,
+        files: vec![],
+        net: true,
+        isolate: false,
+        new_session: false,
+        nested_userns: false,
+        keep_caps: 0,
+        proc: true,
+        nice: false,
+        landlock: false,
+        seccomp: None,
+        cwd: None,
+    }
+}
+
+/// A descriptor the launcher inherits: close-on-exec cleared on our copy (the launcher sets it again on its own).
+fn inheritable(fd: &impl AsFd) {
+    rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::empty()).unwrap();
+}
+
+struct Launch {
+    child: Child,
+    info: BufReader<std::io::PipeReader>,
+}
+
+impl Launch {
+    /// The init's host pid, from the info fd.
+    fn init_pid(&mut self) -> i32 {
+        let mut line = String::new();
+        self.info.read_line(&mut line).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&line).unwrap_or_else(|e| panic!("info {line:?}: {e}"));
+        i32::try_from(v["child-pid"].as_i64().unwrap()).unwrap()
+    }
+
+    /// Lets the script's `read` go on, then its stdout and exit code.
+    fn finish(mut self) -> (String, Option<i32>, String) {
+        if let Some(mut stdin) = self.child.stdin.take() {
+            let _ = stdin.write_all(b"\n");
+        }
+        let out = self.child.wait_with_output().unwrap();
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+}
+
+fn launch(plan: &Plan, script: &str, block: Option<&OwnedFd>) -> Launch {
+    // an earlier run of the same plan removed it
+    std::fs::create_dir_all(&plan.stage).unwrap();
+    let memfd = rustix::fs::memfd_create("plan", rustix::fs::MemfdFlags::empty()).unwrap();
+    rustix::io::write(&memfd, &serde_json::to_vec(plan).unwrap()).unwrap();
+    let (info_r, info_w) = std::io::pipe().unwrap();
+    inheritable(&info_w);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_atl-sandbox"));
+    cmd.arg("--plan-fd")
+        .arg(memfd.as_raw_fd().to_string())
+        .arg("--info-fd")
+        .arg(info_w.as_raw_fd().to_string());
+    if let Some(b) = block {
+        inheritable(b);
+        cmd.arg("--block-fd").arg(b.as_raw_fd().to_string());
+    }
+    let child = cmd
+        .args(["--", "/bin/sh", "-c", script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // ours closed: EOF on the info pipe then means the launcher's copies are gone too
+    drop(info_w);
+    Launch {
+        child,
+        info: BufReader::new(info_r),
+    }
+}
+
+fn run(plan: &Plan, script: &str) -> (String, Option<i32>, String) {
+    let l = launch(plan, script, None);
+    let r = l.finish();
+    let _ = std::fs::remove_dir(&plan.stage);
+    r
+}
+
+fn status_field(pid: i32, name: &str) -> String {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    s.lines()
+        .find_map(|l| l.strip_prefix(name).map(|v| v.trim().to_owned()))
+        .unwrap_or_else(|| panic!("no {name} for {pid}"))
+}
+
+fn children(pid: i32) -> Vec<i32> {
+    std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+        .unwrap()
+        .split_whitespace()
+        .map(|p| p.parse().unwrap())
+        .collect()
+}
+
+fn ns(pid: &str, kind: &str) -> PathBuf {
+    std::fs::read_link(format!("/proc/{pid}/ns/{kind}")).unwrap()
+}
+
+#[test]
+fn program_sees_only_its_binds() {
+    let p = plan("binds");
+    let (out, code, err) = run(
+        &p,
+        "for x in /usr/bin/sh /tmp /proc/self; do test -e $x || echo missing $x; done; \
+         for x in /etc /home /root /var /dev; do test -e $x && echo visible $x; done; \
+         touch /tmp/w || echo tmp-ro; touch /w 2>/tmp/e && echo root-rw; echo done",
+    );
+    assert_eq!((out.as_str(), code), ("done\n", Some(0)), "{err}");
+}
+
+#[test]
+fn program_is_pid_2_under_its_init() {
+    let p = plan("pid");
+    let mut l = launch(&p, "echo $$; cat /proc/1/comm; read x", None);
+    let h = i32::try_from(l.child.id()).unwrap();
+    let c = l.init_pid();
+    // C: H's child, pid 1 in its own namespace
+    assert_eq!(status_field(c, "PPid:"), h.to_string());
+    assert_eq!(status_field(c, "NSpid:"), format!("{c}\t1"));
+    assert_ne!(ns(&c.to_string(), "pid"), ns("self", "pid"));
+    // P: C's one child, pid 2 (the shell waits in `read`, so it is alive)
+    let deadline = Instant::now() + POLL_LIMIT;
+    let kids = loop {
+        let k = children(c);
+        if !k.is_empty() || Instant::now() > deadline {
+            break k;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let [prog] = kids[..] else {
+        panic!("init children {kids:?}, want one")
+    };
+    assert_eq!(status_field(prog, "NSpid:"), format!("{prog}\t2"));
+    let (out, code, err) = l.finish();
+    let _ = std::fs::remove_dir(&p.stage);
+    assert_eq!(
+        (out.as_str(), code),
+        (format!("2\n{LAUNCHER}\n").as_str(), Some(0)),
+        "{err}"
+    );
+}
+
+#[test]
+fn killed_program_exits_128_plus_signal() {
+    let p = plan("kill");
+    assert_eq!(
+        run(&p, "exit 3").1,
+        Some(3),
+        "control: a plain exit code passes through"
+    );
+    let (_, code, err) = run(&p, "kill -KILL $$");
+    assert_eq!(code, Some(128 + SIGKILL), "{err}");
+}
+
+#[test]
+fn external_maps_wait_for_the_block_fd() {
+    let mut p = plan("external");
+    p.id_map = IdMap::External;
+    let (block_r, mut block_w) = std::io::pipe().unwrap();
+    let block_r = OwnedFd::from(block_r);
+    let l = launch(&p, "id -u; id -g", Some(&block_r));
+    drop(block_r);
+    let h = l.child.id().to_string();
+    let deadline = Instant::now() + POLL_LIMIT;
+    while ns(&h, "user") == ns("self", "user") {
+        assert!(Instant::now() < deadline, "launcher never unshared");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // unshared and unmapped: no init yet
+    assert_eq!(children(h.parse().unwrap()), Vec::<i32>::new());
+    let uid = rustix::process::getuid().as_raw();
+    let gid = rustix::process::getgid().as_raw();
+    std::fs::write(format!("/proc/{h}/setgroups"), "deny").unwrap();
+    std::fs::write(format!("/proc/{h}/uid_map"), format!("0 {uid} 1")).unwrap();
+    std::fs::write(format!("/proc/{h}/gid_map"), format!("0 {gid} 1")).unwrap();
+    block_w.write_all(b"x").unwrap();
+    let (out, code, err) = l.finish();
+    let _ = std::fs::remove_dir(&p.stage);
+    assert_eq!((out.as_str(), code), ("0\n0\n", Some(0)), "{err}");
+}
+
+#[test]
+fn binderd_shape_has_no_proc_or_dev() {
+    let mut p = plan("binderd");
+    p.proc = false;
+    p.isolate = true;
+    p.net = false;
+    p.new_session = true;
+    p.uid = 65534;
+    let mut l = launch(
+        &p,
+        "test -e /proc/self && echo proc; test -e /dev/null && echo dev; id -u; read x; echo done",
+        None,
+    );
+    let c = l.init_pid().to_string();
+    for kind in ["ipc", "uts", "cgroup", "net", "mnt", "user"] {
+        assert_ne!(ns(&c, kind), ns("self", kind), "{kind} namespace shared");
+    }
+    let (out, code, err) = l.finish();
+    let _ = std::fs::remove_dir(&p.stage);
+    assert_eq!((out.as_str(), code), ("65534\ndone\n", Some(0)), "{err}");
+}
+
+#[test]
+fn unbound_path_refused_by_landlock() {
+    let script = "if ls / >/tmp/o 2>&1; then echo listed; else echo refused; fi; test -x /usr/bin/sh && echo exec";
+    let control = plan("landlock-off");
+    assert_eq!(
+        run(&control, script).0,
+        "listed\nexec\n",
+        "control: without Landlock `/` lists"
+    );
+    let mut p = plan("landlock");
+    p.landlock = true;
+    let (out, code, err) = run(&p, script);
+    assert_eq!((out.as_str(), code), ("refused\nexec\n", Some(0)), "{err}");
+    assert!(err.contains("atl-sandbox: landlock abi="), "{err}");
+}
+
+#[test]
+fn seccomp_applies_to_the_program_not_the_init() {
+    let mut p = plan("seccomp");
+    p.seccomp = Some(atl_broker::seccomp_filter(atl_broker::Profile::App, true).unwrap());
+    let (out, code, err) = run(&p, "grep Seccomp: /proc/1/status /proc/self/status");
+    // 0 = SECCOMP_MODE_DISABLED, 2 = SECCOMP_MODE_FILTER (proc(5))
+    assert_eq!(
+        (out.as_str(), code),
+        (
+            "/proc/1/status:Seccomp:\t0\n/proc/self/status:Seccomp:\t2\n",
+            Some(0)
+        ),
+        "{err}"
+    );
+}

@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
-//! atl-specialize: turns a freshly forked child of a zygote into an app sandbox, in-process, without exec (prefork plan S3 "sandbox builder"; AOSP's `SpecializeCommon`, com_android_internal_os_Zygote.cpp).
+//! atl-specialize: the one sandbox builder, two shapes over the same steps. A freshly forked zygote child specializes in-process, without exec ([`specialize`]; prefork plan S3, AOSP's `SpecializeCommon`, com_android_internal_os_Zygote.cpp);
+//! every other process goes through the `atl-sandbox` launcher, which splits the steps over an outer process, a pid-1 init and the program ([`exec`]; AOSP init `Service::Start`).
 //! Order: own user + mount (+ net without INTERNET) namespaces with the app uid mapped onto the zygote's ([`ns`]); a tmpfs root holding only the plan's binds, then `pivot_root` ([`root`]);
 //! no further user namespaces, not dumpable, RLIMIT_NICE, Landlock over exactly the binds, every capability dropped, the app seccomp program last ([`confine`]).
 //! Caller contract: the process is single-threaded (right after fork), its mount view is the zygote's, and that view's `/proc` was mounted by the zygote itself (so `/proc/sys` is not bwrap's read-only cover).
 #![deny(unsafe_code)]
 
 mod confine;
+pub mod exec;
 mod ns;
 mod root;
 
@@ -213,11 +215,21 @@ pub enum Grant {
     Device,
 }
 
-/// What one app process becomes.
+/// How the new user namespace's ids get mapped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IdMap {
+    /// `uid` (and the same gid) onto the caller's own, one line each, written by the process itself (unprivileged).
+    Single,
+    /// Written by the launching side (setuid `newuidmap`, multi-id): the launcher blocks on its block fd until then, then switches to `uid` (bwrap's `--userns-block-fd`). Exec shape only.
+    External,
+}
+
+/// What one sandboxed process becomes: a zygote child ([`specialize`]) or an exec'd program ([`exec::run`]).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Plan {
-    /// The uid and gid inside the new user namespace, mapped onto the zygote's own (the appId model: every app uid is one host uid).
+    /// The uid and gid inside the new user namespace; with [`IdMap::Single`] mapped onto the caller's own (the appId model: every app uid is one host uid).
     pub uid: u32,
+    pub id_map: IdMap,
     /// An empty directory in the zygote's view the new root's tmpfs is mounted on.
     pub stage: PathBuf,
     pub mounts: Vec<Mount>,
@@ -231,10 +243,24 @@ pub struct Plan {
     pub files: Vec<(PathBuf, String)>,
     /// The app holds INTERNET: keeps the zygote's network namespace; without it a new one with only loopback.
     pub net: bool,
+    /// New ipc, uts and cgroup namespaces too.
+    pub isolate: bool,
+    /// A new session (setsid) before the program runs: no controlling terminal.
+    pub new_session: bool,
+    /// The process may create user namespaces below its own (the zygote: its children unshare); otherwise `max_user_namespaces` = 0 in the new one.
+    pub nested_userns: bool,
+    /// Capabilities kept (bit n = capability n) in the new user namespace, also across exec (ambient); every other one is dropped.
+    pub keep_caps: u64,
+    /// A fresh procfs at `/proc` (granted Rw). Needs the process's own pid namespace: exec shape only.
+    pub proc: bool,
     /// Raise the soft RLIMIT_NICE to the hard limit (atl-broker `NiceTiers`).
     pub nice: bool,
-    /// The seccomp program as atl-broker's `seccomp_filter` bytes (`struct sock_filter` array, host byte order), installed last.
-    pub seccomp: Vec<u8>,
+    /// Landlock over exactly the plan's paths; off only for a process that confines its own children (the zygote).
+    pub landlock: bool,
+    /// The seccomp program as atl-broker's `seccomp_filter` bytes (`struct sock_filter` array, host byte order), installed last; None: no filter.
+    pub seccomp: Option<Vec<u8>>,
+    /// Working directory in the new root; None: `/`.
+    pub cwd: Option<PathBuf>,
 }
 
 /// The step that failed and the kernel's answer: the errno is what a feasibility report needs.
@@ -278,9 +304,18 @@ impl<T, E: Into<io::Error>> Step<T> for Result<T, E> {
 
 /// Specializes the calling process into `plan`'s sandbox. On error the process is half-built: the caller exits.
 pub fn specialize(plan: &Plan) -> Result<(), Error> {
-    ns::enter(plan.uid, plan.net)?;
+    if plan.id_map != IdMap::Single || plan.proc {
+        return Err(Error {
+            step: "plan",
+            source: io::Error::other("external id maps and a fresh /proc need the exec shape"),
+        });
+    }
+    ns::enter(plan, None)?;
     root::build(plan)?;
-    confine::confine(plan)
+    if plan.new_session {
+        rustix::process::setsid().step("setsid")?;
+    }
+    confine::confine(plan).map(drop)
 }
 
 #[cfg(test)]

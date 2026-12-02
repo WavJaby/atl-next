@@ -229,7 +229,16 @@ fn plan(spawn: &Spawn, root: &[RootEntry], seccomp: Vec<u8>, nice: bool) -> Plan
         )],
         net: spawn.has_right(Right::Net),
         nice,
-        seccomp,
+        seccomp: Some(seccomp),
+        id_map: atl_specialize::IdMap::Single,
+        isolate: false,
+        new_session: false,
+        nested_userns: false,
+        keep_caps: 0,
+        // the zygote's own hidepid /proc, bound above: a zygote child has no pid namespace of its own
+        proc: false,
+        landlock: true,
+        cwd: None,
     }
 }
 

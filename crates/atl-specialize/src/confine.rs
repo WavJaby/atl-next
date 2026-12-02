@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Confinement after the root exists, in an order where each step still has the rights it needs:
 //! no_new_privs; not dumpable (every app uid maps onto one host uid, so hidepid's ptrace check passes between apps on uid alone; a non-dumpable target needs CAP_SYS_PTRACE in the zygote's namespace, which no app has);
-//! RLIMIT_NICE; Landlock over exactly the binds (atl-sandbox-stub's rights); capabilities dropped (bounding, ambient, then the sets); seccomp last, so the steps above are not filtered.
+//! RLIMIT_NICE; Landlock over exactly the plan's paths (atl-sandbox-stub's rights); capabilities dropped but the kept ones (bounding, then the sets, then ambient); seccomp last, so the steps above are not filtered.
 
 use landlock::{
     ABI, Access, AccessFs, LandlockStatus, PathBeneath, PathFd, Ruleset, RulesetAttr,
@@ -14,11 +14,16 @@ use crate::{Error, Grant, Plan, Step};
 
 /// The newest Landlock ABI asked for (atl-sandbox-stub's `WANT`).
 const WANT: ABI = ABI::V6;
-const CAP_LAST_CAP: &str = "/proc/sys/kernel/cap_last_cap";
 /// One `struct sock_filter`: code u16, jt u8, jf u8, k u32.
 const SOCK_FILTER_LEN: usize = 8;
 
-fn landlock(plan: &Plan) -> Result<(), Error> {
+/// What confinement achieved, for the launcher's log line.
+pub(crate) struct Confined {
+    /// The Landlock ABI in effect; None: the plan asked for no Landlock.
+    pub landlock_abi: Option<i32>,
+}
+
+fn landlock(plan: &Plan) -> Result<i32, Error> {
     let err = |e: landlock::RulesetError| std::io::Error::other(e.to_string());
     let read = AccessFs::Execute | AccessFs::ReadFile | AccessFs::ReadDir;
     let write = read
@@ -41,13 +46,17 @@ fn landlock(plan: &Plan) -> Result<(), Error> {
         .create()
         .map_err(err)
         .step("landlock create")?;
+    let proc = plan
+        .proc
+        .then_some((Grant::Rw, std::path::Path::new(crate::root::PROC)));
     let rules = plan
         .mounts
         .iter()
         .map(|m| (m.grant, m.at.as_path()))
         .chain(plan.tmpfs.iter().map(|t| (Grant::Rw, t.as_path())))
         .chain(plan.devpts.iter().map(|d| (Grant::Rw, d.as_path())))
-        .chain(plan.files.iter().map(|(at, _)| (Grant::Ro, at.as_path())));
+        .chain(plan.files.iter().map(|(at, _)| (Grant::Ro, at.as_path())))
+        .chain(proc);
     for (grant, at) in rules {
         let rights = match grant {
             Grant::Ro => read,
@@ -66,41 +75,48 @@ fn landlock(plan: &Plan) -> Result<(), Error> {
         .restrict_self()
         .map_err(err)
         .step("landlock restrict")?;
-    let enforced = matches!(status.landlock, LandlockStatus::Available { .. })
-        && status.ruleset != RulesetStatus::NotEnforced;
-    if !enforced {
-        return Err(Error {
+    match status.landlock {
+        LandlockStatus::Available { effective_abi, .. }
+            if status.ruleset != RulesetStatus::NotEnforced =>
+        {
+            Ok(effective_abi as i32)
+        }
+        _ => Err(Error {
             step: "landlock enforce",
             source: std::io::Error::other(format!("not enforced: {status:?}")),
-        });
+        }),
     }
-    Ok(())
 }
 
-fn drop_capabilities() -> Result<(), Error> {
-    // the kernel's newest capability: rustix may name newer ones, which PR_CAPBSET_DROP refuses (EINVAL); libcap reads the same file
-    let last: u32 = std::fs::read_to_string(CAP_LAST_CAP)
-        .step("cap_last_cap")?
-        .trim()
-        .parse()
-        .map_err(std::io::Error::other)
-        .step("cap_last_cap")?;
-    for cap in CapabilitySet::all()
+/// Drops every capability but `keep` (bit n = capability n): from the bounding set, the three sets, and ambient, where the kept ones are raised so they survive exec without file capabilities.
+pub(crate) fn drop_capabilities(keep: u64) -> Result<(), Error> {
+    let kept = |c: CapabilitySet| keep & (1 << c.bits().trailing_zeros()) != 0;
+    // the kernel's capabilities only: rustix may name newer ones, which PR_CAPBSET_READ refuses (EINVAL); probed instead of read from /proc, which a plan may not have
+    let known: Vec<CapabilitySet> = CapabilitySet::all()
         .iter()
-        .filter(|c| c.bits().trailing_zeros() <= last)
-    {
+        .filter(|c| rustix::thread::capability_is_in_bounding_set(*c).is_ok())
+        .collect();
+    for &cap in known.iter().filter(|c| !kept(**c)) {
         rustix::thread::remove_capability_from_bounding_set(cap).step("capbset drop")?;
     }
+    let keep_set = known
+        .iter()
+        .filter(|c| kept(**c))
+        .fold(CapabilitySet::empty(), |s, c| s | *c);
     rustix::thread::clear_ambient_capability_set().step("ambient clear")?;
     rustix::thread::set_capabilities(
         None,
         CapabilitySets {
-            effective: CapabilitySet::empty(),
-            permitted: CapabilitySet::empty(),
-            inheritable: CapabilitySet::empty(),
+            effective: keep_set,
+            permitted: keep_set,
+            inheritable: keep_set,
         },
     )
-    .step("capset")
+    .step("capset")?;
+    for cap in keep_set.iter() {
+        rustix::thread::configure_capability_in_ambient_set(cap, true).step("ambient raise")?;
+    }
+    Ok(())
 }
 
 fn seccomp(bytes: &[u8]) -> Result<(), Error> {
@@ -125,7 +141,7 @@ fn seccomp(bytes: &[u8]) -> Result<(), Error> {
         .step("seccomp")
 }
 
-pub(crate) fn confine(plan: &Plan) -> Result<(), Error> {
+pub(crate) fn confine(plan: &Plan) -> Result<Confined, Error> {
     rustix::thread::set_no_new_privs(true).step("no_new_privs")?;
     rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
         .step("not dumpable")?;
@@ -140,7 +156,14 @@ pub(crate) fn confine(plan: &Plan) -> Result<(), Error> {
         )
         .step("rlimit nice")?;
     }
-    landlock(plan)?;
-    drop_capabilities()?;
-    seccomp(&plan.seccomp)
+    let landlock_abi = if plan.landlock {
+        Some(landlock(plan)?)
+    } else {
+        None
+    };
+    drop_capabilities(plan.keep_caps)?;
+    if let Some(program) = &plan.seccomp {
+        seccomp(program)?;
+    }
+    Ok(Confined { landlock_abi })
 }

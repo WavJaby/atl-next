@@ -12,6 +12,8 @@ use crate::{Error, Grant, Plan, Step};
 
 /// Where the old root sits between `pivot_root` and its detach.
 const OLD_ROOT: &str = ".old-root";
+/// Where [`Plan::proc`] mounts its procfs.
+pub(crate) const PROC: &str = "/proc";
 
 fn inside(stage: &Path, at: &Path) -> PathBuf {
     stage.join(at.strip_prefix("/").unwrap_or(at))
@@ -121,6 +123,19 @@ pub(crate) fn build(plan: &Plan) -> Result<(), Error> {
         }
         std::os::unix::fs::symlink(to, &target).step("link")?;
     }
+    if plan.proc {
+        // the caller's own pid namespace's procfs, owned by the new user namespace (AOSP init SetUpMountNamespace remounts /proc the same way, service_utils.cpp:81)
+        let target = inside(stage, Path::new(PROC));
+        fs::create_dir_all(&target).step("proc dir")?;
+        rustix::mount::mount(
+            "proc",
+            &target,
+            "proc",
+            MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+            c"",
+        )
+        .step("proc")?;
+    }
     let old = stage.join(OLD_ROOT);
     fs::create_dir(&old).step("old root dir")?;
     rustix::process::pivot_root(stage, &old).step("pivot_root")?;
@@ -131,5 +146,8 @@ pub(crate) fn build(plan: &Plan) -> Result<(), Error> {
     // the root tmpfs itself read-only: only binds and tmpfs dirs are writable
     let flags = kept_flags(Path::new("/")).step("statvfs /")?;
     rustix::mount::mount_remount("/", MountFlags::RDONLY | flags, "").step("remount / ro")?;
+    if let Some(cwd) = &plan.cwd {
+        std::env::set_current_dir(cwd).step("chdir cwd")?;
+    }
     Ok(())
 }

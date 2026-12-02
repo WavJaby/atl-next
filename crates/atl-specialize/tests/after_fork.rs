@@ -74,8 +74,17 @@ fn plan(uid: u32, pkg: &str, net: bool, extra: Vec<Mount>) -> Plan {
         files: vec![(CONTEXT.into(), "u:r:a:s0".to_owned())],
         net,
         nice: true,
-        seccomp: atl_broker::seccomp_filter(atl_broker::Profile::App, net)
-            .expect("app seccomp program"),
+        seccomp: Some(
+            atl_broker::seccomp_filter(atl_broker::Profile::App, net).expect("app seccomp program"),
+        ),
+        id_map: atl_specialize::IdMap::Single,
+        isolate: false,
+        new_session: false,
+        nested_userns: false,
+        keep_caps: 0,
+        proc: false,
+        landlock: true,
+        cwd: None,
     }
 }
 

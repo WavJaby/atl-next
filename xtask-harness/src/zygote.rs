@@ -174,8 +174,18 @@ fn plan(uid: u32, work: &Path, build: &[PathBuf]) -> Result<Plan> {
         files: vec![],
         net: false,
         nice: true,
-        seccomp: atl_broker::seccomp_filter(atl_broker::Profile::App, false)
-            .context("app seccomp program")?,
+        seccomp: Some(
+            atl_broker::seccomp_filter(atl_broker::Profile::App, false)
+                .context("app seccomp program")?,
+        ),
+        id_map: atl_specialize::IdMap::Single,
+        isolate: false,
+        new_session: false,
+        nested_userns: false,
+        keep_caps: 0,
+        proc: false,
+        landlock: true,
+        cwd: None,
     })
 }
 

@@ -29,7 +29,7 @@ uses = ["bionic", "android-paths", "layout"]
 [broker]
 # atl-sandbox-stub: the in-child stage bwrap runs before the program (Landlock, then exec); atl-sandbox-probe: what an app process reaches (`xtask test sandbox`);
 # atl-sandbox-join: runs a web process's bwrap inside its app's pid and mount namespaces; atl-flatpak-spawn: the `flatpak-spawn` shim every app sandbox shows, webspawn's client;
-# atl-specialize: the in-process sandbox builder a zygote child runs after fork, and the plan channel's message form (exported: android-runtime's zygote natives run it)
+# atl-specialize: the sandbox builder: in-process for a zygote child after fork, and the `atl-sandbox` exec-time launcher (outer, pid-1 init, program) for every other process; also the plan channel's message form (exported: android-runtime's zygote natives run it)
 crates = ["atl-broker", "atl-sandbox-stub", "atl-sandbox-probe", "atl-sandbox-join", "atl-flatpak-spawn", "atl-specialize"]
 exports = ["atl-broker", "atl-specialize"]
 uses = ["binder", "android-paths", "bwrap", "diag"]
