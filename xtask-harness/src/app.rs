@@ -322,7 +322,9 @@ const SERVICE_LINES: [(&str, &str, Option<&str>); 22] = [
     (
         "notification",
         "AtlTest: notification: ",
-        Some("importance=2 name=ATL test visibility=-1000 count=1 absent=null raised=2 notify=ok"),
+        Some(
+            "importance=2 name=ATL test visibility=-1000 count=1 absent=null raised=2 notify=ok enabled={enabled} packageImportance={importance}",
+        ),
     ),
     (
         "power",
@@ -374,8 +376,12 @@ const FIXTURE_APP_ID: &str = "atl.com.example.atltest";
 /// Not ongoing: no `resident`, expire_timeout -1 (the server's default).
 /// The FGS notice is ongoing: AOSP fixNotification keeps FLAG_FOREGROUND_SERVICE (NotificationManagerService.java :8664-8681), a persistent notice: `resident` true, expire_timeout 0.
 /// app_name: the package (no label reaches atld yet).
-fn notify_calls() -> Vec<crate::session_bus::Call> {
+/// Without the grant (`--grant-notifications false`) none: NMS refuses each post before its record (:9144-9155), so the FGS notice is not shown either and the cancel finds nothing.
+fn notify_calls(grant: bool) -> Vec<crate::session_bus::Call> {
     use crate::session_bus::Call;
+    if !grant {
+        return Vec::new();
+    }
     let hints: std::collections::BTreeMap<String, String> = [
         ("desktop-entry", FIXTURE_APP_ID),
         ("suppress-sound", "true"),
@@ -425,17 +431,33 @@ fn is_fgs_notice(c: &crate::session_bus::Call) -> bool {
     )
 }
 /// The services' counts of those posts (local runs): shown, updated in place, withdrawn by the app's cancel, and id 9 found no service (the app saw success).
-const NOTIFY_COUNTS: [&str; 4] = [
-    "INotificationManager.notification.shown",
-    "INotificationManager.notification.updated",
-    "INotificationManager.notification.withdrawn reason=app",
-    "INotificationManager.notification.not_shown reason=no-service",
-];
+/// Without the grant: each post refused for it instead.
+fn notify_counts(grant: bool) -> &'static [&'static str] {
+    if grant {
+        &[
+            "INotificationManager.notification.shown",
+            "INotificationManager.notification.updated",
+            "INotificationManager.notification.withdrawn reason=app",
+            "INotificationManager.notification.not_shown reason=no-service",
+        ]
+    } else {
+        &["INotificationManager.notification.not_shown reason=no-permission"]
+    }
+}
 /// atld's tier lines of a local run: the fake service at start, none once it left; and the one log line for the package's unshown post.
-const NOTIFY_ATLD_LINES: [&str; 3] = [
-    "notification: tier fdo",
-    "notification: tier none",
-    "notification: not shown: no notification service (com.example.atltest)",
+/// Without the grant only the first: no post reaches atld, so it never finds the service gone.
+fn notify_atld_lines(grant: bool) -> &'static [&'static str] {
+    let all: &'static [&'static str] = &[
+        "notification: tier fdo",
+        "notification: tier none",
+        "notification: not shown: no notification service (com.example.atltest)",
+    ];
+    if grant { all } else { &all[..1] }
+}
+/// [`SERVICE_CALLS`] keys only a granted run makes: a refused post has no record, so neither its count nor a cancel that finds it.
+const GRANTED_ONLY_CALLS: [&str; 2] = [
+    "INotificationManager.notification.posted",
+    "INotificationManager.cancelNotificationWithTag (cancelled)",
 ];
 /// Calls a [`SERVICE_LINES`] row makes that the app cannot see refused (a method a service lacks reads back as no error and zeros), so the services' own `answered` count must show each:
 /// (service, counter key). notification: Main.channels' NotificationManager.cancel of a never-posted id, then notify of id 8 (recorded) and its cancel, which finds the record.
@@ -1067,9 +1089,13 @@ const LOG_LINES: [Line; 41] = [
 
 /// A [`SERVICE_LINES`] expectation: the fixed value, or this host's (None): [`connectivity_want`], [`battery_want`].
 /// appops' `{post}` = POST_NOTIFICATION's mode, which the run's switch decides (granted -> MODE_ALLOWED 0, denied -> MODE_IGNORED 1).
+/// notification's `{enabled}` / `{importance}`: areNotificationsEnabled and getPackageImportance from the same grant (NMS :4313-4331, :4420-4428: true / IMPORTANCE_DEFAULT 3, else false / NONE 0).
 fn service_want(service: &str, fixed: Option<&str>, grant: bool) -> String {
     match (fixed, service) {
         (Some(f), "appops") => f.replace("{post}", if grant { "0" } else { "1" }),
+        (Some(f), "notification") => f
+            .replace("{enabled}", if grant { "true" } else { "false" })
+            .replace("{importance}", if grant { "3" } else { "0" }),
         (Some(f), _) => f.to_owned(),
         (None, "batterystats") => battery_want(),
         (None, "connectivity") => connectivity_want(),
@@ -3517,14 +3543,16 @@ impl ForegroundCase {
     }
 
     /// One result per row: the pass line, or the reason it failed. `services` is atld's services log: the counters are written at its orderly exit, after the judged run.
-    /// `desktop`: the fake desktop service's calls. The FGS notice is gated there first, then the lifecycle.
+    /// `desktop`: the fake desktop service's calls. The FGS notice is gated there first, then the lifecycle. `grant`: the run's POST_NOTIFICATIONS switch; without it
+    /// the service still runs in the foreground but its notice is refused (NMS :9144-9155), so the desktop must not have it.
     fn verdicts(
         &self,
         services: &str,
         desktop: &[crate::session_bus::Call],
+        grant: bool,
     ) -> [Result<String, String>; 2] {
         [
-            self.fgs_verdict(services, desktop),
+            self.fgs_verdict(services, desktop, grant),
             self.timeout_verdict(services),
         ]
     }
@@ -3533,10 +3561,17 @@ impl ForegroundCase {
         &self,
         services: &str,
         desktop: &[crate::session_bus::Call],
+        grant: bool,
     ) -> Result<String, String> {
-        if !desktop.iter().any(is_fgs_notice) {
+        let shown = desktop.iter().any(is_fgs_notice);
+        if grant && !shown {
             return Err(format!(
                 "fgs: no desktop notice {FGS_NOTICE_TITLE:?} / {FGS_NOTICE_BODY:?}: the FGS post did not reach the fake desktop service"
+            ));
+        }
+        if !grant && shown {
+            return Err(format!(
+                "fgs: desktop notice {FGS_NOTICE_TITLE:?} shown without the POST_NOTIFICATIONS grant"
             ));
         }
         if let Some(e) = &self.kill_failed {
@@ -3654,7 +3689,7 @@ mod foreground_case_tests {
 
     #[test]
     fn a_case_as_logged_passes_both_rows() {
-        let verdicts = passing().verdicts(&services(1, 1), &notify_calls());
+        let verdicts = passing().verdicts(&services(1, 1), &notify_calls(true), true);
         assert!(verdicts.iter().all(Result::is_ok), "{verdicts:?}");
     }
 
@@ -3662,13 +3697,31 @@ mod foreground_case_tests {
     #[test]
     fn the_fgs_row_needs_its_notice_on_the_desktop() {
         let without = passing()
-            .fgs_verdict(&services(1, 1), &[crate::session_bus::Call::Close(1)])
+            .fgs_verdict(&services(1, 1), &[crate::session_bus::Call::Close(1)], true)
             .unwrap_err();
         assert!(without.contains("no desktop notice"), "{without}");
         assert!(
             passing()
-                .fgs_verdict(&services(1, 1), &notify_calls())
+                .fgs_verdict(&services(1, 1), &notify_calls(true), true)
                 .is_ok()
+        );
+    }
+
+    /// Without the grant the service still runs in the foreground, but its notice must not reach the desktop (NMS :9144-9155).
+    #[test]
+    fn without_the_grant_the_fgs_notice_is_not_shown() {
+        assert!(notify_calls(false).is_empty());
+        assert!(
+            passing()
+                .fgs_verdict(&services(1, 1), &notify_calls(false), false)
+                .is_ok()
+        );
+        let shown = passing()
+            .fgs_verdict(&services(1, 1), &notify_calls(true), false)
+            .unwrap_err();
+        assert!(
+            shown.contains("without the POST_NOTIFICATIONS grant"),
+            "{shown}"
         );
     }
 
@@ -3721,13 +3774,13 @@ mod foreground_case_tests {
         );
         assert!(
             passing()
-                .fgs_verdict(&services(0, 1), &notify_calls())
+                .fgs_verdict(&services(0, 1), &notify_calls(true), true)
                 .unwrap_err()
                 .contains("foreground state ended")
         );
         assert!(
             passing()
-                .fgs_verdict(&services(1, 0), &notify_calls())
+                .fgs_verdict(&services(1, 0), &notify_calls(true), true)
                 .is_ok()
         );
     }
@@ -3756,7 +3809,7 @@ mod foreground_case_tests {
         assert!(!not_yet.finished(u64::MAX));
         assert!(
             not_yet
-                .fgs_verdict(&services(1, 1), &notify_calls())
+                .fgs_verdict(&services(1, 1), &notify_calls(true), true)
                 .unwrap_err()
                 .contains("death line")
         );
@@ -3908,7 +3961,11 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
             Err(why) => whys.push(why),
         }
         // the FGS rows (ForegroundCase) run in the same watch, from their own processes' logs
-        for verdict in foreground.verdicts(&services_log, desktop.as_deref().unwrap_or_default()) {
+        for verdict in foreground.verdicts(
+            &services_log,
+            desktop.as_deref().unwrap_or_default(),
+            grant_notifications,
+        ) {
             match verdict {
                 Ok(pass) => println!("app: pass {pass}"),
                 Err(why) => whys.push(why),
@@ -3975,7 +4032,10 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
     };
     if passed {
         let served = counters(&services_log);
-        for (service, key) in SERVICE_CALLS {
+        for (service, key) in SERVICE_CALLS
+            .into_iter()
+            .filter(|(_, k)| grant_notifications || !GRANTED_ONLY_CALLS.contains(k))
+        {
             if !served
                 .iter()
                 .any(|c| c.outcome == "answered" && c.api == key && c.count > 0)
@@ -3984,13 +4044,13 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
             }
         }
         if let Some(calls) = desktop {
-            let want = notify_calls();
+            let want = notify_calls(grant_notifications);
             if *calls != want {
                 whys.push(format!(
                     "notification desktop: want {want:?}, got {calls:?}"
                 ));
             }
-            for key in NOTIFY_COUNTS {
+            for &key in notify_counts(grant_notifications) {
                 if !served
                     .iter()
                     .any(|c| c.outcome == "answered" && c.api == key && c.count > 0)
@@ -3999,7 +4059,7 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
                 }
             }
             let atld_log = read(&run.atld_log());
-            for line in NOTIFY_ATLD_LINES {
+            for line in notify_atld_lines(grant_notifications) {
                 if !atld_log.contains(line) {
                     whys.push(format!("notification: atld logged no {line:?}"));
                 }

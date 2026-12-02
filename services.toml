@@ -252,6 +252,8 @@ mirrors = [
     "frameworks/base/services/core/java/com/android/server/notification/NotificationManagerService.java#finishToken",
     "frameworks/base/services/core/java/com/android/server/notification/NotificationManagerService.java#showNextToastLocked",
     "frameworks/base/services/core/java/com/android/server/notification/NotificationManagerService.java#areNotificationsEnabled",
+    "frameworks/base/services/core/java/com/android/server/notification/NotificationManagerService.java#areNotificationsEnabledForPackage",
+    "frameworks/base/services/core/java/com/android/server/notification/NotificationManagerService.java#getPackageImportance",
     "frameworks/base/services/core/java/com/android/server/notification/NotificationManagerService.java#cancelNotificationWithTag",
     "frameworks/base/services/core/java/com/android/server/notification/NotificationManagerService.java#cancelNotificationInternal",
     "frameworks/base/services/core/java/com/android/server/notification/NotificationManagerService.java#resolveNotificationUid",

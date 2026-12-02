@@ -8,8 +8,9 @@
 //! Posting: enqueueNotificationWithTag keeps a record per (pkg, tag, id, user) and cancelNotificationWithTag removes it, both checking the caller as AOSP does. Each post goes to the desktop through
 //! [`DesktopNotifications`] (atld over the control socket, notifications plan N2) in its desktop form (notification_display.rs); a cancel withdraws it. The app observes AOSP's answers whatever
 //! the desktop does: no notification service, or a failed call, is counted (`notification.not_shown reason=...`), never thrown.
-//! Counters (atl_diag answered): `notification.posted`, `.shown`, `.updated`, `.withdrawn reason=app`, `.not_shown reason=<no-service|blocked|error>`, `.dropped_field <name>`.
-//! Not modelled: rate limiting, per-user visibility, suspended packages, POST_NOTIFICATIONS, accessibility timeouts, enqueueTextToast (no system UI: answered false), channel groups,
+//! POST_NOTIFICATIONS (PermissionHelper.hasPermission): without it a post is refused before its record (media exempt), areNotificationsEnabled answers false and getPackageImportance NONE.
+//! Counters (atl_diag answered): `notification.posted`, `.shown`, `.updated`, `.withdrawn reason=app`, `.not_shown reason=<no-service|no-permission|blocked|error>`, `.dropped_field <name>`.
+//! Not modelled: rate limiting, per-user visibility, suspended packages, accessibility timeouts, enqueueTextToast (no system UI: answered false), channel groups,
 //! getAppActiveNotifications (StatusBarNotification has no codec) (counted UNKNOWN).
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -503,9 +504,48 @@ impl INotificationManager for NotificationManager {
         Ok(())
     }
 
-    /// areNotificationsEnabled: AOSP's default for an app nobody blocked (NotificationManagerService areNotificationsEnabledForPackage -> PreferencesHelper, importance unspecified -> true).
-    fn r#areNotificationsEnabled(&self, _pkg: Option<&str>) -> binder::Result<bool> {
-        Ok(true)
+    /// areNotificationsEnabled (:4313): areNotificationsEnabledForPackage for the calling uid.
+    fn r#areNotificationsEnabled(&self, pkg: Option<&str>) -> binder::Result<bool> {
+        self.r#areNotificationsEnabledForPackage(pkg, ThreadState::get_calling_uid() as i32)
+    }
+
+    /// areNotificationsEnabledForPackage (:4321-4331): caller same app (else SecurityException); another user's uid needs INTERACT_ACROSS_USERS; then the uid's POST_NOTIFICATIONS grant
+    /// (areNotificationsEnabledForPackageInt -> PermissionHelper.hasPermission).
+    fn r#areNotificationsEnabledForPackage(
+        &self,
+        pkg: Option<&str>,
+        uid: i32,
+    ) -> binder::Result<bool> {
+        let method = "areNotificationsEnabledForPackage";
+        let caller = self.0.check_same_app(method, pkg.unwrap_or_default())?;
+        let uid = uid as u32;
+        if permission::user_id(caller) != permission::user_id(uid)
+            && !self
+                .0
+                .permissions
+                .holds(caller, &[INTERACT_ACROSS_USERS], false)
+        {
+            return Err(Status::new_exception_str(
+                ExceptionCode::SECURITY,
+                Some(format!("{method}: canNotifyAsPackage for uid {uid}")),
+            ));
+        }
+        Ok(self
+            .0
+            .permissions
+            .granted(uid, permission::POST_NOTIFICATIONS))
+    }
+
+    /// getPackageImportance (:4420-4428): caller same app, then DEFAULT with the grant, NONE without.
+    fn r#getPackageImportance(&self, pkg: Option<&str>) -> binder::Result<i32> {
+        let uid = self
+            .0
+            .check_same_app("getPackageImportance", pkg.unwrap_or_default())?;
+        Ok(package_importance(
+            self.0
+                .permissions
+                .granted(uid, permission::POST_NOTIFICATIONS),
+        ))
     }
 
     /// getZenMode (:6142 -> ZenModeHelper.getZenMode:396): no permission check; Do Not Disturb is never on here, so Settings.Global.ZEN_MODE_OFF (0, Settings.java:17663).
@@ -610,6 +650,54 @@ impl ForegroundNotices for Notices {
     }
 }
 
+/// NotificationManager.IMPORTANCE_DEFAULT (:609).
+const IMPORTANCE_DEFAULT: i32 = 3;
+
+/// getPackageImportance's answer: PermissionHelper.hasPermission -> IMPORTANCE_DEFAULT, else IMPORTANCE_NONE.
+fn package_importance(granted: bool) -> i32 {
+    if granted {
+        IMPORTANCE_DEFAULT
+    } else {
+        notification_display::IMPORTANCE_NONE
+    }
+}
+
+/// Why a post is dropped before its record (no record, no app-visible error): no grant, or a NONE channel. None = record and display. Media is exempt (NMS :9148-9155, :9730-9754).
+fn post_gate(granted: bool, importance: i32, media: bool) -> Option<&'static str> {
+    if media {
+        None
+    } else if !granted {
+        Some("no-permission")
+    } else if importance == notification_display::IMPORTANCE_NONE {
+        Some("blocked")
+    } else {
+        None
+    }
+}
+
+/// Notification.isMediaNotification (Notification.java:8123-8131): MediaStyle or DecoratedMediaCustomViewStyle template and a non-null EXTRA_MEDIA_SESSION.
+fn is_media_notification(n: &Notification) -> bool {
+    use atl_parcelables::codecs::android::os::Bundle::Value;
+    let entries = n
+        .extras
+        .as_ref()
+        .and_then(|e| e.entries().ok())
+        .unwrap_or_default();
+    let get = |key: &str| {
+        entries
+            .iter()
+            .find(|(k, _)| k.as_str() == key)
+            .map(|(_, v)| v)
+    };
+    let media_style = matches!(
+        get("android.template"),
+        Some(Value::String(Some(t)))
+            if t.as_str() == "android.app.Notification$MediaStyle"
+                || t.as_str() == "android.app.Notification$DecoratedMediaCustomViewStyle"
+    );
+    media_style && !matches!(get("android.mediaSession"), None | Some(Value::Null))
+}
+
 /// enqueueNotificationWithTag's record and display, shared by the binder and the foreground notices: the (pkg, tag, id, user) record is replaced or added, then shown
 /// on the desktop unless its channel is blocked or was never created.
 fn enqueue(
@@ -634,6 +722,22 @@ fn enqueue(
         );
         return;
     };
+    // NMS :9144-9155 (checkDisqualifyingFeatures) + :9730 (PostNotificationRunnable): no grant or a blocked channel -> no record, no display
+    let media = is_media_notification(notification);
+    if let Some(reason) = post_gate(
+        inner
+            .permissions
+            .granted(uid, permission::POST_NOTIFICATIONS),
+        channel.importance,
+        media,
+    ) {
+        drop(st);
+        atl_diag::answered(
+            INTERFACE,
+            &format!("notification.not_shown reason={reason}"),
+        );
+        return;
+    }
     let before = st.posted.len();
     st.posted
         .retain(|p| !(p.pkg == pkg && p.tag.as_deref() == tag && p.id == id && p.user == user));
@@ -649,7 +753,7 @@ fn enqueue(
     st.posted.push(posted);
     drop(st);
     atl_diag::answered(INTERFACE, "notification.posted");
-    // checkDisqualifyingFeatures (:9144): a blocked channel's post is recorded by the app's call and never shown
+    // a media post on a NONE channel: recorded (post_gate's exemption), never shown
     if channel.importance == notification_display::IMPORTANCE_NONE {
         atl_diag::answered(INTERFACE, "notification.not_shown reason=blocked");
         return;
@@ -693,5 +797,60 @@ fn cancel_foreground(inner: &Inner, package: &str, id: i32) {
         Err(e) => {
             atl_diag::answered(INTERFACE, &format!("notification.withdraw failed: {e}"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use atl_parcelables::android::os::Bundle;
+
+    fn with_extras(extras: &[(&str, &str)]) -> Notification {
+        let mut n = Notification::default();
+        n.extras = Some(Bundle::from_strings(extras));
+        n
+    }
+
+    /// NMS :9144-9155: an ungranted post gets no record and no desktop call; the app's notify still returns normally.
+    #[test]
+    fn ungranted_post_has_no_record_and_no_desktop_call() {
+        assert_eq!(post_gate(false, 3, false), Some("no-permission"));
+    }
+
+    /// getPackageImportance (NMS :4420-4428): the grant alone decides DEFAULT (3) vs NONE (0).
+    #[test]
+    fn package_importance_follows_the_grant() {
+        assert_eq!(package_importance(true), 3);
+        assert_eq!(package_importance(false), 0);
+    }
+
+    #[test]
+    fn granted_post_on_an_enabled_channel_is_recorded() {
+        assert_eq!(post_gate(true, 3, false), None);
+    }
+
+    /// isRecordBlockedLocked (NMS :9254-9258): a NONE channel refuses the record like an ungranted post.
+    #[test]
+    fn blocked_channel_post_has_no_record() {
+        assert_eq!(
+            post_gate(true, notification_display::IMPORTANCE_NONE, false),
+            Some("blocked")
+        );
+    }
+
+    /// Notification.isMediaNotification (Notification.java:8123-8131): MediaStyle template + EXTRA_MEDIA_SESSION is exempt without a grant.
+    #[test]
+    fn media_post_shown_without_grant() {
+        let media = with_extras(&[
+            ("android.template", "android.app.Notification$MediaStyle"),
+            ("android.mediaSession", "session"),
+        ]);
+        assert!(is_media_notification(&media));
+        assert_eq!(post_gate(false, 3, true), None);
+        let no_session =
+            with_extras(&[("android.template", "android.app.Notification$MediaStyle")]);
+        assert!(!is_media_notification(&no_session));
+        let no_style = with_extras(&[("android.mediaSession", "session")]);
+        assert!(!is_media_notification(&no_style));
     }
 }

@@ -1595,7 +1595,7 @@ public class Main extends Activity {
 
     /**
      * "importance=<int> name=<name> visibility=<int> count=<n> absent=<channel> raised=<int>": a channel created at IMPORTANCE_LOW and read back, the channel count, an unknown id, and the importance
-     * after re-creating it at IMPORTANCE_HIGH (Unity's registerNotificationChannel path), then " notify=ok" when notifications on that channel post and update, else the exception's class;
+     * after re-creating it at IMPORTANCE_HIGH (Unity's registerNotificationChannel path), then " notify=ok" when notifications on that channel post and update, else the exception's class, then " enabled=<bool> packageImportance=<int>";
      * "absent" when getSystemService returns null; else what it threw.
      */
     private String channels() {
@@ -1635,7 +1635,9 @@ public class Main extends Activity {
             } catch (Throwable t) {
                 posted = t.getClass().getSimpleName();
             }
-            return read + " count=" + count + " absent=" + absent + " raised=" + (again == null ? "none" : again.getImportance()) + " notify=" + posted;
+            // the package-level answers, both from POST_NOTIFICATIONS (NMS areNotificationsEnabled / getPackageImportance)
+            return read + " count=" + count + " absent=" + absent + " raised=" + (again == null ? "none" : again.getImportance()) + " notify=" + posted
+                    + " enabled=" + nm.areNotificationsEnabled() + " packageImportance=" + nm.getImportance();
         } catch (Throwable t) {
             return "threw " + t;
         }
