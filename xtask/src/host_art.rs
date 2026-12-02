@@ -555,10 +555,83 @@ const TZDATA_FILES: [(&str, &str); 18] = [
 
 /// libnativeloader's public list: the pinned AOSP file (relative to the AOSP tree) and its link under the staged ART root, where libnativeloader reads it (`root_dir() + "/etc/public.libraries.txt"`, ANDROID_ROOT = the stage).
 /// Inert until LN7: the Linux branch of native_loader.cpp never reads it (LN6-3).
+/// Staged as a regular file ([`staged_public_list`]): libnativeloader reads it O_NOFOLLOW (public_libraries.cpp ReadConfig -> ReadFileToString), so a link aborts the zygote with ELOOP.
 pub const PUBLIC_LIBRARIES: (&str, &str) = (
     "system/core/rootdir/etc/public.libraries.android.txt",
     "etc/public.libraries.txt",
 );
+
+/// Public sonames the host has only under the distro's runtime soname: glibc's `libc.so`/`libm.so` are linker scripts, `libdl.so`/`libstdc++.so` exist only with dev packages.
+/// The Android-branch zygote preloads each by name through atl-bionic (= glibc dlopen), so the stage lib dir links the public name to the file the host's ld.so resolves the runtime soname to.
+pub const PUBLIC_HOST_LINKS: [(&str, &str); 4] = [
+    ("libc.so", "libc.so.6"),
+    ("libm.so", "libm.so.6"),
+    ("libdl.so", "libdl.so.2"),
+    ("libstdc++.so", "libstdc++.so.6"),
+];
+
+/// Public sonames no host provider exists for: dropped from the staged list, else the Android-branch zygote's preload aborts on the first (manager D1 (a), 2026-12-02). An app sees `not found` either way.
+/// A provider slice deletes its row.
+pub const PUBLIC_HOST_UNPROVIDED: [&str; 5] = [
+    "libamidi.so",
+    "libcamera2ndk.so",
+    "libOpenMAXAL.so",
+    "libRS.so",
+    "libwebviewchromium_plat_support.so",
+];
+
+/// The staged public list: the pinned file's lines minus the rows of [`PUBLIC_HOST_UNPROVIDED`], comments and options kept.
+pub fn staged_public_list(pinned: &str) -> String {
+    pinned
+        .lines()
+        .filter(|l| {
+            l.split_whitespace()
+                .next()
+                .is_none_or(|s| !PUBLIC_HOST_UNPROVIDED.contains(&s))
+        })
+        .map(|l| format!("{l}\n"))
+        .collect()
+}
+
+/// The dirs `ld.so --help` names as its system search path (`  <dir> (system search path)`), in search order.
+fn system_search_dirs(help: &str) -> Vec<PathBuf> {
+    help.lines()
+        .filter_map(|l| l.trim().strip_suffix(" (system search path)"))
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// [`PUBLIC_HOST_LINKS`] resolved on this machine: (public name, the first system search dir's file of the runtime soname). Empty when this machine's loader serves another ELF machine than
+/// `art_lib` (a stage for another host): that host's paths are not known here.
+fn host_public_links(art_lib: &Path) -> Result<Vec<(&'static str, PathBuf)>> {
+    let exe = std::env::current_exe()?;
+    let ld = crate::launcher_closure::interpreter(&exe)?;
+    let machine = |p: &Path| -> Result<object::Architecture> {
+        use object::Object;
+        let data = std::fs::read(p).with_context(|| format!("reading {}", p.display()))?;
+        Ok(object::File::parse(&*data)
+            .with_context(|| format!("{}: not an ELF", p.display()))?
+            .architecture())
+    };
+    if machine(&ld)? != machine(art_lib)? {
+        return Ok(Vec::new());
+    }
+    let help = output(Command::new(&ld).arg("--help"), "ld.so --help")?;
+    let dirs = system_search_dirs(&help);
+    PUBLIC_HOST_LINKS
+        .iter()
+        .map(|&(public, runtime)| {
+            let found = dirs.iter().map(|d| d.join(runtime)).find(|f| f.is_file());
+            let found = found.with_context(|| {
+                format!(
+                    "no {runtime} in {}'s system search path {dirs:?}",
+                    ld.display()
+                )
+            })?;
+            Ok((public, found))
+        })
+        .collect()
+}
 
 /// Stages the converter's ART in `out` as an ART root at `art`, laid out as Android installs it and rebuilt every run (links only); returns its library dir.
 /// - lib<64|"">: every shared library the converter linked (<out>/device/*/*.so), one dir as Android's APEX lib dirs. The build tree has none: the launcher dlopens libnativehelper, libnativehelper libart.so and libcore System.loadLibrary's libjavacore by name, found on Android through the linker's default search path, here through LD_LIBRARY_PATH.
@@ -604,10 +677,16 @@ fn stage_art(out: &Path, art: &Path, tree: &Path, pointer_bits: u32) -> Result<P
         "no {public} in {}: fetch system/core",
         tree.display()
     );
-    link(&public_src, &art.join(public_at))?;
+    std::fs::write(
+        art.join(public_at),
+        staged_public_list(&std::fs::read_to_string(&public_src)?),
+    )?;
     for f in runtime_libs(out)? {
         let name = f.file_name().context("a file name")?;
         link(&f, &lib.join(name))?;
+    }
+    for (public, host) in host_public_links(&device.join("libart/libart.so"))? {
+        link(&host, &lib.join(public))?;
     }
     let mut data = 0;
     for f in std::fs::read_dir(tree.join(ICU_DATA))? {
@@ -797,5 +876,43 @@ mod tests {
         let (src, at) = PUBLIC_LIBRARIES;
         assert_eq!(src, "system/core/rootdir/etc/public.libraries.android.txt");
         assert_eq!(at, "etc/public.libraries.txt");
+    }
+
+    /// LN7-1 / D1 (a): only the host-unprovided rows leave; options and comments stay.
+    #[test]
+    fn staged_public_list_drops_host_unprovided_rows() {
+        let pinned =
+            "# c\nlibandroid.so\nlibamidi.so\nlibneuralnetworks.so nopreload\nlibRS.so\nlibz.so\n";
+        assert_eq!(
+            staged_public_list(pinned),
+            "# c\nlibandroid.so\nlibneuralnetworks.so nopreload\nlibz.so\n"
+        );
+    }
+
+    /// LN7-1: the system search dirs as glibc 2.41's `ld.so --help` prints them; the cache line is no dir.
+    #[test]
+    fn system_search_dirs_read_ld_so_help() {
+        let help = "Shared library search path:\n  (libraries located via /etc/ld.so.cache)\n  /lib/x86_64-linux-gnu (system search path)\n  /usr/lib (system search path)\n\nSubdirectories of glibc-hwcaps directories, in priority order:\n  x86-64-v3 (supported, searched)\n";
+        assert_eq!(
+            system_search_dirs(help),
+            [
+                PathBuf::from("/lib/x86_64-linux-gnu"),
+                PathBuf::from("/usr/lib")
+            ]
+        );
+    }
+
+    /// LN7-1 item 1: the link table, literally (U1's four glibc-name misses).
+    #[test]
+    fn public_host_links_are_the_glibc_runtime_sonames() {
+        assert_eq!(
+            PUBLIC_HOST_LINKS,
+            [
+                ("libc.so", "libc.so.6"),
+                ("libm.so", "libm.so.6"),
+                ("libdl.so", "libdl.so.2"),
+                ("libstdc++.so", "libstdc++.so.6"),
+            ]
+        );
     }
 }

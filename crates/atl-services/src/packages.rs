@@ -977,9 +977,15 @@ impl InstallFields<'_> {
             self.code_dir,
             atl_services_types::native_libs::LIB_DIR_NAME
         );
-        a.native_library_dir = Some(format!("{root}/{}", self.isa));
-        a.native_library_root_dir = Some(root);
-        a.native_library_root_requires_isa = true;
+        if crate::webview_update::host_isa_provider(a, self.flags) {
+            a.native_library_dir = Some(atl_android_paths::SYSTEM_LIB.to_owned());
+            a.native_library_root_dir = Some(atl_android_paths::SYSTEM_LIB.to_owned());
+            a.native_library_root_requires_isa = false;
+        } else {
+            a.native_library_dir = Some(format!("{root}/{}", self.isa));
+            a.native_library_root_dir = Some(root);
+            a.native_library_root_requires_isa = true;
+        }
         a.data_dir = Some(self.data_dir.to_owned());
         a.credential_protected_data_dir = Some(self.data_dir.to_owned());
         a.device_protected_data_dir = Some(self.device_protected_data_dir.to_owned());
@@ -1917,6 +1923,46 @@ mod tests {
             assert_eq!(a.native_library_root_dir.as_deref(), Some("/code/a/lib"));
             assert_eq!(a.device_protected_data_dir.as_deref(), Some("/de/a"));
         }
+    }
+
+    /// LN7-1: the system WebView provider's native dir is the platform lib dir (literal), on the app and a component's copy; the same package outside a system partition keeps `<code>/lib/<isa>`.
+    #[test]
+    fn the_system_webview_provider_has_the_platform_lib_dir() {
+        let fields = |flags| InstallFields {
+            uid: 10_002,
+            code_dir: "/product/app/webview",
+            isa: "x86_64",
+            data_dir: "/ce/w",
+            device_protected_data_dir: "/de/w",
+            uniform_names: false,
+            flags,
+            private_flags: 0,
+        };
+        let mut r = record("com.android.webview");
+        r.info.activities = Some(vec![Some(activity("com.android.webview", "w.Main"))]);
+        fields(FLAG_SYSTEM).apply(&mut r.info);
+        let want = if cfg!(target_pointer_width = "64") {
+            "/system/lib64"
+        } else {
+            "/system/lib"
+        };
+        for a in [
+            r.app(),
+            &r.activity("w.Main")
+                .expect("activity")
+                .component
+                .application_info,
+        ] {
+            assert_eq!(a.native_library_dir.as_deref(), Some(want));
+            assert_eq!(a.native_library_root_dir.as_deref(), Some(want));
+            assert!(!a.native_library_root_requires_isa);
+        }
+        let mut user = record("com.android.webview");
+        fields(0).apply(&mut user.info);
+        assert_eq!(
+            user.app().native_library_dir.as_deref(),
+            Some("/product/app/webview/lib/x86_64")
+        );
     }
 
     /// A system scan's fields: the parse's APK path kept (no uniform rename), the location's flags added to the parse's own on the app and a component's copy.

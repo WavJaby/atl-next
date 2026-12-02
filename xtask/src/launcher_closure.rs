@@ -232,7 +232,7 @@ fn parse_list(text: &str) -> Vec<Resolved> {
 }
 
 /// The ELF interpreter (PT_INTERP) of `exe`: the loader that will resolve its closure at run time.
-fn interpreter(exe: &Path) -> Result<PathBuf> {
+pub(crate) fn interpreter(exe: &Path) -> Result<PathBuf> {
     use object::Endianness;
     use object::read::elf::{ElfFile64, FileHeader, ProgramHeader};
     let data = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;

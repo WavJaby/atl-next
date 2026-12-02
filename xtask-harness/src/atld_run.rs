@@ -2680,6 +2680,52 @@ mod tests {
         ),
     ];
 
+    /// LN7-1 (D1 (a)): every preloadable name of the staged list loads on the host, as the Android-branch zygote preloads each and aborts on the first miss (public_libraries.cpp
+    /// `preloadable_public_libraries`, library_namespaces.cpp `Initialize`). The misses are LN7-0's measured U1 rows (`dlopen` through atl-bionic in the zygote's env): each must be linked by
+    /// host_art `PUBLIC_HOST_LINKS` or dropped by `PUBLIC_HOST_UNPROVIDED`, and a dropped row is a guest-unprovided row too (D1: no provider anywhere).
+    #[test]
+    fn public_list_host_preload() {
+        use crate::host_art::{PUBLIC_HOST_LINKS, PUBLIC_HOST_UNPROVIDED, staged_public_list};
+        const U1_MISSES: [&str; 9] = [
+            "libamidi.so",
+            "libc.so",
+            "libcamera2ndk.so",
+            "libdl.so",
+            "libm.so",
+            "libOpenMAXAL.so",
+            "libRS.so",
+            "libstdc++.so",
+            "libwebviewchromium_plat_support.so",
+        ];
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("repo root");
+        let pinned = tree::shared_tree(&Layout::of(root).expect("layout"))
+            .join(crate::host_art::PUBLIC_LIBRARIES.0);
+        let staged = staged_public_list(&std::fs::read_to_string(&pinned).expect("pinned list"));
+        let mut bad = Vec::new();
+        for l in staged.lines().map(str::trim) {
+            let mut words = l.split_whitespace();
+            let Some(soname) = words.next().filter(|_| !l.starts_with('#')) else {
+                continue;
+            };
+            let opts: Vec<&str> = words.collect();
+            let preload = !opts.contains(&"nopreload") && !opts.contains(&"32");
+            let linked = PUBLIC_HOST_LINKS.iter().any(|(p, _)| *p == soname);
+            if preload && U1_MISSES.contains(&soname) && !linked {
+                bad.push(format!("{soname}: preloaded, no host provider"));
+            }
+        }
+        for s in PUBLIC_HOST_UNPROVIDED {
+            if !PUBLIC_UNPROVIDED.iter().any(|(n, _)| *n == s) {
+                bad.push(format!(
+                    "{s}: dropped from the host list but a guest provides it"
+                ));
+            }
+        }
+        assert!(bad.is_empty(), "host preload misses:\n{}", bad.join("\n"));
+    }
+
     /// LN6-3: the pinned public list, read literally, partitions into the installed names of [`NB_GUEST_LIBS`] and [`PUBLIC_UNPROVIDED`]: each soname on exactly one side.
     #[test]
     fn public_list_is_partitioned() {

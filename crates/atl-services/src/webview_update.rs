@@ -10,7 +10,7 @@ use anyhow::Result;
 use atl_aidl::aidl::android::webkit::IWebViewUpdateService::{
     BnWebViewUpdateService, IWebViewUpdateService,
 };
-use atl_parcelables::android::content::pm::PackageInfo;
+use atl_parcelables::android::content::pm::{ApplicationInfo, PackageInfo};
 use atl_parcelables::android::webkit::{WebViewProviderInfo, WebViewProviderResponse};
 use atl_parcelables::codecs::android::os::Bundle::Value;
 use binder::{BinderFeatures, Interface, SpIBinder};
@@ -30,6 +30,13 @@ const PACKAGE_FLAGS: i64 = GET_META_DATA | GET_SIGNATURES | STOCK_PM_FLAGS;
 const WEBVIEW_LIBRARY: &str = "com.android.webview.WebViewLibrary";
 /// WebViewFactoryProvider.MINIMUM_SUPPORTED_TARGET_SDK = TIRAMISU (WebViewFactoryProvider.java:43): isCompatibleImplementationPackage without use_b_entry_point (no release value: aconfig default false).
 const MINIMUM_SUPPORTED_TARGET_SDK: i32 = 33;
+
+/// The system candidate (`flags` = the scan's ApplicationInfo.flags): ATL's provider is host code (its natives, libatl_webview.so, are on the host library path, never in the APK).
+/// Its nativeLibraryDir is the platform's lib dir, not `<code>/lib/<isa>`: under an identity bridge (guest ISA = host ISA) that dir names the bridge's own ABI, so libnativeloader's
+/// `NativeBridgeIsPathSupported` would hand the provider's namespace to the guest linker, which refuses a host library. The platform dir keeps it a host namespace, as a host-ISA provider is under any other engine.
+pub fn host_isa_provider(app: &ApplicationInfo, flags: i32) -> bool {
+    flags & FLAG_SYSTEM != 0 && app.item.package_name.as_deref() == Some(CANDIDATE)
+}
 
 struct WebViewUpdateService {
     /// mCurrentWebViewPackage: the valid candidate, as SystemImpl reads it (PACKAGE_FLAGS)

@@ -551,13 +551,14 @@ fn callbacks(root: &Path, args: &Args) -> Result<ExitCode> {
         "missing {} (xtask fetch)",
         pinned.display()
     );
-    // LN6-3: the staged link when an ART stage holds one (the file libnativeloader reads under ANDROID_ROOT), else the pinned file: same bytes
-    let (public, which) = match staged_public_list(&out)? {
-        Some(staged) => (staged, "staged"),
-        None => (pinned, "pinned"),
-    };
+    // the bytes stage_art writes where libnativeloader reads them (ANDROID_ROOT/etc/public.libraries.txt): host_art `staged_public_list` over the pinned file
+    let public = dir.join("public.libraries.txt");
+    std::fs::write(
+        &public,
+        crate::host_art::staged_public_list(&std::fs::read_to_string(&pinned)?),
+    )?;
     println!(
-        "nb-callbacks: ATL_NB_CB_PUBLIC {} ({which})",
+        "nb-callbacks: ATL_NB_CB_PUBLIC {} (staged)",
         public.display()
     );
     // the graph stages (LN6-2): every built guest's linker config at its path, the own one the bionic reads; `abi_swap` stages another ABI's config at the own path
@@ -750,23 +751,6 @@ fn other_graphs(
         }
     }
     Ok(found)
-}
-
-/// The staged public list of the first ART stage under `out` (`<key>-art`: atld_run `Runtime::new`, host_art `stage_art`); `None` when no stage holds one (LN6-3).
-fn staged_public_list(out: &Path) -> Result<Option<PathBuf>> {
-    let mut found = Vec::new();
-    for e in std::fs::read_dir(out).with_context(|| format!("reading {}", out.display()))? {
-        let stage = e?.path();
-        let art = stage
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.ends_with("-art"));
-        let public = stage.join(crate::host_art::PUBLIC_LIBRARIES.1);
-        if art && public.is_file() {
-            found.push(public);
-        }
-    }
-    Ok(found.into_iter().min())
 }
 
 /// The callbacks fixtures (LN5): the app's `lib/<isa>/` holds own, sibling and needs (DT_NEEDED own and `libcutils.so`); the platform's `libcutils.so` is a link-only stub in `stub` (never shipped); the vendor fixture (LN6-2, role SIBLING) in `vendor`. Each DT_NEEDED is checked before any run.

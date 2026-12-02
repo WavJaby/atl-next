@@ -702,6 +702,8 @@ fn link_into_framework(r: &Root, host: &Path) -> Result<String> {
 
 /// The system CA store below /system (cacerts.rs); the staged ART root's `etc/security/cacerts` links to it.
 const CACERTS: &str = "etc/security/cacerts";
+/// The LLNDK list below /system on a device without VNDK (public_libraries.cpp `kLlndkLibrariesNoVndkFile`).
+const LLNDK_LIBRARIES: &str = "etc/llndk.libraries.txt";
 
 /// The system font list from the desktop's (atl-fonts): `/system/etc/font_fallback.xml` (SystemFonts.FONTS_XML) and the legacy `/system/etc/fonts.xml`, each face named `<k>/<file>` below /system/fonts.
 /// Returns the host dirs of the faces: dir k is bound read-only at /system/fonts/<k> into every app (empty mount points made here, since /system is read-only inside).
@@ -834,6 +836,10 @@ fn system_layout(a: &Args, r: &Root) -> Result<Vec<String>> {
         std::fs::create_dir_all(host)?;
     }
     std::fs::copy(&a.build_prop, r.system().join("build.prop"))?;
+    // AOSP generates it from the LLNDK modules; libnativeloader reads it for every product/vendor-domain classloader namespace (public_libraries.cpp kLlndkLibrariesNoVndkFile) and aborts
+    // without it. Empty: no LLNDK row is a guest provider yet, and host namespaces do not enforce.
+    std::fs::create_dir_all(r.system().join("etc"))?;
+    std::fs::write(r.system().join(LLNDK_LIBRARIES), "")?;
     std::os::unix::fs::symlink(
         std::path::absolute(&a.framework_res)?,
         framework.join(FRAMEWORK_RES),
@@ -848,7 +854,8 @@ fn system_layout(a: &Args, r: &Root) -> Result<Vec<String>> {
         let at = r.root.join(at);
         ensure!(!at.exists(), "two files at {}", at.display());
         std::fs::create_dir_all(at.parent().context("a path below a partition")?)?;
-        std::os::unix::fs::symlink(std::path::absolute(host)?, &at)?;
+        // a regular file, as on a device: libnativeloader reads its lists (public.libraries-*.txt) O_NOFOLLOW and aborts on a link (ELOOP)
+        stage_file(host, &at)?;
     }
     Ok(boot)
 }

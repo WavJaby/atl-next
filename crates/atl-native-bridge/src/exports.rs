@@ -524,6 +524,17 @@ mod tests {
         assert!(!names_own_dir("app/lib/arm", "arm64", "arm64-v8a"));
         assert!(!names_own_dir("app/lib/arm64", "arm", "armeabi-v7a"));
         assert!(!names_own_dir("", "x86_64", "x86_64"));
+        // LN7-1: the system WebView provider's classloader path under identity (LN7-0 U3, product-clns-2): its old `<code>/lib/<isa>` dir is claimed, its platform lib dir is not
+        assert!(names_own_dir(
+            "/product/app/webview/lib/x86_64",
+            "x86_64",
+            "x86_64"
+        ));
+        assert!(
+            !"/system/lib64:/product/lib64:/system/product/lib64"
+                .split(':')
+                .any(|e| names_own_dir(e, "x86_64", "x86_64"))
+        );
         assert_eq!(abi_of("arm64"), Some("arm64-v8a"));
         assert_eq!(abi_of("riscv64"), None);
     }
