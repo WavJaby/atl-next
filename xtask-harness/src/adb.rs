@@ -217,7 +217,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let uid_map = std::fs::read_to_string("/proc/self/uid_map")?;
     ensure!(
         maps_host_root(&uid_map),
-        "this process runs in a user namespace that does not map host uid 0 (uid_map {:?}): setuid {} cannot write adbd's maps here. `cargo xtask` runs `test` inside its tree namespace (xtask tree.rs `enter`, an unprivileged bwrap user namespace)",
+        "this process runs in a user namespace that does not map host uid 0 (uid_map {:?}): setuid {} cannot write adbd's maps here. `cargo xtask` runs `test` inside its tree namespace (xtask tree.rs `enter`, an unprivileged util-linux `unshare` user namespace)",
         uid_map.trim(),
         MAP_HELPERS[0]
     );
@@ -390,7 +390,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
 mod tests {
     use super::*;
 
-    /// The init namespace's map (user_namespaces(7): identity over the whole range) maps root; bwrap's unprivileged namespace (measured in xtask's tree namespace 2026-11-18: `1000 1000 1`) does not, nor
+    /// The init namespace's map (user_namespaces(7): identity over the whole range) maps root; an unprivileged namespace (xtask's tree namespace: `1000 1000 1`) does not, nor
     /// does a map whose root row has count 0.
     #[test]
     fn host_root_mapping_reads_uid_map() {

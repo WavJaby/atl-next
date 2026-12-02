@@ -2,7 +2,7 @@
 //! `xtask test qemu-gl`: GLES2 proxy calls from an arm64 guest under QEMU (QEMU bridge plan Q7-4). fp arguments (glClearColor, glUniform4f, glDepthRangef, glTexParameterf, glVertexAttrib4f), 9-argument calls with the ninth on the guest stack (glTexImage2D, glTexSubImage2D), an 8-argument exact fit (glCompressedTexImage2D) and the fp result (glGetPathLengthNV) reach a host recorder bit for bit, each bound by its row in the QEMU binding table. Then each break must turn its run red.
 //!
 //! Library: the engine `.so` (`qemu_spike::engine_so_file`). Fixture: `xtask-harness/testdata/qemu-gl/fixture.c`, static (NDK clang, the NDK's GLES2 headers for the PFN types). No guest linker or NB images: the gate calls the fixture's entries directly, as `qemu-abi` does.
-//! GS2.2 G1 (eglGetProcAddress, checks e, f, g, h, p and the trap run o): the fixture asks the binding of eglGetProcAddress for a name and calls the answer. Rows the gate registers answer the row's guest address; a name with no row goes to the host libEGL at SYSTEM_LIB, which is the recorder of `egl_bridge.rs` (`stage_recorder`) under the same bwrap root (`system_wrap`). The fallback names (p) and the named trap (o, its own run) need that host.
+//! GS2.2 G1 (eglGetProcAddress, checks e, f, g, h, p and the trap run o): the fixture asks the binding of eglGetProcAddress for a name and calls the answer. Rows the gate registers answer the row's guest address; a name with no row goes to the host libEGL at SYSTEM_LIB, which is the recorder of `egl_bridge.rs` (`stage_recorder`) under the same stage root (`system_wrap`). The fallback names (p) and the named trap (o, its own run) need that host.
 //! Harness: `tests/qemu_gl.rs` (harness-less; checks s, b, c, u, d, t, a, i, j, k, n, e, f, g, h, p; the trap run o) run through `qemu_linker::harness_in`. Breaks (feature `break-<name>`, dispatch.rs `call_host`, engine/proc.rs): `v_drop` (fp lanes zeroed: checks c, u, d, t, a), `drop_stack` (stack words one early: checks i, j), `ret_int` (the fp result read from x0: check n), `egl_raw` (eglGetProcAddress answers the host address of a row, not its guest address: checks e, f, g), `egl_nodedup` (a host answer is bound once per call: check p).
 //! Output: `<out>/qemu/<target>-linux-user-pic/qemu-gl/`, one log per run.
 
@@ -59,7 +59,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         &dir.join("fixture"),
     )?;
     let env: [(&str, &Path); 2] = [("ATL_ENGINE_SO", &so), ("ATL_QEMU_GL_FIXTURE", &fixture)];
-    // the host libEGL / libGLESv2 of the fallback checks (p, o): the recorder at SYSTEM_LIB, in the bwrap root of every run
+    // the host libEGL / libGLESv2 of the fallback checks (p, o): the recorder at SYSTEM_LIB, in the stage root of every run
     let stage = egl_bridge::stage_recorder(root, &dir)?;
     let wrap = qemu_linker::system_wrap(&stage)?;
     let mut runs: Vec<Option<&str>> = vec![None];

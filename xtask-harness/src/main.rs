@@ -289,7 +289,7 @@ enum Test {
     Gles2Fixture(gles2_fixture::Args),
     /// The task-copy namespace (task copies bound over src/aosp): javac accepts a bind-mounted `--patch-module=java.base` dir, the overlay check refuses a wrong copy or no namespace; with `--plain`/`--task`, two native out dirs' build.ninja differ only on bound projects' lines.
     ///
-    /// Controls run every time: the symlinked (link-farm) shape must make javac fail. Needs the prebuilt JDK and bwrap; no native build unless comparing.
+    /// Controls run every time: the symlinked (link-farm) shape must make javac fail. Needs the prebuilt JDK and util-linux `unshare` (xtask tree.rs `Stage`); no native build unless comparing.
     TaskBind(tree_gate::Args),
     /// Product APK signing (signing.rs): framework-res installed at system/framework carries the key set's platform certificate, the repo bind's fixture (src/aosp/vendor/atl) at system/app its testkey (default role), per AOSP's apksigner against openssl's digest of each role certificate.
     ///
@@ -347,7 +347,7 @@ enum Test {
     ///
     /// Needs the x86_64 NB build and `xtask test app` (it stages `app/root` and `app/jni-fixture`). Logs in `<out>/nb-identity/`.
     NbIdentity(nb_identity::Args),
-    /// OpenSL ES through the identity engine (opensl-es plan O1): an NDK fixture against a host recorder `libOpenSLES.so` staged at a bwrap `/system/lib64`; checks a-g, then each break must turn its named check red.
+    /// OpenSL ES through the identity engine (opensl-es plan O1): an NDK fixture against a host recorder `libOpenSLES.so` staged at a stage root's `/system/lib64`; checks a-g, then each break must turn its named check red.
     ///
     /// Needs what `nb-identity` needs (the x86_64 NB build incl. the guest `libOpenSLES` proxy, `xtask test app`). Logs in `<out>/sles-bridge/`.
     SlesBridge(sles_bridge::Args),

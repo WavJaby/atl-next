@@ -8,7 +8,7 @@
 //! - `qemu_start` (Q4-4 linker init): checks s (started), e (entry), t (static TLS), h (get_host_pthread), g (GS base). Breaks: `qe_no_tls` (the static-TLS hook unpatched: the linker's `bl` branches to 0). `qe_guest_base` is retired (Q5-1b): the engine's command line is `-B 0` and the C ABI has no base argument, so there is no nonzero-base run to refuse. The AT_RANDOM break (plan Q4-4 (b)) was never wired: it did not abort (Q4-5 log).
 //! - `qemu_dlopen` (Q4-5 guest dlopen): checks s (started), i (the stub libc intercepted stubs), f (the flag the bridge passes is RTLD_NOW of the guest's width), d (dlopen returned a handle), y (dlsym found both functions), c (libfix's constructor saw libdep's relocated value), v (fix_value()). Break: `skip_reloc` (harness-level: the run's libdep.so has DT_ANDROID_RELRSZ zeroed, so its packed RELATIVE relocations are not applied; no product cfg). The AT_RANDOM break was dropped: nothing on this path aborts without AT_RANDOM.
 //! - `qemu_main` (phase4-32bit P4b guest main): `main_exe.c`'s main creates and joins a thread, then one that registers thread-exit destructors (`__cxa_thread_atexit_impl`), a key value and a cleanup handler and ends in `pthread_exit`, then one that pops a handler with execute and returns, registers two on the main thread, returns; the guest's exit ends the process through NBS `native_bridge_exit` -> host `exit`. Checks s (started), c (churn), k (host calls through down shells: `fx_cb(int, int64_t, void*)` gets its arguments, a `Down::Handle` callback sees a scoped handle), n (resolver round in the guest's layout, window count unchanged), e (the host exit ran), v (main's status), d (thread-exit destructors and cleanup handlers once each, bionic's order), r (no host pointer refused). Breaks: `shorty_swap` (the down call's third parameter class flipped: k red), `main_exit_unbound` (the exit stub unprototyped on ILP32, unbound on LP64: the guest's exit traps naming it), `main_tls_dtor_unbound` (no host side for `native_bridge___cxa_thread_atexit_impl`: the worker's registration traps naming it), `dns_keep_list` (freeaddrinfo keeps the list's window block: n red), `exit_skip_cleanup` (thread.rs `run_cleanup` skipped: status 8, v and d red).
-//! - `qemu_staged` (Q6-5 staging): the engine `.so` and the boot executable placed as a test image places them (atld_run.rs `qemu_engine_files`) into a stage root; the harness runs in a bwrap mount namespace whose `/system` is that root's, and `engine::select` boots from the installed paths, no override. Check b (booted). Break: `no_boot_exe` (harness-level: the stage without the boot executable).
+//! - `qemu_staged` (Q6-5 staging): the engine `.so` and the boot executable placed as a test image places them (atld_run.rs `qemu_engine_files`) into a stage root; the harness runs in a stage (xtask tree.rs `Stage`) whose `/system` is that root's, and `engine::select` boots from the installed paths, no override. Check b (booted). Break: `no_boot_exe` (harness-level: the stage without the boot executable).
 //!
 //! Pass: every check prints ok and the run exits 0; each break must turn its run red. Output: `<out>/qemu/<target>-linux-user-pic/qemu-linker/`, one log per run.
 //!
@@ -498,7 +498,7 @@ const CALLBACKS_GRAPH: Harness = Harness {
     breaks: &[ABI_SWAP],
 };
 
-/// `--callbacks` (LN5, LN6-2): libnativeloader's Android-branch sequence on the bridge cdylib's `NativeBridgeItf` (tests/nb_callbacks.rs). The guest closure is staged at its installed paths under bwrap, so `Config::installed` finds it as on a device.
+/// `--callbacks` (LN5, LN6-2): libnativeloader's Android-branch sequence on the bridge cdylib's `NativeBridgeItf` (tests/nb_callbacks.rs). The guest closure is staged at its installed paths in a stage root, so `Config::installed` finds it as on a device.
 /// Config-free stage: the plain probe at SDK 24, the exempt list at SDK 23 and 24, the red baseline (`default_entry`: `loadLibrary`, no namespace).
 /// Graph stages: `graph` (every built guest's `ld.config.<arch>.txt` at its path, the vendor fixture) and its break `abi_swap` (own config replaced by another ABI's).
 fn callbacks(root: &Path, args: &Args) -> Result<ExitCode> {
@@ -612,7 +612,7 @@ fn callbacks(root: &Path, args: &Args) -> Result<ExitCode> {
         "qemu"
     };
     let route = format!("nb-callbacks: route {identity} {isa}");
-    // (run name, harness, mode, SDK, break, the stage's bwrap wrapper)
+    // (run name, harness, mode, SDK, break, the stage's wrapper)
     type CbRun<'a> = (
         &'a str,
         &'a Harness,
@@ -942,7 +942,7 @@ const STAGED: Harness = Harness {
     breaks: &[NO_BOOT_EXE],
 };
 
-/// One `qemu_staged` run: `<dir>/<name>-root` holds the test image's engine files at their Android paths (the boot executable left out under [`NO_BOOT_EXE`]); the harness runs under bwrap with that root's `/system` as `/system` and the host's top-level entries as they are.
+/// One `qemu_staged` run: `<dir>/<name>-root` holds the test image's engine files at their Android paths (the boot executable left out under [`NO_BOOT_EXE`]); the harness runs in a stage with that root's `/system` as `/system` and the host's top-level entries as they are.
 fn staged(
     root: &Path,
     dir: &Path,
@@ -1109,7 +1109,7 @@ pub(crate) fn harness(
     harness_in(root, dir, h, env, dllibs, brk, name, &wrap)
 }
 
-/// [`harness`] with `wrap` (a command and its arguments, e.g. bwrap's) run around cargo.
+/// [`harness`] with `wrap` (a command and its arguments, e.g. a stage's) run around cargo.
 #[expect(
     clippy::too_many_arguments,
     reason = "harness's arguments plus the wrapper"
