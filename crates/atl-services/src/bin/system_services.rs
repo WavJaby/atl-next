@@ -21,7 +21,7 @@ use anyhow::{Context, Result, bail};
 use atl_aidl::aidl::android::app::IActivityManager::BnActivityManager;
 use atl_aidl::aidl::android::content::pm::IPackageManager::BnPackageManager;
 use atl_services::activity::{ActivityManager, OrientationReshape, RootBack};
-use atl_services::app_id::{AppIds, legacy_floor};
+use atl_services::app_id::AppIds;
 use atl_services::install;
 use atl_services::key_attestation;
 use atl_services::package::PackageManager;
@@ -260,7 +260,7 @@ fn exit_totals_on_terminate(activity: ActivityManager) -> Result<()> {
 }
 
 /// The install lock's state at start: `<--system-dir>/packages.json` with the pool rebuilt from it; no state dir -> nothing stored, memory only.
-/// M2 (pre-P7 root: no packages.json, N = the /data packages atld lists (`data`) > 0): ids up to [`legacy_floor`] are taken, so no new id is one that root's runs or keys used; a keystore
+/// M2 (pre-P7 root: no packages.json, N = the /data packages atld lists (`data`) > 0): ids up to `legacy_floor` are taken (by install::scan, after the system dirs), so no new id is one that root's runs or keys used; a keystore
 /// the build cannot read fails the start. atld binds the keystore dir read-only for this read.
 fn identity(system_dir: Option<&std::path::Path>, data: &[String]) -> Result<install::Identity> {
     let Some(dir) = system_dir else {
@@ -270,24 +270,19 @@ fn identity(system_dir: Option<&std::path::Path>, data: &[String]) -> Result<ins
     let root = dir.parent().context("--system-dir has no parent")?;
     let file = dir.join(package_settings::FILE);
     let settings = PackageSettings::load(&file, data);
-    let mut ids = AppIds::from_settings(&settings);
-    if !file.exists() {
-        let n = data.len();
-        if n > 0 {
-            let top = keystore_top(root).map_err(anyhow::Error::msg)?;
-            let floor = legacy_floor(u32::try_from(n)?, top);
-            ids.reserve_through(floor);
-            writeln!(
-                std::io::stderr(),
-                "services: no {}: {n} installed apps, keystore top {top:?}: ids through {floor} taken",
-                package_settings::FILE
-            )?;
-        }
-    }
+    let ids = AppIds::from_settings(&settings);
+    // the floor itself is taken by install::scan after the system dirs (their ids came first in a pre-P7 run too)
+    let legacy = if !file.exists() && !data.is_empty() {
+        let top = keystore_top(root).map_err(anyhow::Error::msg)?;
+        Some((u32::try_from(data.len())?, top))
+    } else {
+        None
+    };
     Ok(install::Identity {
         ids,
         settings,
         file: Some(file),
+        legacy,
     })
 }
 

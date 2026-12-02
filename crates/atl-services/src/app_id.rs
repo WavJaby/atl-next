@@ -105,6 +105,12 @@ impl AppIds {
         }
     }
 
+    /// The highest taken application id (at least the installer's 10000).
+    pub fn highest_taken(&self) -> u32 {
+        let i = self.taken.iter().rposition(|&t| t).unwrap_or(0);
+        FIRST_APPLICATION_UID + u32::try_from(i).unwrap_or(0)
+    }
+
     fn index(id: u32) -> Option<usize> {
         (FIRST_APPLICATION_UID..=LAST_APPLICATION_UID)
             .contains(&id)
@@ -113,11 +119,11 @@ impl AppIds {
 }
 
 /// M2 (A7, manager 2026-11-25): the top id a root with `apps/*` but no packages.json (pre-P7) reserves, so no new id is one it may have used. `apps` = count of `apps/*` dirs.
-/// Derivation: floor = max(10000 + apps, keystore_top); ids 10001..=floor are taken, the next acquire is floor + 1.
-/// The count alone is not a bound: a pre-P7 run also acquired ids for system packages (`install::scan`) and shared users before its sessions, so the count undercounts.
-/// `keystore_top`: the highest app uid keystore2 holds a key for (`keyentry.namespace`, domain APP = 0, in `persistent.sqlite`); None = no reader yet, the bound is the count alone.
-pub fn legacy_floor(apps: u32, keystore_top: Option<u32>) -> u32 {
-    (FIRST_APPLICATION_UID + apps).max(keystore_top.unwrap_or(0))
+/// A pre-P7 run acquired in this order: the system scan's packages and shared users, then its sessions. `system_top` = the highest id after this boot's system scan, which acquires
+/// in the same order, so floor = max(system_top + apps, keystore_top); ids 10001..=floor are taken, the next acquire is floor + 1.
+/// `keystore_top`: the highest app uid keystore2 holds a key for (`keyentry.namespace`, domain APP = 0, in `persistent.sqlite`).
+pub fn legacy_floor(system_top: u32, apps: u32, keystore_top: Option<u32>) -> u32 {
+    (system_top + apps).max(keystore_top.unwrap_or(0))
 }
 
 #[cfg(test)]
@@ -203,15 +209,26 @@ mod tests {
     #[test]
     fn legacy_root_with_three_apps_starts_at_10004() {
         let mut ids = AppIds::new();
-        ids.reserve_through(legacy_floor(3, None));
+        ids.reserve_through(legacy_floor(ids.highest_taken(), 3, None));
         assert_eq!(ids.acquire(), Some(10_004));
     }
 
-    /// M2 red test, keystore part: a keystore top of 10003 (= 10000 + 2 + 1) with 2 apps must give no id <= 10003 -- needs the keystore reader (not in this change).
+    /// M2: system-scan acquirers come first (a pre-P7 run's order): 2 of them (10001, 10002) + 3 apps -> 10003..=10005 reserved, first new id 10006.
+    #[test]
+    fn legacy_floor_counts_the_system_scans_ids() {
+        let mut ids = AppIds::new();
+        ids.acquire();
+        ids.shared_user("com.example.shared");
+        assert_eq!(ids.highest_taken(), 10_002);
+        ids.reserve_through(legacy_floor(ids.highest_taken(), 3, None));
+        assert_eq!(ids.acquire(), Some(10_006));
+    }
+
+    /// M2 keystore part: a keystore top of 10003 (= 10000 + 2 + 1) with 2 apps must give no id <= 10003.
     #[test]
     fn keystore_top_above_the_app_count_raises_the_floor() {
         let mut ids = AppIds::new();
-        ids.reserve_through(legacy_floor(2, Some(10_003)));
+        ids.reserve_through(legacy_floor(ids.highest_taken(), 2, Some(10_003)));
         assert_eq!(ids.acquire(), Some(10_004));
     }
 

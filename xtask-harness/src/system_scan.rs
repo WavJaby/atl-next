@@ -167,14 +167,20 @@ fn uid_of(atld_log: &str, package: &str) -> Option<u32> {
     })
 }
 
-/// One identity run on data root `data`: starts atld with `packages`, waits for `services: ready`; `during` runs while it is up. The uids of both packages, then atld stopped.
+/// framework-res's package, scanned with the system packages (its shared user android.uid.system).
+const PLATFORM_PACKAGE: &str = "android";
+
+/// One identity run's uids of A and B, its `during` verdict, and `android`'s uid.
+type RunUids = (Option<u32>, Option<u32>, bool, Option<u32>);
+
+/// One identity run on data root `data`: starts atld with `packages`, waits for `services: ready`; `during` runs while it is up. The uids of both packages and of `android`, then atld stopped.
 fn identity_run(
     rt: Runtime,
     work: &Path,
     name: &str,
     packages: Vec<Package>,
     during: impl FnOnce() -> bool,
-) -> Result<(Option<u32>, Option<u32>, bool)> {
+) -> Result<RunUids> {
     let run = launch_free(work, name, packages);
     let mut atld = rt.start_atld(&run)?;
     let services = run.log("services");
@@ -191,7 +197,12 @@ fn identity_run(
     let extra = up && during();
     let _ = run.stop(&mut atld)?;
     let log = std::fs::read_to_string(run.atld_log()).unwrap_or_default();
-    Ok((uid_of(&log, PACKAGE), uid_of(&log, OTHER_PACKAGE), extra))
+    Ok((
+        uid_of(&log, PACKAGE),
+        uid_of(&log, OTHER_PACKAGE),
+        extra,
+        uid_of(&log, PLATFORM_PACKAGE),
+    ))
 }
 
 /// The identity and lock rows (module doc).
@@ -256,13 +267,18 @@ fn identity(root: &Path, args: &Args, work: &Path, apk: &Path) -> Result<ExitCod
     })?;
     let third = identity_run(rt()?, &dir, "run3", vec![b(), a()], || true)?;
     println!(
-        "system-scan: identity uids run1 {:?} run2 {:?} run3 {:?}",
+        "system-scan: identity uids run1 {:?} run2 {:?} run3 {:?}; android {:?}",
         (first.0, first.1),
         (second.0, second.1),
-        (third.0, third.1)
+        (third.0, third.1),
+        (first.3, second.3, third.3)
     );
-    let both = |r: &(Option<u32>, Option<u32>, bool)| r.0.is_some() && r.1.is_some();
+    let both = |r: &RunUids| r.0.is_some() && r.1.is_some();
     let checks = [
+        (
+            "the platform package android keeps its uid in every run",
+            first.3.is_some() && second.3 == first.3 && third.3 == first.3,
+        ),
         ("run 1 installs A and B", both(&first)),
         (
             "run 2 (no session) has A and B: the /data boot scan",

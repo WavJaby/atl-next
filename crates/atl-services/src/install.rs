@@ -41,6 +41,8 @@ pub struct Identity {
     pub ids: AppIds,
     pub settings: PackageSettings,
     pub file: Option<PathBuf>,
+    /// M2, a pre-P7 root: (its /data app count, keystore top), reserved by [`scan`] after the system dirs ([`crate::app_id::legacy_floor`]); None otherwise.
+    pub legacy: Option<(u32, Option<u32>)>,
 }
 
 impl Identity {
@@ -50,6 +52,18 @@ impl Identity {
             ids: AppIds::new(),
             settings: PackageSettings::default(),
             file: None,
+            legacy: None,
+        }
+    }
+
+    /// M2: takes the legacy floor once, after the system scan's acquirers (pre-P7 order), before any /data package.
+    fn reserve_legacy(&mut self) {
+        if let Some((apps, keystore_top)) = self.legacy.take() {
+            let floor = crate::app_id::legacy_floor(self.ids.highest_taken(), apps, keystore_top);
+            self.ids.reserve_through(floor);
+            log(format_args!(
+                "scan: no stored package settings: {apps} installed apps, keystore top {keystore_top:?}: ids through {floor} taken"
+            ));
         }
     }
 
@@ -671,12 +685,16 @@ pub fn scan(
                 .map(|d| (d.android_path(), d.flags, d.private_flags, false)),
         );
     }
+    let first_data = dirs.len();
     dirs.extend(
         data.iter()
             .map(|name| (format!("{DATA_APP}/{name}"), 0, 0, true)),
     );
     let mut records: Vec<PackageRecord> = Vec::new();
-    for (dir, flags, private_flags, uniform) in dirs {
+    for (i, (dir, flags, private_flags, uniform)) in dirs.into_iter().enumerate() {
+        if i == first_data {
+            identity.reserve_legacy();
+        }
         let frames = match control.scan(&dir)? {
             ScanReply::Staged(frames) => frames,
             ScanReply::Refused(verdict) => {
@@ -717,6 +735,8 @@ pub fn scan(
         identity.record(&record, &dir, version);
         records.push(record);
     }
+    // no /data dir scanned: the floor still precedes the boot sessions
+    identity.reserve_legacy();
     for r in &records {
         if let Some(message) = native_unmet(
             r.name(),
