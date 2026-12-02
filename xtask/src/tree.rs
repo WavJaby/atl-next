@@ -157,12 +157,31 @@ impl Stage {
     }
 
     /// The stage's argv (program first) for caller ids `uid`/`gid`; the command's argv follows it.
+    /// A bind source below an earlier tmpfs or overlay is opened as fd 3..=9 before any mount and bound through `/proc/self/fd/<n>`: by path the earlier mount hides it (the bootstrap gate binds its target back under the tmpfs over `out`).
     pub fn argv_as(&self, uid: u32, gid: u32) -> Result<Vec<OsString>> {
         let mut script = String::from("set -e\n");
+        let mut covers: Vec<&Path> = Vec::new();
+        let mut held = Vec::new();
+        for m in &self.mounts {
+            match m {
+                Mount::Tmpfs(p) | Mount::Overlay { dst: p, .. } => covers.push(p),
+                Mount::Bind { src, .. } if covers.iter().any(|c| src.starts_with(c)) => {
+                    let fd = 3 + held.len();
+                    ensure!(fd <= 9, "more than 7 bind sources below earlier mounts");
+                    script.push_str(&format!("exec {fd}< {}\n", quote(src.as_os_str())?));
+                    held.push(src);
+                }
+                _ => {}
+            }
+        }
         for m in &self.mounts {
             let line = match m {
                 Mount::Bind { src, dst, ro } => {
-                    let (s, d) = (quote(src.as_os_str())?, quote(dst.as_os_str())?);
+                    let s = match held.iter().position(|h| *h == src) {
+                        Some(i) => format!("/proc/self/fd/{}", 3 + i),
+                        None => quote(src.as_os_str())?,
+                    };
+                    let d = quote(dst.as_os_str())?;
                     let mut l = format!(
                         "if [ ! -e {d} ]; then if [ -d {s} ]; then mkdir -p {d}; else mkdir -p \"$(dirname {d})\"; : > {d}; fi; fi\nmount --rbind {s} {d}\n"
                     );
@@ -500,6 +519,38 @@ mod tests {
         ] {
             assert!(script.contains(line), "{line:?} not in {script:?}");
         }
+    }
+
+    /// A source below an earlier tmpfs is opened before any mount and bound by fd: by path the tmpfs would hide it (the bootstrap gate's target under `out`).
+    #[test]
+    fn stage_binds_a_hidden_source_by_fd() {
+        let s = Stage {
+            mounts: vec![
+                Mount::Tmpfs("/o".into()),
+                Mount::Bind {
+                    src: "/o/t".into(),
+                    dst: "/o/t".into(),
+                    ro: false,
+                },
+                Mount::Bind {
+                    src: "/x".into(),
+                    dst: "/y".into(),
+                    ro: false,
+                },
+            ],
+            ..Stage::default()
+        };
+        let argv = s.argv_as(1, 2).unwrap();
+        let script = argv[8].to_str().unwrap();
+        assert!(
+            script.starts_with("set -e\nexec 3< '/o/t'\nmkdir -p '/o'\n"),
+            "{script}"
+        );
+        assert!(
+            script.contains("mount --rbind /proc/self/fd/3 '/o/t'\n"),
+            "{script}"
+        );
+        assert!(script.contains("mount --rbind '/x' '/y'\n"), "{script}");
     }
 
     /// The stage really binds: a dir bound over another shows the source's file at the target, as the caller's own uid (Linux with util-linux and unprivileged user namespaces; the gates run here).
