@@ -14,6 +14,9 @@ extern crate atl_parcelables;
 extern crate av_types_aidl;
 #[cfg(feature = "converter")]
 extern crate binder;
+// AOSP's rusqlite (keystore2's own reader, device/librusqlite): package_settings::keystore_top
+#[cfg(feature = "converter")]
+extern crate rusqlite;
 // One atl_diag per process: the converter's, which the AIDL crates' reply hook and atl_parcelables link (a cargo copy beside it would split the counts and the cause).
 // Plain builds (policy modules and their tests, no binder) take cargo's under another dependency name, so it never shadows the converter's in a converter build.
 #[cfg(not(feature = "converter"))]

@@ -55,6 +55,46 @@ impl PackageSettings {
     }
 }
 
+/// The highest app uid keystore2 holds a key for (`persistent.keyentry`, domain APP = 0 (Domain.aidl), namespace = caller uid) in the root's
+/// `persistent.sqlite` (`keystore_db_host`). None = no database or no app-domain row. Read-only: the root is never written.
+/// `namespace >= 10000` not `BETWEEN ..19999`: the floor only rises, so an app uid above 19999 cannot slip under it.
+/// Plain build (no `converter`): no reader; a present database is Err, so the caller refuses to assign ids rather than guess.
+pub fn keystore_top(data_root: &Path) -> Result<Option<u32>, String> {
+    let db = atl_android_paths::keystore_db_host(data_root);
+    if !db.exists() {
+        return Ok(None);
+    }
+    keystore_top_in(&db)
+}
+
+#[cfg(feature = "converter")]
+fn keystore_top_in(db: &Path) -> Result<Option<u32>, String> {
+    use rusqlite::{Connection, OpenFlags};
+    let fail = |e: rusqlite::Error| format!("keystore db {}: {e}", db.display());
+    let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(fail)?;
+    // MAX over no matching row is NULL -> None
+    let top: Option<i64> = conn
+        .query_row(
+            "SELECT MAX(namespace) FROM keyentry WHERE domain = 0 AND namespace >= 10000",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(fail)?;
+    top.map(|t| {
+        u32::try_from(t)
+            .map_err(|_| format!("keystore db {}: namespace {t} out of range", db.display()))
+    })
+    .transpose()
+}
+
+#[cfg(not(feature = "converter"))]
+fn keystore_top_in(db: &Path) -> Result<Option<u32>, String> {
+    Err(format!(
+        "keystore db {}: present, but this build has no SQLite reader (the converter build has one)",
+        db.display()
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,6 +167,43 @@ mod tests {
         let back = PackageSettings::load(&file, &d.join("apps"));
         assert!(!back.packages.contains_key("com.gone"));
         assert_eq!(back.packages.get("com.sys").map(|e| e.app_id), Some(10_002));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// No keystore database: no key was ever made, so no floor (a fresh root has none either).
+    #[test]
+    fn keystore_top_without_database_is_none() {
+        let d = scratch("ks-absent");
+        assert_eq!(keystore_top(&d), Ok(None));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A database this build cannot read is an error, never "no keys": a guessed floor could hand out an id keystore2 keys by.
+    #[test]
+    fn keystore_top_unreadable_database_is_an_error() {
+        let d = scratch("ks-garbage");
+        let db = atl_android_paths::keystore_db_host(&d);
+        std::fs::create_dir_all(db.parent().expect("keystore dir")).expect("keystore dir");
+        std::fs::write(&db, b"not an sqlite database, but long enough to be read").expect("plant");
+        assert!(keystore_top(&d).is_err());
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// Only app-domain rows count: the SELINUX (domain 2) row and the system uid (9000) do not raise the floor.
+    #[cfg(feature = "converter")]
+    #[test]
+    fn keystore_top_is_the_highest_app_namespace() {
+        let d = scratch("ks-top");
+        let db = atl_android_paths::keystore_db_host(&d);
+        std::fs::create_dir_all(db.parent().expect("keystore dir")).expect("keystore dir");
+        let c = rusqlite::Connection::open(&db).expect("create");
+        c.execute_batch(
+            "CREATE TABLE keyentry (id INTEGER PRIMARY KEY, key_type INTEGER, domain INTEGER, namespace INTEGER);
+             INSERT INTO keyentry (key_type, domain, namespace) VALUES (0, 0, 10004), (0, 0, 10007), (0, 2, 20000), (0, 0, 9000);",
+        )
+        .expect("rows");
+        drop(c);
+        assert_eq!(keystore_top(&d), Ok(Some(10_007)));
         std::fs::remove_dir_all(&d).ok();
     }
 }
