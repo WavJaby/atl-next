@@ -2,7 +2,7 @@
 //! What the runtime gates that start atld share (`xtask test app`, `xtask test instrument`): the converter's ART staged as an install lays it out (host_art.rs), servicemanager, atl-system-services, atl-binderd and atld,
 //! the Java pipeline's boot jars, aapt2, d8 and the SDK's android.jar, the test fonts, an APK built the way an app is built, and atld's command line for it.
 //! The APK is built against the SDK's android.jar of the platform's API level (prebuilts/sdk/<ro.build.version.sdk>/public): aapt2 link (manifest only), javac + d8 (the Java pipeline's), classes.dex added uncompressed.
-//! Native inputs: gate_goals.rs `runtime`, plus `gralloc` for [`Runtime::with_gralloc`] / `with_gl_driver` and `nb_guest` for [`Runtime::with_native_bridge_guest`]; each gate's composition is its `GATES` row.
+//! Native inputs: gate_goals.rs `runtime` (incl. `nb_guest`, the host ISA's guest every run places), plus `gralloc` for [`Runtime::with_gralloc`] / `with_gl_driver`; each gate's composition is its `GATES` row.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -1065,7 +1065,8 @@ impl Runtime {
         let licenses = crate::licenses::load(root, &crate::sources::load(root)?.upstream_names())?;
         let test_only = crate::licenses::test_only_outputs(&licenses, &out)?;
         let llvm_lib = remote::llvm_lib_dir(root, &out)?;
-        Ok(Runtime {
+        let identity = crate::arches::identity(root, host)?;
+        let rt = Runtime {
             llvm_lib,
             gate: gate.to_owned(),
             tree: tree::shared_tree(&layout),
@@ -1146,7 +1147,13 @@ impl Runtime {
             routed: false,
             site: remote::Site::Host,
             data_root: None,
-        })
+        };
+        // every app process's code meets the guest linker (app classloaders are bridged), so every run places the host ISA's guest; it exists only on an identity host (arches.toml `identity`), elsewhere guests are foreign
+        if identity {
+            rt.with_native_bridge_guest(host)
+        } else {
+            Ok(rt)
+        }
     }
 
     /// Runs atld on `site` (remote.rs): a target's copy of this runtime's bundle, instead of this host.
@@ -1265,7 +1272,7 @@ impl Runtime {
     }
 
     /// Also places the guest `xtask native --native-bridge <isa>` built where the NativeBridge core starts it (atl-native-bridge `Config::installed`): the linker + app_process (atl-android-paths `native_bridge_exes`) under `native_bridge_bin`, the guest libraries under `native_bridge_lib`.
-    /// The host ISA's guest serves identity; a foreign ISA's also needs its engine ([`Runtime::with_qemu_engine`]). Each call adds one ISA's guest.
+    /// [`Runtime::new`] places the host ISA's guest (identity hosts); callers add a foreign ISA's, which also needs its engine ([`Runtime::with_qemu_engine`]). Each call adds one ISA's guest.
     /// A foreign ISA's files are read from its own graph dir (native::graph_dir); run-apk checks that graph first (build_state::foreign_out).
     pub fn with_native_bridge_guest(mut self, isa: &str) -> Result<Self> {
         let bits = *self

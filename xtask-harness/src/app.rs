@@ -2420,13 +2420,8 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     // the activity's window renders through hwui, which needs EGL: the allocator and the GL driver are part of every run (needs a DRM device that allocates, WSL: vgem)
     .with_gralloc(root)?
     .with_gl_driver_breaks(root, &args.egl_break)?;
-    // the host ISA's guest exists only where its identity engine does (arches.toml `identity`); elsewhere every fixture is foreign
+    // Runtime::new placed the host ISA's guest where its identity engine exists (arches.toml `identity`); elsewhere every fixture is foreign
     let identity = crate::arches::identity(root, &args.host)?;
-    let rt = if identity {
-        rt.with_native_bridge_guest(&args.host)?
-    } else {
-        rt
-    };
     let isa = args.fixture_arch.as_deref().unwrap_or(&args.host);
     ensure!(
         identity || isa != args.host,

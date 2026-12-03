@@ -1210,12 +1210,6 @@ pub(crate) fn configure(
         .with_gralloc(root)?
         .with_gl_driver(root)?
         .with_keystore(root)?;
-    // the host ISA's guest exists only where its identity engine does, as app.rs; elsewhere the guest is foreign (below)
-    let rt = if crate::arches::identity(root, &args.host)? {
-        rt.with_native_bridge_guest(&args.host)?
-    } else {
-        rt
-    };
     let rt = rt.with_ui("gtk");
     let rt = match foreign {
         Some(a) => {

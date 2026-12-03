@@ -177,6 +177,8 @@ pub fn runtime() -> Goals {
     .with(Goals::host(&FRAMEWORK_JNI))
     .with(Goals::host(&NDK_FRONTS))
     .with(Goals::codec_store())
+    // the host ISA's guest every run places (atld_run `Runtime::new`): app classloaders are bridged, so app code meets the guest linker
+    .with(nb_guest())
 }
 
 /// atld_run `with_gralloc` + `with_gl_driver`: the allocator HAL's AIDL crate and the GL fronts.
@@ -199,23 +201,16 @@ pub fn nb_guest() -> Goals {
 
 /// `xtask test app` (and run-apk, audio-app, drive): atl-audio-bridge (the server's mixer, game audio A2) links AudioMixerBase's library and the utilities its gain conversion uses; the launcher builds it in every app run.
 fn app() -> Goals {
-    runtime()
-        .with(gralloc())
-        .with(nb_guest())
-        .with(Goals::host(&[
-            "libaudioprocessing_base",
-            "libaudioutils",
-            // its generated sources are compiled into the app fixture (app.rs FLAGS_SRCJAR)
-            "configinfra_framework_flags_java_exported_lib",
-        ]))
+    runtime().with(gralloc()).with(Goals::host(&[
+        "libaudioprocessing_base",
+        "libaudioutils",
+        // its generated sources are compiled into the app fixture (app.rs FLAGS_SRCJAR)
+        "configinfra_framework_flags_java_exported_lib",
+    ]))
 }
 
 fn runtime_gralloc() -> Goals {
     runtime().with(gralloc())
-}
-
-fn window() -> Goals {
-    runtime_gralloc().with(nb_guest())
 }
 
 /// The services stage installs its fixture through the real installer first (installer.rs `install_fixture`), so binder also reads what the installer gate does: host ART.
@@ -386,7 +381,7 @@ pub const GATES: &[(&str, GoalsOf)] = &[
     }),
     // the fixture's libsigchain is a converter-package goal of every build (packages.rs)
     ("ui-module", Goals::default),
-    ("window", window),
+    ("window", runtime_gralloc),
 ];
 
 /// Native-goal names without a row in the runtime gate matrix, with the reason for each.
