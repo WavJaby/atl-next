@@ -1,6 +1,8 @@
 <!-- SPDX-License-Identifier: MIT -->
 # ATL-next
 
+English | [繁體中文](README.zh-TW.md)
+
 Run Android apps as native Linux desktop programs: ART 16 and the AOSP framework run each app in its own process, hwui draws on the GPU into a GTK4 window, and foreign-arch native code runs through an in-process QEMU engine. Each app process is sandboxed in its own namespaces with Landlock and seccomp (`atl-sandbox`).
 
 ## Status
