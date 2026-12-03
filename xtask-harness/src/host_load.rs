@@ -555,14 +555,15 @@ fn judge(case: Case, cpus: &[u32], log: &Path, brk: Option<Break>) -> Result<Exi
             own.as_millis(),
             reaped.as_millis()
         );
-        // the worker's share of its wait: a kernel that moves it past STARVED_SHARE_PCT shows here (USER_HZ ticks, so +-10 ms)
-        println!(
-            "host-load: case {} share={}% (worker {} ms over {} ms of wait; starved measured <= {STARVED_SHARE_PCT}%)",
-            case.name(),
-            reaped.as_millis() * 100 / waited.as_millis().max(1),
-            reaped.as_millis(),
-            waited.as_millis()
-        );
+        // the starved worker's share of its wait: a kernel that moves it past STARVED_SHARE_PCT shows here (USER_HZ ticks, so +-10 ms)
+        if case == Case::Starved {
+            println!(
+                "host-load: case starved share={}% (worker {} ms over {} ms of wait; measured <= {STARVED_SHARE_PCT}%)",
+                reaped.as_millis() * 100 / waited.as_millis().max(1),
+                reaped.as_millis(),
+                waited.as_millis()
+            );
+        }
     }
     // the burners starve this process too (its sampler, its judge): the samples past the wait come once they end
     drop(burners);
