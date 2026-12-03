@@ -190,6 +190,7 @@ art_cc_library_static {
         arm64: { srcs: ["arm64.cc"] },
     },
 }
+art_cc_library_static { name: "libnativebridge", defaults: ["art_defaults"], srcs: ["n.cc"] }
 `})
 	types, err := artTypes(t, artFixture)
 	if err != nil {
@@ -222,6 +223,8 @@ art_cc_library_static {
 		{"hdrs", Host, Headers, slices.Concat([]string{"-DOWN"}, global, defHost)},
 		{"libsupp", Device, Static, slices.Concat([]string{"-DOWN"}, global, []string{"-DLIB"}, defDevice, implicit)},
 		{"libsupp", Host, Static, slices.Concat([]string{"-DOWN"}, global, []string{"-DLIB"}, defHost)},
+		// androidBranchModules: the module's own hook gives the Android branch; art_defaults still gives Linux, as libsupp keeps it
+		{"libnativebridge", Device, Static, slices.Concat([]string{"-DOWN"}, global, defDevice, []string{"-DART_TARGET", "-DART_TARGET_ANDROID"})},
 	} {
 		p := g.flatten(g.lookup(c.name, c.side), c.side, c.kind)
 		if got := p.strs("cflags"); !slices.Equal(got, c.want) {

@@ -4553,6 +4553,49 @@ esac
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// LN7-2b: a bundle of the staged ART carries no file whose DT_SONAME is the build machine's libc-side runtime soname: a copy has another inode, so the target's glibc maps it beside its own
+    /// (a second libc). atl-bionic maps bionic's public names to the target's sonames instead. The staged libraries are copies of an ELF of this machine (this test binary), so a stage that resolves
+    /// host files for this machine would.
+    #[test]
+    fn bundled_art_stage_carries_no_host_system_library() {
+        const HOST_SYSTEM: [&str; 4] = ["libc.so.6", "libm.so.6", "libdl.so.2", "libstdc++.so.6"];
+        let dir = temp("art-stage");
+        let out = dir.join("build");
+        let elf = std::env::current_exe().unwrap();
+        for module in ["libart", "libnativehelper", "libandroid"] {
+            std::fs::create_dir_all(out.join("device").join(module)).unwrap();
+            std::fs::copy(&elf, out.join(format!("device/{module}/{module}.so"))).unwrap();
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("repo root");
+        let tree = crate::tree::shared_tree(&atl_layout::Layout::of(root).expect("layout"));
+        let art = out.join("t-art");
+        crate::host_art::stage_art(&out, &art, &tree, 64).unwrap();
+        let inputs = Inputs {
+            files: run_programs(&out.join("cargo/release")),
+            dirs: vec![art],
+        };
+        write_record(&out, "app", &out, &tree, Path::new(LLVM_LIB_DIR), &inputs).unwrap();
+        let bundle = Bundle::of("app", &out, None, None).unwrap();
+        let mut bad = Vec::new();
+        for e in bundle.entries.iter().filter(|e| e.kind == Kind::File) {
+            let data = std::fs::read(&e.src).unwrap();
+            let soname = provided_gate::linkage(&data)
+                .unwrap()
+                .and_then(|l| l.soname);
+            if let Some(s) = soname.filter(|s| HOST_SYSTEM.contains(&s.as_str())) {
+                bad.push(format!("{}: {s}", e.name));
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            bad.is_empty(),
+            "host-system libraries bundled:\n{}",
+            bad.join("\n")
+        );
+    }
+
     /// [`RUN_PROGRAMS`] as files of the release dir `release`.
     fn run_programs(release: &Path) -> Vec<PathBuf> {
         std::fs::create_dir_all(release).unwrap();

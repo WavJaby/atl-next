@@ -561,15 +561,6 @@ pub const PUBLIC_LIBRARIES: (&str, &str) = (
     "etc/public.libraries.txt",
 );
 
-/// Public sonames the host has only under the distro's runtime soname: glibc's `libc.so`/`libm.so` are linker scripts, `libdl.so`/`libstdc++.so` exist only with dev packages.
-/// The Android-branch zygote preloads each by name through atl-bionic (= glibc dlopen), so the stage lib dir links the public name to the file the host's ld.so resolves the runtime soname to.
-pub const PUBLIC_HOST_LINKS: [(&str, &str); 4] = [
-    ("libc.so", "libc.so.6"),
-    ("libm.so", "libm.so.6"),
-    ("libdl.so", "libdl.so.2"),
-    ("libstdc++.so", "libstdc++.so.6"),
-];
-
 /// Public sonames no host provider exists for: dropped from the staged list, else the Android-branch zygote's preload aborts on the first (manager D1 (a), 2026-12-02). An app sees `not found` either way.
 /// A provider slice deletes its row.
 pub const PUBLIC_HOST_UNPROVIDED: [&str; 5] = [
@@ -593,53 +584,13 @@ pub fn staged_public_list(pinned: &str) -> String {
         .collect()
 }
 
-/// The dirs `ld.so --help` names as its system search path (`  <dir> (system search path)`), in search order.
-fn system_search_dirs(help: &str) -> Vec<PathBuf> {
-    help.lines()
-        .filter_map(|l| l.trim().strip_suffix(" (system search path)"))
-        .map(PathBuf::from)
-        .collect()
-}
-
-/// [`PUBLIC_HOST_LINKS`] resolved on this machine: (public name, the first system search dir's file of the runtime soname). Empty when this machine's loader serves another ELF machine than
-/// `art_lib` (a stage for another host): that host's paths are not known here.
-fn host_public_links(art_lib: &Path) -> Result<Vec<(&'static str, PathBuf)>> {
-    let exe = std::env::current_exe()?;
-    let ld = crate::launcher_closure::interpreter(&exe)?;
-    let machine = |p: &Path| -> Result<object::Architecture> {
-        use object::Object;
-        let data = std::fs::read(p).with_context(|| format!("reading {}", p.display()))?;
-        Ok(object::File::parse(&*data)
-            .with_context(|| format!("{}: not an ELF", p.display()))?
-            .architecture())
-    };
-    if machine(&ld)? != machine(art_lib)? {
-        return Ok(Vec::new());
-    }
-    let help = output(Command::new(&ld).arg("--help"), "ld.so --help")?;
-    let dirs = system_search_dirs(&help);
-    PUBLIC_HOST_LINKS
-        .iter()
-        .map(|&(public, runtime)| {
-            let found = dirs.iter().map(|d| d.join(runtime)).find(|f| f.is_file());
-            let found = found.with_context(|| {
-                format!(
-                    "no {runtime} in {}'s system search path {dirs:?}",
-                    ld.display()
-                )
-            })?;
-            Ok((public, found))
-        })
-        .collect()
-}
-
 /// Stages the converter's ART in `out` as an ART root at `art`, laid out as Android installs it and rebuilt every run (links only); returns its library dir.
 /// - lib<64|"">: every shared library the converter linked (<out>/device/*/*.so), one dir as Android's APEX lib dirs. The build tree has none: the launcher dlopens libnativehelper, libnativehelper libart.so and libcore System.loadLibrary's libjavacore by name, found on Android through the linker's default search path, here through LD_LIBRARY_PATH.
 ///   Plus the provided libraries built outside the tree (<out>/crates/*/lib, <out>/upstream/*/prefix/lib: libatl_bionic as libc, BoringSSL), installed beside them as Android installs libc: converter outputs carry no runpath (runpath_gate), so this dir is the only place their needs are found. System providers stay in the distro's default path.
 ///   libhwui dlopens libandroid by name too (HardwareBufferHelpers, HardwareRenderer, HintSessionWrapper), with no DT_NEEDED on it, so no dependency closure builds it: required here.
 /// - com.android.art -> the root (ANDROID_ART_ROOT); com.android.i18n/etc/icu/<ICU_DATA's icu*.dat>; com.android.tzdata/<TZDATA_FILES>.
 /// - etc/security/cacerts -> /system/etc/security/cacerts (dangling outside the sandbox): Conscrypt's system CA dir is `$ANDROID_ROOT/etc/security/cacerts` when no APEX one exists; atld writes /system's from the distro bundle.
-fn stage_art(out: &Path, art: &Path, tree: &Path, pointer_bits: u32) -> Result<PathBuf> {
+pub fn stage_art(out: &Path, art: &Path, tree: &Path, pointer_bits: u32) -> Result<PathBuf> {
     let device = out.join("device");
     for module in ["libart", "libnativehelper", "libandroid"] {
         ensure!(
@@ -684,9 +635,6 @@ fn stage_art(out: &Path, art: &Path, tree: &Path, pointer_bits: u32) -> Result<P
     for f in runtime_libs(out)? {
         let name = f.file_name().context("a file name")?;
         link(&f, &lib.join(name))?;
-    }
-    for (public, host) in host_public_links(&device.join("libart/libart.so"))? {
-        link(&host, &lib.join(public))?;
     }
     let mut data = 0;
     for f in std::fs::read_dir(tree.join(ICU_DATA))? {
@@ -886,33 +834,6 @@ mod tests {
         assert_eq!(
             staged_public_list(pinned),
             "# c\nlibandroid.so\nlibneuralnetworks.so nopreload\nlibz.so\n"
-        );
-    }
-
-    /// LN7-1: the system search dirs as glibc 2.41's `ld.so --help` prints them; the cache line is no dir.
-    #[test]
-    fn system_search_dirs_read_ld_so_help() {
-        let help = "Shared library search path:\n  (libraries located via /etc/ld.so.cache)\n  /lib/x86_64-linux-gnu (system search path)\n  /usr/lib (system search path)\n\nSubdirectories of glibc-hwcaps directories, in priority order:\n  x86-64-v3 (supported, searched)\n";
-        assert_eq!(
-            system_search_dirs(help),
-            [
-                PathBuf::from("/lib/x86_64-linux-gnu"),
-                PathBuf::from("/usr/lib")
-            ]
-        );
-    }
-
-    /// LN7-1 item 1: the link table, literally (U1's four glibc-name misses).
-    #[test]
-    fn public_host_links_are_the_glibc_runtime_sonames() {
-        assert_eq!(
-            PUBLIC_HOST_LINKS,
-            [
-                ("libc.so", "libc.so.6"),
-                ("libm.so", "libm.so.6"),
-                ("libdl.so", "libdl.so.2"),
-                ("libstdc++.so", "libstdc++.so.6"),
-            ]
         );
     }
 }

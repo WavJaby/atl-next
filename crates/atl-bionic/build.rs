@@ -567,6 +567,7 @@ fn main() -> Result<()> {
         "cargo::rustc-env=ATL_BIONIC_TARGET={}",
         std::env::var("TARGET")?
     );
+    std::fs::write(out.join("public_sonames.rs"), public_sonames(&host)?)?;
 
     buildscript::rerun_if_changed(&arches);
     println!("cargo::rerun-if-env-changed=ATL_BIONIC_BREAK");
@@ -594,6 +595,37 @@ fn host_target(host: &ArchRow) -> Result<Target> {
         triple: buildscript::clang_triple_from_cargo()?,
         args: Vec::new(),
     })
+}
+
+/// `OUT_DIR/public_sonames.rs`: `linker::PUBLIC_SONAMES`' host sonames. libc/libdl -> this library ([`own_soname`]); libm -> the target sysroot's `<gnu/lib-names.h>` `LIBM_SO`, so a cross build names the target's.
+fn public_sonames(host: &ArchRow) -> Result<String> {
+    let target = host_target(host)?;
+    let file = front::resolve_include(Lang::C, &target, "gnu/lib-names.h")?;
+    let views = front::parse(
+        &Source::c(&file, &["LIBM_SO"]),
+        std::slice::from_ref(&target),
+    )?;
+    let libm = views
+        .get(&host.arch)
+        .and_then(|v| v.strings.get("LIBM_SO"))
+        .context("<gnu/lib-names.h> defines no string LIBM_SO")?;
+    let own = own_soname()?;
+    Ok(format!(
+        "/// This library's soname (cargo-c).\npub const BIONIC: &CStr = c{own:?};\n/// The target's libm (`<gnu/lib-names.h>` LIBM_SO).\npub const LIBM: &CStr = c{libm:?};\n"
+    ))
+}
+
+/// This crate's soname as cargo-c links it (cargo-c `sover`): `.so.<major>` for major > 0, `.so.0.<minor>` for 0.minor, `.so.0.0.<patch>` for 0.0.patch.
+fn own_soname() -> Result<String> {
+    let v = |k: &str| std::env::var(format!("CARGO_PKG_VERSION_{k}"));
+    let (major, minor, patch) = (v("MAJOR")?, v("MINOR")?, v("PATCH")?);
+    let sover = match (major.as_str(), minor.as_str()) {
+        ("0", "0") => format!("0.0.{patch}"),
+        ("0", _) => format!("0.{minor}"),
+        _ => major,
+    };
+    let name = std::env::var("CARGO_PKG_NAME")?.replace('-', "_");
+    Ok(format!("lib{name}.so.{sover}"))
 }
 
 /// Whether the host's `header`, with `_GNU_SOURCE`, declares `functions`: all (true), none (false); some fails.

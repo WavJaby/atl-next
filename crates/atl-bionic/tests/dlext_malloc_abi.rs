@@ -49,10 +49,18 @@ unsafe extern "C" {
     fn android_mallopt(opcode: c_int, arg: *mut c_void, arg_size: usize) -> bool;
     fn dlclose(handle: *mut c_void) -> c_int;
     fn dlerror() -> *const c_char;
+    fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
+    fn dl_iterate_phdr(
+        f: Option<unsafe extern "C" fn(*mut c_void, usize, *mut c_void) -> c_int>,
+        data: *mut c_void,
+    ) -> c_int;
 }
 
-/// glibc's `RTLD_NOW`, the same on every glibc arch (bits/dlfcn.h).
+/// glibc's `RTLD_NOW`, `RTLD_NOLOAD`, the same on every glibc arch (bits/dlfcn.h).
 const RTLD_NOW: c_int = 2;
+const RTLD_NOLOAD: c_int = 4;
+/// libatl_bionic's soname, as readelf -d shows the cargo-c build (version 0.0.0).
+const BIONIC: &str = "libatl_bionic.so.0.0.0";
 /// bionic dlext.h bits.
 const RESERVED_ADDRESS: u64 = 0x1;
 const USE_LIBRARY_FD_OFFSET: u64 = 0x20;
@@ -216,6 +224,45 @@ fn loads_in_the_namespace_or_plain() {
         assert!(none.is_null());
         assert!(take_dlerror().is_some());
     }
+}
+
+/// The bionic public names a zygote preloads (public.libraries.txt) as AOSP returns them: the already-loaded object, by runtime soname (glibc's `libm.so` is a linker script, no ELF).
+/// libc.so / libdl.so name this library's cdylib, which a test binary does not load: both sides null here, the same handle in a process that has it (nb-identity, the zygote).
+#[test]
+fn public_names_return_the_loaded_object() {
+    // SAFETY: NUL-terminated names, dlopen flags, handles from the loads
+    unsafe {
+        let libm = dlopen(c"libm.so.6".as_ptr(), RTLD_NOW);
+        assert!(!libm.is_null());
+        let before = loaded_objects();
+        let mapped = android_dlopen_ext(c"libm.so".as_ptr(), RTLD_NOW, std::ptr::null());
+        assert_eq!(mapped, libm, "{:?}", take_dlerror());
+        assert_eq!(loaded_objects(), before);
+        for (public, host) in [("libc.so", BIONIC), ("libdl.so", BIONIC)] {
+            let public = std::ffi::CString::new(public).unwrap();
+            let host = std::ffi::CString::new(host).unwrap();
+            assert_eq!(
+                android_dlopen_ext(public.as_ptr(), RTLD_NOW | RTLD_NOLOAD, std::ptr::null()),
+                dlopen(host.as_ptr(), RTLD_NOW | RTLD_NOLOAD)
+            );
+        }
+        for h in [mapped, libm] {
+            assert_eq!(dlclose(h), 0);
+        }
+    }
+}
+
+/// The objects in the process's link map (`dl_iterate_phdr` calls).
+fn loaded_objects() -> usize {
+    unsafe extern "C" fn count(_: *mut c_void, _: usize, n: *mut c_void) -> c_int {
+        // SAFETY: n is the &mut usize passed below
+        unsafe { *n.cast::<usize>() += 1 };
+        0
+    }
+    let mut n = 0usize;
+    // SAFETY: a callback of dl_iterate_phdr's type; data outlives the call
+    unsafe { dl_iterate_phdr(Some(count), (&raw mut n).cast()) };
+    n
 }
 
 #[test]

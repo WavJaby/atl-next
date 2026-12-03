@@ -78,13 +78,44 @@ pub fn exported(_name: &[u8]) -> &'static Namespace {
     &DEFAULT
 }
 
-/// Loads `name` in `ns` with `dlopen` flags `flags`: `dlopen`'s result, its error in `dlerror`.
+/// bionic's public sonames -> the host object carrying that surface, by runtime soname, resolved by the target's own ld.so (no file staged).
+/// libc/libdl: this library, as bionic's handle (dlsym scope = bionic-only names + its DT_NEEDED glibc). libm, libstdc++: the target's.
+/// glibc's `libc.so`/`libm.so` are dev-package linker scripts and `libdl.so`/`libstdc++.so` exist only with dev packages: a load by the bionic name would fail or map a second copy.
+/// libstdc++.so.6: soversion 6 since GCC 3.4; no header names it.
+const PUBLIC_SONAMES: [(&CStr, &CStr); 4] = [
+    (c"libc.so", host::BIONIC),
+    (c"libdl.so", host::BIONIC),
+    (c"libm.so", host::LIBM),
+    (c"libstdc++.so", c"libstdc++.so.6"),
+];
+
+/// build.rs `public_sonames`.
+mod host {
+    use core::ffi::CStr;
+    include!(concat!(env!("OUT_DIR"), "/public_sonames.rs"));
+}
+
+/// The host soname a load of `name` opens: [`PUBLIC_SONAMES`]' for a bare public name (no `/`), else `name`.
+pub fn host_name(name: &CStr) -> &CStr {
+    PUBLIC_SONAMES
+        .iter()
+        .find(|(public, _)| *public == name)
+        .map_or(name, |(_, host)| host)
+}
+
+/// Loads `name` in `ns` with `dlopen` flags `flags`: `dlopen`'s result for [`host_name`], its error in `dlerror`.
 ///
 /// # Safety
 /// `dlopen`'s contract: `name` null (the main program) or a NUL-terminated path.
 pub unsafe fn open(name: *const c_char, flags: c_int, _ns: &Namespace) -> *mut c_void {
-    // SAFETY: the caller's contract
-    unsafe { dlopen(name, flags) }
+    if name.is_null() {
+        // SAFETY: the caller's contract
+        return unsafe { dlopen(name, flags) };
+    }
+    // SAFETY: the caller's contract: NUL-terminated
+    let host = host_name(unsafe { CStr::from_ptr(name) });
+    // SAFETY: a NUL-terminated name
+    unsafe { dlopen(host.as_ptr(), flags) }
 }
 
 /// bionic `do_android_get_LD_LIBRARY_PATH` (`linker.cpp`): the default namespace's configured search paths (ld.config's, or `LD_LIBRARY_PATH` as the linker parsed it at startup), `:`-joined.
@@ -120,7 +151,19 @@ pub fn fail(detail: &CStr) {
 
 #[cfg(test)]
 mod tests {
-    use super::default_library_paths;
+    use super::{default_library_paths, host_name};
+
+    // bionic's 4 public libc-side names -> glibc runtime sonames (x86_64/aarch64/arm glibc: libm.so.6) or this library's cargo-c soname; anything else, paths included, unchanged
+    #[test]
+    fn public_names_map_to_runtime_sonames() {
+        // readelf -d of the cargo-c build of version 0.0.0
+        assert_eq!(host_name(c"libc.so"), c"libatl_bionic.so.0.0.0");
+        assert_eq!(host_name(c"libdl.so"), c"libatl_bionic.so.0.0.0");
+        assert_eq!(host_name(c"libm.so"), c"libm.so.6");
+        assert_eq!(host_name(c"libstdc++.so"), c"libstdc++.so.6");
+        assert_eq!(host_name(c"/lib/libc.so"), c"/lib/libc.so");
+        assert_eq!(host_name(c"libz.so"), c"libz.so");
+    }
 
     // no configured path: the empty string, which needs its NUL (1 byte); a 0-byte buffer is bionic's "buffer too small" abort
     #[test]

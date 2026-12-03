@@ -315,9 +315,9 @@ func (p *artPackage) factory(name string, seen map[string]bool) (artType, error)
 	return t, nil
 }
 
-// artHooks: the translated load hooks taking no arguments -> the properties each appends (nil: none in this environment); codegen, which takes the module's own, is artPlugin.codegen.
+// artHooks: the translated load hooks taking no arguments -> the properties each appends to module m (nil: none in this environment); codegen, which takes the module's own, is artPlugin.codegen.
 // A hook outside it fails the run.
-var artHooks = map[string]func(*artPlugin) *Obj{
+var artHooks = map[string]func(*artPlugin, *Module) *Obj{
 	"addImplicitFlags": (*artPlugin).implicitFlags,
 	"globalDefaults":   (*artPlugin).globalDefaults,
 	// CUSTOM_TARGET_LINKER unset -> no dynamic_linker
@@ -455,7 +455,7 @@ func (a *artPlugin) apply(m *Module) {
 		if h.name == "codegen" {
 			p = a.codegen(p, h.codegen)
 		} else if f := artHooks[h.name]; f != nil {
-			p = merge(p, f(a))
+			p = merge(p, f(a, m))
 		}
 	}
 	m.Props = p
@@ -495,10 +495,15 @@ func lists(kv ...any) *Obj {
 // false would be ART_TARGET_ANDROID, which needs all of those from the platform. The NativeBridge trampoline of RegisterNatives (jni_internal.cc GenerateNativeBridgeTrampoline) is ART_TARGET_ANDROID-only upstream; patches/aosp/art widens it to ART_TARGET.
 const artTargetLinux = true
 
-// implicitFlags: addImplicitFlags for artTargetLinux.
-func (a *artPlugin) implicitFlags() *Obj {
+// androidBranchModules: ART modules built with ART_TARGET_ANDROID although artTargetLinux; each still gets ART_TARGET_LINUX from art_defaults, and its guards test ART_TARGET_ANDROID only, so Android wins.
+// libnativebridge: its Android branch's OpenSystemLibrary loads through android_dlopen_ext in the system namespace (the device route, so atl-bionic maps bionic's public names); its Linux branch
+// calls dlopen directly. Its other Android-only parts: dlext_namespaces.h and libdl_android (atl-bionic).
+var androidBranchModules = map[string]bool{"libnativebridge": true}
+
+// implicitFlags: addImplicitFlags of module m for artTargetLinux, unless m is in androidBranchModules.
+func (a *artPlugin) implicitFlags(m *Module) *Obj {
 	target := "-DART_TARGET_ANDROID"
-	if artTargetLinux {
+	if artTargetLinux && !androidBranchModules[m.Name] {
 		target = "-DART_TARGET_LINUX"
 	}
 	return block(lists("cflags", []string{"-DART_TARGET", target}), "target", sideBlocks[Device])
@@ -510,7 +515,7 @@ func (a *artPlugin) implicitFlags() *Obj {
 //   - ART_FORCE_TRY_PREDICATED_SIMD, ART_ENABLE_ADDRESS_SANITIZER, ART_DEX_FILE_ACCESS_TRACKING unset; USE_D8_DESUGAR not "false".
 //   - no sanitizer: stack overflow gaps 8192 and frame size limit 1744 on both sides (the plugin's non-sanitizer constants).
 //   - base address deltas: LIBART_IMG_{TARGET,HOST}_{MIN,MAX}_BASE_ADDRESS_DELTA defaults.
-func (a *artPlugin) globalDefaults() *Obj {
+func (a *artPlugin) globalDefaults(_ *Module) *Obj {
 	barrier := []string{"-DART_USE_READ_BARRIER=1", "-DART_READ_BARRIER_TYPE_IS_BAKER=1"}
 	cflags := slices.Concat([]string{"-O3", "-DART_DEFAULT_GC_TYPE_IS_CMC"}, barrier, []string{"-DART_USE_GENERATIONAL_GC=1", "-DART_USE_TLAB=1"})
 	for _, arch := range []string{"arm", "arm64", "riscv64", "x86", "x86_64"} {

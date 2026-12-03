@@ -2666,11 +2666,13 @@ mod tests {
     ];
 
     /// LN7-1 (D1 (a)): every preloadable name of the staged list loads on the host, as the Android-branch zygote preloads each and aborts on the first miss (public_libraries.cpp
-    /// `preloadable_public_libraries`, library_namespaces.cpp `Initialize`). The misses are LN7-0's measured U1 rows (`dlopen` through atl-bionic in the zygote's env): each must be linked by
-    /// host_art `PUBLIC_HOST_LINKS` or dropped by `PUBLIC_HOST_UNPROVIDED`, and a dropped row is a guest-unprovided row too (D1: no provider anywhere).
+    /// `preloadable_public_libraries`, library_namespaces.cpp `Initialize`). The misses are LN7-0's measured U1 rows (`dlopen` through atl-bionic in the zygote's env): each must be mapped by
+    /// atl-bionic `linker::host_name` (`MAPPED`; its unit test pins the targets) or dropped by `PUBLIC_HOST_UNPROVIDED`, and a dropped row is a guest-unprovided row too (D1: no provider anywhere).
     #[test]
     fn public_list_host_preload() {
-        use crate::host_art::{PUBLIC_HOST_LINKS, PUBLIC_HOST_UNPROVIDED, staged_public_list};
+        use crate::host_art::{PUBLIC_HOST_UNPROVIDED, staged_public_list};
+        // atl-bionic linker.rs PUBLIC_SONAMES' public names; not a dependency: the crate would put a second bionic state in the test binary
+        const MAPPED: [&str; 4] = ["libc.so", "libdl.so", "libm.so", "libstdc++.so"];
         const U1_MISSES: [&str; 9] = [
             "libamidi.so",
             "libc.so",
@@ -2696,8 +2698,7 @@ mod tests {
             };
             let opts: Vec<&str> = words.collect();
             let preload = !opts.contains(&"nopreload") && !opts.contains(&"32");
-            let linked = PUBLIC_HOST_LINKS.iter().any(|(p, _)| *p == soname);
-            if preload && U1_MISSES.contains(&soname) && !linked {
+            if preload && U1_MISSES.contains(&soname) && !MAPPED.contains(&soname) {
                 bad.push(format!("{soname}: preloaded, no host provider"));
             }
         }
