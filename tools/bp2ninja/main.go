@@ -380,7 +380,7 @@ func run(tree, out string, cfg Config, tools Tools, js javaSetup, omit map[strin
 		for _, row := range rows {
 			prop += row[0] + "=" + row[1] + "\n"
 		}
-		g.genFile(filepath.Join(out, buildPropFile), prop)
+		g.genFile(filepath.Join(out, buildPropInFile), prop)
 	}
 	g.baseTypes = map[string]string{}
 	g.soongConfigTypes = map[string]*soongConfigType{}
@@ -535,6 +535,9 @@ func run(tree, out string, cfg Config, tools Tools, js javaSetup, omit map[strin
 		ninja.WriteString(g.java.ninja(g))
 	}
 	ninja.WriteString(g.licenceNinja(tools.LicenceGate))
+	if js.release != "" {
+		ninja.WriteString(buildPropNinja(out))
+	}
 	if g.sepolicy {
 		ninja.WriteString(g.sepolicyNinja(tools.Sepolicy))
 	}

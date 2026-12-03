@@ -232,6 +232,11 @@ fn parse_orientation_reshape(s: &str) -> Result<OrientationReshape, String> {
     }
 }
 
+/// System property `name` of the services' area; None when unset.
+fn system_property(name: &str) -> Result<Option<String>> {
+    rustutils::system_properties::read(name).with_context(|| format!("reading {name}"))
+}
+
 /// ActivityTaskManagerService's GL_ES_VERSION: `SystemProperties.getInt("ro.opengles.version", GL_ES_VERSION_UNDEFINED)` (:867); unset -> 0. A value that is not an int is atld's bug: fail the start.
 fn gl_es_version() -> Result<i32> {
     let name = atl_property_service::GLES_VERSION;
@@ -316,6 +321,16 @@ fn main() -> Result<()> {
     }
     // one appId pool across the scans and the sessions, system packages first (PMS's boot order), rebuilt from packages.json (Settings.readLPw)
     let mut identity = identity(a.system_dir.as_deref(), &a.data_packages)?;
+    // PMS's upgrade check (PackageManagerService.java:2242-2246): the partitions' fingerprint against the stored one; the new value is saved with the boot's publish
+    let fingerprint = package_settings::partitions_fingerprint(system_property)?;
+    let upgraded_from = identity.settings.take_upgrade(&fingerprint);
+    if let Some(old) = &upgraded_from {
+        writeln!(
+            std::io::stderr(),
+            "services: Upgrading from {old} to {fingerprint} ({})",
+            system_property("ro.build.fingerprint")?.unwrap_or_default()
+        )?;
+    }
     let scanned: Vec<PackageRecord> = install::scan(
         &control,
         a.partitions.as_deref(),
@@ -324,6 +339,15 @@ fn main() -> Result<()> {
         &config,
         &libraries,
     )?;
+    // an upgrade empties every package's code cache, keeping ART profiles (:2387-2405; ours are not under code_cache). No permission re-grant (:2371-2376): the permission states are
+    // rebuilt from the packages at every start (packages.rs Permissions, not persisted), so an upgraded boot already has fresh ones
+    if upgraded_from.is_some() {
+        for r in &scanned {
+            control
+                .clear_code_cache(r.name())
+                .with_context(|| format!("clearing the code cache of {}", r.name()))?;
+        }
+    }
     // user 0's package state as the last run left it: the recorded install versions (install::change_of) and the boot opt-ins; entries of packages no longer installed go after the install
     let state = Arc::new(match &a.system_dir {
         Some(dir) => PackageUserStates::load(dir),

@@ -8,8 +8,29 @@ import (
 	"strings"
 )
 
-// buildPropFile: the generated build.prop under -out, written whenever a release config is given (-release). The property service (crate atl-property-service) loads it.
-const buildPropFile = "gen/build.prop"
+// buildPropFile: the generated build.prop under -out, built whenever a release config is given (-release). The property service (crate atl-property-service) loads it.
+// buildPropInFile: everything but the build number, written by the conversion; buildNumberFile: the build number (Soong's BUILD_NUMBER), one line, written by the caller (xtask native) before ninja runs.
+// A ninja edge joins them (buildPropNinja): the number changes every commit, and as a converter input it would rerun the whole conversion each time.
+const (
+	buildPropFile   = "gen/build.prop"
+	buildPropInFile = "gen/build.prop.in"
+	buildNumberFile = "build-number"
+)
+
+// buildPropNinja: the edge writing buildPropFile under out = buildPropInFile + `ro.build.version.incremental=<build number>` (gen_build_prop.py:199 `{BuildNumber}`), a default; an empty number fails the edge.
+// restat: an unchanged build.prop keeps its mtime.
+func buildPropNinja(out string) string {
+	number := esc(filepath.Join(out, buildNumberFile))
+	prop := esc(filepath.Join(out, buildPropFile))
+	return fmt.Sprintf(`rule buildprop
+  command = n=$$(cat $number) && test -n "$$n" && { cat $in && printf 'ro.build.version.incremental=%%s\n' "$$n"; } > $out.tmp && %s
+  restat = 1
+  description = build.prop
+build %s: buildprop %s | %s
+  number = %s
+default %s
+`, commitIfChanged, prop, esc(filepath.Join(out, buildPropInFile)), number, number, prop)
+}
 
 // buildVariant: the build variant ATL builds (gen_build_prop.py BuildVariant). Only `user` is implemented: buildProp's variant block is its user branch, and no userdebug/eng code exists without a consumer.
 // A release build: ATL is daily-use desktop software. ART doubles its thread-suspend timeouts on "user" (art/runtime/thread_list.cc WaitForSuspendBarrier); Build.TYPE; init's fingerprint.

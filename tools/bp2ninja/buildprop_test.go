@@ -4,9 +4,11 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Expected lines follow build/make/core/version_util.mk and gen_build_prop.py by hand: the fixture flags are bp2a's (REL) and a preview config's.
@@ -155,5 +157,51 @@ func TestReadBuildID(t *testing.T) {
 	}
 	if _, err := readBuildID(tree); err == nil {
 		t.Error("no BUILD_ID must fail")
+	}
+}
+
+// The edge run by ninja: build.prop = the conversion's part + the given build number; a new number rebuilds it, an empty one fails.
+func TestBuildPropNinjaIncremental(t *testing.T) {
+	if _, err := exec.LookPath("ninja"); err != nil {
+		t.Skip("no ninja")
+	}
+	out := t.TempDir()
+	write := func(rel, text string) {
+		p := filepath.Join(out, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("build.ninja", buildPropNinja(out))
+	write(buildPropInFile, "ro.build.id=BP2A.1\n")
+	run := func() error { return exec.Command("ninja", "-C", out).Run() }
+	for i, number := range []string{"0123456789ab", "ba9876543210"} {
+		write(buildNumberFile, number+"\n")
+		// past every earlier output: two writes within the filesystem's timestamp granularity read as unchanged to ninja
+		later := time.Now().Add(time.Duration(i+1) * time.Hour)
+		if err := os.Chtimes(filepath.Join(out, buildNumberFile), later, later); err != nil {
+			t.Fatal(err)
+		}
+		if err := run(); err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(filepath.Join(out, buildPropFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := "ro.build.id=BP2A.1\nro.build.version.incremental=" + number + "\n"; string(got) != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	}
+	write(buildNumberFile, "")
+	later := time.Now().Add(3 * time.Hour)
+	if err := os.Chtimes(filepath.Join(out, buildNumberFile), later, later); err != nil {
+		t.Fatal(err)
+	}
+	if run() == nil {
+		t.Error("an empty build number must fail the edge")
 	}
 }

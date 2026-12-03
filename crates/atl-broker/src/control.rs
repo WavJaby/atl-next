@@ -113,6 +113,11 @@ pub enum Request {
     RemoveCode {
         package: String,
     },
+    /// installd clearAppData with FLAG_CLEAR_CODE_CACHE_ONLY (CE + DE): the contents of `package`'s `code_cache` dirs go, the dirs stay. The services send it at boot only, for every
+    /// package, when the partitions' fingerprint changed (PMS's upgrade). Answered [`Response::CodeCacheCleared`].
+    ClearCodeCache {
+        package: String,
+    },
     /// The services accepted scan `dir` as `package`: create its data dirs (installd createAppData, as for any package) and let start requests name it. Answered [`Response::Committed`].
     ScanCommit {
         dir: String,
@@ -152,6 +157,7 @@ impl Request {
             | Request::Commit { .. }
             | Request::ScanCommit { .. }
             | Request::RemoveCode { .. }
+            | Request::ClearCodeCache { .. }
             | Request::Abandon { .. } => true,
             Request::Start(_)
             | Request::Kill { .. }
@@ -230,6 +236,8 @@ pub enum Response {
     Abandoned,
     /// The /data package's code is gone ([`Request::RemoveCode`]); absent code is not an error.
     CodeRemoved,
+    /// The package's code caches are empty ([`Request::ClearCodeCache`]); an absent dir is not an error.
+    CodeCacheCleared,
     /// The notification's fate.
     Notified {
         outcome: NotifyOutcome,

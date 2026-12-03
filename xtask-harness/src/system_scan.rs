@@ -21,6 +21,8 @@
 //! The updated-system row (SP4-2, [`updated_system`]): five runs on one data root, the system copy v1 (or v9 in run 5) placed by `--file`; the update checks are the module
 //! doc of [`updated_system`]. Versions are the fixture's manifest with its versionCode rewritten in scratch; v3 is signed by another key.
 //! Rows `store-lost` ([`store_lost`]: the update's store row lost) and `preinstalled` ([`preinstalled`]: a system copy arriving over a /data install; mismatch / newer / older) use the same versions.
+//!
+//! The upgrade row (SP4-4, [`upgrade`]): a changed partitions fingerprint empties every package's code cache at boot.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -52,6 +54,9 @@ pub struct Args {
     /// Remove the stored package settings after the identity arm's first run (deliberate break): its uid checks must fail.
     #[arg(long)]
     break_no_store: bool,
+    /// Leave the stored fingerprint unchanged before the upgrade row's third run (deliberate break): no upgrade, so its upgrade and code cache checks must fail.
+    #[arg(long)]
+    break_no_clear: bool,
     /// Print the app's whole log.
     #[arg(long, short)]
     verbose: bool,
@@ -165,7 +170,83 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     if updated_system(root, args, &work)? == ExitCode::FAILURE {
         code = ExitCode::FAILURE;
     }
+    if upgrade(root, args, &work, &apk)? == ExitCode::FAILURE {
+        code = ExitCode::FAILURE;
+    }
     Ok(code)
+}
+
+/// The services' upgrade line (PackageManagerService.java:2246, system_services.rs).
+const UPGRADING: &str = "Upgrading from";
+
+/// The upgrade row (SP4-4): three runs on one data root R. Run 1 installs the fixture (first boot: no upgrade); the gate then places a marker in its `data/code_cache` and
+/// `data_de/code_cache` and one in `data/files`. Run 2, stored fingerprint unchanged: no upgrade, every marker stays. The gate then sets R's stored fingerprint to another value;
+/// run 3 is an upgrade: the line, both code cache markers gone (their dirs kept), the files marker kept. `--break-no-clear` leaves the stored fingerprint as it is: run 3's checks must fail.
+fn upgrade(root: &Path, args: &Args, work: &Path, apk: &Path) -> Result<ExitCode> {
+    let dir = work.join("upgrade");
+    let data = dir.join("data");
+    if data.exists() {
+        std::fs::remove_dir_all(&data)?;
+    }
+    std::fs::create_dir_all(&data)?;
+    let rt = || -> Result<Runtime> { Ok(fixture_runtime(root, args)?.with_data_root(&data)) };
+    let services = |name: &str| {
+        std::fs::read_to_string(launch_free(&dir, name, vec![]).log("services")).unwrap_or_default()
+    };
+    let app = data.join("apps").join(PACKAGE);
+    let caches = [
+        app.join("data/code_cache/sp4-4-marker"),
+        app.join("data_de/code_cache/sp4-4-marker"),
+    ];
+    let kept = app.join("data/files/sp4-4-marker");
+    let first = identity_run(
+        rt()?,
+        &dir,
+        "run1",
+        vec![Package::base(apk.to_path_buf())],
+        || true,
+    )?;
+    for f in caches.iter().chain([&kept]) {
+        std::fs::create_dir_all(f.parent().expect("marker dir"))?;
+        std::fs::write(f, b"sp4-4")?;
+    }
+    identity_run(rt()?, &dir, "run2", vec![], || true)?;
+    let after_run2 = caches.iter().chain([&kept]).all(|f| f.exists());
+    if !args.break_no_clear {
+        let file = data.join("system").join("packages.json");
+        let mut json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
+        ensure!(
+            json.get("fingerprint").is_some_and(|v| v.is_string()),
+            "{}: no stored fingerprint",
+            file.display()
+        );
+        json["fingerprint"] = "a fingerprint of another build".into();
+        std::fs::write(&file, serde_json::to_vec_pretty(&json)?)?;
+    }
+    identity_run(rt()?, &dir, "run3", vec![], || true)?;
+    let (s1, s2, s3) = (services("run1"), services("run2"), services("run3"));
+    let checks = [
+        (
+            "run 1 installs the fixture, no upgrade (first boot)",
+            first.0.is_some() && !s1.contains(UPGRADING),
+        ),
+        (
+            "run 2 (stored fingerprint unchanged): no upgrade, every marker stays",
+            !s2.contains(UPGRADING) && after_run2,
+        ),
+        (
+            "run 3 (stored fingerprint changed): Upgrading from",
+            s3.contains(UPGRADING),
+        ),
+        (
+            "run 3 empties both code caches, keeping their dirs",
+            caches
+                .iter()
+                .all(|f| !f.exists() && f.parent().is_some_and(Path::is_dir)),
+        ),
+        ("run 3 keeps the files/ marker", kept.exists()),
+    ];
+    Ok(judge_rows("upgrade", &checks, &dir))
 }
 
 /// The second package of the identity arm (any fixture with another package name).

@@ -3,7 +3,7 @@
 //! The broker's role, played for now by xtask and test harnesses through the `atl-property-service` binary; atld's live service (setprop, persist.*) comes later.
 //!
 //! Defaults, by source (a key no AOSP code needs from us stays unset: readers take their own default, e.g. `ro.hw_timeout_multiplier` -> 1, `log.tag.*` -> INFO):
-//! - the converter's build.prop (bp2ninja buildprop.go): `ro.build.id`, `ro.build.version.*` from the release config; `ro.build.tags` from the key set that signed the build (get_build_keys); the user variant block (`ro.build.type`, `ro.secure`, `ro.adb.secure`, `ro.debuggable`, ...).
+//! - the converter's build.prop (bp2ninja buildprop.go): `ro.build.id`, `ro.build.version.*` from the release config, `ro.build.version.incremental` = the build's commit; `ro.build.tags` from the key set that signed the build (get_build_keys); the user variant block (`ro.build.type`, `ro.secure`, `ro.adb.secure`, `ro.debuggable`, ...).
 //! - `CONSTANTS`: what neither the tree nor the host decides, each with its reason.
 //! - arches.toml as the board config, AOSP's board_config.mk rules (build.rs): `ro.product.cpu.abilist`, `abilist32`, `abilist64`.
 //! - derived as init derives it when unset: `ro.build.fingerprint` (`fingerprint`).
@@ -26,8 +26,6 @@ pub type Property = (String, String);
 
 /// Values that are this runtime's choice, not derivable from the AOSP tree or the host.
 const CONSTANTS: &[(&str, &str)] = &[
-    // BUILD_NUMBER: a build server's number; ATL numbers no builds yet
-    ("ro.build.version.incremental", "0"),
     // Build.BRAND / MANUFACTURER / MODEL / DEVICE / PRODUCT: the runtime, not the host hardware (apps key device quirks on them; no real device's quirks apply)
     ("ro.product.brand", "ATL"),
     ("ro.product.manufacturer", "ATL"),
@@ -252,7 +250,7 @@ mod tests {
     use std::sync::atomic::AtomicU32;
 
     // the converter's output for a user build: the release lines, then the variant block (buildVariant = user, gen_build_prop.py)
-    const BUILD_PROP: &str = "# generated\nro.build.id=BP2A.1\n\nro.build.version.release_or_codename = 16\nro.build.version.sdk=36\nro.build.tags=dev-keys\nro.build.type=user\nro.secure=1\nsecurity.perf_harden=1\nro.adb.secure=1\nro.allow.mock.location=0\nro.debuggable=0\n";
+    const BUILD_PROP: &str = "# generated\nro.build.id=BP2A.1\n\nro.build.version.release_or_codename = 16\nro.build.version.sdk=36\nro.build.version.incremental=0123456789ab\nro.build.tags=dev-keys\nro.build.type=user\nro.secure=1\nsecurity.perf_harden=1\nro.adb.secure=1\nro.allow.mock.location=0\nro.debuggable=0\n";
 
     fn words(bytes: &[u8]) -> Vec<AtomicU32> {
         bytes
@@ -308,8 +306,8 @@ mod tests {
             p[1],
             ("ro.build.version.release_or_codename".into(), "16".into())
         );
-        // the fixture's four release lines and six variant lines; the comment and blank line skipped
-        assert_eq!(p.len(), 10);
+        // the fixture's four release lines, the build number and six variant lines; the comment and blank line skipped
+        assert_eq!(p.len(), 11);
         for bad in ["novalue", "ro.x?=1", "=1", "a b=1"] {
             assert!(
                 matches!(
@@ -381,10 +379,10 @@ mod tests {
             persist_timezone("Asia/Taipei"),
             ("persist.sys.timezone".to_owned(), "Asia/Taipei".to_owned())
         );
-        // init's layout over the constants above and the fixture's id / release / tags
+        // init's layout over the constants above and the fixture's id / release / incremental / tags
         assert_eq!(
             read(&a, "ro.build.fingerprint").as_deref(),
-            Some("ATL/atl/atl:16/BP2A.1/0:user/dev-keys")
+            Some("ATL/atl/atl:16/BP2A.1/0123456789ab:user/dev-keys")
         );
         // unset keys stay unset: their readers' defaults apply
         assert_eq!(read(&a, "ro.hw_timeout_multiplier"), None);

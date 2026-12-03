@@ -1536,6 +1536,37 @@ impl Host {
         Ok(())
     }
 
+    /// Request `ClearCodeCache` (installd clearAppData, FLAG_CLEAR_CODE_CACHE_ONLY, CE + DE: delete_dir_contents): the entries of `code_cache` in the package's data dirs go, the dirs stay;
+    /// a symlink goes itself, never its target. Only the boot scan asks (PMS's upgrade), before any process of the package runs.
+    fn clear_code_cache(&self, package: &str) -> Result<()> {
+        ensure!(
+            valid_package_name(package),
+            "{package:?}: not a package name"
+        );
+        let mut removed = 0;
+        for item in [host_layout::Item::Data, host_layout::Item::DataDe] {
+            let dir = self.root.package(package, item).join("code_cache");
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(e) => e,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
+            };
+            for entry in entries {
+                let path = entry?.path();
+                if std::fs::symlink_metadata(&path)?.is_dir() {
+                    std::fs::remove_dir_all(&path)?;
+                } else {
+                    std::fs::remove_file(&path)?;
+                }
+                removed += 1;
+            }
+        }
+        log(format_args!(
+            "cleared code cache of {package}: {removed} entries"
+        ));
+        Ok(())
+    }
+
     /// installd createAppData: the package's data dirs and its external dirs.
     fn create_app_data(&self, package: &str) -> Result<()> {
         use host_layout::Item;
@@ -2545,6 +2576,9 @@ fn answerer(host: Arc<Host>) -> impl FnMut(Request) -> Response + Send + 'static
             Request::RemoveCode { package } => {
                 host.remove_code(&package).map(|()| Response::CodeRemoved)
             }
+            Request::ClearCodeCache { package } => host
+                .clear_code_cache(&package)
+                .map(|()| Response::CodeCacheCleared),
             Request::Notify {
                 package,
                 key,

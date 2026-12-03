@@ -101,6 +101,19 @@ impl ControlSocket {
         }
     }
 
+    /// Empties `package`'s code cache dirs (installd clearAppData, FLAG_CLEAR_CODE_CACHE_ONLY; the dirs stay).
+    pub fn clear_code_cache(&self, package: &str) -> io::Result<()> {
+        match self.call(&Request::ClearCodeCache {
+            package: package.to_owned(),
+        })? {
+            Response::CodeCacheCleared => Ok(()),
+            Response::Error { message } => Err(io::Error::other(message)),
+            other => Err(io::Error::other(format!(
+                "clear code cache answered {other:?}"
+            ))),
+        }
+    }
+
     /// Accepts scan `dir` as `package` of `uid`: its data dirs are created.
     pub fn scan_commit(&self, dir: &str, package: &str, uid: u32) -> io::Result<()> {
         match self.call(&Request::ScanCommit {

@@ -20,9 +20,9 @@ use crate::sources::Pin;
 use crate::timing::Timings;
 use crate::verdict::{Failure, Verdict};
 use crate::{
-    arches, build_pool, converter, deps, fetch, native_gates, ndk_surface, none_gate, packages,
-    patch, providers, prune, runtimes, sources, system, tree, triage, upstream, workspace,
-    ws_config,
+    arches, build_pool, converter, deps, fetch, git, native_gates, ndk_surface, none_gate,
+    packages, patch, providers, prune, runtimes, sources, system, tree, triage, upstream,
+    workspace, ws_config,
 };
 
 #[derive(clap::Args, Clone)]
@@ -609,6 +609,15 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             runtimes_pass2(root, args, &graph_out, &tree, &graph, p, &env)
         })?;
     }
+    // build.prop's ro.build.version.incremental (bp2ninja buildprop.go, Soong's BUILD_NUMBER): this checkout's commit, so each commit is a new build
+    // (PackageManagerService sees an upgrade); a dirty tree adds nothing: a rebuild without a commit is the same build
+    write_if_changed(
+        &graph_out.join(BUILD_NUMBER_FILE),
+        &format!(
+            "{}\n",
+            git::git(Some(root), &["rev-parse", "--short=12", "HEAD"])?.trim()
+        ),
+    )?;
     let ninja_started = Instant::now();
     let ninja_from = ninja_log_len(&graph_out);
     let status = Command::new("ninja")
@@ -1674,6 +1683,8 @@ fn build_crates<'a>(
 
 /// The converter's argument file in the out dir (tools/bp2ninja regen.go): build.ninja's regeneration edge reads it, so a changed flag or goal reruns the conversion.
 const CONVERTER_ARGS: &str = "bp2ninja.args";
+/// The build number file in the out dir (tools/bp2ninja buildprop.go buildNumberFile): an input of build.prop's ninja edge, not of the conversion.
+const BUILD_NUMBER_FILE: &str = "build-number";
 
 /// The goals `<out>`'s converter argument file names, None without one: what its build.ninja was converted for. The file is one argument per line, flags first, then the goals (bp2ninja main.go `flag.Args()`); every flag [`convert`]'s argv holds takes a value, so flag and value lines pair up.
 pub(crate) fn converter_goals(out: &Path) -> Result<Option<BTreeSet<String>>> {
