@@ -10,13 +10,19 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use rustix::fs::{MemfdFlags, memfd_create};
 
+use atl_wayland_wire::Client;
+
 use crate::nested_wayland::{Arg, NestedCompositor, REGISTRY_BIND, word};
 
 const SCREENCOPY: &str = "zwlr_screencopy_manager_v1";
 /// v3 announces `buffer_done`; the first `buffer` offer (shm) is all this client needs.
 const SCREENCOPY_VERSION: u32 = 3;
 const MANAGER_CAPTURE_OUTPUT: u16 = 0;
+const MANAGER_CAPTURE_OUTPUT_REGION: u16 = 1;
 const FRAME_COPY: u16 = 0;
+const FRAME_DESTROY: u16 = 1;
+const BUFFER_DESTROY: u16 = 0;
+const POOL_DESTROY: u16 = 1;
 const FRAME_EVENT_BUFFER: u16 = 0;
 const FRAME_EVENT_FLAGS: u16 = 1;
 const FRAME_EVENT_READY: u16 = 2;
@@ -154,116 +160,198 @@ impl Image {
 
 /// The compositor's first output as it is at its next repaint. One connection per capture: a shot is rare, and no state outlives it.
 pub fn capture(nested: &NestedCompositor) -> Result<Image> {
-    let (mut c, registry, globals) = nested.connect()?;
-    let mut bind = |iface: &str, version: u32| -> Result<u32> {
-        let &(name, offered) = globals
-            .get(iface)
-            .with_context(|| format!("the compositor has no {iface}"))?;
-        let id = c.new_id();
-        c.send(
-            registry,
-            REGISTRY_BIND,
+    Grabber::new(nested)?.grab(None)
+}
+
+/// `(format, width, height, stride)` of a `buffer` offer.
+type Shape = (u32, u32, u32, u32);
+
+/// An shm buffer of one [`Shape`]: its memfd and protocol ids, reused while the offers keep that shape.
+struct Buffer {
+    shape: Shape,
+    file: File,
+    pool: u32,
+    buffer: u32,
+}
+
+/// One connection for many captures (`record`): binds once and reuses the shm buffer, so a capture costs the copy alone, not a connect + bind + memfd each time.
+pub struct Grabber {
+    c: Client,
+    shm: u32,
+    output: u32,
+    manager: u32,
+    buffer: Option<Buffer>,
+}
+
+impl Grabber {
+    pub fn new(nested: &NestedCompositor) -> Result<Grabber> {
+        let (mut c, registry, globals) = nested.connect()?;
+        let mut bind = |iface: &str, version: u32| -> Result<u32> {
+            let &(name, offered) = globals
+                .get(iface)
+                .with_context(|| format!("the compositor has no {iface}"))?;
+            let id = c.new_id();
+            c.send(
+                registry,
+                REGISTRY_BIND,
+                &[
+                    Arg::U(name),
+                    Arg::S(iface),
+                    Arg::U(offered.min(version)),
+                    Arg::U(id),
+                ],
+            );
+            Ok(id)
+        };
+        let shm = bind("wl_shm", 1)?;
+        let output = bind("wl_output", 1)?;
+        let manager = bind(SCREENCOPY, SCREENCOPY_VERSION)?;
+        Ok(Grabber {
+            c,
+            shm,
+            output,
+            manager,
+            buffer: None,
+        })
+    }
+
+    /// The output at its next repaint: whole, or only `region` = (x, y, w, h) in output pixels (`capture_output_region`: the compositor copies just that rectangle).
+    pub fn grab(&mut self, region: Option<(u32, u32, u32, u32)>) -> Result<Image> {
+        let frame = self.c.new_id();
+        match region {
+            None => self.c.send(
+                self.manager,
+                MANAGER_CAPTURE_OUTPUT,
+                &[Arg::U(frame), Arg::I(0), Arg::U(self.output)],
+            ),
+            Some((x, y, w, h)) => self.c.send(
+                self.manager,
+                MANAGER_CAPTURE_OUTPUT_REGION,
+                &[
+                    Arg::U(frame),
+                    Arg::I(0),
+                    Arg::U(self.output),
+                    Arg::I(i32::try_from(x)?),
+                    Arg::I(i32::try_from(y)?),
+                    Arg::I(i32::try_from(w)?),
+                    Arg::I(i32::try_from(h)?),
+                ],
+            ),
+        }
+        let result = self.copy(frame);
+        self.c.send(frame, FRAME_DESTROY, &[]);
+        result
+    }
+
+    fn copy(&mut self, frame: u32) -> Result<Image> {
+        let deadline = Instant::now() + CAPTURE_WAIT;
+        let mut offered = None;
+        let shape = loop {
+            for (object, opcode, body) in self.c.roundtrip()? {
+                if object != frame {
+                    continue;
+                }
+                match opcode {
+                    FRAME_EVENT_BUFFER => {
+                        let shape = (
+                            word(&body, 0)?,
+                            word(&body, 4)?,
+                            word(&body, 8)?,
+                            word(&body, 12)?,
+                        );
+                        offered.get_or_insert(shape);
+                    }
+                    FRAME_EVENT_FAILED => bail!("the compositor refused the capture"),
+                    _ => {}
+                }
+            }
+            if let Some(shape) = offered {
+                break shape;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "no buffer offer within {CAPTURE_WAIT:?}"
+            );
+            std::thread::sleep(POLL);
+        };
+        let buffer = self.buffer_for(shape)?;
+        self.c.send(frame, FRAME_COPY, &[Arg::U(buffer)]);
+        let mut flags = 0;
+        'copy: loop {
+            for (object, opcode, body) in self.c.roundtrip()? {
+                if object != frame {
+                    continue;
+                }
+                match opcode {
+                    FRAME_EVENT_FLAGS => flags = word(&body, 0)?,
+                    FRAME_EVENT_READY => break 'copy,
+                    FRAME_EVENT_FAILED => bail!("the compositor failed the copy"),
+                    _ => {}
+                }
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "no frame within {CAPTURE_WAIT:?}"
+            );
+            std::thread::sleep(POLL);
+        }
+        let (format, width, height, stride) = shape;
+        let mut raw = vec![0; stride as usize * height as usize];
+        let file = &self.buffer.as_ref().context("no buffer")?.file;
+        file.read_exact_at(&mut raw, 0)?;
+        to_rgba(
+            &raw,
+            format,
+            width,
+            height,
+            stride,
+            flags & FLAG_Y_INVERT != 0,
+        )
+    }
+
+    /// The buffer id for `shape`: the kept one, else a new memfd pool + buffer (the old ones destroyed).
+    fn buffer_for(&mut self, shape: Shape) -> Result<u32> {
+        if let Some(b) = &self.buffer
+            && b.shape == shape
+        {
+            return Ok(b.buffer);
+        }
+        if let Some(old) = self.buffer.take() {
+            self.c.send(old.buffer, BUFFER_DESTROY, &[]);
+            self.c.send(old.pool, POOL_DESTROY, &[]);
+        }
+        let (format, width, height, stride) = shape;
+        let size = stride as usize * height as usize;
+        let file = File::from(memfd_create("atl-screencopy", MemfdFlags::CLOEXEC)?);
+        file.set_len(size as u64)?;
+        let pool = self.c.new_id();
+        self.c.attach(file.try_clone()?.into());
+        self.c.send(
+            self.shm,
+            SHM_CREATE_POOL,
+            &[Arg::U(pool), Arg::I(i32::try_from(size)?)],
+        );
+        let buffer = self.c.new_id();
+        self.c.send(
+            pool,
+            POOL_CREATE_BUFFER,
             &[
-                Arg::U(name),
-                Arg::S(iface),
-                Arg::U(offered.min(version)),
-                Arg::U(id),
+                Arg::U(buffer),
+                Arg::I(0),
+                Arg::I(i32::try_from(width)?),
+                Arg::I(i32::try_from(height)?),
+                Arg::I(i32::try_from(stride)?),
+                Arg::U(format),
             ],
         );
-        Ok(id)
-    };
-    let shm = bind("wl_shm", 1)?;
-    let output = bind("wl_output", 1)?;
-    let manager = bind(SCREENCOPY, SCREENCOPY_VERSION)?;
-    let frame = c.new_id();
-    c.send(
-        manager,
-        MANAGER_CAPTURE_OUTPUT,
-        &[Arg::U(frame), Arg::I(0), Arg::U(output)],
-    );
-    let deadline = Instant::now() + CAPTURE_WAIT;
-    let mut offered = None;
-    let (format, width, height, stride) = loop {
-        for (object, opcode, body) in c.roundtrip()? {
-            if object != frame {
-                continue;
-            }
-            match opcode {
-                FRAME_EVENT_BUFFER => {
-                    let shape = (
-                        word(&body, 0)?,
-                        word(&body, 4)?,
-                        word(&body, 8)?,
-                        word(&body, 12)?,
-                    );
-                    offered.get_or_insert(shape);
-                }
-                FRAME_EVENT_FAILED => bail!("the compositor refused the capture"),
-                _ => {}
-            }
-        }
-        if let Some(shape) = offered {
-            break shape;
-        }
-        ensure!(
-            Instant::now() < deadline,
-            "no buffer offer within {CAPTURE_WAIT:?}"
-        );
-        std::thread::sleep(POLL);
-    };
-    let size = stride as usize * height as usize;
-    let file = File::from(memfd_create("atl-screencopy", MemfdFlags::CLOEXEC)?);
-    file.set_len(size as u64)?;
-    let pool = c.new_id();
-    c.attach(file.try_clone()?.into());
-    c.send(
-        shm,
-        SHM_CREATE_POOL,
-        &[Arg::U(pool), Arg::I(i32::try_from(size)?)],
-    );
-    let buffer = c.new_id();
-    c.send(
-        pool,
-        POOL_CREATE_BUFFER,
-        &[
-            Arg::U(buffer),
-            Arg::I(0),
-            Arg::I(i32::try_from(width)?),
-            Arg::I(i32::try_from(height)?),
-            Arg::I(i32::try_from(stride)?),
-            Arg::U(format),
-        ],
-    );
-    c.send(frame, FRAME_COPY, &[Arg::U(buffer)]);
-    let mut flags = 0;
-    'copy: loop {
-        for (object, opcode, body) in c.roundtrip()? {
-            if object != frame {
-                continue;
-            }
-            match opcode {
-                FRAME_EVENT_FLAGS => flags = word(&body, 0)?,
-                FRAME_EVENT_READY => break 'copy,
-                FRAME_EVENT_FAILED => bail!("the compositor failed the copy"),
-                _ => {}
-            }
-        }
-        ensure!(
-            Instant::now() < deadline,
-            "no frame within {CAPTURE_WAIT:?}"
-        );
-        std::thread::sleep(POLL);
+        self.buffer = Some(Buffer {
+            shape,
+            file,
+            pool,
+            buffer,
+        });
+        Ok(buffer)
     }
-    let mut raw = vec![0; size];
-    file.read_exact_at(&mut raw, 0)?;
-    to_rgba(
-        &raw,
-        format,
-        width,
-        height,
-        stride,
-        flags & FLAG_Y_INVERT != 0,
-    )
 }
 
 /// The shm buffer as [`Image`] pixels: channels to R G B A, stride padding dropped, alpha set opaque (X formats leave it undefined).

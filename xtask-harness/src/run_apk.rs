@@ -379,7 +379,11 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         Some(file) => {
             let text = std::fs::read_to_string(file)
                 .with_context(|| format!("reading {}", file.display()))?;
-            Some(drive::parse(&text).with_context(|| file.display().to_string())?)
+            let mut script = drive::parse(&text).with_context(|| file.display().to_string())?;
+            if script.records() {
+                script.ffmpeg = Some(crate::deps::binary(root, crate::record::FFMPEG_ROW)?);
+            }
+            Some(script)
         }
         None => None,
     };

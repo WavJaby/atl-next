@@ -62,6 +62,7 @@ mod qemu_jni;
 mod qemu_linker;
 mod qemu_spike;
 mod qemu_thread;
+mod record;
 mod remote;
 mod run_apk;
 mod rv_art;

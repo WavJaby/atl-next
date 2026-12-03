@@ -640,6 +640,17 @@ min_reason = "nested_wayland.rs:10: labwc >= 0.8"
 scope = ["test"]
 used_by = ["xtask:test"]
 
+# encoder of the drive step `record` (xtask-harness record.rs: .webp libwebp_anim, .gif, .mp4 libx264); a run-apk --drive script that records resolves it, nothing ships it
+[ffmpeg]
+debian = "ffmpeg"
+arch = "ffmpeg"
+binary = "ffmpeg"
+version_arg = "-version"
+min = "5.1"
+min_reason = "record.rs Format::args: -fps_mode, ffmpeg >= 5.1"
+scope = ["test"]
+used_by = ["xtask:run-apk"]
+
 # CIL compiler of the converter goal atl-sepolicy (sepolicy.go, Soong's secilc check + se_policy_binary): CIL -> binary policy, AOSP's neverallows checked. Build time only, nothing of it ships.
 # secilc has no version option: the package version is checked (same release as the checkpolicy row)
 [secilc]

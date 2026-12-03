@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::nested_wayland::NestedCompositor;
+use crate::record::{self, Recording};
 use crate::screencopy::{self, Diff, Image};
 use crate::wayland_proxy::{Event, PointerAction, Proxy, TouchAction};
 use crate::window;
@@ -28,7 +29,9 @@ Checkpoints: `expect-changed NAME [REGION]` / `expect-same NAME [REGION]` (now v
  | `expect-audio MS` (an `audio-mix` line with audible > 0 in the app log within MS) | `expect-counter KEY OP N` (KEY = `<outcome> <api>` of the diag counters summed over the run's logs, quoted; OP one of >= <= == > <).
 Branch: `if-log SOURCE TEXT MS` ... `end` = the steps inside run only when the line comes within MS (an optional first-run dialog) | `if-same NAME [REGION]` ... `end` = only when the region is `same` as the mark now (an optional dialog that logs nothing); one level, no other control flow.
 `changed` = more than CHANGED_FRACTION of the region's pixels differ by more than CHANGE_DELTA in a channel; `same` = no pixel differs by more than CHANGE_DELTA.
-`shot FILE.png` writes the content (relative to the current directory; a one-colour image fails). The app is stopped after the last step; a failed step exits non-zero, naming it.";
+`shot FILE.png` writes the content (relative to the current directory; a one-colour image fails).
+`record FILE... FPS MS` captures the content every 1/FPS s for MS ms while the next steps run (one recording at a time), then encodes it with ffmpeg into each FILE by extension: `.webp` (animated, <= 720 px wide), `.gif` (128 colours, <= 720 px), `.mp4` (H.264 yuv420p, faststart, <= 1280 px); frame durations are the measured capture gaps, no audio, no metadata. Zero frames or every frame one colour fails; the run waits for MS before it ends.
+The app is stopped after the last step; a failed step exits non-zero, naming it.";
 
 const BTN_LEFT: u32 = 0x110;
 /// One softpipe frame of a large window takes seconds under load, so a frame wait bounds a hang, not a pace.
@@ -142,6 +145,12 @@ pub enum Step {
     KeyHalf(u32, bool),
     Resize(i32, i32),
     Shot(PathBuf),
+    /// `record FILE... FPS MS`: a background recording encoded into every file (record.rs).
+    Record {
+        files: Vec<PathBuf>,
+        fps: u64,
+        ms: u64,
+    },
     WaitLog {
         source: Source,
         text: String,
@@ -248,6 +257,8 @@ pub struct Script {
     /// `needs ARCH`: the guest arch the row runs under (its bridge).
     pub needs: Option<String>,
     pub steps: Vec<Step>,
+    /// The encoder binary of `record` steps (deps.toml row [`record::FFMPEG_ROW`]): resolved by run-apk, not parsed; None = no step encodes.
+    pub ffmpeg: Option<String>,
 }
 
 impl Script {
@@ -269,6 +280,18 @@ impl Script {
                 .sum()
         }
         count(&self.steps)
+    }
+
+    /// Whether a step records, branch bodies included.
+    pub fn records(&self) -> bool {
+        fn any(steps: &[Step]) -> bool {
+            steps.iter().any(|s| match s {
+                Step::Record { .. } => true,
+                Step::If { body, .. } => any(body),
+                _ => false,
+            })
+        }
+        any(&self.steps)
     }
 }
 
@@ -496,6 +519,15 @@ fn parse_step(words: &[&str]) -> Result<Step> {
             Step::Resize(w, h)
         }
         ["shot", file] => Step::Shot(PathBuf::from(file)),
+        ["record", files @ .., fps, ms] if !files.is_empty() => {
+            let files: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
+            for f in &files {
+                record::Format::of(f)?;
+            }
+            let (fps, ms) = (num(fps)?, num(ms)?);
+            ensure!(fps > 0 && ms > 0, "record needs FPS > 0 and MS > 0");
+            Step::Record { files, fps, ms }
+        }
         ["wait-log", s, text, ms] => Step::WaitLog {
             source: source(s)?,
             text: (*text).to_owned(),
@@ -632,6 +664,11 @@ struct Driver<'a> {
     marks: HashMap<String, (Image, Option<Region>)>,
     /// Per source: the log's length at the last checkpoint; `expect-log` and `wait-log` read from there.
     cursors: [usize; 3],
+    /// The `record` running now.
+    recording: Option<Recording>,
+    ffmpeg: Option<String>,
+    /// `record` steps started so far: names each one's frame dir.
+    records: usize,
 }
 
 /// Runs `script`, stopping at the first failure.
@@ -668,8 +705,18 @@ pub fn run(script: &Script, target: Target<'_>) -> Outcome {
         serial: FIRST_SERIAL,
         marks: HashMap::new(),
         cursors: [0; 3],
+        recording: None,
+        ffmpeg: script.ffmpeg.clone(),
+        records: 0,
     };
-    let error = d.steps(&script.steps, "").err();
+    let mut error = d.steps(&script.steps, "").err();
+    // a recording still running: the run waits for its span (or stops it at a failure), then judges and encodes it
+    if let Some(rec) = d.recording.take() {
+        let finished = d.finish(rec, error.is_some());
+        if error.is_none() {
+            error = finished.err();
+        }
+    }
     Outcome {
         passed: d.passed,
         skipped: d.skipped,
@@ -684,7 +731,7 @@ fn step_phase(step: &Step) -> &'static str {
     match step {
         Step::Wait(_) => "script: wait",
         Step::WaitFrames(_) => "script: wait frames",
-        Step::Shot(_) => "script: shot",
+        Step::Shot(_) | Step::Record { .. } => "script: shot",
         Step::Resize(..) => "script: resize",
         Step::Tap(..)
         | Step::Touch(..)
@@ -805,6 +852,11 @@ impl Driver<'_> {
             xtask::timing::phase(step_phase(step), || self.step(step, indent))
                 .with_context(|| format!("step {name}"))?;
             self.failed_checkpoint = false;
+            if self.recording.as_ref().is_some_and(Recording::is_finished)
+                && let Some(rec) = self.recording.take()
+            {
+                self.finish(rec, false)?;
+            }
             ensure!((self.t.alive)(), "the app ended during step {name}");
             if is_checkpoint(step) {
                 self.checkpoint();
@@ -993,6 +1045,7 @@ impl Driver<'_> {
             Step::KeyHalf(code, down) => self.t.proxy.inject_key(*code, *down)?,
             Step::Resize(w, h) => self.resize(*w, *h)?,
             Step::Shot(file) => self.shot(file)?,
+            Step::Record { files, fps, ms } => self.record(files, *fps, *ms)?,
             Step::WaitLog { source, text, ms } => {
                 let what = format!("{source:?} log line {text:?}");
                 self.wait_until(&what, Duration::from_millis(*ms), POLL, |d| {
@@ -1254,6 +1307,62 @@ impl Driver<'_> {
         })
     }
 
+    /// Where a picture named `file` goes per [`Shots`]; None: judged only.
+    fn kept(&self, file: &Path) -> Result<Option<PathBuf>> {
+        Ok(match &self.t.shots {
+            Shots::AsNamed => Some(file.to_path_buf()),
+            Shots::Memory => None,
+            Shots::Into(dir) => Some(dir.join(file.file_name().context("names no file")?)),
+        })
+    }
+
+    /// Starts `record`: the content rectangle as it is now (a resize during the recording does not move it), frames under the run's log dir.
+    fn record(&mut self, files: &[PathBuf], fps: u64, ms: u64) -> Result<()> {
+        ensure!(
+            self.recording.is_none(),
+            "a recording is still running: one at a time"
+        );
+        let (x, y, w, h) = content_rect(self.geometry()?, self.origin);
+        let u = |v: i32| u32::try_from(v).context("the content rectangle is off the output");
+        let app_log = self.t.app_log.to_path_buf();
+        let src = record::Source {
+            grabber: screencopy::Grabber::new(self.t.nested)?,
+            rect: (u(x)?, u(y)?, u(w)?, u(h)?),
+            presents: Box::new(move || {
+                crate::run_apk::presented_total(&atl_diag::logfiles::read(&app_log))
+            }),
+            blank: self.t.break_blank,
+        };
+        self.records += 1;
+        let dir = self.t.log_dir.join(format!("record-{}", self.records));
+        self.recording = Some(Recording::start(files.to_vec(), src, fps, ms, dir)?);
+        Ok(())
+    }
+
+    /// Ends `rec` (`abort`: at once), judges its frames and encodes them into each kept file.
+    fn finish(&mut self, rec: Recording, abort: bool) -> Result<()> {
+        let (files, period) = (rec.files.clone(), rec.period);
+        let frames = rec.join(abort)?;
+        println!("drive: record {}", frames.summary());
+        if abort {
+            return Ok(());
+        }
+        frames.check()?;
+        for file in &files {
+            let Some(path) = self.kept(file)? else {
+                continue;
+            };
+            let ffmpeg = self
+                .ffmpeg
+                .as_deref()
+                .context("record: no encoder resolved (deps.toml row ffmpeg)")?;
+            record::encode(ffmpeg, &frames, period, &path)?;
+            let bytes = std::fs::metadata(&path)?.len();
+            println!("drive: record {} {bytes} bytes", path.display());
+        }
+        Ok(())
+    }
+
     fn shot(&mut self, file: &Path) -> Result<()> {
         let mut image = self.content()?;
         if self.t.break_blank {
@@ -1265,11 +1374,7 @@ impl Driver<'_> {
             image.width,
             image.height
         );
-        let path = match &self.t.shots {
-            Shots::AsNamed => Some(file.to_path_buf()),
-            Shots::Memory => None,
-            Shots::Into(dir) => Some(dir.join(file.file_name().context("shot names no file")?)),
-        };
+        let path = self.kept(file)?;
         if let Some(path) = &path {
             image.write_png(path)?;
         }
@@ -1292,8 +1397,22 @@ mod tests {
     }
 
     #[test]
+    fn record_needs_a_known_format_and_a_rate() {
+        for bad in [
+            "record a.png 10 1000",
+            "record a.webp 0 1000",
+            "record a.webp 10 0",
+            "record 10 1000",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        assert!(parse("record a.gif 10 1000").unwrap().records());
+        assert!(!parse("shot a.png").unwrap().records());
+    }
+
+    #[test]
     fn every_step_parses() {
-        let script = "# comment\n\nsize 1440 900\nwait 10\nwait-frames 2\ntap 1 2.5\ntouch 3 4 80\ntouch-swipe 1 2 3 4 100\nleave\nswipe 1 2 3 4 100\nkey a\nkey 0\nkey enter\nresize 640 400\nshot out/a.png\n\
+        let script = "# comment\n\nsize 1440 900\nwait 10\nwait-frames 2\ntap 1 2.5\ntouch 3 4 80\ntouch-swipe 1 2 3 4 100\nleave\nswipe 1 2 3 4 100\nkey a\nkey 0\nkey enter\nresize 640 400\nshot out/a.png\nrecord out/d.webp out/d.mp4 10 15000\n\
 wait-log app \"Scene loaded: (Main)\" 60000\nwait-changed 0 64 1440 296 5000\nwait-stable 0 0 10 10 9000 1500\nmark m\nmark d 0 64 1440 296\nexpect-changed d\nexpect-same m 1 2 3 4\nexpect-varied\nexpect-varied 1 2 3 4\n\
 expect-log services resumed\nexpect-no-log app \"diag: refused\"\nexpect-frames 5 2000\nexpect-fps 20 tier=readback over 5000\nexpect-audio 3000\nexpect-counter \"refused open\" <= 2\nif-log app \"FIRST THINGS\" 1000\ntouch 720 748 150\nend\nif-same m 1 2 3 4\ntouch 1 2 150\nend\n";
         // KEY_A = 30, KEY_0 = 11, KEY_ENTER = 28 (linux/input-event-codes.h)
@@ -1334,6 +1453,11 @@ expect-log services resumed\nexpect-no-log app \"diag: refused\"\nexpect-frames 
                 Step::Key(28),
                 Step::Resize(640, 400),
                 Step::Shot(PathBuf::from("out/a.png")),
+                Step::Record {
+                    files: vec![PathBuf::from("out/d.webp"), PathBuf::from("out/d.mp4")],
+                    fps: 10,
+                    ms: 15000
+                },
                 Step::WaitLog {
                     source: Source::App,
                     text: "Scene loaded: (Main)".into(),
