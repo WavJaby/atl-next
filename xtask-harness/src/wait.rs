@@ -203,7 +203,7 @@ fn load_needs(root: &Path) -> anyhow::Result<BTreeMap<String, u64>> {
 }
 
 /// A wait's derived need: unset below [`gate_need::MIN_PASSES`] quiet passes, and with no ledger installed.
-fn derived_need(name: &str) -> Option<Duration> {
+pub(crate) fn derived_need(name: &str) -> Option<Duration> {
     NEEDS.get()?.get(name).map(|ms| Duration::from_millis(*ms))
 }
 
