@@ -105,3 +105,14 @@ debug = "line-tables-only"
 # xtask-harness stays at 0: it is edited and rebuilt with every gate change, and its own code orchestrates processes and checks small outputs; the scans it calls are xtask's, optimised above.
 [profile.dev.package.xtask]
 opt-level = 2
+
+# The harness's PNG encoder: `record` writes a 1440x900 frame per capture on a writer thread; at opt-level 0 that writer held the capture thread back (fossify-math, 15/s asked, 7.8/s got, 4.0 s of 8.1 s waiting on the writer).
+# Registry crates: built once, never rebuilt by a code edit.
+[profile.dev.package.png]
+opt-level = 3
+[profile.dev.package.fdeflate]
+opt-level = 3
+[profile.dev.package.crc32fast]
+opt-level = 3
+[profile.dev.package.simd-adler32]
+opt-level = 3

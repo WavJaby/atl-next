@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: MIT
+# README demo clip: fossify-math 1.4.0 (F-Droid, offline, pinned row) computes 12 x 34 / 8 and 2 ^ 10 on the headless compositor. Fixed demo input only: no account, login, contacts or notification screen.
+# Not a scenario (no gate). Run: cargo xtask run-apk fossify-math --host x86_64 --drive xtask-harness/demo/readme.drive --keep-shots <dir>  -> <dir>/demo.webp, demo.mp4, still.png
+# 15 captures/s: what a 1440x900 window capture holds on the headless compositor (pixman readback, x86_64 desktop: 14.8/s asked 15, ~50 ms a capture).
+# Social preview (1280x640, < 1 MB) from still.png: ffmpeg -i still.png -vf "scale=-2:480,pad=1280:640:(ow-iw)/2:24:color=0x1b1b2f,drawtext=font=sans:text='ATL-next':fontcolor=white:fontsize=44:x=(w-tw)/2:y=520,drawtext=font=sans:text='Android apps on the Linux desktop':fontcolor=0xc8c8ff:fontsize=26:x=(w-tw)/2:y=584" -map_metadata -1 social-preview.png
+# Positions read at 1440x900 content: keypad columns x 144 432 720 1008 1296, rows y 434 568 700 834.
+size 1440 900
+wait-stable 0 0 1440 900 20000 1000
+expect-varied 0 64 1440 296
+record demo.webp demo.mp4 15 13000
+wait 800
+# 1 2 x 3 4 =
+tap 144 700
+wait 500
+tap 432 700
+wait 500
+tap 1008 568
+wait 500
+tap 720 700
+wait 500
+tap 144 568
+wait 500
+tap 720 834
+wait 1200
+# / 8 =
+tap 1008 434
+wait 500
+tap 432 434
+wait 500
+tap 720 834
+wait 1500
+# C C (C deletes one character: 51 -> 5 -> 0), then 2 ^ 1 0 =
+tap 1296 434
+wait 400
+tap 1296 434
+wait 700
+tap 432 700
+wait 500
+tap 1296 700
+wait 500
+tap 144 700
+wait 500
+tap 144 834
+wait 500
+tap 720 834
+wait-stable 0 64 1440 296 5000 1000
+shot still.png
