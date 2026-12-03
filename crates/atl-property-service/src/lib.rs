@@ -3,7 +3,7 @@
 //! The broker's role, played for now by xtask and test harnesses through the `atl-property-service` binary; atld's live service (setprop, persist.*) comes later.
 //!
 //! Defaults, by source (a key no AOSP code needs from us stays unset: readers take their own default, e.g. `ro.hw_timeout_multiplier` -> 1, `log.tag.*` -> INFO):
-//! - the converter's build.prop (bp2ninja buildprop.go): `ro.build.id`, `ro.build.version.*` from the release config; `ro.build.tags` from the key set that signed the build (get_build_keys).
+//! - the converter's build.prop (bp2ninja buildprop.go): `ro.build.id`, `ro.build.version.*` from the release config; `ro.build.tags` from the key set that signed the build (get_build_keys); the user variant block (`ro.build.type`, `ro.secure`, `ro.adb.secure`, `ro.debuggable`, ...).
 //! - `CONSTANTS`: what neither the tree nor the host decides, each with its reason.
 //! - arches.toml as the board config, AOSP's board_config.mk rules (build.rs): `ro.product.cpu.abilist`, `abilist32`, `abilist64`.
 //! - derived as init derives it when unset: `ro.build.fingerprint` (`fingerprint`).
@@ -26,10 +26,6 @@ pub type Property = (String, String);
 
 /// Values that are this runtime's choice, not derivable from the AOSP tree or the host.
 const CONSTANTS: &[(&str, &str)] = &[
-    // a release build: ATL is daily-use desktop software. ART doubles its thread-suspend timeouts on "user" (art/runtime/thread_list.cc WaitForSuspendBarrier); Build.TYPE; init's fingerprint
-    ("ro.build.type", "user"),
-    // what a user build sets (gen_build_prop.py: ro.debuggable=0 without target debugging): liblog __android_log_is_debuggable and libnativehelper JniInvocation (no persist.sys.dalvik.vm.lib.2 override) read it
-    ("ro.debuggable", "0"),
     // BUILD_NUMBER: a build server's number; ATL numbers no builds yet
     ("ro.build.version.incremental", "0"),
     // Build.BRAND / MANUFACTURER / MODEL / DEVICE / PRODUCT: the runtime, not the host hardware (apps key device quirks on them; no real device's quirks apply)
@@ -62,7 +58,7 @@ const CONSTANTS: &[(&str, &str)] = &[
     ("config.disable_renderscript", "1"),
     // ActivityTaskManagerService retrieveSettings writes DisplayProperties.debug_force_rtl from Settings.Global development_force_rtl at system start; ATL has no such setting, so its default 0 -> "false"
     ("debug.force_rtl", "false"),
-    // this device's bootloader state: unlocked, with no verified boot (manager 2026-11-23). "orange" = Unverified; "green" would claim a verified boot ATL cannot back. hal/lib.rs get_boot_info maps orange to Unverified (:53-59); adbd reads orange as unlocked (packages/modules/adb/daemon/main.cpp:221)
+    // this device's bootloader state: unlocked, with no verified boot (manager 2026-11-23). "orange" = Unverified; "green" would claim a verified boot ATL cannot back. hal/lib.rs get_boot_info maps orange to Unverified (:53-59); adbd reads orange as unlocked (packages/modules/adb/daemon/main.cpp:221), so `ro.adb.secure` (build.prop) decides auth
     ("ro.boot.verifiedbootstate", "orange"),
     // device_state of the same device. hal/lib.rs reads "unlocked" as device_boot_locked = false (:30-40), so the attested verified-boot key is 32 zero bytes (:43-52). Unset reads as "no-prop" and logs an error there. Digest and public key digest stay unset: the HAL reports 32 zero bytes for both (:25, :41-42)
     ("ro.boot.vbmeta.device_state", "unlocked"),
@@ -252,7 +248,8 @@ mod tests {
     use atl_bionic::props::{Area, VALUE_MAX, value_len};
     use std::sync::atomic::AtomicU32;
 
-    const BUILD_PROP: &str = "# generated\nro.build.id=BP2A.1\n\nro.build.version.release_or_codename = 16\nro.build.version.sdk=36\nro.build.tags=dev-keys\n";
+    // the converter's output for a user build: the release lines, then the variant block (buildVariant = user, gen_build_prop.py)
+    const BUILD_PROP: &str = "# generated\nro.build.id=BP2A.1\n\nro.build.version.release_or_codename = 16\nro.build.version.sdk=36\nro.build.tags=dev-keys\nro.build.type=user\nro.secure=1\nsecurity.perf_harden=1\nro.adb.secure=1\nro.allow.mock.location=0\nro.debuggable=0\n";
 
     fn words(bytes: &[u8]) -> Vec<AtomicU32> {
         bytes
@@ -308,8 +305,8 @@ mod tests {
             p[1],
             ("ro.build.version.release_or_codename".into(), "16".into())
         );
-        // the fixture's four name=value lines; the comment and blank line skipped
-        assert_eq!(p.len(), 4);
+        // the fixture's four release lines and six variant lines; the comment and blank line skipped
+        assert_eq!(p.len(), 10);
         for bad in ["novalue", "ro.x?=1", "=1", "a b=1"] {
             assert!(
                 matches!(
@@ -329,6 +326,9 @@ mod tests {
         assert_eq!(read(&a, "ro.build.version.sdk").as_deref(), Some("36"));
         assert_eq!(read(&a, "sys.boot_completed").as_deref(), Some("1"));
         assert_eq!(read(&a, "ro.debuggable").as_deref(), Some("0"));
+        // the user variant from build.prop (not CONSTANTS): adbd's auth on the orange build depends on ro.adb.secure
+        assert_eq!(read(&a, "ro.build.type").as_deref(), Some("user"));
+        assert_eq!(read(&a, "ro.adb.secure").as_deref(), Some("1"));
         assert_eq!(read(&a, "media.metrics.enabled").as_deref(), Some("0"));
         // what every device sets (apexd, base_system.mk, ATMS retrieveSettings; the A024 dump has these exact values)
         assert_eq!(read(&a, "apex.all.ready").as_deref(), Some("true"));
@@ -427,11 +427,11 @@ mod tests {
     #[test]
     fn add_errors_fail_the_area() {
         // a build.prop setting a constant: bionic's add refuses the second
-        let dup = format!("{BUILD_PROP}ro.build.type=eng\n");
+        let dup = format!("{BUILD_PROP}ro.product.brand=x\n");
         assert_eq!(
             area(&defaults(&dup, LinearTier::DmaBufHeap).unwrap()),
             Err(Error::Add {
-                name: "ro.build.type".into(),
+                name: "ro.product.brand".into(),
                 error: AddError::Exists
             })
         );

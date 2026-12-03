@@ -2,7 +2,7 @@
 //! `xtask test adb` (plan adbd S2): AOSP's adbd, unpatched, in the broker's [`Profile::Adb`](atl_broker::Profile::Adb), answering AOSP's own host `adb` client over TCP on loopback.
 //!
 //! adbd reads only what its environment gives (plan adbd A3): ATL's property area (+ `service.adb.listen_addrs=tcp:localhost:<port>`, a loopback listener by property, a free port per run), a device view with `/system/bin/{sh,toolbox,getprop -> toolbox}` and `/bin -> /system/bin`,
-//! `/data/misc/adb/adb_keys` holding the client's public key, init's environment. `ro.debuggable=0` (a user build) keeps auth required, as on a phone.
+//! `/data/misc/adb/adb_keys` holding the client's public key, init's environment. adbd reads `ro.adb.secure` only when the build is unlocked (orange, as this area reports) or debuggable (daemon/main.cpp:221-231); build.prop's user variant sets it to 1, so auth stays required.
 //! Gate: `adb -s 127.0.0.1:<port> shell getprop ro.build.version.sdk` prints the build.prop's value (the source the property service loads, read here independently); the only listener on the port is 127.0.0.1 (`/proc/net/tcp{,6}`, what `ss -ltn` reads); the shell's `/proc/self/status` shows uid/gid 2000 and exactly drop_privileges' 14 groups.
 //! Row `adbd_runs_under_atl_sandbox`: adbd's host ancestors include atl-sandbox and no bwrap.
 //! Break `--break-auth`: no adb_keys -> the client's device state is `unauthorized` and the shell never runs.
@@ -74,6 +74,9 @@ const ERROR: &str = "error";
 const LISTEN_PROP: &str = "service.adb.listen_addrs";
 /// The property the gate reads through `adb shell getprop`.
 const SDK_PROP: &str = "ro.build.version.sdk";
+/// adbd's log line the auth rows read: adb.cpp:426 logs it when `ro.adb.secure` is unset on an unlocked build (auth skipped).
+/// Not asserted: adbd_auth.cpp:400 "loading keys from" never reaches adbd.log here; the key outcome (serial `device` vs `unauthorized`) is the check.
+const AUTH_SKIPPED: &str = "authentication not required";
 /// init's environment as adbd's shell inherits it on a device (system/core/rootdir/init.environ.rc.in), the part this shell reads; the APEX roots and BOOTCLASSPATH family join with ART in the shell (S4).
 const INIT_ENV: &[(&str, &str)] = &[
     (
@@ -137,6 +140,14 @@ fn listeners(text: &str, port: u16) -> Vec<String> {
 /// 127.0.0.1:`port` in /proc/net/tcp form (little-endian host order on x86_64 / riscv64 / aarch64).
 fn loopback(port: u16) -> String {
     format!("0100007F:{port:04X}")
+}
+
+/// The state `adb devices` lists for `serial` (`<serial>\t<state>` lines); None when it is not listed. Matches the serial, never "any line": the host server lists other devices too.
+fn device_state<'a>(devices: &'a str, serial: &str) -> Option<&'a str> {
+    devices.lines().find_map(|l| {
+        let mut f = l.split_whitespace();
+        (f.next() == Some(serial)).then(|| f.next()).flatten()
+    })
 }
 
 /// The device view under `dir`: system/bin with copies of sh and toolbox and getprop -> toolbox (the phone's layout), data/misc/adb with `keys` concatenated as adb_keys (none: no key file).
@@ -577,11 +588,33 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         id.trim(),
         devices.trim()
     );
+    let log = std::fs::read_to_string(&adbd_log)?;
     if args.break_auth {
-        if !devices.contains("unauthorized") || sdk.trim() == want_sdk {
-            fails.push(format!("without adb_keys: devices {devices:?}, getprop {sdk:?}; want unauthorized and no answer"));
+        let state = device_state(&devices, &serial);
+        if state != Some("unauthorized") {
+            fails.push(format!(
+                "without adb_keys: {serial} is {state:?} in adb devices, want unauthorized: {devices:?}"
+            ));
+        }
+        if sdk_ok || sdk.trim() == want_sdk {
+            fails.push(format!(
+                "without adb_keys: getprop {SDK_PROP} = {sdk:?} (ok {sdk_ok}), want no answer"
+            ));
+        }
+        if log.contains(AUTH_SKIPPED) {
+            fails.push(format!("without adb_keys: adbd log has {AUTH_SKIPPED:?}"));
         }
     } else {
+        // auth is enforced (break mode: no key -> unauthorized) and the run's key is accepted (serial reads device)
+        if log.contains(AUTH_SKIPPED) {
+            fails.push(format!("auth_required: adbd log has {AUTH_SKIPPED:?}"));
+        }
+        let state = device_state(&devices, &serial);
+        if state != Some("device") {
+            fails.push(format!(
+                "auth_required: {serial} is {state:?} in adb devices, want device (key accepted): {devices:?}"
+            ));
+        }
         if !sdk_ok || sdk.trim() != want_sdk {
             fails.push(format!(
                 "getprop {SDK_PROP} = {:?}, want {want_sdk:?} (build.prop)",
@@ -645,6 +678,20 @@ mod tests {
         assert!(maps_host_root("2000 1000 1\n0 0 1\n"));
         assert!(!maps_host_root("0 0 0\n"));
         assert!(!maps_host_root(""));
+    }
+
+    /// The serial's own line: another listed device's `unauthorized` does not answer for it; an unlisted serial is None.
+    #[test]
+    fn device_state_matches_the_serial() {
+        let devices =
+            "List of devices attached\n127.0.0.1:5555\tdevice\n127.0.0.1:5556\tunauthorized\n\n";
+        assert_eq!(
+            device_state(devices, "127.0.0.1:5556"),
+            Some("unauthorized")
+        );
+        assert_eq!(device_state(devices, "127.0.0.1:5555"), Some("device"));
+        assert_eq!(device_state(devices, "127.0.0.1:5557"), None);
+        assert_eq!(device_state(devices, "127.0.0.1"), None);
     }
 
     /// A PATH with only newuidmap names newgidmap; with both, none; an empty PATH names the first.
