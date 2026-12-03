@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! The sampler: one thread reads the system PSI, the gate's scope and the busy CPU of the gate's allowed set every [`SAMPLE_PERIOD`]; [`Samples`] answers over a [`Span`].
-//! Stamps: `at_ns` CLOCK_MONOTONIC (the clock frame times are on), `wall_ns` CLOCK_REALTIME, both read after the files.
+//! Stamps: `at_ns` CLOCK_MONOTONIC (the clock frame times are on), `wall_ns` CLOCK_REALTIME, both the midpoint of a clock bracket around the gate's reads (`read_with`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -26,6 +26,11 @@ const THREAD_SCHEDSTAT: &str = "/proc/thread-self/schedstat";
 /// Five `/proc/stat` ticks (USER_HZ 100), so an interval's busy CPU resolves to a fifth of it.
 pub const SAMPLE_PERIOD: Duration = Duration::from_millis(50);
 const PERIOD_NS: i64 = SAMPLE_PERIOD.as_nanos() as i64;
+/// Longest bracket (clock before -> clock after the gate's reads) a reading may take. Stamp = bracket midpoint, so value and stamp lie at most MAX_SKEW / 2 apart per edge:
+/// a tenth of the period's own edge error (one period), so the stated 100 ms per 1 s span grows by at most 10 ms. Quiet reads of the three files take well under 1 ms.
+const MAX_SKEW_NS: i64 = PERIOD_NS / 5;
+/// Tries per reading. A preempted try ends just after the CPU came back, so the next starts on a fresh slice; three cover two preemptions in a row. Past them the reading is dropped.
+const MAX_TRIES: u32 = 3;
 
 /// The gate's scope at one reading: `cpu.pressure` `some total` and `cpu.stat` `usage_usec`, both since the scope began.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -249,18 +254,63 @@ impl Sampler {
     }
 }
 
+/// What a reading reads: the clocks and the files. [`Files`] is the host; tests inject a clock that jumps between reads.
+trait Host {
+    fn monotonic_ns(&mut self) -> i64;
+    fn realtime_ns(&mut self) -> i64;
+    /// System-wide `some` total of a PSI file.
+    fn system(&mut self, path: &str) -> Option<u64>;
+    fn gate(&mut self) -> Option<GateReading>;
+    fn busy_us(&mut self) -> Option<u64>;
+}
+
+/// The host's files: the gate's scope dir and its allowed CPUs, when known.
+struct Files<'a> {
+    gate: Option<&'a Path>,
+    cpus: Option<&'a [u32]>,
+}
+
+impl Host for Files<'_> {
+    fn monotonic_ns(&mut self) -> i64 {
+        clock_ns(ClockId::Monotonic)
+    }
+    fn realtime_ns(&mut self) -> i64 {
+        clock_ns(ClockId::Realtime)
+    }
+    fn system(&mut self, path: &str) -> Option<u64> {
+        psi_some(path)
+    }
+    fn gate(&mut self) -> Option<GateReading> {
+        self.gate.and_then(read_gate)
+    }
+    fn busy_us(&mut self) -> Option<u64> {
+        let stat = fs::read_to_string(PROC_STAT).ok()?;
+        busy_us_of(&stat, self.cpus?, clock_ticks_per_second())
+    }
+}
+
 /// One reading. None when the system PSI CPU file is unreadable (no CONFIG_PSI): nothing is recorded.
 fn read(gate: Option<&Path>, cpus: Option<&[u32]>) -> Option<Sample> {
-    let stall_us = psi_some(PSI_CPU)?;
-    let gate = gate.and_then(read_gate);
-    let busy_us = cpus.and_then(|cpus| {
-        let stat = fs::read_to_string(PROC_STAT).ok()?;
-        busy_us_of(&stat, cpus, clock_ticks_per_second())
-    });
-    let (io_us, mem_us) = (psi_some(PSI_IO), psi_some(PSI_MEMORY));
+    read_with(&mut Files { gate, cpus })
+}
+
+/// The gate's reads (`cpu.pressure`, `cpu.stat`, `/proc/stat`) sit between two clock reads; the stamp is their midpoint. A sampler preempted inside the bracket (it shares the gate's
+/// starvation) retries, up to [`MAX_TRIES`]; past that None: a value stamped far from where it was read books its stall to the wrong interval. System PSI is read after: printed, not judged.
+fn read_with(host: &mut impl Host) -> Option<Sample> {
+    let (at_ns, wall_ns, gate, busy_us) = (0..MAX_TRIES).find_map(|_| {
+        let before = host.monotonic_ns();
+        let gate = host.gate();
+        let busy_us = host.busy_us();
+        let after = host.monotonic_ns();
+        let wall_ns = host.realtime_ns();
+        let mid = before + (after - before) / 2;
+        (after - before <= MAX_SKEW_NS).then_some((mid, wall_ns - (after - mid), gate, busy_us))
+    })?;
+    let stall_us = host.system(PSI_CPU)?;
+    let (io_us, mem_us) = (host.system(PSI_IO), host.system(PSI_MEMORY));
     Some(Sample {
-        at_ns: clock_ns(ClockId::Monotonic),
-        wall_ns: clock_ns(ClockId::Realtime),
+        at_ns,
+        wall_ns,
         stall_us,
         gate,
         busy_us,
@@ -558,6 +608,85 @@ mod tests {
         let span = s.span().expect("span");
         assert_eq!(s.psi_share(span, |x| x.io_us), Some(0.25));
         assert_eq!(s.psi_share(span, |x| x.mem_us), None);
+    }
+
+    /// A starved gate: its stall grows at 90 % of wall, its own CPU stays 0, the foreign CPU at wall (so every interval counts).
+    /// `preempt`: how far the clock jumps during each `/proc/stat` read, one entry per read (then 0): a sampler preempted mid-reading.
+    struct Starved {
+        now_ns: i64,
+        preempt: Vec<i64>,
+    }
+
+    impl Host for Starved {
+        fn monotonic_ns(&mut self) -> i64 {
+            self.now_ns
+        }
+        fn realtime_ns(&mut self) -> i64 {
+            self.now_ns
+        }
+        fn system(&mut self, _: &str) -> Option<u64> {
+            Some(0)
+        }
+        fn gate(&mut self) -> Option<GateReading> {
+            Some(GateReading {
+                stall_us: (self.now_ns / 1000) as u64 * 9 / 10,
+                usage_us: 0,
+            })
+        }
+        fn busy_us(&mut self) -> Option<u64> {
+            let busy = (self.now_ns / 1000) as u64;
+            if !self.preempt.is_empty() {
+                self.now_ns += self.preempt.remove(0);
+            }
+            Some(busy)
+        }
+    }
+
+    fn sample_at(host: &mut Starved, at_ns: i64) -> Option<Sample> {
+        host.now_ns = at_ns;
+        read_with(host)
+    }
+
+    /// Readings at 0, 1 and 2 s; the 1 s one is preempted 700 ms after its gate read. The stall of 0..1 s is 900 ms (90 % of it).
+    /// A stamp taken after the reads (1.7 s) spreads the 1 s value over 1.7 s and books 529 ms of it inside; a bracketed, retried reading keeps value and stamp together.
+    #[test]
+    fn a_reading_preempted_before_its_stamp_keeps_its_time() {
+        let mut host = Starved {
+            now_ns: 0,
+            preempt: Vec::new(),
+        };
+        let a = sample_at(&mut host, 0).expect("a");
+        host.preempt = vec![700_000_000];
+        let b = sample_at(&mut host, 1_000_000_000).expect("b");
+        let c = sample_at(&mut host, 2_000_000_000).expect("c");
+        let samples = Samples(vec![a, b, c]);
+        let first = Span {
+            from_ns: 0,
+            to_ns: 1_000_000_000,
+        };
+        let stalled = samples.stalled(first).expect("covered");
+        assert!(
+            stalled.abs_diff(900_000) <= 1_000,
+            "stalled {stalled} us of 0..1 s, want 900000"
+        );
+    }
+
+    /// Preempted on every try: no sample (never one whose value and stamp may lie apart), so a span past the last good sample is unknown, not short.
+    #[test]
+    fn a_reading_preempted_on_every_try_is_dropped() {
+        let mut host = Starved {
+            now_ns: 0,
+            preempt: Vec::new(),
+        };
+        let a = sample_at(&mut host, 0).expect("a");
+        host.preempt = vec![700_000_000; MAX_TRIES as usize];
+        assert_eq!(sample_at(&mut host, 1_000_000_000), None);
+        let samples = Samples(vec![a]);
+        let span = Span {
+            from_ns: 0,
+            to_ns: 1_000_000_000,
+        };
+        assert_eq!(samples.stalled(span), None);
     }
 
     /// The live host: at least two samples, stamps rising.
