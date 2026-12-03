@@ -123,6 +123,11 @@ impl Image {
     }
 
     pub fn write_png(&self, file: &Path) -> Result<()> {
+        self.write_png_with(file, png::Compression::default())
+    }
+
+    /// [`Image::write_png`] at `compression`: `record`'s frames take `Fast`, intermediate files where encode time matters more than size.
+    pub fn write_png_with(&self, file: &Path, compression: png::Compression) -> Result<()> {
         if let Some(dir) = file.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
         }
@@ -130,6 +135,7 @@ impl Image {
         let mut encoder = png::Encoder::new(std::io::BufWriter::new(out), self.width, self.height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(compression);
         let mut writer = encoder.write_header()?;
         writer.write_image_data(&self.rgba)?;
         writer.finish()?;

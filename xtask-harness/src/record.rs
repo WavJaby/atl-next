@@ -107,6 +107,8 @@ pub struct Frames {
     pub span: Duration,
     pub presents: u64,
     pub size: (u32, u32),
+    /// Time the capture thread waited for the PNG writer (its queue full): a rate below the asked one with a large stall is the writer's, not the compositor's.
+    pub stall: Duration,
 }
 
 impl Frames {
@@ -134,10 +136,11 @@ impl Frames {
             .unwrap_or(0.0);
         let max = ms.last().copied().unwrap_or(0.0);
         format!(
-            "{n} frames {}x{} over {secs:.1} s = {:.1}/s, capture ms mean {mean:.1} p95 {p95:.1} max {max:.1}, app {:.1} fps",
+            "{n} frames {}x{} over {secs:.1} s = {:.1}/s, capture ms mean {mean:.1} p95 {p95:.1} max {max:.1}, writer stall {} ms, app {:.1} fps",
             self.size.0,
             self.size.1,
             n as f64 / secs,
+            self.stall.as_millis(),
             self.presents as f64 / secs
         )
     }
@@ -219,7 +222,7 @@ fn capture(
         .name("record-png".into())
         .spawn(move || -> Result<()> {
             for (i, image) in rx {
-                image.write_png(&out.join(frame_name(i)))?;
+                image.write_png_with(&out.join(frame_name(i)), png::Compression::Fast)?;
             }
             Ok(())
         })?;
@@ -255,9 +258,11 @@ fn capture(
             f.varied += 1;
         }
         f.size = (image.width, image.height);
+        let queued = Instant::now();
         if tx.send((f.stamps.len() - 1, image)).is_err() {
             break;
         }
+        f.stall += queued.elapsed();
         // late: the schedule restarts from now, no burst to catch up
         next = next.max(Instant::now());
     }
