@@ -1,0 +1,111 @@
+<!-- SPDX-License-Identifier: MIT -->
+# Running apps (from source; no package yet)
+
+ATL-next has no package, install tree, `atl` command or desktop entry yet. The one way to run an app today is to build from source and start it with the developer harness, `cargo xtask run-apk`. This guide covers that path and lists, at the end, what a normal install would need that does not exist yet.
+
+> Not yet: a package (`.deb`, Arch, Flatpak) or any install without building from source.
+
+## Supported hosts
+
+- x86_64 Linux desktop on a Wayland session. X11-only sessions are not supported: the app window needs a Wayland compositor socket.
+- Tested distributions: Debian 13 (build and run) and Arch Linux (run).
+- WSL2 on Windows runs apps; some fast paths need extra setup (see [WSL2](#wsl2)).
+- riscv64 and arm64 hosts: cross builds exist for development; this guide does not cover them.
+
+## Requirements
+
+- Rust through [rustup](https://rustup.rs) (the repo's `rust-toolchain` file picks the version).
+- Build packages: run `cargo xtask deps --check` in the clone. It names every missing package from `deps.toml`, the one list of dependencies; there is no separate list here to go stale.
+- Disk: about 25 GB for the upstream sources (AOSP and other pinned projects), about 10 GB of download cache, and 35 GB or more for the build directory. Plan for 80 GB free.
+- Memory: the build peaked at about 7.3 GB.
+- Time: a fresh build directory with a warm compiler cache took about 19 minutes on a desktop workstation. A first build on a new machine, with an empty cache, takes longer; it has not been timed.
+
+## Build
+
+```sh
+git clone https://github.com/WavJaby/atl-next.git
+cd atl-next
+cargo xtask deps --check
+cargo xtask fetch --execute
+cargo xtask native --host x86_64 --for run-apk
+```
+
+- `deps --check`: lists missing build packages; install them with your package manager, then run it again until it passes.
+- `fetch --execute`: downloads AOSP and the other upstream projects at their pinned versions and applies the patches in `patches/`. Without `--execute` it only prints what it would do.
+- `native --host x86_64 --for run-apk`: builds what `run-apk` needs. `cargo xtask out show` prints where the build directory is.
+- Apps that ship only arm64 native code (most Play games): add `--native-bridge arm64`. They run through an in-process QEMU engine.
+
+## Run an app
+
+```sh
+cargo xtask run-apk path/to/app.apk --host x86_64 --hold 600
+```
+
+- The argument is an APK file path, or a row name of `test-apks.toml` (a pinned APK the harness downloads and checks).
+- `--hold <seconds>`: how long the run may last. The run ends earlier when you close the app's window.
+
+> **Your app data is deleted between runs by default.** Every run installs the app into a fresh, empty data root. To keep progress across launches, add `--user-data`: the run uses your own data root (`$XDG_DATA_HOME/atl`, else `~/.local/share/atl`), as an installed release would.
+
+> Not yet: split APKs given as files. A path names one APK; apps delivered as a base plus splits run only through a `test-apks.toml` row that lists every split.
+
+Desktop adaptations (`--mouse-touch false` and the like give exact Android behaviour; `--tilt-keys` is off unless given):
+
+| Switch | Default | Effect |
+|---|---|---|
+| `--mouse-touch` | on | The left mouse button acts as one finger. |
+| `--esc-back` | on | Esc that the app does not handle acts as Back. |
+| `--billing-unavailable` | on | Apps that use Play Billing get "billing unavailable" instead of finding no service. |
+| `--tilt-keys` | off | Held Left / Right (or A / D) tilt the device, for accelerometer games. |
+
+Network: an app that declares the `INTERNET` permission uses the host's network; an app without it cannot open internet sockets.
+
+`cargo xtask run-apk --help` lists every option.
+
+## Host setup by hand
+
+Most desktops need nothing beyond the build packages. The rows below need action on some hosts. Each feature that can run at a lower level prints a `tier` line in the logs; the lower tier still works, at the cost named.
+
+| Need | Who is affected | Without it | Fix |
+|---|---|---|---|
+| Unprivileged user namespaces for `bwrap` | Ubuntu 24.04 and later (AppArmor restricts them) | Nothing starts; the log says `atl-sandbox ended before reporting its child` | As root: an AppArmor profile that allows `bwrap` user namespaces, or the sysctl `kernel.apparmor_restrict_unprivileged_userns=0` (system-wide; weaker) |
+| `bwrap` 0.12 or later | All | Nothing starts | Install the distribution's `bubblewrap` package; older versions are untested |
+| Desktop libraries: GTK 4.14+, WebKitGTK 6.0 2.52+, PipeWire 0.3.49+, libgbm | All | The program does not load | Install from your distribution (`deps --check` names them) |
+| `/dev/udmabuf` readable by you | Hosts where the GPU cannot import the app's buffers (WSL2) | `allocator tier gbm`: slower frame copies | Add your user to the `kvm` group (the device's group on systemd distributions) |
+| udev rules for the accelerometer | Laptops and tablets with an accelerometer | `accelerometer tier: polled`: about 330 ms per sample | The six root commands in [`dist/udev/README.md`](../dist/udev/README.md) |
+| Thread priority limit (`RLIMIT_NICE`) | All | `tier=baseline`: apps' priority requests have no effect | A `limits.d` entry raising `nice`, or GameMode |
+| Fallback fonts (CJK, emoji) | Hosts without them | Missing glyphs | atld prints the `fonts:` line with the package to install |
+| Notification daemon | Minimal compositors | `notification: tier none`: notifications are counted, not shown | Install a notification daemon (e.g. `dunst`, `mako`) |
+| GStreamer plugins, `gstreamer1.0-pipewire` | Apps that play media in a WebView | WebView video black or silent | Install the distribution's GStreamer plugin packages |
+| Subordinate ids (`/etc/subuid`, `/etc/subgid`) reaching id 3012, setuid `newuidmap` | Only for the adb feature | adb sandbox refused | As root: `usermod --add-subuids` / `--add-subgids` for your user |
+
+Per-app restrictions that depend on the host:
+
+- Audio: with PipeWire 1.1.81 or later and a session manager that denies unknown clients, each app sees only its own streams (`pipewire: security context ... tier=enforced`). Otherwise the tier is `write-restricted` (apps see the whole audio graph and can record the microphone) or `unavailable`.
+- Wayland: when the compositor supports `wp_security_context_manager_v1`, apps get a restricted connection (`wayland: security context available`); otherwise they get the compositor socket as it is. Nothing to configure: it depends on the compositor.
+
+## WSL2
+
+Works without setup: the d3d12 GPU path (`/dev/dxg`) and the lower tiers of every row above. Needs environment setup inside the WSL distribution for full speed or sound:
+
+- Sound: PipeWire and WirePlumber, plus a tunnel to WSLg's PulseAudio server (`/mnt/wslg/PulseServer`).
+- Fast frame copies: WSL kernels lack `udmabuf`; it has to be built as a module for the running kernel and loaded at boot, and your user added to `kvm`.
+- Thread priority: `wsl.exe` sessions bypass PAM, so a `limits.d` entry alone does not apply; it needs a start-up unit.
+
+> Not yet: scripts for these steps in the repo.
+
+## Troubleshooting
+
+- Where the logs are: `cargo xtask out show --run` prints the run directory; each run writes per-process logs under its `log/` directory.
+- Tier lines to look for: `allocator tier`, `pipewire: security context`, `wayland: security context`, `notification: tier`, `accelerometer tier`, `fonts:`, `gpu-render: path`. Each names the tier chosen and, when lower, why.
+- No window and `--ui: no compositor socket`: the session is not Wayland, or `WAYLAND_DISPLAY` / `XDG_RUNTIME_DIR` are unset.
+
+## Known gaps
+
+- No package or install tree: every user builds from about 25 GB of sources.
+- No `atl` launcher, desktop entry or systemd user unit; the `atl-launch` tool (GPU choice, `.desktop` writer) exists but nothing installs or calls it.
+- At run time the C++ runtime libraries (libc++, libc++abi, libunwind 19) come from the build machine's packages.
+- No glibc floor for x86_64 builds: binaries need at least the build machine's glibc (2.41 on Debian 13), so build on the machine that runs them.
+- Ubuntu 24.04 and later: AppArmor blocks `bwrap` until set up as root (above); its PipeWire 1.0 has no security context, so the microphone is not isolated per app.
+- WirePlumber 0.5.15 and later: the access rules that isolate apps' audio are not shipped; the audio tier stays `write-restricted`.
+- WSL2 fast paths need setup the repo does not ship.
+- Network isolation per app is not built: apps with `INTERNET` share the host's network.
