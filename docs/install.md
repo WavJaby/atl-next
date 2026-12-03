@@ -67,8 +67,7 @@ Most desktops need nothing beyond the build packages. The rows below need action
 
 | Need | Who is affected | Without it | Fix |
 |---|---|---|---|
-| Unprivileged user namespaces for `bwrap` | Ubuntu 24.04 and later (AppArmor restricts them) | Nothing starts; the log says `atl-sandbox ended before reporting its child` | As root: an AppArmor profile that allows `bwrap` user namespaces, or the sysctl `kernel.apparmor_restrict_unprivileged_userns=0` (system-wide; weaker) |
-| `bwrap` 0.12 or later | All | Nothing starts | Install the distribution's `bubblewrap` package; older versions are untested |
+| Unprivileged user namespaces for `atl-sandbox` | Ubuntu 24.04 and later (AppArmor) | Nothing starts; log `atl-sandbox: unshare: ...` | As root: an AppArmor profile allowing `userns` for the installed `atl-sandbox`, or sysctl `kernel.apparmor_restrict_unprivileged_userns=0` (system-wide; weaker) |
 | Desktop libraries: GTK 4.14+, WebKitGTK 6.0 2.52+, PipeWire 0.3.49+, libgbm | All | The program does not load | Install from your distribution (`deps --check` names them) |
 | `/dev/udmabuf` readable by you | Hosts where the GPU cannot import the app's buffers (WSL2) | `allocator tier gbm`: slower frame copies | Add your user to the `kvm` group (the device's group on systemd distributions) |
 | udev rules for the accelerometer | Laptops and tablets with an accelerometer | `accelerometer tier: polled`: about 330 ms per sample | The six root commands in [`dist/udev/README.md`](../dist/udev/README.md) |
@@ -105,7 +104,7 @@ Works without setup: the d3d12 GPU path (`/dev/dxg`) and the lower tiers of ever
 - No `atl` launcher, desktop entry or systemd user unit; the `atl-launch` tool (GPU choice, `.desktop` writer) exists but nothing installs or calls it.
 - At run time the C++ runtime libraries (libc++, libc++abi, libunwind 19) come from the build machine's packages.
 - No glibc floor for x86_64 builds: binaries need at least the build machine's glibc (2.41 on Debian 13), so build on the machine that runs them.
-- Ubuntu 24.04 and later: AppArmor blocks `bwrap` until set up as root (above); its PipeWire 1.0 has no security context, so the microphone is not isolated per app.
+- Ubuntu 24.04 and later: AppArmor blocks `atl-sandbox`'s user namespaces until set up as root (above); its PipeWire 1.0 has no security context, so the microphone is not isolated per app.
 - WirePlumber 0.5.15 and later: the access rules that isolate apps' audio are not shipped; the audio tier stays `write-restricted`.
 - WSL2 fast paths need setup the repo does not ship.
 - Network isolation per app is not built: apps with `INTERNET` share the host's network.
