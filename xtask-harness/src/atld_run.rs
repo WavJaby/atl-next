@@ -180,6 +180,34 @@ pub(crate) fn nb_guest_files(graph: &Path, isa: &str, bits: u32) -> Result<Vec<(
     Ok(files)
 }
 
+/// A placed file: (host file, absolute Android path), as atld's `--file`.
+pub(crate) type FileRow = (PathBuf, String);
+
+/// Guest `isa` as an app process's runtime places it (every app classloader is bridged, libnativeloader's Android branch), built for `host` in build dir `out`: (guest rows, host rows).
+/// Guest = [`nb_guest_files`] + its linker's platform graph (LN6-1; app namespaces link to its `default`). Host = the NDK proxies' host sides where the NativeBridge core loads them (bindings.rs
+/// `Host::System`), as the GL fronts are placed: one copy whichever guests are placed, so a caller placing two ISAs keeps the first row per Android path.
+pub(crate) fn nb_guest_rows(
+    out: &Path,
+    host: &str,
+    isa: &str,
+    bits: u32,
+) -> Result<(Vec<FileRow>, Vec<FileRow>)> {
+    let graph = crate::native::graph_dir(out, host, isa);
+    let mut guest = nb_guest_files(&graph, isa, bits)?;
+    guest.push(nb_linker_config_row(&graph, isa)?);
+    let mut hosts = Vec::new();
+    for m in NDK_PROXIED {
+        let file = out.join("device").join(m).join(format!("{m}.so"));
+        ensure!(
+            file.is_file(),
+            "missing input {} (build native goal `{m}`)",
+            file.display()
+        );
+        hosts.push((file, format!("{}/{m}.so", atl_android_paths::SYSTEM_LIB)));
+    }
+    Ok((guest, hosts))
+}
+
 /// The guest linker config of `isa` in graph dir `graph` (`native::graph_dir`): `ld.config.<isa>.txt` of goal `atl-linkerconfig` (LN6-1).
 pub(crate) fn linker_config_file(graph: &Path, isa: &str) -> PathBuf {
     crate::native::nb_module_dir(graph, isa, crate::native::LINKERCONFIG_GOAL)
@@ -1275,24 +1303,13 @@ impl Runtime {
             .guest_bits
             .get(isa)
             .with_context(|| format!("{isa}: no [guest] row in arches.toml"))?;
-        let graph = crate::native::graph_dir(&self.out, &self.host, isa);
-        let mut files = nb_guest_files(&graph, isa, bits)?;
-        // the guest linker's platform graph (LN6-1), where its bionic reads it: app classloader namespaces link to its `default` namespace (libnativeloader's Android branch, LN7-2)
-        files.push(nb_linker_config_row(&graph, isa)?);
-        // the NDK proxies' host sides, where the NativeBridge core loads them (bindings.rs `Host::System`), as the GL fronts are placed; one copy whichever guests are placed
-        for m in NDK_PROXIED {
-            let host = self.out.join("device").join(m).join(format!("{m}.so"));
-            ensure!(
-                host.is_file(),
-                "missing input {} (build native goal `{m}`)",
-                host.display()
-            );
-            let at = format!("{}/{m}.so", atl_android_paths::SYSTEM_LIB);
+        let (guest, hosts) = nb_guest_rows(&self.out, &self.host, isa, bits)?;
+        for (host, at) in hosts {
             if !self.platform_files.iter().any(|(_, a)| *a == at) {
                 self.platform_files.push((host, at));
             }
         }
-        self.native_bridge_guest.extend(files);
+        self.native_bridge_guest.extend(guest);
         Ok(self)
     }
 

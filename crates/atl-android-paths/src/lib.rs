@@ -158,12 +158,43 @@ pub fn valid_package_name(package: &str) -> bool {
         && !package.starts_with('.')
 }
 
+/// Whether a staged file at Android path `at` (absolute or partition-relative) must be a regular file, not a link: a `<partition>/etc/` config, as on a device. Its readers open it O_NOFOLLOW, so a link
+/// is ELOOP: libnativeloader's public lists (aborts), the bionic linker's ld.config (linker_config.cpp `ReadFileToString` without follow_symlinks: the default namespace config instead).
+/// Anything else stays a link: a copied ANGLE ES1 library no longer finds its siblings (app gate es1Version 0).
+pub fn staged_as_file(at: &std::path::Path) -> bool {
+    at.components()
+        .filter(|c| matches!(c, std::path::Component::Normal(_)))
+        .nth(1)
+        .is_some_and(|c| c.as_os_str() == "etc")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         VENDOR, ld_config_abi, native_bridge_exes, native_bridge_lib, native_bridge_lib_in,
-        valid_package_name,
+        staged_as_file, valid_package_name,
     };
+    use std::path::Path;
+
+    /// The partition's own `etc` dir only, absolute or relative; a deeper `etc` or a lib is a link.
+    #[test]
+    fn only_partition_etc_files_are_staged_as_files() {
+        for f in [
+            "/system/etc/ld.config.x86_64.txt",
+            "system/etc/public.libraries.txt",
+            "/vendor/etc/vintf/manifest.xml",
+        ] {
+            assert!(staged_as_file(Path::new(f)), "{f}");
+        }
+        for l in [
+            "/system/lib64/libc++.so",
+            "/system/lib64/etc/x",
+            "/etc",
+            "system",
+        ] {
+            assert!(!staged_as_file(Path::new(l)), "{l}");
+        }
+    }
 
     /// Soong's install names (frameworks/libs/native_bridge_support android_api/linker and app_process Android.bp): `stem` + the lib64-only `suffix: "64"`; no lib32 suffix on either.
     #[test]

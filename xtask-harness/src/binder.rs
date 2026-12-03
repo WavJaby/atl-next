@@ -79,7 +79,8 @@ fn layout(root: &Path, vendor_hals: &str) -> Result<()> {
     Ok(())
 }
 
-/// Links each (host file, absolute Android path) row below `root`, as atld's `system_layout` links its `--file` rows below the product root. The rows are `atld_run::platform_rows`.
+/// Places each (host file, absolute Android path) row below `root`, as atld's `system_layout` places its `--file` rows below the product root: a link, or a copy where the reader refuses a link
+/// (atl-android-paths `staged_as_file`). The rows are `atld_run::platform_rows` (+ `nb_guest_rows`).
 pub(crate) fn link_rows(root: &Path, rows: &[(PathBuf, String)]) -> Result<()> {
     for (host, at) in rows {
         let dst = root.join(at.trim_start_matches('/'));
@@ -87,7 +88,11 @@ pub(crate) fn link_rows(root: &Path, rows: &[(PathBuf, String)]) -> Result<()> {
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::os::unix::fs::symlink(std::path::absolute(host)?, &dst)?;
+        if atl_android_paths::staged_as_file(Path::new(at)) {
+            std::fs::copy(host, &dst).with_context(|| format!("copying {}", host.display()))?;
+        } else {
+            std::os::unix::fs::symlink(std::path::absolute(host)?, &dst)?;
+        }
     }
     Ok(())
 }

@@ -190,7 +190,7 @@ pub fn gralloc() -> Goals {
         ]))
 }
 
-/// atld_run `with_native_bridge_guest`: the guest linker, app_process and [`NB_GUEST_LIBS`], plus the host side that loads them; and the guest linker's generated platform graph.
+/// atld_run `nb_guest_rows`: the guest linker, app_process and [`NB_GUEST_LIBS`], plus the host side that loads them; and the guest linker's generated platform graph.
 pub fn nb_guest() -> Goals {
     let mut nb = vec![NB_LINKER, NB_EXE, crate::native::LINKERCONFIG_GOAL];
     nb.extend(NB_GUEST_LIBS);
@@ -352,10 +352,11 @@ pub const GATES: &[(&str, GoalsOf)] = &[
     ("nb-isa", || Goals::host(&HOST_ART)),
     // dex2oat: the zygote boots from the boot image (host_art.rs `use_boot_image`)
     ("zygote", || {
-        // the broker stage: the services and the installer's fixture (binder), the app process's media stack (native_load), its resources
+        // the broker stage: the services and the installer's fixture (binder), the app process's media stack (native_load), its resources, its bridged classloader's guest (nb_guest)
         Goals::host(&["dex2oat", "framework-res"])
             .with(binder())
             .with(native_load())
+            .with(nb_guest())
     }),
     ("parcel", || {
         native_load().with(Goals::host(&[

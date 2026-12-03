@@ -434,6 +434,17 @@ pub fn run(
         out.join("device/framework-res/framework-res.apk"),
         format!("{}/framework-res.apk", atl_android_paths::SYSTEM_FRAMEWORK),
     ));
+    let arches = crate::arches::load(root)?;
+    // the app's classloader is bridged, so its process starts the host ISA's guest, as every atld run places it (atld_run `Runtime::new`; identity hosts only)
+    if crate::arches::identity(root, host_arch)? {
+        let bits = arches
+            .get(host_arch)
+            .with_context(|| format!("{host_arch}: no arches.toml row"))?
+            .pointer_bits;
+        let (guest, hosts) = atld_run::nb_guest_rows(out, host_arch, host_arch, bits)?;
+        rows.extend(guest);
+        rows.extend(hosts);
+    }
     binder::link_rows(&work, &rows)?;
     // the least AOSP's SystemFonts takes (handleBindApplication -> Typeface.loadPreinstalledSystemFontMap): one default family, a pinned test font
     let font = crate::test_fonts::file(&layout, crate::test_fonts::ROBOTO);
@@ -544,7 +555,6 @@ pub fn run(
     let under_sandbox = zygote_runs_under_atl_sandbox(&zygote);
 
     let keychars = crate::tree::keyboards(&layout);
-    let arches = crate::arches::load(root)?;
     let mut cmd = Command::new(packages::bin(
         root,
         out,
