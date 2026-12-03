@@ -17,11 +17,14 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use atl_host_load::{Samples, Span};
 use atl_layout::Layout;
 use atl_services_types::display_model::DisplayModel;
+use xtask::harness::Ruling;
 
 use crate::atld_run::{Package, Run, Runtime, Shell, counter_lines, run_display};
 use crate::manifest;
+use crate::starvation::{self, Budget, Fakes, Timed};
 use crate::verdict::{Failure, Verdict};
 
 #[derive(clap::Args)]
@@ -74,12 +77,17 @@ const MAX_LOCK_MS: u64 = 500;
 const FRAME_INTERVAL_TOLERANCE: f64 = 0.01;
 /// The wall-clock mean may differ by this fraction: sleeping to a deadline on a loaded machine is not exact, and thirty frames average the jitter, not remove it (2026-11-04: set from reading, not measured; tighten once a run shows the band).
 const WALL_INTERVAL_TOLERANCE: f64 = 0.25;
+/// The record names of the frame loop by each cadence ([`FrameLoop`]).
+const FRAME_WAIT: &str = "composer-frame-cadence";
+const WALL_WAIT: &str = "composer-wall-cadence";
 
 /// One checked fact.
 struct Check {
     name: &'static str,
     ok: bool,
     detail: String,
+    /// A cadence check's frame loop (None elsewhere): what the starvation rule reads ([`judge`]).
+    frames: Option<FrameLoop>,
 }
 
 fn check(name: &'static str, ok: bool, detail: impl Into<String>) -> Check {
@@ -87,7 +95,59 @@ fn check(name: &'static str, ok: bool, detail: impl Into<String>) -> Check {
         name,
         ok,
         detail: detail.into(),
+        frames: None,
     }
+}
+
+/// A cadence's frame loop as a declared wait: its record name, the loop's length by that cadence (mean x intervals), the length the tolerance allows, the client's wall span (CLOCK_MONOTONIC ns: System.nanoTime),
+/// and whether the miss is on the slow side, the only one starvation can fake (a starved client misses vsyncs; nothing makes it faster).
+struct FrameLoop {
+    wait: &'static str,
+    took: Duration,
+    bound: Duration,
+    span: Span,
+    slow: bool,
+}
+
+/// The checks under the starvation rule: each frame loop is recorded (need ledger input); a slow cadence miss is judged over the loop's wall span with the ledger's `need` (Fakes::Fail).
+/// Returns the checks still red and the ruling of a miss the host's starvation leaves undecided (its check removed). A fast miss, a quiet host, an unset need or no samples: red.
+fn judge(
+    checks: Vec<Check>,
+    need: impl Fn(&str) -> Option<Duration>,
+    samples: Option<&Samples>,
+) -> (Vec<Check>, Option<Ruling>) {
+    let mut starved = None;
+    let mut kept = Vec::new();
+    for c in checks {
+        let Some(f) = &c.frames else {
+            kept.push(c);
+            continue;
+        };
+        let need = need(f.wait);
+        crate::wait::record(f.wait, f.took, f.bound, need);
+        if c.ok || !f.slow {
+            kept.push(c);
+            continue;
+        }
+        let timed = Timed {
+            sub: (c.name, Err(c.detail.clone())),
+            gpu: None,
+            cpu: Some(Budget {
+                wait: f.wait.to_owned(),
+                bound: f.bound,
+                need,
+                span: f.span,
+            }),
+            fakes: Fakes::Fail,
+        };
+        let (_, undecided) =
+            starvation::apply(&starvation::Run::cpu("composer", samples), vec![timed]);
+        match undecided.into_iter().next() {
+            Some((_, ruling, _)) => starved = Some(ruling),
+            None => kept.push(c),
+        }
+    }
+    (kept, starved)
 }
 
 /// `key=value` of a `composer: counters` line.
@@ -322,28 +382,48 @@ fn evaluate(app: &str, services: &str, display: &DisplayModel, app_uid: u32) -> 
     ));
     // the interval of a refresh rate, in microseconds
     let interval_us = 1e6 / f64::from(display.refresh_hz);
-    for (label, key, tolerance) in [
+    let intervals = client_value(app, "intervals");
+    let span = client_value(app, "wall_from_ns")
+        .zip(client_value(app, "wall_to_ns"))
+        .map(|(from, to)| Span {
+            from_ns: i64::try_from(from).unwrap_or(i64::MAX),
+            to_ns: i64::try_from(to).unwrap_or(i64::MAX),
+        });
+    for (label, key, tolerance, wait) in [
         (
             "frame cadence",
             "mean_frame_interval_us",
             FRAME_INTERVAL_TOLERANCE,
+            FRAME_WAIT,
         ),
         (
             "wall cadence",
             "mean_wall_interval_us",
             WALL_INTERVAL_TOLERANCE,
+            WALL_WAIT,
         ),
     ] {
         let got = client_value(app, key);
         let ok = got.is_some_and(|g| ((g as f64) - interval_us).abs() <= interval_us * tolerance);
-        out.push(check(
+        let mut c = check(
             label,
             ok,
             format!(
                 "{key}={got:?}, display {interval_us:.0} us +-{:.0} %",
                 tolerance * 100.0
             ),
-        ));
+        );
+        c.frames = got
+            .zip(intervals)
+            .zip(span)
+            .map(|((g, n), span)| FrameLoop {
+                wait,
+                took: Duration::from_micros(g * n),
+                bound: Duration::from_secs_f64(interval_us * (1.0 + tolerance) * n as f64 / 1e6),
+                span,
+                slow: g as f64 > interval_us,
+            });
+        out.push(c);
     }
     finish(out, app)
 }
@@ -395,7 +475,7 @@ fn log_showing(frames: &[u32]) -> String {
          2 1 1 I liblog/AtlComposer: bbq created surface valid=true\n\
          3 1 1 I liblog/AtlComposer: vsync frames=30 complete=true\n\
          3 1 1 I liblog/AtlComposer: frames posted=30 max_lock_ms=3\n\
-         4 1 1 I liblog/AtlComposer: vsync mean_frame_interval_us=16666 mean_wall_interval_us=16700\n\
+         4 1 1 I liblog/AtlComposer: vsync mean_frame_interval_us=16666 mean_wall_interval_us=16700 intervals=29 wall_from_ns=1000000000 wall_to_ns=1484300000\n\
          5 1 1 I liblog/AtlComposer: committed callback fired=true\n\
          {quads}\
          composer: counters ticks=50 transactions=66 layers_created=4 layers_alive=0 transactions_applied=66 layer_states=95 unknown_layer=0 buffers_acquired=31 buffers_released=31 completions=1 scenes=36 vsync_sent=50 vsync_dropped=0 callbacks_sent=1 callbacks_failed=0 releases_on_channel=29 releases_peer_gone=2 fds_held=0 fds_taken=62 fds_closed=62 ignored=\n\
@@ -741,7 +821,13 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         failures.push(Failure::step("atld", atld));
     }
     ok &= exited;
-    for c in evaluate(&app, &services, &display, app_uid) {
+    let samples = starvation::live();
+    let (checks, starved) = judge(
+        evaluate(&app, &services, &display, app_uid),
+        crate::wait::derived_need,
+        samples.as_ref(),
+    );
+    for c in checks {
         println!(
             "composer: {} {}: {}",
             if c.ok { "pass" } else { "FAIL" },
@@ -777,7 +863,10 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         };
         println!("{}", verdict.line());
     }
-    Ok(if ok {
+    // a starved cadence counts only as the run's sole fault
+    Ok(if let (true, Some(ruling)) = (ok, &starved) {
+        starvation::undecided("composer", "cadence", ruling)
+    } else if ok {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -827,6 +916,61 @@ mod tests {
         assert_eq!(at(63, 63), [255, 238, 0, 255]);
         // frame 30: r = 37 * 30 mod 256 = 1110 - 1024 = 86, g = (91 * 30 + 17) mod 256 = 2747 - 2560 = 187, b = (255 - 150) mod 256 = 105
         assert_eq!(&expected_pixels(30)[..4], [86, 187, 105, 255]);
+    }
+
+    const S: i64 = 1_000_000_000;
+
+    /// Samples every 0.5 s over 0..2 s: the gate stalled `stall_ms`, ran `own_ms`, the host busy `busy_ms` per half second.
+    fn load(stall_ms: u64, own_ms: u64, busy_ms: u64) -> Samples {
+        Samples(
+            (0..=4_u64)
+                .map(|i| atl_host_load::Sample {
+                    at_ns: i as i64 * S / 2,
+                    wall_ns: 1000 * S + i as i64 * S / 2,
+                    gate: Some(atl_host_load::GateReading {
+                        stall_us: i * stall_ms * 1000,
+                        usage_us: i * own_ms * 1000,
+                    }),
+                    busy_us: Some(i * busy_ms * 1000),
+                    ..Default::default()
+                })
+                .collect(),
+        )
+    }
+
+    /// The names of the red checks and whether a ruling left one undecided, for the good log with `mean_frame_interval_us=frame_us`.
+    fn judged(
+        frame_us: u64,
+        need: Option<u64>,
+        samples: Option<&Samples>,
+    ) -> (Vec<&'static str>, bool) {
+        let app = good_log().replace(
+            "mean_frame_interval_us=16666",
+            &format!("mean_frame_interval_us={frame_us}"),
+        );
+        let checks = evaluate(
+            &app,
+            &good_services(),
+            &DisplayModel::default(),
+            SELF_TEST_UID,
+        );
+        let (kept, starved) = judge(checks, |_| need.map(Duration::from_millis), samples);
+        let red = kept.iter().filter(|c| !c.ok).map(|c| c.name).collect();
+        (red, starved.is_some_and(|r| r.supply().is_some()))
+    }
+
+    /// sp5-2's loaded-host red: frame cadence 18390 us vs 16667 +-1 % over the loop's 29 intervals (wall span 1.0..1.4843 s). Host stalled the gate 490 of each 500 ms -> ~475 ms of the
+    /// 488 ms bound, 488 - 475 < need 100: undecided. Faster than the interval: red whatever the load. Quiet host, need unset or no samples: the slow cadence stays red.
+    #[test]
+    fn a_slow_cadence_on_a_starved_host_is_undecided() {
+        let starved = load(490, 5, 500);
+        assert_eq!(judged(18390, Some(100), Some(&starved)), (vec![], true));
+        assert_eq!(judged(16666, Some(100), Some(&starved)), (vec![], false));
+        let red = (vec!["frame cadence"], false);
+        assert_eq!(judged(15000, Some(100), Some(&starved)), red);
+        assert_eq!(judged(18390, Some(100), Some(&load(10, 5, 10))), red);
+        assert_eq!(judged(18390, None, Some(&starved)), red);
+        assert_eq!(judged(18390, Some(100), None), red);
     }
 
     /// The counters line's fields are read by exact key: `transactions` is not `transactions_applied`.
