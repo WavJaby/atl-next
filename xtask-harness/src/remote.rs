@@ -4596,6 +4596,53 @@ esac
         );
     }
 
+    /// A staged ART with its boot image placed (generated outside the stage, host_art `boot_image`) bundles, and the image travels as content under `framework/<isa>/`: the target has no build dir.
+    #[test]
+    fn bundled_art_stage_carries_its_boot_image() {
+        let dir = temp("art-boot-image");
+        let out = dir.join("build");
+        let elf = std::env::current_exe().unwrap();
+        for module in ["libart", "libnativehelper", "libandroid"] {
+            std::fs::create_dir_all(out.join("device").join(module)).unwrap();
+            std::fs::copy(&elf, out.join(format!("device/{module}/{module}.so"))).unwrap();
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("repo root");
+        let tree = crate::tree::shared_tree(&atl_layout::Layout::of(root).expect("layout"));
+        let art = out.join("t-art");
+        crate::host_art::stage_art(&out, &art, &tree, 64).unwrap();
+        let image = out.join("boot-image/x86_64");
+        std::fs::create_dir_all(image.join("empty")).unwrap();
+        for f in ["boot.art", "boot.oat", "boot.vdex", "inputs.txt"] {
+            std::fs::write(image.join(f), f).unwrap();
+        }
+        crate::host_art::place_boot_image(&image, &art.join("framework/x86_64")).unwrap();
+        let inputs = Inputs {
+            files: run_programs(&out.join("cargo/release")),
+            dirs: vec![art],
+        };
+        write_record(&out, "app", &out, &tree, Path::new(LLVM_LIB_DIR), &inputs).unwrap();
+        let bundle = Bundle::of("app", &out, None, None);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let mut image: Vec<_> = bundle
+            .unwrap()
+            .entries
+            .into_iter()
+            .filter(|e| e.name.contains("/framework/"))
+            .map(|e| (e.name.rsplit_once('/').unwrap().1.to_owned(), e.kind))
+            .collect();
+        image.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            image,
+            [
+                ("boot.art".to_owned(), Kind::File),
+                ("boot.oat".to_owned(), Kind::File),
+                ("boot.vdex".to_owned(), Kind::File)
+            ]
+        );
+    }
+
     /// [`RUN_PROGRAMS`] as files of the release dir `release`.
     fn run_programs(release: &Path) -> Vec<PathBuf> {
         std::fs::create_dir_all(release).unwrap();

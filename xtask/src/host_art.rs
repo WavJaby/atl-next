@@ -788,10 +788,27 @@ fn boot_image(out: &Path, isa: &str, art: &Path, lib: &Path, boot: &[PathBuf]) -
         }
         std::fs::rename(&tmp, &dir)?;
     }
-    let framework = art.join("framework");
-    std::fs::create_dir_all(&framework)?;
-    std::os::unix::fs::symlink(&dir, framework.join(isa))
-        .with_context(|| format!("linking {}/{isa}", framework.display()))
+    place_boot_image(&dir, &art.join("framework").join(isa))
+}
+
+/// Places the image files generated in `dir` at `at`: a real directory of per-file links, as every other staged file ([`stage_art`]) and as AOSP's `system/framework/<isa>/` is a directory of the
+/// system image. So a bundle carries the image as content (remote.rs `add_entries`: a link to a file -> its content; a directory link leaving the tree is refused, its target is not on the target host).
+pub fn place_boot_image(dir: &Path, at: &Path) -> Result<()> {
+    std::fs::create_dir_all(at)?;
+    let mut placed = 0;
+    for f in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let f = f?;
+        let name = f.file_name();
+        // the generation's own state: the stamp, and ANDROID_ROOT's empty dir
+        if name == BOOT_IMAGE_STAMP || !f.file_type()?.is_file() {
+            continue;
+        }
+        std::os::unix::fs::symlink(f.path(), at.join(&name))
+            .with_context(|| format!("linking {}", at.join(&name).display()))?;
+        placed += 1;
+    }
+    ensure!(placed > 0, "no boot image files in {}", dir.display());
+    Ok(())
 }
 
 pub fn collect(dir: &Path, ext: &str, into: &mut Vec<PathBuf>) -> Result<()> {
