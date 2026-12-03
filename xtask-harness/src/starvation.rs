@@ -415,6 +415,32 @@ pub(crate) fn undecided(cmd: &str, stage: &str, starved: &Ruling) -> ExitCode {
     ExitCode::from(crate::verdict::UNDECIDED_EXIT)
 }
 
+/// Synthetic gate samples for the rule's tests, here and in the gates that route a timed check to it.
+#[cfg(test)]
+pub(crate) mod samples {
+    use atl_host_load::{GateReading, Sample, Samples};
+
+    pub(crate) const S: i64 = 1_000_000_000;
+
+    /// Samples every 0.5 s over 0..2 s; each interval the gate stalls `stall_ms` and runs `own_ms`, with `busy_ms` busy CPU on its set. Wall 1000 s at mono 0.
+    pub(crate) fn load(stall_ms: u64, own_ms: u64, busy_ms: u64) -> Samples {
+        Samples(
+            (0..=4_u64)
+                .map(|i| Sample {
+                    at_ns: i as i64 * S / 2,
+                    wall_ns: 1000 * S + i as i64 * S / 2,
+                    gate: Some(GateReading {
+                        stall_us: i * stall_ms * 1000,
+                        usage_us: i * own_ms * 1000,
+                    }),
+                    busy_us: Some(i * busy_ms * 1000),
+                    ..Default::default()
+                })
+                .collect(),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -546,25 +572,7 @@ mod tests {
         );
     }
 
-    const S: i64 = 1_000_000_000;
-
-    /// Samples every 0.5 s over 0..2 s; each interval the gate stalls `stall_ms` and runs `own_ms`, with `busy_ms` busy CPU on its set. Wall 1000 s at mono 0.
-    fn load(stall_ms: u64, own_ms: u64, busy_ms: u64) -> Samples {
-        Samples(
-            (0..=4_u64)
-                .map(|i| Sample {
-                    at_ns: i as i64 * S / 2,
-                    wall_ns: 1000 * S + i as i64 * S / 2,
-                    gate: Some(GateReading {
-                        stall_us: i * stall_ms * 1000,
-                        usage_us: i * own_ms * 1000,
-                    }),
-                    busy_us: Some(i * busy_ms * 1000),
-                    ..Default::default()
-                })
-                .collect(),
-        )
-    }
+    use samples::{S, load};
 
     fn budget(need_ms: Option<u64>) -> Budget {
         Budget {

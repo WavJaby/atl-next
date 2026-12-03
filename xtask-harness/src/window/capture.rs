@@ -21,8 +21,8 @@ use rustix::process::Pid;
 use rustix::thread::{CpuSet, sched_setaffinity};
 
 use super::{
-    ACK_WAIT, DRAW_LINE, INPUT_SETTLE, Liveness, PONG_WAIT, Proxy, ProxyEvent, Sub, parse_wxh,
-    quadrant_pixels,
+    ACK_WAIT, Checks, DRAW_LINE, INPUT_SETTLE, Liveness, PONG_WAIT, Proxy, ProxyEvent, parse_wxh,
+    ping_timed, quadrant_pixels, seen_at,
 };
 use crate::atld_run::capture_at;
 use crate::composer::{fnv1a64, word};
@@ -285,13 +285,17 @@ pub(super) fn drive(
         seen.refusal = Some(refusal);
     }
     proxy.inject_ping(1).map_err(|e| e.to_string())?;
-    let answered = within(&Wait::event(
-        "pong",
-        "no pong to the first ping",
-        PONG_WAIT,
-        &proxy.events,
-        &|e: &ProxyEvent| *e == ProxyEvent::Pong { serial: 1 },
-    ))?
+    let mut absent = Vec::new();
+    let answered = seen_at(
+        within(&Wait::event(
+            "pong",
+            "no pong to the first ping",
+            PONG_WAIT,
+            &proxy.events,
+            &|e: &ProxyEvent| *e == ProxyEvent::Pong { serial: 1 },
+        ))?,
+        &mut absent,
+    )
     .is_some();
     // the foreign probe's trigger (Main.java onKeyUp): only this stage presses F12; its refusal is counted before the close
     for pressed in [true, false] {
@@ -355,6 +359,7 @@ pub(super) fn drive(
     }
     Ok(Liveness {
         answered,
+        absent,
         ..Liveness::default()
     })
 }
@@ -799,7 +804,7 @@ pub(super) fn checks(
     opening: (u32, u32),
     liveness: &Result<Liveness, String>,
     timed: bool,
-) -> Vec<Sub> {
+) -> Checks {
     let refusal = seen
         .lock()
         .ok()
@@ -824,16 +829,6 @@ pub(super) fn checks(
         ("foreign", foreign.unwrap_or_else(never)),
         ("destroy", destroy.unwrap_or_else(never)),
         ("ended", ended.unwrap_or_else(never)),
-        (
-            "pong",
-            match liveness {
-                Ok(live) if live.answered => {
-                    Ok("a ping after the captures was answered".to_owned())
-                }
-                Ok(_) => Err("no pong to the ping after the captures".to_owned()),
-                Err(e) => Err(e.clone()),
-            },
-        ),
     ];
     if timed {
         subs.push((
@@ -841,7 +836,14 @@ pub(super) fn checks(
             timeout.unwrap_or_else(|| Err("the probe never ran the timed close".to_owned())),
         ));
     }
-    subs
+    Checks {
+        subs,
+        timed: vec![ping_timed(
+            liveness,
+            "a ping after the captures was answered",
+            "no pong to the ping after the captures",
+        )],
+    }
 }
 
 #[cfg(test)]

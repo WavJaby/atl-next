@@ -5,7 +5,10 @@
 
 use std::path::Path;
 
-use super::{ACK_WAIT, DRAW_LINE, INPUT_SETTLE, Liveness, PONG_WAIT, RESIZE_SETTLE, Sub};
+use super::{
+    ACK_WAIT, Checks, DRAW_LINE, INPUT_SETTLE, Liveness, PONG_WAIT, RESIZE_SETTLE, absence_of,
+    absence_timed, seen_at,
+};
 use crate::wait::{Miss, Wait, until, within};
 use crate::wayland_proxy::{Event as ProxyEvent, Proxy, XDG_STATE_MAXIMIZED, XDG_STATE_SUSPENDED};
 
@@ -38,7 +41,7 @@ pub fn drive(proxy: Proxy, app_log: &Path, skip_suspended: bool) -> Result<Liven
         &|t: &str| t.contains(DRAW_LINE),
     ))?;
     std::thread::sleep(INPUT_SETTLE);
-    let mut configured = Vec::new();
+    let (mut configured, mut absent) = (Vec::new(), Vec::new());
     for (states, serial) in STEPS {
         if skip_suspended && states.contains(&XDG_STATE_SUSPENDED) {
             continue;
@@ -47,29 +50,37 @@ pub fn drive(proxy: Proxy, app_log: &Path, skip_suspended: bool) -> Result<Liven
             .inject_configure(0, 0, serial, states)
             .map_err(|e| e.to_string())?;
         // a configure's ack that does not come is the step's answer, not a probe stop
-        let acked = within(&Wait::event(
-            "configure-acked",
-            "no ack of the configure",
-            PONG_WAIT,
-            &proxy.events,
-            &|e: &ProxyEvent| *e == ProxyEvent::Acked { serial },
-        ))?
+        let acked = seen_at(
+            within(&Wait::event(
+                "configure-acked",
+                "no ack of the configure",
+                PONG_WAIT,
+                &proxy.events,
+                &|e: &ProxyEvent| *e == ProxyEvent::Acked { serial },
+            ))?,
+            &mut absent,
+        )
         .is_some();
         std::thread::sleep(RESIZE_SETTLE);
         configured.push(acked);
     }
     Ok(Liveness {
         configured,
+        absent,
         ..Liveness::default()
     })
 }
 
-/// The suspended stage's sub-gates: every injected configure was acked, and the platform layer logged [`WANT`] in order after the marker (`after`: the app log lines after it).
-pub fn checks(after: &[&str], liveness: &Result<Liveness, String>) -> Vec<Sub> {
-    vec![
-        ("acked", acked_check(liveness)),
-        ("states", states_check(after)),
-    ]
+/// The suspended stage's sub-gates: every injected configure was acked (timed: a missed ack is an absence), and the platform layer logged [`WANT`] in order after the marker (`after`: the app
+/// log lines after it).
+pub fn checks(after: &[&str], liveness: &Result<Liveness, String>) -> Checks {
+    Checks {
+        subs: vec![("states", states_check(after))],
+        timed: vec![absence_timed(
+            ("acked", acked_check(liveness)),
+            absence_of(liveness, &["configure-acked"]),
+        )],
+    }
 }
 
 fn acked_check(liveness: &Result<Liveness, String>) -> Result<String, String> {

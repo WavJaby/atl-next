@@ -22,8 +22,12 @@ use std::sync::Mutex;
 
 use super::capture;
 use super::widgets::{BTN_SIDE, inject, press};
-use super::{ACK_WAIT, Liveness, PONG_WAIT, RESIZE_SETTLE, Sub, content_origin};
+use super::{
+    ACK_WAIT, Checks, Liveness, PONG_WAIT, RESIZE_SETTLE, absence_of, absence_timed,
+    content_origin, ping_timed, seen_at,
+};
 use crate::composer::{fnv1a64, word};
+use crate::starvation::Budget;
 use crate::wait::{Miss, Wait, until, within};
 use crate::wayland_proxy::{Event as ProxyEvent, PointerAction, Proxy};
 
@@ -323,31 +327,36 @@ pub fn checks(
     liveness: &Result<Liveness, String>,
     pictures: &Mutex<capture::Seen>,
     ended: bool,
-) -> Vec<Sub> {
+) -> Checks {
     let minimized = liveness.as_ref().is_ok_and(|l| l.minimized);
-    vec![
-        // first: the probe's first step, and a break of it leaves Sub on top for everything after
-        ("back", back_check(app, services)),
-        ("consumed", consumed_check(app, services)),
-        ("minimize", minimize_check(app, services, minimized, ended)),
-        (
-            "shown",
-            layout(app).map(|l| format!("window {}x{}, anchor {:?}", l.width, l.height, l.anchor)),
-        ),
-        ("readback", readback_check(pictures, app)),
-        (
-            "pong",
-            match liveness {
-                Ok(l) if l.answered => Ok("the window answered a ping".to_owned()),
-                Ok(_) => Err("no pong".to_owned()),
-                Err(e) => Err(e.clone()),
-            },
-        ),
-        ("touch", touch_check(app)),
-        ("relayoutAsync", super::relayout_async_check(services)),
-        ("controls", controls(app)),
-    ]
+    let minimize = minimize_check(app, services, minimized, ended);
+    // the missing set_minimized only: starvation cannot cause a wrong move count or a finished Main
+    let missing = minimize.as_ref().err().is_some_and(|e| e == NOT_MINIMIZED);
+    let minimize_budget = absence_of(liveness, &["minimized"]).filter(|_| missing);
+    Checks {
+        subs: vec![
+            // first: the probe's first step, and a break of it leaves Sub on top for everything after
+            ("back", back_check(app, services)),
+            ("consumed", consumed_check(app, services)),
+            (
+                "shown",
+                layout(app)
+                    .map(|l| format!("window {}x{}, anchor {:?}", l.width, l.height, l.anchor)),
+            ),
+            ("readback", readback_check(pictures, app)),
+            ("touch", touch_check(app)),
+            ("relayoutAsync", super::relayout_async_check(services)),
+            ("controls", controls(app)),
+        ],
+        timed: vec![
+            absence_timed(("minimize", minimize), minimize_budget),
+            ping_timed(liveness, "the window answered a ping", "no pong"),
+        ],
+    }
 }
+
+/// [`minimize_check`]'s failure when the window sent no set_minimized: the one the `minimized` absence's budget may excuse.
+const NOT_MINIMIZED: &str = "the window sent no xdg_toplevel.set_minimized";
 
 /// The services removed the window of the activity whose class ends with `title`.
 fn removed(services: &str, title: &str) -> bool {
@@ -409,7 +418,7 @@ fn minimize_check(
         ));
     }
     if !minimized {
-        return Err("the window sent no xdg_toplevel.set_minimized".to_owned());
+        return Err(NOT_MINIMIZED.to_owned());
     }
     if app.contains(DESTROYED) || removed(services, ".Main") {
         return Err(
@@ -500,7 +509,7 @@ fn sub_back(proxy: &Proxy, app_log: &Path) -> Result<(), String> {
 
 /// The back case, last steps: Main's first Back (its callback consumes it, [`consumed_check`]), then its second, unhandled one. Returns whether the window then sent `set_minimized`
 /// ([`minimize_check`] judges it with the lines).
-fn root_backs(proxy: &Proxy, app_log: &Path) -> Result<bool, Miss> {
+fn root_backs(proxy: &Proxy, app_log: &Path, absent: &mut Vec<Budget>) -> Result<bool, Miss> {
     let (x, y) = anchor_centre(app_log)?;
     back(proxy, x, y)?;
     // not a probe stop: consumed_check judges the line
@@ -512,13 +521,16 @@ fn root_backs(proxy: &Proxy, app_log: &Path) -> Result<bool, Miss> {
         &|t: &str| t.contains(CONSUMED),
     ));
     back(proxy, x, y)?;
-    Ok(within(&Wait::event(
-        "minimized",
-        "the window did not minimize",
-        BACK_WAIT,
-        &proxy.events,
-        &|e: &ProxyEvent| *e == ProxyEvent::Minimized,
-    ))?
+    Ok(seen_at(
+        within(&Wait::event(
+            "minimized",
+            "the window did not minimize",
+            BACK_WAIT,
+            &proxy.events,
+            &|e: &ProxyEvent| *e == ProxyEvent::Minimized,
+        ))?,
+        absent,
+    )
     .is_some())
 }
 
@@ -542,13 +554,17 @@ pub fn drive(proxy: Proxy, app_log: &Path, probe: &capture::Probe) -> Result<Liv
     sub_back(&proxy, app_log)?;
     std::thread::sleep(RESIZE_SETTLE);
     proxy.inject_ping(1).map_err(|e| e.to_string())?;
-    let answered = within(&Wait::event(
-        "pong",
-        "no pong to the first ping",
-        PONG_WAIT,
-        &proxy.events,
-        &|e: &ProxyEvent| *e == ProxyEvent::Pong { serial: 1 },
-    ))?
+    let mut absent = Vec::new();
+    let answered = seen_at(
+        within(&Wait::event(
+            "pong",
+            "no pong to the first ping",
+            PONG_WAIT,
+            &proxy.events,
+            &|e: &ProxyEvent| *e == ProxyEvent::Pong { serial: 1 },
+        ))?,
+        &mut absent,
+    )
     .is_some();
     drag(&proxy, app_log)?;
     std::thread::sleep(RESIZE_SETTLE);
@@ -568,11 +584,12 @@ pub fn drive(proxy: Proxy, app_log: &Path, probe: &capture::Probe) -> Result<Liv
     std::thread::sleep(RESIZE_SETTLE);
     // the picture of the dialog as the last drag left it, before Main's Backs minimize the window
     probe.record_settled();
-    let minimized = root_backs(&proxy, app_log)?;
+    let minimized = root_backs(&proxy, app_log, &mut absent)?;
     std::thread::sleep(RESIZE_SETTLE);
     Ok(Liveness {
         answered,
         minimized,
+        absent,
         ..Liveness::default()
     })
 }

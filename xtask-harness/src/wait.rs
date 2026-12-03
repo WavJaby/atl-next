@@ -212,11 +212,30 @@ pub(crate) fn until(wait: &Wait) -> Result<Instant, Miss> {
     run(wait, None)
 }
 
-/// [`until`] for a caller whose answer includes "not within the bound": None then. Any other miss stays an error: an event that cannot come any more (a dead proxy) is not its absence.
-pub(crate) fn within(wait: &Wait) -> Result<Option<Instant>, Miss> {
+/// What [`within`] saw: the event's instant, or its absence over the whole bound with the budget the starvation rule weighs when that absence is a miss.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Seen {
+    At(Instant),
+    Absent(Budget),
+}
+
+impl Seen {
+    pub(crate) fn at(&self) -> Option<Instant> {
+        match self {
+            Self::At(at) => Some(*at),
+            Self::Absent(_) => None,
+        }
+    }
+}
+
+/// [`until`] for a caller whose answer includes "not within the bound": `Absent` then, keeping the budget so a check failed by the absence goes to the starvation rule.
+/// Any other miss stays an error: an event that cannot come any more (a dead proxy) is not its absence; a `Late` without a budget (never from a local [`until`]) neither.
+pub(crate) fn within(wait: &Wait) -> Result<Seen, Miss> {
     match until(wait) {
-        Ok(at) => Ok(Some(at)),
-        Err(Miss::Late { .. }) => Ok(None),
+        Ok(at) => Ok(Seen::At(at)),
+        Err(Miss::Late {
+            budget: Some(b), ..
+        }) => Ok(Seen::Absent(b)),
         Err(miss) => Err(miss),
     }
 }
@@ -477,6 +496,23 @@ mod tests {
         assert_eq!(b.span.to_ns - b.span.from_ns, 30_000_000, "{b:?}");
     }
 
+    /// An absence `within` sees keeps the late wait's budget: bound, need and a span as long as the wait.
+    #[test]
+    fn an_absence_keeps_its_budget() {
+        let (_tx, rx) = channel::<(Instant, ProxyEvent)>();
+        let want = |_: &ProxyEvent| false;
+        let mut w = Wait::event("pong", "no pong", Duration::from_millis(30), &rx, &want);
+        w.need = Some(Duration::from_millis(5));
+        let Ok(Seen::Absent(b)) = within(&w) else {
+            panic!("no absence with a budget");
+        };
+        assert_eq!(
+            (b.wait.as_str(), b.bound, b.need),
+            ("pong", w.bound, w.need)
+        );
+        assert_eq!(b.span.to_ns - b.span.from_ns, 30_000_000, "{b:?}");
+    }
+
     /// The budget's span is the bound's own, up to the deadline: load after the deadline (only the last poll's overshoot reached it) is not the wait's stall, so the red stays judged.
     #[test]
     fn load_after_the_deadline_does_not_starve_a_late_wait() {
@@ -551,7 +587,7 @@ mod tests {
         let (tx, rx) = channel::<(Instant, ProxyEvent)>();
         let want = |_: &ProxyEvent| true;
         let quiet = Wait::event("pong", "no pong", Duration::from_millis(20), &rx, &want);
-        assert_eq!(within(&quiet), Ok(None));
+        assert!(matches!(within(&quiet), Ok(Seen::Absent(_))));
         drop(tx);
         let dead = Err(Miss::Wrong(
             "pong: the proxy ended: its event channel closed".to_owned(),

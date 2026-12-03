@@ -19,7 +19,7 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use super::{ACK_WAIT, Liveness, PONG_WAIT, Sub};
+use super::{ACK_WAIT, Checks, Liveness, PONG_WAIT, ping_timed, seen_at};
 use super::{capture, widgets};
 use crate::composer::{fnv1a64, word};
 use crate::wait::{Miss, Wait, until, within};
@@ -379,8 +379,8 @@ pub fn checks(
     heard: Heard,
     app_id: &str,
     atld_log: &str,
-) -> Vec<Sub> {
-    vec![
+) -> Checks {
+    let subs = vec![
         ("sound", sound_check(app, heard.peak, atld_log)),
         ("sound-identity", sound_identity(heard.streams, app_id)),
         (
@@ -392,14 +392,6 @@ pub fn checks(
             },
         ),
         ("readback", layout(app).and_then(|l| readback(pictures, &l))),
-        (
-            "pong",
-            match liveness {
-                Ok(l) if l.answered => Ok("the window answered a ping".to_owned()),
-                Ok(_) => Err("no pong".to_owned()),
-                Err(e) => Err(e.clone()),
-            },
-        ),
         (
             "module-log",
             // the web engine module's own tracing reaches the app log (abi::set_log); text from atl-webview-linux ENGINE_LINE_PREFIX
@@ -429,7 +421,15 @@ pub fn checks(
             "web-process-has-loopback-only",
             confinement(liveness, loopback_only),
         ),
-    ]
+    ];
+    Checks {
+        subs,
+        timed: vec![ping_timed(
+            liveness,
+            "the window answered a ping",
+            "no pong",
+        )],
+    }
 }
 
 /// Sub-gate off-thread: a provider method called from a worker thread, as a targetSdk < 18 app reaches it (AOSP WebView.checkThread only logs for those; the fixture clears `sEnforceThreadChecking`
@@ -915,13 +915,17 @@ pub fn drive(
     let web_processes = loaded.then(|| probe_web_processes(atld));
     probe.record_settled();
     proxy.inject_ping(1).map_err(|e| e.to_string())?;
-    let answered = within(&Wait::event(
-        "pong",
-        "no pong to the first ping",
-        PONG_WAIT,
-        &proxy.events,
-        &|e: &ProxyEvent| *e == ProxyEvent::Pong { serial: 1 },
-    ))?
+    let mut absent = Vec::new();
+    let answered = seen_at(
+        within(&Wait::event(
+            "pong",
+            "no pong to the first ping",
+            PONG_WAIT,
+            &proxy.events,
+            &|e: &ProxyEvent| *e == ProxyEvent::Pong { serial: 1 },
+        ))?,
+        &mut absent,
+    )
     .is_some();
     if !no_webview {
         drive_input(&proxy, app_log)?;
@@ -930,6 +934,7 @@ pub fn drive(
     Ok(Liveness {
         answered,
         web_processes,
+        absent,
         ..Liveness::default()
     })
 }

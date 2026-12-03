@@ -32,8 +32,9 @@ use crate::composer::{fnv1a64, word};
 use crate::gles2_fixture;
 use crate::manifest;
 use crate::nested_wayland::{GATE_OUTPUT, NestedCompositor, Output};
+use crate::starvation::{Budget, Fakes, Timed};
 pub(crate) use crate::wait::POLL;
-use crate::wait::{Miss, Wait, settle, until, within};
+use crate::wait::{Miss, Seen, Wait, settle, until, within};
 use crate::wayland_proxy::{Event as ProxyEvent, PointerAction, Proxy};
 
 mod aux_process;
@@ -1538,6 +1539,74 @@ struct Liveness {
     minimized: bool,
     /// WebView stage: the web processes under atld while the page was loaded, probed then (None: not probed -- another stage, or no page).
     web_processes: Option<Vec<webview::WebProcess>>,
+    /// The budgets of the absences that are misses (a pong, an ack, a minimize that never came), in order. A remote run's live.json carries none: its misses are judged (wait.rs `Miss`).
+    #[serde(skip)]
+    absent: Vec<Budget>,
+}
+
+impl Liveness {
+    /// The budget of the one absence among `waits`. None when none, or two or more: a second missed wait is no consequence of the first (starvation.rs `red`), so that check stays judged.
+    fn absence(&self, waits: &[&str]) -> Option<Budget> {
+        let mut of = self
+            .absent
+            .iter()
+            .filter(|b| waits.contains(&b.wait.as_str()));
+        match (of.next(), of.next()) {
+            (Some(b), None) => Some(b.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// [`Liveness::absence`] of a probe that ran (Err: none, so judged).
+fn absence_of(liveness: &Result<Liveness, String>, waits: &[&str]) -> Option<Budget> {
+    liveness.as_ref().ok()?.absence(waits)
+}
+
+/// The instant `within` saw, else None with the absence's budget kept in `absent`: for a wait whose absence fails a check.
+fn seen_at(seen: Seen, absent: &mut Vec<Budget>) -> Option<Instant> {
+    match seen {
+        Seen::At(at) => Some(at),
+        Seen::Absent(b) => {
+            absent.push(b);
+            None
+        }
+    }
+}
+
+/// A check failed by an absence, for the starvation rule: `budget` weighs only a failure, and starvation only removes an event, so a pass stands (`Fakes::Fail`).
+fn absence_timed(sub: Sub, budget: Option<Budget>) -> Timed {
+    Timed {
+        cpu: budget.filter(|_| sub.1.is_err()),
+        sub,
+        gpu: None,
+        fakes: Fakes::Fail,
+    }
+}
+
+/// A stage's one-ping `pong` sub-check, timed: `ok` when answered, `missed` (with the `pong` absence's budget) when not, the probe's error otherwise.
+fn ping_timed(liveness: &Result<Liveness, String>, ok: &str, missed: &str) -> Timed {
+    let result = match liveness {
+        Ok(l) if l.answered => Ok(ok.to_owned()),
+        Ok(_) => Err(missed.to_owned()),
+        Err(e) => Err(e.clone()),
+    };
+    absence_timed(("pong", result), absence_of(liveness, &["pong"]))
+}
+
+/// [`pong_check`] as a timed sub-check: the budget of the absence that failed it. The first pong missing -> `pong`; the pong after the sleep missing -> `resumed`.
+/// A pong during the sleep (`!silent`) is an event that came, which starvation cannot cause: no budget.
+fn pong_timed(liveness: &Result<Liveness, String>) -> Timed {
+    let budget = liveness.as_ref().ok().and_then(|l| {
+        if !l.answered {
+            l.absence(&["pong"])
+        } else if l.silent && l.resumed_ms.is_none() {
+            l.absence(&["resumed"])
+        } else {
+            None
+        }
+    });
+    absence_timed(("pong", pong_check(liveness)), budget)
 }
 
 /// The gtk stage's probe, from the proxy's side: the window's configure is acked; a ping is answered; the pointer script goes in; then a click whose UP sleeps the UI thread (past BLOCK_MIN_X). A ping sent meanwhile gets no pong until the sleep ends.
@@ -1559,13 +1628,17 @@ fn drive(proxy: Proxy, app_log: &Path) -> Result<Liveness, Miss> {
     ))?;
     std::thread::sleep(INPUT_SETTLE);
     proxy.inject_ping(1).map_err(|e| e.to_string())?;
-    let answered = within(&Wait::event(
-        "pong",
-        "no pong to the first ping",
-        PONG_WAIT,
-        &proxy.events,
-        &|e: &ProxyEvent| *e == ProxyEvent::Pong { serial: 1 },
-    ))?
+    let mut absent = Vec::new();
+    let answered = seen_at(
+        within(&Wait::event(
+            "pong",
+            "no pong to the first ping",
+            PONG_WAIT,
+            &proxy.events,
+            &|e: &ProxyEvent| *e == ProxyEvent::Pong { serial: 1 },
+        ))?,
+        &mut absent,
+    )
     .is_some();
     let press = |pressed| PointerAction::Button {
         button: BTN_LEFT,
@@ -1589,7 +1662,7 @@ fn drive(proxy: Proxy, app_log: &Path) -> Result<Liveness, Miss> {
     std::thread::sleep(BLOCK_SETTLE);
     let sent = Instant::now();
     proxy.inject_ping(2).map_err(|e| e.to_string())?;
-    // absence: the pong's timeout is the answer (the UI thread sleeps), so a Late miss is `silent`
+    // absence: the pong's timeout is the answer (the UI thread sleeps), so a Late miss is `silent`; its budget is dropped: starvation only pushes it toward the pass, so it stays judged
     let silent = within(&Wait::event(
         "silent",
         "a pong came while the UI thread slept",
@@ -1597,14 +1670,18 @@ fn drive(proxy: Proxy, app_log: &Path) -> Result<Liveness, Miss> {
         &proxy.events,
         &|e: &ProxyEvent| *e == ProxyEvent::Pong { serial: 2 },
     ))?
+    .at()
     .is_none();
-    let resumed_ms = within(&Wait::event(
-        "resumed",
-        "no pong after the sleep",
-        RESUME_WAIT,
-        &proxy.events,
-        &|e: &ProxyEvent| *e == ProxyEvent::Pong { serial: 2 },
-    ))?
+    let resumed_ms = seen_at(
+        within(&Wait::event(
+            "resumed",
+            "no pong after the sleep",
+            RESUME_WAIT,
+            &proxy.events,
+            &|e: &ProxyEvent| *e == ProxyEvent::Pong { serial: 2 },
+        ))?,
+        &mut absent,
+    )
     .map(|at| at.duration_since(sent).as_millis());
     Ok(Liveness {
         answered,
@@ -1614,6 +1691,7 @@ fn drive(proxy: Proxy, app_log: &Path) -> Result<Liveness, Miss> {
         idle: None,
         minimized: false,
         web_processes: None,
+        absent,
     })
 }
 
@@ -1694,24 +1772,29 @@ fn drive_resize(proxy: Proxy, app_log: &Path, probe: &capture::Probe) -> Result<
         &|t: &str| t.contains(DRAW_LINE),
     ))?;
     std::thread::sleep(INPUT_SETTLE);
-    let (mut configured, [grow, shrink]) = (Vec::new(), RESIZE_STEPS);
-    let step = |(width, height, serial): (i32, i32, u32)| -> Result<bool, Miss> {
+    let (mut configured, mut absent, [grow, shrink]) = (Vec::new(), Vec::new(), RESIZE_STEPS);
+    let step = |(width, height, serial): (i32, i32, u32),
+                absent: &mut Vec<Budget>|
+     -> Result<bool, Miss> {
         proxy
             .inject_configure(width, height, serial, &[])
             .map_err(|e| e.to_string())?;
         // a configure's ack that does not come is a judged answer (configure_check), not a probe stop
-        let acked = within(&Wait::event(
-            "configure-acked",
-            "no ack of the configure",
-            PONG_WAIT,
-            &proxy.events,
-            &|e: &ProxyEvent| *e == ProxyEvent::Acked { serial },
-        ))?
+        let acked = seen_at(
+            within(&Wait::event(
+                "configure-acked",
+                "no ack of the configure",
+                PONG_WAIT,
+                &proxy.events,
+                &|e: &ProxyEvent| *e == ProxyEvent::Acked { serial },
+            ))?,
+            absent,
+        )
         .is_some();
         std::thread::sleep(RESIZE_SETTLE);
         Ok(acked)
     };
-    configured.push(step(grow)?);
+    configured.push(step(grow, &mut absent)?);
     probe.record_settled();
     for (width, height, serial) in BURST_STEPS {
         proxy
@@ -1720,7 +1803,7 @@ fn drive_resize(proxy: Proxy, app_log: &Path, probe: &capture::Probe) -> Result<
         std::thread::sleep(BURST_GAP);
     }
     std::thread::sleep(RESIZE_SETTLE);
-    configured.push(step(shrink)?);
+    configured.push(step(shrink, &mut absent)?);
     probe.record_settled();
     // the window still takes input at its new size; in the relaunch stage this is the relaunched instance
     let (x, y) = CLICK_POINT;
@@ -1746,6 +1829,7 @@ fn drive_resize(proxy: Proxy, app_log: &Path, probe: &capture::Probe) -> Result<
         idle: None,
         minimized: false,
         web_processes: None,
+        absent,
     })
 }
 
@@ -2042,23 +2126,28 @@ fn relayout_async_check(services: &str) -> Result<String, String> {
     ))
 }
 
-/// The resize stages' sub-gates up to `display`; the stage adds click, burst, lifecycle.
+/// The resize stages' sub-gates up to `display`; the stage adds click, burst, lifecycle. `configure` is timed: a missed ack is an absence.
 fn resize_checks(
     app: &str,
     services: &str,
     display: DisplayModel,
     liveness: &Result<Liveness, String>,
     seen: &Mutex<capture::Seen>,
-) -> Vec<Sub> {
+) -> Checks {
     let steps = resize_steps(&task_bounds(services), opening_size_i32(display));
-    vec![
-        ("configure", configure_check(liveness)),
-        ("bounds", bounds_check(services, &steps)),
-        ("relayout", relayout_check(app, &steps)),
-        ("relayoutAsync", relayout_async_check(services)),
-        ("frame", frame_check(seen, &steps)),
-        ("display", display_check(app, display)),
-    ]
+    Checks {
+        subs: vec![
+            ("bounds", bounds_check(services, &steps)),
+            ("relayout", relayout_check(app, &steps)),
+            ("relayoutAsync", relayout_async_check(services)),
+            ("frame", frame_check(seen, &steps)),
+            ("display", display_check(app, display)),
+        ],
+        timed: vec![absence_timed(
+            ("configure", configure_check(liveness)),
+            absence_of(liveness, &["configure-acked"]),
+        )],
+    }
 }
 
 /// The burst settled at its last size: the Task's bounds between grow and shrink number at most the configures and end there, and the app laid out at it. Content size = configured size less the header, read off the grow step.
@@ -3451,20 +3540,28 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
             ),
             ("touch-mode", touch_mode_check(&app)),
         ],
-        (Stage::SurfaceView, Some(_)) => surface_view::checks(&app, &liveness, &captured),
-        (Stage::WebView, Some(_)) => webview::checks(
-            &app,
-            &liveness,
-            &captured,
-            args.esc_back,
-            heard.unwrap_or_else(|| webview::Heard {
-                peak: Err("no recording".to_owned()),
-                streams: Err("no recording".to_owned()),
-            }),
-            // the desktop file ID rule `atl.<package>`, as the app_id sub-gate expects of the window
-            &format!("atl.{package}"),
-            &atld_log,
-        ),
+        (Stage::SurfaceView, Some(_)) => {
+            let c = surface_view::checks(&app, &liveness, &captured);
+            timed = c.timed;
+            c.subs
+        }
+        (Stage::WebView, Some(_)) => {
+            let c = webview::checks(
+                &app,
+                &liveness,
+                &captured,
+                args.esc_back,
+                heard.unwrap_or_else(|| webview::Heard {
+                    peak: Err("no recording".to_owned()),
+                    streams: Err("no recording".to_owned()),
+                }),
+                // the desktop file ID rule `atl.<package>`, as the app_id sub-gate expects of the window
+                &format!("atl.{package}"),
+                &atld_log,
+            );
+            timed = c.timed;
+            c.subs
+        }
         (Stage::WebViewOverlay, Some(_)) => webview_overlay::checks(
             &app,
             args.esc_back,
@@ -3482,12 +3579,18 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
         }
         (Stage::MouseTouch, Some(_)) => widgets::mouse_touch_checks(&app, &liveness),
         (Stage::Dialog, Some(_)) => {
-            dialog::checks(&app, &services, &liveness, &captured, ended.is_some())
+            let c = dialog::checks(&app, &services, &liveness, &captured, ended.is_some());
+            timed = c.timed;
+            c.subs
         }
         (Stage::Gles2, Some(_)) => gles2::checks(&app, display, &liveness, &captured),
         (Stage::AuxProcess, Some(_)) => aux_process::checks(&app, &services, &liveness),
         (Stage::Gles1, Some(_)) => gles1::checks(root, &app, display, &liveness, &captured),
-        (Stage::Suspended, Some(_)) => suspended::checks(&after_marker(&app, marker), &liveness),
+        (Stage::Suspended, Some(_)) => {
+            let c = suspended::checks(&after_marker(&app, marker), &liveness);
+            timed = c.timed;
+            c.subs
+        }
         (Stage::Ime, Some(_)) => {
             let mut sub = ime::checks(&app, &services, &liveness, app_uid);
             // the run's control lines follow the probe's end: a probe that stopped early never reaches them (settle: not reached)
@@ -3540,7 +3643,9 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
                 Stage::Declared | Stage::StartFinish => Lifecycle::Told,
                 stage => Lifecycle::Relaunches(stage_relaunches(stage, display, &steps)),
             };
-            let mut sub = resize_checks(&app, &services, display, &liveness, &captured);
+            let c = resize_checks(&app, &services, display, &liveness, &captured);
+            timed = c.timed;
+            let mut sub = c.subs;
             sub.push((
                 "click",
                 content_origin(&app).and_then(|origin| {
@@ -3555,6 +3660,7 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
             sub
         }
         (Stage::Portrait, Some(_)) => {
+            timed.push(pong_timed(&liveness));
             let (width, height) = (display.width, display.height);
             let want = portrait_expected((width, height));
             vec![
@@ -3570,13 +3676,11 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
                         track_check(&after_marker(&app, marker), POINTER_SCRIPT, origin)
                     }),
                 ),
-                ("pong", pong_check(&liveness)),
             ]
         }
         (Stage::Tiled, Some(_)) => {
-            let mut sub = tiled_checks(&app, &services, display, tiled, &captured);
-            sub.push(("pong", pong_check(&liveness)));
-            sub
+            timed.push(pong_timed(&liveness));
+            tiled_checks(&app, &services, display, tiled, &captured)
         }
         (Stage::Orientation, Some(_)) => {
             let mut sub = vec![("mapped", gtk_window_check(&app))];
@@ -3590,7 +3694,7 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
             } else {
                 sub.extend(orientation_checks(&app, display));
             }
-            sub.push(("pong", pong_check(&liveness)));
+            timed.push(pong_timed(&liveness));
             sub
         }
         (Stage::Landscape, Some(_)) => {
@@ -3601,7 +3705,7 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
                 display,
                 args.declare_display,
             ));
-            sub.push(("pong", pong_check(&liveness)));
+            timed.push(pong_timed(&liveness));
             sub
         }
         (Stage::AppId, Some(_)) => {
@@ -3619,12 +3723,14 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
             )]
         }
         (Stage::Capture, Some(_)) => {
-            let mut sub = capture::checks(
+            let c = capture::checks(
                 &captured,
                 opening_size(display),
                 &liveness,
                 !args.exit_with_last_app,
             );
+            timed = c.timed;
+            let mut sub = c.subs;
             sub.push((
                 "atld-end",
                 capture::atld_end_judged(&captured, &atld_log, ended, args.exit_with_last_app),
@@ -3654,22 +3760,24 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
                 capture::judged(&captured, 0, opening_size(display), args.break_swap_rb),
             ),
         ],
-        (Stage::Gtk, Some(_)) => vec![
-            ("mapped", gtk_window_check(&app)),
-            (
-                "readback",
-                capture::judged(&captured, 0, opening_size(display), false),
-            ),
-            (
-                "touch",
-                content_origin(&app).and_then(|origin| {
-                    track_check(&after_marker(&app, marker), POINTER_SCRIPT, origin)
-                }),
-            ),
-            ("pong", pong_check(&liveness)),
-            ("ping-hold", ping_hold_check(&app)),
-            ("startup-order", startup_order_check(&app)),
-        ],
+        (Stage::Gtk, Some(_)) => {
+            timed.push(pong_timed(&liveness));
+            vec![
+                ("mapped", gtk_window_check(&app)),
+                (
+                    "readback",
+                    capture::judged(&captured, 0, opening_size(display), false),
+                ),
+                (
+                    "touch",
+                    content_origin(&app).and_then(|origin| {
+                        track_check(&after_marker(&app, marker), POINTER_SCRIPT, origin)
+                    }),
+                ),
+                ("ping-hold", ping_hold_check(&app)),
+                ("startup-order", startup_order_check(&app)),
+            ]
+        }
         _ => Vec::new(),
     };
     let mut sub = sub;
@@ -4774,6 +4882,86 @@ mod tests {
     /// The services' log of a Task opened at 4x2 resized to 6x4 (grow) and 3x1 (shrink). A Task opens at its opening size, so only the changes are logged.
     const RESIZE_SERVICES: &str = "services: task 1 of uid 10123 bounds 6x4\nservices: resized 1 windows of task 1\nservices: task 1 of uid 10123 bounds 3x1\nservices: resized 1 windows of task 1";
 
+    /// A missed wait's budget as wait.rs builds it: bound 1 s over 0.5..1.5 s (two sample intervals of `samples::load`), need 100 ms.
+    fn absent(wait: &str, need_ms: Option<u64>) -> Budget {
+        const S: i64 = 1_000_000_000;
+        Budget {
+            wait: wait.to_owned(),
+            bound: Duration::from_millis(1000),
+            need: need_ms.map(Duration::from_millis),
+            span: atl_host_load::Span {
+                from_ns: S / 2,
+                to_ns: 3 * S / 2,
+            },
+        }
+    }
+
+    /// `pong_timed` through the one rule over `samples`: (undecided?, the judged result's failure).
+    fn pong_ruled(l: Liveness, samples: Option<&atl_host_load::Samples>) -> (bool, bool) {
+        let run = crate::starvation::Run::cpu("tiled", samples);
+        let (judged, undecided) = crate::starvation::apply(&run, vec![pong_timed(&Ok(l))]);
+        (
+            undecided.iter().any(|(_, r, _)| r.supply().is_some()),
+            judged.iter().any(|(_, r)| r.is_err()),
+        )
+    }
+
+    /// An unanswered first ping with its budget: the gate stalled 490 of each 500 ms -> starved, undecided. A quiet host, an unset need or no samples: the miss stays judged red.
+    #[test]
+    fn an_absent_pong_on_a_starved_host_is_undecided() {
+        use crate::starvation::samples::load;
+        let missed = |need| Liveness {
+            answered: false,
+            absent: vec![absent("pong", need)],
+            ..Liveness::default()
+        };
+        let starved = load(490, 5, 500);
+        assert_eq!(pong_ruled(missed(Some(100)), Some(&starved)), (true, false));
+        assert_eq!(
+            pong_ruled(missed(Some(100)), Some(&load(10, 5, 10))),
+            (false, true)
+        );
+        assert_eq!(pong_ruled(missed(None), Some(&starved)), (false, true));
+        assert_eq!(pong_ruled(missed(Some(100)), None), (false, true));
+    }
+
+    /// A pong that came while the UI thread slept is an event, not an absence: starvation cannot cause it, so it stays judged red even with a `resumed` absence on a starved host.
+    #[test]
+    fn a_pong_during_the_sleep_is_never_excused() {
+        use crate::starvation::samples::load;
+        let l = Liveness {
+            answered: true,
+            silent: false,
+            resumed_ms: None,
+            absent: vec![absent("resumed", Some(100))],
+            ..Liveness::default()
+        };
+        assert_eq!(pong_ruled(l, Some(&load(490, 5, 500))), (false, true));
+    }
+
+    /// Two missed acks in one check: the second is no consequence of the first's wait, so the check stays judged on a starved host.
+    #[test]
+    fn two_missed_configures_stay_judged() {
+        use crate::starvation::samples::load;
+        let l: Result<Liveness, String> = Ok(Liveness {
+            configured: vec![false, false],
+            absent: vec![
+                absent("configure-acked", Some(100)),
+                absent("configure-acked", Some(100)),
+            ],
+            ..Liveness::default()
+        });
+        let t = absence_timed(
+            ("configure", configure_check(&l)),
+            absence_of(&l, &["configure-acked"]),
+        );
+        let starved = load(490, 5, 500);
+        let run = crate::starvation::Run::cpu("resize", Some(&starved));
+        let (judged, undecided) = crate::starvation::apply(&run, vec![t]);
+        assert!(undecided.is_empty());
+        assert!(failed(&judged, "configure"), "{judged:?}");
+    }
+
     /// The named sub-gate is present and failed.
     fn failed(sub: &[Sub], name: &str) -> bool {
         sub.iter().any(|(n, r)| *n == name && r.is_err())
@@ -4792,19 +4980,18 @@ mod tests {
             ..DisplayModel::default()
         };
         let liveness = Ok(Liveness {
-            answered: false,
-            silent: false,
-            resumed_ms: None,
             configured,
-            idle: None,
-            minimized: false,
-            web_processes: None,
+            ..Liveness::default()
         });
         let seen = Mutex::new(capture::Seen {
             pictures,
             ..Default::default()
         });
-        resize_checks(&app.join("\n"), services, display, &liveness, &seen)
+        let c = resize_checks(&app.join("\n"), services, display, &liveness, &seen);
+        c.subs
+            .into_iter()
+            .chain(c.timed.into_iter().map(|t| t.sub))
+            .collect()
     }
 
     /// The consistent run passes every sub-gate; each defect fails the sub-gate that names it. Sizes and pattern come from the spec, not from the code under test.

@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use super::capture;
-use super::{ACK_WAIT, Liveness, PONG_WAIT, Sub};
+use super::{ACK_WAIT, Checks, Liveness, PONG_WAIT, ping_timed, seen_at};
 use crate::composer::{fnv1a64, word};
 use crate::nested_wayland::{GATE_OUTPUT, Output};
 use crate::wait::{Miss, Wait, until, within};
@@ -255,22 +255,21 @@ pub fn checks(
     app: &str,
     liveness: &Result<Liveness, String>,
     pictures: &Mutex<capture::Seen>,
-) -> Vec<Sub> {
-    vec![
-        ("drawn", drawn_check(app)),
-        ("readback", readback_check(pictures, app)),
-        (
-            "pong",
-            match liveness {
-                Ok(l) if l.answered => Ok("the window answered a ping".to_owned()),
-                Ok(_) => Err("no pong".to_owned()),
-                Err(e) => Err(e.clone()),
-            },
-        ),
-        ("controls", controls(app)),
-        ("replaced", replaced_check(app)),
-        ("offscreen", offscreen_check(pictures, app)),
-    ]
+) -> Checks {
+    Checks {
+        subs: vec![
+            ("drawn", drawn_check(app)),
+            ("readback", readback_check(pictures, app)),
+            ("controls", controls(app)),
+            ("replaced", replaced_check(app)),
+            ("offscreen", offscreen_check(pictures, app)),
+        ],
+        timed: vec![ping_timed(
+            liveness,
+            "the window answered a ping",
+            "no pong",
+        )],
+    }
 }
 
 /// Main.java's line for A's second frame, posted on a key release.
@@ -317,13 +316,17 @@ pub fn drive(proxy: Proxy, app_log: &Path, probe: &capture::Probe) -> Result<Liv
         &|t: &str| t.contains(LAYOUT),
     ))?;
     proxy.inject_ping(1).map_err(|e| e.to_string())?;
-    let answered = within(&Wait::event(
-        "pong",
-        "no pong to the first ping",
-        PONG_WAIT,
-        &proxy.events,
-        &|e: &ProxyEvent| *e == ProxyEvent::Pong { serial: 1 },
-    ))?
+    let mut absent = Vec::new();
+    let answered = seen_at(
+        within(&Wait::event(
+            "pong",
+            "no pong to the first ping",
+            PONG_WAIT,
+            &proxy.events,
+            &|e: &ProxyEvent| *e == ProxyEvent::Pong { serial: 1 },
+        ))?,
+        &mut absent,
+    )
     .is_some();
     probe.record_settled();
     // the settled picture shows A's first frame, so the window holds it: the key's frame replaces a shown buffer
@@ -357,6 +360,7 @@ pub fn drive(proxy: Proxy, app_log: &Path, probe: &capture::Probe) -> Result<Liv
     probe.record_settled();
     Ok(Liveness {
         answered,
+        absent,
         ..Liveness::default()
     })
 }
