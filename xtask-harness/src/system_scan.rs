@@ -20,7 +20,7 @@
 //!
 //! The updated-system row (SP4-2, [`updated_system`]): five runs on one data root, the system copy v1 (or v9 in run 5) placed by `--file`; the update checks are the module
 //! doc of [`updated_system`]. Versions are the fixture's manifest with its versionCode rewritten in scratch; v3 is signed by another key.
-//! Rows `store-lost` ([`store_lost`]: the update's store row lost) and `preinstalled` ([`preinstalled`]: a system copy arriving over a /data install; mismatch / newer / older) use the same versions.
+//! Rows `store-lost` ([`store_lost`]: the update's store row lost) and `preinstalled` ([`preinstalled`]: a system copy arriving over a /data install; mismatch / newer / older) and `parse-fail` ([`parse_fail`]: a corrupt /data and system copy) use the same versions.
 //!
 //! The upgrade row (SP4-4, [`upgrade`]): a changed partitions fingerprint empties every package's code cache at boot.
 
@@ -539,6 +539,9 @@ fn updated_system(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
     if preinstalled(root, args, work, &v)? == ExitCode::FAILURE {
         code = ExitCode::FAILURE;
     }
+    if parse_fail(root, args, work, &v)? == ExitCode::FAILURE {
+        code = ExitCode::FAILURE;
+    }
     Ok(code)
 }
 
@@ -602,6 +605,54 @@ fn store_lost(root: &Path, args: &Args, work: &Path, v: &Versions) -> Result<Exi
         ),
     ];
     Ok(judge_rows("store-lost", &checks, &work.join("updated")))
+}
+
+/// Row `parse-fail`: run 1 installs v1 on /data (no system copy); its base.apk and a system copy (v1, placed in run 2) are then truncated to half; run 2 gives no session.
+/// AOSP installPackagesFromDir (:3870-3890): both fail to parse; the /data dir's code is deleted ("Deleting invalid package at"), the system one is not (SCAN_AS_SYSTEM); the scan goes on.
+fn parse_fail(root: &Path, args: &Args, work: &Path, v: &Versions) -> Result<ExitCode> {
+    let data = fresh_data(work, "parse-fail-data")?;
+    let rt = || -> Result<Runtime> { Ok(fixture_runtime(root, args)?.with_data_root(&data)) };
+    let r1 = updated_run(
+        rt()?,
+        work,
+        "parse-fail-run1",
+        vec![Package::base(v.v1.clone())],
+        None,
+    )?;
+    let truncate = |from: &Path, to: &Path| -> Result<()> {
+        let bytes = std::fs::read(from)?;
+        std::fs::write(to, &bytes[..bytes.len() / 2])?;
+        Ok(())
+    };
+    let base = data_apk(&data).join("base.apk");
+    let installed = base.exists();
+    truncate(&base, &base)?;
+    let system = work.join("updated").join("parse-fail-system.apk");
+    truncate(&v.v1, &system)?;
+    let r2 = updated_run(rt()?, work, "parse-fail-run2", vec![], Some(&system))?;
+    let data_dir = format!("/data/app/{PACKAGE}");
+    let checks = [
+        (
+            "run 1 installs v1 on /data",
+            r1.app.contains("version 1") && installed,
+        ),
+        (
+            "run 2: the /data copy fails to parse, its code deleted (Deleting invalid package)",
+            r2.services
+                .contains(&format!("scan {data_dir}: skipped: failed to parse"))
+                && r2
+                    .services
+                    .contains(&format!("Deleting invalid package at {data_dir}"))
+                && !data_apk(&data).exists(),
+        ),
+        (
+            "run 2: the system copy fails to parse and is not deleted; the scan goes on (2 skipped)",
+            r2.services.contains("skipped: failed to parse")
+                && !r2.services.contains("Deleting invalid package at /product")
+                && r2.services.contains("system packages, 2 skipped"),
+        ),
+    ];
+    Ok(judge_rows("parse-fail", &checks, &work.join("updated")))
 }
 
 /// Row `preinstalled` (SP4-2b, microG over an existing install): run 1 installs a /data copy with no system copy; run 2 places a system copy of the same name (addForInitLI

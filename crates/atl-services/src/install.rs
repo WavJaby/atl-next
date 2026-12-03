@@ -693,7 +693,7 @@ pub fn long_version(info: &PackageInfo) -> i64 {
 
 /// PMS's system scan (InitAppsHelper.scanSystemDirs, before the /data packages): every package dir atl-services-types `system_packages::scan` finds under the runtime root `root` (host path), parsed
 /// where it lies; flags by location. A dir the installer refuses (its parse verdict) is skipped with a log line and counted: PMS's "Failed to parse" (InstallPackageHelper.installPackagesFromDir).
-/// A dir that names a package already scanned is skipped too (PMS's addForInitLI "Failed to scan"); a /data one's code is deleted ("Deleting invalid package"). Any other end fails the scan: a killed or verdict-less installer, output that does not decode.
+/// A dir that names a package already scanned is skipped too (PMS's addForInitLI "Failed to scan"). A skipped /data dir's code is deleted, refused or duplicate ("Deleting invalid package"). Any other end fails the scan: a killed or verdict-less installer, output that does not decode.
 /// AOSP's "Unexpected exception occurred while parsing" fails the start in the same way, not the package. The start stops there: `main` returns the error before `services: ready`.
 /// An appId is taken only for an accepted package, so a skipped one moves no id.
 /// Then the /data scan (InitAppsHelper.java:317-350, then scanDirTracedLI(/data/app)): each name of `data` (atld's `apps/<name>/apk` dirs holding a base APK, name order) parsed in place at
@@ -765,34 +765,34 @@ pub fn scan(
                 ),
                 None => (flags, private_flags),
             };
-        let frames = match control.scan(&dir)? {
-            ScanReply::Staged(frames) => frames,
-            ScanReply::Refused(verdict) => {
+        // a refused parse ("Failed to parse") or a duplicate name (assertPackageIsValid :4669-4673 DUPLICATE_PACKAGE, "Failed to scan"; reached by a /data copy whose store row is lost)
+        let accepted = match control.scan(&dir)? {
+            ScanReply::Staged(frames) => {
+                let parsed = Parsed::read(&frames)
+                    .with_context(|| format!("scan {dir}: installer output"))?;
+                if records.iter().any(|r| r.name() == parsed.name) {
+                    Err(format!("package {} already scanned", parsed.name))
+                } else {
+                    Ok(parsed)
+                }
+            }
+            ScanReply::Refused(verdict) => Err(format!("failed to parse: {verdict}")),
+        };
+        let parsed = match accepted {
+            Ok(parsed) => parsed,
+            Err(why) => {
                 skipped += 1;
-                log(format_args!(
-                    "scan {dir}: skipped: failed to parse: {verdict}"
-                ));
+                log(format_args!("scan {dir}: skipped: {why}"));
+                // AOSP installPackagesFromDir (InstallPackageHelper :3884-3890): any scan error of a non-system dir deletes its code; data dirs stay (destroyAppData is not called)
+                if let Some(name) = data_name.as_deref() {
+                    log(format_args!("Deleting invalid package at {dir}"));
+                    control
+                        .remove_code(name)
+                        .with_context(|| format!("removing the /data code of {name}"))?;
+                }
                 continue;
             }
         };
-        let parsed =
-            Parsed::read(&frames).with_context(|| format!("scan {dir}: installer output"))?;
-        if records.iter().any(|r| r.name() == parsed.name) {
-            skipped += 1;
-            log(format_args!(
-                "scan {dir}: skipped: package {} already scanned",
-                parsed.name
-            ));
-            // AOSP assertPackageIsValid (InstallPackageHelper :4669-4673) DUPLICATE_PACKAGE, then installPackagesFromDir (:3884-3890) deletes a non-system dir's code; data dirs stay.
-            // Reached by a /data copy whose store row is lost (no updated row, no /data row): the system copy stands.
-            if let Some(name) = data_name.as_deref() {
-                log(format_args!("Deleting invalid package at {dir}"));
-                control
-                    .remove_code(name)
-                    .with_context(|| format!("removing the /data code of {name}"))?;
-            }
-            continue;
-        }
         // a shared user's package runs under the shared user's id (ScanPackageUtils: the PackageSetting's appId is its SharedUserSetting's); else the stored id (Settings.readLPw), else a new one
         let stored = identity
             .settings
