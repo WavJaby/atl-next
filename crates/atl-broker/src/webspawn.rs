@@ -2,7 +2,7 @@
 //! The web-process channel (maintainer D2, 2026-11-15): an app process asks the broker for exactly one thing, "start a WebKit web process for me", and gets a process weaker than itself.
 //! WebKit (host WebKitGTK in the app process) sandboxes its web process through Flatpak's route when `/.flatpak-info` exists: it runs `flatpak-spawn --sandbox ... WebKitWebProcess`, found in PATH.
 //! Our `flatpak-spawn` (crate atl-flatpak-spawn, bound at [`SHIM_AT`]) turns that line into one [`Request`] on this channel; the broker checks it ([`admit`]) and starts the web process through
-//! atl-sandbox-join in [`crate::Profile::WebProcess`]: a child pid namespace of the app's (WebKit takes the pid from SCM credentials and asserts it non-zero), built from the app's own mount view.
+//! atl-sandbox joined to the app (`--join-pid` / `--join-mnt`) in [`crate::Profile::WebProcess`]: a child pid namespace of the app's (WebKit takes the pid from SCM credentials and asserts it non-zero), built from the app's own mount view.
 //!
 //! Channel: one SEQPACKET socketpair per app sandbox, the app's end at fd [`FD_ENV`]; identity is the socket itself, so a request names no app. One JSON request per packet with [`FDS`] fds
 //! (SCM_RIGHTS): WebKit's socket for the child, a reply socket (one per request: concurrent shims share the channel), stdout, stderr. The reply ([`Reply`]) goes to the reply socket.
@@ -174,7 +174,7 @@ fn dropped(name: &str) -> bool {
         || name == crate::CONTROL_ENV
 }
 
-/// Whether the web sandbox shows `p` read-only from the host: under a [`crate::APP_ROOT_DIRS`] dir, bound at its own path in [`crate::Profile::WebProcess`] (`bwrap_args`). By text: pass plain or canonical paths.
+/// Whether the web sandbox shows `p` read-only from the host: under a [`crate::APP_ROOT_DIRS`] dir, bound at its own path in [`crate::Profile::WebProcess`] (`plan_of`). By text: pass plain or canonical paths.
 fn ro_bound(p: &Path) -> bool {
     crate::APP_ROOT_DIRS
         .iter()

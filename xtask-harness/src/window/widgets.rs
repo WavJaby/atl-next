@@ -1235,6 +1235,7 @@ pub fn drive(
         configured: Vec::new(),
         idle: Some(Idle { from, to }),
         minimized: false,
+        web_processes: None,
     })
 }
 
@@ -1292,6 +1293,7 @@ pub fn drive_mouse_touch(proxy: Proxy, app_log: &Path) -> Result<Liveness, Miss>
         configured: Vec::new(),
         idle: None,
         minimized: false,
+        web_processes: None,
     })
 }
 

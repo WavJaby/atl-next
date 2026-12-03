@@ -22,10 +22,9 @@ use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 
 use crate::{
     AppGroup, BinderPids, Broker, CONTROL_ENV, HOST_NULL, HWBINDER, Link, Mount, Process, Profile,
-    RESOLV_CONF, Right, RootEntry, SANDBOX_STUB_AT, SOCKET_DIR, SandboxLaunch, Sources, Spawn,
-    app_namespaces, app_seccomp, complete_with, covered, host_env, host_root, innermost_pid,
-    launch_sandbox, other, plan_of, program_host_pid, program_mounts, registration_error,
-    resolver_view, webspawn,
+    RESOLV_CONF, Right, RootEntry, SOCKET_DIR, SandboxLaunch, Sources, Spawn, app_namespaces,
+    app_seccomp, complete_with, covered, host_env, host_root, innermost_pid, launch_sandbox, other,
+    plan_of, program_host_pid, program_mounts, registration_error, resolver_view, webspawn,
 };
 
 /// The empty directory of the zygote's view each child mounts its new root on (its own mount namespace, so all share it).
@@ -195,7 +194,7 @@ fn plan(spawn: &Spawn, root: &[RootEntry], seccomp: Vec<u8>, nice: bool) -> Plan
         area: Some(Path::new(PROPERTY_AREA)),
     };
     let mut plan = plan_of(spawn, Profile::App, root, &src, seccomp, nice);
-    // no pid namespace of its own: the zygote's hidepid /proc, writable as bwrap's `--proc` (a web process's bwrap writes its uid_map through it; what the app's uid may not write stays refused by procfs itself)
+    // no pid namespace of its own: the zygote's hidepid /proc, writable as bwrap's `--proc` (a web process's launcher writes its uid_map and max_user_namespaces through it; what the app's uid may not write stays refused by procfs itself)
     plan.proc = false;
     plan.mounts.insert(0, own(Path::new("/proc"), Grant::Rw));
     // the zygote keeps the broker's network: a child without INTERNET leaves it
@@ -333,15 +332,6 @@ fn child_of(zygote: i32, pid: i32) -> io::Result<(i32, OwnedFd)> {
 }
 
 impl Broker {
-    /// The stub at [`SANDBOX_STUB_AT`] in a child's view when it has the web channel: a web process's bwrap runs in the app's mount namespace and binds the stub from there, as bwrap's app view shows it ([`crate::bwrap_args`]).
-    fn web_stub(&self) -> Option<Mount> {
-        self.webspawn.as_ref().map(|_| Mount {
-            host: self.stub.clone(),
-            at: SANDBOX_STUB_AT.into(),
-            writable: false,
-        })
-    }
-
     /// Starts the zygote. Returns at once: its sockets are bound here, so a first [`Broker::spawn_app`] waits for its boot.
     pub fn start_zygote(&self, z: ZygoteSpawn) -> io::Result<Zygote> {
         let _one_at_a_time = self.spawning.lock().unwrap_or_else(|e| e.into_inner());
@@ -370,16 +360,11 @@ impl Broker {
             None,
         )?;
         let mut mounts = z.mounts;
-        // a child's binds come from this view: the web channel's shim, socket and the stub at their own paths
-        mounts.extend(
-            self.web_mounts()
-                .into_iter()
-                .chain(self.web_stub())
-                .map(|m| Mount {
-                    at: m.host.clone(),
-                    ..m
-                }),
-        );
+        // a child's binds come from this view: the web channel's shim and socket at their own paths
+        mounts.extend(self.web_mounts().into_iter().map(|m| Mount {
+            at: m.host.clone(),
+            ..m
+        }));
         let mut spawn = Spawn {
             uid: SYSTEM_UID,
             context_manager: false,
@@ -462,9 +447,7 @@ impl Broker {
             stdout: Stdio::null(),
             stderr: Stdio::null(),
         };
-        spawn
-            .mounts
-            .extend(self.web_mounts().into_iter().chain(self.web_stub()));
+        spawn.mounts.extend(self.web_mounts());
         zygote.view.complete(&mut spawn)?;
         let inet = spawn.inet();
         let program = app_seccomp(Profile::App, inet, self.app_seccomp)?;
@@ -478,7 +461,7 @@ impl Broker {
         ];
         // the web-process channel (as Broker::spawn gives it): the app's end, the shim on PATH, an empty /.flatpak-info
         let web = match &self.webspawn {
-            Some(w) => {
+            Some(_) => {
                 let (ours, app_end) = socketpair(
                     AddressFamily::UNIX,
                     SocketType::SEQPACKET,
@@ -489,7 +472,7 @@ impl Broker {
                 plan.files
                     .push((webspawn::FLATPAK_INFO.into(), String::new()));
                 fds.push(FdRole::Env(webspawn::FD_ENV.into()));
-                Some((ours, app_end, w.clone(), self.web_view(&spawn, inet)))
+                Some((ours, app_end, self.web_view(&spawn, inet)))
             }
             None => None,
         };
@@ -579,7 +562,7 @@ impl Broker {
             let _ = process.kill();
             return Err(registration_error(host_pid, e));
         }
-        if let Some((ours, _app_end, w, view)) = web {
+        if let Some((ours, _app_end, view)) = web {
             let served = (|| {
                 // opened at each start, not here: the child unshares its mount namespace after the zygote's reply, and a web process asked for runs app code, which runs only after that.
                 // The namespaces named by pid, then the pidfd asked whether that process still lives: a pid reused in between is refused.
@@ -593,7 +576,7 @@ impl Broker {
                     Ok(ns)
                 });
                 let procs = process.group.procs()?;
-                self.serve_webspawn(ours, view, host_pid, ns, Some(procs), w)
+                self.serve_webspawn(ours, view, host_pid, ns, Some(procs))
             })();
             if let Err(e) = served {
                 let _ = process.kill();

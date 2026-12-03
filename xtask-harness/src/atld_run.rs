@@ -458,16 +458,16 @@ pub struct Runtime {
     /// atl-screencap, atld's `--screencap`: the control command `capture`
     screencap: PathBuf,
     binderd: PathBuf,
-    sandbox_stub: PathBuf,
-    /// atl-sandbox, atld's `--sandbox`: the zygote's launcher
+    /// atl-sandbox, atld's `--sandbox`: every sandbox's launcher
     sandbox: PathBuf,
-    /// atl-sandbox-join and the `flatpak-spawn` shim: atld's `--sandbox-join` / `--flatpak-spawn` (the apps' web-process channel, atl_broker::webspawn)
-    sandbox_join: PathBuf,
+    /// The `flatpak-spawn` shim: atld's `--flatpak-spawn` (the apps' web-process channel, atl_broker::webspawn)
     flatpak_spawn: PathBuf,
     /// What a remote run starts beside its own labwc on the target (remote.rs `nested_headless_script`); atld never sees it.
     labwc_setup: PathBuf,
-    /// Whether atld gets the two above; false only for the deliberate break that shows WebKit's abort without the channel.
+    /// Whether atld gets the shim; false only for the deliberate break that shows WebKit's abort without the channel.
     webspawn: bool,
+    /// atld's `--loose-web-process`: the webview gate's confinement break ([`Runtime::with_loose_web_processes`]).
+    loose_web: bool,
     atld: PathBuf,
     /// atl-installer and the api-impl dex: atld's `--installer`, `--installer-class-path`
     installer: PathBuf,
@@ -703,9 +703,8 @@ impl Run {
     }
 }
 
-/// The program names every process atld starts runs as, the broker's stages: bwrap ([`atl_bwrap::PROGRAM`]), atl-sandbox (the zygote's launcher), and atl-sandbox-join, which runs bwrap for
-/// a web process inside its app's namespaces (atl_broker::webspawn). The broker launches nothing else.
-const BROKER_CHILD_PROGRAMS: [&str; 3] = [atl_bwrap::PROGRAM, "atl-sandbox", "atl-sandbox-join"];
+/// The program names every process atld starts runs as: atl-sandbox, every sandbox's launcher (a web process's joined to its app's namespaces, atl_broker::webspawn). The broker launches nothing else.
+const BROKER_CHILD_PROGRAMS: [&str; 1] = ["atl-sandbox"];
 
 /// The kernel's comm of a program name: its first TASK_COMM_LEN - 1 = 15 bytes (linux/sched.h TASK_COMM_LEN 16, the NUL included).
 fn comm_of(program: &str) -> &str {
@@ -1018,9 +1017,7 @@ impl Runtime {
         let screencap = packages::bin(root, &out, "atl-services", "atl-screencap")?;
         let built = crate::gate_build::ensure(root, &out, &[crate::gate_build::Group::Release])?;
         let binderd = built.bin("atl-binderd");
-        let sandbox_stub = built.bin("atl-sandbox-stub");
         let sandbox = built.bin("atl-sandbox");
-        let sandbox_join = built.bin("atl-sandbox-join");
         // shown in the sandbox as flatpak-spawn (atl_broker::webspawn::SHIM_AT), the name WebKit runs
         let flatpak_spawn = built.bin("atl-flatpak-spawn");
         let labwc_setup = built.bin("atl-labwc-setup");
@@ -1085,14 +1082,13 @@ impl Runtime {
             am,
             screencap,
             binderd,
-            sandbox_stub,
             sandbox,
-            sandbox_join,
             flatpak_spawn,
             labwc_setup,
             keystore: None,
             health: (health, health_fragment),
             webspawn: true,
+            loose_web: false,
             atld,
             installer,
             api_impl,
@@ -1522,9 +1518,15 @@ impl Runtime {
         self
     }
 
-    /// atld without the apps' web-process channel (no `--sandbox-join` / `--flatpak-spawn`): the app gate's WebView sandbox break.
+    /// atld without the apps' web-process channel (no `--flatpak-spawn`): the app gate's WebView sandbox break.
     pub fn without_webspawn(mut self) -> Self {
         self.webspawn = false;
+        self
+    }
+
+    /// atld's web processes start with user namespaces below their own and the host's network (`--loose-web-process`): the webview gate's confinement break.
+    pub fn with_loose_web_processes(mut self) -> Self {
+        self.loose_web = true;
         self
     }
 
@@ -2012,9 +2014,7 @@ impl Runtime {
             self.am.clone(),
             self.screencap.clone(),
             self.binderd.clone(),
-            self.sandbox_stub.clone(),
             self.sandbox.clone(),
-            self.sandbox_join.clone(),
             self.flatpak_spawn.clone(),
             self.labwc_setup.clone(),
             self.atld.clone(),
@@ -2302,8 +2302,6 @@ impl Runtime {
             .arg(&run.root)
             .arg("--binderd")
             .arg(&self.binderd)
-            .arg("--sandbox-stub")
-            .arg(&self.sandbox_stub)
             .arg("--sandbox")
             .arg(&self.sandbox);
         let data_root = self
@@ -2312,10 +2310,10 @@ impl Runtime {
             .unwrap_or_else(|| fresh_data_root(&run.root));
         cmd.arg("--data-root").arg(data_root);
         if self.webspawn {
-            cmd.arg("--sandbox-join")
-                .arg(&self.sandbox_join)
-                .arg("--flatpak-spawn")
-                .arg(&self.flatpak_spawn);
+            cmd.arg("--flatpak-spawn").arg(&self.flatpak_spawn);
+            if self.loose_web {
+                cmd.arg("--loose-web-process");
+            }
         }
         cmd.arg("--servicemanager")
             .arg(&self.servicemanager)
@@ -2879,16 +2877,19 @@ mod tests {
     /// proc(5) stat lines: comm may hold spaces and parens (the last `)` ends it); the 4th field is ppid. And the live check: this test process's own child, `sleep`, is outside the broker.
     #[test]
     fn children_by_ppid() {
-        assert_eq!(stat_comm_ppid("42 (bwrap) S 7 42 42 0"), Some(("bwrap", 7)));
+        assert_eq!(
+            stat_comm_ppid("42 (atl-sandbox) S 7 42 42 0"),
+            Some(("atl-sandbox", 7))
+        );
         assert_eq!(stat_comm_ppid("9 (a) b) R 1 9"), Some(("a) b", 1)));
         assert_eq!(stat_comm_ppid("garbage"), None);
         let mut child = std::process::Command::new("sleep")
             .arg("5")
             .spawn()
             .unwrap();
-        // the comm the kernel showed for the join stage in a real run ("763341 atl-sandbox-joi", webview-d2 app gate), and bwrap's whole name
-        assert_eq!(comm_of("atl-sandbox-join"), "atl-sandbox-joi");
-        assert_eq!(comm_of("bwrap"), "bwrap");
+        // a long name cut at 15 bytes (the kernel showed "763341 atl-sandbox-joi" for the former join stage, webview-d2 app gate), and the launcher's whole name
+        assert_eq!(comm_of("atl-system-services"), "atl-system-serv");
+        assert_eq!(comm_of("atl-sandbox"), "atl-sandbox");
         let outside = children_outside_broker(std::process::id()).unwrap();
         let _ = child.kill();
         let _ = child.wait();

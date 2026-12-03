@@ -86,7 +86,7 @@ use serde::Deserialize;
 #[derive(Parser)]
 #[command(about, long_about = None)]
 struct Args {
-    /// Runtime root (removed and made again). Holds atld's private copies of the sandbox helpers (`helpers/`: stub, join, shim), which run from there: its filesystem must allow exec.
+    /// Runtime root (removed and made again). Holds atld's private copies of the sandbox helpers (`helpers/`: atl-sandbox, the shim), which run from there: its filesystem must allow exec.
     #[arg(long)]
     root: PathBuf,
     /// The persistent data root, kept across runs: `apps/<package>/{apk,data,data_de,external}` (each package's code, data, device-protected data, Android/data + obb) and `device/data/` (system state, dalvik-cache).
@@ -97,19 +97,16 @@ struct Args {
     /// atl-binderd executable.
     #[arg(long)]
     binderd: PathBuf,
-    /// atl-sandbox-stub executable: the in-child stage that applies Landlock before binderd runs.
-    #[arg(long)]
-    sandbox_stub: PathBuf,
-    /// atl-sandbox executable: the exec-time sandbox launcher the zygote runs under.
+    /// atl-sandbox executable: the exec-time sandbox launcher every process but the zygote's children runs under (a web process an app asks for, atl_broker::webspawn, joined to the app's).
     #[arg(long)]
     sandbox: PathBuf,
-    /// atl-sandbox-join executable: starts a web process an app asks for inside the app's pid namespace (atl_broker::webspawn). Given with `--flatpak-spawn`; both omitted: apps get no
-    /// web-process channel, and WebKit's own sandbox then cannot start inside theirs (it aborts at the first page load).
-    #[arg(long, requires = "flatpak_spawn")]
-    sandbox_join: Option<PathBuf>,
-    /// The `flatpak-spawn` shim (crate atl-flatpak-spawn) every app sandbox shows on its PATH: WebKit's route to that channel.
-    #[arg(long, requires = "sandbox_join")]
+    /// The `flatpak-spawn` shim (crate atl-flatpak-spawn) every app sandbox shows on its PATH: WebKit's route to the apps' web-process channel (atl_broker::webspawn). Omitted: apps get no channel,
+    /// and WebKit's own sandbox then cannot start inside theirs (it aborts at the first page load).
+    #[arg(long)]
     flatpak_spawn: Option<PathBuf>,
+    /// Web processes start with user namespaces below their own and the host's network: the deliberate-failure check of the webview gate's confinement rows (test only).
+    #[arg(long, requires = "flatpak_spawn")]
+    loose_web_process: bool,
     /// AOSP servicemanager executable.
     #[arg(long)]
     servicemanager: PathBuf,
@@ -667,8 +664,8 @@ impl Root {
 }
 
 /// A private copy of helper executable `exe` in `dir` (under the runtime root, which only this atld uses), for the broker to bind and run for atld's whole life.
-/// Why: a bind mount pins the dentry it was made from, and a web process's sandbox binds the stub again from its app's view (atl_broker WebSpawner::start); once the host file is replaced
-/// (a rebuild re-linking it, a package upgrade) that dentry is unlinked and the kernel refuses the bind (ENOENT), so the web process never starts. A file nobody else writes stays linked.
+/// Why: a bind mount pins the dentry it was made from, and every app's sandbox binds the shim again from the zygote's view (atl_broker zygote.rs); once the host file is replaced
+/// (a rebuild re-linking it, a package upgrade) that dentry is unlinked and the kernel refuses the bind (ENOENT), so the app never starts. A file nobody else writes stays linked.
 fn pin_helper(dir: &Path, exe: &Path) -> Result<PathBuf> {
     let name = exe
         .file_name()
@@ -2703,11 +2700,9 @@ fn run(a: &Args) -> Result<ExitCode> {
         session_args.extend(["--session".into(), i.to_string().into()]);
         sessions.push(source.files);
     }
-    let stub = pin_helper(&r.helpers(), &a.sandbox_stub)?;
     let sandbox = pin_helper(&r.helpers(), &a.sandbox)?;
     let (broker, mut binderd) = Broker::start(
         &a.binderd,
-        &stub,
         &sandbox,
         &r.stage(),
         std::fs::File::create(r.log("binderd"))?,
@@ -2717,8 +2712,13 @@ fn run(a: &Args) -> Result<ExitCode> {
     } else {
         broker
     };
-    let broker = match (&a.sandbox_join, &a.flatpak_spawn) {
-        (Some(join), Some(shim)) => {
+    let broker = if a.loose_web_process {
+        broker.with_loose_web_processes()
+    } else {
+        broker
+    };
+    let broker = match &a.flatpak_spawn {
+        Some(shim) => {
             // the web process's share-sound socket, found as libpulse finds its server (PULSE_SERVER, then the runtime dir's pulse/native)
             let pulse = atl_platform_host::app_access::pulse_socket();
             let from = atl_platform_host::app_access::pulse_socket_source();
@@ -2731,14 +2731,13 @@ fn run(a: &Args) -> Result<ExitCode> {
                     "web process sound: no pulse socket (from {from}; share-sound grants nothing)"
                 )),
             }
-            // pinned as the stub is: a replaced host file would leave a moment with no file (a failed exec or bind) or a version beside a running atld it was not built with
+            // pinned as the launcher is: a replaced host file would leave a moment with no file (a failed bind) or a version beside a running atld it was not built with
             broker.with_webspawn(atl_broker::WebSpawnHost {
-                join: pin_helper(&r.helpers(), join)?,
                 shim: pin_helper(&r.helpers(), shim)?,
                 pulse,
             })
         }
-        _ => broker,
+        None => broker,
     };
     let lib = (OsString::from("LD_LIBRARY_PATH"), a.lib_path.clone());
     // what the runtime's environment and partitions name, read-only at the same paths in every process: the LD_LIBRARY_PATH dirs and the ART root, and the host files
@@ -3874,11 +3873,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("atld-pin-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("dir");
-        let src = dir.join("atl-sandbox-stub");
+        let src = dir.join("atl-sandbox");
         std::fs::write(&src, b"v1").expect("write");
         std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         let pinned = pin_helper(&dir.join("helpers"), &src).expect("pin");
-        assert_eq!(pinned, dir.join("helpers/atl-sandbox-stub"));
+        assert_eq!(pinned, dir.join("helpers/atl-sandbox"));
         let next = dir.join("next");
         std::fs::write(&next, b"v2").expect("write");
         std::fs::rename(&next, &src).expect("rename over");

@@ -247,6 +247,10 @@ pub struct Args {
     /// sub-gate must fail (the monitor stays silent, atld counts `WebProcessSpawn.sound-no-server`; the gate's deliberate break, environment-side).
     #[arg(long)]
     break_webview_sound: bool,
+    /// Stage webview only: atld runs its web processes loose (`--loose-web-process`: nested user namespaces allowed, the app's network), so the web-process-cannot-unshare-user and
+    /// web-process-has-loopback-only sub-gates must fail (the gate's deliberate break).
+    #[arg(long)]
+    break_web_confinement: bool,
     /// Stage splash only: `ro.atl.splash` is left unset, so the launcher shows no starting window and the order sub-gate must fail (the gate's deliberate break, environment-side).
     #[arg(long)]
     break_splash: bool,
@@ -1532,6 +1536,8 @@ struct Liveness {
     idle: Option<widgets::Idle>,
     /// Dialog stage: the window sent `xdg_toplevel.set_minimized` after the unhandled root Back (false in the other stages).
     minimized: bool,
+    /// WebView stage: the web processes under atld while the page was loaded, probed then (None: not probed -- another stage, or no page).
+    web_processes: Option<Vec<webview::WebProcess>>,
 }
 
 /// The gtk stage's probe, from the proxy's side: the window's configure is acked; a ping is answered; the pointer script goes in; then a click whose UP sleeps the UI thread (past BLOCK_MIN_X). A ping sent meanwhile gets no pong until the sleep ends.
@@ -1607,6 +1613,7 @@ fn drive(proxy: Proxy, app_log: &Path) -> Result<Liveness, Miss> {
         configured: Vec::new(),
         idle: None,
         minimized: false,
+        web_processes: None,
     })
 }
 
@@ -1738,6 +1745,7 @@ fn drive_resize(proxy: Proxy, app_log: &Path, probe: &capture::Probe) -> Result<
         configured,
         idle: None,
         minimized: false,
+        web_processes: None,
     })
 }
 
@@ -2871,6 +2879,11 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     } else {
         rt
     };
+    let rt = if matches!(args.stage, Stage::WebView) && args.break_web_confinement {
+        rt.with_loose_web_processes()
+    } else {
+        rt
+    };
     // the desktop's mouse-as-one-finger adaptation (atld `--mouse-touch`): this stage's drag is a touchscreen's; its break is the adaptation off, the AOSP mouse
     let overlay_finger = matches!(args.stage, Stage::WebViewOverlay)
         && args.tap_origin == webview_overlay::TapOrigin::MouseFinger;
@@ -3210,7 +3223,7 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
                 None => Err(Miss::Wrong("no capture probe".to_owned())),
             },
             (Stage::WebView, _, _) => match &capture_probe {
-                Some(capture_probe) => webview::drive(p, &log, capture_probe),
+                Some(capture_probe) => webview::drive(p, &log, capture_probe, atld_pid),
                 None => Err(Miss::Wrong("no capture probe".to_owned())),
             },
             (Stage::WebViewOverlay, _, _) => webview_overlay::drive(p, &log, tap_origin),
@@ -4785,6 +4798,7 @@ mod tests {
             configured,
             idle: None,
             minimized: false,
+            web_processes: None,
         });
         let seen = Mutex::new(capture::Seen {
             pictures,

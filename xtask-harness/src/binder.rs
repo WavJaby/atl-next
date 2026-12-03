@@ -182,12 +182,11 @@ pub(crate) fn spawn_piped_with(
         .with_context(|| format!("spawning {}", cmd.get_program().display()))
 }
 
-/// atl-binderd, atl-sandbox and atl-sandbox-stub as gate_build.rs builds them (the stub is only stored for adbd and the web process, until D2-5/D2-6); binderd started by the broker on atl-sandbox (its BinderDaemon plan: Landlock over its ELF closure) with its stderr (counters) in `log`.
+/// atl-binderd and atl-sandbox as gate_build.rs builds them; binderd started by the broker on atl-sandbox (its BinderDaemon plan: Landlock over its ELF closure) with its stderr (counters) in `log`.
 pub(crate) fn start_binderd(root: &Path, out: &Path, log: &Path) -> Result<(Broker, Process)> {
     let built = crate::gate_build::ensure(root, out, &[crate::gate_build::Group::Release])?;
     Broker::start(
         &built.bin("atl-binderd"),
-        &built.bin("atl-sandbox-stub"),
         &built.bin("atl-sandbox"),
         // beside the log: a dir of the gate's own, never a bind source
         &log.with_extension("stage"),

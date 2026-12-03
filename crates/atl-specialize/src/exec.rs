@@ -6,7 +6,8 @@
 //! AOSP init's shape (system/core/init): `Service::Start` forks the service (service.cpp:686-688), whose child enters namespaces and sets ids and caps before `execv` (`RunService` service.cpp:530-581);
 //! a pid namespace gets its own init that forks once more and reaps until its child is gone (service_utils.cpp `SetUpPidNamespace` :123-150, from `EnterNamespaces` :253), with /proc remounted (:81).
 //! Here the init exits as soon as P ends (bwrap's rule): the namespace's other processes die with it, as they would on a device when the service's init exits.
-//! Usage: `atl-sandbox --plan N [--info N] [--block N] -- PROGRAM [ARGS]...`; the plan is a [`Plan`] as JSON (a memfd: read from its start). The program inherits the launcher's environment.
+//! Joined shape ([`Join`]: a web process inside its app): J, the broker's child, joins the other sandbox's pid namespace and a private copy of its mount view, then forks H, which goes on as above.
+//! Usage: `atl-sandbox --plan N [--info N] [--block N] [--join-pid N --join-mnt N [--join-cgroup N]] -- PROGRAM [ARGS]...`; the plan is a [`Plan`] as JSON (a memfd: read from its start). The program inherits the launcher's environment.
 //! Exit: the program's status, 128+n on signal n, [`SETUP_FAILED`] when the sandbox could not be built, [`EXEC_FAILED`] when the program could not be exec'd.
 
 use std::ffi::OsString;
@@ -31,6 +32,18 @@ pub struct Fds {
     pub info: Option<OwnedFd>,
     /// [`IdMap::External`]: read until a byte or EOF, once the launching side wrote the maps on H's pid.
     pub block: Option<OwnedFd>,
+    pub join: Option<Join>,
+}
+
+/// Another sandbox to start inside (atl-broker webspawn: a web process inside its app). WebKit takes the web process's pid from SCM credentials and asserts it non-zero, which holds only for a pid
+/// the app's pid namespace sees; and the plan's binds are paths of the app's view, so nothing the app cannot see is shown. The info line's pid is then one of that pid namespace.
+pub struct Join {
+    /// The pid namespace the new one is a child of.
+    pub pid: OwnedFd,
+    /// The mount namespace whose view the plan's sources are paths of.
+    pub mnt: OwnedFd,
+    /// A cgroup's `cgroup.procs`, opened for writing by the launching side: joined before anything forks, so all the sandbox starts ends with that cgroup.
+    pub cgroup: Option<OwnedFd>,
 }
 
 /// One parsed command line.
@@ -67,6 +80,7 @@ fn adopt(n: &OsString) -> Result<OwnedFd, String> {
 
 fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Args, String> {
     let (mut plan, mut info, mut block) = (None, None, None);
+    let (mut join_pid, mut join_mnt, mut join_cgroup) = (None, None, None);
     loop {
         let flag = it.next().ok_or("missing `-- PROGRAM`")?;
         if flag == "--" {
@@ -76,6 +90,9 @@ fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Args, String> {
             Some("--plan") => &mut plan,
             Some("--info") => &mut info,
             Some("--block") => &mut block,
+            Some("--join-pid") => &mut join_pid,
+            Some("--join-mnt") => &mut join_mnt,
+            Some("--join-cgroup") => &mut join_cgroup,
             _ => return Err(format!("unknown argument {flag:?}")),
         };
         let n = it.next().ok_or_else(|| format!("{flag:?} needs a fd"))?;
@@ -93,9 +110,21 @@ fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Args, String> {
     if block.is_some() && info.is_none() {
         return Err("--block needs --info: the maps' writer waits for its unshared line".into());
     }
+    let join = match (join_pid, join_mnt, join_cgroup) {
+        (None, None, None) => None,
+        (Some(pid), Some(mnt), cgroup) => Some(Join { pid, mnt, cgroup }),
+        _ => {
+            return Err(
+                "--join-pid and --join-mnt go together, --join-cgroup only with them".into(),
+            );
+        }
+    };
+    if join.is_some() && block.is_some() {
+        return Err("a joined sandbox maps its own ids: no --block".into());
+    }
     Ok(Args {
         plan,
-        fds: Fds { info, block },
+        fds: Fds { info, block, join },
         program: it.next().ok_or("missing PROGRAM after --")?,
         args: it.collect(),
     })
@@ -133,12 +162,203 @@ fn fork() -> Result<Option<Pid>, Error> {
 }
 
 /// Runs `program` with `args` in `plan`'s sandbox and exits with its status. H's part; C and P never return either.
-pub fn run(plan: &Plan, fds: Fds, program: &OsString, args: &[OsString]) -> ! {
-    let code = outer(plan, fds, program, args).unwrap_or_else(|e| {
+pub fn run(plan: &Plan, mut fds: Fds, program: &OsString, args: &[OsString]) -> ! {
+    let code = match fds.join.take() {
+        None => outer(plan, fds, program, args),
+        Some(j) => joined(plan, j, fds, program, args),
+    }
+    .unwrap_or_else(|e| {
         say(&e);
         SETUP_FAILED
     });
     std::process::exit(code)
+}
+
+/// linux/nsfs.h `NS_GET_USERNS` = `_IO(0xb7, 0x1)`: a new fd of the user namespace owning a namespace.
+const NS_GET_USERNS: libc::c_ulong = 0xb701;
+
+/// The user namespace owning namespace `ns` (ioctl_ns(2)).
+#[allow(unsafe_code)]
+fn owner_userns(ns: &OwnedFd) -> Result<OwnedFd, Error> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: NS_GET_USERNS takes no argument and returns a new fd or -1; `ns` is open for the call's duration
+    let r = unsafe { libc::ioctl(ns.as_raw_fd(), NS_GET_USERNS) };
+    if r < 0 {
+        return Err(std::io::Error::last_os_error()).step("NS_GET_USERNS");
+    }
+    // SAFETY: a successful NS_GET_USERNS returns a new fd this process now owns
+    Ok(unsafe { OwnedFd::from_raw_fd(r) })
+}
+
+/// J, the launcher of a sandbox inside another ([`Join`]): joins its cgroup, the user namespace owning its pid namespace (which setns(pid) needs: CAP_SYS_ADMIN over the owner, pidns_install),
+/// the pid namespace, and a private copy of its mount view ([`private_view`]); then forks H, which goes on as [`outer`] does, so H's new pid namespace is a child of the joined one.
+/// H, not J: setns(pid) moves only J's children (pid_namespaces(7)), and J itself may not create a pid namespace (copy_pid_ns: EINVAL while pid_for_children is not its own).
+/// Single-threaded, which setns(CLONE_NEWUSER) needs. J holds every capability over the joined namespaces while it waits; H's unshare and P's confine end them for the sandbox.
+fn joined(
+    plan: &Plan,
+    j: Join,
+    fds: Fds,
+    program: &OsString,
+    args: &[OsString],
+) -> Result<i32, Error> {
+    rustix::process::set_parent_process_death_signal(Some(Signal::KILL)).step("pdeathsig")?;
+    if let Some(cgroup) = &j.cgroup {
+        // "0" = the writing process (cgroup v2 cgroup.procs), before any fork: every process of the sandbox is born in it
+        rustix::io::write(cgroup, b"0").step("join cgroup")?;
+    }
+    let owner = owner_userns(&j.pid)?;
+    rustix::thread::move_into_link_name_space(
+        owner.as_fd(),
+        Some(rustix::thread::LinkNameSpaceType::User),
+    )
+    .step("join the pid namespace's owner")?;
+    rustix::thread::move_into_link_name_space(
+        j.pid.as_fd(),
+        Some(rustix::thread::LinkNameSpaceType::ProcessID),
+    )
+    .step("join pid namespace")?;
+    private_view(&j.mnt, &owner)?;
+    drop((j, owner));
+    let Some(h) = fork()? else {
+        let code = outer(plan, fds, program, args).unwrap_or_else(|e| {
+            say(&e);
+            SETUP_FAILED
+        });
+        std::process::exit(code)
+    };
+    drop(fds);
+    wait_for(h, "wait outer")
+}
+
+/// Joins a private copy of the mount view `mnt` with every mount below `/proc` detached. Private: an unmount in a shared peer would reach the joined sandbox's view.
+/// Detached: a fresh procfs in a new user namespace is refused while the view's procfs has something mounted over an entry (mount_too_revealing), e.g. atld's guest cpuinfo; the program is host code,
+/// so the host's entries are its truth.
+/// The copy is made by a helper K in the user namespace owning `mnt`: a copy made from any other user namespace locks every mount (MNT_LOCKED, so nothing under one can show), and a locked mount
+/// cannot be unmounted (EINVAL). That is the zygote route: the app's pid namespace is owned by the zygote's user namespace (`joined`, J's now), its mount namespace by the app's own, a child of it.
+/// J stays in `joined` (H's user namespace must be a child of it: create_pid_namespace; the app's own refuses one below it), joins K's copy (setns(pidfd), CAP_SYS_ADMIN over the child), ends K.
+fn private_view(mnt: &OwnedFd, joined: &OwnedFd) -> Result<(), Error> {
+    let owner = owner_userns(mnt)?;
+    let same = {
+        let (a, b) = (
+            rustix::fs::fstat(&owner).step("fstat")?,
+            rustix::fs::fstat(joined).step("fstat")?,
+        );
+        (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+    };
+    let Some(k) = fork()? else {
+        let r = (|| {
+            rustix::process::set_parent_process_death_signal(Some(Signal::KILL))
+                .step("pdeathsig")?;
+            // setns into the caller's own user namespace is EINVAL
+            if !same {
+                rustix::thread::move_into_link_name_space(
+                    owner.as_fd(),
+                    Some(rustix::thread::LinkNameSpaceType::User),
+                )
+                .step("join the view's owner")?;
+            }
+            rustix::thread::move_into_link_name_space(
+                mnt.as_fd(),
+                Some(rustix::thread::LinkNameSpaceType::Mount),
+            )
+            .step("join the view")?;
+            detach_proc_mounts()
+        })();
+        if let Err(e) = r {
+            say(&e);
+            std::process::exit(SETUP_FAILED)
+        }
+        // stopped = the copy is ready; J joins it, then kills this process
+        let _ = rustix::process::kill_process(rustix::process::getpid(), Signal::STOP);
+        std::process::exit(0)
+    };
+    let ready = match rustix::process::waitpid(Some(k), WaitOptions::UNTRACED) {
+        Ok(Some((_, s))) => s.stopped(),
+        _ => false,
+    };
+    let joined_copy = if ready {
+        rustix::process::pidfd_open(k, rustix::process::PidfdFlags::empty())
+            .and_then(|fd| {
+                rustix::thread::move_into_thread_name_spaces(
+                    fd.as_fd(),
+                    rustix::thread::ThreadNameSpaceType::MOUNT,
+                )
+            })
+            .step("join the private view")
+    } else {
+        // its line above names why
+        Err(std::io::Error::other(
+            "the view's helper ended before its copy was made",
+        ))
+        .step("private view")
+    };
+    let _ = rustix::process::kill_process(k, Signal::KILL);
+    let _ = wait_for(k, "reap view helper");
+    joined_copy
+}
+
+/// The copy of the current view, made private, with every mount below `/proc` detached, deepest first.
+fn detach_proc_mounts() -> Result<(), Error> {
+    #[allow(unsafe_code)]
+    // SAFETY: no FILES flag: the fd table stays shared with nothing (single-threaded caller)
+    unsafe { rustix::thread::unshare_unsafe(rustix::thread::UnshareFlags::NEWNS) }
+        .step("unshare mount namespace")?;
+    rustix::mount::mount_change(
+        "/",
+        rustix::mount::MountPropagationFlags::PRIVATE | rustix::mount::MountPropagationFlags::REC,
+    )
+    .step("make the copy private")?;
+    let info = std::fs::read_to_string("/proc/self/mountinfo").step("mountinfo")?;
+    let mut below: Vec<String> = info
+        .lines()
+        .filter_map(|l| l.split(' ').nth(4).map(unescape))
+        .filter(|p| p.starts_with("/proc/"))
+        .collect();
+    // deepest first, and a point mounted twice comes off twice
+    below.sort_by_key(|p| std::cmp::Reverse(p.matches('/').count()));
+    for p in below {
+        if let Err(e) = rustix::mount::unmount(p.as_str(), rustix::mount::UnmountFlags::DETACH) {
+            say(&format!("detaching {p}"));
+            return Err(e).step("detach a mount below /proc");
+        }
+    }
+    Ok(())
+}
+
+/// A mountinfo path field: space, tab, newline and backslash are written as `\ooo` octal (proc_pid_mountinfo(5), the kernel's mangle()).
+fn unescape(field: &str) -> String {
+    let b = field.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let oct = b
+            .get(i + 1..i + 4)
+            .filter(|d| d.iter().all(|c| (b'0'..=b'7').contains(c)));
+        match (b[i], oct) {
+            (b'\\', Some(d)) => {
+                out.push(d.iter().fold(0u8, |n, c| n.wrapping_mul(8) + (c - b'0')));
+                i += 4;
+            }
+            (c, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Waits for `pid` (H, or the init) and returns its status as an exit status.
+fn wait_for(pid: Pid, step: &'static str) -> Result<i32, Error> {
+    loop {
+        match rustix::process::waitpid(Some(pid), WaitOptions::empty()) {
+            Ok(Some((_, status))) if status.stopped() || status.continued() => {}
+            Ok(Some((_, status))) => return Ok(exit_code(status)),
+            Ok(None) => {}
+            Err(rustix::io::Errno::INTR) => {}
+            Err(e) => return Err(e).step(step),
+        }
+    }
 }
 
 fn outer(plan: &Plan, fds: Fds, program: &OsString, args: &[OsString]) -> Result<i32, Error> {
@@ -166,15 +386,7 @@ fn outer(plan: &Plan, fds: Fds, program: &OsString, args: &[OsString]) -> Result
             .write_all(line.as_bytes())
             .step("info fd")?;
     }
-    loop {
-        match rustix::process::waitpid(Some(init), WaitOptions::empty()) {
-            Ok(Some((_, status))) if status.stopped() || status.continued() => {}
-            Ok(Some((_, status))) => return Ok(exit_code(status)),
-            Ok(None) => {}
-            Err(rustix::io::Errno::INTR) => {}
-            Err(e) => return Err(e).step("wait init"),
-        }
-    }
+    wait_for(init, "wait init")
 }
 
 /// C, pid 1 of the new pid namespace: the root, then P, then reaping. Returns only to exit.

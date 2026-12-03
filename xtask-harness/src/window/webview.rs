@@ -12,6 +12,8 @@
 //! tone's, with atld's count of the `share-sound` grant ([`sound_check`]).
 //! Break `--break-webview-engine`: the run's library dir lacks the engine module, the fixture's WebView cannot be made, the readback must fail. Break `--esc-back --break-esc-back`: esc-back must fail.
 //! Break `--break-webview-sound`: atld finds no pulse server, `share-sound` grants nothing, sound must fail.
+//! Web-process confinement (prefork plan D2-6): every web process under atld, probed while the page is up, cannot make a user namespace (web-process-cannot-unshare-user) and sees only lo
+//! (web-process-has-loopback-only). Break `--break-web-confinement`: atld runs its web processes loose (nested user namespaces, the app's network), both must fail.
 //! Popup (drive_popup; create-window, create-script-gesture): a real click on the opener's anchor (`target=_blank rel=noopener`) creates one popup with gesture true; the child is attached before its transport is sent, gets the UA and one bridge marker (none on the opener), and its solid target, sampled after adoption, is tapped through its bridge. A window.open from evaluateJavascript reports gesture false.
 
 use std::path::Path;
@@ -419,6 +421,14 @@ pub fn checks(
         ("off-thread", off_thread(app)),
         ("create-window", popup_check(app, pictures)),
         ("create-script-gesture", script_check(app)),
+        (
+            "web-process-cannot-unshare-user",
+            confinement(liveness, cannot_unshare_user),
+        ),
+        (
+            "web-process-has-loopback-only",
+            confinement(liveness, loopback_only),
+        ),
     ]
 }
 
@@ -864,9 +874,14 @@ fn drive_popup(proxy: &Proxy, app_log: &Path, probe: &capture::Probe) -> Result<
     Ok(())
 }
 
-/// The probe: the window's configure is acked, the fixture laid out and its page loaded (or the fixture said it has no WebView), WebKit's paint settles, then one settled picture and a ping,
-/// then the input ([`drive_input`]).
-pub fn drive(proxy: Proxy, app_log: &Path, probe: &capture::Probe) -> Result<Liveness, Miss> {
+/// The probe: the window's configure is acked, the fixture laid out and its page loaded (or the fixture said it has no WebView), WebKit's paint settles, the web processes under `atld` are
+/// probed ([`probe_web_processes`]), then one settled picture and a ping, then the input ([`drive_input`]).
+pub fn drive(
+    proxy: Proxy,
+    app_log: &Path,
+    probe: &capture::Probe,
+    atld: u32,
+) -> Result<Liveness, Miss> {
     until(&Wait::event(
         "configure-ack",
         "the window never acked a configure",
@@ -883,8 +898,8 @@ pub fn drive(proxy: Proxy, app_log: &Path, probe: &capture::Probe) -> Result<Liv
     ))?;
     // a missing page is the readback's failure (the break), not the probe's: a fixture without a WebView said so in onCreate, before its layout line, and has no load to wait for
     let no_webview = std::fs::read_to_string(app_log).is_ok_and(|l| l.contains(NO_WEBVIEW));
-    // the load's line is optional: without it the paint settle is skipped, and the page checks judge the log
-    if !no_webview
+    // the load's line is optional: without it the paint settle and the web-process probe are skipped, and the page checks judge the log
+    let loaded = !no_webview
         && until(&Wait::log(
             "loaded",
             "the page never loaded",
@@ -892,10 +907,12 @@ pub fn drive(proxy: Proxy, app_log: &Path, probe: &capture::Probe) -> Result<Liv
             app_log,
             &|t: &str| t.contains(LOADED),
         ))
-        .is_ok()
-    {
+        .is_ok();
+    if loaded {
         std::thread::sleep(PAINT_SETTLE);
     }
+    // while the page is up: WebKit keeps its web process for the WebView's life
+    let web_processes = loaded.then(|| probe_web_processes(atld));
     probe.record_settled();
     proxy.inject_ping(1).map_err(|e| e.to_string())?;
     let answered = within(&Wait::event(
@@ -912,8 +929,116 @@ pub fn drive(proxy: Proxy, app_log: &Path, probe: &capture::Probe) -> Result<Liv
     }
     Ok(Liveness {
         answered,
+        web_processes,
         ..Liveness::default()
     })
+}
+
+/// WebKit's web process as the kernel names it (`comm`: WebKitWebProcess cut to 15 bytes).
+const WEB_COMM: &str = "WebKitWebProces";
+
+/// One web process's confinement (atl-broker plan_of, Profile::WebProcess: no nested user namespaces, a network namespace of its own), probed from the gate while the page was loaded.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WebProcess {
+    pub pid: u32,
+    /// `unshare --user` inside its user namespace ([`userns_probe`]): Ok = refused for its `max_user_namespaces` of 0.
+    pub userns: Result<String, String>,
+    /// The interfaces of its network namespace (`/proc/<pid>/net/dev`).
+    pub net: Result<Vec<String>, String>,
+}
+
+/// Every [`WEB_COMM`] process under `atld`, probed.
+fn probe_web_processes(atld: u32) -> Vec<WebProcess> {
+    std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|&pid| {
+            std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                .is_ok_and(|c| c.trim_end() == WEB_COMM)
+        })
+        .filter(|&pid| super::descends_from(pid, atld))
+        .map(|pid| WebProcess {
+            pid,
+            userns: userns_probe(pid),
+            net: interfaces(pid),
+        })
+        .collect()
+}
+
+/// util-linux unshare's line for ENOSPC: the user namespace's `max_user_namespaces` (or an ancestor's) is reached; the web plan writes 0.
+const USERNS_REFUSED: &str = "unshare failed: No space left on device";
+
+/// `nsenter --user=<its userns> --preserve-credentials unshare --user true`: this uid owns the run's namespaces, so the join is allowed; the refusal must be unshare's own line, which shows
+/// the join happened (a refused join would pass for a refused unshare otherwise).
+fn userns_probe(pid: u32) -> Result<String, String> {
+    let out = std::process::Command::new("nsenter")
+        .arg(format!("--user=/proc/{pid}/ns/user"))
+        .args(["--preserve-credentials", "unshare", "--user", "true"])
+        .env("LC_ALL", "C")
+        .output()
+        .map_err(|e| format!("running nsenter: {e}"))?;
+    let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    if out.status.success() {
+        Err("unshare --user made a user namespace inside it".to_owned())
+    } else if err.contains(USERNS_REFUSED) {
+        Ok(format!("unshare --user refused ({USERNS_REFUSED})"))
+    } else {
+        Err(format!("{}, want {USERNS_REFUSED:?}: {err}", out.status))
+    }
+}
+
+/// The interface names of `pid`'s network namespace.
+fn interfaces(pid: u32) -> Result<Vec<String>, String> {
+    let path = format!("/proc/{pid}/net/dev");
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+    // two header lines, then `<name>: <counters>`
+    Ok(text
+        .lines()
+        .skip(2)
+        .filter_map(|l| Some(l.split_once(':')?.0.trim().to_owned()))
+        .collect())
+}
+
+/// Sub-gates web-process-cannot-unshare-user / web-process-has-loopback-only: `row` holds for every web process the probe found, and it found one.
+fn confinement(
+    liveness: &Result<Liveness, String>,
+    row: fn(&WebProcess) -> Result<String, String>,
+) -> Result<String, String> {
+    let found = match liveness {
+        Ok(l) => l
+            .web_processes
+            .as_ref()
+            .ok_or_else(|| "not probed: the page never loaded".to_owned())?,
+        Err(e) => return Err(e.clone()),
+    };
+    if found.is_empty() {
+        return Err(format!(
+            "no {WEB_COMM} under atld while the page was loaded"
+        ));
+    }
+    found
+        .iter()
+        .map(|w| {
+            row(w)
+                .map(|d| format!("pid {}: {d}", w.pid))
+                .map_err(|e| format!("pid {}: {e}", w.pid))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(|v| v.join("; "))
+}
+
+fn cannot_unshare_user(w: &WebProcess) -> Result<String, String> {
+    w.userns.clone()
+}
+
+fn loopback_only(w: &WebProcess) -> Result<String, String> {
+    match &w.net {
+        Ok(n) if n == &["lo"] => Ok("interfaces: lo".to_owned()),
+        Ok(n) => Err(format!("interfaces {n:?}, want only lo")),
+        Err(e) => Err(e.clone()),
+    }
 }
 
 #[cfg(test)]
@@ -925,6 +1050,30 @@ mod tests {
     fn at(p: &[u8], x: usize, y: usize) -> [u8; 4] {
         let i = (y * 8 + x) * 4;
         [p[i], p[i + 1], p[i + 2], p[i + 3]]
+    }
+
+    /// The confinement sub-gates on hand-made probes: a refused unshare and lo alone pass; a made userns, a second interface, no web process and no probe each fail.
+    #[test]
+    fn confinement_by_hand() {
+        let web = |userns: Result<String, String>, net: &[&str]| WebProcess {
+            pid: 7,
+            userns,
+            net: Ok(net.iter().map(|s| (*s).to_owned()).collect()),
+        };
+        let live = |w: Option<Vec<WebProcess>>| {
+            Ok(Liveness {
+                web_processes: w,
+                ..Liveness::default()
+            })
+        };
+        let ok = live(Some(vec![web(Ok("refused".into()), &["lo"])]));
+        assert!(confinement(&ok, cannot_unshare_user).is_ok());
+        assert!(confinement(&ok, loopback_only).is_ok());
+        let loose = live(Some(vec![web(Err("made one".into()), &["lo", "eth0"])]));
+        assert!(confinement(&loose, cannot_unshare_user).is_err());
+        assert!(confinement(&loose, loopback_only).is_err());
+        assert!(confinement(&live(Some(vec![])), loopback_only).is_err());
+        assert!(confinement(&live(None), cannot_unshare_user).is_err());
     }
 
     /// The input sub-gates on hand-written logs: the expected order passes; the overlay's tap leaking to the page, a clicking drag, and no second page tap each fail.

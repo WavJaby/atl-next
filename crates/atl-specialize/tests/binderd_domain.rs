@@ -35,9 +35,7 @@ fn gate() -> std::io::Result<ExitCode> {
     let log = std::fs::File::create(&log_path)?;
     // nothing spawned here, so the stage stays unused
     let stage = log_path.with_extension("stage");
-    // the stub argument is only stored (adbd and web still launch through it until D2-5/D2-6): binderd itself runs under SANDBOX alone
-    let (broker, mut process) =
-        atl_broker::Broker::start(&exe, SANDBOX.as_ref(), SANDBOX.as_ref(), &stage, log)?;
+    let (broker, mut process) = atl_broker::Broker::start(&exe, SANDBOX.as_ref(), &stage, log)?;
     let status = process.child.wait()?;
     drop(broker);
     let _ = std::fs::remove_dir(&stage);

@@ -228,7 +228,6 @@ version = "0.0.0"
 dependencies = [
  "atl-android-paths",
  "atl-binderd",
- "atl-bwrap",
  "atl-diag",
  "atl-specialize",
  "libc",
@@ -711,14 +710,6 @@ dependencies = [
  "atl-service-view",
  "cxx",
  "cxx-build",
-]
-
-[[package]]
-name = "atl-sandbox-join"
-version = "0.0.0"
-dependencies = [
- "libc",
- "rustix",
 ]
 
 [[package]]
@@ -3122,7 +3113,6 @@ dependencies = [
  "atl-android-paths",
  "atl-bridgegen",
  "atl-broker",
- "atl-bwrap",
  "atl-diag",
  "atl-exec-fixture",
  "atl-fonts",

@@ -10,7 +10,6 @@ publish.workspace = true
 [dependencies]
 atl-android-paths = { path = "../atl-android-paths" }
 atl-binderd = { path = "../atl-binderd" }
-atl-bwrap = { path = "../atl-bwrap" }
 atl-diag = { path = "../atl-diag" }
 # the zygote route's plan and its channel (zygote.rs)
 atl-specialize = { path = "../atl-specialize" }

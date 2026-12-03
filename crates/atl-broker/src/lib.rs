@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 //! atl-broker: the one launcher of sandboxed processes (plan Q5), binderd included: [`Broker::start`] runs it in [`Profile::BinderDaemon`] and holds its admin connection; every [`Broker::spawn`] gets its binderd control connection, registered tagged {uid, host pid}.
-//! App sandbox (Q5): bubblewrap with a user namespace mapping the process's uid and gid, a pid namespace, a minimal root ([`APP_ROOT_DIRS`] read-only, a private `/tmp`), the caller's mounts over it (`/system`, `/data`, ...),
-//! a fresh `/dev` holding the property area at bionic's default path. The stub (atl-sandbox-stub) applies Landlock with the grants bwrap recorded ([`bwrap::Access`]) before the program runs. The app's seccomp filter is [`seccomp`] (bwrap `--seccomp`).
+//! Every sandbox is an atl-sandbox launch (atl_specialize::exec) of a plan built here ([`plan_of`]): a user namespace mapping the process's uid and gid, a pid namespace, a minimal root ([`APP_ROOT_DIRS`] read-only, a private `/tmp`),
+//! the caller's mounts over it (`/system`, `/data`, ...), a fresh `/dev` holding the property area at bionic's default path, Landlock over exactly those paths, the profile's [`seccomp`] program last.
 //!
-//! Tag pid: the host pid bwrap reports on `--info-fd` (`child-pid`), the namespace's first process, which the broker owns (killing it ends the sandbox: `--unshare-pid` makes it pid 1).
-//! Spawns are serialised by a lock in [`Broker`]: the control, info and seccomp fds are made inheritable just before the spawn and closed right after it, and a concurrent spawn would inherit them.
+//! Tag pid: the host pid atl-sandbox reports on its info fd (`child-pid`), the namespace's first process (pid 1, the init), which the broker owns: killing it ends the sandbox.
+//! Spawns are serialised by a lock in [`Broker`]: the control, info and plan fds are made inheritable just before the spawn and closed right after it, and a concurrent spawn would inherit them.
 //! [`control`] is how the system services ask atld (which owns the broker) to start and kill processes; [`webspawn`] is the one thing an app may ask for (a WebKit web process).
 #![forbid(unsafe_code)]
 
@@ -28,12 +28,10 @@ pub use seccomp::{
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, Seek, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-
-use atl_android_paths::PROPERTY_AREA;
 use std::process::{Child, Stdio};
 use std::sync::{Arc, Mutex};
 
@@ -50,7 +48,6 @@ const SOCKET_DIR: &str = "/dev/socket";
 /// The hwbinder device node every Android process sees, and the host node standing in for it (read/write, no binder ioctls).
 const HWBINDER: &str = "/dev/hwbinder";
 const HOST_NULL: &str = "/dev/null";
-use atl_bwrap::{self as bwrap, Access, PROGRAM as BWRAP};
 
 /// One bind mount into the sandbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,7 +92,7 @@ pub struct Spawn {
     pub links: Vec<Link>,
     /// Host device nodes (or directories of them) the process may open, at the same path in the sandbox, whose `/dev` is otherwise a fresh minimal one (the graphics allocator's `/dev/dri`).
     pub devices: Vec<PathBuf>,
-    /// The property area file, mounted read-only at [`PROPERTY_AREA`].
+    /// The property area file, mounted read-only at [`atl_android_paths::PROPERTY_AREA`].
     pub property_area: Option<PathBuf>,
     /// What the app's manifest permissions give ([`rights_of`]). Some: an app process; [`Right::Net`] lets it create AF_INET / AF_INET6 sockets (seccomp) and mounts the host's resolver configuration.
     /// None: not an app (a system service, the shell uid, adbd, a probe run by hand). No manifest means no Landlock grants; AOSP's netd gives such a uid INTERNET by default, so its sockets are not refused.
@@ -182,7 +179,7 @@ pub fn is_elf(path: &Path) -> bool {
 /// What a sandbox is for: selects its namespaces, its filesystem view and its seccomp program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
-    /// An Android process ([`Spawn`]): its uid, the minimal root with the caller's mounts, Landlock-confined by the stub, registered with binderd.
+    /// An Android process ([`Spawn`]): its uid, the minimal root with the caller's mounts, Landlock over exactly them, registered with binderd.
     App,
     /// binderd itself ([`Broker::start`]): every namespace, no capabilities, a root holding only its executable's ELF closure, the [`seccomp::binderd_filter`] allow-list.
     BinderDaemon,
@@ -219,7 +216,7 @@ pub const INSTALLER_UID: u32 = 10_000;
 /// A started sandbox.
 #[derive(Debug)]
 pub struct Process {
-    /// The launcher (bwrap or atl-sandbox), the broker's child.
+    /// The launcher (atl-sandbox), the broker's child.
     pub child: Child,
     /// The tag binderd reports as the calling pid.
     pub host_pid: i32,
@@ -278,12 +275,6 @@ pub enum RootEntry {
 /// A row is a grant: add one only with the gate that needs it.
 pub const APP_ROOT_DIRS: &[&str] = &["usr", "etc"];
 
-/// bwrap's argv limit: bubblewrap.c's "Exceeded maximum number of arguments", counted over bwrap's own arguments and the program's.
-pub const BWRAP_MAX_ARGS: usize = 9000;
-
-/// Where every app sandbox binds the stub that bwrap execs first (the broker's own path, not a host path).
-pub const SANDBOX_STUB_AT: &str = "/.atl-sandbox-stub";
-
 /// The host's `/` as an app sandbox shows it: the directories in [`APP_ROOT_DIRS`], and every symlink (`lib` -> `usr/lib`, ...) recreated as it is.
 pub fn host_root() -> io::Result<Vec<RootEntry>> {
     let mut v = Vec::new();
@@ -324,92 +315,6 @@ fn covered(spawn: &Spawn, name: &str) -> bool {
         || spawn.links.iter().any(|l| l.at == at)
 }
 
-/// `spawn`'s view over `root`: the host's root entries it does not cover, its mounts, links, devices and property area.
-fn bind_view(a: &mut bwrap::Args, spawn: &Spawn, root: &[RootEntry]) {
-    for e in root.iter().filter(|e| !covered(spawn, key(e))) {
-        match e {
-            RootEntry::Dir(n) => {
-                let p = format!("/{n}");
-                a.ro_bind(&p, &p);
-            }
-            RootEntry::Symlink { name, target } => {
-                a.symlink(target, format!("/{name}"));
-            }
-        }
-    }
-    for m in &spawn.mounts {
-        a.mount(&m.host, &m.at, m.writable);
-    }
-    for l in &spawn.links {
-        a.symlink(&l.target, &l.at);
-    }
-    for d in &spawn.devices {
-        a.dev_bind(d, d);
-    }
-    if let Some(area) = &spawn.property_area {
-        a.ro_bind(area, PROPERTY_AREA);
-    }
-}
-
-/// The sandbox's bwrap arguments for `spawn` in `profile` over `root` (up to and including `--`), info on fd `info_fd`, the seccomp program on `seccomp_fd` when given, and the stub `stub` and the program bound read-only to be exec'd.
-/// Returns the grants with them: every bind and fresh mount, which `stub_args` turns into the stub's Landlock rules, so no path is visible without one.
-/// A root entry a mount covers (its first path component) is left out, as are `/dev` and `/proc`, which the sandbox gets fresh.
-pub fn bwrap_args(
-    spawn: &Spawn,
-    profile: Profile,
-    root: &[RootEntry],
-    stub: &Path,
-    info_fd: i32,
-    seccomp_fd: Option<i32>,
-) -> (Vec<OsString>, Vec<(Access, PathBuf)>) {
-    let mut a = bwrap::Args::new();
-    a.unshare_user();
-    a.ids(spawn.uid);
-    a.unshare_pid()
-        .die_with_parent()
-        .info_fd(info_fd)
-        .tmpfs("/")
-        .dev("/dev")
-        .grant(Access::Rw, "/dev");
-    if profile != Profile::WebProcess {
-        // init's /dev/socket (first_stage_init.cpp `mkdir("/dev/socket", 0755)`): the process's own liblog sink binds `logdw` there (atl-app-launcher logdw.rs); a web process is no Android process
-        a.dir(SOCKET_DIR);
-    }
-    if !matches!(profile, Profile::WebProcess | Profile::Installer) {
-        // a device's binderfs always has hwbinder; libhidl decides "no hwservicemanager" (NoHwServiceManager) only after access(/dev/hwbinder, R|W) succeeds and returns null without it
-        // (ServiceManagement.cpp defaultServiceManager1_2), which getAllHalInstanceNames dereferences (keystore2's shared-secret negotiation). Nothing opens it: hwservicemanager is not installed.
-        a.dev_bind(HOST_NULL, HWBINDER);
-    }
-    a.proc("/proc").grant(Access::Ro, "/proc");
-    if profile != Profile::Installer {
-        // the app's private /tmp; the installer writes nowhere but its output dir
-        a.tmpfs("/tmp").grant(Access::Rw, "/tmp");
-    }
-    if profile == Profile::Installer {
-        // no network: a namespace with loopback only; no controlling terminal
-        a.unshare_net().new_session();
-    }
-    if profile == Profile::WebProcess {
-        // flatpak-spawn --sandbox --no-network: loopback only; no user namespaces of its own (WebKit's own sandbox denies CLONE_NEWUSER too); nothing of the app's ipc, hostname or terminal
-        a.disable_userns()
-            .unshare_net()
-            .unshare_ipc_uts_cgroup()
-            .new_session();
-    }
-    if let Some(fd) = seccomp_fd {
-        a.seccomp(fd);
-    }
-    bind_view(&mut a, spawn, root);
-    // last: a directory mounted after these would shadow the files. The stub is exec'd by bwrap before it restricts itself, the program by the stub after: both read-only.
-    // The stub sits at SANDBOX_STUB_AT, which no host mount can cover (its host path lies under build trees that other mounts show).
-    a.ro_bind(stub, SANDBOX_STUB_AT);
-    a.ro_bind(&spawn.program, &spawn.program);
-    // the cwd defaults to `/`: the caller's directory is not necessarily shown in the sandbox
-    a.chdir(spawn.cwd.as_deref().unwrap_or(Path::new("/")));
-    let grants = a.grants().to_vec();
-    (a.end(), grants)
-}
-
 /// binderd's plan ([`Profile::BinderDaemon`]): `files` (its executable's ELF closure, [`elf_closure`]) read-only at their own paths on an empty root (tmpfs at `stage`), Landlock over exactly those.
 /// Its own user namespace as nobody (65534), every namespace but net (its admin socket is stdin), a new session, no capability, no /proc or /dev: its only fds are the admin socket, stderr, and the sockets it creates or receives.
 fn binderd_plan(files: &[PathBuf], stage: &Path) -> io::Result<atl_specialize::Plan> {
@@ -442,25 +347,6 @@ fn binderd_plan(files: &[PathBuf], stage: &Path) -> io::Result<atl_specialize::P
     })
 }
 
-/// The sandbox stub's argv after its path: each grant as `--ro` / `--rw` / `--device` PATH, then `-- program`. The stub restricts itself with Landlock to exactly those grants and execs `program`, which inherits the domain.
-pub fn stub_args(grants: &[(Access, PathBuf)], program: &Path) -> Vec<OsString> {
-    let mut v = Vec::with_capacity(grants.len() * 2 + 2);
-    for (access, path) in grants {
-        v.push(
-            match access {
-                Access::Ro => "--ro",
-                Access::Rw => "--rw",
-                Access::Dev => "--device",
-            }
-            .into(),
-        );
-        v.push(path.into());
-    }
-    v.push("--".into());
-    v.push(program.into());
-    v
-}
-
 /// Where a plan's fixed binds come from in the launching side's view: the broker's for an exec'd sandbox, the zygote's for its child.
 pub(crate) struct Sources<'a> {
     /// The empty dir the new root's tmpfs is mounted on.
@@ -471,9 +357,11 @@ pub(crate) struct Sources<'a> {
     pub area: Option<&'a Path>,
 }
 
-/// The plan of `spawn` (its mounts completed) in `profile` ([`Profile::App`] or [`Profile::Installer`]) over `root`: the shared view ([`zygote::view`]), its own pid namespace and fresh /proc, the context file,
-/// `seccomp` installed last, Landlock over exactly the plan's paths, no capabilities, no user namespaces below its own. App: the host's network (INTERNET is the seccomp rule's), init's `/dev/socket`, a private `/tmp`.
-/// Installer: loopback only, a new session, no hwbinder node, no `/tmp` (it writes nowhere but its output dir).
+/// The plan of `spawn` (its mounts completed) in `profile` ([`Profile::App`], [`Profile::Installer`], [`Profile::WebProcess`]) over `root`: the shared view ([`zygote::view`]), its own pid namespace and fresh /proc,
+/// `seccomp` installed last, Landlock over exactly the plan's paths, no capabilities, no user namespaces below its own. App: the context file, the host's network (INTERNET is the seccomp rule's),
+/// init's `/dev/socket`, a private `/tmp`. Installer: the context file, loopback only, a new session, no hwbinder node, no `/tmp` (it writes nowhere but its output dir).
+/// Web process (flatpak-spawn `--sandbox --no-network`): no Android process, so no context file, `/dev/socket` or hwbinder; `/.flatpak-info` (WebKit's route switch, [`webspawn::FLATPAK_INFO`]),
+/// loopback only, its own ipc, uts and cgroup namespaces and session, a private `/tmp`.
 fn plan_of(
     spawn: &Spawn,
     profile: Profile,
@@ -483,14 +371,27 @@ fn plan_of(
     nice: bool,
 ) -> atl_specialize::Plan {
     let installer = profile == Profile::Installer;
-    let hwbinder = if installer { None } else { src.hwbinder };
+    let web = profile == Profile::WebProcess;
+    // a device's binderfs always has hwbinder; libhidl decides "no hwservicemanager" (NoHwServiceManager) only after access(/dev/hwbinder, R|W) succeeds and returns null without it
+    // (ServiceManagement.cpp defaultServiceManager1_2), which getAllHalInstanceNames dereferences (keystore2's shared-secret negotiation). Nothing opens it: hwservicemanager is not installed.
+    let hwbinder = if installer || web { None } else { src.hwbinder };
     let (mounts, links) = zygote::view(spawn, root, hwbinder, src.area);
     // /dev a tmpfs of its own, as bwrap's `--dev`: the process lists it (gralloc reads /dev/dri for its nodes) and the bound nodes sit in it;
     // init's /dev/socket (first_stage_init.cpp `mkdir("/dev/socket", 0755)`): the process's own liblog sink binds `logdw` there (atl-app-launcher logdw.rs)
     let tmpfs: &[&str] = if installer {
         &["/dev", "/dev/shm", SOCKET_DIR]
+    } else if web {
+        &["/dev", "/tmp", "/dev/shm"]
     } else {
         &["/dev", "/tmp", "/dev/shm", SOCKET_DIR]
+    };
+    let file = if web {
+        (webspawn::FLATPAK_INFO.into(), String::new())
+    } else {
+        (
+            atl_android_paths::SELINUX_CONTEXT.into(),
+            format!("{}\n", spawn.context),
+        )
     };
     atl_specialize::Plan {
         uid: spawn.uid,
@@ -500,13 +401,10 @@ fn plan_of(
         tmpfs: tmpfs.iter().map(PathBuf::from).collect(),
         devpts: vec!["/dev/pts".into()],
         links,
-        files: vec![(
-            atl_android_paths::SELINUX_CONTEXT.into(),
-            format!("{}\n", spawn.context),
-        )],
-        net: !installer,
-        isolate: false,
-        new_session: installer,
+        files: vec![file],
+        net: !installer && !web,
+        isolate: web,
+        new_session: installer || web,
         nested_userns: false,
         keep_caps: 0,
         proc: true,
@@ -832,13 +730,13 @@ pub fn runpath_mounts_of(roots: &[PathBuf]) -> io::Result<Vec<Mount>> {
     Ok(mounts)
 }
 
-/// `child-pid` of bwrap's `--info-fd` JSON (`{"child-pid": N, ...}`, bwrap.c).
+/// `child-pid` of an atl-sandbox info line (`{"child-pid": N}`, bwrap's `--info-fd` form, which may carry more keys).
 pub fn child_pid(info: &[u8]) -> Option<i32> {
     let v: serde_json::Value = serde_json::from_slice(info).ok()?;
     i32::try_from(v.get("child-pid")?.as_i64()?).ok()
 }
 
-/// The host pid of the program of the sandbox whose init is `host_pid`: the launcher's init (atl-sandbox's or bwrap's, pid 1) forks the program as its one child (pid 2).
+/// The host pid of the program of the sandbox whose init is `host_pid`: atl-sandbox's init (pid 1) forks the program as its one child (pid 2).
 /// Read from the kernel: the init's children (`/proc/<pid>/task/<pid>/children`).
 pub fn program_host_pid(host_pid: i32) -> io::Result<i32> {
     let children = fs::read_to_string(format!("/proc/{host_pid}/task/{host_pid}/children"))?;
@@ -865,35 +763,35 @@ pub struct Broker {
     spawning: Arc<Mutex<()>>,
     /// Whether apps get the thread-priority rule of the app seccomp filter (seccomp.rs); off only for the `--no-app-seccomp` check. The INTERNET rules are on regardless.
     app_seccomp: bool,
-    /// The sandbox stub every app process runs under (bwrap execs it, it restricts itself and execs the program).
-    stub: PathBuf,
-    /// atl-sandbox, the exec-time launcher ([`launch_sandbox`]): every process but binderd, adbd and web processes runs under it.
+    /// atl-sandbox, the exec-time launcher ([`launch_sandbox`]): every process but the zygote's children runs under it, web processes joined to their app's ([`WebSpawner::start`]).
     sandbox: PathBuf,
     /// An empty dir of the broker's own each launch mounts its root on, inside its own mount namespace: launches never see each other's ([`Sources::stage`]).
     stage: PathBuf,
     /// The web-process channel's host side ([`Broker::with_webspawn`]); None: app sandboxes get no channel, no shim and no `/.flatpak-info`.
     webspawn: Option<WebSpawnHost>,
+    /// Web processes start with a loose plan: user namespaces below their own and the host's network ([`Broker::with_loose_web_processes`], the webview gate's break only).
+    loose_web: bool,
 }
 
-/// What [`webspawn`] takes from the host: atl-sandbox-join (host side), the `flatpak-spawn` shim (shown in every app sandbox at [`webspawn::SHIM_AT`]), and the PulseAudio-protocol socket
+/// What [`webspawn`] takes from the host: the `flatpak-spawn` shim (shown in every app sandbox at [`webspawn::SHIM_AT`]), and the PulseAudio-protocol socket
 /// `share-sound` grants (atl_platform_host::app_access::pulse_socket; None = the host has none, the grant gives nothing and is counted so).
 #[derive(Debug, Clone)]
 pub struct WebSpawnHost {
-    pub join: PathBuf,
     pub shim: PathBuf,
     pub pulse: Option<PathBuf>,
 }
 
 /// What a web-process channel's thread needs of the broker.
 struct WebSpawner {
-    web: WebSpawnHost,
+    sandbox: PathBuf,
     app_seccomp: bool,
+    loose: bool,
     spawning: Arc<Mutex<()>>,
     /// The app's leaf's `cgroup.procs` (zygote route): each web process joins it, as it shares no pid namespace of the app's own to die with.
     cgroup: Option<OwnedFd>,
 }
 
-/// The pid and mount namespaces of the process `host_pid`, for atl-sandbox-join; the caller makes sure `host_pid` still names its process after the open.
+/// The pid and mount namespaces of the process `host_pid`, for atl-sandbox's `--join-pid` / `--join-mnt`; the caller makes sure `host_pid` still names its process after the open.
 /// Gives an app's pid and mount namespaces when a web process starts ([`Broker::serve_webspawn`]).
 type AppNamespaces = Box<dyn Fn() -> io::Result<(OwnedFd, OwnedFd)> + Send>;
 
@@ -904,72 +802,6 @@ fn app_namespaces(host_pid: i32) -> io::Result<(OwnedFd, OwnedFd)> {
 
 fn other(what: impl std::fmt::Display) -> io::Error {
     io::Error::other(what.to_string())
-}
-
-/// One bwrap run ([`run_bwrap`]): its arguments up to `--`, then the program; `env` its whole environment (bwrap adds PWD); `inherit` = the fds the child alone gets (cleared close-on-exec just before the spawn, closed right after it).
-struct Launch<'a> {
-    bwrap_args: Vec<OsString>,
-    program: &'a Path,
-    args: &'a [OsString],
-    env: Vec<(OsString, OsString)>,
-    stdin: Stdio,
-    stdout: Stdio,
-    stderr: Stdio,
-}
-
-/// Runs `l`: bwrap itself, or `via` (a stage that runs bwrap for us: atl-sandbox-join and its options, up to its `--`). Returns the spawned child and the pid bwrap reports on `info_r`, which is
-/// a pid of the pid namespace bwrap runs in: the host's without `via`; with atl-sandbox-join the app's, which no host call may take as a host pid (pidfd_open of it fails with ESRCH or names an
-/// unrelated host process), so a staged run is never a [`Process`].
-fn run_bwrap(
-    via: Option<Vec<OsString>>,
-    l: Launch<'_>,
-    info_r: io::PipeReader,
-    inherit: Vec<OwnedFd>,
-) -> io::Result<(Child, i32)> {
-    for fd in &inherit {
-        fcntl_setfd(fd, FdFlags::empty())?;
-    }
-    // bwrap refuses an argv longer than this and then reports the program's exec as failed: say so here
-    let argc = l.bwrap_args.len() + 1 + l.args.len();
-    if argc > BWRAP_MAX_ARGS {
-        return Err(other(format!(
-            "{argc} arguments for bwrap, which accepts {BWRAP_MAX_ARGS} (bubblewrap.c): the sandbox shows too many paths"
-        )));
-    }
-    // bwrap found through the broker's PATH: std resolves a bare name through the child's PATH when the child's environment sets one (adbd's is init's /system/bin:...)
-    let bwrap = host_program(BWRAP)?;
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the one launcher of the runtime: every process atld starts is a bwrap run built here"
-    )]
-    let mut cmd = match via {
-        Some(via) => {
-            let (stage, opts) = via.split_first().ok_or_else(|| other("empty via"))?;
-            let mut c = std::process::Command::new(stage);
-            c.args(opts).arg(&bwrap);
-            c
-        }
-        None => std::process::Command::new(&bwrap),
-    };
-    cmd.env_clear()
-        .args(&l.bwrap_args)
-        .arg(l.program)
-        .args(l.args)
-        .envs(l.env)
-        .stdin(l.stdin)
-        .stdout(l.stdout)
-        .stderr(l.stderr);
-    let child = cmd.spawn();
-    drop(inherit);
-    let mut child = child.map_err(|e| other(format!("starting {BWRAP}: {e}")))?;
-    match read_info(info_r) {
-        Ok(pid) => Ok((child, pid)),
-        Err(e) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            Err(e)
-        }
-    }
 }
 
 /// One atl-sandbox run ([`launch_sandbox`]): the program, its arguments and whole environment (the launcher passes it on), its stdio.
@@ -983,7 +815,8 @@ struct SandboxLaunch<'a> {
     stderr: Stdio,
 }
 
-/// Runs `l` under atl-sandbox `sandbox` as the broker's child (atl_specialize::exec's shape: the reported init is a host pid, its pidfd opened at once). `inherit`: the fds the program alone gets, as [`run_bwrap`].
+/// Runs `l` under atl-sandbox `sandbox` as the broker's child (atl_specialize::exec's shape: the reported init is a host pid, its pidfd opened at once).
+/// `inherit`: the fds the program alone gets (cleared close-on-exec just before the spawn, closed right after it).
 /// `maps`: an [`atl_specialize::IdMap::External`] plan's; the launcher gets `--block`, reports `{"unshared": true}`, and goes on once they are written on its pid ([`adb::write_maps`]).
 fn launch_sandbox(
     sandbox: &Path,
@@ -991,6 +824,36 @@ fn launch_sandbox(
     inherit: Vec<OwnedFd>,
     maps: Option<&adb::IdMaps>,
 ) -> io::Result<Process> {
+    let (mut child, host_pid) = start_sandbox(sandbox, l, inherit, vec![], maps)?;
+    let pidfd = Pid::from_raw(host_pid)
+        .ok_or_else(|| other(format!("{host_pid}: not a process id")))
+        .and_then(|pid| {
+            pidfd_open(pid, PidfdFlags::empty())
+                .map_err(|e| other(format!("pidfd of sandbox {host_pid}: {e}")))
+        });
+    match pidfd {
+        Ok(pidfd) => Ok(Process {
+            child,
+            host_pid,
+            pidfd,
+        }),
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(e)
+        }
+    }
+}
+
+/// Spawns atl-sandbox `sandbox` running `l` and returns it with the pid its info line reports: the init's, in the pid namespace the launcher forks it in (the broker's, or a joined one's).
+/// `flags`: descriptor flags beyond the plan's and the info's (`--join-*`), each fd inherited by the launcher; `inherit` and `maps` as [`launch_sandbox`].
+fn start_sandbox(
+    sandbox: &Path,
+    l: SandboxLaunch<'_>,
+    inherit: Vec<OwnedFd>,
+    flags: Vec<(&str, OwnedFd)>,
+    maps: Option<&adb::IdMaps>,
+) -> io::Result<(Child, i32)> {
     let plan = memfd_of(&serde_json::to_vec(l.plan).map_err(io::Error::other)?)?;
     let (info_r, info_w) = io::pipe()?;
     let mut own: Vec<OsString> = vec![
@@ -1000,6 +863,10 @@ fn launch_sandbox(
         info_w.as_raw_fd().to_string().into(),
     ];
     let mut inherit = inherit;
+    for (flag, fd) in flags {
+        own.extend([flag.into(), fd.as_raw_fd().to_string().into()]);
+        inherit.push(fd);
+    }
     let block_w = match maps {
         Some(_) => {
             let (block_r, block_w) = io::pipe()?;
@@ -1045,20 +912,10 @@ fn launch_sandbox(
             block_w.write_all(b"1")?;
         }
         let line = info_line(&mut info)?;
-        let host_pid = child_pid(line.as_bytes())
-            .ok_or_else(|| other(format!("atl-sandbox info {line:?}")))?;
-        let pid = Pid::from_raw(host_pid)
-            .ok_or_else(|| other(format!("{host_pid}: not a process id")))?;
-        let pidfd = pidfd_open(pid, PidfdFlags::empty())
-            .map_err(|e| other(format!("pidfd of sandbox {host_pid}: {e}")))?;
-        Ok::<_, io::Error>((host_pid, pidfd))
+        child_pid(line.as_bytes()).ok_or_else(|| other(format!("atl-sandbox info {line:?}")))
     })();
     match started {
-        Ok((host_pid, pidfd)) => Ok(Process {
-            child,
-            host_pid,
-            pidfd,
-        }),
+        Ok(pid) => Ok((child, pid)),
         Err(e) => {
             let _ = child.kill();
             let _ = child.wait();
@@ -1067,23 +924,12 @@ fn launch_sandbox(
     }
 }
 
-/// `name`'s path in the broker's own PATH (the first directory holding it).
-fn host_program(name: &str) -> io::Result<PathBuf> {
-    std::env::var_os("PATH")
-        .iter()
-        .flat_map(std::env::split_paths)
-        .map(|d| d.join(name))
-        .find(|p| p.is_file())
-        .ok_or_else(|| other(format!("{name} is not in the broker's PATH")))
-}
-
 impl Broker {
     /// Starts binderd (`program`) on atl-sandbox `sandbox` in [`Profile::BinderDaemon`] ([`binderd_plan`]) with its admin connection on stdin and its stderr (counters) to `log`, and the broker over the other end of that connection.
     /// Dropping the Broker closes admin, which ends binderd; the returned process is the launcher, which exits with binderd's status.
-    /// `stub` (atl-sandbox-stub) is only kept for adbd and the web process, which still launch through it (D2-5/D2-6). `stage`: the root's mount point, made here and kept empty (no bind source may lie under it).
+    /// `stage`: the root's mount point, made here and kept empty (no bind source may lie under it).
     pub fn start(
         program: &Path,
-        stub: &Path,
         sandbox: &Path,
         stage: &Path,
         log: File,
@@ -1112,7 +958,7 @@ impl Broker {
             None,
         )
         .map_err(|e| other(format!("starting binderd {}: {e}", program.display())))?;
-        Ok((Broker::new(admin, stub, sandbox, stage), process))
+        Ok((Broker::new(admin, sandbox, stage), process))
     }
 
     /// The broker's own view as a plan's bind sources: host `/dev/null` behind `/dev/hwbinder`, the spawn's property area.
@@ -1130,15 +976,15 @@ impl Broker {
         rustix::net::shutdown(&self.admin, rustix::net::Shutdown::Both).map_err(io::Error::from)
     }
 
-    fn new(admin: OwnedFd, stub: &Path, sandbox: &Path, stage: &Path) -> Self {
+    fn new(admin: OwnedFd, sandbox: &Path, stage: &Path) -> Self {
         Broker {
             admin,
             spawning: Arc::new(Mutex::new(())),
             app_seccomp: true,
-            stub: stub.to_path_buf(),
             sandbox: sandbox.to_path_buf(),
             stage: stage.to_path_buf(),
             webspawn: None,
+            loose_web: false,
         }
     }
 
@@ -1152,6 +998,12 @@ impl Broker {
     /// Apps start without the thread-priority rule of the seccomp filter: the deliberate-failure check of that rule (atld `--no-app-seccomp`, test only). Their INTERNET rules stay.
     pub fn without_app_seccomp(mut self) -> Self {
         self.app_seccomp = false;
+        self
+    }
+
+    /// Web processes start with user namespaces below their own and the host's network: the deliberate-failure check of the web sandbox's confinement rows (atld `--loose-web-process`, test only).
+    pub fn with_loose_web_processes(mut self) -> Self {
+        self.loose_web = true;
         self
     }
 
@@ -1234,11 +1086,11 @@ impl Broker {
             },
         )
         .map_err(|e| registration_error(host_pid, e))?;
-        if let (Some(channel), Some(web)) = (broker_end, &self.webspawn) {
+        if let (Some(channel), Some(_)) = (broker_end, &self.webspawn) {
             // opened while the broker's own child holds the sandbox: no pid reuse can redirect a start
             let (pidns, mntns) = app_namespaces(host_pid)?;
             let ns: AppNamespaces = Box::new(move || Ok((pidns.try_clone()?, mntns.try_clone()?)));
-            self.serve_webspawn(channel, view, host_pid, ns, None, web.clone())?;
+            self.serve_webspawn(channel, view, host_pid, ns, None)?;
         }
         Ok(Process {
             child,
@@ -1293,11 +1145,11 @@ impl Broker {
         label: i32,
         ns: AppNamespaces,
         cgroup: Option<OwnedFd>,
-        web: WebSpawnHost,
     ) -> io::Result<()> {
         let spawner = WebSpawner {
-            web,
+            sandbox: self.sandbox.clone(),
             app_seccomp: self.app_seccomp,
+            loose: self.loose_web,
             spawning: Arc::clone(&self.spawning),
             cgroup,
         };
@@ -1320,8 +1172,9 @@ impl Broker {
 }
 
 impl WebSpawner {
-    /// Starts `plan` for `app` in [`Profile::WebProcess`] through atl-sandbox-join (`pidns`, `mntns`: the app's): bwrap runs inside the app's mount namespace, so every path below is an app path.
-    /// `fds`: WebKit's socket (kept at its number, which becomes the web process's argv[2]), stdout, stderr. Returns the pid bwrap reports, in the app's pid namespace.
+    /// Starts `plan` for `app` in [`Profile::WebProcess`] ([`plan_of`]) on atl-sandbox joined to the app (`pidns`, `mntns`: the app's; atl_specialize::exec `Join`): the sandbox is built from the
+    /// app's view, so every path below is an app path, as a child pid namespace of the app's. `fds`: WebKit's socket (kept at its number, which becomes the web process's argv[2]), stdout, stderr.
+    /// Returns the pid the launcher reports, in the app's pid namespace.
     fn start(
         &self,
         app: &webspawn::AppView,
@@ -1333,17 +1186,6 @@ impl WebSpawner {
         let [socket, stdout, stderr] = fds;
         // the app's log, for the line naming a web sandbox that failed (below)
         let mut report = File::from(stderr.try_clone()?);
-        let bwrap = host_program(BWRAP)?;
-        // bwrap is exec'd inside the app's view, which shows the host's /usr and /etc only
-        if !APP_ROOT_DIRS
-            .iter()
-            .any(|d| bwrap.starts_with(Path::new("/").join(d)))
-        {
-            return Err(other(format!(
-                "{} is outside what an app sandbox shows",
-                bwrap.display()
-            )));
-        }
         let mut spawn = Spawn {
             uid: app.uid,
             context_manager: false,
@@ -1379,62 +1221,56 @@ impl WebSpawner {
         };
         let _one_at_a_time = self.spawning.lock().unwrap_or_else(|e| e.into_inner());
         complete_mounts(&mut spawn)?;
-        let (info_r, info_w) = io::pipe()?;
-        let seccomp = Some(app_seccomp_memfd(
-            Profile::WebProcess,
-            app.inet,
-            self.app_seccomp,
-        )?);
-        // the stub as the app's view shows it: its host path is not in that view
-        let (mut bwrap_args, mut grants) = bwrap_args(
+        // the namespace has loopback only; the seccomp program refuses INET (`seccomp::profile_inet`)
+        let seccomp = app_seccomp(Profile::WebProcess, app.inet, self.app_seccomp)?;
+        // the stage: a dir of every view with the web channel (the shim's), holding nothing a web plan binds; mounted over in the launcher's own mount namespace only
+        let src = Sources {
+            stage: Path::new(webspawn::SHIM_DIR),
+            hwbinder: None,
+            area: None,
+        };
+        let mut sandbox_plan = plan_of(
             &spawn,
             Profile::WebProcess,
             &host_root()?,
-            Path::new(SANDBOX_STUB_AT),
-            info_w.as_raw_fd(),
-            seccomp.as_ref().map(AsRawFd::as_raw_fd),
+            &src,
+            seccomp,
+            false,
         );
-        let info = flatpak_info(&mut bwrap_args, &mut grants)?;
-        // the namespace has loopback only; the seccomp program refuses INET (`seccomp::profile_inet`)
-        let mut args = stub_args(&grants, &spawn.program);
-        args.extend([
+        if self.loose {
+            sandbox_plan.nested_userns = true;
+            sandbox_plan.net = true;
+        }
+        let args = [
             OsString::from(&plan.identifier),
             socket.as_raw_fd().to_string().into(),
-        ]);
-        // per-start copies: launch clears close-on-exec on what it inherits and closes it after the spawn, and the channel keeps the originals
-        let (pidns, mntns) = (pidns.try_clone()?, mntns.try_clone()?);
-        let mut via = vec![
-            self.web.join.clone().into_os_string(),
-            "--pidns".into(),
-            pidns.as_raw_fd().to_string().into(),
-            "--mntns".into(),
-            mntns.as_raw_fd().to_string().into(),
         ];
-        let cgroup = self.cgroup.as_ref().map(OwnedFd::try_clone).transpose()?;
-        if let Some(c) = &cgroup {
-            via.extend(["--cgroup".into(), c.as_raw_fd().to_string().into()]);
+        // per-start copies: the launch closes what it inherits after the spawn, and the channel keeps the originals
+        let mut join = vec![
+            ("--join-pid", pidns.try_clone()?),
+            ("--join-mnt", mntns.try_clone()?),
+        ];
+        if let Some(c) = &self.cgroup {
+            join.push(("--join-cgroup", c.try_clone()?));
         }
-        via.push("--".into());
-        let mut inherit: Vec<OwnedFd> = vec![socket, info_w.into(), pidns, mntns, info];
-        inherit.extend(seccomp);
-        inherit.extend(cgroup);
-        let (mut child, app_pid) = run_bwrap(
-            Some(via),
-            Launch {
-                bwrap_args,
-                program: Path::new(SANDBOX_STUB_AT),
+        let (mut child, app_pid) = start_sandbox(
+            &self.sandbox,
+            SandboxLaunch {
+                plan: &sandbox_plan,
+                program: &spawn.program,
                 args: &args,
                 env: spawn.env,
                 stdin: Stdio::null(),
                 stdout: spawn.stdout,
                 stderr: spawn.stderr,
             },
-            info_r,
-            inherit,
+            vec![socket],
+            join,
+            None,
         )?;
-        // atl-sandbox-join waits for bwrap, which ends with the web process (its socket closed, or the app's pid namespace gone: killed, which bwrap reports as code 128 + signal).
-        // A code 1..=127 is a failure: bwrap's own (1, after its line naming why, e.g. a bind it could not make), join's, or the web process's; WebKit then reports only that it got no
-        // credentials, so this line ties the two together in the app's log.
+        // the launcher waits for the web process (it ends with its socket closed, or with the app's pid namespace: killed, which the launcher reports as code 128 + signal).
+        // A code 1..=127 is a failure: the launcher's own (2, after its line naming why, e.g. a bind it could not make; 127: no exec) or the web process's; WebKit then reports only that it
+        // got no credentials, so this line ties the two together in the app's log.
         let identifier = plan.identifier.clone();
         std::thread::Builder::new()
             .name(format!("webproc-{app_pid}"))
@@ -1444,7 +1280,7 @@ impl WebSpawner {
                 {
                     let _ = io::Write::write_all(
                         &mut report,
-                        format!("atl-broker: web process {identifier} (pid {app_pid}): its sandbox exited with code {code} (bwrap's or atl-sandbox-join's line above names why)\n").as_bytes(),
+                        format!("atl-broker: web process {identifier} (pid {app_pid}): its sandbox exited with code {code} (atl-sandbox's line above names why)\n").as_bytes(),
                     );
                 }
             })?;
@@ -1658,21 +1494,6 @@ fn registration_error(host_pid: i32, e: impl Into<io::Error>) -> io::Error {
     }
 }
 
-/// An empty `/.flatpak-info` ([`webspawn::FLATPAK_INFO`]) from a memfd, spliced before the `--` closing `bwrap_args` and granted read-only; the memfd is the caller's to inherit.
-/// Each sandbox gets its own: a web sandbox cannot bind the app's copy (bwrap's data file lives on a tmpfs detached with its old root: the bind fails ENOENT, measured).
-fn flatpak_info(
-    bwrap_args: &mut Vec<OsString>,
-    grants: &mut Vec<(Access, PathBuf)>,
-) -> io::Result<OwnedFd> {
-    let info = memfd_create("atl-flatpak-info", MemfdFlags::CLOEXEC)?;
-    let mut data = bwrap::Args::new();
-    data.ro_bind_data(info.as_raw_fd(), webspawn::FLATPAK_INFO);
-    grants.extend(data.grants().iter().cloned());
-    let at = bwrap_args.len() - 1;
-    bwrap_args.splice(at..at, data.options());
-    Ok(info)
-}
-
 /// An app profile's program: the full app program, or with `priority` off (`--no-app-seccomp`) the INTERNET rules alone ([`seccomp::inet_filter`]). `app_inet`: the app holds INTERNET.
 fn app_seccomp(profile: Profile, app_inet: bool, priority: bool) -> io::Result<Vec<u8>> {
     if priority {
@@ -1682,14 +1503,9 @@ fn app_seccomp(profile: Profile, app_inet: bool, priority: bool) -> io::Result<V
     }
 }
 
-/// [`app_seccomp`] in a memfd, rewound, for bwrap's `--seccomp`.
-fn app_seccomp_memfd(profile: Profile, app_inet: bool, priority: bool) -> io::Result<OwnedFd> {
-    memfd_of(&app_seccomp(profile, app_inet, priority)?)
-}
-
 /// The bytes in a memfd, rewound.
 fn memfd_of(bytes: &[u8]) -> io::Result<OwnedFd> {
-    let mut file = File::from(memfd_create("atl-seccomp", MemfdFlags::CLOEXEC)?);
+    let mut file = File::from(memfd_create("atl-plan", MemfdFlags::CLOEXEC)?);
     file.write_all(bytes)?;
     file.rewind()?;
     Ok(file.into())
@@ -1706,29 +1522,10 @@ fn info_line(f: &mut impl io::BufRead) -> io::Result<String> {
     Ok(line)
 }
 
-/// Reads bwrap's info until it parses: bwrap writes it once the sandbox's first process exists; EOF before that = bwrap failed (its stderr is in the log).
-fn read_info(mut f: io::PipeReader) -> io::Result<i32> {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 256];
-    loop {
-        let n = f.read(&mut chunk)?;
-        if n == 0 {
-            return Err(other(format!(
-                "the launcher ({BWRAP} or atl-sandbox) ended before reporting its child: {:?}",
-                OsStr::from_bytes(&buf)
-            )));
-        }
-        buf.extend_from_slice(&chunk[..n]);
-        if let Some(pid) = child_pid(&buf) {
-            return Ok(pid);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use atl_android_paths::{DATA, PROC_CPUINFO, SDCARD, SHARED_STORAGE, SYSTEM};
+    use atl_android_paths::{DATA, PROC_CPUINFO, PROPERTY_AREA, SDCARD, SHARED_STORAGE, SYSTEM};
 
     /// `spawn`'s atl-sandbox plan in `profile` as the broker builds it, over `root`, seccomp program `[0; 8]`, nice on.
     fn plan_for(sp: &Spawn, profile: Profile, root: &[RootEntry]) -> atl_specialize::Plan {
@@ -1812,10 +1609,6 @@ mod tests {
             stdout: Stdio::null(),
             stderr: Stdio::null(),
         }
-    }
-
-    fn s(a: &[OsString]) -> Vec<String> {
-        a.iter().map(|x| x.to_string_lossy().into_owned()).collect()
     }
 
     /// Golden plan of Profile::App, written from the profile: bwrap's `--dev` nodes and the hwbinder node from host /dev/null; the root's dirs read-only, its symlinks recreated; the mounts, the device nodes,
@@ -2065,6 +1858,41 @@ mod tests {
         assert!(p.proc && !p.net && p.new_session && p.landlock && p.seccomp.is_some());
     }
 
+    /// Golden plan of Profile::WebProcess, written from flatpak-spawn `--sandbox --no-network` (webspawn.rs): the app's uid, no hwbinder node, no `/dev/socket`, no context file but an empty
+    /// `/.flatpak-info`; a private `/tmp`; loopback only, its own ipc, uts and cgroup namespaces and session, no user namespace below its own, Landlock, no caps.
+    #[test]
+    fn web_plan_shape() {
+        use atl_specialize::Grant::{Device, Ro, Rw};
+        let mut sp = spawn();
+        sp.property_area = None;
+        let p = plan_for(&sp, Profile::WebProcess, &[RootEntry::Dir("usr".into())]);
+        let dev =
+            ["null", "zero", "full", "random", "urandom", "tty"].map(|n| (format!("/dev/{n}"), Rw));
+        let mut want: Vec<(String, atl_specialize::Grant)> = dev.into();
+        want.extend(
+            [
+                ("/usr", Ro),
+                (SYSTEM, Ro),
+                (DATA, Rw),
+                ("/dev/dri", Device),
+                ("/bin/true", Ro),
+            ]
+            .map(|(a, g)| (a.to_owned(), g)),
+        );
+        assert_eq!(binds(&p), want);
+        assert_eq!(
+            p.tmpfs,
+            [Path::new("/dev"), Path::new("/tmp"), Path::new("/dev/shm")]
+        );
+        assert_eq!(
+            p.files,
+            [(PathBuf::from(webspawn::FLATPAK_INFO), String::new())]
+        );
+        assert_eq!(p.uid, 10_123);
+        assert!(p.proc && !p.net && p.isolate && p.new_session && !p.nested_userns);
+        assert!(p.landlock && p.keep_caps == 0 && p.seccomp.is_some());
+    }
+
     /// The installer profile refuses what it does not give: another uid, a device, a manifest right, a link, the context-manager role. The spawn it accepts has none of them.
     #[test]
     fn installer_refuses_what_it_does_not_give() {
@@ -2093,18 +1921,8 @@ mod tests {
         assert!(installer_refusal(&sp).is_some());
     }
 
-    /// The stub's argv: each grant as its flag and path, then `--` and the program (atl-sandbox-stub's usage line).
     #[test]
-    fn stub_argv() {
-        let grants: Vec<(Access, PathBuf)> = vec![
-            (Access::Ro, "/b/atl-binderd".into()),
-            (Access::Rw, "/rw/x".into()),
-            (Access::Dev, "/dev/dri".into()),
-        ];
-        assert_eq!(
-            s(&stub_args(&grants, Path::new("/b/atl-binderd"))).join(" "),
-            "--ro /b/atl-binderd --rw /rw/x --device /dev/dri -- /b/atl-binderd"
-        );
+    fn internet_is_the_net_right() {
         // INTERNET is one table row; no permission gives no right
         assert_eq!(
             rights_of(&["android.permission.INTERNET"]),

@@ -681,7 +681,7 @@ arch = "libsecret"
 scope = ["test"]
 used_by = ["optional:xtask:fetch"]
 
-# `set_default_route` (atld_run.rs): joins a routed run's namespaces for a route step
+# `set_default_route` (atld_run.rs): joins a routed run's namespaces for a route step; `userns_probe` (window/webview.rs): joins a web process's user namespace
 [nsenter]
 debian = "util-linux"
 arch = "util-linux"

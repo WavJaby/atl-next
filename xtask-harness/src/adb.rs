@@ -62,8 +62,8 @@ const ADBD_LOG: &str = "adbd.log";
 const BINDERD_LOG: &str = "binderd.log";
 const HOST_LOG: &str = "host.log";
 const STATE: &str = "host.state";
-/// The gate binaries [`host`] runs (gate_build.rs `BINS`); the stub only because `Broker::start` still takes it (web process, until D2-6).
-const STAGED_BINS: [&str; 3] = ["atl-binderd", "atl-sandbox", "atl-sandbox-stub"];
+/// The gate binaries [`host`] runs (gate_build.rs `BINS`).
+const STAGED_BINS: [&str; 2] = ["atl-binderd", "atl-sandbox"];
 /// State lines: `ready <comm of adbd> <comm of each ancestor up to host>`, `exited <status>`, `error <why>`.
 const READY: &str = "ready";
 const EXITED: &str = "exited";
@@ -390,7 +390,6 @@ fn serve(dir: &Path, state: &Path) -> Result<()> {
     let bin = dir.join(BIN);
     let (b, mut binderd) = Broker::start(
         &bin.join("atl-binderd"),
-        &bin.join("atl-sandbox-stub"),
         &bin.join("atl-sandbox"),
         &dir.join("binderd.stage"),
         std::fs::File::create(dir.join(BINDERD_LOG))?,

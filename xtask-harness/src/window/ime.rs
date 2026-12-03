@@ -411,6 +411,7 @@ fn steps(
         configured: Vec::new(),
         idle: None,
         minimized: false,
+        web_processes: None,
     })
 }
 

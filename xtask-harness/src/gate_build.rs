@@ -13,13 +13,11 @@ use xtask::prebuilt::{self, Record};
 
 use crate::{cargo_command, cdylib, unit_use};
 
-/// The release binaries (`<out>/cargo/release/<name>`) as (package, bin name): the broker's helpers and atld (atld_run), binderd and the stub (binder.rs), the gates' probes.
-const BINS: [(&str, &str); 10] = [
+/// The release binaries (`<out>/cargo/release/<name>`) as (package, bin name): the broker's helpers and atld (atld_run), binderd (binder.rs), the gates' probes.
+const BINS: [(&str, &str); 8] = [
     ("atl-binderd", "atl-binderd"),
-    ("atl-sandbox-stub", "atl-sandbox-stub"),
-    // the exec-time launcher the zygote runs under (atl_broker zygote_plan)
+    // the exec-time launcher every sandboxed process runs under (atl_broker plan_of)
     ("atl-specialize", "atl-sandbox"),
-    ("atl-sandbox-join", "atl-sandbox-join"),
     ("atl-flatpak-spawn", "atl-flatpak-spawn"),
     ("atld", "atld"),
     ("atl-sandbox-probe", "atl-sandbox-probe"),

@@ -107,7 +107,7 @@ pub struct Args {
     /// getProvider throws AOSP's no-WebView UnsupportedOperationException (:345) and the webview-ua, webview-package (null) and webview-page lines must go red.
     #[arg(long)]
     webview_engine_break: bool,
-    /// The WebView sandbox break: atld runs without the apps' web-process channel (no `--sandbox-join` / `--flatpak-spawn`), so WebKit tries its own bubblewrap inside the app sandbox, which
+    /// The WebView sandbox break: atld runs without the apps' web-process channel (no `--flatpak-spawn`), so WebKit tries its own bubblewrap inside the app sandbox, which
     /// Landlock forbids, and aborts the app at the first load (`Connection: failed to receive credentials`): the webview-page line must go red.
     #[arg(long)]
     webview_sandbox_break: bool,

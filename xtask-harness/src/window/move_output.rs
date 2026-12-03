@@ -159,6 +159,7 @@ pub fn drive(
         configured: Vec::new(),
         idle: None,
         minimized: false,
+        web_processes: None,
     })
 }
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! An app process's cgroup leaf (AOSP libprocessgroup: `createProcessGroup` per app process, `killProcessGroup` through `cgroup.kill` where the kernel has it, processgroup.cpp):
-//! a cgroup v2 dir below the broker's own, which the child joins itself before anything else ([`atl_specialize::FdRole::Cgroup`]), and a web process it asks for joins too (atl-sandbox-join `--cgroup`).
+//! a cgroup v2 dir below the broker's own, which the child joins itself before anything else ([`atl_specialize::FdRole::Cgroup`]), and a web process it asks for joins too (atl-sandbox `--join-cgroup`).
 //! Zygote children share the zygote's pid namespace, so the leaf, not a namespace, is what ends everything an app started.
 //! Needs the broker's cgroup writable by its uid: a delegated subtree (systemd `Delegate=yes` on atld's unit; a `systemd-run --user --scope` scope is delegated). No controller is enabled here,
 //! so the broker's own cgroup may keep its processes (cgroup v2's no-internal-process rule binds only with controllers in `cgroup.subtree_control`).

@@ -90,7 +90,12 @@ impl Launch {
     /// The init's host pid, from the info fd.
     fn init_pid(&mut self) -> i32 {
         let mut line = String::new();
-        self.info.read_line(&mut line).unwrap();
+        if self.info.read_line(&mut line).unwrap() == 0 {
+            // every holder of the info fd ended: the launcher's line says why
+            let mut err = String::new();
+            let _ = std::io::Read::read_to_string(&mut self.child.stderr.take().unwrap(), &mut err);
+            panic!("the launcher ended before its info line: {err}");
+        }
         let v: serde_json::Value =
             serde_json::from_str(&line).unwrap_or_else(|e| panic!("info {line:?}: {e}"));
         i32::try_from(v["child-pid"].as_i64().unwrap()).unwrap()
@@ -110,9 +115,12 @@ impl Launch {
     }
 }
 
-fn launch(plan: &Plan, script: &str, block: Option<&OwnedFd>) -> Launch {
-    // an earlier run of the same plan removed it
-    std::fs::create_dir_all(&plan.stage).unwrap();
+/// Launches `/bin/sh -c script` under `plan`; `fds`: further descriptor flags (`--block`, `--join-*`) and their fds.
+fn launch(plan: &Plan, script: &str, fds: &[(&str, std::os::fd::BorrowedFd<'_>)]) -> Launch {
+    // an earlier run of the same plan removed it; a joined launch's stage is a path of the joined view
+    if !fds.iter().any(|(f, _)| f.starts_with("--join")) {
+        std::fs::create_dir_all(&plan.stage).unwrap();
+    }
     let memfd = rustix::fs::memfd_create("plan", rustix::fs::MemfdFlags::empty()).unwrap();
     rustix::io::write(&memfd, &serde_json::to_vec(plan).unwrap()).unwrap();
     let (info_r, info_w) = std::io::pipe().unwrap();
@@ -122,9 +130,9 @@ fn launch(plan: &Plan, script: &str, block: Option<&OwnedFd>) -> Launch {
         .arg(memfd.as_raw_fd().to_string())
         .arg("--info")
         .arg(info_w.as_raw_fd().to_string());
-    if let Some(b) = block {
-        inheritable(b);
-        cmd.arg("--block").arg(b.as_raw_fd().to_string());
+    for (flag, fd) in fds {
+        inheritable(fd);
+        cmd.arg(flag).arg(fd.as_raw_fd().to_string());
     }
     let child = cmd
         .args(["--", "/bin/sh", "-c", script])
@@ -142,7 +150,7 @@ fn launch(plan: &Plan, script: &str, block: Option<&OwnedFd>) -> Launch {
 }
 
 fn run(plan: &Plan, script: &str) -> (String, Option<i32>, String) {
-    let l = launch(plan, script, None);
+    let l = launch(plan, script, &[]);
     let r = l.finish();
     let _ = std::fs::remove_dir(&plan.stage);
     r
@@ -182,7 +190,7 @@ fn program_sees_only_its_binds() {
 #[test]
 fn program_is_pid_2_under_its_init() {
     let p = plan("pid");
-    let mut l = launch(&p, "echo $$; cat /proc/1/comm; read x", None);
+    let mut l = launch(&p, "echo $$; cat /proc/1/comm; read x", &[]);
     let h = i32::try_from(l.child.id()).unwrap();
     let c = l.init_pid();
     // C: H's child, pid 1 in its own namespace
@@ -214,7 +222,7 @@ fn program_is_pid_2_under_its_init() {
 #[test]
 fn broker_finds_the_program_under_the_init() {
     let p = plan("program-pid");
-    let mut l = launch(&p, "read x", None);
+    let mut l = launch(&p, "read x", &[]);
     let c = l.init_pid();
     let deadline = Instant::now() + POLL_LIMIT;
     let kids = loop {
@@ -245,6 +253,84 @@ fn proc_file_bind_covers_the_fresh_proc() {
     let (out, code, err) = run(&p, "cat /proc/cpuinfo | head -1");
     let _ = std::fs::remove_file(&file);
     assert_eq!((out.as_str(), code), ("guest cpuinfo\n", Some(0)), "{err}");
+}
+
+/// The stage dir a joined launch mounts its root on: a dir of the joined view (the outer sandbox's tmpfs), holding no bind source.
+const JOIN_STAGE: &str = "/join-stage";
+
+/// The zygote route's app a web process starts in (arm64-app-trap): its pid namespace owned by the zygote's user namespace, its mount namespace by the app's own (a child of that), a file bound
+/// over /proc/cpuinfo in its view (atld's guest cpuinfo). Built here as an outer sandbox allowing nested user namespaces (the zygote) whose program unshares user + mount, not pid, and binds the file.
+/// A `--join-pid` / `--join-mnt` launch must start inside: its init's pid one of the app's pid namespace (the info line), its view the app's without the overmount (a fresh procfs under one is
+/// refused: mount_too_revealing), confined as a web process: no user namespace below its own, loopback only.
+#[test]
+fn join_starts_inside_a_child_userns_view() {
+    let mut zygote = plan("join-zygote");
+    zygote.nested_userns = true;
+    // the zygote's own (atl-broker zygote_plan): every capability, which the app's root map needs (CAP_SETFCAP over the parent, user_namespaces(7))
+    zygote.keep_caps = u64::MAX;
+    zygote.tmpfs.push(JOIN_STAGE.into());
+    let mut app = launch(
+        &zygote,
+        "echo guest > /tmp/cpuinfo && exec unshare --user --map-root-user --mount sh -c \
+         'mount --bind /tmp/cpuinfo /proc/cpuinfo && echo ready && read x'",
+        &[],
+    );
+    let init = app.init_pid();
+    let mut ready = String::new();
+    BufReader::new(app.child.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    if ready != "ready\n" {
+        let (_, code, err) = app.finish();
+        panic!("the app did not start ({code:?}): {err}");
+    }
+    let [app_pid] = children(init)[..] else {
+        panic!("zygote init children {:?}, want one", children(init))
+    };
+    // the shape under test: pid namespace owner != mount namespace owner
+    let pidns = std::fs::File::open(format!("/proc/{app_pid}/ns/pid")).unwrap();
+    let mntns = std::fs::File::open(format!("/proc/{app_pid}/ns/mnt")).unwrap();
+    let mut web = plan("join-web");
+    let _ = std::fs::remove_dir(&web.stage);
+    web.stage = JOIN_STAGE.into();
+    web.net = false;
+    web.isolate = true;
+    web.new_session = true;
+    let mut l = launch(
+        &web,
+        "head -c 6 /proc/cpuinfo; echo; echo pid=$$; \
+         unshare --user true 2>/dev/null && echo userns-made || echo userns-refused; \
+         tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d ' '; read x",
+        &[("--join-pid", pidns.as_fd()), ("--join-mnt", mntns.as_fd())],
+    );
+    let j = i32::try_from(l.child.id()).unwrap();
+    let reported = l.init_pid();
+    // J -> H -> C: C's pids from here down are host, the app's namespace (the reported one), its own (1)
+    let deadline = Instant::now() + POLL_LIMIT;
+    let c = loop {
+        if let [h] = children(j)[..]
+            && let [c] = children(h)[..]
+        {
+            break c;
+        }
+        assert!(Instant::now() < deadline, "no J -> H -> C chain under {j}");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let nspid = status_field(c, "NSpid:");
+    let (out, code, err) = l.finish();
+    let _ = app.finish();
+    let _ = std::fs::remove_dir(&zygote.stage);
+    assert_eq!(nspid, format!("{c}\t{reported}\t1"), "{err}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        (&lines[1..], code),
+        (&["pid=2", "userns-refused", "lo"][..], Some(0)),
+        "{out}{err}"
+    );
+    assert_ne!(
+        lines[0], "guest",
+        "the app's cpuinfo overmount reached the program"
+    );
 }
 
 #[test]
@@ -289,7 +375,7 @@ fn external(
     p.uid = uid;
     let (block_r, mut block_w) = std::io::pipe().unwrap();
     let block_r = OwnedFd::from(block_r);
-    let mut l = launch(&p, script, Some(&block_r));
+    let mut l = launch(&p, script, &[("--block", block_r.as_fd())]);
     drop(block_r);
     let h = l.child.id().to_string();
     let first = l.info_line();
@@ -397,7 +483,7 @@ fn binderd_shape_has_no_proc_or_dev() {
     let mut l = launch(
         &p,
         "test -e /proc/self && echo proc; test -e /dev/null && echo dev; id -u; read x; echo done",
-        None,
+        &[],
     );
     let c = l.init_pid().to_string();
     for kind in ["ipc", "uts", "cgroup", "net", "mnt", "user"] {
