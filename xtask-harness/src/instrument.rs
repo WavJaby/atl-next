@@ -336,14 +336,14 @@ fn check_crash(s: &Session) -> Vec<String> {
 }
 
 /// What atld's log says of the instrumented process: its start (`started <process> (package <p>): uid .., host pid N`), whether the services killed it (`killed process N`), when it ended
-/// (`process N ended: <status>`), and whether it outlived the run (`left at the end`).
+/// (`process N ended: <status>`), and whether atld's teardown found it alive (`left at the end: N`).
 #[derive(Debug, PartialEq)]
 struct Lifecycle {
     pid: i32,
     killed_by_services: bool,
     ended: Option<String>,
-    /// the kill came before `am` ended, i.e. it was the finish that killed the process and not atld's teardown
-    killed_before_main: bool,
+    /// the kill came before any `left at the end: N`: the finish killed it, not atld's teardown. `command ended` is unordered with it (AOSP), so it is not checked
+    killed_by_finish: bool,
     left_running: bool,
 }
 
@@ -358,9 +358,11 @@ fn lifecycle(atld_log: &str, process: &str) -> Option<Lifecycle> {
         .parse()
         .ok()?;
     let line_of = |needle: &str| atld_log.lines().position(|l| l.contains(needle));
+    // the pid ends its line: `killed process 77` is not pid 770's
+    let pid_line = |text: String| atld_log.lines().position(|l| l.ends_with(&text));
     let ended_at = line_of(&format!("process {pid} ended: "));
-    let killed_at = line_of(&format!("killed process {pid}"));
-    let main_at = line_of("command ended");
+    let killed_at = pid_line(format!("killed process {pid}"));
+    let left_at = pid_line(format!("left at the end: {pid}"));
     Some(Lifecycle {
         pid,
         killed_by_services: killed_at.is_some(),
@@ -371,9 +373,30 @@ fn lifecycle(atld_log: &str, process: &str) -> Option<Lifecycle> {
                 .and_then(|l| l.split(" ended: ").nth(1))
                 .map(str::to_owned)
         }),
-        killed_before_main: matches!((killed_at, main_at), (Some(k), Some(m)) if k < m),
-        left_running: atld_log.contains(&format!("left at the end: {pid}")),
+        killed_by_finish: killed_at.is_some_and(|k| left_at.is_none_or(|t| k < t)),
+        left_running: left_at.is_some(),
     })
+}
+
+/// The finish's kill of the instrumented process, on its lifecycle.
+fn finish_fails(l: &Lifecycle) -> Vec<String> {
+    let mut fails = Vec::new();
+    if !l.killed_by_services {
+        fails.push(format!(
+            "finishing the run did not kill process {} (no `killed process`)",
+            l.pid
+        ));
+    }
+    if !l.killed_by_finish {
+        fails.push(format!(
+            "process {} was not killed by the finish before atld's teardown saw it alive (`left at the end`)",
+            l.pid
+        ));
+    }
+    if l.left_running {
+        fails.push(format!("process {} was still running at the end", l.pid));
+    }
+    fails
 }
 
 fn tail(text: &str, n: usize) -> String {
@@ -603,23 +626,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         };
         match (&life, matches!(expect, Expect::Crash)) {
             (None, _) => fails.push(format!("atld never started {}", m.name)),
-            (Some(l), false) => {
-                if !l.killed_by_services {
-                    fails.push(format!(
-                        "finishing the run did not kill process {} (no `killed process`)",
-                        l.pid
-                    ));
-                }
-                if !l.killed_before_main {
-                    fails.push(format!(
-                        "process {} was not killed before `am` ended (atld's teardown would be what ended it)",
-                        l.pid
-                    ));
-                }
-                if l.left_running {
-                    fails.push(format!("process {} was still running at the end", l.pid));
-                }
-            }
+            (Some(l), false) => fails.extend(finish_fails(l)),
             (Some(l), _) => {
                 if l.killed_by_services {
                     fails.push(format!(
@@ -817,10 +824,57 @@ INSTRUMENTATION_CODE: -1
                 pid: 77,
                 killed_by_services: true,
                 ended: Some("signal: 9 (SIGKILL)".into()),
-                killed_before_main: true,
+                killed_by_finish: true,
                 left_running: false,
             })
         );
         assert_eq!(lifecycle("atld: nothing\n", "p"), None);
+    }
+
+    /// AOSP's finish reports `am` finished, then force-stops the app: `am`'s exit and the kill are unordered, so a kill after `command ended` passes (the q294 order).
+    #[test]
+    fn finish_kill_after_am_end_passes() {
+        let log = "atld: started com.example.atlinstr (package com.example.atlinstr): uid 10123, host pid 77\n\
+                   atld: command ended: exit status: 0\n\
+                   atld: killed process 77\n\
+                   atld: process 77 ended: signal: 9 (SIGKILL)\n";
+        let life = lifecycle(log, "com.example.atlinstr").expect("started");
+        assert_eq!(finish_fails(&life), Vec::<String>::new());
+    }
+
+    /// No finish kill: atld's teardown (`left at the end`) ended the process.
+    #[test]
+    fn finish_teardown_only_fails() {
+        let log = "atld: started com.example.atlinstr (package com.example.atlinstr): uid 10123, host pid 77\n\
+                   atld: command ended: exit status: 0\n\
+                   atld: left at the end: 77\n\
+                   atld: process 77 ended: signal: 9 (SIGKILL)\n";
+        let life = lifecycle(log, "com.example.atlinstr").expect("started");
+        assert!(!finish_fails(&life).is_empty(), "{life:?}");
+    }
+
+    /// Teardown saw the process alive before the finish's kill came: `left at the end` precedes `killed process`, so the teardown is what ended it.
+    #[test]
+    fn finish_teardown_before_kill_fails() {
+        let log = "atld: started com.example.atlinstr (package com.example.atlinstr): uid 10123, host pid 77\n\
+                   atld: command ended: exit status: 0\n\
+                   atld: left at the end: 77\n\
+                   atld: killed process 77\n\
+                   atld: process 77 ended: signal: 9 (SIGKILL)\n";
+        let life = lifecycle(log, "com.example.atlinstr").expect("started");
+        assert!(!life.killed_by_finish, "{life:?}");
+        assert!(!finish_fails(&life).is_empty(), "{life:?}");
+    }
+
+    /// The pid ends the line: `killed process 770` is not pid 77's kill.
+    #[test]
+    fn lifecycle_matches_the_whole_pid() {
+        let log = "atld: started com.example.p (package com.example.p): uid 10001, host pid 77\n\
+                   atld: killed process 770\n\
+                   atld: command ended: exit status: 0\n\
+                   atld: left at the end: 77\n";
+        let life = lifecycle(log, "com.example.p").expect("started");
+        assert!(!life.killed_by_services, "{life:?}");
+        assert!(life.left_running, "{life:?}");
     }
 }

@@ -2255,14 +2255,12 @@ impl Host {
         Ok(pid)
     }
 
-    /// The services' kill request: only for a process they started.
+    /// The services' kill request: only for a process they started. `Processes::kill` marks it dying with the signal; the zygote reports the exit a moment later.
     fn kill(&self, pid: i32) -> Result<()> {
         self.processes
-            .controlled(pid, |a| a.process.kill())
+            .kill(pid, |a| a.process.kill())
             .with_context(|| format!("pid {pid} is not a live process the services started"))??;
         log(format_args!("killed process {pid}"));
-        // dying: the zygote reports it a moment later, and what is killed is not "left running" at the end of the run
-        self.processes.killed(pid);
         Ok(())
     }
 

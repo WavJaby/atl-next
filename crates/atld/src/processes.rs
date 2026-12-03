@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! The live app processes atld started for the services, one record each, by host pid: the pid the services know (binderd tags them with it), as ProcessList's `mPidsSelfLocked` keys its records by pid.
-//! A kill and a program-pid request are for these only. `killed`: the services' kill went out, the process is dying and not left running at the end of the run. `ended`: the zygote reported its exit, the record goes.
+//! A kill and a program-pid request are for these only. `kill`: the services' kill went out (marked under the same lock as the signal), the process is dying and not left running at the end of the run. `ended`: the zygote reported its exit, the record goes.
 //! `wait_gone`: an update of a package waits until every one of its processes ended. A kill only signals, so a killed process still counts as alive.
 
 use anyhow::{Result, bail};
@@ -60,11 +60,20 @@ impl<T> Processes<T> {
             .map(|l| f(&l.record))
     }
 
-    /// The services' kill went out: the process is dying.
-    pub fn killed(&self, pid: i32) {
-        if let Some(l) = self.lock().get_mut(&pid) {
+    /// The services' kill: `send` on the record of `pid` while the services may still kill it (started, not killed yet); None otherwise.
+    /// `Ok` marks it killed under the same lock. Do not split send and mark: in a gap, teardown's `each` logs the sent kill as `left at the end`. `controlled` holds the lock, so it cannot mark either (deadlock).
+    pub fn kill<E>(
+        &self,
+        pid: i32,
+        send: impl FnOnce(&T) -> Result<(), E>,
+    ) -> Option<Result<(), E>> {
+        let mut live = self.lock();
+        let l = live.get_mut(&pid).filter(|l| !l.killed)?;
+        let sent = send(&l.record);
+        if sent.is_ok() {
             l.killed = true;
         }
+        Some(sent)
     }
 
     /// The process whose record matches `is` ended: its host pid and record, removed.
@@ -131,17 +140,36 @@ mod tests {
         assert_eq!(
             processes.controlled(41, |z| *z),
             Some(2),
-            "a started process may be killed"
+            "a started process is controlled"
         );
         assert!(
-            processes.controlled(42, |_| ()).is_none(),
+            processes.kill(42, |_| Ok::<(), ()>(())).is_none(),
             "a pid the services did not start may not be killed"
         );
-        processes.killed(41);
+        assert_eq!(processes.kill(41, |_| Ok::<(), ()>(())), Some(Ok(())));
         assert!(
-            processes.controlled(41, |_| ()).is_none(),
+            processes.kill(41, |_| Ok::<(), ()>(())).is_none(),
             "a killed process may not be killed again"
         );
+        assert!(processes.controlled(41, |_| ()).is_none());
+        let mut seen = Vec::new();
+        processes.each(|pid, killed, _| seen.push((pid, killed)));
+        assert_eq!(seen, [(41, true)], "a sent kill is marked at once");
+    }
+
+    /// A kill that does not go out is no kill: the process stays live, and teardown reports it.
+    #[test]
+    fn a_failed_kill_is_no_kill() {
+        let processes = Processes::default();
+        start(&processes, 41, 2, "com.a");
+        assert_eq!(
+            processes.kill(41, |_| Err::<(), _>("EPERM")),
+            Some(Err("EPERM"))
+        );
+        let mut seen = Vec::new();
+        processes.each(|pid, killed, _| seen.push((pid, killed)));
+        assert_eq!(seen, [(41, false)]);
+        assert!(processes.controlled(41, |_| ()).is_some());
     }
 
     /// The zygote reports by its own pid: the record is found by it, the host pid comes back.
@@ -160,7 +188,10 @@ mod tests {
     fn wait_gone_returns_after_the_end_not_after_the_kill() {
         let processes = Arc::new(Processes::default());
         start(&processes, 41, 2, "com.a");
-        processes.killed(41);
+        processes
+            .kill(41, |_| Ok::<(), ()>(()))
+            .expect("controlled")
+            .expect("sent");
         let reaped = Arc::new(AtomicBool::new(false));
         let reaper = {
             let (processes, reaped) = (Arc::clone(&processes), Arc::clone(&reaped));
