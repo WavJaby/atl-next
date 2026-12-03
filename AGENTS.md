@@ -25,7 +25,7 @@ Applies to every agent and worker working in this repo. Tools enforce; this file
 - **Module boundaries by table.** `modules.toml` declares each module's crates, provided interfaces and allowed `uses`. Cross-module edges reach only the target's exports, unless a `direct_link` entry covers them with its reason (declared, so part of the interface, not a bypass). The gate fails on an undeclared edge or an unused declared one. Diagrams come from `xtask doc`. Hot paths (frames, input, audio) do not cross processes.
 - **Feature groups by table.** `features.toml` is the only list of feature groups (planned, not yet created). Never delete public API classes to save space.
 - **Arch-neutral.** `arches.toml` is the only list of arches. Per-arch code sits in per-arch modules behind traits. Pointer width is a parameter. Tier 1 hosts: x86_64, arm64, riscv64. Adding an arch edits only its table row and module.
-- **Sandbox.** Every app process runs under bubblewrap, Landlock and seccomp; the broker is the only launcher. Rights come from the manifest permissions plus the user's grants (PermissionController), never configured per app by hand. Desktop access only via portals.
+- **Sandbox.** Every app process runs under `atl-sandbox`, Landlock and seccomp; the broker is the only launcher. Rights come from the manifest permissions plus the user's grants (PermissionController), never configured per app by hand. Desktop access only via portals.
 - **Old native games are a requirement:** arm32/arm64/x86/x86_64 `.so`; x86_64 first, riscv64 later.
 
 ## Clean-room
