@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 # ATL-next
 
-Run Android apps as native Linux desktop programs: ART 16 and the AOSP framework run each app in its own process, hwui draws on the GPU into a GTK4 window, and foreign-arch native code runs through an in-process QEMU engine. Each app process is sandboxed with bubblewrap, Landlock and seccomp.
+Run Android apps as native Linux desktop programs: ART 16 and the AOSP framework run each app in its own process, hwui draws on the GPU into a GTK4 window, and foreign-arch native code runs through an in-process QEMU engine. Each app process is sandboxed in its own namespaces with Landlock and seccomp (`atl-sandbox`).
 
 ## Status
 
@@ -18,7 +18,7 @@ flowchart TB
   user["cargo xtask run-apk (today's launcher)"] --> atld
   subgraph session["Linux desktop session"]
     atld["atld<br/>session host, owns the broker"]
-    atld -->|"Broker::start<br/>bwrap + Landlock + seccomp"| binderd["atl-binderd<br/>binder driver over sockets"]
+    atld -->|"Broker::start<br/>atl-sandbox: namespaces + Landlock + seccomp"| binderd["atl-binderd<br/>binder driver over sockets"]
     atld -->|"broker spawn"| sm["AOSP servicemanager"]
     atld -->|"broker spawn (optional)"| hal["health HAL, KeyMint, keystore2"]
     atld -->|"broker spawn"| gralloc["atl-gralloc-allocator<br/>dmabuf via GBM or udmabuf"]
