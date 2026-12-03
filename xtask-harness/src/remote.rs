@@ -6,7 +6,7 @@
 //! A directory is replicated with its symlinks kept as links and never followed (the ART tree's `com.android.art -> .` would loop); files are hard links, copies across filesystems.
 //! Every name of one source file stays one file on the target (staged as hard links, synced with `rsync -H`): a library reached by two names (an `app-art/lib64` link and its `device/` file) would otherwise load twice with separate state -- ANGLE's EGL loader opens `libGLESv2_angle.so` beside itself while DT_NEEDED finds the other copy, so its EGL current context and its GL entries part.
 //! Dry run by default. `--apply` stages the bundle under `<out>/remote/bundle/<gate>` (with a manifest of sha256 + size, or the link target) and runs `rsync -aH --delete` to `~/atl-next-run/<name>/` on the host.
-//! `test` runs the prerequisite check on the target first: `ldd` over every ELF of the bundle, with the bundle's directories on `LD_LIBRARY_PATH`. Each `not found` soname is named with the file that needs it, a file the push did not deliver is named, a login whose user manager makes no scope is named (atld runs in one: [`user_scope_sh`]), and any of them is red. Then the runtime half ([`runtime_half`]): `gl` runs here, each of its atld runs runs on the target from the bundle ([`RemoteRun::spawn`]), and its judge reads the logs the target returns.
+//! `test` runs the prerequisite check on the target first: `ldd` over every ELF of the bundle, with the bundle's directories on `LD_LIBRARY_PATH`. Each `not found` soname is named with the file that needs it, a file the push did not deliver is named, a login whose user manager makes no scope is named (atld's cgroup delegation needs that manager: [`user_scope_sh`]), and any of them is red. Then the runtime half ([`runtime_half`]): `gl` runs here, each of its atld runs runs on the target from the bundle ([`RemoteRun::spawn`]), and its judge reads the logs the target returns.
 //! Host: an ssh alias from the operator's WSL `~/.ssh/config`. The alias is the only handle: no address, user or key goes into the repo or a flag. `local:<absolute dir>` is a directory standing in for the target (the local gate).
 //! Limit: `ldd` here also searches this host's own libraries, so on WSL a missing bundle copy still resolves. The `drop-libunwind` break is red only on a host without its own `libunwind.so.1`.
 //! `local:` runs the same script on this host, so it cannot show a bundle file naming a WSL path the target lacks: only a real target does.
@@ -1239,10 +1239,9 @@ mkdir -p {pw_dir}
         // background: `$!` is setsid's pid, which execs timeout as its session's and process group's leader (an async list's child is no group leader without job control, so setsid does not fork);
         // the group is ended after the run, so an app that stayed in it leaves no window behind. `--foreground`: the limit TERMs atld alone, which stops its daemons in order; without it timeout
         // TERMs the whole group and the daemons die before atld's stop, read as "system process ... died during the run" (measured: a group child of plain timeout dies, of --foreground lives)
-        // [`user_scope_sh`] between them: an ssh login sits in the system manager's session scope, where atld's cgroup delegation finds no user unit; the scope execs timeout, so the pid stays
-        let scope = user_scope_sh();
+        // no user scope wrap: atld moves itself into a delegated `atld-<pid>.scope` from wherever it starts (an ssh login's session scope included); it needs the user manager the prereq probes
         s.push_str(&format!(
-            " setsid {scope} timeout --foreground -k {KILL_GRACE} {} {} {} < /dev/null 7<&- > {} 2>&1 &\n",
+            " setsid timeout --foreground -k {KILL_GRACE} {} {} {} < /dev/null 7<&- > {} 2>&1 &\n",
             self.limit,
             word(&self.program),
             args.join(" "),
@@ -2478,7 +2477,7 @@ pub fn prereq_script(base: &str, files: &[String], dirs: &[String]) -> Result<St
     Ok(s)
 }
 
-/// The user manager's transient scope a run starts atld in ([`atl_host_load::USER_SCOPE_ARGS`], as the local gates run theirs), as shell words ending in `--`.
+/// A transient scope of the user manager ([`atl_host_load::USER_SCOPE_ARGS`]), as shell words ending in `--`: the prereq's proof that the login reaches the user manager atld's cgroup delegation needs.
 fn user_scope_sh() -> String {
     format!(
         "systemd-run {} --",
@@ -3506,7 +3505,7 @@ mod tests {
             "{\"apk\": \"@BASE@/out/gl/apk/x.apk\"}\n",
             "ATL_EOF\n",
             "[ -x \"$BASE/out/cargo/release/atld\" ] || { echo \"remote run gl/run: out/cargo/release/atld is not an executable\" >&2; exit 4; }\n",
-            "env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=\"$HOME\" XDG_RUNTIME_DIR=\"/run/user/$(id -u)\" LD_LIBRARY_PATH=\"$BASE/lib\" FONTCONFIG_FILE=\"$BASE/out/gl/run/scratch/fonts.conf\" setsid systemd-run --user --scope --quiet --collect -- timeout --foreground -k 10 120 \"$BASE/out/cargo/release/atld\" \"--root\" \"$BASE/out/gl/run/root\" < /dev/null 7<&- > \"$BASE/out/gl/run/scratch/atld.log\" 2>&1 &\n",
+            "env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=\"$HOME\" XDG_RUNTIME_DIR=\"/run/user/$(id -u)\" LD_LIBRARY_PATH=\"$BASE/lib\" FONTCONFIG_FILE=\"$BASE/out/gl/run/scratch/fonts.conf\" setsid timeout --foreground -k 10 120 \"$BASE/out/cargo/release/atld\" \"--root\" \"$BASE/out/gl/run/root\" < /dev/null 7<&- > \"$BASE/out/gl/run/scratch/atld.log\" 2>&1 &\n",
             "pid=$!\n",
             "( cat <&7 > /dev/null 2>&1; kill -TERM \"$pid\" 2>/dev/null ) > /dev/null 2>&1 &\n",
             "WD=$!\n",
@@ -3708,7 +3707,7 @@ mod tests {
             ),
             "{s}"
         );
-        assert!(s.contains(" XDG_RUNTIME_DIR=\"/run/user/$(id -u)\" LD_LIBRARY_PATH=\"$BASE/lib\" WAYLAND_DISPLAY=\"$WL\" RUST_LOG=\"info\" setsid systemd-run --user --scope --quiet --collect -- timeout --foreground -k 10 300 "), "{s}");
+        assert!(s.contains(" XDG_RUNTIME_DIR=\"/run/user/$(id -u)\" LD_LIBRARY_PATH=\"$BASE/lib\" WAYLAND_DISPLAY=\"$WL\" RUST_LOG=\"info\" setsid timeout --foreground -k 10 300 "), "{s}");
     }
 
     /// A nested run: labwc starts on the X11 session found read-only, the run waits for its socket, atld gets it, labwc ends after atld's group and its log rides in the tar. Break: a Session-mode script has no labwc and no X11 lookup.
@@ -3742,9 +3741,7 @@ mod tests {
             "WLR_BACKENDS=x11 \"$LABWC\" -C \"$BASE/out/app/scratch/labwc\" < /dev/null > \"$BASE/out/app/scratch/labwc.log\" 2>&1 &\nLW=$!\n",
         );
         let wait = at("while wl_scan; [ \"$WL_N\" -eq 0 ]");
-        let atld = at(
-            " WAYLAND_DISPLAY=\"$WL\" setsid systemd-run --user --scope --quiet --collect -- timeout --foreground -k 10 60 ",
-        );
+        let atld = at(" WAYLAND_DISPLAY=\"$WL\" setsid timeout --foreground -k 10 60 ");
         let group = at("kill -KILL -- \"-$pid\"");
         let end = at("kill -TERM \"$LW\"");
         assert!(
@@ -3765,7 +3762,7 @@ mod tests {
         // a plain session run (run-apk, no agent) maps its window: the D1 switch comes before atld, like the proxied agent's
         let switch = s.find("\nws_go \"$WS_RUN\"\n").expect(&s);
         let atld = s
-            .find(" WAYLAND_DISPLAY=\"$WL\" setsid systemd-run --user --scope --quiet --collect -- timeout --foreground -k 10 60 ")
+            .find(" WAYLAND_DISPLAY=\"$WL\" setsid timeout --foreground -k 10 60 ")
             .expect(&s);
         assert!(
             s.find("trap ws_back EXIT\n").expect(&s) < switch && switch < atld,
@@ -4004,9 +4001,7 @@ esac
             " timeout -k 10 300 \"$BASE/out/cargo/debug/xtask-harness\" \"window-live\" --upstream \"$WL_DIR/$WL\" --listen \"$GATE_SOCK\" -- \"--stage\" \"widgets\" < /dev/null > \"$BASE/out/window/scratch/agent.log\" 2>&1 &\nAG=$!\n",
         );
         let wait = at("while [ ! -S \"$GATE_SOCK\" ]");
-        let atld = at(
-            " WAYLAND_DISPLAY=\"$GATE_SOCK\" setsid systemd-run --user --scope --quiet --collect -- timeout --foreground -k 10 240 ",
-        );
+        let atld = at(" WAYLAND_DISPLAY=\"$GATE_SOCK\" setsid timeout --foreground -k 10 240 ");
         let pid = at("printf '%s\\n' \"$pid\" > \"$BASE/out/window/scratch/atld.pid\"\n");
         let agent_rc =
             at("wait \"$AG\"\nprintf '%s\\n' \"$?\" > \"$BASE/out/window/scratch/agent.rc\"\n");
@@ -4117,12 +4112,9 @@ esac
                 )
                 && at("\"$LABWC\" -C") < at("\n  WL=\"$NEST_DIR/$WL\"\n")
                 && at("\n  WL=\"$NEST_DIR/$WL\"\n")
-                    < at(
-                        " WAYLAND_DISPLAY=\"$WL\" setsid systemd-run --user --scope --quiet --collect -- timeout "
-                    )
-                && at(
-                    " WAYLAND_DISPLAY=\"$WL\" setsid systemd-run --user --scope --quiet --collect -- timeout "
-                ) < at("kill -TERM \"$LW\" 2>/dev/null || true"),
+                    < at(" WAYLAND_DISPLAY=\"$WL\" setsid timeout ")
+                && at(" WAYLAND_DISPLAY=\"$WL\" setsid timeout ")
+                    < at("kill -TERM \"$LW\" 2>/dev/null || true"),
             "{s}"
         );
         assert!(s.contains(" 'app/scratch/labwc.log'"), "{s}");
@@ -4133,10 +4125,7 @@ esac
                     "\"$BASE/out/cargo/release/atl-labwc-setup\" \"$WL\" >> \"$BASE/out/app/scratch/labwc-setup.log\" 2>&1 < /dev/null &\n  HS=$!\n"
                 )
                 && at("HS=$!\n") < at("grep -qx ")
-                && at("grep -qx ")
-                    < at(
-                        " WAYLAND_DISPLAY=\"$WL\" setsid systemd-run --user --scope --quiet --collect -- timeout "
-                    )
+                && at("grep -qx ") < at(" WAYLAND_DISPLAY=\"$WL\" setsid timeout ")
                 && at("kill -TERM \"$HS\" 2>/dev/null || true")
                     < at("kill -TERM \"$LW\" 2>/dev/null || true"),
             "{s}"
@@ -4186,8 +4175,7 @@ esac
                 < at("\"$BASE/out/cargo/release/atl-labwc-setup\" --dmabuf \"$WL\" >> ")
                 && at(" --dmabuf ") < at("| tee \"$BASE/out/app/scratch/host.limit\" >&2\n")
                 && at("tee \"$BASE") < at(" 'app/scratch/host.limit'\n  exit 5\n")
-                && at("host.limit'\n  exit 5\n")
-                    < at(" setsid systemd-run --user --scope --quiet --collect -- timeout "),
+                && at("host.limit'\n  exit 5\n") < at(" setsid timeout "),
             "{s}"
         );
         let trusted = Plan {
@@ -4274,10 +4262,7 @@ esac
         assert!(!s.contains("0.0.0.0"), "{s}");
         assert!(
             at("\n  WL=\"$NEST_DIR/$WL\"\n") < at("\"$VNC\" 127.0.0.1 5900")
-                && at("\"$VNC\" 127.0.0.1 5900")
-                    < at(
-                        " WAYLAND_DISPLAY=\"$WL\" setsid systemd-run --user --scope --quiet --collect -- timeout "
-                    ),
+                && at("\"$VNC\" 127.0.0.1 5900") < at(" WAYLAND_DISPLAY=\"$WL\" setsid timeout "),
             "{s}"
         );
         // ended with the run: before the labwc it shows goes, and by the EXIT trap on every other exit

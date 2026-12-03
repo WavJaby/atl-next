@@ -25,7 +25,7 @@ const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 /// A relaunch names its unit `atl-gate-<pid>`; systemd adds `.scope`.
 const UNIT_PREFIX: &str = "atl-gate-";
 /// `systemd-run`'s arguments for a transient scope of the user manager, before `--unit`, `-p` and `--`: the command execs in it with the caller's pid, env, cwd and stdio; `--collect` drops the unit even when it failed.
-/// Every scope the gates and remote runs make starts with these.
+/// Every scope the gates and the remote prereq probe make starts with these.
 pub const USER_SCOPE_ARGS: [&str; 4] = ["--user", "--scope", "--quiet", "--collect"];
 
 /// [`leftovers`]'s poll.
