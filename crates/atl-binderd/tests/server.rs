@@ -436,3 +436,40 @@ fn overflow_drops_process() {
     assert_eq!(s.faults()[&Fault::Overflow], 1);
     assert!(s.faults()[&Fault::UnsupportedIoctl(0)] > MAX_QUEUED as u64);
 }
+
+/// A process that exits with replies unread (killed mid-call) -> the kernel gives binderd ECONNRESET, not EOF: a dead peer, not a malformed one.
+#[test]
+fn exit_with_unread_reply_is_no_fault() {
+    use rustix::event::{PollFd, PollFlags, poll};
+    let h = Harness::start();
+    let c = h.process(10001, false);
+    hello(&c);
+    let t = thread(&c);
+    proto::send(t.as_fd(), &Request::Poll.encode(), &[]).unwrap();
+    proto::send(
+        c.as_fd(),
+        &Request::Hello { version: VERSION }.encode(),
+        &[],
+    )
+    .unwrap();
+    let mut fds = [PollFd::new(&c, PollFlags::IN)];
+    let timeout = rustix::time::Timespec {
+        tv_sec: 5,
+        tv_nsec: 0,
+    };
+    assert_eq!(
+        poll(&mut fds, Some(&timeout)).unwrap(),
+        1,
+        "reply to the second Hello never came"
+    );
+    drop(t);
+    drop(c);
+    // admin round trip: the resets are queued before it, so binderd's poll that serves it sees them too
+    drop(h.process(10002, false));
+    let s = h.stop();
+    assert!(
+        !s.faults().contains_key(&Fault::Malformed),
+        "{:?}",
+        s.faults()
+    );
+}

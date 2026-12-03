@@ -28,7 +28,7 @@ pub const MAX_QUEUED: usize = 3;
 /// Protocol-level refusals, counted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Fault {
-    /// A message that does not decode, or a socket error on receive.
+    /// A message or fragment that does not decode, or an unexpected socket error on receive (a dead peer's EOF / ECONNRESET is none).
     Malformed,
     /// Hello with another protocol version.
     BadVersion,
@@ -234,7 +234,8 @@ impl Server {
         Ok(())
     }
 
-    /// Reads fragments until one message is whole (then handles it) or none is queued. EOF or a socket / framing error drops the connection.
+    /// Reads fragments until one message is whole (then handles it) or none is queued. A dead peer drops the connection silently, a socket / framing error with a fault.
+    /// Dead peer = EOF, or ECONNRESET (a SEQPACKET peer closed with our replies unread, e.g. killed mid-call), also mid-message: the kernel binder driver releases a dying process without complaint.
     fn receive(&mut self, id: ConnId) {
         loop {
             let Some(c) = self.conns.get_mut(&id) else {
@@ -242,9 +243,8 @@ impl Server {
             };
             let got = match proto::recv_fragment(c.fd.as_fd(), true) {
                 Err(SysErrno::AGAIN) => return,
+                Ok(None) | Err(SysErrno::CONNRESET) => return self.drop_conn(id),
                 Err(_) => Err(()),
-                Ok(None) if c.rx.is_empty() => return self.drop_conn(id),
-                Ok(None) => Err(()),
                 Ok(Some((frag, fds))) => c.rx.push(&frag, fds).map_err(|_| ()),
             };
             match got {
