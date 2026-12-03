@@ -50,7 +50,7 @@ pub struct Args {
 pub struct HostArgs {
     /// The staged run dir ([`stage`]'s layout).
     #[arg(long)]
-    dir: PathBuf,
+    run_dir: PathBuf,
 }
 
 /// The staged run dir's layout, shared by the gate and [`host`]: programs, adbd's libraries, the device view, the property area, logs, and the state file [`host`] appends one line per event to.
@@ -277,7 +277,7 @@ impl HostUnit {
             .arg("--")
             .arg(dir.join(BIN).join(HARNESS))
             .arg("adb-host")
-            .arg("--dir")
+            .arg("--run-dir")
             .arg(dir)
             .stdin(Stdio::null())
             .status()
@@ -360,8 +360,8 @@ fn append(file: &Path, line: &str) -> Result<()> {
 
 /// `adb-host`: binderd and adbd from staged run dir `dir`, outside every namespace (started by [`HostUnit`]); its state lines go to [`STATE`]. Ends when adbd does (the gate stops the unit).
 pub fn host(args: &HostArgs) -> Result<ExitCode> {
-    let state = args.dir.join(STATE);
-    if let Err(e) = serve(&args.dir, &state) {
+    let state = args.run_dir.join(STATE);
+    if let Err(e) = serve(&args.run_dir, &state) {
         append(&state, &format!("{ERROR} {e:#}"))?;
         return Err(e);
     }
@@ -506,7 +506,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         &build_prop,
         format!("{base}\n{LISTEN_PROP}=tcp:localhost:{port}\n"),
     )?;
-    let service = crate::host_art::build_property_service(root, &out.join("cargo"))?;
+    let service = crate::gate_build::property_service(root, &out)?;
     let status = Command::new(&service)
         .arg("--build-prop")
         .arg(&build_prop)
