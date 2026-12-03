@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! The gates' one starvation rule: a miss is `undecided` (exit 4, neither pass nor fail) only when the host provably took the margin its bound assumed.
 //! Every other miss is judged: the default is red. Two supplies, one outcome:
-//! - CPU ([`Budget`]): a declared wait that ran out its bound (`Miss::Late`). Starved when `bound - stalled(span) < need`: what the host left was less than a quiet run needs. `stalled` is the gate's own
-//!   cgroup stall, counted only where foreign CPU covers its own (atl-host-load `Samples::stalled`), so a sleeping deadlock (no stall) or a runaway inside the gate (own CPU) stays red.
+//! - CPU ([`Budget`]): a measured span that ran out its bound (a declared wait's `Miss::Late`, a fired timer, a composer frame loop, a spawn->window span). Starved when `elapsed(span) - stalled(span) < need`: what the host left of the span was less than a quiet run needs; a wait or timer has `elapsed` = its bound.
+//!   `stalled` is the gate's own cgroup stall, counted only where foreign CPU covers its own (atl-host-load `Samples::stalled`), so a sleeping deadlock (no stall) or a runaway inside the gate (own CPU) stays red.
 //!   `need` unset (not measured on a quiet host) = judged; no samples (no scope, a remote run's miss) = unknown = judged.
 //! - GPU ([`Render`]): a sub-check whose bound assumes the window renders within an interval (slow-display held / replaced, ui-block commits). Starved when the median of the paint lines' longest
 //!   renders after the marker exceeds the interval and a render covering the sub-check's span does too, both from the window's own `render_us` (GSK render + swap, measured by the window itself,
@@ -89,7 +89,7 @@ pub struct Render {
     pub span: Option<(u64, u64)>,
 }
 
-/// A declared wait's CPU budget: the wait `wait` had `bound`, a quiet host needs `need` (None: not measured yet, so judged), and it ran over `span` (CLOCK_MONOTONIC ns).
+/// A CPU budget over a measured `span` (CLOCK_MONOTONIC ns): the wait `wait` had `bound` (text only; the rule reads the span's length), a quiet host needs `need` (None: not measured yet, so judged).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Budget {
     pub(crate) wait: String,
@@ -153,7 +153,12 @@ fn gpu_starved(app: &str, host: Option<u64>, t: &Timed, render: &Render) -> Opti
     ))
 }
 
-/// The CPU rule for an event that never came: starved when `bound - stalled(span) < need`. The ruling's text names wait, bound, need and stall; unknown when nothing was measured.
+/// A measured span's length: the wait's `took` (0 for a reversed span).
+pub(crate) fn elapsed(span: Span) -> Duration {
+    Duration::from_nanos(u64::try_from(span.to_ns.saturating_sub(span.from_ns)).unwrap_or(0))
+}
+
+/// The CPU rule over a measured span: starved when `took - stalled(span) < need`, `took` = [`elapsed`]. The text names wait, took, bound, need and stall; unknown when nothing was measured.
 pub(crate) fn cpu(b: &Budget, samples: Option<&Samples>) -> Ruling {
     let Some(samples) = samples else {
         return Ruling::unknown(format!("{}: no gate scope samples", b.wait));
@@ -162,17 +167,19 @@ pub(crate) fn cpu(b: &Budget, samples: Option<&Samples>) -> Ruling {
         return Ruling::unknown(format!("{}: the samples do not cover the wait", b.wait));
     };
     let stalled = Duration::from_micros(stalled_us);
+    let took = elapsed(b.span);
     let need = b
         .need
         .map_or_else(|| "unset".to_owned(), |n| format!("{} ms", n.as_millis()));
     let text = format!(
-        "{} bound {} ms need {need} stalled {} ms",
+        "{} took {} ms bound {} ms need {need} stalled {} ms",
         b.wait,
+        took.as_millis(),
         b.bound.as_millis(),
         stalled.as_millis()
     );
     match b.need {
-        Some(need) if b.bound.saturating_sub(stalled) < need => Ruling::starved(Supply::Cpu, text),
+        Some(need) if took.saturating_sub(stalled) < need => Ruling::starved(Supply::Cpu, text),
         _ => Ruling::judged(text),
     }
 }
@@ -581,7 +588,7 @@ mod tests {
             starved,
             Ruling::starved(
                 Supply::Cpu,
-                "event bound 1000 ms need 100 ms stalled 960 ms"
+                "event took 1000 ms bound 1000 ms need 100 ms stalled 960 ms"
             )
         );
         let judged = |b: Budget, s: Option<&Samples>| cpu(&b, s).judgement;
@@ -605,6 +612,47 @@ mod tests {
         assert_eq!(judged(budget(Some(100)), Some(&short)), Judgement::Unknown);
     }
 
+    /// Two samples at the span's ends: the gate's stall rises by `stall_ms` over it, its own CPU not at all, the host busy the whole span (foreign >= own: the stall counts).
+    fn over(span: Span, stall_ms: u64) -> Samples {
+        let sample = |ns: i64, stall_us: u64, busy_us: u64| Sample {
+            at_ns: ns,
+            wall_ns: 1000 * S + ns,
+            gate: Some(GateReading {
+                stall_us,
+                usage_us: 0,
+            }),
+            busy_us: Some(busy_us),
+            ..Default::default()
+        };
+        let busy_us = u64::try_from(span.to_ns - span.from_ns).expect("a span runs forward") / 1000;
+        Samples(vec![
+            sample(span.from_ns, 0, 0),
+            sample(span.to_ns, stall_ms * 1000, busy_us),
+        ])
+    }
+
+    /// S4 run 5's measured span: 533 ms, need 483 (a quiet run's took), bound 488. A 15 ms stall leaves 518 ms of the span unexplained, over the need: judged. A 60 ms stall leaves 473 < 483: starved.
+    #[test]
+    fn a_measured_span_is_excused_only_by_a_stall_that_explains_it() {
+        let span = Span {
+            from_ns: S / 2,
+            to_ns: S / 2 + 533_000_000,
+        };
+        let budget = Budget {
+            wait: "composer-frame-loop".to_owned(),
+            bound: Duration::from_millis(488),
+            need: Some(Duration::from_millis(483)),
+            span,
+        };
+        assert_eq!(
+            cpu(&budget, Some(&over(span, 15))).judgement,
+            Judgement::Judged
+        );
+        let starved = cpu(&budget, Some(&over(span, 60)));
+        assert_eq!(starved.judgement, Judgement::Starved(Supply::Cpu));
+        assert!(starved.text.contains("took 533 ms"), "{}", starved.text);
+    }
+
     fn late(budget: Option<Budget>) -> Miss {
         Miss::Late {
             name: "event".to_owned(),
@@ -623,7 +671,7 @@ mod tests {
             red(&run, &[&starved], ""),
             Some(Ruling::starved(
                 Supply::Cpu,
-                "event bound 1000 ms need 100 ms stalled 960 ms"
+                "event took 1000 ms bound 1000 ms need 100 ms stalled 960 ms"
             ))
         );
         let wrong = Miss::Wrong("picture differs".to_owned());
@@ -648,7 +696,7 @@ mod tests {
             red(&Run::cpu("capture", Some(&starved)), &[&wrong], fired),
             Some(Ruling::starved(
                 Supply::Cpu,
-                "removeTask kill 1s bound 1000 ms need 25 ms stalled 980 ms"
+                "removeTask kill 1s took 1000 ms bound 1000 ms need 25 ms stalled 980 ms"
             ))
         );
         let quiet = load(10, 5, 500);
@@ -724,7 +772,7 @@ mod tests {
             red(&own, &[&wrong], services),
             Some(Ruling::starved(
                 Supply::Cpu,
-                "removeTask kill 1s bound 1000 ms need 25 ms stalled 980 ms"
+                "removeTask kill 1s took 1000 ms bound 1000 ms need 25 ms stalled 980 ms"
             ))
         );
     }

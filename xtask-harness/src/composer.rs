@@ -77,9 +77,8 @@ const MAX_LOCK_MS: u64 = 500;
 const FRAME_INTERVAL_TOLERANCE: f64 = 0.01;
 /// The wall-clock mean may differ by this fraction: sleeping to a deadline on a loaded machine is not exact, and thirty frames average the jitter, not remove it (2026-11-04: set from reading, not measured; tighten once a run shows the band).
 const WALL_INTERVAL_TOLERANCE: f64 = 0.25;
-/// The record names of the frame loop by each cadence ([`FrameLoop`]).
-const FRAME_WAIT: &str = "composer-frame-cadence";
-const WALL_WAIT: &str = "composer-wall-cadence";
+/// The frame loop's record name (need ledger key): one declared wait per loop, judged by both cadence checks ([`FrameLoop`]).
+const LOOP_WAIT: &str = "composer-frame-loop";
 
 /// One checked fact.
 struct Check {
@@ -99,23 +98,25 @@ fn check(name: &'static str, ok: bool, detail: impl Into<String>) -> Check {
     }
 }
 
-/// A cadence's frame loop as a declared wait: its record name, the loop's length by that cadence (mean x intervals), the length the tolerance allows, the client's wall span (CLOCK_MONOTONIC ns: System.nanoTime),
-/// and whether the miss is on the slow side, the only one starvation can fake (a starved client misses vsyncs; nothing makes it faster).
+/// The frame loop as one declared wait ([`LOOP_WAIT`]): the length the frame tolerance allows (interval x (1 + tolerance) x intervals), the client's wall span (CLOCK_MONOTONIC ns: System.nanoTime; its length is the wait's took).
+/// `slow`: this cadence missed on the slow side, the only one starvation can fake (a starved client misses vsyncs; nothing makes it faster).
 struct FrameLoop {
-    wait: &'static str,
-    took: Duration,
     bound: Duration,
     span: Span,
     slow: bool,
 }
 
-/// The checks under the starvation rule: each frame loop is recorded (need ledger input); a slow cadence miss is judged over the loop's wall span with the ledger's `need` (Fakes::Fail).
+/// The checks under the starvation rule: the frame loop is recorded once (need ledger input), however many cadence checks carry it; a slow cadence miss is judged over the loop's wall span with the ledger's `need` (Fakes::Fail).
 /// Returns the checks still red and the ruling of a miss the host's starvation leaves undecided (its check removed). A fast miss, a quiet host, an unset need or no samples: red.
 fn judge(
     checks: Vec<Check>,
     need: impl Fn(&str) -> Option<Duration>,
     samples: Option<&Samples>,
 ) -> (Vec<Check>, Option<Ruling>) {
+    let need = need(LOOP_WAIT);
+    if let Some(f) = checks.iter().find_map(|c| c.frames.as_ref()) {
+        crate::wait::record(LOOP_WAIT, starvation::elapsed(f.span), f.bound, need);
+    }
     let mut starved = None;
     let mut kept = Vec::new();
     for c in checks {
@@ -123,8 +124,6 @@ fn judge(
             kept.push(c);
             continue;
         };
-        let need = need(f.wait);
-        crate::wait::record(f.wait, f.took, f.bound, need);
         if c.ok || !f.slow {
             kept.push(c);
             continue;
@@ -133,7 +132,7 @@ fn judge(
             sub: (c.name, Err(c.detail.clone())),
             gpu: None,
             cpu: Some(Budget {
-                wait: f.wait.to_owned(),
+                wait: LOOP_WAIT.to_owned(),
                 bound: f.bound,
                 need,
                 span: f.span,
@@ -389,18 +388,20 @@ fn evaluate(app: &str, services: &str, display: &DisplayModel, app_uid: u32) -> 
             from_ns: i64::try_from(from).unwrap_or(i64::MAX),
             to_ns: i64::try_from(to).unwrap_or(i64::MAX),
         });
-    for (label, key, tolerance, wait) in [
+    // the frame loop's bound: the frame tolerance over its intervals; both cadence checks are judged over that one loop
+    let loop_bound = intervals.map(|n| {
+        Duration::from_secs_f64(interval_us * (1.0 + FRAME_INTERVAL_TOLERANCE) * n as f64 / 1e6)
+    });
+    for (label, key, tolerance) in [
         (
             "frame cadence",
             "mean_frame_interval_us",
             FRAME_INTERVAL_TOLERANCE,
-            FRAME_WAIT,
         ),
         (
             "wall cadence",
             "mean_wall_interval_us",
             WALL_INTERVAL_TOLERANCE,
-            WALL_WAIT,
         ),
     ] {
         let got = client_value(app, key);
@@ -414,12 +415,10 @@ fn evaluate(app: &str, services: &str, display: &DisplayModel, app_uid: u32) -> 
             ),
         );
         c.frames = got
-            .zip(intervals)
+            .zip(loop_bound)
             .zip(span)
-            .map(|((g, n), span)| FrameLoop {
-                wait,
-                took: Duration::from_micros(g * n),
-                bound: Duration::from_secs_f64(interval_us * (1.0 + tolerance) * n as f64 / 1e6),
+            .map(|((g, bound), span)| FrameLoop {
+                bound,
                 span,
                 slow: g as f64 > interval_us,
             });
@@ -960,7 +959,7 @@ mod tests {
     }
 
     /// sp5-2's loaded-host red: frame cadence 18390 us vs 16667 +-1 % over the loop's 29 intervals (wall span 1.0..1.4843 s). Host stalled the gate 490 of each 500 ms -> ~475 ms of the
-    /// 488 ms bound, 488 - 475 < need 100: undecided. Faster than the interval: red whatever the load. Quiet host, need unset or no samples: the slow cadence stays red.
+    /// 484 ms span, 484 - 475 < need 100: undecided. Faster than the interval: red whatever the load. Quiet host, need unset or no samples: the slow cadence stays red.
     #[test]
     fn a_slow_cadence_on_a_starved_host_is_undecided() {
         let starved = load(490, 5, 500);
