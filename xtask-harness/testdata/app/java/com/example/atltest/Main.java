@@ -1675,7 +1675,37 @@ public class Main extends Activity {
         } catch (Throwable t) {
             errors = t.getClass().getSimpleName();
         }
-        return "checksums=" + checksums() + " " + audio() + " " + installer() + " errors=" + errors + " " + memory() + " " + insets() + " " + ownActivityState();
+        return "checksums=" + checksums() + " " + audio() + " " + installer() + " errors=" + errors + " " + memory() + " " + insets() + " " + ownActivityState() + " " + pmQueries();
+    }
+
+    /** IPackageManager.queryProperty through its public wrappers (each property as count:value:class) and isDeviceUpgrading. */
+    private String pmQueries() {
+        android.content.pm.PackageManager pm = getPackageManager();
+        StringBuilder s = new StringBuilder();
+        try {
+            java.util.List<android.content.pm.PackageManager.Property> app = pm.queryApplicationProperty("atl.test.prop");
+            s.append("props=").append(app.size());
+            for (android.content.pm.PackageManager.Property p : app) {
+                s.append(':').append(p.getString()).append(':').append(p.getClassName());
+            }
+        } catch (Throwable t) {
+            s.append("props=").append(t.getClass().getSimpleName());
+        }
+        try {
+            java.util.List<android.content.pm.PackageManager.Property> act = pm.queryActivityProperty("atl.test.prop");
+            s.append(" actprops=").append(act.size());
+            for (android.content.pm.PackageManager.Property p : act) {
+                s.append(':').append(p.getInteger()).append(':').append(p.getClassName());
+            }
+        } catch (Throwable t) {
+            s.append(" actprops=").append(t.getClass().getSimpleName());
+        }
+        try {
+            s.append(" upgrading=").append(pm.isDeviceUpgrading());
+        } catch (Throwable t) {
+            s.append(" upgrading=").append(t.getClass().getSimpleName());
+        }
+        return s.toString();
     }
 
     private String ownActivityState() {

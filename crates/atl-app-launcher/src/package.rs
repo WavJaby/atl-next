@@ -312,6 +312,7 @@ impl Parsed {
         )?;
         let protected_broadcasts =
             vm.call_object(self.pkg, get, &[], "AndroidPackage.getProtectedBroadcasts")?;
+        let properties = self.properties(vm)?;
         let bytes = marshal(vm, |parcel| {
             for list in &lists {
                 vm.call_void_with(
@@ -350,9 +351,70 @@ impl Parsed {
                     l: protected_broadcasts,
                 }],
                 "Parcel.writeStringList",
-            )
+            )?;
+            for list in properties {
+                vm.call_void_with(
+                    parcel,
+                    write_typed,
+                    &[JValue { l: list }],
+                    "Parcel.writeTypedList",
+                )?;
+            }
+            Ok(())
         })?;
         write_frame(out, Kind::PackageFields, &bytes).context("frame")
+    }
+
+    /// The manifest `<property>`s as PackageProperty.addAllProperties (PackageProperty.java:116-122) indexes them: the application's (AndroidPackage.getProperties), then those of every activity,
+    /// provider, receiver and service (ParsedComponent.getProperties), each as an ArrayList of PackageManager.Property in map order.
+    fn properties(&self, vm: &Vm) -> Result<[JObject; 5]> {
+        let android_package = vm.find_class(c"com/android/server/pm/pkg/AndroidPackage")?;
+        let component = vm.find_class(c"com/android/internal/pm/pkg/component/ParsedComponent")?;
+        let map = vm.find_class(c"java/util/Map")?;
+        let values = vm.method(map, c"values", c"()Ljava/util/Collection;", false)?;
+        let list_class = vm.find_class(c"java/util/List")?;
+        let size = vm.method(list_class, c"size", c"()I", false)?;
+        let get_at = vm.method(list_class, c"get", c"(I)Ljava/lang/Object;", false)?;
+        let array_list = vm.find_class(c"java/util/ArrayList")?;
+        let init = vm.method(array_list, c"<init>", c"()V", false)?;
+        let add_all = vm.method(array_list, c"addAll", c"(Ljava/util/Collection;)Z", false)?;
+        let get_app = vm.method(
+            android_package,
+            c"getProperties",
+            c"()Ljava/util/Map;",
+            false,
+        )?;
+        let get_component = vm.method(component, c"getProperties", c"()Ljava/util/Map;", false)?;
+        let add = |list: JObject, owner: JObject, get: _| -> Result<()> {
+            vm.frame(|| {
+                let m = vm.call_object(owner, get, &[], "getProperties")?;
+                let v = vm.call_object(m, values, &[], "Map.values")?;
+                vm.call_bool_with(list, add_all, &[JValue { l: v }], "ArrayList.addAll")?;
+                Ok(())
+            })
+        };
+        let new_list = || vm.new_object(array_list, init, &[], "new ArrayList()");
+        let app = new_list()?;
+        add(app, self.pkg, get_app)?;
+        let mut out = [app; 5];
+        for (slot, getter) in out[1..].iter_mut().zip([
+            c"getActivities",
+            c"getProviders",
+            c"getReceivers",
+            c"getServices",
+        ]) {
+            let list = new_list()?;
+            let get = vm.method(android_package, getter, c"()Ljava/util/List;", false)?;
+            let components = vm.call_object(self.pkg, get, &[], "AndroidPackage component list")?;
+            for i in 0..vm.call_int(components, size, &[], "List.size")? {
+                vm.frame(|| {
+                    let c = vm.call_object(components, get_at, &[JValue { i }], "List.get")?;
+                    add(list, c, get_component)
+                })?;
+            }
+            *slot = list;
+        }
+        Ok(out)
     }
 
     /// One frame per component of `getter`'s list that has intent filters: `writeString(name)`, `writeTypedList(intents)`, as ParsedComponentImpl.writeToParcel writes those two fields.

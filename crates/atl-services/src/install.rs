@@ -1038,6 +1038,7 @@ impl Parsed {
             } else {
                 Vec::new()
             },
+            properties: installed.properties,
             uid,
             instruction_set: isa,
         }
@@ -1200,6 +1201,12 @@ mod tests {
         )
         .expect("query intents");
         fields.write(&none).expect("protected");
+        for _ in 0..5 {
+            atl_parcelables::parts::w_typed_list::<
+                atl_parcelables::android::content::pm::PackageManager_Property,
+            >(&mut fields.borrowed(), &Some(vec![]))
+            .expect("properties");
+        }
         let mut out = Vec::new();
         write_frame(&mut out, Kind::Package, &p.marshal().expect("marshal")).expect("frame");
         write_frame(

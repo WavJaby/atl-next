@@ -489,7 +489,10 @@ fn main() -> Result<()> {
         features,
         gl_es,
     )
-    .with_events(Arc::new(activity.clone()));
+    .with_events(Arc::new(activity.clone()))
+    .with_upgrade(upgraded_from.is_some());
+    // the publish's package broadcasts reach the package monitors too (registerPackageMonitorCallback)
+    let package_monitors = manager.monitors();
     let webview_package =
         match atl_services::webview_update::current_package(&table.snapshot(), &manager) {
             Ok(p) => p,
@@ -817,7 +820,7 @@ fn main() -> Result<()> {
     // the persistent apps start first (ActivityManagerService.systemReady), then the start-time broadcasts
     activity.start_persistent_apps();
     // the start-time broadcasts: the install's package broadcasts, then the boot ones (UserController's order); processes are ready here, so no before-boot flag
-    activity.package_broadcasts(&installed.reports, &installed.audience);
+    activity.package_broadcasts(&installed.reports, &installed.audience, &package_monitors);
     activity.boot_completed();
     if let Some(package) = &a.launch {
         activity

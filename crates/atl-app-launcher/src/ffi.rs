@@ -1058,6 +1058,20 @@ impl Vm {
         Ok(value != 0)
     }
 
+    /// `obj.method(args)`: an instance method returning a boolean.
+    pub(crate) fn call_bool_with(
+        &self,
+        obj: JObject,
+        method: JMethod,
+        args: &[jni::jvalue],
+        what: &str,
+    ) -> Result<bool> {
+        // SAFETY: as `call_object`
+        let value = unsafe { jni_call!(self.env, CallBooleanMethodA, obj, method, args.as_ptr()) };
+        self.check(what)?;
+        Ok(value != 0)
+    }
+
     /// `obj.method()`: an instance method with no arguments, returning void.
     pub(crate) fn call_void(&self, obj: JObject, method: JMethod, what: &str) -> Result<()> {
         let none = core::ptr::null::<jni::jvalue>();

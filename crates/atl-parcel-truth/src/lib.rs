@@ -34,8 +34,8 @@ use atl_parcelables::android::app::servertransaction::ClientTransaction;
 use atl_parcelables::android::app::{Notification, NotificationChannel};
 use atl_parcelables::android::content::pm::{
     ActivityInfo, ApplicationInfo, ConfigurationInfo, InstallSourceInfo, InstrumentationInfo,
-    PackageInfo, ParceledListSlice, PermissionInfo, ProviderInfo, ProviderInfoList, ServiceInfo,
-    UserInfo,
+    PackageInfo, PackageManager_Property, ParceledListSlice, PermissionInfo, ProviderInfo,
+    ProviderInfoList, ServiceInfo, UserInfo,
 };
 use atl_parcelables::android::content::res::{CompatibilityInfo, Configuration};
 use atl_parcelables::android::content::{ComponentName, Intent, IntentFilter};
@@ -344,6 +344,9 @@ fn round_trip(class: &str, input: &[u8], mode: i32) -> Result<Vec<u8>, String> {
         "android.content.ComponentName" => round_trip_as::<ComponentName>(input, mode),
         "android.content.pm.ConfigurationInfo" => round_trip_as::<ConfigurationInfo>(input, mode),
         "android.content.pm.InstallSourceInfo" => round_trip_as::<InstallSourceInfo>(input, mode),
+        "android.content.pm.PackageManager$Property" => {
+            round_trip_as::<PackageManager_Property>(input, mode)
+        }
         "android.content.pm.UserInfo" => round_trip_as::<UserInfo>(input, mode),
         "android.webkit.WebViewProviderResponse" => {
             round_trip_as::<WebViewProviderResponse>(input, mode)

@@ -10,6 +10,7 @@ use std::io::Write;
 use super::FeatureInfo::FeatureInfo;
 use super::InstrumentationInfo::InstrumentationInfo;
 use super::PackageInfo::PackageInfo;
+use super::PackageManager_Property::PackageManager_Property;
 use super::ResolveInfo::ResolveInfo;
 use super::ShortcutInfo::ShortcutInfo;
 use crate::codecs::android::app::NotificationChannel::NotificationChannel;
@@ -32,6 +33,8 @@ pub trait ListElement: Part + Clone + 'static {
 macro_rules! elements {
     ($($ty:ident => $class:literal),* $(,)?) => {
         /// One element of a list, of whichever modelled class the list carries; boxed, as the classes differ widely in size (PackageInfo vs FeatureInfo).
+        // nested Java classes keep their flattened names (`Outer_Inner`)
+        #[allow(non_camel_case_types)]
         #[derive(Debug, Clone)]
         pub enum Element {
             $($ty(Box<$ty>),)*
@@ -90,6 +93,8 @@ elements! {
     ServiceStartArgs => "android.app.ServiceStartArgs",
     // IShortcutService.setDynamicShortcuts / addDynamicShortcuts / updateShortcuts / getShortcuts
     ShortcutInfo => "android.content.pm.ShortcutInfo",
+    // IPackageManager.queryProperty's reply (getClass().getName() of the nested class)
+    PackageManager_Property => "android.content.pm.PackageManager$Property",
 }
 
 /// AIDL names it raw (`ParceledListSlice`) and typed (`ParceledListSlice<ApplicationStartInfo>`) alike, so the type parameter is only a marker (default `()`, as `opaque!` does for the generic ones): the

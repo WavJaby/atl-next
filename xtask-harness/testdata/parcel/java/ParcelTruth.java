@@ -278,6 +278,14 @@ public class ParcelTruth {
         check("InstallSourceInfo", new android.content.pm.InstallSourceInfo("com.example.init", null, "com.example.orig", "com.example.inst", "com.example.owner", 3),
                 android.content.pm.InstallSourceInfo.CREATOR);
         check("InstallSourceInfo:none", new android.content.pm.InstallSourceInfo(null, null, null, null, null, 0), android.content.pm.InstallSourceInfo.CREATOR);
+        // IPackageManager.queryProperty's elements: each value type once (application ones have no class), then the reply list
+        check("Property:string", new android.content.pm.PackageManager.Property("p.s", "v", "com.example.app", "com.example.app.Main"), android.content.pm.PackageManager.Property.CREATOR);
+        check("Property:boolean", new android.content.pm.PackageManager.Property("p.b", true, "com.example.app", null), android.content.pm.PackageManager.Property.CREATOR);
+        check("Property:float", new android.content.pm.PackageManager.Property("p.f", 1.5f, "com.example.app", null), android.content.pm.PackageManager.Property.CREATOR);
+        check("Property:integer", new android.content.pm.PackageManager.Property("p.i", 7, false, "com.example.app", "com.example.app.Svc"), android.content.pm.PackageManager.Property.CREATOR);
+        check("Property:resource", new android.content.pm.PackageManager.Property("p.r", 0x7f010000, true, "com.example.app", null), android.content.pm.PackageManager.Property.CREATOR);
+        check("ParceledListSlice:properties", new ParceledListSlice<>(Arrays.asList(new android.content.pm.PackageManager.Property("p.s", "v", "com.example.app", null),
+                new android.content.pm.PackageManager.Property("p.s", "w", "com.example.other", null))), ParceledListSlice.CREATOR);
         check("UserInfo", userInfo(), android.content.pm.UserInfo.CREATOR);
         check("InstrumentationInfo", instrumentationInfo(ai), InstrumentationInfo.CREATOR);
         // IPackageManager.queryInstrumentationAsUser's reply: the inline list, its element class written once

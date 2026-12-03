@@ -57,6 +57,8 @@ pub struct PackageRecord {
     pub queries: Queries,
     /// manifest `<protected-broadcast>`s, kept for a system package only (ScanPackageUtils.java:936-939 clears them for the rest): `Packages::is_protected_broadcast`
     pub protected_broadcasts: Vec<String>,
+    /// manifest `<property>`s (PackageProperty's index of this package): IPackageManager.queryProperty
+    pub properties: Vec<crate::installed::Declared>,
     pub uid: u32,
     /// The instruction set the process runs (arches.toml row key): primaryCpuAbi's, else the device's first (InstructionSets.getPrimaryInstructionSet); zygote's `--instruction-set`.
     pub instruction_set: String,
@@ -315,25 +317,65 @@ impl Packages {
     /// packages (MATCH_SYSTEM_ONLY: ApplicationInfo FLAG_SYSTEM) and wants exactly one match, a privileged app. AOSP throws at boot otherwise; here None = no controller installed (no package
     /// is a system package until runtime-permissions S4 installs PermissionController).
     pub fn permission_controller(&self) -> Option<&str> {
+        let only = self.sole_system_match(Kind::ActivityIntents, false, |i| {
+            has(i, ACTION_MANAGE_PERMISSIONS, CATEGORY_DEFAULT)
+        })?;
+        (only.app().private_flags & PRIVATE_FLAG_PRIVILEGED != 0).then(|| only.name())
+    }
+
+    /// getSetupWizardPackageNameImpl (PackageManagerService.java:3663-3677): the one system activity, disabled ones included, for ACTION_MAIN + CATEGORY_SETUP_WIZARD; none or several -> None.
+    pub fn setup_wizard(&self) -> Option<&str> {
+        const CATEGORY_SETUP_WIZARD: &str = "android.intent.category.SETUP_WIZARD";
+        self.sole_system_match(Kind::ActivityIntents, true, |i| {
+            has(i, ACTION_MAIN, CATEGORY_SETUP_WIZARD)
+        })
+        .map(PackageRecord::name)
+    }
+
+    /// getRequiredSdkSandboxPackageName (PackageManagerService.java:3697-3714): the one enabled system service for SdkSandboxManagerLocal.SERVICE_INTERFACE. AOSP throws at boot for none or several;
+    /// here None (no sandbox package installed).
+    pub fn sdk_sandbox(&self) -> Option<&str> {
+        const SERVICE_INTERFACE: &str = "com.android.sdksandbox.SdkSandboxService";
+        self.sole_system_match(Kind::ServiceIntents, false, |i| {
+            i.intent_filter
+                .as_ref()
+                .is_some_and(|f| f.actions.iter().flatten().any(|a| a == SERVICE_INTERFACE))
+        })
+        .map(PackageRecord::name)
+    }
+
+    /// PMS's "exactly one" lookups: the system packages' (MATCH_SYSTEM_ONLY: ApplicationInfo FLAG_SYSTEM) components of `kind` (activities or services) with an intent filter `filter` admits, enabled
+    /// ones only unless `disabled_too` (MATCH_DISABLED_COMPONENTS); the package of the single match, None for none or several. Matches are counted per component, as the ResolveInfo lists are.
+    fn sole_system_match(
+        &self,
+        kind: Kind,
+        disabled_too: bool,
+        filter: impl Fn(&ParsedIntentInfo) -> bool,
+    ) -> Option<&PackageRecord> {
+        let filter = &filter;
         let mut matches = self
             .list
             .iter()
             .filter(|p| p.app().flags & FLAG_SYSTEM != 0)
             .flat_map(|p| {
-                p.activities()
-                    .filter(|a| self.enabled(&a.component, 0))
-                    .filter(move |a| {
-                        let name = a.component.item.name.as_deref().unwrap_or_default();
-                        p.intents(Kind::ActivityIntents, name)
-                            .iter()
-                            .any(|i| has(i, ACTION_MANAGE_PERMISSIONS, CATEGORY_DEFAULT))
+                let components: Vec<&ComponentInfo> = match kind {
+                    Kind::ActivityIntents => p.activities().map(|a| &a.component).collect(),
+                    Kind::ServiceIntents => p.services().map(|s| &s.component).collect(),
+                    _ => Vec::new(),
+                };
+                components
+                    .into_iter()
+                    .filter(move |c| disabled_too || self.enabled(c, 0))
+                    .filter(move |c| {
+                        let name = c.item.name.as_deref().unwrap_or_default();
+                        p.intents(kind, name).iter().any(filter)
                     })
                     .map(move |_| p)
             });
         let (Some(only), None) = (matches.next(), matches.next()) else {
             return None;
         };
-        (only.app().private_flags & PRIVATE_FLAG_PRIVILEGED != 0).then(|| only.name())
+        Some(only)
     }
 
     pub fn by_name(&self, name: &str) -> Option<&PackageRecord> {
@@ -1213,6 +1255,7 @@ pub mod fixture {
             force_queryable: false,
             queries: Queries::default(),
             protected_broadcasts: Vec::new(),
+            properties: Vec::new(),
             uid: 10_001,
             instruction_set: "x86_64".to_owned(),
         }

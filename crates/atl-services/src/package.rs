@@ -2,7 +2,8 @@
 //! Derived from the Android Open Source Project: frameworks/base/services/core/java/com/android/server/pm/ComputerEngine.java, frameworks/base/services/core/java/com/android/server/pm/PackageManagerService.java, frameworks/base/services/core/java/com/android/server/pm/IPackageManagerBase.java, frameworks/base/services/core/java/com/android/server/pm/parsing/PackageInfoUtils.java
 //! IPackageManager, subset: getApplicationInfo, getPackageInfo, getActivityInfo, getServiceInfo, getProviderInfo, resolveContentProvider, hasSystemFeature, getSystemAvailableFeatures, getPackagesForUid, notifyDexLoad,
 //! getInstrumentationInfoAsUser, queryInstrumentationAsUser, checkSignatures, queryIntentServices, queryIntentActivities, resolveIntent, requestPackageChecksums, getInstallerPackageName, getInstallSourceInfo,
-//! setComponentEnabledSetting, getComponentEnabledSetting, getApplicationEnabledSetting (user 0's state: crate::package_state). Every other method is counted unimplemented (counters).
+//! setComponentEnabledSetting, getComponentEnabledSetting, getApplicationEnabledSetting (user 0's state: crate::package_state), queryProperty, isDeviceUpgrading, getSetupWizardPackageName,
+//! getSdkSandboxPackageName, register/unregisterPackageMonitorCallback (crate::package_monitor). Every other method is counted unimplemented (counters).
 //! Every answer is a clone of the installer's PackageInfo (crate::packages) cut to the caller's flags: GET_META_DATA, MATCH_DISABLED_COMPONENTS, and getPackageInfo's GET_<component> / GET_PERMISSIONS.
 //! One user (0): a userId other than 0 is a user that does not exist. `sharedLibraryFiles` is always filled (ActivityManagerService's STOCK_PM_FLAGS asks for it on every app path).
 
@@ -15,9 +16,10 @@ use std::time::{Duration, Instant};
 use atl_aidl::aidl::android::content::pm::IOnChecksumsReadyListener::IOnChecksumsReadyListener;
 use atl_aidl::aidl::android::content::pm::IPackageInstaller::IPackageInstaller;
 use atl_aidl::aidl::android::content::pm::IPackageManager::{EnforcePermission, IPackageManager};
+use atl_aidl::aidl::android::os::IRemoteCallback::IRemoteCallback;
 use atl_parcelables::android::content::pm::{
     ActivityInfo, ApplicationInfo, FeatureInfo, InstallSourceInfo, InstrumentationInfo,
-    PackageInfo, ParceledListSlice, ProviderInfo, ServiceInfo,
+    PackageInfo, PackageManager_Property, ParceledListSlice, ProviderInfo, ServiceInfo,
 };
 use atl_parcelables::android::content::{ComponentName, Intent};
 use atl_parcelables::codecs::android::content::pm::PackageInfo::{Signature, SigningDetails};
@@ -28,6 +30,7 @@ use crate::activity::{filter_of, intent_key};
 use crate::broadcast::{
     self, FLAG_RECEIVER_REGISTERED_ONLY, FLAG_RECEIVER_REGISTERED_ONLY_BEFORE_BOOT,
 };
+use crate::package_monitor::PackageMonitors;
 use crate::packages::FLAG_SYSTEM;
 use atl_parcelables::parts::{ComponentInfo, SharedLibraryInfo};
 use atl_services_types::system_config::Features;
@@ -482,6 +485,8 @@ pub struct PackageManager {
     installer: binder::Strong<dyn IPackageInstaller>,
     /// where setComponentEnabledSetting's broadcasts go, and the ones waiting (DONT_KILL_APP)
     changes: ComponentChanges,
+    /// isDeviceUpgrading's answer ([`PackageManager::with_upgrade`])
+    upgrading: bool,
 }
 
 impl PackageManager {
@@ -498,6 +503,7 @@ impl PackageManager {
             features,
             gl_es_version,
             changes: ComponentChanges::default(),
+            upgrading: false,
         }
     }
 
@@ -1190,6 +1196,78 @@ impl IPackageManager for PackageManager {
         Ok(packages.user_state().component(&c.package, &c.class))
     }
 
+    /// PMS.isDeviceUpgrading (PackageManagerService.java:2592-2596): mIsUpgrade, final for the boot (set once at :2242, never cleared). `persist.pm.mock-upgrade` (a test switch) is not read.
+    fn r#isDeviceUpgrading(&self) -> binder::Result<bool> {
+        Ok(self.upgrading)
+    }
+
+    /// IPackageManagerBase.getSetupWizardPackageName:765-770: SecurityException "Non-system caller" for any uid but SYSTEM_UID, else PMS.mSetupWizardPackage ([`Packages::setup_wizard`]).
+    fn r#getSetupWizardPackageName(&self) -> binder::Result<Option<String>> {
+        if ThreadState::get_calling_uid() != permission::SYSTEM_UID {
+            return Err(Status::new_exception_str(
+                ExceptionCode::SECURITY,
+                Some("Non-system caller".to_owned()),
+            ));
+        }
+        Ok(self.packages.snapshot().setup_wizard().map(str::to_owned))
+    }
+
+    /// PMS.getSdkSandboxPackageName:2970: mRequiredSdkSandboxPackage ([`Packages::sdk_sandbox`]); no caller check (IPackageManagerBase:795).
+    fn r#getSdkSandboxPackageName(&self) -> binder::Result<Option<String>> {
+        Ok(self.packages.snapshot().sdk_sandbox().map(str::to_owned))
+    }
+
+    /// PMS.queryProperty:5727-5742: NullPointerException for a null name (Objects.requireNonNull), else [`PackageManager::properties_for`] the caller.
+    fn r#queryProperty(
+        &self,
+        name: Option<&str>,
+        location: i32,
+    ) -> binder::Result<Option<ParceledListSlice>> {
+        let Some(name) = name else {
+            return Err(Status::new_exception_str(
+                ExceptionCode::NULL_POINTER,
+                Some("queryProperty: null propertyName".to_owned()),
+            ));
+        };
+        let found = self.properties_for(ThreadState::get_calling_uid(), name, location);
+        Ok(Some(ParceledListSlice::new(found)))
+    }
+
+    /// PMS.registerPackageMonitorCallback:6547-6555 -> PackageMonitorCallbackHelper.registerPackageMonitorCallback: the callback is kept for the user with the caller's uid
+    /// (crate::package_monitor). A null callback is RemoteCallbackList.register's NullPointerException.
+    fn r#registerPackageMonitorCallback(
+        &self,
+        callback: Option<&binder::Strong<dyn IRemoteCallback>>,
+        user: i32,
+    ) -> binder::Result<()> {
+        let Some(callback) = callback else {
+            return Err(Status::new_exception_str(
+                ExceptionCode::NULL_POINTER,
+                Some("registerPackageMonitorCallback: null callback".to_owned()),
+            ));
+        };
+        self.changes.monitors.register(
+            Arc::new(callback.clone()),
+            user,
+            ThreadState::get_calling_uid(),
+        )
+    }
+
+    /// PMS.unregisterPackageMonitorCallback:6557-6559: RemoteCallbackList.unregister (a null one is NullPointerException there too).
+    fn r#unregisterPackageMonitorCallback(
+        &self,
+        callback: Option<&binder::Strong<dyn IRemoteCallback>>,
+    ) -> binder::Result<()> {
+        let Some(callback) = callback else {
+            return Err(Status::new_exception_str(
+                ExceptionCode::NULL_POINTER,
+                Some("unregisterPackageMonitorCallback: null callback".to_owned()),
+            ));
+        };
+        self.changes.monitors.unregister(&callback.as_binder());
+        Ok(())
+    }
+
     /// ComputerEngine.getApplicationEnabledSetting:5268: DISABLED for a user that does not exist, IllegalArgumentException "Unknown package: ..." for a package the caller may not see, else the app
     /// state: always DEFAULT (setApplicationEnabledSetting is not served; package_state module doc).
     fn r#getApplicationEnabledSetting(&self, name: Option<&str>, user: i32) -> binder::Result<i32> {
@@ -1250,6 +1328,8 @@ struct Pending {
 /// The PackageManager's side of setEnabledSettings: the events sink, PMS's start time (the broadcast delay) and the pending broadcasts.
 struct ComponentChanges {
     events: Option<Arc<dyn PackageEvents>>,
+    /// registerPackageMonitorCallback's callbacks: they hear each PACKAGE_CHANGED too
+    monitors: Arc<PackageMonitors>,
     started: Instant,
     pending: Arc<Mutex<Pending>>,
 }
@@ -1258,6 +1338,7 @@ impl Default for ComponentChanges {
     fn default() -> Self {
         ComponentChanges {
             events: None,
+            monitors: Arc::default(),
             started: Instant::now(),
             pending: Arc::default(),
         }
@@ -1273,51 +1354,61 @@ pub fn package_changed_sends(
     components: &[String],
     dont_kill: bool,
 ) -> Vec<(Intent, Option<u32>)> {
-    const ACTION_PACKAGE_CHANGED: &str = "android.intent.action.PACKAGE_CHANGED";
     let (not_exported, exported): (Vec<String>, Vec<String>) =
         components.iter().cloned().partition(|c| p.not_exported(c));
-    let intent = |names: Vec<String>, package: Option<&str>| {
-        use atl_parcelables::android::os::Bundle;
-        use atl_parcelables::codecs::android::os::Bundle::Value;
-        let extras = Bundle::from_entries([
-            (
-                "android.intent.extra.changed_component_name".to_owned(),
-                Value::String(names.first().cloned()),
-            ),
-            (
-                "android.intent.extra.changed_component_name_list".to_owned(),
-                Value::StringArray(Some(names.into_iter().map(Some).collect())),
-            ),
-            (
-                "android.intent.extra.DONT_KILL_APP".to_owned(),
-                Value::Bool(dont_kill),
-            ),
-            (
-                "android.intent.extra.UID".to_owned(),
-                Value::Int(i32::try_from(p.uid).unwrap_or(i32::MAX)),
-            ),
-            (
-                "android.intent.extra.user_handle".to_owned(),
-                Value::Int(USER_SYSTEM),
-            ),
-        ]);
-        Intent {
-            action: Some(ACTION_PACKAGE_CHANGED.to_owned()),
-            data: Some(format!("package:{}", p.name())),
-            flags: FLAG_RECEIVER_REGISTERED_ONLY | FLAG_RECEIVER_REGISTERED_ONLY_BEFORE_BOOT,
-            package: package.map(str::to_owned),
-            extras: Some(extras),
-            ..Intent::default()
-        }
-    };
     let mut sends = Vec::new();
     if !not_exported.is_empty() {
-        sends.push((intent(not_exported, Some(p.name())), Some(p.uid)));
+        sends.push((
+            package_changed_intent(p, not_exported, dont_kill, Some(p.name())),
+            Some(p.uid),
+        ));
     }
     if !exported.is_empty() {
-        sends.push((intent(exported, None), None));
+        sends.push((package_changed_intent(p, exported, dont_kill, None), None));
     }
     sends
+}
+
+/// One PACKAGE_CHANGED of `p` naming `names` ([`package_changed_sends`] documents the fields), sent to `package` alone when given.
+fn package_changed_intent(
+    p: &PackageRecord,
+    names: Vec<String>,
+    dont_kill: bool,
+    package: Option<&str>,
+) -> Intent {
+    use atl_parcelables::android::os::Bundle;
+    use atl_parcelables::codecs::android::os::Bundle::Value;
+    const ACTION_PACKAGE_CHANGED: &str = "android.intent.action.PACKAGE_CHANGED";
+    let extras = Bundle::from_entries([
+        (
+            "android.intent.extra.changed_component_name".to_owned(),
+            Value::String(names.first().cloned()),
+        ),
+        (
+            "android.intent.extra.changed_component_name_list".to_owned(),
+            Value::StringArray(Some(names.into_iter().map(Some).collect())),
+        ),
+        (
+            "android.intent.extra.DONT_KILL_APP".to_owned(),
+            Value::Bool(dont_kill),
+        ),
+        (
+            "android.intent.extra.UID".to_owned(),
+            Value::Int(i32::try_from(p.uid).unwrap_or(i32::MAX)),
+        ),
+        (
+            "android.intent.extra.user_handle".to_owned(),
+            Value::Int(USER_SYSTEM),
+        ),
+    ]);
+    Intent {
+        action: Some(ACTION_PACKAGE_CHANGED.to_owned()),
+        data: Some(format!("package:{}", p.name())),
+        flags: FLAG_RECEIVER_REGISTERED_ONLY | FLAG_RECEIVER_REGISTERED_ONLY_BEFORE_BOOT,
+        package: package.map(str::to_owned),
+        extras: Some(extras),
+        ..Intent::default()
+    }
 }
 
 impl PackageManager {
@@ -1325,6 +1416,36 @@ impl PackageManager {
     pub fn with_events(mut self, events: Arc<dyn PackageEvents>) -> Self {
         self.changes.events = Some(events);
         self
+    }
+
+    /// PMS.mIsUpgrade (PackageManagerService.java:2242-2243): this boot found the partitions' fingerprint changed (system_services, package_settings take_upgrade). Final for the process.
+    pub fn with_upgrade(mut self, upgrading: bool) -> Self {
+        self.upgrading = upgrading;
+        self
+    }
+
+    /// The package monitor callbacks, for the publish's package broadcasts (ActivityManager::package_broadcasts).
+    pub fn monitors(&self) -> Arc<PackageMonitors> {
+        Arc::clone(&self.changes.monitors)
+    }
+
+    /// PackageProperty.queryProperty (PackageProperty.java:77-113) for `caller`: the properties named `name` declared at `location` by the packages the caller can see, in package order; an
+    /// unknown location or none declared -> empty (PMS.queryProperty :5738-5740 turns null into an empty slice).
+    fn properties_for(
+        &self,
+        caller: u32,
+        name: &str,
+        location: i32,
+    ) -> Vec<PackageManager_Property> {
+        let packages = self.packages.snapshot();
+        packages
+            .all()
+            .iter()
+            .filter(|p| packages.visible(caller, p.name()).is_some())
+            .flat_map(|p| &p.properties)
+            .filter(|d| d.location == location && d.property.name.as_deref() == Some(name))
+            .map(|d| d.property.clone())
+            .collect()
     }
 
     /// setEnabledSettings (PackageManagerService.java:3859-4141) for one component, in AOSP's order: the state must be one of the five (IllegalArgumentException "Invalid new component state");
@@ -1409,6 +1530,8 @@ impl PackageManager {
             self.changes.pending().packages.remove(&c.package);
             send_package_changed(
                 self.changes.events.as_deref(),
+                &self.changes.monitors,
+                &packages,
                 p,
                 std::slice::from_ref(&c.class),
                 false,
@@ -1420,13 +1543,19 @@ impl PackageManager {
     }
 }
 
-/// [`package_changed_sends`] through `events`, then the force stop AMS does on a broadcast without DONT_KILL_APP.
+/// The package monitors' PACKAGE_CHANGED (BroadcastHelper.java:987 -> PackageMonitorCallbackHelper.notifyPackageChanged :127-142): every component in one intent, data `package:<p>`, no
+/// flags or target, to the registrants that may see `p` (getVisibilityAllowLists); then [`package_changed_sends`] through `events` and the force stop AMS does on a broadcast without DONT_KILL_APP.
 fn send_package_changed(
     events: Option<&dyn PackageEvents>,
+    monitors: &PackageMonitors,
+    packages: &Packages,
     p: &PackageRecord,
     components: &[String],
     dont_kill: bool,
 ) {
+    let mut monitor = package_changed_intent(p, components.to_vec(), dont_kill, None);
+    monitor.flags = 0;
+    monitors.notify(&monitor, |uid| packages.visible(uid, p.name()).is_some());
     let Some(events) = events else {
         return;
     };
@@ -1466,6 +1595,7 @@ impl ComponentChanges {
             BROADCAST_DELAY_DURING_STARTUP
         };
         let (pending, packages) = (Arc::clone(&self.pending), Arc::clone(packages));
+        let monitors = Arc::clone(&self.monitors);
         let spawned = std::thread::Builder::new()
             .name("pm-pending-broadcast".into())
             .spawn(move || {
@@ -1480,7 +1610,14 @@ impl ComponentChanges {
                 for (name, components) in due {
                     // a package gone since (none is removed while the services run) has nothing to tell
                     if let Some(p) = packages.by_name(&name) {
-                        send_package_changed(Some(events.as_ref()), p, &components, true);
+                        send_package_changed(
+                            Some(events.as_ref()),
+                            &monitors,
+                            &packages,
+                            p,
+                            &components,
+                            true,
+                        );
                     }
                 }
             });
@@ -2274,6 +2411,111 @@ mod tests {
         // DONT_KILL_APP: the broadcast waits (BROADCAST_DELAY_DURING_STARTUP), nothing stopped
         assert_eq!(events.sends.lock().expect("sends").len(), 1);
         assert_eq!(events.stopped.lock().expect("stopped").len(), 1);
+    }
+
+    /// A package monitor hears a component change once, all components in one intent (notifyPackageChanged), when its uid may see the package: b (10 002) does not see a, a itself does.
+    #[test]
+    fn package_monitors_hear_package_changed() {
+        use crate::package_monitor::test_support::Recorder;
+        let packages = state_packages();
+        let (pm, _events) = manager(&packages);
+        let (own, other) = (Recorder::new(), Recorder::new());
+        pm.monitors()
+            .register(own.clone(), 0, 10_001)
+            .expect("register");
+        pm.monitors()
+            .register(other.clone(), 0, 10_002)
+            .expect("register");
+        pm.set_component_enabled(
+            1,
+            10_001,
+            &name("a", "a.R"),
+            COMPONENT_ENABLED_STATE_DISABLED,
+            0,
+        )
+        .expect("disable");
+        assert_eq!((own.count(), other.count()), (1, 0));
+    }
+
+    fn with_properties(package: &str, uid: u32, props: &[(i32, &str, &str)]) -> PackageRecord {
+        use crate::installed::Declared;
+        use atl_parcelables::codecs::android::content::pm::PackageManager_Property::PropertyValue;
+        let mut r = record(package);
+        r.uid = uid;
+        r.properties = props
+            .iter()
+            .map(|&(location, name, value)| Declared {
+                location,
+                property: PackageManager_Property {
+                    name: Some(name.to_owned()),
+                    package_name: Some(package.to_owned()),
+                    class_name: None,
+                    value: PropertyValue::String(Some(value.to_owned())),
+                },
+            })
+            .collect();
+        r
+    }
+
+    /// PackageProperty.queryProperty: by name and location, only from packages the caller can see (b 10 002 cannot see a, but sees its own); an unknown location or name is empty.
+    #[test]
+    fn query_property_by_name_location_and_visibility() {
+        use crate::installed::{TYPE_ACTIVITY, TYPE_APPLICATION};
+        let table = Arc::new(PackageTable::new(Packages::new(
+            vec![
+                with_properties(
+                    "a",
+                    10_001,
+                    &[
+                        (TYPE_APPLICATION, "p", "a-app"),
+                        (TYPE_ACTIVITY, "p", "a-act"),
+                    ],
+                ),
+                with_properties(
+                    "b",
+                    10_002,
+                    &[
+                        (TYPE_APPLICATION, "p", "b-app"),
+                        (TYPE_APPLICATION, "q", "b-q"),
+                    ],
+                ),
+            ],
+            BTreeMap::new(),
+        )));
+        let (pm, _events) = manager(&table);
+        let values = |caller, name, location| -> Vec<String> {
+            pm.properties_for(caller, name, location)
+                .into_iter()
+                .map(|p| format!("{:?}", p.value))
+                .collect()
+        };
+        assert_eq!(
+            values(10_001, "p", TYPE_APPLICATION),
+            [r#"String(Some("a-app"))"#]
+        );
+        assert_eq!(
+            values(10_001, "p", TYPE_ACTIVITY),
+            [r#"String(Some("a-act"))"#]
+        );
+        assert_eq!(
+            values(10_002, "p", TYPE_APPLICATION),
+            [r#"String(Some("b-app"))"#]
+        );
+        assert_eq!(
+            values(permission::SYSTEM_UID, "p", TYPE_APPLICATION),
+            [r#"String(Some("a-app"))"#, r#"String(Some("b-app"))"#]
+        );
+        assert!(values(10_001, "p", 9).is_empty());
+        assert!(values(10_001, "missing", TYPE_APPLICATION).is_empty());
+    }
+
+    /// isDeviceUpgrading answers the boot's upgrade check, false unless set.
+    #[test]
+    fn device_upgrading_is_the_boot_flag() {
+        let table = state_packages();
+        let (pm, _events) = manager(&table);
+        assert!(!pm.isDeviceUpgrading().expect("answer"));
+        assert!(pm.with_upgrade(true).isDeviceUpgrading().expect("answer"));
     }
 
     /// sendPackageChangedBroadcastInternal's split (BroadcastHelper.java:351-437) and sendPackageChangedBroadcastWithPermissions' Intent (:439-470), doSendBroadcast's flags: a.R (not exported) ->

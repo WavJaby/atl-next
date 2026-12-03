@@ -24,7 +24,10 @@
         <!-- app.rs NATIVE_LIBS: the run places a public native list with libatlext.atltest.so (not libatlabsent.atltest.so), so the first is in ApplicationInfo.sharedLibraryInfos and the second is absent: both optional, the install goes on -->
         <uses-native-library android:name="libatlext.atltest.so" android:required="false" />
         <uses-native-library android:name="libatlabsent.atltest.so" android:required="false" />
+        <!-- app.rs SYSANSWERS_WANT props / actprops: IPackageManager.queryProperty finds these through the installer's PackageFields frame -->
+        <property android:name="atl.test.prop" android:value="v1" />
         <activity android:name=".Main" android:exported="true" android:launchMode="singleTop">
+            <property android:name="atl.test.prop" android:value="7" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

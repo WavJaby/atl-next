@@ -1127,8 +1127,19 @@ impl ActivityManager {
     /// The start-time package broadcasts of the install's reports, before the boot ones (`package_sends`): a new package gets PACKAGE_ADDED; an updated one PACKAGE_REMOVED of the old
     /// version first, then PACKAGE_ADDED (EXTRA_REPLACING), PACKAGE_REPLACED, and MY_PACKAGE_REPLACED to its own receivers alone with the REASON_PACKAGE_REPLACED temp allowlist.
     /// Each receiver must see the package in its send's audience (`receivers_locked`). Unchanged packages send nothing; a refused downgrade comes as Unchanged (install.rs install keeps the installed package).
-    pub fn package_broadcasts(&self, reports: &[install::Reported], audience: &install::Audience) {
+    /// `monitors` hear each send too, under the same audience (BroadcastHelper.sendPackageBroadcastAndNotify :1010-1012; the package monitor drops the actions it does not take).
+    pub fn package_broadcasts(
+        &self,
+        reports: &[install::Reported],
+        audience: &install::Audience,
+        monitors: &crate::package_monitor::PackageMonitors,
+    ) {
         for send in package_sends(reports, audience) {
+            monitors.notify(&send.intent, |uid| {
+                send.about
+                    .as_ref()
+                    .is_none_or(|(table, package)| table.visible(uid, package).is_some())
+            });
             let spec = SendSpec {
                 intent: &send.intent,
                 resolved_type: None,

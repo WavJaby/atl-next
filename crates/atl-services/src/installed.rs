@@ -5,7 +5,7 @@
 use std::fmt;
 
 use atl_parcelables::android::content::Intent;
-use atl_parcelables::android::content::pm::PackageInfo;
+use atl_parcelables::android::content::pm::{PackageInfo, PackageManager_Property};
 use atl_parcelables::parts::{ParsedIntentInfo, r_typed_list};
 use atl_services_types::installer_output::{FrameError, Kind, frames};
 use binder::StatusCode;
@@ -142,6 +142,30 @@ pub struct Installed {
     pub queries: Queries,
     /// manifest `<protected-broadcast>`s (AndroidPackage.getProtectedBroadcasts), as parsed: the install keeps them for a system package only
     pub protected_broadcasts: Vec<String>,
+    /// manifest `<property>`s, application ones first, then per component kind (PackageProperty.addAllProperties order)
+    pub properties: Vec<Declared>,
+}
+
+/// PackageManager.TYPE_ACTIVITY .. TYPE_APPLICATION (PackageManager.java:854-862): where a `<property>` is declared, queryProperty's `componentType`.
+pub const TYPE_ACTIVITY: i32 = 1;
+pub const TYPE_RECEIVER: i32 = 2;
+pub const TYPE_SERVICE: i32 = 3;
+pub const TYPE_PROVIDER: i32 = 4;
+pub const TYPE_APPLICATION: i32 = 5;
+/// The PackageFields frame's property lists, in order.
+const PROPERTY_LOCATIONS: [i32; 5] = [
+    TYPE_APPLICATION,
+    TYPE_ACTIVITY,
+    TYPE_PROVIDER,
+    TYPE_RECEIVER,
+    TYPE_SERVICE,
+];
+
+/// One manifest `<property>` and where it is declared (a TYPE_* above).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Declared {
+    pub location: i32,
+    pub property: PackageManager_Property,
 }
 
 /// Why an output does not decode; `frame` is the frame's index.
@@ -180,6 +204,10 @@ pub enum DecodeError {
     },
     /// a `<protected-broadcast>` list that is null or holds a null name
     NullInProtectedBroadcasts {
+        frame: usize,
+    },
+    /// a `<property>` list that is null or holds a null element
+    NullInProperties {
         frame: usize,
     },
     /// an intents frame without a class name, with a null list or a null element
@@ -246,6 +274,10 @@ impl fmt::Display for DecodeError {
                 f,
                 "installer output: frame {frame}: null <protected-broadcast> list or name"
             ),
+            DecodeError::NullInProperties { frame } => write!(
+                f,
+                "installer output: frame {frame}: null <property> list or entry"
+            ),
             DecodeError::UnknownComponent { frame, kind, name } => {
                 write!(
                     f,
@@ -306,6 +338,15 @@ pub fn decode(data: &[u8]) -> Result<Installed, DecodeError> {
                     .into_iter()
                     .collect::<Option<Vec<_>>>()
                     .ok_or(DecodeError::NullInProtectedBroadcasts { frame })?;
+                let mut properties = Vec::new();
+                for (location, list) in PROPERTY_LOCATIONS.into_iter().zip(f.properties) {
+                    for property in list.ok_or(DecodeError::NullInProperties { frame })? {
+                        properties.push(Declared {
+                            location,
+                            property: property.ok_or(DecodeError::NullInProperties { frame })?,
+                        });
+                    }
+                }
                 if fields
                     .replace((
                         libraries,
@@ -313,6 +354,7 @@ pub fn decode(data: &[u8]) -> Result<Installed, DecodeError> {
                         f.force_queryable,
                         queries,
                         protected,
+                        properties,
                     ))
                     .is_some()
                 {
@@ -337,7 +379,7 @@ pub fn decode(data: &[u8]) -> Result<Installed, DecodeError> {
         }
     }
     let package = package.ok_or(DecodeError::NoPackage)?;
-    let (libraries, native_libraries, force_queryable, queries, protected_broadcasts) =
+    let (libraries, native_libraries, force_queryable, queries, protected_broadcasts, properties) =
         fields.ok_or(DecodeError::NoPackageFields)?;
     let intents = intents
         .into_iter()
@@ -361,6 +403,7 @@ pub fn decode(data: &[u8]) -> Result<Installed, DecodeError> {
         force_queryable,
         queries,
         protected_broadcasts,
+        properties,
     })
 }
 
@@ -399,12 +442,14 @@ struct Fields {
     query_providers: StringList,
     query_intents: Option<Vec<Option<Intent>>>,
     protected_broadcasts: StringList,
+    /// one list per PROPERTY_LOCATIONS entry
+    properties: [Option<Vec<Option<PackageManager_Property>>>; 5],
 }
 
 enum Value {
     Package(Box<PackageInfo>),
     Intents(Option<String>, Vec<Option<ParsedIntentInfo>>),
-    Fields(Fields),
+    Fields(Box<Fields>),
 }
 
 fn read(p: &Parcel, kind: Kind) -> Result<Value, StatusCode> {
@@ -412,7 +457,7 @@ fn read(p: &Parcel, kind: Kind) -> Result<Value, StatusCode> {
     Ok(match kind {
         Kind::Package => Value::Package(Box::new(PackageInfo::from_parcel(b)?)),
         // Parcel.writeStringList: the count (-1 for null), then writeString per element -- the binder crate's Option<Vec<Option<String>>> layout
-        Kind::PackageFields => Value::Fields(Fields {
+        Kind::PackageFields => Value::Fields(Box::new(Fields {
             required: b.read()?,
             optional: b.read()?,
             native_required: b.read()?,
@@ -422,7 +467,14 @@ fn read(p: &Parcel, kind: Kind) -> Result<Value, StatusCode> {
             query_providers: b.read()?,
             query_intents: r_typed_list(b)?,
             protected_broadcasts: b.read()?,
-        }),
+            properties: [
+                r_typed_list(b)?,
+                r_typed_list(b)?,
+                r_typed_list(b)?,
+                r_typed_list(b)?,
+                r_typed_list(b)?,
+            ],
+        })),
         _ => {
             let name: Option<String> = b.read()?;
             let list = r_typed_list(b)?.ok_or(StatusCode::UNEXPECTED_NULL)?;
@@ -497,6 +549,7 @@ pub fn component_names(package: &PackageInfo, kind: Kind) -> Box<dyn Iterator<It
 mod tests {
     use super::*;
     use atl_parcelables::android::content::pm::ApplicationInfo;
+    use atl_parcelables::codecs::android::content::pm::PackageManager_Property::PropertyValue;
     use atl_parcelables::parts::{Part, w_typed_list};
     use atl_services_types::installer_output::write_frame;
 
@@ -532,6 +585,30 @@ mod tests {
         queries: &Queries,
         protected: &[&str],
     ) -> Vec<u8> {
+        let mut p = fields_parcel(
+            required,
+            optional,
+            natives,
+            force_queryable,
+            queries,
+            protected,
+        );
+        for _ in PROPERTY_LOCATIONS {
+            w_typed_list::<PackageManager_Property>(&mut p.borrowed(), &Some(Vec::new()))
+                .expect("properties");
+        }
+        p.marshal().expect("marshal")
+    }
+
+    /// The PackageFields parcel up to and without its property lists.
+    fn fields_parcel(
+        required: &[&str],
+        optional: &[&str],
+        natives: (&[&str], &[&str]),
+        force_queryable: bool,
+        queries: &Queries,
+        protected: &[&str],
+    ) -> Parcel {
         let list = |v: &[&str]| Some(v.iter().map(|s| Some((*s).to_owned())).collect::<Vec<_>>());
         let strings = |v: &[String]| Some(v.iter().map(|s| Some(s.clone())).collect::<Vec<_>>());
         let intents: Vec<Option<Intent>> = queries.intents.iter().cloned().map(Some).collect();
@@ -547,7 +624,71 @@ mod tests {
             .expect("query providers");
         w_typed_list(&mut p.borrowed(), &Some(intents)).expect("query intents");
         p.write(&list(protected)).expect("protected broadcasts");
-        p.marshal().expect("marshal")
+        p
+    }
+
+    fn property(name: &str, class: Option<&str>, value: PropertyValue) -> PackageManager_Property {
+        PackageManager_Property {
+            name: Some(name.to_owned()),
+            package_name: Some("a".to_owned()),
+            class_name: class.map(str::to_owned),
+            value,
+        }
+    }
+
+    /// The five lists map to TYPE_APPLICATION, ACTIVITY, PROVIDER, RECEIVER, SERVICE in that order (PackageProperty.addAllProperties); a null list or element is refused.
+    #[test]
+    fn decodes_properties_by_location() {
+        let app = property("p.app", None, PropertyValue::Boolean(true));
+        let activity = property(
+            "p.act",
+            Some("a.Main"),
+            PropertyValue::String(Some("v".into())),
+        );
+        let service = property("p.svc", Some("a.Svc"), PropertyValue::Resource(0x7f01_0000));
+        let lists = [
+            vec![app.clone()],
+            vec![activity.clone()],
+            vec![],
+            vec![],
+            vec![service.clone()],
+        ];
+        let mut out = Vec::new();
+        write_frame(&mut out, Kind::Package, &package_bytes()).expect("frame");
+        let mut p = fields_parcel(&[], &[], (&[], &[]), false, &Queries::default(), &[]);
+        for l in &lists {
+            w_typed_list(
+                &mut p.borrowed(),
+                &Some(l.iter().cloned().map(Some).collect()),
+            )
+            .expect("list");
+        }
+        write_frame(
+            &mut out,
+            Kind::PackageFields,
+            &p.marshal().expect("marshal"),
+        )
+        .expect("frame");
+        let want = [(5, app), (1, activity), (3, service)]
+            .map(|(location, property)| Declared { location, property });
+        assert_eq!(decode(&out).expect("decode").properties, want);
+
+        let mut out = Vec::new();
+        write_frame(&mut out, Kind::Package, &package_bytes()).expect("frame");
+        let mut p = fields_parcel(&[], &[], (&[], &[]), false, &Queries::default(), &[]);
+        for _ in 0..5 {
+            w_typed_list::<PackageManager_Property>(&mut p.borrowed(), &None).expect("list");
+        }
+        write_frame(
+            &mut out,
+            Kind::PackageFields,
+            &p.marshal().expect("marshal"),
+        )
+        .expect("frame");
+        assert!(matches!(
+            decode(&out),
+            Err(DecodeError::NullInProperties { .. })
+        ));
     }
 
     fn fields_bytes(required: &[&str], optional: &[&str], force_queryable: bool) -> Vec<u8> {
@@ -636,6 +777,10 @@ mod tests {
         p.write(&none).expect("query providers");
         w_typed_list::<Intent>(&mut p.borrowed(), &Some(Vec::new())).expect("query intents");
         p.write(&empty).expect("protected broadcasts");
+        for _ in PROPERTY_LOCATIONS {
+            w_typed_list::<PackageManager_Property>(&mut p.borrowed(), &Some(Vec::new()))
+                .expect("properties");
+        }
         let mut out = Vec::new();
         write_frame(&mut out, Kind::Package, &package_bytes()).expect("frame");
         write_frame(
