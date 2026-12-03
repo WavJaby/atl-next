@@ -3,9 +3,9 @@
 //! (`test host-load --case <c>`, its own sampler), pinned to one CPU with `taskset`: its sampler's CPU set is that CPU, so foreign load is what shares it. By hand each case relaunches into
 //! its own `atl-gate-<pid>.scope`; in a managed row (check_gates, land) it measures the row's leaf instead, which also holds this gate's waiting parent: the cases run one at a time, so the
 //! leaf's own CPU over a case is that case's tree (its `case tree cpu` line splits it out) and the parent's few ms.
-//! The case starts a worker (`host-load-child`, in its scope) and waits `host-load-event` for the worker's event line: bound [`BOUND`], need [`NEED`].
+//! The case starts a worker (`host-load-child`, in its scope) and waits `host-load-event` for the worker's event line: bound [`BOUND`], need [`NEED`] ([`STARVED_NEED`] when starved).
 //! Burners are `host-load-child --role burn` loops pinned to the same CPU, each in its own sibling scope (`systemd-run --user --scope -p CPUWeight=`): at [`STARVE_WEIGHT`] against the
-//! case scope's default 100 the worker gets about 1 % of the CPU, so its 50 ms of work takes about 5 s; at the default weight ("under load") it gets about half.
+//! case scope's default 100 the weights promise the worker 1 % of the CPU, measured 3-6 % ([`STARVED_SHARE_PCT`]), so its [`STARVED_WORK`] takes seconds; at the default weight ("under load") it gets about half.
 //! The burners and the worker run under `setpriv --pdeathsig KILL`: they die with this gate, SIGKILL included. Burners and spinners also stop on their own after [`SPIN_LIMIT`] of wall time.
 //!
 //! Cases and their expected outcomes ([`Case::expect`]): starved -> undecided (exit 4); no event, no load -> FAIL; worker asleep under load -> FAIL (a sleeper adds no stall);
@@ -32,8 +32,19 @@ use crate::wait::{Miss, Wait, until_child};
 const WORK: Duration = Duration::from_millis(50);
 /// The quiet time the case's wait needs: the work, doubled for the spawn and the log write.
 const NEED: Duration = WORK.saturating_mul(2);
-/// The case's wait: between the worker's time at an equal share (2 x WORK = 0.1 s, ends well inside) and at the starved share (1 % of the CPU: 5 s, ends well past).
+/// The case's wait: past the worker's time at an equal share (2 x WORK = 0.1 s, ends well inside), short of its time at the starved share (STARVED_WORK at a few %: seconds).
 const BOUND: Duration = Duration::from_millis(1000);
+/// The highest CPU share (%) the starved case's worker got over its wait, measured pinned to one CPU as the gate runs it: 3-6 % in 6 runs (event after 799-1455 ms of 50 ms work),
+/// not the 1 % its weights promise (wakeup and exec slices). The starved case's constants are derived from it, not from the weights.
+const STARVED_SHARE_PCT: u64 = 6;
+/// The starved worker's CPU work: late iff its share < STARVED_WORK / BOUND, kept >= 3 x [`STARVED_SHARE_PCT`] so a kernel that grants a few % more still runs it late.
+/// 200 ms: late iff share < 20 %, the least whole multiple of WORK past 3 x 6 % = 18 %.
+const STARVED_WORK: Duration = WORK.saturating_mul(4);
+/// The starved case's need: starved iff stalled > BOUND - STARVED_NEED. A late run's guaranteed margin is STARVED_NEED - own CPU >= STARVED_NEED - STARVED_WORK, kept >= the
+/// sampler's error over a span (one SAMPLE_PERIOD per edge, doubled), so a correctly placed stall is never judged by a hair.
+/// 400 ms: STARVED_WORK + 4 periods, so starved iff stalled > 600 ms (measured 992-998 ms when the stall was placed right).
+const STARVED_NEED: Duration =
+    STARVED_WORK.saturating_add(atl_host_load::SAMPLE_PERIOD.saturating_mul(4));
 /// A burner scope's CPUWeight when it starves the case: cgroup v2's maximum, against the case scope's default 100, so the case gets 100 / 10100 = 1 % of the shared CPU.
 pub(crate) const STARVE_WEIGHT: u32 = 10_000;
 /// The default CPUWeight (systemd): an equal share.
@@ -188,9 +199,18 @@ impl Case {
         }
     }
 
+    /// The quiet time the case's wait needs.
+    fn need(self) -> Duration {
+        match self {
+            Self::Starved => STARVED_NEED,
+            _ => NEED,
+        }
+    }
+
     fn role(self) -> Role {
         match self {
-            Self::Starved | Self::PassUnderLoad => Role::Work,
+            Self::Starved => Role::StarvedWork,
+            Self::PassUnderLoad => Role::Work,
             Self::NoEvent | Self::AsleepUnderLoad => Role::Silent,
             Self::CrashUnderLoad => Role::Die,
             Self::WrongUnderLoad => Role::Wrong,
@@ -205,6 +225,8 @@ impl Case {
 pub enum Role {
     /// [`WORK`] of CPU, then the event.
     Work,
+    /// [`STARVED_WORK`] of CPU, then the event.
+    StarvedWork,
     /// Never logs: sleeps.
     Silent,
     /// Dies of SIGKILL at once. Not abort(): SIGABRT is a core-dump signal, and a host with `kernel.print-fatal-signals=1` (WSL's default) has the dying task print its registers to the
@@ -243,6 +265,10 @@ pub fn child(args: &ChildArgs) -> Result<ExitCode> {
     match args.role {
         Role::Work => {
             spend(WORK);
+            event(VALUE)
+        }
+        Role::StarvedWork => {
+            spend(STARVED_WORK);
             event(VALUE)
         }
         Role::Late => {
@@ -516,8 +542,10 @@ fn judge(case: Case, cpus: &[u32], log: &Path, brk: Option<Break>) -> Result<Exi
         log,
         &want,
     );
-    wait.need = Some(NEED);
+    wait.need = Some(case.need());
+    let started = Instant::now();
     let outcome = until_child(&wait, &mut worker);
+    let waited = started.elapsed();
     let _ = worker.kill();
     let _ = worker.wait();
     // the case's own tree, apart from the row leaf's counters (a managed row's leaf holds this gate's parent too): an excess here is the case's, not the host's
@@ -526,6 +554,14 @@ fn judge(case: Case, cpus: &[u32], log: &Path, brk: Option<Break>) -> Result<Exi
             "host-load: case tree cpu: gate {} ms, worker {} ms",
             own.as_millis(),
             reaped.as_millis()
+        );
+        // the worker's share of its wait: a kernel that moves it past STARVED_SHARE_PCT shows here (USER_HZ ticks, so +-10 ms)
+        println!(
+            "host-load: case {} share={}% (worker {} ms over {} ms of wait; starved measured <= {STARVED_SHARE_PCT}%)",
+            case.name(),
+            reaped.as_millis() * 100 / waited.as_millis().max(1),
+            reaped.as_millis(),
+            waited.as_millis()
         );
     }
     // the burners starve this process too (its sampler, its judge): the samples past the wait come once they end
@@ -567,11 +603,34 @@ fn judge(case: Case, cpus: &[u32], log: &Path, brk: Option<Break>) -> Result<Exi
 fn role_name(role: Role) -> &'static str {
     match role {
         Role::Work => "work",
+        Role::StarvedWork => "starved-work",
         Role::Silent => "silent",
         Role::Die => "die",
         Role::Wrong => "wrong",
         Role::Late => "late",
         Role::Spin => "spin",
         Role::Burn => "burn",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use atl_host_load::SAMPLE_PERIOD;
+
+    /// The starved case judged far from both thresholds: its need margin covers the sampler's span error twice (one period per edge), and its work stays late at 3 x the highest share measured.
+    #[test]
+    fn the_starved_case_margins_exceed_the_samplers_error() {
+        let margin = STARVED_NEED.saturating_sub(STARVED_WORK);
+        let error = SAMPLE_PERIOD * 2;
+        assert!(
+            margin >= error * 2,
+            "need margin {margin:?} < 2 x sampler error {error:?}"
+        );
+        let late_below_pct = (STARVED_WORK.as_millis() * 100 / BOUND.as_millis()) as u64;
+        assert!(
+            late_below_pct >= 3 * STARVED_SHARE_PCT,
+            "late only below {late_below_pct} % share, want >= 3 x {STARVED_SHARE_PCT} %"
+        );
     }
 }
