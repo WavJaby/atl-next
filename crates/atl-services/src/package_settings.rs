@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! packages.xml's role (AOSP Settings.writeLPr: `<version>` Settings.java:2838, `<shared-user>` :2875, `<updated-package>` :3166): per package name its appId, code path, longVersionCode, flags,
 //! private flags, signer digests; per shared user name its appId. One file, `system/packages.json` in the data root (the services' `--system-dir`), version 1, written through [`state_file::save`] after every publish.
-//! Not yet stored: the fingerprint (SP4-4), updated system packages (SP4-2).
+//! `updated`: the hidden copy of an updated system package (SP4-2). Not yet stored: the fingerprint (SP4-4).
 //! Load drops a /data entry atld no longer lists (its base APK is gone: PMS forgets such a package): its appId is then not registered ([`crate::app_id::AppIds::from_settings`]).
 
 use std::collections::BTreeMap;
@@ -34,6 +34,9 @@ pub struct Entry {
 pub struct PackageSettings {
     pub packages: BTreeMap<String, Entry>,
     pub shared_users: BTreeMap<String, u32>,
+    /// `<updated-package>` (Settings.java:3166): the hidden system copy of each updated system package (code path, version, signers). An update installed over it is `packages`' entry.
+    #[serde(default)]
+    pub updated: BTreeMap<String, Entry>,
 }
 
 impl PackageSettings {

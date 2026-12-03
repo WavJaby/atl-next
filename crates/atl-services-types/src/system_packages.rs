@@ -14,6 +14,11 @@ use std::path::{Path, PathBuf};
 pub const FLAG_SYSTEM: i32 = 1;
 /// ApplicationInfo.FLAG_PERSISTENT (ApplicationInfo.java:213): a system package's manifest flag; a non-system package never keeps it (install.rs Parsed::record).
 pub const FLAG_PERSISTENT: i32 = 1 << 3;
+/// ApplicationInfo.FLAG_UPDATED_SYSTEM_APP (ApplicationInfo.java:240): a /data install over a system package (install.rs update); the system copy is then the disabled one.
+pub const FLAG_UPDATED_SYSTEM_APP: i32 = 1 << 7;
+/// The private flags a system copy's update keeps from it (ApplicationInfo.PRIVATE_FLAG_*: privileged, product, system_ext).
+pub const PARTITION_PRIVATE_FLAGS: i32 =
+    PRIVATE_FLAG_PRIVILEGED | PRIVATE_FLAG_PRODUCT | PRIVATE_FLAG_SYSTEM_EXT;
 /// ApplicationInfo.PRIVATE_FLAG_PRIVILEGED (:535): `priv-app/` (and `/system/framework`).
 pub const PRIVATE_FLAG_PRIVILEGED: i32 = 1 << 3;
 /// ApplicationInfo.PRIVATE_FLAG_PRODUCT (:667).

@@ -283,6 +283,7 @@ fn identity(system_dir: Option<&std::path::Path>, data: &[String]) -> Result<ins
         settings,
         file: Some(file),
         legacy,
+        disabled: Default::default(),
     })
 }
 
@@ -326,7 +327,10 @@ fn main() -> Result<()> {
         Some(dir) => PackageUserStates::load(dir),
         None => PackageUserStates::default(),
     });
-    let packages = Packages::new(scanned, libraries).with_user_state_arc(Arc::clone(&state));
+    // the system copies the scan hid for their /data update (install::scan) are the table's disabled packages
+    let packages = Packages::new(scanned, libraries)
+        .with_disabled(std::mem::take(&mut identity.disabled))
+        .with_user_state_arc(Arc::clone(&state));
     let table = Arc::new(PackageTable::new(packages));
     // the permission states every service checks callers against: the packages' definitions in scan order (framework-res's first), then their requests (permission::initial_states, then runtime grants)
     let permissions = Arc::new(Permissions::with_defaults(

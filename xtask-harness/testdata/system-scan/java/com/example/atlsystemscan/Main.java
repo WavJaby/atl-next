@@ -10,6 +10,7 @@ import android.system.ErrnoException;
 import android.system.Os;
 import android.system.OsConstants;
 import android.util.Log;
+import java.io.File;
 import java.io.FileDescriptor;
 import java.io.FileInputStream;
 import java.io.IOException;
@@ -27,6 +28,10 @@ public class Main extends Activity {
         try {
             ApplicationInfo ai = getPackageManager().getPackageInfo(getPackageName(), 0).applicationInfo;
             Log.i(TAG, "system " + ((ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0) + " source " + ai.sourceDir);
+            Log.i(TAG, "version " + getPackageManager().getPackageInfo(getPackageName(), 0).versionCode);
+            // FLAG_UPDATED_SYSTEM_APP (ApplicationInfo.java:240; hidden API, absent from the fixture's android.jar)
+            Log.i(TAG, "updated " + ((ai.flags & (1 << 7)) != 0));
+            Log.i(TAG, marker());
             // probes (plan play-g8): does the installed persistent flag and the signer reach the app
             Log.i(TAG, "persistent " + ((ai.flags & ApplicationInfo.FLAG_PERSISTENT) != 0));
             Log.i(TAG, "signer " + signerDigest());
@@ -50,6 +55,18 @@ public class Main extends Activity {
         Log.i(TAG, platform());
         Log.i(TAG, "done");
         finish(); // Theme.NoDisplay requires it before onResume
+    }
+
+    /** A file in the app's data dir: "marker kept" when an earlier run on the same data root left it, else it is made ("marker new"). */
+    private String marker() {
+        File marker = new File(getFilesDir(), "marker");
+        String was = marker.exists() ? "kept" : "new";
+        try {
+            marker.createNewFile();
+        } catch (IOException e) {
+            return "marker failed " + e;
+        }
+        return "marker " + was;
     }
 
     /**

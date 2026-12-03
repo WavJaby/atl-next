@@ -1294,9 +1294,9 @@ impl Host {
                 .unwrap_or_else(|e| e.into_inner())
                 .get(package)
                 .copied();
-            // an update: the same package at the same uid, not a system package (P4c decides which updates are accepted)
+            // an update: the same package at the same uid, a system package's included (its scan committed it; install.rs `update` checks the signer)
             ensure!(
-                installed.is_none_or(|c| c.uid == uid && !c.system),
+                installed.is_none_or(|c| c.uid == uid),
                 "{package}: already installed"
             );
             match in_place.as_deref() {
@@ -1480,15 +1480,20 @@ impl Host {
             "{dir}: not scanned"
         );
         // the same split as `commit`: the lane is the only writer of `committed`
+        let on_data = dir.starts_with(&format!("{DATA_APP}/"));
+        let scanned_as = i
+            .committed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(package)
+            .copied();
+        // a /data copy may replace the system copy of its name at the same uid: the update the boot scan kept (install.rs `scan`); anything else is a duplicate
+        let updates_system = on_data && scanned_as.is_some_and(|c| c.system && c.uid == uid);
         ensure!(
-            !i.committed
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains_key(package),
+            scanned_as.is_none() || updates_system,
             "{package}: already installed"
         );
         // a /data package is its dir's name at an application uid, as a session's commit; a later session of it is an update (`system: false`)
-        let on_data = dir.starts_with(&format!("{DATA_APP}/"));
         if on_data {
             ensure!(
                 dir.strip_prefix(DATA_APP).and_then(|n| n.strip_prefix('/')) == Some(package),
@@ -1514,6 +1519,20 @@ impl Host {
                 },
             );
         log(format_args!("scanned {package}: uid {uid}, code {dir}"));
+        Ok(())
+    }
+
+    /// Request `RemoveCode` (installd rmPackageDir): the /data code of `package` goes, its data dirs stay. Only the boot scan asks (install.rs `scan`), so nothing runs from it.
+    fn remove_code(&self, package: &str) -> Result<()> {
+        ensure!(
+            valid_package_name(package),
+            "{package:?}: not a package name"
+        );
+        let dir = self.root.package(package, host_layout::Item::Apk);
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)?;
+            log(format_args!("removed code of {package}"));
+        }
         Ok(())
     }
 
@@ -2523,6 +2542,9 @@ fn answerer(host: Arc<Host>) -> impl FnMut(Request) -> Response + Send + 'static
             Request::ScanCommit { dir, package, uid } => host
                 .scan_commit(&dir, &package, uid)
                 .map(|()| Response::Committed),
+            Request::RemoveCode { package } => {
+                host.remove_code(&package).map(|()| Response::CodeRemoved)
+            }
             Request::Notify {
                 package,
                 key,

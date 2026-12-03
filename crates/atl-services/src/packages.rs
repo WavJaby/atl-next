@@ -32,7 +32,8 @@ const CATEGORY_DEFAULT: &str = "android.intent.category.DEFAULT";
 /// Build.VERSION_CODES.R: FILTER_APPLICATION_QUERY is enabled from R on (PackageManager.java:5684-5686), so an app below it sees every package.
 const VERSION_CODES_R: i32 = 30;
 pub(crate) use atl_services_types::system_packages::{
-    FLAG_PERSISTENT, FLAG_SYSTEM, PRIVATE_FLAG_PRIVILEGED,
+    FLAG_PERSISTENT, FLAG_SYSTEM, FLAG_UPDATED_SYSTEM_APP, PARTITION_PRIVATE_FLAGS,
+    PRIVATE_FLAG_PRIVILEGED,
 };
 /// (package, app id) of the platform packages a device image installs but ATL ships no APK for, as getPackageUid answers them there. com.android.shell: frameworks/base/packages/Shell
 /// AndroidManifest.xml sharedUserId android.uid.shell = SHELL_UID; `am start` (atl-am) names it as its calling package (ActivityManagerShellCommand SHELL_PACKAGE_NAME).
@@ -169,6 +170,8 @@ const PROTECTED_BROADCAST_PREFIXES: [&str; 4] = [
 pub struct Packages {
     list: Vec<PackageRecord>,
     libraries: BTreeMap<String, Library>,
+    /// PackageSetting.disabled (Settings.disableSystemPackageLPw): the system copy an installed update hides, by name. Not in `list`; it answers nothing.
+    disabled_system: BTreeMap<String, PackageRecord>,
     /// the table's state, shared by every list of one table: [`PackageTable::publish`] refuses a list that does not carry it
     user: Arc<PackageUserStates>,
 }
@@ -179,8 +182,22 @@ impl Packages {
         Packages {
             list,
             libraries,
+            disabled_system: BTreeMap::new(),
             user: Arc::new(PackageUserStates::default()),
         }
+    }
+
+    /// These packages with `disabled` as their hidden system copies (the boot scan's, or the ones a publish displaced).
+    pub fn with_disabled(self, disabled: BTreeMap<String, PackageRecord>) -> Self {
+        Packages {
+            disabled_system: disabled,
+            ..self
+        }
+    }
+
+    /// The system copies hidden by an installed update, by name (Settings' disabled packages).
+    pub fn disabled_system(&self) -> &BTreeMap<String, PackageRecord> {
+        &self.disabled_system
     }
 
     /// PackageManagerService.isProtectedBroadcast (:5526-5540): the prefix rules, then mProtectedBroadcasts = every package's `<protected-broadcast>`s (framework-res's: package `android`). A null action is not protected.
@@ -228,6 +245,7 @@ impl Packages {
         Packages {
             list,
             libraries: self.libraries.clone(),
+            disabled_system: self.disabled_system.clone(),
             user: Arc::clone(&self.user),
         }
     }

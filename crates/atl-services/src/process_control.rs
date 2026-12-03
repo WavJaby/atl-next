@@ -90,6 +90,17 @@ impl ControlSocket {
         }
     }
 
+    /// Removes the /data code of `package` (installd rmPackageDir; its data dirs stay).
+    pub fn remove_code(&self, package: &str) -> io::Result<()> {
+        match self.call(&Request::RemoveCode {
+            package: package.to_owned(),
+        })? {
+            Response::CodeRemoved => Ok(()),
+            Response::Error { message } => Err(io::Error::other(message)),
+            other => Err(io::Error::other(format!("remove code answered {other:?}"))),
+        }
+    }
+
     /// Accepts scan `dir` as `package` of `uid`: its data dirs are created.
     pub fn scan_commit(&self, dir: &str, package: &str, uid: u32) -> io::Result<()> {
         match self.call(&Request::ScanCommit {

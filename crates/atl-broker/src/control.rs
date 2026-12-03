@@ -108,6 +108,11 @@ pub enum Request {
     Scan {
         dir: String,
     },
+    /// installd's rmPackageDir: the code of /data package `package` (`apps/<package>/apk`) goes; its data dirs stay (installd destroyAppData is a separate request). The services
+    /// send it at boot only: a system copy that supersedes the /data update, or a /data copy a system package disables. Answered [`Response::CodeRemoved`].
+    RemoveCode {
+        package: String,
+    },
     /// The services accepted scan `dir` as `package`: create its data dirs (installd createAppData, as for any package) and let start requests name it. Answered [`Response::Committed`].
     ScanCommit {
         dir: String,
@@ -146,6 +151,7 @@ impl Request {
             | Request::Scan { .. }
             | Request::Commit { .. }
             | Request::ScanCommit { .. }
+            | Request::RemoveCode { .. }
             | Request::Abandon { .. } => true,
             Request::Start(_)
             | Request::Kill { .. }
@@ -222,6 +228,8 @@ pub enum Response {
     Committed,
     /// The refused session's staged entry is gone ([`Request::Abandon`]).
     Abandoned,
+    /// The /data package's code is gone ([`Request::RemoveCode`]); absent code is not an error.
+    CodeRemoved,
     /// The notification's fate.
     Notified {
         outcome: NotifyOutcome,

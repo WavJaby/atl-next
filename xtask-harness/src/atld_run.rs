@@ -921,6 +921,27 @@ const DEBUG_DNAME: &str = "CN=Android Debug,O=Android,C=US";
 /// The plugin's validity: 30 years in days.
 const DEBUG_VALIDITY_DAYS: &str = "10950";
 
+/// `keytool -genkeypair` of the debug key's parameters with `dname` into `keystore`, when absent (a temporary name, then renamed: no half file).
+fn make_keystore(bin: &Path, keystore: &Path, dname: &str) -> Result<()> {
+    if keystore.is_file() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(keystore.parent().context("keystore dir")?)?;
+    let out = keystore.with_extension(format!("tmp{}", std::process::id()));
+    host_art::exec(
+        Command::new(bin.join("keytool"))
+            .args(["-genkeypair", "-keystore"])
+            .arg(&out)
+            .args(["-storepass", DEBUG_PASSWORD, "-keypass", DEBUG_PASSWORD])
+            .args(["-alias", DEBUG_ALIAS, "-dname", dname])
+            .args(["-keyalg", "RSA", "-keysize", "2048"])
+            .args(["-validity", DEBUG_VALIDITY_DAYS]),
+        "keytool -genkeypair",
+    )?;
+    std::fs::rename(&out, keystore)?;
+    Ok(())
+}
+
 impl Signer {
     /// The built jar (refused when missing: `native --for <gate>` builds it) and the keystore, made once and kept; written to a temporary name, then renamed, so concurrent gates never see half a file.
     fn new(jdk: &Path, java_out: &Path) -> Result<Signer> {
@@ -928,25 +949,21 @@ impl Signer {
         let jar = java_out.join(APK_SIGNER_JAR);
         ensure!(jar.is_file(), "missing input {}", jar.display());
         let keystore = java_out.join(DEBUG_KEYSTORE);
-        if !keystore.is_file() {
-            std::fs::create_dir_all(keystore.parent().context("keystore dir")?)?;
-            let out = keystore.with_extension(format!("tmp{}", std::process::id()));
-            host_art::exec(
-                Command::new(bin.join("keytool"))
-                    .args(["-genkeypair", "-keystore"])
-                    .arg(&out)
-                    .args(["-storepass", DEBUG_PASSWORD, "-keypass", DEBUG_PASSWORD])
-                    .args(["-alias", DEBUG_ALIAS, "-dname", DEBUG_DNAME])
-                    .args(["-keyalg", "RSA", "-keysize", "2048"])
-                    .args(["-validity", DEBUG_VALIDITY_DAYS]),
-                "keytool -genkeypair",
-            )?;
-            std::fs::rename(&out, &keystore)?;
-        }
+        make_keystore(&bin, &keystore, DEBUG_DNAME)?;
         Ok(Signer {
             jar,
             keystore,
             java: bin.join("java"),
+        })
+    }
+
+    /// The same tool with another key (`keystore` made once with `dname`, as the debug one): a fixture signed by it is a different signer (the signer-mismatch row).
+    pub fn with_keystore(&self, jdk: &Path, keystore: &Path, dname: &str) -> Result<Signer> {
+        make_keystore(&jdk.join("bin"), keystore, dname)?;
+        Ok(Signer {
+            jar: self.jar.clone(),
+            keystore: keystore.to_owned(),
+            java: self.java.clone(),
         })
     }
 
@@ -1834,6 +1851,32 @@ impl ApkTools {
         assets: Option<&Path>,
         srcjars: &[PathBuf],
     ) -> Result<PathBuf> {
+        self.build_signed(
+            &self.signer,
+            fixture,
+            work,
+            class_jars,
+            native,
+            assets,
+            srcjars,
+        )
+    }
+
+    /// [`Self::build_with`] signed by `signer` (a fixture of another key: `Signer::with_keystore`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "build_with's parameters plus the signer"
+    )]
+    pub fn build_signed(
+        &self,
+        signer: &Signer,
+        fixture: &Path,
+        work: &Path,
+        class_jars: &[PathBuf],
+        native: Option<&NativeLibs>,
+        assets: Option<&Path>,
+        srcjars: &[PathBuf],
+    ) -> Result<PathBuf> {
         if work.exists() {
             std::fs::remove_dir_all(work)?;
         }
@@ -1916,7 +1959,7 @@ impl ApkTools {
             )?;
         }
         zipalign(&apk)?;
-        self.signer.sign(&apk)?;
+        signer.sign(&apk)?;
         Ok(apk)
     }
 

@@ -5,7 +5,7 @@
 //! All or nothing: any session that fails (installer exit, decode, commit) fails the install, and no package is registered. One exception, as PMS: a boot session refused as a downgrade
 //! ([`change_of`]) fails alone; the installed package stays as the /data boot scan registered it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -24,7 +24,10 @@ use crate::installed::{Installed as Decoded, UsesLibrary, VERSION_CODES_R};
 use crate::package::same_signers;
 use crate::package_settings::{Entry, PackageSettings};
 use crate::package_state::PackageUserStates;
-use crate::packages::{InstallFields, PackageRecord, PackageTable, Packages, Permissions};
+use crate::packages::{
+    FLAG_SYSTEM, FLAG_UPDATED_SYSTEM_APP, InstallFields, PARTITION_PRIVATE_FLAGS, PackageRecord,
+    PackageTable, Packages, Permissions,
+};
 use crate::process_control::{ControlSocket, ScanReply};
 
 /// The diag interface the install's counts go under (PackageManagerService's binder name).
@@ -43,6 +46,8 @@ pub struct Identity {
     pub file: Option<PathBuf>,
     /// M2, a pre-P7 root: (its /data app count, keystore top), reserved by [`scan`] after the system dirs ([`crate::app_id::legacy_floor`]); None otherwise.
     pub legacy: Option<(u32, Option<u32>)>,
+    /// The system copies this boot's scan hid for their /data update (Settings' disabled packages); [`scan`] fills it, the services' table takes it.
+    pub disabled: BTreeMap<String, PackageRecord>,
 }
 
 impl Identity {
@@ -53,6 +58,7 @@ impl Identity {
             settings: PackageSettings::default(),
             file: None,
             legacy: None,
+            disabled: BTreeMap::new(),
         }
     }
 
@@ -84,19 +90,24 @@ impl Identity {
             .map(|e| e.app_id)
     }
 
+    /// The stored row of `record` installed at `code_path` with `version` (Settings.writeLPr's per-package fields).
+    fn entry(record: &PackageRecord, code_path: &str, version: i64) -> Entry {
+        let app = record.app();
+        Entry {
+            app_id: record.uid,
+            code_path: code_path.to_owned(),
+            long_version_code: version,
+            flags: i64::from(app.flags),
+            private_flags: i64::from(app.private_flags),
+            signers: crate::package::signer_digests(record.info.signing_info.as_ref()),
+        }
+    }
+
     /// Records `record` installed at `code_path` with `version` (Settings.writeLPr's per-package row).
     fn record(&mut self, record: &PackageRecord, code_path: &str, version: i64) {
-        let app = record.app();
         self.settings.packages.insert(
             record.name().to_owned(),
-            Entry {
-                app_id: record.uid,
-                code_path: code_path.to_owned(),
-                long_version_code: version,
-                flags: i64::from(app.flags),
-                private_flags: i64::from(app.private_flags),
-                signers: crate::package::signer_digests(record.info.signing_info.as_ref()),
-            },
+            Self::entry(record, code_path, version),
         );
         if let Some(shared) = record.info.shared_user_id.as_deref() {
             self.settings
@@ -196,7 +207,8 @@ impl Installer {
                         f.message
                     ));
                 }
-                Err(f) if f.code == DOWNGRADE => {
+                // a refused boot update fails alone, the installed package stays (AOSP's install failure; SP4-2: the system copy or the /data update stays)
+                Err(f) if f.code == DOWNGRADE || f.code == UPDATE_INCOMPATIBLE => {
                     log(format_args!("install session {session}: {}", f.message));
                 }
                 Err(f) => return Err(anyhow::Error::msg(f.message)),
@@ -226,6 +238,7 @@ impl Installer {
             names,
             uid,
             fresh,
+            flags,
         } = self
             .check(identity, session, &frames, origin, pending)
             .map_err(|f| self.abandon(session, f))?;
@@ -243,7 +256,7 @@ impl Installer {
             return Err(failure(INTERNAL, e));
         }
         let code_dir = format!("{DATA_APP}/{name}");
-        let record = parsed.record(uid, &code_dir, true, (0, 0), &self.config);
+        let record = parsed.record(uid, &code_dir, true, flags, &self.config);
         Ok(Installed {
             record,
             reported: Reported {
@@ -338,10 +351,12 @@ impl Installer {
             names,
             uid,
             fresh,
+            flags: (0, 0),
         })
     }
 
     /// An install of `old`, the installed package of its name (P4c, PMS's replace): its refusals in the table's order, then the update. The uid is `old`'s: the pool gives none.
+    /// Over a system package the update is /data code with FLAG_SYSTEM | FLAG_UPDATED_SYSTEM_APP, the system copy's partition flags kept (InstallPackageHelper `:2033-2050` signer check; `:2454` disable).
     /// `recorded` = the stored version. A Session's equal version is an update; a Boot's is Unchanged (the same code given again), and a Boot downgrade fails that session alone ([`Installer::boot`]).
     fn update(
         &self,
@@ -352,12 +367,6 @@ impl Installer {
         origin: Origin,
     ) -> Result<Checked, Failure> {
         let name = parsed.name.clone();
-        if old.app().flags & crate::packages::FLAG_SYSTEM != 0 {
-            return Err(refusal_text(
-                INTERNAL,
-                format!("updating system package {name} is not modelled"),
-            ));
-        }
         let version = long_version(&parsed.info);
         // the stored version, else the installed code's; a lower one is a Downgrade, counted by change_of
         let from = recorded.unwrap_or_else(|| long_version(&old.info));
@@ -406,6 +415,15 @@ impl Installer {
         ) {
             return Err(refusal_text(MISSING_SHARED_LIBRARY, message));
         }
+        // an update of a system package keeps its partition flags (ScanPackageUtils: the system scan's flags, PRIVILEGED/PRODUCT/SYSTEM_EXT) and is marked updated
+        let flags = if old.app().flags & FLAG_SYSTEM != 0 {
+            (
+                FLAG_SYSTEM | FLAG_UPDATED_SYSTEM_APP,
+                old.app().private_flags & PARTITION_PRIVATE_FLAGS,
+            )
+        } else {
+            (0, 0)
+        };
         let names = renames(&parsed, session)?;
         Ok(Checked {
             parsed,
@@ -414,6 +432,7 @@ impl Installer {
             names,
             uid: old.uid,
             fresh: false,
+            flags,
         })
     }
 
@@ -453,13 +472,37 @@ impl Installer {
                 (i.record, i.reported)
             })
             .unzip();
-        let next = snapshot.with_records(records);
+        // a system copy an update replaces is hidden, not dropped (Settings.disableSystemPackageLPw): the table keeps it as disabled, its row moves to `updated` below
+        let mut disabled = snapshot.disabled_system().clone();
+        for n in &names {
+            if let Some(old) = snapshot
+                .by_name(n)
+                .filter(|o| is_system_copy(o.app().flags))
+            {
+                disabled.insert(n.clone(), old.clone());
+            }
+        }
+        let next = snapshot.with_records(records).with_disabled(disabled);
         self.permissions.packages_added(&next, &names);
         self.table.publish(next);
         // restoreComponentSettings (IPH :590-596): an override of a component the new version no longer has goes
         let published = self.table.snapshot();
         for r in &reports {
             if let Some(p) = published.by_name(&r.package) {
+                // the stored system row, before the update's row replaces it (AOSP's disabled setting: the copy to fall back to)
+                if let Some(row) = identity
+                    .settings
+                    .packages
+                    .get(&r.package)
+                    .filter(|e| is_system_copy_row(e.flags))
+                    .cloned()
+                {
+                    identity
+                        .settings
+                        .updated
+                        .entry(r.package.clone())
+                        .or_insert(row);
+                }
                 identity.record(p, &format!("{DATA_APP}/{}", r.package), r.version);
                 self.state
                     .retain_components(&r.package, |c| p.has_component(c));
@@ -563,6 +606,8 @@ struct Checked {
     names: Vec<StagedName>,
     uid: u32,
     fresh: bool,
+    /// (flags, private flags) the record takes beyond the install's own (an update of a system package: FLAG_SYSTEM | FLAG_UPDATED_SYSTEM_APP)
+    flags: (i32, i32),
 }
 
 impl std::fmt::Display for Failure {
@@ -691,10 +736,35 @@ pub fn scan(
             .map(|name| (format!("{DATA_APP}/{name}"), 0, 0, true)),
     );
     let mut records: Vec<PackageRecord> = Vec::new();
+    // system packages whose /data copy this boot removed (system_copy_decision): their /data dir is not scanned
+    let mut removed: BTreeSet<String> = BTreeSet::new();
+    // /data copies scanned as the update of a hidden system copy (identity.disabled); a hidden copy without one stands again below
+    let mut rescanned: BTreeSet<String> = BTreeSet::new();
     for (i, (dir, flags, private_flags, uniform)) in dirs.into_iter().enumerate() {
         if i == first_data {
             identity.reserve_legacy();
         }
+        let data_name = dir
+            .strip_prefix(DATA_APP)
+            .and_then(|n| n.strip_prefix('/'))
+            .map(str::to_owned);
+        if let Some(name) = data_name.as_deref()
+            && removed.contains(name)
+        {
+            log(format_args!(
+                "scan {dir}: skipped: the system package of this name replaces it"
+            ));
+            continue;
+        }
+        // a /data copy of a hidden system copy is that copy's update: FLAG_SYSTEM | FLAG_UPDATED_SYSTEM_APP, the copy's partition flags
+        let (flags, private_flags) =
+            match data_name.as_deref().and_then(|n| identity.disabled.get(n)) {
+                Some(hidden) => (
+                    FLAG_SYSTEM | FLAG_UPDATED_SYSTEM_APP,
+                    hidden.app().private_flags & PARTITION_PRIVATE_FLAGS,
+                ),
+                None => (flags, private_flags),
+            };
         let frames = match control.scan(&dir)? {
             ScanReply::Staged(frames) => frames,
             ScanReply::Refused(verdict) => {
@@ -731,12 +801,42 @@ pub fn scan(
             .scan_commit(&dir, &parsed.name, uid)
             .with_context(|| format!("committing scanned {}", parsed.name))?;
         let version = long_version(&parsed.info);
+        let name = parsed.name.clone();
         let record = parsed.record(uid, &dir, uniform, (flags, private_flags), c);
+        if !uniform
+            && system_copy_decision(identity, control, &record, &dir, version, &mut removed)?
+        {
+            // hidden: the /data copy is its update. The stored copy row is kept when one is (a later boot compares against it)
+            identity
+                .settings
+                .updated
+                .entry(name.clone())
+                .or_insert_with(|| Identity::entry(&record, &dir, version));
+            identity.disabled.insert(name, record);
+            continue;
+        }
+        if uniform && identity.disabled.contains_key(&name) {
+            rescanned.insert(name.clone());
+        }
         identity.record(&record, &dir, version);
         records.push(record);
     }
     // no /data dir scanned: the floor still precedes the boot sessions
     identity.reserve_legacy();
+    // a hidden copy whose /data update was not scanned stands again (its update is gone): its row is the copy's
+    for (name, record) in std::mem::take(&mut identity.disabled) {
+        if rescanned.contains(&name) {
+            identity.disabled.insert(name, record);
+            continue;
+        }
+        log(format_args!(
+            "scan: system package {name} enabled: its /data update is gone"
+        ));
+        if let Some(row) = identity.settings.updated.remove(&name) {
+            identity.settings.packages.insert(name, row);
+        }
+        records.push(record);
+    }
     for r in &records {
         if let Some(message) = native_unmet(
             r.name(),
@@ -761,6 +861,86 @@ pub fn scan(
         log(format_args!("scan: {on_data} /data packages"));
     }
     Ok(records)
+}
+
+/// A system copy, not an update of one (FLAG_UPDATED_SYSTEM_APP clear): what an installed update hides.
+fn is_system_copy(flags: i32) -> bool {
+    flags & FLAG_SYSTEM != 0 && flags & FLAG_UPDATED_SYSTEM_APP == 0
+}
+
+/// [`is_system_copy`] over a stored row's flags (Entry.flags).
+fn is_system_copy_row(flags: i64) -> bool {
+    i32::try_from(flags).is_ok_and(is_system_copy)
+}
+
+/// The boot scan's decision for system copy `record` at `dir` (version `version`) whose name the store already holds: an `updated` row (an update was installed over it) or a
+/// /data row (a /data install that a system copy arrives over). AOSP scanSystemPackageLI / addForInitLI (InstallPackageHelper :4267-4460).
+/// true = hidden: the /data copy is the update, the copy goes to `identity.disabled`. false = recorded; a /data copy of the name is removed (`removed`): the code goes (RemoveCode), the data dirs stay.
+/// No row for the name: false, nothing decided; a /data copy of it is then skipped as already scanned.
+fn system_copy_decision(
+    identity: &mut Identity,
+    control: &ControlSocket,
+    record: &PackageRecord,
+    dir: &str,
+    version: i64,
+    removed: &mut BTreeSet<String>,
+) -> Result<bool> {
+    let name = record.name().to_owned();
+    if let Some(updated) = identity.settings.updated.get(&name) {
+        if version > updated.long_version_code {
+            log(format_args!(
+                "System package updated; name: {name}; {} --> {version}; {dir}",
+                updated.long_version_code
+            ));
+            control
+                .remove_code(&name)
+                .with_context(|| format!("removing the /data code of {name}"))?;
+            identity.settings.updated.remove(&name);
+            removed.insert(name);
+            return Ok(false);
+        }
+        log(format_args!(
+            "System package disabled; name: {name}; old: {} @ {version}; new: {dir} @ {}",
+            updated.code_path, updated.long_version_code
+        ));
+        return Ok(true);
+    }
+    // a /data install, not an update (FLAG_SYSTEM clear)
+    let Some(stored) = identity
+        .settings
+        .packages
+        .get(&name)
+        .filter(|e| {
+            e.code_path.starts_with(&format!("{DATA_APP}/"))
+                && e.flags & i64::from(FLAG_SYSTEM) == 0
+        })
+        .cloned()
+    else {
+        return Ok(false);
+    };
+    let mismatch =
+        stored.signers != crate::package::signer_digests(record.info.signing_info.as_ref());
+    if !mismatch && version <= stored.long_version_code {
+        log(format_args!(
+            "System package disabled; name: {name}; old: {} @ {}; new: {dir} @ {version}",
+            stored.code_path, stored.long_version_code
+        ));
+        return Ok(true);
+    }
+    let verdict = if mismatch {
+        "System package signature mismatch"
+    } else {
+        "System package enabled"
+    };
+    log(format_args!(
+        "{verdict}; name: {name}; {} @ {} --> {dir} @ {version}",
+        stored.code_path, stored.long_version_code
+    ));
+    control
+        .remove_code(&name)
+        .with_context(|| format!("removing the /data code of {name}"))?;
+    removed.insert(name);
+    Ok(false)
 }
 
 /// One installer run's decoded frames, and the package name they give.
@@ -1589,9 +1769,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// An installed system package is not updated by a running install (D9): refused by name, the session dropped, nothing committed, no freeze.
+    /// An update of an installed system package is checked by signer like any update (SP4-2): an unsigned pair does not match, so refused as UPDATE_INCOMPATIBLE; the session dropped,
+    /// nothing committed, no freeze.
     #[test]
-    fn a_system_package_is_not_updated() {
+    fn a_system_package_update_with_another_signer_is_refused() {
         let record = installed_record(
             "sys",
             "com.example.app",
@@ -1604,8 +1785,8 @@ mod tests {
         assert_eq!(
             out.result,
             Err(Failure {
-                code: "INSTALL_FAILED_INTERNAL_ERROR",
-                message: "updating system package com.example.app is not modelled".into(),
+                code: "INSTALL_FAILED_UPDATE_INCOMPATIBLE",
+                message: "Existing package com.example.app signatures do not match newer version; ignoring!".into(),
             })
         );
         assert_eq!(out.requests, ["Install", "Abandon"]);

@@ -15,16 +15,19 @@
 //! The identity arm (shared-atld P7): three runs on one data root R. Run 1 installs A and B as sessions; run 2 gives no session: A and B are there (the /data boot scan) at run 1's uids;
 //! run 3 gives B then A: the same uids. Uids are read from atld's log (`installed|scanned <pkg>: uid N`), never predicted. Lock row: a second atld on R while run 2 holds it exits non-zero
 //! naming the holder's pid. `--break-no-store` removes R's `system/packages.json` after run 1: run 2's uids must differ.
+//!
+//! The updated-system row (SP4-2, [`updated_system`]): five runs on one data root, the system copy v1 (or v9 in run 5) placed by `--file`; the update checks are the module
+//! doc of [`updated_system`]. Versions are the fixture's manifest with its versionCode rewritten in scratch; v3 is signed by another key.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use atl_layout::Layout;
 
 use crate::app::kill_pid;
-use crate::atld_run::{Package, Run, Runtime};
+use crate::atld_run::{Package, Run, Runtime, Signer};
 use crate::keys;
 use crate::signing;
 use crate::wait::{LOOP_POLL, Miss, Wait, judge_checks, stopped_at, until_child};
@@ -140,6 +143,9 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         code = ExitCode::FAILURE;
     }
     if identity(root, args, &work, &apk)? == ExitCode::FAILURE {
+        code = ExitCode::FAILURE;
+    }
+    if updated_system(root, args, &work)? == ExitCode::FAILURE {
         code = ExitCode::FAILURE;
     }
     Ok(code)
@@ -305,6 +311,181 @@ fn identity(root: &Path, args: &Args, work: &Path, apk: &Path) -> Result<ExitCod
         code = ExitCode::FAILURE;
     }
     Ok(code)
+}
+
+/// Copies the tree `from` to `to` (a fixture version is made from the fixture in scratch, never in the repo).
+fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let dst = to.join(e.file_name());
+        if e.file_type()?.is_dir() {
+            copy_tree(&e.path(), &dst)?;
+        } else {
+            std::fs::copy(e.path(), dst)?;
+        }
+    }
+    Ok(())
+}
+
+/// The fixture at `version` (its manifest's versionCode), built signed by `signer` (None: the debug key).
+fn version_apk(
+    root: &Path,
+    rt: &Runtime,
+    work: &Path,
+    version: u32,
+    signer: Option<&Signer>,
+) -> Result<PathBuf> {
+    let src = work.join("updated").join(format!("src-v{version}"));
+    if src.exists() {
+        std::fs::remove_dir_all(&src)?;
+    }
+    copy_tree(&root.join(FIXTURE), &src)?;
+    let manifest = src.join("AndroidManifest.xml");
+    let text = std::fs::read_to_string(&manifest)?;
+    ensure!(
+        text.contains("android:versionCode=\"1\""),
+        "{}: no versionCode 1 to set",
+        manifest.display()
+    );
+    std::fs::write(
+        &manifest,
+        text.replace(
+            "android:versionCode=\"1\"",
+            &format!("android:versionCode=\"{version}\""),
+        ),
+    )?;
+    let out = work.join("updated").join(format!("apk-v{version}"));
+    match signer {
+        Some(s) => rt.apk.build_signed(s, &src, &out, &[], None, None, &[]),
+        None => rt.apk.build(&src, &out, &[], None, None),
+    }
+}
+
+/// What one updated-row run left: the app's log, atld's log, the services' log.
+struct Left {
+    app: String,
+    atld: String,
+    services: String,
+}
+
+/// One updated-row run on data root `data` with the system copy `system` placed in /product: launches the fixture, waits for its done line, stops atld.
+fn updated_run(
+    rt: Runtime,
+    work: &Path,
+    name: &str,
+    packages: Vec<Package>,
+    system: &Path,
+) -> Result<Left> {
+    let rt = rt.with_fixture_file(system.to_path_buf(), &system_path());
+    let dir = work.join("updated").join(name);
+    let run = Run {
+        root: dir.join("root"),
+        scratch: dir.join("scratch"),
+        launch: Some(PACKAGE.to_owned()),
+        packages,
+        libraries: vec![],
+        shell: None,
+        log_tags: "*:i".into(),
+    };
+    let mut atld = rt.start_atld(&run)?;
+    let done_line = |t: &str| t.contains(DONE);
+    let app = run.log(PACKAGE);
+    let done = Wait::log(
+        "system-scan-updated-done",
+        format!("no {DONE:?} line within {LIMIT:?}"),
+        LIMIT,
+        &app,
+        &done_line,
+    )
+    .every(LOOP_POLL);
+    // a miss is a failed check below (its logs lack the lines), not a stop of the row
+    let _ = until_child(&done, &mut atld);
+    let _ = run.stop(&mut atld)?;
+    let read = atl_diag::logfiles::read;
+    Ok(Left {
+        app: read(&run.log(PACKAGE)),
+        atld: read(&run.atld_log()),
+        services: read(&run.log("services")),
+    })
+}
+
+/// The fixture's product path (the system arm's).
+fn system_path() -> String {
+    format!("{}/app/{MODULE}/{MODULE}.apk", atl_android_paths::PRODUCT)
+}
+
+/// The updated-system row (SP4-2, module doc): fixture versions 1 and 2 (the system key), 3 (another key) and 9 (system), one data root R, the system copy v1 placed by `--file` in
+/// runs 1-4 and v9 in run 5. Run 2 installs v2 as an update over the system copy; run 3 gives no session and keeps it; run 4 refuses v3 (INSTALL_FAILED_UPDATE_INCOMPATIBLE) and starts v2;
+/// run 5 finds a newer system copy: the /data update goes, the app's data dir (the marker file of run 1) stays.
+fn updated_system(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
+    let rt = fixture_runtime(root, args)?;
+    let other = rt.apk.signer.with_keystore(
+        &rt.apk.jdk,
+        &work.join("updated").join("other.keystore"),
+        "CN=ATL other key",
+    )?;
+    let v1 = version_apk(root, &rt, work, 1, None)?;
+    let v2 = version_apk(root, &rt, work, 2, None)?;
+    let v3 = version_apk(root, &rt, work, 3, Some(&other))?;
+    let v9 = version_apk(root, &rt, work, 9, None)?;
+    let data = work.join("updated").join("data");
+    if data.exists() {
+        std::fs::remove_dir_all(&data)?;
+    }
+    std::fs::create_dir_all(&data)?;
+    let fresh = || -> Result<Runtime> { Ok(fixture_runtime(root, args)?.with_data_root(&data)) };
+    let r1 = updated_run(fresh()?, work, "run1", vec![], &v1)?;
+    let r2 = updated_run(fresh()?, work, "run2", vec![Package::base(v2.clone())], &v1)?;
+    let r3 = updated_run(fresh()?, work, "run3", vec![], &v1)?;
+    let r4 = updated_run(fresh()?, work, "run4", vec![Package::base(v3)], &v1)?;
+    let r5 = updated_run(fresh()?, work, "run5", vec![], &v9)?;
+    let (u1, u2, u3, u5) = (
+        uid_of(&r1.atld, PACKAGE),
+        uid_of(&r2.atld, PACKAGE),
+        uid_of(&r3.atld, PACKAGE),
+        uid_of(&r5.atld, PACKAGE),
+    );
+    let data_source = format!("source /data/app/{PACKAGE}/base.apk");
+    let update_on = |t: &str| {
+        t.contains("version 2")
+            && t.contains("updated true")
+            && t.contains("system true")
+            && t.contains(&data_source)
+    };
+    let marker_kept = |t: &str| t.contains("marker kept");
+    let data_apk = data.join("apps").join(PACKAGE).join("apk");
+    let checks = [
+        (
+            "run 1 scans the system copy at version 1, not updated",
+            r1.app.contains("version 1") && r1.app.contains("updated false") && u1.is_some(),
+        ),
+        (
+            "run 2 installs v2 over the system copy: FLAG_SYSTEM | FLAG_UPDATED_SYSTEM_APP, sourceDir in /data, run 1's uid",
+            update_on(&r2.app) && u2.is_some() && u2 == u1,
+        ),
+        (
+            "run 3 (no session) keeps the update: as run 2, run 1's uid",
+            update_on(&r3.app) && u3 == u1 && marker_kept(&r3.app),
+        ),
+        (
+            "run 4 refuses v3 of another key (INSTALL_FAILED_UPDATE_INCOMPATIBLE) and the start goes on at v2",
+            r4.atld.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE") && update_on(&r4.app),
+        ),
+        (
+            "run 5 (v9 in /product): System package updated, the /data code goes, sourceDir in /product, not updated, the data dir's marker stays",
+            r5.services
+                .contains(&format!("System package updated; name: {PACKAGE}"))
+                && r5.app.contains("version 9")
+                && r5.app.contains("updated false")
+                && r5.app.contains(&format!("source {}", system_path()))
+                && marker_kept(&r5.app)
+                && !data_apk.exists()
+                && u5 == u1,
+        ),
+    ];
+    println!("system-scan: updated-system uids run1 {u1:?} run2 {u2:?} run3 {u3:?} run5 {u5:?}");
+    Ok(judge_rows("updated-system", &checks, &work.join("updated")))
 }
 
 /// A row's verdict without a single run's log tails (the identity runs' logs are under `dir`).
