@@ -672,6 +672,8 @@ pub(crate) fn run_on(
     let mut presented_at = None;
     let mut done_at = None;
     let mut ended = None;
+    // atld's exit status when it ended on its own (not by this run's stop)
+    let mut atld_end = None;
     let mut complete = false;
     let mut driven = None;
     loop {
@@ -716,6 +718,7 @@ pub(crate) fn run_on(
             break;
         }
         if let Some(s) = atld.try_wait()? {
+            atld_end = Some(s.to_string());
             ended = Some(s);
             break;
         }
@@ -804,7 +807,8 @@ pub(crate) fn run_on(
         &app,
         &services,
         &run.atld_log(),
-        &run.root.join("log"),
+        atld_end.as_deref(),
+        &log_dir,
         cadence_fps,
     );
     Ok(Ran {
@@ -1071,6 +1075,11 @@ pub fn remote(root: &Path, a: &RemoteArgs) -> Result<ExitCode> {
         &app,
         &services,
         &logs.join("atld.log"),
+        end_record(&run.scratch)
+            .ok()
+            .filter(|(rc, _)| !stopped_at_limit(*rc))
+            .map(|(rc, _)| format!("exit status: {rc}"))
+            .as_deref(),
         &logs,
         cadence_fps,
     ))
@@ -1623,26 +1632,31 @@ fn verdict_line(
     verdict
 }
 
-/// The run's printed verdict: the pass line, or the failure with the app's and the services' log tails. Then atld's end lines and its summary block, and where the logs are.
+/// The run's printed verdict: the pass line, or the failure with the app's and the services' log tails (atld's too when it ended before any activity resumed). Then atld's end lines and its summary block, and where the logs are.
+/// `atld_end`: atld's exit status when it ended on its own (not stopped by this run or its limit); `log_dir` as the namespace names it, printed as the host path.
 fn finish(
     outcome: Result<String, String>,
     app: &str,
     services: &str,
     atld_log: &Path,
+    atld_end: Option<&str>,
     log_dir: &Path,
     cadence_fps: Option<u64>,
 ) -> ExitCode {
     println!("{}", verdict_line(&outcome, services, cadence_fps));
+    let atld = std::fs::read_to_string(atld_log).unwrap_or_default();
     if outcome.is_err() {
         println!("---- app log tail\n{}", window::tail(app, window::TAIL));
         println!(
             "---- services log tail\n{}",
             window::tail(services, window::TAIL)
         );
+        if let Some(lines) = atld_setup_exit(services, &atld, atld_end) {
+            println!("{lines}");
+        }
     }
     // the app's end as its parent saw it (a signal leaves no line of its own in the app's or the services' log), then every block of atld's ranked outcomes (atld main.rs print_summary)
-    for line in std::fs::read_to_string(atld_log)
-        .unwrap_or_default()
+    for line in atld
         .lines()
         .filter(|l| l.contains(" ended: ") || l.starts_with("atld: log ") || is_summary_line(l))
     {
@@ -1658,12 +1672,21 @@ fn finish(
     for line in fps_summary(app) {
         println!("run-apk: {line}");
     }
-    println!("run-apk: logs {}", log_dir.display());
+    println!("run-apk: logs {}", xtask::out::host(log_dir).display());
     if outcome.is_ok() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     }
+}
+
+/// atld's own exit and its log tail ([`window::TAIL`] lines, the bound the app's and services' tails use), when atld ended on its own before any activity resumed: setup failed, and only atld's log says why. None otherwise.
+fn atld_setup_exit(services: &str, atld_log: &str, atld_end: Option<&str>) -> Option<String> {
+    let end = atld_end.filter(|_| last_resumed(services).is_none())?;
+    Some(format!(
+        "run-apk: atld exited before any activity resumed: {end}\n---- atld log tail\n{}",
+        window::tail(atld_log, window::TAIL)
+    ))
 }
 
 /// The composer's per-window `composer: fps` lines (atl-composer frame_rate.rs) summarised per buffer size, in first-seen order: `fps buffer=WxH seconds=<n> mean=<f> min=<f> p5=<f>`, each value a window's fps (`window_fps`).
@@ -2542,6 +2565,28 @@ services: window add org.x/org.x.Consent type 2 attrs -2x-2 gravity 0x11 at 0,0 
                 .unwrap_err()
                 .contains("the process was killed")
         );
+    }
+
+    /// atld ending on its own during setup (no services log yet): its exit status and its log's last 40 lines are shown; after a resume, or when this run stopped atld, nothing.
+    #[test]
+    fn atld_exiting_during_setup_shows_its_status_and_log_tail() {
+        let atld: String = (1..=41)
+            .map(|n| format!("atld: setup step {n}\n"))
+            .collect();
+        let shown = atld_setup_exit("", &atld, Some("exit status: 1")).expect("shown");
+        assert!(
+            shown.starts_with("run-apk: atld exited before any activity resumed: exit status: 1\n"),
+            "{shown}"
+        );
+        assert!(shown.contains("atld: setup step 2\n"), "{shown}");
+        assert!(shown.ends_with("atld: setup step 41"), "{shown}");
+        assert!(!shown.contains("atld: setup step 1\n"), "{shown}");
+        let resumed = "services: activity resumed org.x.Main at=100.000\n";
+        assert_eq!(
+            atld_setup_exit(resumed, &atld, Some("exit status: 1")),
+            None
+        );
+        assert_eq!(atld_setup_exit("", &atld, None), None);
     }
 
     /// An app that finishes its last activity itself (no removeTask): the same normal end, named so.

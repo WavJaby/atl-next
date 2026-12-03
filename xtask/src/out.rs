@@ -628,6 +628,27 @@ pub fn real(dir: &Path) -> PathBuf {
     }
 }
 
+/// `path` as a shell outside every namespace opens it, for paths printed to the user: [`real`], and in a ram dir (delta.rs: an overlay mounted at the bound dir, its empty mount point outside) the overlay's upper instead.
+/// The upper holds what this command wrote (logs, run output); a file only the base holds has no host path under the dir.
+pub fn host(path: &Path) -> PathBuf {
+    let real = real(path);
+    match (bound(), std::fs::read_to_string(crate::mountinfo::PATH)) {
+        (Some((_, dir)), Ok(info)) => host_in(&real, &dir, &info),
+        _ => real,
+    }
+}
+
+/// [`host`] on a given mountinfo: `real` below `dir` moves to the upper of an overlay mounted at `dir`.
+fn host_in(real: &Path, dir: &Path, mountinfo: &str) -> PathBuf {
+    let upper = crate::mountinfo::holding(mountinfo, dir)
+        .filter(|m| m.point == dir && m.fstype == "overlay")
+        .and_then(|m| m.super_opt("upperdir").map(PathBuf::from));
+    match (upper, real.strip_prefix(dir)) {
+        (Some(upper), Ok(rest)) => upper.join(rest),
+        _ => real.to_owned(),
+    }
+}
+
 /// The first real build dir path (`<ws>/out/pool/...`) that `text` names, inside a namespace; None outside, or when `text` names only [`CANONICAL`]. A cache naming one was configured at that real path and would write there.
 pub fn foreign_build_dir(text: &str) -> Option<String> {
     let (ws, _) = bound()?;
@@ -3753,6 +3774,27 @@ mod tests {
             "#!/bin/sh\necho mine\n"
         );
         std::fs::remove_dir_all(&d).expect("cleanup");
+    }
+
+    /// A ram dir's files open at its overlay's upper (the mount point is empty outside the namespace); a pool dir's, and paths outside the dir, stay as they are.
+    #[test]
+    fn host_paths_of_a_ram_dir_name_its_upper() {
+        let dir = Path::new("/w/out/pool/ws/x");
+        let log = Path::new("/w/out/pool/ws/x/run-apk/root/log");
+        let ram = "\
+1 0 8:1 / / rw - ext4 /dev/sda1 rw
+2 1 0:50 / /w/out/pool/ws/x rw - overlay overlay rw,lowerdir=/w/out/pool/base/c,upperdir=/zram/x/upper,workdir=/zram/x/work,userxattr
+";
+        assert_eq!(
+            host_in(log, dir, ram),
+            Path::new("/zram/x/upper/run-apk/root/log")
+        );
+        assert_eq!(host_in(Path::new("/tmp/y"), dir, ram), Path::new("/tmp/y"));
+        let pool = "\
+1 0 8:1 / / rw - ext4 /dev/sda1 rw
+2 1 8:64 / /w/out/pool rw - btrfs /dev/sde rw
+";
+        assert_eq!(host_in(log, dir, pool), log);
     }
 
     /// `out show --json` names the paths AGENTS.md documents (the literals), before anything is made and once the dirs exist, and makes nothing itself.

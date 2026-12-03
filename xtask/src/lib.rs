@@ -53,6 +53,7 @@ pub mod libcxx_gate;
 pub mod licence_gate;
 pub mod licenses;
 pub mod modules;
+pub mod mountinfo;
 pub mod native;
 pub mod native_gates;
 pub mod ndk;

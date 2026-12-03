@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail, ensure};
 /// statfs `f_type` of a btrfs filesystem (linux/magic.h).
 const BTRFS_SUPER_MAGIC: u64 = 0x9123_683E;
 const SYSFS_BTRFS: &str = "/sys/fs/btrfs";
-const MOUNTINFO: &str = "/proc/self/mountinfo";
+const MOUNTINFO: &str = crate::mountinfo::PATH;
 
 /// One allocation type's counters, bytes: `total` is logical space in its block groups, `disk_total` the raw bytes they take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,45 +95,17 @@ pub fn probe(path: &Path) -> Result<Option<Headroom>> {
 
 /// The source device of the mount that holds `path` (the longest mount point that prefixes it); that mount must be btrfs.
 fn mount_source(mountinfo: &str, path: &Path) -> Result<String> {
-    // fields: id parent maj:min root mountpoint opts [optional...] - fstype source superopts
-    let mut held = Vec::new();
-    for line in mountinfo.lines() {
-        let Some((head, tail)) = line.split_once(" - ") else {
-            continue;
-        };
-        let Some(mount) = head.split_whitespace().nth(4) else {
-            continue;
-        };
-        let mount = PathBuf::from(unescape(mount));
-        let mut tail = tail.split_whitespace();
-        let (Some(fstype), Some(source)) = (tail.next(), tail.next()) else {
-            continue;
-        };
-        if path.starts_with(&mount) {
-            held.push((mount, fstype.to_owned(), unescape(source)));
-        }
-    }
-    let (mount, fstype, source) = held
-        .into_iter()
-        .max_by_key(|(mount, _, _)| mount.as_os_str().len())
+    let m = crate::mountinfo::holding(mountinfo, path)
         .with_context(|| format!("no mount in {MOUNTINFO} holds {}", path.display()))?;
-    if fstype != "btrfs" {
+    if m.fstype != "btrfs" {
         bail!(
-            "{} is btrfs (statfs) but its mount {} is {fstype}",
+            "{} is btrfs (statfs) but its mount {} is {}",
             path.display(),
-            mount.display()
+            m.point.display(),
+            m.fstype
         );
     }
-    Ok(source)
-}
-
-/// mountinfo octal-escapes space, tab, newline and backslash: `\040`, `\011`, `\012`, `\134`.
-fn unescape(field: &str) -> String {
-    field
-        .replace(r"\040", " ")
-        .replace(r"\011", "\t")
-        .replace(r"\012", "\n")
-        .replace(r"\134", r"\")
+    Ok(m.source)
 }
 
 /// The `<uuid>` dir under `root` whose `devices/` holds `device`, its kernel name (`sde`).
@@ -414,11 +386,6 @@ mod tests {
         // the ext4 mount above the pool holds this path: not btrfs, refused
         assert!(mount_source(MOUNTS, Path::new("/home/wavjaby/atl-next/out/logs")).is_err());
         assert!(mount_source(MOUNTS, Path::new("/etc/hosts")).is_err());
-    }
-
-    #[test]
-    fn mountinfo_escapes_come_back() {
-        assert_eq!(unescape(r"/srv/a\040b\134c"), "/srv/a b\\c");
     }
 
     /// tmpfs, not btrfs: out.rs's copy tests use /dev/shm for the same reason.
