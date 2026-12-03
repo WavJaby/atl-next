@@ -1,21 +1,21 @@
 // SPDX-License-Identifier: MIT
-//! atl-specialize after a real fork (prefork plan P0): each case runs this binary as a zygote-like parent inside bwrap -- own user namespace with every capability, own pid namespace, the host's network,
+//! atl-specialize after a real fork (prefork plan P0): each case runs this binary as a zygote-like parent under atl-sandbox (the zygote's plan) -- own user namespace with every capability, own pid namespace, the host's network,
 //! the host root read-only, a tmpfs /tmp -- which mounts its own `/proc` with `hidepid=invisible` (as the plan's zygote profile does), forks, and the child specializes and checks what it can reach.
 //! Gate = no arguments: every case, one `<case>: pass|FAIL ...` line each. `-- --bench N`: N sequential forks of a 40-bind plan, prints median / p90 / max specialize µs.
 //! Zygote mode = `--zygote <case>` (argv from the gate).
 //! harness = false: libtest's threads would make the parent multi-threaded, and a fork from a multi-threaded parent is not the zygote's situation.
 #![expect(
     clippy::disallowed_types,
-    reason = "the gate starts its zygote-like bwrap parent directly: this is the sandbox's test, not a runtime process"
+    reason = "the gate starts its zygote-like parent under atl-sandbox directly: this is the sandbox's test, not a runtime process"
 )]
 
 use std::io::{Read, Write};
-use std::os::fd::{AsFd, FromRawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use atl_specialize::{FdRole, Grant, Mount, Plan, Request, specialize};
+use atl_specialize::{FdRole, Grant, IdMap, Mount, Plan, Request, specialize};
 
 const CASES: &[&str] = &[
     "child_sees_only_its_package_dirs",
@@ -135,7 +135,7 @@ fn wait(pid: i32) -> bool {
 }
 
 fn sees_only_its_package_dirs() -> Check {
-    // by path, not by listing: Landlock grants no ReadDir on `/` or `/pkg` (as the stub's bwrap sandbox), while lookup needs no right
+    // by path, not by listing: Landlock grants no ReadDir on `/` or `/pkg` (as the zygote's sandbox), while lookup needs no right
     for p in ["/pkg/a", "/dev/null", "/proc/self", "/tmp"] {
         if !Path::new(p).exists() {
             return Err(format!("{p} missing"));
@@ -482,31 +482,93 @@ fn bench_binds() -> Result<Vec<Mount>, String> {
     Ok(v)
 }
 
-/// The zygote-like parent: bwrap's own user namespace as uid 0 with every capability (the plan's zygote profile), pid namespace, the host's network, host root read-only, tmpfs /tmp.
+/// The `--dev` nodes of the zygote-like parent (each a bind of the host's node, in a tmpfs /dev of its own), and its links.
+const DEV_NODES: [&str; 6] = ["null", "zero", "full", "random", "urandom", "tty"];
+const DEV_LINKS: [(&str, &str); 5] = [
+    ("fd", "/proc/self/fd"),
+    ("stdin", "/proc/self/fd/0"),
+    ("stdout", "/proc/self/fd/1"),
+    ("stderr", "/proc/self/fd/2"),
+    ("ptmx", "pts/ptmx"),
+];
+
+/// The zygote-like parent's plan: uid 0 in its own user namespace with every capability (the zygote profile), its own pid namespace and procfs (the zygote mounts `hidepid` over it), the host's network, host root read-only, tmpfs /tmp, nested user namespaces allowed.
+fn parent_plan() -> Result<Plan, String> {
+    let stage = std::env::temp_dir().join(format!("after-fork-{}", std::process::id()));
+    std::fs::create_dir_all(&stage).map_err(|e| format!("{}: {e}", stage.display()))?;
+    let mut mounts = Vec::new();
+    let mut links = Vec::new();
+    for entry in std::fs::read_dir("/").map_err(|e| format!("/: {e}"))? {
+        let p = entry.map_err(|e| format!("/: {e}"))?.path();
+        if matches!(p.to_str(), Some("/proc" | "/dev" | "/tmp")) {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        if meta.file_type().is_symlink() {
+            let to = std::fs::read_link(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+            links.push((p, to));
+        } else {
+            mounts.push(mount(&p, &p, Grant::Ro));
+        }
+    }
+    for node in DEV_NODES {
+        let p = Path::new("/dev").join(node);
+        mounts.push(mount(&p, &p, Grant::Rw));
+    }
+    for (name, to) in DEV_LINKS {
+        links.push((Path::new("/dev").join(name), PathBuf::from(to)));
+    }
+    Ok(Plan {
+        uid: 0,
+        id_map: IdMap::Single,
+        stage,
+        mounts,
+        tmpfs: vec!["/tmp".into(), "/dev".into()],
+        devpts: vec!["/dev/pts".into()],
+        links,
+        files: vec![],
+        net: true,
+        isolate: false,
+        new_session: false,
+        nested_userns: true,
+        keep_caps: u64::MAX,
+        proc: true,
+        nice: false,
+        landlock: false,
+        seccomp: None,
+        cwd: None,
+    })
+}
+
+/// The zygote-like parent under atl-sandbox: the plan on a memfd (`--plan`), then this binary in zygote mode.
 fn run_zygote(case: &str, arg: Option<&str>) -> Result<(bool, String), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut a = atl_bwrap::Args::new();
-    a.unshare_user()
-        .ids(0)
-        .cap_add("ALL")
-        .unshare_pid()
-        .die_with_parent()
-        .ro_bind("/", "/")
-        .proc("/proc")
-        .dev("/dev")
-        .tmpfs("/tmp");
-    let mut argv = a.end();
-    argv.push(exe.into());
-    argv.push("--zygote".into());
-    argv.push(case.into());
+    let plan = parent_plan()?;
+    let memfd = rustix::fs::memfd_create("plan", rustix::fs::MemfdFlags::empty())
+        .map_err(|e| format!("memfd: {e}"))?;
+    rustix::io::write(
+        &memfd,
+        &serde_json::to_vec(&plan).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("plan: {e}"))?;
+    // the launcher reads the plan from this fd: our copy is inherited, not close-on-exec
+    rustix::io::fcntl_setfd(&memfd, rustix::io::FdFlags::empty())
+        .map_err(|e| format!("plan fd: {e}"))?;
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_atl-sandbox"));
+    cmd.arg("--plan")
+        .arg(memfd.as_raw_fd().to_string())
+        .arg("--")
+        .arg(exe)
+        .arg("--zygote")
+        .arg(case);
     if let Some(x) = arg {
-        argv.push(x.into());
+        cmd.arg(x);
     }
-    let out = std::process::Command::new(atl_bwrap::PROGRAM)
-        .args(argv)
+    let out = cmd
         .env_clear()
         .output()
-        .map_err(|e| format!("bwrap: {e}"))?;
+        .map_err(|e| format!("atl-sandbox: {e}"))?;
+    let _ = std::fs::remove_dir(&plan.stage);
     Ok((
         out.status.success(),
         String::from_utf8_lossy(&out.stderr).into_owned(),

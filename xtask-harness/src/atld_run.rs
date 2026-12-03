@@ -2211,7 +2211,7 @@ impl Runtime {
             );
         }
         let log_file = std::fs::File::create(run.atld_log())?;
-        // a killed harness (SIGKILL included) ends atld; atld's own processes end with it (the broker's bwrap --die-with-parent)
+        // a killed harness (SIGKILL included) ends atld; atld's own processes end with it (the broker's die-with-parent)
         dying_with_parent(&cmd, "KILL")
             .stdin(Stdio::null())
             .stdout(log_file.try_clone()?)

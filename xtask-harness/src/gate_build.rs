@@ -529,10 +529,10 @@ mod tests {
     #[test]
     fn a_relinked_product_is_named_with_its_row() {
         let d = temp("guard");
-        let (stub, kept) = (d.join("atl-sandbox-stub"), d.join("atld"));
-        std::fs::write(&stub, b"variant a").expect("stub");
+        let (sandbox, kept) = (d.join("atl-sandbox"), d.join("atld"));
+        std::fs::write(&sandbox, b"variant a").expect("sandbox");
         std::fs::write(&kept, b"atld").expect("atld");
-        let snap = Snapshot::take(&[stub.clone(), kept.clone()]);
+        let snap = Snapshot::take(&[sandbox.clone(), kept.clone()]);
         let mut moved = Moved::default();
         moved.note(&snap, Some("sandbox"));
         assert!(
@@ -542,7 +542,7 @@ mod tests {
         );
         let other = d.join("other");
         std::fs::write(&other, b"variant b").expect("other");
-        std::fs::rename(&other, &stub).expect("re-link");
+        std::fs::rename(&other, &sandbox).expect("re-link");
         moved.note(&snap, Some("provider"));
         moved.note(&snap, Some("app"));
         let lines = moved.lines();
@@ -550,7 +550,7 @@ mod tests {
         assert!(
             lines[0].starts_with(&format!(
                 "gates: product {} changed during the lanes (inode ",
-                stub.display()
+                sandbox.display()
             )),
             "{}",
             lines[0]

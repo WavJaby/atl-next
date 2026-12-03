@@ -64,7 +64,7 @@ pub(crate) fn enter(plan: &Plan, exec: Option<Exec<'_>>) -> Result<(), Error> {
             rustix::io::read(block, &mut byte).step("block fd")?;
         }
     }
-    // no user namespace below this one: the kernel limit bwrap's `--disable-userns` uses, set in the new namespace while it still holds CAP_SYS_RESOURCE there (later dropped, so it stays);
+    // no user namespace below this one: the kernel limit a `--disable-userns` flag sets, set in the new namespace while it still holds CAP_SYS_RESOURCE there (later dropped, so it stays);
     // the sysctl table is the caller's user namespace's whichever procfs is used (ucount.c set_lookup), here the caller's /proc before the new root may hide it
     if !plan.nested_userns {
         std::fs::write(MAX_USER_NAMESPACES, "0").step("max_user_namespaces")?;

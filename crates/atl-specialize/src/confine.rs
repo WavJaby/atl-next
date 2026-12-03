@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Confinement after the root exists, in an order where each step still has the rights it needs:
 //! no_new_privs; not dumpable (every app uid maps onto one host uid, so hidepid's ptrace check passes between apps on uid alone; a non-dumpable target needs CAP_SYS_PTRACE in the zygote's namespace, which no app has);
-//! RLIMIT_NICE; Landlock over exactly the plan's paths (atl-sandbox-stub's rights); capabilities dropped but the kept ones (bounding, then the sets, then ambient); seccomp last, so the steps above are not filtered.
+//! RLIMIT_NICE; Landlock over exactly the plan's paths (the plan's rights); capabilities dropped but the kept ones (bounding, then the sets, then ambient); seccomp last, so the steps above are not filtered.
 
 use landlock::{
     ABI, Access, AccessFs, LandlockStatus, PathBeneath, PathFd, Ruleset, RulesetAttr,
@@ -12,7 +12,7 @@ use rustix::thread::{CapabilitySet, CapabilitySets};
 
 use crate::{Error, Grant, Plan, Step};
 
-/// The newest Landlock ABI asked for (atl-sandbox-stub's `WANT`).
+/// The newest Landlock ABI asked for (the launcher's `WANT`).
 const WANT: ABI = ABI::V6;
 /// One `struct sock_filter`: code u16, jt u8, jf u8, k u32.
 const SOCK_FILTER_LEN: usize = 8;

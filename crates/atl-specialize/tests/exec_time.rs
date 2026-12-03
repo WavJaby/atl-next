@@ -24,7 +24,7 @@ const ROOT_LIBS: [&str; 6] = ["bin", "sbin", "lib", "lib32", "lib64", "libx32"];
 const LAUNCHER: &str = "atl-sandbox";
 /// SIGKILL's number (signal(7), every Linux architecture).
 const SIGKILL: i32 = 9;
-/// How long a case waits for the launcher to reach a state it polls for: far above a launch (S1 measured bwrap at 300-430 ms), only a hang reaches it.
+/// How long a case waits for the launcher to reach a state it polls for: far above a launch (S1 measured the former launch at 300-430 ms), only a hang reaches it.
 const POLL_LIMIT: Duration = Duration::from_secs(10);
 
 /// A stage dir of its own per case: launches run in parallel.
@@ -239,7 +239,7 @@ fn broker_finds_the_program_under_the_init() {
     assert_eq!(vec![found.unwrap()], kids);
 }
 
-/// A file bound over a /proc entry (atld's guest cpuinfo) covers the fresh procfs's file, as bwrap's `--proc` before its binds did.
+/// A file bound over a /proc entry (atld's guest cpuinfo) covers the fresh procfs's file, as a fresh `--proc` before its binds did.
 #[test]
 fn proc_file_bind_covers_the_fresh_proc() {
     let mut p = plan("proc-file");

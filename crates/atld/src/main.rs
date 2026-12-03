@@ -19,7 +19,7 @@
 //! 8. the end (`stop`, the last app's end, the command's exit, SIGINT/SIGTERM): app processes SIGKILLed; the services, gralloc, servicemanager and step 4's daemons SIGTERMed (then SIGKILLed after `--stop-grace-ms`); binderd by its admin
 //!    connection; then the ranked summary of every process's `diag:` lines on stderr (`atld: summary ...`, print_summary).
 //!
-//! Exit status: the command's (bwrap passes it on); 0 after `stop` and after the last app's end; 128 + n after signal n; failure when the services exited. Plan: binderd, servicemanager and the services move into this process later; here each is a process, as `xtask test binder` runs them.
+//! Exit status: the command's (passed on by its launcher); 0 after `stop` and after the last app's end; 128 + n after signal n; failure when the services exited. Plan: binderd, servicemanager and the services move into this process later; here each is a process, as `xtask test binder` runs them.
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -577,7 +577,7 @@ fn log_limits(a: &Args) -> applog::Limits {
 const STDERR_FD: &str = "2";
 
 /// One line of a [`kernel_log_to_log`] pipe: KernelLogLine's `<level>tag: message` (libbase logging.cpp) as a logcat line (atl-services-types `logcat::format`, source `kmsg`, pid 0: the pipe
-/// carries no sender), stamped now; any other line (the sandbox stub's, a crash's) kept as written.
+/// carries no sender), stamped now; any other line (a sandbox's, a crash's) kept as written.
 fn kernel_line(line: &str) -> String {
     use atl_services_types::logcat::{self, Level, Record};
     let parsed = line.strip_prefix('<').and_then(|rest| {
@@ -1717,7 +1717,7 @@ struct Host {
     app_view: Vec<Mount>,
     /// The zygote every app process is forked from ([`start_zygote`]).
     zygote: Zygote,
-    /// Its bwrap's pidfd: readable once the zygote is gone, which ends the run (every app process was its child).
+    /// Its launcher's pidfd: readable once the zygote is gone, which ends the run (every app process was its child).
     zygote_ended: std::os::fd::OwnedFd,
     /// test only: each app's launcher gets `--no-audio-service` (the audio gate's break)
     no_audio_service: bool,
@@ -2095,7 +2095,7 @@ impl Host {
                 drop(held);
                 match status {
                     Ok(status) => {
-                        // bwrap, the sandbox's pid 1, reports a child killed by signal N as exit 128 + N
+                        // The sandbox's pid 1 reports a child killed by signal N as exit 128 + N
                         match status.code().filter(|c| *c > 128) {
                             Some(c) => log(format_args!(
                                 "process {host_pid} ended: {status} (signal {})",
@@ -2322,7 +2322,7 @@ impl Host {
 }
 
 /// How long a death may take to be reaped: a `LastAppEnded` waits this long for the process's exit status (the services see the death when its binder fd closes, at its exit;
-/// bwrap reports the status a moment later), and `Commit` for the processes of an updated package ([`Processes::wait_gone`]). 2 s is a loaded machine's margin.
+/// the launcher reports the status a moment later), and `Commit` for the processes of an updated package ([`Processes::wait_gone`]). 2 s is a loaded machine's margin.
 const REAP_WAIT: Duration = Duration::from_secs(2);
 
 impl Host {
@@ -3768,7 +3768,7 @@ fn system_processes<'a>(
     v
 }
 
-/// Records each daemon of `processes` whose sandbox has ended (its pidfd: exact, no pid reuse) and has no entry in `died` yet: one line + a `system:died` diag count, its bwrap reaped for the status.
+/// Records each daemon of `processes` whose sandbox has ended (its pidfd: exact, no pid reuse) and has no entry in `died` yet: one line + a `system:died` diag count, its launcher reaped for the status.
 fn reap_died(
     processes: Vec<(&'static str, &mut Process)>,
     died: &mut Vec<(&'static str, ExitStatus)>,
@@ -3777,7 +3777,7 @@ fn reap_died(
         if died.iter().any(|(n, _)| *n == name) || !p.ended(None)? {
             continue;
         }
-        // the sandbox's init exited: bwrap, its parent, exits with it
+        // the sandbox's init exited: its launcher, the parent, exits with it
         let s = p.child.wait()?;
         log(format_args!("system process {name} died: {s}"));
         atl_diag::count(SYSTEM_DIED, name, Some(&s.to_string()));
@@ -3791,7 +3791,7 @@ const SIGNAL_STATUS_BASE: i32 = 128;
 /// Poll step while binderd ends: short against the grace.
 const STOP_POLL: Duration = Duration::from_millis(10);
 
-/// Stops one system process at the run's end ([`Process::terminate`]: SIGTERM, `grace`, SIGKILL, through its pidfd: a sandbox that ended is never signalled) and reaps its bwrap; one line says which
+/// Stops one system process at the run's end ([`Process::terminate`]: SIGTERM, `grace`, SIGKILL, through its pidfd: a sandbox that ended is never signalled) and reaps its launcher; one line says which
 /// ended it.
 fn stop_system(name: &str, p: &mut Process, grace: Duration) {
     match p.terminate(grace) {

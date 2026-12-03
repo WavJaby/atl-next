@@ -680,7 +680,7 @@ impl Env {
             mounts,
         )
         .and_then(|p| {
-            // Kills the sandbox's init through its pidfd (Process::kill), not bwrap: a hung run ends at MEDIA_LIMIT with SIGKILL, and a finished one cancels the timer.
+            // Kills the sandbox's init through its pidfd (Process::kill), not the launcher: a hung run ends at MEDIA_LIMIT with SIGKILL, and a finished one cancels the timer.
             let (done, ended) = std::sync::mpsc::channel::<()>();
             let atl_broker::Process { child, pidfd, .. } = p;
             std::thread::spawn(move || {

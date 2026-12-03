@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
-//! The exec shape: binary `atl-sandbox`, which the broker spawns for every non-zygote-child process. bwrap's process shape, kept for its consumers (program_host_pid, seccomp_death, the harness's pid and comm filters):
-//! H, the outer process (the broker's child), enters the namespaces ([`crate::ns`], plus a new pid namespace), forks C and reports C's host pid on the info fd (`{"child-pid": N}`, bwrap's form), then exits with C's status;
+//! The exec shape: binary `atl-sandbox`, which the broker spawns for every non-zygote-child process. The process shape kept for its consumers (program_host_pid, seccomp_death, the harness's pid and comm filters):
+//! H, the outer process (the broker's child), enters the namespaces ([`crate::ns`], plus a new pid namespace), forks C and reports C's host pid on the info fd (`{"child-pid": N}`), then exits with C's status;
 //! C = pid 1, the init, builds the root ([`crate::root`]), forks the program P (pid 2), drops its own capabilities and reaps until P ends, then exits with P's status, or 128+n when signal n killed P;
 //! P confines itself ([`crate::confine`]) and execs the program.
 //! AOSP init's shape (system/core/init): `Service::Start` forks the service (service.cpp:686-688), whose child enters namespaces and sets ids and caps before `execv` (`RunService` service.cpp:530-581);
 //! a pid namespace gets its own init that forks once more and reaps until its child is gone (service_utils.cpp `SetUpPidNamespace` :123-150, from `EnterNamespaces` :253), with /proc remounted (:81).
-//! Here the init exits as soon as P ends (bwrap's rule): the namespace's other processes die with it, as they would on a device when the service's init exits.
+//! Here the init exits as soon as P ends (as the former launcher did): the namespace's other processes die with it, as they would on a device when the service's init exits.
 //! Joined shape ([`Join`]: a web process inside its app): J, the broker's child, joins the other sandbox's pid namespace and a private copy of its mount view, then forks H, which goes on as above.
 //! Usage: `atl-sandbox --plan N [--info N] [--block N] [--join-pid N --join-mnt N [--join-cgroup N]] -- PROGRAM [ARGS]...`; the plan is a [`Plan`] as JSON (a memfd: read from its start). The program inherits the launcher's environment.
 //! Exit: the program's status, 128+n on signal n, [`SETUP_FAILED`] when the sandbox could not be built, [`EXEC_FAILED`] when the program could not be exec'd.
@@ -19,11 +19,11 @@ use rustix::process::{Pid, Signal, WaitOptions, WaitStatus};
 
 use crate::{Error, IdMap, Plan, Step, confine, ns, root};
 
-/// Exit status when the sandbox cannot be built (bad arguments or plan, a refused step): atl-sandbox-stub's value.
+/// Exit status when the sandbox cannot be built (bad arguments or plan, a refused step): the former stub stage's value.
 pub const SETUP_FAILED: i32 = 2;
 /// Exit status when the program cannot be exec'd (AOSP init's child: service.cpp:696 `_exit(127)`, the shell's "not found").
 pub const EXEC_FAILED: i32 = 127;
-/// The exit status the program's death by signal n becomes (bwrap, and the shell's convention).
+/// The exit status the program's death by signal n becomes (the shell's convention).
 const SIGNAL_BASE: i32 = 128;
 
 /// The launcher's descriptors besides the plan.
@@ -362,7 +362,7 @@ fn wait_for(pid: Pid, step: &'static str) -> Result<i32, Error> {
 }
 
 fn outer(plan: &Plan, fds: Fds, program: &OsString, args: &[OsString]) -> Result<i32, Error> {
-    // H dies with its launcher too, and the init with H (bwrap's --die-with-parent kills the whole chain)
+    // H dies with its launcher too, and the init with H (die-with-parent: the whole chain dies with its launcher)
     rustix::process::set_parent_process_death_signal(Some(Signal::KILL)).step("pdeathsig")?;
     ns::enter(
         plan,
@@ -391,7 +391,7 @@ fn outer(plan: &Plan, fds: Fds, program: &OsString, args: &[OsString]) -> Result
 
 /// C, pid 1 of the new pid namespace: the root, then P, then reaping. Returns only to exit.
 fn init_main(plan: &Plan, program: &OsString, args: &[OsString]) -> Result<i32, Error> {
-    // the sandbox ends with its launcher: H's death kills the init, and the init's death the namespace (bwrap's --die-with-parent)
+    // the sandbox ends with its launcher: H's death kills the init, and the init's death the namespace (die-with-parent)
     rustix::process::set_parent_process_death_signal(Some(Signal::KILL)).step("pdeathsig")?;
     root::build(plan)?;
     let Some(child) = fork()? else {

@@ -169,7 +169,7 @@ name = "identity_crossing"
 harness = false
 required-features = ["crossing-count"]
 
-# opensl-es plan O1 gate `sles-bridge`: an NDK fixture against the recorder below through the identity engine; checks a-g; run under bwrap by `xtask test sles-bridge`
+# opensl-es plan O1 gate `sles-bridge`: an NDK fixture against the recorder below through the identity engine; checks a-g; run by `xtask test sles-bridge`
 [[test]]
 name = "sles_bridge"
 harness = false
@@ -179,7 +179,7 @@ harness = false
 name = "sles_recorder"
 crate-type = ["cdylib"]
 
-# GS2.2 G1 gate `egl-bridge`: eglGetProcAddress through the identity engine; checks a, f, b, d, e and the trap run c; run under bwrap by `xtask test egl-bridge`
+# GS2.2 G1 gate `egl-bridge`: eglGetProcAddress through the identity engine; checks a, f, b, d, e and the trap run c; run by `xtask test egl-bridge`
 [[test]]
 name = "egl_bridge"
 harness = false

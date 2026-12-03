@@ -4,7 +4,7 @@
 //! adbd reads only what its environment gives (plan adbd A3): ATL's property area (+ `service.adb.listen_addrs=tcp:localhost:<port>`, a loopback listener by property, a free port per run), a device view with `/system/bin/{sh,toolbox,getprop -> toolbox}` and `/bin -> /system/bin`,
 //! `/data/misc/adb/adb_keys` holding the client's public key, init's environment. adbd reads `ro.adb.secure` only when the build is unlocked (orange, as this area reports) or debuggable (daemon/main.cpp:221-231); build.prop's user variant sets it to 1, so auth stays required.
 //! Gate: `adb -s 127.0.0.1:<port> shell getprop ro.build.version.sdk` prints the build.prop's value (the source the property service loads, read here independently); the only listener on the port is 127.0.0.1 (`/proc/net/tcp{,6}`, what `ss -ltn` reads); the shell's `/proc/self/status` shows uid/gid 2000 and exactly drop_privileges' 14 groups.
-//! Row `adbd_runs_under_atl_sandbox`: adbd's host ancestors include atl-sandbox and no bwrap.
+//! Row `adbd_runs_under_atl_sandbox`: adbd's host ancestors include atl-sandbox.
 //! Break `--break-auth`: no adb_keys -> the client's device state is `unauthorized` and the shell never runs.
 //!
 //! Where it runs: adbd's maps need setuid `newuidmap`, which writes them only where host uid 0 is mapped, and every gate runs in xtask's build namespace (an unprivileged userns; a ram build dir exists only there).
@@ -327,12 +327,10 @@ impl Drop for HostUnit {
     }
 }
 
-/// Why `ancestry` (adbd's comm, then each ancestor's) is not adbd under atl-sandbox: a bwrap ancestor, or no atl-sandbox one. None = under atl-sandbox.
+/// Why `ancestry` (adbd's comm, then each ancestor's) is not adbd under atl-sandbox: no atl-sandbox ancestor. None = under atl-sandbox.
 fn sandbox_refusal(ancestry: &[String]) -> Option<String> {
     let above = ancestry.get(1..).unwrap_or_default();
-    if above.iter().any(|c| c == "bwrap") {
-        Some(format!("bwrap among adbd's ancestors {ancestry:?}"))
-    } else if !above.iter().any(|c| c == "atl-sandbox") {
+    if !above.iter().any(|c| c == "atl-sandbox") {
         Some(format!(
             "no atl-sandbox among adbd's ancestors {ancestry:?}"
         ))

@@ -409,7 +409,7 @@ fn load_runtime() -> Result<ffi::Runtime> {
 
 /// Zygote mode (module doc).
 fn run_zygote(launch: &args::Launch, rt: ffi::Runtime) -> Result<i32> {
-    // the zygote's own /proc (prefork plan S3 zygote profile): its pid namespace's, other apps' entries hidden; mounted here, not by bwrap, so /proc/sys is writable where each child's specialization writes
+    // the zygote's own /proc (prefork plan S3 zygote profile): its pid namespace's, other apps' entries hidden; mounted here, not by the launcher, so /proc/sys is writable where each child's specialization writes
     {
         use rustix::mount::MountFlags;
         rustix::mount::mount(

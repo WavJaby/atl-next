@@ -85,7 +85,7 @@ pub(crate) fn build(plan: &Plan) -> Result<(), Error> {
             Op::Devpts(d) => {
                 let target = inside(stage, d);
                 fs::create_dir_all(&target).step("devpts dir")?;
-                // bwrap's `--dev` options (bubblewrap.c SETUP_MOUNT_DEV): no tty group in the namespace, so no gid=
+                // The `--dev` options (bubblewrap.c SETUP_MOUNT_DEV): no tty group in the namespace, so no gid=
                 rustix::mount::mount(
                     "devpts",
                     &target,

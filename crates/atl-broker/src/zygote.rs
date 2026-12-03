@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! The zygote route (prefork plan S3): the zygote in its own sandbox under atl-sandbox ([`zygote_plan`]), and an app process as its fork, specialized in-process (atl-specialize) from the plan built here out of the same view a bwrap app gets ([`program_mounts`] once per zygote, [`complete_with`],[`host_root`], [`covered`]).
+//! The zygote route (prefork plan S3): the zygote in its own sandbox under atl-sandbox ([`zygote_plan`]), and an app process as its fork, specialized in-process (atl-specialize) from the plan built here out of the same view an app gets ([`program_mounts`] once per zygote, [`complete_with`],[`host_root`], [`covered`]).
 //! Wire: the plan and its descriptors on the plan channel, then the arguments on the zygote socket in ZygoteProcess's form (ZygoteProcess.java zygoteSendArgsAndGetResult); the zygote reads one plan per fork, in order, so one request runs at a time.
 //! Each child joins a cgroup leaf of its own ([`AppGroup`]), which its web processes ([`crate::webspawn`]) join too: children share the zygote's pid namespace, so the leaf is what ends an app.
 //! The zygote reaps its children and reports each exit on the exit channel ([`Zygote::recv_exit`]), as AOSP's zygote does to system_server.
@@ -33,9 +33,9 @@ pub(crate) const STAGE: &str = "/.atl-stage";
 const SYSTEM_UID: u32 = 1000;
 /// cutils sockets.h `ANDROID_SOCKET_ENV_PREFIX`: how init passes a service its sockets.
 const ANDROID_SOCKET_ENV_PREFIX: &str = "ANDROID_SOCKET_";
-/// The nodes of bwrap's `--dev` a child sees, each its own bind: `/dev` itself is the child's, so nothing written there reaches another app. `pts` is a devpts instance of the child's own ([`plan`]).
+/// The nodes of the `--dev` layout a child sees, each its own bind: `/dev` itself is the child's, so nothing written there reaches another app. `pts` is a devpts instance of the child's own ([`plan`]).
 const DEV_NODES: [&str; 6] = ["null", "zero", "full", "random", "urandom", "tty"];
-/// The links of bwrap's `--dev` (bubblewrap.c setup_newroot SETUP_MOUNT_DEV).
+/// The links of the `--dev` layout (bubblewrap.c setup_newroot SETUP_MOUNT_DEV).
 const DEV_LINKS: [(&str, &str); 5] = [
     ("fd", "/proc/self/fd"),
     ("stdin", "/proc/self/fd/0"),
@@ -194,7 +194,7 @@ fn plan(spawn: &Spawn, root: &[RootEntry], seccomp: Vec<u8>, nice: bool) -> Plan
         area: Some(Path::new(PROPERTY_AREA)),
     };
     let mut plan = plan_of(spawn, Profile::App, root, &src, seccomp, nice);
-    // no pid namespace of its own: the zygote's hidepid /proc, writable as bwrap's `--proc` (a web process's launcher writes its uid_map and max_user_namespaces through it; what the app's uid may not write stays refused by procfs itself)
+    // no pid namespace of its own: the zygote's hidepid /proc, writable as a plain procfs (a web process's launcher writes its uid_map and max_user_namespaces through it; what the app's uid may not write stays refused by procfs itself)
     plan.proc = false;
     plan.mounts.insert(0, own(Path::new("/proc"), Grant::Rw));
     // the zygote keeps the broker's network: a child without INTERNET leaves it
@@ -241,7 +241,7 @@ fn zygote_plan(spawn: &Spawn, root: &[RootEntry], stage: &Path) -> Plan {
     }
 }
 
-/// `spawn`'s view over `root` as a plan's binds and links, every source a path of the launching side's view: bwrap's `--dev` nodes, `/dev/hwbinder` from `hwbinder`, the root entries no mount covers,
+/// `spawn`'s view over `root` as a plan's binds and links, every source a path of the launching side's view: the `--dev` nodes, `/dev/hwbinder` from `hwbinder`, the root entries no mount covers,
 /// the mounts, devices, the property area from `area`, and the program (last); no /proc. The one view builder of every atl-sandbox plan and zygote child.
 pub(crate) fn view(
     spawn: &Spawn,
@@ -296,7 +296,7 @@ type PlanLink = (PathBuf, PathBuf);
 
 /// INTERNET on the zygote route: the resolver chain of `conf` as it is at this spawn ([`resolver_view`]), its links and its final files as the plan's own files, read now.
 /// Not binds: a bind's source is a path of the zygote's view, which holds the chain as it was at the zygote's start, so a chain that moved since (another network) would be missing.
-/// A copy at the start is what a bwrap app's file bind gives too when the host replaces the file by rename (systemd-resolved, NetworkManager).
+/// A copy at the start is what an app's file bind gives too when the host replaces the file by rename (systemd-resolved, NetworkManager).
 fn resolver_files(conf: &Path) -> io::Result<(Vec<PlanFile>, Vec<PlanLink>)> {
     let (mounts, links) = resolver_view(conf)?;
     let files = mounts

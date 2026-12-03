@@ -267,8 +267,8 @@ struct Zygote {
     plans: OwnedFd,
 }
 
-/// The zygote's own sandbox (atl-sandbox, built on `stage`): every host root entry read-only but /proc, /dev and /tmp, which it gets as its own (procfs of its pid namespace, bwrap's `--dev` layout, a tmpfs),
-/// its work dir writable; every capability, user namespaces below its own, the caller's network. As bwrap's `--ro-bind / /` view, without the host's /proc.
+/// The zygote's own sandbox (atl-sandbox, built on `stage`): every host root entry read-only but /proc, /dev and /tmp, which it gets as its own (procfs of its pid namespace, the `--dev` layout, a tmpfs),
+/// its work dir writable; every capability, user namespaces below its own, the caller's network. As a `--ro-bind / /` view, without the host's /proc.
 fn zygote_plan(work: &Path, stage: &Path) -> Result<Plan> {
     let (mut mounts, mut links) = (Vec::new(), Vec::new());
     for e in std::fs::read_dir("/")? {
@@ -291,7 +291,7 @@ fn zygote_plan(work: &Path, stage: &Path) -> Result<Plan> {
             });
         }
     }
-    // bwrap's `--dev` (bubblewrap.c SETUP_MOUNT_DEV): the nodes, links and a devpts of its own; /dev/socket exists so a child's tmpfs there needs no write to this /dev (read-only with the root)
+    // The `--dev` layout (bubblewrap.c SETUP_MOUNT_DEV): the nodes, links and a devpts of its own; /dev/socket exists so a child's tmpfs there needs no write to this /dev (read-only with the root)
     for n in ["null", "zero", "full", "random", "urandom", "tty"] {
         let p = Path::new("/dev").join(n);
         mounts.push(Mount {

@@ -528,7 +528,7 @@ fn judge_closure(
     Ok(failures)
 }
 
-/// What a run's bindings count as host: a path under a system library dir, or a main program glibc names without a path (`bwrap`, the sandbox wrapper exec'd with the app's environment) other than the launcher.
+/// What a run's bindings count as host: a path under a system library dir, or a main program glibc names without a path (a program found through PATH, exec'd with the app's environment) other than the launcher.
 pub fn is_host(path: &str) -> bool {
     if !path.contains('/') {
         return path != LAUNCHER;

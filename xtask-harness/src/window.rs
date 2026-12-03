@@ -1459,12 +1459,12 @@ fn new_intent_check(app: &str, services: &str) -> Result<String, String> {
 
 /// The app processes atld started: the zygote's children (any cmdline: a child may rename itself). Not the zygote, whose end ends atld (as init's zygote restart takes system_server down).
 pub(crate) fn app_pids(atld: u32) -> Vec<u32> {
-    // the launcher in `--zygote` mode itself, not the atl-sandbox (or bwrap) processes whose command line names it
+    // the launcher in `--zygote` mode itself, not the atl-sandbox processes whose command line names it
     let zygote = |pid: u32| {
         std::fs::read(format!("/proc/{pid}/cmdline"))
             .is_ok_and(|c| runs_launcher(&c) && c.split(|&b| b == 0).any(|a| a == b"--zygote"))
             && std::fs::read(format!("/proc/{pid}/comm"))
-                .is_ok_and(|c| !matches!(c.trim_ascii(), b"bwrap" | b"atl-sandbox"))
+                .is_ok_and(|c| c.trim_ascii() != b"atl-sandbox")
     };
     std::fs::read_dir("/proc")
         .into_iter()
@@ -1476,7 +1476,7 @@ pub(crate) fn app_pids(atld: u32) -> Vec<u32> {
         .collect()
 }
 
-/// Whether a NUL-separated cmdline runs the launcher: an argument whose file name is it (the program, or bwrap's command). Not a substring: a sandbox of atld's services bind-mounts the runtime library dirs, `<out>/crates/atl-app-launcher/lib` among them.
+/// Whether a NUL-separated cmdline runs the launcher: an argument whose file name is it (the program, or atl-sandbox's command after `--`). Not a substring: a sandbox of atld's services bind-mounts the runtime library dirs, `<out>/crates/atl-app-launcher/lib` among them.
 fn runs_launcher(cmdline: &[u8]) -> bool {
     use std::os::unix::ffi::OsStrExt as _;
     cmdline.split(|&b| b == 0).any(|arg| {
@@ -4469,10 +4469,10 @@ mod tests {
             b"/o/cargo-converter/release/atl-app-launcher\0--app\0"
         ));
         assert!(runs_launcher(
-            b"bwrap\0--ro-bind\0/a\0/a\0/o/release/atl-app-launcher\0-cp\0"
+            b"atl-sandbox\0--plan\x003\0--\0/o/release/atl-app-launcher\0--zygote\0"
         ));
         assert!(!runs_launcher(
-            b"bwrap\0--ro-bind\0/o/crates/atl-app-launcher/lib\0/l\0/o/atl-system-services\0"
+            b"atl-sandbox\0--plan\x003\0--\0/o/atl-system-services\0/o/crates/atl-app-launcher/lib\0"
         ));
     }
 

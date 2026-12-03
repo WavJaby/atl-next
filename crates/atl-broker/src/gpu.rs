@@ -32,7 +32,7 @@ pub struct RenderPath {
     pub env: &'static [(&'static str, &'static str)],
 }
 
-/// dxgkrnl (GPU paravirtualisation, e.g. WSL2): Mesa's d3d12 gallium driver renders through `/dev/dxg` (bwrap without it: d3d12 cannot initialise). Not gralloc's: GBM under d3d12 fails (`gbm_bo_create` ENOENT).
+/// dxgkrnl (GPU paravirtualisation, e.g. WSL2): Mesa's d3d12 gallium driver renders through `/dev/dxg` (without it: d3d12 cannot initialise). Not gralloc's: GBM under d3d12 fails (`gbm_bo_create` ENOENT).
 pub const RENDER_PATHS: &[RenderPath] = &[RenderPath {
     module: "dxgkrnl",
     nodes: &["/dev/dxg"],

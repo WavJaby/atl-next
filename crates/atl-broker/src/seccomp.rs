@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! The sandboxes' seccomp filters, one per [`Profile`]. The launcher installs it (atl-sandbox last before its exec, bwrap `--seccomp FD`) before the sandboxed program runs, so every thread inherits it.
+//! The sandboxes' seccomp filters, one per [`Profile`]. The launcher installs it (atl-sandbox last before its exec, the plan's `seccomp` field) before the sandboxed program runs, so every thread inherits it.
 //! BinderDaemon: a measured allow-list, everything else kills ([`binderd_program`]; derivation in arch.rs).
 //! App: the INTERNET rule (socket(AF_INET | AF_INET6) -> EPERM unless the process holds Net, [`inet_rules`]), io_uring_setup -> EACCES, then the thread-priority rule (seccompiler 0.5); every other syscall is allowed.
 //! Installer: a measured allow-list like BinderDaemon's ([`arch::INSTALLER_SYSCALLS`]), socket only for AF_UNIX; anything else kills the process.
@@ -204,7 +204,7 @@ fn allow_list(
     Ok(p)
 }
 
-/// The launcher (atl-sandbox, bwrap) ends with 128 + the signal when its program dies by one (observed: the installer's SIGSYS as exit 159); a process killed outside a launcher reports the signal itself.
+/// The launcher (atl-sandbox) ends with 128 + the signal when its program dies by one (observed: the installer's SIGSYS as exit 159); a process killed outside a launcher reports the signal itself.
 const SIGNAL_EXIT_BASE: i32 = 128;
 
 /// Seccomp kills per profile this process saw ([`death`]), indexed by [`profile_index`].
@@ -328,7 +328,7 @@ fn row(call: i64, body: &[seccompiler::sock_filter]) -> io::Result<Vec<seccompil
     Ok(rows)
 }
 
-/// `profile`'s filter as the bytes bwrap reads from `--seccomp`'s fd: a `struct sock_filter` array in host byte order (code u16, jt u8, jf u8, k u32). `app_inet`: see [`program`].
+/// `profile`'s filter as the bytes the plan's `seccomp` field carries: a `struct sock_filter` array in host byte order (code u16, jt u8, jf u8, k u32). `app_inet`: see [`program`].
 pub fn filter(profile: Profile, app_inet: bool) -> io::Result<Vec<u8>> {
     Ok(bytes(&program(profile, app_inet)?))
 }
@@ -576,7 +576,7 @@ mod tests {
         }
     }
 
-    /// bwrap reads whole `sock_filter` instructions: the bytes are the program's instruction count times the struct's size.
+    /// The launcher reads whole `sock_filter` instructions: the bytes are the program's instruction count times the struct's size.
     #[test]
     fn filter_bytes_are_whole_instructions() {
         let program = program(Profile::App, true).expect("program");

@@ -19,9 +19,7 @@ serde_json.workspace = true
 
 [dev-dependencies]
 atl-broker = { path = "../atl-broker" }
-atl-bwrap = { path = "../atl-bwrap" }
-
-# harness = false: each case forks; libtest's threads would make the parent multi-threaded, and the case runs in its own bwrap zygote-like sandbox
+# harness = false: each case forks; libtest's threads would make the parent multi-threaded, and the case runs in its own zygote-like parent under atl-sandbox
 [[test]]
 name = "after_fork"
 harness = false

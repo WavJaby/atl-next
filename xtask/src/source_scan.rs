@@ -12,7 +12,7 @@ use crate::spdx::Tree;
 type Rule = (&'static str, fn(&Path, &Tree) -> Result<()>);
 
 /// Report order = the old step order.
-pub const RULES: [Rule; 11] = [
+pub const RULES: [Rule; 10] = [
     // SPDX header on every tracked or new, non-ignored file
     ("spdx", crate::spdx::check),
     // libbinder's driver I/O goes only through BinderDriver.h (patches/aosp/frameworks/native 0002), in the AOSP tree this checkout builds (not the tracked tree)
@@ -21,8 +21,6 @@ pub const RULES: [Rule; 11] = [
     ("riscv-asm-isa", crate::riscv_asm_isa::check),
     // Android path literals (`/system`, `/data`, ...) only in crate atl-android-paths, others allowed by android-paths.toml with a reason
     ("android-paths", crate::android_paths::check),
-    // bwrap flag literals only in atl-bwrap, besides the golden argv tests
-    ("bwrap-flags", crate::bwrap_flags::check),
     // tracked code never invokes Soong (`soong_ui`, `lunch`; Soong retired a84d9b6): comments and Markdown pass
     ("soong", crate::soong::check),
     // no crate logs a free-text `refused` / `unimplemented` line: API outcomes go through atl-diag

@@ -3,7 +3,7 @@
 //! every other process goes through the `atl-sandbox` launcher, which splits the steps over an outer process, a pid-1 init and the program ([`exec`]; AOSP init `Service::Start`).
 //! Order: own user + mount (+ net without INTERNET) namespaces with the app uid mapped onto the zygote's ([`ns`]); a tmpfs root holding only the plan's binds, then `pivot_root` ([`root`]);
 //! no further user namespaces, not dumpable, RLIMIT_NICE, Landlock over exactly the binds, every capability dropped, the app seccomp program last ([`confine`]).
-//! Caller contract: the process is single-threaded (right after fork), its mount view is the zygote's, and that view's `/proc` was mounted by the zygote itself (so `/proc/sys` is not bwrap's read-only cover).
+//! Caller contract: the process is single-threaded (right after fork), its mount view is the zygote's, and that view's `/proc` was mounted by the zygote itself (so `/proc/sys` is not under a read-only cover).
 #![deny(unsafe_code)]
 
 mod confine;
@@ -204,7 +204,7 @@ pub struct Mount {
     pub grant: Grant,
 }
 
-/// What the process may do under a bind, as Landlock rights (atl-sandbox-stub's `--ro` / `--rw` / `--device`); `Ro` binds are also remounted read-only.
+/// What the process may do under a bind, as Landlock rights (`Grant::Ro` / `Rw` / `Device`); `Ro` binds are also remounted read-only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Grant {
     /// read, list, execute
@@ -220,7 +220,7 @@ pub enum Grant {
 pub enum IdMap {
     /// `uid` (and the same gid) onto the caller's own, one line each, written by the process itself (unprivileged).
     Single,
-    /// Written by the launching side (setuid `newuidmap`, multi-id): the launcher blocks on its block fd until then, then switches to `uid` (bwrap's `--userns-block-fd`). Exec shape only.
+    /// Written by the launching side (setuid `newuidmap`, multi-id): the launcher blocks on its block fd until then, then switches to `uid`. Exec shape only.
     External,
 }
 
@@ -235,7 +235,7 @@ pub struct Plan {
     pub mounts: Vec<Mount>,
     /// Fresh tmpfs mounts (writable, granted Rw) at these absolute paths of the new root.
     pub tmpfs: Vec<PathBuf>,
-    /// Fresh devpts instances (`newinstance`, granted Rw) at these paths, after the binds: no app sees another's `/dev/pts/N` (bwrap's `--dev` mounts one per sandbox the same way).
+    /// Fresh devpts instances (`newinstance`, granted Rw) at these paths, after the binds: no app sees another's `/dev/pts/N` (the `--dev` layout mounts one per sandbox the same way).
     pub devpts: Vec<PathBuf>,
     /// Symlinks of the new root: the link's path and its target.
     pub links: Vec<(PathBuf, PathBuf)>,

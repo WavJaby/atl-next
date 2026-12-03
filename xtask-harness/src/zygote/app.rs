@@ -214,7 +214,7 @@ fn verdict(line: &str, pid: i32) -> Vec<String> {
     fails
 }
 
-/// Check `zygote_runs_under_atl_sandbox` (prefork-d2 D2-2): the zygote's launcher chain, from its sandbox's init up to this process, is atl-sandbox's (H, then the init), and no bwrap is in it.
+/// Check `zygote_runs_under_atl_sandbox` (prefork-d2 D2-2): the zygote's launcher chain, from its sandbox's init up to this process, is atl-sandbox's (H, then the init).
 fn zygote_runs_under_atl_sandbox(zygote: &Zygote) -> Vec<String> {
     const CHECK: &str = "zygote_runs_under_atl_sandbox";
     let me = std::process::id();
@@ -246,12 +246,12 @@ fn zygote_runs_under_atl_sandbox(zygote: &Zygote) -> Vec<String> {
         pid = ppid;
     }
     let sandbox = chain.iter().filter(|c| *c == "atl-sandbox").count();
-    if sandbox == 2 && !chain.iter().any(|c| c == "bwrap") {
+    if sandbox == 2 {
         println!("{CHECK}: PASS (chain {chain:?})");
         vec![]
     } else {
         vec![format!(
-            "{CHECK}: chain {chain:?}, want atl-sandbox's init and H only, no bwrap"
+            "{CHECK}: chain {chain:?}, want atl-sandbox's init and H only"
         )]
     }
 }

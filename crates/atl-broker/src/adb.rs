@@ -124,7 +124,7 @@ pub fn map_args(pid: i32, rows: &[MapRow]) -> Vec<OsString> {
     v
 }
 
-/// Writes `maps` into the user namespace of `pid` (bwrap's waiting first process) with the setuid helpers.
+/// Writes `maps` into the user namespace of `pid` (atl-sandbox's waiting first process) with the setuid helpers.
 pub fn write_maps(pid: i32, maps: &IdMaps) -> io::Result<()> {
     for (helper, rows) in [(NEWUIDMAP, &maps.uid), (NEWGIDMAP, &maps.gid)] {
         #[expect(

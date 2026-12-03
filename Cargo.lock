@@ -239,10 +239,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "atl-bwrap"
-version = "0.0.0"
-
-[[package]]
 name = "atl-codec-store"
 version = "0.0.0"
 dependencies = [
@@ -721,15 +717,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "atl-sandbox-stub"
-version = "0.0.0"
-dependencies = [
- "atl-broker",
- "landlock",
- "rustix",
-]
-
-[[package]]
 name = "atl-scene-buffer"
 version = "0.0.0"
 dependencies = [
@@ -842,7 +829,6 @@ name = "atl-specialize"
 version = "0.0.0"
 dependencies = [
  "atl-broker",
- "atl-bwrap",
  "landlock",
  "libc",
  "rustix",

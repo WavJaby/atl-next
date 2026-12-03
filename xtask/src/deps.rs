@@ -1415,7 +1415,6 @@ mod tests {
             ("cmake version 3.31.6", "3.31.6"),
             ("Python 3.13.5", "3.13.5"),
             ("bison (GNU Bison) 3.8.2", "3.8.2"),
-            ("bubblewrap 0.12.0", "0.12.0"),
             ("unshare from util-linux 2.41.5", "2.41.5"),
             ("sccache 0.10.0", "0.10.0"),
         ] {

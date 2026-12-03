@@ -53,16 +53,6 @@ min_reason = "observed 2026-11-07; older is untested"
 scope = ["build"]
 used_by = ["xtask:native"]
 
-# the broker's sandbox (plan Q5, M2 depth Q4(a)); `xtask test binder` runs servicemanager in a mount namespace whose /system and /vendor hold the test layout (empty VINTF manifests)
-[bubblewrap]
-debian = "bubblewrap"
-arch = "bubblewrap"
-binary = "bwrap"
-min = "0.12.0"
-min_reason = "observed 2026-11-07; older is untested"
-scope = ["runtime", "test"]
-used_by = ["crate:atl-broker", "xtask:test"]
-
 # upstream BoringSSL's CMake RUST_BINDINGS runs `bindgen` (find_program) for bssl-sys; the version of AOSP's pinned bindgen-cli (external/rust/android-crates-io/crates/bindgen-cli), the converter's rust_bindgen tool
 [bindgen-cli]
 cargo = "bindgen-cli"

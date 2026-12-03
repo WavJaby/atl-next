@@ -44,7 +44,7 @@ pub const ROWS: &[Row] = &[
         name: "riscv_hwprobe",
         binderd: Allow,
         installer: Allow,
-        caller: "glibc's ld.so at start-up, in every process (Ubuntu 26.04 glibc 2.43, kernel 6.18 kill of atl-sandbox-stub, audit record syscall=258, 2026-11-25; not glibc 2.39's)",
+        caller: "glibc's ld.so at start-up, in every process (Ubuntu 26.04 glibc 2.43, kernel 6.18 kill of the retired launcher stage, audit record syscall=258, 2026-11-25; not glibc 2.39's)",
         reason: "read-only CPU extension and speed data, as /proc/cpuinfo shows it; no file, memory or process of another is reached",
     },
     Row {

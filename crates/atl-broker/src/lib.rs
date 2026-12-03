@@ -58,7 +58,7 @@ pub struct Mount {
     pub writable: bool,
 }
 
-/// A symbolic link in the sandbox (bwrap `--symlink TARGET AT`): `at` links to `target`.
+/// A symbolic link in the sandbox: `at` links to `target`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Link {
     pub target: PathBuf,
@@ -88,7 +88,7 @@ pub struct Spawn {
     /// Its SELinux context (`u:r:<domain>:<level>`), what init's `seclabel` / zygote's `selinux_android_setcontext` gives the process on a device: binderd hands it to every node that asks for its callers' contexts (`FLAT_BINDER_FLAG_TXN_SECURITY_CTX`). Required; atld picks it (atl_sepolicy::domains, the seapp evaluator for apps).
     pub context: String,
     pub mounts: Vec<Mount>,
-    /// Symbolic links made after the mounts (bwrap `--symlink`): the app's `/sdcard`.
+    /// Symbolic links made after the mounts: the app's `/sdcard`.
     pub links: Vec<Link>,
     /// Host device nodes (or directories of them) the process may open, at the same path in the sandbox, whose `/dev` is otherwise a fresh minimal one (the graphics allocator's `/dev/dri`).
     pub devices: Vec<PathBuf>,
@@ -102,7 +102,7 @@ pub struct Spawn {
     pub program: PathBuf,
     pub args: Vec<OsString>,
     pub env: Vec<(OsString, OsString)>,
-    /// The working directory inside the sandbox (bwrap `--chdir`); None = `/`, as an Android app process has: the broker's own cwd is no app's business, and ART's non-zygote native-bridge init makes `./code_cache` (runtime.cc `PreInitializeNativeBridge(".")`), which landed in the caller's checkout.
+    /// The working directory inside the sandbox; None = `/`, as an Android app process has: the broker's own cwd is no app's business, and ART's non-zygote native-bridge init makes `./code_cache` (runtime.cc `PreInitializeNativeBridge(".")`), which landed in the caller's checkout.
     pub cwd: Option<PathBuf>,
     /// The process's fd 0; None = /dev/null. The system services get their [`control`] connection here (an inherited fd would need `unsafe` to adopt; stdin does not).
     pub stdin: Option<OwnedFd>,
@@ -376,7 +376,7 @@ fn plan_of(
     // (ServiceManagement.cpp defaultServiceManager1_2), which getAllHalInstanceNames dereferences (keystore2's shared-secret negotiation). Nothing opens it: hwservicemanager is not installed.
     let hwbinder = if installer || web { None } else { src.hwbinder };
     let (mounts, links) = zygote::view(spawn, root, hwbinder, src.area);
-    // /dev a tmpfs of its own, as bwrap's `--dev`: the process lists it (gralloc reads /dev/dri for its nodes) and the bound nodes sit in it;
+    // /dev a tmpfs of its own, as the `--dev` layout: the process lists it (gralloc reads /dev/dri for its nodes) and the bound nodes sit in it;
     // init's /dev/socket (first_stage_init.cpp `mkdir("/dev/socket", 0755)`): the process's own liblog sink binds `logdw` there (atl-app-launcher logdw.rs)
     let tmpfs: &[&str] = if installer {
         &["/dev", "/dev/shm", SOCKET_DIR]
@@ -730,7 +730,7 @@ pub fn runpath_mounts_of(roots: &[PathBuf]) -> io::Result<Vec<Mount>> {
     Ok(mounts)
 }
 
-/// `child-pid` of an atl-sandbox info line (`{"child-pid": N}`, bwrap's `--info-fd` form, which may carry more keys).
+/// `child-pid` of an atl-sandbox info line (`{"child-pid": N}`, which may carry more keys).
 pub fn child_pid(info: &[u8]) -> Option<i32> {
     let v: serde_json::Value = serde_json::from_slice(info).ok()?;
     i32::try_from(v.get("child-pid")?.as_i64()?).ok()
@@ -1611,7 +1611,7 @@ mod tests {
         }
     }
 
-    /// Golden plan of Profile::App, written from the profile: bwrap's `--dev` nodes and the hwbinder node from host /dev/null; the root's dirs read-only, its symlinks recreated; the mounts, the device nodes,
+    /// Golden plan of Profile::App, written from the profile: the `--dev` nodes and the hwbinder node from host /dev/null; the root's dirs read-only, its symlinks recreated; the mounts, the device nodes,
     /// the area at bionic's path, the program read-only; fresh /proc, a private /tmp, /dev/shm and init's /dev/socket; the host's network, the context file, Landlock, no caps, no nested userns, cwd `/`.
     #[test]
     fn app_plan_shape() {
@@ -1959,9 +1959,9 @@ mod tests {
 
     #[test]
     fn info_fd() {
-        // bwrap.c writes `{\n    "child-pid": N` and, with --unshare-user / --unshare-pid, namespace ids after it
+        // atl-sandbox's info line (exec.rs): a JSON object; keys other than child-pid may follow
         assert_eq!(
-            child_pid(b"{\n    \"child-pid\": 4242,\n    \"cgroup-namespace\": 1\n}\n"),
+            child_pid(b"{\"child-pid\": 4242, \"unshared\": true}\n"),
             Some(4242)
         );
         assert_eq!(child_pid(b"{\n    \"child-pid\": 42"), None);

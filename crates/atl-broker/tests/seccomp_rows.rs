@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! The kill-default seccomp filters (installer, binderd) against the substituted-call table (atl_broker::seccomp_newer) and the stat family, plus the seccomp death report.
 //! Each probe re-runs this test binary as a child with MODE_ENV set: a filter binds the thread that applies it, and the harness must stay unfiltered. A probe prints one `probe:` line; a kill ends
-//! the child before it. Raw syscalls need `unsafe`, which atl-broker's own crate forbids: hence an integration test, applying the exact bytes bwrap reads (atl_broker::seccomp_filter).
+//! the child before it. Raw syscalls need `unsafe`, which atl-broker's own crate forbids: hence an integration test, applying the exact bytes the plan carries (atl_broker::seccomp_filter).
 #![expect(
     clippy::disallowed_types,
     reason = "a test: the probe re-runs this test binary unfiltered"
@@ -16,7 +16,7 @@ use std::process::{Command, ExitStatus};
 const MODE_ENV: &str = "ATL_SECCOMP_ROWS_PROBE";
 const DIR_ENV: &str = "ATL_SECCOMP_ROWS_DIR";
 
-/// `profile`'s filter applied to this thread from the bytes bwrap reads (sock_filter: code u16, jt u8, jf u8, k u32, host order).
+/// `profile`'s filter applied to this thread from the bytes the plan carries (sock_filter: code u16, jt u8, jf u8, k u32, host order).
 fn apply(profile: Profile) {
     apply_net(profile, true);
 }
@@ -223,7 +223,7 @@ fn hwprobe_probe(profile: Profile) -> ! {
     finish(&format!("mode=hwprobe rc={rc}"))
 }
 
-/// Both kill-default lists run ld.so's riscv_hwprobe (gate for the 2026-11-25 kill: glibc 2.43, atl-sandbox-stub under binderd's filter).
+/// Both kill-default lists run ld.so's riscv_hwprobe (gate for the 2026-11-25 kill: glibc 2.43, the retired launcher stage under binderd's filter).
 #[cfg(target_arch = "riscv64")]
 #[test]
 fn riscv_hwprobe_runs_under_the_binderd_filter() {
@@ -376,7 +376,7 @@ fn rows_are_answered_as_declared() {
     }
 }
 
-/// The death path fires: a denied call kills the child by SIGSYS, seccomp_death names it with the audit pointer and counts it; bwrap's 128 + SIGSYS exit is recognised; a clean exit is not.
+/// The death path fires: a denied call kills the child by SIGSYS, seccomp_death names it with the audit pointer and counts it; the launcher's 128 + SIGSYS exit is recognised; a clean exit is not.
 #[test]
 fn a_denied_call_is_reported_and_counted() {
     use std::os::unix::process::ExitStatusExt;
@@ -390,9 +390,9 @@ fn a_denied_call_is_reported_and_counted() {
         "{line}"
     );
     assert_eq!(seccomp_deaths(Profile::Installer), before + 1);
-    // bwrap's exit for a child killed by signal s is 128 + s (the laptop's installer: 159); wait status = code << 8
-    let bwrap = ExitStatus::from_raw((128 + libc::SIGSYS) << 8);
-    assert!(seccomp_death(Profile::Installer, &bwrap).is_some());
+    // the launcher's exit for a child killed by signal s is 128 + s (the laptop's installer: 159); wait status = code << 8
+    let launcher = ExitStatus::from_raw((128 + libc::SIGSYS) << 8);
+    assert!(seccomp_death(Profile::Installer, &launcher).is_some());
     assert!(seccomp_death(Profile::Installer, &ExitStatus::from_raw(0)).is_none());
     assert_eq!(seccomp_deaths(Profile::Installer), before + 2);
 }
