@@ -106,12 +106,6 @@ const ALLOWED: &[(&str, &str, Class, &str)] = &[
     ),
     (
         "crates/atl-broker/src/lib.rs",
-        "PATH",
-        Class::Platform,
-        "finding host helpers (bwrap) as exec does",
-    ),
-    (
-        "crates/atl-broker/src/lib.rs",
         "k",
         Class::Platform,
         "the fixed host variables an app process inherits (app_env.rs APP_ENV)",
