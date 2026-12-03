@@ -19,6 +19,7 @@
 //!
 //! The updated-system row (SP4-2, [`updated_system`]): five runs on one data root, the system copy v1 (or v9 in run 5) placed by `--file`; the update checks are the module
 //! doc of [`updated_system`]. Versions are the fixture's manifest with its versionCode rewritten in scratch; v3 is signed by another key.
+//! Rows `store-lost` ([`store_lost`]: the update's store row lost) and `preinstalled` ([`preinstalled`]: a system copy arriving over a /data install; mismatch / newer / older) use the same versions.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -381,15 +382,18 @@ struct Left {
     services: String,
 }
 
-/// One updated-row run on data root `data` with the system copy `system` placed in /product: launches the fixture, waits for its done line, stops atld.
+/// One updated-row run on data root `data` with the system copy `system` (if any) placed in /product: launches the fixture, waits for its done line, stops atld.
 fn updated_run(
     rt: Runtime,
     work: &Path,
     name: &str,
     packages: Vec<Package>,
-    system: &Path,
+    system: Option<&Path>,
 ) -> Result<Left> {
-    let rt = rt.with_fixture_file(system.to_path_buf(), &system_path());
+    let rt = match system {
+        Some(s) => rt.with_fixture_file(s.to_path_buf(), &system_path()),
+        None => rt,
+    };
     let dir = work.join("updated").join(name);
     let run = Run {
         root: dir.join("root"),
@@ -437,21 +441,171 @@ fn updated_system(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
         &work.join("updated").join("other.keystore"),
         "CN=ATL other key",
     )?;
-    let v1 = version_apk(root, &rt, work, 1, None)?;
-    let v2 = version_apk(root, &rt, work, 2, None)?;
-    let v3 = version_apk(root, &rt, work, 3, Some(&other))?;
-    let v9 = version_apk(root, &rt, work, 9, None)?;
-    let data = work.join("updated").join("data");
+    let v = Versions {
+        v1: version_apk(root, &rt, work, 1, None)?,
+        v2: version_apk(root, &rt, work, 2, None)?,
+        v3: version_apk(root, &rt, work, 3, Some(&other))?,
+        v9: version_apk(root, &rt, work, 9, None)?,
+    };
+    let mut code = updated_row(root, args, work, &v)?;
+    if store_lost(root, args, work, &v)? == ExitCode::FAILURE {
+        code = ExitCode::FAILURE;
+    }
+    if preinstalled(root, args, work, &v)? == ExitCode::FAILURE {
+        code = ExitCode::FAILURE;
+    }
+    Ok(code)
+}
+
+/// The fixture versions of the updated-system rows: v1, v2, v9 by the system (debug) key, v3 by another key.
+struct Versions {
+    v1: PathBuf,
+    v2: PathBuf,
+    v3: PathBuf,
+    v9: PathBuf,
+}
+
+/// A fresh, empty data root `work/updated/<name>`.
+fn fresh_data(work: &Path, name: &str) -> Result<PathBuf> {
+    let data = work.join("updated").join(name);
     if data.exists() {
         std::fs::remove_dir_all(&data)?;
     }
     std::fs::create_dir_all(&data)?;
+    Ok(data)
+}
+
+/// The /data code dir atld keeps for PACKAGE under data root `data`.
+fn data_apk(data: &Path) -> PathBuf {
+    data.join("apps").join(PACKAGE).join("apk")
+}
+
+/// Row `store-lost` (SP4-2b): run 1 installs v2 as an update over the system copy v1; R's `system/packages.json` is then removed; run 2 (no session, v1 placed) has no updated row.
+/// AOSP: no settings -> the system copy scans as a new system package; the /data copy is a duplicate (assertPackageIsValid :4669-4673, INSTALL_FAILED_DUPLICATE_PACKAGE) and,
+/// not a system dir, its code is deleted (installPackagesFromDir :3884-3890 "Deleting invalid package at"); its data dir is not touched.
+fn store_lost(root: &Path, args: &Args, work: &Path, v: &Versions) -> Result<ExitCode> {
+    let data = fresh_data(work, "store-lost-data")?;
+    let rt = || -> Result<Runtime> { Ok(fixture_runtime(root, args)?.with_data_root(&data)) };
+    let r1 = updated_run(
+        rt()?,
+        work,
+        "store-lost-run1",
+        vec![Package::base(v.v2.clone())],
+        Some(&v.v1),
+    )?;
+    std::fs::remove_file(data.join("system").join("packages.json"))?;
+    let r2 = updated_run(rt()?, work, "store-lost-run2", vec![], Some(&v.v1))?;
+    let checks = [
+        (
+            "run 1 installs v2 as the update of the system copy",
+            r1.app.contains("version 2") && r1.app.contains("updated true"),
+        ),
+        (
+            "run 2 (store lost): the system copy v1 stands, not updated, sourceDir in /product",
+            r2.app.contains("version 1")
+                && r2.app.contains("updated false")
+                && r2
+                    .app
+                    .contains(&format!("system true source {}", system_path())),
+        ),
+        (
+            "run 2: the /data copy is a duplicate, its code deleted (Deleting invalid package), the data dir's marker stays",
+            r2.services
+                .contains(&format!("Deleting invalid package at /data/app/{PACKAGE}"))
+                && !data_apk(&data).exists()
+                && r2.app.contains("marker kept"),
+        ),
+    ];
+    Ok(judge_rows("store-lost", &checks, &work.join("updated")))
+}
+
+/// Row `preinstalled` (SP4-2b, microG over an existing install): run 1 installs a /data copy with no system copy; run 2 places a system copy of the same name (addForInitLI
+/// scanSystemPackageLI :4397-4459, the /data row not a system one). Cases: mismatch (v3 of another key on /data, v1 system: signature mismatch, the /data package goes),
+/// newer (v1 on /data, v2 system: enabled, the /data code goes, data kept), older (v2 on /data, v1 system: the system copy hidden, the /data copy scans as its update).
+fn preinstalled(root: &Path, args: &Args, work: &Path, v: &Versions) -> Result<ExitCode> {
+    let case = |name: &str, on_data: &Path, system: &Path| -> Result<(Left, PathBuf)> {
+        let data = fresh_data(work, &format!("pre-{name}-data"))?;
+        let rt = || -> Result<Runtime> { Ok(fixture_runtime(root, args)?.with_data_root(&data)) };
+        updated_run(
+            rt()?,
+            work,
+            &format!("pre-{name}-run1"),
+            vec![Package::base(on_data.to_path_buf())],
+            None,
+        )?;
+        let r2 = updated_run(
+            rt()?,
+            work,
+            &format!("pre-{name}-run2"),
+            vec![],
+            Some(system),
+        )?;
+        Ok((r2, data))
+    };
+    let (mismatch, mismatch_data) = case("mismatch", &v.v3, &v.v1)?;
+    let (newer, newer_data) = case("newer", &v.v1, &v.v2)?;
+    let (older, older_data) = case("older", &v.v2, &v.v1)?;
+    let on_product = |l: &Left, version: &str| {
+        l.app.contains(version)
+            && l.app.contains("updated false")
+            && l.app
+                .contains(&format!("system true source {}", system_path()))
+    };
+    let said = |l: &Left, verdict: &str| {
+        l.services
+            .contains(&format!("System package {verdict}; name: {PACKAGE}"))
+    };
+    let checks = [
+        (
+            "mismatch: System package signature mismatch, the /data code goes, the system copy v1 stands",
+            said(&mismatch, "signature mismatch")
+                && !data_apk(&mismatch_data).exists()
+                && on_product(&mismatch, "version 1"),
+        ),
+        (
+            "newer: System package enabled, the /data code goes, the system copy v2 stands, the data dir's marker stays",
+            said(&newer, "enabled")
+                && !data_apk(&newer_data).exists()
+                && on_product(&newer, "version 2")
+                && newer.app.contains("marker kept"),
+        ),
+        (
+            "older: System package disabled, the /data v2 runs as the update (FLAG_SYSTEM | FLAG_UPDATED_SYSTEM_APP, sourceDir in /data)",
+            said(&older, "disabled")
+                && data_apk(&older_data).exists()
+                && older.app.contains("version 2")
+                && older.app.contains("updated true")
+                && older
+                    .app
+                    .contains(&format!("system true source /data/app/{PACKAGE}/base.apk"))
+                && older.app.contains("marker kept"),
+        ),
+    ];
+    Ok(judge_rows("preinstalled", &checks, &work.join("updated")))
+}
+
+/// The updated-system row proper (module doc).
+fn updated_row(root: &Path, args: &Args, work: &Path, v: &Versions) -> Result<ExitCode> {
+    let data = fresh_data(work, "data")?;
     let fresh = || -> Result<Runtime> { Ok(fixture_runtime(root, args)?.with_data_root(&data)) };
-    let r1 = updated_run(fresh()?, work, "run1", vec![], &v1)?;
-    let r2 = updated_run(fresh()?, work, "run2", vec![Package::base(v2.clone())], &v1)?;
-    let r3 = updated_run(fresh()?, work, "run3", vec![], &v1)?;
-    let r4 = updated_run(fresh()?, work, "run4", vec![Package::base(v3)], &v1)?;
-    let r5 = updated_run(fresh()?, work, "run5", vec![], &v9)?;
+    let (v1, v9) = (Some(v.v1.as_path()), Some(v.v9.as_path()));
+    let r1 = updated_run(fresh()?, work, "run1", vec![], v1)?;
+    let r2 = updated_run(
+        fresh()?,
+        work,
+        "run2",
+        vec![Package::base(v.v2.clone())],
+        v1,
+    )?;
+    let r3 = updated_run(fresh()?, work, "run3", vec![], v1)?;
+    let r4 = updated_run(
+        fresh()?,
+        work,
+        "run4",
+        vec![Package::base(v.v3.clone())],
+        v1,
+    )?;
+    let r5 = updated_run(fresh()?, work, "run5", vec![], v9)?;
     let (u1, u2, u3, u5) = (
         uid_of(&r1.atld, PACKAGE),
         uid_of(&r2.atld, PACKAGE),
@@ -466,7 +620,7 @@ fn updated_system(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
             && t.contains(&data_source)
     };
     let marker_kept = |t: &str| t.contains("marker kept");
-    let data_apk = data.join("apps").join(PACKAGE).join("apk");
+    let data_apk = data_apk(&data);
     let checks = [
         (
             "run 1 scans the system copy at version 1, not updated",

@@ -693,7 +693,7 @@ pub fn long_version(info: &PackageInfo) -> i64 {
 
 /// PMS's system scan (InitAppsHelper.scanSystemDirs, before the /data packages): every package dir atl-services-types `system_packages::scan` finds under the runtime root `root` (host path), parsed
 /// where it lies; flags by location. A dir the installer refuses (its parse verdict) is skipped with a log line and counted: PMS's "Failed to parse" (InstallPackageHelper.installPackagesFromDir).
-/// A dir that names a package already scanned is skipped too (PMS's addForInitLI "Failed to scan"). Any other end fails the scan: a killed or verdict-less installer, output that does not decode.
+/// A dir that names a package already scanned is skipped too (PMS's addForInitLI "Failed to scan"); a /data one's code is deleted ("Deleting invalid package"). Any other end fails the scan: a killed or verdict-less installer, output that does not decode.
 /// AOSP's "Unexpected exception occurred while parsing" fails the start in the same way, not the package. The start stops there: `main` returns the error before `services: ready`.
 /// An appId is taken only for an accepted package, so a skipped one moves no id.
 /// Then the /data scan (InitAppsHelper.java:317-350, then scanDirTracedLI(/data/app)): each name of `data` (atld's `apps/<name>/apk` dirs holding a base APK, name order) parsed in place at
@@ -783,6 +783,14 @@ pub fn scan(
                 "scan {dir}: skipped: package {} already scanned",
                 parsed.name
             ));
+            // AOSP assertPackageIsValid (InstallPackageHelper :4669-4673) DUPLICATE_PACKAGE, then installPackagesFromDir (:3884-3890) deletes a non-system dir's code; data dirs stay.
+            // Reached by a /data copy whose store row is lost (no updated row, no /data row): the system copy stands.
+            if let Some(name) = data_name.as_deref() {
+                log(format_args!("Deleting invalid package at {dir}"));
+                control
+                    .remove_code(name)
+                    .with_context(|| format!("removing the /data code of {name}"))?;
+            }
             continue;
         }
         // a shared user's package runs under the shared user's id (ScanPackageUtils: the PackageSetting's appId is its SharedUserSetting's); else the stored id (Settings.readLPw), else a new one
@@ -876,7 +884,7 @@ fn is_system_copy_row(flags: i64) -> bool {
 /// The boot scan's decision for system copy `record` at `dir` (version `version`) whose name the store already holds: an `updated` row (an update was installed over it) or a
 /// /data row (a /data install that a system copy arrives over). AOSP scanSystemPackageLI / addForInitLI (InstallPackageHelper :4267-4460).
 /// true = hidden: the /data copy is the update, the copy goes to `identity.disabled`. false = recorded; a /data copy of the name is removed (`removed`): the code goes (RemoveCode), the data dirs stay.
-/// No row for the name: false, nothing decided; a /data copy of it is then skipped as already scanned.
+/// No row for the name (e.g. the store lost): false, nothing decided; a /data copy of it is then a duplicate: skipped, its code deleted ([`scan`]).
 fn system_copy_decision(
     identity: &mut Identity,
     control: &ControlSocket,
