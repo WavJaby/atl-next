@@ -41,7 +41,8 @@ static UNITS: AtomicUsize = AtomicUsize::new(0);
 #[test]
 fn spinner_responds_to_foreign_load() {
     let probe = Command::new("systemd-run")
-        .args(["--user", "--scope", "--quiet", "--collect", "--", "true"])
+        .args(atl_host_load::USER_SCOPE_ARGS)
+        .args(["--", "true"])
         .status();
     assert!(
         probe.is_ok_and(|s| s.success()),
@@ -205,7 +206,7 @@ fn spawn_scoped(cpu: u32, role: &str) -> (Child, String) {
     );
     let cpu = cpu.to_string();
     let child = Command::new("systemd-run")
-        .args(["--user", "--scope", "--quiet", "--collect"])
+        .args(atl_host_load::USER_SCOPE_ARGS)
         .arg(format!("--unit={unit}"))
         .args([
             "--",

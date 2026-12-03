@@ -24,6 +24,9 @@ use rustix::process::{Pid, Signal, kill_process};
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 /// A relaunch names its unit `atl-gate-<pid>`; systemd adds `.scope`.
 const UNIT_PREFIX: &str = "atl-gate-";
+/// `systemd-run`'s arguments for a transient scope of the user manager, before `--unit`, `-p` and `--`: the command execs in it with the caller's pid, env, cwd and stdio; `--collect` drops the unit even when it failed.
+/// Every scope the gates and remote runs make starts with these.
+pub const USER_SCOPE_ARGS: [&str; 4] = ["--user", "--scope", "--quiet", "--collect"];
 
 /// [`leftovers`]'s poll.
 const LEFTOVER_POLL: Duration = Duration::from_millis(50);
@@ -171,7 +174,7 @@ pub fn relaunch_self() -> Result<Infallible, String> {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     probe()?;
     let err = Command::new("systemd-run")
-        .args(["--user", "--scope", "--quiet", "--collect"])
+        .args(USER_SCOPE_ARGS)
         .arg(format!("--unit={UNIT_PREFIX}{}", std::process::id()))
         .arg("--")
         .arg(exe)
@@ -183,15 +186,8 @@ pub fn relaunch_self() -> Result<Infallible, String> {
 /// One throwaway `systemd-run` scope that prints its cgroup: the proof that a scope can be made with the cpu files the sampler reads.
 fn probe() -> Result<(), String> {
     let out = Command::new("systemd-run")
-        .args([
-            "--user",
-            "--scope",
-            "--quiet",
-            "--collect",
-            "--",
-            "cat",
-            "/proc/self/cgroup",
-        ])
+        .args(USER_SCOPE_ARGS)
+        .args(["--", "cat", "/proc/self/cgroup"])
         .output()
         .map_err(|e| format!("systemd-run: {e}"))?;
     if !out.status.success() {
@@ -250,7 +246,7 @@ pub fn new_unit() -> String {
 /// `systemd-run` for a managed scope `unit`; the scope's main process follows `--`. The scope runs in the caller's mount namespace with its env, cwd and stdio: a transient service would run in the user manager's namespace, outside the xtask build namespace.
 pub fn scoped_command(unit: &str) -> Command {
     let mut cmd = Command::new("systemd-run");
-    cmd.args(["--user", "--scope", "--quiet", "--collect"])
+    cmd.args(USER_SCOPE_ARGS)
         .arg(format!("--unit={unit}"))
         .args(["-p", "Delegate=yes", "--"]);
     cmd

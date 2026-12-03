@@ -328,7 +328,7 @@ impl Burners {
         for cpu in cpus {
             // setpriv: the burner dies with this gate (PDEATHSIG, SIGKILL included); exec keeps the pid, so the burner is the pid the scope reports
             let child = Command::new("systemd-run")
-                .args(["--user", "--scope", "--quiet", "--collect"])
+                .args(atl_host_load::USER_SCOPE_ARGS)
                 .arg(format!("--property=CPUWeight={weight}"))
                 .args([
                     "--",

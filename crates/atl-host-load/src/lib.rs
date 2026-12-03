@@ -17,8 +17,8 @@ pub use sampler::{
     GateReading, SAMPLE_PERIOD, Sample, Sampler, Samples, Span, allowed_cpus, live, monotonic_ns,
 };
 pub use scope::{
-    Events, Exit, INCOMPLETE_EXIT, RECORD_TAG, Record, cgroup_dir, enter, in_managed_leaf,
-    local_oom, new_unit, scoped_command, stop, supervise,
+    Events, Exit, INCOMPLETE_EXIT, RECORD_TAG, Record, USER_SCOPE_ARGS, cgroup_dir, enter,
+    in_managed_leaf, local_oom, new_unit, scoped_command, stop, supervise,
 };
 
 use std::time::Duration;
