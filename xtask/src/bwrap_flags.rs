@@ -27,7 +27,7 @@ const EXEMPT: &[(&str, &str, &str)] = &[
     ),
     (
         "xtask-harness/src/atld_run.rs",
-        "build_with",
+        "build_signed",
         "aapt2 compile's `--dir`, not bwrap's",
     ),
 ];
