@@ -46,6 +46,7 @@ Goal: our code is MIT; third-party components keep their own licences; copyleft 
 - Before any binary with GPL code (QEMU bridge, libcore) is distributed, its corresponding source must be obtainable: the repo public, or a source archive of pins and patches.
 - Build-time licence gate: fails on a GPL-2.0-only file without a linking exception in the compiled set, and on any undeclared licence. The checked set is what reaches a shipped binary: linked objects (by symbol), headers pulled in through depfiles, Java sources, resources, guest code. A file's licence is its SPDX tag, else its notice identified by deterministic phrase rules, else an explicit per-path entry in `licenses.toml`. An unrecognised notice fails; no similarity guessing (askalono-style matching confuses GPL-2 and GPL-3 notices).
 - Patches carry the licence of the file they patch: AOSP Apache-2.0; QEMU `GPL-2.0-or-later`. Never the deprecated SPDX id `GPL-2.0`, which means GPL-2.0-only.
+- A file translated from AOSP source stays Apache-2.0 and names its source. Its crate sets `license = "MIT AND Apache-2.0"`.
 
 ## Tables
 

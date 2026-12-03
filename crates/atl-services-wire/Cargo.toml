@@ -4,7 +4,8 @@ name = "atl-services-wire"
 version = "0.0.0"
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+# audio_volume.rs is translated from AOSP (Apache-2.0, attribution in the file); the rest is ours
+license = "MIT AND Apache-2.0"
 publish.workspace = true
 
 # The hand-written binder interfaces the system services and their in-ATL clients share (both sides of the wire, no server state): the app's UI agent (IUiAgent), libsensor's ISensorServer / ISensorEventConnection with the data-injection client.
