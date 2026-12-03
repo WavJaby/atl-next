@@ -14,6 +14,7 @@ const SYSTEMD: &str = "org.freedesktop.systemd1";
 const SYSTEMD_PATH: &str = "/org/freedesktop/systemd1";
 const MANAGER: &str = "org.freedesktop.systemd1.Manager";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+const NO_UNIT_FOR_PID: &str = "org.freedesktop.systemd1.NoUnitForPID";
 /// How long the move may take: the manager answers with a job, and the job moves the pid.
 const MOVE_WAIT: Duration = Duration::from_secs(5);
 const MOVE_POLL: Duration = Duration::from_millis(5);
@@ -82,12 +83,32 @@ fn bus_uid(uid_map: &str, euid: u32) -> u32 {
         .map_or(euid, |(inside, outside, _)| outside + (euid - inside))
 }
 
-/// Makes sure this process may make cgroups below its own (see the module doc). Call before starting any thread or child that should share the subtree.
-pub fn ensure_delegated() -> io::Result<Delegation> {
+/// The user manager's unit holding `pid`; None for a pid outside the manager's tree (systemd `NoUnitForPID`: a shell of the system manager's -- WSL's /init.scope, an ssh or tty
+/// session-N.scope, cron), which the manager still moves into a scope of its own (`systemd-run --user --scope` does the same from there).
+fn unit_of(bus: &Connection, pid: u32) -> io::Result<Option<OwnedObjectPath>> {
+    match zbus::block_on(bus.call_method(
+        Some(SYSTEMD),
+        SYSTEMD_PATH,
+        Some(MANAGER),
+        "GetUnitByPID",
+        &(pid,),
+    )) {
+        Ok(reply) => reply
+            .body()
+            .deserialize()
+            .map(Some)
+            .map_err(|e| err("GetUnitByPID", e)),
+        Err(zbus::Error::MethodError(name, _, _)) if name.as_str() == NO_UNIT_FOR_PID => Ok(None),
+        Err(e) => Err(err("systemd GetUnitByPID", e)),
+    }
+}
+
+/// The user manager's bus (see the module doc).
+fn user_bus() -> io::Result<Connection> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR")
         .ok_or_else(|| io::Error::other("XDG_RUNTIME_DIR unset: no user bus"))?;
     let address = format!("unix:path={}/bus", runtime.to_string_lossy());
-    let bus = zbus::block_on(
+    zbus::block_on(
         zbus::connection::Builder::address(address.as_str())
             .user_id(bus_uid(
                 &std::fs::read_to_string("/proc/self/uid_map")?,
@@ -95,24 +116,27 @@ pub fn ensure_delegated() -> io::Result<Delegation> {
             ))
             .build(),
     )
-    .map_err(|e| err(&format!("the user bus {address}"), e))?;
+    .map_err(|e| err(&format!("the user bus {address}"), e))
+}
+
+/// Makes sure this process may make cgroups below its own (see the module doc). Call before starting any thread or child that should share the subtree.
+pub fn ensure_delegated() -> io::Result<Delegation> {
+    let bus = user_bus()?;
     let pid = std::process::id();
-    let unit: OwnedObjectPath = call(&bus, SYSTEMD_PATH, MANAGER, "GetUnitByPID", &(pid,))?
-        .body()
-        .deserialize()
-        .map_err(|e| err("GetUnitByPID", e))?;
-    let id = String::try_from(property(
-        &bus,
-        unit.as_str(),
-        "org.freedesktop.systemd1.Unit",
-        "Id",
-    )?)
-    .map_err(|e| err("Id", e))?;
-    if let Some(iface) = delegate_interface(&id)
-        && bool::try_from(property(&bus, unit.as_str(), iface, "Delegate")?)
-            .map_err(|e| err("Delegate", e))?
-    {
-        return Ok(Delegation::Inherited(id));
+    if let Some(unit) = unit_of(&bus, pid)? {
+        let id = String::try_from(property(
+            &bus,
+            unit.as_str(),
+            "org.freedesktop.systemd1.Unit",
+            "Id",
+        )?)
+        .map_err(|e| err("Id", e))?;
+        if let Some(iface) = delegate_interface(&id)
+            && bool::try_from(property(&bus, unit.as_str(), iface, "Delegate")?)
+                .map_err(|e| err("Delegate", e))?
+        {
+            return Ok(Delegation::Inherited(id));
+        }
     }
     let scope = format!("atld-{pid}.scope");
     let props: Vec<(&str, Variant<'_>)> = vec![
@@ -146,6 +170,14 @@ pub fn ensure_delegated() -> io::Result<Delegation> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// pid 1 is the system manager's, outside the user manager's tree (the case of an atld started from a WSL or ssh shell): no unit, so ensure_delegated makes a scope instead of failing.
+    /// Needs the user bus, as every gate starting atld does.
+    #[test]
+    fn a_pid_outside_the_user_manager_has_no_unit() {
+        let bus = user_bus().expect("the user bus");
+        assert_eq!(unit_of(&bus, 1).expect("GetUnitByPID of pid 1"), None);
+    }
 
     #[test]
     fn only_scopes_and_services_carry_delegate() {
