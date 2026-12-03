@@ -11,10 +11,10 @@
 use std::convert::Infallible;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, ExitStatus};
+use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -185,18 +185,41 @@ pub fn relaunch_self() -> Result<Infallible, String> {
 
 /// One throwaway `systemd-run` scope that prints its cgroup: the proof that a scope can be made with the cpu files the sampler reads.
 fn probe() -> Result<(), String> {
-    let out = Command::new("systemd-run")
-        .args(USER_SCOPE_ARGS)
-        .args(["--", "cat", "/proc/self/cgroup"])
-        .output()
+    let mut cmd = Command::new("systemd-run");
+    cmd.args(USER_SCOPE_ARGS).arg("--").args(PROBE_CHILD);
+    probe_with(cmd, Path::new(CGROUP_ROOT))
+}
+
+/// [`probe`]'s child: prints its cgroup, then holds the scope until its stdin closes. An exited child leaves an empty scope that `--collect` lets systemd remove before the cpu files are read.
+const PROBE_CHILD: [&str; 3] = ["sh", "-c", "cat /proc/self/cgroup && exec cat >/dev/null"];
+
+/// Runs `cmd` (prints a `/proc/<pid>/cgroup` text, then lives until its stdin closes) and checks that cgroup's cpu files under `root` while it lives.
+fn probe_with(mut cmd: Command, root: &Path) -> Result<(), String> {
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("systemd-run: {e}"))?;
+    // stdout ends when the child redirects it, not when it exits: the scope still holds it here
+    let mut text = String::new();
+    let read = child.stdout.take().map(|mut o| o.read_to_string(&mut text));
+    let checked = match read {
+        Some(Ok(_)) => parse_v2_path(&text)
+            .ok_or_else(|| "probe: no cgroup v2 line".to_owned())
+            .and_then(|p| Scope::at(root.join(p.trim_start_matches('/'))).map(drop)),
+        Some(Err(e)) => Err(format!("probe stdout: {e}")),
+        None => Err("probe stdout not piped".to_owned()),
+    };
+    drop(child.stdin.take());
+    let out = child
+        .wait_with_output()
         .map_err(|e| format!("systemd-run: {e}"))?;
     if !out.status.success() {
         let why = String::from_utf8_lossy(&out.stderr);
         return Err(format!("systemd-run probe: {}", why.trim()));
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let path = parse_v2_path(&text).ok_or_else(|| "probe: no cgroup v2 line".to_owned())?;
-    Scope::at(v2_dir(path)).map(drop)
+    checked
 }
 
 /// The path of the `0::` (cgroup v2) line of a `/proc/<pid>/cgroup` text.
@@ -789,6 +812,23 @@ mod tests {
             Ok("atl-gate-7.scope".to_owned())
         );
         assert!(job.is_err());
+    }
+
+    /// A fake scope that, like a `--collect` scope, is gone once its process exited: the probe reads its cpu files while the child lives.
+    #[test]
+    fn the_probe_reads_the_scope_before_its_child_exits() {
+        let root = std::env::temp_dir().join(format!("atl-host-load-probe-{}", std::process::id()));
+        fs::create_dir_all(&root).expect("root");
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "d=\"$1/fake.scope\"; mkdir \"$d\" && : >\"$d/cpu.pressure\" && : >\"$d/cpu.stat\" && echo 0::/fake.scope && exec >/dev/null; cat; rm -r \"$d\"",
+            "probe",
+        ])
+        .arg(&root);
+        let probed = probe_with(cmd, &root);
+        fs::remove_dir_all(&root).expect("cleanup");
+        assert_eq!(probed, Ok(()));
     }
 
     #[test]
