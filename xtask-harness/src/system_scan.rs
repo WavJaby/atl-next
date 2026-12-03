@@ -630,7 +630,7 @@ fn parse_fail(root: &Path, args: &Args, work: &Path, v: &Versions) -> Result<Exi
     let system = work.join("updated").join("parse-fail-system.apk");
     truncate(&v.v1, &system)?;
     let r2 = updated_run(rt()?, work, "parse-fail-run2", vec![], Some(&system))?;
-    let data_dir = format!("/data/app/{PACKAGE}");
+    let data_dir = format!("{}/{PACKAGE}", atl_android_paths::DATA_APP);
     let checks = [
         (
             "run 1 installs v1 on /data",
@@ -648,7 +648,10 @@ fn parse_fail(root: &Path, args: &Args, work: &Path, v: &Versions) -> Result<Exi
         (
             "run 2: the system copy fails to parse and is not deleted; the scan goes on (2 skipped)",
             r2.services.contains("skipped: failed to parse")
-                && !r2.services.contains("Deleting invalid package at /product")
+                && !r2.services.contains(&format!(
+                    "Deleting invalid package at {}",
+                    atl_android_paths::PRODUCT
+                ))
                 && r2.services.contains("system packages, 2 skipped"),
         ),
     ];
