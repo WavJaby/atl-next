@@ -20,6 +20,7 @@ use crate::activity_start::Declared;
 use crate::broadcast;
 use crate::desktop_bounds::{ActivityInput, ActivityOrientation};
 use crate::installed::{ComponentIntents, Queries, UsesLibrary};
+use crate::package::same_signers;
 use crate::package_state::{PackageUserStates, is_enabled};
 
 /// PackageManager.GET_META_DATA (PackageManager.java).
@@ -534,6 +535,24 @@ impl std::fmt::Display for GrantError {
     }
 }
 
+/// The signer rule of `permission::initial_states` for `requester`: signed like `definer`'s package or like `android`'s (PermissionManagerServiceImpl.shouldGrantPermissionBySignature
+/// :3359-3384). Equal signer sets only: lineage capabilities (rotated keys, CertCapabilities.PERMISSION) are not modelled, so a rotated package gets no grant here.
+fn signed_like<'a>(
+    packages: &'a Packages,
+    requester: &'a PackageRecord,
+) -> impl Fn(&str) -> bool + 'a {
+    move |definer| {
+        [definer, permission::PLATFORM_PACKAGE].iter().any(|name| {
+            packages.by_name(name).is_some_and(|d| {
+                same_signers(
+                    d.info.signing_info.as_ref(),
+                    requester.info.signing_info.as_ref(),
+                )
+            })
+        })
+    }
+}
+
 /// The permission state every service consults (PermissionManagerServiceImpl's registry + UidPermissionState): the registry of definitions, and each app id's permission states, first
 /// `permission::initial_states` of its packages (a shared uid's packages pool theirs, as PMS's shared user does), then changed by runtime grants. One user (0); not persisted (plan S6).
 /// Registry and states sit under one lock: a batch of installs changes both at once ([`Permissions::packages_added`]).
@@ -568,11 +587,11 @@ impl Permissions {
         for p in packages.all() {
             let uid_states = states.entry(permission::app_id(p.uid)).or_default();
             for s in permission::initial_states(
-                p.name(),
                 p.app().target_sdk_version,
                 p.requested_permissions(),
                 &registry,
                 defaults,
+                signed_like(packages, p),
             ) {
                 uid_states.entry(s.name.clone()).or_insert(s);
             }
@@ -636,11 +655,11 @@ impl Permissions {
         for &p in &batch {
             let uid_states = states.entry(permission::app_id(p.uid)).or_default();
             for s in permission::initial_states(
-                p.name(),
                 p.app().target_sdk_version,
                 p.requested_permissions(),
                 registry,
                 self.defaults,
+                signed_like(next, p),
             ) {
                 uid_states.entry(s.name.clone()).or_insert(s);
             }
@@ -682,11 +701,11 @@ impl Permissions {
             let system = p.app().flags & FLAG_SYSTEM != 0;
             let uid_states = states.entry(permission::app_id(p.uid)).or_default();
             for s in permission::initial_states(
-                p.name(),
                 p.app().target_sdk_version,
                 wanted,
                 registry,
                 self.defaults,
+                signed_like(next, p),
             ) {
                 if s.granted && !s.runtime && !system {
                     continue;
@@ -1097,6 +1116,7 @@ mod tests {
     };
     use atl_parcelables::android::content::Intent;
     use atl_parcelables::android::os::Bundle;
+    use atl_parcelables::codecs::android::content::pm::PackageInfo::{Signature, SigningDetails};
     use atl_parcelables::parts::PackageItemInfo;
     use std::sync::Arc;
 
@@ -1452,6 +1472,43 @@ mod tests {
         list.iter().map(|n| (*n).to_owned()).collect()
     }
 
+    /// `r` signed with one certificate of `key` (one byte): equal keys = the same signer set.
+    fn signed(mut r: PackageRecord, key: u8) -> PackageRecord {
+        r.info.signing_info = Some(SigningDetails::Known {
+            signatures: Some(vec![Some(Signature {
+                bytes: Some(vec![key]),
+            })]),
+            scheme_version: 3,
+            public_keys: None,
+            past_signing_certificates: None,
+        });
+        r
+    }
+
+    /// The signer rule at boot (`Permissions::new`, shouldGrantPermissionBySignature :3359-3384), expected from AOSP's rule: a signature permission goes to a package signed like its
+    /// definer or like `android`, not to one signed like neither; the definer keeps its own. Keys: android 1, org.def 2, org.plat 1 (platform), org.app 2 (definer's), org.other 3.
+    #[test]
+    fn signature_permission_is_granted_by_signer_not_by_owner_alone() {
+        const GRANT: &str = "android.permission.GRANT_RUNTIME_PERMISSIONS";
+        const SIG: &str = "org.def.SIG";
+        let fw = signed(framework(&[(GRANT, 2)]), 1);
+        let definer = signed(pkg("org.def", 10_001, 30, false, &[(SIG, 2)], &[SIG]), 2);
+        let plat = signed(pkg("org.plat", 10_002, 30, false, &[], &[GRANT, SIG]), 1);
+        let app = signed(pkg("org.app", 10_003, 30, false, &[], &[GRANT, SIG]), 2);
+        let other = signed(pkg("org.other", 10_004, 30, false, &[], &[GRANT, SIG]), 3);
+        let p = Permissions::new(&Packages::new(
+            vec![fw, definer, plat, app, other],
+            BTreeMap::new(),
+        ));
+        assert!(view(&p, 10_001, SIG).0);
+        assert!(view(&p, 10_002, GRANT).0);
+        assert!(view(&p, 10_002, SIG).0);
+        assert!(!view(&p, 10_003, GRANT).0);
+        assert!(view(&p, 10_003, SIG).0);
+        assert!(!view(&p, 10_004, GRANT).0);
+        assert!(!view(&p, 10_004, SIG).0);
+    }
+
     /// (granted, flags, runtime_grant) of `name` for `uid` as the services read it; no state reads as (false, 0, None).
     fn view(p: &Permissions, uid: u32, name: &str) -> (bool, u32, Option<bool>) {
         (
@@ -1590,9 +1647,16 @@ mod tests {
     /// install grant (a non-owner gets no signature state, initial_states), and the definer keeps its grant (same package, same certificate). Before the change, `or_insert` kept the NORMAL state.
     #[test]
     fn a_normal_definition_that_becomes_signature_drops_an_unrelated_grant() {
-        let a1 = pkg("org.a", 10_001, 30, false, &[("org.n", 0)], &["org.n"]);
-        let b = pkg("org.b", 10_002, 30, false, &[], &["org.n"]);
-        let a2 = pkg("org.a", 10_001, 30, false, &[("org.n", 2)], &["org.n"]);
+        // a and its definition are signed with key 1; b with key 2: b is not signed like a (the signer rule)
+        let a1 = signed(
+            pkg("org.a", 10_001, 30, false, &[("org.n", 0)], &["org.n"]),
+            1,
+        );
+        let b = signed(pkg("org.b", 10_002, 30, false, &[], &["org.n"]), 2);
+        let a2 = signed(
+            pkg("org.a", 10_001, 30, false, &[("org.n", 2)], &["org.n"]),
+            1,
+        );
         let p = Permissions::new(&Packages::new(
             vec![framework_record(), a1, b.clone()],
             BTreeMap::new(),

@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT
+// The signature-permission gate's platform-signed fixture (xtask test system-scan, row signature; system-packages SP5-2): converted from src/aosp/vendor/atl, signed with the platform role
+// (certificate "platform"), installed at product/app/AtlPlatformFixture/AtlPlatformFixture.apk. Its signer equals framework-res's, so package android's signature permissions are granted to it.
+android_app {
+    name: "AtlPlatformFixture",
+    srcs: ["java/**/*.java"],
+    platform_apis: true,
+    certificate: "platform",
+    product_specific: true,
+}

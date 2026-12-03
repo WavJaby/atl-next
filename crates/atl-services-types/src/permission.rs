@@ -174,17 +174,18 @@ pub struct InstallDefaults {
 }
 
 /// The first permission state of `package` after its install (PermissionManagerServiceImpl.restorePermissionState with no previous state; install-time half: maintainer decision 2026-11-05, interim rule A).
-/// - Install permission: granted when NORMAL, or SIGNATURE and defined by `package` itself (same package -> same certificate); a signature permission of another signer gets no state.
+/// - Install permission: granted when NORMAL, or SIGNATURE and `signed_like(definer)` (the requester shares its signers with the definer or with `android`, AOSP's
+///   shouldGrantPermissionBySignature); any other signature permission gets no state. `signature|privileged` gets no state here: AOSP also needs the privileged branch (SP5-3), signer match alone is no grant.
 /// - Runtime (DANGEROUS) permission: targetSdk >= M -> not granted, flags 0 (the user grants it through PermissionController); legacy targetSdk < M -> granted, and a platform-defined one carries
 ///   REVIEW_REQUIRED | REVOKED_COMPAT (the review the user confirms once).
 /// - `defaults` (OD5, atld `--grant-notifications`): on -> a runtime POST_NOTIFICATIONS starts granted, GRANTED_BY_DEFAULT (0x20, PackageManager.java:5320); `InstallDefaults::default()` = AOSP.
 /// - An undefined permission gets no state. Not modelled: restricted permissions (hard/soft restriction flags), privileged / role / development permissions, split permissions.
 pub fn initial_states<'a>(
-    package: &str,
     target_sdk: i32,
     requested: impl IntoIterator<Item = &'a str>,
     registry: &Registry,
     defaults: InstallDefaults,
+    signed_like: impl Fn(&str) -> bool,
 ) -> Vec<PermissionState> {
     let legacy = target_sdk < TARGET_SDK_RUNTIME_PERMISSIONS;
     requested
@@ -199,7 +200,11 @@ pub fn initial_states<'a>(
             };
             match d.base {
                 PROTECTION_NORMAL => Some(state(false, true, 0)),
-                PROTECTION_SIGNATURE if d.owner == package => Some(state(false, true, 0)),
+                PROTECTION_SIGNATURE
+                    if d.flags & PROTECTION_FLAG_PRIVILEGED == 0 && signed_like(&d.owner) =>
+                {
+                    Some(state(false, true, 0))
+                }
                 PROTECTION_DANGEROUS
                     if !legacy && defaults.grant_notifications && p == POST_NOTIFICATIONS =>
                 {
@@ -272,14 +277,15 @@ mod tests {
         "org.z.UNDEFINED",
     ];
 
-    /// (name, runtime, granted, flags) of `initial_states("org.x", target_sdk, REQUESTED, registry, defaults)`.
+    /// (name, runtime, granted, flags) of `initial_states` for requester org.x. Signers: org.x shares its signer with itself and with `android`; org.y does not.
     fn states_with(target_sdk: i32, defaults: InstallDefaults) -> Vec<(String, bool, bool, u32)> {
         let defs = platform_and_apps();
         let registry = registry(defs.iter().flat_map(|(owner, list)| {
             list.iter()
                 .map(move |d| (*owner, d.name.as_str(), d.protection_level))
         }));
-        initial_states("org.x", target_sdk, REQUESTED, &registry, defaults)
+        let signed_like = |definer: &str| matches!(definer, "org.x" | "android");
+        initial_states(target_sdk, REQUESTED, &registry, defaults, signed_like)
             .into_iter()
             .map(|s| (s.name, s.runtime, s.granted, s.flags))
             .collect()
@@ -359,6 +365,42 @@ mod tests {
         assert_eq!(post_notifications(22, on), (true, 0x48));
         assert_eq!(post_notifications(22, off), (true, 0x48));
         assert!(states_with(36, on).contains(&row("org.x.DANGER", true, false, 0)));
+    }
+
+    /// Signer rule (AOSP shouldGrantPermissionBySignature :3359-3384), expected from AOSP's rule, not from the code: a SIGNATURE permission is granted to a requester signed like its
+    /// definer or like `android`; another signer gets no state. Signature|privileged gets none here (SP5-3). Keys: android and org.plat = platform; org.def and org.app = dev; org.other = other.
+    #[test]
+    fn signature_permission_follows_definer_or_platform_signer() {
+        const GRANT: &str = "android.permission.GRANT_RUNTIME_PERMISSIONS";
+        const SIG: &str = "org.def.SIG";
+        const PRIV_SIG: &str = "org.def.PRIV";
+        let key = |p: &str| match p {
+            "android" | "org.plat" => "platform",
+            "org.def" | "org.app" => "dev",
+            _ => "other",
+        };
+        let reg = registry([
+            ("android", GRANT, 0x2),
+            ("org.def", SIG, 0x2),
+            ("org.def", PRIV_SIG, 0x12),
+        ]);
+        let granted = |requester: &str, requested: &[&str]| -> Vec<String> {
+            initial_states(
+                36,
+                requested.iter().copied(),
+                &reg,
+                InstallDefaults::default(),
+                |definer| key(definer) == key(requester) || key("android") == key(requester),
+            )
+            .into_iter()
+            .map(|s| s.name)
+            .collect()
+        };
+        assert_eq!(granted("org.plat", &[GRANT, SIG]), [GRANT, SIG]);
+        assert_eq!(granted("org.app", &[SIG]), [SIG]);
+        assert_eq!(granted("org.app", &[GRANT]), Vec::<String>::new());
+        assert_eq!(granted("org.other", &[GRANT, SIG]), Vec::<String>::new());
+        assert_eq!(granted("org.plat", &[PRIV_SIG]), Vec::<String>::new());
     }
 
     #[test]

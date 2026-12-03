@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: MIT -->
+<!-- xtask test system-scan row signature: requests GRANT_RUNTIME_PERMISSIONS (signature|installer|verifier, framework-res), which only a package signed like android may hold. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.atl.platformfixture">
+    <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="36" />
+    <uses-permission android:name="android.permission.GRANT_RUNTIME_PERMISSIONS" />
+    <!-- targetSdk 36 hides other packages without a <queries> entry: the control must be visible to getPackageInfo and checkPermission -->
+    <queries>
+        <package android:name="org.atl.signingfixture" />
+    </queries>
+    <application android:label="AtlPlatformFixture">
+        <!-- no window, no hardware rendering: the gate stages no EGL driver -->
+        <activity android:name=".Main" android:exported="true"
+            android:hardwareAccelerated="false"
+            android:theme="@android:style/Theme.NoDisplay">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

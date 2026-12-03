@@ -5,6 +5,7 @@
 //! - PackageManager's ApplicationInfo of it has FLAG_SYSTEM and its sourceDir is the /product path (the parse's own name, not `base.apk`);
 //! - its sandbox reads that file (the product partition is bound into every app) and a write there fails EROFS (bound read-only);
 //! - row `platform`: package `android` (framework-res, scanned from /system/framework) is uid 1000, FLAG_SYSTEM, at that path, signed by the platform role (`getPackageInfo("android", GET_SIGNING_CERTIFICATES)` in the fixture).
+//! - row `signature` (`signature_arm`): a platform-signed fixture (java/platform-fixture) holds package android's signature permission GRANT_RUNTIME_PERMISSIONS; a testkey-signed control does not.
 //!
 //! `--break-as-session` installs the same APK as an install session instead (not placed): the FLAG_SYSTEM, sourceDir and EROFS checks must fail.
 //!
@@ -67,6 +68,14 @@ const SYSTEM_UID: u32 = 1000;
 const READ: &str = "AtlSystemScan: read zip";
 const EROFS: &str = "AtlSystemScan: write EROFS";
 const DONE: &str = "AtlSystemScan: done";
+/// Row `signature`: the platform-role fixture (java/platform-fixture, product/app) and the testkey control (java/signing-fixture, a session install beside it).
+const PLATFORM_MODULE: &str = "AtlPlatformFixture";
+const FIXTURE_PACKAGE: &str = "org.atl.platformfixture";
+const PLATFORM_DONE: &str = "AtlPlatformFixture: done";
+const CONTROL_MODULE: &str = "AtlSigningFixture";
+const CONTROL_PACKAGE: &str = "org.atl.signingfixture";
+/// GRANT_RUNTIME_PERMISSIONS: signature|installer|verifier (core/res/AndroidManifest.xml:6407-6408).
+const PERMISSION: &str = "android.permission.GRANT_RUNTIME_PERMISSIONS";
 /// Application.onCreate of the fixture (AtlApp.java): one line per process start, after its attach.
 const APP_CREATE: &str = "AtlSystemScan: app create";
 /// The launcher Activity's onCreate (Main.java): a window or Task of the app exists only if it ran.
@@ -136,6 +145,9 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         (work, apk)
     };
     let mut code = launch_arm(root, args, &work, &apk)?;
+    if signature_arm(root, args, &work)? == ExitCode::FAILURE {
+        code = ExitCode::FAILURE;
+    }
     if persistent_system(root, args, &work, &apk)? == ExitCode::FAILURE {
         code = ExitCode::FAILURE;
     }
@@ -605,6 +617,120 @@ fn launch_arm(root: &Path, args: &Args, work: &Path, apk: &Path) -> Result<ExitC
     println!("---- app log (last {TAIL})\n{}", tail(&text, TAIL));
     println!("---- services log (last {TAIL})\n{}", tail(&services, TAIL));
     println!("{}", crate::verdict::gate("system-scan", &whys));
+    Ok(ExitCode::FAILURE)
+}
+
+/// Row `signature` (system-packages SP5-2): package android's signature permission GRANT_RUNTIME_PERMISSIONS is granted to a package signed like android (the platform role) and not to
+/// a testkey-signed one (AOSP shouldGrantPermissionBySignature :3359-3384; expected values from that rule). The platform fixture (java/platform-fixture) is placed in /product and launched;
+/// the control (java/signing-fixture, same permission request) is installed beside it. Its own permission check and a check of the control by name are log lines of the fixture.
+fn signature_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
+    let rt = fixture_runtime(root, args)?;
+    let platform = rt
+        .out
+        .join("partitions/product/app")
+        .join(PLATFORM_MODULE)
+        .join(format!("{PLATFORM_MODULE}.apk"));
+    let control = rt
+        .out
+        .join("partitions/system/app")
+        .join(CONTROL_MODULE)
+        .join(format!("{CONTROL_MODULE}.apk"));
+    ensure!(
+        platform.is_file() && control.is_file(),
+        "missing input {} or {} (xtask native builds goals {PLATFORM_MODULE}, {CONTROL_MODULE})",
+        platform.display(),
+        control.display()
+    );
+    let at = format!(
+        "{}/app/{PLATFORM_MODULE}/{PLATFORM_MODULE}.apk",
+        atl_android_paths::PRODUCT
+    );
+    let rt = rt.with_fixture_file(platform, &at);
+    let arm = work.join("signature");
+    let run = Run {
+        root: arm.join("root"),
+        scratch: arm.join("scratch"),
+        launch: Some(FIXTURE_PACKAGE.to_owned()),
+        packages: vec![Package::base(control)],
+        libraries: vec![],
+        shell: None,
+        log_tags: "*:i".into(),
+    };
+    let mut atld = rt.start_atld(&run)?;
+    let read = atl_diag::logfiles::read;
+    let log = run.log(FIXTURE_PACKAGE);
+    let start = Instant::now();
+    let done_line = |t: &str| t.contains(PLATFORM_DONE);
+    let done = Wait::log(
+        "system-scan-signature-done",
+        format!("no {PLATFORM_DONE:?} line within {LIMIT:?}"),
+        LIMIT,
+        &log,
+        &done_line,
+    )
+    .every(LOOP_POLL);
+    let outcome = until_child(&done, &mut atld);
+    let ended = match &outcome {
+        Err(Miss::Exited { status, .. }) => Some(status.clone()),
+        _ => None,
+    };
+    if ended.is_none() {
+        let _ = atld.kill();
+        atld.wait()?;
+    }
+    let text = read(&log);
+    if args.verbose {
+        println!("---- signature app log\n{text}");
+    }
+    let checks = [
+        (
+            "the control (testkey) is installed beside the platform fixture",
+            text.contains(&format!(
+                "{PLATFORM_MODULE}: control installed {CONTROL_PACKAGE}"
+            )),
+        ),
+        (
+            "row signature: the platform-signed fixture holds package android's signature permission",
+            text.contains(&format!("{PLATFORM_MODULE}: self {PERMISSION} GRANTED")),
+        ),
+        (
+            "row signature: the testkey-signed control does not hold it",
+            text.contains(&format!("{PLATFORM_MODULE}: control {PERMISSION} DENIED")),
+        ),
+    ];
+    let mut whys = match &outcome {
+        Err(late @ Miss::Late { .. }) => stopped_at("system-scan signature", &checks, late),
+        _ => judge_checks("system-scan signature", &checks),
+    };
+    if whys.is_empty() {
+        println!(
+            "system-scan signature: pass ({} checks in {:.1?})",
+            checks.len(),
+            start.elapsed()
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    if ended.is_none() {
+        let faults: Vec<Miss> = match &outcome {
+            Err(late @ Miss::Late { .. }) => vec![late.clone()],
+            _ => whys.iter().cloned().map(Miss::Wrong).collect(),
+        };
+        let services = read(&run.log("services"));
+        if let Some(code) = crate::starvation::judge_row(
+            "system-scan signature",
+            &faults,
+            &services,
+            &read(&run.atld_log()),
+        ) {
+            return Ok(code);
+        }
+    }
+    if let Some(e) = ended {
+        whys.push(format!("atld exited {e}"));
+    }
+    println!("---- atld log\n{}", tail(&read(&run.atld_log()), TAIL));
+    println!("---- app log (last {TAIL})\n{}", tail(&text, TAIL));
+    println!("{}", crate::verdict::gate("system-scan signature", &whys));
     Ok(ExitCode::FAILURE)
 }
 
