@@ -1,9 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: MIT -->
-<!-- xtask test system-scan row signature: requests GRANT_RUNTIME_PERMISSIONS (signature|installer|verifier, framework-res), which only a package signed like android may hold. -->
+<!-- xtask test system-scan rows signature and privapp: requests GRANT_RUNTIME_PERMISSIONS (signature|installer|verifier, framework-res), which only a package signed like android may hold,
+     and CHANGE_COMPONENT_ENABLED_STATE (signature|privileged|role), which a priv-app holds only by the privapp-permissions allowlist (privapp-permissions-atl-fixture.xml). -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.atl.platformfixture">
     <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="36" />
     <uses-permission android:name="android.permission.GRANT_RUNTIME_PERMISSIONS" />
+    <uses-permission android:name="android.permission.CHANGE_COMPONENT_ENABLED_STATE" />
     <!-- targetSdk 36 hides other packages without a <queries> entry: the control must be visible to getPackageInfo and checkPermission -->
     <queries>
         <package android:name="org.atl.signingfixture" />

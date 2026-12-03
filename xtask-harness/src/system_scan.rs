@@ -6,6 +6,7 @@
 //! - its sandbox reads that file (the product partition is bound into every app) and a write there fails EROFS (bound read-only);
 //! - row `platform`: package `android` (framework-res, scanned from /system/framework) is uid 1000, FLAG_SYSTEM, at that path, signed by the platform role (`getPackageInfo("android", GET_SIGNING_CERTIFICATES)` in the fixture).
 //! - row `signature` (`signature_arm`): a platform-signed fixture (java/platform-fixture) holds package android's signature permission GRANT_RUNTIME_PERMISSIONS; a testkey-signed control does not.
+//! - row `privapp` (`privapp_arm`): the same fixture in /product/priv-app holds android's signature|privileged CHANGE_COMPONENT_ENABLED_STATE only by the product privapp allowlist; no row fails the start.
 //!
 //! `--break-as-session` installs the same APK as an install session instead (not placed): the FLAG_SYSTEM, sourceDir and EROFS checks must fail.
 //!
@@ -147,6 +148,9 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     };
     let mut code = launch_arm(root, args, &work, &apk)?;
     if signature_arm(root, args, &work)? == ExitCode::FAILURE {
+        code = ExitCode::FAILURE;
+    }
+    if privapp_arm(root, args, &work)? == ExitCode::FAILURE {
         code = ExitCode::FAILURE;
     }
     if persistent_system(root, args, &work, &apk)? == ExitCode::FAILURE {
@@ -848,6 +852,10 @@ fn signature_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
             text.contains(&format!("{PLATFORM_MODULE}: self {PERMISSION} GRANTED")),
         ),
         (
+            "row signature: not privileged (product/app), it holds android's signature|privileged permission by its signer (the allowlist passes a non-privileged package)",
+            text.contains(&format!("{PLATFORM_MODULE}: self {PRIVILEGED} GRANTED")),
+        ),
+        (
             "row signature: the testkey-signed control does not hold it",
             text.contains(&format!("{PLATFORM_MODULE}: control {PERMISSION} DENIED")),
         ),
@@ -886,6 +894,158 @@ fn signature_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
     println!("---- app log (last {TAIL})\n{}", tail(&text, TAIL));
     println!("{}", crate::verdict::gate("system-scan signature", &whys));
     Ok(ExitCode::FAILURE)
+}
+
+/// Row `privapp`: the fixture's allowlist file (java/platform-fixture), placed at the product partition's permission dir.
+const PRIVAPP_FILE: &str = "java/platform-fixture/privapp-permissions-atl-fixture.xml";
+/// CHANGE_COMPONENT_ENABLED_STATE: signature|privileged|role, package android's (core/res/AndroidManifest.xml:6402-6403).
+const PRIVILEGED: &str = "android.permission.CHANGE_COMPONENT_ENABLED_STATE";
+/// The services' start failure on an allowlist violation (PermissionManagerServiceImpl :4394-4397's text).
+const VIOLATION: &str = "Signature|privileged permissions not in privapp-permissions allowlist";
+
+/// What a privapp run left: whether atld exited before the fixture's done line, and the app, services and atld logs.
+struct PrivappLeft {
+    exited: bool,
+    app: String,
+    logs: String,
+}
+
+/// One privapp run: `apk` placed as /product/priv-app/AtlPlatformFixture, `allowlist` (a file text) at /product/etc/permissions/, launched; waits for the done line or atld's exit.
+fn privapp_run(
+    root: &Path,
+    args: &Args,
+    work: &Path,
+    name: &str,
+    apk: &Path,
+    allowlist: Option<&str>,
+) -> Result<PrivappLeft> {
+    let dir = work.join("privapp").join(name);
+    std::fs::create_dir_all(&dir)?;
+    let at = format!(
+        "{}/priv-app/{PLATFORM_MODULE}/{PLATFORM_MODULE}.apk",
+        atl_android_paths::PRODUCT
+    );
+    let mut rt = fixture_runtime(root, args)?.with_fixture_file(apk.to_path_buf(), &at);
+    if let Some(text) = allowlist {
+        let file = dir.join("privapp-permissions-atl-fixture.xml");
+        std::fs::write(&file, text)?;
+        rt = rt.with_fixture_file(
+            file,
+            &format!(
+                "{}/etc/permissions/privapp-permissions-atl-fixture.xml",
+                atl_android_paths::PRODUCT
+            ),
+        );
+    }
+    let run = Run {
+        root: dir.join("root"),
+        scratch: dir.join("scratch"),
+        launch: Some(FIXTURE_PACKAGE.to_owned()),
+        packages: vec![],
+        libraries: vec![],
+        shell: None,
+        log_tags: "*:i".into(),
+    };
+    let mut atld = rt.start_atld(&run)?;
+    let log = run.log(FIXTURE_PACKAGE);
+    let done_line = |t: &str| t.contains(PLATFORM_DONE);
+    let done = Wait::log(
+        "system-scan-privapp-done",
+        format!("no {PLATFORM_DONE:?} line within {LIMIT:?}"),
+        LIMIT,
+        &log,
+        &done_line,
+    )
+    .every(LOOP_POLL);
+    let outcome = until_child(&done, &mut atld);
+    let exited = matches!(outcome, Err(Miss::Exited { .. }));
+    if !exited {
+        let _ = atld.kill();
+        atld.wait()?;
+    }
+    let read = atl_diag::logfiles::read;
+    Ok(PrivappLeft {
+        exited,
+        app: read(&log),
+        logs: format!("{}\n{}", read(&run.log("services")), read(&run.atld_log())),
+    })
+}
+
+/// Row `privapp` (system-packages SP5-3): android's signature|privileged CHANGE_COMPONENT_ENABLED_STATE for the fixture in /product/priv-app, by the product privapp allowlist under
+/// ro.control_privapp_permissions=enforce (expected values from AOSP restorePermissionState :2767-2772 and checkPrivilegedPermissionAllowlist :3262-3317): allowed -> GRANTED for the platform-signed
+/// build (signer rule) and the debug-key build (privileged branch only); denied -> DENIED for both (the allowlist gates both); no row -> the services fail to start, naming package and permission.
+fn privapp_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
+    let rt = fixture_runtime(root, args)?;
+    let platform = rt
+        .out
+        .join("partitions/product/app")
+        .join(PLATFORM_MODULE)
+        .join(format!("{PLATFORM_MODULE}.apk"));
+    ensure!(
+        platform.is_file(),
+        "missing input {} (xtask native builds goal {PLATFORM_MODULE})",
+        platform.display()
+    );
+    // the same sources signed by the harness's debug key: not android's signer
+    let other = rt.apk.build(
+        &root.join("java/platform-fixture"),
+        &work.join("privapp").join("apk-debug-key"),
+        &[],
+        None,
+        None,
+    )?;
+    let allow = std::fs::read_to_string(root.join(PRIVAPP_FILE))?;
+    ensure!(
+        allow.contains("<permission name="),
+        "{PRIVAPP_FILE}: no <permission> row"
+    );
+    let deny = allow.replace("<permission name=", "<deny-permission name=");
+    let verdict = |left: &PrivappLeft, v: &str| {
+        !left.exited
+            && left
+                .app
+                .contains(&format!("{PLATFORM_MODULE}: self {PRIVILEGED} {v}"))
+    };
+    let mut checks: Vec<(String, bool)> = Vec::new();
+    for (signer, apk) in [("platform", platform.as_path()), ("debug-key", &other)] {
+        let left = privapp_run(
+            root,
+            args,
+            work,
+            &format!("allow-{signer}"),
+            apk,
+            Some(&allow),
+        )?;
+        checks.push((
+            format!("row privapp: allowlisted, {signer}-signed priv-app holds {PRIVILEGED}"),
+            verdict(&left, "GRANTED"),
+        ));
+        let left = privapp_run(
+            root,
+            args,
+            work,
+            &format!("deny-{signer}"),
+            apk,
+            Some(&deny),
+        )?;
+        checks.push((
+            format!(
+                "row privapp: deny-permission, {signer}-signed priv-app does not hold {PRIVILEGED}"
+            ),
+            verdict(&left, "DENIED"),
+        ));
+    }
+    let left = privapp_run(root, args, work, "none-platform", &platform, None)?;
+    let named = left
+        .logs
+        .lines()
+        .any(|l| l.contains(VIOLATION) && l.contains(FIXTURE_PACKAGE) && l.contains(PRIVILEGED));
+    checks.push((
+        "row privapp: no allowlist row -> the services fail to start, naming package and permission".into(),
+        named && !left.app.contains(PLATFORM_DONE),
+    ));
+    let checks: Vec<(&str, bool)> = checks.iter().map(|(n, ok)| (n.as_str(), *ok)).collect();
+    Ok(judge_rows("privapp", &checks, &work.join("privapp")))
 }
 
 /// The system arm: the fixture in /product (FLAG_SYSTEM, nonprivileged), no launch. One start at boot with no Activity; its host pid killed, then a new start, logged as a persistent

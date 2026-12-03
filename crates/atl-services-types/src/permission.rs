@@ -106,7 +106,55 @@ impl Definition {
 
     /// One permission of BroadcastSkipPolicy.isSignaturePerm (:690-700): base SIGNATURE and not PROTECTION_FLAG_PRIVILEGED.
     pub fn is_signature_only(&self) -> bool {
-        self.base == PROTECTION_SIGNATURE && self.flags & PROTECTION_FLAG_PRIVILEGED == 0
+        self.base == PROTECTION_SIGNATURE && !self.is_privileged()
+    }
+
+    /// Permission.isPrivileged: PROTECTION_FLAG_PRIVILEGED set.
+    pub fn is_privileged(&self) -> bool {
+        self.flags & PROTECTION_FLAG_PRIVILEGED != 0
+    }
+}
+
+/// What `initial_states` asks about the requesting package, beyond its target SDK and requests.
+pub trait Requester {
+    /// shouldGrantPermissionBySignature (:3359-3384): signed like `definer`'s package or like `android`'s.
+    fn signed_like(&self, definer: &str) -> bool;
+    /// shouldGrantPermissionByProtectionFlags' privileged branch (:3393-3420) for `permission`: a system, privileged package (an update: its system copy privileged and requesting it).
+    fn privileged(&self, permission: &str) -> bool;
+    /// checkPrivilegedPermissionAllowlist (:3262-3317) for a privileged `permission` defined by `definition`; see [`privapp_allowlist`].
+    fn allowlisted(&self, permission: &str, definition: &Definition) -> bool;
+}
+
+/// The result of checkPrivilegedPermissionAllowlist under `ro.control_privapp_permissions=enforce` (ATL's constant, atl-property-service CONSTANTS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Allowlist {
+    Pass,
+    /// a `<deny-permission>` row, or absent after boot: false, nothing recorded
+    Fail,
+    /// absent at boot: false, and the boot fails (systemReady's IllegalStateException, :4394-4397)
+    Violation,
+}
+
+/// checkPrivilegedPermissionAllowlist (:3262-3317), enforce mode: `package` itself `android`, not system + privileged, or a permission defined by another package than `android`
+/// (mPrivilegedPermissionAllowlistSourcePackageNames, :438) -> Pass; else the allowlist `state` (Some(true) Pass, Some(false) Fail); else an updated system app -> Pass; else Violation at
+/// `boot`, Fail after it. Not modelled: CONTROL_PRIVAPP_PERMISSIONS_DISABLE (ATL enforces), apk-in-apex lists (ATL ships no apex apps).
+pub fn privapp_allowlist(
+    package: &str,
+    system_privileged: bool,
+    updated_system: bool,
+    definer: &str,
+    state: Option<bool>,
+    boot: bool,
+) -> Allowlist {
+    if package == PLATFORM_PACKAGE || !system_privileged || definer != PLATFORM_PACKAGE {
+        return Allowlist::Pass;
+    }
+    match state {
+        Some(true) => Allowlist::Pass,
+        Some(false) => Allowlist::Fail,
+        None if updated_system => Allowlist::Pass,
+        None if boot => Allowlist::Violation,
+        None => Allowlist::Fail,
     }
 }
 
@@ -174,18 +222,18 @@ pub struct InstallDefaults {
 }
 
 /// The first permission state of `package` after its install (PermissionManagerServiceImpl.restorePermissionState with no previous state; install-time half: maintainer decision 2026-11-05, interim rule A).
-/// - Install permission: granted when NORMAL, or SIGNATURE and `signed_like(definer)` (the requester shares its signers with the definer or with `android`, AOSP's
-///   shouldGrantPermissionBySignature); any other signature permission gets no state. `signature|privileged` gets no state here: AOSP also needs the privileged branch (SP5-3), signer match alone is no grant.
+/// - Install permission: granted when NORMAL; a SIGNATURE one when (not privileged, or `requester.allowlisted`) and (`requester.signed_like(definer)` or (privileged and `requester.privileged`))
+///   (restorePermissionState :2562-2567, :2767-2772); any other signature permission gets no state. Other protection flags (pre23, installer, verifier, preinstalled, knownSigner) are not modelled.
 /// - Runtime (DANGEROUS) permission: targetSdk >= M -> not granted, flags 0 (the user grants it through PermissionController); legacy targetSdk < M -> granted, and a platform-defined one carries
 ///   REVIEW_REQUIRED | REVOKED_COMPAT (the review the user confirms once).
 /// - `defaults` (OD5, atld `--grant-notifications`): on -> a runtime POST_NOTIFICATIONS starts granted, GRANTED_BY_DEFAULT (0x20, PackageManager.java:5320); `InstallDefaults::default()` = AOSP.
-/// - An undefined permission gets no state. Not modelled: restricted permissions (hard/soft restriction flags), privileged / role / development permissions, split permissions.
+/// - An undefined permission gets no state. Not modelled: restricted permissions (hard/soft restriction flags), role / development permissions, split permissions.
 pub fn initial_states<'a>(
     target_sdk: i32,
     requested: impl IntoIterator<Item = &'a str>,
     registry: &Registry,
     defaults: InstallDefaults,
-    signed_like: impl Fn(&str) -> bool,
+    requester: &impl Requester,
 ) -> Vec<PermissionState> {
     let legacy = target_sdk < TARGET_SDK_RUNTIME_PERMISSIONS;
     requested
@@ -201,7 +249,9 @@ pub fn initial_states<'a>(
             match d.base {
                 PROTECTION_NORMAL => Some(state(false, true, 0)),
                 PROTECTION_SIGNATURE
-                    if d.flags & PROTECTION_FLAG_PRIVILEGED == 0 && signed_like(&d.owner) =>
+                    if (!d.is_privileged() || requester.allowlisted(p, d))
+                        && (requester.signed_like(&d.owner)
+                            || (d.is_privileged() && requester.privileged(p))) =>
                 {
                     Some(state(false, true, 0))
                 }
@@ -236,6 +286,34 @@ pub const CHANGE_COMPONENT_ENABLED_STATE: &str =
 mod tests {
     use super::*;
     use crate::packages::PermissionDecl;
+
+    /// A test requester: `signed_like` by closure, `privileged` the same for every permission, `allowlisted` by closure over the permission name.
+    struct R<S: Fn(&str) -> bool, A: Fn(&str) -> bool> {
+        signed: S,
+        privileged: bool,
+        allow: A,
+    }
+
+    impl<S: Fn(&str) -> bool, A: Fn(&str) -> bool> Requester for R<S, A> {
+        fn signed_like(&self, definer: &str) -> bool {
+            (self.signed)(definer)
+        }
+        fn privileged(&self, _: &str) -> bool {
+            self.privileged
+        }
+        fn allowlisted(&self, permission: &str, _: &Definition) -> bool {
+            (self.allow)(permission)
+        }
+    }
+
+    /// A non-privileged requester (the allowlist passes for it, checkPrivilegedPermissionAllowlist :3271-3273).
+    fn plain(signed: impl Fn(&str) -> bool) -> impl Requester {
+        R {
+            signed,
+            privileged: false,
+            allow: |_: &str| true,
+        }
+    }
 
     fn decl(name: &str, level: u32) -> PermissionDecl {
         PermissionDecl {
@@ -285,10 +363,16 @@ mod tests {
                 .map(move |d| (*owner, d.name.as_str(), d.protection_level))
         }));
         let signed_like = |definer: &str| matches!(definer, "org.x" | "android");
-        initial_states(target_sdk, REQUESTED, &registry, defaults, signed_like)
-            .into_iter()
-            .map(|s| (s.name, s.runtime, s.granted, s.flags))
-            .collect()
+        initial_states(
+            target_sdk,
+            REQUESTED,
+            &registry,
+            defaults,
+            &plain(signed_like),
+        )
+        .into_iter()
+        .map(|s| (s.name, s.runtime, s.granted, s.flags))
+        .collect()
     }
 
     /// AOSP's states (no desktop default).
@@ -301,7 +385,7 @@ mod tests {
     }
 
     /// restorePermissionState, targetSdk >= M (36, AB2's): normal and own-signature granted at install; dangerous ones runtime, not granted, flags 0 (appSupportsRuntimePermissions branch keeps
-    /// the absent previous state); another signer's signature, privileged-signature (no allowlist modelled) and undefined permissions get no state.
+    /// the absent previous state); a non-privileged requester signed like android gets android's signature|privileged one by signer; another signer's signature and undefined permissions get no state.
     #[test]
     fn modern_app_runtime_permissions_start_denied() {
         assert_eq!(
@@ -309,6 +393,7 @@ mod tests {
             [
                 row("android.permission.INTERNET", false, true, 0),
                 row("android.permission.POST_NOTIFICATIONS", true, false, 0),
+                row("android.permission.WRITE_SECURE_SETTINGS", false, true, 0),
                 row(
                     "org.x.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
                     false,
@@ -329,6 +414,7 @@ mod tests {
             [
                 row("android.permission.INTERNET", false, true, 0),
                 row("android.permission.POST_NOTIFICATIONS", true, true, 0x48),
+                row("android.permission.WRITE_SECURE_SETTINGS", false, true, 0),
                 row(
                     "org.x.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
                     false,
@@ -368,7 +454,7 @@ mod tests {
     }
 
     /// Signer rule (AOSP shouldGrantPermissionBySignature :3359-3384), expected from AOSP's rule, not from the code: a SIGNATURE permission is granted to a requester signed like its
-    /// definer or like `android`; another signer gets no state. Signature|privileged gets none here (SP5-3). Keys: android and org.plat = platform; org.def and org.app = dev; org.other = other.
+    /// definer or like `android`; another signer gets no state. A non-privileged requester passes the allowlist, so signature|privileged follows the signer too. Keys: android and org.plat = platform; org.def and org.app = dev; org.other = other.
     #[test]
     fn signature_permission_follows_definer_or_platform_signer() {
         const GRANT: &str = "android.permission.GRANT_RUNTIME_PERMISSIONS";
@@ -390,7 +476,9 @@ mod tests {
                 requested.iter().copied(),
                 &reg,
                 InstallDefaults::default(),
-                |definer| key(definer) == key(requester) || key("android") == key(requester),
+                &plain(|definer: &str| {
+                    key(definer) == key(requester) || key("android") == key(requester)
+                }),
             )
             .into_iter()
             .map(|s| s.name)
@@ -400,7 +488,62 @@ mod tests {
         assert_eq!(granted("org.app", &[SIG]), [SIG]);
         assert_eq!(granted("org.app", &[GRANT]), Vec::<String>::new());
         assert_eq!(granted("org.other", &[GRANT, SIG]), Vec::<String>::new());
-        assert_eq!(granted("org.plat", &[PRIV_SIG]), Vec::<String>::new());
+        assert_eq!(granted("org.plat", &[PRIV_SIG]), [PRIV_SIG]);
+        assert_eq!(granted("org.other", &[PRIV_SIG]), Vec::<String>::new());
+    }
+
+    /// checkPrivilegedPermissionAllowlist (:3262-3317), enforce, literal branches: `android` itself, a non-privileged package, a permission defined by another package than android -> Pass;
+    /// allow -> Pass, deny -> Fail; absent: an updated system app Pass, at boot Violation, after boot Fail.
+    #[test]
+    fn privapp_allowlist_branches() {
+        use Allowlist::*;
+        let a = PLATFORM_PACKAGE;
+        assert_eq!(privapp_allowlist(a, true, false, a, None, true), Pass);
+        assert_eq!(privapp_allowlist("p", false, false, a, None, true), Pass);
+        assert_eq!(
+            privapp_allowlist("p", true, false, "org.def", None, true),
+            Pass
+        );
+        assert_eq!(
+            privapp_allowlist("p", true, false, a, Some(true), true),
+            Pass
+        );
+        assert_eq!(
+            privapp_allowlist("p", true, false, a, Some(false), true),
+            Fail
+        );
+        assert_eq!(
+            privapp_allowlist("p", true, true, a, Some(false), true),
+            Fail
+        );
+        assert_eq!(privapp_allowlist("p", true, true, a, None, true), Pass);
+        assert_eq!(
+            privapp_allowlist("p", true, false, a, None, true),
+            Violation
+        );
+        assert_eq!(privapp_allowlist("p", true, false, a, None, false), Fail);
+    }
+
+    /// restorePermissionState :2767-2772 for android's signature|privileged permission: allowlist pass AND (signer rule OR privileged protection-flag branch). Platform-signed and
+    /// other-signed priv-apps, allowlisted or denied.
+    #[test]
+    fn privileged_signature_needs_allowlist_and_signer_or_privileged() {
+        const P: &str = "android.permission.CHANGE_COMPONENT_ENABLED_STATE";
+        // signature|privileged|role as aapt2 prints it: 0x2 | 0x10 | 0x4000000
+        let reg = registry([("android", P, 0x0400_0012)]);
+        let granted = |signed: bool, privileged: bool, allowed: bool| {
+            let r = R {
+                signed: move |_: &str| signed,
+                privileged,
+                allow: move |_: &str| allowed,
+            };
+            !initial_states(36, [P], &reg, InstallDefaults::default(), &r).is_empty()
+        };
+        assert!(granted(true, true, true));
+        assert!(granted(false, true, true));
+        assert!(!granted(true, true, false));
+        assert!(!granted(false, true, false));
+        assert!(!granted(false, false, true));
     }
 
     #[test]

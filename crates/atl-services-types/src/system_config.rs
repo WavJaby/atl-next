@@ -4,6 +4,8 @@
 //! Per file (readPermissionsFromXml): the root is `<permissions>` or `<config>` (else the file is refused); `<feature name version>` adds the feature, a repeat keeps the higher version (addFeature :1850);
 //! `<library name file dependency>` registers the library, a repeat replaces it (mSharedLibraries.put); `<unavailable-feature name>` removes the feature after every file is read (readAllPermissions :679). Union, max and the final removal commute, so file and directory order (platform.xml last) do not change the set.
 //! `<allow-implicit-broadcast action>` adds the action in a masked partition's file, else the row is ignored (readPermissionsFromXml :1195-1208).
+//! `<privapp-permissions package>` with `<permission name>` (allow) / `<deny-permission name>` (deny) rows fills the file's partition's privileged-app allowlist ([`PrivappAllowlist`], :1356-1385,
+//! readPermissionAllowlist :1980-2015): vendor and odm share one list; oem may not declare one (its rows are ignored, :737-739); a repeat of a permission keeps the last row read.
 //! Not modelled: `notLowRam` (only filters when `ro.config.low_ram` is true, which ATL never sets), SKU subdirectories (`ro.boot.product.*.sku` unset), apex dirs (ATL ships no apex permission files), `<apex-library>`.
 //! A file AOSP would log and skip (bad root, unparsable XML, a library or allow-list row without name or action) is an error here: every file under these dirs is ATL's own placement, so a bad one is a build bug, not a device quirk.
 //! [`permissions_xml`] writes the same format, for the features atld derives from the host at start (vendor partition, as a device's hardware features come from its vendor build).
@@ -35,6 +37,54 @@ pub struct SystemConfig {
     pub libraries: BTreeMap<String, Library>,
     /// SystemConfig.getAllowImplicitBroadcasts: an implicit broadcast of one of these actions gets INCLUDE_BACKGROUND when sent (BroadcastController.java:1101-1107).
     pub implicit_broadcasts: BTreeSet<String>,
+    /// SystemConfig.getPermissionAllowlist's privileged-app lists.
+    pub privapp: PrivappAllowlist,
+}
+
+/// The privileged-app allowlists (PermissionAllowlist's system / vendor / product / system_ext privileged-app maps): (list, package) -> permission -> allowed (true) or denied (false).
+/// List names: [`ALLOWLIST_PARTITIONS`]; a package's list is its own partition's ([`allowlist_of`]), so a file of one partition cannot grant to another's apps (:1358-1361).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrivappAllowlist(BTreeMap<(String, String), BTreeMap<String, bool>>);
+
+/// The lists a privapp-permissions row may land in: system, vendor (also odm's files), product, system_ext. Oem's flag lacks ALLOW_PRIVAPP_PERMISSIONS (:737-739).
+pub const ALLOWLIST_PARTITIONS: [&str; 4] = ["system", "vendor", "product", "system_ext"];
+
+/// The list a permission file of `partition` fills; None: the partition may not declare one (oem).
+fn allowlist_partition(partition: &str) -> Option<&'static str> {
+    match partition {
+        "vendor" | "odm" => Some("vendor"),
+        "oem" => None,
+        p => ALLOWLIST_PARTITIONS.iter().copied().find(|a| *a == p),
+    }
+}
+
+/// getPrivilegedPermissionAllowlistState (PermissionManagerServiceImpl :3321-3355): the list of a package with ApplicationInfo `private_flags`: product, system_ext, else system.
+/// Vendor and odm packages are not scanned here (system_packages::PARTITIONS), so their branch never applies.
+pub fn allowlist_of(private_flags: i32) -> &'static str {
+    use crate::system_packages::{PRIVATE_FLAG_PRODUCT, PRIVATE_FLAG_SYSTEM_EXT};
+    if private_flags & PRIVATE_FLAG_PRODUCT != 0 {
+        "product"
+    } else if private_flags & PRIVATE_FLAG_SYSTEM_EXT != 0 {
+        "system_ext"
+    } else {
+        "system"
+    }
+}
+
+impl PrivappAllowlist {
+    /// The allowlist state of `permission` for `package` in `list`: Some(true) allowed, Some(false) denied, None absent.
+    pub fn state(&self, list: &str, package: &str, permission: &str) -> Option<bool> {
+        self.0
+            .get(&(list.to_owned(), package.to_owned()))
+            .and_then(|m| m.get(permission).copied())
+    }
+
+    fn insert(&mut self, list: &str, package: &str, permission: &str, allowed: bool) {
+        self.0
+            .entry((list.to_owned(), package.to_owned()))
+            .or_default()
+            .insert(permission.to_owned(), allowed);
+    }
 }
 
 impl SystemConfig {
@@ -42,7 +92,6 @@ impl SystemConfig {
     pub fn read(root: &Path) -> Result<SystemConfig> {
         let mut acc = Accumulator::default();
         for part in PARTITIONS {
-            let implicit = IMPLICIT_BROADCAST_PARTITIONS.contains(&part);
             for dir in DIRS {
                 let d = root.join(part).join(dir);
                 let Ok(entries) = std::fs::read_dir(&d) else {
@@ -55,7 +104,7 @@ impl SystemConfig {
                         continue;
                     }
                     let text = read_text(&path)?;
-                    acc.file(&text, implicit)
+                    acc.file(&text, part)
                         .with_context(|| format!("permission file {}", path.display()))?;
                 }
             }
@@ -88,7 +137,7 @@ impl SystemConfig {
     pub fn from_texts<'a>(texts: impl IntoIterator<Item = &'a str>) -> Result<SystemConfig> {
         let mut acc = Accumulator::default();
         for t in texts {
-            acc.file(t, true)?;
+            acc.file(t, "system")?;
         }
         Ok(acc.finish())
     }
@@ -139,11 +188,14 @@ struct Accumulator {
     unavailable: BTreeSet<String>,
     libraries: BTreeMap<String, Library>,
     implicit_broadcasts: BTreeSet<String>,
+    privapp: PrivappAllowlist,
 }
 
 impl Accumulator {
-    /// `implicit_allowed`: the file's partition has ALLOW_IMPLICIT_BROADCASTS (see [`IMPLICIT_BROADCAST_PARTITIONS`]).
-    fn file(&mut self, text: &str, implicit_allowed: bool) -> Result<()> {
+    /// One file of `partition` (a [`PARTITIONS`] name): its flags decide the allow-implicit-broadcast ([`IMPLICIT_BROADCAST_PARTITIONS`]) and privapp-permissions rows.
+    fn file(&mut self, text: &str, partition: &str) -> Result<()> {
+        let implicit_allowed = IMPLICIT_BROADCAST_PARTITIONS.contains(&partition);
+        let privapp_list = allowlist_partition(partition);
         let doc = roxmltree::Document::parse(text)?;
         let root = doc.root_element();
         let tag = root.tag_name().name();
@@ -197,7 +249,31 @@ impl Accumulator {
                         .context("<allow-implicit-broadcast> without action")?;
                     self.implicit_broadcasts.insert(action.to_owned());
                 }
-                // privapp lists, permissions, ...: other SystemConfig tables, and allow-implicit-broadcast rows of a partition without the flag
+                "privapp-permissions" => {
+                    let Some(list) = privapp_list else {
+                        continue;
+                    };
+                    let package = e
+                        .attribute("package")
+                        .filter(|p| !p.is_empty())
+                        .context("<privapp-permissions> without package")?;
+                    for row in e.children().filter(roxmltree::Node::is_element) {
+                        let allowed = match row.tag_name().name() {
+                            "permission" => true,
+                            "deny-permission" => false,
+                            // readPermissionAllowlist skips other tags
+                            _ => continue,
+                        };
+                        let name = row
+                            .attribute("name")
+                            .filter(|n| !n.is_empty())
+                            .with_context(|| {
+                                format!("<privapp-permissions {package}>: a row without name")
+                            })?;
+                        self.privapp.insert(list, package, name, allowed);
+                    }
+                }
+                // permissions, ...: other SystemConfig tables; allow-implicit-broadcast rows of a partition without the flag
                 _ => {}
             }
         }
@@ -231,6 +307,7 @@ impl Accumulator {
             features: Features(self.available),
             libraries: self.libraries,
             implicit_broadcasts: self.implicit_broadcasts,
+            privapp: self.privapp,
         }
     }
 }
@@ -442,6 +519,52 @@ mod tests {
             ["x.product", "x.system", "x.system_ext"]
         );
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// privapp-permissions rows (SystemConfig :1356-1385, readPermissionAllowlist): allow and deny per (list, package); each partition its own list, odm into vendor's, oem's ignored;
+    /// a row without package or name is refused (a build bug here).
+    #[test]
+    fn privapp_rows_fill_their_partitions_list() {
+        let root =
+            std::env::temp_dir().join(format!("atl-system-config-privapp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for part in ["system", "product", "system_ext", "odm", "oem"] {
+            let dir = root.join(part).join("etc/permissions");
+            std::fs::create_dir_all(&dir).unwrap();
+            let row = format!(
+                r#"<permissions><privapp-permissions package="org.p"><permission name="a.{part}"/><deny-permission name="d.{part}"/><other/></privapp-permissions></permissions>"#
+            );
+            std::fs::write(dir.join("privapp.xml"), row).unwrap();
+        }
+        let c = SystemConfig::read(&root).unwrap();
+        let s = |list, perm| c.privapp.state(list, "org.p", perm);
+        assert_eq!(s("system", "a.system"), Some(true));
+        assert_eq!(s("system", "d.system"), Some(false));
+        assert_eq!(s("product", "a.product"), Some(true));
+        assert_eq!(s("system_ext", "d.system_ext"), Some(false));
+        assert_eq!(s("vendor", "a.odm"), Some(true));
+        // a product file grants nothing in the system list; oem rows are not read
+        assert_eq!(s("system", "a.product"), None);
+        assert!(ALLOWLIST_PARTITIONS.iter().all(|l| s(l, "a.oem").is_none()));
+        assert_eq!(c.privapp.state("system", "org.q", "a.system"), None);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(SystemConfig::from_texts([
+            r#"<permissions><privapp-permissions><permission name="a"/></privapp-permissions></permissions>"#
+        ])
+        .is_err());
+        assert!(SystemConfig::from_texts([
+            r#"<permissions><privapp-permissions package="p"><deny-permission/></privapp-permissions></permissions>"#
+        ])
+        .is_err());
+    }
+
+    /// getPrivilegedPermissionAllowlistState's list by partition flag (ApplicationInfo PRIVATE_FLAG_PRODUCT 1<<19, PRIVATE_FLAG_SYSTEM_EXT 1<<21).
+    #[test]
+    fn package_list_follows_its_partition_flag() {
+        assert_eq!(allowlist_of(0), "system");
+        assert_eq!(allowlist_of(1 << 3), "system");
+        assert_eq!(allowlist_of(1 << 19 | 1 << 3), "product");
+        assert_eq!(allowlist_of(1 << 21), "system_ext");
     }
 
     /// The directory walk: partitions and both dirs, non-xml files and missing partitions skipped.

@@ -1950,6 +1950,7 @@ mod tests {
             atl_services_types::permission::InstallDefaults {
                 grant_notifications: true,
             },
+            Default::default(),
         ));
         let pm = PackageManager::new(
             Arc::clone(&table),

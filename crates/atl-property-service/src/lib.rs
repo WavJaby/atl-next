@@ -62,6 +62,9 @@ const CONSTANTS: &[(&str, &str)] = &[
     ("ro.boot.verifiedbootstate", "orange"),
     // device_state of the same device. hal/lib.rs reads "unlocked" as device_boot_locked = false (:30-40), so the attested verified-boot key is 32 zero bytes (:43-52). Unset reads as "no-prop" and logs an error there. Digest and public key digest stay unset: the HAL reports 32 zero bytes for both (:25, :41-42)
     ("ro.boot.vbmeta.device_state", "unlocked"),
+    // a priv-app's privileged permission follows the privapp-permissions allowlist and an absent row fails the start (atl-services-types permission::privapp_allowlist), as on a device
+    // whose product sets enforce. Unset reads as DISABLE (every priv-app gets every privileged permission; RoSystemProperties :76-81); AOSP's GSI sets disable (gsi_system_ext.prop, a TODO)
+    ("ro.control_privapp_permissions", "enforce"),
 ];
 
 /// DisplayMetrics.getDeviceDensity reads it (after `qemu.sf.lcd_density`) into DENSITY_DEVICE / DENSITY_DEVICE_STABLE; SurfaceFlinger likewise. A device's vendor build.prop states its panel's; here the host display's dpi (DisplayModel), the density the services report.
@@ -350,6 +353,11 @@ mod tests {
         assert_eq!(
             read(&a, "ro.boot.vbmeta.device_state").as_deref(),
             Some("unlocked")
+        );
+        // the services enforce the privapp allowlist: RoSystemProperties.CONTROL_PRIVAPP_PERMISSIONS_ENFORCE reads "enforce"
+        assert_eq!(
+            read(&a, "ro.control_privapp_permissions").as_deref(),
+            Some("enforce")
         );
         // getprop's view (--dump): every property once, values as written, a long ro. value whole
         let all = a.entries().unwrap();

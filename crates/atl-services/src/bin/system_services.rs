@@ -306,6 +306,8 @@ fn main() -> Result<()> {
     };
     // the allow list goes to the activity service, whose sends add INCLUDE_BACKGROUND to its actions; the libraries below are the rest
     let implicit_broadcasts = system.implicit_broadcasts;
+    // the privapp-permissions lists go to the permission states: a system priv-app's privileged permission of android's needs its row (ro.control_privapp_permissions=enforce)
+    let privapp = system.privapp;
     let mut libraries: BTreeMap<String, Library> = a.shared_libraries.into_iter().collect();
     for (name, lib) in system.libraries {
         if libraries.insert(name.clone(), lib).is_some() {
@@ -338,7 +340,16 @@ fn main() -> Result<()> {
         atl_services_types::permission::InstallDefaults {
             grant_notifications: a.grant_notifications,
         },
+        privapp,
     ));
+    // PermissionManagerServiceImpl.onSystemReady (:4394-4397): a start violation of the enforced allowlist fails the start, naming each package and permission
+    let violations = permissions.privapp_violations();
+    if !violations.is_empty() {
+        bail!(
+            "Signature|privileged permissions not in privapp-permissions allowlist: {}",
+            violations.join(", ")
+        );
+    }
     ProcessState::start_thread_pool();
     // the UI agents the registry takes in REGISTER, read by the window service at each window's first relayout
     let agents = Arc::new(UiAgents::default());

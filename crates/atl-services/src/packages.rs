@@ -7,6 +7,7 @@ use atl_parcelables::android::content::pm::{
     ActivityInfo, ApplicationInfo, InstrumentationInfo, PackageInfo, PermissionInfo, ProviderInfo,
     ServiceInfo,
 };
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
@@ -14,6 +15,7 @@ use atl_parcelables::parts::{ComponentInfo, ParsedIntentInfo};
 use atl_services_types::installer_output::Kind;
 use atl_services_types::packages::{Library, LibraryNode, used_libraries};
 use atl_services_types::permission::{self, PermissionState};
+use atl_services_types::system_config::{PrivappAllowlist, allowlist_of};
 
 use crate::activity::{filter_of, intent_key};
 use crate::activity_start::Declared;
@@ -535,21 +537,89 @@ impl std::fmt::Display for GrantError {
     }
 }
 
-/// The signer rule of `permission::initial_states` for `requester`: signed like `definer`'s package or like `android`'s (PermissionManagerServiceImpl.shouldGrantPermissionBySignature
-/// :3359-3384). Equal signer sets only: lineage capabilities (rotated keys, CertCapabilities.PERMISSION) are not modelled, so a rotated package gets no grant here.
-fn signed_like<'a>(
+/// `permission::initial_states`' view of package `p` among `packages`, with the privapp allowlist; `boot` = the start's evaluation (before systemReady), whose absent allowlist entries
+/// are recorded in `violations` (`package (path): permission`, AOSP's mPrivappPermissionsViolations text).
+struct Requesting<'a> {
     packages: &'a Packages,
-    requester: &'a PackageRecord,
-) -> impl Fn(&str) -> bool + 'a {
-    move |definer| {
+    p: &'a PackageRecord,
+    allowlist: &'a PrivappAllowlist,
+    boot: bool,
+    violations: &'a RefCell<Vec<String>>,
+}
+
+impl Requesting<'_> {
+    fn system_privileged(&self) -> bool {
+        let app = self.p.app();
+        app.flags & FLAG_SYSTEM != 0 && app.private_flags & PRIVATE_FLAG_PRIVILEGED != 0
+    }
+
+    fn updated_system(&self) -> bool {
+        self.p.app().flags & FLAG_UPDATED_SYSTEM_APP != 0
+    }
+}
+
+impl permission::Requester for Requesting<'_> {
+    /// Signed like `definer`'s package or like `android`'s (shouldGrantPermissionBySignature :3359-3384). Equal signer sets only: lineage capabilities (rotated keys,
+    /// CertCapabilities.PERMISSION) are not modelled, so a rotated package gets no grant here.
+    fn signed_like(&self, definer: &str) -> bool {
         [definer, permission::PLATFORM_PACKAGE].iter().any(|name| {
-            packages.by_name(name).is_some_and(|d| {
+            self.packages.by_name(name).is_some_and(|d| {
                 same_signers(
                     d.info.signing_info.as_ref(),
-                    requester.info.signing_info.as_ref(),
+                    self.p.info.signing_info.as_ref(),
                 )
             })
         })
+    }
+
+    /// shouldGrantPermissionByProtectionFlags :3393-3415: a system privileged package; an update only when its hidden system copy is privileged and requests `permission` (the copy's
+    /// earlier grant carried over, shouldGrantPrivilegedPermissionIfWasGranted, is not modelled). Vendor / odm apps are not scanned, so the vendorPrivileged rule never applies.
+    fn privileged(&self, permission: &str) -> bool {
+        if !self.system_privileged() {
+            return false;
+        }
+        if !self.updated_system() {
+            return true;
+        }
+        self.packages
+            .disabled_system()
+            .get(self.p.name())
+            .is_some_and(|d| {
+                d.app().private_flags & PRIVATE_FLAG_PRIVILEGED != 0
+                    && d.requested_permissions().any(|r| r == permission)
+            })
+    }
+
+    fn allowlisted(&self, permission: &str, definition: &permission::Definition) -> bool {
+        let state = self.allowlist.state(
+            allowlist_of(self.p.app().private_flags),
+            self.p.name(),
+            permission,
+        );
+        match permission::privapp_allowlist(
+            self.p.name(),
+            self.system_privileged(),
+            self.updated_system(),
+            &definition.owner,
+            state,
+            self.boot,
+        ) {
+            permission::Allowlist::Pass => true,
+            permission::Allowlist::Fail => false,
+            permission::Allowlist::Violation => {
+                let path = self.p.app().source_dir.clone().unwrap_or_default();
+                let v = format!("{} ({path}): {permission}", self.p.name());
+                crate::activity::log(format_args!(
+                    "Privileged permission {permission} for package {} ({path}) not in privapp-permissions allowlist",
+                    self.p.name()
+                ));
+                let mut all = self.violations.borrow_mut();
+                if !all.contains(&v) {
+                    all.push(v);
+                }
+                false
+            }
+        }
     }
 }
 
@@ -559,6 +629,10 @@ fn signed_like<'a>(
 pub struct Permissions {
     /// The desktop adaptations of every state this table creates (boot's and install batches'), set at construction.
     defaults: permission::InstallDefaults,
+    /// SystemConfig's privapp-permissions lists, consulted at the start and by every install batch.
+    allowlist: PrivappAllowlist,
+    /// The start's privileged permissions not in the allowlist (`package (path): permission`); non-empty fails the start (systemReady, :4394-4397).
+    violations: Vec<String>,
     table: Mutex<Table>,
 }
 
@@ -570,14 +644,23 @@ struct Table {
 }
 
 impl Permissions {
-    /// AOSP's states: [`Permissions::with_defaults`] with no desktop default.
+    /// AOSP's states: [`Permissions::with_defaults`] with no desktop default and an empty privapp allowlist.
     pub fn new(packages: &Packages) -> Self {
-        Self::with_defaults(packages, permission::InstallDefaults::default())
+        Self::with_defaults(
+            packages,
+            permission::InstallDefaults::default(),
+            PrivappAllowlist::default(),
+        )
     }
 
     /// The registry: every package's `<permission>`s in scan order, so framework-res (package `android`, scanned first) defines the platform's. `defaults`: the desktop adaptations of the states
-    /// created here and by install batches.
-    pub fn with_defaults(packages: &Packages, defaults: permission::InstallDefaults) -> Self {
+    /// created here and by install batches. `allowlist`: SystemConfig's privapp-permissions lists; a start violation is kept in [`Permissions::privapp_violations`], the caller fails on it.
+    pub fn with_defaults(
+        packages: &Packages,
+        defaults: permission::InstallDefaults,
+        allowlist: PrivappAllowlist,
+    ) -> Self {
+        let violations = RefCell::new(Vec::new());
         let registry = permission::registry(packages.all().iter().flat_map(|o| {
             o.permission_decls().filter_map(move |d| {
                 Some((o.name(), d.item.name.as_deref()?, d.protection_level as u32))
@@ -591,14 +674,43 @@ impl Permissions {
                 p.requested_permissions(),
                 &registry,
                 defaults,
-                signed_like(packages, p),
+                &Requesting {
+                    packages,
+                    p,
+                    allowlist: &allowlist,
+                    boot: true,
+                    violations: &violations,
+                },
             ) {
                 uid_states.entry(s.name.clone()).or_insert(s);
             }
         }
         Permissions {
             defaults,
+            allowlist,
+            violations: violations.into_inner(),
             table: Mutex::new(Table { registry, states }),
+        }
+    }
+
+    /// The start's privapp-permissions violations, `package (path): permission`: AOSP throws "Signature|privileged permissions not in privapp-permissions allowlist: ..." at systemReady.
+    pub fn privapp_violations(&self) -> &[String] {
+        &self.violations
+    }
+
+    /// The view of `p` an install batch's states use: after the start, so an absent allowlist entry is a plain deny.
+    fn requesting<'a>(
+        &'a self,
+        packages: &'a Packages,
+        p: &'a PackageRecord,
+        none: &'a RefCell<Vec<String>>,
+    ) -> Requesting<'a> {
+        Requesting {
+            packages,
+            p,
+            allowlist: &self.allowlist,
+            boot: false,
+            violations: none,
         }
     }
 
@@ -610,6 +722,7 @@ impl Permissions {
     /// One batch of every package equals `new` over `next` (boot's start-with-all).
     /// Not modelled: group-change revoke (addPermissions :517-551), storage / media revoke (:703); a definition change that keeps its base keeps the states (AOSP re-evaluates each one).
     pub fn packages_added(&self, next: &Packages, names: &[String]) {
+        let none = RefCell::new(Vec::new());
         let mut table = self.table();
         let Table { registry, states } = &mut *table;
         let (batch, others): (Vec<&PackageRecord>, Vec<&PackageRecord>) = next
@@ -659,7 +772,7 @@ impl Permissions {
                 p.requested_permissions(),
                 registry,
                 self.defaults,
-                signed_like(next, p),
+                &self.requesting(next, p, &none),
             ) {
                 uid_states.entry(s.name.clone()).or_insert(s);
             }
@@ -705,7 +818,7 @@ impl Permissions {
                 wanted,
                 registry,
                 self.defaults,
-                signed_like(next, p),
+                &self.requesting(next, p, &none),
             ) {
                 if s.granted && !s.runtime && !system {
                     continue;
@@ -1750,6 +1863,7 @@ mod tests {
             permission::InstallDefaults {
                 grant_notifications: true,
             },
+            PrivappAllowlist::default(),
         );
         let mut r = record("org.x");
         r.info.requested_permissions =
