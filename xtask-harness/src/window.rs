@@ -268,7 +268,7 @@ enum Stage {
     Frames,
     /// Resume, then the touches the injected pointer script makes are the ones the fixture logs.
     Input,
-    /// Resume in UI mode (`ro.atl.ui=gtk`): the app's window is a GTK window of its process, on the platform's display thread. Sub-gates: mapped, readback, touch, pong, ping-hold, startup-order (the display thread attached before ART's first record).
+    /// Resume in UI mode (`ro.atl.ui=gtk`): the app's window is a GTK window of its process, on the platform's display thread. Sub-gates: mapped, readback, touch, pong, ping-hold. The display thread's start order is gate `zygote` stage `startup-order`'s; do not order it against ART here: on the zygote route ART boots and logs in the fork before the module loads.
     Gtk,
     /// The widget fixture in UI mode: layout, the text in the readback, a tap on the button, focus, a list drag, presents and cadence (xtask-harness/src/window/widgets.rs).
     Widgets,
@@ -1941,15 +1941,6 @@ fn ping_hold_check(app: &str) -> Result<String, String> {
 const ATTACHED_ON_DISPLAY: &str = "module attached: GTK";
 const DISPLAY_THREAD: &str = "on thread atl-display";
 
-/// An ART record: libbase's logger (ART's `LOG`, routed through the launcher's logger) carries its source position, `<file>.cc:<line>`; no record logged before the VM exists has one.
-fn is_art_line(line: &str) -> bool {
-    line.split_whitespace().any(|t| {
-        t.split_once(".cc:").is_some_and(|(file, n)| {
-            !file.is_empty() && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
-        })
-    })
-}
-
 /// The index of the module's attach line in `app`, which must name the display thread.
 pub(crate) fn attached_on_display(app: &str) -> Result<usize, String> {
     let (at, line) = app
@@ -1964,28 +1955,6 @@ pub(crate) fn attached_on_display(app: &str) -> Result<usize, String> {
         ));
     }
     Ok(at)
-}
-
-/// Stage `gtk` sub-gate `startup-order` (display-thread plan S5d, proof 4): the display thread exists and owns the toolkit before ART boots, so no Java can reach the module first: the module's attach record, naming thread `atl-display`, precedes the first ART record in the app log.
-fn startup_order_check(app: &str) -> Result<String, String> {
-    let attached = attached_on_display(app)?;
-    let art = app
-        .lines()
-        .position(is_art_line)
-        .ok_or("no ART line in the app log")?;
-    if attached < art {
-        Ok(format!(
-            "attach on atl-display at line {}, first ART line {}",
-            attached + 1,
-            art + 1
-        ))
-    } else {
-        Err(format!(
-            "ART logged (line {}) before the module attached (line {})",
-            art + 1,
-            attached + 1
-        ))
-    }
 }
 
 /// Stage `gtk` sub-gate (c): the probe's verdict. The ping is answered, no pong comes while the UI thread sleeps, and the pong follows the sleep.
@@ -4029,7 +3998,6 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
                     }),
                 ),
                 ("ping-hold", ping_hold_check(&app)),
-                ("startup-order", startup_order_check(&app)),
             ]
         }
         _ => Vec::new(),
@@ -4708,22 +4676,6 @@ mod tests {
             gtk_window_check(&format!("{MAPPED}\n{two}")),
             Ok("mapped, 2 scenes presented".to_owned())
         );
-    }
-
-    /// Lines as the app log has them (step1-webview run, 2026-11-22): the module's attach record, then ART's first libbase record.
-    const ATTACH: &str =
-        "1795287835.463  INFO atl-platform-ui: module attached: GTK 4.18.6 on thread atl-display";
-    const ART: &str = "11-22 03:03:55.849     2     2 I atl-app-launcher: parsed_options.cc:697 setting boot class path to /system/framework/core-oj.jar";
-
-    #[test]
-    fn startup_order_passes_only_with_the_attach_on_the_display_thread_before_art() {
-        assert!(startup_order_check(&format!("{ATTACH}\n{ART}\n")).is_ok());
-        assert!(startup_order_check(&format!("{ART}\n{ATTACH}\n")).is_err());
-        let on_looper = ATTACH.replace("on thread atl-display", "on the process's Looper");
-        assert!(startup_order_check(&format!("{on_looper}\n{ART}\n")).is_err());
-        assert!(startup_order_check(&format!("{ATTACH}\n")).is_err());
-        // a record with a `.cc` word but no line number is not ART's
-        assert!(!is_art_line("diag: first prop:miss log.tag.foo.cc: 1"));
     }
 
     /// A counters line with the release fields `release_check` reads.
