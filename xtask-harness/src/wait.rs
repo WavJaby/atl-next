@@ -489,6 +489,103 @@ impl Steps {
     }
 }
 
+/// One run's fence: the declared wait its checks read after, named by the run: two runs of one wait are two instances.
+pub(crate) struct Fence {
+    pub(crate) run: String,
+    pub(crate) done: Result<Instant, Miss>,
+}
+
+/// A check reading a run's logs after its fences (the starvation rule's present/clean split): `ok = present && clean`. present: every line it needs is there; each missing need names the fences
+/// whose runs should have written it. clean: no present value wrong, no forbidden line present, no count above its want, order right, no state wrong (files are state: after a late run nothing
+/// is "missing", and a wrong delete stays red). A failing check is the late fence's consequence iff `!present && clean` and each missing need has a missed fence; else Wrong (an event).
+pub(crate) struct Check<'a> {
+    pub(crate) what: &'a str,
+    missing: Vec<Vec<&'a Fence>>,
+    clean: bool,
+}
+
+impl<'a> Check<'a> {
+    pub(crate) fn new(what: &'a str) -> Self {
+        Self {
+            what,
+            missing: Vec::new(),
+            clean: true,
+        }
+    }
+
+    /// A need of the runs behind `fences`: there or missing.
+    pub(crate) fn need(mut self, fences: &[&'a Fence], present: bool) -> Self {
+        if !present {
+            self.missing.push(fences.to_vec());
+        }
+        self
+    }
+
+    /// A present-or-absent line claim (a services line such as `Deleting invalid package at`).
+    pub(crate) fn said(self, fences: &[&'a Fence], text: &str, line: &str) -> Self {
+        self.need(fences, text.contains(line))
+    }
+
+    /// A value line: present when a line of its kind (`marker`) is in `text`; clean when absent or holding `want`.
+    pub(crate) fn line(self, fences: &[&'a Fence], text: &str, marker: &str, want: &str) -> Self {
+        let present = text.contains(marker);
+        self.need(fences, present)
+            .clean(!present || text.contains(want))
+    }
+
+    /// A line that must come exactly once: at least once is a need, more than once is unclean (a late duplicate stays red).
+    pub(crate) fn once(self, fences: &[&'a Fence], text: &str, line: &str) -> Self {
+        let n = text.lines().filter(|l| l.contains(line)).count();
+        self.need(fences, n >= 1).clean(n <= 1)
+    }
+
+    pub(crate) fn clean(mut self, ok: bool) -> Self {
+        self.clean &= ok;
+        self
+    }
+
+    pub(crate) fn ok(&self) -> bool {
+        self.missing.is_empty() && self.clean
+    }
+
+    /// A failing check's causes keyed by instance: the missed fences behind its missing needs, or one Wrong (unclean, or a need missing although its fences held).
+    pub(crate) fn causes(&self) -> Vec<(&'a str, Miss)> {
+        if self.ok() {
+            return Vec::new();
+        }
+        let wrong = vec![(self.what, Miss::Wrong(self.what.to_owned()))];
+        if !self.clean {
+            return wrong;
+        }
+        let mut causes = Vec::new();
+        for fences in &self.missing {
+            let missed: Vec<&Fence> = fences.iter().copied().filter(|f| f.done.is_err()).collect();
+            if missed.is_empty() {
+                return wrong;
+            }
+            for f in missed {
+                if let Err(miss) = &f.done {
+                    causes.push((f.run.as_str(), miss.clone()));
+                }
+            }
+        }
+        causes
+    }
+}
+
+/// Log-reading checks as `(what, ok)` for [`judge_checks`] and their faults, deduplicated by instance (a fence's run, a Wrong's check): two runs' late fences of one wait are two faults.
+pub(crate) fn read_checks<'a>(checks: &[Check<'a>]) -> (Vec<(&'a str, bool)>, Vec<Miss>) {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut faults = Vec::new();
+    for (key, miss) in checks.iter().flat_map(Check::causes) {
+        if !seen.contains(&key) {
+            seen.push(key);
+            faults.push(miss);
+        }
+    }
+    (checks.iter().map(|c| (c.what, c.ok())).collect(), faults)
+}
+
 /// A timed settle with no condition: `bound` passes (Ok, its record printed) or `child` exits first (`Miss::Exited`, the caller's death).
 /// Not a fence: it stays a sleep until the thing it lets land has a fence of its own (broadcast's REINSTALL_SETTLE).
 pub(crate) fn settle_for(

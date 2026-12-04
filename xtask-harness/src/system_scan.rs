@@ -35,7 +35,10 @@ use crate::app::kill_pid;
 use crate::atld_run::{Package, Run, Runtime, Signer};
 use crate::keys;
 use crate::signing;
-use crate::wait::{LOOP_POLL, Miss, Step, Steps, Wait, judge_checks, stopped_at, until_child};
+use crate::wait::{
+    Check, Fence, LOOP_POLL, Miss, Step, Steps, Wait, judge_checks, read_checks, stopped_at,
+    until_child,
+};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -196,55 +199,13 @@ fn chain_checks<'a>(
     (checks, faults)
 }
 
-/// One run's fence: the declared wait its checks read after (identity, upgrade: `services: ready`; updated rows: the app's done line), named by the run: two runs of one wait are two instances.
-struct Fence {
-    run: String,
-    done: Result<Instant, Miss>,
-}
-
-/// A check reading a run's logs after its fences (the starvation rule's present/clean split): `ok = present && clean`. present: every line it needs is there; each missing need names the fences
-/// whose runs should have written it. clean: no present value wrong, no forbidden line present, no state wrong (files are state: after a late run nothing is "missing", and a wrong delete stays red).
-/// A failing check is the late fence's consequence iff `!present && clean` and each missing need has a missed fence; else Wrong (an event).
-struct Check<'a> {
-    what: &'a str,
-    missing: Vec<Vec<&'a Fence>>,
-    clean: bool,
-}
-
 /// The fixture's own lines (Main.java): `AtlSystemScan: <field> <value>`.
 fn field(kind: &str) -> String {
     format!("AtlSystemScan: {kind} ")
 }
 
+/// This gate's claims over the generic [`Check`]: the fixture's value lines, the services' scan verdict, uids.
 impl<'a> Check<'a> {
-    fn new(what: &'a str) -> Self {
-        Self {
-            what,
-            missing: Vec::new(),
-            clean: true,
-        }
-    }
-
-    /// A need of the runs behind `fences`: there or missing.
-    fn need(mut self, fences: &[&'a Fence], present: bool) -> Self {
-        if !present {
-            self.missing.push(fences.to_vec());
-        }
-        self
-    }
-
-    /// A present-or-absent line claim (a services line such as `Deleting invalid package at`).
-    fn said(self, fences: &[&'a Fence], text: &str, line: &str) -> Self {
-        self.need(fences, text.contains(line))
-    }
-
-    /// A value line: present when a line of its kind (`marker`) is in `text`; clean when absent or holding `want`.
-    fn line(self, fences: &[&'a Fence], text: &str, marker: &str, want: &str) -> Self {
-        let present = text.contains(marker);
-        self.need(fences, present)
-            .clean(!present || text.contains(want))
-    }
-
     /// The fixture's `<kind> ...` line holding `want` ([`field`]).
     fn app(self, fences: &[&'a Fence], app: &str, kind: &str, want: &str) -> Self {
         self.line(fences, app, &field(kind), want)
@@ -295,52 +256,6 @@ impl<'a> Check<'a> {
     fn same(self, a: Option<u32>, b: Option<u32>) -> Self {
         self.clean(!matches!((a, b), (Some(x), Some(y)) if x != y))
     }
-
-    fn clean(mut self, ok: bool) -> Self {
-        self.clean &= ok;
-        self
-    }
-
-    fn ok(&self) -> bool {
-        self.missing.is_empty() && self.clean
-    }
-
-    /// A failing check's causes keyed by instance: the missed fences behind its missing needs, or one Wrong (unclean, or a need missing although its fences held).
-    fn causes(&self) -> Vec<(&'a str, Miss)> {
-        if self.ok() {
-            return Vec::new();
-        }
-        let wrong = vec![(self.what, Miss::Wrong(self.what.to_owned()))];
-        if !self.clean {
-            return wrong;
-        }
-        let mut causes = Vec::new();
-        for fences in &self.missing {
-            let missed: Vec<&Fence> = fences.iter().copied().filter(|f| f.done.is_err()).collect();
-            if missed.is_empty() {
-                return wrong;
-            }
-            for f in missed {
-                if let Err(miss) = &f.done {
-                    causes.push((f.run.as_str(), miss.clone()));
-                }
-            }
-        }
-        causes
-    }
-}
-
-/// Log-reading checks as `(what, ok)` for [`judge_checks`] and their faults, deduplicated by instance (a fence's run, a Wrong's check): two runs' late fences of one wait are two faults.
-fn read_checks<'a>(checks: &[Check<'a>]) -> (Vec<(&'a str, bool)>, Vec<Miss>) {
-    let mut seen: Vec<&str> = Vec::new();
-    let mut faults = Vec::new();
-    for (key, miss) in checks.iter().flat_map(Check::causes) {
-        if !seen.contains(&key) {
-            seen.push(key);
-            faults.push(miss);
-        }
-    }
-    (checks.iter().map(|c| (c.what, c.ok())).collect(), faults)
 }
 
 /// Logs of several runs as one text (the starvation rule reads a row's services and atld logs).
