@@ -688,13 +688,39 @@ const WEBVIEW_COOKIE_SET: Line = Line {
     want: Want::Exact("get=a=1 has=true cb=true main=true"),
     timing: Timing::Async,
 };
-/// Main.webViewCookieWeb's line: a page's document.cookie set reaches CookieManager.getCookie (`visible=true`) within the poll's 5 s; `window-us=` is the measured D5 window, printed, not judged.
+/// Main.webViewCookieWeb's line: a page's document.cookie set reaches CookieManager.getCookie (`visible=true`) within the poll's 5 s; `window-us=` is the measured D5 window, recorded; a poll that ran out is a measured late wait ([`cookie_web_late`]).
 const WEBVIEW_COOKIE_WEB: Line = Line {
     row: "webview-cookie-web",
     prefix: "AtlTest: webview-cookie-web: ",
     want: Want::Prefix("visible=true "),
     timing: Timing::Async,
 };
+/// Main.webViewCookieWeb's poll window: `System.nanoTime() - t0 < 5000000000L`, in us as the line's `window-us=`.
+const COOKIE_POLL_US: u64 = 5_000_000;
+const COOKIE_WEB_WAIT: &str = "app-webview-cookie-web";
+
+/// The webview-cookie-web line's poll: (visible, window-us, t0 ns on CLOCK_MONOTONIC when logged).
+fn cookie_web_poll(got: &str) -> Option<(bool, u64, Option<i64>)> {
+    let field = |key: &str| got.split_whitespace().find_map(|w| w.strip_prefix(key));
+    let visible = field("visible=")?.parse().ok()?;
+    let us = field("window-us=")?.parse().ok()?;
+    Some((visible, us, field("t0=").and_then(|t| t.parse().ok())))
+}
+
+/// A cookie poll that ran out its window unseen: Late on its measured span t0..t0 + window (no t0: no span, judged). Unseen under the window (the poll was interrupted) is no
+/// measured wait: None, the row stays Wrong.
+fn cookie_web_late(got: &str) -> Option<Measured> {
+    let (visible, us, t0) = cookie_web_poll(got)?;
+    (!visible && us >= COOKIE_POLL_US).then(|| Measured {
+        wait: COOKIE_WEB_WAIT,
+        why: format!("webview-cookie-web: poll ran out after {us} us unseen"),
+        bound: Duration::from_micros(COOKIE_POLL_US),
+        span: t0.and_then(|t0| {
+            let to = t0.checked_add(i64::try_from(us).ok()?.checked_mul(1_000)?)?;
+            Some(Stamps::Mono(t0, to))
+        }),
+    })
+}
 /// Main.webViewDownload's line: a response of a type the engine does not render goes to DownloadListener (its MIME type) with the view's user agent.
 const WEBVIEW_DOWNLOAD: Line = Line {
     row: "webview-download",
@@ -2220,41 +2246,66 @@ fn player_failures(app: &str) -> Vec<String> {
         .collect()
 }
 
-/// The rounds of a Main probe (`prefix` = its line prefix): round i must log `round <i> ok <ms> ms` in order, within `bound_ms` when given. A round whose step threw names
-/// that step's throwable; `no answer` names the round a reset never returned; a probe short of `rounds` names where it stopped.
-fn round_failures(app: &str, prefix: &str, rounds: usize, bound_ms: Option<u64>) -> Vec<String> {
+/// One `round <i> ok <ms> ms [t0=<ns> t1=<ns>]` line: (i, ms, the CLOCK_MONOTONIC stamps around the timed call when logged).
+fn round_ok(line: &str) -> Option<(usize, u64, Option<Stamps>)> {
+    let (n, rest) = line.strip_prefix("round ")?.split_once(" ok ")?;
+    let (ms, stamps) = rest.split_once(" ms").unwrap_or((rest, ""));
+    let stamp = |key: &str| {
+        stamps
+            .split_whitespace()
+            .find_map(|w| w.strip_prefix(key)?.parse::<i64>().ok())
+    };
+    let span = stamp("t0=")
+        .zip(stamp("t1="))
+        .map(|(t0, t1)| Stamps::Mono(t0, t1));
+    Some((n.parse().ok()?, ms.parse().ok()?, span))
+}
+
+/// The rounds of a Main probe (`prefix` = its line prefix): round i must log `round <i> ok <ms> ms` in order, within `bound_ms`. A round over the bound still counts as done (one slow
+/// round is one fault, not a cascade) and is `Late` on `wait` over its logged t0..t1 (none logged: no span, judged); each round's ms is recorded on `wait`. A round whose step threw names
+/// that step's throwable; `no answer` (joinProbe's rounds x bound, no start stamp) names the round a reset never returned; a probe short of `rounds` names where it stopped: all Wrong.
+fn round_failures(
+    app: &str,
+    prefix: &str,
+    wait: &'static str,
+    rounds: usize,
+    bound_ms: u64,
+) -> Vec<RowMiss> {
     let name = prefix.trim_end().trim_end_matches(':');
-    let mut whys = Vec::new();
+    let bound = Duration::from_millis(bound_ms);
+    let mut rows = Vec::new();
     let mut done = 0;
     for line in app
         .lines()
         .filter_map(|l| l.split_once(prefix).map(|(_, r)| r.trim_end()))
     {
-        let ok = line
-            .strip_prefix("round ")
-            .and_then(|r| r.split_once(" ok "))
-            .and_then(|(n, r)| {
-                Some((
-                    n.parse::<usize>().ok()?,
-                    r.strip_suffix(" ms")?.parse::<u64>().ok()?,
-                ))
-            });
-        let in_bound = match bound_ms {
-            Some(b) => ok.is_some_and(|(_, ms)| ms <= b),
-            None => true,
-        };
-        match ok {
-            Some((n, _)) if n == done && in_bound => done += 1,
-            _ if line.starts_with("no answer") => {
-                whys.push(format!("{name}: {line}: round {done} never returned"));
+        match round_ok(line) {
+            Some((n, ms, span)) if n == done => {
+                done += 1;
+                wait::record(wait, Duration::from_millis(ms), bound, None);
+                if ms > bound_ms {
+                    rows.push(RowMiss::Late(Measured {
+                        wait,
+                        why: format!("{name}: round {n} took {ms} ms, bound {bound_ms} ms"),
+                        bound,
+                        span,
+                    }));
+                }
             }
-            _ => whys.push(format!("{name}: {line:?}: want round {done} ok")),
+            _ if line.starts_with("no answer") => rows.push(RowMiss::Wrong(format!(
+                "{name}: {line}: round {done} never returned"
+            ))),
+            _ => rows.push(RowMiss::Wrong(format!(
+                "{name}: {line:?}: want round {done} ok"
+            ))),
         }
     }
     if done != rounds {
-        whys.push(format!("{name}: {done} of {rounds} rounds ok"));
+        rows.push(RowMiss::Wrong(format!(
+            "{name}: {done} of {rounds} rounds ok"
+        )));
     }
-    whys
+    rows
 }
 
 /// A name the fixture looks up that nobody serves: Main.permission()'s PackageManager.checkPermission fetches PermissionManager, whose fetcher asks `getServiceOrThrow("legacy_permission")`
@@ -3113,7 +3164,7 @@ impl StickyCase {
                     wait: STICKY_WAIT,
                     why,
                     bound: Duration::from_millis(hi),
-                    span: Stamps::Wall(at, restart),
+                    span: Some(Stamps::Wall(at, restart)),
                 })
             } else {
                 RowMiss::Wrong(why)
@@ -3462,7 +3513,7 @@ mod sticky_case_tests {
         let gap = hi + 500;
         match case(10_000 + gap).verdict(&atld, SERVICES_DIED, "com.example.atltest") {
             Err(RowMiss::Late(m)) => {
-                assert_eq!(m.span, Stamps::Wall(10_000, 10_000 + gap));
+                assert_eq!(m.span, Some(Stamps::Wall(10_000, 10_000 + gap)));
                 assert_eq!(m.bound, Duration::from_millis(hi));
             }
             other => panic!("want Late, got {other:?}"),
@@ -3852,7 +3903,7 @@ impl ForegroundCase {
                     FGS_ANR_DELAY_MS - FGS_SLACK_MS
                 ),
                 bound: Duration::from_millis(FGS_ALIVE_BOUND_MS),
-                span: Stamps::Wall(stop + FGS_ALIVE_AFTER_STOP_MS, sampled),
+                span: Some(Stamps::Wall(stop + FGS_ALIVE_AFTER_STOP_MS, sampled)),
             }));
         }
         if self.alive_after_stop != Some(true) {
@@ -3998,7 +4049,7 @@ mod foreground_case_tests {
         };
         match late.timeout_verdict(&services(1, 1)) {
             Err(RowMiss::Late(m)) => {
-                assert_eq!(m.span, Stamps::Wall(stop + 5_000, stop + 11_000));
+                assert_eq!(m.span, Some(Stamps::Wall(stop + 5_000, stop + 11_000)));
                 assert_eq!(m.bound, Duration::from_millis(4_000));
             }
             other => panic!("want Late, got {other:?}"),
@@ -4184,13 +4235,13 @@ impl RowMiss {
     }
 }
 
-/// A declared wait that ran out its bound: its name, its text, the bound, and the span it ran on `span`'s clock.
+/// A declared wait that ran out its bound: its name, its text, the bound, and the span it ran on `span`'s clock (None: no stamps logged).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Measured {
     wait: &'static str,
     why: String,
     bound: Duration,
-    span: Stamps,
+    span: Option<Stamps>,
 }
 
 /// The clock of a measured span's stamps.
@@ -4198,25 +4249,33 @@ struct Measured {
 enum Stamps {
     /// logcat wall ms (the app's and services' stamps)
     Wall(u64, u64),
+    /// CLOCK_MONOTONIC ns, the samples' clock: the fixture's System.nanoTime (libcore System.c System_nanoTime); atl-broker makes no time namespace
+    Mono(i64, i64),
 }
 
-/// A late row as the starvation rule's fault: its span on the samples' clock ([`crate::starvation::wall_span`]). No span (no samples, or outside them): no budget, judged.
+/// A late row as the starvation rule's fault: its span on the samples' clock (Wall through [`crate::starvation::wall_span`], Mono as is). No span, no samples, or a span outside them
+/// (a clock mismatch lands there): no budget, judged.
 fn late_miss(
     m: &Measured,
     samples: Option<&atl_host_load::Samples>,
     need: Option<Duration>,
 ) -> Miss {
-    let Stamps::Wall(from, to) = m.span;
+    let span = match m.span {
+        None => None,
+        Some(Stamps::Wall(from, to)) => crate::starvation::wall_span(samples, from, to),
+        Some(Stamps::Mono(from_ns, to_ns)) => samples
+            .and_then(atl_host_load::Samples::span)
+            .filter(|c| c.from_ns <= from_ns && from_ns <= to_ns && to_ns <= c.to_ns)
+            .map(|_| atl_host_load::Span { from_ns, to_ns }),
+    };
     Miss::Late {
         name: m.wait.to_owned(),
         why: m.why.clone(),
-        budget: crate::starvation::wall_span(samples, from, to).map(|found| {
-            crate::starvation::Budget {
-                wait: m.wait.to_owned(),
-                bound: m.bound,
-                need,
-                span: found,
-            }
+        budget: span.map(|found| crate::starvation::Budget {
+            wait: m.wait.to_owned(),
+            bound: m.bound,
+            need,
+            span: found,
         }),
     }
 }
@@ -4528,10 +4587,25 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
                     .then(|| format!("want {want:?}, got {got:?}")),
             },
         };
+        let cookie_late = if line.row == WEBVIEW_COOKIE_WEB.row {
+            if let Some((_, us, _)) = got.as_deref().and_then(cookie_web_poll) {
+                wait::record(
+                    COOKIE_WEB_WAIT,
+                    Duration::from_micros(us),
+                    Duration::from_micros(COOKIE_POLL_US),
+                    None,
+                );
+            }
+            got.as_deref().and_then(cookie_web_late)
+        } else {
+            None
+        };
         if let Some(why) = why.filter(|_| passed) {
             let why = format!("{}: {why}", line.row);
+            if let Some(m) = cookie_late {
+                late.push(Measured { why, ..m });
             // no line at all (a host-facts error is no absence): what a late watch leaves behind
-            if got.is_none() && !matches!(line.want, Want::Host if facts.is_err()) {
+            } else if got.is_none() && !matches!(line.want, Want::Host if facts.is_err()) {
                 absent.push(why);
             } else {
                 whys.push(why);
@@ -4593,18 +4667,23 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
     // media.extractor end to end (l1-sniff): a valid WAV is prepared, started, sought and reset through the served service, by fd and by path; the reset with a seek
     // pending returns within its bound (the in-process notify path, patch 0004)
     if passed {
-        whys.extend(round_failures(
+        for row in round_failures(
             &app,
             MEDIA_WAV,
+            "app-mediaplayer-wav-round",
             MEDIA_WAV_ROUNDS,
-            Some(MEDIA_ROUND_BOUND_MS),
-        ));
-        whys.extend(round_failures(
+            MEDIA_ROUND_BOUND_MS,
+        )
+        .into_iter()
+        .chain(round_failures(
             &app,
             MEDIA_RESET,
+            "app-mediaplayer-reset-round",
             MEDIA_RESET_ROUNDS,
-            Some(MEDIA_ROUND_BOUND_MS),
-        ));
+            MEDIA_ROUND_BOUND_MS,
+        )) {
+            route(row, &mut whys, &mut absent, &mut late);
+        }
     }
     // a startActivity whose resultTo is not the calling package's (Main.java resultToSecurity): the app sees SecurityException, the reply hook counts it
     if passed {
@@ -5099,7 +5178,7 @@ mod tests {
             wait: "app-test-wait",
             why: "x".to_owned(),
             bound: Duration::from_millis(1000),
-            span: Stamps::Wall(1_000_500, 1_001_900),
+            span: Some(Stamps::Wall(1_000_500, 1_001_900)),
         };
         let need = Some(Duration::from_millis(100));
         let starved = load(490, 5, 500);
@@ -5117,7 +5196,7 @@ mod tests {
         let no_samples = late_miss(&m, None, need);
         assert_eq!(red(&Run::cpu("app", None), &[&no_samples], ""), None);
         let outside = Measured {
-            span: Stamps::Wall(1_003_000, 1_004_000),
+            span: Some(Stamps::Wall(1_003_000, 1_004_000)),
             ..m
         };
         assert!(matches!(
@@ -5134,7 +5213,7 @@ mod tests {
             wait: "app-test-wait",
             why: "x".to_owned(),
             bound: Duration::from_millis(1000),
-            span: Stamps::Wall(1_000_500, 1_001_900),
+            span: Some(Stamps::Wall(1_000_500, 1_001_900)),
         };
         let starved = load(490, 5, 500);
         let faults = watch_faults(
@@ -5476,44 +5555,113 @@ mod tests {
         assert_eq!(why.len(), PLAYER_STEPS.len());
     }
 
+    /// One slow round among in-bound ones: exactly one Late over its logged Mono stamps, the later rounds still in order. Its span inside the samples gets a budget; one outside
+    /// (a clock mismatch) gets none.
+    #[test]
+    fn a_slow_round_is_one_late_fault() {
+        let app = format!(
+            "AtlTest: mediaplayer-wav: round 0 ok 40 ms t0=1 t1=2\n\
+             AtlTest: mediaplayer-wav: round 1 ok 40 ms t0=3 t1=4\n\
+             AtlTest: mediaplayer-wav: round 2 ok {} ms t0=500000000 t1=1900000000\n\
+             AtlTest: mediaplayer-wav: round 3 ok 40 ms t0=5 t1=6\n",
+            MEDIA_ROUND_BOUND_MS + 500
+        );
+        let rows = rounds(&app, MEDIA_WAV, MEDIA_WAV_ROUNDS);
+        let [RowMiss::Late(m)] = &rows[..] else {
+            panic!("want one Late, got {rows:?}")
+        };
+        assert_eq!(m.span, Some(Stamps::Mono(500_000_000, 1_900_000_000)));
+        assert_eq!(m.bound, Duration::from_millis(MEDIA_ROUND_BOUND_MS));
+        let samples = crate::starvation::samples::load(490, 5, 500);
+        assert!(matches!(
+            late_miss(m, Some(&samples), None),
+            Miss::Late {
+                budget: Some(_),
+                ..
+            }
+        ));
+        let outside = Measured {
+            span: Some(Stamps::Mono(500_000_000, 9_000_000_000)),
+            ..m.clone()
+        };
+        assert!(matches!(
+            late_miss(&outside, Some(&samples), None),
+            Miss::Late { budget: None, .. }
+        ));
+    }
+
+    /// A slow round logged without stamps: Late, but no span, so no budget (judged).
+    #[test]
+    fn a_round_without_stamps_has_no_budget() {
+        let app = format!(
+            "AtlTest: mediaplayer-reset: round 0 ok {} ms\n",
+            MEDIA_ROUND_BOUND_MS + 500
+        );
+        let rows = rounds(&app, MEDIA_RESET, 1);
+        let [RowMiss::Late(m)] = &rows[..] else {
+            panic!("want one Late, got {rows:?}")
+        };
+        assert_eq!(m.span, None);
+        let samples = crate::starvation::samples::load(490, 5, 500);
+        assert!(matches!(
+            late_miss(m, Some(&samples), None),
+            Miss::Late { budget: None, .. }
+        ));
+    }
+
+    /// A cookie poll that ran its whole window unseen is measured over t0..t0 + window; one cut short stays Wrong (None).
+    #[test]
+    fn a_cookie_poll_that_ran_out_is_measured() {
+        let m = cookie_web_late(r#"visible=false window-us=5000400 t0=500000000 page="""#)
+            .expect("a poll that ran out is Late");
+        assert_eq!(
+            m.span,
+            Some(Stamps::Mono(500_000_000, 500_000_000 + 5_000_400_000))
+        );
+        assert_eq!(m.bound, Duration::from_micros(COOKIE_POLL_US));
+        assert_eq!(
+            cookie_web_late(r#"visible=false window-us=1200 t0=500000000 page="""#),
+            None
+        );
+        assert_eq!(
+            cookie_web_late(r#"visible=true window-us=5000400 t0=500000000 page="""#),
+            None
+        );
+    }
+
+    /// round_failures over `app` with the gate's round bound.
+    fn rounds(app: &str, prefix: &str, rounds: usize) -> Vec<RowMiss> {
+        round_failures(app, prefix, "app-test-round", rounds, MEDIA_ROUND_BOUND_MS)
+    }
+
     #[test]
     fn media_rounds_judged_in_order_and_bound() {
+        let whys = |rows: Vec<RowMiss>| -> Vec<String> {
+            rows.iter().map(|r| r.why().to_owned()).collect()
+        };
         let ok: String = (0..MEDIA_RESET_ROUNDS)
             .map(|i| format!("AtlTest: mediaplayer-reset: round {i} ok 40 ms\n"))
             .collect();
-        assert_eq!(
-            round_failures(
-                &ok,
-                MEDIA_RESET,
-                MEDIA_RESET_ROUNDS,
-                Some(MEDIA_ROUND_BOUND_MS)
-            ),
-            Vec::<String>::new()
-        );
+        assert_eq!(rounds(&ok, MEDIA_RESET, MEDIA_RESET_ROUNDS), vec![]);
         // a reset that never returns: its round is missing and the probe's own line names it
         let frozen = "AtlTest: mediaplayer-reset: round 0 ok 40 ms\nAtlTest: mediaplayer-reset: no answer within 40000 ms at reset\n";
-        let why = round_failures(
-            frozen,
-            MEDIA_RESET,
-            MEDIA_RESET_ROUNDS,
-            Some(MEDIA_ROUND_BOUND_MS),
-        );
+        let rows = rounds(frozen, MEDIA_RESET, MEDIA_RESET_ROUNDS);
+        assert!(rows.iter().all(|r| matches!(r, RowMiss::Wrong(_))));
+        let why = whys(rows);
         assert!(why.iter().any(|w| w.contains("never returned")));
         assert!(why.iter().any(|w| w.contains("1 of 4 rounds ok")));
-        // a round over the bound, or one that threw, is named where it stands
+        // a round over the bound is Late (done all the same); one that threw is Wrong, named where it stands
         let slow = format!(
             "AtlTest: mediaplayer-reset: round 0 ok {} ms\n",
             MEDIA_ROUND_BOUND_MS + 1
         );
-        assert!(!round_failures(&slow, MEDIA_RESET, 1, Some(MEDIA_ROUND_BOUND_MS)).is_empty());
+        assert!(matches!(
+            rounds(&slow, MEDIA_RESET, 1)[..],
+            [RowMiss::Late(_)]
+        ));
         let threw =
             "AtlTest: mediaplayer-wav: round 0 prepare java.io.IOException: Prepare failed.\n";
-        let why = round_failures(
-            threw,
-            MEDIA_WAV,
-            MEDIA_WAV_ROUNDS,
-            Some(MEDIA_ROUND_BOUND_MS),
-        );
+        let why = whys(rounds(threw, MEDIA_WAV, MEDIA_WAV_ROUNDS));
         assert!(
             why.iter()
                 .any(|w| w.contains("prepare java.io.IOException"))
@@ -5521,12 +5669,7 @@ mod tests {
         assert!(why.iter().any(|w| w.ends_with("0 of 4 rounds ok")));
         // the WAV probe's worker outlives its bound: the probe names the step the round was in
         let hung = "AtlTest: mediaplayer-wav: round 0 ok 1 ms\nAtlTest: mediaplayer-wav: no answer within 40000 ms at reset\n";
-        let why = round_failures(
-            hung,
-            MEDIA_WAV,
-            MEDIA_WAV_ROUNDS,
-            Some(MEDIA_ROUND_BOUND_MS),
-        );
+        let why = whys(rounds(hung, MEDIA_WAV, MEDIA_WAV_ROUNDS));
         assert!(
             why.iter()
                 .any(|w| w.contains("no answer within 40000 ms at reset: round 1 never returned"))

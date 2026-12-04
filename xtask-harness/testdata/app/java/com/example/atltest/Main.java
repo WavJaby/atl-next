@@ -269,7 +269,7 @@ public class Main extends Activity {
                                 }
                                 long us = (System.nanoTime() - t0) / 1000;
                                 boolean visible = c != null && c.contains("w=2");
-                                Log.i("AtlTest", "webview-cookie-web: visible=" + visible + " window-us=" + us + " page=" + page);
+                                Log.i("AtlTest", "webview-cookie-web: visible=" + visible + " window-us=" + us + " t0=" + t0 + " page=" + page);
                             }
                         }, "cookie-poll").start();
                     }
@@ -3252,8 +3252,10 @@ public class Main extends Activity {
                         at.set("reset");
                         long t0 = System.nanoTime();
                         mp.reset();
-                        long ms = (System.nanoTime() - t0) / 1000000L;
-                        Log.i("AtlTest", "mediaplayer-wav: round " + i + " ok " + ms + " ms");
+                        long t1 = System.nanoTime();
+                        long ms = (t1 - t0) / 1000000L;
+                        // t0/t1: CLOCK_MONOTONIC ns, the harness's span for the starvation rule
+                        Log.i("AtlTest", "mediaplayer-wav: round " + i + " ok " + ms + " ms t0=" + t0 + " t1=" + t1);
                     } catch (Throwable t) {
                         Log.i("AtlTest", "mediaplayer-wav: round " + i + " " + at.get() + " " + thrown(t));
                     } finally {
@@ -3293,8 +3295,9 @@ public class Main extends Activity {
                             at.set("reset");
                             long t0 = System.nanoTime();
                             mp.reset();
-                            long ms = (System.nanoTime() - t0) / 1000000L;
-                            Log.i("AtlTest", "mediaplayer-reset: round " + i + " ok " + ms + " ms");
+                            long t1 = System.nanoTime();
+                            long ms = (t1 - t0) / 1000000L;
+                            Log.i("AtlTest", "mediaplayer-reset: round " + i + " ok " + ms + " ms t0=" + t0 + " t1=" + t1);
                         } finally {
                             mp.release();
                         }
