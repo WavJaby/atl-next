@@ -26,6 +26,8 @@ wait 2000
 expect-changed consent 280 120 900 680
 # floor = half the lowest of 3 means over this window, WSL x86_64 readback, job s4-ab-b4: 5.0 / 7.2 / 26.9
 expect-fps 2.5 tier=readback over 4000
+# floor = half the lowest of 3, laptop (Core Ultra 9 288V, Hyprland session, remote run-apk) import, online, jobs s5r-abfps1 + s5r-gate passes 2-3: 6.0 / 42.0 / 38.4
+expect-fps 3.0 tier=import over 4000
 # the sky right of the slingshot: neither the hand nor the HUD reach it; the launched bird's trajectory dots do
 mark sky 400 380 500 140
 touch-swipe 300 520 120 600 800
