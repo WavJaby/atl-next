@@ -14,8 +14,10 @@ use xtask::prebuilt::{self, Record};
 use crate::{cargo_command, cdylib, unit_use};
 
 /// The release binaries (`<out>/cargo/release/<name>`) as (package, bin name): the broker's helpers and atld (atld_run), binderd (binder.rs), the gates' probes.
-const BINS: [(&str, &str); 8] = [
+const BINS: [(&str, &str); 9] = [
     ("atl-binderd", "atl-binderd"),
+    // atld's Vulkan driver set and loader check (`--vk-probe`)
+    ("atl-vulkan-driver", "atl-vulkan-driver-probe"),
     // the exec-time launcher every sandboxed process runs under (atl_broker plan_of)
     ("atl-specialize", "atl-sandbox"),
     ("atl-flatpak-spawn", "atl-flatpak-spawn"),

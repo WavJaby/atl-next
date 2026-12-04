@@ -102,7 +102,13 @@ const ALLOWED: &[(&str, &str, Class, &str)] = &[
         "crates/atl-vulkan-driver/src/icd.rs",
         "name",
         Class::Platform,
-        "the Khronos loader's Linux manifest search: HOME, XDG_CONFIG_*, XDG_DATA_*",
+        "the Khronos loader's Linux manifest search: VK_DRIVER_FILES (atld sets it to the run's GPU's ICDs), else HOME, XDG_CONFIG_*, XDG_DATA_*",
+    ),
+    (
+        "crates/atl-vulkan-driver/src/bin/atl-vulkan-driver-probe.rs",
+        "VK_DRIVER_FILES",
+        Class::Platform,
+        "the loader check names the driver list it ran under (the Khronos loader's own variable)",
     ),
     (
         "crates/atl-broker/src/lib.rs",

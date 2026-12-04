@@ -2,23 +2,26 @@
 //! atl-vulkan-driver-probe: loads `vulkan.atl.so` as AOSP's libvulkan does (driver.cpp `LoadDriver` + `Hal::Open`: `dlopen(RTLD_LOCAL | RTLD_NOW)`, `HMI`, id `vulkan`, `open("vk0")`) and drives the device it returns: instance -> every physical device -> a device with one queue.
 //! Judge: libvulkan's own acceptance test of a driver's handles (driver.h `SetDataInternal`): the first pointer of the VkInstance, each VkPhysicalDevice, the VkDevice and its VkQueue holds `HWVULKAN_DISPATCH_MAGIC` before libvulkan writes its table there. Prints `vk-driver: PASS ...` or `vk-driver: FAIL ...`, exit status to match.
 //! `--break magic`: the judge expects another value, so every slot must be reported red (the check discriminates).
+//! `--icds` (atld, after the node choice, every GPU's grant): each manifest of the default discovery loaded in a forked child (an ICD that aborts without its GPU kills only the child: excluded and named), one `vk-icd:` line each, then the run's set (icd::run_set) as atl_gralloc::node::VK_ICDS_LINE.
+//! `--loader-check --expect-devices N` (atld, the apps' grant and environment): the host's Khronos loader (`libvulkan.so.1`, what GTK loads) creates an instance and must enumerate exactly N devices (N = 0: none, or `VK_ERROR_INCOMPATIBLE_DRIVER`); a loader that ignores `VK_DRIVER_FILES` shows here, before any app. Last line node::VK_LOADER_LINE.
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::OnceLock;
 
-use atl_gralloc::node;
+use atl_gralloc::node::{self, VK_DRIVER_FILES, VK_ICDS_LINE, VK_LOADER_LINE, VK_NO_TIER, VkIcds};
 
 use anyhow::{Context, Result, bail, ensure};
 use atl_vulkan_driver::abi::hal::{
     HWVULKAN_DEVICE_0, HWVULKAN_DISPATCH_MAGIC, HWVULKAN_HARDWARE_MODULE_ID, VK_API_VERSION_1_1,
-    VK_INCOMPLETE, VK_STRUCTURE_TYPE_APPLICATION_INFO, VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-    VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, VK_SUCCESS,
-    VkApplicationInfo, VkDeviceCreateInfo, VkDeviceQueueCreateInfo, VkInstance_T,
-    VkInstanceCreateInfo, VkPhysicalDeviceProperties, hw_device_t, hw_module_t, hwvulkan_device_t,
+    VK_ERROR_INCOMPATIBLE_DRIVER, VK_INCOMPLETE, VK_STRUCTURE_TYPE_APPLICATION_INFO,
+    VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+    VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, VK_SUCCESS, VkApplicationInfo, VkDeviceCreateInfo,
+    VkDeviceQueueCreateInfo, VkInstance_T, VkInstanceCreateInfo, VkPhysicalDeviceProperties,
+    hw_device_t, hw_module_t, hwvulkan_device_t,
 };
-use atl_vulkan_driver::icd::{GetInstanceProcAddr, proc};
+use atl_vulkan_driver::icd::{self, GetInstanceProcAddr, Offer, proc};
 use clap::Parser;
 use libloading::os::unix::{Library, RTLD_LOCAL, RTLD_NOW};
 
@@ -35,14 +38,23 @@ type DestroyInstance = unsafe extern "C" fn(H, *const c_void);
 #[derive(Parser)]
 struct Args {
     /// The driver library (vulkan.atl.so).
-    #[arg(long)]
-    driver: PathBuf,
+    #[arg(long, required_unless_present_any = ["icds", "loader_check"])]
+    driver: Option<PathBuf>,
+    /// The run's ICD set for `--node` instead (module doc).
+    #[arg(long, conflicts_with_all = ["driver", "loader_check"])]
+    icds: bool,
+    /// Check the host's Khronos loader under this process's environment instead (module doc).
+    #[arg(long, conflicts_with = "driver", requires = "expect_devices")]
+    loader_check: bool,
+    /// The devices the loader must enumerate (`vk-icds:` `devices=`).
+    #[arg(long, requires = "loader_check")]
+    expect_devices: Option<usize>,
     /// `magic`: the judge expects a wrong value (control).
-    #[arg(long = "break")]
+    #[arg(long = "break", requires = "driver")]
     brk: Option<String>,
     /// gralloc's node, as atld names it in an app process (`ro.atl.gpu.render_node`).
-    #[arg(long)]
-    node: String,
+    #[arg(long, required_unless_present = "loader_check")]
+    node: Option<String>,
     /// How it was chosen (`ro.atl.gpu.node_source`): display or trial.
     #[arg(long, default_value = "trial")]
     node_source: String,
@@ -71,12 +83,140 @@ pub unsafe extern "C" fn __system_property_get(name: *const c_char, value: *mut 
 /// bionic's PROP_VALUE_MAX, NUL included.
 const PROP_VALUE_MAX: usize = 92;
 
+/// The Khronos loader's soname (what GTK and every Linux Vulkan program link).
+const LOADER: &str = "libvulkan.so.1";
+
+/// `--icds`: every manifest's offer, each in its own child, then the set's line.
+#[allow(
+    clippy::print_stdout,
+    reason = "the probe's per-manifest lines are its output"
+)]
+fn icds(args: &Args) -> Result<String> {
+    let path = args.node.as_ref().context("--node")?;
+    let source = node::NodeSource::parse(&args.node_source)
+        .with_context(|| format!("--node-source {}: display or trial", args.node_source))?;
+    let device = node::device_number(std::path::Path::new(path))
+        .with_context(|| format!("gralloc's node {path}"))?;
+    let gralloc = node::ProcessNode {
+        path: path.clone(),
+        source,
+        device,
+    };
+    let offers: Vec<(PathBuf, Offer)> = icd::manifests()
+        .into_iter()
+        .map(|m| {
+            let o = if node::vk_manifest_path_ok(&m.to_string_lossy()) {
+                icd::offer_isolated(&m, &gralloc)
+            } else {
+                Offer::Failed(format!(
+                    "path holds ':' or whitespace ({VK_DRIVER_FILES}'s and the line's separators)"
+                ))
+            };
+            println!("vk-icd: {} {}", m.display(), o.encode());
+            (m, o)
+        })
+        .collect();
+    let (tier, manifests, devices) = icd::run_set(&offers);
+    Ok(node::vk_icds_line(&VkIcds {
+        tier: tier.map_or(VK_NO_TIER, |t| t.name()).to_owned(),
+        devices,
+        manifests: manifests
+            .iter()
+            .map(|m| m.to_string_lossy().into_owned())
+            .collect(),
+    }))
+}
+
+/// `--loader-check`: the loader's instance and device count under this process's environment; Ok(None): no loader on the host.
+fn loader_check(expect: usize) -> Result<Option<String>> {
+    // SAFETY: loading the host's Khronos loader, as any Vulkan program does
+    let lib = match unsafe { Library::open(Some(LOADER), RTLD_NOW | RTLD_LOCAL) } {
+        Ok(lib) => lib,
+        Err(_) => return Ok(None),
+    };
+    // SAFETY: the loader's exported entry, typed per the spec
+    let gipa: GetInstanceProcAddr =
+        *unsafe { lib.get::<GetInstanceProcAddr>(b"vkGetInstanceProcAddr\0") }
+            .context("no vkGetInstanceProcAddr")?;
+    // SAFETY: a global command, typed per the spec
+    let create: unsafe extern "C" fn(*const VkInstanceCreateInfo, *const c_void, *mut H) -> i32 =
+        unsafe { proc(gipa, std::ptr::null_mut(), c"vkCreateInstance") }?;
+    // SAFETY: zeroed create info is valid (Vulkan 1.0, no layers, no extensions)
+    let mut info: VkInstanceCreateInfo = unsafe { std::mem::zeroed() };
+    info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    let mut instance: H = std::ptr::null_mut();
+    // SAFETY: valid create info and out-pointer
+    let r = unsafe { create(&info, std::ptr::null(), &mut instance) };
+    if r == VK_ERROR_INCOMPATIBLE_DRIVER && expect == 0 {
+        return Ok(Some(
+            "0 devices (vkCreateInstance: VK_ERROR_INCOMPATIBLE_DRIVER, no driver)".to_owned(),
+        ));
+    }
+    ensure!(r == VK_SUCCESS, "vkCreateInstance: VkResult {r}");
+    let names = (|| -> Result<Vec<String>> {
+        // SAFETY: the live instance created above
+        let devices = unsafe { icd::physical_devices(gipa, instance) }?;
+        devices
+            .into_iter()
+            .map(|p| {
+                // SAFETY: handles this live instance enumerated
+                let (key, kind, _) = unsafe { icd::properties(gipa, instance, p) }?;
+                Ok(format!("{} ({kind})", key.name))
+            })
+            .collect()
+    })();
+    // SAFETY: the live instance
+    let destroy: DestroyInstance = unsafe { proc(gipa, instance, c"vkDestroyInstance") }?;
+    // SAFETY: no child objects
+    unsafe { destroy(instance, std::ptr::null()) };
+    let names = names?;
+    ensure!(
+        names.len() == expect,
+        "the loader enumerates {} device(s) [{}], the run's set {expect}",
+        names.len(),
+        names.join(", ")
+    );
+    Ok(Some(format!(
+        "{} device(s) [{}]",
+        names.len(),
+        names.join(", ")
+    )))
+}
+
 #[allow(
     clippy::print_stdout,
     reason = "the probe's verdict lines are its output"
 )]
 fn main() -> ExitCode {
     let args = Args::parse();
+    if args.icds {
+        return match icds(&args) {
+            Ok(line) => {
+                println!("{line}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                println!("{VK_ICDS_LINE} FAIL {err:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if let (true, Some(expect)) = (args.loader_check, args.expect_devices) {
+        println!(
+            "{VK_LOADER_LINE} {VK_DRIVER_FILES}={}",
+            std::env::var(VK_DRIVER_FILES).unwrap_or_else(|_| "unset".to_owned())
+        );
+        let (verdict, code) = match loader_check(expect) {
+            Ok(Some(detail)) => (format!("PASS {detail}"), ExitCode::SUCCESS),
+            Ok(None) => (
+                format!("ABSENT no {LOADER}: nothing to check"),
+                ExitCode::SUCCESS,
+            ),
+            Err(err) => (format!("FAIL {err:#}"), ExitCode::FAILURE),
+        };
+        println!("{VK_LOADER_LINE} {verdict}");
+        return code;
+    }
     match run(&args) {
         Ok(line) => {
             println!("vk-driver: PASS {line}");
@@ -99,8 +239,10 @@ fn run(args: &Args) -> Result<String> {
         Some("magic") => !(HWVULKAN_DISPATCH_MAGIC as usize),
         Some(other) => bail!("unknown break {other} (known: magic)"),
     };
+    let driver = args.driver.as_ref().context("--driver")?;
+    let gralloc_node = args.node.as_ref().context("--node")?;
     let props = [
-        (node::RENDER_NODE_PROPERTY, &args.node),
+        (node::RENDER_NODE_PROPERTY, gralloc_node),
         (node::NODE_SOURCE_PROPERTY, &args.node_source),
     ]
     .into_iter()
@@ -113,8 +255,8 @@ fn run(args: &Args) -> Result<String> {
         .set(props)
         .map_err(|_| anyhow::anyhow!("properties set twice"))?;
     // SAFETY: loading the driver under test, as libvulkan does
-    let lib = unsafe { Library::open(Some(&args.driver), RTLD_NOW | RTLD_LOCAL) }
-        .context("dlopen driver")?;
+    let lib =
+        unsafe { Library::open(Some(driver), RTLD_NOW | RTLD_LOCAL) }.context("dlopen driver")?;
     // SAFETY: HMI is a hw_module_t-headed record (hwvulkan_module_t)
     let hmi = *unsafe { lib.get::<*mut hw_module_t>(b"HMI\0") }.context("no HMI")?;
     // SAFETY: the symbol's address is the record

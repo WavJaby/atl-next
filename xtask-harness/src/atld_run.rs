@@ -517,6 +517,8 @@ pub struct Runtime {
     health: (PathBuf, PathBuf),
     /// atl-egl-probe, atld's GPU selector (`--gpu-probe`), with [`Runtime::with_gralloc`].
     gpu_probe: Option<PathBuf>,
+    /// atl-vulkan-driver-probe, atld's Vulkan driver set and loader check (`--vk-probe`), with [`Runtime::with_gralloc`].
+    vk_probe: Option<PathBuf>,
     /// atl-engine-cpuinfo, atld's guest cpuinfo source (`--cpuinfo-probe`), with [`Runtime::with_qemu_engine`].
     cpuinfo_probe: Option<PathBuf>,
     /// The GL driver and the fronts, when [`Runtime::with_gl_driver`] asked for them: files placed by atld `--file`.
@@ -569,6 +571,8 @@ pub struct Runtime {
     app_seccomp: bool,
     /// atld probes each render-path candidate without its nodes (`--break-render-path`): the render-path choice's deliberate break.
     break_render_path: bool,
+    /// atld runs its Vulkan loader check without VK_DRIVER_FILES (`--break-vk-driver-files`): the ICD scoping's deliberate break.
+    break_vk_driver_files: bool,
     /// The build's `[test_only]` artifacts (licenses.toml): never bound into the runtime root.
     test_only: std::collections::BTreeSet<PathBuf>,
     /// Input method clients get a death link unless this is cleared (`--no-ime-death-link`, the ime gate's deliberate break).
@@ -1146,6 +1150,7 @@ impl Runtime {
             keychars,
             gralloc: None,
             gpu_probe: None,
+            vk_probe: None,
             cpuinfo_probe: None,
             gl_driver: Vec::new(),
             fixture_files: Vec::new(),
@@ -1168,6 +1173,7 @@ impl Runtime {
             wayland: None,
             app_seccomp: true,
             break_render_path: false,
+            break_vk_driver_files: false,
             ime_death_link: true,
             new_intent: true,
             empty_process_grace_ms: None,
@@ -1265,6 +1271,7 @@ impl Runtime {
         let lib = crate::gralloc::stage_mapper(root, &self.out)?;
         self.gralloc = Some((allocator, lib));
         self.gpu_probe = Some(cargo_bin(root, &self.out, "atl-egl-probe")?);
+        self.vk_probe = Some(cargo_bin(root, &self.out, "atl-vulkan-driver-probe")?);
         Ok(self)
     }
 
@@ -1543,6 +1550,12 @@ impl Runtime {
     /// atld `--break-render-path`: each render-path candidate is probed without its nodes, so the run must fall back to the baseline.
     pub fn with_broken_render_path(mut self) -> Self {
         self.break_render_path = true;
+        self
+    }
+
+    /// atld `--break-vk-driver-files`: the Vulkan loader check runs without the run's driver list, so a host with an ICD outside the set must fail the run, naming it.
+    pub fn with_broken_vk_driver_files(mut self) -> Self {
+        self.break_vk_driver_files = true;
         self
     }
 
@@ -2120,6 +2133,7 @@ impl Runtime {
                 .extend(k.fragments.iter().map(|(_, f)| f.clone()));
         }
         inputs.files.extend(self.gpu_probe.iter().cloned());
+        inputs.files.extend(self.vk_probe.iter().cloned());
         inputs.files.extend(self.cpuinfo_probe.iter().cloned());
         inputs
             .files
@@ -2349,6 +2363,9 @@ impl Runtime {
         if let Some(probe) = &self.gpu_probe {
             cmd.arg("--gpu-probe").arg(probe);
         }
+        if let Some(probe) = &self.vk_probe {
+            cmd.arg("--vk-probe").arg(probe);
+        }
         if let Some(probe) = &self.cpuinfo_probe {
             cmd.arg("--cpuinfo-probe").arg(probe);
         }
@@ -2471,6 +2488,9 @@ impl Runtime {
         }
         if self.break_render_path {
             cmd.arg("--break-render-path");
+        }
+        if self.break_vk_driver_files {
+            cmd.arg("--break-vk-driver-files");
         }
         if !self.app_seccomp {
             cmd.arg("--no-app-seccomp");

@@ -38,6 +38,14 @@ impl Tier {
             Tier::CpuDevice => "cpu-device",
         }
     }
+
+    /// Whether `d` is a device of this tier for `node` (the source rule, trial only for `cpu-device`, is [`pick`]'s).
+    pub fn accepts(self, node: &ProcessNode, d: &Candidate) -> bool {
+        match self {
+            Tier::Drm => d.render == Some(node.device),
+            Tier::CpuDevice => d.cpu && d.render.is_none(),
+        }
+    }
 }
 
 /// `VK_EXT_physical_device_drm`'s (major, minor) as st_rdev: glibc `gnu_dev_makedev`, restricted to 32 bits as [`DeviceNumber`] is (the inverse of its `major`/`minor`).
@@ -48,11 +56,13 @@ pub fn dev_number(major: i64, minor: i64) -> DeviceNumber {
 
 /// The device to expose and its tier, or the refusal naming both sides.
 pub fn pick(node: &ProcessNode, devices: &[Candidate]) -> Result<(usize, Tier), String> {
-    if let Some(i) = devices.iter().position(|d| d.render == Some(node.device)) {
+    if let Some(i) = devices.iter().position(|d| Tier::Drm.accepts(node, d)) {
         return Ok((i, Tier::Drm));
     }
     if node.source == NodeSource::Trial
-        && let Some(i) = devices.iter().position(|d| d.cpu && d.render.is_none())
+        && let Some(i) = devices
+            .iter()
+            .position(|d| Tier::CpuDevice.accepts(node, d))
     {
         return Ok((i, Tier::CpuDevice));
     }

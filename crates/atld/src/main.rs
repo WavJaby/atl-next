@@ -137,6 +137,13 @@ struct Args {
     /// Needed whenever `--gralloc` is given.
     #[arg(long)]
     gpu_probe: Option<PathBuf>,
+    /// atl-vulkan-driver-probe executable: with `--gralloc`, run after the node choice (`--icds`, every GPU's grant: an ICD must reach its own GPU to decline) to find the run's GPU's Vulkan drivers; every app process gets them as VK_DRIVER_FILES (node::VK_DRIVER_FILES: the desktop's
+    /// Vulkan loader and vulkan.atl.so read the same list), an empty dir for none. Then `--loader-check` in the apps' grant and environment proves the host loader honours it before any app starts. Needed whenever `--gralloc` is given.
+    #[arg(long)]
+    vk_probe: Option<PathBuf>,
+    /// Test only: the loader check runs without VK_DRIVER_FILES, the deliberate break of the ICD scoping: on a host with an ICD outside the run's set the check must fail, naming it.
+    #[arg(long)]
+    break_vk_driver_files: bool,
     /// atl-engine-cpuinfo executable: for each `--abi` ISA whose engine `.so` a `--file` places (atl-android-paths `engine_library`), run once in the sandbox; its stdout, the guest's /proc/cpuinfo as the engine formats it, is cached as `<root>/cpuinfo.<isa>`
     /// and bound read-only over /proc/cpuinfo of every app process of that ISA, so Java and the runtime read what guest code reads (a device binds the bridge's `cpuinfo.<isa>.txt` the same way). Omitted: no bind; host readers see the host's file.
     #[arg(long)]
@@ -3025,6 +3032,43 @@ fn run(a: &Args) -> Result<ExitCode> {
             }
         });
     }
+    // the run's GPU's Vulkan drivers (node::VkIcds): AOSP's device has one Vulkan driver, its GPU's; every manifest is tried in its own child, so an ICD that aborts without its GPU is excluded and named
+    let vk_icds = match (&planned, &a.vk_probe) {
+        (None, _) => None,
+        (Some(_), None) => bail!("--gralloc needs --vk-probe (atl-vulkan-driver-probe)"),
+        (Some((n, source, ..)), Some(probe)) => {
+            let mut spawn = system_spawn(
+                "vk-icds",
+                probe,
+                vec![
+                    "--icds".into(),
+                    "--node".into(),
+                    n.into(),
+                    "--node-source".into(),
+                    source.name().into(),
+                ],
+                false,
+                None,
+            )?;
+            spawn.context = atl_sepolicy::domains::GRAPHICS_ALLOCATOR.to_owned();
+            spawn.devices = gpu::all_device_classes().context("the GPUs' device nodes")?;
+            let mut p = broker
+                .spawn(spawn)
+                .with_context(|| format!("starting {}", probe.display()))?;
+            let status = p.child.wait()?;
+            let text = std::fs::read_to_string(r.log("vk-icds"))?;
+            let icds = node::parse_vk_icds_line(&text)
+                .filter(|_| status.success())
+                .with_context(|| {
+                    format!(
+                        "{} --icds exited {status}:\n{}",
+                        probe.display(),
+                        text.trim()
+                    )
+                })?;
+            Some((probe.clone(), icds))
+        }
+    };
     let (control_ours, control_theirs) = socketpair(
         AddressFamily::UNIX,
         SocketType::SEQPACKET,
@@ -3197,6 +3241,81 @@ fn run(a: &Args) -> Result<ExitCode> {
             None => log(format_args!("gles: unset (no renderer probed)")),
         }
     }
+    // the apps' VK_DRIVER_FILES (after the render path: its env replaces app_env, its nodes join the grant the loader check runs in): the set's manifests, or for none an empty dir every app sees
+    // (the loader spec's folder form: no reliance on an empty value's meaning); the loader check in the apps' grant and environment before any app
+    let mut vk_mounts = Vec::new();
+    if let Some((probe, icds)) = &vk_icds {
+        let text = std::fs::read_to_string(r.log("vk-icds"))?;
+        for line in text.lines().filter(|l| l.starts_with("vk-icd: ")) {
+            log(format_args!("gpu-vulkan: {line}"));
+        }
+        let value: OsString = if icds.manifests.is_empty() {
+            let empty = r.root.join("vk-no-icd");
+            std::fs::create_dir_all(&empty)?;
+            ensure!(
+                std::fs::read_dir(&empty)?.next().is_none(),
+                "{} is not empty",
+                empty.display()
+            );
+            vk_mounts.push(ro_at_own_path(&empty));
+            empty.into()
+        } else {
+            icds.manifests.join(":").into()
+        };
+        let mut spawn = system_spawn(
+            "vk-loader",
+            probe,
+            vec![
+                "--loader-check".into(),
+                "--expect-devices".into(),
+                icds.devices.to_string().into(),
+            ],
+            false,
+            None,
+        )?;
+        spawn.context = atl_sepolicy::domains::GRAPHICS_ALLOCATOR.to_owned();
+        spawn.devices = app_devices.clone();
+        spawn.mounts.extend(vk_mounts.iter().cloned());
+        spawn.env.extend(app_env.iter().cloned());
+        if !a.break_vk_driver_files {
+            spawn
+                .env
+                .push((node::VK_DRIVER_FILES.into(), value.clone()));
+        }
+        let mut p = broker
+            .spawn(spawn)
+            .with_context(|| format!("starting {}", probe.display()))?;
+        let status = p.child.wait()?;
+        let text = std::fs::read_to_string(r.log("vk-loader"))?;
+        let verdict = text
+            .lines()
+            .rev()
+            .find_map(|l| l.strip_prefix(node::VK_LOADER_LINE))
+            .map(str::trim);
+        let names: Vec<String> = icds
+            .manifests
+            .iter()
+            .map(|m| {
+                Path::new(m)
+                    .file_name()
+                    .map_or_else(|| m.clone(), |f| f.to_string_lossy().into_owned())
+            })
+            .collect();
+        match verdict {
+            Some(v) if status.success() => log(format_args!(
+                "gpu-vulkan: icds [{}] tier {}; loader {v}",
+                names.join(", "),
+                icds.tier
+            )),
+            _ => bail!(
+                "gpu-vulkan: icds [{}] tier {}: the Vulkan loader check failed ({status}), apps would load drivers outside the run's set:\n{}",
+                names.join(", "),
+                icds.tier,
+                text.trim()
+            ),
+        }
+        app_env.push((node::VK_DRIVER_FILES.into(), value));
+    }
     // gralloc on the planned node, with its allocator tier: udmabuf only where no GPU of an app process imports its buffer and /dev/udmabuf opens (node::choose_allocator_tier); the device is bound only then
     let mut gralloc = None;
     let mut gpu = None;
@@ -3348,7 +3467,9 @@ fn run(a: &Args) -> Result<ExitCode> {
     };
     let wayland = a.ui.is_some().then(Wayland::probe).transpose()?;
     let pipewire = PipeWire::probe();
-    let view = app_view(&r, &fonts, &shared_ro, &desktop_ro);
+    let mut view = app_view(&r, &fonts, &shared_ro, &desktop_ro);
+    // the empty VK_DRIVER_FILES dir of a run whose GPU has no Vulkan driver
+    view.extend(vk_mounts);
     // the host sources of the per-app binds, at their own paths in the zygote's view: the packages' dirs (writable), /data/system, the guest cpuinfo files, the sockets an app sees at the desktop's socket paths
     let packages_dir = r.data_root.join("apps");
     // read before the services start: their sessions add packages only after the boot scan

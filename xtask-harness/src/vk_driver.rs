@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! `xtask test vk-driver`: the Vulkan HAL module (crate atl-vulkan-driver, `vulkan.atl.so`) loaded as AOSP's libvulkan loads it, driving this host's ICD: instance -> physical devices -> device -> queue, every handle's dispatch slot judged as libvulkan judges it (atl-vulkan-driver-probe's module doc).
 //! Runs on this host's own ICDs: lavapipe on WSL, the GPU's ICD on a desktop. No native build and no slot: the driver and the probe are plain cargo outputs (in --out).
-//! Runs, each judged: plain (PASS with exactly 1 physical device exposed; the driver's `vulkan.atl: icd ...` line names the ICD, device, tier and gralloc node); control `magic` (the probe expects another slot value: every slot red); environment break `node` (gralloc's node is /dev/null, chosen by the display: no device may be exposed, the refusal names both sides); environment break `no-icd` (HOME and the XDG dirs point at an empty dir, so discovery finds no manifest: the named refusal, open -ENODEV). The last is not caught on a host with manifests in /etc/vulkan/icd.d (a fixed search dir): the gate says so and fails.
+//! Runs, each judged: plain (PASS with exactly 1 physical device exposed; the driver's `vulkan.atl: icd ...` line names the ICD, device, tier and gralloc node); control `magic` (the probe expects another slot value: every slot red); environment break `node` (gralloc's node is /dev/null, chosen by the display: no device may be exposed, the refusal names both sides); environment break `no-icd` (VK_DRIVER_FILES names an empty dir, atld's form of the empty set, so discovery finds no manifest: the named refusal, open -ENODEV).
 //! On another host: copy `<out>/vk/vulkan.atl.so` and the probe (`<out>/cargo/release/atl-vulkan-driver-probe`) and run `atl-vulkan-driver-probe --driver vulkan.atl.so --node /dev/dri/renderD<n> --node-source display|trial [--break magic]`.
 
 use std::path::{Path, PathBuf};
@@ -67,15 +67,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             cmd.args(["--break", b]);
         }
         if let Some(d) = env_dir {
-            for name in [
-                "HOME",
-                "XDG_CONFIG_HOME",
-                "XDG_CONFIG_DIRS",
-                "XDG_DATA_HOME",
-                "XDG_DATA_DIRS",
-            ] {
-                cmd.env(name, d);
-            }
+            cmd.env(atl_gralloc::node::VK_DRIVER_FILES, d);
         }
         let o = cmd.output().context("running the probe")?;
         Ok(Run {
@@ -107,7 +99,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let no_gpu = go(None, None, (Path::new(NO_GPU_NODE), "display"))?;
     control("node", &no_gpu, &no_gpu.stderr, REFUSED)?;
 
-    // environment break: no manifest anywhere discovery looks
+    // environment break: the driver list is an empty dir
     let empty = out.join("no-icd");
     std::fs::create_dir_all(&empty)?;
     ensure!(

@@ -184,6 +184,59 @@ pub fn parse_trial_line(text: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The Khronos loader's driver list (`LoaderDriverInterface.md` "Driver Discovery on Linux": only the listed manifests and folders are used): atld sets it in every app process to the run's GPU's Vulkan drivers ([`VkIcds`]), read by the desktop's loader (GTK) and by `vulkan.atl.so` alike.
+pub const VK_DRIVER_FILES: &str = "VK_DRIVER_FILES";
+
+/// What `atl-vulkan-driver-probe --icds` prints and atld reads: `<prefix> tier=<drm|cpu-device|none> devices=<n> [<manifest>...]`.
+pub const VK_ICDS_LINE: &str = "vk-icds:";
+/// The tier of the empty set.
+pub const VK_NO_TIER: &str = "none";
+
+/// The run's Vulkan driver set: the GPU's ICD manifests, the tier that took them, how many devices a loader given exactly them enumerates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VkIcds {
+    pub tier: String,
+    pub devices: usize,
+    /// Paths with no whitespace and no `:` (the line's and [`VK_DRIVER_FILES`]'s separators; the probe excludes others).
+    pub manifests: Vec<String>,
+}
+
+/// A manifest path both separators leave whole.
+pub fn vk_manifest_path_ok(p: &str) -> bool {
+    !p.is_empty() && !p.contains(':') && !p.contains(char::is_whitespace)
+}
+
+pub fn vk_icds_line(s: &VkIcds) -> String {
+    let mut line = format!("{VK_ICDS_LINE} tier={} devices={}", s.tier, s.devices);
+    for m in &s.manifests {
+        line.push(' ');
+        line.push_str(m);
+    }
+    line
+}
+
+/// The last well-formed [`VK_ICDS_LINE`]: the empty set exactly when the tier is [`VK_NO_TIER`] and no device is counted.
+pub fn parse_vk_icds_line(text: &str) -> Option<VkIcds> {
+    text.lines().rev().find_map(|l| {
+        let mut words = l.strip_prefix(VK_ICDS_LINE)?.split_whitespace();
+        let tier = words.next()?.strip_prefix("tier=")?.to_owned();
+        let devices = words.next()?.strip_prefix("devices=")?.parse().ok()?;
+        let manifests: Vec<String> = words.map(str::to_owned).collect();
+        let empty = tier == VK_NO_TIER;
+        (empty == manifests.is_empty()
+            && empty == (devices == 0)
+            && manifests.iter().all(|m| vk_manifest_path_ok(m)))
+        .then_some(VkIcds {
+            tier,
+            devices,
+            manifests,
+        })
+    })
+}
+
+/// What `atl-vulkan-driver-probe --loader-check` prints last: `<prefix> PASS|FAIL|ABSENT <detail>` (ABSENT: no Khronos loader on the host, nothing to check).
+pub const VK_LOADER_LINE: &str = "vk-loader:";
+
 /// The kernel's udmabuf misc device (udmabuf.c `udmabuf_misc`, name "udmabuf"): gralloc's udmabuf tier allocates through it, atld checks it opens and binds it into gralloc's sandbox for that tier only.
 pub const UDMABUF_DEVICE: &str = "/dev/udmabuf";
 
@@ -598,6 +651,54 @@ mod tests {
             parse_tier_line(atld),
             Some((AllocatorTier::Udmabuf, "why".to_owned()))
         );
+    }
+
+    /// The three sets of the design's host table: laptop (drm, one ICD), WSL (cpu-device), sifive GTX (empty); malformed and inconsistent lines are no set.
+    #[test]
+    fn vk_icds_line_round_trips() {
+        let sets = [
+            VkIcds {
+                tier: "drm".into(),
+                devices: 1,
+                manifests: vec!["/usr/share/vulkan/icd.d/intel_icd.x86_64.json".into()],
+            },
+            VkIcds {
+                tier: "cpu-device".into(),
+                devices: 1,
+                manifests: vec!["/usr/share/vulkan/icd.d/lvp_icd.json".into()],
+            },
+            VkIcds {
+                tier: VK_NO_TIER.into(),
+                devices: 0,
+                manifests: vec![],
+            },
+        ];
+        for s in sets {
+            let text = format!("vk-icd: x failed y\n{}\n", vk_icds_line(&s));
+            assert_eq!(parse_vk_icds_line(&text), Some(s));
+        }
+        assert_eq!(
+            vk_icds_line(&VkIcds {
+                tier: "drm".into(),
+                devices: 2,
+                manifests: vec!["/a.json".into(), "/b.json".into()],
+            }),
+            "vk-icds: tier=drm devices=2 /a.json /b.json"
+        );
+        for bad in [
+            "vk-icds: tier=none devices=0 /a.json",
+            "vk-icds: tier=drm devices=1",
+            "vk-icds: tier=drm devices=0 /a.json",
+            "vk-icds: tier=none devices=1",
+            "vk-icds: tier=drm devices=x /a.json",
+            "vk-icds: devices=1 /a.json",
+            "vk-icds: FAIL no node",
+        ] {
+            assert_eq!(parse_vk_icds_line(bad), None, "{bad}");
+        }
+        assert!(!vk_manifest_path_ok("/a b.json"));
+        assert!(!vk_manifest_path_ok("/a:b.json"));
+        assert!(vk_manifest_path_ok("/etc/vulkan/icd.d/icdconf.json"));
     }
 
     #[test]

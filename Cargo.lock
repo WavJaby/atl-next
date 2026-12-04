@@ -845,6 +845,7 @@ dependencies = [
  "atl-bridgegen",
  "atl-gralloc",
  "clap",
+ "libc",
  "libloading",
  "serde",
  "serde_json",

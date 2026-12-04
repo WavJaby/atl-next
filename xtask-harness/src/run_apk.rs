@@ -78,6 +78,9 @@ pub struct Args {
     /// Deliberate-failure check of the render-path choice: atld `--break-render-path` probes each candidate without its nodes, so a host that offers one must fail `render path` (offered, not taken).
     #[arg(long)]
     break_render_path: bool,
+    /// Deliberate-failure check of the Vulkan driver scoping: atld `--break-vk-driver-files` runs its loader check without VK_DRIVER_FILES, so a host with an ICD outside the run's set (another GPU's, lavapipe beside a GPU's) must fail the run at `gpu-vulkan:`, naming the devices the loader then sees or the ICD's fault.
+    #[arg(long)]
+    break_vk_driver_files: bool,
     /// Deliberate-failure check of FEATURE_WEBVIEW: the run's library dir lacks the web engine module (atld_run `without_webview_engine`) = a host without WebKit, so atld declares no
     /// FEATURE_WEBVIEW and the app gets AOSP's no-WebView device.
     #[arg(long)]
@@ -236,6 +239,7 @@ pub const CONTROLS: &[Control] = &[
     ("break-input", |a| a.break_input = true),
     ("break-isa", |a| a.break_isa = true),
     ("break-render-path", |a| a.break_render_path = true),
+    ("break-vk-driver-files", |a| a.break_vk_driver_files = true),
     ("break-webview-engine", |a| a.break_webview_engine = true),
     ("no-app-seccomp", |a| a.no_app_seccomp = true),
 ];
@@ -270,6 +274,7 @@ impl Args {
             no_app_seccomp: false,
             break_isa: false,
             break_render_path: false,
+            break_vk_driver_files: false,
             break_webview_engine: false,
             pointer: None,
             drive: None,
@@ -1165,6 +1170,7 @@ impl RemoteArgs {
             no_app_seccomp: false,
             break_isa: false,
             break_render_path: false,
+            break_vk_driver_files: false,
             break_webview_engine: false,
             pointer: self.pointer.clone(),
             drive: None,
@@ -1742,6 +1748,11 @@ pub(crate) fn configure(
     };
     let rt = if args.break_render_path {
         rt.with_broken_render_path()
+    } else {
+        rt
+    };
+    let rt = if args.break_vk_driver_files {
+        rt.with_broken_vk_driver_files()
     } else {
         rt
     };
