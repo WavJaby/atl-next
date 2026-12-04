@@ -3618,7 +3618,11 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
             timed = c.timed;
             c.subs
         }
-        (Stage::MouseTouch, Some(_)) => widgets::mouse_touch_checks(&app, &liveness),
+        (Stage::MouseTouch, Some(_)) => {
+            let c = widgets::mouse_touch_checks(&app, &liveness);
+            timed = c.timed;
+            c.subs
+        }
         (Stage::Dialog, Some(_)) => {
             let c = dialog::checks(&app, &services, &liveness, &captured, ended.is_some());
             timed = c.timed;
@@ -3644,16 +3648,20 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
             sub.push(("run", run_check));
             sub
         }
-        (Stage::Widgets, Some(_)) => widgets::checks(
-            &app,
-            &services,
-            &after_marker(&app, marker),
-            &liveness,
-            display,
-            rate,
-            &captured,
-            args.esc_back,
-        ),
+        (Stage::Widgets, Some(_)) => {
+            let c = widgets::checks(
+                &app,
+                &services,
+                &after_marker(&app, marker),
+                &liveness,
+                display,
+                rate,
+                &captured,
+                args.esc_back,
+            );
+            timed = c.timed;
+            c.subs
+        }
         (Stage::Move, Some(_)) => match moved {
             Some(moved) => move_output::checks(
                 &app,

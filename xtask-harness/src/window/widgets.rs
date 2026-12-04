@@ -18,12 +18,12 @@ use atl_services_types::input_devices;
 
 use super::capture;
 use super::{
-    ACK_WAIT, BTN_LEFT, Liveness, Rate, Sub, await_presented, cadence_check, content_origin,
-    content_to_surface, seen_at,
+    ACK_WAIT, BTN_LEFT, Checks, Liveness, Rate, await_presented, cadence_check, content_origin,
+    content_to_surface, line_timed, seen_at,
 };
 use crate::composer::word;
 use crate::nested_wayland::{GATE_OUTPUT, Output};
-use crate::starvation::Budget;
+use crate::starvation::{Budget, Timed};
 use crate::wait::{Miss, Wait, until, within};
 use crate::wayland_proxy::{Event as ProxyEvent, PointerAction, Proxy, TouchAction};
 
@@ -194,6 +194,14 @@ fn generic(line: &str) -> Option<u32> {
     word(rest, "action")?.parse().ok()
 }
 
+/// [`cursor_check`]'s lines: the composer's text and arrow cursors, then the platform layer setting each.
+const CURSOR_LINES: [&str; 4] = [
+    "atl-composer: ui: cursor type=1008 shape=Text",
+    "atl-composer: ui: cursor type=1 shape=Default",
+    "atl-platform-ui: cursor text",
+    "atl-platform-ui: cursor default",
+];
+
 /// The hover Button -> EditText -> Button: the views' resolved pointer icons reached the window as cursors (composer line) and the platform layer set them (CSS names). EditText (editable TextView): TEXT 1008; Button: none resolved -> NOT_SPECIFIED 1 (ViewRootImpl.updatePointerIcon), the arrow
 /// (Button.onResolvePointerIcon gives HAND only without flag enableArrowIconOnHoverWhenClickable, on in this build). Last lines count: the earlier mouse taps resolve icons too.
 fn cursor_check(app: &str) -> Result<String, String> {
@@ -201,12 +209,9 @@ fn cursor_check(app: &str) -> Result<String, String> {
         app.rfind(needle)
             .ok_or_else(|| format!("no `{needle}` line"))
     };
-    let text = at("atl-composer: ui: cursor type=1008 shape=Text")?;
-    let arrow = at("atl-composer: ui: cursor type=1 shape=Default")?;
-    let (set_text, set_arrow) = (
-        at("atl-platform-ui: cursor text")?,
-        at("atl-platform-ui: cursor default")?,
-    );
+    let [text, arrow, set_text, set_arrow] = CURSOR_LINES;
+    let (text, arrow) = (at(text)?, at(arrow)?);
+    let (set_text, set_arrow) = (at(set_text)?, at(set_arrow)?);
     if !(text < arrow && text < set_text && arrow < set_arrow) {
         return Err("cursor lines out of order: want text then arrow, each then set".to_owned());
     }
@@ -884,9 +889,9 @@ pub fn checks(
     rate: Rate,
     pictures: &Mutex<capture::Seen>,
     esc_back: bool,
-) -> Vec<Sub> {
+) -> Checks {
     let idle = probe.as_ref().ok().and_then(|l| l.idle);
-    vec![
+    let subs = vec![
         (
             "probe",
             probe
@@ -902,22 +907,123 @@ pub fn checks(
         ("focus", focus_check(app)),
         ("window", window_check(app)),
         ("window-focus", window_focus_check(app)),
-        ("cursor", cursor_check(app)),
-        ("keys", keys_check(app)),
         ("esc-fallback", esc_fallback_check(app, esc_back)),
-        ("mouse-buttons", buttons_check(app)),
-        ("esc-back", esc_back_check(app, esc_back)),
-        ("hover", hover_check(app)),
-        ("wheel", wheel_check(app)),
+        // swipe: its only wait (swipe-idle) is the fling's settle, so no absence of its own
         ("swipe", swipe_check(app)),
         ("list", list_check(app)),
-        ("touch", touch_check(app)),
         ("readback", readback_check(pictures, app)),
         ("presents", presents_check(app)),
         ("cadence", cadence_check(after, display.refresh_hz, rate)),
         ("idle", idle_check(idle, app, display.refresh_hz)),
-        ("resume", resume_check(idle, app)),
+    ];
+    Checks {
+        subs,
+        timed: probe_timed(app, probe, esc_back),
+    }
+}
+
+/// The probe's waited checks, for the starvation rule. Each wait's predicate is its whole check, so "missing" is narrower: no line of the check's kind at all (its parser's first requirement).
+/// A present but wrong or partial answer is judged; the settle waits (`swipe-idle`, `touch-idle`) excuse nothing.
+fn probe_timed(app: &str, probe: &Result<Liveness, String>, esc_back: bool) -> Vec<Timed> {
+    let idle = probe.as_ref().ok().and_then(|l| l.idle);
+    vec![
+        line_timed(
+            ("cursor", cursor_check(app)),
+            probe,
+            &[("cursor", lacks_cursor(app))],
+        ),
+        line_timed(
+            ("keys", keys_check(app)),
+            probe,
+            &[("keys", lacks_typed_keys(app))],
+        ),
+        line_timed(
+            ("mouse-buttons", buttons_check(app)),
+            probe,
+            &[("buttons", lacks_mouse_keys(app))],
+        ),
+        line_timed(
+            ("esc-back", esc_back_check(app, esc_back)),
+            probe,
+            &[("esc-back", lacks_esc_answer(app, esc_back))],
+        ),
+        line_timed(
+            ("hover", hover_check(app)),
+            probe,
+            &[("hover", lacks_generic(app, ACTION_HOVER_ENTER))],
+        ),
+        line_timed(
+            ("wheel", wheel_check(app)),
+            probe,
+            &[("wheel", lacks_generic(app, ACTION_SCROLL))],
+        ),
+        line_timed(
+            ("touch", touch_check(app)),
+            probe,
+            &[("touch", lacks_touchscreen(app))],
+        ),
+        line_timed(
+            ("resume", resume_check(idle, app)),
+            probe,
+            &[("resume", lacks_resume_frame(idle, app))],
+        ),
     ]
+}
+
+/// No [`CURSOR_LINES`] line missing -> present; any missing is [`cursor_check`]'s "no `..` line" (order is judged).
+fn lacks_cursor(app: &str) -> bool {
+    CURSOR_LINES.iter().any(|l| !app.contains(l))
+}
+
+/// No typed Shift or A key line ([`keys_check`]'s keys: not the mouse's, codes 59 / 29). The device lines are logged at start, not by this wait: their absence is judged.
+fn lacks_typed_keys(app: &str) -> bool {
+    !app.lines()
+        .filter_map(key_line)
+        .any(|k| k[7] != SOURCE_MOUSE && (k[1] == 59 || k[1] == 29))
+}
+
+/// No key line from the mouse ([`buttons_check`]'s keys).
+fn lacks_mouse_keys(app: &str) -> bool {
+    !app.lines()
+        .filter_map(key_line)
+        .any(|k| k[7] == SOURCE_MOUSE)
+}
+
+/// [`esc_back_check`]'s waited lines: no keyboard Esc key line at all, or esc-back on and no keyboard BACK after it.
+/// Off, a BACK that came is the failure and the settle's absence is the pass: never missing then (as webview's back-settle).
+fn lacks_esc_answer(app: &str, esc_back: bool) -> bool {
+    let (_, from_esc) = split_at_esc(app);
+    let keyboard = i64::from(input_devices::KEYBOARD);
+    let back = from_esc
+        .lines()
+        .filter_map(key_line)
+        .any(|k| k[1] == KEYCODE_BACK && k[7] == SOURCE_KEYBOARD && k[6] == keyboard);
+    from_esc.is_empty() || (esc_back && !back)
+}
+
+/// No fixture `generic` line of `action` ([`hover_check`] starts at HOVER_ENTER, [`wheel_check`] at ACTION_SCROLL).
+fn lacks_generic(app: &str, action: u32) -> bool {
+    !app.lines().any(|l| generic(l) == Some(action))
+}
+
+/// No touch line from the touchscreen ([`touch_check`]'s and [`mouse_touch_check`]'s first requirement).
+fn lacks_touchscreen(app: &str) -> bool {
+    !app.lines()
+        .any(|l| touch_field(l, "source") == Some(SOURCE_TOUCHSCREEN))
+}
+
+/// No RESUME_LINE after the idle window; an unreadable window is judged (not missing).
+fn lacks_resume_frame(idle: Option<Idle>, app: &str) -> bool {
+    idle_span(app, idle).is_ok_and(|(_, resumed)| !resumed.contains(RESUME_LINE))
+}
+
+/// No list position after the first touchscreen line (the drag's scroll). Without a touchscreen line the failure is the `mouse-touch` wait's absence, not this one.
+fn lacks_scroll_after_touch(app: &str) -> bool {
+    let lines: Vec<&str> = app.lines().collect();
+    lines
+        .iter()
+        .position(|l| touch_field(l, "source") == Some(SOURCE_TOUCHSCREEN))
+        .is_some_and(|first| !lines[first..].iter().any(|l| list_position(l).is_some()))
 }
 
 /// The app log text the idle window covers, and the text from the resume tap on.
@@ -1423,17 +1529,24 @@ fn mouse_touch_check(app: &str) -> Result<String, String> {
 }
 
 /// The mouse-touch stage's sub-gates: the probe's drive (every injection got its answer) and the drag's touches.
-pub fn mouse_touch_checks(app: &str, probe: &Result<Liveness, String>) -> Vec<Sub> {
-    vec![
-        (
+pub fn mouse_touch_checks(app: &str, probe: &Result<Liveness, String>) -> Checks {
+    Checks {
+        subs: vec![(
             "probe",
             probe
                 .as_ref()
                 .map(|_| "every injection got its answer".to_owned())
                 .map_err(Clone::clone),
-        ),
-        ("mouse-touch", mouse_touch_check(app)),
-    ]
+        )],
+        timed: vec![line_timed(
+            ("mouse-touch", mouse_touch_check(app)),
+            probe,
+            &[
+                ("mouse-touch", lacks_touchscreen(app)),
+                ("mouse-list-scroll", lacks_scroll_after_touch(app)),
+            ],
+        )],
+    }
 }
 
 #[cfg(test)]
@@ -1460,6 +1573,170 @@ mod tests {
         assert_eq!(absent.len(), 1, "{absent:?}");
         assert_eq!(absent[0].wait, "never");
         assert_eq!(absent[0].span.to_ns - absent[0].span.from_ns, 50_000_000);
+    }
+
+    /// `timed`'s sub `name` ruled with the wait `wait` absent (need 100 ms) on a starved (490 of 500 ms stalled) or quiet host: (undecided?, judged red?).
+    fn timed_ruled(
+        timed: impl Fn(&Result<Liveness, String>) -> Vec<Timed>,
+        name: &str,
+        wait: &str,
+        idle: Option<Idle>,
+        starved: bool,
+    ) -> (bool, bool) {
+        use crate::starvation::samples::load;
+        use crate::window::tests::{absent, ruled};
+        let missed = Ok(Liveness {
+            absent: vec![absent(wait, Some(100))],
+            idle,
+            ..Liveness::default()
+        });
+        let t = timed(&missed)
+            .into_iter()
+            .find(|t| t.sub.0 == name)
+            .expect("a timed sub");
+        let samples = if starved {
+            load(490, 5, 500)
+        } else {
+            load(10, 5, 10)
+        };
+        ruled(t, Some(&samples))
+    }
+
+    fn widgets_ruled(
+        app: &str,
+        esc_back: bool,
+        name: &str,
+        wait: &str,
+        starved: bool,
+    ) -> (bool, bool) {
+        timed_ruled(|l| probe_timed(app, l, esc_back), name, wait, None, starved)
+    }
+
+    /// No ACTION_SCROLL line at all: the wheel wait's absence, undecided when starved, judged on a quiet host. A scroll that came with the wrong sign is an answer: judged.
+    #[test]
+    fn a_missing_wheel_on_a_starved_host_is_undecided() {
+        assert_eq!(
+            widgets_ruled("", false, "wheel", "wheel", true),
+            (true, false)
+        );
+        assert_eq!(
+            widgets_ruled("", false, "wheel", "wheel", false),
+            (false, true)
+        );
+        let up = "AtlWindow: generic action=8 vscroll=1.0 x=1.0 y=2.0\n";
+        assert_eq!(
+            widgets_ruled(up, false, "wheel", "wheel", true),
+            (false, true)
+        );
+    }
+
+    /// Typed keys came, but one A down short: a wrong count, judged even when starved. No typed key at all (only the mouse's): the keys wait's absence, undecided.
+    #[test]
+    fn a_wrong_key_count_is_judged() {
+        let keyboard = i64::from(input_devices::KEYBOARD);
+        let typed = |code: i64, scan: i64, meta: i64, ch: i64| {
+            format!(
+                "AtlWindow: key action=0 code={code} scan={scan} meta={meta} repeat=0 flags=0 device={keyboard} source=257 char={ch} kbtype=4\n"
+            )
+        };
+        let short = [
+            typed(59, 42, 0x41, 0),
+            typed(29, 30, 0x41, 65),
+            typed(29, 30, 0, 97),
+        ]
+        .concat();
+        assert!(keys_check(&short).is_err());
+        assert_eq!(
+            widgets_ruled(&short, false, "keys", "keys", true),
+            (false, true)
+        );
+        let mouse_only = mouse_key(0, KEYCODE_BACK, i64::from(input_devices::POINTER), 0);
+        assert_eq!(
+            widgets_ruled(&mouse_only, false, "keys", "keys", true),
+            (true, false)
+        );
+    }
+
+    /// esc-back off: Esc came with wrong flags and no BACK -> a wrong answer, never excused (no BACK is the off pass). On, Esc right and no BACK -> the wait's absence, undecided.
+    #[test]
+    fn an_esc_back_off_failure_is_never_excused() {
+        let esc_twice = |flags: i64| {
+            [0, 1, 0, 1]
+                .map(|a| keyboard_key(a, KEYCODE_ESCAPE, flags))
+                .concat()
+        };
+        let wrong = esc_twice(0);
+        assert!(esc_back_check(&wrong, false).is_err());
+        assert_eq!(
+            widgets_ruled(&wrong, false, "esc-back", "esc-back", true),
+            (false, true)
+        );
+        let right = esc_twice(FLAG_FROM_SYSTEM);
+        assert_eq!(
+            widgets_ruled(&right, true, "esc-back", "esc-back", true),
+            (true, false)
+        );
+    }
+
+    /// One cursor line missing: the wait's absence, undecided. All four present but out of order: an answer, judged.
+    #[test]
+    fn a_missing_cursor_line_on_a_starved_host_is_undecided() {
+        let [text, arrow, set_text, set_arrow] = CURSOR_LINES;
+        let partial = format!("{text}\n{arrow}\n{set_text}\n");
+        assert_eq!(
+            widgets_ruled(&partial, false, "cursor", "cursor", true),
+            (true, false)
+        );
+        let reversed = format!("{arrow}\n{set_arrow}\n{text}\n{set_text}\n");
+        assert!(cursor_check(&reversed).is_err());
+        assert_eq!(
+            widgets_ruled(&reversed, false, "cursor", "cursor", true),
+            (false, true)
+        );
+    }
+
+    /// A resume frame only inside the idle window (none after it): the resume wait's absence, undecided; the window's own frame is idle's to judge.
+    #[test]
+    fn a_resume_frame_before_the_tap_is_missing() {
+        let window = format!("{RESUME_LINE}\n");
+        let app = format!("{window}{RESUME_CLICK_LINE}\n");
+        let idle = Some(Idle {
+            from: 0,
+            to: window.len(),
+        });
+        let ruled = |starved| {
+            timed_ruled(
+                |l| probe_timed(&app, l, false),
+                "resume",
+                "resume",
+                idle,
+                starved,
+            )
+        };
+        assert_eq!(ruled(true), (true, false));
+        assert_eq!(ruled(false), (false, true));
+    }
+
+    /// mouse-touch: the drag reached the app as a mouse press, no touchscreen line -> the mouse-touch wait's absence, undecided. A touchscreen line plus a mouse press: an answer, judged.
+    #[test]
+    fn a_mouse_press_next_to_the_finger_is_judged() {
+        let mouse =
+            format!("AtlWindow: touch action=0 x=1.0 y=2.0 class=0 source={SOURCE_MOUSE}\n");
+        let finger = format!(
+            "AtlWindow: touch action=0 x=1.0 y=2.0 class=0 source={SOURCE_TOUCHSCREEN} pointers=1 device={TOUCHSCREEN_DEVICE}\n"
+        );
+        let ruled = |app: &str| {
+            let app = app.to_owned();
+            timed_ruled(
+                move |l| mouse_touch_checks(&app, l).timed,
+                "mouse-touch",
+                "mouse-touch",
+                None,
+                true,
+            )
+        };
+        assert_eq!(ruled(&mouse), (true, false));
+        assert_eq!(ruled(&format!("{finger}{mouse}")), (false, true));
     }
 
     /// The laptop run's services lines (2880x1800 at scale 1.6, 120 Hz; the run started at the gates' fixed 1280x800 at 160 dpi): the window's report changed the display, so `display` fails; the same
