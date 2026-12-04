@@ -53,8 +53,8 @@ public class Client {
         return fds == null ? -1 : fds.length;
     }
 
-    /** Draws frame {@code n}'s four quadrants and posts the buffer; the milliseconds lockCanvas took. */
-    static long post(Surface surface, int n) {
+    /** Draws frame {@code n}'s four quadrants and posts the buffer; {lockCanvas's start (System.nanoTime, ns), the milliseconds it took}. */
+    static long[] post(Surface surface, int n) {
         long start = System.nanoTime();
         Canvas canvas = surface.lockCanvas(null);
         long lockMs = (System.nanoTime() - start) / 1_000_000;
@@ -73,7 +73,7 @@ public class Client {
             canvas.drawRect(left, top, left + half, top + half, paint);
         }
         surface.unlockCanvasAndPost(canvas);
-        return lockMs;
+        return new long[] {start, lockMs};
     }
 
     /** A BLASTBufferQueue (hidden API, by reflection: the class is the platform's and this process runs in the boot class path) on {@code layer}. */
@@ -148,6 +148,8 @@ public class Client {
         final List<Long> frameTimes = new ArrayList<>();
         final List<Long> wallTimes = new ArrayList<>();
         final long[] maxLockMs = new long[1];
+        // the start (System.nanoTime) of the lock that took maxLockMs: the span the composer gate judges a starved stall over
+        final long[] maxLockAtNs = new long[1];
         final CountDownLatch committed = new CountDownLatch(1);
         // no lambdas or method references: the SDK's android.jar lacks LambdaMetafactory.metafactory for javac
         handler.post(new Runnable() {
@@ -161,7 +163,11 @@ public class Client {
                         wallTimes.add(System.nanoTime());
                         int n = frameTimes.size();
                         if (frameSurface != null) {
-                            maxLockMs[0] = Math.max(maxLockMs[0], post(frameSurface, n));
+                            long[] lock = post(frameSurface, n);
+                            if (lock[1] > maxLockMs[0]) {
+                                maxLockMs[0] = lock[1];
+                                maxLockAtNs[0] = lock[0];
+                            }
                         }
                         SurfaceControl.Transaction t = new SurfaceControl.Transaction();
                         t.setLayer(child, n).setPosition(child, n, 2 * n).setAlpha(child, 1f).setVisibility(child, true);
@@ -190,7 +196,8 @@ public class Client {
         });
         boolean gotFrames = frames.await(FRAMES_TIMEOUT_MS, TimeUnit.MILLISECONDS);
         log("vsync frames=" + frameTimes.size() + " complete=" + gotFrames);
-        log("frames posted=" + (frameSurface != null ? frameTimes.size() : 0) + " max_lock_ms=" + maxLockMs[0]);
+        log("frames posted=" + (frameSurface != null ? frameTimes.size() : 0) + " max_lock_ms=" + maxLockMs[0]
+                + " max_lock_at_ns=" + maxLockAtNs[0]);
         if (frameTimes.size() > 1) {
             int last = frameTimes.size() - 1;
             long frameSpan = frameTimes.get(last) - frameTimes.get(0);

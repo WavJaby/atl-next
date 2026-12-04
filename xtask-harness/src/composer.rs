@@ -79,6 +79,8 @@ const FRAME_INTERVAL_TOLERANCE: f64 = 0.01;
 const WALL_INTERVAL_TOLERANCE: f64 = 0.25;
 /// The frame loop's record name (need ledger key): one declared wait per loop, judged by both cadence checks ([`FrameLoop`]).
 const LOOP_WAIT: &str = "composer-frame-loop";
+/// The longest lockCanvas's record name (need ledger key), judged over its span against [`MAX_LOCK_MS`] ([`Lock`]).
+const LOCK_WAIT: &str = "composer-lock-canvas";
 
 /// One checked fact.
 struct Check {
@@ -87,6 +89,8 @@ struct Check {
     detail: String,
     /// A cadence check's frame loop (None elsewhere): what the starvation rule reads ([`judge`]).
     frames: Option<FrameLoop>,
+    /// The "no stall" check's longest lockCanvas (None elsewhere, or the client printed no value): recorded on every run, judged when it fails.
+    lock: Option<Lock>,
     /// The check fails on a product timer's fire line in the client log (starvation.rs TIMERS, `Log::App`: libbinder's 1 s wait): the rule judges that timer ([`judge`]).
     timer: bool,
 }
@@ -97,6 +101,7 @@ fn check(name: &'static str, ok: bool, detail: impl Into<String>) -> Check {
         ok,
         detail: detail.into(),
         frames: None,
+        lock: None,
         timer: false,
     }
 }
@@ -107,6 +112,13 @@ struct FrameLoop {
     bound: Duration,
     span: Span,
     slow: bool,
+}
+
+/// The longest lockCanvas as a declared wait ([`LOCK_WAIT`]): `took` = its milliseconds, `span` = [start, start + took] on the client's clock (System.nanoTime: CLOCK_MONOTONIC).
+/// No span (the client printed no start): recorded, judged. A stall is the host's: a healthy lock takes about 1 ms, the 3 s dequeue timeout is the defect.
+struct Lock {
+    took: Duration,
+    span: Option<Span>,
 }
 
 /// The checks under the starvation rule: the frame loop is recorded once (need ledger input), however many cadence checks carry it; a slow cadence miss is judged over the loop's wall span with the ledger's `need` (Fakes::Fail).
@@ -120,9 +132,21 @@ fn judge(
     need: impl Fn(&str) -> Option<Duration>,
     samples: Option<&Samples>,
 ) -> (Vec<Check>, Option<(&'static str, Ruling)>) {
-    let need = need(LOOP_WAIT);
     if let Some(f) = checks.iter().find_map(|c| c.frames.as_ref()) {
-        crate::wait::record(LOOP_WAIT, starvation::elapsed(f.span), f.bound, need);
+        crate::wait::record(
+            LOOP_WAIT,
+            starvation::elapsed(f.span),
+            f.bound,
+            need(LOOP_WAIT),
+        );
+    }
+    if let Some(l) = checks.iter().find_map(|c| c.lock.as_ref()) {
+        crate::wait::record(
+            LOCK_WAIT,
+            l.took,
+            Duration::from_millis(MAX_LOCK_MS),
+            need(LOCK_WAIT),
+        );
     }
     let mut starved = None;
     let mut kept = Vec::new();
@@ -138,33 +162,58 @@ fn judge(
             }
             continue;
         }
-        let Some(f) = &c.frames else {
-            kept.push(c);
-            continue;
-        };
-        if c.ok || !f.slow {
+        if c.ok {
             kept.push(c);
             continue;
         }
-        let timed = Timed {
-            sub: (c.name, Err(c.detail.clone())),
-            gpu: None,
-            cpu: Some(Budget {
+        // the wait a failing check is a consequence of: a slow frame loop, or the longest lockCanvas over its span
+        let budget = match (&c.frames, &c.lock) {
+            (Some(f), _) if f.slow => Some(Budget {
                 wait: LOOP_WAIT.to_owned(),
                 bound: f.bound,
-                need,
+                need: need(LOOP_WAIT),
                 span: f.span,
             }),
-            fakes: Fakes::Fail,
+            (
+                _,
+                Some(Lock {
+                    span: Some(span), ..
+                }),
+            ) => Some(Budget {
+                wait: LOCK_WAIT.to_owned(),
+                bound: Duration::from_millis(MAX_LOCK_MS),
+                need: need(LOCK_WAIT),
+                span: *span,
+            }),
+            _ => None,
         };
-        let (_, undecided) =
-            starvation::apply(&starvation::Run::cpu("composer", samples), vec![timed]);
-        match undecided.into_iter().next() {
-            Some((name, ruling, _)) => starved = Some((name, ruling)),
+        let Some(budget) = budget else {
+            kept.push(c);
+            continue;
+        };
+        match ruled(c.name, &c.detail, budget, samples) {
+            Some(ruling) => starved = Some((c.name, ruling)),
             None => kept.push(c),
         }
     }
     (kept, starved)
+}
+
+/// The starved ruling of a failing check whose wait is `budget` (the CPU rule over the gate's samples); None: judged.
+fn ruled(
+    name: &'static str,
+    detail: &str,
+    budget: Budget,
+    samples: Option<&Samples>,
+) -> Option<Ruling> {
+    let timed = Timed {
+        sub: (name, Err(detail.to_owned())),
+        gpu: None,
+        cpu: Some(budget),
+        fakes: Fakes::Fail,
+    };
+    let (_, undecided) = starvation::apply(&starvation::Run::cpu("composer", samples), vec![timed]);
+    undecided.into_iter().next().map(|(_, ruling, _)| ruling)
 }
 
 /// `key=value` of a `composer: counters` line.
@@ -375,13 +424,31 @@ fn evaluate(app: &str, services: &str, display: &DisplayModel, app_uid: u32) -> 
             && on_channel.zip(peer_gone).map(|(c, p)| c + p) == released,
         format!("on the channel={on_channel:?} to a queue already gone={peer_gone:?}, together all {released:?} releases"),
     ));
-    let lock = client_value(app, "max_lock_ms");
     out.push(check(
-        "no stall",
-        client_says(app, &format!("frames posted={FRAMES} "))
-            && lock.is_some_and(|ms| ms < MAX_LOCK_MS),
-        format!("{FRAMES} frames posted, max lockCanvas {lock:?} ms (limit {MAX_LOCK_MS})"),
+        "frames posted",
+        client_says(app, &format!("frames posted={FRAMES} ")),
+        format!("{FRAMES} frames posted"),
     ));
+    // the longest lockCanvas: a stall is the defect (a BLASTBufferQueue never released blocks dequeue for 3 s), judged over its span when the host starved it
+    let (lock_ms, lock_at) = (
+        client_value(app, "max_lock_ms"),
+        client_value(app, "max_lock_at_ns"),
+    );
+    let mut stall = check(
+        "no stall",
+        lock_ms.is_some_and(|ms| ms < MAX_LOCK_MS),
+        format!("max lockCanvas {lock_ms:?} ms (limit {MAX_LOCK_MS}), started at {lock_at:?} ns"),
+    );
+    stall.lock = lock_ms.map(|ms| Lock {
+        took: Duration::from_millis(ms),
+        span: lock_at
+            .and_then(|at| i64::try_from(at).ok())
+            .map(|from| Span {
+                from_ns: from,
+                to_ns: from.saturating_add((ms * 1_000_000) as i64),
+            }),
+    });
+    out.push(stall);
     let (baseline, after) = (client_value(app, "baseline"), client_value(app, "after"));
     out.push(check(
         "fds",
@@ -493,7 +560,7 @@ fn log_showing(frames: &[u32]) -> String {
          2 1 1 I liblog/AtlComposer: layers created valid=true\n\
          2 1 1 I liblog/AtlComposer: bbq created surface valid=true\n\
          3 1 1 I liblog/AtlComposer: vsync frames=30 complete=true\n\
-         3 1 1 I liblog/AtlComposer: frames posted=30 max_lock_ms=3\n\
+         3 1 1 I liblog/AtlComposer: frames posted=30 max_lock_ms=3 max_lock_at_ns=500000000\n\
          4 1 1 I liblog/AtlComposer: vsync mean_frame_interval_us=16666 mean_wall_interval_us=16700 intervals=29 wall_from_ns=1000000000 wall_to_ns=1484300000\n\
          5 1 1 I liblog/AtlComposer: committed callback fired=true\n\
          {quads}\
@@ -700,7 +767,7 @@ fn self_cases() -> Vec<SelfCase> {
             "no frame posted",
             good_log().replace("frames posted=30", "frames posted=0"),
             good_services(),
-            &["no stall"],
+            &["frames posted"],
         ),
     ]
 }
@@ -943,8 +1010,13 @@ mod tests {
 
     /// Samples every 0.5 s over 0..2 s: the gate stalled `stall_ms`, ran `own_ms`, the host busy `busy_ms` per half second.
     fn load(stall_ms: u64, own_ms: u64, busy_ms: u64) -> Samples {
+        load_for(stall_ms, own_ms, busy_ms, 2)
+    }
+
+    /// [`load`] over 0..`seconds` s.
+    fn load_for(stall_ms: u64, own_ms: u64, busy_ms: u64, seconds: u64) -> Samples {
         Samples(
-            (0..=4_u64)
+            (0..=2 * seconds)
                 .map(|i| atl_host_load::Sample {
                     at_ns: i as i64 * S / 2,
                     wall_ns: 1000 * S + i as i64 * S / 2,
@@ -1068,6 +1140,59 @@ mod tests {
         assert_eq!(judged(18390, Some(100), Some(&load(10, 5, 10))), red);
         assert_eq!(judged(18390, None, Some(&starved)), red);
         assert_eq!(judged(18390, Some(100), None), red);
+    }
+
+    /// The good log with its lock line replaced by `max_lock_ms=<ms>` and, when given, `max_lock_at_ns=<at>`.
+    fn lock_log(ms: u64, at: Option<u64>) -> String {
+        let at = at.map_or_else(String::new, |at| format!(" max_lock_at_ns={at}"));
+        good_log().replace(
+            "max_lock_ms=3 max_lock_at_ns=500000000",
+            &format!("max_lock_ms={ms}{at}"),
+        )
+    }
+
+    /// The red checks and the undecided check's name for `app`, the lock's need 100 ms (a test's, not a product's) and the other waits' unset.
+    fn lock_judged(app: &str, samples: &Samples) -> (Vec<&'static str>, Option<&'static str>) {
+        let checks = evaluate(
+            app,
+            &good_services(),
+            &DisplayModel::default(),
+            SELF_TEST_UID,
+        );
+        let need = |name: &str| (name == LOCK_WAIT).then(|| Duration::from_millis(100));
+        let (kept, starved) = judge(checks, app, starvation::TIMERS, need, Some(samples));
+        let red = kept.iter().filter(|c| !c.ok).map(|c| c.name).collect();
+        (red, starved.map(|(name, _)| name))
+    }
+
+    /// A 3 s lockCanvas from 0.5 s on a host that stalled the gate 490 of every 500 ms (~2940 ms of 0.5..3.5 s): 60 ms of its 3000 is the host's own, below need 100 ms -> undecided.
+    #[test]
+    fn a_long_lock_on_a_starved_host_is_undecided() {
+        let starved = load_for(490, 5, 500, 4);
+        assert_eq!(
+            lock_judged(&lock_log(3000, Some(500_000_000)), &starved),
+            (vec![], Some("no stall"))
+        );
+    }
+
+    /// The same 3 s lock with no stall on the host (the BLASTBufferQueue's dequeue timeout): judged red.
+    #[test]
+    fn a_blocked_lock_without_stall_is_judged() {
+        let quiet = load_for(0, 5, 500, 4);
+        assert_eq!(
+            lock_judged(&lock_log(3000, Some(500_000_000)), &quiet),
+            (vec!["no stall"], None)
+        );
+    }
+
+    /// A long lock whose start the client did not print has no span to rule over: judged red, whatever the host did.
+    #[test]
+    fn a_lock_without_its_start_is_judged() {
+        let starved = load_for(490, 5, 500, 4);
+        assert_eq!(
+            lock_judged(&lock_log(3000, None), &starved),
+            (vec!["no stall"], None)
+        );
     }
 
     /// The counters line's fields are read by exact key: `transactions` is not `transactions_applied`.
