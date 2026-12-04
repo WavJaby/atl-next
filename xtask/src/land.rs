@@ -334,6 +334,7 @@ impl Plan {
             wt.display(),
             first(&dirty)
         );
+        check_signoffs(repo, &origin, &head)?;
         // behind origin/main: `update` rebases here, before the facts (they read the rebased tree); a dry run only says so
         let mut behind = !is_ancestor(repo, &origin, &head)?;
         let head = if behind && update {
@@ -700,6 +701,86 @@ impl Plan {
         })?;
         Ok(format!("main and src/ at {}", short(&self.head)))
     }
+}
+
+/// One commit of `origin/main..branch` as the DCO check reads it.
+#[derive(Debug)]
+struct Signing {
+    short: String,
+    subject: String,
+    /// `%an` and `%ae`: the author ident is `name <email>`
+    name: String,
+    email: String,
+    /// `Signed-off-by:` values, `%(trailers:key=Signed-off-by,valueonly)`
+    signoffs: Vec<String>,
+}
+
+/// DCO 1.1 (CONTRIBUTING.md, Sign-off): a commit passes when a Signed-off-by value equals its author's `Name <email>`; another signer does not count.
+fn signed_by_author(c: &Signing) -> bool {
+    let author = format!("{} <{}>", c.name, c.email);
+    c.signoffs.contains(&author)
+}
+
+/// The commits lacking a matching sign-off, in branch order. A merge commit gets no special case.
+fn unsigned(commits: &[Signing]) -> Vec<&Signing> {
+    commits.iter().filter(|c| !signed_by_author(c)).collect()
+}
+
+/// Refuses a branch with a commit lacking a matching sign-off, before anything is pushed or rebased. A rebase keeps author and trailers, so judging the pre-rebase commits holds for the tip that lands.
+fn check_signoffs(repo: &Path, origin: &str, head: &str) -> Result<()> {
+    let commits = branch_signings(repo, origin, head)?;
+    let bad = unsigned(&commits);
+    if bad.is_empty() {
+        return Ok(());
+    }
+    let lines: Vec<String> = bad
+        .iter()
+        .map(|c| format!("  {} {}", c.short, c.subject))
+        .collect();
+    bail!(
+        "{} commit(s) without a Signed-off-by matching their author (DCO 1.1, CONTRIBUTING.md):\n{}\nfix: `git rebase --signoff origin/main` in the branch's worktree",
+        bad.len(),
+        lines.join("\n")
+    )
+}
+
+/// `origin..head` through git's own ident and trailer placeholders (the message body is never parsed here). Records end in 0x1d, fields split on 0x1f.
+fn branch_signings(repo: &Path, origin: &str, head: &str) -> Result<Vec<Signing>> {
+    let log = git_raw(
+        repo,
+        &[
+            "log",
+            "--reverse",
+            "--format=%h%x1f%s%x1f%an%x1f%ae%x1f%(trailers:key=Signed-off-by,valueonly)%x1d",
+            &format!("{origin}..{head}"),
+        ],
+    )?;
+    parse_signings(&log)
+}
+
+fn parse_signings(log: &str) -> Result<Vec<Signing>> {
+    log.split('\x1d')
+        .map(str::trim)
+        .filter(|rec| !rec.is_empty())
+        .map(|rec| {
+            let parts: Vec<&str> = rec.splitn(5, '\x1f').collect();
+            let [short, subject, name, email, trailers] = parts[..] else {
+                bail!("git log: unexpected record {rec:?}");
+            };
+            Ok(Signing {
+                short: short.to_owned(),
+                subject: subject.to_owned(),
+                name: name.to_owned(),
+                email: email.to_owned(),
+                signoffs: trailers
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+            })
+        })
+        .collect()
 }
 
 /// The land worktree as the preflight accepts it: absent (Enter makes it), or a clean checkout on a detached HEAD (a land between Enter and Publish holds it on a branch; a crashed one leaves it there).
@@ -1829,22 +1910,95 @@ mod tests {
         std::fs::write(dir.join(file), text).unwrap();
     }
 
+    /// Signed off as the test identity `t <t@t>`: the default for a branch's commits.
     fn commit(dir: &Path, msg: &str) {
         git(Some(dir), &["add", "-A"]).unwrap();
+        commit_as(dir, "t", "t@t", &format!("{msg}\n\nSigned-off-by: t <t@t>"));
+    }
+
+    /// Author and committer `name <email>`; `--allow-empty`, so no file change is needed.
+    fn commit_as(dir: &Path, name: &str, email: &str, msg: &str) {
         git(
             Some(dir),
             &[
                 "-c",
-                "user.name=t",
+                &format!("user.name={name}"),
                 "-c",
-                "user.email=t@t",
+                &format!("user.email={email}"),
                 "commit",
                 "-q",
+                "--allow-empty",
                 "-m",
                 msg,
             ],
         )
         .unwrap();
+    }
+
+    /// DCO 1.1: a commit with no Signed-off-by is refused.
+    #[test]
+    fn an_unsigned_commit_is_refused() {
+        let commits = [signing("A", "a@x", &[])];
+        assert_eq!(unsigned(&commits).len(), 1);
+    }
+
+    /// DCO 1.1: a sign-off by another person does not stand for the author.
+    #[test]
+    fn a_commit_signed_by_someone_else_is_refused() {
+        let commits = [signing("A", "a@x", &["B <b@x>"])];
+        assert_eq!(unsigned(&commits).len(), 1);
+    }
+
+    /// DCO 1.1: a Signed-off-by equal to the author's `Name <email>` passes, among other sign-offs.
+    #[test]
+    fn a_commit_signed_with_its_authors_identity_passes() {
+        let commits = [signing("A", "a@x", &["B <b@x>", "A <a@x>"])];
+        assert!(unsigned(&commits).is_empty());
+    }
+
+    /// The check's facts as git gives them: `origin..head` only, trailers and idents from git's placeholders.
+    #[test]
+    fn the_sign_off_check_reads_the_branch_range_from_git() {
+        let root = std::env::temp_dir().join(format!("xtask-dco-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        git(Some(&root), &["init", "-q", "-b", "main"]).unwrap();
+        commit_as(&root, "Base", "base@x", "base");
+        let base = git(Some(&root), &["rev-parse", "HEAD"]).unwrap();
+        commit_as(&root, "A", "a@x", "unsigned one");
+        commit_as(&root, "A", "a@x", "by someone\n\nSigned-off-by: B <b@x>");
+        commit_as(&root, "A", "a@x", "ok\n\nSigned-off-by: A <a@x>");
+        let commits = branch_signings(&root, &base, "HEAD").unwrap();
+        let bad: Vec<&str> = unsigned(&commits)
+            .iter()
+            .map(|c| c.subject.as_str())
+            .collect();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(bad, ["unsigned one", "by someone"]);
+    }
+
+    fn signing(name: &str, email: &str, signoffs: &[&str]) -> Signing {
+        Signing {
+            short: "abc1234".to_owned(),
+            subject: "subject".to_owned(),
+            name: name.to_owned(),
+            email: email.to_owned(),
+            signoffs: signoffs.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+
+    /// The preflight refuses an unsigned task branch by name and the fix; `Plan::new` pushes nothing.
+    #[test]
+    fn an_unsigned_branch_is_refused_in_the_preflight() {
+        let env = Env::new("dco");
+        commit_as(&env.wt, "t", "t@t", "unsigned");
+        let err = match Plan::new(&env.repo, "task", false, &in_process) {
+            Ok(_) => panic!("an unsigned commit passed the preflight"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(err.contains("1 commit(s) without a Signed-off-by"), "{err}");
+        assert!(err.contains("unsigned"), "{err}");
+        assert!(err.contains("git rebase --signoff origin/main"), "{err}");
     }
 
     #[test]
@@ -2284,7 +2438,17 @@ mod tests {
     }
 
     fn commit_empty(dir: &Path) {
-        git(Some(dir), &["commit", "-q", "--allow-empty", "-m", "late"]).unwrap();
+        git(
+            Some(dir),
+            &[
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "late\n\nSigned-off-by: t <t@t>",
+            ],
+        )
+        .unwrap();
     }
 
     #[test]
