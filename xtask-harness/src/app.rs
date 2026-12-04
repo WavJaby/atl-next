@@ -2780,6 +2780,8 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
                     .any(|l| l.contains(MARKER)),
                 atld_exited,
                 no_marker: format!("no {MARKER:?} line (atld rc {rc})"),
+                marker_late: None,
+                progress_late: None,
                 local: None,
                 sticky: &StickyCase::default(),
                 foreground: &ForegroundCase::default(),
@@ -2813,6 +2815,8 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let has_marker = || read(&app_log).lines().any(|l| l.contains(MARKER));
     // the marker, or the app's end (the run's end here, as when atld ended with it), ends the wait; atld's own exit is a death
     let marker_or_end = || has_marker() || run.app_ended();
+    // a late marker keeps its miss (and budget) for the starvation rule ([`judge`])
+    let mut marker_late = None;
     let (passed, ended) = match until_child(
         &Wait::logs(
             "app-marker",
@@ -2829,7 +2833,10 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             (has_marker(), Some(s))
         }
         Err(Miss::Exited { .. }) => (has_marker(), Some(run.stop(&mut atld_child)?)),
-        Err(Miss::Late { .. }) => (false, None),
+        Err(late @ Miss::Late { .. }) => {
+            marker_late = Some(late);
+            (false, None)
+        }
         Err(miss) => anyhow::bail!(miss.text()),
     };
     let elapsed = start.elapsed();
@@ -2842,6 +2849,8 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     // timed ([`watch_on`]) one wait per progress step, bounded by what is left of the run's stall ([`result_stall`]). A step: an awaited line, the sticky restart, the not-sticky death
     // (the fence in StickyCase::finished), a foreground step. A late wait ends the watch; the checks below judge what it left missing
     let mut ended = ended;
+    // the last progress wait, when it ran late: the rows it left absent are its consequence ([`watch_faults`])
+    let mut progress_late = None;
     let sticky = RefCell::new(StickyCase::default());
     let foreground = RefCell::new(ForegroundCase::default());
     if passed && ended.is_none() {
@@ -2909,7 +2918,8 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             ) {
                 Err(Miss::Exited { .. }) => ended = Some(run.stop(&mut atld_child)?),
                 Ok(_) if run.app_ended() => ended = Some(run.stop(&mut atld_child)?),
-                Ok(_) | Err(Miss::Late { .. }) => {}
+                Ok(_) => progress_late = None,
+                Err(late @ Miss::Late { .. }) => progress_late = Some(late),
                 Err(miss) => anyhow::bail!(miss.text()),
             }
         }
@@ -2942,6 +2952,8 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         passed,
         atld_exited: ended.is_some(),
         no_marker,
+        marker_late: marker_late.as_ref(),
+        progress_late: progress_late.as_ref(),
         local: Some(outside),
         sticky: &sticky,
         foreground: &foreground,
@@ -3947,6 +3959,9 @@ struct AppJudge<'a> {
     atld_exited: bool,
     /// Why there is no marker, for the verdict.
     no_marker: String,
+    /// The marker wait's late miss, and the watch's last progress wait's late miss (None: on time, or a remote run: no samples on this host, so the red stands).
+    marker_late: Option<&'a Miss>,
+    progress_late: Option<&'a Miss>,
     /// A run on this host: the children-outside-broker snapshot (None = atld had ended first). None here = a remote UI run, whose checks that read this host
     /// (its /proc, its nice limit, its network) or need the gate's own stop (exit totals) are skipped and named ([`REMOTE_UI_SKIPPED`]).
     local: Option<Option<Vec<String>>>,
@@ -3970,6 +3985,35 @@ const REMOTE_UI_SKIPPED: [(&str, &str); 4] = [
     ),
 ];
 
+/// A failing row of [`judge`]: its line never came (`Absent`), or came with a wrong value or failed otherwise (`Wrong`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RowMiss {
+    Absent(String),
+    Wrong(String),
+}
+
+impl RowMiss {
+    fn why(&self) -> &str {
+        match self {
+            Self::Absent(s) | Self::Wrong(s) => s,
+        }
+    }
+}
+
+/// The faults the starvation rule weighs for a red run: the late progress wait alone when every failing row is absent (each its consequence); else every row as `Wrong`, so the red stands
+/// (bar a fired timer, which [`crate::starvation::red`] weighs alone).
+fn watch_faults(rows: &[RowMiss], late: Option<&Miss>) -> Vec<Miss> {
+    match late {
+        Some(late @ Miss::Late { .. }) if rows.iter().all(|r| matches!(r, RowMiss::Absent(_))) => {
+            vec![late.clone()]
+        }
+        _ => rows
+            .iter()
+            .map(|r| Miss::Wrong(r.why().to_owned()))
+            .collect(),
+    }
+}
+
 /// The app gate's verdict from a finished run's logs: one judge for a run on this host and a remote UI run.
 fn judge(j: &AppJudge) -> Result<ExitCode> {
     let AppJudge {
@@ -3992,6 +4036,8 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
         passed,
         atld_exited,
         ref no_marker,
+        marker_late,
+        progress_late,
         ref local,
         ref desktop,
         grant_notifications,
@@ -4017,6 +4063,8 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
     let bridge1 = app.lines().find(|l| l.contains(BRIDGE1));
     let bridge1_ok = bridge1.is_some();
     let mut whys = jni_fixture::shape_failures(libs)?;
+    // judged_lines rows whose line never came ([`RowMiss::Absent`]); every other why is a wrong value
+    let mut absent = Vec::new();
     if let Some(f) = &fault {
         whys.push(format!("the app faulted: {f}"));
         println!("---- app log (last {TAIL} lines)\n{}", tail(&app, TAIL));
@@ -4221,7 +4269,13 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
             },
         };
         if let Some(why) = why.filter(|_| passed) {
-            whys.push(format!("{}: {why}", line.row));
+            let why = format!("{}: {why}", line.row);
+            // no line at all (a host-facts error is no absence): what a late watch leaves behind
+            if got.is_none() && !matches!(line.want, Want::Host if facts.is_err()) {
+                absent.push(why);
+            } else {
+                whys.push(why);
+            }
         }
     }
     let features = app
@@ -4345,9 +4399,28 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
             println!("app: SKIP {row}: {why}");
         }
     }
-    if !whys.is_empty() {
+    let rows: Vec<RowMiss> = whys
+        .into_iter()
+        .map(RowMiss::Wrong)
+        .chain(absent.into_iter().map(RowMiss::Absent))
+        .collect();
+    if !rows.is_empty() {
+        let whys: Vec<String> = rows.iter().map(|r| r.why().to_owned()).collect();
         for why in &whys {
             println!("app: FAIL {why}");
+        }
+        // the starvation rule (starvation.rs) on a local run whose watch ran late; a run whose atld or app ended is never excused
+        if !remote
+            && !atld_exited
+            && progress_late.is_some()
+            && let Some(code) = crate::starvation::judge_row(
+                "app",
+                &watch_faults(&rows, progress_late),
+                &services_log,
+                &atld_log,
+            )
+        {
+            return Ok(code);
         }
         println!("{}", crate::verdict::gate(gate, &whys));
         return Ok(ExitCode::FAILURE);
@@ -4441,6 +4514,19 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
     }
     let why = no_marker.clone();
     println!("app: FAIL {why}");
+    // the starvation rule on a late marker wait (local runs only: a remote run has no samples here); a run whose atld exited is never excused
+    if !remote
+        && !atld_exited
+        && let Some(late @ Miss::Late { .. }) = marker_late
+        && let Some(code) = crate::starvation::judge_row(
+            "app",
+            std::slice::from_ref(late),
+            &services_log,
+            &atld_log,
+        )
+    {
+        return Ok(code);
+    }
     println!("---- atld log\n{}", tail(&read(&run.atld_log()), TAIL));
     println!("---- app log (last {TAIL} lines)\n{}", tail(&app, TAIL));
     println!(
@@ -4685,6 +4771,59 @@ fn exit_failures(ran: bool, services: &str, atld: &str, binderd: &str) -> Vec<St
 mod tests {
     use super::*;
     use crate::window::stamp_text;
+
+    /// The marker wait late: bound 1000 ms, need 100 ms, span 0.5..1.5 s (starvation.rs `samples::load` intervals).
+    fn late_marker() -> Miss {
+        Miss::Late {
+            name: "app-marker".to_owned(),
+            why: format!("no marker after {LIMIT:?}"),
+            budget: Some(crate::starvation::Budget {
+                wait: "app-marker".to_owned(),
+                bound: Duration::from_millis(1000),
+                need: Some(Duration::from_millis(100)),
+                span: atl_host_load::Span {
+                    from_ns: crate::starvation::samples::S / 2,
+                    to_ns: 3 * crate::starvation::samples::S / 2,
+                },
+            }),
+        }
+    }
+
+    /// Stall 490 ms per 0.5 s interval over the 1 s span: stalled 980 ms, 20 ms left < need 100 ms -> undecided. Quiet (10 ms per interval): judged, the red stands.
+    #[test]
+    fn a_late_marker_on_a_starved_host_is_undecided() {
+        use crate::starvation::{Run, red, samples::load};
+        let late = late_marker();
+        let starved = load(490, 5, 500);
+        assert!(
+            red(&Run::cpu("app", Some(&starved)), &[&late], "")
+                .is_some_and(|r| r.supply().is_some())
+        );
+        let quiet = load(10, 5, 500);
+        assert_eq!(red(&Run::cpu("app", Some(&quiet)), &[&late], ""), None);
+    }
+
+    /// Rows all absent after a late watch: the late wait alone. A wrong row beside them: every row as Wrong. No late wait: every row as Wrong.
+    #[test]
+    fn absent_rows_after_a_late_watch_are_its_consequence() {
+        let late = late_marker();
+        let (a, b, w) = (
+            "a: want x, got None",
+            "b: want y, got None",
+            "c: want z, got Some(\"q\")",
+        );
+        let absent = [RowMiss::Absent(a.to_owned()), RowMiss::Absent(b.to_owned())];
+        assert_eq!(watch_faults(&absent, Some(&late)), vec![late.clone()]);
+        let mixed = [RowMiss::Absent(a.to_owned()), RowMiss::Wrong(w.to_owned())];
+        assert_eq!(
+            watch_faults(&mixed, Some(&late)),
+            vec![Miss::Wrong(a.to_owned()), Miss::Wrong(w.to_owned())]
+        );
+        assert_eq!(
+            watch_faults(&absent, None),
+            vec![Miss::Wrong(a.to_owned()), Miss::Wrong(b.to_owned())]
+        );
+    }
 
     /// XBD 8.3: the offset is added to local time to reach UTC, so east of Greenwich is negative; expected seconds = hh*3600 + mm*60 + ss with that sign.
     #[test]
