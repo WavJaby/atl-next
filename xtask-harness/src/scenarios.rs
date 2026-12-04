@@ -328,7 +328,7 @@ pub fn remote(root: &Path, a: &crate::remote::TestArgs) -> Result<ExitCode> {
             a.host,
             if a.controls { " --controls" } else { "" },
             rows.join(", "),
-            logs.display()
+            xtask::out::host(&logs).display()
         );
         return Ok(ExitCode::SUCCESS);
     }
@@ -395,7 +395,8 @@ fn run_rows(
     let failed: Vec<String> = results
         .iter()
         .filter(|(_, (ok, _))| !ok)
-        .map(|(row, (_, log))| format!("{row} (log {})", log.display()))
+        // the bound build dir's path exists only inside the build namespace: name it as a shell after the run opens it
+        .map(|(row, (_, log))| format!("{row} (log {})", xtask::out::host(log).display()))
         .collect();
     if failed.is_empty() {
         println!(
