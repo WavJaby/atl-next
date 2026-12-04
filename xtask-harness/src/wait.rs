@@ -434,6 +434,61 @@ pub(crate) fn stopped_at(row: &str, checks: &[(&str, bool)], late: &Miss) -> Vec
     vec![late.text()]
 }
 
+/// One step of a chain: a declared wait's outcome, a plain check's own judgement, or not run (Skipped: an earlier step of its chain did not hold).
+#[derive(Debug)]
+pub(crate) enum Step {
+    Ok,
+    /// A declared wait's miss: Late (the starvation rule may excuse it) or Exited (a death, never excused).
+    Missed(Miss),
+    Failed,
+    Skipped,
+}
+
+impl Step {
+    pub(crate) fn of(r: Result<Instant, Miss>) -> Self {
+        match r {
+            Ok(_) => Self::Ok,
+            Err(miss) => Self::Missed(miss),
+        }
+    }
+
+    pub(crate) fn from_bool(ok: bool) -> Self {
+        if ok { Self::Ok } else { Self::Failed }
+    }
+}
+
+/// An arm's steps by name (a wait's name, or a plain step such as `count`); a name never recorded is Skipped.
+#[derive(Default)]
+pub(crate) struct Steps(BTreeMap<&'static str, Step>);
+
+impl Steps {
+    pub(crate) fn set(&mut self, name: &'static str, step: Step) {
+        self.0.insert(name, step);
+    }
+
+    /// Records `name` as `f()` when `after` is Ok, else Skipped: a step runs only after the one before it in its chain.
+    pub(crate) fn gated(&mut self, name: &'static str, after: &str, f: impl FnOnce() -> Step) {
+        let step = if self.ok(after) { f() } else { Step::Skipped };
+        self.set(name, step);
+    }
+
+    pub(crate) fn ok(&self, name: &str) -> bool {
+        matches!(self.0.get(name), Some(Step::Ok))
+    }
+
+    /// A failing chain's cause: its first non-Ok step. A late wait's miss; a failed or skipped step is Wrong, named by the step (so two checks behind one failed step are one fault).
+    pub(crate) fn cause(&self, chain: &[&str]) -> Miss {
+        for name in chain {
+            match self.0.get(*name) {
+                Some(Step::Ok) => {}
+                Some(Step::Missed(miss)) => return miss.clone(),
+                _ => return Miss::Wrong(format!("step {name} did not hold")),
+            }
+        }
+        Miss::Wrong("check failed with every step Ok".to_owned())
+    }
+}
+
 /// A timed settle with no condition: `bound` passes (Ok, its record printed) or `child` exits first (`Miss::Exited`, the caller's death).
 /// Not a fence: it stays a sleep until the thing it lets land has a fence of its own (broadcast's REINSTALL_SETTLE).
 pub(crate) fn settle_for(

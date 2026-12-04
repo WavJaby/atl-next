@@ -24,7 +24,6 @@
 //!
 //! The upgrade row (SP4-4, [`upgrade`]): a changed partitions fingerprint empties every package's code cache at boot.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -36,7 +35,7 @@ use crate::app::kill_pid;
 use crate::atld_run::{Package, Run, Runtime, Signer};
 use crate::keys;
 use crate::signing;
-use crate::wait::{LOOP_POLL, Miss, Wait, judge_checks, stopped_at, until_child};
+use crate::wait::{LOOP_POLL, Miss, Step, Steps, Wait, judge_checks, stopped_at, until_child};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -175,61 +174,6 @@ fn worst(codes: &[ExitCode]) -> ExitCode {
         return undecided;
     }
     ExitCode::SUCCESS
-}
-
-/// One step of a chain: a declared wait's outcome, a plain check's own judgement, or not run (Skipped: an earlier step of its chain did not hold).
-#[derive(Debug)]
-pub(crate) enum Step {
-    Ok,
-    /// A declared wait's miss: Late (the starvation rule may excuse it) or Exited (a death, never excused).
-    Missed(Miss),
-    Failed,
-    Skipped,
-}
-
-impl Step {
-    pub(crate) fn of(r: Result<Instant, Miss>) -> Self {
-        match r {
-            Ok(_) => Self::Ok,
-            Err(miss) => Self::Missed(miss),
-        }
-    }
-
-    pub(crate) fn from_bool(ok: bool) -> Self {
-        if ok { Self::Ok } else { Self::Failed }
-    }
-}
-
-/// An arm's steps by name (a wait's name, or a plain step such as `count`); a name never recorded is Skipped.
-#[derive(Default)]
-pub(crate) struct Steps(BTreeMap<&'static str, Step>);
-
-impl Steps {
-    pub(crate) fn set(&mut self, name: &'static str, step: Step) {
-        self.0.insert(name, step);
-    }
-
-    /// Records `name` as `f()` when `after` is Ok, else Skipped: a step runs only after the one before it in its chain.
-    pub(crate) fn gated(&mut self, name: &'static str, after: &str, f: impl FnOnce() -> Step) {
-        let step = if self.ok(after) { f() } else { Step::Skipped };
-        self.set(name, step);
-    }
-
-    pub(crate) fn ok(&self, name: &str) -> bool {
-        matches!(self.0.get(name), Some(Step::Ok))
-    }
-
-    /// A failing chain's cause: its first non-Ok step. A late wait's miss; a failed or skipped step is Wrong, named by the step (so two checks behind one failed step are one fault).
-    pub(crate) fn cause(&self, chain: &[&str]) -> Miss {
-        for name in chain {
-            match self.0.get(*name) {
-                Some(Step::Ok) => {}
-                Some(Step::Missed(miss)) => return miss.clone(),
-                _ => return Miss::Wrong(format!("step {name} did not hold")),
-            }
-        }
-        Miss::Wrong("check failed with every step Ok".to_owned())
-    }
 }
 
 /// A chain table's checks over the recorded steps: `(what, ok)` for [`judge_checks`] (ok = every step of its chain Ok), and the failing checks' causes, deduplicated (one wait instance = one fault).
