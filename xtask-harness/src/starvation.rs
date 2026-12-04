@@ -250,8 +250,26 @@ pub(crate) struct Timer {
     pub(crate) name: &'static str,
     pub(crate) fired: &'static str,
     pub(crate) period: Period,
-    pub(crate) need: Option<Duration>,
+    pub(crate) need: Need,
     pub(crate) log: Log,
+}
+
+/// A timer's need on a quiet host: a measured constant, the derived need of the declared wait that times the same span on every run (wait.rs `derived_need`), or none (judged).
+pub(crate) enum Need {
+    Fixed(Duration),
+    Learned(&'static str),
+    Unset,
+}
+
+impl Need {
+    /// This run's need: None when unset or the ledger has not learned it yet.
+    fn of(&self) -> Option<Duration> {
+        match self {
+            Self::Fixed(d) => Some(*d),
+            Self::Learned(wait) => crate::wait::derived_need(wait),
+            Self::Unset => None,
+        }
+    }
 }
 
 /// The product's timers whose firing the services log names (atl-services). Periods are the product's own constants (hw_timeouts.rs), `Scaled` where the product scales them by the run's multiplier; `need` only where kept runs measured it.
@@ -262,15 +280,15 @@ pub(crate) const TIMERS: &[Timer] = &[
         name: "removeTask kill 1s",
         fired: ": no destroy within ",
         period: Period::Fixed(KILL_TASK_PROCESSES_TIMEOUT),
-        need: Some(Duration::from_millis(25)),
+        need: Need::Fixed(Duration::from_millis(25)),
         log: Log::Services,
     },
-    // activity.rs PROC_START_TIMEOUT_MS / active_services.rs process_start_timed_out
+    // activity.rs PROC_START_TIMEOUT_MS / active_services.rs process_start_timed_out. need: the start -> attach time every run records ([`record_attaches`]), learned in the ledger
     Timer {
         name: "process start 10s",
         fired: "failed to attach: start timeout",
         period: Period::Scaled(PROC_START_TIMEOUT_BASE_MS),
-        need: None,
+        need: Need::Learned(APP_ATTACH),
         log: Log::Services,
     },
     // broadcasts_am.rs: a cold start the dispatcher stops waiting for
@@ -278,7 +296,7 @@ pub(crate) const TIMERS: &[Timer] = &[
         name: "cold-start abandon 300s",
         fired: "abandoned: not attached within",
         period: Period::Scaled(PENDING_COLD_START_ABANDON_BASE_MS),
-        need: None,
+        need: Need::Unset,
         log: Log::Services,
     },
     // libbinder IServiceManager.cpp `waitForService` (pinned src/aosp/frameworks/native/libs/binder/IServiceManager.cpp :727): each round `mCv.wait_for(lock, 1s)`, logs on its timeout,
@@ -287,10 +305,35 @@ pub(crate) const TIMERS: &[Timer] = &[
         name: "binder waitForService 1s",
         fired: crate::window::UNSERVED_WAIT,
         period: Period::Fixed(Duration::from_secs(1)),
-        need: None,
+        need: Need::Unset,
         log: Log::App,
     },
 ];
+
+/// The declared wait timing a process's start -> attach: its learned need is the `process start 10s` timer's ([`Need::Learned`]).
+pub(crate) const APP_ATTACH: &str = "app-attach";
+/// atl-services' attach line (activity.rs `attached_line`): `process <name> (pid N) attached took=<ms> at=<s.ms>`.
+pub(crate) const ATTACHED: &str = ") attached took=";
+
+/// The `took` of each attach line in `services`, with the start timer's period this run as its bound. None: no multiplier (no `hw timeouts` line), so the bound is unknown.
+fn attaches(services: &str, hw: Option<HwTimeouts>) -> Option<Vec<(Duration, Duration)>> {
+    let bound = Duration::from_millis(hw?.scale(PROC_START_TIMEOUT_BASE_MS));
+    Some(
+        services
+            .lines()
+            .filter(|l| l.contains(ATTACHED))
+            .filter_map(|l| word(l, "took")?.parse().ok())
+            .map(|ms| (Duration::from_millis(ms), bound))
+            .collect(),
+    )
+}
+
+/// Records each attach of the run as the declared wait [`APP_ATTACH`] (`wait::record`): the samples the ledger learns the start timer's need from. `atld_log` names the multiplier.
+pub(crate) fn record_attaches(services: &str, atld_log: &str) {
+    for (took, bound) in attaches(services, hw_of(atld_log)).unwrap_or_default() {
+        crate::wait::record(APP_ATTACH, took, bound, None);
+    }
+}
 
 impl Timer {
     /// The period in this run: AOSP's constant, or the scaled base x the run's multiplier. Err when a scaled period has no multiplier (no `hw timeouts` line): unknown, so judged.
@@ -345,7 +388,7 @@ fn fired_budget(
     Ok(Budget {
         wait: t.name.to_owned(),
         bound: period,
-        need: t.need,
+        need: t.need.of(),
         span: Span {
             from_ns: to_ns - period_ns,
             to_ns,
@@ -501,8 +544,13 @@ pub(crate) mod samples {
 
     /// Samples every 0.5 s over 0..2 s; each interval the gate stalls `stall_ms` and runs `own_ms`, with `busy_ms` busy CPU on its set. Wall 1000 s at mono 0.
     pub(crate) fn load(stall_ms: u64, own_ms: u64, busy_ms: u64) -> Samples {
+        load_for(4, stall_ms, own_ms, busy_ms)
+    }
+
+    /// [`load`] over 0..`intervals` x 0.5 s.
+    pub(crate) fn load_for(intervals: u64, stall_ms: u64, own_ms: u64, busy_ms: u64) -> Samples {
         Samples(
-            (0..=4_u64)
+            (0..=intervals)
                 .map(|i| Sample {
                     at_ns: i as i64 * S / 2,
                     wall_ns: 1000 * S + i as i64 * S / 2,
@@ -523,6 +571,56 @@ mod tests {
     use super::*;
     use atl_host_load::{GateReading, Sample};
     use xtask::harness::Judgement;
+
+    /// The start timer as the table has it, with a learned need of 1 s (a test cannot install the ledger).
+    fn start_timer_learned() -> [Timer; 1] {
+        let real = TIMERS
+            .iter()
+            .find(|t| t.name == "process start 10s")
+            .expect("the start timer row");
+        [Timer {
+            name: real.name,
+            fired: real.fired,
+            period: Period::Scaled(PROC_START_TIMEOUT_BASE_MS),
+            need: Need::Fixed(Duration::from_secs(1)),
+            log: real.log,
+        }]
+    }
+
+    /// A no-resume run (no fault, run_apk `excusable`) whose start timer fired at 11 s over 0..12 s of samples (x1: span [1 s, 11 s]). Starved (stall 490 of each 500 ms: 200 ms left < need
+    /// 1 s): undecided. Quiet: judged. Need unset (the ledger has not learned it, the real row in a test): judged on the starved host too.
+    #[test]
+    fn a_start_timeout_on_a_starved_host_is_undecided() {
+        let services =
+            "1011.000 I services: process p (pid 9) failed to attach: start timeout at=1011.000\n";
+        let atld = "atld: hw timeouts: x1 (default)\n";
+        let run_on = |samples| Run {
+            hw: hw_of(atld),
+            ..Run::cpu("drive-tap", Some(samples))
+        };
+        let starved = samples::load_for(24, 490, 5, 500);
+        let ruling = red_on(&run_on(&starved), &[], services, &start_timer_learned())
+            .expect("a starved start timeout is undecided");
+        assert_eq!(ruling.judgement, Judgement::Starved(Supply::Cpu));
+        let quiet = samples::load_for(24, 0, 5, 500);
+        assert_eq!(
+            red_on(&run_on(&quiet), &[], services, &start_timer_learned()),
+            None
+        );
+        assert_eq!(red(&run_on(&starved), &[], services), None);
+    }
+
+    /// An attach line is a sample of the start timer's need: took as logged, bound = the scaled period; no multiplier, no record.
+    #[test]
+    fn an_attach_line_records_the_start_wait() {
+        let services = "1001.000 I services: process p (pid 9) attached took=812 at=1001.000\n1001.100 I services: ready\n";
+        let x2 = HwTimeouts::parse_arg("2").ok();
+        assert_eq!(
+            attaches(services, x2),
+            Some(vec![(Duration::from_millis(812), Duration::from_secs(20))])
+        );
+        assert_eq!(attaches(services, None), None);
+    }
 
     /// A paint line at `at` s covering `ms` with longest render `max_us`.
     fn paint(at: &str, ms: u64, max_us: u64) -> String {
@@ -869,7 +967,7 @@ mod tests {
             name: "app timer",
             fired: crate::window::UNSERVED_WAIT,
             period: Period::Fixed(Duration::from_secs(1)),
-            need: Some(Duration::from_millis(100)),
+            need: Need::Fixed(Duration::from_millis(100)),
             log: Log::App,
         };
         let line = format!(
@@ -938,6 +1036,7 @@ mod tests {
                 .flat_map(str::lines)
                 .any(|l| !l.trim_start().starts_with("//") && l.contains(text))
         };
+        assert!(logs(ATTACHED), "no product source logs `{ATTACHED}`");
         // an app-log timer's line is libbinder's, not atl-services'
         for t in TIMERS.iter().filter(|t| t.log == Log::Services) {
             assert!(

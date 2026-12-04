@@ -521,6 +521,8 @@ struct ProcessRecord {
     attach_finished: bool,
     /// elapsed ms of the last holding change ([`Inner::touch_all_locked`]): the headless grace runs from here while nothing holds the process (uid_state::ends)
     touched: u64,
+    /// elapsed ms of the start (ProcessRecord.mStartUptime, ProcessList.startProcessLocked :1846): the attach logs its time since ([`attached_line`])
+    started: u64,
     /// why the activity service ended this process; None while it lives. Read by its death (services_died: restart or not)
     kill_reason: Option<KillReason>,
     /// AOSP ProcessRecord.killed: set by process_out_locked before process_died; shared with the launch copies taken before the death (launch_attached -> launch_launcher checks it)
@@ -946,6 +948,18 @@ impl crate::install::PackageStops for ActivityManager {
     fn freeze(&self, package: &str) -> Box<dyn Send> {
         Box::new(self.freeze_package(package))
     }
+}
+
+/// The attach of a started process (AMS attachApplicationLocked: event am_proc_bound :4610; PROCESS_START_TIME's bind - start :4984): `took` = start -> attach on the services' monotonic clock.
+/// One line per process; the harness records it as the declared wait behind the start timeout's need.
+fn attached_line(rec: &ProcessRecord, now_ms: u64) -> String {
+    format!(
+        "process {} (pid {}) attached took={} at={}",
+        rec.process_name,
+        rec.pid,
+        now_ms.saturating_sub(rec.started),
+        atl_diag::wall_stamp()
+    )
 }
 
 pub(crate) fn log(msg: std::fmt::Arguments<'_>) {
@@ -2048,6 +2062,7 @@ impl Inner {
             instr,
             attach_finished: false,
             touched: now,
+            started: now,
             kill_reason: None,
             killed: Arc::new(AtomicBool::new(false)),
         });
@@ -2752,6 +2767,10 @@ impl IActivityManager for ActivityManager {
             inner.kill(&[pid]);
             return Ok(());
         };
+        log(format_args!(
+            "{}",
+            attached_line(&st.processes[i], inner.now_ms())
+        ));
         let packages = inner.packages.snapshot();
         let Some(p) = packages.by_name(&st.processes[i].package) else {
             log(format_args!(
@@ -4311,6 +4330,7 @@ mod tests {
             instr: None,
             attach_finished: false,
             touched: 0,
+            started: 0,
             kill_reason: None,
             killed: Arc::new(AtomicBool::new(false)),
         };
@@ -4347,6 +4367,7 @@ mod tests {
             instr: None,
             attach_finished: false,
             touched: 0,
+            started: 0,
             kill_reason: None,
             killed: Arc::new(AtomicBool::new(false)),
         };
@@ -5350,6 +5371,7 @@ mod tests {
             instr: None,
             attach_finished: false,
             touched: 0,
+            started: 0,
             kill_reason: None,
             killed: Arc::new(AtomicBool::new(false)),
         });
@@ -5572,6 +5594,7 @@ mod tests {
             instr: None,
             attach_finished: true,
             touched: 0,
+            started: 0,
             kill_reason: None,
             killed: Arc::new(AtomicBool::new(false)),
         }

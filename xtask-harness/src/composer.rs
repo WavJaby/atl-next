@@ -1094,7 +1094,7 @@ mod tests {
             name: real.name,
             fired: real.fired,
             period: starvation::Period::Fixed(Duration::from_secs(1)),
-            need: Some(Duration::from_millis(100)),
+            need: starvation::Need::Fixed(Duration::from_millis(100)),
             log: real.log,
         }]
     }

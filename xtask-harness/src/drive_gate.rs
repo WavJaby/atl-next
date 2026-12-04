@@ -182,21 +182,15 @@ pub fn tap(root: &Path, args: &TapArgs) -> Result<ExitCode> {
     Ok(code)
 }
 
-/// The tap run's exit: passed -> SUCCESS; failed by its drive's declared-wait Late alone ([`Ran::late`]) -> the starvation judge (`judge_row` over `samples`: exit 4 when the host took the
-/// wait's budget); any other red, or a Late the judge does not excuse, stands (Err).
+/// The tap run's exit: passed -> SUCCESS; failed for one reason the rule weighs ([`Ran::excusable`]: the drive's lone Late, or a no-resume whose services log names a fired start timeout)
+/// -> the starvation judge (`judge_row` over `samples`: exit 4 when the host took the wait's or the timer's budget); any other red, or one the judge does not excuse, stands (Err).
 fn tap_verdict(ran: &Ran, samples: Option<&Samples>) -> Result<ExitCode> {
     if ran.ok {
         return Ok(ExitCode::SUCCESS);
     }
-    if let Some(late) = &ran.late
-        && let Some(code) = starvation::judge_row_on(
-            "drive-tap",
-            std::slice::from_ref(late),
-            "",
-            &ran.services,
-            &ran.atld,
-            samples,
-        )
+    if let Some(faults) = &ran.excusable
+        && let Some(code) =
+            starvation::judge_row_on("drive-tap", faults, "", &ran.services, &ran.atld, samples)
     {
         return Ok(code);
     }
@@ -342,12 +336,12 @@ mod tests {
         assert_eq!(quadrant_mismatches(&image, false), 1);
     }
 
-    /// A failed tap run: `late` = its drive's lone Late ([`Ran::late`]).
+    /// A failed tap run: `late` = its drive's lone Late ([`Ran::excusable`]).
     fn failed_run(late: Option<Miss>) -> Ran {
         Ran {
             ok: false,
             drive: None,
-            late,
+            excusable: late.map(|l| vec![l]),
             app: String::new(),
             services: String::new(),
             atld: String::new(),
@@ -390,6 +384,24 @@ mod tests {
             ..failed_run(None)
         };
         assert!(tap_verdict(&passed, None).unwrap() == ExitCode::SUCCESS);
+    }
+
+    /// A start timeout (`no activity resumed`) reaches the judge only as the run's sole failure (`excusable` Some, no fault): beside another failure (None) it is judged even on a starved host;
+    /// alone on a quiet host it is judged too (the starved ruling itself: starvation.rs `a_start_timeout_on_a_starved_host_is_undecided`).
+    #[test]
+    fn a_start_timeout_beside_another_failure_is_judged() {
+        let services =
+            "1011.000 I services: process p (pid 9) failed to attach: start timeout at=1011.000\n";
+        let run = |excusable| Ran {
+            excusable,
+            services: services.to_owned(),
+            atld: "atld: hw timeouts: x1 (default)\n".to_owned(),
+            ..failed_run(None)
+        };
+        let starved = crate::starvation::samples::load_for(24, 490, 5, 500);
+        let quiet = crate::starvation::samples::load_for(24, 0, 5, 500);
+        assert!(tap_verdict(&run(None), Some(&starved)).is_err());
+        assert!(tap_verdict(&run(Some(Vec::new())), Some(&quiet)).is_err());
     }
 
     /// The tap script polls the label: one `expect-changed .. within SETTLE_MS` after the tap, no fixed settle between.

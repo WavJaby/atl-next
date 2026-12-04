@@ -589,23 +589,41 @@ fn fps_mean(app: &str) -> Option<f64> {
 pub(crate) struct Ran {
     pub(crate) ok: bool,
     pub(crate) drive: Option<drive::Outcome>,
-    /// The drive's declared-wait Late when it is the run's only failure ([`lone_late`]): what a gate hands the starvation judge.
-    pub(crate) late: Option<Miss>,
+    /// The faults a gate hands the starvation judge when the run failed for one reason the rule weighs ([`excusable`]); None: the red stands.
+    pub(crate) excusable: Option<Vec<Miss>>,
     pub(crate) app: String,
     pub(crate) services: String,
     pub(crate) atld: String,
 }
 
-/// The drive's Late when it alone failed the run: the run's own verdict (`own`) passed and the route check did not stop it. A Late beside any other failure, or a drive failure that is no Late, is judged: None.
-fn lone_late(
+/// [`judge`]'s red when the services log has no resume; [`excusable`] keys on it.
+const NO_RESUME: &str = "no activity resumed";
+
+/// What of a failed run the starvation judge may weigh (`starvation::red`), None when the red stands. `own`: the run's own verdict; `stopped`: the route check stopped the run; `atld_died`: atld
+/// exited by itself (a death is never excused); `app`: the app log.
+/// - The drive's Late when it alone failed: `own` passed, not stopped, the drive failed at a Late.
+/// - No activity resumed and nothing else failed (not stopped, no drive ran, atld alive, no crash / abort / kill in `app`): no fault, so the judge rules on the product timer the services log names
+///   (the start timeout, `starvation::TIMERS`) and judges a no-resume without one.
+fn excusable(
     stopped: bool,
     own: &Result<String, String>,
     drive: Option<&drive::Outcome>,
-) -> Option<Miss> {
-    if stopped || own.is_err() {
+    atld_died: bool,
+    app: &str,
+) -> Option<Vec<Miss>> {
+    if stopped {
         return None;
     }
-    drive.filter(|o| o.error.is_some())?.late.clone()
+    match own {
+        Ok(_) => Some(vec![drive.filter(|o| o.error.is_some())?.late.clone()?]),
+        Err(e) if e.starts_with(NO_RESUME) && drive.is_none() && !atld_died => {
+            // a binder wait in the log is a timer of its own (window::Fault::Unserved), not another failure
+            let other = window::fault_after_timed(app, 0, u64::MAX / 2, 0, false)
+                .is_some_and(|(_, timed)| !timed);
+            (!other).then(Vec::new)
+        }
+        Err(_) => None,
+    }
 }
 
 impl Ran {
@@ -842,6 +860,8 @@ pub(crate) fn run_on(
     if args.verbose {
         println!("---- app log\n{app}");
     }
+    // every attach is a sample of the start timer's need (starvation.rs `Need::Learned`)
+    crate::starvation::record_attaches(&services, &read(&run.atld_log()));
     let ending = Ending {
         complete,
         atld_exited: ended.is_some(),
@@ -865,7 +885,7 @@ pub(crate) fn run_on(
         });
     // a run the route check stopped: its leak first, it is why the app or the script did not finish. Else the drive's failure first: it says what the script could not do, the verdict
     // only what the app did
-    let late = lone_late(stopped, &outcome, driven.as_ref());
+    let excusable = excusable(stopped, &outcome, driven.as_ref(), atld_end.is_some(), &app);
     let outcome = match (&driven, steps.is_some()) {
         _ if stopped => Err(leak.unwrap_or_else(|| "audio-route: the run was stopped".into())),
         (Some(drive::Outcome { error: Some(e), .. }), _) => Err(format!("drive: {e:#}")),
@@ -885,7 +905,7 @@ pub(crate) fn run_on(
     Ok(Ran {
         ok,
         drive: driven,
-        late,
+        excusable,
         app,
         services,
         atld: read(&run.atld_log()),
@@ -2420,10 +2440,9 @@ fn judge(
         None => (app, atld_exited),
     };
     let Some(last) = last_resumed(services) else {
-        return Err(
-            "no activity resumed: the services log has no `services: activity resumed` line"
-                .to_owned(),
-        );
+        return Err(format!(
+            "{NO_RESUME}: the services log has no `services: activity resumed` line"
+        ));
     };
     if !settled(services) {
         return Err(format!(
@@ -2503,21 +2522,51 @@ mod tests {
     #[test]
     fn a_late_beside_a_run_failure_is_judged() {
         let ok: Result<String, String> = Ok("resumed".to_owned());
-        let red: Result<String, String> = Err("no activity resumed".to_owned());
+        let red: Result<String, String> = Err("not settled after Main".to_owned());
+        let lone = |stopped, own: &Result<String, String>, drive: Option<&drive::Outcome>| {
+            excusable(stopped, own, drive, false, "")
+        };
         assert_eq!(
-            lone_late(false, &ok, Some(&failed_drive(Some(late())))),
-            Some(late())
+            lone(false, &ok, Some(&failed_drive(Some(late())))),
+            Some(vec![late()])
+        );
+        assert_eq!(lone(false, &red, Some(&failed_drive(Some(late())))), None);
+        assert_eq!(lone(true, &ok, Some(&failed_drive(Some(late())))), None);
+        assert_eq!(lone(false, &ok, Some(&failed_drive(None))), None);
+        assert_eq!(lone(false, &ok, None), None);
+    }
+
+    /// A no-resume (the start timeout's red) goes to the judge with no fault, so the services log's timer decides; beside another failure (route stop, a drive that ran, atld's own exit, a crash,
+    /// another red) it is judged. A binder wait in the app log is a timer, no other failure.
+    #[test]
+    fn a_no_resume_beside_another_failure_is_judged() {
+        let no_resume: Result<String, String> =
+            Err(format!("{NO_RESUME}: the services log has no line"));
+        let crash = "1000.000 1 2 E AndroidRuntime: FATAL EXCEPTION: main\n";
+        let unserved = format!("1000.000 1 2 I ServiceManager: {}\n", window::UNSERVED_WAIT);
+        assert_eq!(
+            excusable(false, &no_resume, None, false, ""),
+            Some(Vec::new())
         );
         assert_eq!(
-            lone_late(false, &red, Some(&failed_drive(Some(late())))),
+            excusable(false, &no_resume, None, false, &unserved),
+            Some(Vec::new())
+        );
+        assert_eq!(excusable(true, &no_resume, None, false, ""), None);
+        assert_eq!(excusable(false, &no_resume, None, true, ""), None);
+        assert_eq!(excusable(false, &no_resume, None, false, crash), None);
+        assert_eq!(
+            excusable(
+                false,
+                &no_resume,
+                Some(&failed_drive(Some(late()))),
+                false,
+                ""
+            ),
             None
         );
-        assert_eq!(
-            lone_late(true, &ok, Some(&failed_drive(Some(late())))),
-            None
-        );
-        assert_eq!(lone_late(false, &ok, Some(&failed_drive(None))), None);
-        assert_eq!(lone_late(false, &ok, None), None);
+        let other: Result<String, String> = Err("the script never ran".to_owned());
+        assert_eq!(excusable(false, &other, None, false, ""), None);
     }
 
     /// A run that ended before its app: the display's logs are in its numbered dir beside atld's, and a file the run did not write is no error.
