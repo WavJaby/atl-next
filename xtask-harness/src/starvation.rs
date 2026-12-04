@@ -327,6 +327,23 @@ fn fired_budget(
     })
 }
 
+/// A wall-clock span (ms, the logcat clock) on the samples' CLOCK_MONOTONIC, through [`Samples::monotonic_of`] as [`fired_budget`] maps its fire. None without samples or when an end falls outside them (no budget: judged).
+pub(crate) fn wall_span(
+    samples: Option<&Samples>,
+    from_wall_ms: u64,
+    to_wall_ms: u64,
+) -> Option<Span> {
+    let samples = samples?;
+    let mono =
+        |wall_ms: u64| samples.monotonic_of(i64::try_from(wall_ms).ok()?.checked_mul(1_000_000)?);
+    let found = Span {
+        from_ns: mono(from_wall_ms)?,
+        to_ns: mono(to_wall_ms)?,
+    };
+    let covered = samples.span()?;
+    (covered.from_ns <= found.from_ns && found.to_ns <= covered.to_ns).then_some(found)
+}
+
 /// A red run's verdict under the rule: Some(starved ruling) when it is undecided, None when the red stands. `faults`: the run's failing checks (not `not reached`). `services`: the services log.
 /// - A fired product timer decides alone (a death or a late answer it caused follows from it): undecided only when every fired timer lost its margin.
 /// - Else the run is undecided only when its one fault is a late declared wait whose budget the host took: a second failing check is no consequence of that wait, so the red stands.

@@ -21,7 +21,7 @@ use crate::atld_run::{Package, Run, Runtime, children_outside_broker, counter_li
 use crate::gl_scene::{Judged, Scene};
 use crate::native_load::PLAYER_STEPS;
 use crate::test_fonts;
-use crate::wait::{LOOP_POLL, Miss, WATCH_POLL, Wait, until_child};
+use crate::wait::{self, LOOP_POLL, Miss, WATCH_POLL, Wait, until_child};
 use crate::window::{self, WINDOW_MS};
 use crate::{gl_probe, jni_fixture, manifest};
 
@@ -2980,6 +2980,8 @@ const IMPORTANCE_SERVICE: i32 = 300;
 const SERVICE_RESTART_DURATION_MS: u64 = 1_000;
 /// Above the upper bound: the death's binder notice and the spawn's own latency, which the rule's numbers do not count.
 const STICKY_SLACK_MS: u64 = 1_000;
+/// The measured wait of the sticky restart: the kill -> the restart line, bound = the verdict's `hi`.
+const STICKY_WAIT: &str = "app-sticky-restart";
 /// The not-sticky fence (services log): atld's line for the not-sticky process's death, logged after that death's restart decisions (activity.rs app_died).
 /// A restart starts only from a decision (active_services.rs services_died: `restart of <pkg>/<class> scheduled`), so none logged before this line means none.
 /// No time bound: a window shorter than the sticky rule's bound (12 s at x1, 22 s at x2) passes a restart started after it.
@@ -3095,10 +3097,27 @@ impl StickyCase {
             SERVICE_RESTART_DURATION_MS,
             SERVICE_RESTART_DURATION_MS + hw.scale(PROC_START_TIMEOUT_BASE_MS) + STICKY_SLACK_MS,
         );
+        wait::record(
+            STICKY_WAIT,
+            Duration::from_millis(gap),
+            Duration::from_millis(hi),
+            None,
+        );
         if !(lo..=hi).contains(&gap) {
-            return Err(RowMiss::Wrong(format!(
+            let why = format!(
                 "sticky: restart {gap} ms after the kill, want {lo}..={hi} ms (the restart timer, then an attach within PROC_START_TIMEOUT)"
-            )));
+            );
+            // past hi: the restart ran late on the host, a measured wait over [kill, restart]; before lo starvation cannot make it early: Wrong
+            return Err(if gap > hi {
+                RowMiss::Late(Measured {
+                    wait: STICKY_WAIT,
+                    why,
+                    bound: Duration::from_millis(hi),
+                    span: Stamps::Wall(at, restart),
+                })
+            } else {
+                RowMiss::Wrong(why)
+            });
         }
         let restarted = started_count(atld, package, NOT_STICKY_PROC).saturating_sub(starts_before);
         if restarted > 0 {
@@ -3434,6 +3453,26 @@ mod sticky_case_tests {
         ));
     }
 
+    /// A restart past the upper bound is a measured wait over [kill, restart] with bound hi (x1: 1 s + 10 s + 1 s = 12 000 ms); one before the lower bound stays Wrong.
+    #[test]
+    fn a_late_sticky_restart_is_measured_an_early_one_is_wrong() {
+        let atld = format!("{ATLD_X1}{ATLD_START}");
+        let lo = SERVICE_RESTART_DURATION_MS;
+        let hi = SERVICE_RESTART_DURATION_MS + PROC_START_TIMEOUT_BASE_MS + STICKY_SLACK_MS;
+        let gap = hi + 500;
+        match case(10_000 + gap).verdict(&atld, SERVICES_DIED, "com.example.atltest") {
+            Err(RowMiss::Late(m)) => {
+                assert_eq!(m.span, Stamps::Wall(10_000, 10_000 + gap));
+                assert_eq!(m.bound, Duration::from_millis(hi));
+            }
+            other => panic!("want Late, got {other:?}"),
+        }
+        assert!(matches!(
+            case(10_000 + lo - 1).verdict(&atld, SERVICES_DIED, "com.example.atltest"),
+            Err(RowMiss::Wrong(_))
+        ));
+    }
+
     /// A not-sticky start logged after the kill (atld's `started` line) fails the verdict; the starts before the kill do not count.
     #[test]
     fn not_sticky_restart_fails_and_its_first_start_does_not_count() {
@@ -3596,6 +3635,9 @@ const FGS_ANR_DELAY_MS: u64 = 10_000;
 const FGS_SLACK_MS: u64 = 1_000;
 /// Sampled this long after the stop, well before the ANR: alive here shows the ANR, not something earlier, is what ends the process.
 const FGS_ALIVE_AFTER_STOP_MS: u64 = 5_000;
+/// The alive sample's measured wait: its due time (stop + ALIVE) to the earliest ANR end (stop + ANR delay - slack) = the room the sample has.
+const FGS_ALIVE_BOUND_MS: u64 = FGS_ANR_DELAY_MS - FGS_SLACK_MS - FGS_ALIVE_AFTER_STOP_MS;
+const FGS_ALIVE_WAIT: &str = "app-fgs-alive-sample";
 
 /// The FGS rows' state: [`ForegroundCase::poll`] in the watch after the marker, [`ForegroundCase::verdicts`] in the judge. `fgs`: the gate kills `:fgs` once its startForeground is logged and its start's result applied,
 /// and the foreground state must end with the process. `fgstimeout`: AtlFgsSilent is left alone; it is stopped 30 s after its start and the headless process ends 10 s after that.
@@ -3613,6 +3655,8 @@ struct ForegroundCase {
     timeout_stop: Option<u64>,
     /// the process's state sampled at stop + FGS_ALIVE_AFTER_STOP_MS, and at the ANR's end (stop + FGS_ANR_DELAY_MS + FGS_SLACK_MS): true = gone
     alive_after_stop: Option<bool>,
+    /// wall ms of the alive sample (the poll's `now` when it read the state): a sample past the earliest ANR end is a late wait ([`ForegroundCase::timeout_verdict`])
+    alive_sampled_at: Option<u64>,
     gone_after_anr: Option<bool>,
 }
 
@@ -3698,6 +3742,7 @@ impl ForegroundCase {
         };
         if self.alive_after_stop.is_none() && now >= stop + FGS_ALIVE_AFTER_STOP_MS {
             self.alive_after_stop = Some(process_alive(pid));
+            self.alive_sampled_at = Some(now);
         }
         if self.gone_after_anr.is_none() && now >= stop + FGS_ANR_DELAY_MS + FGS_SLACK_MS {
             self.gone_after_anr = Some(!process_alive(pid));
@@ -3768,6 +3813,15 @@ impl ForegroundCase {
                 "fgstimeout: no {FGS_TIMEOUT_START:?} and {FGS_TIMEOUT_STOP:?} lines (AtlFgsSilent)"
             )));
         };
+        // the sample's lateness, a measured wait over [stop + ALIVE, sampled]: recorded whenever the sample was taken
+        if let Some(sampled) = self.alive_sampled_at {
+            wait::record(
+                FGS_ALIVE_WAIT,
+                Duration::from_millis(sampled.saturating_sub(stop + FGS_ALIVE_AFTER_STOP_MS)),
+                Duration::from_millis(FGS_ALIVE_BOUND_MS),
+                None,
+            );
+        }
         // the timer is armed at the start's delivery, before onStartCommand logs its stamp (AS :6199-6204): the stop can fall a little before 30 s after the stamp
         let stopped_after = stop.saturating_sub(start);
         let (lo, hi) = (
@@ -3785,6 +3839,22 @@ impl ForegroundCase {
             )));
         }
         // a sample the watch never took: Absent; a sample that found the process alive (alive_after_stop) or still there (gone_after_anr): Wrong
+        // gone at a sample taken past the earliest ANR end (stop + ANR delay - slack): the ANR may have ended it, so the sample is late, not early
+        if self.alive_after_stop == Some(false)
+            && let Some(sampled) = self.alive_sampled_at
+            && sampled > stop + FGS_ANR_DELAY_MS - FGS_SLACK_MS
+        {
+            return Err(RowMiss::Late(Measured {
+                wait: FGS_ALIVE_WAIT,
+                why: format!(
+                    "fgstimeout: alive {FGS_ALIVE_AFTER_STOP_MS} ms after its stop = Some(false), sampled {} ms after its stop: past the ANR's earliest end (+{} ms), so the ANR may have ended it",
+                    sampled - stop,
+                    FGS_ANR_DELAY_MS - FGS_SLACK_MS
+                ),
+                bound: Duration::from_millis(FGS_ALIVE_BOUND_MS),
+                span: Stamps::Wall(stop + FGS_ALIVE_AFTER_STOP_MS, sampled),
+            }));
+        }
         if self.alive_after_stop != Some(true) {
             let why = format!(
                 "fgstimeout: alive {FGS_ALIVE_AFTER_STOP_MS} ms after its stop = {:?}, want Some(true): something ended it before the ANR",
@@ -3858,6 +3928,7 @@ mod foreground_case_tests {
             timeout_pid: Some(77),
             timeout_stop: Some(10_000 + 30_000),
             alive_after_stop: Some(true),
+            alive_sampled_at: None,
             gone_after_anr: Some(true),
         }
     }
@@ -3914,6 +3985,33 @@ mod foreground_case_tests {
         assert!(stopped(31_000).timeout_verdict(&services(1, 1)).is_ok());
         assert!(stopped(31_001).timeout_verdict(&services(1, 1)).is_err());
         assert!(stopped(28_999).timeout_verdict(&services(1, 1)).is_err());
+    }
+
+    /// A sample taken past the earliest ANR end (stop + 9 s) is a measured wait over [stop + 5 s, sampled], bound 4 s (10 s - 1 s - 5 s); one taken before it stays Wrong.
+    #[test]
+    fn a_late_alive_sample_is_measured() {
+        let stop = 10_000 + 30_000;
+        let late = ForegroundCase {
+            alive_after_stop: Some(false),
+            alive_sampled_at: Some(stop + FGS_ANR_DELAY_MS + 1_000),
+            ..passing()
+        };
+        match late.timeout_verdict(&services(1, 1)) {
+            Err(RowMiss::Late(m)) => {
+                assert_eq!(m.span, Stamps::Wall(stop + 5_000, stop + 11_000));
+                assert_eq!(m.bound, Duration::from_millis(4_000));
+            }
+            other => panic!("want Late, got {other:?}"),
+        }
+        let early = ForegroundCase {
+            alive_after_stop: Some(false),
+            alive_sampled_at: Some(stop + FGS_ALIVE_AFTER_STOP_MS + 100),
+            ..passing()
+        };
+        assert!(matches!(
+            early.timeout_verdict(&services(1, 1)),
+            Err(RowMiss::Wrong(_))
+        ));
     }
 
     /// The process must run past the ANR's start and end when the ANR is what ends it: alive at +5 s, gone at +11 s (AMC :320 + one slack).
@@ -4069,40 +4167,87 @@ const REMOTE_UI_SKIPPED: [(&str, &str); 4] = [
     ),
 ];
 
-/// A failing row of [`judge`]: its line never came (`Absent`), or came with a wrong value or failed otherwise (`Wrong`).
+/// A failing row of [`judge`]: its line never came (`Absent`), or came with a wrong value or failed otherwise (`Wrong`). `Late`: a measured wait ran out its bound ([`late_miss`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RowMiss {
     Absent(String),
     Wrong(String),
+    Late(Measured),
 }
 
 impl RowMiss {
     fn why(&self) -> &str {
         match self {
             Self::Absent(s) | Self::Wrong(s) => s,
+            Self::Late(m) => &m.why,
         }
     }
 }
 
-/// The faults the starvation rule weighs for a red run: the late progress wait alone when every failing row is absent (each its consequence); else every row as `Wrong`, so the red stands
-/// (bar a fired timer, which [`crate::starvation::red`] weighs alone).
-fn watch_faults(rows: &[RowMiss], late: Option<&Miss>) -> Vec<Miss> {
+/// A declared wait that ran out its bound: its name, its text, the bound, and the span it ran on `span`'s clock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Measured {
+    wait: &'static str,
+    why: String,
+    bound: Duration,
+    span: Stamps,
+}
+
+/// The clock of a measured span's stamps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stamps {
+    /// logcat wall ms (the app's and services' stamps)
+    Wall(u64, u64),
+}
+
+/// A late row as the starvation rule's fault: its span on the samples' clock ([`crate::starvation::wall_span`]). No span (no samples, or outside them): no budget, judged.
+fn late_miss(
+    m: &Measured,
+    samples: Option<&atl_host_load::Samples>,
+    need: Option<Duration>,
+) -> Miss {
+    let Stamps::Wall(from, to) = m.span;
+    Miss::Late {
+        name: m.wait.to_owned(),
+        why: m.why.clone(),
+        budget: crate::starvation::wall_span(samples, from, to).map(|found| {
+            crate::starvation::Budget {
+                wait: m.wait.to_owned(),
+                bound: m.bound,
+                need,
+                span: found,
+            }
+        }),
+    }
+}
+
+/// The faults the starvation rule weighs for a red run: the late progress wait alone when every failing row is absent (each its consequence); else each row as its fault: a `Late` row its measured wait ([`late_miss`]),
+/// the rest `Wrong`, so the red stands (bar a fired timer, which [`crate::starvation::red`] weighs alone).
+fn watch_faults(
+    rows: &[RowMiss],
+    late: Option<&Miss>,
+    samples: Option<&atl_host_load::Samples>,
+) -> Vec<Miss> {
     match late {
         Some(late @ Miss::Late { .. }) if rows.iter().all(|r| matches!(r, RowMiss::Absent(_))) => {
             vec![late.clone()]
         }
         _ => rows
             .iter()
-            .map(|r| Miss::Wrong(r.why().to_owned()))
+            .map(|r| match r {
+                RowMiss::Late(m) => late_miss(m, samples, wait::derived_need(m.wait)),
+                RowMiss::Absent(_) | RowMiss::Wrong(_) => Miss::Wrong(r.why().to_owned()),
+            })
             .collect(),
     }
 }
 
-/// Files a failing row into judge's lists: an absent line into `absent`, a wrong value into `whys`.
-fn route(row: RowMiss, whys: &mut Vec<String>, absent: &mut Vec<String>) {
+/// Files a failing row into judge's lists: an absent line into `absent`, a wrong value into `whys`, a measured late wait into `late`.
+fn route(row: RowMiss, whys: &mut Vec<String>, absent: &mut Vec<String>, late: &mut Vec<Measured>) {
     match row {
         RowMiss::Absent(why) => absent.push(why),
         RowMiss::Wrong(why) => whys.push(why),
+        RowMiss::Late(m) => late.push(m),
     }
 }
 
@@ -4121,7 +4266,7 @@ fn rule_red(
     }
     crate::starvation::judge_row_on(
         "app",
-        &watch_faults(rows, progress_late),
+        &watch_faults(rows, progress_late, samples),
         services,
         atld,
         samples,
@@ -4177,8 +4322,9 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
     let bridge1 = app.lines().find(|l| l.contains(BRIDGE1));
     let bridge1_ok = bridge1.is_some();
     let mut whys = jni_fixture::shape_failures(libs)?;
-    // judged_lines rows whose line never came ([`RowMiss::Absent`]); every other why is a wrong value
+    // judged_lines rows whose line never came ([`RowMiss::Absent`]); a wait that ran out its bound ([`RowMiss::Late`]); every other why is a wrong value
     let mut absent = Vec::new();
+    let mut late = Vec::new();
     if let Some(f) = &fault {
         whys.push(format!("the app faulted: {f}"));
         println!("---- app log (last {TAIL} lines)\n{}", tail(&app, TAIL));
@@ -4206,11 +4352,11 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
     if passed && !remote {
         match sticky.verdict(&atld_log, &services_log, app_name) {
             Ok(pass) => println!("app: pass {pass}"),
-            Err(row) => route(row, &mut whys, &mut absent),
+            Err(row) => route(row, &mut whys, &mut absent, &mut late),
         }
         match crash_verdict(&services_log, app_name) {
             Ok(pass) => println!("app: pass {pass}"),
-            Err(row) => route(row, &mut whys, &mut absent),
+            Err(row) => route(row, &mut whys, &mut absent, &mut late),
         }
         // the FGS rows (ForegroundCase) run in the same watch, from their own processes' logs
         for verdict in foreground.verdicts(
@@ -4220,7 +4366,7 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
         ) {
             match verdict {
                 Ok(pass) => println!("app: pass {pass}"),
-                Err(row) => route(row, &mut whys, &mut absent),
+                Err(row) => route(row, &mut whys, &mut absent, &mut late),
             }
         }
     }
@@ -4517,6 +4663,7 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
         .into_iter()
         .map(RowMiss::Wrong)
         .chain(absent.into_iter().map(RowMiss::Absent))
+        .chain(late.into_iter().map(RowMiss::Late))
         .collect();
     if !rows.is_empty() {
         let whys: Vec<String> = rows.iter().map(|r| r.why().to_owned()).collect();
@@ -4931,16 +5078,73 @@ mod tests {
             "c: want z, got Some(\"q\")",
         );
         let absent = [RowMiss::Absent(a.to_owned()), RowMiss::Absent(b.to_owned())];
-        assert_eq!(watch_faults(&absent, Some(&late)), vec![late.clone()]);
+        assert_eq!(watch_faults(&absent, Some(&late), None), vec![late.clone()]);
         let mixed = [RowMiss::Absent(a.to_owned()), RowMiss::Wrong(w.to_owned())];
         assert_eq!(
-            watch_faults(&mixed, Some(&late)),
+            watch_faults(&mixed, Some(&late), None),
             vec![Miss::Wrong(a.to_owned()), Miss::Wrong(w.to_owned())]
         );
         assert_eq!(
-            watch_faults(&absent, None),
+            watch_faults(&absent, None, None),
             vec![Miss::Wrong(a.to_owned()), Miss::Wrong(b.to_owned())]
         );
+    }
+
+    /// A measured late row over the samples: starved (1400 ms span, stalled 1372 ms by hand: 98 % of it, the linear rate of `load(490, ..)`; 28 ms left < need 100 ms) -> undecided;
+    /// quiet (no stall) -> judged; no samples, or a span outside them -> no budget -> judged.
+    #[test]
+    fn a_measured_late_on_a_starved_host_is_undecided() {
+        use crate::starvation::{Run, red, samples::load};
+        let m = Measured {
+            wait: "app-test-wait",
+            why: "x".to_owned(),
+            bound: Duration::from_millis(1000),
+            span: Stamps::Wall(1_000_500, 1_001_900),
+        };
+        let need = Some(Duration::from_millis(100));
+        let starved = load(490, 5, 500);
+        let miss = late_miss(&m, Some(&starved), need);
+        assert!(
+            red(&Run::cpu("app", Some(&starved)), &[&miss], "")
+                .is_some_and(|r| r.supply().is_some())
+        );
+        let quiet = load(0, 5, 500);
+        let miss_quiet = late_miss(&m, Some(&quiet), need);
+        assert_eq!(
+            red(&Run::cpu("app", Some(&quiet)), &[&miss_quiet], ""),
+            None
+        );
+        let no_samples = late_miss(&m, None, need);
+        assert_eq!(red(&Run::cpu("app", None), &[&no_samples], ""), None);
+        let outside = Measured {
+            span: Stamps::Wall(1_003_000, 1_004_000),
+            ..m
+        };
+        assert!(matches!(
+            late_miss(&outside, Some(&starved), need),
+            Miss::Late { budget: None, .. }
+        ));
+    }
+
+    /// A measured late row beside another failing row: two faults, so the red stands even on a starved host.
+    #[test]
+    fn a_measured_late_next_to_another_row_stays_red() {
+        use crate::starvation::{Run, red, samples::load};
+        let m = Measured {
+            wait: "app-test-wait",
+            why: "x".to_owned(),
+            bound: Duration::from_millis(1000),
+            span: Stamps::Wall(1_000_500, 1_001_900),
+        };
+        let starved = load(490, 5, 500);
+        let faults = watch_faults(
+            &[RowMiss::Late(m), RowMiss::Wrong("x".to_owned())],
+            None,
+            Some(&starved),
+        );
+        assert_eq!(faults.len(), 2, "{faults:?}");
+        let refs: Vec<&Miss> = faults.iter().collect();
+        assert_eq!(red(&Run::cpu("app", Some(&starved)), &refs, ""), None);
     }
 
     /// A fired timer rules a red with no late watch: judged on the gate's samples when local and atld is up. A remote run and a dead atld are never excused.
