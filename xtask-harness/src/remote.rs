@@ -3237,11 +3237,9 @@ mod tests {
         std::fs::create_dir_all(dir.join("rt")).unwrap();
         let d = dir.display();
         let _live = std::os::unix::net::UnixListener::bind(dir.join("sock")).unwrap();
+        // no write fd in this process: a parallel test's spawn would inherit it and the exec fail ETXTBSY (labwc never started)
         let tool = |name: &str, body: &str| {
-            use std::os::unix::fs::PermissionsExt;
-            let path = dir.join("bin").join(name);
-            std::fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            atl_exec_fixture::write_exe(&dir.join("bin").join(name), &format!("#!/bin/sh\n{body}"));
         };
         tool(
             "labwc",
@@ -4376,9 +4374,7 @@ esac
         let log = dir.join("setup.log");
         let run = |line: &str| {
             let setup = dir.join("setup");
-            std::fs::write(&setup, format!("#!/bin/sh\necho '{line}'\n")).unwrap();
-            std::fs::set_permissions(&setup, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-                .unwrap();
+            atl_exec_fixture::write_exe(&setup, &format!("#!/bin/sh\necho '{line}'\n"));
             let _ = std::fs::remove_file(&log);
             let _ = std::fs::remove_file(dir.join(HOST_LIMIT_FILE));
             let script = format!(
@@ -4470,7 +4466,6 @@ esac
     /// `--view` refuses by name when the target has no wayvnc on its PATH; with one, the check passes. The probe runs here with a PATH of the test's own.
     #[test]
     fn view_check_refuses_a_target_without_wayvnc() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = temp("view-check");
         let _ = std::fs::remove_dir_all(&dir);
         let bin = dir.join("bin");
@@ -4485,9 +4480,7 @@ esac
         };
         let err = format!("{:#}", ask().unwrap_err());
         assert!(err.contains("wayvnc is not on PATH"), "{err}");
-        let fake = bin.join("wayvnc");
-        std::fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        atl_exec_fixture::write_exe(&bin.join("wayvnc"), "#!/bin/sh\nexit 0\n");
         assert!(ask().is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4522,11 +4515,7 @@ esac
                     })
                     .collect();
                 if labwc {
-                    use std::os::unix::fs::PermissionsExt;
-                    let fake = bin.join("labwc");
-                    std::fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
-                    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755))
-                        .unwrap();
+                    atl_exec_fixture::write_exe(&bin.join("labwc"), "#!/bin/sh\nexit 0\n");
                 }
                 // one process naming DISPLAY=:n, and the socket that display names
                 let _x11: Option<std::os::unix::net::UnixListener> = x11.map(|n| {
@@ -4614,10 +4603,7 @@ esac
                 })
                 .collect();
             if labwc {
-                use std::os::unix::fs::PermissionsExt;
-                let fake = bin.join("labwc");
-                std::fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
-                std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+                atl_exec_fixture::write_exe(&bin.join("labwc"), "#!/bin/sh\nexit 0\n");
             }
             let out = Command::new("/bin/sh")
                 .args([
