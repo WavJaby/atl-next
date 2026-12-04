@@ -867,7 +867,7 @@ mod tests {
     fn an_app_timer_line_spans_the_second_before_it() {
         let t = Timer {
             name: "app timer",
-            fired: "Waited one second for",
+            fired: crate::window::UNSERVED_WAIT,
             period: Period::Fixed(Duration::from_secs(1)),
             need: Some(Duration::from_millis(100)),
             log: Log::App,

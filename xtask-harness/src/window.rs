@@ -977,10 +977,7 @@ fn print_calls(all: &[Event], marked: u64) {
 
 /// The app's waits on a service nothing serves (libbinder's IServiceManager.cpp:727, "Waited one second for <service>"), from the marker on: the calls those waits hold up.
 fn print_waits(app_after: &[&str]) {
-    for l in app_after
-        .iter()
-        .filter(|l| l.contains("Waited one second for"))
-    {
+    for l in app_after.iter().filter(|l| l.contains(UNSERVED_WAIT)) {
         println!("window: app waits, service not served: {l}");
     }
 }
@@ -1957,12 +1954,11 @@ fn ping_hold_check(app: &str) -> Result<String, String> {
 const ATTACHED_ON_DISPLAY: &str = "module attached: GTK";
 const DISPLAY_THREAD: &str = "on thread atl-display";
 
-/// The index of the module's attach line in `app`, which must name the display thread.
-pub(crate) fn attached_on_display(app: &str) -> Result<usize, String> {
-    let (at, line) = app
+/// The module's attach line in `app` exists and names the display thread.
+pub(crate) fn attached_on_display(app: &str) -> Result<(), String> {
+    let line = app
         .lines()
-        .enumerate()
-        .find(|(_, l)| l.contains(ATTACHED_ON_DISPLAY))
+        .find(|l| l.contains(ATTACHED_ON_DISPLAY))
         .ok_or("no module attach line in the app log")?;
     if !line.contains(DISPLAY_THREAD) {
         return Err(format!(
@@ -1970,7 +1966,7 @@ pub(crate) fn attached_on_display(app: &str) -> Result<usize, String> {
             line.trim()
         ));
     }
-    Ok(at)
+    Ok(())
 }
 
 /// Stage `gtk` sub-gate (c): the probe's verdict. The ping is answered, no pong comes while the UI thread sleeps, and the pong follows the sleep.
