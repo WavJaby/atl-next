@@ -2904,8 +2904,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
                     .any(|l| l.contains(MARKER)),
                 atld_exited,
                 no_marker: format!("no {MARKER:?} line (atld rc {rc})"),
-                marker_late: None,
-                progress_late: None,
+                last_late: None,
                 local: None,
                 sticky: &StickyCase::default(),
                 foreground: &ForegroundCase::default(),
@@ -3076,8 +3075,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         passed,
         atld_exited: ended.is_some(),
         no_marker,
-        marker_late: marker_late.as_ref(),
-        progress_late: progress_late.as_ref(),
+        last_late: marker_late.as_ref().or(progress_late.as_ref()),
         local: Some(outside),
         sticky: &sticky,
         foreground: &foreground,
@@ -4265,9 +4263,8 @@ struct AppJudge<'a> {
     atld_exited: bool,
     /// Why there is no marker, for the verdict.
     no_marker: String,
-    /// The marker wait's late miss, and the watch's last progress wait's late miss (None: on time, or a remote run: no samples on this host, so the red stands).
-    marker_late: Option<&'a Miss>,
-    progress_late: Option<&'a Miss>,
+    /// The run's last wait, when it ran late: the marker wait's, or the watch's last progress wait's (only a marked run watches). None: on time, or a remote run (no samples on this host, so the red stands).
+    last_late: Option<&'a Miss>,
     /// A run on this host: the children-outside-broker snapshot (None = atld had ended first). None here = a remote UI run, whose checks that read this host
     /// (its /proc, its nice limit, its network) or need the gate's own stop (exit totals) are skipped and named ([`REMOTE_UI_SKIPPED`]).
     local: Option<Option<Vec<String>>>,
@@ -4389,12 +4386,13 @@ fn excusable(local: bool, atld_exited: bool, fault: Option<&(String, bool)>) -> 
     local && !atld_exited && fault.is_none_or(|(_, timed)| *timed)
 }
 
-/// The starvation rule over a red app run ([`excusable`] only): `rows` are its failing rows, `progress_late` the watch's last late progress wait, `app` the app log, whose binder wait lines
-/// (starvation.rs TIMERS, `Log::App`) the rule judges as fired timers; a binder fault stays a `Wrong` row, so only its timer can excuse it. Some(exit 4) when the rule excuses the red.
+/// The starvation rule over a red app run ([`excusable`] only), marked or not: `rows` are its failing rows (no marker: an `Absent` row), `late` its last late wait (marker or progress), `app` the
+/// app log, whose binder wait lines (starvation.rs TIMERS, `Log::App`) the rule judges as fired timers; a binder fault stays a `Wrong` row, so only its timer can excuse it. Some(exit 4) when the
+/// rule excuses the red.
 fn rule_red(
     excusable: bool,
     rows: &[RowMiss],
-    progress_late: Option<&Miss>,
+    late: Option<&Miss>,
     app: &str,
     services: &str,
     atld: &str,
@@ -4405,7 +4403,7 @@ fn rule_red(
     }
     crate::starvation::judge_row_on(
         "app",
-        &watch_faults(rows, progress_late, samples),
+        &watch_faults(rows, late, samples),
         app,
         services,
         atld,
@@ -4435,8 +4433,7 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
         passed,
         atld_exited,
         ref no_marker,
-        marker_late,
-        progress_late,
+        last_late,
         ref local,
         ref desktop,
         grant_notifications,
@@ -4468,6 +4465,10 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
     if let Some((f, _)) = &fault {
         whys.push(format!("the app faulted: {f}"));
         println!("---- app log (last {TAIL} lines)\n{}", tail(&app, TAIL));
+    }
+    // no marker: the late marker wait's consequence, so the one rule ([`rule_red`]) weighs it as a marked run's absent rows, behind the same fault guard
+    if !passed {
+        absent.push(no_marker.clone());
     }
     if passed && !cacerts.starts_with("trusted ") {
         whys.push(format!("CA store: {cacerts}"));
@@ -4832,6 +4833,16 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
         for why in &whys {
             println!("app: FAIL {why}");
         }
+        if !passed {
+            println!("---- atld log\n{}", tail(&atld_log, TAIL));
+            if fault.is_none() {
+                println!("---- app log (last {TAIL} lines)\n{}", tail(&app, TAIL));
+            }
+            println!(
+                "---- services log (last {TAIL} lines)\n{}",
+                tail(&services_log, TAIL)
+            );
+        }
         // the starvation rule (starvation.rs) on every local red; a run whose atld ended or whose app crashed, aborted or was killed is never excused. The samples are read for a local red only
         let samples = if remote {
             None
@@ -4841,7 +4852,7 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
         if let Some(code) = rule_red(
             excusable(!remote, atld_exited, fault.as_ref()),
             &rows,
-            progress_late,
+            last_late,
             &app,
             &services_log,
             &atld_log,
@@ -4930,36 +4941,12 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
         }
         return Ok(ExitCode::SUCCESS);
     }
-    if passed {
-        println!(
-            "app: FAIL the allocator did not register:\n{}",
-            gralloc_log.trim()
-        );
-        let why = format!("the allocator did not register: {}", gralloc_log.trim());
-        println!("{}", crate::verdict::gate(gate, std::slice::from_ref(&why)));
-        return Ok(ExitCode::FAILURE);
-    }
-    let why = no_marker.clone();
-    println!("app: FAIL {why}");
-    // the starvation rule on a late marker wait (local runs only: a remote run has no samples here); a run whose atld exited is never excused
-    if !remote
-        && !atld_exited
-        && let Some(late @ Miss::Late { .. }) = marker_late
-        && let Some(code) = crate::starvation::judge_row(
-            "app",
-            std::slice::from_ref(late),
-            &services_log,
-            &atld_log,
-        )
-    {
-        return Ok(code);
-    }
-    println!("---- atld log\n{}", tail(&read(&run.atld_log()), TAIL));
-    println!("---- app log (last {TAIL} lines)\n{}", tail(&app, TAIL));
+    // a run without a marker has its Absent row, so it ended above
     println!(
-        "---- services log (last {TAIL} lines)\n{}",
-        tail(&services_log, TAIL)
+        "app: FAIL the allocator did not register:\n{}",
+        gralloc_log.trim()
     );
+    let why = format!("the allocator did not register: {}", gralloc_log.trim());
     println!("{}", crate::verdict::gate(gate, std::slice::from_ref(&why)));
     Ok(ExitCode::FAILURE)
 }
@@ -5072,15 +5059,23 @@ fn remote_verdict(
     })
 }
 
-/// The app's first fault up to the watch's end (marker + WINDOW_MS), from the log's start: the app's other threads run before onCreate (hwui's RenderThread made its EGL context 50 ms before the marker when it aborted, round-4 run). None without a marker.
+/// The app's first fault up to the watch's end (marker + WINDOW_MS), from the log's start: the app's other threads run before onCreate (hwui's RenderThread made its EGL context 50 ms before the marker when it aborted, round-4 run).
+/// No marker -> the whole log (the marker wait ran to its end), offsets from its first line: a crash before a late marker must keep the red from the starvation rule ([`excusable`]).
 fn fault(app_log: &str, atld_exited: bool) -> Option<String> {
     fault_timed(app_log, atld_exited).map(|(text, _)| text)
 }
 
 /// [`fault`] + whether every fault in that span is a binder wait (window::fault_after_timed): only then may the starvation rule weigh the red ([`excusable`]).
 fn fault_timed(app_log: &str, atld_exited: bool) -> Option<(String, bool)> {
-    let marker_ms = window::verdict(app_log, MARKER, atld_exited, WINDOW_MS).marker_ms?;
-    window::fault_after_timed(app_log, 0, marker_ms + WINDOW_MS, marker_ms, atld_exited)
+    // (offsets told from, window end)
+    let (ref_ms, to_ms) = match window::verdict(app_log, MARKER, atld_exited, WINDOW_MS).marker_ms {
+        Some(marker_ms) => (marker_ms, marker_ms + WINDOW_MS),
+        None => {
+            let stamps = || app_log.lines().filter_map(window::line_stamp);
+            (stamps().min().unwrap_or(0), stamps().max().unwrap_or(0))
+        }
+    };
+    window::fault_after_timed(app_log, 0, to_ms, ref_ms, atld_exited)
 }
 
 /// The key whose exact exit total the fixture forces: `Main.channels()` (run once from onCreate) calls `getNotificationChannel` 3 times, each counted `answered` by the services (notification.rs).
@@ -5398,6 +5393,68 @@ mod tests {
         assert!(!excusable(true, false, crashed.as_ref()));
         assert!(!excusable(true, true, alone.as_ref()));
         assert!(!excusable(false, false, alone.as_ref()));
+    }
+
+    /// A run with no marker through judge's route: the app log `app` (no marker), its fault as judge rows it, the no-marker `Absent` row, and a late marker wait the host starved (need 100 ms,
+    /// 980 ms of its 1 s stalled). Some(exit 4) when the rule excuses the red.
+    fn no_marker_red(app: &str) -> Option<ExitCode> {
+        use crate::starvation::{Budget, samples::load};
+        let late = Miss::Late {
+            name: "app-marker".to_owned(),
+            why: "no marker within 1s".to_owned(),
+            budget: Some(Budget {
+                wait: "app-marker".to_owned(),
+                bound: Duration::from_secs(1),
+                need: Some(Duration::from_millis(100)),
+                span: atl_host_load::Span {
+                    from_ns: 0,
+                    to_ns: 1_000_000_000,
+                },
+            }),
+        };
+        let fault = fault_timed(app, false);
+        let rows: Vec<RowMiss> = fault
+            .iter()
+            .map(|(f, _)| RowMiss::Wrong(format!("the app faulted: {f}")))
+            .chain([RowMiss::Absent("no marker".to_owned())])
+            .collect();
+        rule_red(
+            excusable(true, false, fault.as_ref()),
+            &rows,
+            Some(&late),
+            app,
+            "",
+            "",
+            Some(&load(490, 5, 500)),
+        )
+    }
+
+    /// No marker: the starved late marker wait alone is undecided; a crash before it is never excused, whatever the host did.
+    #[test]
+    fn a_crash_before_a_late_marker_is_never_excused() {
+        assert!(
+            no_marker_red("").is_some(),
+            "the late marker alone is starved"
+        );
+        let crash = line(T, "E", "AndroidRuntime: FATAL EXCEPTION: main");
+        assert!(no_marker_red(&crash).is_none(), "a crash is never excused");
+        assert!(
+            fault_timed(&crash, false).is_some_and(|(_, timed)| !timed),
+            "a crash with no marker is a fault"
+        );
+    }
+
+    /// No marker: a binder wait line is a fault the starvation rule weighs through its fired timer (libbinder's need is unset, so it is judged and the red stands), not an excuse the starved
+    /// late marker grants.
+    #[test]
+    fn a_binder_wait_with_no_marker_is_ruled_by_its_timer() {
+        let wait = line(
+            T,
+            "W",
+            "ServiceManagerCppClient: Waited one second for media.player",
+        );
+        assert!(no_marker_red(&wait).is_none(), "the binder timer is judged");
+        assert!(fault_timed(&wait, false).is_some_and(|(_, timed)| timed));
     }
 
     /// XBD 8.3: the offset is added to local time to reach UTC, so east of Greenwich is negative; expected seconds = hh*3600 + mm*60 + ss with that sign.
