@@ -65,6 +65,8 @@ cargo xtask run-apk <test row or path/to/app.apk> --host x86_64 --hold 600
 
 建置流程、測試與修補檔：[docs/development.md](docs/development.md)（英文）。慣例、設計規則與完成的定義：[AGENTS.md](AGENTS.md)（英文）。
 
+貢獻的授權、簽署與合併方式：[CONTRIBUTING.md](CONTRIBUTING.md)（英文）。
+
 ## 授權
 
 我們的程式碼採用 MIT 授權（[LICENSE](LICENSE)），但 SPDX 標頭另有標示的檔案除外：

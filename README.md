@@ -65,6 +65,8 @@ Full guide: [docs/install.md](docs/install.md). Not yet: a package or launcher; 
 
 Build flow, tests and patches: [docs/development.md](docs/development.md). Conventions, design rules and the definition of done: [AGENTS.md](AGENTS.md).
 
+How contributions are licensed, signed off and landed: [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## Licence
 
 Our code is MIT ([LICENSE](LICENSE)), except files whose SPDX header says otherwise:

@@ -126,3 +126,4 @@ Goal: our code is MIT; third-party components keep their own licences; copyleft 
 - Trunk-based: `main` always green; one short-lived branch per task, one git worktree per worker; squash merge.
 - Conventional Commits (`type(scope): subject`); the PR title becomes the squash commit.
 - Branch names task-specific, never an agent or tool name.
+- Every commit carries `Signed-off-by:` matching its author (`git commit -s`); `land` refuses a branch with an unsigned commit (DCO 1.1, see CONTRIBUTING.md).
