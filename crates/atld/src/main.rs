@@ -3384,7 +3384,11 @@ fn run(a: &Args) -> Result<ExitCode> {
             abis: &a.abis,
             devices: &app_devices,
             sources,
-            env: art_env(&a.art_root, &lib, &a.log_tags),
+            // --app-env too: app processes are zygote forks, and a variable the loader reads at process start (LD_DEBUG, LD_PRELOAD) reaches them only through the zygote's own start
+            env: art_env(&a.art_root, &lib, &a.log_tags)
+                .into_iter()
+                .chain(a.app_env.iter().cloned())
+                .collect(),
         },
     )?;
     let zygote_ended = rustix::process::pidfd_open(

@@ -88,9 +88,9 @@ reason = "intended: libsigchain leads the loader's DT_NEEDED for ART's fault han
 
 [[reverse]]
 to = "atl-app-launcher"
-max_bindings = 11
+max_bindings = 13
 symbols = ["sigaction", "signal", "bsd_signal", "sigset", "sysv_signal"]
-reason = "intended: the executable's sigaction interposer (atl-sigaction-hook) must bind every library's call so the native bridge wraps each new kernel action; forwards to libsigchain"
+reason = "intended: the executable's sigaction interposer (atl-sigaction-hook) must bind every library's call so the native bridge wraps each new kernel action; forwards to libsigchain. 13 = zygote + app process logs together (measured 2026-12-04 in the window hwui stage, 2 runs identical; 11 before app processes became zygote forks)"
 
 [[reverse]]
 to = "libatl_platform_ui_linux.so"
@@ -111,7 +111,7 @@ reason = "global through libsigchain's android variant (it NEEDs libatl_bionic):
 [[reverse]]
 to = "libbpf_minimal.so"
 max_bindings = 82
-reason = "not global scope: host libelf / libzstd sit inside the AOSP group (libbpf_bcc NEEDs libelf), where libbpf_minimal's bundled zstd precedes libzstd.so.1 in the group's lookup order"
+reason = "not global scope: host libelf / libzstd sit inside the AOSP group (libbpf_minimal NEEDs libelf), where libbpf_minimal's bundled zstd precedes libzstd.so.1 in the group's lookup order"
 
 # BoringSSL vs host OpenSSL: a host libssl / libcrypto user binding AOSP's same-named symbols is an ABI mismatch, not a duplicate
 [[forbidden_reverse]]

@@ -3797,7 +3797,12 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
             ("hardware", hardware_check(&app)),
             (
                 "bindings",
-                bindings_check(root, &app, args.break_forget_reverse.as_deref()),
+                bindings_check(
+                    root,
+                    &format!("{}\n{app}", read(&run.log("zygote"))),
+                    package,
+                    args.break_forget_reverse.as_deref(),
+                ),
             ),
             (
                 "readback",
@@ -4387,9 +4392,14 @@ pub fn remote(root: &Path, a: &crate::remote::TestArgs) -> Result<ExitCode> {
     )
 }
 
-/// Stage hwui: the run's `LD_DEBUG=bindings` records against launcher-closure.toml (xtask launcher_closure.rs `judge_bindings`): app/AOSP/ours objects bind host only to glibc, the C++ runtime and the declared system bindings; host objects bind only listed AOSP sonames, never a forbidden one.
+/// Stage hwui: the run's `LD_DEBUG=bindings` records (`logs`: the zygote's, for its boot-time loads, then the app process's) against launcher-closure.toml (xtask launcher_closure.rs `judge_bindings`): app/AOSP/ours objects bind host only to glibc, the C++ runtime and the declared system bindings; host objects bind only listed AOSP sonames, never a forbidden one.
 /// The O4 count per soname is judged against its row's ceiling (5 runs measured identical, spread 0) and printed in full.
-fn bindings_check(root: &Path, app: &str, forget: Option<&str>) -> Result<String, String> {
+fn bindings_check(
+    root: &Path,
+    logs: &str,
+    package: &str,
+    forget: Option<&str>,
+) -> Result<String, String> {
     use xtask::launcher_closure::{judge_bindings, load, parse_bindings};
     let mut table = load(root).map_err(|e| format!("{e:#}"))?;
     if let Some(s) = forget {
@@ -4409,10 +4419,21 @@ fn bindings_check(root: &Path, app: &str, forget: Option<&str>) -> Result<String
             ));
         }
     }
-    let records = parse_bindings(app);
+    // the app process is a zygote fork renamed to its package (setArgV0), and glibc names the main program by argv0: that name is the launcher
+    let records: Vec<_> = parse_bindings(logs)
+        .into_iter()
+        .map(|mut b| {
+            for o in [&mut b.from, &mut b.to] {
+                if o == package {
+                    *o = launcher.to_owned();
+                }
+            }
+            b
+        })
+        .collect();
     // an unresponsive probe (LD_DEBUG not reaching the app) would otherwise pass with nothing judged
     if records.is_empty() {
-        return Err("no LD_DEBUG=bindings records in the app log".into());
+        return Err("no LD_DEBUG=bindings records in the zygote and app logs".into());
     }
     let j = judge_bindings(&table, &records, crate::ui_module::MODULE_FILE);
     println!(
