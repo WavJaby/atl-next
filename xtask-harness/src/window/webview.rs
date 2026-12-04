@@ -19,9 +19,10 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use super::{ACK_WAIT, Checks, Liveness, PONG_WAIT, ping_timed, seen_at};
+use super::{ACK_WAIT, Checks, Liveness, PONG_WAIT, line_timed, ping_timed, seen_at};
 use super::{capture, widgets};
 use crate::composer::{fnv1a64, word};
+use crate::starvation::{Budget, Timed};
 use crate::wait::{Miss, Wait, until, within};
 use crate::wayland_proxy::{Event as ProxyEvent, PointerAction, Proxy};
 
@@ -383,14 +384,6 @@ pub fn checks(
     let subs = vec![
         ("sound", sound_check(app, heard.peak, atld_log)),
         ("sound-identity", sound_identity(heard.streams, app_id)),
-        (
-            "loaded",
-            if app.contains(LOADED) {
-                Ok("onPageFinished".to_owned())
-            } else {
-                Err(format!("no `{LOADED}` line"))
-            },
-        ),
         ("readback", layout(app).and_then(|l| readback(pictures, &l))),
         (
             "module-log",
@@ -404,15 +397,7 @@ pub fn checks(
         ),
         ("provider-api", provider_api(app)),
         ("controls", controls(app)),
-        ("page-tap", page_tap(app)),
-        ("view-tap", view_tap(app)),
-        ("intercept", intercept(app)),
-        ("after-intercept", after_intercept(app)),
-        ("esc-handled", esc_handled(app)),
-        ("esc-back", esc_back_check(app, esc_back)),
         ("off-thread", off_thread(app)),
-        ("create-window", popup_check(app, pictures)),
-        ("create-script-gesture", script_check(app)),
         (
             "web-process-cannot-unshare-user",
             confinement(liveness, cannot_unshare_user),
@@ -422,14 +407,84 @@ pub fn checks(
             confinement(liveness, loopback_only),
         ),
     ];
-    Checks {
-        subs,
-        timed: vec![ping_timed(
+    let mut timed = vec![ping_timed(
+        liveness,
+        "the window answered a ping",
+        "no pong",
+    )];
+    timed.extend(input_timed(app, liveness, esc_back, |a| {
+        popup_check(a, pictures)
+    }));
+    Checks { subs, timed }
+}
+
+/// The subs that read a drive wait's line, timed: each wait's budget weighs a failure only while its line is missing from `app` (a line after its wait gave up is an event, not an absence).
+/// `create_window` = the create-window check (it also reads pictures), so a test can call this without them.
+fn input_timed(
+    app: &str,
+    liveness: &Result<Liveness, String>,
+    esc_back: bool,
+    create_window: impl Fn(&str) -> Result<String, String>,
+) -> Vec<Timed> {
+    let lacks = |needle: &str| !app.contains(needle);
+    let popup_failed = app.contains(POPUP_FAILED);
+    let loaded = if app.contains(LOADED) {
+        Ok("onPageFinished".to_owned())
+    } else {
+        Err(format!("no `{LOADED}` line"))
+    };
+    vec![
+        line_timed(("loaded", loaded), liveness, &[("loaded", lacks(LOADED))]),
+        line_timed(
+            ("page-tap", page_tap(app)),
             liveness,
-            "the window answered a ping",
-            "no pong",
-        )],
-    }
+            &[("tap1", lacks("wv title tap1"))],
+        ),
+        line_timed(
+            ("view-tap", view_tap(app)),
+            liveness,
+            &[("overlay-tap", lacks(OVERLAY_TAP))],
+        ),
+        line_timed(
+            ("intercept", intercept(app)),
+            liveness,
+            &[("intercepted", lacks(INTERCEPTED))],
+        ),
+        line_timed(
+            ("after-intercept", after_intercept(app)),
+            liveness,
+            &[("tap2", lacks("wv title tap2"))],
+        ),
+        line_timed(
+            ("esc-handled", esc_handled(app)),
+            liveness,
+            &[
+                ("esc-prevented", lacks(ESC_PREVENTED)),
+                ("esc-left", lacks(ESC_LEFT)),
+            ],
+        ),
+        // esc-back off: the settle's absence is the pass, and the sub fails only with a back line present, so no budget (as SILENT_WAIT) without an esc_back guard
+        line_timed(
+            ("esc-back", esc_back_check(app, esc_back)),
+            liveness,
+            &[("back-settle", lacks(BACK_LINE))],
+        ),
+        // POPUP_FAILED ends the fixture's wait: an answer, never an absence
+        line_timed(
+            ("create-window", create_window(app)),
+            liveness,
+            &[
+                ("popup-opener", lacks(POPUP_OPENER_READY)),
+                ("popup-child", lacks(POPUP_CHILD_READY)),
+                ("popup-summary", lacks(POPUP_SUMMARY) && !popup_failed),
+            ],
+        ),
+        line_timed(
+            ("create-script-gesture", script_check(app)),
+            liveness,
+            &[("popup-script", lacks(POPUP_SCRIPT) && !popup_failed)],
+        ),
+    ]
 }
 
 /// Sub-gate off-thread: a provider method called from a worker thread, as a targetSdk < 18 app reaches it (AOSP WebView.checkThread only logs for those; the fixture clears `sEnforceThreadChecking`
@@ -638,7 +693,7 @@ fn click(proxy: &Proxy, (x, y): (f64, f64)) -> Result<(), String> {
 }
 
 /// The input part of the probe: tap the page, tap the overlay, drag on the page (the parent intercepts), tap the page again; each waits for its line (a missing line is the sub-gate's failure).
-fn drive_input(proxy: &Proxy, app_log: &Path) -> Result<(), String> {
+fn drive_input(proxy: &Proxy, app_log: &Path, absent: &mut Vec<Budget>) -> Result<(), String> {
     let text = std::fs::read_to_string(app_log).map_err(|e| e.to_string())?;
     let l = layout(&text)?;
     let (ox, oy) = super::content_origin(&text)?;
@@ -659,11 +714,21 @@ fn drive_input(proxy: &Proxy, app_log: &Path) -> Result<(), String> {
         }],
     )?;
     click(proxy, page)?;
-    let _ = widgets::wait_until("tap1", app_log, INPUT_WAIT, |t| t.contains("wv title tap1"));
+    widgets::wait_until(
+        "tap1",
+        app_log,
+        INPUT_WAIT,
+        |t| t.contains("wv title tap1"),
+        absent,
+    );
     click(proxy, overlay)?;
-    let _ = widgets::wait_until("overlay-tap", app_log, INPUT_WAIT, |t| {
-        t.contains(OVERLAY_TAP)
-    });
+    widgets::wait_until(
+        "overlay-tap",
+        app_log,
+        INPUT_WAIT,
+        |t| t.contains(OVERLAY_TAP),
+        absent,
+    );
     let start = s(dx, dy);
     widgets::inject(
         proxy,
@@ -682,27 +747,51 @@ fn drive_input(proxy: &Proxy, app_log: &Path) -> Result<(), String> {
     }
     std::thread::sleep(std::time::Duration::from_millis(DRAG_STEP_MS));
     widgets::inject(proxy, vec![widgets::press(false)])?;
-    let _ = widgets::wait_until("intercepted", app_log, INPUT_WAIT, |t| {
-        t.contains(INTERCEPTED)
-    });
+    widgets::wait_until(
+        "intercepted",
+        app_log,
+        INPUT_WAIT,
+        |t| t.contains(INTERCEPTED),
+        absent,
+    );
     click(proxy, page)?;
-    let _ = widgets::wait_until("tap2", app_log, INPUT_WAIT, |t| t.contains("wv title tap2"));
+    widgets::wait_until(
+        "tap2",
+        app_log,
+        INPUT_WAIT,
+        |t| t.contains("wv title tap2"),
+        absent,
+    );
     // the page has the focus (clicked): Esc its handler takes, then Esc it leaves
     let esc = || -> Result<(), String> {
         proxy.inject_key(KEY_ESC, true).map_err(|e| e.to_string())?;
         proxy.inject_key(KEY_ESC, false).map_err(|e| e.to_string())
     };
     esc()?;
-    let _ = widgets::wait_until("esc-prevented", app_log, INPUT_WAIT, |t| {
-        t.contains(ESC_PREVENTED)
-    });
+    widgets::wait_until(
+        "esc-prevented",
+        app_log,
+        INPUT_WAIT,
+        |t| t.contains(ESC_PREVENTED),
+        absent,
+    );
     std::thread::sleep(ESC_SETTLE);
     esc()?;
-    let _ = widgets::wait_until("esc-left", app_log, INPUT_WAIT, |t| t.contains(ESC_LEFT));
+    widgets::wait_until(
+        "esc-left",
+        app_log,
+        INPUT_WAIT,
+        |t| t.contains(ESC_LEFT),
+        absent,
+    );
     // a back (esc-back on) comes after the title; off, the settle shows none came
-    let _ = widgets::wait_until("back-settle", app_log, ESC_SETTLE, |t| {
-        t.contains(BACK_LINE)
-    });
+    widgets::wait_until(
+        "back-settle",
+        app_log,
+        ESC_SETTLE,
+        |t| t.contains(BACK_LINE),
+        absent,
+    );
     Ok(())
 }
 
@@ -827,10 +916,19 @@ fn script_check(app: &str) -> Result<String, String> {
 
 /// The popup phase, after the input cases: a real click on the opener's anchor (the one create), the child's ready line and, after its paint settles, the picture the sub-gate samples
 /// (index 1), a real click on the child's target (its bridge reports the tap), then the fixture's script open. A missing fixture line is the sub-gate's failure, not the probe's.
-fn drive_popup(proxy: &Proxy, app_log: &Path, probe: &capture::Probe) -> Result<(), String> {
-    if !widgets::wait_until("popup-opener", app_log, POPUP_WAIT, |t| {
-        t.contains(POPUP_OPENER_READY)
-    }) {
+fn drive_popup(
+    proxy: &Proxy,
+    app_log: &Path,
+    probe: &capture::Probe,
+    absent: &mut Vec<Budget>,
+) -> Result<(), String> {
+    if !widgets::wait_until(
+        "popup-opener",
+        app_log,
+        POPUP_WAIT,
+        |t| t.contains(POPUP_OPENER_READY),
+        absent,
+    ) {
         return Ok(());
     }
     std::thread::sleep(PAINT_SETTLE);
@@ -855,9 +953,13 @@ fn drive_popup(proxy: &Proxy, app_log: &Path, probe: &capture::Probe) -> Result<
         }],
     )?;
     click(proxy, anchor)?;
-    if !widgets::wait_until("popup-child", app_log, POPUP_WAIT, |t| {
-        t.contains(POPUP_CHILD_READY)
-    }) {
+    if !widgets::wait_until(
+        "popup-child",
+        app_log,
+        POPUP_WAIT,
+        |t| t.contains(POPUP_CHILD_READY),
+        absent,
+    ) {
         return Ok(());
     }
     std::thread::sleep(PAINT_SETTLE);
@@ -865,12 +967,20 @@ fn drive_popup(proxy: &Proxy, app_log: &Path, probe: &capture::Probe) -> Result<
     let child = popup_rect(&text, "childBounds")?;
     probe.record_settled();
     click(proxy, centre(child))?;
-    let _ = widgets::wait_until("popup-summary", app_log, POPUP_WAIT, |t| {
-        t.contains(POPUP_SUMMARY) || t.contains(POPUP_FAILED)
-    });
-    let _ = widgets::wait_until("popup-script", app_log, POPUP_WAIT, |t| {
-        t.contains(POPUP_SCRIPT) || t.contains(POPUP_FAILED)
-    });
+    widgets::wait_until(
+        "popup-summary",
+        app_log,
+        POPUP_WAIT,
+        |t| t.contains(POPUP_SUMMARY) || t.contains(POPUP_FAILED),
+        absent,
+    );
+    widgets::wait_until(
+        "popup-script",
+        app_log,
+        POPUP_WAIT,
+        |t| t.contains(POPUP_SCRIPT) || t.contains(POPUP_FAILED),
+        absent,
+    );
     Ok(())
 }
 
@@ -898,16 +1008,19 @@ pub fn drive(
     ))?;
     // a missing page is the readback's failure (the break), not the probe's: a fixture without a WebView said so in onCreate, before its layout line, and has no load to wait for
     let no_webview = std::fs::read_to_string(app_log).is_ok_and(|l| l.contains(NO_WEBVIEW));
+    let mut absent = Vec::new();
     // the load's line is optional: without it the paint settle and the web-process probe are skipped, and the page checks judge the log
     let loaded = !no_webview
-        && until(&Wait::log(
+        && match within(&Wait::log(
             "loaded",
             "the page never loaded",
             ACK_WAIT,
             app_log,
             &|t: &str| t.contains(LOADED),
-        ))
-        .is_ok();
+        )) {
+            Ok(seen) => seen_at(seen, &mut absent).is_some(),
+            Err(_) => false,
+        };
     if loaded {
         std::thread::sleep(PAINT_SETTLE);
     }
@@ -915,7 +1028,6 @@ pub fn drive(
     let web_processes = loaded.then(|| probe_web_processes(atld));
     probe.record_settled();
     proxy.inject_ping(1).map_err(|e| e.to_string())?;
-    let mut absent = Vec::new();
     let answered = seen_at(
         within(&Wait::event(
             "pong",
@@ -930,8 +1042,8 @@ pub fn drive(
     if !no_webview {
         // drive_input and drive_popup read the content origin: the window is presented first
         super::await_presented(app_log)?;
-        drive_input(&proxy, app_log)?;
-        drive_popup(&proxy, app_log, probe)?;
+        drive_input(&proxy, app_log, &mut absent)?;
+        drive_popup(&proxy, app_log, probe, &mut absent)?;
     }
     Ok(Liveness {
         answered,
@@ -1051,6 +1163,83 @@ fn loopback_only(w: &WebProcess) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The input sub `name` ruled with one absent `wait`, starved (490 of each 500 ms stalled) or quiet: (undecided, judged red). create-window's check is the log-only part (`POPUP_FAILED` -> Err).
+    fn input_ruled(
+        app: &str,
+        esc_back: bool,
+        name: &str,
+        wait: &str,
+        starved: bool,
+    ) -> (bool, bool) {
+        use crate::starvation::samples::load;
+        use crate::window::tests::{absent, ruled};
+        let missed = Ok(Liveness {
+            absent: vec![absent(wait, Some(100))],
+            ..Liveness::default()
+        });
+        let create_window = |a: &str| {
+            if a.contains(POPUP_FAILED) {
+                Err("failed".to_owned())
+            } else {
+                Err("no summary".to_owned())
+            }
+        };
+        let t = input_timed(app, &missed, esc_back, create_window)
+            .into_iter()
+            .find(|t| t.sub.0 == name)
+            .expect("a timed input sub");
+        let samples = if starved {
+            load(490, 5, 500)
+        } else {
+            load(10, 5, 10)
+        };
+        ruled(t, Some(&samples))
+    }
+
+    #[test]
+    fn a_missing_tap_on_a_starved_host_is_undecided() {
+        assert_eq!(
+            input_ruled("", false, "page-tap", "tap1", true),
+            (true, false)
+        );
+        assert_eq!(
+            input_ruled("", false, "page-tap", "tap1", false),
+            (false, true)
+        );
+    }
+
+    /// esc-back off: a back that came is a failure no absence explains (the settle's absence is the pass), starved or not.
+    #[test]
+    fn an_esc_back_off_absence_is_never_excused() {
+        let backed = format!("{BACK_LINE}\n");
+        assert_eq!(
+            input_ruled(&backed, false, "esc-back", "back-settle", true),
+            (false, true)
+        );
+        // on, with no back: the settle's absence is the failure's cause
+        assert_eq!(
+            input_ruled("", true, "esc-back", "back-settle", true),
+            (true, false)
+        );
+    }
+
+    /// The fixture's named assertion ended its wait: an answer, so create-window stays judged (M79 webview-create-window).
+    #[test]
+    fn a_failed_popup_is_judged() {
+        let failed = format!(
+            "{POPUP_OPENER_READY}\n{POPUP_CHILD_READY}\n{POPUP_FAILED}c1 callback: timed out\n"
+        );
+        assert_eq!(
+            input_ruled(&failed, false, "create-window", "popup-summary", true),
+            (false, true)
+        );
+        let missing = format!("{POPUP_OPENER_READY}\n{POPUP_CHILD_READY}\n");
+        assert_eq!(
+            input_ruled(&missing, false, "create-window", "popup-summary", true),
+            (true, false)
+        );
+    }
 
     const LINE: &str = "1.0 I AtlWindow: wv layout window=8x4 web=1,0,6,3 over=4,1,7,2\n";
 

@@ -19,11 +19,12 @@ use atl_services_types::input_devices;
 use super::capture;
 use super::{
     ACK_WAIT, BTN_LEFT, Liveness, Rate, Sub, await_presented, cadence_check, content_origin,
-    content_to_surface,
+    content_to_surface, seen_at,
 };
 use crate::composer::word;
 use crate::nested_wayland::{GATE_OUTPUT, Output};
-use crate::wait::{Miss, Wait, until};
+use crate::starvation::Budget;
+use crate::wait::{Miss, Wait, until, within};
 use crate::wayland_proxy::{Event as ProxyEvent, PointerAction, Proxy, TouchAction};
 
 /// The fixture's dir.
@@ -983,14 +984,19 @@ pub(super) fn inject(proxy: &Proxy, actions: Vec<PointerAction>) -> Result<(), S
     Ok(())
 }
 
-/// Whether the app log satisfies `want` within `within`. Not a probe stop: the injection's check judges the log, so a miss only leaves that check to fail (the record prints the wait).
+/// Whether the app log satisfies `want` within `bound`. Not a probe stop: the injection's check judges the log, so a miss only leaves that check to fail (the record prints the wait); its budget goes to `absent`.
 pub(super) fn wait_until(
     name: &'static str,
     app_log: &Path,
-    within: Duration,
+    bound: Duration,
     want: impl Fn(&str) -> bool,
+    absent: &mut Vec<Budget>,
 ) -> bool {
-    until(&Wait::log(name, "", within, app_log, &|t: &str| want(t))).is_ok()
+    let want = |t: &str| want(t);
+    match within(&Wait::log(name, "", bound, app_log, &want)) {
+        Ok(seen) => seen_at(seen, absent).is_some(),
+        Err(_) => false,
+    }
 }
 
 /// A fixture line an injection needs before the next one: a miss stops the probe.
@@ -1045,6 +1051,7 @@ pub fn drive(
             vec![PointerAction::Enter { x, y }, press(true), press(false)],
         )
     };
+    let mut absent = Vec::new();
     // no header bar (tiled or server-decorated): the press point is content, nothing to press
     let has_header = header_bar(content_origin(&text)?)?;
     if has_header {
@@ -1089,7 +1096,13 @@ pub fn drive(
             PointerAction::Leave,
         ],
     )?;
-    wait_until("cursor", app_log, LINE_WAIT, |t| cursor_check(t).is_ok());
+    wait_until(
+        "cursor",
+        app_log,
+        LINE_WAIT,
+        |t| cursor_check(t).is_ok(),
+        &mut absent,
+    );
     // keys: Shift+A, a, then a held A (the client's own repeat runs while it is down)
     let key = |code: u32, pressed: bool| proxy.inject_key(code, pressed).map_err(|e| e.to_string());
     for (code, pressed) in [
@@ -1105,7 +1118,13 @@ pub fn drive(
     }
     std::thread::sleep(KEY_HOLD);
     key(KEY_A, false)?;
-    wait_until("keys", app_log, LINE_WAIT, |t| keys_check(t).is_ok());
+    wait_until(
+        "keys",
+        app_log,
+        LINE_WAIT,
+        |t| keys_check(t).is_ok(),
+        &mut absent,
+    );
     let (x, y) = centre("list")?;
     // hover, wheel and swipe over the list: each waits for its own check, and a miss leaves that check to fail alone (the drag and the cadence run after it still run)
     inject(
@@ -1119,7 +1138,13 @@ pub fn drive(
             PointerAction::Leave,
         ],
     )?;
-    wait_until("hover", app_log, LINE_WAIT, |t| hover_check(t).is_ok());
+    wait_until(
+        "hover",
+        app_log,
+        LINE_WAIT,
+        |t| hover_check(t).is_ok(),
+        &mut absent,
+    );
     inject(
         &proxy,
         vec![
@@ -1129,7 +1154,13 @@ pub fn drive(
             },
         ],
     )?;
-    wait_until("wheel", app_log, LINE_WAIT, |t| wheel_check(t).is_ok());
+    wait_until(
+        "wheel",
+        app_log,
+        LINE_WAIT,
+        |t| wheel_check(t).is_ok(),
+        &mut absent,
+    );
     for _ in 0..SWIPE_STEPS {
         inject(
             &proxy,
@@ -1142,10 +1173,16 @@ pub fn drive(
     }
     inject(&proxy, vec![PointerAction::FingerStop])?;
     // the fling ends idle (state 0) before the drag
-    wait_until("swipe-idle", app_log, FLING_WAIT, |t| {
-        swipe_check(t).is_ok()
-            && t.rfind("AtlWindow: list state=0") > t.rfind("AtlWindow: list state=2")
-    });
+    wait_until(
+        "swipe-idle",
+        app_log,
+        FLING_WAIT,
+        |t| {
+            swipe_check(t).is_ok()
+                && t.rfind("AtlWindow: list state=0") > t.rfind("AtlWindow: list state=2")
+        },
+        &mut absent,
+    );
     let drag_from = std::fs::read_to_string(app_log)
         .map_err(|e| e.to_string())?
         .len();
@@ -1169,9 +1206,13 @@ pub fn drive(
         },
     ))?;
     // two fingers on the touchscreen, once the drag's fling is idle; a miss leaves the touch check to fail alone
-    wait_until("touch-idle", app_log, FLING_WAIT, |t| {
-        t.rfind("AtlWindow: list state=0") > t.rfind("AtlWindow: list state=2")
-    });
+    wait_until(
+        "touch-idle",
+        app_log,
+        FLING_WAIT,
+        |t| t.rfind("AtlWindow: list state=0") > t.rfind("AtlWindow: list state=2"),
+        &mut absent,
+    );
     let (x2, step) = (x + TOUCH_GAP_PX, DRAG_PX / f64::from(SCROLL_STEPS));
     let mut fingers = vec![
         TouchAction::Down { id: 0, x, y },
@@ -1186,7 +1227,13 @@ pub fn drive(
     for action in fingers {
         proxy.inject_touch(action).map_err(|e| e.to_string())?;
     }
-    wait_until("touch", app_log, LINE_WAIT, |t| touch_check(t).is_ok());
+    wait_until(
+        "touch",
+        app_log,
+        LINE_WAIT,
+        |t| touch_check(t).is_ok(),
+        &mut absent,
+    );
     wait_line(app_log, FINAL_LINE)?;
     // the final frame's picture, once the scenes stop
     probe.record_settled();
@@ -1204,16 +1251,26 @@ pub fn drive(
             button(BTN_EXTRA, false),
         ],
     )?;
-    wait_until("buttons", app_log, LINE_WAIT, |t| buttons_check(t).is_ok());
+    wait_until(
+        "buttons",
+        app_log,
+        LINE_WAIT,
+        |t| buttons_check(t).is_ok(),
+        &mut absent,
+    );
     // Esc twice: the first clears the text field's focus (TextView ESCAPE, handled), the second no view consumes: its fallback (esc-back on) is BACK; the checks judge the whole log at the end, so a late BACK with esc-back off still fails
     let key = |code: u32, pressed: bool| proxy.inject_key(code, pressed).map_err(|e| e.to_string());
     for _ in 0..2 {
         key(KEY_ESC, true)?;
         key(KEY_ESC, false)?;
     }
-    wait_until("esc-back", app_log, LINE_WAIT, |t| {
-        esc_back_check(t, esc_back).is_ok()
-    });
+    wait_until(
+        "esc-back",
+        app_log,
+        LINE_WAIT,
+        |t| esc_back_check(t, esc_back).is_ok(),
+        &mut absent,
+    );
     // the idle window: nothing is injected, so the app must request no frame (`idle`); the composer's parking is not observed
     std::thread::sleep(IDLE_SETTLE);
     let from = log_len(app_log)?;
@@ -1221,7 +1278,13 @@ pub fn drive(
     let to = log_len(app_log)?;
     tap(centre("button")?)?;
     wait_line(app_log, RESUME_CLICK_LINE)?;
-    wait_until("resume", app_log, LINE_WAIT, |t| t.contains(RESUME_LINE));
+    wait_until(
+        "resume",
+        app_log,
+        LINE_WAIT,
+        |t| t.contains(RESUME_LINE),
+        &mut absent,
+    );
     Ok(Liveness {
         answered: false,
         silent: false,
@@ -1230,7 +1293,7 @@ pub fn drive(
         idle: Some(Idle { from, to }),
         minimized: false,
         web_processes: None,
-        absent: Vec::new(),
+        absent,
     })
 }
 
@@ -1268,13 +1331,24 @@ pub fn drive_mouse_touch(proxy: Proxy, app_log: &Path) -> Result<Liveness, Miss>
     }
     drag.push(press(false));
     inject(&proxy, drag)?;
-    wait_until("mouse-list-scroll", app_log, LINE_WAIT, |t| {
-        t.get(drag_from..)
-            .is_some_and(|after| after.contains("AtlWindow: list first="))
-    });
-    wait_until("mouse-touch", app_log, LINE_WAIT, |t| {
-        mouse_touch_check(t).is_ok()
-    });
+    let mut absent = Vec::new();
+    wait_until(
+        "mouse-list-scroll",
+        app_log,
+        LINE_WAIT,
+        |t| {
+            t.get(drag_from..)
+                .is_some_and(|after| after.contains("AtlWindow: list first="))
+        },
+        &mut absent,
+    );
+    wait_until(
+        "mouse-touch",
+        app_log,
+        LINE_WAIT,
+        |t| mouse_touch_check(t).is_ok(),
+        &mut absent,
+    );
     Ok(Liveness {
         answered: false,
         silent: false,
@@ -1283,7 +1357,7 @@ pub fn drive_mouse_touch(proxy: Proxy, app_log: &Path) -> Result<Liveness, Miss>
         idle: None,
         minimized: false,
         web_processes: None,
-        absent: Vec::new(),
+        absent,
     })
 }
 
@@ -1365,6 +1439,28 @@ pub fn mouse_touch_checks(app: &str, probe: &Result<Liveness, String>) -> Vec<Su
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A line wait that gives up keeps its absence's budget: named as the wait, its span the bound (50 ms, the test's own).
+    #[test]
+    fn a_late_line_wait_keeps_its_budget() {
+        let file =
+            std::env::temp_dir().join(format!("atl-widgets-late-{}.log", std::process::id()));
+        std::fs::write(&file, "AtlWindow: other\n").unwrap();
+        let bound = Duration::from_millis(50);
+        let mut absent = Vec::new();
+        let seen = wait_until(
+            "never",
+            &file,
+            bound,
+            |t| t.contains("AtlWindow: wanted"),
+            &mut absent,
+        );
+        let _ = std::fs::remove_file(&file);
+        assert!(!seen);
+        assert_eq!(absent.len(), 1, "{absent:?}");
+        assert_eq!(absent[0].wait, "never");
+        assert_eq!(absent[0].span.to_ns - absent[0].span.from_ns, 50_000_000);
+    }
 
     /// The laptop run's services lines (2880x1800 at scale 1.6, 120 Hz; the run started at the gates' fixed 1280x800 at 160 dpi): the window's report changed the display, so `display` fails; the same
     /// report equal to the start display passes; no report at all fails (the probe never answered).

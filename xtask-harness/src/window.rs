@@ -3598,11 +3598,16 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
             timed = c.timed;
             c.subs
         }
-        (Stage::WebViewOverlay, Some(_)) => webview_overlay::checks(
-            &app,
-            args.esc_back,
-            args.tap_origin.focuses() != args.break_tap_origin,
-        ),
+        (Stage::WebViewOverlay, Some(_)) => {
+            let c = webview_overlay::checks(
+                &app,
+                args.esc_back,
+                args.tap_origin.focuses() != args.break_tap_origin,
+                &liveness,
+            );
+            timed = c.timed;
+            c.subs
+        }
         (Stage::UiBlock, Some(_)) => {
             let c = ui_block::checks(&app, display.refresh_hz, commits.as_deref());
             timed = c.timed;

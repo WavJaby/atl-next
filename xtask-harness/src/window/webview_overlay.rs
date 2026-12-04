@@ -11,7 +11,9 @@
 use std::path::Path;
 use std::time::Duration;
 
-use super::{ACK_WAIT, Liveness, Sub, widgets};
+#[cfg(test)]
+use super::Sub;
+use super::{ACK_WAIT, Checks, Liveness, line_timed, seen_at, widgets};
 use crate::composer::word;
 use crate::wait::{Miss, Wait, until, within};
 use crate::wayland_proxy::{Event as ProxyEvent, PointerAction, Proxy, TouchAction};
@@ -226,7 +228,12 @@ fn decided_none(app: &str) -> usize {
 }
 
 /// The sub-gates. `focused`: the click is expected to move Android focus to the WebView ([`tap_focus_check`]).
-pub fn checks(app: &str, esc_back: bool, focused: bool) -> Vec<Sub> {
+pub fn checks(
+    app: &str,
+    esc_back: bool,
+    focused: bool,
+    liveness: &Result<Liveness, String>,
+) -> Checks {
     let has = |s: &str| app.contains(s);
     let line = |what: &str, s: &str| {
         if has(s) {
@@ -292,33 +299,44 @@ pub fn checks(app: &str, esc_back: bool, focused: bool) -> Vec<Sub> {
         )),
         None => Err(format!("no `{WEB_CHILDREN}` line")),
     };
-    vec![
+    let (tapped, scrolled) = (format!("{TITLE}tap1"), format!("{TITLE}scrolled"));
+    // the resize's waits' budgets are kept, but its check reads the last placement, not a line: a missing answer cannot be told from a wrong one, so it stays judged
+    let subs = vec![
         ("loaded", line("onPageFinished", LOADED)),
         ("web-children", children),
         ("resize", resize_check(app)),
-        (
-            "page-tap",
-            line(
-                "the click reached the page (title tap1)",
-                &format!("{TITLE}tap1"),
-            ),
-        ),
-        (
-            "page-scroll",
-            line(
-                "the wheel scrolled the page (title scrolled)",
-                &format!("{TITLE}scrolled"),
-            ),
-        ),
         ("tap-focus", tap_focus_check(app, focused)),
         ("esc-keys", esc_keys),
         ("esc-page-back", page_back),
         ("esc-dismiss", dismiss),
         ("esc-game", game),
         ("focus-return", focus_return_check(app)),
-        ("hidden-preload", preload_check(app)),
         ("software-layer", software_layer_check(app)),
-    ]
+    ];
+    let timed = vec![
+        line_timed(
+            (
+                "page-tap",
+                line("the click reached the page (title tap1)", &tapped),
+            ),
+            liveness,
+            &[("tap1", !has(&tapped))],
+        ),
+        line_timed(
+            (
+                "page-scroll",
+                line("the wheel scrolled the page (title scrolled)", &scrolled),
+            ),
+            liveness,
+            &[("scrolled", !has(&scrolled))],
+        ),
+        line_timed(
+            ("hidden-preload", preload_check(app)),
+            liveness,
+            &[("preload-loaded", !has(PRELOAD_LOADED))],
+        ),
+    ];
+    Checks { subs, timed }
 }
 
 /// Sub-gate resize: the WebView's last placement covers the fixture's last window size (AOSP lays the View out with its window: a stale rectangle shows the game around the page).
@@ -403,14 +421,17 @@ pub fn drive(proxy: Proxy, app_log: &Path, origin: TapOrigin) -> Result<Liveness
         app_log,
         &|t: &str| t.contains(LOADED),
     ))?;
+    let mut absent = Vec::new();
     // the hidden preload loads too before any input: shown by mistake, it is the topmost widget and takes the click (its sub-gate reports a missing load)
-    let _ = until(&Wait::log(
+    if let Ok(seen) = within(&Wait::log(
         "preload-loaded",
         "the preload never loaded",
         ACK_WAIT,
         app_log,
         &|t: &str| t.contains(PRELOAD_LOADED),
-    ));
+    )) {
+        seen_at(seen, &mut absent);
+    }
     std::thread::sleep(PAINT_SETTLE);
     // each resize waits for its answers, not a fixed time ([`resize_answered`]); one never answered is the resize sub-gate's failure, and the probe goes on after ACK_WAIT
     for (w, h, serial) in RESIZES {
@@ -420,16 +441,23 @@ pub fn drive(proxy: Proxy, app_log: &Path, origin: TapOrigin) -> Result<Liveness
         proxy
             .inject_configure(w, h, serial, &[])
             .map_err(|e| e.to_string())?;
-        within(&Wait::event(
-            "resize-ack",
-            "no ack of the resize",
+        seen_at(
+            within(&Wait::event(
+                "resize-ack",
+                "no ack of the resize",
+                ACK_WAIT,
+                &proxy.events,
+                &|e: &ProxyEvent| *e == ProxyEvent::Acked { serial },
+            ))?,
+            &mut absent,
+        );
+        widgets::wait_until(
+            "resize-answered",
+            app_log,
             ACK_WAIT,
-            &proxy.events,
-            &|e: &ProxyEvent| *e == ProxyEvent::Acked { serial },
-        ))?;
-        let _ = widgets::wait_until("resize-answered", app_log, ACK_WAIT, |t| {
-            resize_answered(t, layouts)
-        });
+            |t| resize_answered(t, layouts),
+            &mut absent,
+        );
     }
     // the content origin: the window is presented first (the resizes above need no origin)
     super::await_presented(app_log)?;
@@ -469,18 +497,26 @@ pub fn drive(proxy: Proxy, app_log: &Path, origin: TapOrigin) -> Result<Liveness
                 .map_err(|e| e.to_string())?;
         }
     }
-    let _ = widgets::wait_until("tap1", app_log, INPUT_WAIT, |t| {
-        t.contains(&format!("{TITLE}tap1"))
-    });
+    widgets::wait_until(
+        "tap1",
+        app_log,
+        INPUT_WAIT,
+        |t| t.contains(&format!("{TITLE}tap1")),
+        &mut absent,
+    );
     widgets::inject(
         &proxy,
         vec![PointerAction::Wheel {
             notches: WHEEL_NOTCHES,
         }],
     )?;
-    let _ = widgets::wait_until("scrolled", app_log, INPUT_WAIT, |t| {
-        t.contains(&format!("{TITLE}scrolled"))
-    });
+    widgets::wait_until(
+        "scrolled",
+        app_log,
+        INPUT_WAIT,
+        |t| t.contains(&format!("{TITLE}scrolled")),
+        &mut absent,
+    );
     // each Esc waits for one more back line of any kind, so a wrong answer does not cost the next Esc its time.
     // An Esc whose UP is decided with no fallback ([`DECIDED`]) ends its wait at that line: no back can come after it, so no timed wait. An Esc with a fallback still to come waits for its back line.
     let backs = |t: &str| t.matches("AtlWindow: wvo back ").count();
@@ -489,16 +525,84 @@ pub fn drive(proxy: Proxy, app_log: &Path, origin: TapOrigin) -> Result<Liveness
         let (backs_before, none_before) = (backs(&text), decided_none(&text));
         esc(&proxy)?;
         // the H7 fence: an Esc whose UP is decided with no fallback ends here (no back can follow); otherwise its back line
-        let _ = widgets::wait_until("esc-answer", app_log, INPUT_WAIT, |t| {
-            backs(t) > backs_before || decided_none(t) > none_before
-        });
+        widgets::wait_until(
+            "esc-answer",
+            app_log,
+            INPUT_WAIT,
+            |t| backs(t) > backs_before || decided_none(t) > none_before,
+            &mut absent,
+        );
     }
-    Ok(Liveness::default())
+    Ok(Liveness {
+        absent,
+        ..Liveness::default()
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every sub-gate's result, timed ones as measured (no probe: nothing excused).
+    fn all_subs(app: &str, esc_back: bool, focused: bool) -> Vec<Sub> {
+        let c = checks(app, esc_back, focused, &Err("no probe".to_owned()));
+        c.subs
+            .into_iter()
+            .chain(c.timed.into_iter().map(|t| t.sub))
+            .collect()
+    }
+
+    /// The timed sub `name` ruled with one absent `wait` on `samples`: (undecided, judged red).
+    fn timed_ruled(
+        app: &str,
+        name: &str,
+        wait: &str,
+        samples: &atl_host_load::Samples,
+    ) -> (bool, bool) {
+        use crate::window::tests::{absent, ruled};
+        let missed = Ok(Liveness {
+            absent: vec![absent(wait, Some(100))],
+            ..Liveness::default()
+        });
+        let t = checks(app, true, true, &missed)
+            .timed
+            .into_iter()
+            .find(|t| t.sub.0 == name)
+            .expect("a timed sub");
+        ruled(t, Some(samples))
+    }
+
+    /// A missing scroll title on a starved host is the absence's consequence: undecided; on a quiet host judged. A failing check whose wait's line is there (the preload loaded, then
+    /// took a click) is no absence's consequence: judged, starved or not.
+    #[test]
+    fn a_missing_scroll_on_a_starved_host_is_undecided() {
+        use crate::starvation::samples::load;
+        let starved = load(490, 5, 500);
+        let no_scroll = "x AtlWindow: wvo page finished
+";
+        assert_eq!(
+            timed_ruled(no_scroll, "page-scroll", "scrolled", &starved),
+            (true, false)
+        );
+        assert_eq!(
+            timed_ruled(no_scroll, "page-scroll", "scrolled", &load(10, 5, 10)),
+            (false, true)
+        );
+        let preload_tapped = format!(
+            "{no_scroll}{PRELOAD_LOADED}
+{PRELOAD_TAP}
+"
+        );
+        assert_eq!(
+            timed_ruled(
+                &preload_tapped,
+                "hidden-preload",
+                "preload-loaded",
+                &starved
+            ),
+            (false, true)
+        );
+    }
 
     /// A page with no layout (innerWidth 0 x innerHeight 0) fits no view: the aspect check alone passes it (|0*h - 0*w| = 0), so the gate passed a page that never laid out.
     #[test]
@@ -516,7 +620,7 @@ mod tests {
                   x AtlWindow: wvo page key 1Escape\nx AtlWindow: wvo back page\nx AtlWindow: wvo page key 2Escape\nx AtlWindow: wvo focus gl\nx AtlWindow: wvo back dismissed\nx AtlWindow: wvo gl key 111\nx AtlWindow: wvo back game\n\
                   x AtlWindow: wvo preload finished\nx AtlWindow: wvo swlayer web=40,40,200,160\n\
                   y atl-platform-ui: sideband [1, 7] placed dst=40,40,200,160 clip=40,40,200,160 alpha=1\n";
-        assert!(checks(ok, true, true).iter().all(|(_, r)| r.is_ok()));
+        assert!(all_subs(ok, true, true).iter().all(|(_, r)| r.is_ok()));
         // the Angry Birds 2 account panel: the software-layer WebView's carrier never placed, or left at the layer's origin
         let unplaced = ok.replace(
             "[1, 7] placed dst=40,40,200,160",
@@ -540,7 +644,7 @@ mod tests {
         // the Battle Cats case: the provider's carrier counted as a child, so the app's removeViewAt(0) took the page off the screen
         let carrier_child = ok.replace("wvo web children 1", "wvo web children 2");
         let sub = |log: &str, esc_back: bool, focused: bool, name: &str| {
-            checks(log, esc_back, focused)
+            all_subs(log, esc_back, focused)
                 .into_iter()
                 .find(|(n, _)| *n == name)
                 .map(|(_, r)| r)
@@ -622,7 +726,7 @@ mod tests {
         );
         assert_eq!(decided_none(&fenced), ESCS);
         let esc_game = |log: &str, focused: bool| {
-            checks(log, false, focused)
+            all_subs(log, false, focused)
                 .into_iter()
                 .find(|(n, _)| *n == "esc-game")
                 .map(|(_, r)| r)
