@@ -265,8 +265,8 @@ pub struct Grant {
     /// CPU slots the pool has in total.
     pub cpu_of: u32,
     pub mem_gib: u32,
-    /// The slot files: their locks are the reservation, released when the grant drops.
-    _files: Vec<Slot>,
+    /// The slot files: their locks are the reservation, released at once when the grant drops.
+    _files: Slots,
     /// Thread-bound: the grant marker is per thread, so the grant must drop on the thread that made it.
     _thread: PhantomData<*const ()>,
 }
@@ -482,7 +482,10 @@ fn wait_place(queued: Queued, poll: Duration, report: &mut dyn FnMut(&str)) -> R
                 cpu,
                 cpu_of: pool.cpu_slots.value,
                 mem_gib,
-                _files: files,
+                _files: Slots {
+                    dir: dir.clone(),
+                    files,
+                },
                 _thread: PhantomData,
             }
         };
@@ -575,6 +578,7 @@ pub fn try_take_all(ws: &Path, who: &Path) -> Result<std::result::Result<Grant, 
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     check_nesting(&pool, &dir)?;
     let record = holder_record(who, "quiet");
+    let _try = release_lock(&dir, Mode::Shared)?;
     let mut files = Vec::new();
     for path in all_slots(&dir, &pool) {
         match try_take(&path, &record)? {
@@ -595,7 +599,7 @@ pub fn try_take_all(ws: &Path, who: &Path) -> Result<std::result::Result<Grant, 
         cpu,
         cpu_of: cpu,
         mem_gib: pool.mem_gib.value,
-        _files: files,
+        _files: Slots { dir, files },
         _thread: PhantomData,
     }))
 }
@@ -658,6 +662,7 @@ fn shared_mem(pool: &PoolConfig) -> u32 {
 
 /// Every reserved file at once, or none; only interactive light asks (`acquire_with`).
 fn try_reserved(dir: &Path, pool: &PoolConfig, record: &str) -> Result<Option<Vec<Slot>>> {
+    let _try = release_lock(dir, Mode::Shared)?;
     let mut files = Vec::new();
     for path in reserved_slots(dir, pool) {
         match try_take(&path, record)? {
@@ -837,6 +842,42 @@ fn try_take(path: &Path, record: &str) -> Result<Option<Slot>> {
     }))
 }
 
+/// A grant's slots. Released under the pool's release lock held exclusive ([`release_lock`]): a try holds it shared around its snapshot and takes, so it sees the grant whole or gone, never half released
+/// (a waiter woken by the first freed slot sized its grant on the partial free CPU: a 15-slot cargo release gave the next harness cpu 4-5 instead of 6). A kill leaves the closes to the kernel, unlocked.
+#[derive(Debug)]
+struct Slots {
+    dir: PathBuf,
+    files: Vec<Slot>,
+}
+
+impl Drop for Slots {
+    fn drop(&mut self) {
+        // no lock (pool dir gone, flock error): the slots still free, one by one
+        let _release = release_lock(&self.dir, Mode::Exclusive);
+        self.files.clear();
+    }
+}
+
+/// The pool-wide release lock `release.lock` in `mode`, blocking. Opened read-only like a slot ([`try_take`]): a write close is the pool's wake event, so only its first use makes one.
+fn release_lock(dir: &Path, mode: Mode) -> Result<Flock> {
+    let path = dir.join("release.lock");
+    let open_ro = || OpenOptions::new().read(true).open(&path);
+    let file = match open_ro() {
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .with_context(|| format!("creating {}", path.display()))?;
+            open_ro()
+        }
+        other => other,
+    }
+    .with_context(|| format!("opening {}", path.display()))?;
+    Flock::take(file, mode).with_context(|| format!("flock {}", path.display()))
+}
+
 /// One held slot. Field order is drop order: the lock is released first, then the writable fd closes, so the wake event comes after the slot is free (on SIGKILL the kernel closes fds in fd order, the lock's fd first; a reorder costs one backstop).
 #[derive(Debug)]
 struct Slot {
@@ -911,6 +952,7 @@ fn granted(
     demand: Option<Demand>,
     record: &str,
 ) -> Result<Option<(u32, Vec<Slot>)>> {
+    let _try = release_lock(dir, Mode::Shared)?;
     match demand {
         Some(d) => try_demand_grant(dir, pool, d, record),
         None => try_grant(dir, pool, w, record),
@@ -2292,6 +2334,33 @@ mod tests {
         assert_eq!(cargo.granted.recv_timeout(WAIT).unwrap(), "cpu 15 mem 6");
         cargo.release.send(()).unwrap();
         let harness = contender(&ws, "harness", Class::Harness);
+        assert_eq!(harness.granted.recv_timeout(WAIT).unwrap(), "cpu 6 mem 2");
+        harness.release.send(()).unwrap();
+    }
+
+    /// A grant is sized on a release done, never half done: with 3 of a 15-slot holder's CPU slots freed under the release lock, free CPU is 4 = harness cpu_min, and a grant then would be `cpu 4`.
+    /// The harness waits through the release and gets its max of 6 after it.
+    #[test]
+    fn a_grant_waits_out_a_release_in_progress() {
+        let ws = scratch_ws(
+            "half-release",
+            Some("[pool]\ncpu_slots = 16\nmem_gib = 20\n"),
+        );
+        let pool = dir(&ws);
+        std::fs::create_dir_all(&pool).unwrap();
+        let mut held: Vec<Slot> = (1..=15)
+            .map(|i| try_take(&slot(&pool, "cpu", i), "holder").unwrap().unwrap())
+            .collect();
+        let releasing = release_lock(&pool, Mode::Exclusive).unwrap();
+        held.truncate(12);
+        let harness = contender(&ws, "harness", Class::Harness);
+        // a grant here is the bug; its absence can only pass late, never fail a correct pool
+        assert!(
+            harness.granted.recv_timeout(HOLD).is_err(),
+            "granted on a half release"
+        );
+        drop(held);
+        drop(releasing);
         assert_eq!(harness.granted.recv_timeout(WAIT).unwrap(), "cpu 6 mem 2");
         harness.release.send(()).unwrap();
     }
