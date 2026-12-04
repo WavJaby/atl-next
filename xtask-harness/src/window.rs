@@ -1636,6 +1636,8 @@ fn drive(proxy: Proxy, app_log: &Path) -> Result<Liveness, Miss> {
         app_log,
         &|t: &str| t.contains(DRAW_LINE),
     ))?;
+    // the verdict's touch check reads the content origin: the window is presented first
+    await_presented(app_log)?;
     std::thread::sleep(INPUT_SETTLE);
     proxy.inject_ping(1).map_err(|e| e.to_string())?;
     let mut absent = Vec::new();
@@ -1781,6 +1783,8 @@ fn drive_resize(proxy: Proxy, app_log: &Path, probe: &capture::Probe) -> Result<
         app_log,
         &|t: &str| t.contains(DRAW_LINE),
     ))?;
+    // the verdict's click check reads the content origin: the window is presented first
+    await_presented(app_log)?;
     std::thread::sleep(INPUT_SETTLE);
     let (mut configured, mut absent, [grow, shrink]) = (Vec::new(), Vec::new(), RESIZE_STEPS);
     let step = |(width, height, serial): (i32, i32, u32),
@@ -2631,6 +2635,28 @@ fn release_sub(app: &str, stage: Stage) -> Option<Result<String, String>> {
 
 /// The platform's log line of the content origin (atl-platform-ui `GtkWindow::present`), read by [`content_origin`].
 const CONTENT_ORIGIN_LINE: &str = "atl-platform-ui: content origin ";
+
+/// Bound of [`await_presented`]: ACK_WAIT, as the drives' other probe-stop waits.
+const PRESENTED_WAIT: Duration = ACK_WAIT;
+/// The declared wait's name: one need-ledger row for every drive.
+const PRESENTED: &str = "window-presented";
+
+/// Waits until the window is presented: the platform logs its content origin at the first present, ~36 ms after the app's onResume.
+/// Every drive calls it before its first [`content_origin`] read. A late one ends the probe as `Miss::Late`, judged like `shown`.
+pub(crate) fn await_presented(app_log: &Path) -> Result<Instant, Miss> {
+    presented_within(app_log, PRESENTED_WAIT)
+}
+
+/// [`await_presented`] with its bound given (the unit test's short bound).
+fn presented_within(app_log: &Path, bound: Duration) -> Result<Instant, Miss> {
+    until(&Wait::logs(
+        PRESENTED,
+        "the window never presented (no content origin line)",
+        bound,
+        POLL,
+        &|| atl_diag::logfiles::read(app_log).contains(CONTENT_ORIGIN_LINE),
+    ))
+}
 
 /// The content's origin in the surface, as the platform logs it once the window is mapped: an injected surface point lands in the content at `point - origin`.
 pub(crate) fn content_origin(app: &str) -> Result<(f32, f32), String> {
@@ -4417,6 +4443,28 @@ fn opening_size_i32(display: DisplayModel) -> (i32, i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shared wait: a log with the dialog's SHOWN and SUB_RESUMED but no origin line is not held (the origin comes ~36 ms after SUB_RESUMED); the origin line holds it.
+    #[test]
+    fn await_presented_waits_for_the_origin_line() {
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("atl-presented-{pid}.log"));
+        let before = "AtlWindow: dialog shown window=400x300 anchor=40,252,160,292\nAtlWindow: sub onResume reached\n";
+        std::fs::write(&path, before).expect("test log written");
+        let late = presented_within(&path, Duration::from_millis(150));
+        assert!(
+            matches!(late, Err(Miss::Late { .. })),
+            "held without the origin line: {late:?}"
+        );
+        std::fs::write(
+            &path,
+            format!("{before}atl-platform-ui: content origin x=14 y=51\n"),
+        )
+        .expect("test log written");
+        let held = presented_within(&path, Duration::from_millis(150));
+        let _ = std::fs::remove_file(&path);
+        assert!(held.is_ok(), "not held with the origin line: {held:?}");
+    }
 
     /// The app log's mapped line; the kept excerpt (testdata/present-count, verbatim composer lines) drops it, so the test prepends it.
     const MAPPED: &str = "atl-composer: ui: first frame mapped=true";

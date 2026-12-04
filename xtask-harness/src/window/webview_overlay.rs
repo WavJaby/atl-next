@@ -431,6 +431,8 @@ pub fn drive(proxy: Proxy, app_log: &Path, origin: TapOrigin) -> Result<Liveness
             resize_answered(t, layouts)
         });
     }
+    // the content origin: the window is presented first (the resizes above need no origin)
+    super::await_presented(app_log)?;
     let text = std::fs::read_to_string(app_log).map_err(|e| e.to_string())?;
     let (ox, oy) = super::content_origin(&text)?;
     let (cw, ch) =

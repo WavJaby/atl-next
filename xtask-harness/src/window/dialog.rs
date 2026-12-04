@@ -24,7 +24,7 @@ use super::capture;
 use super::widgets::{BTN_SIDE, inject, press};
 use super::{
     ACK_WAIT, Checks, Liveness, PONG_WAIT, RESIZE_SETTLE, absence_of, absence_timed,
-    content_origin, line_timed, ping_timed, seen_at,
+    await_presented, content_origin, line_timed, ping_timed, seen_at,
 };
 use crate::composer::{fnv1a64, word};
 use crate::starvation::Budget;
@@ -568,6 +568,8 @@ pub fn drive(proxy: Proxy, app_log: &Path, probe: &capture::Probe) -> Result<Liv
         app_log,
         &|t: &str| t.contains(SHOWN),
     ))?;
+    // the back case's anchor (anchor_centre) reads the content origin: the window is presented first
+    await_presented(app_log)?;
     let mut absent = Vec::new();
     sub_back(&proxy, app_log, &mut absent)?;
     std::thread::sleep(RESIZE_SETTLE);

@@ -18,7 +18,7 @@ use atl_services_types::input_devices;
 
 use super::capture;
 use super::{
-    ACK_WAIT, BTN_LEFT, CONTENT_ORIGIN_LINE, Liveness, Rate, Sub, cadence_check, content_origin,
+    ACK_WAIT, BTN_LEFT, Liveness, Rate, Sub, await_presented, cadence_check, content_origin,
     content_to_surface,
 };
 use crate::composer::word;
@@ -1029,13 +1029,7 @@ pub fn drive(
         &|t: &str| t.contains(SOFTWARE_LINE),
     ))?;
     // the content origin is logged at the window's first present: the software frame is on screen once it is there
-    until(&Wait::log(
-        "content-origin",
-        "the window never presented",
-        ACK_WAIT,
-        app_log,
-        &|t: &str| t.contains(CONTENT_ORIGIN_LINE),
-    ))?;
+    await_presented(app_log)?;
     probe.record_settled();
     let text = std::fs::read_to_string(app_log).map_err(|e| e.to_string())?;
     let centre = |name: &str| -> Result<(f64, f64), String> {
@@ -1257,13 +1251,7 @@ pub fn drive_mouse_touch(proxy: Proxy, app_log: &Path) -> Result<Liveness, Miss>
         app_log,
         &|t: &str| t.contains(SOFTWARE_LINE),
     ))?;
-    until(&Wait::log(
-        "content-origin",
-        "the window never presented",
-        ACK_WAIT,
-        app_log,
-        &|t: &str| t.contains(CONTENT_ORIGIN_LINE),
-    ))?;
+    await_presented(app_log)?;
     let text = std::fs::read_to_string(app_log).map_err(|e| e.to_string())?;
     let r = widget(&text, "list")?;
     let (x, y) = content_to_surface(

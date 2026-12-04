@@ -673,12 +673,16 @@ struct Driver<'a> {
 
 /// Runs `script`, stopping at the first failure.
 pub fn run(script: &Script, target: Target<'_>) -> Outcome {
+    // the content origin is logged at the window's first present: the wait holds before the read
+    let waited = window::await_presented(target.app_log).map_err(|m| m.text());
     let log = atl_diag::logfiles::read(target.app_log);
-    let placed = window::content_origin(&log).and_then(|(x, y)| {
-        // the scale: one content pixel past the origin, in surface units
-        let one = window::content_to_surface(&log, (1.0, 0.0))?;
-        Ok((x, y, 1.0 / (one.0 - f64::from(x))))
-    });
+    let placed = waited
+        .and_then(|_| window::content_origin(&log))
+        .and_then(|(x, y)| {
+            // the scale: one content pixel past the origin, in surface units
+            let one = window::content_to_surface(&log, (1.0, 0.0))?;
+            Ok((x, y, 1.0 / (one.0 - f64::from(x))))
+        });
     let (x, y, scale) = match placed {
         Ok(p) => p,
         Err(e) => {

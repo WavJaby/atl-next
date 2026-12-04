@@ -928,6 +928,8 @@ pub fn drive(
     )
     .is_some();
     if !no_webview {
+        // drive_input and drive_popup read the content origin: the window is presented first
+        super::await_presented(app_log)?;
         drive_input(&proxy, app_log)?;
         drive_popup(&proxy, app_log, probe)?;
     }

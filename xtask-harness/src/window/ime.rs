@@ -27,7 +27,7 @@ use crate::wayland_proxy::{Event as ProxyEvent, PointerAction, Proxy};
 
 use super::{
     ACK_WAIT, CONTENT_ORIGIN_LINE, Checks, Liveness, Sub, absence_of, absence_timed,
-    content_origin, seen_at,
+    await_presented, content_origin, seen_at,
     widgets::{self},
 };
 use crate::wait::{Miss, Wait, record, until, within};
@@ -360,13 +360,7 @@ fn steps(
         &|e: &ProxyEvent| matches!(e, ProxyEvent::Acked { .. }),
     ))?;
     // the content origin is logged at the window's first present: the window has shown a frame
-    until(&Wait::log(
-        "content-origin",
-        "the window never presented",
-        ACK_WAIT,
-        app_log,
-        &|t: &str| t.contains(CONTENT_ORIGIN_LINE),
-    ))?;
+    await_presented(app_log)?;
     // the layout line comes from another writer, before or after the origin: wait for it, then read the snapshot holding both
     let waited = Instant::now();
     await_layout_input(app_log, LAYOUT_WAIT)?;
