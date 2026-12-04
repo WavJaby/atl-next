@@ -4582,8 +4582,10 @@ fn bindings_check(
             ));
         }
     }
+    let parsed = parse_bindings(logs);
+    app_records_seen(&parsed, package)?;
     // the app process is a zygote fork renamed to its package (setArgV0), and glibc names the main program by argv0: that name is the launcher
-    let records: Vec<_> = parse_bindings(logs)
+    let records: Vec<_> = parsed
         .into_iter()
         .map(|mut b| {
             for o in [&mut b.from, &mut b.to] {
@@ -4594,10 +4596,6 @@ fn bindings_check(
             b
         })
         .collect();
-    // an unresponsive probe (LD_DEBUG not reaching the app) would otherwise pass with nothing judged
-    if records.is_empty() {
-        return Err("no LD_DEBUG=bindings records in the zygote and app logs".into());
-    }
     let j = judge_bindings(&table, &records, crate::ui_module::MODULE_FILE);
     println!(
         "window: info reverse bindings (O4) {} records, {} unique, by soname {:?}",
@@ -4619,6 +4617,24 @@ fn bindings_check(
     }
 }
 
+/// The probe responds in the app process itself: a record names its main program (glibc: argv0 = `package` after setArgV0).
+/// A total-count guard is blind here: exec'd helpers (sh, cat) log records even when LD_DEBUG misses the zygote-forked app, and every reverse row then reads "did not occur".
+fn app_records_seen(
+    records: &[xtask::launcher_closure::Binding],
+    package: &str,
+) -> Result<(), String> {
+    if records.iter().any(|b| b.from == package || b.to == package) {
+        return Ok(());
+    }
+    let mut others: Vec<&str> = records.iter().map(|b| b.from.as_str()).collect();
+    others.sort_unstable();
+    others.dedup();
+    Err(format!(
+        "no LD_DEBUG=bindings records from the app process `{package}` ({} records from other objects: {others:?})",
+        records.len()
+    ))
+}
+
 /// A new Task's window size: 3/4 of each display side, truncated -- AOSP desktop mode's default bounds (Shell DesktopModeUtils.kt:43-56, `persist.wm.debug.desktop_mode_initial_bounds_scale` default 75), stated here from AOSP, not read from the services.
 fn opening_size(display: DisplayModel) -> (u32, u32) {
     let (w, h) = opening_size_i32(display);
@@ -4632,6 +4648,24 @@ fn opening_size_i32(display: DisplayModel) -> (i32, i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Records only from exec'd helpers (the zygote-fork blind run): refused, naming the app process; one main-program record from the app passes.
+    #[test]
+    fn bindings_need_app_process_records() {
+        let helpers = "\
+     12:\tbinding file sh [0] to /lib/x86_64-linux-gnu/libc.so.6 [0]: normal symbol `malloc' [GLIBC_2.2.5]
+     13:\tbinding file cat [0] to /lib/x86_64-linux-gnu/libc.so.6 [0]: normal symbol `write' [GLIBC_2.2.5]
+";
+        let pkg = "com.example.atlwindow";
+        let parsed = xtask::launcher_closure::parse_bindings(helpers);
+        assert_eq!(parsed.len(), 2);
+        let err = app_records_seen(&parsed, pkg).expect_err("helper-only records passed");
+        assert!(err.contains("app process `com.example.atlwindow`"), "{err}");
+        let app = format!(
+            "{helpers}     20:\tbinding file /usr/lib/libbsd.so.0 [0] to {pkg} [0]: normal symbol `sigaction'\n"
+        );
+        assert!(app_records_seen(&xtask::launcher_closure::parse_bindings(&app), pkg).is_ok());
+    }
 
     /// The shared wait: a log with the dialog's SHOWN and SUB_RESUMED but no origin line is not held (the origin comes ~36 ms after SUB_RESUMED); the origin line holds it.
     #[test]
