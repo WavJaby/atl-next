@@ -852,15 +852,21 @@ struct Slots {
 
 impl Drop for Slots {
     fn drop(&mut self) {
-        // no lock (pool dir gone, flock error): the slots still free, one by one
-        let _release = release_lock(&self.dir, Mode::Exclusive);
+        // open, never create: a release must not leave a file behind in a pool dir being removed (the try that made this grant created the lock). No lock (dir gone, flock error): the slots still free, one by one
+        let _release = OpenOptions::new()
+            .read(true)
+            .open(self.dir.join(RELEASE_LOCK))
+            .ok()
+            .and_then(|f| Flock::take(f, Mode::Exclusive).ok());
         self.files.clear();
     }
 }
 
-/// The pool-wide release lock `release.lock` in `mode`, blocking. Opened read-only like a slot ([`try_take`]): a write close is the pool's wake event, so only its first use makes one.
+const RELEASE_LOCK: &str = "release.lock";
+
+/// The pool-wide release lock [`RELEASE_LOCK`] in `mode`, blocking, made on first use (tries only: [`Slots`] never creates it). Opened read-only like a slot ([`try_take`]): a write close is the pool's wake event, so only its first use makes one.
 fn release_lock(dir: &Path, mode: Mode) -> Result<Flock> {
-    let path = dir.join("release.lock");
+    let path = dir.join(RELEASE_LOCK);
     let open_ro = || OpenOptions::new().read(true).open(&path);
     let file = match open_ro() {
         Err(e) if e.kind() == ErrorKind::NotFound => {
