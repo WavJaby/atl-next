@@ -233,6 +233,9 @@ pub struct RemoteArgs {
     /// labwc); refused by name when wayvnc is not on the target's PATH. Installs nothing.
     #[arg(long, value_name = "PORT", num_args = 0..=1, default_missing_value = "5900")]
     view: Option<u16>,
+    /// labwc's render node on the run's own headless labwc (`WLR_RENDER_DRM_DEVICE`): `/dev/dri/renderD<n>`, e.g. sifive's on-chip PowerVR `renderD128` (its GTX 1050 is `renderD129`). Refused where the window is on the session's or an X11 nest's labwc, which the run does not start.
+    #[arg(long, value_name = "NODE", value_parser = remote::parse_render_node, conflicts_with = "scenario")]
+    render_node: Option<Box<str>>,
 }
 
 /// A control's name and the run-apk flag it sets.
@@ -995,6 +998,13 @@ pub fn remote(root: &Path, a: &RemoteArgs) -> Result<ExitCode> {
         "remote run-apk: the target has no display for the window: {why}"
     );
     println!("remote run-apk: display: {why}");
+    if let Some(node) = &a.render_node {
+        ensure!(
+            display == remote::Display::NestedHeadless,
+            "remote run-apk --render-node {node}: labwc renders on the node only on the run's own headless labwc; this target gives {why}"
+        );
+        println!("remote run-apk: labwc renders on {node} (WLR_RENDER_DRM_DEVICE)");
+    }
     if let Some(port) = a.view {
         ensure!(
             display == remote::Display::NestedHeadless,
@@ -1033,7 +1043,8 @@ pub fn remote(root: &Path, a: &RemoteArgs) -> Result<ExitCode> {
         target
             .run_site(&pushed, limit, logs.join("transcript.log"), display)?
             .with_audio(audio.clone())
-            .with_view(a.view),
+            .with_view(a.view)
+            .with_render_node(a.render_node.clone()),
     );
     // before the transfer: the run's root is cleared on the target then, so a present line the watch reads is this run's
     let mut watch = if observe_on {

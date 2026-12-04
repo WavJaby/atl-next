@@ -127,6 +127,7 @@ pub(crate) struct RemoteTest {
     host: String,
     brk: Option<crate::remote::Break>,
     apply: bool,
+    render_node: Option<Box<str>>,
 }
 
 /// atld's limit on the target: the marker's [`LIMIT`], then the watch and one stall after it at the base [`RESULT_STALL_BASE_MS`] (x1: the run logs its multiplier only itself, so none is known before
@@ -191,6 +192,7 @@ pub fn remote(root: &Path, a: &crate::remote::TestArgs) -> Result<ExitCode> {
             host: a.host.clone(),
             brk: a.brk,
             apply: a.apply,
+            render_node: a.render_node.clone(),
         }),
     };
     run(root, &args)
@@ -2756,6 +2758,12 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let display = match &args.remote {
         Some(r) => {
             let (display, why) = crate::remote::probe_test_display(&r.host)?;
+            if let Some(node) = &r.render_node {
+                anyhow::ensure!(
+                    display == crate::remote::Display::NestedHeadless,
+                    "app --render-node {node}: labwc renders on the node only on the run's own headless labwc; this target gives {why}"
+                );
+            }
             if display == crate::remote::Display::Headless {
                 println!("app: remote display: none ({why}): falling back to the headless subset");
             } else {
@@ -2879,7 +2887,8 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         let rt = rt.with_site(
             target
                 .run_site(&pushed, REMOTE_LIMIT, log.clone(), display)?
-                .with_audio(crate::remote::RunAudio { sink: Some(sink) }),
+                .with_audio(crate::remote::RunAudio { sink: Some(sink) })
+                .with_render_node(r.render_node.clone()),
         );
         let child = rt.start_atld(&run)?;
         if display != crate::remote::Display::Headless {

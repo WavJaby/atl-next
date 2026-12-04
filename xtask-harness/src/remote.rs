@@ -161,6 +161,9 @@ pub struct PushArgs {
     /// The native out dir holding the record (default: this checkout's build dir, see `cargo xtask out show`).
     #[arg(long)]
     out: Option<PathBuf>,
+    /// The target's arch: the record and bundle come from that host's out dir (a cross host's under the build dir, native.rs `host_out`). Default: the build machine's.
+    #[command(flatten)]
+    target_arch: TargetArch,
     /// Copies the bundle to the target. Without it: prints what would be copied.
     #[arg(long)]
     apply: bool,
@@ -194,6 +197,9 @@ pub struct TestArgs {
     /// `app` only: the fixture's ISA (`test app --fixture-arch`); needed where `--arch` has no identity engine.
     #[arg(long)]
     pub(crate) fixture_arch: Option<String>,
+    /// `app` only: labwc's render node on the run's own headless labwc, `WLR_RENDER_DRM_DEVICE` ([`labwc_words`]); default: wlroots' choice.
+    #[arg(long, value_name = "NODE", value_parser = parse_render_node)]
+    pub(crate) render_node: Option<Box<str>>,
     /// `window` only: the stage (`frames`, `widgets` or `ui-block`; window.rs `REMOTE_STAGES`). Its live half runs on the target next to atld (the harness's hidden `window-live`); UI stages open their window on the target's session display.
     #[arg(long)]
     pub(crate) stage: Option<String>,
@@ -297,7 +303,7 @@ pub fn run(root: &Path, cmd: &Remote) -> Result<ExitCode> {
 }
 
 fn push(root: &Path, a: &PushArgs) -> Result<ExitCode> {
-    let out = out_of(root, a.out.as_deref())?;
+    let out = gate_out(root, a.out.as_deref(), &a.target_arch)?;
     let target = Target::of(root, &out, &a.gate, &a.host, a.brk)?;
     if a.list {
         for e in target.entries() {
@@ -324,6 +330,10 @@ fn push(root: &Path, a: &PushArgs) -> Result<ExitCode> {
 }
 
 fn test(root: &Path, a: &TestArgs) -> Result<ExitCode> {
+    ensure!(
+        a.gate == "app" || a.render_node.is_none(),
+        "--render-node is an `app` option (labwc's render node on the run's own headless labwc)"
+    );
     // `app` records its own run here (a cross host's run cannot happen on this host to leave one), then delivers and runs it on the same Target and RemoteRun
     if a.gate == "app" {
         return crate::app::remote(root, a);
@@ -341,14 +351,14 @@ fn test(root: &Path, a: &TestArgs) -> Result<ExitCode> {
         "--only and --controls are `scenarios` options"
     );
     ensure!(
-        a.target_arch.arch.is_none() && a.fixture_arch.is_none(),
-        "--arch and --fixture-arch are `app` options"
+        a.fixture_arch.is_none(),
+        "--fixture-arch is an `app` option"
     );
     ensure!(
         a.stage.is_none() && a.ui_break.is_none(),
         "--stage and --ui-break are `window` options"
     );
-    let out = out_of(root, a.out.as_deref())?;
+    let out = gate_out(root, a.out.as_deref(), &a.target_arch)?;
     let target = Target::of(root, &out, &a.gate, &a.host, a.brk)?;
     if !a.apply {
         println!("{}", target.summary());
@@ -407,8 +417,7 @@ fn runtime_half(root: &Path, a: &TestArgs, target: &Target, out: &Path) -> Resul
         "gate `{}`: its runtime half is not remotable yet (`gl`: one-shot runs; `app`: its headless subset; `window`: stages frames, widgets, ui-block through the target agent; the others drive a live runtime)",
         a.gate
     );
-    let arches = arches::load(root)?;
-    let (arch, _) = arches::build_machine(root, &arches)?;
+    let arch = a.target_arch.resolve(root)?;
     let dir = out.join(REMOTE_DIR).join(target.log_dir());
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let log = dir.join(format!("{}.log", a.gate));
@@ -420,7 +429,9 @@ fn runtime_half(root: &Path, a: &TestArgs, target: &Target, out: &Path) -> Resul
         log.clone(),
         Display::Headless,
     )?;
-    let code = gl_probe::run_on(root, arch, out, site)?;
+    // the base out dir: gl's own runtime takes it and names the host's dir itself (build_state::gate_out), as `out` above does for the record
+    let base = crate::out::out_dir(root, a.out.as_deref())?;
+    let code = gl_probe::run_on(root, &arch, &base, site)?;
     println!("remote test {}: transcript {}", a.gate, log.display());
     Ok(code == ExitCode::SUCCESS)
 }
@@ -457,6 +468,8 @@ pub struct RemoteRun {
     view: Option<u16>,
     /// [`Target`]'s: the run's own labwc is asked for a client dmabuf import before atld ([`dmabuf_probe_sh`]).
     dmabuf_probe: bool,
+    /// labwc's render node, `WLR_RENDER_DRM_DEVICE` ([`labwc_words`]): None = wlroots' choice. Only with [`Display::NestedHeadless`] (`--render-node`; refused elsewhere). Boxed: most runs have none, and a bigger `RemoteRun` trips clippy's large_enum_variant on `Site`.
+    render_node: Option<Box<str>>,
 }
 
 /// A remote run's audio: `sink` = the run's own null sink, made on the target before atld and gone with the run (audio_pcm.rs `holder_sh`); None = no sink of its own, so the streams target NO_SINK (audio_pcm.rs).
@@ -504,6 +517,17 @@ impl Site {
         match self {
             Site::Remote(mut r) => {
                 r.view = port;
+                Site::Remote(r)
+            }
+            host => host,
+        }
+    }
+
+    /// This site with labwc's render node ([`labwc_words`]); None or a host site: returned as it is.
+    pub fn with_render_node(self, node: Option<Box<str>>) -> Site {
+        match self {
+            Site::Remote(mut r) => {
+                r.render_node = node;
                 Site::Remote(r)
             }
             host => host,
@@ -750,6 +774,7 @@ fn nested_headless_script(
     (log, setup_log): (&str, &str),
     bin: &str,
     logs: &str,
+    render_node: Option<&str>,
 ) -> String {
     const SCRIPT: &str = r#"@SCAN@LABWC=$(command -v labwc) || { echo "remote run @TAG@: no labwc on PATH" >&2; exit 5; }
 NEST_DIR="$WL_DIR/atl-nest-$$"
@@ -825,7 +850,7 @@ nest_retry() {
         .replace("@CFG@", cfg)
         .replace("@SETUP_LOG@", setup_log)
         .replace("@LOG@", log)
-        .replace("@ENV@", &labwc_words())
+        .replace("@ENV@", &labwc_words(render_node))
         .replace("@WAIT@", &NESTED_WAIT_S.to_string())
         .replace("@BIN@", bin)
         .replace("@READY@", &sh_quote(READY_LINE))
@@ -869,11 +894,25 @@ fn tar_sh(paths: &[String]) -> String {
 }
 
 /// [`nested_wayland::labwc_env`] as the words of a run's labwc command (` NAME=value`): one output. No renderer: wlroots picks its own (pixman, the local gates', has no dmabuf, and the app's EGL then fails on rvvm, 2026-11-23).
-fn labwc_words() -> String {
+/// `render_node`: wlroots' `WLR_RENDER_DRM_DEVICE`, the GPU labwc renders on (`--render-node`); None keeps wlroots' choice. A harness-side variable of labwc, never read by product code.
+fn labwc_words(render_node: Option<&str>) -> String {
     nested_wayland::labwc_env([nested_wayland::GATE_OUTPUT].len())
         .iter()
         .map(|(k, v)| format!(" {k}={v}"))
+        .chain(render_node.map(|node| format!(" WLR_RENDER_DRM_DEVICE={node}")))
         .collect()
+}
+
+/// `--render-node`: a DRM render node path (`/dev/dri/renderD<n>`), refused by name otherwise. The value becomes a word of labwc's command line, so only digits follow the prefix.
+pub fn parse_render_node(text: &str) -> Result<Box<str>, String> {
+    let digits = text.strip_prefix("/dev/dri/renderD").unwrap_or_default();
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        Ok(text.into())
+    } else {
+        Err(format!(
+            "{text}: not a DRM render node (/dev/dri/renderD<n>)"
+        ))
+    }
 }
 
 /// The run's labwc, rung by rung: a name and the words added to [`labwc_words`]. The first is wlroots as it is.
@@ -1019,6 +1058,8 @@ struct Plan {
     view: Option<u16>,
     /// [`RemoteRun::dmabuf_probe`]: only with [`Display::NestedHeadless`] (its helper is the probe).
     dmabuf_probe: bool,
+    /// [`RemoteRun::render_node`]: only with [`Display::NestedHeadless`].
+    render_node: Option<Box<str>>,
 }
 
 fn out_path(rel: &str) -> String {
@@ -1166,6 +1207,7 @@ impl Plan {
                     (&labwc_log, &setup_log),
                     &setup,
                     &tar_sh(&display_logs),
+                    self.render_node.as_deref(),
                 ));
                 if self.dmabuf_probe {
                     let limit = format!("{}/{HOST_LIMIT_FILE}", self.scratch);
@@ -1460,6 +1502,7 @@ impl RemoteRun {
             manifest_sha256: self.manifest_sha256.clone(),
             audio: self.audio.clone(),
             dmabuf_probe: self.dmabuf_probe,
+            render_node: self.render_node.clone(),
         };
         // the previous run's end record and host limit must not stand for this one's
         for name in [ATLD_RC, HOST_LIMIT_FILE] {
@@ -1924,6 +1967,7 @@ impl Target {
             audio: None,
             view: None,
             dmabuf_probe: self.dmabuf_probe,
+            render_node: None,
         }))
     }
 
@@ -1978,8 +2022,9 @@ fn valid_alias(text: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
-fn out_of(root: &Path, explicit: Option<&Path>) -> Result<PathBuf> {
-    out::out_dir(root, explicit)
+/// A remote gate's out dir: the host's (`--arch`, default the build machine's), via native.rs `host_out`, which names a cross host's dir under `explicit` (`--out`, else the build dir).
+fn gate_out(root: &Path, explicit: Option<&Path>, target_arch: &TargetArch) -> Result<PathBuf> {
+    xtask::native::host_out(root, explicit, &target_arch.resolve(root)?)
 }
 
 /// The target's directory name for out dir `out`: its build dir's name (the checkout id, `snap-x3`), from the real dir (inside the build namespace every build dir is `out/build`, out::real). A `cross` host's out is `<dir>/<arch>` (native::host_out), so it is `<dir>-<arch>`: named by the arch alone, two checkouts pushing one arch would share (and `rsync --delete`) one dir.
@@ -3230,6 +3275,7 @@ mod tests {
                 ),
                 &format!("{d}/bin/helper"),
                 &tar_sh(&logs),
+                None,
             )
         );
         let out = Command::new("sh")
@@ -3266,6 +3312,57 @@ mod tests {
     }
 
     /// The first rung's output is set up: one labwc, as it is, and the transcript says so.
+    /// Golden: the gate's labwc words, then wlroots' render device only when one is named. The node is sifive's on-chip PowerVR (`renderD128`, measured 2026-11-25); the golden is literal, not `labwc_words` itself.
+    #[test]
+    fn labwc_words_name_the_render_node_only_when_given() {
+        const GATE: &str =
+            " WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_LIBINPUT_NO_DEVICES=1";
+        assert_eq!(labwc_words(None), GATE);
+        assert_eq!(
+            labwc_words(Some("/dev/dri/renderD128")),
+            format!("{GATE} WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128")
+        );
+    }
+
+    #[test]
+    fn render_node_is_a_drm_render_node_path() {
+        assert_eq!(
+            parse_render_node("/dev/dri/renderD128").as_deref(),
+            Ok("/dev/dri/renderD128")
+        );
+        for bad in [
+            "/dev/dri/card0",
+            "/dev/dri/renderD",
+            "/dev/dri/renderD128 WLR_X=1",
+            "/dev/dri/renderD1;id",
+            "renderD128",
+        ] {
+            assert!(parse_render_node(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// The node reaches labwc's start line only: after the gate's words, before the rung's words and labwc's argv.
+    #[test]
+    fn render_node_is_labwcs_start_word_only() {
+        let script = |node| {
+            nested_headless_script(
+                "app",
+                SESSION_DIR,
+                "\"$BASE/cfg\"",
+                ("\"$BASE/log\"", "\"$BASE/setup-log\""),
+                "helper",
+                "tar",
+                node,
+            )
+        };
+        let named = script(Some("/dev/dri/renderD128"));
+        assert!(
+            named.contains("XDG_RUNTIME_DIR=\"$NEST_DIR\" WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128 \"$@\" \"$LABWC\" -C"),
+            "{named}"
+        );
+        assert!(!script(None).contains("WLR_RENDER_DRM_DEVICE"));
+    }
+
     #[test]
     fn a_labwc_that_takes_the_output_stays_on_the_default_rung() {
         let Rungs {
@@ -3356,6 +3453,7 @@ mod tests {
             log: log.clone(),
             display: Display::Headless,
             dmabuf_probe: false,
+            render_node: None,
             view: None,
             agent: None,
             manifest_sha256: TEST_SHA.to_owned(),
@@ -3401,6 +3499,7 @@ mod tests {
         let plan = Plan {
             manifest_sha256: TEST_SHA.to_owned(),
             dmabuf_probe: false,
+            render_node: None,
             audio: None,
             tag: "run-apk/x".into(),
             root: "run-apk/x/root".into(),
@@ -3519,6 +3618,7 @@ mod tests {
         let plan = Plan {
             manifest_sha256: TEST_SHA.to_owned(),
             dmabuf_probe: false,
+            render_node: None,
             audio: None,
             tag: "gl/run".to_owned(),
             root: "gl/run/root".to_owned(),
@@ -3605,6 +3705,7 @@ mod tests {
         Plan {
             manifest_sha256: TEST_SHA.to_owned(),
             dmabuf_probe: false,
+            render_node: None,
             audio: Some(RunAudio {
                 sink: Some(DROP_SINK.to_owned()),
             }),
@@ -3726,6 +3827,7 @@ mod tests {
         let plan = Plan {
             manifest_sha256: TEST_SHA.to_owned(),
             dmabuf_probe: false,
+            render_node: None,
             audio: None,
             tag: "run-apk/app".to_owned(),
             root: "run-apk/root".to_owned(),
@@ -3767,6 +3869,7 @@ mod tests {
         let plan = Plan {
             manifest_sha256: TEST_SHA.to_owned(),
             dmabuf_probe: false,
+            render_node: None,
             audio: None,
             tag: "app".to_owned(),
             root: "app/root".to_owned(),
@@ -4020,6 +4123,7 @@ esac
         let plan = Plan {
             manifest_sha256: TEST_SHA.to_owned(),
             dmabuf_probe: false,
+            render_node: None,
             audio: None,
             tag: "window".to_owned(),
             root: "window/root".to_owned(),
@@ -4159,6 +4263,7 @@ esac
         let plan = Plan {
             manifest_sha256: TEST_SHA.to_owned(),
             dmabuf_probe: false,
+            render_node: None,
             audio: None,
             tag: "app".to_owned(),
             root: "app/root".to_owned(),
@@ -4230,6 +4335,7 @@ esac
         let plan = Plan {
             manifest_sha256: TEST_SHA.to_owned(),
             dmabuf_probe: true,
+            render_node: None,
             audio: None,
             tag: "app".to_owned(),
             root: "app/root".to_owned(),
@@ -4260,6 +4366,7 @@ esac
         );
         let trusted = Plan {
             dmabuf_probe: false,
+            render_node: None,
             ..plan
         };
         assert!(!trusted.script("atl-next-run/x").contains("--dmabuf"));
@@ -4317,6 +4424,7 @@ esac
         let plan = |view: Option<u16>| Plan {
             manifest_sha256: TEST_SHA.to_owned(),
             dmabuf_probe: false,
+            render_node: None,
             audio: None,
             tag: "app".to_owned(),
             root: "app/root".to_owned(),
@@ -4558,6 +4666,7 @@ esac
         let plan = Plan {
             manifest_sha256: TEST_SHA.to_owned(),
             dmabuf_probe: false,
+            render_node: None,
             audio: None,
             tag: "app".to_owned(),
             root: "app/root".to_owned(),
@@ -4596,6 +4705,7 @@ esac
         let plan = Plan {
             manifest_sha256: TEST_SHA.to_owned(),
             dmabuf_probe: false,
+            render_node: None,
             audio: None,
             tag: "gl/run".to_owned(),
             root: "gl/run/root".to_owned(),
@@ -5281,6 +5391,7 @@ esac
         let plan = Plan {
             manifest_sha256: TEST_SHA.to_owned(),
             dmabuf_probe: false,
+            render_node: None,
             audio: None,
             tag: "gl/run".to_owned(),
             root: "gl/run/root".to_owned(),
@@ -5387,6 +5498,7 @@ esac
             limit: 120,
             display: Display::Headless,
             dmabuf_probe: false,
+            render_node: None,
             view: None,
             agent: None,
             manifest_sha256: sha256_hex(a_manifest.as_bytes()),
