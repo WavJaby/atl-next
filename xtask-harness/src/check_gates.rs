@@ -106,8 +106,28 @@ impl Row {
         if self.out {
             argv.extend(["--out", out]);
         }
+        // the log is the only record a red leaves (red_logs::keep), so it carries what `test <gate> -v` prints; check's console reads only the verdict lines
+        if takes_verbose(self.args) {
+            argv.push("--verbose");
+        }
         argv
     }
+}
+
+/// Whether the `xtask test` subcommand `args` names (stage words included) declares `--verbose`: read from the CLI definition, so a gate gains it when its Args do.
+fn takes_verbose(args: &[&str]) -> bool {
+    use clap::CommandFactory;
+    let cli = crate::Cli::command();
+    let Some(mut at) = cli.find_subcommand("test") else {
+        return false;
+    };
+    for word in args.iter().filter(|a| !a.starts_with("--")) {
+        match at.find_subcommand(word) {
+            Some(sub) => at = sub,
+            None => break,
+        }
+    }
+    at.get_arguments().any(|a| a.get_long() == Some("verbose"))
 }
 
 /// The gates `check` runs, in report order (cheapest first). Serial rows are the timing assertions (time bounds that other rows' load would break).
@@ -1465,6 +1485,21 @@ mod tests {
         }
     }
 
+    /// A kept red log is the verbose stream: every row whose gate declares `--verbose` passes it (app, window stages), and the rest still parse (every_row_parses_as_xtask_test).
+    #[test]
+    fn rows_run_verbose_where_the_gate_takes_it() {
+        let verbose = |words: &[&str]| {
+            let row = ROWS
+                .iter()
+                .find(|r| r.args.iter().filter(|a| !a.starts_with("--")).eq(words))
+                .unwrap_or_else(|| panic!("no row {words:?}"));
+            row.argv("x86_64", "/tmp/out").contains(&"--verbose")
+        };
+        assert!(verbose(&["app"]));
+        assert!(verbose(&["window", "ime"]));
+        assert!(!verbose(&["task-bind"]));
+    }
+
     /// Every `after` name is a parallel row earlier in the table: a misspelt name would be dropped silently and the row would run before what it reads.
     #[test]
     fn after_names_earlier_parallel_rows() {
@@ -1768,11 +1803,24 @@ mod tests {
         assert_eq!((ime.cmd(), ime.name().as_str()), ("window", "window-ime"));
         assert_eq!(
             ime.argv("h", "o"),
-            ["window", "--stage", "ime", "--host", "h", "--out", "o"]
+            [
+                "window",
+                "--stage",
+                "ime",
+                "--host",
+                "h",
+                "--out",
+                "o",
+                "--verbose"
+            ]
         );
         assert_eq!(
             Row::new(&["platform-ui"], false, false).argv("h", "o"),
-            ["platform-ui"]
+            ["platform-ui", "--verbose"]
+        );
+        assert_eq!(
+            Row::new(&["task-bind"], false, false).argv("h", "o"),
+            ["task-bind"]
         );
     }
 
