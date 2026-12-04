@@ -25,11 +25,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
+use atl_host_load::{Samples, Span};
 
 use crate::gdk_dmabuf;
 use crate::nested_wayland::{Arg, GATE_OUTPUT, Ime, NestedCompositor, Output, im_op};
+use crate::starvation::{self, Budget};
 use crate::unit_use::{self, Echo, Units};
 use crate::verdict::{Failure, Verdict};
+use crate::wait::{self, Miss};
 use crate::wayland_proxy::{AtMap, Event, FloatAtMap, Proxy};
 
 /// What the compositor does with the window's size after its map.
@@ -481,14 +484,21 @@ fn desktop_socket() -> Result<PathBuf> {
 }
 
 /// The tally of checks and the failing ones: the verdict names and quotes them; the exit status is nonzero if any failed.
+/// `faults`: one per failing check, its cause (a declared wait's [`Miss`]) or `Wrong`; the starvation rule judges them at exit.
 #[derive(Default)]
 struct Report {
     total: usize,
     failures: Vec<Failure>,
+    faults: Vec<Miss>,
 }
 
 impl Report {
     fn check(&mut self, ok: bool, what: &str, detail: &str) {
+        self.timed(ok, what, detail, None);
+    }
+
+    /// A check that reads a declared wait: `cause` is that wait's miss when the check failed as its consequence; None: a failure is Wrong.
+    fn timed(&mut self, ok: bool, what: &str, detail: &str, cause: Option<Miss>) {
         println!(
             "{} {what}{}",
             if ok { "pass" } else { "FAIL" },
@@ -501,14 +511,25 @@ impl Report {
         self.total += 1;
         if !ok {
             self.failures.push(Failure::step(what, detail));
+            self.faults
+                .push(cause.unwrap_or_else(|| Miss::Wrong(what.to_owned())));
         }
     }
 
-    /// Prints the verdict; the run's exit status.
+    /// Prints the verdict; the run's exit status. Undecided (4, no FAILED line) when the starvation rule excuses every fault.
     fn exit(self) -> ExitCode {
+        self.exit_on(starvation::live().as_ref())
+    }
+
+    fn exit_on(self, samples: Option<&Samples>) -> ExitCode {
         if self.failures.is_empty() {
             println!("platform-ui: all checks passed");
             return ExitCode::SUCCESS;
+        }
+        if let Some(code) =
+            starvation::judge_row_on("platform-ui", &self.faults, "", "", "", samples)
+        {
+            return code;
         }
         let verdict = Verdict {
             cmd: "platform-ui",
@@ -518,6 +539,63 @@ impl Report {
         };
         println!("{}", verdict.line());
         ExitCode::FAILURE
+    }
+}
+
+/// `at` on the samples' clock, CLOCK_MONOTONIC ns: now's stamp less the time since `at` (window.rs `start_ns`).
+fn mono_at(at: Instant) -> i64 {
+    let elapsed_ns = i64::try_from(at.elapsed().as_nanos()).unwrap_or(i64::MAX);
+    atl_host_load::monotonic_ns().saturating_sub(elapsed_ns)
+}
+
+/// A pong as declared wait `name` begun at `start`: answered at `pong` -> recorded, took = the delay; none within [`RESPONSIVE_LIMIT`] -> recorded at the bound and a Late whose budget is the bound's span from `start`.
+fn pong_wait(name: &str, start: Instant, pong: Option<Instant>) -> Result<Instant, Miss> {
+    let need = wait::derived_need(name);
+    let Some(at) = pong else {
+        wait::record(name, RESPONSIVE_LIMIT, RESPONSIVE_LIMIT, need);
+        let from_ns = mono_at(start);
+        let limit_ns = i64::try_from(RESPONSIVE_LIMIT.as_nanos()).unwrap_or(i64::MAX);
+        return Err(Miss::Late {
+            name: name.to_owned(),
+            why: format!("no pong within {RESPONSIVE_LIMIT:?}"),
+            budget: Some(Budget {
+                wait: name.to_owned(),
+                bound: RESPONSIVE_LIMIT,
+                need,
+                span: Span {
+                    from_ns,
+                    to_ns: from_ns.saturating_add(limit_ns),
+                },
+            }),
+        });
+    };
+    wait::record(
+        name,
+        at.saturating_duration_since(start),
+        RESPONSIVE_LIMIT,
+        need,
+    );
+    Ok(at)
+}
+
+/// The resumed pong's chain: its pong wait (its Late is the cause), then the floor `at - sent >= floor` (false: an early pong, Wrong).
+fn resumed_chain(
+    pong: &Result<Instant, Miss>,
+    sent: Instant,
+    floor: Duration,
+) -> (bool, Option<Miss>) {
+    match pong {
+        Err(late) => (false, Some(late.clone())),
+        Ok(at) => {
+            let ok = *at - sent >= floor;
+            let cause = (!ok).then(|| {
+                Miss::Wrong(format!(
+                    "pong after {:?}, before the floor {floor:?}",
+                    *at - sent
+                ))
+            });
+            (ok, cause)
+        }
     }
 }
 
@@ -928,13 +1006,20 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     };
     let s1 = next_serial();
     let sent = probe.ping(s1)?;
-    let answered = probe.pong(s1, sent + RESPONSIVE_LIMIT);
-    report.check(
-        answered.is_some(),
+    let idle = pong_wait(
+        "platform-ui-pong-idle",
+        sent,
+        probe.pong(s1, sent + RESPONSIVE_LIMIT),
+    );
+    let detail = idle.as_ref().map_or_else(
+        |_| "no pong".to_owned(),
+        |at| format!("pong after {:?}", *at - sent),
+    );
+    report.timed(
+        idle.is_ok(),
         "probe responds: an idle UI thread answers a ping",
-        &answered.map_or("no pong".to_owned(), |at| {
-            format!("pong after {:?}", at - sent)
-        }),
+        &detail,
+        idle.err(),
     );
 
     client.command(&format!("block {}", block.as_millis()))?;
@@ -952,23 +1037,37 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         thread::sleep(hold);
     }
     client.expect_line("UNBLOCKED", block + RESPONSIVE_LIMIT * 5)?;
-    let late = probe.pong(s2, Instant::now() + RESPONSIVE_LIMIT);
-    report.check(
-        late.is_some_and(|at| at - sent >= ping_timeout + hold),
+    let resumed_from = Instant::now();
+    let late = pong_wait(
+        "platform-ui-pong-resumed",
+        resumed_from,
+        probe.pong(s2, resumed_from + RESPONSIVE_LIMIT),
+    );
+    let (ok, cause) = resumed_chain(&late, sent, ping_timeout + hold);
+    let detail = late.as_ref().map_or_else(
+        |_| "no pong".to_owned(),
+        |at| format!("pong after {:?} (block {block:?})", *at - sent),
+    );
+    report.timed(
+        ok,
         "the ping sent while blocked is answered once the UI thread runs again, after the timeout and the hold",
-        &late.map_or("no pong".to_owned(), |at| {
-            format!("pong after {:?} (block {block:?})", at - sent)
-        }),
+        &detail,
+        cause,
     );
     let s3 = next_serial();
     // every serial handed out above was injected once
     let probe_pings = serial - PROBE_SERIAL_BASE;
     let sent = probe.ping(s3)?;
-    let again = probe.pong(s3, sent + RESPONSIVE_LIMIT);
-    report.check(
-        again.is_some(),
+    let again = pong_wait(
+        "platform-ui-pong-again",
+        sent,
+        probe.pong(s3, sent + RESPONSIVE_LIMIT),
+    );
+    report.timed(
+        again.is_ok(),
         "UI thread responsive again after the block",
         "",
+        again.err(),
     );
     probe.drain(Duration::from_millis(1));
     let real: Vec<u32> = probe
@@ -1159,6 +1258,89 @@ fn tick_summary(times_ns: &[u64]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::starvation::samples::{S, load};
+
+    /// A missed pong over the span [0.5 s, 1.5 s] (1 s, the bound): on the `load` host the gate stalled 980 ms of it, so 20 ms of the test need 100 ms are left -> starved; `load(0, ..)` stalls nothing -> judged.
+    fn missed_pong(name: &str) -> Miss {
+        Miss::Late {
+            name: name.to_owned(),
+            why: "no pong".to_owned(),
+            budget: Some(Budget {
+                wait: name.to_owned(),
+                bound: RESPONSIVE_LIMIT,
+                need: Some(Duration::from_millis(100)),
+                span: Span {
+                    from_ns: S / 2,
+                    to_ns: S / 2 + S,
+                },
+            }),
+        }
+    }
+
+    /// A missed idle pong, the only fault, on a starved host: undecided (exit 4); on a quiet host the miss stands (FAILURE).
+    #[test]
+    fn a_missing_idle_pong_on_a_starved_host_is_undecided() {
+        let undecided = ExitCode::from(crate::verdict::UNDECIDED_EXIT);
+        let report = || {
+            let mut report = Report::default();
+            report.timed(
+                false,
+                "probe responds: an idle UI thread answers a ping",
+                "no pong",
+                Some(missed_pong("platform-ui-pong-idle")),
+            );
+            report
+        };
+        assert!(report().exit_on(Some(&load(490, 5, 500))) == undecided);
+        assert!(report().exit_on(Some(&load(0, 5, 500))) == ExitCode::FAILURE);
+    }
+
+    /// The resumed pong's floor is the ping timeout plus the hold: a pong 0.5 s after the ping, floor 2 s, came too early -> a Wrong, not a late wait; a missed one is its Late. Both judged on a starved host.
+    #[test]
+    fn an_early_resumed_pong_is_judged() {
+        let sent = Instant::now();
+        let early: Result<Instant, Miss> = Ok(sent + Duration::from_millis(500));
+        let (ok, cause) = resumed_chain(&early, sent, Duration::from_secs(2));
+        assert!(!ok);
+        assert!(matches!(cause, Some(Miss::Wrong(_))));
+        let mut report = Report::default();
+        report.timed(ok, "resumed pong after the floor", "early", cause);
+        assert!(report.exit_on(Some(&load(490, 5, 500))) == ExitCode::FAILURE);
+
+        let missed: Result<Instant, Miss> = Err(missed_pong("platform-ui-pong-resumed"));
+        let (ok, cause) = resumed_chain(&missed, sent, Duration::from_secs(2));
+        assert!(!ok);
+        assert!(matches!(cause, Some(Miss::Late { .. })));
+    }
+
+    /// A missed pong beside a plain frame failure: two faults are no consequence of one late wait, so the run is judged even on a starved host.
+    #[test]
+    fn a_missing_pong_beside_a_frame_failure_is_judged() {
+        let mut report = Report::default();
+        report.timed(
+            false,
+            "probe responds: an idle UI thread answers a ping",
+            "no pong",
+            Some(missed_pong("platform-ui-pong-idle")),
+        );
+        report.check(false, "frames: a present is missing", "");
+        assert!(report.exit_on(Some(&load(490, 5, 500))) == ExitCode::FAILURE);
+    }
+
+    /// A pong wait's Late budget spans the bound from its start (the wrong-side trap: the span is [start, start + bound]); an answered wait records no budget.
+    #[test]
+    fn a_missing_pong_budget_spans_the_bound_from_its_start() {
+        let start = Instant::now();
+        let Err(Miss::Late {
+            budget: Some(b), ..
+        }) = pong_wait("platform-ui-pong-idle", start, None)
+        else {
+            panic!("a missing pong is a Late with its budget");
+        };
+        assert_eq!(b.span.to_ns - b.span.from_ns, S);
+        assert_eq!(b.bound, RESPONSIVE_LIMIT);
+        assert!(pong_wait("platform-ui-pong-idle", start, Some(start)).is_ok());
+    }
 
     /// Worked by hand from the formula: pattern(3, 5, 2) = R 3 + 14 = 17, G 15 + 2 = 17, B (3 xor 5 = 6) + 62 = 68.
     #[test]
