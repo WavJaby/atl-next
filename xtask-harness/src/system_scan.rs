@@ -252,6 +252,158 @@ fn chain_checks<'a>(
     (checks, faults)
 }
 
+/// One run's fence: the declared wait its checks read after (identity, upgrade: `services: ready`; updated rows: the app's done line), named by the run: two runs of one wait are two instances.
+struct Fence {
+    run: String,
+    done: Result<Instant, Miss>,
+}
+
+/// A check reading a run's logs after its fences (the starvation rule's present/clean split): `ok = present && clean`. present: every line it needs is there; each missing need names the fences
+/// whose runs should have written it. clean: no present value wrong, no forbidden line present, no state wrong (files are state: after a late run nothing is "missing", and a wrong delete stays red).
+/// A failing check is the late fence's consequence iff `!present && clean` and each missing need has a missed fence; else Wrong (an event).
+struct Check<'a> {
+    what: &'a str,
+    missing: Vec<Vec<&'a Fence>>,
+    clean: bool,
+}
+
+/// The fixture's own lines (Main.java): `AtlSystemScan: <field> <value>`.
+fn field(kind: &str) -> String {
+    format!("AtlSystemScan: {kind} ")
+}
+
+impl<'a> Check<'a> {
+    fn new(what: &'a str) -> Self {
+        Self {
+            what,
+            missing: Vec::new(),
+            clean: true,
+        }
+    }
+
+    /// A need of the runs behind `fences`: there or missing.
+    fn need(mut self, fences: &[&'a Fence], present: bool) -> Self {
+        if !present {
+            self.missing.push(fences.to_vec());
+        }
+        self
+    }
+
+    /// A present-or-absent line claim (a services line such as `Deleting invalid package at`).
+    fn said(self, fences: &[&'a Fence], text: &str, line: &str) -> Self {
+        self.need(fences, text.contains(line))
+    }
+
+    /// A value line: present when a line of its kind (`marker`) is in `text`; clean when absent or holding `want`.
+    fn line(self, fences: &[&'a Fence], text: &str, marker: &str, want: &str) -> Self {
+        let present = text.contains(marker);
+        self.need(fences, present)
+            .clean(!present || text.contains(want))
+    }
+
+    /// The fixture's `<kind> ...` line holding `want` ([`field`]).
+    fn app(self, fences: &[&'a Fence], app: &str, kind: &str, want: &str) -> Self {
+        self.line(fences, app, &field(kind), want)
+    }
+
+    /// The services' scan verdict for PACKAGE (`System package <verdict>; name: <pkg>`): another verdict is wrong, none is missing.
+    fn verdict(self, fences: &[&'a Fence], services: &str, verdict: &str) -> Self {
+        let name = format!("; name: {PACKAGE}");
+        let present = services
+            .lines()
+            .any(|l| l.contains("System package ") && l.contains(&name));
+        self.need(fences, present).clean(
+            !present || services.contains(&format!("System package {verdict}; name: {PACKAGE}")),
+        )
+    }
+
+    /// The system copy at `version` stands: not updated, sourceDir in /product.
+    fn system_copy(self, fences: &[&'a Fence], app: &str, version: &str) -> Self {
+        self.app(fences, app, "version", version)
+            .app(fences, app, "updated", "updated false")
+            .app(
+                fences,
+                app,
+                "system",
+                &format!("system true source {}", system_path()),
+            )
+    }
+
+    /// v2 runs as the update of the system copy: FLAG_SYSTEM | FLAG_UPDATED_SYSTEM_APP, sourceDir in /data.
+    fn update_on(self, fences: &[&'a Fence], app: &str) -> Self {
+        self.app(fences, app, "version", "version 2")
+            .app(fences, app, "updated", "updated true")
+            .app(fences, app, "system", "system true")
+            .app(
+                fences,
+                app,
+                "system",
+                &format!("source /data/app/{PACKAGE}/base.apk"),
+            )
+    }
+
+    /// A uid read from the atld log of `fence`'s run: a need of that run.
+    fn uid(self, fence: &'a Fence, uid: Option<u32>) -> Self {
+        self.need(&[fence], uid.is_some())
+    }
+
+    /// Two uids that must match: different when both are there is wrong; a missing one is a need of its own run ([`Check::uid`]).
+    fn same(self, a: Option<u32>, b: Option<u32>) -> Self {
+        self.clean(!matches!((a, b), (Some(x), Some(y)) if x != y))
+    }
+
+    fn clean(mut self, ok: bool) -> Self {
+        self.clean &= ok;
+        self
+    }
+
+    fn ok(&self) -> bool {
+        self.missing.is_empty() && self.clean
+    }
+
+    /// A failing check's causes keyed by instance: the missed fences behind its missing needs, or one Wrong (unclean, or a need missing although its fences held).
+    fn causes(&self) -> Vec<(&'a str, Miss)> {
+        if self.ok() {
+            return Vec::new();
+        }
+        let wrong = vec![(self.what, Miss::Wrong(self.what.to_owned()))];
+        if !self.clean {
+            return wrong;
+        }
+        let mut causes = Vec::new();
+        for fences in &self.missing {
+            let missed: Vec<&Fence> = fences.iter().copied().filter(|f| f.done.is_err()).collect();
+            if missed.is_empty() {
+                return wrong;
+            }
+            for f in missed {
+                if let Err(miss) = &f.done {
+                    causes.push((f.run.as_str(), miss.clone()));
+                }
+            }
+        }
+        causes
+    }
+}
+
+/// Log-reading checks as `(what, ok)` for [`judge_checks`] and their faults, deduplicated by instance (a fence's run, a Wrong's check): two runs' late fences of one wait are two faults.
+fn read_checks<'a>(checks: &[Check<'a>]) -> (Vec<(&'a str, bool)>, Vec<Miss>) {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut faults = Vec::new();
+    for (key, miss) in checks.iter().flat_map(Check::causes) {
+        if !seen.contains(&key) {
+            seen.push(key);
+            faults.push(miss);
+        }
+    }
+    (checks.iter().map(|c| (c.what, c.ok())).collect(), faults)
+}
+
+/// Logs of several runs as one text (the starvation rule reads a row's services and atld logs).
+fn joined<'a>(texts: impl IntoIterator<Item = &'a str>) -> String {
+    texts.into_iter().collect::<Vec<_>>().join("\n")
+}
+
 /// The services' upgrade line (PackageManagerService.java:2246, system_services.rs).
 const UPGRADING: &str = "Upgrading from";
 
@@ -266,9 +418,6 @@ fn upgrade(root: &Path, args: &Args, work: &Path, apk: &Path) -> Result<ExitCode
     }
     std::fs::create_dir_all(&data)?;
     let rt = || -> Result<Runtime> { Ok(fixture_runtime(root, args)?.with_data_root(&data)) };
-    let services = |name: &str| {
-        std::fs::read_to_string(launch_free(&dir, name, vec![]).log("services")).unwrap_or_default()
-    };
     let app = data.join("apps").join(PACKAGE);
     let caches = [
         app.join("data/code_cache/sp4-4-marker"),
@@ -286,7 +435,7 @@ fn upgrade(root: &Path, args: &Args, work: &Path, apk: &Path) -> Result<ExitCode
         std::fs::create_dir_all(f.parent().expect("marker dir"))?;
         std::fs::write(f, b"sp4-4")?;
     }
-    identity_run(rt()?, &dir, "run2", vec![], || true)?;
+    let second = identity_run(rt()?, &dir, "run2", vec![], || true)?;
     let after_run2 = caches.iter().chain([&kept]).all(|f| f.exists());
     if !args.break_no_clear {
         let file = data.join("system").join("packages.json");
@@ -299,30 +448,28 @@ fn upgrade(root: &Path, args: &Args, work: &Path, apk: &Path) -> Result<ExitCode
         json["fingerprint"] = "a fingerprint of another build".into();
         std::fs::write(&file, serde_json::to_vec_pretty(&json)?)?;
     }
-    identity_run(rt()?, &dir, "run3", vec![], || true)?;
-    let (s1, s2, s3) = (services("run1"), services("run2"), services("run3"));
+    let third = identity_run(rt()?, &dir, "run3", vec![], || true)?;
+    let runs = [&first, &second, &third];
+    let (f1, f3) = (&first.fence, &third.fence);
     let checks = [
-        (
-            "run 1 installs the fixture, no upgrade (first boot)",
-            first.0.is_some() && !s1.contains(UPGRADING),
+        Check::new("run 1 installs the fixture, no upgrade (first boot)")
+            .uid(f1, first.a)
+            .clean(!first.services.contains(UPGRADING)),
+        Check::new("run 2 (stored fingerprint unchanged): no upgrade, every marker stays")
+            .clean(!second.services.contains(UPGRADING) && after_run2),
+        Check::new("run 3 (stored fingerprint changed): Upgrading from").said(
+            &[f3],
+            &third.services,
+            UPGRADING,
         ),
-        (
-            "run 2 (stored fingerprint unchanged): no upgrade, every marker stays",
-            !s2.contains(UPGRADING) && after_run2,
-        ),
-        (
-            "run 3 (stored fingerprint changed): Upgrading from",
-            s3.contains(UPGRADING),
-        ),
-        (
-            "run 3 empties both code caches, keeping their dirs",
+        Check::new("run 3 empties both code caches, keeping their dirs").clean(
             caches
                 .iter()
                 .all(|f| !f.exists() && f.parent().is_some_and(Path::is_dir)),
         ),
-        ("run 3 keeps the files/ marker", kept.exists()),
+        Check::new("run 3 keeps the files/ marker").clean(kept.exists()),
     ];
-    Ok(judge_rows("upgrade", &checks, &dir))
+    Ok(judge_read("upgrade", &checks, &dir, &runs.map(IdRun::logs)))
 }
 
 /// The second package of the identity arm (any fixture with another package name).
@@ -350,8 +497,22 @@ fn uid_of(atld_log: &str, package: &str) -> Option<u32> {
 /// framework-res's package, scanned with the system packages (its shared user android.uid.system).
 const PLATFORM_PACKAGE: &str = "android";
 
-/// One identity run's uids of A and B, its `during` verdict, and `android`'s uid.
-type RunUids = (Option<u32>, Option<u32>, bool, Option<u32>);
+/// What one identity run left: the uids atld gave A, B and `android`, its `during` verdict (None: its fence missed, so it did not run), its `services: ready` fence and its logs.
+struct IdRun {
+    a: Option<u32>,
+    b: Option<u32>,
+    android: Option<u32>,
+    during: Option<bool>,
+    fence: Fence,
+    services: String,
+    atld: String,
+}
+
+impl IdRun {
+    fn logs(&self) -> (&str, &str) {
+        (&self.services, &self.atld)
+    }
+}
 
 /// One identity run on data root `data`: starts atld with `packages`, waits for `services: ready`; `during` runs while it is up. The uids of both packages and of `android`, then atld stopped.
 fn identity_run(
@@ -360,7 +521,7 @@ fn identity_run(
     name: &str,
     packages: Vec<Package>,
     during: impl FnOnce() -> bool,
-) -> Result<RunUids> {
+) -> Result<IdRun> {
     let run = launch_free(work, name, packages);
     let mut atld = rt.start_atld(&run)?;
     let services = run.log("services");
@@ -373,16 +534,37 @@ fn identity_run(
         &is_ready,
     )
     .every(LOOP_POLL);
-    let up = until_child(&ready, &mut atld).is_ok();
-    let extra = up && during();
+    let done = until_child(&ready, &mut atld);
+    let during = done.is_ok().then(during);
     let _ = run.stop(&mut atld)?;
-    let log = std::fs::read_to_string(run.atld_log()).unwrap_or_default();
-    Ok((
-        uid_of(&log, PACKAGE),
-        uid_of(&log, OTHER_PACKAGE),
-        extra,
-        uid_of(&log, PLATFORM_PACKAGE),
-    ))
+    let read = atl_diag::logfiles::read;
+    let atld_text = read(&run.atld_log());
+    Ok(IdRun {
+        a: uid_of(&atld_text, PACKAGE),
+        b: uid_of(&atld_text, OTHER_PACKAGE),
+        android: uid_of(&atld_text, PLATFORM_PACKAGE),
+        during,
+        fence: Fence {
+            run: name.to_owned(),
+            done,
+        },
+        services: read(&services),
+        atld: atld_text,
+    })
+}
+
+/// Run `r` has uids for A and B (each a need of its run).
+fn both<'a>(what: &'a str, r: &'a IdRun) -> Check<'a> {
+    Check::new(what).uid(&r.fence, r.a).uid(&r.fence, r.b)
+}
+
+/// Run `r` has A and B at run `first`'s uids: a uid missing is its run's need, a different one is wrong.
+fn keeps<'a>(what: &'a str, first: &'a IdRun, r: &'a IdRun) -> Check<'a> {
+    both(what, first)
+        .uid(&r.fence, r.a)
+        .uid(&r.fence, r.b)
+        .same(r.a, first.a)
+        .same(r.b, first.b)
 }
 
 /// The identity and lock rows (module doc).
@@ -448,40 +630,39 @@ fn identity(root: &Path, args: &Args, work: &Path, apk: &Path) -> Result<ExitCod
     let third = identity_run(rt()?, &dir, "run3", vec![b(), a()], || true)?;
     println!(
         "system-scan: identity uids run1 {:?} run2 {:?} run3 {:?}; android {:?}",
-        (first.0, first.1),
-        (second.0, second.1),
-        (third.0, third.1),
-        (first.3, second.3, third.3)
+        (first.a, first.b),
+        (second.a, second.b),
+        (third.a, third.b),
+        (first.android, second.android, third.android)
     );
-    let both = |r: &RunUids| r.0.is_some() && r.1.is_some();
     let checks = [
-        (
-            "the platform package android keeps its uid in every run",
-            first.3.is_some() && second.3 == first.3 && third.3 == first.3,
-        ),
-        ("run 1 installs A and B", both(&first)),
-        (
+        Check::new("the platform package android keeps its uid in every run")
+            .uid(&first.fence, first.android)
+            .uid(&second.fence, second.android)
+            .uid(&third.fence, third.android)
+            .same(second.android, first.android)
+            .same(third.android, first.android),
+        both("run 1 installs A and B", &first),
+        both(
             "run 2 (no session) has A and B: the /data boot scan",
-            both(&second),
+            &second,
         ),
-        (
-            "run 2 keeps run 1's uids",
-            both(&first) && (second.0, second.1) == (first.0, first.1),
-        ),
-        (
-            "run 3 (B then A) keeps run 1's uids",
-            both(&first) && (third.0, third.1) == (first.0, first.1),
-        ),
+        keeps("run 2 keeps run 1's uids", &first, &second),
+        keeps("run 3 (B then A) keeps run 1's uids", &first, &third),
     ];
-    let identity = judge_rows("identity", &checks, &dir);
-    let lock = [(
-        "a second atld on the data root exits naming the holder's pid",
-        second.2,
-    )];
-    if !second.2 {
+    let runs = [&first, &second, &third];
+    let identity = judge_read("identity", &checks, &dir, &runs.map(IdRun::logs));
+    // the probe runs only behind run 2's fence; its own miss is a hang guard (Wrong)
+    let lock = [
+        Check::new("a second atld on the data root exits naming the holder's pid")
+            .need(&[&second.fence], second.during.is_some())
+            .clean(second.during != Some(false)),
+    ];
+    if second.during != Some(true) {
         println!("system-scan lock: {lock_why}");
     }
-    Ok(worst(&[identity, judge_rows("lock", &lock, &dir)]))
+    let lock = judge_read("lock", &lock, &dir, &[second.logs()]);
+    Ok(worst(&[identity, lock]))
 }
 
 /// Copies the tree `from` to `to` (a fixture version is made from the fixture in scratch, never in the repo).
@@ -533,11 +714,18 @@ fn version_apk(
     }
 }
 
-/// What one updated-row run left: the app's log, atld's log, the services' log.
+/// What one updated-row run left: the app's log, atld's log, the services' log, and its done-line fence.
 struct Left {
     app: String,
     atld: String,
     services: String,
+    fence: Fence,
+}
+
+impl Left {
+    fn logs(&self) -> (&str, &str) {
+        (&self.services, &self.atld)
+    }
 }
 
 /// One updated-row run on data root `data` with the system copy `system` (if any) placed in /product: launches the fixture, waits for its done line, stops atld.
@@ -573,14 +761,18 @@ fn updated_run(
         &done_line,
     )
     .every(LOOP_POLL);
-    // a miss is a failed check below (its logs lack the lines), not a stop of the row
-    let _ = until_child(&done, &mut atld);
+    // the done line fences the run: a check missing a line this run should have written is this miss's consequence (Late: the starvation rule weighs it; Exited: never excused), a wrong one an event ([`Check`])
+    let done = until_child(&done, &mut atld);
     let _ = run.stop(&mut atld)?;
     let read = atl_diag::logfiles::read;
     Ok(Left {
         app: read(&run.log(PACKAGE)),
         atld: read(&run.atld_log()),
         services: read(&run.log("services")),
+        fence: Fence {
+            run: name.to_owned(),
+            done,
+        },
     })
 }
 
@@ -652,28 +844,37 @@ fn store_lost(root: &Path, args: &Args, work: &Path, v: &Versions) -> Result<Exi
     )?;
     std::fs::remove_file(data.join("system").join("packages.json"))?;
     let r2 = updated_run(rt()?, work, "store-lost-run2", vec![], Some(&v.v1))?;
-    let checks = [
-        (
-            "run 1 installs v2 as the update of the system copy",
-            r1.app.contains("version 2") && r1.app.contains("updated true"),
-        ),
-        (
+    let checks = store_lost_checks(&r1, &r2, !data_apk(&data).exists());
+    Ok(judge_read(
+        "store-lost",
+        &checks,
+        &work.join("updated"),
+        &[r1.logs(), r2.logs()],
+    ))
+}
+
+/// Row `store-lost`'s checks over its two runs; `code_gone`: R's /data code dir is gone after run 2.
+fn store_lost_checks<'a>(r1: &'a Left, r2: &'a Left, code_gone: bool) -> [Check<'a>; 3] {
+    let (f1, f2) = (&r1.fence, &r2.fence);
+    [
+        Check::new("run 1 installs v2 as the update of the system copy")
+            .app(&[f1], &r1.app, "version", "version 2")
+            .app(&[f1], &r1.app, "updated", "updated true"),
+        Check::new(
             "run 2 (store lost): the system copy v1 stands, not updated, sourceDir in /product",
-            r2.app.contains("version 1")
-                && r2.app.contains("updated false")
-                && r2
-                    .app
-                    .contains(&format!("system true source {}", system_path())),
-        ),
-        (
+        )
+        .system_copy(&[f2], &r2.app, "version 1"),
+        Check::new(
             "run 2: the /data copy is a duplicate, its code deleted (Deleting invalid package), the data dir's marker stays",
-            r2.services
-                .contains(&format!("Deleting invalid package at /data/app/{PACKAGE}"))
-                && !data_apk(&data).exists()
-                && r2.app.contains("marker kept"),
-        ),
-    ];
-    Ok(judge_rows("store-lost", &checks, &work.join("updated")))
+        )
+        .said(
+            &[f2],
+            &r2.services,
+            &format!("Deleting invalid package at /data/app/{PACKAGE}"),
+        )
+        .clean(code_gone)
+        .app(&[f2], &r2.app, "marker", "marker kept"),
+    ]
 }
 
 /// Row `parse-fail`: run 1 installs v1 on /data (no system copy); its base.apk and a system copy (v1, placed in run 2) are then truncated to half; run 2 gives no session.
@@ -700,41 +901,58 @@ fn parse_fail(root: &Path, args: &Args, work: &Path, v: &Versions) -> Result<Exi
     truncate(&v.v1, &system)?;
     let r2 = updated_run(rt()?, work, "parse-fail-run2", vec![], Some(&system))?;
     let data_dir = format!("{}/{PACKAGE}", atl_android_paths::DATA_APP);
+    let (f1, f2) = (&r1.fence, &r2.fence);
     let checks = [
-        (
-            "run 1 installs v1 on /data",
-            r1.app.contains("version 1") && installed,
-        ),
-        (
+        Check::new("run 1 installs v1 on /data")
+            .app(&[f1], &r1.app, "version", "version 1")
+            .clean(installed),
+        Check::new(
             "run 2: the /data copy fails to parse, its code deleted (Deleting invalid package)",
-            r2.services
-                .contains(&format!("scan {data_dir}: skipped: failed to parse"))
-                && r2
-                    .services
-                    .contains(&format!("Deleting invalid package at {data_dir}"))
-                && !data_apk(&data).exists(),
-        ),
-        (
+        )
+        .said(
+            &[f2],
+            &r2.services,
+            &format!("scan {data_dir}: skipped: failed to parse"),
+        )
+        .said(
+            &[f2],
+            &r2.services,
+            &format!("Deleting invalid package at {data_dir}"),
+        )
+        .clean(!data_apk(&data).exists()),
+        Check::new(
             "run 2: the system copy fails to parse and is not deleted; the scan goes on (2 skipped)",
-            r2.services.contains("skipped: failed to parse")
-                && !r2.services.contains(&format!(
-                    "Deleting invalid package at {}",
-                    atl_android_paths::PRODUCT
-                ))
-                && r2.services.contains("system packages, 2 skipped"),
+        )
+        .said(&[f2], &r2.services, "skipped: failed to parse")
+        .clean(!r2.services.contains(&format!(
+            "Deleting invalid package at {}",
+            atl_android_paths::PRODUCT
+        )))
+        // the scan's summary (`scan: <n> system packages, <m> skipped`): another count is wrong
+        .line(
+            &[f2],
+            &r2.services,
+            "system packages, ",
+            "system packages, 2 skipped",
         ),
     ];
-    Ok(judge_rows("parse-fail", &checks, &work.join("updated")))
+    Ok(judge_read(
+        "parse-fail",
+        &checks,
+        &work.join("updated"),
+        &[r1.logs(), r2.logs()],
+    ))
 }
 
 /// Row `preinstalled` (SP4-2b, microG over an existing install): run 1 installs a /data copy with no system copy; run 2 places a system copy of the same name (addForInitLI
 /// scanSystemPackageLI :4397-4459, the /data row not a system one). Cases: mismatch (v3 of another key on /data, v1 system: signature mismatch, the /data package goes),
 /// newer (v1 on /data, v2 system: enabled, the /data code goes, data kept), older (v2 on /data, v1 system: the system copy hidden, the /data copy scans as its update).
 fn preinstalled(root: &Path, args: &Args, work: &Path, v: &Versions) -> Result<ExitCode> {
-    let case = |name: &str, on_data: &Path, system: &Path| -> Result<(Left, PathBuf)> {
+    // a case's run 1 (the /data install) fences its run 2 too: a run-2 line missing after a late run 1 is that miss's consequence
+    let case = |name: &str, on_data: &Path, system: &Path| -> Result<(Left, Left, PathBuf)> {
         let data = fresh_data(work, &format!("pre-{name}-data"))?;
         let rt = || -> Result<Runtime> { Ok(fixture_runtime(root, args)?.with_data_root(&data)) };
-        updated_run(
+        let r1 = updated_run(
             rt()?,
             work,
             &format!("pre-{name}-run1"),
@@ -748,48 +966,50 @@ fn preinstalled(root: &Path, args: &Args, work: &Path, v: &Versions) -> Result<E
             vec![],
             Some(system),
         )?;
-        Ok((r2, data))
+        Ok((r1, r2, data))
     };
-    let (mismatch, mismatch_data) = case("mismatch", &v.v3, &v.v1)?;
-    let (newer, newer_data) = case("newer", &v.v1, &v.v2)?;
-    let (older, older_data) = case("older", &v.v2, &v.v1)?;
-    let on_product = |l: &Left, version: &str| {
-        l.app.contains(version)
-            && l.app.contains("updated false")
-            && l.app
-                .contains(&format!("system true source {}", system_path()))
-    };
-    let said = |l: &Left, verdict: &str| {
-        l.services
-            .contains(&format!("System package {verdict}; name: {PACKAGE}"))
-    };
+    let (mismatch1, mismatch, mismatch_data) = case("mismatch", &v.v3, &v.v1)?;
+    let (newer1, newer, newer_data) = case("newer", &v.v1, &v.v2)?;
+    let (older1, older, older_data) = case("older", &v.v2, &v.v1)?;
+    let fm = [&mismatch1.fence, &mismatch.fence];
+    let fnew = [&newer1.fence, &newer.fence];
+    let fo = [&older1.fence, &older.fence];
     let checks = [
-        (
+        Check::new(
             "mismatch: System package signature mismatch, the /data code goes, the system copy v1 stands",
-            said(&mismatch, "signature mismatch")
-                && !data_apk(&mismatch_data).exists()
-                && on_product(&mismatch, "version 1"),
-        ),
-        (
+        )
+        .verdict(&fm, &mismatch.services, "signature mismatch")
+        .clean(!data_apk(&mismatch_data).exists())
+        .system_copy(&fm, &mismatch.app, "version 1"),
+        Check::new(
             "newer: System package enabled, the /data code goes, the system copy v2 stands, the data dir's marker stays",
-            said(&newer, "enabled")
-                && !data_apk(&newer_data).exists()
-                && on_product(&newer, "version 2")
-                && newer.app.contains("marker kept"),
-        ),
-        (
+        )
+        .verdict(&fnew, &newer.services, "enabled")
+        .clean(!data_apk(&newer_data).exists())
+        .system_copy(&fnew, &newer.app, "version 2")
+        .app(&fnew, &newer.app, "marker", "marker kept"),
+        Check::new(
             "older: System package disabled, the /data v2 runs as the update (FLAG_SYSTEM | FLAG_UPDATED_SYSTEM_APP, sourceDir in /data)",
-            said(&older, "disabled")
-                && data_apk(&older_data).exists()
-                && older.app.contains("version 2")
-                && older.app.contains("updated true")
-                && older
-                    .app
-                    .contains(&format!("system true source /data/app/{PACKAGE}/base.apk"))
-                && older.app.contains("marker kept"),
-        ),
+        )
+        .verdict(&fo, &older.services, "disabled")
+        .clean(data_apk(&older_data).exists())
+        .app(&fo, &older.app, "version", "version 2")
+        .app(&fo, &older.app, "updated", "updated true")
+        .app(
+            &fo,
+            &older.app,
+            "system",
+            &format!("system true source /data/app/{PACKAGE}/base.apk"),
+        )
+        .app(&fo, &older.app, "marker", "marker kept"),
     ];
-    Ok(judge_rows("preinstalled", &checks, &work.join("updated")))
+    let runs = [&mismatch1, &mismatch, &newer1, &newer, &older1, &older];
+    Ok(judge_read(
+        "preinstalled",
+        &checks,
+        &work.join("updated"),
+        &runs.map(Left::logs),
+    ))
 }
 
 /// The updated-system row proper (module doc).
@@ -820,59 +1040,89 @@ fn updated_row(root: &Path, args: &Args, work: &Path, v: &Versions) -> Result<Ex
         uid_of(&r3.atld, PACKAGE),
         uid_of(&r5.atld, PACKAGE),
     );
-    let data_source = format!("source /data/app/{PACKAGE}/base.apk");
-    let update_on = |t: &str| {
-        t.contains("version 2")
-            && t.contains("updated true")
-            && t.contains("system true")
-            && t.contains(&data_source)
-    };
-    let marker_kept = |t: &str| t.contains("marker kept");
-    let data_apk = data_apk(&data);
+    let (f1, f2, f3, f4, f5) = (&r1.fence, &r2.fence, &r3.fence, &r4.fence, &r5.fence);
     let checks = [
-        (
-            "run 1 scans the system copy at version 1, not updated",
-            r1.app.contains("version 1") && r1.app.contains("updated false") && u1.is_some(),
-        ),
-        (
+        Check::new("run 1 scans the system copy at version 1, not updated")
+            .app(&[f1], &r1.app, "version", "version 1")
+            .app(&[f1], &r1.app, "updated", "updated false")
+            .uid(f1, u1),
+        Check::new(
             "run 2 installs v2 over the system copy: FLAG_SYSTEM | FLAG_UPDATED_SYSTEM_APP, sourceDir in /data, run 1's uid",
-            update_on(&r2.app) && u2.is_some() && u2 == u1,
-        ),
-        (
-            "run 3 (no session) keeps the update: as run 2, run 1's uid",
-            update_on(&r3.app) && u3 == u1 && marker_kept(&r3.app),
-        ),
-        (
+        )
+        .update_on(&[f2], &r2.app)
+        .uid(f2, u2)
+        .uid(f1, u1)
+        .same(u2, u1),
+        Check::new("run 3 (no session) keeps the update: as run 2, run 1's uid")
+            .update_on(&[f3], &r3.app)
+            .app(&[f3], &r3.app, "marker", "marker kept")
+            .uid(f3, u3)
+            .uid(f1, u1)
+            .same(u3, u1),
+        Check::new(
             "run 4 refuses v3 of another key (INSTALL_FAILED_UPDATE_INCOMPATIBLE) and the start goes on at v2",
-            r4.atld.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE") && update_on(&r4.app),
-        ),
-        (
+        )
+        .said(&[f4], &r4.atld, "INSTALL_FAILED_UPDATE_INCOMPATIBLE")
+        .update_on(&[f4], &r4.app),
+        Check::new(
             "run 5 (v9 in /product): System package updated, the /data code goes, sourceDir in /product, not updated, the data dir's marker stays",
-            r5.services
-                .contains(&format!("System package updated; name: {PACKAGE}"))
-                && r5.app.contains("version 9")
-                && r5.app.contains("updated false")
-                && r5.app.contains(&format!("source {}", system_path()))
-                && marker_kept(&r5.app)
-                && !data_apk.exists()
-                && u5 == u1,
-        ),
+        )
+        .verdict(&[f5], &r5.services, "updated")
+        .app(&[f5], &r5.app, "version", "version 9")
+        .app(&[f5], &r5.app, "updated", "updated false")
+        .app(&[f5], &r5.app, "system", &format!("source {}", system_path()))
+        .app(&[f5], &r5.app, "marker", "marker kept")
+        .clean(!data_apk(&data).exists())
+        .uid(f5, u5)
+        .uid(f1, u1)
+        .same(u5, u1),
     ];
     println!("system-scan: updated-system uids run1 {u1:?} run2 {u2:?} run3 {u3:?} run5 {u5:?}");
-    Ok(judge_rows("updated-system", &checks, &work.join("updated")))
+    let runs = [&r1, &r2, &r3, &r4, &r5];
+    Ok(judge_read(
+        "updated-system",
+        &checks,
+        &work.join("updated"),
+        &runs.map(Left::logs),
+    ))
 }
 
-/// A row's verdict without a single run's log tails (the identity runs' logs are under `dir`).
-fn judge_rows(arm: &str, checks: &[(&str, bool)], dir: &Path) -> ExitCode {
+/// A row's verdict without a single run's log tails (the identity runs' logs are under `dir`). A failing row is first offered to `excuse` (the starvation rule): Some(code) is the verdict.
+fn judge_rows(
+    arm: &str,
+    checks: &[(&str, bool)],
+    dir: &Path,
+    excuse: impl FnOnce() -> Option<ExitCode>,
+) -> ExitCode {
     let row = format!("system-scan {arm}");
     let whys = judge_checks(&row, checks);
     if whys.is_empty() {
         println!("system-scan: {arm} pass ({} checks)", checks.len());
         return ExitCode::SUCCESS;
     }
+    if let Some(code) = excuse() {
+        return code;
+    }
     println!("system-scan {arm}: logs under {}", dir.display());
     println!("{}", crate::verdict::gate(&row, &whys));
     ExitCode::FAILURE
+}
+
+/// A row of log-reading checks ([`Check`]): a failing row goes to the starvation rule with its checks' faults ([`read_checks`]), unless a fence's child exited (a death is never excused).
+/// `logs`: `(services, atld)` of each of the row's runs.
+fn judge_read(arm: &str, checks: &[Check], dir: &Path, logs: &[(&str, &str)]) -> ExitCode {
+    let (plain, faults) = read_checks(checks);
+    judge_rows(arm, &plain, dir, || {
+        if faults.iter().any(|m| matches!(m, Miss::Exited { .. })) {
+            return None;
+        }
+        crate::starvation::judge_row(
+            &format!("system-scan {arm}"),
+            &faults,
+            &joined(logs.iter().map(|l| l.0)),
+            &joined(logs.iter().map(|l| l.1)),
+        )
+    })
 }
 
 fn launch_arm(root: &Path, args: &Args, work: &Path, apk: &Path) -> Result<ExitCode> {
@@ -1249,7 +1499,12 @@ fn privapp_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
         named && !left.app.contains(PLATFORM_DONE),
     ));
     let checks: Vec<(&str, bool)> = checks.iter().map(|(n, ok)| (n.as_str(), *ok)).collect();
-    Ok(judge_rows("privapp", &checks, &work.join("privapp")))
+    Ok(judge_rows(
+        "privapp",
+        &checks,
+        &work.join("privapp"),
+        || None,
+    ))
 }
 
 /// The system arm: the fixture in /product (FLAG_SYSTEM, nonprivileged), no launch. One start at boot with no Activity; its host pid killed, then a new start, logged as a persistent
@@ -1529,11 +1784,14 @@ fn judge_arm(
 #[cfg(test)]
 mod tests {
     use std::process::ExitCode;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use atl_host_load::Span;
 
-    use super::{DATA_CHECKS, SYSTEM_CHECKS, Step, Steps, chain_checks, worst};
+    use super::{
+        DATA_CHECKS, Fence, Left, SYSTEM_CHECKS, Step, Steps, chain_checks, read_checks,
+        store_lost_checks, worst,
+    };
     use crate::starvation::samples::{S, load};
     use crate::starvation::{Budget, Run, red};
     use crate::wait::Miss;
@@ -1564,6 +1822,93 @@ mod tests {
         steps.set("no-window", Step::Ok);
         steps.set("after-stop", Step::Ok);
         steps
+    }
+
+    /// One store-lost run: its app log, its services log, its done fence (None: on time).
+    fn left(run: &str, app: &str, services: &str, late_done: Option<Miss>) -> Left {
+        Left {
+            app: app.to_owned(),
+            atld: String::new(),
+            services: services.to_owned(),
+            fence: Fence {
+                run: run.to_owned(),
+                done: late_done.map_or(Ok(Instant::now()), Err),
+            },
+        }
+    }
+
+    /// Run 1 of store-lost on time with every line it needs.
+    fn store_lost_run1() -> Left {
+        left(
+            "store-lost-run1",
+            "AtlSystemScan: version 2\nAtlSystemScan: updated true\nAtlSystemScan: done",
+            "",
+            None,
+        )
+    }
+
+    const DONE_WAIT: &str = "system-scan-updated-done";
+
+    #[test]
+    fn a_late_run_with_its_version_line_missing_is_one_fault() {
+        let done = late(DONE_WAIT);
+        let r1 = store_lost_run1();
+        // run 2 stopped at its bound before the app wrote anything; its code dir is gone (state as wanted)
+        let r2 = left("store-lost-run2", "", "", Some(done.clone()));
+        let (checks, faults) = read_checks(&store_lost_checks(&r1, &r2, true));
+        assert_eq!(
+            checks.iter().map(|c| c.1).collect::<Vec<_>>(),
+            [true, false, false]
+        );
+        assert_eq!(faults, vec![done.clone()]);
+        let faults: Vec<&Miss> = faults.iter().collect();
+        assert!(
+            red(
+                &Run::cpu("system-scan store-lost", Some(&load(490, 5, 500))),
+                &faults,
+                ""
+            )
+            .is_some(),
+            "the late run 2 on a starved host is undecided"
+        );
+    }
+
+    #[test]
+    fn a_wrong_version_before_a_late_done_is_judged() {
+        let done = late(DONE_WAIT);
+        let r1 = store_lost_run1();
+        // run 2 wrote its version line (v2: the update kept, AOSP-wrong after the store is lost), then its done line came late
+        let r2 = left(
+            "store-lost-run2",
+            "AtlSystemScan: version 2",
+            "",
+            Some(done.clone()),
+        );
+        let (_, faults) = read_checks(&store_lost_checks(&r1, &r2, true));
+        assert!(
+            faults.iter().any(|m| matches!(m, Miss::Wrong(_))),
+            "{faults:?}"
+        );
+        let faults: Vec<&Miss> = faults.iter().collect();
+        assert_eq!(
+            red(
+                &Run::cpu("system-scan store-lost", Some(&load(490, 5, 500))),
+                &faults,
+                ""
+            ),
+            None,
+            "a present wrong value is an event: the red stands on a starved host"
+        );
+    }
+
+    #[test]
+    fn two_late_runs_are_two_faults() {
+        // one wait, two runs: the same name and budget, two instances
+        let done = late(DONE_WAIT);
+        let r1 = left("store-lost-run1", "", "", Some(done.clone()));
+        let r2 = left("store-lost-run2", "", "", Some(done.clone()));
+        let (_, faults) = read_checks(&store_lost_checks(&r1, &r2, true));
+        assert_eq!(faults, vec![done.clone(), done]);
     }
 
     #[test]
