@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! The exec shape: binary `atl-sandbox`, which the broker spawns for every non-zygote-child process. The process shape kept for its consumers (program_host_pid, seccomp_death, the harness's pid and comm filters):
-//! H, the outer process (the broker's child), enters the namespaces ([`crate::ns`], plus a new pid namespace), forks C and reports C's host pid on the info fd (`{"child-pid": N}`), then exits with C's status;
+//! H, the outer process (the broker's child), enters the namespaces ([`crate::ns`], plus a new pid namespace), forks C and reports C's host pid and pidfd on the info fd (`{"child-pid": N}`, [`read_info`]), then exits with C's status;
 //! C = pid 1, the init, builds the root ([`crate::root`]), forks the program P (pid 2), drops its own capabilities and reaps until P ends, then exits with P's status, or 128+n when signal n killed P;
 //! P confines itself ([`crate::confine`]) and execs the program.
 //! AOSP init's shape (system/core/init): `Service::Start` forks the service (service.cpp:686-688), whose child enters namespaces and sets ids and caps before `execv` (`RunService` service.cpp:530-581);
@@ -12,9 +12,13 @@
 
 use std::ffi::OsString;
 use std::io::{Read, Seek, Write};
-use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 
+use rustix::net::{
+    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
+    SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
+};
 use rustix::process::{Pid, Signal, WaitOptions, WaitStatus};
 
 use crate::{Error, IdMap, Plan, Step, confine, ns, root};
@@ -28,7 +32,8 @@ const SIGNAL_BASE: i32 = 128;
 
 /// The launcher's descriptors besides the plan.
 pub struct Fds {
-    /// Gets `{"child-pid": N}`: the init's host pid; with [`IdMap::External`] first `{"unshared": true}`, once H's maps may be written.
+    /// A `SOCK_SEQPACKET` socket, one record per message ([`read_info`]): `{"child-pid": N}`, the init's host pid, carrying the init's pidfd (SCM_RIGHTS); with [`IdMap::External`] first
+    /// `{"unshared": true}`, once H's maps may be written.
     pub info: Option<OwnedFd>,
     /// [`IdMap::External`]: read until a byte or EOF, once the launching side wrote the maps on H's pid.
     pub block: Option<OwnedFd>,
@@ -381,12 +386,75 @@ fn outer(plan: &Plan, fds: Fds, program: &OsString, args: &[OsString]) -> Result
         std::process::exit(code)
     };
     if let Some(info) = fds.info {
+        // opened here, by the init's parent, before any wait: an unreaped child's pid cannot be freed, so the pidfd names the init however soon it ends.
+        // A pidfd_open by the launching side after this line raced the reap (ESRCH, or a reused pid's process).
+        let pidfd = rustix::process::pidfd_open(init, rustix::process::PidfdFlags::empty())
+            .step("init pidfd")?;
         let line = format!("{{\"child-pid\": {}}}\n", init.as_raw_nonzero());
-        std::fs::File::from(info)
-            .write_all(line.as_bytes())
-            .step("info fd")?;
+        send_info(&info, line.as_bytes(), pidfd.as_fd()).step("info fd")?;
     }
     wait_for(init, "wait init")
+}
+
+/// Sends one info record carrying `fd`.
+fn send_info(info: impl AsFd, record: &[u8], fd: BorrowedFd<'_>) -> std::io::Result<()> {
+    let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut ancillary = SendAncillaryBuffer::new(&mut space);
+    let fds = [fd];
+    if !ancillary.push(SendAncillaryMessage::ScmRights(&fds)) {
+        return Err(std::io::Error::other("pidfd over the control buffer"));
+    }
+    let n = sendmsg(
+        info,
+        &[std::io::IoSlice::new(record)],
+        &mut ancillary,
+        SendFlags::empty(),
+    )?;
+    if n == record.len() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "info took {n} of {} bytes",
+            record.len()
+        )))
+    }
+}
+
+/// The largest info record [`read_info`] takes; a record is one short JSON line.
+const MAX_INFO: usize = 256;
+
+/// The next record of the launcher's info socket ([`Fds::info`]) and the descriptors it carries (close-on-exec): the child-pid record carries the init's pidfd.
+/// Blocks until one comes; EOF (`UnexpectedEof`) once every holder of the launcher's end is gone, e.g. the launcher ended before its record (its stderr line names why).
+pub fn read_info(info: impl AsFd) -> std::io::Result<(String, Vec<OwnedFd>)> {
+    let mut buf = [0u8; MAX_INFO];
+    let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut ancillary = RecvAncillaryBuffer::new(&mut space);
+    let got = recvmsg(
+        info,
+        &mut [std::io::IoSliceMut::new(&mut buf)],
+        &mut ancillary,
+        RecvFlags::CMSG_CLOEXEC,
+    )?;
+    let fds: Vec<OwnedFd> = ancillary
+        .drain()
+        .filter_map(|m| match m {
+            RecvAncillaryMessage::ScmRights(fds) => Some(fds),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    if got.bytes == 0 {
+        return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+    }
+    if got
+        .flags
+        .intersects(ReturnFlags::TRUNC | ReturnFlags::CTRUNC)
+    {
+        return Err(std::io::Error::other(format!(
+            "info record over {MAX_INFO} bytes or 1 descriptor"
+        )));
+    }
+    Ok((String::from_utf8_lossy(&buf[..got.bytes]).into_owned(), fds))
 }
 
 /// C, pid 1 of the new pid namespace: the root, then P, then reaping. Returns only to exit.

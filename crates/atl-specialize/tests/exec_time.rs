@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use atl_specialize::exec::read_info;
 use atl_specialize::{Grant, IdMap, Mount, Plan};
 
 /// Top-level names a merged-/usr host links into `/usr` (or, unmerged, holds as dirs): the shell and its libraries need them.
@@ -83,22 +84,35 @@ fn inheritable(fd: &impl AsFd) {
 
 struct Launch {
     child: Child,
-    info: BufReader<std::io::PipeReader>,
+    info: OwnedFd,
 }
 
 impl Launch {
     /// The init's host pid, from the info fd.
     fn init_pid(&mut self) -> i32 {
-        let mut line = String::new();
-        if self.info.read_line(&mut line).unwrap() == 0 {
-            // every holder of the info fd ended: the launcher's line says why
-            let mut err = String::new();
-            let _ = std::io::Read::read_to_string(&mut self.child.stderr.take().unwrap(), &mut err);
-            panic!("the launcher ended before its info line: {err}");
-        }
+        self.init().0
+    }
+
+    /// The init's host pid and the pidfd its record carries.
+    fn init(&mut self) -> (i32, OwnedFd) {
+        let (line, fds) = match read_info(&self.info) {
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                // every holder of the info fd ended: the launcher's line says why
+                let mut err = String::new();
+                let _ =
+                    std::io::Read::read_to_string(&mut self.child.stderr.take().unwrap(), &mut err);
+                panic!("the launcher ended before its info line: {err}");
+            }
+            r => r.unwrap(),
+        };
         let v: serde_json::Value =
             serde_json::from_str(&line).unwrap_or_else(|e| panic!("info {line:?}: {e}"));
-        i32::try_from(v["child-pid"].as_i64().unwrap()).unwrap()
+        let [pidfd] = <[OwnedFd; 1]>::try_from(fds)
+            .unwrap_or_else(|fds| panic!("info {line:?}: {} descriptors, want 1", fds.len()));
+        (
+            i32::try_from(v["child-pid"].as_i64().unwrap()).unwrap(),
+            pidfd,
+        )
     }
 
     /// Lets the script's `read` go on, then its stdout and exit code.
@@ -123,7 +137,13 @@ fn launch(plan: &Plan, script: &str, fds: &[(&str, std::os::fd::BorrowedFd<'_>)]
     }
     let memfd = rustix::fs::memfd_create("plan", rustix::fs::MemfdFlags::empty()).unwrap();
     rustix::io::write(&memfd, &serde_json::to_vec(plan).unwrap()).unwrap();
-    let (info_r, info_w) = std::io::pipe().unwrap();
+    let (info_r, info_w) = rustix::net::socketpair(
+        rustix::net::AddressFamily::UNIX,
+        rustix::net::SocketType::SEQPACKET,
+        rustix::net::SocketFlags::CLOEXEC,
+        None,
+    )
+    .unwrap();
     inheritable(&info_w);
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_atl-sandbox"));
     cmd.arg("--plan")
@@ -141,11 +161,11 @@ fn launch(plan: &Plan, script: &str, fds: &[(&str, std::os::fd::BorrowedFd<'_>)]
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    // ours closed: EOF on the info pipe then means the launcher's copies are gone too
+    // ours closed: EOF on the info socket then means the launcher's copies are gone too
     drop(info_w);
     Launch {
         child,
-        info: BufReader::new(info_r),
+        info: info_r,
     }
 }
 
@@ -333,6 +353,38 @@ fn join_starts_inside_a_child_userns_view() {
     );
 }
 
+/// The launcher, the init's parent, sends the init's pidfd with its pid: it names the init even when the whole sandbox ended (init reaped) before the reader got to the record, the order a loaded
+/// broker hit (land-q329 sandbox gate: its own pidfd_open of the reported pid came after the reap, ESRCH).
+#[test]
+fn info_pidfd_names_an_init_reaped_before_the_record_is_read() {
+    let p = plan("pidfd");
+    let mut l = launch(&p, "exit 0", &[]);
+    let status = l.child.wait().unwrap();
+    assert_eq!(status.code(), Some(0));
+    let (pid, pidfd) = l.init();
+    // control: the order reproduced; a pidfd_open by the reader now finds no such process (pid not reused within the case: pid_max far above the launches between)
+    assert_eq!(
+        rustix::process::pidfd_open(
+            rustix::process::Pid::from_raw(pid).unwrap(),
+            rustix::process::PidfdFlags::empty()
+        )
+        .err(),
+        Some(rustix::io::Errno::SRCH),
+        "the reported pid still names a process: the init was not reaped"
+    );
+    // readable = the process it names has exited (pidfd_open(2))
+    let mut poll = [rustix::event::PollFd::new(
+        &pidfd,
+        rustix::event::PollFlags::IN,
+    )];
+    let zero = rustix::event::Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    assert_eq!(rustix::event::poll(&mut poll, Some(&zero)).unwrap(), 1);
+    let _ = std::fs::remove_dir(&p.stage);
+}
+
 #[test]
 fn killed_program_exits_128_plus_signal() {
     let p = plan("kill");
@@ -348,19 +400,14 @@ fn killed_program_exits_128_plus_signal() {
 impl Launch {
     /// The next info line, or a panic after [`POLL_LIMIT`]: a launcher that never writes it hangs the case otherwise.
     fn info_line(&mut self) -> String {
-        let fd = self.info.get_ref().as_fd();
         let mut poll = [rustix::event::PollFd::new(
-            &fd,
+            &self.info,
             rustix::event::PollFlags::IN,
         )];
-        if self.info.buffer().is_empty() {
-            let limit = rustix::event::Timespec::try_from(POLL_LIMIT).unwrap();
-            let n = rustix::event::poll(&mut poll, Some(&limit)).unwrap();
-            assert!(n > 0, "no info line within {POLL_LIMIT:?}");
-        }
-        let mut line = String::new();
-        self.info.read_line(&mut line).unwrap();
-        line
+        let limit = rustix::event::Timespec::try_from(POLL_LIMIT).unwrap();
+        let n = rustix::event::poll(&mut poll, Some(&limit)).unwrap();
+        assert!(n > 0, "no info line within {POLL_LIMIT:?}");
+        read_info(&self.info).unwrap().0
     }
 }
 

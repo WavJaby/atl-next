@@ -39,7 +39,7 @@ use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::{MemfdFlags, memfd_create};
 use rustix::io::{FdFlags, fcntl_setfd};
 use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
-use rustix::process::{Pid, PidfdFlags, Signal, kill_process, pidfd_open, pidfd_send_signal};
+use rustix::process::{Pid, Signal, kill_process, pidfd_send_signal};
 
 /// libbinder's driver-fd variable (atl-binder-driver `CONTROL_ENV`).
 pub const CONTROL_ENV: &str = "ATL_BINDER_FD";
@@ -220,7 +220,8 @@ pub struct Process {
     pub child: Child,
     /// The tag binderd reports as the calling pid.
     pub host_pid: i32,
-    /// A pidfd of `host_pid` (pidfd_open(2)), opened at start while the sandbox runs: it names that process, never a later one reusing its pid, and turns readable when it exits.
+    /// A pidfd of `host_pid` (pidfd_open(2)), opened by the launcher, its parent, before it could reap it ([`start_sandbox`]): it names that process, never a later one reusing its pid, also
+    /// when the program ended before the spawn returned, and turns readable when it exits.
     pub pidfd: OwnedFd,
 }
 
@@ -815,7 +816,7 @@ struct SandboxLaunch<'a> {
     stderr: Stdio,
 }
 
-/// Runs `l` under atl-sandbox `sandbox` as the broker's child (atl_specialize::exec's shape: the reported init is a host pid, its pidfd opened at once).
+/// Runs `l` under atl-sandbox `sandbox` as the broker's child (atl_specialize::exec's shape: the reported init is a host pid, its pidfd sent along by the launcher).
 /// `inherit`: the fds the program alone gets (cleared close-on-exec just before the spawn, closed right after it).
 /// `maps`: an [`atl_specialize::IdMap::External`] plan's; the launcher gets `--block`, reports `{"unshared": true}`, and goes on once they are written on its pid ([`adb::write_maps`]).
 fn launch_sandbox(
@@ -824,28 +825,16 @@ fn launch_sandbox(
     inherit: Vec<OwnedFd>,
     maps: Option<&adb::IdMaps>,
 ) -> io::Result<Process> {
-    let (mut child, host_pid) = start_sandbox(sandbox, l, inherit, vec![], maps)?;
-    let pidfd = Pid::from_raw(host_pid)
-        .ok_or_else(|| other(format!("{host_pid}: not a process id")))
-        .and_then(|pid| {
-            pidfd_open(pid, PidfdFlags::empty())
-                .map_err(|e| other(format!("pidfd of sandbox {host_pid}: {e}")))
-        });
-    match pidfd {
-        Ok(pidfd) => Ok(Process {
-            child,
-            host_pid,
-            pidfd,
-        }),
-        Err(e) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            Err(e)
-        }
-    }
+    let (child, host_pid, pidfd) = start_sandbox(sandbox, l, inherit, vec![], maps)?;
+    Ok(Process {
+        child,
+        host_pid,
+        pidfd,
+    })
 }
 
-/// Spawns atl-sandbox `sandbox` running `l` and returns it with the pid its info line reports: the init's, in the pid namespace the launcher forks it in (the broker's, or a joined one's).
+/// Spawns atl-sandbox `sandbox` running `l` and returns it with the pid its info record reports and the pidfd it carries: the init's, in the pid namespace the launcher forks it in (the broker's,
+/// or a joined one's). The launcher, the init's parent, opens that pidfd before it can reap the init, so it names the init even when the program has already ended.
 /// `flags`: descriptor flags beyond the plan's and the info's (`--join-*`), each fd inherited by the launcher; `inherit` and `maps` as [`launch_sandbox`].
 fn start_sandbox(
     sandbox: &Path,
@@ -853,9 +842,14 @@ fn start_sandbox(
     inherit: Vec<OwnedFd>,
     flags: Vec<(&str, OwnedFd)>,
     maps: Option<&adb::IdMaps>,
-) -> io::Result<(Child, i32)> {
+) -> io::Result<(Child, i32, OwnedFd)> {
     let plan = memfd_of(&serde_json::to_vec(l.plan).map_err(io::Error::other)?)?;
-    let (info_r, info_w) = io::pipe()?;
+    let (info_r, info_w) = socketpair(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    )?;
     let mut own: Vec<OsString> = vec![
         "--plan".into(),
         plan.as_raw_fd().to_string().into(),
@@ -876,7 +870,7 @@ fn start_sandbox(
         }
         None => None,
     };
-    inherit.extend([plan, OwnedFd::from(info_w)]);
+    inherit.extend([plan, info_w]);
     for fd in &inherit {
         fcntl_setfd(fd, FdFlags::empty())?;
     }
@@ -898,9 +892,8 @@ fn start_sandbox(
     drop(inherit);
     let mut child = child.map_err(|e| other(format!("starting {}: {e}", sandbox.display())))?;
     let started = (|| {
-        let mut info = io::BufReader::new(info_r);
         if let (Some(maps), Some(mut block_w)) = (maps, block_w) {
-            let line = info_line(&mut info)?;
+            let (line, _) = info_record(&info_r)?;
             if !line.contains("\"unshared\"") {
                 return Err(other(format!(
                     "atl-sandbox: {line:?}, want the unshared line"
@@ -911,11 +904,19 @@ fn start_sandbox(
             // a byte = maps written: the launcher goes on
             block_w.write_all(b"1")?;
         }
-        let line = info_line(&mut info)?;
-        child_pid(line.as_bytes()).ok_or_else(|| other(format!("atl-sandbox info {line:?}")))
+        let (line, fds) = info_record(&info_r)?;
+        let pid = child_pid(line.as_bytes())
+            .ok_or_else(|| other(format!("atl-sandbox info {line:?}")))?;
+        let [pidfd] = <[OwnedFd; 1]>::try_from(fds).map_err(|fds| {
+            other(format!(
+                "atl-sandbox info {line:?}: {} descriptors, want the init's pidfd",
+                fds.len()
+            ))
+        })?;
+        Ok((pid, pidfd))
     })();
     match started {
-        Ok(pid) => Ok((child, pid)),
+        Ok((pid, pidfd)) => Ok((child, pid, pidfd)),
         Err(e) => {
             let _ = child.kill();
             let _ = child.wait();
@@ -1253,7 +1254,8 @@ impl WebSpawner {
         if let Some(c) = &self.cgroup {
             join.push(("--join-cgroup", c.try_clone()?));
         }
-        let (mut child, app_pid) = start_sandbox(
+        // the web process's lifetime is its launcher's (waited below): its pidfd is not kept
+        let (mut child, app_pid, _) = start_sandbox(
             &self.sandbox,
             SandboxLaunch {
                 plan: &sandbox_plan,
@@ -1511,15 +1513,14 @@ fn memfd_of(bytes: &[u8]) -> io::Result<OwnedFd> {
     Ok(file.into())
 }
 
-/// One line of atl-sandbox's info (each report is one JSON line, exec.rs); EOF first = the launcher failed (its stderr is in the log).
-fn info_line(f: &mut impl io::BufRead) -> io::Result<String> {
-    let mut line = String::new();
-    if f.read_line(&mut line)? == 0 {
-        return Err(other(
-            "atl-sandbox ended before reporting its child (its line above names why)",
-        ));
-    }
-    Ok(line)
+/// One record of atl-sandbox's info and its descriptors ([`atl_specialize::exec::read_info`]); EOF first = the launcher failed (its stderr is in the log).
+fn info_record(info: impl AsFd) -> io::Result<(String, Vec<OwnedFd>)> {
+    atl_specialize::exec::read_info(info).map_err(|e| match e.kind() {
+        io::ErrorKind::UnexpectedEof => {
+            other("atl-sandbox ended before reporting its child (its line above names why)")
+        }
+        _ => e,
+    })
 }
 
 #[cfg(test)]
