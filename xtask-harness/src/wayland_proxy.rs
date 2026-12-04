@@ -755,7 +755,7 @@ pub struct Proxy {
 }
 
 /// An injected input event's timestamp: CLOCK_MONOTONIC in ms, truncated to u32 -- the base wlroots and weston stamp input with. The protocol leaves the base undefined, but clients that turn it into Android event times read it as uptimeMillis (CLOCK_MONOTONIC), so a private epoch dates every event hours in the past.
-fn input_time_ms() -> u32 {
+pub fn input_time_ms() -> u32 {
     let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
     let ms = t.tv_sec as u64 * 1000 + t.tv_nsec as u64 / 1_000_000;
     ms as u32
@@ -897,10 +897,12 @@ impl Proxy {
 
     /// Queues a pointer action on the connection's `wl_pointer`, at its window surface; the client gets it as compositor input. Nothing is written until the client has both (`xdg_surface` and `get_pointer`), so inject after [`Event::Acked`].
     pub fn inject_pointer(&self, action: PointerAction) -> Result<()> {
-        self.queue(Injection::Pointer {
-            action,
-            time_ms: input_time_ms(),
-        })
+        self.inject_pointer_at(action, input_time_ms())
+    }
+
+    /// [`Proxy::inject_pointer`] stamped `time_ms` (the [`input_time_ms`] base) instead of now: a paced gesture keeps its schedule however late the gate delivers it.
+    pub fn inject_pointer_at(&self, action: PointerAction, time_ms: u32) -> Result<()> {
+        self.queue(Injection::Pointer { action, time_ms })
     }
 
     /// Queues a touch action on the client's `wl_touch`, at its window surface. The compositor's seat need have no touch: the proxy adds the capability, answers `get_touch` itself and is the only source of its events (module doc). Nothing is written before the client has the touch and its window.

@@ -25,7 +25,7 @@ use crate::composer::word;
 use crate::nested_wayland::{GATE_OUTPUT, Output};
 use crate::starvation::{Budget, Timed};
 use crate::wait::{Miss, Wait, until, within};
-use crate::wayland_proxy::{Event as ProxyEvent, PointerAction, Proxy, TouchAction};
+use crate::wayland_proxy::{Event as ProxyEvent, PointerAction, Proxy, TouchAction, input_time_ms};
 
 /// The fixture's dir.
 pub const FIXTURE: &str = "xtask-harness/testdata/widgets";
@@ -938,7 +938,10 @@ fn probe_timed(app: &str, probe: &Result<Liveness, String>, esc_back: bool) -> V
         line_timed(
             ("keys", keys_check(app)),
             probe,
-            &[("keys", lacks_typed_keys(app))],
+            &[
+                ("keys", lacks_typed_keys(app)),
+                ("key-repeat", !repeated(app)),
+            ],
         ),
         line_timed(
             ("mouse-buttons", buttons_check(app)),
@@ -1093,6 +1096,36 @@ pub(super) fn inject(proxy: &Proxy, actions: Vec<PointerAction>) -> Result<(), S
     Ok(())
 }
 
+/// The touchpad swipe: step i stamped `t0 + i x SWIPE_STEP_MS`, the lift after the last step's slot. The app's fling velocity reads these stamps (the platform takes the event time as the MotionEvent time), not the gate's pacing; `pause` still runs between steps so no step goes out before its stamp.
+fn swipe(
+    inject: &mut dyn FnMut(PointerAction, u32) -> Result<(), String>,
+    t0: u32,
+    pause: &mut dyn FnMut(),
+) -> Result<(), String> {
+    let step_ms = SWIPE_STEP_MS as u32;
+    for i in 0..SWIPE_STEPS {
+        inject(
+            PointerAction::Finger {
+                dx: 0.0,
+                dy: -SWIPE_STEP_PX,
+            },
+            t0.wrapping_add(i * step_ms),
+        )?;
+        pause();
+    }
+    inject(
+        PointerAction::FingerStop,
+        t0.wrapping_add(SWIPE_STEPS * step_ms),
+    )
+}
+
+/// The held A's client repeat reached Main: a typed A key line (code 29, not the mouse's) with repeat count > 0.
+fn repeated(app: &str) -> bool {
+    app.lines()
+        .filter_map(key_line)
+        .any(|k| k[7] != SOURCE_MOUSE && k[1] == 29 && k[4] > 0)
+}
+
 /// Whether the app log satisfies `want` within `bound`. Not a probe stop: the injection's check judges the log, so a miss only leaves that check to fail (the record prints the wait); its budget goes to `absent`.
 pub(super) fn wait_until(
     name: &'static str,
@@ -1225,7 +1258,10 @@ pub fn drive(
     ] {
         key(code, pressed)?;
     }
-    std::thread::sleep(KEY_HOLD);
+    // the hold's length is the fixture's contract: wait for the first repeat inside it, never release early
+    let held = std::time::Instant::now();
+    wait_until("key-repeat", app_log, KEY_HOLD, repeated, &mut absent);
+    std::thread::sleep(KEY_HOLD.saturating_sub(held.elapsed()));
     key(KEY_A, false)?;
     wait_until(
         "keys",
@@ -1270,17 +1306,15 @@ pub fn drive(
         |t| wheel_check(t).is_ok(),
         &mut absent,
     );
-    for _ in 0..SWIPE_STEPS {
-        inject(
-            &proxy,
-            vec![PointerAction::Finger {
-                dx: 0.0,
-                dy: -SWIPE_STEP_PX,
-            }],
-        )?;
-        std::thread::sleep(Duration::from_millis(SWIPE_STEP_MS));
-    }
-    inject(&proxy, vec![PointerAction::FingerStop])?;
+    swipe(
+        &mut |action, time_ms| {
+            proxy
+                .inject_pointer_at(action, time_ms)
+                .map_err(|e| e.to_string())
+        },
+        input_time_ms(),
+        &mut || std::thread::sleep(Duration::from_millis(SWIPE_STEP_MS)),
+    )?;
     // the fling ends idle (state 0) before the drag
     wait_until(
         "swipe-idle",
@@ -1658,6 +1692,63 @@ mod tests {
             widgets_ruled(&mouse_only, false, "keys", "keys", true),
             (true, false)
         );
+    }
+
+    /// Every typed down right, no repeat: the key-repeat wait's absence, undecided when starved. A first repeat with the wrong count is an answer: judged.
+    #[test]
+    fn a_missing_repeat_on_a_starved_host_is_undecided() {
+        let keyboard = i64::from(input_devices::KEYBOARD);
+        let typed = |action: i64,
+                     code: i64,
+                     scan: i64,
+                     meta: i64,
+                     repeat: i64,
+                     flags: i64,
+                     ch: i64| {
+            format!(
+                "AtlWindow: key action={action} code={code} scan={scan} meta={meta} repeat={repeat} flags={flags} device={keyboard} source=257 char={ch} kbtype=4\n"
+            )
+        };
+        let downs = [
+            typed(0, 59, 42, 0x41, 0, 0, 0),
+            typed(0, 29, 30, 0x41, 0, 0, 65),
+            typed(0, 29, 30, 0, 0, 0, 97),
+            typed(0, 29, 30, 0, 0, 0, 97),
+        ]
+        .concat();
+        assert_eq!(
+            widgets_ruled(&downs, false, "keys", "key-repeat", true),
+            (true, false)
+        );
+        let wrong = format!("{downs}{}", typed(0, 29, 30, 0, 2, 0x80, 97));
+        assert!(keys_check(&wrong).is_err());
+        assert_eq!(
+            widgets_ruled(&wrong, false, "keys", "key-repeat", true),
+            (false, true)
+        );
+    }
+
+    /// The swipe's steps carry their schedule's stamps, not the delivery time.
+    #[test]
+    fn swipe_steps_keep_their_schedule() {
+        let t0 = 1_000_000;
+        let mut got = Vec::new();
+        swipe(
+            &mut |action, time_ms| {
+                got.push((action, time_ms));
+                Ok(())
+            },
+            t0,
+            &mut || {},
+        )
+        .unwrap();
+        let finger = PointerAction::Finger {
+            dx: 0.0,
+            dy: -SWIPE_STEP_PX,
+        };
+        let mut want: Vec<(PointerAction, u32)> = (0..6).map(|i| (finger, t0 + i * 10)).collect();
+        want.push((PointerAction::FingerStop, t0 + 60));
+        assert_eq!(got, want);
     }
 
     /// esc-back off: Esc came with wrong flags and no BACK -> a wrong answer, never excused (no BACK is the off pass). On, Esc right and no BACK -> the wait's absence, undecided.
