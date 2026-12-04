@@ -1816,13 +1816,68 @@ fn deferred(isa: &str, host: &str, pointer_bits: u32) -> Vec<&'static str> {
     }
 }
 
-/// Every bridge-1 call whose line is missing or wrong (a `deferred` label's line must be `skipped`), then the thread balance.
+/// atl_jni_test.c VSYNC_FRAMES: the frames vsyncFrames collects (7 steps).
+const VSYNC_FRAMES: i64 = 8;
+/// vsyncFrames' log line: `median step <m> ns, display period <p> ns, first <t0> last <t7> frames <n>` (frame times CLOCK_MONOTONIC ns, the samples' clock).
+const VSYNC_LOG: &str = " AtlJniTest: vsyncFrames: ";
+const VSYNC_WAIT: &str = "app-vsync-frames";
+
+/// The vsyncFrames loop as logged. `took` = last - first frame time; `bound` = 7 steps at 5/4 of the period (the cadence band's upper edge: median x 4 <= period x 5).
+#[derive(Debug, PartialEq, Eq)]
+struct VsyncLoop {
+    median: i64,
+    period: i64,
+    first: i64,
+    last: i64,
+    took: Duration,
+    bound: Duration,
+}
+
+/// The loop of a vsyncFrames line that logged VSYNC_FRAMES frames. None: no such line, another frame count, period <= 0, or a clock going backwards.
+fn vsync_loop(app: &str) -> Option<VsyncLoop> {
+    let line = app
+        .lines()
+        .find_map(|l| l.split_once(VSYNC_LOG).map(|(_, rest)| rest))?;
+    let num = |key: &str| value_after(line, key)?.parse::<i64>().ok();
+    let (median, period) = (num("step ")?, num("period ")?);
+    let (first, last) = (num("first ")?, num("last ")?);
+    if num("frames ")? != VSYNC_FRAMES || period <= 0 || last < first {
+        return None;
+    }
+    Some(VsyncLoop {
+        median,
+        period,
+        first,
+        last,
+        took: Duration::from_nanos(u64::try_from(last - first).ok()?),
+        bound: Duration::from_nanos(u64::try_from((VSYNC_FRAMES - 1) * period * 5 / 4).ok()?),
+    })
+}
+
+/// vsyncFrames' slow cadence as its measured loop: Late over its first..last frame span when the value has no bad frame (`bad 0`: a bad frame is a fixture defect, not starvation) and the median step is over 5/4 of the period. The fast side (median under 3/4) and any other value stay Wrong (None).
+fn vsync_late(l: &VsyncLoop, value: &str) -> Option<Measured> {
+    let bad: i64 = value_after(value, "bad ")?.parse().ok()?;
+    (bad == 0 && l.median * 4 > l.period * 5).then(|| Measured {
+        wait: VSYNC_WAIT,
+        why: format!(
+            "bridge1 call vsyncFrames: {VSYNC_FRAMES} frames took {} ms, bound {} ms (median step {} ns, display period {} ns)",
+            l.took.as_millis(),
+            l.bound.as_millis(),
+            l.median,
+            l.period
+        ),
+        bound: l.bound,
+        span: Some(Stamps::Mono(l.first, l.last)),
+    })
+}
+
+/// Every bridge-1 call whose line is missing or wrong (a `deferred` label's line must be `skipped`), then the thread balance. vsyncFrames' slow cadence is a measured loop ([`vsync_late`]); the rest are wrong values.
 fn bridge1_call_failures(
     app: &str,
     deferred: &[&str],
     foreign: bool,
     cpu: &Result<HostFacts, String>,
-) -> Vec<String> {
+) -> Vec<RowMiss> {
     let got = |name: &str| {
         app.lines().find_map(|l| {
             let (_, r) = l.split_once(BRIDGE1_CALL)?;
@@ -1830,7 +1885,12 @@ fn bridge1_call_failures(
             (n == name).then(|| v.trim_end().to_owned())
         })
     };
-    let mut whys: Vec<String> = BRIDGE1_CALLS
+    // recorded whenever the loop is logged, pass or fail: the need ledger learns its quiet pace
+    let vsync = vsync_loop(app);
+    if let Some(l) = &vsync {
+        wait::record(VSYNC_WAIT, l.took, l.bound, None);
+    }
+    let mut rows: Vec<RowMiss> = BRIDGE1_CALLS
         .iter()
         .map(|&(name, want)| {
             (
@@ -1842,11 +1902,23 @@ fn bridge1_call_failures(
                 },
             )
         })
-        .filter_map(|(name, want)| match got(name) {
-            Some(v) if v == want => None,
-            other => Some(format!("bridge1 call {name}: want {want}, got {other:?}")),
+        .filter_map(|(name, want)| {
+            let value = got(name);
+            if value.as_deref() == Some(want) {
+                return None;
+            }
+            if name == "vsyncFrames"
+                && let Some(l) = &vsync
+                && let Some(m) = value.as_deref().and_then(|v| vsync_late(l, v))
+            {
+                return Some(RowMiss::Late(m));
+            }
+            Some(RowMiss::Wrong(format!(
+                "bridge1 call {name}: want {want}, got {value:?}"
+            )))
         })
         .collect();
+    let mut whys: Vec<String> = Vec::new();
     if deferred.contains(&FIRST_CONFIG) {
         if got(FIRST_CONFIG).as_deref() != Some(SKIPPED) {
             whys.push(format!(
@@ -1909,7 +1981,8 @@ fn bridge1_call_failures(
             "bridge1 threads: want attached = detached + 1 (the main thread), got {other:?}"
         )),
     }
-    whys
+    rows.extend(whys.into_iter().map(RowMiss::Wrong));
+    rows
 }
 /// Main.bridge1Calls' cpuProbe row (atl_jni_test.c cpuProbe): `conf C onln O affinity A java J cpuinfo P features F`, judged by [`cpu_probe_why`] against this host's own answers.
 const CPU_PROBE: &str = "cpuProbe";
@@ -4713,7 +4786,9 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
         whys.extend(ns_failures(&app, bridge1_ok));
     }
     if passed && bridge1_ok {
-        whys.extend(bridge1_call_failures(&app, deferred, foreign, &facts));
+        for row in bridge1_call_failures(&app, deferred, foreign, &facts) {
+            route(row, &mut whys, &mut absent, &mut late);
+        }
         // sigsegvRecover's fault reaches the fixture's own handler through the bridge, which reports it first: the report's only gate in a real app process
         let report = guest_fault_report(foreign);
         if !deferred.contains(&"sigsegvRecover") && !app.lines().any(|l| l.contains(report)) {
@@ -4941,12 +5016,13 @@ fn remote_verdict(
             )),
             Some(line) => {
                 whys.extend(ns_failures(&app, true));
-                whys.extend(bridge1_call_failures(
+                let rows = bridge1_call_failures(
                     &app,
                     deferred,
                     foreign,
                     &HostFacts::of_remote(&run.scratch),
-                ));
+                );
+                whys.extend(rows.iter().map(|r| r.why().to_owned()));
                 let report = guest_fault_report(foreign);
                 if !deferred.contains(&"sigsegvRecover") && !app.lines().any(|l| l.contains(report))
                 {
@@ -5627,6 +5703,83 @@ mod tests {
             cookie_web_late(r#"visible=true window-us=5000400 t0=500000000 page="""#),
             None
         );
+    }
+
+    /// vsyncFrames' log line as atl_jni_test.c prints it, logcat prefix included.
+    fn vsync_line(median: i64, period: i64, first: i64, last: i64, frames: i64) -> String {
+        format!(
+            " I AtlJniTest: vsyncFrames: median step {median} ns, display period {period} ns, first {first} last {last} frames {frames}\n"
+        )
+    }
+
+    /// A 60 Hz loop whose 7 steps take 33.3 ms each (median over 5/4 of the period): one Late over its first..last frames, bound 7 steps at 5/4 of the period. Starved on a stalled host (233 ms span, 98 % stalled = 228 ms, 5 ms left < need 117 ms); judged on a quiet one.
+    #[test]
+    fn a_slow_vsync_median_is_measured() {
+        use crate::starvation::{Run, red, samples::load};
+        const PERIOD: i64 = 16_666_666;
+        let l = vsync_loop(&vsync_line(33_333_333, PERIOD, 500_000_000, 733_333_331, 8))
+            .expect("8 frames logged");
+        assert_eq!(l.took, Duration::from_nanos(233_333_331));
+        let m = vsync_late(&l, "vsync 8 bad 0 cadence 0").expect("a slow median is Late");
+        assert_eq!(m.span, Some(Stamps::Mono(500_000_000, 733_333_331)));
+        // the spec: 7 steps at 5/4 of the 60 Hz period
+        assert_eq!(m.bound, Duration::from_nanos(7 * 16_666_666 * 5 / 4));
+        let need = Some(Duration::from_nanos(7 * 16_666_666));
+        let starved = load(490, 5, 500);
+        let miss = late_miss(&m, Some(&starved), need);
+        assert!(
+            red(&Run::cpu("app", Some(&starved)), &[&miss], "")
+                .is_some_and(|r| r.supply().is_some())
+        );
+        let quiet = load(0, 5, 500);
+        let miss_quiet = late_miss(&m, Some(&quiet), need);
+        assert_eq!(
+            red(&Run::cpu("app", Some(&quiet)), &[&miss_quiet], ""),
+            None
+        );
+    }
+
+    /// A fast loop (median 8 ms, under 3/4 of the period) is no starvation: the row stays Wrong.
+    #[test]
+    fn a_fast_vsync_is_judged() {
+        let l = vsync_loop(&vsync_line(
+            8_000_000,
+            16_666_666,
+            500_000_000,
+            556_000_000,
+            8,
+        ))
+        .expect("8 frames logged");
+        assert_eq!(vsync_late(&l, "vsync 8 bad 0 cadence 0"), None);
+    }
+
+    /// A loop short of VSYNC_FRAMES (5 here, with a slow median) logs no measured loop: judged.
+    #[test]
+    fn a_short_vsync_count_is_judged() {
+        assert_eq!(
+            vsync_loop(&vsync_line(
+                33_333_333,
+                16_666_666,
+                500_000_000,
+                633_333_331,
+                5
+            )),
+            None
+        );
+    }
+
+    /// A slow loop with a bad frame: the defect stays Wrong, starvation does not excuse it.
+    #[test]
+    fn a_vsync_with_a_bad_frame_is_judged() {
+        let l = vsync_loop(&vsync_line(
+            33_333_333,
+            16_666_666,
+            500_000_000,
+            733_333_331,
+            8,
+        ))
+        .expect("8 frames logged");
+        assert_eq!(vsync_late(&l, "vsync 8 bad 1 cadence 0"), None);
     }
 
     /// round_failures over `app` with the gate's round bound.

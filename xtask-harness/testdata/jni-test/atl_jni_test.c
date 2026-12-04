@@ -996,7 +996,7 @@ static void vsync_cb(const AChoreographerFrameCallbackData *d, void *data)
         g_vs.post(g_vs.ch, vsync_cb, &g_vs);
 }
 
-// AtlJniTest.vsyncFrames, on the main thread (its Looper serves the Choreographer): posts, re-posts from inside each callback, polls until VSYNC_FRAMES arrived. "vsync <calls> bad <bad> cadence <1 if the median frame-time step is within 25% of display_ns>"; the measured step goes to the log.
+// AtlJniTest.vsyncFrames, on the main thread (its Looper serves the Choreographer): posts, re-posts from inside each callback, polls until VSYNC_FRAMES arrived. "vsync <calls> bad <bad> cadence <1 if the median frame-time step is within 25% of display_ns>"; the measured step and the loop's first and last frame times go to the log.
 JNI_FN(jstring, vsyncFrames)(JNIEnv *env, jclass cls, jint display_ns)
 {
     void *h = dlopen("libandroid.so", RTLD_NOW);
@@ -1035,7 +1035,10 @@ JNI_FN(jstring, vsyncFrames)(JNIEnv *env, jclass cls, jint display_ns)
         }
     int64_t median = k > 0 ? step[k / 2] : 0;
     int cadence = k > 0 && median * 4 >= (int64_t)display_ns * 3 && median * 4 <= (int64_t)display_ns * 5;
-    __android_log_print(ANDROID_LOG_INFO, "AtlJniTest", "vsyncFrames: median step %lld ns, display period %d ns", (long long)median, display_ns);
+    // app.rs vsync_loop: the loop's span on CLOCK_MONOTONIC (t[0] .. t[calls-1]); no frame logs 0 (t[-1] would be out of bounds)
+    long long first = g_vs.calls > 0 ? (long long)g_vs.t[0] : 0;
+    long long last = g_vs.calls > 0 ? (long long)g_vs.t[g_vs.calls - 1] : 0;
+    __android_log_print(ANDROID_LOG_INFO, "AtlJniTest", "vsyncFrames: median step %lld ns, display period %d ns, first %lld last %lld frames %d", (long long)median, display_ns, first, last, g_vs.calls);
     char line[64];
     snprintf(line, sizeof line, "vsync %d bad %d cadence %d", g_vs.calls, g_vs.bad, cadence);
     return (*env)->NewStringUTF(env, line);
