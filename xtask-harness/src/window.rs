@@ -6,7 +6,7 @@
 //! Always printed: the counters before the marker, the calls after it, the services' crash reports and the app's log after it; on failure also the atld, app and services log tails.
 //! `--self-test` checks the verdict on synthetic logs: a crash or a death inside the window fails, one just past it does not, a missing marker and an atld exit fail.
 //! Stage `frames` (M3 slice 5) runs the same verdict over its longer window, then two sub-gates on the fixture's frames: (a) the first frame reaches the compositor and its pixels are the
-//! quadrants ([`picture_check`]); (b) the Choreographer callbacks come once per display period ([`cadence_check`]).
+//! quadrants ([`picture_check`]); (b) the Choreographer callbacks come once per display period ([`cadence_timed`]).
 //! Stage `input` (M3 slice 5 sub-gate c): the resume verdict over the frames window, then the touches the fixture logs are the ones the injected [`POINTER_SCRIPT`] makes ([`input_check`]).
 //! Stage `resize` (freeform: the display is the monitor, a window's size is its Task's bounds): UI mode, then the probe configures the window larger and then smaller ([`drive_resize`]); [`resize_checks`] reads the services' bounds, the app's layouts, the window's picture at each size ([`capture::Probe`]) and the display's metrics. A click and a burst of configures follow ([`burst_check`]). Stages `relaunch` and `declared` run it on the fixture variants, and [`lifecycle_check`] judges the activity's life.
 //! Stage `gles2` (GS2.5): the GLES2 fixture with its `.so` a guest library through the native bridge; the app's readback and the harness's picture at its probes are the expectation ([`gles2::checks`]).
@@ -2406,16 +2406,61 @@ fn frame_time(line: &str) -> Option<u64> {
     word(rest, "time")?.parse().ok()
 }
 
+/// The need-ledger name of the frame loop's span (first to last of the FRAME_CALLBACKS callbacks); the ledger is per row, so the frames and widgets rows keep their own.
+pub(crate) const FRAME_LOOP: &str = "window-frame-loop";
+
 /// Sub-gate (b): the first FRAME_CALLBACKS callbacks after the marker come once per display period. The mean interval is within CADENCE_TOLERANCE of the period, and no
 /// interval is longer than CADENCE_MAX_PERIODS periods. Times are the vsync's (the display clock's grid point each callback was scheduled for, not a wall-clock stamp of the app's own),
-/// so the mean does not depend on when the app ran its callbacks; a missed interval is a vsync the client did not ask for in time. A real-time assertion (design class R): judged on any host.
-pub(crate) fn cadence_check(after: &[&str], refresh_hz: f32, rate: Rate) -> Result<String, String> {
+/// so the mean does not depend on when the app ran its callbacks; a missed interval is a vsync the client did not ask for in time.
+/// Timed as one loop budget: span = first..last callback time (vsync CLOCK_MONOTONIC ns, wp_presentation clock_id 1 = the samples' clock), bound = (FRAME_CALLBACKS - 1) periods x (1 + tol).
+/// Only a slow loop carries the budget: starvation cannot make a client faster, and a short count has no span (judged). A span outside the samples is unknown -> judged.
+pub(crate) fn cadence_timed(
+    after: &[&str],
+    refresh_hz: f32,
+    rate: Rate,
+    need: Option<Duration>,
+) -> Timed {
     let times: Vec<u64> = after
         .iter()
         .filter_map(|l| frame_time(l))
         .take(FRAME_CALLBACKS)
         .collect();
-    cadence_judge(&times, refresh_hz, rate)
+    let period = 1e9 / f64::from(refresh_hz);
+    let bound = Duration::from_nanos(
+        ((FRAME_CALLBACKS - 1) as f64 * period * (1.0 + CADENCE_TOLERANCE)) as u64,
+    );
+    let budget = (times.len() == FRAME_CALLBACKS).then(|| {
+        let (first, last) = (times[0], times[times.len() - 1]);
+        let took = Duration::from_nanos(last.saturating_sub(first));
+        crate::wait::record(FRAME_LOOP, took, bound, need);
+        Budget {
+            wait: FRAME_LOOP.to_owned(),
+            bound,
+            need,
+            span: atl_host_load::Span {
+                from_ns: first as i64,
+                to_ns: last as i64,
+            },
+        }
+    });
+    let (result, cpu) = match cadence_judge(&times, refresh_hz, rate) {
+        Ok(text) => (Ok(text), None),
+        Err(Cadence::Slow(e)) => (Err(e), budget),
+        Err(Cadence::Wrong(e)) => (Err(e), None),
+    };
+    Timed {
+        sub: ("cadence", result),
+        cpu,
+        gpu: None,
+        fakes: Fakes::Fail,
+    }
+}
+
+/// A cadence failure: `Slow` (mean or longest over its bound: starvation can cause it) or `Wrong` (too fast, time going back, too few callbacks: starvation cannot).
+#[derive(Debug)]
+enum Cadence {
+    Slow(String),
+    Wrong(String),
 }
 
 /// What the run's display rate promises the cadence sub-gates.
@@ -2428,29 +2473,32 @@ pub(crate) enum Rate {
     Session,
 }
 
-fn cadence_judge(times: &[u64], refresh_hz: f32, rate: Rate) -> Result<String, String> {
+fn cadence_judge(times: &[u64], refresh_hz: f32, rate: Rate) -> Result<String, Cadence> {
     if times.len() < FRAME_CALLBACKS {
-        return Err(format!(
+        return Err(Cadence::Wrong(format!(
             "{} frame callbacks after the marker, want {FRAME_CALLBACKS}",
             times.len()
-        ));
+        )));
     }
     let period = 1e9 / f64::from(refresh_hz);
     let mut longest = 0.0_f64;
     let mut shortest = f64::MAX;
     for pair in times.windows(2) {
-        let gap = pair[1]
-            .checked_sub(pair[0])
-            .ok_or_else(|| format!("frame time goes back: {} then {}", pair[0], pair[1]))?;
+        let gap = pair[1].checked_sub(pair[0]).ok_or_else(|| {
+            Cadence::Wrong(format!(
+                "frame time goes back: {} then {}",
+                pair[0], pair[1]
+            ))
+        })?;
         longest = longest.max(gap as f64);
         shortest = shortest.min(gap as f64);
     }
     if shortest + CADENCE_SNAP_NS <= period {
-        return Err(format!(
+        return Err(Cadence::Wrong(format!(
             "shortest interval {:.3} ms, under a period of {:.3} ms less SurfaceFlinger's 3 ms snap",
             shortest / 1e6,
             period / 1e6
-        ));
+        )));
     }
     let span = times[times.len() - 1] - times[0];
     let mean = span as f64 / (times.len() - 1) as f64;
@@ -2463,19 +2511,26 @@ fn cadence_judge(times: &[u64], refresh_hz: f32, rate: Rate) -> Result<String, S
             period / 1e6
         ));
     }
-    if (mean - period).abs() > CADENCE_TOLERANCE * period {
-        return Err(format!(
+    if mean > period * (1.0 + CADENCE_TOLERANCE) {
+        return Err(Cadence::Slow(format!(
             "mean interval {:.3} ms, display period {:.3} ms",
             mean / 1e6,
             period / 1e6
-        ));
+        )));
+    }
+    if mean < period * (1.0 - CADENCE_TOLERANCE) {
+        return Err(Cadence::Wrong(format!(
+            "mean interval {:.3} ms, display period {:.3} ms",
+            mean / 1e6,
+            period / 1e6
+        )));
     }
     if longest > CADENCE_MAX_PERIODS * period {
-        return Err(format!(
+        return Err(Cadence::Slow(format!(
             "longest interval {:.3} ms, over {CADENCE_MAX_PERIODS} periods of {:.3} ms",
             longest / 1e6,
             period / 1e6
-        ));
+        )));
     }
     Ok(format!(
         "{FRAME_CALLBACKS} callbacks, mean interval {:.3} ms, longest {:.3} ms, display period {:.3} ms",
@@ -3701,13 +3756,13 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
     let mut timed: Vec<crate::starvation::Timed> = Vec::new();
     let sub: Vec<Sub> = match (args.stage, v.marker_ms) {
         (Stage::Frames, Some(_)) => {
-            vec![
-                ("picture", picture_check(&app, display, WINDOW_TITLE)),
-                (
-                    "cadence",
-                    cadence_check(&after_marker(&app, marker), display.refresh_hz, rate),
-                ),
-            ]
+            timed.push(cadence_timed(
+                &after_marker(&app, marker),
+                display.refresh_hz,
+                rate,
+                crate::wait::derived_need(FRAME_LOOP),
+            ));
+            vec![("picture", picture_check(&app, display, WINDOW_TITLE))]
         }
         (Stage::Input, Some(_)) => vec![
             (
@@ -5616,7 +5671,7 @@ mod tests {
 
     /// Callbacks one display period apart pass. A mean off by a fifth, too few callbacks, one missed vsync (one interval of two periods, the mean still within tolerance) and one interval closer than SurfaceFlinger dispatches fail.
     #[test]
-    fn cadence_check_reads_the_callbacks() {
+    fn cadence_reads_the_callbacks() {
         const STEP: u64 = 16_666_667;
         let lines = |times: &[u64]| -> Vec<String> {
             times
@@ -5628,12 +5683,12 @@ mod tests {
         let check = |times: &[u64], hz: f32| {
             let owned = lines(times);
             let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
-            cadence_check(&refs, hz, Rate::Fixed)
+            cadence_timed(&refs, hz, Rate::Fixed, None).sub.1
         };
         let session = |times: &[u64], hz: f32| {
             let owned = lines(times);
             let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
-            cadence_check(&refs, hz, Rate::Session)
+            cadence_timed(&refs, hz, Rate::Session, None).sub.1
         };
         let steady: Vec<u64> = (0..31).map(|i| 5_000_000_000 + i * STEP).collect();
         let ok = check(&steady, 60.0);
@@ -5667,6 +5722,53 @@ mod tests {
         assert!(session(&short, 60.0).is_err());
         assert!(session(&rephased, 60.0).is_err());
         assert!(frame_time("1000.000 1 2 I AtlWindow: onDraw reached").is_none());
+    }
+
+    /// `n` frame lines with vsync times from mono 0.5 s, `gap(i)` ns after the one before.
+    fn frame_lines(n: u64, gap: impl Fn(u64) -> u64) -> Vec<String> {
+        let mut t = 500_000_000u64;
+        (0..n)
+            .map(|i| {
+                if i > 0 {
+                    t += gap(i);
+                }
+                format!("1000.000 1 2 I AtlWindow: frame {} time={t}", i + 1)
+            })
+            .collect()
+    }
+
+    /// The cadence over `lines` at 60 Hz, need 500 ms (30 quiet periods), ruled over `samples`: (undecided?, judged failure?).
+    fn cadence_ruled(lines: &[String], samples: &atl_host_load::Samples) -> (bool, bool) {
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        ruled(
+            cadence_timed(&refs, 60.0, Rate::Fixed, Some(Duration::from_millis(500))),
+            Some(samples),
+        )
+    }
+
+    /// 31 callbacks 20 ms apart (span 600 ms from mono 0.5 s) on a 60 Hz display: slow. Starved host -> undecided; quiet host -> judged red.
+    #[test]
+    fn a_slow_cadence_on_a_starved_host_is_undecided() {
+        use crate::starvation::samples::load;
+        let slow = frame_lines(31, |_| 20_000_000);
+        assert_eq!(cadence_ruled(&slow, &load(490, 5, 500)), (true, false));
+        assert_eq!(cadence_ruled(&slow, &load(0, 5, 500)), (false, true));
+    }
+
+    /// One 10 ms interval (under P - 3 ms) among periods: starvation cannot make a client faster -> judged red on a starved host.
+    #[test]
+    fn a_fast_cadence_is_never_excused() {
+        use crate::starvation::samples::load;
+        let fast = frame_lines(31, |i| if i == 15 { 10_000_000 } else { 16_666_667 });
+        assert_eq!(cadence_ruled(&fast, &load(490, 5, 500)), (false, true));
+    }
+
+    /// 20 callbacks: a short count has no loop end to span -> judged red on a starved host.
+    #[test]
+    fn a_short_count_is_judged() {
+        use crate::starvation::samples::load;
+        let short = frame_lines(20, |_| 20_000_000);
+        assert_eq!(cadence_ruled(&short, &load(490, 5, 500)), (false, true));
     }
 
     /// The fixture's touch line reads as its action, x, y and pointer count; any other line is no touch.

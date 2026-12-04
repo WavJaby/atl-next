@@ -18,7 +18,7 @@ use atl_services_types::input_devices;
 
 use super::capture;
 use super::{
-    ACK_WAIT, BTN_LEFT, Checks, Liveness, Rate, await_presented, cadence_check, content_origin,
+    ACK_WAIT, BTN_LEFT, Checks, Liveness, Rate, await_presented, cadence_timed, content_origin,
     content_to_surface, line_timed, seen_at,
 };
 use crate::composer::word;
@@ -913,13 +913,16 @@ pub fn checks(
         ("list", list_check(app)),
         ("readback", readback_check(pictures, app)),
         ("presents", presents_check(app)),
-        ("cadence", cadence_check(after, display.refresh_hz, rate)),
         ("idle", idle_check(idle, app, display.refresh_hz)),
     ];
-    Checks {
-        subs,
-        timed: probe_timed(app, probe, esc_back),
-    }
+    let mut timed = probe_timed(app, probe, esc_back);
+    timed.push(cadence_timed(
+        after,
+        display.refresh_hz,
+        rate,
+        crate::wait::derived_need(super::FRAME_LOOP),
+    ));
+    Checks { subs, timed }
 }
 
 /// The probe's waited checks, for the starvation rule. Each wait's predicate is its whole check, so "missing" is narrower: no line of the check's kind at all (its parser's first requirement).
