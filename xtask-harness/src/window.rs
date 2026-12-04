@@ -3592,7 +3592,9 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
             c.subs
         }
         (Stage::Ime, Some(_)) => {
-            let mut sub = ime::checks(&app, &services, &liveness, app_uid);
+            let c = ime::checks(&app, &services, &liveness, app_uid);
+            timed = c.timed;
+            let mut sub = c.subs;
             // the run's control lines follow the probe's end: a probe that stopped early never reaches them (settle: not reached)
             let run_check = match &probe_miss {
                 Some(miss) => Err(miss.text()),

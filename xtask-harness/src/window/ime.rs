@@ -16,18 +16,21 @@
 //! The run ends once this probe is done (window.rs `watch_end`), and the composer sub-checks judge the first process's part of the shared app log ([`first_process`]): the relaunched one
 //! is stopped wherever its start has got to.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::nested_wayland::{Arg, Ime, im_op};
+use crate::starvation::Budget;
 use crate::wayland_proxy::{Event as ProxyEvent, PointerAction, Proxy};
 
 use super::{
-    ACK_WAIT, CONTENT_ORIGIN_LINE, Liveness, Sub, content_origin,
+    ACK_WAIT, CONTENT_ORIGIN_LINE, Checks, Liveness, Sub, absence_of, absence_timed,
+    content_origin, seen_at,
     widgets::{self},
 };
-use crate::wait::{Miss, Wait, record, until};
+use crate::wait::{Miss, Wait, record, until, within};
 
 /// The fixture's EditText text before the IME (Main.java setText).
 const INITIAL: &str = "typed from code";
@@ -54,6 +57,8 @@ const START_EDITOR: &str = "atl-ime: start input_type=";
 const IME_DUMP_LINES: usize = 400;
 /// How long the desktop input method may take to activate after the focus, and each edit to reach the fixture.
 const IME_WAIT: Duration = Duration::from_secs(10);
+/// The poll of an edit or activation wait: the desktop input method is pumped after each miss.
+const IME_POLL: Duration = Duration::from_millis(20);
 /// The input's layout line, from the fixture's first layout (`onFirstLayout`), written by another writer than the origin line, so either order happens: window-ime run 2 ms after the origin, run-apk run 46 ms before it (2026-11-23 retained logs). Bound as widgets' `LINE_WAIT` (5 s), a fixture line after its trigger, against first paints of 1.3-1.5 s on the same host.
 const LAYOUT_WAIT: Duration = Duration::from_secs(5);
 /// The EditText's layout line, as `widget` reads it.
@@ -218,22 +223,76 @@ fn confirm(
     ime: &mut Ime,
     verdict: impl Fn(&str) -> Result<(), String>,
 ) -> Result<(), Miss> {
-    let start = Instant::now();
-    let last = loop {
-        let app = std::fs::read_to_string(app_log).unwrap_or_default();
-        let last = verdict(&app);
-        if last.is_ok() || start.elapsed() >= IME_WAIT {
-            break last;
+    let ime = RefCell::new(ime);
+    verdict_wait(
+        "edit",
+        IME_WAIT,
+        &|| verdict(&std::fs::read_to_string(app_log).unwrap_or_default()),
+        &|| pump_ime(&ime),
+    )
+}
+
+/// A declared wait `name` on a verdict: `verdict` passes (Ok) or gives its reason; `pump` runs after each miss, and its error ends the wait as the probe's `Wrong`.
+/// A late miss keeps the wait's budget (starvation.rs) and the last verdict's reason.
+fn verdict_wait(
+    name: &'static str,
+    bound: Duration,
+    verdict: &dyn Fn() -> Result<(), String>,
+    pump: &dyn Fn() -> Result<(), String>,
+) -> Result<(), Miss> {
+    let last = RefCell::new(String::new());
+    let pump_err: RefCell<Option<String>> = RefCell::new(None);
+    let held = || match verdict() {
+        Ok(()) => true,
+        Err(why) => {
+            *last.borrow_mut() = why;
+            match pump() {
+                Ok(()) => false,
+                Err(e) => {
+                    *pump_err.borrow_mut() = Some(e);
+                    true
+                }
+            }
         }
-        let _ = ime.pump();
-        std::thread::sleep(Duration::from_millis(20));
     };
-    record("edit", start.elapsed(), IME_WAIT, None);
-    last.map_err(|why| Miss::Late {
-        name: "edit".to_owned(),
-        why,
-        budget: None,
-    })
+    let ended = until(&Wait::logs(name, "", bound, IME_POLL, &held));
+    if let Some(e) = pump_err.into_inner() {
+        return Err(Miss::Wrong(e));
+    }
+    match ended {
+        Ok(_) => Ok(()),
+        Err(Miss::Late { name, budget, .. }) => Err(Miss::Late {
+            name,
+            why: last.into_inner(),
+            budget,
+        }),
+        Err(miss) => Err(miss),
+    }
+}
+
+/// One pump of the desktop input method, its error as text.
+fn pump_ime(ime: &RefCell<&mut Ime>) -> Result<(), String> {
+    ime.borrow_mut().pump().map_err(|e| e.to_string())
+}
+
+/// The activation's verdict: the desktop input method is active and has sent a `done`, the serial the edits that follow commit with.
+fn activation_verdict(active: bool, dones: u32) -> Result<(), String> {
+    match (active, dones) {
+        (false, _) => Err(NEVER_ACTIVE.to_owned()),
+        (true, 0) => Err(NO_DONE.to_owned()),
+        (true, _) => Ok(()),
+    }
+}
+
+/// The activation's reason when the input method never activated: no startInput reached the window's TextInput.
+const NEVER_ACTIVE: &str =
+    "the desktop input method was never activated (no startInput reached the window's TextInput?)";
+/// The activation's reason when the input method is active but has sent no `done`.
+const NO_DONE: &str = "the desktop input method activated but sent no done";
+
+/// A declared wait a sub-gate judges by its absence: a miss keeps its budget in `absent` for the starvation rule (starvation.rs); a hit returns its instant.
+fn absent_or_seen(wait: &Wait, absent: &mut Vec<Budget>) -> Option<Instant> {
+    within(wait).ok().and_then(|seen| seen_at(seen, absent))
 }
 
 /// An edit whose text never reaches the fixture stops the probe here: the error names `step`, so a red costs one [`IME_WAIT`], not one per later edit.
@@ -319,13 +378,18 @@ fn steps(
     tap_input(proxy, &text)?;
     widgets::wait_line(app_log, "AtlWindow: focus input=true")?;
     widgets::wait_line(app_log, widgets::SECOND_CLOSED)?;
-    let deadline = Instant::now() + IME_WAIT;
-    while !(ime.active && ime.dones > 0) && Instant::now() < deadline {
-        ime.pump().map_err(|e| e.to_string())?;
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    if !ime.active {
-        return Err(Miss::Wrong("the desktop input method was never activated (no startInput reached the window's TextInput?)".to_owned()));
+    {
+        // a late activation is a timing miss: its budget goes to the starvation rule
+        let cell = RefCell::new(&mut *ime);
+        verdict_wait(
+            "ime-active",
+            IME_WAIT,
+            &|| {
+                let state = cell.borrow();
+                activation_verdict(state.active, state.dones)
+            },
+            &|| pump_ime(&cell),
+        )?;
     }
     let byte_len = |s: &str| i32::try_from(s.len()).unwrap_or(i32::MAX);
     ime.settle().map_err(|e| e.to_string())?;
@@ -375,14 +439,18 @@ fn steps(
             .args(["-KILL", &pid.to_string()])
             .status();
     }
-    // not a probe stop: a missing death is judged by the death sub-gate (services log)
-    let _ = until(&Wait::log(
-        "death",
-        "the services never counted the death",
-        DEATH_WAIT,
-        services_log,
-        &|t: &str| t.contains(DEATH_LINE),
-    ));
+    // not a probe stop: a missing death is judged by the death sub-gate (services log), with its absence's budget
+    let mut absent = Vec::new();
+    absent_or_seen(
+        &Wait::log(
+            "death",
+            "the services never counted the death",
+            DEATH_WAIT,
+            services_log,
+            &|t: &str| t.contains(DEATH_LINE),
+        ),
+        &mut absent,
+    );
     *FIRST_END.lock().unwrap_or_else(|e| e.into_inner()) = std::fs::metadata(app_log)
         .ok()
         .and_then(|m| usize::try_from(m.len()).ok());
@@ -393,16 +461,17 @@ fn steps(
     if !reply.starts_with("ok") {
         return Err(Miss::Wrong(format!("relaunch refused: {reply}")));
     }
-    // not a probe stop: a missing rebind is judged by the relaunch sub-gate (services log)
-    let rebound = until(&Wait::log(
+    // not a probe stop: a missing rebind is judged by the relaunch sub-gate (services log), with its absence's budget
+    let has_rebind = |t: &str| t.contains(REBOUND_LINE);
+    let rebound = Wait::log(
         "rebound",
         "the services never bound the relaunch",
         RELAUNCH_WAIT,
         services_log,
-        &|t: &str| t.contains(REBOUND_LINE),
-    ));
-    if rebound.is_ok() {
-        tap_relaunched(proxy, app_log)?;
+        &has_rebind,
+    );
+    if absent_or_seen(&rebound, &mut absent).is_some() {
+        tap_relaunched(proxy, app_log, &mut absent)?;
     }
     Ok(Liveness {
         answered: true,
@@ -412,7 +481,7 @@ fn steps(
         idle: None,
         minimized: false,
         web_processes: None,
-        absent: Vec::new(),
+        absent,
     })
 }
 
@@ -435,8 +504,8 @@ fn tap_input(proxy: &Proxy, app: &str) -> Result<(), Miss> {
     Ok(())
 }
 
-/// Taps the relaunched EditText once its window is shown and its untapped start is logged. What came of either is the refocus sub-gate's to judge; only a tap that could not be made stops the probe.
-fn tap_relaunched(proxy: &Proxy, app_log: &Path) -> Result<(), Miss> {
+/// Taps the relaunched EditText once its window is shown and its untapped start is logged. What came of either is the refocus sub-gate's to judge (its absence's budget goes to `absent`); only a tap that could not be made stops the probe.
+fn tap_relaunched(proxy: &Proxy, app_log: &Path, absent: &mut Vec<Budget>) -> Result<(), Miss> {
     until(&Wait::log(
         "relaunched-shown",
         "the relaunched window never presented and laid out",
@@ -451,30 +520,35 @@ fn tap_relaunched(proxy: &Proxy, app_log: &Path) -> Result<(), Miss> {
     ))?;
     let text = std::fs::read_to_string(app_log).map_err(|e| e.to_string())?;
     tap_input(proxy, relaunched(&text))?;
-    let _ = until(&Wait::log(
+    let has_focus = |t: &str| {
+        let t = relaunched(t);
+        t.contains(widgets::SECOND_CLOSED) && t.contains(START_EDITOR)
+    };
+    let refocus = Wait::log(
         "refocus",
         "the tap on the relaunched EditText started no input",
         IME_WAIT,
         app_log,
-        &|t: &str| {
-            let t = relaunched(t);
-            t.contains(widgets::SECOND_CLOSED) && t.contains(START_EDITOR)
-        },
-    ));
+        &has_focus,
+    );
+    absent_or_seen(&refocus, absent);
     Ok(())
 }
 
-/// The stage's sub-gates over the fixture log. `activate` takes the probe's error when it stopped before its edits (the desktop input method never activated, or a setup step failed); a fail-fast edit stop goes to that edit's sub-gate ([`route_stop`]). `app_uid` is the fixture's (Runtime::first_app_uid).
-pub fn checks(
-    app: &str,
-    services: &str,
-    probe: &Result<Liveness, String>,
-    app_uid: u32,
-) -> Vec<Sub> {
+/// The absence sub-gates, each with the declared wait whose absence it judges (its budget: [`absent_or_seen`]).
+const ABSENT_SUBS: [(&str, &str); 3] = [
+    ("death", "death"),
+    ("relaunch", "rebound"),
+    ("refocus", "refocus"),
+];
+
+/// The stage's sub-gates over the fixture log: `subs` judged as they are, `timed` the absence sub-gates ([`ABSENT_SUBS`]) with their budget.
+/// `activate` takes the probe's error when it stopped before its edits (the desktop input method never activated, or a setup step failed); a fail-fast edit stop goes to that edit's sub-gate ([`route_stop`]). `app_uid` is the fixture's (Runtime::first_app_uid).
+pub fn checks(app: &str, services: &str, probe: &Result<Liveness, String>, app_uid: u32) -> Checks {
     let activated = "the desktop input method was activated for the focused EditText";
     let activate = match probe {
         // the probe reached an edit only once the input method was active: the stop is that edit's
-        Err(err) if stopped_step(err).is_some() => Ok(activated.to_owned()),
+        Err(err) if stopped_edit(err).is_some() => Ok(activated.to_owned()),
         _ => probe
             .as_ref()
             .map(|_| activated.to_owned())
@@ -523,16 +597,32 @@ pub fn checks(
     if let Err(err) = probe {
         route_stop(&mut subs, err);
     }
-    subs
+    let mut plain = Vec::new();
+    let mut timed = Vec::new();
+    for sub in subs {
+        match ABSENT_SUBS.iter().find(|(name, _)| *name == sub.0) {
+            Some(&(_, wait)) => timed.push(absence_timed(sub, absence_of(probe, &[wait]))),
+            None => plain.push(sub),
+        }
+    }
+    Checks { subs: plain, timed }
 }
 
 /// The edit step a fail-fast stop named: the probe's error is `edit `<step>` not confirmed: ...` (text_verdict, answers_verdict).
-fn stopped_step(err: &str) -> Option<&str> {
+fn stopped_edit(err: &str) -> Option<&str> {
     let (step, rest) = err.strip_prefix("edit `")?.split_once('`')?;
     rest.starts_with(" not confirmed").then_some(step)
 }
 
-/// A fail-fast stop: the sub-gate of the edit it names carries the error, and so does every sub-gate after it (they need the steps the probe did not reach); `settle` prints the first as FAIL and the rest `not reached`. Earlier sub-gates keep their own results.
+/// The sub-gate a fail-fast stop names: its edit ([`stopped_edit`]), or `activate` when the activation never came. Routed alike: the sub-gates after it need the input method.
+fn stopped_step(err: &str) -> Option<&str> {
+    if err == NEVER_ACTIVE || err == NO_DONE {
+        return Some("activate");
+    }
+    stopped_edit(err)
+}
+
+/// A fail-fast stop: the sub-gate of the edit (or `activate`) it names carries the error, and so does every sub-gate after it (they need the steps the probe did not reach); `settle` prints the first as FAIL and the rest `not reached`. Earlier sub-gates keep their own results.
 fn route_stop(subs: &mut [Sub], err: &str) {
     let Some(step) = stopped_step(err) else {
         return;
@@ -994,7 +1084,7 @@ mod tests {
     #[test]
     fn a_fail_fast_stop_is_reported_under_its_step() {
         let stop = "edit `commit` not confirmed: no `typed from code仮名` in the app log within 10s; edits: []";
-        let subs = checks("", "", &Err(stop.to_owned()), 10002);
+        let subs = checks("", "", &Err(stop.to_owned()), 10002).subs;
         let result = |label: &str| {
             subs.iter()
                 .find(|s| s.0 == label)
@@ -1016,15 +1106,16 @@ mod tests {
             why: stop.to_owned(),
             budget: None,
         };
-        let shape: Vec<String> =
-            settle(checks(&app, "", &Err(stop.to_owned()), 10002), Some(&miss))
-                .into_iter()
-                .map(|(name, r)| match r {
-                    Ok(_) => format!("{name}: pass"),
-                    Err(Miss::NotReached { .. }) => format!("{name}: not reached"),
-                    Err(_) => format!("{name}: FAIL"),
-                })
-                .collect();
+        let c = checks(&app, "", &Err(stop.to_owned()), 10002);
+        let all = c.subs.into_iter().chain(c.timed.into_iter().map(|t| t.sub));
+        let shape: Vec<String> = settle(all.collect(), Some(&miss))
+            .into_iter()
+            .map(|(name, r)| match r {
+                Ok(_) => format!("{name}: pass"),
+                Err(Miss::NotReached { .. }) => format!("{name}: not reached"),
+                Err(_) => format!("{name}: FAIL"),
+            })
+            .collect();
         assert_eq!(
             shape,
             [
@@ -1033,11 +1124,11 @@ mod tests {
                 "commit: FAIL",
                 "surrounding: not reached",
                 "delete: not reached",
+                "outbox: not reached",
+                "copy: not reached",
                 "death: not reached",
                 "relaunch: not reached",
                 "refocus: not reached",
-                "outbox: not reached",
-                "copy: not reached",
             ]
         );
     }
@@ -1053,12 +1144,154 @@ mod tests {
             ),
             Some("preedit")
         );
-        assert_eq!(
-            stopped_step(
-                "the desktop input method was never activated (no startInput reached the window's TextInput?)"
-            ),
-            None
-        );
+        assert_eq!(stopped_step(NEVER_ACTIVE), Some("activate"));
+        assert_eq!(stopped_step(NO_DONE), Some("activate"));
         assert_eq!(stopped_step("no layout line for input"), None);
+    }
+
+    /// A stop at the activation: `activate` carries its reason and every later sub-gate is not reached (none can judge without the input method), so the wait is the run's one fault.
+    #[test]
+    fn an_activation_stop_is_one_fail_and_the_rest_not_reached() {
+        use crate::wait::settle;
+        let miss = Miss::Late {
+            name: "ime-active".to_owned(),
+            why: NEVER_ACTIVE.to_owned(),
+            budget: None,
+        };
+        let c = checks("", "", &Err(NEVER_ACTIVE.to_owned()), 10002);
+        let all: Vec<Sub> = c
+            .subs
+            .into_iter()
+            .chain(c.timed.into_iter().map(|t| t.sub))
+            .collect();
+        let shape: Vec<String> = settle(all, Some(&miss))
+            .into_iter()
+            .map(|(name, r)| match r {
+                Ok(_) => format!("{name}: pass"),
+                Err(Miss::NotReached { .. }) => format!("{name}: not reached"),
+                Err(_) => format!("{name}: FAIL"),
+            })
+            .collect();
+        assert_eq!(shape[0], "activate: FAIL", "{shape:?}");
+        assert!(
+            shape[1..].iter().all(|s| s.ends_with(": not reached")),
+            "{shape:?}"
+        );
+    }
+
+    use crate::starvation::elapsed;
+    use atl_host_load::Span;
+    use std::cell::Cell;
+
+    /// The verdict tests' bound: the test's own, a few polls long.
+    const VERDICT_BOUND: Duration = Duration::from_millis(200);
+
+    /// A verdict that never passes: the miss is late, with the last verdict's reason and the wait's budget (span = the bound).
+    #[test]
+    fn a_late_edit_carries_its_budget() {
+        let polls = Cell::new(0_u32);
+        let never = || -> Result<(), String> {
+            polls.set(polls.get() + 1);
+            Err(format!("no edit after {} polls", polls.get()))
+        };
+        match verdict_wait("edit", VERDICT_BOUND, &never, &|| Ok(())) {
+            Err(Miss::Late {
+                name,
+                why,
+                budget: Some(b),
+            }) => {
+                assert_eq!(name, "edit");
+                assert_eq!(why, format!("no edit after {} polls", polls.get()));
+                assert_eq!(b.wait, "edit");
+                assert_eq!(b.bound, VERDICT_BOUND);
+                assert_eq!(elapsed(b.span), VERDICT_BOUND);
+            }
+            other => panic!("want a late edit with its budget, got {other:?}"),
+        }
+    }
+
+    /// A pump error ends the wait at once as the probe's error, not as a late edit.
+    #[test]
+    fn a_pump_error_ends_the_wait_as_wrong() {
+        let never = || -> Result<(), String> { Err("no edit".to_owned()) };
+        let broken = || -> Result<(), String> { Err("the connection is gone".to_owned()) };
+        assert_eq!(
+            verdict_wait("edit", VERDICT_BOUND, &never, &broken),
+            Err(Miss::Wrong("the connection is gone".to_owned()))
+        );
+    }
+
+    /// The input method is pumped after each miss, not after the pass that ends the wait.
+    #[test]
+    fn the_input_method_is_pumped_between_misses() {
+        let looks = Cell::new(0_u32);
+        let pumps = Cell::new(0_u32);
+        let third = || -> Result<(), String> {
+            looks.set(looks.get() + 1);
+            if looks.get() == 3 {
+                Ok(())
+            } else {
+                Err("not yet".to_owned())
+            }
+        };
+        let pump = || -> Result<(), String> {
+            pumps.set(pumps.get() + 1);
+            Ok(())
+        };
+        assert_eq!(
+            verdict_wait("edit", Duration::from_secs(10), &third, &pump),
+            Ok(())
+        );
+        assert_eq!((looks.get(), pumps.get()), (3, 2));
+    }
+
+    /// The activation holds once the input method is active and has sent a done; each lacking part has its own reason.
+    #[test]
+    fn the_activation_needs_an_active_input_method_and_a_done() {
+        assert_eq!(activation_verdict(false, 0), Err(NEVER_ACTIVE.to_owned()));
+        assert_eq!(activation_verdict(false, 1), Err(NEVER_ACTIVE.to_owned()));
+        assert!(activation_verdict(true, 0).is_err());
+        assert_eq!(activation_verdict(true, 1), Ok(()));
+    }
+
+    /// Each absence sub-gate takes its own wait's budget and no other; every check here fails (no fixture log), so each budget is kept.
+    #[test]
+    fn each_absence_keeps_its_own_budget() {
+        let budget = |wait: &str| Budget {
+            wait: wait.to_owned(),
+            bound: Duration::from_secs(1),
+            need: None,
+            span: Span {
+                from_ns: 0,
+                to_ns: 1_000_000_000,
+            },
+        };
+        let timed = |absent: Vec<Budget>| -> Vec<(&'static str, bool)> {
+            let probe: Result<Liveness, String> = Ok(Liveness {
+                absent,
+                ..Liveness::default()
+            });
+            checks("", "", &probe, 10002)
+                .timed
+                .into_iter()
+                .map(|t| (t.sub.0, t.cpu.is_some()))
+                .collect()
+        };
+        assert_eq!(
+            timed(vec![]),
+            [("death", false), ("relaunch", false), ("refocus", false)]
+        );
+        assert_eq!(
+            timed(vec![budget("death")]),
+            [("death", true), ("relaunch", false), ("refocus", false)]
+        );
+        assert_eq!(
+            timed(vec![budget("rebound")]),
+            [("death", false), ("relaunch", true), ("refocus", false)]
+        );
+        assert_eq!(
+            timed(vec![budget("refocus")]),
+            [("death", false), ("relaunch", false), ("refocus", true)]
+        );
     }
 }
