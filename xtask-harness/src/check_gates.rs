@@ -177,6 +177,8 @@ pub const ROWS: &[Row] = &[
     Row::new(&["sles-bridge"], false, true).after(&["app"]),
     Row::new(&["window", "--stage", "surface-view"], true, true),
     Row::new(&["window", "--stage", "ime"], true, true),
+    // display capture through atld: the quadrants at the opening size, a non-shell caller refused
+    Row::new(&["window", "--stage", "capture"], true, true),
     // a GPU-starved host (window render over the hold bound) makes it `undecided`: neither pass nor fail, named on check's verdict line
     Row::new(&["window", "--stage", "slow-display"], true, true).serial(),
     // the WebView's focus and key routing without the webview stage's sound route: a mouse click focuses the page, a touch tap does not; Esc -> Back reaches the game after the dismissal
