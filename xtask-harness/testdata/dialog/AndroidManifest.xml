@@ -9,7 +9,9 @@
     <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="36" />
 
     <application android:label="ATL dialog test">
+        <!-- Main declares the size changes it handles itself: the stage's resize crosses a screenLayout class (XLARGE 1440x900 -> LARGE 1000x661); without the declaration AOSP SizeConfigurationBuckets relaunches Main. -->
         <activity android:name=".Main" android:exported="true" android:hardwareAccelerated="false"
+            android:configChanges="screenSize|smallestScreenSize|screenLayout"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

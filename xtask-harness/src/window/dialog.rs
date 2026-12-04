@@ -10,6 +10,10 @@
 //! Sub-gates ([`checks`]): shown (the dialog drew), readback (the last settled readback is that picture), pong, controls (no dim / surface origin without the insets / popup below the anchor each give
 //! another picture, so each would fail the readback), touch (real wl_pointer drags on the off-origin dialog, before and after a resize with it open, reach it in its own coordinates: InputDispatcher's
 //! per-window transform, raw coordinates staying the Task's; `--break-input-frames` must fail it). The readback is the picture at the resized size.
+//! The resize is live, not a relaunch: Main declares `configChanges` for it (testdata/dialog AndroidManifest.xml).
+//! Without it AOSP's SizeConfigurationBuckets relaunches Main when the resize crosses a screenLayout class (XLARGE opening 1440x900 -> LARGE 1000x661): Sub and the dialog come back.
+//! readback, touch, consumed and minimize then fail with the relaunch verdict ([`no_relaunch`], services diag line [`RELAUNCH`]) instead of their symptom; the drags and Backs land on Sub, not Main.
+//! Not a second MARKER: a green back case logs Main's onResume twice before the root Backs (Sub's Back pops Main).
 //! Back is the app's first (maintainer 2026-11-12; ActivityClientController.onBackPressed:1720-1747 decides only what the app left unhandled):
 //! back (Main starts Sub after the first draw; Sub leaves its Back unhandled, so the services' requestFinish finishes it, Main resumes and the services remove Sub's window; `--break-back-finish` must fail it);
 //! consumed (after the resize, Main's first Back is consumed by its OnBackInvokedCallback: logged, no move to the back for it); minimize (Main's second Back is unhandled on the launcher root: the services
@@ -57,11 +61,14 @@ const DESTROYED: &str = "AtlWindow: onDestroy reached";
 const CONSUMED: &str = "AtlWindow: back consumed";
 /// The services' line per move to the back (activity.rs ActivityClientController::task_to_back).
 const TASK_TO_BACK: &str = "services: onBackPressed: moveTaskToBack uid=";
+/// The services' diag line per relaunch of an activity (activity.rs ActivityRelaunchItem; atl_diag `diag: first answered <interface>.<what>`).
+const RELAUNCH: &str = "IActivityManager.configuration change relaunch (ActivityRelaunchItem)";
 /// Each back wait polls this long for its line or event; a break leaves it unmet and the verdict names what is missing.
 const BACK_WAIT: Duration = Duration::from_secs(5);
 /// A drag starts at the dialog's centre and ends this far from it: inside the dialog, so a window-relative event stays on it.
 const DRAG: (u32, u32) = (30, 20);
-/// The configure with the dialog open: xdg_toplevel size and an injected serial far from the compositor's. Smaller than the gates' opening size, so the dialog moves and the window stays under the display.
+/// The configure with the dialog open: xdg_toplevel size and an injected serial far from the compositor's. Smaller than the opening size, so the centred dialog moves for the second drag.
+/// Main's configChanges keep the screenLayout class change live (module doc).
 const RESIZED: (i32, i32, u32) = (1000, 700, 0xd1a1);
 /// MotionEvent ACTION_DOWN / ACTION_UP / ACTION_MOVE.
 const ACTION_DOWN: u32 = 0;
@@ -196,7 +203,12 @@ fn picture(l: &Layout, rules: Rules) -> Vec<u8> {
 }
 
 /// The picture drive takes before Main's Back, its size and digest against [`picture`]. The back-close case closes Main last, so the picture comes before its onDestroy.
-fn readback_check(pictures: &Mutex<capture::Seen>, app: &str) -> Result<String, String> {
+fn readback_check(
+    pictures: &Mutex<capture::Seen>,
+    app: &str,
+    services: &str,
+) -> Result<String, String> {
+    no_relaunch(services)?;
     let l = layout(app)?;
     let shot = capture::picture(pictures, 0)?;
     let size = format!("{}x{}", shot.size.0, shot.size.1);
@@ -267,8 +279,17 @@ fn touches(app: &str) -> Vec<(u32, [f32; 4])> {
         .collect()
 }
 
+/// A relaunch on the resize: Main was recreated, so Sub and the dialog are shown again and the stage's drags and Backs land on Sub. Each sub-gate after the resize calls it first.
+fn no_relaunch(services: &str) -> Result<(), String> {
+    if services.contains(RELAUNCH) {
+        return Err("Main relaunched on the resize (services: configuration change relaunch, ActivityRelaunchItem): the fixture's Main lacks configChanges for the size class".to_owned());
+    }
+    Ok(())
+}
+
 /// Two drags, down at the dialog's centre, up DRAG from it, each in the dialog's coordinates and raw = its frame origin plus them; the first at the first layout, the second at the last.
-fn touch_check(app: &str) -> Result<String, String> {
+fn touch_check(app: &str, services: &str) -> Result<String, String> {
+    no_relaunch(services)?;
     let first = parse_layout(
         app.lines()
             .find(|l| l.contains(SHOWN))
@@ -340,8 +361,8 @@ pub fn checks(
                 layout(app)
                     .map(|l| format!("window {}x{}, anchor {:?}", l.width, l.height, l.anchor)),
             ),
-            ("readback", readback_check(pictures, app)),
-            ("touch", touch_check(app)),
+            ("readback", readback_check(pictures, app, services)),
+            ("touch", touch_check(app, services)),
             ("relayoutAsync", super::relayout_async_check(services)),
             ("controls", controls(app)),
         ],
@@ -400,6 +421,7 @@ fn back_check(app: &str, services: &str) -> Result<String, String> {
 
 /// The consumed verdict: Main's callback logged its Back, and that Back reached no system default: the services moved the Task back once at most (the second, unhandled Back's), and Main lives on.
 fn consumed_check(app: &str, services: &str) -> Result<String, String> {
+    no_relaunch(services)?;
     app.find(CONSUMED)
         .ok_or("Main's OnBackInvokedCallback never got its Back (no back consumed)")?;
     let moves = services.matches(TASK_TO_BACK).count();
@@ -422,6 +444,7 @@ fn minimize_check(
     minimized: bool,
     ended: bool,
 ) -> Result<String, String> {
+    no_relaunch(services)?;
     let moves = services.matches(TASK_TO_BACK).count();
     if moves != 1 {
         return Err(format!(
@@ -737,6 +760,29 @@ mod tests {
             consumed_check(BACK, &twice)
                 .unwrap_err()
                 .contains("2 moves")
+        );
+    }
+
+    /// The services' diag line of a relaunch on the resize: touch and consumed name it, whatever the app lines say (the back case's lines included).
+    #[test]
+    fn a_relaunch_fails_touch_and_consumed_by_name() {
+        let relaunch = format!(
+            "{SERVICES}diag: first answered IActivityManager.configuration change relaunch (ActivityRelaunchItem) 1 at=100.000\n"
+        );
+        assert!(
+            touch_check("", &relaunch)
+                .unwrap_err()
+                .contains("relaunched")
+        );
+        assert!(
+            consumed_check(BACK, &relaunch)
+                .unwrap_err()
+                .contains("relaunched")
+        );
+        assert!(
+            minimize_check(BACK, &relaunch, true, false)
+                .unwrap_err()
+                .contains("relaunched")
         );
     }
 
