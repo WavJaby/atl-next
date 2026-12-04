@@ -4,6 +4,7 @@
 //! on a remote target's desktop (run_apk.rs `scenario_agent`) the composer's capture of the window content, never the desktop around it.
 //! The grammar is [`GRAMMAR`], also `run-apk --help`'s text for `--drive`: one source.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -13,6 +14,7 @@ use anyhow::{Context, Result, bail, ensure};
 use crate::nested_wayland::NestedCompositor;
 use crate::record::{self, Recording};
 use crate::screencopy::{self, Diff, Image};
+use crate::wait::{self, Miss, Wait};
 use crate::wayland_proxy::{Event, PointerAction, Proxy, TouchAction};
 use crate::window;
 
@@ -25,7 +27,7 @@ Input: `tap X Y` / `swipe X1 Y1 X2 Y2 MS` (the mouse) | `touch X Y MS` / `touch-
 Time: `wait MS` | `wait-frames N` (N presents from here, 120 s bound; only after something that redraws).
 Condition waits (checkpoints): `wait-log SOURCE TEXT MS` (a line holding TEXT since the last checkpoint) | `wait-changed REGION MS` (the region changes from its picture at this step) | `wait-stable REGION MS HOLD_MS` (no change for HOLD_MS).
 Marks (no checkpoint: they judge nothing): `mark NAME [REGION]` (keeps the content's picture).
-Checkpoints: `expect-changed NAME [REGION]` / `expect-same NAME [REGION]` (now vs the mark; region default: the mark's, else the content) | `expect-varied [REGION]` (not one colour)
+Checkpoints: `expect-changed NAME [REGION] [within MS]` / `expect-same NAME [REGION]` (now vs the mark; region default: the mark's, else the content; `within MS`: polled until changed, failing after MS) | `expect-varied [REGION]` (not one colour)
  | `expect-log SOURCE TEXT` / `expect-no-log SOURCE TEXT` (since the last checkpoint) | `expect-frames N MS` (N presents within MS) | `expect-fps FLOOR tier=TIER over MS` (presents per second over MS >= FLOOR; judged only when the app logged buffer tier TIER, else skipped: counted apart in the verdict, never as passed; write one line per tier the scenario runs on)
  | `expect-audio MS` (an `audio-mix` line with audible > 0 in the app log within MS) | `expect-counter KEY OP N` (KEY = `<outcome> <api>` of the diag counters summed over the run's logs, quoted; OP one of >= <= == > <).
 Branch: `if-log SOURCE TEXT MS` ... `end` = the steps inside run only when the line comes within MS (an optional first-run dialog) | `if-same NAME [REGION]` ... `end` = only when the region is `same` as the mark now (an optional dialog that logs nothing); one level, no other control flow.
@@ -42,6 +44,16 @@ const SWIPE_STEP: Duration = Duration::from_millis(16);
 const POLL: Duration = Duration::from_millis(20);
 /// A visual wait's capture interval: ~6 frames at 60 Hz, so a capture (a shm copy of the output) stays a small share of the time.
 const VISUAL_POLL: Duration = Duration::from_millis(100);
+/// Declared-wait names of the steps that wait (wait.rs). The need ledger is keyed by row + name: a name is never renamed or reused for another wait.
+const WAIT_FRAMES: &str = "drive-wait-frames";
+const WAIT_LOG: &str = "drive-wait-log";
+const WAIT_CHANGED: &str = "drive-wait-changed";
+const WAIT_STABLE: &str = "drive-wait-stable";
+const EXPECT_FRAMES: &str = "drive-expect-frames";
+const EXPECT_AUDIO: &str = "drive-expect-audio";
+const EXPECT_CHANGED: &str = "drive-expect-changed";
+const CONFIGURE_ACK: &str = "drive-configure-ack";
+const RESIZED: &str = "drive-resized";
 /// Per-channel difference above which a pixel counts as changed. Derivation (widgets fixture, `xtask test drive`, WSL readback 2026-11-20): two still captures 3 s apart differ by 0 in every channel,
 /// the Button's press by up to 145; 16 (1/16 of the range) sits above any rounding a scaled or dithered path adds (a few units) and far below the press.
 const CHANGE_DELTA: u8 = 16;
@@ -173,6 +185,8 @@ pub enum Step {
     ExpectChanged {
         name: String,
         region: Option<Region>,
+        /// `within MS`: polled until changed (a declared wait); None: judged at once.
+        within: Option<u64>,
     },
     ExpectSame {
         name: String,
@@ -318,7 +332,10 @@ fn bound_of(steps: &[Step]) -> Duration {
                 | Step::WaitStable { ms, .. }
                 | Step::ExpectFrames { ms, .. }
                 | Step::ExpectFps { ms, .. }
-                | Step::ExpectAudio(ms) => Duration::from_millis(*ms),
+                | Step::ExpectAudio(ms)
+                | Step::ExpectChanged {
+                    within: Some(ms), ..
+                } => Duration::from_millis(*ms),
                 // the span only: the encode after it is unbounded, so a remote run refuses record steps (run_apk.rs `remote_scenario`)
                 Step::Record { ms, .. } => Duration::from_millis(*ms),
                 Step::WaitFrames(_) => FRAME_WAIT,
@@ -369,6 +386,8 @@ pub struct Outcome {
     pub fps_judged: usize,
     pub error: Option<anyhow::Error>,
     pub at_checkpoint: bool,
+    /// The `error`'s cause when it is a declared wait's miss (`Miss::Late`, with its budget): the run's starvation judge weighs it. None for any other failure.
+    pub(crate) late: Option<Miss>,
 }
 
 /// The linux input code of a script key name.
@@ -606,10 +625,17 @@ fn parse_step(words: &[&str]) -> Result<Step> {
             name: (*name).to_owned(),
             region: opt_region(r)?,
         },
-        ["expect-changed", name, r @ ..] => Step::ExpectChanged {
-            name: (*name).to_owned(),
-            region: opt_region(r)?,
-        },
+        ["expect-changed", name, rest @ ..] => {
+            let (r, within) = match rest {
+                [r @ .., "within", ms] => (r, Some(num(ms)?)),
+                r => (r, None),
+            };
+            Step::ExpectChanged {
+                name: (*name).to_owned(),
+                region: opt_region(r)?,
+                within,
+            }
+        }
         ["expect-same", name, r @ ..] => Step::ExpectSame {
             name: (*name).to_owned(),
             region: opt_region(r)?,
@@ -735,6 +761,8 @@ struct Driver<'a> {
     ffmpeg: Option<String>,
     /// `record` steps started so far: names each one's frame dir.
     records: usize,
+    /// The current step's declared-wait miss, set when that miss fails the step ([`Outcome::late`]).
+    late: Option<Miss>,
 }
 
 /// Runs `script`, stopping at the first failure.
@@ -758,6 +786,7 @@ pub fn run(script: &Script, target: Target<'_>) -> Outcome {
                 fps_judged: 0,
                 error: Some(anyhow::Error::msg(e)),
                 at_checkpoint: false,
+                late: None,
             };
         }
     };
@@ -778,8 +807,11 @@ pub fn run(script: &Script, target: Target<'_>) -> Outcome {
         recording: None,
         ffmpeg: script.ffmpeg.clone(),
         records: 0,
+        late: None,
     };
     let mut error = d.steps(&script.steps, "").err();
+    // the failing step's own Late only: a recording's failure below has none
+    let late = error.as_ref().and(d.late.take());
     // a recording still running: the run waits for its span (or stops it at a failure), then judges and encodes it
     if let Some(rec) = d.recording.take() {
         let finished = d.finish(rec, error.is_some());
@@ -793,6 +825,7 @@ pub fn run(script: &Script, target: Target<'_>) -> Outcome {
         fps_judged: d.fps_judged,
         at_checkpoint: error.is_some() && d.failed_checkpoint,
         error,
+        late,
     }
 }
 
@@ -891,6 +924,52 @@ fn counter(logs: &[String], key: &str) -> Option<u64> {
     sum
 }
 
+/// Declared wait `name` (wait.rs `Wait::logs`, so it prints its record and a miss carries its budget): `done` polled every `poll` until it holds -> Ok(Ok); `limit` passes -> Ok(Err(Late)).
+/// The app's end (`alive` false while `done` does not hold) or an error of `done` is Err: neither is a late wait, so neither reaches the starvation rule.
+fn declared(
+    name: &'static str,
+    what: &str,
+    limit: Duration,
+    poll: Duration,
+    alive: &dyn Fn() -> bool,
+    done: impl FnMut() -> Result<bool>,
+) -> Result<Result<(), Miss>> {
+    // `held` is a Fn: the poll's state (the caller's FnMut, an error, the app's end) lives in a cell it borrows per poll
+    let state = RefCell::new((done, None::<anyhow::Error>, false));
+    let held = || {
+        let mut s = state.borrow_mut();
+        let (done, error, ended) = &mut *s;
+        match done() {
+            Ok(true) => true,
+            Ok(false) => {
+                *ended = !alive();
+                *ended
+            }
+            Err(e) => {
+                *error = Some(e);
+                true
+            }
+        }
+    };
+    let waited = wait::until(&Wait::logs(
+        name,
+        format!("no {what} within {limit:?}"),
+        limit,
+        poll,
+        &held,
+    ));
+    let (_, error, ended) = state.into_inner();
+    if let Some(e) = error {
+        return Err(e);
+    }
+    ensure!(!ended, "the app ended waiting for {what}");
+    match waited {
+        Ok(_) => Ok(Ok(())),
+        Err(late @ Miss::Late { .. }) => Ok(Err(late)),
+        Err(other) => bail!(other.text()),
+    }
+}
+
 /// `changed` per [`CHANGE_DELTA`] / [`CHANGED_FRACTION`].
 fn is_changed(d: &Diff) -> bool {
     d.fraction() > CHANGED_FRACTION
@@ -918,6 +997,7 @@ impl Driver<'_> {
             println!("drive: step {name}");
             // a failure inside a branch's body leaves the body's own flag; the branch itself is the top-level checkpoint
             self.failed_checkpoint = is_checkpoint(step);
+            self.late = None;
             let skipped = self.skipped.len();
             xtask::timing::phase(step_phase(step), || self.step(step, indent))
                 .with_context(|| format!("step {name}"))?;
@@ -1070,19 +1150,20 @@ impl Driver<'_> {
         })
     }
 
-    /// Polls `done` every `poll` until it holds; the app's end or `limit` fails.
+    /// [`declared`] wait `name` on this driver: its Late fails the step and is kept as the step's cause ([`Driver::late`]).
     fn wait_until(
         &mut self,
+        name: &'static str,
         what: &str,
         limit: Duration,
         poll: Duration,
         mut done: impl FnMut(&mut Self) -> Result<bool>,
     ) -> Result<()> {
-        let deadline = Instant::now() + limit;
-        while !done(self)? {
-            ensure!((self.t.alive)(), "the app ended waiting for {what}");
-            ensure!(Instant::now() < deadline, "no {what} within {limit:?}");
-            std::thread::sleep(poll);
+        let alive = self.t.alive;
+        if let Err(late) = declared(name, what, limit, poll, alive, || done(self))? {
+            let text = late.text();
+            self.late = Some(late);
+            bail!(text);
         }
         Ok(())
     }
@@ -1112,7 +1193,9 @@ impl Driver<'_> {
             Step::Wait(ms) => std::thread::sleep(Duration::from_millis(*ms)),
             Step::WaitFrames(n) => {
                 let want = self.presents() + *n as u64;
-                self.wait_until("frame", FRAME_WAIT, POLL, |d| Ok(d.presents() >= want))?;
+                self.wait_until(WAIT_FRAMES, "frame", FRAME_WAIT, POLL, |d| {
+                    Ok(d.presents() >= want)
+                })?;
             }
             Step::Tap(x, y) => {
                 let (x, y) = self.surface_point((*x, *y))?;
@@ -1141,19 +1224,24 @@ impl Driver<'_> {
             Step::Record { files, fps, ms } => self.record(files, *fps, *ms)?,
             Step::WaitLog { source, text, ms } => {
                 let what = format!("{source:?} log line {text:?}");
-                self.wait_until(&what, Duration::from_millis(*ms), POLL, |d| {
+                self.wait_until(WAIT_LOG, &what, Duration::from_millis(*ms), POLL, |d| {
                     Ok(d.logged(*source, text))
                 })?;
             }
             Step::WaitChanged { region, ms } => {
                 let start = self.region_now(Some(*region))?;
                 let mut last = None;
-                let result =
-                    self.wait_until("change", Duration::from_millis(*ms), VISUAL_POLL, |d| {
+                let result = self.wait_until(
+                    WAIT_CHANGED,
+                    "change",
+                    Duration::from_millis(*ms),
+                    VISUAL_POLL,
+                    |d| {
                         let diff = start.diff(&d.region_now(Some(*region))?, CHANGE_DELTA)?;
                         last = Some(diff);
                         Ok(is_changed(&diff))
-                    });
+                    },
+                );
                 if let Some(diff) = last {
                     println!("drive: wait-changed: {}", show_diff(&diff));
                 }
@@ -1164,6 +1252,7 @@ impl Driver<'_> {
                 let mut prev = self.region_now(Some(*region))?;
                 let mut still_since = Instant::now();
                 self.wait_until(
+                    WAIT_STABLE,
                     "stable picture",
                     Duration::from_millis(*ms),
                     VISUAL_POLL,
@@ -1183,12 +1272,37 @@ impl Driver<'_> {
                 self.cut(&image, *region)?;
                 self.marks.insert(name.clone(), (image, *region));
             }
-            Step::ExpectChanged { name, region } => {
-                let diff = self.compare(name, *region)?;
+            Step::ExpectChanged {
+                name,
+                region,
+                within,
+            } => {
+                let (diff, late) = match within {
+                    None => (self.compare(name, *region)?, None),
+                    Some(ms) => {
+                        let (mut last, alive) = (None, self.t.alive);
+                        let waited = declared(
+                            EXPECT_CHANGED,
+                            &format!("change since mark {name:?}"),
+                            Duration::from_millis(*ms),
+                            VISUAL_POLL,
+                            alive,
+                            || {
+                                let diff = self.compare(name, *region)?;
+                                last = Some(diff);
+                                Ok(is_changed(&diff))
+                            },
+                        )?;
+                        (last.context("no picture compared")?, waited.err())
+                    }
+                };
                 println!("drive: expect-changed {name}: {}", show_diff(&diff));
+                let within = within.map_or_else(String::new, |ms| format!(" within {ms} ms"));
+                // the step's cause: its declared wait's Late, kept only when the step fails
+                self.late = late.filter(|_| !is_changed(&diff));
                 ensure!(
                     is_changed(&diff),
-                    "not changed since mark {name:?}: {} (changed needs more than {:.3} % apart by more than {CHANGE_DELTA})",
+                    "not changed since mark {name:?}{within}: {} (changed needs more than {:.3} % apart by more than {CHANGE_DELTA})",
                     show_diff(&diff),
                     CHANGED_FRACTION * 100.0
                 );
@@ -1230,6 +1344,7 @@ impl Driver<'_> {
             Step::ExpectFrames { n, ms } => {
                 let want = self.presents() + n;
                 self.wait_until(
+                    EXPECT_FRAMES,
                     &format!("{n} frames"),
                     Duration::from_millis(*ms),
                     POLL,
@@ -1239,6 +1354,7 @@ impl Driver<'_> {
             Step::ExpectFps { floor, tier, ms } => self.fps(*floor, tier, *ms)?,
             Step::ExpectAudio(ms) => {
                 self.wait_until(
+                    EXPECT_AUDIO,
                     "audible audio-mix line",
                     Duration::from_millis(*ms),
                     POLL,
@@ -1390,11 +1506,11 @@ impl Driver<'_> {
         self.serial += 1;
         self.t.proxy.inject_configure(want.0, want.1, serial, &[])?;
         let mut acked = false;
-        self.wait_until("configure ack", FRAME_WAIT, POLL, |d| {
+        self.wait_until(CONFIGURE_ACK, "configure ack", FRAME_WAIT, POLL, |d| {
             acked |= d.pump(Some(serial));
             Ok(acked)
         })?;
-        self.wait_until("window at the new size", FRAME_WAIT, POLL, |d| {
+        self.wait_until(RESIZED, "window at the new size", FRAME_WAIT, POLL, |d| {
             d.pump(None);
             Ok(d.geometry.is_some_and(|g| (g.width, g.height) == want))
         })
@@ -1500,6 +1616,106 @@ mod tests {
         assert_eq!(s.bound(), Duration::from_millis(9600));
     }
 
+    /// `within MS` after the optional region; the bound counts it: 3000 + 500 + 2 x STEP_SLACK 2000 = 7500 ms.
+    #[test]
+    fn expect_changed_within_parses_and_bounds() {
+        let s =
+            parse("expect-changed d within 3000\nexpect-changed d 1 2 3 4 within 500\n").unwrap();
+        assert_eq!(
+            s.steps,
+            vec![
+                Step::ExpectChanged {
+                    name: "d".into(),
+                    region: None,
+                    within: Some(3000)
+                },
+                Step::ExpectChanged {
+                    name: "d".into(),
+                    region: Some(Region {
+                        x: 1.0,
+                        y: 2.0,
+                        w: 3.0,
+                        h: 4.0
+                    }),
+                    within: Some(500)
+                },
+            ]
+        );
+        assert_eq!(s.bound(), Duration::from_millis(7500));
+        assert!(parse("expect-changed d 1 2 3 within 500").is_err());
+    }
+
+    /// A condition that holds at the third poll: the wait passes there, it does not judge the first look.
+    #[test]
+    fn a_change_after_the_first_poll_passes() {
+        let mut polls = 0;
+        let waited = declared(
+            "drive-test-change",
+            "change",
+            Duration::from_secs(10),
+            Duration::from_millis(1),
+            &|| true,
+            || {
+                polls += 1;
+                Ok(polls == 3)
+            },
+        );
+        assert!(matches!(waited, Ok(Ok(()))), "{waited:?}");
+        assert_eq!(polls, 3);
+    }
+
+    /// A condition that never holds: a Late of the wait, carrying its budget over the bound (what the starvation rule weighs).
+    #[test]
+    fn a_wait_that_never_holds_is_late_with_its_budget() {
+        let bound = Duration::from_millis(30);
+        let waited = declared(
+            "drive-test-late",
+            "change",
+            bound,
+            Duration::from_millis(5),
+            &|| true,
+            || Ok(false),
+        );
+        let Ok(Err(Miss::Late {
+            name,
+            budget: Some(b),
+            ..
+        })) = waited
+        else {
+            panic!("not a Late with a budget: {waited:?}");
+        };
+        assert_eq!(
+            (name.as_str(), b.wait.as_str()),
+            ("drive-test-late", "drive-test-late")
+        );
+        assert_eq!(b.bound, bound);
+        assert_eq!(b.span.to_ns - b.span.from_ns, 30_000_000);
+    }
+
+    /// The app's end during a wait is a death, never a late wait: an error, so the starvation rule never sees it. So is an error of the condition (a failed capture).
+    #[test]
+    fn an_app_death_in_a_wait_is_never_late() {
+        let dead = declared(
+            "drive-test-dead",
+            "change",
+            Duration::from_secs(10),
+            Duration::from_millis(1),
+            &|| false,
+            || Ok(false),
+        );
+        let e = dead.expect_err("a death is an error");
+        assert!(format!("{e:#}").contains("the app ended"), "{e:#}");
+        let broken = declared(
+            "drive-test-capture",
+            "change",
+            Duration::from_secs(10),
+            Duration::from_millis(1),
+            &|| true,
+            || bail!("capture failed"),
+        );
+        assert!(broken.is_err());
+    }
+
     #[test]
     fn record_needs_a_known_format_and_a_rate() {
         for bad in [
@@ -1591,7 +1807,8 @@ expect-log services resumed\nexpect-no-log app \"diag: refused\"\nexpect-frames 
                 },
                 Step::ExpectChanged {
                     name: "d".into(),
-                    region: None
+                    region: None,
+                    within: None
                 },
                 Step::ExpectSame {
                     name: "m".into(),

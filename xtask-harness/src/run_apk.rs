@@ -31,6 +31,7 @@ use atl_services_types::display_model::Declaration;
 use atl_services_types::native_libs::{LIB_DIR_NAME, SupportedAbi};
 
 use crate::nested_wayland::NestedCompositor;
+use crate::wait::Miss;
 use crate::{drive, manifest, observe, remote, scenarios, test_apks, verdict, window};
 use xtask::timing;
 
@@ -581,11 +582,27 @@ fn fps_mean(app: &str) -> Option<f64> {
     (!rates.is_empty()).then(|| rates.iter().sum::<f64>() / rates.len() as f64)
 }
 
-/// What [`run_on`] got to: the run-apk verdict, the drive's outcome (a script run), the app log.
+/// What [`run_on`] got to: the run-apk verdict, the drive's outcome (a script run), the run's logs.
 pub(crate) struct Ran {
     pub(crate) ok: bool,
     pub(crate) drive: Option<drive::Outcome>,
+    /// The drive's declared-wait Late when it is the run's only failure ([`lone_late`]): what a gate hands the starvation judge.
+    pub(crate) late: Option<Miss>,
     pub(crate) app: String,
+    pub(crate) services: String,
+    pub(crate) atld: String,
+}
+
+/// The drive's Late when it alone failed the run: the run's own verdict (`own`) passed and the route check did not stop it. A Late beside any other failure, or a drive failure that is no Late, is judged: None.
+fn lone_late(
+    stopped: bool,
+    own: &Result<String, String>,
+    drive: Option<&drive::Outcome>,
+) -> Option<Miss> {
+    if stopped || own.is_err() {
+        return None;
+    }
+    drive.filter(|o| o.error.is_some())?.late.clone()
 }
 
 impl Ran {
@@ -845,6 +862,7 @@ pub(crate) fn run_on(
         });
     // a run the route check stopped: its leak first, it is why the app or the script did not finish. Else the drive's failure first: it says what the script could not do, the verdict
     // only what the app did
+    let late = lone_late(stopped, &outcome, driven.as_ref());
     let outcome = match (&driven, steps.is_some()) {
         _ if stopped => Err(leak.unwrap_or_else(|| "audio-route: the run was stopped".into())),
         (Some(drive::Outcome { error: Some(e), .. }), _) => Err(format!("drive: {e:#}")),
@@ -864,7 +882,10 @@ pub(crate) fn run_on(
     Ok(Ran {
         ok,
         drive: driven,
+        late,
         app,
+        services,
+        atld: read(&run.atld_log()),
     })
 }
 
@@ -2446,6 +2467,47 @@ fn judge(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A drive that failed at a declared wait's Late (`late` Some) or at its own judgement (None).
+    fn failed_drive(late: Option<Miss>) -> drive::Outcome {
+        drive::Outcome {
+            passed: 1,
+            skipped: Vec::new(),
+            fps_judged: 0,
+            error: Some(anyhow::anyhow!("step 5: not changed")),
+            at_checkpoint: true,
+            late,
+        }
+    }
+
+    fn late() -> Miss {
+        Miss::Late {
+            name: "drive-expect-changed".to_owned(),
+            why: "no change".to_owned(),
+            budget: None,
+        }
+    }
+
+    /// The drive's Late goes to the judge only when it is the run's sole failure: not beside a failed run verdict, not after the route check stopped the run, never for a drive failure without a Late.
+    #[test]
+    fn a_late_beside_a_run_failure_is_judged() {
+        let ok: Result<String, String> = Ok("resumed".to_owned());
+        let red: Result<String, String> = Err("no activity resumed".to_owned());
+        assert_eq!(
+            lone_late(false, &ok, Some(&failed_drive(Some(late())))),
+            Some(late())
+        );
+        assert_eq!(
+            lone_late(false, &red, Some(&failed_drive(Some(late())))),
+            None
+        );
+        assert_eq!(
+            lone_late(true, &ok, Some(&failed_drive(Some(late())))),
+            None
+        );
+        assert_eq!(lone_late(false, &ok, Some(&failed_drive(None))), None);
+        assert_eq!(lone_late(false, &ok, None), None);
+    }
 
     /// A run that ended before its app: the display's logs are in its numbered dir beside atld's, and a file the run did not write is no error.
     #[test]

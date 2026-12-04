@@ -8,13 +8,15 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use atl_host_load::Samples;
 use atl_services_types::native_libs::SupportedAbi;
 use xtask::timing;
 
 use crate::atld_run::{PackageFile, Runtime};
+use crate::run_apk::Ran;
 use crate::screencopy::Image;
-use crate::{drive, run_apk, window};
+use crate::{drive, run_apk, starvation, window};
 
 /// `resize` target of the quadrant stage: even sides, so the halves are exact.
 const RESIZED: (u32, u32) = (640, 400);
@@ -132,7 +134,7 @@ impl<'a> Gate<'a> {
         )
     }
 
-    fn drive(&self, apk: &Path, name: &str, script: String) -> Result<ExitCode> {
+    fn drive(&self, apk: &Path, name: &str, script: String) -> Result<Ran> {
         let file = self.work.join(name);
         std::fs::write(&file, &script)?;
         let script = drive::parse(&script).with_context(|| file.display().to_string())?;
@@ -146,7 +148,6 @@ impl<'a> Gate<'a> {
             }],
             Some(script),
         )
-        .map(|ran| ran.code())
     }
 }
 
@@ -174,9 +175,32 @@ pub fn tap(root: &Path, args: &TapArgs) -> Result<ExitCode> {
     });
     eprintln!("drive-tap load1: start {load_start}, end {}", load1());
     eprintln!("{}", timing::report("drive-tap").trim_end());
-    result?;
-    println!("drive-tap: ok");
-    Ok(ExitCode::SUCCESS)
+    let code = tap_verdict(&result?, starvation::live().as_ref())?;
+    if code == ExitCode::SUCCESS {
+        println!("drive-tap: ok");
+    }
+    Ok(code)
+}
+
+/// The tap run's exit: passed -> SUCCESS; failed by its drive's declared-wait Late alone ([`Ran::late`]) -> the starvation judge (`judge_row` over `samples`: exit 4 when the host took the
+/// wait's budget); any other red, or a Late the judge does not excuse, stands (Err).
+fn tap_verdict(ran: &Ran, samples: Option<&Samples>) -> Result<ExitCode> {
+    if ran.ok {
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let Some(late) = &ran.late
+        && let Some(code) = starvation::judge_row_on(
+            "drive-tap",
+            std::slice::from_ref(late),
+            "",
+            &ran.services,
+            &ran.atld,
+            samples,
+        )
+    {
+        return Ok(code);
+    }
+    bail!("the tap drive failed")
 }
 
 /// The 1-minute load average from /proc/loadavg, as the kernel prints it; `?` when unreadable.
@@ -187,7 +211,7 @@ fn load1() -> String {
         .unwrap_or_else(|| "?".to_owned())
 }
 
-fn quick_run(root: &Path, host: &str, out: &Path, break_input: bool) -> Result<()> {
+fn quick_run(root: &Path, host: &str, out: &Path, break_input: bool) -> Result<Ran> {
     let gate = timing::phase("runtime: new", || {
         Gate::new(root, host, Some(out.to_owned()), None, (false, break_input))
     })?;
@@ -195,9 +219,9 @@ fn quick_run(root: &Path, host: &str, out: &Path, break_input: bool) -> Result<(
         gate.apk(window::WIDGETS_FIXTURE, "apk-widgets")
     })?;
     let gate = timing::phase("stage: configure", || gate.stage(&[&widgets]))?;
-    // `expect-varied` is the blank check at first present; the tap and its comparison wait SETTLE_MS each side, as `run`'s tap stage:
-    // 300 ms after the very first present failed 3/6 under load (dfs-loopL: tap delivered, a frame came, no pixel changed)
-    let code = timing::phase("drive: run-apk", || {
+    // `expect-varied` is the blank check at first present; the tap comes SETTLE_MS after it, as in `run`'s tap stage: 300 ms after the very first present failed 3/6 under load (dfs-loopL: tap
+    // delivered, a frame came, no pixel changed). The change itself is polled (`tap_script`).
+    timing::phase("drive: run-apk", || {
         gate.drive(
             &widgets,
             "tap.drive",
@@ -206,15 +230,14 @@ fn quick_run(root: &Path, host: &str, out: &Path, break_input: bool) -> Result<(
                 tap_script()
             ),
         )
-    })?;
-    ensure!(code == ExitCode::SUCCESS, "the tap drive failed");
-    Ok(())
+    })
 }
 
-/// The Button's tap and its checkpoint against the mark `before`. No `wait-frames` between: under `--break-input` nothing redraws, and the red must come at `expect-changed`, not at a frame wait.
+/// The Button's tap and its checkpoint against the mark `before`, polled until the label changed or SETTLE_MS passed (a declared wait: its miss is a Late the starvation judge weighs).
+/// No `wait-frames` between: under `--break-input` nothing redraws, and the red must come at `expect-changed`, not at a frame wait.
 fn tap_script() -> String {
     let (x, y) = BUTTON;
-    format!("tap {x} {y}\nwait {SETTLE_MS}\nexpect-changed before {LABEL}\n")
+    format!("tap {x} {y}\nexpect-changed before {LABEL} within {SETTLE_MS}\n")
 }
 
 pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
@@ -232,7 +255,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let drive = |apk: &Path, name: &str, script: String| gate.drive(apk, name, script);
     let (open, resized) = (work.join("open.png"), work.join("resized.png"));
     let (w, h) = RESIZED;
-    let code = drive(
+    let ran = drive(
         &quadrants,
         "quadrants.drive",
         format!(
@@ -241,7 +264,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             resized.display()
         ),
     )?;
-    ensure!(code == ExitCode::SUCCESS, "the quadrant drive failed");
+    ensure!(ran.ok, "the quadrant drive failed");
     let opened = Image::read_png(&open)?;
     let got = Image::read_png(&resized)?;
     ensure!(
@@ -258,7 +281,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             image.width, image.height
         );
     }
-    let code = drive(
+    let ran = drive(
         &widgets,
         "tap.drive",
         format!(
@@ -266,7 +289,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             tap_script()
         ),
     )?;
-    ensure!(code == ExitCode::SUCCESS, "the tap drive failed");
+    ensure!(ran.ok, "the tap drive failed");
     println!("drive gate: ok, shots in {}", work.display());
     Ok(ExitCode::SUCCESS)
 }
@@ -292,7 +315,14 @@ fn quadrant_mismatches(image: &Image, swap_rb: bool) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use atl_host_load::Span;
+
     use super::*;
+    use crate::starvation::Budget;
+    use crate::starvation::samples::{S, load};
+    use crate::wait::Miss;
 
     const SIDE: u32 = 64;
 
@@ -310,6 +340,72 @@ mod tests {
         assert_eq!(quadrant_mismatches(&image, false), 0);
         image.rgba[0] = 0;
         assert_eq!(quadrant_mismatches(&image, false), 1);
+    }
+
+    /// A failed tap run: `late` = its drive's lone Late ([`Ran::late`]).
+    fn failed_run(late: Option<Miss>) -> Ran {
+        Ran {
+            ok: false,
+            drive: None,
+            late,
+            app: String::new(),
+            services: String::new(),
+            atld: String::new(),
+        }
+    }
+
+    /// The tap's polled change missed over [0.5 s, 1.5 s], need learned at 100 ms (the samples' clock, `starvation::samples`).
+    fn missed_change() -> Miss {
+        let name = "drive-expect-changed";
+        Miss::Late {
+            name: name.to_owned(),
+            why: "no change".to_owned(),
+            budget: Some(Budget {
+                wait: name.to_owned(),
+                bound: Duration::from_secs(1),
+                need: Some(Duration::from_millis(100)),
+                span: Span {
+                    from_ns: S / 2,
+                    to_ns: S / 2 + S,
+                },
+            }),
+        }
+    }
+
+    /// The tap's lone Late on a starved host (stall 490 of each 500 ms): undecided, exit 4; on a quiet host the red stands.
+    #[test]
+    fn a_late_tap_redraw_on_a_starved_host_is_undecided() {
+        let undecided = ExitCode::from(crate::verdict::UNDECIDED_EXIT);
+        let run = failed_run(Some(missed_change()));
+        assert!(tap_verdict(&run, Some(&load(490, 5, 500))).unwrap() == undecided);
+        assert!(tap_verdict(&run, Some(&load(0, 5, 500))).is_err());
+    }
+
+    /// A tap run failed by anything but its drive's lone Late (no change on a quiet wait, a run-apk red) is judged, starved host or not; a passing run passes.
+    #[test]
+    fn a_tap_red_without_a_lone_late_is_judged() {
+        assert!(tap_verdict(&failed_run(None), Some(&load(490, 5, 500))).is_err());
+        let passed = Ran {
+            ok: true,
+            ..failed_run(None)
+        };
+        assert!(tap_verdict(&passed, None).unwrap() == ExitCode::SUCCESS);
+    }
+
+    /// The tap script polls the label: one `expect-changed .. within SETTLE_MS` after the tap, no fixed settle between.
+    #[test]
+    fn the_tap_is_checked_by_a_polled_expectation() {
+        let steps = drive::parse(&tap_script()).unwrap().steps;
+        assert!(matches!(
+            steps.as_slice(),
+            [
+                drive::Step::Tap(..),
+                drive::Step::ExpectChanged {
+                    within: Some(3000),
+                    ..
+                }
+            ]
+        ));
     }
 
     /// The swap moves the red and blue quadrants only: green and white keep their bytes.
