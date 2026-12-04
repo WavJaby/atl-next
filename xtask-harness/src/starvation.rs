@@ -8,7 +8,7 @@
 //!   renders after the marker exceeds the interval and a render covering the sub-check's span does too, both from the window's own `render_us` (GSK render + swap, measured by the window itself,
 //!   so no defect under test lengthens it without the GPU being slow).
 //!   Only the outcomes starvation can produce are unjudged ([`Fakes`]).
-//! - Product timers ([`TIMERS`]): a red whose services log holds a fired timer is judged by that timer, as a wait with `bound = period` over `[fire - period, fire]` (the fire's `at=` stamp).
+//! - Product timers ([`TIMERS`]): a red whose services or app log holds a fired timer is judged by that timer, as a wait with `bound = period` over `[fire - period, fire]` (the fire's stamp: `at=` or the logcat stamp, [`Log`]).
 //!   A timer that did not lose its margin makes the red real; a fired line without `at=` is unknown, so judged.
 //!
 //! Each judgement prints one `starvation: ` line (stage, what, outcome, measures) and one `starvation-ruling: ` JSON line (xtask harness.rs `Ruling`); an undecided verdict prints `starvation-verdict: `.
@@ -238,12 +238,20 @@ pub(crate) enum Period {
     Scaled(u64),
 }
 
-/// A product timer a gate can trip: the services' line when it fires (text after `services: `), its period, and the time it needs on a quiet host.
+/// Where a timer's fire line is, and so its stamp: `Services` = the services log, text after `services: `, the `at=` stamp; `App` = the app log, whole line, the logcat stamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Log {
+    Services,
+    App,
+}
+
+/// A product timer a gate can trip: the line when it fires, its period, the time it needs on a quiet host, and the log the line is in.
 pub(crate) struct Timer {
     pub(crate) name: &'static str,
     pub(crate) fired: &'static str,
     pub(crate) period: Period,
     pub(crate) need: Option<Duration>,
+    pub(crate) log: Log,
 }
 
 /// The product's timers whose firing the services log names (atl-services). Periods are the product's own constants (hw_timeouts.rs), `Scaled` where the product scales them by the run's multiplier; `need` only where kept runs measured it.
@@ -255,6 +263,7 @@ pub(crate) const TIMERS: &[Timer] = &[
         fired: ": no destroy within ",
         period: Period::Fixed(KILL_TASK_PROCESSES_TIMEOUT),
         need: Some(Duration::from_millis(25)),
+        log: Log::Services,
     },
     // activity.rs PROC_START_TIMEOUT_MS / active_services.rs process_start_timed_out
     Timer {
@@ -262,6 +271,7 @@ pub(crate) const TIMERS: &[Timer] = &[
         fired: "failed to attach: start timeout",
         period: Period::Scaled(PROC_START_TIMEOUT_BASE_MS),
         need: None,
+        log: Log::Services,
     },
     // broadcasts_am.rs: a cold start the dispatcher stops waiting for
     Timer {
@@ -269,6 +279,16 @@ pub(crate) const TIMERS: &[Timer] = &[
         fired: "abandoned: not attached within",
         period: Period::Scaled(PENDING_COLD_START_ABANDON_BASE_MS),
         need: None,
+        log: Log::Services,
+    },
+    // libbinder IServiceManager.cpp `waitForService` (pinned src/aosp/frameworks/native/libs/binder/IServiceManager.cpp :727): each round `mCv.wait_for(lock, 1s)`, logs on its timeout,
+    // so a line = a fired 1 s timer over [stamp - 1 s, stamp]. Fixed: libbinder's constant. need None: a quiet run never fires it, so no quiet sample exists (as `process start 10s`)
+    Timer {
+        name: "binder waitForService 1s",
+        fired: crate::window::UNSERVED_WAIT,
+        period: Period::Fixed(Duration::from_secs(1)),
+        need: None,
+        log: Log::App,
     },
 ];
 
@@ -309,8 +329,14 @@ fn fired_budget(
     samples: Option<&Samples>,
     hw: Option<HwTimeouts>,
 ) -> Result<Budget, String> {
-    let wall =
-        fire_wall_ns(line).ok_or_else(|| format!("{}: fired line has no at= stamp", t.name))?;
+    let wall = match t.log {
+        Log::Services => {
+            fire_wall_ns(line).ok_or_else(|| format!("{}: fired line has no at= stamp", t.name))?
+        }
+        Log::App => line_stamp(line)
+            .and_then(|ms| i64::try_from(ms).ok()?.checked_mul(1_000_000))
+            .ok_or_else(|| format!("{}: fired line has no logcat stamp", t.name))?,
+    };
     let period = t.period_of(hw)?;
     let to_ns = samples
         .and_then(|s| s.monotonic_of(wall))
@@ -348,17 +374,28 @@ pub(crate) fn wall_span(
 /// - A fired product timer decides alone (a death or a late answer it caused follows from it): undecided only when every fired timer lost its margin.
 /// - Else the run is undecided only when its one fault is a late declared wait whose budget the host took: a second failing check is no consequence of that wait, so the red stands.
 pub(crate) fn red(run: &Run, faults: &[&Miss], services: &str) -> Option<Ruling> {
-    let fired: Vec<(&Timer, &str)> = services
+    let services_fired = services
         .lines()
         .filter(|l| !run.subject.is_some_and(|s| l.contains(s)))
         .filter_map(|l| {
             let text = l.split_once("services: ")?.1;
             TIMERS
                 .iter()
-                .find(|t| text.contains(t.fired))
+                .find(|t| t.log == Log::Services && text.contains(t.fired))
                 .map(|t| (t, l))
-        })
-        .collect();
+        });
+    // app lines from the run's start to the log's end (Run has no end)
+    let app_fired = run
+        .app
+        .lines()
+        .filter(|l| line_stamp(l).is_some_and(|t| t >= run.from))
+        .filter_map(|l| {
+            TIMERS
+                .iter()
+                .find(|t| t.log == Log::App && l.contains(t.fired))
+                .map(|t| (t, l))
+        });
+    let fired: Vec<(&Timer, &str)> = services_fired.chain(app_fired).collect();
     if !fired.is_empty() {
         let mut verdict = None;
         for (t, line) in fired {
@@ -812,6 +849,66 @@ mod tests {
         );
     }
 
+    /// An app-log timer's fire is the line's logcat stamp: wall 1001 s -> mono 1 s, span [0, 1 s].
+    #[test]
+    fn an_app_timer_line_spans_the_second_before_it() {
+        let t = Timer {
+            name: "app timer",
+            fired: "Waited one second for",
+            period: Period::Fixed(Duration::from_secs(1)),
+            need: Some(Duration::from_millis(100)),
+            log: Log::App,
+        };
+        let line = format!(
+            "{} 1 2 I ServiceManager: Waited one second for x",
+            crate::window::stamp_text(1_001_000)
+        );
+        let starved = load(490, 5, 500);
+        let b = fired_budget(&t, &line, Some(&starved), None).expect("a stamped app line");
+        assert_eq!((b.span.from_ns, b.span.to_ns), (0, S));
+        assert!(cpu(&b, Some(&starved)).supply().is_some());
+        let quiet = load(0, 5, 500);
+        let b = fired_budget(&t, &line, Some(&quiet), None).expect("a stamped app line");
+        assert_eq!(cpu(&b, Some(&quiet)).supply(), None);
+    }
+
+    /// A binder wait line in the app log decides alone: its need is unset, so the timer is judged and the red stands although the one late wait alone is starved.
+    #[test]
+    fn a_binder_wait_line_rules_the_red_alone() {
+        let starved = load(490, 5, 500);
+        let late = Miss::Late {
+            name: "w".to_owned(),
+            why: "w late".to_owned(),
+            budget: Some(Budget {
+                wait: "w".to_owned(),
+                bound: Duration::from_secs(1),
+                need: Some(Duration::from_millis(100)),
+                span: Span {
+                    from_ns: 0,
+                    to_ns: S,
+                },
+            }),
+        };
+        let quiet_app = Run {
+            app: "",
+            ..Run::cpu("window", Some(&starved))
+        };
+        assert!(
+            red(&quiet_app, &[&late], "").is_some(),
+            "the late wait alone is starved"
+        );
+        let app = format!(
+            "{} 1 2 I ServiceManager: Waited one second for android.os.IFoo\n",
+            crate::window::stamp_text(1_001_000)
+        );
+        let run = Run {
+            app: &app,
+            from: 0,
+            ..Run::cpu("window", Some(&starved))
+        };
+        assert_eq!(red(&run, &[&late], ""), None);
+    }
+
     /// Every row's text is in the product's own log call, so a reworded line fails here instead of never matching.
     #[test]
     fn table_texts_are_the_products() {
@@ -828,7 +925,8 @@ mod tests {
                 .flat_map(str::lines)
                 .any(|l| !l.trim_start().starts_with("//") && l.contains(text))
         };
-        for t in TIMERS {
+        // an app-log timer's line is libbinder's, not atl-services'
+        for t in TIMERS.iter().filter(|t| t.log == Log::Services) {
             assert!(
                 logs(t.fired),
                 "{}: no product source logs `{}`",

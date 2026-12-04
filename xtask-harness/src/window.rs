@@ -702,14 +702,38 @@ fn marker_stamp(app_log: &str, marker: &str) -> Option<u64> {
 }
 
 /// The stage's verdict: `marker_ms` is when onResume was logged (None: never); `fault` is the first thing inside the window after it that fails the stage (None: pass).
+/// `timed_fault`: the window has faults and every one is [`Fault::Unserved`] (a product timer the starvation rule may rule); one crash, abort, kill or atld exit -> false, never excused.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Verdict {
     pub marker_ms: Option<u64>,
     pub fault: Option<String>,
+    pub timed_fault: bool,
 }
 
 /// libbinder's line when a service nothing serves holds a call up (IServiceManager.cpp:727, once a second): the app is hung, not crashed, so only this line tells.
-const UNSERVED_WAIT: &str = "Waited one second for";
+pub(crate) const UNSERVED_WAIT: &str = "Waited one second for";
+
+/// What failed inside the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    Crash,
+    Abort,
+    Killed,
+    Unserved,
+    AtldExited,
+}
+
+impl Fault {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Crash => "FATAL EXCEPTION",
+            Self::Abort => "a fatal log line (an abort)",
+            Self::Killed => "the process was killed",
+            Self::Unserved => "the app waits on a service nothing serves",
+            Self::AtldExited => "atld exited inside the window",
+        }
+    }
+}
 
 /// The verdict on an app log. Inside [marker, marker + window_ms]: a FATAL EXCEPTION, the process killed (`Sending signal`, Process.killProcess after a crash), a wait on an unserved service ([`UNSERVED_WAIT`]),
 /// and `atld_exited` (the services went away before the window ended). A line outside the window, or without a stamp, does not count.
@@ -718,12 +742,55 @@ pub fn verdict(app_log: &str, marker: &str, atld_exited: bool, window_ms: u64) -
         return Verdict {
             marker_ms: None,
             fault: None,
+            timed_fault: false,
         };
     };
+    let faults = faults_in(app_log, marker_ms, window_ms, atld_exited);
     Verdict {
         marker_ms: Some(marker_ms),
-        fault: fault_after(app_log, marker_ms, window_ms, marker_ms, atld_exited),
+        fault: faults.first().map(|f| fault_text(*f, marker_ms)),
+        timed_fault: !faults.is_empty() && faults.iter().all(|(_, f)| *f == Fault::Unserved),
     }
+}
+
+/// A fault's text, its time told relative to `resumed_ms`.
+fn fault_text((t, f): (u64, Fault), resumed_ms: u64) -> String {
+    match f {
+        Fault::AtldExited => f.text().to_owned(),
+        _ => {
+            let offset = i128::from(t) - i128::from(resumed_ms);
+            format!("{} at {offset:+} ms from onResume", f.text())
+        }
+    }
+}
+
+/// Every fault of an app log in [from_ms, from_ms + window_ms], sorted by time; `atld_exited` is a fault at the window's end.
+fn faults_in(app_log: &str, from_ms: u64, window_ms: u64, atld_exited: bool) -> Vec<(u64, Fault)> {
+    let end = from_ms + window_ms;
+    let mut faults: Vec<(u64, Fault)> = app_log
+        .lines()
+        .filter_map(|l| Some((line_stamp(l)?, l)))
+        .filter(|(t, _)| (from_ms..=end).contains(t))
+        .filter_map(|(t, l)| {
+            let f = if l.contains("FATAL EXCEPTION") {
+                Fault::Crash
+            } else if priority(l) == Some("F") {
+                Fault::Abort
+            } else if l.contains("Sending signal") {
+                Fault::Killed
+            } else if l.contains(UNSERVED_WAIT) {
+                Fault::Unserved
+            } else {
+                return None;
+            };
+            Some((t, f))
+        })
+        .collect();
+    if atld_exited {
+        faults.push((end, Fault::AtldExited));
+    }
+    faults.sort_by_key(|(t, _)| *t);
+    faults
 }
 
 /// The first fault of an app log in [from_ms, from_ms + window_ms], its time told relative to `resumed_ms`, onResume's stamp (run-apk reads it from the services log; the app gate watches from
@@ -735,32 +802,9 @@ pub(crate) fn fault_after(
     resumed_ms: u64,
     atld_exited: bool,
 ) -> Option<String> {
-    let end = from_ms + window_ms;
-    let mut faults: Vec<(u64, String)> = app_log
-        .lines()
-        .filter_map(|l| Some((line_stamp(l)?, l)))
-        .filter(|(t, _)| (from_ms..=end).contains(t))
-        .filter_map(|(t, l)| {
-            let what = if l.contains("FATAL EXCEPTION") {
-                "FATAL EXCEPTION"
-            } else if priority(l) == Some("F") {
-                "a fatal log line (an abort)"
-            } else if l.contains("Sending signal") {
-                "the process was killed"
-            } else if l.contains(UNSERVED_WAIT) {
-                "the app waits on a service nothing serves"
-            } else {
-                return None;
-            };
-            let offset = i128::from(t) - i128::from(resumed_ms);
-            Some((t, format!("{what} at {offset:+} ms from onResume")))
-        })
-        .collect();
-    if atld_exited {
-        faults.push((end, "atld exited inside the window".to_owned()));
-    }
-    faults.sort_by_key(|(t, _)| *t);
-    faults.into_iter().next().map(|(_, f)| f)
+    faults_in(app_log, from_ms, window_ms, atld_exited)
+        .first()
+        .map(|f| fault_text(*f, resumed_ms))
 }
 
 /// One synthetic app log and what the verdict must say about it.
@@ -3299,6 +3343,9 @@ struct LiveOut {
     tiled: u64,
     /// The window's map as the proxy recorded it (stage opening); None: no proxy, or a remote run.
     opened: Option<opening::Record>,
+    /// The marker's wait ran out [`LIMIT`] (never on the app's or atld's end: a death is not excused), with its budget on this host's clock. Local only: `LiveRecord` does not carry it,
+    /// so a remote run's miss is judged.
+    marker_late: Option<Miss>,
 }
 
 /// The live half of a window stage, next to atld and the compositor: the probe thread drives the client through the proxy, the poll loop watches the marker's window, the app's end and [`LIMIT`], then
@@ -3477,6 +3524,25 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
         Duration::from_millis(t.saturating_sub(start_ms))
     });
     crate::wait::record("marker", marker_took, marker_bound, None);
+    let marker_late = (marker_ms.is_none() && end.1 == WatchEnd::Limit).then(|| {
+        // `Instant` is CLOCK_MONOTONIC: the loop's start on the samples' clock
+        let elapsed_ns = i64::try_from(started.elapsed().as_nanos()).unwrap_or(i64::MAX);
+        let start_ns = atl_host_load::monotonic_ns().saturating_sub(elapsed_ns);
+        let bound_ns = i64::try_from(marker_bound.as_nanos()).unwrap_or(i64::MAX);
+        Miss::Late {
+            name: "marker".to_owned(),
+            why: format!("`{marker}` never logged within {LIMIT:?}"),
+            budget: Some(Budget {
+                wait: "marker".to_owned(),
+                bound: marker_bound,
+                need: crate::wait::derived_need("marker"),
+                span: atl_host_load::Span {
+                    from_ns: start_ns,
+                    to_ns: start_ns.saturating_add(bound_ns),
+                },
+            }),
+        }
+    });
     let teardown = Instant::now();
     let mut stopped = None;
     if ended.is_none() {
@@ -3523,7 +3589,43 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
         commits: commits.map(|c| c.times_ns()),
         tiled: tile.map_or(0, |t| t.rewritten()),
         opened,
+        marker_late,
     })
+}
+
+/// The stage's red under the one starvation rule: Some(starved ruling) when undecided. GPU: a real failure elsewhere still fails the run; undecided replaces only a pass. CPU and product
+/// timers: a red whose faults the rule excuses (starvation::red). A fault of the run itself (FATAL EXCEPTION, abort, kill, atld's exit) is never excused; a window whose faults are all binder
+/// waits goes to `red` with `Miss::Wrong(v.fault)` beside the rest, so only its fired timer can excuse it (none found -> two faults or a Wrong: the red stands).
+fn starved_verdict(
+    v: &Verdict,
+    sub: &[(&str, Result<String, Miss>)],
+    undecided: &[crate::starvation::Undecided],
+    marker_late: Option<&Miss>,
+    subject_failed: bool,
+    run: &crate::starvation::Run,
+    services: &str,
+) -> Option<xtask::harness::Ruling> {
+    if v.fault.is_some() && !v.timed_fault {
+        return None;
+    }
+    let mut faults: Vec<&Miss> = sub
+        .iter()
+        .filter_map(|(_, r)| r.as_ref().err())
+        .filter(|m| !matches!(m, Miss::NotReached { .. }))
+        .collect();
+    if v.fault.is_none() && faults.is_empty() && marker_late.is_none() {
+        return v
+            .marker_ms
+            .and(undecided.first())
+            .map(|(_, why, _)| why.clone());
+    }
+    let wrong = v.fault.clone().map(Miss::Wrong);
+    faults.extend(wrong.as_ref());
+    faults.extend(marker_late);
+    if subject_failed {
+        return None;
+    }
+    crate::starvation::red(run, &faults, services)
 }
 
 /// What the judge needs from the prepared run besides [`LiveOut`].
@@ -3571,6 +3673,7 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
         commits,
         tiled,
         opened,
+        marker_late,
     } = out;
     // the probe's miss is judged once, by `settle` below; the checks read its text
     let probe_miss = liveness.as_ref().err().cloned();
@@ -3956,38 +4059,26 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
         let (Ok(s) | Err(s)) = result;
         println!("window: {name}: undecided {why}: {s}");
     }
-    // GPU: a real failure elsewhere still fails the run; undecided replaces only a pass. CPU and product timers: a red whose faults the rule excuses (starvation::red). A fault of the
-    // run itself (FATAL EXCEPTION, abort, atld's exit) is never excused
-    let starved = match (&v.fault, &sub_fault) {
-        (Some(_), _) => None,
-        (None, None) => v
-            .marker_ms
-            .and(undecided.first())
-            .map(|(_, why, _)| why.clone()),
-        (None, Some(_)) => {
-            let faults: Vec<&Miss> = sub
-                .iter()
-                .filter_map(|(_, r)| r.as_ref().err())
-                .filter(|m| !matches!(m, Miss::NotReached { .. }))
-                .collect();
-            // sub-gate (d) times its own kill timer (its subject): that line is no timer of this run, and a judged (d) failure is never excused (an undecided (d), a close-line absence, is not in `sub`)
-            let subject = captured.lock().ok().and_then(|s| s.timeout_subject.clone());
-            let subject_failed = sub.iter().any(|(name, r)| *name == "timeout" && r.is_err());
-            let run = crate::starvation::Run {
-                stage: args.stage.name(),
-                app: &app,
-                from: v.marker_ms.unwrap_or(0),
-                samples: samples.as_ref(),
-                hw: crate::starvation::hw_of(&atld_log),
-                subject: subject.as_deref(),
-            };
-            if subject_failed {
-                None
-            } else {
-                crate::starvation::red(&run, &faults, &services)
-            }
-        }
+    // sub-gate (d) times its own kill timer (its subject): that line is no timer of this run, and a judged (d) failure is never excused (an undecided (d), a close-line absence, is not in `sub`)
+    let subject = captured.lock().ok().and_then(|s| s.timeout_subject.clone());
+    let subject_failed = sub.iter().any(|(name, r)| *name == "timeout" && r.is_err());
+    let red_run = crate::starvation::Run {
+        stage: args.stage.name(),
+        app: &app,
+        from: v.marker_ms.unwrap_or(0),
+        samples: samples.as_ref(),
+        hw: crate::starvation::hw_of(&atld_log),
+        subject: subject.as_deref(),
     };
+    let starved = starved_verdict(
+        &v,
+        &sub,
+        &undecided,
+        marker_late.as_ref(),
+        subject_failed,
+        &red_run,
+        &services,
+    );
     if let Some(why) = starved {
         // the verdict's ruling goes out as its `starvation-verdict:` line (starvation.rs `undecided`); the exit code carries the outcome
         return Ok(crate::starvation::undecided(
@@ -4420,6 +4511,8 @@ pub fn remote(root: &Path, a: &crate::remote::TestArgs) -> Result<ExitCode> {
         // the tiled stage is local: a target's own compositor sizes its window
         tiled: 0,
         opened: None,
+        // the target's clock: a remote marker miss is judged
+        marker_late: None,
     };
     judge(
         &Judged {
@@ -5038,6 +5131,94 @@ mod tests {
             undecided.iter().any(|(_, r, _)| r.supply().is_some()),
             judged.iter().any(|(_, r)| r.is_err()),
         )
+    }
+
+    /// One FATAL EXCEPTION beside a binder wait makes the window's faults untimed: never excused. Binder waits alone are timed.
+    #[test]
+    fn a_crash_next_to_a_binder_wait_is_never_excused() {
+        const T: u64 = 1_001_000;
+        let marker = "W5A_MARKER";
+        let mut log = app_line(T, "Test", marker);
+        log += &app_line(
+            T + 100,
+            "ServiceManager",
+            "Waited one second for android.os.IFoo",
+        );
+        let alone = verdict(&log, marker, false, 5_000);
+        assert!(alone.fault.is_some());
+        assert!(alone.timed_fault);
+        log += &app_line(T + 200, "AndroidRuntime", "FATAL EXCEPTION: main");
+        let crashed = verdict(&log, marker, false, 5_000);
+        assert!(!crashed.timed_fault);
+        let exited = verdict(
+            &(app_line(T, "Test", marker)
+                + &app_line(T + 100, "ServiceManager", "Waited one second for x")),
+            marker,
+            true,
+            5_000,
+        );
+        assert!(!exited.timed_fault, "atld's exit is never excused");
+    }
+
+    fn late(wait: &str) -> Miss {
+        Miss::Late {
+            name: wait.to_owned(),
+            why: format!("{wait} late"),
+            budget: Some(absent(wait, Some(100))),
+        }
+    }
+
+    /// The judge tail over `samples` with an empty services log.
+    fn starved_on(
+        v: &Verdict,
+        sub: &[(&str, Result<String, Miss>)],
+        marker_late: Option<&Miss>,
+        app: &str,
+        samples: &atl_host_load::Samples,
+    ) -> Option<xtask::harness::Ruling> {
+        let run = crate::starvation::Run {
+            app,
+            from: 0,
+            ..crate::starvation::Run::cpu("resume", Some(samples))
+        };
+        starved_verdict(v, sub, &[], marker_late, false, &run, "")
+    }
+
+    /// A binder-wait fault whose line `red` does not find is no excuse for the one starved late sub: the `Wrong` beside it keeps the red.
+    #[test]
+    fn an_unruled_binder_wait_fault_stays_red() {
+        use crate::starvation::samples::load;
+        let v = Verdict {
+            marker_ms: Some(0),
+            fault: Some(
+                "the app waits on a service nothing serves at +100 ms from onResume".to_owned(),
+            ),
+            timed_fault: true,
+        };
+        let sub = [("s", Err(late("s")))];
+        assert_eq!(starved_on(&v, &sub, None, "", &load(490, 5, 500)), None);
+    }
+
+    /// The marker's miss with its budget: starved -> undecided; quiet -> red; beside a second (Wrong) fault -> red.
+    #[test]
+    fn a_late_marker_on_a_starved_host_is_undecided() {
+        use crate::starvation::samples::load;
+        let v = Verdict {
+            marker_ms: None,
+            fault: None,
+            timed_fault: false,
+        };
+        let marker = late("marker");
+        assert!(starved_on(&v, &[], Some(&marker), "", &load(490, 5, 500)).is_some());
+        assert_eq!(
+            starved_on(&v, &[], Some(&marker), "", &load(0, 5, 500)),
+            None
+        );
+        let sub = [("x", Err(Miss::Wrong("wrong".to_owned())))];
+        assert_eq!(
+            starved_on(&v, &sub, Some(&marker), "", &load(490, 5, 500)),
+            None
+        );
     }
 
     /// `pong_timed` through the one rule over `samples`: (undecided?, the judged result's failure).
