@@ -179,7 +179,7 @@ fn worst(codes: &[ExitCode]) -> ExitCode {
 
 /// One step of a chain: a declared wait's outcome, a plain check's own judgement, or not run (Skipped: an earlier step of its chain did not hold).
 #[derive(Debug)]
-enum Step {
+pub(crate) enum Step {
     Ok,
     /// A declared wait's miss: Late (the starvation rule may excuse it) or Exited (a death, never excused).
     Missed(Miss),
@@ -188,39 +188,39 @@ enum Step {
 }
 
 impl Step {
-    fn of(r: Result<Instant, Miss>) -> Self {
+    pub(crate) fn of(r: Result<Instant, Miss>) -> Self {
         match r {
             Ok(_) => Self::Ok,
             Err(miss) => Self::Missed(miss),
         }
     }
 
-    fn from_bool(ok: bool) -> Self {
+    pub(crate) fn from_bool(ok: bool) -> Self {
         if ok { Self::Ok } else { Self::Failed }
     }
 }
 
 /// An arm's steps by name (a wait's name, or a plain step such as `count`); a name never recorded is Skipped.
 #[derive(Default)]
-struct Steps(BTreeMap<&'static str, Step>);
+pub(crate) struct Steps(BTreeMap<&'static str, Step>);
 
 impl Steps {
-    fn set(&mut self, name: &'static str, step: Step) {
+    pub(crate) fn set(&mut self, name: &'static str, step: Step) {
         self.0.insert(name, step);
     }
 
     /// Records `name` as `f()` when `after` is Ok, else Skipped: a step runs only after the one before it in its chain.
-    fn gated(&mut self, name: &'static str, after: &str, f: impl FnOnce() -> Step) {
+    pub(crate) fn gated(&mut self, name: &'static str, after: &str, f: impl FnOnce() -> Step) {
         let step = if self.ok(after) { f() } else { Step::Skipped };
         self.set(name, step);
     }
 
-    fn ok(&self, name: &str) -> bool {
+    pub(crate) fn ok(&self, name: &str) -> bool {
         matches!(self.0.get(name), Some(Step::Ok))
     }
 
     /// A failing chain's cause: its first non-Ok step. A late wait's miss; a failed or skipped step is Wrong, named by the step (so two checks behind one failed step are one fault).
-    fn cause(&self, chain: &[&str]) -> Miss {
+    pub(crate) fn cause(&self, chain: &[&str]) -> Miss {
         for name in chain {
             match self.0.get(*name) {
                 Some(Step::Ok) => {}

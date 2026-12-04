@@ -42,6 +42,8 @@ use atl_layout::Layout;
 
 use crate::atld_run::{Package, Run, Runtime, counter_lines, set_default_route};
 use crate::manifest;
+use crate::starvation::judge_row;
+use crate::system_scan::{Step, Steps};
 use crate::wait::{LOOP_POLL, Miss, Wait, settle_for, until, until_child};
 
 #[derive(clap::Args)]
@@ -448,6 +450,8 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     }
     // the downgrade row: version 1 of the receiver again over the same data root, recorded at 2. The install refuses that session (INSTALL_FAILED_VERSION_DOWNGRADE) and the installed version 2
     // stays and runs: the receiver is launched, logs its versionCode and finishes, and atld ends with its last app
+    // the steps of the downgrade run and of the connectivity run, by name: the checks read them (chain_checks' rule, system_scan.rs)
+    let mut steps = Steps::default();
     let run3 = Run {
         root: work.join("root3"),
         scratch: work.join("scratch3"),
@@ -465,17 +469,24 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let mut atld3 = kept_runtime(&[])?
         .with_exit_with_last_app()
         .start_atld(&run3)?;
-    let ended3 = loop {
-        if let Some(s) = atld3.try_wait()? {
-            break Some(s);
-        }
-        if start3.elapsed() > LIMIT {
-            let _ = atld3.kill();
-            atld3.wait()?;
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(200));
+    let downgrade = until_child(
+        &Wait::exit(
+            "broadcast-downgrade-exit",
+            "atld did not exit with its last app",
+            LIMIT,
+            LOOP_POLL,
+        ),
+        &mut atld3,
+    );
+    // a late exit is kept as the Miss (killed here); the check chain below judges it
+    let ended3 = if downgrade.is_ok() {
+        Some(atld3.wait()?)
+    } else {
+        let _ = atld3.kill();
+        atld3.wait()?;
+        None
     };
+    steps.set("broadcast-downgrade-exit", Step::of(downgrade));
     println!(
         "broadcast: downgrade run {:.1?} (atld start to its exit)",
         start3.elapsed()
@@ -487,6 +498,10 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     // the installed version 2 is the /data boot scan's, not a session's
     let kept3 =
         atld3_log.contains(&format!("atld: scanned {receiver}: uid ")) && r3.contains(KEPT_V2_RUNS);
+    steps.set("kept3", Step::from_bool(kept3));
+    steps.gated("exit-0", "broadcast-downgrade-exit", || {
+        Step::from_bool(ended3.is_some_and(|s| s.success()))
+    });
     if !(refused3 && kept3) {
         println!(
             "---- downgrade run atld log (last {TAIL})\n{}\n---- services log (last {TAIL})\n{}",
@@ -499,7 +514,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let fresh_recv = rows_for(&obs1, PKG_ADDED, &recv_uri);
     let recv_uid = fresh_recv.first().map(|p| p.uid);
     let receiver_rows = pkg_rows(&r).len();
-    let mut checks = vec![
+    let plain = vec![
         (
             "runtime receiver got its package's broadcast once",
             once_before_done(&s),
@@ -689,19 +704,30 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             "a lower versionCode over the recorded one was refused INSTALL_FAILED_VERSION_DOWNGRADE, said in atld's one line naming both versionCodes",
             refused3,
         ),
-        (
-            "after the refusal the installed version 2 stayed (the /data boot scan's), ran (its activity's onCreate) and atld exited 0 with its last app",
-            kept3 && ended3.is_some_and(|s| s.success()),
-        ),
     ];
-    checks.extend(connectivity_checks(root, &mut rt, &work)?);
-    checks.extend(internet_checks(&s));
+    // the plain checks of run 1 and run 2 are Wrong when they fail (their late fences are judged with R3); the downgrade and connectivity checks carry their chains' causes
+    let mut checks: Vec<Check> = plain
+        .into_iter()
+        .map(|(what, ok)| (what, ok, None))
+        .collect();
+    checks.push(chained(
+        "after the refusal the installed version 2 stayed (the /data boot scan's), ran (its activity's onCreate) and atld exited 0 with its last app",
+        DOWNGRADE_CHAIN,
+        &steps,
+    ));
+    let services_net = connectivity(root, &mut rt, &work, &mut steps)?;
+    checks.extend(net_checks(&steps));
+    checks.extend(
+        internet_checks(&s)
+            .into_iter()
+            .map(|(what, ok)| (what, ok, None)),
+    );
     let mut whys = Vec::new();
     let total = checks.len();
-    for (what, ok) in checks {
-        println!("broadcast: {} {what}", if ok { "pass" } else { "FAIL" });
-        if !ok {
-            whys.push(what.to_owned());
+    for (what, ok, _) in &checks {
+        println!("broadcast: {} {what}", if *ok { "pass" } else { "FAIL" });
+        if !*ok {
+            whys.push((*what).to_owned());
         }
     }
     if whys.is_empty() {
@@ -712,8 +738,26 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         );
         return Ok(ExitCode::SUCCESS);
     }
-    if let Some(e) = ended {
+    if let Some(e) = &ended {
         whys.push(format!("atld exited {e}"));
+    }
+    // a death is never excused: run 1 and run 2 must not have exited (run 3's death is a failed exit-0, a Wrong)
+    if ended.is_none() && !atld2_ended {
+        let services_all = [
+            services.as_str(),
+            services2.as_str(),
+            services3.as_str(),
+            services_net.as_str(),
+        ]
+        .join("\n");
+        if let Some(code) = judge_row(
+            "broadcast",
+            &faults_of(&checks),
+            &services_all,
+            &read(&run.atld_log()),
+        ) {
+            return Ok(code);
+        }
     }
     println!("---- atld log\n{}", tail(&read(&run.atld_log()), TAIL));
     println!("---- sender log (last {TAIL})\n{}", tail(&s, TAIL));
@@ -721,6 +765,35 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     println!("---- services log (last {TAIL})\n{}", tail(&services, TAIL));
     println!("{}", crate::verdict::gate("broadcast", &whys));
     Ok(ExitCode::FAILURE)
+}
+
+/// A check: its text, its judgement, and the cause of a failing one (a late wait, or Wrong; None = a plain bool, Wrong).
+type Check = (&'static str, bool, Option<Miss>);
+
+/// A check judged by its chain of steps: holds when every step is Ok; a failing check's cause is the chain's first non-Ok step (system_scan.rs `Steps::cause`).
+fn chained(what: &'static str, chain: &[&str], steps: &Steps) -> Check {
+    let ok = chain.iter().all(|name| steps.ok(name));
+    (what, ok, (!ok).then(|| steps.cause(chain)))
+}
+
+/// The downgrade run's last check: the log's installed version and the atld exit, in the order they are judged (the wait, then the status).
+const DOWNGRADE_CHAIN: &[&str] = &["kept3", "broadcast-downgrade-exit", "exit-0"];
+
+/// The failing checks' causes, deduplicated (one wait instance = one fault). A plain check's cause is Wrong.
+fn faults_of(checks: &[Check]) -> Vec<Miss> {
+    let mut faults: Vec<Miss> = Vec::new();
+    for (what, ok, cause) in checks {
+        if *ok {
+            continue;
+        }
+        let cause = cause
+            .clone()
+            .unwrap_or_else(|| Miss::Wrong((*what).to_owned()));
+        if !faults.contains(&cause) {
+            faults.push(cause);
+        }
+    }
+    faults
 }
 
 /// The sender's INTERNET rows (Main.java internetRows; the sender has no INTERNET): a loopback ServerSocket fails at socket() with EPERM, a name lookup throws SecurityException
@@ -767,11 +840,104 @@ const JOB_RUN_1: &str = "AtlJob: constrained started run 1";
 const JOB_STOP: &str = "AtlJob: constrained stopped reason 7";
 const JOB_RUN_2: &str = "AtlJob: constrained started run 2";
 
-fn connectivity_checks(
-    root: &Path,
-    rt: &mut Runtime,
-    work: &Path,
-) -> Result<Vec<(&'static str, bool)>> {
+/// The connectivity checks over the steps [`connectivity`] recorded. Each chain is the bool it replaces, in the order its steps ran; a failing check's cause is its first non-Ok step.
+fn net_checks(steps: &Steps) -> Vec<Check> {
+    vec![
+        chained(
+            "NetworkCallback got onAvailable at start, and the sticky was connected",
+            &["net-start", "net-sticky-start"],
+            steps,
+        ),
+        chained(
+            "removing the default route in atld's namespace gave the callback onLost",
+            &["net-start", "route-drop-1", "net-lost"],
+            steps,
+        ),
+        chained(
+            "the sticky after the loss said noConnectivity (sendLegacyNetworkBroadcast DISCONNECTED)",
+            &["net-start", "route-drop-1", "net-lost", "net-sticky-lost"],
+            steps,
+        ),
+        chained(
+            "restoring the route gave onAvailable again (a new netId), and the sticky was connected",
+            &[
+                "net-start",
+                "route-drop-1",
+                "net-lost",
+                "route-restore-1",
+                "net-again",
+                "net-sticky-again",
+            ],
+            steps,
+        ),
+        chained(
+            "a network-constrained job stayed pending while the route was absent (the unconstrained control ran before its fence)",
+            &[
+                "net-start",
+                "route-drop-1",
+                "net-lost",
+                "net-sticky-lost",
+                "job-pending-fence",
+            ],
+            steps,
+        ),
+        chained(
+            "restoring the route started the constrained job exactly once, after its enqueue",
+            &[
+                "net-start",
+                "route-drop-1",
+                "net-lost",
+                "net-sticky-lost",
+                "job-pending-fence",
+                "route-restore-1",
+                "net-again",
+                "job-run-1",
+                "job-run-1-once",
+            ],
+            steps,
+        ),
+        chained(
+            "dropping the route while the job ran stopped it with STOP_REASON_CONSTRAINT_CONNECTIVITY (7)",
+            &[
+                "net-start",
+                "route-drop-1",
+                "net-lost",
+                "net-sticky-lost",
+                "job-pending-fence",
+                "route-restore-1",
+                "net-again",
+                "job-run-1",
+                "job-run-1-once",
+                "route-drop-2",
+                "job-stop",
+            ],
+            steps,
+        ),
+        chained(
+            "restoring the route after that stop started the job again (run 2, rescheduled by its onStopJob answer)",
+            &[
+                "net-start",
+                "route-drop-1",
+                "net-lost",
+                "net-sticky-lost",
+                "job-pending-fence",
+                "route-restore-1",
+                "net-again",
+                "job-run-1",
+                "job-run-1-once",
+                "route-drop-2",
+                "job-stop",
+                "route-restore-2",
+                "job-run-2",
+            ],
+            steps,
+        ),
+    ]
+}
+
+/// The connectivity run: records its steps into `steps` (net-*, route-*, job-*; one declared wait or route call each, gated on the steps before it that its check reads).
+/// Returns the run's services log (the judge's timer lines).
+fn connectivity(root: &Path, rt: &mut Runtime, work: &Path, steps: &mut Steps) -> Result<String> {
     let dir = work.join("connectivity");
     let apk = rt
         .apk
@@ -794,98 +960,93 @@ fn connectivity_checks(
     // the JobService runs in its own process (AtlNetJob, android:process=":job"): its lines go to that process's log
     let job = run.log(&format!("{package}:job"));
     let read = atl_diag::logfiles::read;
-    // waits up to NET_STEP for the app's log to hold `marker`: one declared wait per step (its record); a late step is false
-    let seen = |name: &'static str, marker: &str| -> bool {
+    // waits up to NET_STEP for the app's log to hold `marker`: one declared wait per step (its record); a late step is a Miss
+    let seen = |name: &'static str, marker: &str| -> Step {
         let held = || read(&app).contains(marker);
-        until(&Wait::logs(
+        Step::of(until(&Wait::logs(
             name,
             format!("no {marker} line"),
             NET_STEP,
             LOOP_POLL,
             &held,
-        ))
-        .is_ok()
+        )))
     };
-    // waits up to NET_STEP for the job process's log to hold `marker`; a late step is false
-    let seen_job = |name: &'static str, marker: &str| -> bool {
+    // waits up to NET_STEP for the job process's log to hold `marker`
+    let seen_job = |name: &'static str, marker: &str| -> Step {
         let held = || read(&job).contains(marker);
-        until(&Wait::logs(
+        Step::of(until(&Wait::logs(
             name,
             format!("no {marker} line"),
             NET_STEP,
             LOOP_POLL,
             &held,
-        ))
-        .is_ok()
+        )))
     };
-    // waits for one more `marker` line than `before` (a new start): true only when exactly one arrived
-    let once_more = |name: &'static str, marker: &str, before: usize| -> bool {
+    // waits for one more `marker` line than `before` (a new start); the next step judges that it is exactly one
+    let once_more = |name: &'static str, marker: &str, before: usize| -> Step {
         let held = || count(&read(&job), marker) > before;
-        until(&Wait::logs(
+        Step::of(until(&Wait::logs(
             name,
             format!("no new {marker} line"),
             NET_STEP,
             LOOP_POLL,
             &held,
-        ))
-        .is_ok()
-            && count(&read(&job), marker) == before + 1
+        )))
     };
-    // each step needs the one before it: a failed step leaves the later ones unchecked (false)
-    let start_seen = seen("net-start", NET_START);
-    let sticky_start = start_seen && seen("net-sticky-start", NET_STICKY_START);
-    let lost_seen =
-        start_seen && set_default_route(atld.id(), false).is_ok() && seen("net-lost", NET_LOST);
-    let sticky_lost = lost_seen && seen("net-sticky-lost", NET_STICKY_LOST);
+    // each step runs only after the steps before it that its check reads (Steps::gated: a failed or late step leaves the later ones Skipped, never a cause)
+    steps.set("net-start", seen("net-start", NET_START));
+    steps.gated("net-sticky-start", "net-start", || {
+        seen("net-sticky-start", NET_STICKY_START)
+    });
+    steps.gated("route-drop-1", "net-start", || {
+        Step::from_bool(set_default_route(atld.id(), false).is_ok())
+    });
+    steps.gated("net-lost", "route-drop-1", || seen("net-lost", NET_LOST));
+    steps.gated("net-sticky-lost", "net-lost", || {
+        seen("net-sticky-lost", NET_STICKY_LOST)
+    });
     // route absent: the jobs were enqueued at onLost; the control's fence says whether the constrained job is still pending
-    let pending = sticky_lost && seen_job("job-pending-fence", JOB_PENDING);
+    steps.gated("job-pending-fence", "net-sticky-lost", || {
+        seen_job("job-pending-fence", JOB_PENDING)
+    });
     let runs_before = count(&read(&job), JOB_RUN_1);
-    let again_seen =
-        lost_seen && set_default_route(atld.id(), true).is_ok() && seen("net-again", NET_AGAIN);
-    let sticky_again = again_seen && seen("net-sticky-again", NET_STICKY_AGAIN);
-    let started_once = again_seen && pending && once_more("job-run-1", JOB_RUN_1, runs_before);
-    let stopped = started_once
-        && set_default_route(atld.id(), false).is_ok()
-        && seen_job("job-stop", JOB_STOP);
-    let restarted =
-        stopped && set_default_route(atld.id(), true).is_ok() && seen_job("job-run-2", JOB_RUN_2);
+    steps.gated("route-restore-1", "net-lost", || {
+        Step::from_bool(set_default_route(atld.id(), true).is_ok())
+    });
+    steps.gated("net-again", "route-restore-1", || {
+        seen("net-again", NET_AGAIN)
+    });
+    steps.gated("net-sticky-again", "net-again", || {
+        seen("net-sticky-again", NET_STICKY_AGAIN)
+    });
+    // the job's one start: its wait needs the route back and the pending fence (the bool's `again_seen && pending`); the next step counts the start
+    let pending = steps.ok("job-pending-fence");
+    steps.gated("job-run-1", "net-again", || {
+        if pending {
+            once_more("job-run-1", JOB_RUN_1, runs_before)
+        } else {
+            Step::Skipped
+        }
+    });
+    steps.gated("job-run-1-once", "job-run-1", || {
+        Step::from_bool(count(&read(&job), JOB_RUN_1) == runs_before + 1)
+    });
+    steps.gated("route-drop-2", "job-run-1-once", || {
+        Step::from_bool(set_default_route(atld.id(), false).is_ok())
+    });
+    steps.gated("job-stop", "route-drop-2", || {
+        seen_job("job-stop", JOB_STOP)
+    });
+    steps.gated("route-restore-2", "job-stop", || {
+        Step::from_bool(set_default_route(atld.id(), true).is_ok())
+    });
+    steps.gated("job-run-2", "route-restore-2", || {
+        seen_job("job-run-2", JOB_RUN_2)
+    });
     let _ = atld.kill();
     atld.wait()?;
-    let checks = vec![
-        (
-            "NetworkCallback got onAvailable at start, and the sticky was connected",
-            start_seen && sticky_start,
-        ),
-        (
-            "removing the default route in atld's namespace gave the callback onLost",
-            lost_seen,
-        ),
-        (
-            "the sticky after the loss said noConnectivity (sendLegacyNetworkBroadcast DISCONNECTED)",
-            sticky_lost,
-        ),
-        (
-            "restoring the route gave onAvailable again (a new netId), and the sticky was connected",
-            again_seen && sticky_again,
-        ),
-        (
-            "a network-constrained job stayed pending while the route was absent (the unconstrained control ran before its fence)",
-            pending,
-        ),
-        (
-            "restoring the route started the constrained job exactly once, after its enqueue",
-            started_once,
-        ),
-        (
-            "dropping the route while the job ran stopped it with STOP_REASON_CONSTRAINT_CONNECTIVITY (7)",
-            stopped,
-        ),
-        (
-            "restoring the route after that stop started the job again (run 2, rescheduled by its onStopJob answer)",
-            restarted,
-        ),
-    ];
-    if checks.iter().any(|(_, ok)| !ok) {
+    let services = read(&run.log("services"));
+    if net_checks(steps).iter().any(|(_, ok, _)| !ok) {
         println!(
             "---- connectivity app log (last {TAIL})\n{}",
             tail(&read(&app), TAIL)
@@ -896,15 +1057,66 @@ fn connectivity_checks(
         );
         println!(
             "---- connectivity services log (last {TAIL})\n{}",
-            tail(&read(&run.log("services")), TAIL)
+            tail(&services, TAIL)
         );
     }
-    Ok(checks)
+    Ok(services)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::starvation::samples::{S, load};
+    use crate::starvation::{Budget, Run, red};
+    use atl_host_load::Span;
+
+    /// A late wait over [0.5 s, 1.5 s] of a 1 s bound, needing 100 ms quiet (system_scan.rs's `late`).
+    fn late(name: &str) -> Miss {
+        Miss::Late {
+            name: name.to_owned(),
+            why: format!("{name} late"),
+            budget: Some(Budget {
+                wait: name.to_owned(),
+                bound: Duration::from_secs(1),
+                need: Some(Duration::from_millis(100)),
+                span: Span {
+                    from_ns: S / 2,
+                    to_ns: S * 3 / 2,
+                },
+            }),
+        }
+    }
+
+    /// The connectivity steps, all Ok, in the live order.
+    fn net_ok() -> Steps {
+        let mut steps = Steps::default();
+        for name in [
+            "net-start",
+            "net-sticky-start",
+            "route-drop-1",
+            "net-lost",
+            "net-sticky-lost",
+            "job-pending-fence",
+            "route-restore-1",
+            "net-again",
+            "net-sticky-again",
+            "job-run-1",
+            "job-run-1-once",
+            "route-drop-2",
+            "job-stop",
+            "route-restore-2",
+            "job-run-2",
+        ] {
+            steps.set(name, Step::Ok);
+        }
+        steps
+    }
+
+    fn skip(steps: &mut Steps, names: &[&'static str]) {
+        for &name in names {
+            steps.set(name, Step::Skipped);
+        }
+    }
 
     /// A recorded sender log: the lines in the order the sender's runtime receiver logged them.
     fn log(lines: &[&str]) -> String {
@@ -979,6 +1191,173 @@ mod tests {
                     replacing: false,
                 },
             ]
+        );
+    }
+
+    /// A late loss: every step after it is Skipped, so the seven checks behind it (not the callback's start) share one fault and the starvation rule may excuse it.
+    #[test]
+    fn a_late_net_lost_is_one_fault() {
+        let wait = late("net-lost");
+        let mut steps = net_ok();
+        steps.set("net-lost", Step::Missed(wait.clone()));
+        skip(
+            &mut steps,
+            &[
+                "net-sticky-lost",
+                "job-pending-fence",
+                "route-restore-1",
+                "net-again",
+                "net-sticky-again",
+                "job-run-1",
+                "job-run-1-once",
+                "route-drop-2",
+                "job-stop",
+                "route-restore-2",
+                "job-run-2",
+            ],
+        );
+        let checks = net_checks(&steps);
+        assert_eq!(
+            checks.iter().filter(|c| c.1).count(),
+            1,
+            "only the start passes"
+        );
+        assert_eq!(faults_of(&checks), vec![wait.clone()]);
+        assert!(
+            red(
+                &Run::cpu("broadcast", Some(&load(490, 5, 500))),
+                &[&wait],
+                ""
+            )
+            .is_some(),
+            "a late loss on a starved host is undecided"
+        );
+        assert_eq!(
+            red(&Run::cpu("broadcast", Some(&load(0, 5, 500))), &[&wait], ""),
+            None,
+            "the same late loss on a quiet host stays red"
+        );
+    }
+
+    /// A failed route call is Wrong, named by its step: its checks share one fault that the starvation rule never excuses.
+    #[test]
+    fn a_failed_route_drop_is_wrong_not_late() {
+        let mut steps = net_ok();
+        steps.set("route-drop-1", Step::Failed);
+        skip(
+            &mut steps,
+            &[
+                "net-lost",
+                "net-sticky-lost",
+                "job-pending-fence",
+                "route-restore-1",
+                "net-again",
+                "net-sticky-again",
+                "job-run-1",
+                "job-run-1-once",
+                "route-drop-2",
+                "job-stop",
+                "route-restore-2",
+                "job-run-2",
+            ],
+        );
+        let faults = faults_of(&net_checks(&steps));
+        assert_eq!(
+            faults,
+            vec![Miss::Wrong("step route-drop-1 did not hold".to_owned())]
+        );
+        assert_eq!(
+            red(
+                &Run::cpu("broadcast", Some(&load(490, 5, 500))),
+                &[&faults[0]],
+                ""
+            ),
+            None
+        );
+    }
+
+    /// A second start of the job: its wait held, but the count is not exactly one more, so the check fails with that step's Wrong.
+    #[test]
+    fn a_second_job_start_is_judged() {
+        let mut steps = net_ok();
+        steps.set("job-run-1-once", Step::Failed);
+        skip(
+            &mut steps,
+            &["route-drop-2", "job-stop", "route-restore-2", "job-run-2"],
+        );
+        let checks = net_checks(&steps);
+        assert!(
+            !checks[5].1,
+            "restoring the route started the job exactly once"
+        );
+        assert_eq!(
+            faults_of(&checks),
+            vec![Miss::Wrong("step job-run-1-once did not hold".to_owned())]
+        );
+    }
+
+    /// A late pending fence gates four checks; they share one fault.
+    #[test]
+    fn a_late_pending_fence_is_one_fault_across_its_checks() {
+        let wait = late("job-pending-fence");
+        let mut steps = net_ok();
+        steps.set("job-pending-fence", Step::Missed(wait.clone()));
+        skip(
+            &mut steps,
+            &[
+                "job-run-1",
+                "job-run-1-once",
+                "route-drop-2",
+                "job-stop",
+                "route-restore-2",
+                "job-run-2",
+            ],
+        );
+        let checks = net_checks(&steps);
+        assert_eq!(checks.iter().filter(|c| !c.1).count(), 4, "checks 5 to 8");
+        assert_eq!(faults_of(&checks), vec![wait.clone()]);
+    }
+
+    /// The downgrade run's exit, late with the installed version logged: one fault the starvation rule may excuse.
+    #[test]
+    fn a_late_downgrade_exit_is_one_fault() {
+        let wait = late("broadcast-downgrade-exit");
+        let mut steps = Steps::default();
+        steps.set("kept3", Step::Ok);
+        steps.set("broadcast-downgrade-exit", Step::Missed(wait.clone()));
+        steps.set("exit-0", Step::Skipped);
+        let check = chained("downgrade", DOWNGRADE_CHAIN, &steps);
+        assert!(!check.1);
+        assert_eq!(faults_of(&[check]), vec![wait.clone()]);
+        assert!(
+            red(
+                &Run::cpu("broadcast", Some(&load(490, 5, 500))),
+                &[&wait],
+                ""
+            )
+            .is_some()
+        );
+    }
+
+    /// atld's non-zero exit is a death: its Wrong cause keeps the red on any host.
+    #[test]
+    fn a_failed_downgrade_exit_is_never_excused() {
+        let mut steps = Steps::default();
+        steps.set("kept3", Step::Ok);
+        steps.set("broadcast-downgrade-exit", Step::Ok);
+        steps.set("exit-0", Step::Failed);
+        let faults = faults_of(&[chained("downgrade", DOWNGRADE_CHAIN, &steps)]);
+        assert_eq!(
+            faults,
+            vec![Miss::Wrong("step exit-0 did not hold".to_owned())]
+        );
+        assert_eq!(
+            red(
+                &Run::cpu("broadcast", Some(&load(490, 5, 500))),
+                &[&faults[0]],
+                ""
+            ),
+            None
         );
     }
 }
