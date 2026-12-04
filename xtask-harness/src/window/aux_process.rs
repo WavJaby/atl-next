@@ -10,9 +10,9 @@
 use std::path::Path;
 use std::time::Duration;
 
-use super::{ACK_WAIT, Liveness, Sub, line_stamp};
+use super::{ACK_WAIT, Checks, Liveness, line_stamp, line_timed, seen_at};
 use crate::composer::word;
-use crate::wait::{Miss, Wait, until};
+use crate::wait::{Miss, Wait, until, within};
 use crate::wayland_proxy::{Event as ProxyEvent, Proxy};
 
 /// The fixture's dir (window-aux: the window fixture's java, its own manifest).
@@ -38,7 +38,7 @@ const KILL: &str = "aux kill sent";
 const MIN_LAYERS_BEFORE_KILL: u64 = 2;
 /// From the marker to the dialog's draw: AuxMain's 3 s kill delay, then a cold start of the new `:aux` process (8-20 s under load, 2026-11-21), with slack.
 const DIALOG_WAIT: Duration = Duration::from_secs(60);
-/// After the dialog's draw: the composer logs its counters at most once per second (atl-composer host.rs COUNTERS_PERIOD_NS), so two periods hold a line that includes the dialog's layer.
+/// Bound of the wait for a counters line after the dialog's draw ([`counters_after_draw`]): the composer logs its counters at most once per second (atl-composer host.rs COUNTERS_PERIOD_NS), so two periods.
 const COUNTERS_SETTLE: Duration = Duration::from_secs(2);
 /// The main compositor's live layers once the dialog shows: the activity's window and the dialog's window, one layer each from the window service's `window_surface` (more is fine: decor children).
 const MIN_LAYERS: u64 = 2;
@@ -48,7 +48,7 @@ const AGENT_DIED_PREFIX: &str = "services: UI agent of uid ";
 /// The registry's line for a registration (atl-services registry_service.rs `register`).
 const AGENT_REGISTERED_PREFIX: &str = "services: registered the UI agent and compositor of uid ";
 
-/// The probe: the window acked a configure, then the fixture logged its last line, then the counters settle. It injects nothing.
+/// The probe: the window acked a configure, then the fixture logged its last line, then a counters line after it (`dialog-counters`, its absence's budget kept). It injects nothing.
 pub fn drive(proxy: Proxy, app_log: &Path) -> Result<Liveness, Miss> {
     until(&Wait::event(
         "configure-ack",
@@ -64,25 +64,59 @@ pub fn drive(proxy: Proxy, app_log: &Path) -> Result<Liveness, Miss> {
         app_log,
         &|t: &str| t.contains(LAST),
     ))?;
-    std::thread::sleep(COUNTERS_SETTLE);
-    Ok(Liveness::default())
+    let want = |t: &str| counters_after_draw(t);
+    let mut absent = Vec::new();
+    if let Ok(seen) = within(&Wait::log(
+        "dialog-counters",
+        "no composer counters line after the dialog's draw",
+        COUNTERS_SETTLE,
+        app_log,
+        &want,
+    )) {
+        seen_at(seen, &mut absent);
+    }
+    Ok(Liveness {
+        absent,
+        ..Liveness::default()
+    })
+}
+
+/// A `composer: counters ` line stamped at or after [`LAST`]'s: [`layers_check`]'s "after" line, so its absence is that check's error.
+fn counters_after_draw(app: &str) -> bool {
+    let Some(drawn) = app
+        .lines()
+        .filter(|l| l.contains(LAST))
+        .find_map(line_stamp)
+    else {
+        return false;
+    };
+    app.lines()
+        .filter(|l| l.contains("composer: counters "))
+        .filter_map(line_stamp)
+        .any(|t| t >= drawn)
 }
 
 /// The stage's sub-gates over the main process's log `app`, the services' log and the probe's result.
-pub fn checks(app: &str, services: &str, liveness: &Result<Liveness, String>) -> Vec<Sub> {
-    vec![
-        (
-            "probe",
-            liveness
-                .as_ref()
-                .map(|_| "dialog drawn".to_owned())
-                .map_err(String::clone),
-        ),
-        ("sequence", sequence_check(app)),
-        ("aux-death", death_check(services)),
-        ("main-layers", layers_check(app)),
-        ("released-layer", released_check(app)),
-    ]
+pub fn checks(app: &str, services: &str, liveness: &Result<Liveness, String>) -> Checks {
+    Checks {
+        subs: vec![
+            (
+                "probe",
+                liveness
+                    .as_ref()
+                    .map(|_| "dialog drawn".to_owned())
+                    .map_err(String::clone),
+            ),
+            ("sequence", sequence_check(app)),
+            ("aux-death", death_check(services)),
+            ("released-layer", released_check(app)),
+        ],
+        timed: vec![line_timed(
+            ("main-layers", layers_check(app)),
+            liveness,
+            &[("dialog-counters", !counters_after_draw(app))],
+        )],
+    }
 }
 
 /// The main compositor met no unknown layer before the kill: AuxStart's transaction on a layer it released right after apply ([`RELEASED`]) and AuxStart's finish both name layers whose last handle
@@ -302,6 +336,31 @@ mod tests {
             .replace("aux restarted", "aux kill sent")
             .replace("TMP", "aux restarted");
         assert!(sequence_check(&swapped).is_err());
+    }
+
+    /// No counters line after the dialog's draw (one before the kill only), with the `dialog-counters` budget: undecided on a starved host. A counters line after the draw that shows
+    /// `unknown_layer` grown is an answer, not an absence: judged.
+    #[test]
+    fn a_missing_dialog_counters_line_on_a_starved_host_is_undecided() {
+        use crate::starvation::samples::load;
+        use crate::window::tests::{absent, ruled};
+        let starved = load(490, 5, 500);
+        let liveness = Ok(Liveness {
+            absent: vec![absent("dialog-counters", Some(100))],
+            ..Liveness::default()
+        });
+        let main_layers = |app: &str| checks(app, "", &liveness).timed.remove(0);
+        let full = app(
+            "layers_created=2 layers_alive=1 unknown_layer=5",
+            "layers_created=4 layers_alive=3 unknown_layer=6",
+        );
+        let missing: String = full
+            .lines()
+            .filter(|l| !l.contains("ticks=9"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_eq!(ruled(main_layers(&missing), Some(&starved)), (true, false));
+        assert_eq!(ruled(main_layers(&full), Some(&starved)), (false, true));
     }
 
     /// The shape of a passing run's services log (2026-11-21, this stage): main, aux, aux's death, the new aux, then the stop's deaths.

@@ -1387,6 +1387,18 @@ fn title_check(
     Ok(format!("titles {titles:?}"))
 }
 
+/// [`title_check`] as a timed sub-check: only a task label that never reached the window keeps the `title-task` absence's budget.
+fn title_timed(titles: &[String], liveness: &Result<Liveness, String>) -> Timed {
+    line_timed(
+        (
+            "title",
+            title_check(titles, FIXTURE_LABEL, TASK_LABEL, liveness),
+        ),
+        liveness,
+        &[("title-task", !titles.iter().any(|t| t == TASK_LABEL))],
+    )
+}
+
 /// Stops the app processes atld started, before atld is killed: an app whose atld dies under it aborts on its binder calls (DEAD_OBJECT, ~5 s after onResume). SIGTERM, then up to STOP_WAIT for them to exit.
 pub(crate) fn stop_apps(atld: u32) {
     let apps = app_pids(atld);
@@ -1753,17 +1765,42 @@ fn drive_title(proxy: Proxy, app_log: &Path, seen: &Mutex<Vec<String>>) -> Resul
         app_log,
         &|t: &str| t.contains(TASK_LINE),
     ))?;
-    std::thread::sleep(RESIZE_SETTLE);
-    let titles = proxy
-        .events
-        .try_iter()
-        .filter_map(|(_, event)| match event {
-            ProxyEvent::Title { title } => Some(title),
-            _ => None,
-        })
-        .collect();
+    let start = Instant::now();
+    let titles = std::cell::RefCell::new(Vec::new());
+    let want = |e: &ProxyEvent| match e {
+        ProxyEvent::Title { title } => {
+            titles.borrow_mut().push(title.clone());
+            title == TASK_LABEL
+        }
+        _ => false,
+    };
+    let mut absent = Vec::new();
+    if let Ok(found) = within(&Wait::event(
+        "title-task",
+        "the task title never reached the window",
+        RESIZE_SETTLE,
+        &proxy.events,
+        &want,
+    )) {
+        seen_at(found, &mut absent);
+    }
+    // rest of the settle: title_check also wants the task label last -- a later title is an event starvation cannot add, so no budget (as SILENT_WAIT)
+    std::thread::sleep(RESIZE_SETTLE.saturating_sub(start.elapsed()));
+    let mut titles = titles.into_inner();
+    titles.extend(
+        proxy
+            .events
+            .try_iter()
+            .filter_map(|(_, event)| match event {
+                ProxyEvent::Title { title } => Some(title),
+                _ => None,
+            }),
+    );
     *seen.lock().map_err(|e| e.to_string())? = titles;
-    Ok(Liveness::default())
+    Ok(Liveness {
+        absent,
+        ..Liveness::default()
+    })
 }
 
 /// The resize stage's probe, from the proxy's side: once the window is up and has drawn, it is configured to each of [`RESIZE_STEPS`] in turn. Each configure must be acked; then the probe leaves the client [`RESIZE_SETTLE`] to relayout and present.
@@ -3629,7 +3666,11 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
             c.subs
         }
         (Stage::Gles2, Some(_)) => gles2::checks(&app, display, &liveness, &captured),
-        (Stage::AuxProcess, Some(_)) => aux_process::checks(&app, &services, &liveness),
+        (Stage::AuxProcess, Some(_)) => {
+            let c = aux_process::checks(&app, &services, &liveness);
+            timed = c.timed;
+            c.subs
+        }
         (Stage::Gles1, Some(_)) => gles1::checks(root, &app, display, &liveness, &captured),
         (Stage::Suspended, Some(_)) => {
             let c = suspended::checks(&after_marker(&app, marker), &liveness);
@@ -3768,10 +3809,8 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
         }
         (Stage::Title, Some(_)) => {
             let seen = titles.lock().map(|seen| seen.clone()).unwrap_or_default();
-            vec![(
-                "title",
-                title_check(&seen, FIXTURE_LABEL, TASK_LABEL, &liveness),
-            )]
+            timed.push(title_timed(&seen, &liveness));
+            Vec::new()
         }
         (Stage::Capture, Some(_)) => {
             let c = capture::checks(
@@ -5051,6 +5090,32 @@ mod tests {
         let timed = |flag| line_timed(("x", Err("no line".to_owned())), &liveness, &[("w", flag)]);
         assert_eq!(ruled(timed(false), Some(&starved)), (false, true));
         assert_eq!(ruled(timed(true), Some(&starved)), (true, false));
+    }
+
+    /// A task label that never reached the window keeps the `title-task` budget; one that came and was overwritten later (the title is not last) is an event starvation cannot add: judged.
+    #[test]
+    fn a_missing_task_title_on_a_starved_host_is_undecided() {
+        use crate::starvation::samples::load;
+        let starved = load(490, 5, 500);
+        let liveness = Ok(Liveness {
+            absent: vec![absent("title-task", Some(100))],
+            ..Liveness::default()
+        });
+        let t = |titles: &[&str]| titles.iter().map(|t| (*t).to_owned()).collect::<Vec<_>>();
+        let missing = t(&[FIXTURE_LABEL]);
+        assert_eq!(
+            ruled(title_timed(&missing, &liveness), Some(&starved)),
+            (true, false)
+        );
+        assert_eq!(
+            ruled(title_timed(&missing, &liveness), Some(&load(0, 5, 500))),
+            (false, true)
+        );
+        let overwritten = t(&[FIXTURE_LABEL, TASK_LABEL, WINDOW_TITLE]);
+        assert_eq!(
+            ruled(title_timed(&overwritten, &liveness), Some(&starved)),
+            (false, true)
+        );
     }
 
     /// Two missed acks in one check: the second is no consequence of the first's wait, so the check stays judged on a starved host.
