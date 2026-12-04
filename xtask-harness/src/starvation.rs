@@ -391,11 +391,21 @@ pub(crate) fn judge_row(
     services: &str,
     atld_log: &str,
 ) -> Option<ExitCode> {
-    let samples = live();
+    judge_row_on(cmd, faults, services, atld_log, live().as_ref())
+}
+
+/// [`judge_row`] over the samples the caller read (app.rs reads them once per judge).
+pub(crate) fn judge_row_on(
+    cmd: &str,
+    faults: &[Miss],
+    services: &str,
+    atld_log: &str,
+    samples: Option<&Samples>,
+) -> Option<ExitCode> {
     let faults: Vec<&Miss> = faults.iter().collect();
     let run = Run {
         hw: hw_of(atld_log),
-        ..Run::cpu(cmd, samples.as_ref())
+        ..Run::cpu(cmd, samples)
     };
     let ruling = red(&run, &faults, services)?;
     Some(undecided(cmd, cmd, &ruling))

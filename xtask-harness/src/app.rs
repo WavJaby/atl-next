@@ -3071,38 +3071,40 @@ impl StickyCase {
         }
     }
 
-    /// The pass line, or the reason the case failed. `atld` is atld's log at judge time: a not-sticky start after the kill is the restart it must not have.
+    /// The pass line, or the failing row: `Absent` where a watch step never came, else `Wrong`. `atld` is atld's log at judge time: a not-sticky start after the kill is the restart it must not have.
     /// `services` is the services log at judge time: the not-sticky fence ([`not_sticky_fence`]).
-    fn verdict(&self, atld: &str, services: &str, package: &str) -> Result<String, String> {
+    fn verdict(&self, atld: &str, services: &str, package: &str) -> Result<String, RowMiss> {
         let Some((at, starts_before)) = self.killed else {
-            return Err(
+            return Err(RowMiss::Absent(
                 "sticky: the first starts were never logged (AtlSticky, AtlNotSticky)".to_owned(),
-            );
+            ));
         };
         if let Some(e) = &self.kill_failed {
-            return Err(format!("sticky: {e}"));
+            return Err(RowMiss::Wrong(format!("sticky: {e}")));
         }
-        let importance = importance_verdict(self.importance.as_deref())?;
+        let importance = importance_verdict(self.importance.as_deref()).map_err(RowMiss::Wrong)?;
         let Some(restart) = self.restart_ms else {
-            return Err(format!("sticky: no {STICKY_RESTART:?} line after the kill"));
+            return Err(RowMiss::Absent(format!(
+                "sticky: no {STICKY_RESTART:?} line after the kill"
+            )));
         };
         // the start budget is PROC_START_TIMEOUT_BASE_MS x the multiplier atld logged for this run: the host may set it, so never a default
-        let hw = logged_hw(atld).map_err(|e| format!("sticky: {e}"))?;
+        let hw = logged_hw(atld).map_err(|e| RowMiss::Wrong(format!("sticky: {e}")))?;
         let gap = restart.saturating_sub(at);
         let (lo, hi) = (
             SERVICE_RESTART_DURATION_MS,
             SERVICE_RESTART_DURATION_MS + hw.scale(PROC_START_TIMEOUT_BASE_MS) + STICKY_SLACK_MS,
         );
         if !(lo..=hi).contains(&gap) {
-            return Err(format!(
+            return Err(RowMiss::Wrong(format!(
                 "sticky: restart {gap} ms after the kill, want {lo}..={hi} ms (the restart timer, then an attach within PROC_START_TIMEOUT)"
-            ));
+            )));
         }
         let restarted = started_count(atld, package, NOT_STICKY_PROC).saturating_sub(starts_before);
         if restarted > 0 {
-            return Err(format!(
+            return Err(RowMiss::Wrong(format!(
                 "notsticky: {restarted} start(s) after its process was ended: a NOT_STICKY service is not restarted (killServicesLocked, canStopIfKilled)"
-            ));
+            )));
         }
         not_sticky_fence(services, package)?;
         Ok(format!(
@@ -3139,8 +3141,9 @@ fn crash_restarts(services: &str, package: &str) -> Vec<u64> {
 
 /// The CRASH verdict: the first crash restarts after the normal delay (at least SERVICE_RESTART_DURATION, ActivityManagerConstants.java:223), the second after exactly
 /// BOUND_SERVICE_CRASH_RESTART_DURATION x 1 (crashCount 2), and nothing restarts it within the run after that.
-fn crash_verdict(services: &str, package: &str) -> Result<String, String> {
-    match crash_restarts(services, package).as_slice() {
+fn crash_verdict(services: &str, package: &str) -> Result<String, RowMiss> {
+    let delays = crash_restarts(services, package);
+    match delays.as_slice() {
         [first, second]
             if *first >= SERVICE_RESTART_DURATION_MS
                 && *first < BOUND_SERVICE_CRASH_RESTART_DURATION_MS
@@ -3150,9 +3153,23 @@ fn crash_verdict(services: &str, package: &str) -> Result<String, String> {
                 "crash: restarts after {first} ms, then {second} ms (crashCount 2)"
             ))
         }
-        delays => Err(format!(
-            "crash: AtlCrash restart delays {delays:?}, want [>= {SERVICE_RESTART_DURATION_MS}, {BOUND_SERVICE_CRASH_RESTART_DURATION_MS}] (crash backoff)"
-        )),
+        // no restart yet, or only the first in its normal range: the watch's crash steps, not reached (it waits for the second)
+        steps => {
+            let why = format!(
+                "crash: AtlCrash restart delays {steps:?}, want [>= {SERVICE_RESTART_DURATION_MS}, {BOUND_SERVICE_CRASH_RESTART_DURATION_MS}] (crash backoff)"
+            );
+            let normal = SERVICE_RESTART_DURATION_MS..BOUND_SERVICE_CRASH_RESTART_DURATION_MS;
+            let unreached = match steps {
+                [] => true,
+                [first] => normal.contains(first),
+                _ => false,
+            };
+            Err(if unreached {
+                RowMiss::Absent(why)
+            } else {
+                RowMiss::Wrong(why)
+            })
+        }
     }
 }
 
@@ -3167,20 +3184,20 @@ fn result_stall(atld: &str) -> Result<Duration, String> {
     Ok(Duration::from_millis(hw.scale(RESULT_STALL_BASE_MS)))
 }
 
-/// The not-sticky fence on the services log: a restart decided for AtlNotSticky before its process's death line is one it must not have. No death line: not judged.
-fn not_sticky_fence(services: &str, package: &str) -> Result<(), String> {
+/// The not-sticky fence on the services log: a restart decided for AtlNotSticky before its process's death line is one it must not have. No death line: Absent (the watch's death step), not judged.
+fn not_sticky_fence(services: &str, package: &str) -> Result<(), RowMiss> {
     let died = died_line(package, NOT_STICKY_PROC);
-    let end = services
-        .find(&died)
-        .ok_or_else(|| format!("notsticky: no `{died}` line in the services log"))?;
+    let end = services.find(&died).ok_or_else(|| {
+        RowMiss::Absent(format!("notsticky: no `{died}` line in the services log"))
+    })?;
     match services[..end]
         .lines()
         .find(|l| l.contains(RESTART_DECIDED) && l.contains(NOT_STICKY_CLASS))
     {
-        Some(line) => Err(format!(
+        Some(line) => Err(RowMiss::Wrong(format!(
             "notsticky: restart decided before its death: {}",
             line.trim()
-        )),
+        ))),
         None => Ok(()),
     }
 }
@@ -3320,6 +3337,22 @@ mod sticky_case_tests {
         assert!(crash_verdict(&(line(999) + &line(1_800_000)), pkg).is_err());
     }
 
+    /// A crash list short of its second restart (none, or only the first in its normal range) is the watch's absence; a first delay below the normal range is a wrong value.
+    #[test]
+    fn a_short_crash_list_is_absent_a_wrong_delay_is_not() {
+        let pkg = "com.example.atltest";
+        let line = |ms: u64| format!("services: restart of {pkg}/{pkg}.AtlCrash in {ms} ms\n");
+        assert!(matches!(crash_verdict("", pkg), Err(RowMiss::Absent(_))));
+        assert!(matches!(
+            crash_verdict(&line(SERVICE_RESTART_DURATION_MS), pkg),
+            Err(RowMiss::Absent(_))
+        ));
+        assert!(matches!(
+            crash_verdict(&line(SERVICE_RESTART_DURATION_MS - 1), pkg),
+            Err(RowMiss::Wrong(_))
+        ));
+    }
+
     /// The fence is the death line in the services log: without it nothing is judged, and a decision for AtlNotSticky before it is the restart.
     #[test]
     fn not_sticky_fence_orders_the_decision_before_the_death() {
@@ -3327,6 +3360,7 @@ mod sticky_case_tests {
         let no_death = "services: restart of com.example.atltest/com.example.atltest.AtlSticky scheduled (am_handler timer)\n";
         assert!(
             not_sticky_fence(no_death, pkg)
+                .map_err(|r| r.why().to_owned())
                 .unwrap_err()
                 .starts_with("notsticky: no `process com.example.atltest:notsticky (pid `")
         );
@@ -3348,7 +3382,9 @@ mod sticky_case_tests {
         let before = format!(
             "services: restart of {pkg}/{pkg}.AtlNotSticky scheduled (am_handler timer)\n{SERVICES_DIED}"
         );
-        let why = not_sticky_fence(&before, pkg).unwrap_err();
+        let why = not_sticky_fence(&before, pkg)
+            .map_err(|r| r.why().to_owned())
+            .unwrap_err();
         assert!(
             why.starts_with("notsticky: restart decided before its death: services: restart of"),
             "{why}"
@@ -3379,6 +3415,25 @@ mod sticky_case_tests {
         assert!(!pass(22_001), "past the attach budget");
     }
 
+    /// A missing sticky restart is the watch's absence (Absent); a restart below the bound's lower end is a wrong value (starvation cannot make a restart early).
+    #[test]
+    fn a_missing_restart_is_an_absence_a_wrong_gap_is_not() {
+        let atld = format!("{ATLD_X1}{ATLD_START}");
+        let missing = StickyCase {
+            restart_ms: None,
+            ..case(11_000)
+        };
+        assert!(matches!(
+            missing.verdict(&atld, SERVICES_DIED, "com.example.atltest"),
+            Err(RowMiss::Absent(_))
+        ));
+        let early = case(10_000 + SERVICE_RESTART_DURATION_MS - 1);
+        assert!(matches!(
+            early.verdict(&atld, SERVICES_DIED, "com.example.atltest"),
+            Err(RowMiss::Wrong(_))
+        ));
+    }
+
     /// A not-sticky start logged after the kill (atld's `started` line) fails the verdict; the starts before the kill do not count.
     #[test]
     fn not_sticky_restart_fails_and_its_first_start_does_not_count() {
@@ -3395,6 +3450,7 @@ mod sticky_case_tests {
             ..case(11_000)
         }
         .verdict(&restarted, SERVICES_DIED, "com.example.atltest")
+        .map_err(|r| r.why().to_owned())
         .unwrap_err();
         assert!(why.starts_with("notsticky: 1 start(s)"), "{why}");
     }
@@ -3407,7 +3463,10 @@ mod sticky_case_tests {
             "services: restart of {pkg}/{pkg}.AtlNotSticky scheduled (am_handler timer)\n{SERVICES_DIED}"
         );
         let atld = format!("{ATLD_X1}{ATLD_START}");
-        let why = case(11_000).verdict(&atld, &decided, pkg).unwrap_err();
+        let why = case(11_000)
+            .verdict(&atld, &decided, pkg)
+            .map_err(|r| r.why().to_owned())
+            .unwrap_err();
         assert!(
             why.starts_with("notsticky: restart decided before its death"),
             "{why}"
@@ -3506,6 +3565,7 @@ mod sticky_case_tests {
     fn verdict_refuses_a_log_without_the_multiplier() {
         let why = case(11_000)
             .verdict(ATLD_START, SERVICES_DIED, "com.example.atltest")
+            .map_err(|r| r.why().to_owned())
             .unwrap_err();
         assert!(
             why.starts_with("sticky: no \"hw timeouts: x\" line"),
@@ -3652,7 +3712,7 @@ impl ForegroundCase {
         services: &str,
         desktop: &[crate::session_bus::Call],
         grant: bool,
-    ) -> [Result<String, String>; 2] {
+    ) -> [Result<String, RowMiss>; 2] {
         [
             self.fgs_verdict(services, desktop, grant),
             self.timeout_verdict(services),
@@ -3664,47 +3724,49 @@ impl ForegroundCase {
         services: &str,
         desktop: &[crate::session_bus::Call],
         grant: bool,
-    ) -> Result<String, String> {
+    ) -> Result<String, RowMiss> {
         let shown = desktop.iter().any(is_fgs_notice);
-        if grant && !shown {
-            return Err(format!(
-                "fgs: no desktop notice {FGS_NOTICE_TITLE:?} / {FGS_NOTICE_BODY:?}: the FGS post did not reach the fake desktop service"
-            ));
-        }
+        // a notice without the grant is no lateness: Wrong before any step check
         if !grant && shown {
-            return Err(format!(
+            return Err(RowMiss::Wrong(format!(
                 "fgs: desktop notice {FGS_NOTICE_TITLE:?} shown without the POST_NOTIFICATIONS grant"
-            ));
+            )));
+        }
+        // startForeground posts its notice before the log line the kill waits for: an unreached kill explains a missing notice
+        if !self.fgs_killed {
+            return Err(RowMiss::Absent(format!(
+                "fgs: not killed: no {FGS_STARTED:?} line in log/<pkg>{FGS_PROC}.log, or no `start 1 of <pkg>/<pkg>.{FGS_CLASS} done` line in the services log"
+            )));
         }
         if let Some(e) = &self.kill_failed {
-            return Err(format!("fgs: {e}"));
+            return Err(RowMiss::Wrong(format!("fgs: {e}")));
         }
-        if !self.fgs_killed {
-            return Err(format!(
-                "fgs: not killed: no {FGS_STARTED:?} line in log/<pkg>{FGS_PROC}.log, or no `start 1 of <pkg>/<pkg>.{FGS_CLASS} done` line in the services log"
-            ));
+        if grant && !shown {
+            return Err(RowMiss::Wrong(format!(
+                "fgs: no desktop notice {FGS_NOTICE_TITLE:?} / {FGS_NOTICE_BODY:?}: the FGS post did not reach the fake desktop service"
+            )));
         }
         if !self.fgs_died {
-            return Err(format!(
+            return Err(RowMiss::Absent(format!(
                 "fgs: no death line `process <pkg>{FGS_PROC} (pid ` in the services log after the kill"
-            ));
+            )));
         }
         let ended = answered_count(services, FGS_ENDED);
         if ended == 0 {
-            return Err(format!(
+            return Err(RowMiss::Wrong(format!(
                 "fgs: the kill of {FGS_PROC} left no foreground state ended: no {FGS_ENDED:?} count"
-            ));
+            )));
         }
         Ok(format!(
             "fgs: startForeground ok; the kill ended the foreground state (x{ended})"
         ))
     }
 
-    fn timeout_verdict(&self, services: &str) -> Result<String, String> {
+    fn timeout_verdict(&self, services: &str) -> Result<String, RowMiss> {
         let (Some(start), Some(stop)) = (self.timeout_start, self.timeout_stop) else {
-            return Err(format!(
+            return Err(RowMiss::Absent(format!(
                 "fgstimeout: no {FGS_TIMEOUT_START:?} and {FGS_TIMEOUT_STOP:?} lines (AtlFgsSilent)"
-            ));
+            )));
         };
         // the timer is armed at the start's delivery, before onStartCommand logs its stamp (AS :6199-6204): the stop can fall a little before 30 s after the stamp
         let stopped_after = stop.saturating_sub(start);
@@ -3713,31 +3775,42 @@ impl ForegroundCase {
             FGS_START_TIMEOUT_MS + FGS_SLACK_MS,
         );
         if !(lo..=hi).contains(&stopped_after) {
-            return Err(format!(
+            return Err(RowMiss::Wrong(format!(
                 "fgstimeout: stopped {stopped_after} ms after its start, want {lo}..={hi} ms (ActivityManagerConstants :318)"
-            ));
+            )));
         }
         if self.timeout_pid.is_none() {
-            return Err(format!(
+            return Err(RowMiss::Wrong(format!(
                 "fgstimeout: no `started` line for {FGS_TIMEOUT_PROC} in atld's log"
-            ));
+            )));
         }
+        // a sample the watch never took: Absent; a sample that found the process alive (alive_after_stop) or still there (gone_after_anr): Wrong
         if self.alive_after_stop != Some(true) {
-            return Err(format!(
+            let why = format!(
                 "fgstimeout: alive {FGS_ALIVE_AFTER_STOP_MS} ms after its stop = {:?}, want Some(true): something ended it before the ANR",
                 self.alive_after_stop
-            ));
+            );
+            return Err(match self.alive_after_stop {
+                None => RowMiss::Absent(why),
+                Some(_) => RowMiss::Wrong(why),
+            });
         }
         if self.gone_after_anr != Some(true) {
-            return Err(format!(
+            let why = format!(
                 "fgstimeout: gone {} ms after its stop = {:?}, want Some(true): the silent bg ANR did not end it",
                 FGS_ANR_DELAY_MS + FGS_SLACK_MS,
                 self.gone_after_anr
-            ));
+            );
+            return Err(match self.gone_after_anr {
+                None => RowMiss::Absent(why),
+                Some(_) => RowMiss::Wrong(why),
+            });
         }
         let killed = answered_count(services, FGS_ANR_KILLED);
         if killed == 0 {
-            return Err(format!("fgstimeout: no {FGS_ANR_KILLED:?} count"));
+            return Err(RowMiss::Wrong(format!(
+                "fgstimeout: no {FGS_ANR_KILLED:?} count"
+            )));
         }
         Ok(format!(
             "fgstimeout: stopped {stopped_after} ms after its start (want {lo}..={hi}); alive at +{FGS_ALIVE_AFTER_STOP_MS} ms; ended by the ANR (x{killed})"
@@ -3800,6 +3873,7 @@ mod foreground_case_tests {
     fn the_fgs_row_needs_its_notice_on_the_desktop() {
         let without = passing()
             .fgs_verdict(&services(1, 1), &[crate::session_bus::Call::Close(1)], true)
+            .map_err(|r| r.why().to_owned())
             .unwrap_err();
         assert!(without.contains("no desktop notice"), "{without}");
         assert!(
@@ -3820,6 +3894,7 @@ mod foreground_case_tests {
         );
         let shown = passing()
             .fgs_verdict(&services(1, 1), &notify_calls(true), false)
+            .map_err(|r| r.why().to_owned())
             .unwrap_err();
         assert!(
             shown.contains("without the POST_NOTIFICATIONS grant"),
@@ -3851,6 +3926,7 @@ mod foreground_case_tests {
         assert!(
             alive_at_5
                 .timeout_verdict(&services(1, 1))
+                .map_err(|r| r.why().to_owned())
                 .unwrap_err()
                 .contains("before the ANR")
         );
@@ -3861,6 +3937,7 @@ mod foreground_case_tests {
         assert!(
             still_there
                 .timeout_verdict(&services(1, 1))
+                .map_err(|r| r.why().to_owned())
                 .unwrap_err()
                 .contains("silent bg ANR")
         );
@@ -3871,12 +3948,14 @@ mod foreground_case_tests {
         assert!(
             passing()
                 .timeout_verdict(&services(1, 0))
+                .map_err(|r| r.why().to_owned())
                 .unwrap_err()
                 .contains("silent bg ANR")
         );
         assert!(
             passing()
                 .fgs_verdict(&services(0, 1), &notify_calls(true), true)
+                .map_err(|r| r.why().to_owned())
                 .unwrap_err()
                 .contains("foreground state ended")
         );
@@ -3909,9 +3988,14 @@ mod foreground_case_tests {
             ..passing()
         };
         assert!(!not_yet.finished(u64::MAX));
+        assert!(matches!(
+            not_yet.fgs_verdict(&services(1, 1), &notify_calls(true), true),
+            Err(RowMiss::Absent(_))
+        ));
         assert!(
             not_yet
                 .fgs_verdict(&services(1, 1), &notify_calls(true), true)
+                .map_err(|r| r.why().to_owned())
                 .unwrap_err()
                 .contains("death line")
         );
@@ -4014,6 +4098,36 @@ fn watch_faults(rows: &[RowMiss], late: Option<&Miss>) -> Vec<Miss> {
     }
 }
 
+/// Files a failing row into judge's lists: an absent line into `absent`, a wrong value into `whys`.
+fn route(row: RowMiss, whys: &mut Vec<String>, absent: &mut Vec<String>) {
+    match row {
+        RowMiss::Absent(why) => absent.push(why),
+        RowMiss::Wrong(why) => whys.push(why),
+    }
+}
+
+/// The starvation rule over a red app run: `rows` are its failing rows, `progress_late` the watch's last late progress wait. Some(exit 4) when the rule excuses the red; a local run whose atld ended is never excused.
+fn rule_red(
+    local: bool,
+    atld_exited: bool,
+    rows: &[RowMiss],
+    progress_late: Option<&Miss>,
+    services: &str,
+    atld: &str,
+    samples: Option<&atl_host_load::Samples>,
+) -> Option<ExitCode> {
+    if !local || atld_exited {
+        return None;
+    }
+    crate::starvation::judge_row_on(
+        "app",
+        &watch_faults(rows, progress_late),
+        services,
+        atld,
+        samples,
+    )
+}
+
 /// The app gate's verdict from a finished run's logs: one judge for a run on this host and a remote UI run.
 fn judge(j: &AppJudge) -> Result<ExitCode> {
     let AppJudge {
@@ -4092,11 +4206,11 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
     if passed && !remote {
         match sticky.verdict(&atld_log, &services_log, app_name) {
             Ok(pass) => println!("app: pass {pass}"),
-            Err(why) => whys.push(why),
+            Err(row) => route(row, &mut whys, &mut absent),
         }
         match crash_verdict(&services_log, app_name) {
             Ok(pass) => println!("app: pass {pass}"),
-            Err(why) => whys.push(why),
+            Err(row) => route(row, &mut whys, &mut absent),
         }
         // the FGS rows (ForegroundCase) run in the same watch, from their own processes' logs
         for verdict in foreground.verdicts(
@@ -4106,7 +4220,7 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
         ) {
             match verdict {
                 Ok(pass) => println!("app: pass {pass}"),
-                Err(why) => whys.push(why),
+                Err(row) => route(row, &mut whys, &mut absent),
             }
         }
     }
@@ -4409,17 +4523,21 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
         for why in &whys {
             println!("app: FAIL {why}");
         }
-        // the starvation rule (starvation.rs) on a local run whose watch ran late; a run whose atld or app ended is never excused
-        if !remote
-            && !atld_exited
-            && progress_late.is_some()
-            && let Some(code) = crate::starvation::judge_row(
-                "app",
-                &watch_faults(&rows, progress_late),
-                &services_log,
-                &atld_log,
-            )
-        {
+        // the starvation rule (starvation.rs) on every local red; a run whose atld or app ended is never excused. The samples are read for a local red only
+        let samples = if remote {
+            None
+        } else {
+            crate::starvation::live()
+        };
+        if let Some(code) = rule_red(
+            !remote,
+            atld_exited,
+            &rows,
+            progress_late,
+            &services_log,
+            &atld_log,
+            samples.as_ref(),
+        ) {
             return Ok(code);
         }
         println!("{}", crate::verdict::gate(gate, &whys));
@@ -4823,6 +4941,20 @@ mod tests {
             watch_faults(&absent, None),
             vec![Miss::Wrong(a.to_owned()), Miss::Wrong(b.to_owned())]
         );
+    }
+
+    /// A fired timer rules a red with no late watch: judged on the gate's samples when local and atld is up. A remote run and a dead atld are never excused.
+    #[test]
+    fn a_fired_timer_rules_a_red_without_a_late_watch() {
+        use crate::starvation::samples::load;
+        let fired = "1001.600 I services: remove task 7: no destroy within 1s at=1001.500\n";
+        let rows = [RowMiss::Wrong("x".to_owned())];
+        let starved = load(490, 5, 500);
+        assert!(rule_red(true, false, &rows, None, fired, "", Some(&starved)).is_some());
+        assert!(rule_red(false, false, &rows, None, fired, "", Some(&starved)).is_none());
+        assert!(rule_red(true, true, &rows, None, fired, "", Some(&starved)).is_none());
+        let quiet = load(10, 5, 500);
+        assert!(rule_red(true, false, &rows, None, fired, "", Some(&quiet)).is_none());
     }
 
     /// XBD 8.3: the offset is added to local time to reach UTC, so east of Greenwich is negative; expected seconds = hh*3600 + mm*60 + ss with that sign.
