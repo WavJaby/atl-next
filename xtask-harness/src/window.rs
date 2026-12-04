@@ -3742,12 +3742,13 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
                 !args.exit_with_last_app,
             );
             timed = c.timed;
-            let mut sub = c.subs;
-            sub.push((
-                "atld-end",
-                capture::atld_end_judged(&captured, &atld_log, ended, args.exit_with_last_app),
+            timed.push(capture::atld_end_timed(
+                &captured,
+                &atld_log,
+                ended,
+                args.exit_with_last_app,
             ));
-            sub
+            c.subs
         }
         (Stage::Splash, Some(_)) => {
             let mut sub = splash::checks(&app, splash_shot.take(), opening_size(display));
@@ -3886,7 +3887,7 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
                 .filter_map(|(_, r)| r.as_ref().err())
                 .filter(|m| !matches!(m, Miss::NotReached { .. }))
                 .collect();
-            // sub-gate (d) times its own kill timer (its subject): that line is no timer of this run, and a failed (d) is never excused
+            // sub-gate (d) times its own kill timer (its subject): that line is no timer of this run, and a judged (d) failure is never excused (an undecided (d), a close-line absence, is not in `sub`)
             let subject = captured.lock().ok().and_then(|s| s.timeout_subject.clone());
             let subject_failed = sub.iter().any(|(name, r)| *name == "timeout" && r.is_err());
             let run = crate::starvation::Run {

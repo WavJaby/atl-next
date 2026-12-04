@@ -12,6 +12,7 @@
 //! by the services' timer (`no destroy within`) before that destroy. The delay must outlast the timer's printed duration (the product's KILL_TASK_PROCESSES_TIMEOUT, activity.rs).
 //! Last, `atld-end`: with `--exit-with-last-app` atld ends the run with status 0 and every process it ran is gone; without, the run goes on until the harness's stop ([`atld_end_judged`]).
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -26,8 +27,11 @@ use super::{
 };
 use crate::atld_run::capture_at;
 use crate::composer::{fnv1a64, word};
-use crate::starvation::Budget;
+use crate::starvation::{Budget, Timed};
 use crate::wait::{Miss, Wait, until, within};
+
+/// The second close's REMOVE_TASK wait and the F11 arm wait: (d)'s close-line absences, routed by the shared rule. The timer's own lines (`timer`, `timer-kill`) keep no budget.
+const TIMEOUT_ABSENCES: [&str; 2] = ["armed", "close-sent"];
 
 /// The fixture's log line for its GET_COMPOSER (xtask-harness/testdata/window Main.java): `composer GET_COMPOSER status=<ok|SECURITY|error> uid=<uid>`.
 const COMPOSER_LINE: &str = "composer GET_COMPOSER status=";
@@ -105,6 +109,9 @@ pub(super) struct Seen {
     pub(super) timeout_subject: Option<String>,
     /// Every process under atld just before the close (services, binderd, gralloc, the app, sandbox helpers): none may outlive the run's end (atld-end).
     pub(super) ran: Vec<u32>,
+    /// The settle budget of each picture whose captures never agreed (its index in `pictures`): local only, a remote run's pictures are judged.
+    #[serde(skip)]
+    pub(super) unsettled: Vec<(usize, Budget)>,
 }
 
 /// What a probe needs from the run: atld's root and the app's package (the capture route), where atld writes the bytes, and where its pictures go.
@@ -169,60 +176,91 @@ impl Probe {
             app_log,
             &|t: &str| t.contains(DRAW_LINE),
         ));
-        let picture = if drawn.is_ok() {
+        let (picture, unsettled) = if drawn.is_ok() {
             std::thread::sleep(INPUT_SETTLE);
             self.settle()
         } else {
-            Err("the fixture never drew".to_owned())
+            (Err("the fixture never drew".to_owned()), None)
         };
-        self.push(picture);
+        self.push(picture, unsettled);
     }
 
     /// Records one settled picture now: see [`Probe::settle`].
     pub(super) fn record_settled(&self) {
-        let picture = self.settle();
-        self.push(picture);
+        let (picture, unsettled) = self.settle();
+        self.push(picture, unsettled);
     }
 
-    /// Captures until two in a row agree in size and digest (the window has shown its frame), at most [`CAPTURE_WAIT`]. Past that, the last capture is the error:
-    /// a sub-gate that judges the picture then names it, a window still changing is not a picture of anything.
-    fn settle(&self) -> Result<Shot, String> {
-        let started = Instant::now();
-        let mut previous: Option<Shot> = None;
-        let mut last_error = String::new();
-        loop {
+    /// Captures until two in a row agree in size and digest (the window has shown its frame), at most [`CAPTURE_WAIT`] (declared wait `capture-settle`). Past that, the last capture is the error:
+    /// a sub-gate that judges the picture then names it, a window still changing is not a picture of anything. The budget: see [`settle_outcome`].
+    fn settle(&self) -> (Result<Shot, String>, Option<Budget>) {
+        let previous: RefCell<Option<Shot>> = RefCell::new(None);
+        let agreed: RefCell<Option<Shot>> = RefCell::new(None);
+        let last_error = RefCell::new(String::new());
+        let held = || {
             match self.shoot() {
                 Ok(shot) => {
+                    let mut previous = previous.borrow_mut();
                     if previous
                         .as_ref()
                         .is_some_and(|p| p.size == shot.size && p.digest == shot.digest)
                     {
-                        return Ok(shot);
+                        *agreed.borrow_mut() = Some(shot);
+                        return true;
                     }
-                    previous = Some(shot);
+                    *previous = Some(shot);
                 }
                 Err(e) => {
-                    previous = None;
-                    last_error = e;
+                    *previous.borrow_mut() = None;
+                    *last_error.borrow_mut() = e;
                 }
             }
-            if started.elapsed() >= CAPTURE_WAIT {
-                return Err(match previous {
-                    Some(p) => format!(
-                        "no two captures agreed within {CAPTURE_WAIT:?}: last {}x{} digest {:016x}",
-                        p.size.0, p.size.1, p.digest
-                    ),
-                    None => last_error,
-                });
-            }
-            std::thread::sleep(ATTEMPT_GAP);
-        }
+            false
+        };
+        let waited = within(&Wait::logs(
+            "capture-settle",
+            format!("no two captures agreed within {CAPTURE_WAIT:?}"),
+            CAPTURE_WAIT,
+            ATTEMPT_GAP,
+            &held,
+        ));
+        settle_outcome(waited, agreed.take(), previous.take(), last_error.take())
     }
 
-    fn push(&self, picture: Result<Shot, String>) {
+    fn push(&self, picture: Result<Shot, String>, unsettled: Option<Budget>) {
         if let Ok(mut seen) = self.seen.lock() {
+            if let Some(b) = unsettled {
+                let index = seen.pictures.len();
+                seen.unsettled.push((index, b));
+            }
             seen.pictures.push(picture);
         }
+    }
+}
+
+/// The settle's picture and budget. Only "captures came but no two agreed" keeps the budget (starvation can slow a frame's arrival); a failing capture (`previous` None at the bound) and a wrong picture are judged.
+fn settle_outcome(
+    waited: Result<crate::wait::Seen, Miss>,
+    agreed: Option<Shot>,
+    previous: Option<Shot>,
+    last_error: String,
+) -> (Result<Shot, String>, Option<Budget>) {
+    match waited {
+        Ok(crate::wait::Seen::At(_)) => (
+            agreed.ok_or_else(|| "the settle held without a picture".to_owned()),
+            None,
+        ),
+        Ok(crate::wait::Seen::Absent(b)) => match previous {
+            Some(p) => (
+                Err(format!(
+                    "no two captures agreed within {CAPTURE_WAIT:?}: last {}x{} digest {:016x}",
+                    p.size.0, p.size.1, p.digest
+                )),
+                Some(b),
+            ),
+            None => (Err(last_error), None),
+        },
+        Err(miss) => (Err(miss.text()), None),
     }
 }
 
@@ -288,6 +326,13 @@ fn keep_missing(absent: &mut Vec<Budget>, services: &str) {
     });
 }
 
+/// Drops the `gone` budget when `ended` fails for a reason other than survivors (a timeout kill, no pid): the survivors' absence is then no cause of that failure.
+fn keep_gone(absent: &mut Vec<Budget>, services: &str) {
+    if ended_judged(services, Some(Vec::new())).is_err() {
+        absent.retain(|b| b.wait != "gone");
+    }
+}
+
 /// The capture stage's probe, from the proxy's side: (a) the picture, then (b) the fixture's refusal, then a ping must be answered, then (c) the desktop closes the window (last: it ends the window).
 pub(super) fn drive(
     proxy: Proxy,
@@ -335,7 +380,7 @@ pub(super) fn drive(
         seen.ran = ran;
     }
     if probe.delayed_close {
-        arm_delayed_destroy(&proxy, app_log)?;
+        arm_delayed_destroy(&proxy, app_log, &mut absent)?;
     }
     let starved = if probe.starve_close {
         Some(Starved::start(atld)?)
@@ -366,7 +411,12 @@ pub(super) fn drive(
     let services = read(services_log);
     // read once, here: timed_close's second close writes its lines after this and must not count as present
     keep_missing(&mut absent, &services);
-    let still = killed_pids(&services).map(gone_within);
+    let still = killed_pids(&services).map(|pids| {
+        let (still, budget) = gone_within("gone", pids);
+        absent.extend(budget);
+        still
+    });
+    keep_gone(&mut absent, &services);
     let app = read(app_log);
     if let Ok(mut seen) = probe.seen.lock() {
         seen.close = Some(close_judged(&app, &services));
@@ -377,7 +427,7 @@ pub(super) fn drive(
     drop(starved);
     // after the rows above read their logs: the second close's lines must not reach them
     if probe.timeout_close {
-        let timeout = timed_close(&proxy, app_log, services_log, probe);
+        let timeout = timed_close(&proxy, app_log, services_log, probe, &mut absent);
         if let Ok(mut seen) = probe.seen.lock() {
             seen.timeout = Some(timeout);
         }
@@ -473,11 +523,13 @@ fn ended_judged(services: &str, still: Option<Vec<i32>>) -> Result<String, Strin
 
 /// Sub-gate (d) timeout: the fixture starts again through atld's control `start` (ime.rs relaunch does the same), F11 arms its delayed onDestroy, then the window closes. Only the lines after
 /// that close are judged ([`timeout_judged`]): the services' timer must end the new Task's process before the delayed destroy.
+/// `absent` keeps only [`TIMEOUT_ABSENCES`]: the timer's own lines and the killed pids are the sub-gate's subject (KILL_TASK_PROCESSES_TIMEOUT), never excused.
 fn timed_close(
     proxy: &Proxy,
     app_log: &Path,
     services_log: &Path,
     probe: &Probe,
+    absent: &mut Vec<Budget>,
 ) -> Result<String, String> {
     let app_start = len_of(app_log);
     let reply = crate::atld_run::control_at(&probe.root, &format!("start {}", probe.component))
@@ -489,35 +541,88 @@ fn timed_close(
         return Err("the relaunched fixture never drew".to_owned());
     }
     std::thread::sleep(INPUT_SETTLE);
-    arm_delayed_destroy(proxy, app_log)?;
+    arm_delayed_destroy(proxy, app_log, absent)?;
     let app_close = len_of(app_log);
     let services_close = len_of(services_log);
     proxy.inject_toplevel_close().map_err(|e| e.to_string())?;
-    wait_line_after(app_log, app_close, SENT_LINE, CLOSE_WAIT);
-    wait_line_after(services_log, services_close, TIMED_OUT, CLOSE_WAIT);
-    wait_line_after(services_log, services_close, KILLED_LINE, CLOSE_WAIT);
+    if let Ok(seen) = line_after(
+        "close-sent",
+        "the second close: the composer sent no REMOVE_TASK",
+        app_log,
+        app_close,
+        SENT_LINE,
+    ) {
+        seen_at(seen, absent);
+    }
+    // the timer's lines: (d)'s subject, so their absences keep no budget (a failed timer claim is never excused)
+    let _ = line_after(
+        "timer",
+        "no timer line after the second close",
+        services_log,
+        services_close,
+        TIMED_OUT,
+    );
+    let _ = line_after(
+        "timer-kill",
+        "no kill line after the second close",
+        services_log,
+        services_close,
+        KILLED_LINE,
+    );
     let app = text_after(app_log, app_close);
     let services = text_after(services_log, services_close);
+    // the shared rule: a REMOVE_TASK in the text judged came after its wait gave up, an event
+    if sent_task(&app).is_some() {
+        absent.retain(|b| b.wait != "close-sent");
+    }
     if let (Ok(mut seen), Some(sent)) = (probe.seen.lock(), sent_task(&app)) {
         seen.timeout_subject = Some(format!("remove task {sent}{TIMED_OUT}"));
     }
-    timeout_judged(&app, &services, killed_pids(&services).map(gone_within))
+    timeout_judged(
+        &app,
+        &services,
+        killed_pids(&services).map(|pids| gone_within("timeout-gone", pids).0),
+    )
 }
 
-/// F11 arms the shown fixture's delayed onDestroy (Main.java onKeyUp); Err when its line does not follow.
-fn arm_delayed_destroy(proxy: &Proxy, app_log: &Path) -> Result<(), String> {
+/// F11 arms the shown fixture's delayed onDestroy (Main.java onKeyUp); Err when its line does not follow, its absence's budget kept in `absent`.
+fn arm_delayed_destroy(
+    proxy: &Proxy,
+    app_log: &Path,
+    absent: &mut Vec<Budget>,
+) -> Result<(), String> {
     let start = len_of(app_log);
     for pressed in [true, false] {
         proxy
             .inject_key(KEY_F11, pressed)
             .map_err(|e| e.to_string())?;
     }
-    if !wait_line_after(app_log, start, ARMED_LINE, CLOSE_WAIT) {
+    let seen = line_after(
+        "armed",
+        "the fixture did not arm its delay",
+        app_log,
+        start,
+        ARMED_LINE,
+    )
+    .map_err(|m| m.text())?;
+    if seen_at(seen, absent).is_none() {
         return Err(format!(
             "no `{ARMED_LINE}` after F11: the fixture did not arm its delay"
         ));
     }
     Ok(())
+}
+
+/// Declared wait (bound [`CLOSE_WAIT`]) for `needle` in the log after byte `at`.
+fn line_after(
+    name: &'static str,
+    why: &str,
+    path: &Path,
+    at: usize,
+    needle: &str,
+) -> Result<crate::wait::Seen, Miss> {
+    let held = || text_after(path, at).contains(needle);
+    within(&Wait::logs(name, why, CLOSE_WAIT, ATTEMPT_GAP, &held))
 }
 
 /// The Task of the first REMOVE_TASK the composer sent in `app` (the caller passes the lines after the second close).
@@ -603,14 +708,23 @@ fn debug_ms(text: &str) -> Option<f64> {
     number.parse::<f64>().ok().map(|v| v * per_ms)
 }
 
-/// The pids of [`killed_pids`] still alive [`GONE_WAIT`] after the kill; none when they are all gone.
-fn gone_within(pids: Vec<i32>) -> Vec<i32> {
+/// The pids of [`killed_pids`] still alive [`GONE_WAIT`] after the kill (declared wait `name`); none when they are all gone. The budget only while a pid is left.
+fn gone_within(name: &'static str, pids: Vec<i32>) -> (Vec<i32>, Option<Budget>) {
     let alive = |pid: &i32| Path::new(&format!("/proc/{pid}")).exists();
-    let deadline = Instant::now() + GONE_WAIT;
-    while pids.iter().any(alive) && Instant::now() < deadline {
-        std::thread::sleep(ATTEMPT_GAP);
-    }
-    pids.into_iter().filter(|p| alive(p)).collect()
+    let held = || !pids.iter().any(alive);
+    let budget = match within(&Wait::logs(
+        name,
+        "a killed pid outlived the kill",
+        GONE_WAIT,
+        ATTEMPT_GAP,
+        &held,
+    )) {
+        Ok(crate::wait::Seen::Absent(b)) => Some(b),
+        _ => None,
+    };
+    let still: Vec<i32> = pids.iter().copied().filter(alive).collect();
+    let budget = budget.filter(|_| !still.is_empty());
+    (still, budget)
 }
 
 /// The log's length in bytes (all its segments): the offset [`text_after`] and [`wait_line_after`] count from.
@@ -730,11 +844,24 @@ pub(super) fn ended_with_last_app(atld_log: &str) -> bool {
 
 /// Sub-gate (c) atld-end: with `expect_end` (atld `--exit-with-last-app true`) the close's end of the last app ended the run: atld logged it, exited 0 by itself (`ended`), and none of the
 /// processes it ran before the close is left. Without it atld logged that the run goes on and was still running for the harness's `stop` (`ended` None): today's rule.
-pub(super) fn atld_end_judged(
+/// Timed: only the survivors' failure keeps the `atld-gone` wait's budget; every other failure is judged.
+pub(super) fn atld_end_timed(
     seen: &Mutex<Seen>,
     atld_log: &str,
     ended: Option<std::process::ExitStatus>,
     expect_end: bool,
+) -> Timed {
+    let mut budget = None;
+    let result = atld_end_judged(seen, atld_log, ended, expect_end, &mut budget);
+    absence_timed(("atld-end", result), budget)
+}
+
+fn atld_end_judged(
+    seen: &Mutex<Seen>,
+    atld_log: &str,
+    ended: Option<std::process::ExitStatus>,
+    expect_end: bool,
+    budget: &mut Option<Budget>,
 ) -> Result<String, String> {
     if !expect_end {
         if !atld_log.contains(RUN_GOES_ON) {
@@ -761,12 +888,20 @@ pub(super) fn atld_end_judged(
         return Err("no process under atld was recorded before the close".to_owned());
     }
     let alive = |pid: &u32| Path::new(&format!("/proc/{pid}")).exists();
-    let deadline = Instant::now() + GONE_WAIT;
-    while ran.iter().any(alive) && Instant::now() < deadline {
-        std::thread::sleep(ATTEMPT_GAP);
+    let held = || !ran.iter().any(alive);
+    if let Ok(crate::wait::Seen::Absent(b)) = within(&Wait::logs(
+        "atld-gone",
+        "a process atld ran outlived it",
+        GONE_WAIT,
+        ATTEMPT_GAP,
+        &held,
+    )) {
+        *budget = Some(b);
     }
     let left: Vec<u32> = ran.iter().copied().filter(alive).collect();
-    if !left.is_empty() {
+    if left.is_empty() {
+        *budget = None;
+    } else {
         return Err(format!(
             "pids {left:?} atld ran outlived it by {GONE_WAIT:?}"
         ));
@@ -822,8 +957,8 @@ fn refused(app_log: &Path, probe: &Probe) -> Result<String, String> {
     Ok(format!("uid {uid} {what}"))
 }
 
-/// The capture stage's sub-gates: (a) the picture is the quadrants at the window's `opening` size, (b) the refusal, (c) close / foreign / ended as timed subs (a missing line's budget, see keep_missing), then the liveness the probe's ping showed.
-/// `timed`: sub-gate (d) ran (the run goes on after the first close), so its row is judged too.
+/// The capture stage's sub-gates: (a) the picture is the quadrants at the window's `opening` size (timed: an unsettled picture's budget only), (b) the refusal, (c) close / foreign / ended as timed subs
+/// (a missing line's budget, see keep_missing / keep_gone), then the liveness the probe's ping showed. `timed`: sub-gate (d) ran (the run goes on after the first close): timed by its close-line absences only.
 pub(super) fn checks(
     seen: &Mutex<Seen>,
     opening: (u32, u32),
@@ -847,38 +982,52 @@ pub(super) fn checks(
         .unwrap_or_default();
     let never = || Err("the probe never closed the window".to_owned());
     let timeout = seen.lock().ok().and_then(|s| s.timeout.clone());
-    let mut subs = vec![
-        ("capture", judged(seen, 0, opening, false)),
+    let unsettled = seen.lock().ok().and_then(|s| {
+        s.unsettled
+            .iter()
+            .find(|(index, _)| *index == 0)
+            .map(|(_, b)| b.clone())
+    });
+    let subs = vec![
         ("refused", refusal),
         ("destroy", destroy.unwrap_or_else(never)),
     ];
+    let mut timed_subs = Vec::new();
     if timed {
-        subs.push((
-            "timeout",
-            timeout.unwrap_or_else(|| Err("the probe never ran the timed close".to_owned())),
+        // the timer claim (no budget among TIMEOUT_ABSENCES) stays judged, and a judged (d) is never excused (window.rs judge tail)
+        timed_subs.push(absence_timed(
+            (
+                "timeout",
+                timeout.unwrap_or_else(|| Err("the probe never ran the timed close".to_owned())),
+            ),
+            absence_of(liveness, &TIMEOUT_ABSENCES),
         ));
     }
     Checks {
         subs,
-        timed: vec![
-            absence_timed(
-                ("close", close.unwrap_or_else(never)),
-                absence_of(liveness, &["removed"]),
-            ),
-            absence_timed(
-                ("foreign", foreign.unwrap_or_else(never)),
-                absence_of(liveness, &["foreign-cause"]),
-            ),
-            absence_timed(
-                ("ended", ended.unwrap_or_else(never)),
-                absence_of(liveness, &["killed"]),
-            ),
-            ping_timed(
-                liveness,
-                "a ping after the captures was answered",
-                "no pong to the ping after the captures",
-            ),
-        ],
+        timed: timed_subs
+            .into_iter()
+            .chain([
+                absence_timed(("capture", judged(seen, 0, opening, false)), unsettled),
+                absence_timed(
+                    ("close", close.unwrap_or_else(never)),
+                    absence_of(liveness, &["removed"]),
+                ),
+                absence_timed(
+                    ("foreign", foreign.unwrap_or_else(never)),
+                    absence_of(liveness, &["foreign-cause"]),
+                ),
+                absence_timed(
+                    ("ended", ended.unwrap_or_else(never)),
+                    absence_of(liveness, &["killed", "gone"]),
+                ),
+                ping_timed(
+                    liveness,
+                    "a ping after the captures was answered",
+                    "no pong to the ping after the captures",
+                ),
+            ])
+            .collect(),
     }
 }
 
@@ -924,6 +1073,121 @@ mod tests {
         };
         assert_eq!(close_ruled(Some(&load(490, 5, 500))), (true, false));
         assert_eq!(close_ruled(Some(&load(10, 5, 10))), (false, true));
+    }
+
+    /// `ended` with a timeout kill or no pid fails for its own reason: the survivors' budget goes; a clean kill keeps it.
+    #[test]
+    fn a_survivor_next_to_a_timeout_kill_keeps_no_budget() {
+        use crate::window::tests::absent;
+        let killed =
+            "services: task 1 removed: killing com.example.atlwindow pids [4242] at=10.250\n";
+        let names = |services: &str| {
+            let mut budgets = vec![absent("gone", None), absent("killed", None)];
+            keep_gone(&mut budgets, services);
+            budgets.into_iter().map(|b| b.wait).collect::<Vec<_>>()
+        };
+        assert_eq!(names(killed), ["gone", "killed"]);
+        let timed_out = format!("{killed}services: remove task 1: no destroy within 1s\n");
+        assert_eq!(names(&timed_out), ["killed"]);
+        assert_eq!(names(&killed.replace("[4242]", "[]")), ["killed"]);
+    }
+
+    /// The settle keeps its budget only when captures came and never agreed; a capture that fails at the bound is judged.
+    #[test]
+    fn only_an_unagreed_settle_keeps_its_budget() {
+        use crate::window::tests::absent;
+        let shot = Shot {
+            size: (4, 2),
+            digest: 1,
+            rgba: Vec::new(),
+        };
+        let late = || Ok(crate::wait::Seen::Absent(absent("capture-settle", None)));
+        let (picture, budget) = settle_outcome(late(), None, Some(shot), String::new());
+        assert!(picture.is_err() && budget.is_some());
+        let (picture, budget) =
+            settle_outcome(late(), None, None, "no picture: refused".to_owned());
+        assert_eq!(
+            picture.map(|s| s.digest),
+            Err("no picture: refused".to_owned())
+        );
+        assert!(budget.is_none());
+    }
+
+    /// `capture` on a starved host: an unsettled picture is undecided, a wrong picture (no settle budget) judged.
+    #[test]
+    fn an_unsettled_picture_on_a_starved_host_is_undecided() {
+        use crate::starvation::samples::load;
+        use crate::window::tests::{absent, ruled};
+        let capture_ruled = |seen: Seen| {
+            let seen = Mutex::new(seen);
+            let liveness = Ok(Liveness::default());
+            let capture = checks(&seen, (4, 2), &liveness, false)
+                .timed
+                .into_iter()
+                .find(|t| t.sub.0 == "capture")
+                .expect("capture is a timed sub");
+            ruled(capture, Some(&load(490, 5, 500)))
+        };
+        let unsettled = Seen {
+            pictures: vec![Err("no two captures agreed".to_owned())],
+            unsettled: vec![(0, absent("capture-settle", Some(100)))],
+            ..Seen::default()
+        };
+        assert_eq!(capture_ruled(unsettled), (true, false));
+        let wrong = Seen {
+            pictures: vec![Ok(Shot {
+                size: (2, 2),
+                digest: 1,
+                rgba: Vec::new(),
+            })],
+            ..Seen::default()
+        };
+        assert_eq!(capture_ruled(wrong), (false, true));
+    }
+
+    /// (d) on a starved host: a missing second REMOVE_TASK is undecided; the timer's own line is the sub-gate's subject, so its absence (no budget kept) leaves (d) judged.
+    #[test]
+    fn only_a_close_line_absence_excuses_the_timed_close() {
+        use crate::starvation::samples::load;
+        use crate::window::tests::{absent, ruled};
+        let seen = Mutex::new(Seen {
+            timeout: Some(Err(
+                "the second close: the composer sent no REMOVE_TASK".to_owned()
+            )),
+            ..Seen::default()
+        });
+        let timeout_ruled = |wait: &str| {
+            let liveness = Ok(Liveness {
+                absent: vec![absent(wait, Some(100))],
+                ..Liveness::default()
+            });
+            let timeout = checks(&seen, (4, 2), &liveness, true)
+                .timed
+                .into_iter()
+                .find(|t| t.sub.0 == "timeout")
+                .expect("timeout is a timed sub");
+            ruled(timeout, Some(&load(490, 5, 500)))
+        };
+        assert_eq!(timeout_ruled("close-sent"), (true, false));
+        assert_eq!(timeout_ruled("armed"), (true, false));
+        assert_eq!(timeout_ruled("timer"), (false, true));
+        assert_eq!(timeout_ruled("timer-kill"), (false, true));
+    }
+
+    /// atld-end: a survivor keeps the `atld-gone` budget; the missing end line is judged. This test process is the survivor (alive for the whole GONE_WAIT).
+    #[test]
+    fn only_a_survivor_of_atld_keeps_its_budget() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let exit = Some(std::process::ExitStatus::from_raw(0));
+        let alive = Mutex::new(Seen {
+            ran: vec![std::process::id()],
+            ..Seen::default()
+        });
+        let ends = "atld: last app ended (pid 77, finished): the run ends\n";
+        let survived = atld_end_timed(&alive, ends, exit, true);
+        assert!(survived.sub.1.is_err() && survived.cpu.is_some());
+        let unlogged = atld_end_timed(&alive, "", exit, true);
+        assert!(unlogged.sub.1.is_err() && unlogged.cpu.is_none());
     }
 
     /// The close passes on the same Task and uid; another Task or another uid fails it.
@@ -984,6 +1248,9 @@ mod tests {
     fn atld_end_needs_status_0_and_no_survivor_or_the_run_going_on() {
         use std::os::unix::process::ExitStatusExt as _;
         let exit = |code: i32| Some(std::process::ExitStatus::from_raw(code << 8));
+        let atld_end_judged = |seen: &Mutex<Seen>, log: &str, ended, expect: bool| {
+            atld_end_judged(seen, log, ended, expect, &mut None)
+        };
         let gone = Mutex::new(Seen {
             ran: vec![u32::MAX],
             ..Seen::default()
