@@ -219,6 +219,9 @@ pub struct RemoteArgs {
     /// speakers. Test only.
     #[arg(long)]
     break_mix: bool,
+    /// Deliberate break of the Vulkan driver scoping, as `run-apk --break-vk-driver-files`: atld's loader check runs without VK_DRIVER_FILES, so a target with an ICD outside the run's set must fail the run at `gpu-vulkan:`.
+    #[arg(long)]
+    break_vk_driver_files: bool,
     /// Records the target's Hyprland session while the app holds: one record a second in `observe.jsonl` (its `atl.*` windows), and a verdict line. A target without exactly one Hyprland session is skipped, the reason logged.
     #[arg(long)]
     observe: bool,
@@ -1170,7 +1173,7 @@ impl RemoteArgs {
             no_app_seccomp: false,
             break_isa: false,
             break_render_path: false,
-            break_vk_driver_files: false,
+            break_vk_driver_files: self.break_vk_driver_files,
             break_webview_engine: false,
             pointer: self.pointer.clone(),
             drive: None,
