@@ -24,6 +24,7 @@
 //!
 //! The upgrade row (SP4-4, [`upgrade`]): a changed partitions fingerprint empties every package's code cache at boot.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -151,29 +152,104 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             .build(&root.join(FIXTURE), &work.join("app"), &[], None, None)?;
         (work, apk)
     };
-    let mut code = launch_arm(root, args, &work, &apk)?;
-    if signature_arm(root, args, &work)? == ExitCode::FAILURE {
-        code = ExitCode::FAILURE;
+    let codes = [
+        launch_arm(root, args, &work, &apk)?,
+        signature_arm(root, args, &work)?,
+        privapp_arm(root, args, &work)?,
+        persistent_system(root, args, &work, &apk)?,
+        persistent_data(root, args, &work, &apk)?,
+        identity(root, args, &work, &apk)?,
+        updated_system(root, args, &work)?,
+        upgrade(root, args, &work, &apk)?,
+    ];
+    Ok(worst(&codes))
+}
+
+/// Combines the arms' codes: any FAILURE is red; else an undecided arm (neither pass nor fail) outranks pass and yields to fail, so a starved arm is never dropped.
+fn worst(codes: &[ExitCode]) -> ExitCode {
+    if codes.contains(&ExitCode::FAILURE) {
+        return ExitCode::FAILURE;
     }
-    if privapp_arm(root, args, &work)? == ExitCode::FAILURE {
-        code = ExitCode::FAILURE;
+    let undecided = ExitCode::from(crate::verdict::UNDECIDED_EXIT);
+    if codes.contains(&undecided) {
+        return undecided;
     }
-    if persistent_system(root, args, &work, &apk)? == ExitCode::FAILURE {
-        code = ExitCode::FAILURE;
+    ExitCode::SUCCESS
+}
+
+/// One step of a chain: a declared wait's outcome, a plain check's own judgement, or not run (Skipped: an earlier step of its chain did not hold).
+#[derive(Debug)]
+enum Step {
+    Ok,
+    /// A declared wait's miss: Late (the starvation rule may excuse it) or Exited (a death, never excused).
+    Missed(Miss),
+    Failed,
+    Skipped,
+}
+
+impl Step {
+    fn of(r: Result<Instant, Miss>) -> Self {
+        match r {
+            Ok(_) => Self::Ok,
+            Err(miss) => Self::Missed(miss),
+        }
     }
-    if persistent_data(root, args, &work, &apk)? == ExitCode::FAILURE {
-        code = ExitCode::FAILURE;
+
+    fn from_bool(ok: bool) -> Self {
+        if ok { Self::Ok } else { Self::Failed }
     }
-    if identity(root, args, &work, &apk)? == ExitCode::FAILURE {
-        code = ExitCode::FAILURE;
+}
+
+/// An arm's steps by name (a wait's name, or a plain step such as `count`); a name never recorded is Skipped.
+#[derive(Default)]
+struct Steps(BTreeMap<&'static str, Step>);
+
+impl Steps {
+    fn set(&mut self, name: &'static str, step: Step) {
+        self.0.insert(name, step);
     }
-    if updated_system(root, args, &work)? == ExitCode::FAILURE {
-        code = ExitCode::FAILURE;
+
+    /// Records `name` as `f()` when `after` is Ok, else Skipped: a step runs only after the one before it in its chain.
+    fn gated(&mut self, name: &'static str, after: &str, f: impl FnOnce() -> Step) {
+        let step = if self.ok(after) { f() } else { Step::Skipped };
+        self.set(name, step);
     }
-    if upgrade(root, args, &work, &apk)? == ExitCode::FAILURE {
-        code = ExitCode::FAILURE;
+
+    fn ok(&self, name: &str) -> bool {
+        matches!(self.0.get(name), Some(Step::Ok))
     }
-    Ok(code)
+
+    /// A failing chain's cause: its first non-Ok step. A late wait's miss; a failed or skipped step is Wrong, named by the step (so two checks behind one failed step are one fault).
+    fn cause(&self, chain: &[&str]) -> Miss {
+        for name in chain {
+            match self.0.get(*name) {
+                Some(Step::Ok) => {}
+                Some(Step::Missed(miss)) => return miss.clone(),
+                _ => return Miss::Wrong(format!("step {name} did not hold")),
+            }
+        }
+        Miss::Wrong("check failed with every step Ok".to_owned())
+    }
+}
+
+/// A chain table's checks over the recorded steps: `(what, ok)` for [`judge_checks`] (ok = every step of its chain Ok), and the failing checks' causes, deduplicated (one wait instance = one fault).
+fn chain_checks<'a>(
+    table: &[(&'a str, &[&str])],
+    steps: &Steps,
+) -> (Vec<(&'a str, bool)>, Vec<Miss>) {
+    let mut checks = Vec::new();
+    let mut faults: Vec<Miss> = Vec::new();
+    for &(what, chain) in table {
+        let ok = chain.iter().all(|name| steps.ok(name));
+        checks.push((what, ok));
+        if !ok {
+            let cause = steps.cause(chain);
+            if !faults.contains(&cause) {
+                faults.push(cause);
+            }
+        }
+    }
+    (checks, faults)
 }
 
 /// The services' upgrade line (PackageManagerService.java:2246, system_services.rs).
@@ -397,7 +473,7 @@ fn identity(root: &Path, args: &Args, work: &Path, apk: &Path) -> Result<ExitCod
             both(&first) && (third.0, third.1) == (first.0, first.1),
         ),
     ];
-    let mut code = judge_rows("identity", &checks, &dir);
+    let identity = judge_rows("identity", &checks, &dir);
     let lock = [(
         "a second atld on the data root exits naming the holder's pid",
         second.2,
@@ -405,10 +481,7 @@ fn identity(root: &Path, args: &Args, work: &Path, apk: &Path) -> Result<ExitCod
     if !second.2 {
         println!("system-scan lock: {lock_why}");
     }
-    if judge_rows("lock", &lock, &dir) == ExitCode::FAILURE {
-        code = ExitCode::FAILURE;
-    }
-    Ok(code)
+    Ok(worst(&[identity, judge_rows("lock", &lock, &dir)]))
 }
 
 /// Copies the tree `from` to `to` (a fixture version is made from the fixture in scratch, never in the repo).
@@ -532,17 +605,13 @@ fn updated_system(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
         v3: version_apk(root, &rt, work, 3, Some(&other))?,
         v9: version_apk(root, &rt, work, 9, None)?,
     };
-    let mut code = updated_row(root, args, work, &v)?;
-    if store_lost(root, args, work, &v)? == ExitCode::FAILURE {
-        code = ExitCode::FAILURE;
-    }
-    if preinstalled(root, args, work, &v)? == ExitCode::FAILURE {
-        code = ExitCode::FAILURE;
-    }
-    if parse_fail(root, args, work, &v)? == ExitCode::FAILURE {
-        code = ExitCode::FAILURE;
-    }
-    Ok(code)
+    let codes = [
+        updated_row(root, args, work, &v)?,
+        store_lost(root, args, work, &v)?,
+        preinstalled(root, args, work, &v)?,
+        parse_fail(root, args, work, &v)?,
+    ];
+    Ok(worst(&codes))
 }
 
 /// The fixture versions of the updated-system rows: v1, v2, v9 by the system (debug) key, v3 by another key.
@@ -1191,6 +1260,8 @@ fn persistent_system(root: &Path, args: &Args, work: &Path, apk: &Path) -> Resul
     let run = launch_free(work, "persistent-system", vec![]);
     let mut atld = rt.start_atld(&run)?;
     let (app, atld_log, services) = (run.log(PACKAGE), run.atld_log(), run.log("services"));
+    let read = atl_diag::logfiles::read;
+    let mut steps = Steps::default();
     // control readiness has one meaning: the socket takes connections before any child of atld can print a line a harness waits on
     let spoke = |t: &str| !t.is_empty();
     let first_line = Wait::log(
@@ -1201,10 +1272,17 @@ fn persistent_system(root: &Path, args: &Args, work: &Path, apk: &Path) -> Resul
         &spoke,
     )
     .every(crate::wait::POLL);
-    let accepts = until_child(&first_line, &mut atld).is_ok() && run.control_accepts();
+    steps.set(
+        "system-scan-services-first-line",
+        Step::of(until_child(&first_line, &mut atld)),
+    );
+    steps.gated("accepts", "system-scan-services-first-line", || {
+        Step::from_bool(run.control_accepts())
+    });
     println!(
-        "system-scan: control probe: accepts={accepts}, services ready={}",
-        atl_diag::logfiles::read(&services).contains("services: ready")
+        "system-scan: control probe: accepts={}, services ready={}",
+        steps.ok("accepts"),
+        read(&services).contains("services: ready")
     );
     let has_create = |t: &str| t.contains(APP_CREATE);
     let autostart = Wait::log(
@@ -1215,30 +1293,22 @@ fn persistent_system(root: &Path, args: &Args, work: &Path, apk: &Path) -> Resul
         &has_create,
     )
     .every(LOOP_POLL);
-    let booted = until_child(&autostart, &mut atld).is_ok();
+    steps.set(
+        "system-scan-autostart",
+        Step::of(until_child(&autostart, &mut atld)),
+    );
     let first = started_pids(&std::fs::read_to_string(&atld_log).unwrap_or_default());
-    let single = booted
-        && first.len() == 1
-        && atl_diag::logfiles::read(&app).matches(APP_CREATE).count() == 1;
-    let mut checks = vec![
-        (
-            "the control socket accepts at the services' first line",
-            accepts,
-        ),
-        ("autostart: one start at boot, its onCreate once", single),
-        (
-            "no window or Task: no Activity was created",
-            !atl_diag::logfiles::read(&app).contains(MAIN_CREATE),
-        ),
-    ];
-    let killed = match first.first() {
-        Some(&pid) if single => kill_pid(pid).map_err(|e| format!("kill {pid}: {e}")),
-        _ => Err("no single start to kill".to_owned()),
-    };
-    checks.push((
-        "the exact host pid of that start was killed",
-        killed.is_ok(),
-    ));
+    steps.gated("count", "system-scan-autostart", || {
+        Step::from_bool(first.len() == 1 && read(&app).matches(APP_CREATE).count() == 1)
+    });
+    steps.set(
+        "no-window",
+        Step::from_bool(!read(&app).contains(MAIN_CREATE)),
+    );
+    steps.gated("kill", "count", || match first.first() {
+        Some(&pid) => Step::from_bool(kill_pid(pid).is_ok()),
+        None => Step::Failed,
+    });
     let two_starts = |t: &str| started_pids(t).len() > 1;
     let restart = Wait::log(
         "system-scan-restart",
@@ -1248,20 +1318,54 @@ fn persistent_system(root: &Path, args: &Args, work: &Path, apk: &Path) -> Resul
         &two_starts,
     )
     .every(LOOP_POLL);
-    let restarted = killed.is_ok() && until_child(&restart, &mut atld).is_ok();
-    checks.push((
-        "restart: a new process, logged as a persistent restart",
-        restarted && atl_diag::logfiles::read(&services).contains(&format!("{RESTART} {PACKAGE}")),
-    ));
+    steps.gated("system-scan-restart", "kill", || {
+        Step::of(until_child(&restart, &mut atld))
+    });
+    steps.gated("restart-line", "system-scan-restart", || {
+        Step::from_bool(read(&services).contains(&format!("{RESTART} {PACKAGE}")))
+    });
     // the daemon's stop: atld's `stop`, then the log after its stop line must hold no start
     let _ = run.stop(&mut atld)?;
     let log = std::fs::read_to_string(&atld_log).unwrap_or_default();
-    let after_stop = log
-        .split_once("control: stop")
-        .is_some_and(|(_, after)| started_pids(after).is_empty());
-    checks.push(("daemon stop: no start after the stop", booted && after_stop));
-    judge_arm("persistent-system", &checks, &run, &services)
+    steps.gated("after-stop", "system-scan-autostart", || {
+        Step::from_bool(
+            log.split_once("control: stop")
+                .is_some_and(|(_, after)| started_pids(after).is_empty()),
+        )
+    });
+    judge_arm("persistent-system", SYSTEM_CHECKS, &steps, &run, &services)
 }
+
+/// The system arm's checks: each text with its chain of step names (a wait's name, or a plain step). A check holds when every step of its chain holds.
+const SYSTEM_CHECKS: &[(&str, &[&str])] = &[
+    (
+        "the control socket accepts at the services' first line",
+        &["system-scan-services-first-line", "accepts"],
+    ),
+    (
+        "autostart: one start at boot, its onCreate once",
+        &["system-scan-autostart", "count"],
+    ),
+    ("no window or Task: no Activity was created", &["no-window"]),
+    (
+        "the exact host pid of that start was killed",
+        &["system-scan-autostart", "count", "kill"],
+    ),
+    (
+        "restart: a new process, logged as a persistent restart",
+        &[
+            "system-scan-autostart",
+            "count",
+            "kill",
+            "system-scan-restart",
+            "restart-line",
+        ],
+    ),
+    (
+        "daemon stop: no start after the stop",
+        &["system-scan-autostart", "after-stop"],
+    ),
+];
 
 /// The data arm: the same APK as an install session (FLAG_SYSTEM off), so its persistent flag is dropped at the scan. The boot pass starts nothing for it; a launch starts it; it ends and
 /// no restart follows.
@@ -1274,6 +1378,8 @@ fn persistent_data(root: &Path, args: &Args, work: &Path, apk: &Path) -> Result<
     );
     let mut atld = rt.start_atld(&run)?;
     let (app, atld_log, services) = (run.log(PACKAGE), run.atld_log(), run.log("services"));
+    let read = atl_diag::logfiles::read;
+    let mut steps = Steps::default();
     let boot_pass = |t: &str| t.contains(BOOT_PASS);
     let pass = Wait::log(
         "system-scan-boot-pass",
@@ -1283,14 +1389,16 @@ fn persistent_data(root: &Path, args: &Args, work: &Path, apk: &Path) -> Result<
         &boot_pass,
     )
     .every(LOOP_POLL);
-    let booted = until_child(&pass, &mut atld).is_ok();
-    let autostarted =
-        atl_diag::logfiles::read(&services).contains(&format!("{AUTOSTART} {PACKAGE}"));
-    let mut checks = vec![(
-        "no autostart: the boot pass starts no /data package",
-        booted && !autostarted,
-    )];
-    let launch = booted && run.control(&format!("start {PACKAGE}/.Main")).is_ok();
+    steps.set(
+        "system-scan-boot-pass",
+        Step::of(until_child(&pass, &mut atld)),
+    );
+    steps.gated("no-autostart", "system-scan-boot-pass", || {
+        Step::from_bool(!read(&services).contains(&format!("{AUTOSTART} {PACKAGE}")))
+    });
+    steps.gated("control-start", "system-scan-boot-pass", || {
+        Step::from_bool(run.control(&format!("start {PACKAGE}/.Main")).is_ok())
+    });
     let has_create = |t: &str| t.contains(APP_CREATE);
     let launched = Wait::log(
         "system-scan-launch",
@@ -1300,56 +1408,112 @@ fn persistent_data(root: &Path, args: &Args, work: &Path, apk: &Path) -> Result<
         &has_create,
     )
     .every(LOOP_POLL);
-    let started = launch && until_child(&launched, &mut atld).is_ok();
-    checks.push(("a launch starts the /data app", started));
-    let mut ended_then_quiet = false;
-    if let Some(pid) = started_pids(&std::fs::read_to_string(&atld_log).unwrap_or_default())
+    steps.gated("system-scan-launch", "control-start", || {
+        Step::of(until_child(&launched, &mut atld))
+    });
+    match started_pids(&std::fs::read_to_string(&atld_log).unwrap_or_default())
         .last()
         .copied()
     {
-        let want_end = move |t: &str| ended(t, pid);
-        let finish = Wait::log(
-            "system-scan-end",
-            format!("host pid {pid} did not end within {LIMIT:?}"),
-            LIMIT,
-            &atld_log,
-            &want_end,
-        )
-        .every(LOOP_POLL);
-        let did_end = until_child(&finish, &mut atld).is_ok();
-        // the services' death line: app_died logs any restart before it, so once the line is there the decision is in both logs (no timed quiet window)
-        let is_died =
-            |t: &str| t.contains(&format!("process {PACKAGE} (pid ")) && t.contains(") died");
-        let died = Wait::log(
-            "system-scan-died",
-            format!("no death line for {PACKAGE} within {LIMIT:?}"),
-            LIMIT,
-            &services,
-            &is_died,
-        )
-        .every(LOOP_POLL);
-        let services_done = until_child(&died, &mut atld).is_ok();
-        ended_then_quiet = started
-            && did_end
-            && services_done
-            && started_pids(&std::fs::read_to_string(&atld_log).unwrap_or_default()).len() == 1
-            && !atl_diag::logfiles::read(&services).contains(&format!("{RESTART} {PACKAGE}"));
+        Some(pid) => {
+            let want_end = move |t: &str| ended(t, pid);
+            let finish = Wait::log(
+                "system-scan-end",
+                format!("host pid {pid} did not end within {LIMIT:?}"),
+                LIMIT,
+                &atld_log,
+                &want_end,
+            )
+            .every(LOOP_POLL);
+            steps.set("system-scan-end", Step::of(until_child(&finish, &mut atld)));
+            // the services' death line: app_died logs any restart before it, so once the line is there the decision is in both logs (no timed quiet window)
+            let is_died =
+                |t: &str| t.contains(&format!("process {PACKAGE} (pid ")) && t.contains(") died");
+            let died = Wait::log(
+                "system-scan-died",
+                format!("no death line for {PACKAGE} within {LIMIT:?}"),
+                LIMIT,
+                &services,
+                &is_died,
+            )
+            .every(LOOP_POLL);
+            steps.set("system-scan-died", Step::of(until_child(&died, &mut atld)));
+            let starts =
+                started_pids(&std::fs::read_to_string(&atld_log).unwrap_or_default()).len();
+            steps.set(
+                "quiet",
+                Step::from_bool(
+                    starts == 1 && !read(&services).contains(&format!("{RESTART} {PACKAGE}")),
+                ),
+            );
+        }
+        None => {
+            steps.set("system-scan-end", Step::Skipped);
+            steps.set("system-scan-died", Step::Skipped);
+            steps.set("quiet", Step::Skipped);
+        }
     }
-    checks.push(("the ended /data app is not restarted", ended_then_quiet));
     let _ = run.stop(&mut atld)?;
-    judge_arm("persistent-data", &checks, &run, &services)
+    judge_arm("persistent-data", DATA_CHECKS, &steps, &run, &services)
 }
 
-/// Prints the arm's verdict: pass, or the failing checks with the tails of atld's, the app's and the services' logs.
-fn judge_arm(arm: &str, checks: &[(&str, bool)], run: &Run, services: &Path) -> Result<ExitCode> {
+/// The data arm's checks (chains as [`SYSTEM_CHECKS`]).
+const DATA_CHECKS: &[(&str, &[&str])] = &[
+    (
+        "no autostart: the boot pass starts no /data package",
+        &["system-scan-boot-pass", "no-autostart"],
+    ),
+    (
+        "a launch starts the /data app",
+        &[
+            "system-scan-boot-pass",
+            "control-start",
+            "system-scan-launch",
+        ],
+    ),
+    (
+        "the ended /data app is not restarted",
+        &[
+            "system-scan-boot-pass",
+            "control-start",
+            "system-scan-launch",
+            "system-scan-end",
+            "system-scan-died",
+            "quiet",
+        ],
+    ),
+];
+
+/// Prints the arm's verdict: pass, or the failing checks with the tails of atld's, the app's and the services' logs. A failing run is judged by the starvation rule first
+/// (faults = the chains' causes); a run whose atld or watched child exited is never excused.
+fn judge_arm(
+    arm: &str,
+    table: &[(&str, &[&str])],
+    steps: &Steps,
+    run: &Run,
+    services: &Path,
+) -> Result<ExitCode> {
     let row = format!("system-scan {arm}");
-    let whys = judge_checks(&row, checks);
+    let (checks, faults) = chain_checks(table, steps);
+    let whys = judge_checks(&row, &checks);
     if whys.is_empty() {
         println!("system-scan: {arm} pass ({} checks)", checks.len());
         return Ok(ExitCode::SUCCESS);
     }
     let read = atl_diag::logfiles::read;
-    println!("---- atld log\n{}", tail(&read(&run.atld_log()), TAIL));
+    let atld_text = read(&run.atld_log());
+    let exited = faults
+        .iter()
+        .any(|miss| matches!(miss, Miss::Exited { .. }));
+    let judged = if exited {
+        None
+    } else {
+        crate::starvation::judge_row(&row, &faults, &read(services), &atld_text)
+    };
+    if let Some(code) = judged {
+        return Ok(code);
+    }
+    println!("---- atld log\n{}", tail(&atld_text, TAIL));
     println!(
         "---- app log (last {TAIL})\n{}",
         tail(&read(&run.log(PACKAGE)), TAIL)
@@ -1360,4 +1524,104 @@ fn judge_arm(arm: &str, checks: &[(&str, bool)], run: &Run, services: &Path) -> 
     );
     println!("{}", crate::verdict::gate(&row, &whys));
     Ok(ExitCode::FAILURE)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::ExitCode;
+    use std::time::Duration;
+
+    use atl_host_load::Span;
+
+    use super::{DATA_CHECKS, SYSTEM_CHECKS, Step, Steps, chain_checks, worst};
+    use crate::starvation::samples::{S, load};
+    use crate::starvation::{Budget, Run, red};
+    use crate::wait::Miss;
+
+    /// A late wait over [0.5 s, 1.5 s] of a 1 s bound, needing 100 ms quiet.
+    fn late(name: &str) -> Miss {
+        Miss::Late {
+            name: name.to_owned(),
+            why: format!("{name} late"),
+            budget: Some(Budget {
+                wait: name.to_owned(),
+                bound: Duration::from_secs(1),
+                need: Some(Duration::from_millis(100)),
+                span: Span {
+                    from_ns: S / 2,
+                    to_ns: S * 3 / 2,
+                },
+            }),
+        }
+    }
+
+    /// A system arm's steps with everything but its autostart holding (the kill, count and restart steps unrecorded: Skipped).
+    fn system_steps(autostart: Step) -> Steps {
+        let mut steps = Steps::default();
+        steps.set("system-scan-services-first-line", Step::Ok);
+        steps.set("accepts", Step::Ok);
+        steps.set("system-scan-autostart", autostart);
+        steps.set("no-window", Step::Ok);
+        steps.set("after-stop", Step::Ok);
+        steps
+    }
+
+    #[test]
+    fn an_undecided_arm_is_not_dropped() {
+        let undecided = ExitCode::from(crate::verdict::UNDECIDED_EXIT);
+        assert_eq!(worst(&[ExitCode::SUCCESS, undecided]), undecided);
+        assert_eq!(worst(&[undecided, ExitCode::FAILURE]), ExitCode::FAILURE);
+        assert_eq!(
+            worst(&[ExitCode::SUCCESS, ExitCode::SUCCESS]),
+            ExitCode::SUCCESS
+        );
+    }
+
+    #[test]
+    fn a_late_autostart_alone_is_one_fault() {
+        let wait = late("system-scan-autostart");
+        let (_, faults) = chain_checks(SYSTEM_CHECKS, &system_steps(Step::Missed(wait.clone())));
+        assert_eq!(faults, vec![wait.clone()]);
+        assert!(
+            red(
+                &Run::cpu("system-scan persistent-system", Some(&load(490, 5, 500))),
+                &[&wait],
+                ""
+            )
+            .is_some(),
+            "the late autostart on a starved host is undecided"
+        );
+        assert_eq!(
+            red(
+                &Run::cpu("system-scan persistent-system", Some(&load(0, 5, 500))),
+                &[&wait],
+                ""
+            ),
+            None,
+            "the same late autostart on a quiet host stays red"
+        );
+        // a failed kill behind an ok autostart: one Wrong, shared by the kill and the restart checks
+        let mut steps = system_steps(Step::Ok);
+        steps.set("count", Step::Ok);
+        steps.set("kill", Step::Failed);
+        let (_, faults) = chain_checks(SYSTEM_CHECKS, &steps);
+        assert_eq!(faults.len(), 1, "{faults:?}");
+        assert!(matches!(faults[0], Miss::Wrong(_)));
+        // a failed no-window beside it: two faults
+        steps.set("no-window", Step::Failed);
+        let (_, faults) = chain_checks(SYSTEM_CHECKS, &steps);
+        assert_eq!(faults.len(), 2, "{faults:?}");
+    }
+
+    #[test]
+    fn a_data_app_end_after_a_late_launch_is_one_fault() {
+        let launch = late("system-scan-launch");
+        let mut steps = Steps::default();
+        steps.set("system-scan-boot-pass", Step::Ok);
+        steps.set("no-autostart", Step::Ok);
+        steps.set("control-start", Step::Ok);
+        steps.set("system-scan-launch", Step::Missed(launch.clone()));
+        let (_, faults) = chain_checks(DATA_CHECKS, &steps);
+        assert_eq!(faults, vec![launch]);
+    }
 }
