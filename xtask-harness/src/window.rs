@@ -749,8 +749,13 @@ pub fn verdict(app_log: &str, marker: &str, atld_exited: bool, window_ms: u64) -
     Verdict {
         marker_ms: Some(marker_ms),
         fault: faults.first().map(|f| fault_text(*f, marker_ms)),
-        timed_fault: !faults.is_empty() && faults.iter().all(|(_, f)| *f == Fault::Unserved),
+        timed_fault: all_timed(&faults),
     }
+}
+
+/// Faults exist and every one is [`Fault::Unserved`] (a binder wait, the starvation rule's timer); one crash, abort, kill or atld exit -> false, never excused.
+fn all_timed(faults: &[(u64, Fault)]) -> bool {
+    !faults.is_empty() && faults.iter().all(|(_, f)| *f == Fault::Unserved)
 }
 
 /// A fault's text, its time told relative to `resumed_ms`.
@@ -802,9 +807,20 @@ pub(crate) fn fault_after(
     resumed_ms: u64,
     atld_exited: bool,
 ) -> Option<String> {
-    faults_in(app_log, from_ms, window_ms, atld_exited)
-        .first()
-        .map(|f| fault_text(*f, resumed_ms))
+    fault_after_timed(app_log, from_ms, window_ms, resumed_ms, atld_exited).map(|(text, _)| text)
+}
+
+/// [`fault_after`] + whether every fault there is a binder wait ([`Verdict::timed_fault`]'s rule): the app gate's red goes to the starvation rule only then.
+pub(crate) fn fault_after_timed(
+    app_log: &str,
+    from_ms: u64,
+    window_ms: u64,
+    resumed_ms: u64,
+    atld_exited: bool,
+) -> Option<(String, bool)> {
+    let faults = faults_in(app_log, from_ms, window_ms, atld_exited);
+    let first = faults.first()?;
+    Some((fault_text(*first, resumed_ms), all_timed(&faults)))
 }
 
 /// One synthetic app log and what the verdict must say about it.

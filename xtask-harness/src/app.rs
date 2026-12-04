@@ -4383,22 +4383,30 @@ fn route(row: RowMiss, whys: &mut Vec<String>, absent: &mut Vec<String>, late: &
     }
 }
 
-/// The starvation rule over a red app run: `rows` are its failing rows, `progress_late` the watch's last late progress wait. Some(exit 4) when the rule excuses the red; a local run whose atld ended is never excused.
+/// Whether a red app run may go to the starvation rule: a local run whose atld is up and whose app faults, if any, are all binder waits ([`fault_timed`]). A crash, abort or kill is never excused,
+/// whatever binder line stands beside it: the rule's fired timer decides alone (starvation::red), so it must never see such a run.
+fn excusable(local: bool, atld_exited: bool, fault: Option<&(String, bool)>) -> bool {
+    local && !atld_exited && fault.is_none_or(|(_, timed)| *timed)
+}
+
+/// The starvation rule over a red app run ([`excusable`] only): `rows` are its failing rows, `progress_late` the watch's last late progress wait, `app` the app log, whose binder wait lines
+/// (starvation.rs TIMERS, `Log::App`) the rule judges as fired timers; a binder fault stays a `Wrong` row, so only its timer can excuse it. Some(exit 4) when the rule excuses the red.
 fn rule_red(
-    local: bool,
-    atld_exited: bool,
+    excusable: bool,
     rows: &[RowMiss],
     progress_late: Option<&Miss>,
+    app: &str,
     services: &str,
     atld: &str,
     samples: Option<&atl_host_load::Samples>,
 ) -> Option<ExitCode> {
-    if !local || atld_exited {
+    if !excusable {
         return None;
     }
     crate::starvation::judge_row_on(
         "app",
         &watch_faults(rows, progress_late, samples),
+        app,
         services,
         atld,
         samples,
@@ -4435,7 +4443,7 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
     } = *j;
     let read = atl_diag::logfiles::read;
     let app = read(&run.log(app_name));
-    let fault = fault(&app, atld_exited);
+    let fault = fault_timed(&app, atld_exited);
     let services_log = read(&run.log("services"));
     if verbose {
         println!("---- app log\n{app}");
@@ -4457,7 +4465,7 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
     // judged_lines rows whose line never came ([`RowMiss::Absent`]); a wait that ran out its bound ([`RowMiss::Late`]); every other why is a wrong value
     let mut absent = Vec::new();
     let mut late = Vec::new();
-    if let Some(f) = &fault {
+    if let Some((f, _)) = &fault {
         whys.push(format!("the app faulted: {f}"));
         println!("---- app log (last {TAIL} lines)\n{}", tail(&app, TAIL));
     }
@@ -4824,17 +4832,17 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
         for why in &whys {
             println!("app: FAIL {why}");
         }
-        // the starvation rule (starvation.rs) on every local red; a run whose atld or app ended is never excused. The samples are read for a local red only
+        // the starvation rule (starvation.rs) on every local red; a run whose atld ended or whose app crashed, aborted or was killed is never excused. The samples are read for a local red only
         let samples = if remote {
             None
         } else {
             crate::starvation::live()
         };
         if let Some(code) = rule_red(
-            !remote,
-            atld_exited,
+            excusable(!remote, atld_exited, fault.as_ref()),
             &rows,
             progress_late,
+            &app,
             &services_log,
             &atld_log,
             samples.as_ref(),
@@ -5066,8 +5074,13 @@ fn remote_verdict(
 
 /// The app's first fault up to the watch's end (marker + WINDOW_MS), from the log's start: the app's other threads run before onCreate (hwui's RenderThread made its EGL context 50 ms before the marker when it aborted, round-4 run). None without a marker.
 fn fault(app_log: &str, atld_exited: bool) -> Option<String> {
+    fault_timed(app_log, atld_exited).map(|(text, _)| text)
+}
+
+/// [`fault`] + whether every fault in that span is a binder wait (window::fault_after_timed): only then may the starvation rule weigh the red ([`excusable`]).
+fn fault_timed(app_log: &str, atld_exited: bool) -> Option<(String, bool)> {
     let marker_ms = window::verdict(app_log, MARKER, atld_exited, WINDOW_MS).marker_ms?;
-    window::fault_after(app_log, 0, marker_ms + WINDOW_MS, marker_ms, atld_exited)
+    window::fault_after_timed(app_log, 0, marker_ms + WINDOW_MS, marker_ms, atld_exited)
 }
 
 /// The key whose exact exit total the fixture forces: `Main.channels()` (run once from onCreate) calls `getNotificationChannel` 3 times, each counted `answered` by the services (notification.rs).
@@ -5309,11 +5322,82 @@ mod tests {
         let fired = "1001.600 I services: remove task 7: no destroy within 1s at=1001.500\n";
         let rows = [RowMiss::Wrong("x".to_owned())];
         let starved = load(490, 5, 500);
-        assert!(rule_red(true, false, &rows, None, fired, "", Some(&starved)).is_some());
-        assert!(rule_red(false, false, &rows, None, fired, "", Some(&starved)).is_none());
-        assert!(rule_red(true, true, &rows, None, fired, "", Some(&starved)).is_none());
-        let quiet = load(10, 5, 500);
-        assert!(rule_red(true, false, &rows, None, fired, "", Some(&quiet)).is_none());
+        let red = |local, atld_exited, samples| {
+            rule_red(
+                excusable(local, atld_exited, None),
+                &rows,
+                None,
+                "",
+                fired,
+                "",
+                Some(samples),
+            )
+        };
+        assert!(red(true, false, &starved).is_some());
+        assert!(red(false, false, &starved).is_none());
+        assert!(red(true, true, &starved).is_none());
+        assert!(red(true, false, &load(10, 5, 500)).is_none());
+    }
+
+    /// A late progress wait the host starved (need 100 ms, 980 ms of its 1 s stalled) excuses an all-absent red alone; a binder wait line in the app log (wall 1001 s = mono 1 s, after the
+    /// watch's window, so no app fault) is a fired libbinder timer that decides instead: its need is unset, so it is judged and the red stands.
+    #[test]
+    fn a_binder_wait_line_rules_the_app_red() {
+        use crate::starvation::{Budget, samples::load};
+        let starved = load(490, 5, 500);
+        let progress = Miss::Late {
+            name: "progress".to_owned(),
+            why: "no progress within 1s".to_owned(),
+            budget: Some(Budget {
+                wait: "progress".to_owned(),
+                bound: Duration::from_secs(1),
+                need: Some(Duration::from_millis(100)),
+                span: atl_host_load::Span {
+                    from_ns: 0,
+                    to_ns: 1_000_000_000,
+                },
+            }),
+        };
+        let rows = [RowMiss::Absent("x".to_owned())];
+        let red = |app: &str| rule_red(true, &rows, Some(&progress), app, "", "", Some(&starved));
+        assert!(red("").is_some(), "the late wait alone is starved");
+        let app = line(T - 2 * WINDOW_MS, "I", MARKER)
+            + &line(
+                T + 1000,
+                "W",
+                "ServiceManagerCppClient: Waited one second for media.player",
+            );
+        assert_eq!(
+            fault(&app, false),
+            None,
+            "the binder line is outside the watch"
+        );
+        assert!(red(&app).is_none());
+    }
+
+    /// A binder wait alone inside the watch is a fault the starvation rule may weigh (its timer rules it); a crash beside it makes the run never excused, as an atld exit or a remote run does.
+    #[test]
+    fn a_crash_next_to_a_binder_wait_is_never_excused() {
+        let wait = line(T, "I", MARKER)
+            + &line(
+                T + 100,
+                "W",
+                "ServiceManagerCppClient: Waited one second for media.player",
+            );
+        let alone = fault_timed(&wait, false);
+        assert!(alone.as_ref().is_some_and(|(_, timed)| *timed), "{alone:?}");
+        assert!(excusable(true, false, alone.as_ref()));
+        let crashed = fault_timed(
+            &(wait + &line(T + 200, "E", "AndroidRuntime: FATAL EXCEPTION: main")),
+            false,
+        );
+        assert!(
+            crashed.as_ref().is_some_and(|(_, timed)| !*timed),
+            "{crashed:?}"
+        );
+        assert!(!excusable(true, false, crashed.as_ref()));
+        assert!(!excusable(true, true, alone.as_ref()));
+        assert!(!excusable(false, false, alone.as_ref()));
     }
 
     /// XBD 8.3: the offset is added to local time to reach UTC, so east of Greenwich is negative; expected seconds = hh*3600 + mm*60 + ss with that sign.

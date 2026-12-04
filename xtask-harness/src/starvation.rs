@@ -374,12 +374,22 @@ pub(crate) fn wall_span(
 /// - A fired product timer decides alone (a death or a late answer it caused follows from it): undecided only when every fired timer lost its margin.
 /// - Else the run is undecided only when its one fault is a late declared wait whose budget the host took: a second failing check is no consequence of that wait, so the red stands.
 pub(crate) fn red(run: &Run, faults: &[&Miss], services: &str) -> Option<Ruling> {
+    red_on(run, faults, services, TIMERS)
+}
+
+/// [`red`] over the timer table `timers` ([`TIMERS`] in every gate; a test gives a measured `need` to a timer whose real one is unset).
+pub(crate) fn red_on(
+    run: &Run,
+    faults: &[&Miss],
+    services: &str,
+    timers: &[Timer],
+) -> Option<Ruling> {
     let services_fired = services
         .lines()
         .filter(|l| !run.subject.is_some_and(|s| l.contains(s)))
         .filter_map(|l| {
             let text = l.split_once("services: ")?.1;
-            TIMERS
+            timers
                 .iter()
                 .find(|t| t.log == Log::Services && text.contains(t.fired))
                 .map(|t| (t, l))
@@ -390,7 +400,7 @@ pub(crate) fn red(run: &Run, faults: &[&Miss], services: &str) -> Option<Ruling>
         .lines()
         .filter(|l| line_stamp(l).is_some_and(|t| t >= run.from))
         .filter_map(|l| {
-            TIMERS
+            timers
                 .iter()
                 .find(|t| t.log == Log::App && l.contains(t.fired))
                 .map(|t| (t, l))
@@ -445,19 +455,22 @@ pub(crate) fn judge_row(
     services: &str,
     atld_log: &str,
 ) -> Option<ExitCode> {
-    judge_row_on(cmd, faults, services, atld_log, live().as_ref())
+    judge_row_on(cmd, faults, "", services, atld_log, live().as_ref())
 }
 
-/// [`judge_row`] over the samples the caller read (app.rs reads them once per judge).
+/// [`judge_row`] over the samples the caller read (app.rs reads them once per judge) and the app log `app`, whose `Log::App` timer lines from its start count as fired timers ([`red`]).
+/// A caller passing `app` never passes a run whose app crashed, aborted or was killed: a fired timer decides alone.
 pub(crate) fn judge_row_on(
     cmd: &str,
     faults: &[Miss],
+    app: &str,
     services: &str,
     atld_log: &str,
     samples: Option<&Samples>,
 ) -> Option<ExitCode> {
     let faults: Vec<&Miss> = faults.iter().collect();
     let run = Run {
+        app,
         hw: hw_of(atld_log),
         ..Run::cpu(cmd, samples)
     };

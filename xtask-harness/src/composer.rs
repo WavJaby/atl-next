@@ -87,6 +87,8 @@ struct Check {
     detail: String,
     /// A cadence check's frame loop (None elsewhere): what the starvation rule reads ([`judge`]).
     frames: Option<FrameLoop>,
+    /// The check fails on a product timer's fire line in the client log (starvation.rs TIMERS, `Log::App`: libbinder's 1 s wait): the rule judges that timer ([`judge`]).
+    timer: bool,
 }
 
 fn check(name: &'static str, ok: bool, detail: impl Into<String>) -> Check {
@@ -95,6 +97,7 @@ fn check(name: &'static str, ok: bool, detail: impl Into<String>) -> Check {
         ok,
         detail: detail.into(),
         frames: None,
+        timer: false,
     }
 }
 
@@ -107,12 +110,16 @@ struct FrameLoop {
 }
 
 /// The checks under the starvation rule: the frame loop is recorded once (need ledger input), however many cadence checks carry it; a slow cadence miss is judged over the loop's wall span with the ledger's `need` (Fakes::Fail).
-/// Returns the checks still red and the ruling of a miss the host's starvation leaves undecided (its check removed). A fast miss, a quiet host, an unset need or no samples: red.
+/// A failing [`Check::timer`] check is ruled by the fired timers of the client log `app` (starvation::red over `timers`, starvation::TIMERS in the gate): removed only when every one lost its margin.
+/// Returns the checks still red and the name and ruling of a miss the host's starvation leaves undecided (its check removed). A fast miss, a quiet host, an unset need or no samples: red.
+/// Any other failing check (a crash, a panic) stays red beside it, so the run is never excused.
 fn judge(
     checks: Vec<Check>,
+    app: &str,
+    timers: &[starvation::Timer],
     need: impl Fn(&str) -> Option<Duration>,
     samples: Option<&Samples>,
-) -> (Vec<Check>, Option<Ruling>) {
+) -> (Vec<Check>, Option<(&'static str, Ruling)>) {
     let need = need(LOOP_WAIT);
     if let Some(f) = checks.iter().find_map(|c| c.frames.as_ref()) {
         crate::wait::record(LOOP_WAIT, starvation::elapsed(f.span), f.bound, need);
@@ -120,6 +127,17 @@ fn judge(
     let mut starved = None;
     let mut kept = Vec::new();
     for c in checks {
+        if c.timer && !c.ok {
+            let run = starvation::Run {
+                app,
+                ..starvation::Run::cpu("composer", samples)
+            };
+            match starvation::red_on(&run, &[], "", timers) {
+                Some(ruling) => starved = Some((c.name, ruling)),
+                None => kept.push(c),
+            }
+            continue;
+        }
         let Some(f) = &c.frames else {
             kept.push(c);
             continue;
@@ -142,7 +160,7 @@ fn judge(
         let (_, undecided) =
             starvation::apply(&starvation::Run::cpu("composer", samples), vec![timed]);
         match undecided.into_iter().next() {
-            Some((_, ruling, _)) => starved = Some(ruling),
+            Some((name, ruling, _)) => starved = Some((name, ruling)),
             None => kept.push(c),
         }
     }
@@ -427,20 +445,22 @@ fn evaluate(app: &str, services: &str, display: &DisplayModel, app_uid: u32) -> 
     finish(out, app)
 }
 
-/// The checks that read the whole log.
+/// The checks that read the whole log. `timer`: the line is a product timer's fire (libbinder's 1 s wait, starvation.rs TIMERS), so [`judge`] rules it by that timer.
 fn finish(mut out: Vec<Check>, app: &str) -> Vec<Check> {
-    for (label, text) in [
-        ("no crash", "FATAL EXCEPTION"),
-        ("no unserved-service wait", "Waited one second for"),
+    for (label, text, timer) in [
+        ("no crash", "FATAL EXCEPTION", false),
+        (
+            "no unserved-service wait",
+            crate::window::UNSERVED_WAIT,
+            true,
+        ),
         // Rust's message when a thread panics; one inside an extern "C" callback aborts the process ("panic in a function that cannot unwind"), once seen at exit
-        ("no panic", "panicked at"),
+        ("no panic", "panicked at", false),
     ] {
         let hit = app.lines().find(|l| l.contains(text));
-        out.push(check(
-            label,
-            hit.is_none(),
-            hit.unwrap_or("none").to_owned(),
-        ));
+        let mut c = check(label, hit.is_none(), hit.unwrap_or("none").to_owned());
+        c.timer = timer;
+        out.push(c);
     }
     out
 }
@@ -823,6 +843,8 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let samples = starvation::live();
     let (checks, starved) = judge(
         evaluate(&app, &services, &display, app_uid),
+        &app,
+        starvation::TIMERS,
         crate::wait::derived_need,
         samples.as_ref(),
     );
@@ -862,9 +884,9 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         };
         println!("{}", verdict.line());
     }
-    // a starved cadence counts only as the run's sole fault
-    Ok(if let (true, Some(ruling)) = (ok, &starved) {
-        starvation::undecided("composer", "cadence", ruling)
+    // a starved cadence or binder wait counts only as the run's sole fault
+    Ok(if let (true, Some((name, ruling))) = (ok, &starved) {
+        starvation::undecided("composer", name, ruling)
     } else if ok {
         ExitCode::SUCCESS
     } else {
@@ -953,9 +975,85 @@ mod tests {
             &DisplayModel::default(),
             SELF_TEST_UID,
         );
-        let (kept, starved) = judge(checks, |_| need.map(Duration::from_millis), samples);
+        let (kept, starved) = judge(
+            checks,
+            &app,
+            starvation::TIMERS,
+            |_| need.map(Duration::from_millis),
+            samples,
+        );
         let red = kept.iter().filter(|c| !c.ok).map(|c| c.name).collect();
-        (red, starved.is_some_and(|r| r.supply().is_some()))
+        (red, starved.is_some_and(|(_, r)| r.supply().is_some()))
+    }
+
+    /// The red checks and the undecided check's name for the good log + `extra`, judged over `timers` on `samples`.
+    fn binder_judged(
+        extra: &str,
+        timers: &[starvation::Timer],
+        samples: &Samples,
+    ) -> (Vec<&'static str>, Option<&'static str>) {
+        let app = good_log() + extra;
+        let checks = evaluate(
+            &app,
+            &good_services(),
+            &DisplayModel::default(),
+            SELF_TEST_UID,
+        );
+        let (kept, starved) = judge(checks, &app, timers, |_| None, Some(samples));
+        let red = kept.iter().filter(|c| !c.ok).map(|c| c.name).collect();
+        (red, starved.map(|(name, _)| name))
+    }
+
+    /// libbinder's wait line, stamped wall 1001 s = mono 1 s: a fired 1 s timer over 0..1 s.
+    fn binder_line() -> String {
+        format!(
+            "{} 7 1 W ServiceManagerCppClient: Waited one second for SurfaceFlingerAIDL\n",
+            crate::window::stamp_text(1_001_000)
+        )
+    }
+
+    /// The gate's binder timer with a measured need of 100 ms (the real one is unset, so its ruling is always judged).
+    fn measured_binder() -> [starvation::Timer; 1] {
+        let real = starvation::TIMERS
+            .iter()
+            .find(|t| t.fired == crate::window::UNSERVED_WAIT)
+            .expect("the binder timer row");
+        [starvation::Timer {
+            name: real.name,
+            fired: real.fired,
+            period: starvation::Period::Fixed(Duration::from_secs(1)),
+            need: Some(Duration::from_millis(100)),
+            log: real.log,
+        }]
+    }
+
+    /// A binder wait line alone is ruled by its timer: 980 ms of its 1 s stalled, 20 ms left < need 100 ms -> undecided as `no unserved-service wait`. The gate's timer (need unset) is judged
+    /// and the check stays red; so does a quiet host.
+    #[test]
+    fn a_binder_wait_alone_is_ruled_by_its_timer() {
+        let starved = load(490, 5, 500);
+        let wait = binder_line();
+        assert_eq!(
+            binder_judged(&wait, &measured_binder(), &starved),
+            (vec![], Some("no unserved-service wait"))
+        );
+        let red = (vec!["no unserved-service wait"], None);
+        assert_eq!(binder_judged(&wait, starvation::TIMERS, &starved), red);
+        assert_eq!(
+            binder_judged(&wait, &measured_binder(), &load(10, 5, 500)),
+            red
+        );
+    }
+
+    /// A crash beside an excused binder wait stays red: only the timer's own check leaves, so the run fails.
+    #[test]
+    fn a_crash_next_to_a_binder_wait_is_never_excused() {
+        let starved = load(490, 5, 500);
+        let crash = binder_line() + "7 1 1 E AndroidRuntime: FATAL EXCEPTION: main\n";
+        assert_eq!(
+            binder_judged(&crash, &measured_binder(), &starved),
+            (vec!["no crash"], Some("no unserved-service wait"))
+        );
     }
 
     /// sp5-2's loaded-host red: frame cadence 18390 us vs 16667 +-1 % over the loop's 29 intervals (wall span 1.0..1.4843 s). Host stalled the gate 490 of each 500 ms -> ~475 ms of the
