@@ -1523,7 +1523,7 @@ mod tests {
     }
 
     /// A fake row set through the scheduler: the ordering edge holds, the serial row runs alone after the parallel lane, the lines come in table order, a red row stays red.
-    /// Overlap is by rendezvous, not by timing: `slow-stager` holds its grant until `red` has entered beside it (a hang guard panics); the order asserts are causal (a span end is pushed before its row returns).
+    /// Overlap is by rendezvous, not by timing: `slow-stager` and `red` each hold their grant until the other has entered (a hang guard panics); the order asserts are causal (a span end is pushed before its row returns).
     #[test]
     fn lanes_order_edges_and_report_in_table_order() {
         const FAKE: &[Row] = &[
@@ -1534,29 +1534,29 @@ mod tests {
         ];
         let t0 = Instant::now();
         let spans = Mutex::new(Vec::new());
-        let red_in = (Mutex::new(false), Condvar::new());
+        // Two-way: each of slow-stager / red holds its grant until the other has entered. One-way (only the stager waiting) let red enter, set the flag and return before the stager was admitted -> max_at_once 1 (land-q344).
+        let both_in = (Mutex::new([false; 2]), Condvar::new());
+        let rendezvous = |me: usize| {
+            let (entered, cv) = &both_in;
+            let mut set = entered.lock().expect("rendezvous");
+            set[me] = true;
+            cv.notify_all();
+            let timed_out = cv
+                .wait_timeout_while(set, Duration::from_secs(10), |s| !(s[0] && s[1]))
+                .expect("rendezvous")
+                .1
+                .timed_out();
+            assert!(
+                !timed_out,
+                "slow-stager and red were never admitted together"
+            );
+        };
         let run_one = |row: &Row, _: (), admitted: &Admitted| -> Done {
             let entered = admitted.enter();
             let from = t0.elapsed();
             match row.name().as_str() {
-                "slow-stager" => {
-                    let (red_entered, cv) = &red_in;
-                    let timed_out = cv
-                        .wait_timeout_while(
-                            red_entered.lock().expect("rendezvous"),
-                            Duration::from_secs(10),
-                            |set| !*set,
-                        )
-                        .expect("rendezvous")
-                        .1
-                        .timed_out();
-                    assert!(!timed_out, "red was never admitted beside slow-stager");
-                }
-                "red" => {
-                    let (red_entered, cv) = &red_in;
-                    *red_entered.lock().expect("rendezvous") = true;
-                    cv.notify_all();
-                }
+                "slow-stager" => rendezvous(0),
+                "red" => rendezvous(1),
                 _ => {}
             }
             spans
