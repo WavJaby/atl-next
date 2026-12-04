@@ -381,7 +381,7 @@ fn run_rows(
             .status()
             .with_context(|| format!("spawning xtask-harness {}", words.join(" ")))?;
         let text = std::fs::read_to_string(&log).unwrap_or_default();
-        let line = crate::check_gates::verdict_line(&text, "scenario").unwrap_or("no verdict line");
+        let line = row_line(&text);
         // the control runs' lines, so both show without opening the log
         for control in text.lines().filter(|l| l.starts_with("control: ")) {
             println!("scenarios: {row} {control}");
@@ -417,9 +417,36 @@ fn run_rows(
     }
 }
 
+/// A row's shown result: its `scenario:` verdict line, else (the run stopped before judging: a refused gate, a staging error) `no verdict line` + the process's `Error:` line, which names the cause and, for a refused gate, the command that clears it.
+fn row_line(text: &str) -> String {
+    if let Some(v) = crate::check_gates::verdict_line(text, "scenario") {
+        return v.to_owned();
+    }
+    match text.lines().find(|l| l.starts_with("Error: ")) {
+        Some(e) => format!("no verdict line; {e}"),
+        None => "no verdict line".to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A row that stopped before its verdict shows its error: a refused gate names the command that clears it without opening the log.
+    #[test]
+    fn a_row_without_a_verdict_shows_its_error() {
+        let log = "runtime: work=run-apk\nremote: FAILED; first error: \"gate `run-apk`: the arm64 ...\"\nError: gate `run-apk`: the arm64 native-bridge graph is not current: run `cargo xtask native --host x86_64 --native-bridge arm64 --for run-apk`\n\nCaused by:\n    /o/nb-graph-arm64 holds no record\n";
+        assert_eq!(
+            row_line(log),
+            "no verdict line; Error: gate `run-apk`: the arm64 native-bridge graph is not current: run `cargo xtask native --host x86_64 --native-bridge arm64 --for run-apk`"
+        );
+        assert_eq!(row_line("runtime: work=run-apk\n"), "no verdict line");
+        let ok = "scenario: ok fossify-math host=x86_64 9 judged\nError: later noise\n";
+        assert_eq!(
+            row_line(ok),
+            "scenario: ok fossify-math host=x86_64 9 judged"
+        );
+    }
 
     const GOOD: &str = "size 1440 900\nnetwork offline\ncontrol break-input\nunreachable ad end: filled from the network\nwait-stable 0 0 10 10 1000 200\nwait 500\nmark a\ntap 1 1\nexpect-changed a\n";
 
