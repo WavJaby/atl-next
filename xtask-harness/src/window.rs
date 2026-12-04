@@ -1584,6 +1584,16 @@ fn absence_timed(sub: Sub, budget: Option<Budget>) -> Timed {
     }
 }
 
+/// [`absence_timed`] for a check that reads waits' lines: `lines` = (wait, its line missing from the text the check read). A line that came after its wait gave up is an event, not an absence: no budget.
+fn line_timed(sub: Sub, liveness: &Result<Liveness, String>, lines: &[(&str, bool)]) -> Timed {
+    let names: Vec<&str> = lines
+        .iter()
+        .filter(|(_, lacks)| *lacks)
+        .map(|(name, _)| *name)
+        .collect();
+    absence_timed(sub, absence_of(liveness, &names))
+}
+
 /// A stage's one-ping `pong` sub-check, timed: `ok` when answered, `missed` (with the `pong` absence's budget) when not, the probe's error otherwise.
 fn ping_timed(liveness: &Result<Liveness, String>, ok: &str, missed: &str) -> Timed {
     let result = match liveness {
@@ -4885,7 +4895,7 @@ mod tests {
     const RESIZE_SERVICES: &str = "services: task 1 of uid 10123 bounds 6x4\nservices: resized 1 windows of task 1\nservices: task 1 of uid 10123 bounds 3x1\nservices: resized 1 windows of task 1";
 
     /// A missed wait's budget as wait.rs builds it: bound 1 s over 0.5..1.5 s (two sample intervals of `samples::load`), need 100 ms.
-    fn absent(wait: &str, need_ms: Option<u64>) -> Budget {
+    pub(super) fn absent(wait: &str, need_ms: Option<u64>) -> Budget {
         const S: i64 = 1_000_000_000;
         Budget {
             wait: wait.to_owned(),
@@ -4898,14 +4908,19 @@ mod tests {
         }
     }
 
-    /// `pong_timed` through the one rule over `samples`: (undecided?, the judged result's failure).
-    fn pong_ruled(l: Liveness, samples: Option<&atl_host_load::Samples>) -> (bool, bool) {
+    /// One timed sub through the one rule over `samples`: (undecided?, the judged result's failure). The dialog and capture tests use it too.
+    pub(super) fn ruled(t: Timed, samples: Option<&atl_host_load::Samples>) -> (bool, bool) {
         let run = crate::starvation::Run::cpu("tiled", samples);
-        let (judged, undecided) = crate::starvation::apply(&run, vec![pong_timed(&Ok(l))]);
+        let (judged, undecided) = crate::starvation::apply(&run, vec![t]);
         (
             undecided.iter().any(|(_, r, _)| r.supply().is_some()),
             judged.iter().any(|(_, r)| r.is_err()),
         )
+    }
+
+    /// `pong_timed` through the one rule over `samples`: (undecided?, the judged result's failure).
+    fn pong_ruled(l: Liveness, samples: Option<&atl_host_load::Samples>) -> (bool, bool) {
+        ruled(pong_timed(&Ok(l)), samples)
     }
 
     /// An unanswered first ping with its budget: the gate stalled 490 of each 500 ms -> starved, undecided. A quiet host, an unset need or no samples: the miss stays judged red.
@@ -4939,6 +4954,20 @@ mod tests {
             ..Liveness::default()
         };
         assert_eq!(pong_ruled(l, Some(&load(490, 5, 500))), (false, true));
+    }
+
+    /// A check that failed on a line its wait missed keeps the budget only while that line is absent from the text the check read. A line that came after the wait gave up is an event: judged.
+    #[test]
+    fn a_line_that_came_after_its_wait_is_judged() {
+        use crate::starvation::samples::load;
+        let starved = load(490, 5, 500);
+        let liveness = Ok(Liveness {
+            absent: vec![absent("w", Some(100))],
+            ..Liveness::default()
+        });
+        let timed = |flag| line_timed(("x", Err("no line".to_owned())), &liveness, &[("w", flag)]);
+        assert_eq!(ruled(timed(false), Some(&starved)), (false, true));
+        assert_eq!(ruled(timed(true), Some(&starved)), (true, false));
     }
 
     /// Two missed acks in one check: the second is no consequence of the first's wait, so the check stays judged on a starved host.

@@ -24,7 +24,7 @@ use super::capture;
 use super::widgets::{BTN_SIDE, inject, press};
 use super::{
     ACK_WAIT, Checks, Liveness, PONG_WAIT, RESIZE_SETTLE, absence_of, absence_timed,
-    content_origin, ping_timed, seen_at,
+    content_origin, line_timed, ping_timed, seen_at,
 };
 use crate::composer::{fnv1a64, word};
 use crate::starvation::Budget;
@@ -335,9 +335,6 @@ pub fn checks(
     let minimize_budget = absence_of(liveness, &["minimized"]).filter(|_| missing);
     Checks {
         subs: vec![
-            // first: the probe's first step, and a break of it leaves Sub on top for everything after
-            ("back", back_check(app, services)),
-            ("consumed", consumed_check(app, services)),
             (
                 "shown",
                 layout(app)
@@ -349,6 +346,20 @@ pub fn checks(
             ("controls", controls(app)),
         ],
         timed: vec![
+            // first: the probe's first step, and a break of it leaves Sub on top for everything after
+            line_timed(
+                ("back", back_check(app, services)),
+                liveness,
+                &[
+                    ("sub-resumed", !app.contains(SUB_RESUMED)),
+                    ("sub-destroyed", !app.contains(SUB_DESTROYED)),
+                ],
+            ),
+            line_timed(
+                ("consumed", consumed_check(app, services)),
+                liveness,
+                &[("consumed", !app.contains(CONSUMED))],
+            ),
             absence_timed(("minimize", minimize), minimize_budget),
             ping_timed(liveness, "the window answered a ping", "no pong"),
         ],
@@ -486,24 +497,28 @@ fn back(proxy: &Proxy, x: f64, y: f64) -> Result<(), String> {
 /// The back case, first step: Main started Sub after the dialog's first draw; Sub's unhandled Back pops to Main, which resumes and stays.
 /// The dialog is touch-modal, so no touch reaches the anchor (a click there lands in the dialog); the Back is a mouse button, which goes to the focused window.
 /// Waits only; [`back_check`] judges the lines, so a break fails there, not here.
-fn sub_back(proxy: &Proxy, app_log: &Path) -> Result<(), String> {
+fn sub_back(proxy: &Proxy, app_log: &Path, absent: &mut Vec<Budget>) -> Result<(), String> {
     // not probe stops: back_check judges the lines
-    let _ = until(&Wait::log(
+    if let Ok(seen) = within(&Wait::log(
         "sub-resumed",
         "Sub never resumed",
         BACK_WAIT,
         app_log,
         &|t: &str| t.contains(SUB_RESUMED),
-    ));
+    )) {
+        seen_at(seen, absent);
+    }
     let (x, y) = anchor_centre(app_log)?;
     back(proxy, x, y)?;
-    let _ = until(&Wait::log(
+    if let Ok(seen) = within(&Wait::log(
         "sub-destroyed",
         "Sub was never destroyed",
         BACK_WAIT,
         app_log,
         &|t: &str| t.contains(SUB_DESTROYED),
-    ));
+    )) {
+        seen_at(seen, absent);
+    }
     Ok(())
 }
 
@@ -513,13 +528,15 @@ fn root_backs(proxy: &Proxy, app_log: &Path, absent: &mut Vec<Budget>) -> Result
     let (x, y) = anchor_centre(app_log)?;
     back(proxy, x, y)?;
     // not a probe stop: consumed_check judges the line
-    let _ = until(&Wait::log(
+    if let Ok(seen) = within(&Wait::log(
         "consumed",
         "Main's first Back was not consumed",
         BACK_WAIT,
         app_log,
         &|t: &str| t.contains(CONSUMED),
-    ));
+    )) {
+        seen_at(seen, absent);
+    }
     back(proxy, x, y)?;
     Ok(seen_at(
         within(&Wait::event(
@@ -551,10 +568,10 @@ pub fn drive(proxy: Proxy, app_log: &Path, probe: &capture::Probe) -> Result<Liv
         app_log,
         &|t: &str| t.contains(SHOWN),
     ))?;
-    sub_back(&proxy, app_log)?;
+    let mut absent = Vec::new();
+    sub_back(&proxy, app_log, &mut absent)?;
     std::thread::sleep(RESIZE_SETTLE);
     proxy.inject_ping(1).map_err(|e| e.to_string())?;
-    let mut absent = Vec::new();
     let answered = seen_at(
         within(&Wait::event(
             "pong",
@@ -629,6 +646,48 @@ mod tests {
     const SERVICES: &str = "services: window com.example.atldialog/com.example.atldialog.Sub removed\nservices: onBackPressed: moveTaskToBack uid=10001\n";
     /// The close policy's services lines: no move, Main's window removed.
     const CLOSED: &str = "services: window com.example.atldialog/com.example.atldialog.Sub removed\nservices: window com.example.atldialog/com.example.atldialog.Main removed\n";
+
+    /// `back` as [`checks`] builds it for `app` (no services), ruled over `samples`: (undecided?, judged red?).
+    fn back_ruled(
+        app: &str,
+        liveness: &Result<Liveness, String>,
+        samples: Option<&atl_host_load::Samples>,
+    ) -> (bool, bool) {
+        use crate::window::tests::ruled;
+        let pictures = Mutex::new(capture::Seen::default());
+        let back = checks(app, "", liveness, &pictures, false)
+            .timed
+            .into_iter()
+            .find(|t| t.sub.0 == "back")
+            .expect("back is a timed sub");
+        ruled(back, samples)
+    }
+
+    /// A missing sub-resumed line on a starved host is the absence's consequence: undecided. Both lines present with no Main resume between them is no absence: judged.
+    #[test]
+    fn a_missing_sub_resume_on_a_starved_host_is_undecided() {
+        use crate::starvation::samples::load;
+        use crate::window::tests::absent;
+        let missed = Ok(Liveness {
+            absent: vec![absent("sub-resumed", Some(100))],
+            ..Liveness::default()
+        });
+        let never_resumed = format!("{MARKER}\n");
+        let starved = load(490, 5, 500);
+        assert_eq!(
+            back_ruled(&never_resumed, &missed, Some(&starved)),
+            (true, false)
+        );
+        assert_eq!(
+            back_ruled(&never_resumed, &missed, Some(&load(10, 5, 10))),
+            (false, true)
+        );
+        let no_main_resume = format!("{SUB_RESUMED}\n{SUB_DESTROYED}\n");
+        assert_eq!(
+            back_ruled(&no_main_resume, &missed, Some(&starved)),
+            (false, true)
+        );
+    }
 
     #[test]
     fn back_case_passes_on_the_fixture_lines() {

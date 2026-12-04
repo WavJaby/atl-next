@@ -21,11 +21,12 @@ use rustix::process::Pid;
 use rustix::thread::{CpuSet, sched_setaffinity};
 
 use super::{
-    ACK_WAIT, Checks, DRAW_LINE, INPUT_SETTLE, Liveness, PONG_WAIT, Proxy, ProxyEvent, parse_wxh,
-    ping_timed, quadrant_pixels, seen_at,
+    ACK_WAIT, Checks, DRAW_LINE, INPUT_SETTLE, Liveness, PONG_WAIT, Proxy, ProxyEvent, absence_of,
+    absence_timed, parse_wxh, ping_timed, quadrant_pixels, seen_at,
 };
 use crate::atld_run::capture_at;
 use crate::composer::{fnv1a64, word};
+use crate::starvation::Budget;
 use crate::wait::{Miss, Wait, until, within};
 
 /// The fixture's log line for its GET_COMPOSER (xtask-harness/testdata/window Main.java): `composer GET_COMPOSER status=<ok|SECURITY|error> uid=<uid>`.
@@ -51,6 +52,12 @@ const LAST_APP: &str = "last app ended (";
 /// The reply hook's count of a refused REMOVE_TASK, and the cause naming the fixture's foreign Task (Main.java FOREIGN_TASK = i32::MAX).
 const FOREIGN_REFUSAL: &str = "status:PERMISSION_DENIED ICompositorRegistry.REMOVE_TASK";
 const FOREIGN_CAUSE: &str = "does not own task 2147483647";
+/// The close waits and the line each waits for: keep_missing keeps a budget only while the services text lacks its line.
+const CLOSE_LINES: [(&str, &str); 3] = [
+    ("foreign-cause", FOREIGN_CAUSE),
+    ("removed", REMOVED_LINE),
+    ("killed", KILLED_LINE),
+];
 /// Linux input KEY_F12 (input-event-codes.h): the fixture's foreign-probe trigger, KEYCODE_F12 on the Android side.
 const KEY_F12: u32 = 88;
 /// Linux input KEY_F11: the timeout sub-gate's switch, KEYCODE_F11 on the Android side (Main.java onKeyUp arms the delayed onDestroy). It reaches the relaunched window
@@ -271,6 +278,16 @@ pub(super) fn quadrants(
     ))
 }
 
+/// Drops the close waits' budgets whose line `services` holds: that line came after its wait gave up (an event), so its check stays judged.
+fn keep_missing(absent: &mut Vec<Budget>, services: &str) {
+    absent.retain(|b| {
+        let Some((_, line)) = CLOSE_LINES.iter().find(|(wait, _)| *wait == b.wait) else {
+            return true;
+        };
+        !services.contains(*line)
+    });
+}
+
 /// The capture stage's probe, from the proxy's side: (a) the picture, then (b) the fixture's refusal, then a ping must be answered, then (c) the desktop closes the window (last: it ends the window).
 pub(super) fn drive(
     proxy: Proxy,
@@ -304,13 +321,15 @@ pub(super) fn drive(
             .map_err(|e| e.to_string())?;
     }
     // not a probe stop: the close sub-gate judges what the services logged (close_judged)
-    let _ = until(&Wait::log(
+    if let Ok(seen) = within(&Wait::log(
         "foreign-cause",
         "no foreign refusal logged",
         CLOSE_WAIT,
         services_log,
         &|t: &str| t.contains(FOREIGN_CAUSE),
-    ));
+    )) {
+        seen_at(seen, &mut absent);
+    }
     let ran = descendants(atld);
     if let Ok(mut seen) = probe.seen.lock() {
         seen.ran = ran;
@@ -325,22 +344,28 @@ pub(super) fn drive(
     };
     proxy.inject_toplevel_close().map_err(|e| e.to_string())?;
     // the line, not its arguments: a removal the registry refused never writes it, and close_judged names what is missing
-    let _ = until(&Wait::log(
+    if let Ok(seen) = within(&Wait::log(
         "removed",
         "no removal logged",
         CLOSE_WAIT,
         services_log,
         &|t: &str| t.contains(REMOVED_LINE),
-    ));
-    let _ = until(&Wait::log(
+    )) {
+        seen_at(seen, &mut absent);
+    }
+    if let Ok(seen) = within(&Wait::log(
         "killed",
         "no kill logged",
         CLOSE_WAIT,
         services_log,
         &|t: &str| t.contains(KILLED_LINE),
-    ));
+    )) {
+        seen_at(seen, &mut absent);
+    }
     let read = atl_diag::logfiles::read;
     let services = read(services_log);
+    // read once, here: timed_close's second close writes its lines after this and must not count as present
+    keep_missing(&mut absent, &services);
     let still = killed_pids(&services).map(gone_within);
     let app = read(app_log);
     if let Ok(mut seen) = probe.seen.lock() {
@@ -797,7 +822,7 @@ fn refused(app_log: &Path, probe: &Probe) -> Result<String, String> {
     Ok(format!("uid {uid} {what}"))
 }
 
-/// The capture stage's sub-gates: (a) the picture is the quadrants at the window's `opening` size, (b) the refusal, then the liveness the probe's ping showed.
+/// The capture stage's sub-gates: (a) the picture is the quadrants at the window's `opening` size, (b) the refusal, (c) close / foreign / ended as timed subs (a missing line's budget, see keep_missing), then the liveness the probe's ping showed.
 /// `timed`: sub-gate (d) ran (the run goes on after the first close), so its row is judged too.
 pub(super) fn checks(
     seen: &Mutex<Seen>,
@@ -825,10 +850,7 @@ pub(super) fn checks(
     let mut subs = vec![
         ("capture", judged(seen, 0, opening, false)),
         ("refused", refusal),
-        ("close", close.unwrap_or_else(never)),
-        ("foreign", foreign.unwrap_or_else(never)),
         ("destroy", destroy.unwrap_or_else(never)),
-        ("ended", ended.unwrap_or_else(never)),
     ];
     if timed {
         subs.push((
@@ -838,11 +860,25 @@ pub(super) fn checks(
     }
     Checks {
         subs,
-        timed: vec![ping_timed(
-            liveness,
-            "a ping after the captures was answered",
-            "no pong to the ping after the captures",
-        )],
+        timed: vec![
+            absence_timed(
+                ("close", close.unwrap_or_else(never)),
+                absence_of(liveness, &["removed"]),
+            ),
+            absence_timed(
+                ("foreign", foreign.unwrap_or_else(never)),
+                absence_of(liveness, &["foreign-cause"]),
+            ),
+            absence_timed(
+                ("ended", ended.unwrap_or_else(never)),
+                absence_of(liveness, &["killed"]),
+            ),
+            ping_timed(
+                liveness,
+                "a ping after the captures was answered",
+                "no pong to the ping after the captures",
+            ),
+        ],
     }
 }
 
@@ -854,6 +890,41 @@ mod tests {
     const APP: &str = "I AtlWindow: composer GET_COMPOSER status=SECURITY uid=10001\nI atl-composer: task reports: REMOVE_TASK task 1\n";
     const TAKEN: &str = "services: removeTask task 1 of uid 10001\n";
     const REFUSED: &str = "diag: first status:PERMISSION_DENIED ICompositorRegistry.REMOVE_TASK 1 at=1.000 cause=uid 10001 does not own task 2147483647\n";
+
+    /// A close line the services text holds came after its wait gave up: only the budgets of the lines it lacks stay.
+    #[test]
+    fn a_close_line_read_before_the_judge_keeps_no_budget() {
+        use crate::window::tests::absent;
+        let mut budgets = vec![absent("removed", None), absent("killed", None)];
+        keep_missing(&mut budgets, "services: removeTask task 1 of uid 10001\n");
+        let names: Vec<&str> = budgets.iter().map(|b| b.wait.as_str()).collect();
+        assert_eq!(names, ["killed"]);
+    }
+
+    /// `close` on a starved host: a missing removal line is the absence's consequence (undecided); a quiet host judges it.
+    #[test]
+    fn a_missing_removal_on_a_starved_host_is_undecided() {
+        use crate::starvation::samples::load;
+        use crate::window::tests::{absent, ruled};
+        let seen = Mutex::new(Seen {
+            close: Some(Err("the services never took REMOVE_TASK".to_owned())),
+            ..Seen::default()
+        });
+        let liveness = Ok(Liveness {
+            absent: vec![absent("removed", Some(100))],
+            ..Liveness::default()
+        });
+        let close_ruled = |samples: Option<&atl_host_load::Samples>| {
+            let close = checks(&seen, (4, 2), &liveness, false)
+                .timed
+                .into_iter()
+                .find(|t| t.sub.0 == "close")
+                .expect("close is a timed sub");
+            ruled(close, samples)
+        };
+        assert_eq!(close_ruled(Some(&load(490, 5, 500))), (true, false));
+        assert_eq!(close_ruled(Some(&load(10, 5, 10))), (false, true));
+    }
 
     /// The close passes on the same Task and uid; another Task or another uid fails it.
     #[test]
