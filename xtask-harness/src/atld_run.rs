@@ -621,6 +621,8 @@ pub struct Runtime {
     site: remote::Site,
     /// The caller's data root (atld `--data-root`) when [`Runtime::with_data_root`] set it: not removed by the run (run-apk: a fresh run-dir root it emptied, or `--reuse-data-root` / `--user-data`). Unset: a fresh one beside the run's root ([`fresh_data_root`], the gates, remote runs), never atld's default (the user's own).
     data_root: Option<PathBuf>,
+    /// The record lists this harness binary ([`Runtime::with_agent_binary`]): a remote agent runs as it.
+    agent_binary: bool,
 }
 
 /// A command the shell runs once the system is up (`am instrument ...`).
@@ -1188,6 +1190,7 @@ impl Runtime {
             routed: false,
             site: remote::Site::Host,
             data_root: None,
+            agent_binary: false,
         };
         // every app process's code meets the guest linker (app classloaders are bridged), so every run places the host ISA's guest; it exists only on an identity host (arches.toml `identity`), elsewhere guests are foreign
         if identity {
@@ -1200,6 +1203,12 @@ impl Runtime {
     /// Runs atld on `site` (remote.rs): a target's copy of this runtime's bundle, instead of this host.
     pub fn with_site(mut self, site: remote::Site) -> Self {
         self.site = site;
+        self
+    }
+
+    /// The record (and so the bundle) carries this harness binary: a remote run's agent (remote.rs `Agent`) runs as it on the target. Only those runs: it is ~120 MB.
+    pub fn with_agent_binary(mut self) -> Self {
+        self.agent_binary = true;
         self
     }
 
@@ -2128,8 +2137,8 @@ impl Runtime {
         inputs
             .files
             .extend(remote::lib_files(&self.platform_module)?);
-        // the window gate's live half runs on a remote target as this binary (window.rs `agent`); a build-dir file, so the bundle maps it under `out/`
-        if self.gate == "window" {
+        // a remote agent (window.rs `agent`, run_apk.rs `scenario_agent`) runs on the target as this binary; a build-dir file, so the bundle maps it under `out/`
+        if self.agent_binary {
             inputs.files.push(self.harness_exe()?);
         }
         Ok(inputs)

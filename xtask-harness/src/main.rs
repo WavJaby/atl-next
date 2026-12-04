@@ -146,6 +146,9 @@ enum Command {
     /// The window gate's live half on a remote target (window.rs `agent`), started by `remote test window`'s run script; needs no checkout.
     #[command(hide = true)]
     WindowLive(window::AgentArgs),
+    /// A remote scenario's drive on the target (run_apk.rs `scenario_agent`), started by `remote run-apk --scenario`'s run script; needs no checkout.
+    #[command(hide = true)]
+    ScenarioLive(run_apk::ScenarioAgentArgs),
     /// This host's first monitor as atld's `--monitor` value (window.rs `display_probe`), run on a remote target before a UI stage; needs no checkout.
     #[command(hide = true)]
     DisplayProbe,
@@ -390,6 +393,7 @@ fn main() -> Result<ExitCode> {
     match &cli.command {
         Command::WindowLive(args) => return window::agent(args),
         Command::DisplayProbe => return window::display_probe(),
+        Command::ScenarioLive(args) => return run_apk::scenario_agent(args),
         Command::HostLoadChild(args) => return host_load::child(args),
         Command::AdbHost(args) => return adb::host(args),
         Command::ScopeSupervise {
@@ -595,6 +599,7 @@ fn main() -> Result<ExitCode> {
             gpu_starved_ok,
         } => check_step(&root, step, &out, gpu_starved_ok),
         Command::WindowLive(_)
+        | Command::ScenarioLive(_)
         | Command::DisplayProbe
         | Command::HostLoadChild(_)
         | Command::AdbHost(_)
@@ -749,6 +754,7 @@ fn verdict_name(command: &Command) -> Option<&'static str> {
         },
         Command::CheckStep { .. }
         | Command::WindowLive(_)
+        | Command::ScenarioLive(_)
         | Command::DisplayProbe
         | Command::HostLoadChild(_)
         | Command::AdbHost(_)

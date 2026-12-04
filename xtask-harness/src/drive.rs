@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! `xtask run-apk --drive <script>`: an agent's hands and eyes on a real APK, headless. A script runs against the app's window once run-apk's own wait is over (resumed, settled, a frame presented, the watch done).
-//! Input goes through the window proxy (wayland_proxy.rs), captures through the compositor (screencopy.rs), compared in memory. The compositor holds the window at output (0, 0) ([`NestedCompositor::start_placed`]) at output scale 1.
+//! Input goes through the window proxy (wayland_proxy.rs), captures from [`Pictures`], compared in memory: locally the nested compositor's output (screencopy.rs), which holds the window at output (0, 0) ([`NestedCompositor::start_placed`]) at output scale 1;
+//! on a remote target's desktop (run_apk.rs `scenario_agent`) the composer's capture of the window content, never the desktop around it.
 //! The grammar is [`GRAMMAR`], also `run-apk --help`'s text for `--drive`: one source.
 
 use std::collections::HashMap;
@@ -293,6 +294,58 @@ impl Script {
         }
         any(&self.steps)
     }
+
+    /// An upper bound on the script's run time: every step's own timeout or duration (a branch's body counted as taken), plus [`STEP_SLACK`] per step. A remote run's limit is set from it.
+    pub fn bound(&self) -> Duration {
+        bound_of(&self.steps)
+    }
+}
+
+/// Per step of [`Script::bound`]: a capture, an input or a log read beyond the step's own timeout. A composer capture of a 2160x1350 window is one spawn and a readback; 2 s covers a loaded host.
+const STEP_SLACK: Duration = Duration::from_secs(2);
+
+fn bound_of(steps: &[Step]) -> Duration {
+    steps
+        .iter()
+        .map(|step| {
+            let own = match step {
+                Step::Wait(ms)
+                | Step::Touch(_, _, ms)
+                | Step::TouchSwipe { ms, .. }
+                | Step::Swipe { ms, .. }
+                | Step::WaitLog { ms, .. }
+                | Step::WaitChanged { ms, .. }
+                | Step::WaitStable { ms, .. }
+                | Step::ExpectFrames { ms, .. }
+                | Step::ExpectFps { ms, .. }
+                | Step::ExpectAudio(ms) => Duration::from_millis(*ms),
+                // the span only: the encode after it is unbounded, so a remote run refuses record steps (run_apk.rs `remote_scenario`)
+                Step::Record { ms, .. } => Duration::from_millis(*ms),
+                Step::WaitFrames(_) => FRAME_WAIT,
+                // a configure ack, then the window at the new size
+                Step::Resize(..) => 2 * FRAME_WAIT,
+                Step::If { cond, body } => {
+                    let judge = match cond {
+                        Cond::Log { ms, .. } => Duration::from_millis(*ms),
+                        Cond::Same { .. } => Duration::ZERO,
+                    };
+                    judge + bound_of(body)
+                }
+                Step::Tap(..)
+                | Step::Leave
+                | Step::Key(_)
+                | Step::KeyHalf(..)
+                | Step::Shot(_)
+                | Step::Mark { .. }
+                | Step::ExpectChanged { .. }
+                | Step::ExpectSame { .. }
+                | Step::ExpectVaried(_)
+                | Step::ExpectLog { .. }
+                | Step::ExpectCounter { .. } => Duration::ZERO,
+            };
+            own + STEP_SLACK
+        })
+        .sum()
 }
 
 /// How a run's `shot` steps keep their pictures.
@@ -628,9 +681,22 @@ fn scale_point(p: (f64, f64), size: Option<(f64, f64)>, content: (f64, f64)) -> 
     }
 }
 
+/// Where a run's pictures of the window come from.
+pub enum Pictures<'a> {
+    /// The nested compositor's output (local runs): the window at output (0, 0), one output pixel per surface unit; the content is cut out by the window's geometry.
+    Output(&'a NestedCompositor),
+    /// The composer's capture (atld control `capture` on the run's `root`, written to `file` and removed after reading): the window content alone, in its own pixels. A target's desktop: the
+    /// window sits wherever its compositor put it, and nothing around it is read.
+    Composer {
+        root: &'a Path,
+        package: &'a str,
+        file: &'a Path,
+    },
+}
+
 pub struct Target<'a> {
     pub proxy: &'a Proxy,
-    pub nested: &'a NestedCompositor,
+    pub pictures: Pictures<'a>,
     pub app_log: &'a Path,
     pub services_log: &'a Path,
     pub atld_log: &'a Path,
@@ -946,14 +1012,33 @@ impl Driver<'_> {
         window::content_to_surface(&self.origin_log, (x, y)).map_err(anyhow::Error::msg)
     }
 
-    /// The content's picture now (output pixels: the nested output has scale 1, so one per surface unit).
+    /// The content's picture now: output pixels cut by the geometry ([`Pictures::Output`]: the nested output has scale 1, so one per surface unit), or the composer's picture of the content.
     fn content(&mut self) -> Result<Image> {
-        let (x, y, w, h) = content_rect(self.geometry()?, self.origin);
-        let u = |v: i32| u32::try_from(v).context("the content rectangle is off the output");
-        screencopy::capture(self.t.nested)?.crop(u(x)?, u(y)?, u(w)?, u(h)?)
+        match &self.t.pictures {
+            Pictures::Output(nested) => {
+                let nested = *nested;
+                let (x, y, w, h) = content_rect(self.geometry()?, self.origin);
+                let u =
+                    |v: i32| u32::try_from(v).context("the content rectangle is off the output");
+                screencopy::capture(nested)?.crop(u(x)?, u(y)?, u(w)?, u(h)?)
+            }
+            Pictures::Composer {
+                root,
+                package,
+                file,
+            } => {
+                let ((width, height), rgba) =
+                    window::composer_picture(root, package, file).map_err(anyhow::Error::msg)?;
+                Ok(Image {
+                    width,
+                    height,
+                    rgba,
+                })
+            }
+        }
     }
 
-    /// `image` (a content picture) cut to the script region `r`, scaled from `size` to the live content and to output pixels; the region must lie inside.
+    /// `image` (a content picture) cut to the script region `r`, scaled from `size` to the live content and on to the picture's pixels (its size over the content's, per axis); the region must lie inside.
     fn cut(&mut self, image: &Image, r: Option<Region>) -> Result<Image> {
         let Some(r) = r else {
             return Ok(image.clone());
@@ -961,9 +1046,13 @@ impl Driver<'_> {
         let content = self.content_px()?;
         let (x0, y0) = scale_point((r.x, r.y), self.size, content);
         let (x1, y1) = scale_point((r.x + r.w, r.y + r.h), self.size, content);
-        let px = |v: f64| (v / self.scale).round().max(0.0) as u32;
-        let (x, y) = (px(x0), px(y0));
-        let (w, h) = (px(x1).saturating_sub(x), px(y1).saturating_sub(y));
+        let (fx, fy) = (
+            f64::from(image.width) / content.0,
+            f64::from(image.height) / content.1,
+        );
+        let px = |v: f64, f: f64| (v * f).round().max(0.0) as u32;
+        let (x, y) = (px(x0, fx), px(y0, fy));
+        let (w, h) = (px(x1, fx).saturating_sub(x), px(y1, fy).saturating_sub(y));
         image
             .crop(x, y, w, h)
             .with_context(|| format!("region {r:?} is not inside the content"))
@@ -1326,11 +1415,15 @@ impl Driver<'_> {
             self.recording.is_none(),
             "a recording is still running: one at a time"
         );
+        // the recorder grabs the nested output; a target's desktop is never grabbed (run_apk.rs `remote_scenario` refuses record steps)
+        let Pictures::Output(nested) = self.t.pictures else {
+            bail!("record: only a run on the nested compositor records");
+        };
         let (x, y, w, h) = content_rect(self.geometry()?, self.origin);
         let u = |v: i32| u32::try_from(v).context("the content rectangle is off the output");
         let app_log = self.t.app_log.to_path_buf();
         let src = record::Source {
-            grabber: screencopy::Grabber::new(self.t.nested)?,
+            grabber: screencopy::Grabber::new(nested)?,
             rect: (u(x)?, u(y)?, u(w)?, u(h)?),
             presents: Box::new(move || {
                 crate::run_apk::presented_total(&atl_diag::logfiles::read(&app_log))
@@ -1398,6 +1491,13 @@ mod tests {
 
     fn steps(script: &str) -> Vec<Step> {
         parse(script).unwrap().steps
+    }
+
+    /// By hand: wait-log 1000 + slack 2000; if-log 500 + its body (tap 0 + 2000) + slack 2000; wait 100 + 2000 = 3000 + 4500 + 2100 ms.
+    #[test]
+    fn the_bound_sums_timeouts_and_slack() {
+        let s = parse("wait-log app x 1000\nif-log app y 500\ntap 1 1\nend\nwait 100\n").unwrap();
+        assert_eq!(s.bound(), Duration::from_millis(9600));
     }
 
     #[test]

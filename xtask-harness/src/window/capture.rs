@@ -137,36 +137,54 @@ impl Probe {
     fn shoot(&self) -> Result<Shot, String> {
         std::fs::create_dir_all(&self.out_dir).map_err(|e| e.to_string())?;
         let out = self.out_dir.join("picture.rgba");
-        let (reply, rgba) =
-            capture_at(&self.root, &self.package, &out).map_err(|e| format!("{e:#}"))?;
-        let summary = reply
-            .strip_prefix("ok screencap: ")
-            .ok_or_else(|| format!("no picture: {reply}"))?;
-        let size = summary
-            .split(' ')
-            .next()
-            .and_then(parse_wxh)
-            .and_then(|(w, h)| Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?)))
-            .ok_or_else(|| format!("no size in the reply: {reply}"))?;
-        let digest = fnv1a64(&rgba);
-        let reported = summary.split("fnv1a64=").nth(1).unwrap_or_default();
-        if reported != format!("{digest:016x}") {
-            return Err(format!(
-                "the reply says {reported}, the bytes are {digest:016x}"
-            ));
-        }
-        let want = size.0 as usize * size.1 as usize * 4;
-        if rgba.len() != want {
-            return Err(format!(
-                "the file holds {} bytes, the {}x{} picture is {want}",
-                rgba.len(),
-                size.0,
-                size.1
-            ));
-        }
-        Ok(Shot { size, digest, rgba })
+        let (size, rgba) = composer_picture(&self.root, &self.package, &out)?;
+        Ok(Shot {
+            size,
+            digest: fnv1a64(&rgba),
+            rgba,
+        })
     }
+}
 
+/// One capture of `package`'s window through atld's control socket under `root` (the bytes go through `file`, removed after reading): its size and RGBA rows. The reply's size and digest must agree
+/// with the bytes, and the bytes must be size x 4.
+pub(crate) fn composer_picture(
+    root: &Path,
+    package: &str,
+    file: &Path,
+) -> Result<((u32, u32), Vec<u8>), String> {
+    let captured = capture_at(root, package, file).map_err(|e| format!("{e:#}"));
+    let _ = std::fs::remove_file(file);
+    let (reply, rgba) = captured?;
+    let summary = reply
+        .strip_prefix("ok screencap: ")
+        .ok_or_else(|| format!("no picture: {reply}"))?;
+    let size = summary
+        .split(' ')
+        .next()
+        .and_then(parse_wxh)
+        .and_then(|(w, h)| Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?)))
+        .ok_or_else(|| format!("no size in the reply: {reply}"))?;
+    let digest = fnv1a64(&rgba);
+    let reported = summary.split("fnv1a64=").nth(1).unwrap_or_default();
+    if reported != format!("{digest:016x}") {
+        return Err(format!(
+            "the reply says {reported}, the bytes are {digest:016x}"
+        ));
+    }
+    let want = size.0 as usize * size.1 as usize * 4;
+    if rgba.len() != want {
+        return Err(format!(
+            "the file holds {} bytes, the {}x{} picture is {want}",
+            rgba.len(),
+            size.0,
+            size.1
+        ));
+    }
+    Ok((size, rgba))
+}
+
+impl Probe {
     /// Records one settled picture after the fixture's first draw (and the input settle). Without the draw, the record is the error.
     pub(super) fn record_after_draw(&self, app_log: &Path) {
         let drawn = until(&Wait::log(

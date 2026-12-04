@@ -148,7 +148,8 @@ pub struct Args {
     user_data: bool,
 }
 
-/// `xtask remote run-apk` (remote.rs `Remote::RunApk`): the same run on a target's display. `--hold` is required: the window is watched, on the target's Wayland session, or on the run's own headless labwc when the target has no session (`--view`).
+/// `xtask remote run-apk` (remote.rs `Remote::RunApk`): the same run on a target's display. `--hold` or `--scenario` is required: `--hold` watches the window on the target's Wayland session,
+/// or on the run's own headless labwc when the target has no session (`--view`); `--scenario` drives it on the session.
 #[derive(clap::Args)]
 pub struct RemoteArgs {
     /// A row of test-apks.toml, or an APK file path, as for `run-apk`.
@@ -161,8 +162,19 @@ pub struct RemoteArgs {
     #[arg(long)]
     host: String,
     /// Keeps the app up this many seconds after its resume, its window open on the target's display: the session's, or with no session the run's own headless labwc (`--view` shows it).
-    #[arg(long, value_name = "SECONDS")]
-    hold: u64,
+    #[arg(long, value_name = "SECONDS", required_unless_present = "scenario")]
+    hold: Option<u64>,
+    /// Runs the row's tracked scenario (as `run-apk --scenario`) on the target's session display: the harness's hidden `scenario-live` runs beside atld there, proxies the window (an empty
+    /// workspace where the compositor has them), drives it and judges pictures of the window content from the composer's capture, never the desktop. Muted as every remote run; fresh data root.
+    /// Prints `scenario: ok|FAILED <row> host=<arch> cpu=remote(<alias>:<model>) ...`.
+    #[arg(long, conflicts_with_all = ["hold", "pointer", "observe", "shot", "audible", "break_mix", "view"])]
+    scenario: bool,
+    /// With --scenario: one more run under each of the scenario's `control` breaks, which must end FAILED at a checkpoint (as `run-apk --controls`).
+    #[arg(long, requires = "scenario")]
+    controls: bool,
+    /// With --scenario: the scenario's shots come back as PNGs into DIR; without it none is written on the target or here.
+    #[arg(long, value_name = "DIR", requires = "scenario")]
+    keep_shots: Option<PathBuf>,
     /// atld `--declare-display WxH` (dp): the apps see a display of this size on the target's monitor's density. Omitted: the target's own monitor is the display, read by atld on the target's desktop.
     #[arg(long, value_name = "WxH", value_parser = Declaration::parse_arg)]
     declare_display: Option<Declaration>,
@@ -404,11 +416,22 @@ fn scenario(root: &Path, args: &Args) -> Result<ExitCode> {
     );
     // a bad script fails before anything starts
     let script = scenarios::load(root, &args.target)?;
-    let main = scenario_run(root, args, &script, None)?;
+    with_controls(args, &script, |args, control| {
+        scenario_run(root, args, &script, control)
+    })
+}
+
+/// The scenario's main run, then with `--controls` one run under each declared control (`run`); the exit code is the `scenario:` verdict's.
+fn with_controls(
+    args: &Args,
+    script: &drive::Script,
+    run: impl Fn(&Args, Option<&str>) -> Result<ScenarioVerdict>,
+) -> Result<ExitCode> {
+    let main = run(args, None)?;
     let mut red = Vec::new();
     if args.controls {
         for control in &script.controls {
-            if !scenario_run(root, &args.under_control(control)?, &script, Some(control))?.ok {
+            if !run(&args.under_control(control)?, Some(control))?.ok {
                 red.push(control.as_str());
             }
         }
@@ -446,13 +469,7 @@ fn scenario_run(
     let (rt, foreign) = runtime(root, args, &files)?;
     let (data_root, _held) = data_root(root, args)?;
     let _admitted = xtask::out_run::admit_run(root, &data_root)?;
-    let guest = match &foreign {
-        Some(a) => a.abi.clone(),
-        None => rt
-            .abis()
-            .first()
-            .map_or_else(|| "?".to_owned(), |a| a.abi.clone()),
-    };
+    let guest = guest_abi(&rt, foreign.as_ref());
     let network = scenarios::network(args.network, script);
     println!("run-apk: network {}", network.name());
     let rt = rt.with_data_root(&data_root).for_user_launch();
@@ -502,15 +519,36 @@ fn scenario_run(
         unreachable: script.unreachable.iter().map(|(s, _)| s.as_str()).collect(),
         failure: failure.as_deref(),
     };
-    let line = verdict.line();
-    Ok(match control {
-        None => ScenarioVerdict {
-            ok: failure.is_none(),
-            line,
-        },
+    Ok(judged(
+        verdict.line(),
+        failure.is_some(),
+        at_checkpoint,
+        control,
+    ))
+}
+
+/// The guest ABI of the verdict: the app's foreign ABI, else the device's first.
+fn guest_abi(rt: &Runtime, foreign: Option<&SupportedAbi>) -> String {
+    match foreign {
+        Some(a) => a.abi.clone(),
+        None => rt
+            .abis()
+            .first()
+            .map_or_else(|| "?".to_owned(), |a| a.abi.clone()),
+    }
+}
+
+/// A scenario run's verdict `line`: the main run (`control` None) passes without a failure; a control run passes when it `failed` at a checkpoint (not at setup, input or the app's own end), and says so on its `control:` line.
+fn judged(
+    line: String,
+    failed: bool,
+    at_checkpoint: bool,
+    control: Option<&str>,
+) -> ScenarioVerdict {
+    match control {
+        None => ScenarioVerdict { ok: !failed, line },
         Some(c) => {
-            // red as required: the drive stopped at a checkpoint (not at setup, input or the app's own end)
-            let ok = failure.is_some() && at_checkpoint;
+            let ok = failed && at_checkpoint;
             println!(
                 "control: {} {c} ({})",
                 if ok {
@@ -522,7 +560,7 @@ fn scenario_run(
             );
             ScenarioVerdict { line, ok }
         }
-    })
+    }
 }
 
 /// The mean of the composer's per-window fps (`window_fps`) over the run; None: no fps line with a rate.
@@ -704,7 +742,7 @@ pub(crate) fn run_on(
             if let (Some(steps), Some(proxy), Some(nested)) = (&steps, &proxy, &nested) {
                 let target = drive::Target {
                     proxy,
-                    nested,
+                    pictures: drive::Pictures::Output(nested),
                     app_log: &app_log,
                     services_log: &services_log,
                     atld_log: &atld_log,
@@ -824,13 +862,16 @@ pub(crate) fn run_on(
 
 /// `xtask remote run-apk` (see [`RemoteArgs`]): the run on a target's desktop. Dry run by default: prints the bundle and the plan. `--apply` records the run, pushes the bundle, runs the target's check, then runs atld there with its limit at `window::LIMIT` + the hold (+ a pointer script's waits). The logs come back when the run ends, and the verdict is `run-apk`'s, on the target's clock.
 pub fn remote(root: &Path, a: &RemoteArgs) -> Result<ExitCode> {
+    if a.scenario {
+        return remote_scenario(root, a);
+    }
+    let hold = a.hold.context("--hold or --scenario")?;
     let mut shots = a.shot.clone();
     shots.sort_unstable();
     shots.dedup();
     ensure!(
-        shots.iter().all(|&ms| ms > 0 && ms <= a.hold * MS_PER_S),
-        "--shot: each time is ms after the app's first present and within the hold ({} s), got {:?}",
-        a.hold,
+        shots.iter().all(|&ms| ms > 0 && ms <= hold * MS_PER_S),
+        "--shot: each time is ms after the app's first present and within the hold ({hold} s), got {:?}",
         a.shot
     );
     let observe_on = a.observe || !shots.is_empty();
@@ -840,38 +881,7 @@ pub fn remote(root: &Path, a: &RemoteArgs) -> Result<ExitCode> {
         a.view.unwrap_or_default()
     );
     let (pin, files) = source(root, &a.target)?;
-    let args = Args {
-        target: a.target.clone(),
-        host: a.target_arch.resolve(root)?,
-        out: a.out.clone(),
-        java_out: None,
-        hold: Some(a.hold),
-        log_tags: "*:i".to_owned(),
-        verbose: false,
-        no_app_seccomp: false,
-        break_isa: false,
-        break_render_path: false,
-        break_webview_engine: false,
-        pointer: a.pointer.clone(),
-        drive: None,
-        break_blank_capture: false,
-        break_input: false,
-        break_route: false,
-        tilt_keys: a.tilt_keys,
-        mouse_touch: a.mouse_touch,
-        esc_back: a.esc_back,
-        exit_with_last_app: a.exit_with_last_app,
-        billing_unavailable: a.billing_unavailable,
-        app_env: Vec::new(),
-        clear_data: false,
-        reuse_data_root: None,
-        user_data: false,
-        scenario: false,
-        controls: false,
-        network: None,
-        keep_shots: None,
-        declare_display: None,
-    };
+    let args = a.run_args(root)?;
     // no `--monitor`: atld reads the target's own monitor, as on the product's host (host_display); this host's monitor is not the target's
     let (rt, foreign) = runtime(root, &args, &files)?;
     // the run's APK is bundled: its copy under the out dir, as the record and the bundle take only the out, java and tree roots
@@ -913,16 +923,15 @@ pub fn remote(root: &Path, a: &RemoteArgs) -> Result<ExitCode> {
         .join("run-apk")
         .join(&stem);
     let script = Duration::from_millis(a.pointer.as_deref().map_or(0, script_wait_ms));
-    let limit = window::LIMIT + Duration::from_secs(a.hold) + script;
+    let limit = window::LIMIT + Duration::from_secs(hold) + script;
     if !a.apply {
         println!("{}", target.summary());
         println!(
-            "dry run: pushes the bundle to {}, checks {} ELF files there, then runs {} with atld's limit at {} s (--hold {} s after the resume); logs to {}; --apply runs it",
+            "dry run: pushes the bundle to {}, checks {} ELF files there, then runs {} with atld's limit at {} s (--hold {hold} s after the resume); logs to {}; --apply runs it",
             target.target(),
             target.elf_count(),
             m.name,
             limit.as_secs(),
-            a.hold,
             row_logs.join("<n>").display()
         );
         if observe_on {
@@ -1037,7 +1046,7 @@ pub fn remote(root: &Path, a: &RemoteArgs) -> Result<ExitCode> {
             (limit + TRANSFER_MARGIN).as_secs()
         )),
     };
-    let watch_ms = a.hold * MS_PER_S;
+    let watch_ms = hold * MS_PER_S;
     let cadence_fps = pin.as_ref().and_then(|row| row.cadence_fps);
     let app_log = run.log(&m.name);
     let services_log = run.log("services");
@@ -1140,6 +1149,495 @@ fn remote_route(dir: &Path, sink: Option<&str>) -> Result<String, String> {
     stream_routes(&dumps, &run, sink)
         .map_err(|e| format!("audio-route: {e:#}"))
         .and_then(|r| route_verdict(&r, sink, false))
+}
+
+impl RemoteArgs {
+    /// The run's `run-apk` arguments: the target's arch as `--host`, the remote run's toggles, `--hold` or `--scenario`.
+    fn run_args(&self, root: &Path) -> Result<Args> {
+        Ok(Args {
+            target: self.target.clone(),
+            host: self.target_arch.resolve(root)?,
+            out: self.out.clone(),
+            java_out: None,
+            hold: self.hold,
+            log_tags: "*:i".to_owned(),
+            verbose: false,
+            no_app_seccomp: false,
+            break_isa: false,
+            break_render_path: false,
+            break_webview_engine: false,
+            pointer: self.pointer.clone(),
+            drive: None,
+            break_blank_capture: false,
+            break_input: false,
+            break_route: false,
+            tilt_keys: self.tilt_keys,
+            mouse_touch: self.mouse_touch,
+            esc_back: self.esc_back,
+            exit_with_last_app: self.exit_with_last_app,
+            billing_unavailable: self.billing_unavailable,
+            app_env: Vec::new(),
+            clear_data: false,
+            reuse_data_root: None,
+            user_data: false,
+            scenario: self.scenario,
+            controls: self.controls,
+            network: None,
+            keep_shots: self.keep_shots.clone(),
+            // the remote runtime takes the declaration itself (`with_declare_display`)
+            declare_display: None,
+        })
+    }
+}
+
+/// The scenario agent's record (`live.json` in the run's scratch, remote.rs `LIVE_JSON`), judged on the build host with the returned logs.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ScenarioRecord {
+    /// run-apk's wait held (resumed, settled, presented, the watch over), so the script ran.
+    waited: bool,
+    /// atld, or the app, ended before the agent stopped the run (run_on's `ended`).
+    ended: bool,
+    passed: usize,
+    /// drive.rs `Outcome::skipped` and `fps_judged`.
+    skipped: Vec<String>,
+    fps_judged: usize,
+    error: Option<String>,
+    at_checkpoint: bool,
+}
+
+/// `remote run-apk <row> --scenario` (`--controls`): [`with_controls`] over [`remote_scenario_run`]. Dry run without `--apply`.
+fn remote_scenario(root: &Path, a: &RemoteArgs) -> Result<ExitCode> {
+    ensure!(
+        test_apks::names_row(&a.target),
+        "--scenario takes a row of {}, not a path",
+        test_apks::FILE
+    );
+    let script = scenarios::load(root, &a.target)?;
+    // a record step encodes on the run's host after its span, unbounded: no limit covers it on a target ([`drive::Script::bound`])
+    ensure!(
+        !script.records(),
+        "remote run-apk --scenario: {}'s scenario records; record steps run locally only",
+        a.target
+    );
+    let args = a.run_args(root)?;
+    if !a.apply {
+        println!(
+            "dry run: pushes {}'s bundle to {}, then runs its scenario there ({} checkpoints, atld's limit {} s){}; --apply runs it",
+            a.target,
+            a.host,
+            script.checkpoints(),
+            (window::LIMIT + script.bound()).as_secs(),
+            if a.controls {
+                format!(", then under each control: {}", script.controls.join(", "))
+            } else {
+                String::new()
+            }
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    with_controls(&args, &script, |args, control| {
+        remote_scenario_run(root, a, args, &script, control)
+    })
+}
+
+/// One scenario run on the target: the bundle pushed and checked, the agent `scenario-live` and atld started there by the run script (remote.rs `Plan::script`; the workspace switch on Hyprland),
+/// the logs, the agent's record and cpuinfo returned; judged here as [`scenario_run`] judges a local one.
+fn remote_scenario_run(
+    root: &Path,
+    a: &RemoteArgs,
+    args: &Args,
+    script: &drive::Script,
+    control: Option<&str>,
+) -> Result<ScenarioVerdict> {
+    use crate::remote::{AGENT_LOG, AGENT_RC, AGENT_SHOTS, Agent, LIVE_JSON, REMOTE_DIR};
+    let started = Instant::now();
+    let (pin, files) = source(root, &args.target)?;
+    let cadence_fps = pin.as_ref().and_then(|row| row.cadence_fps);
+    let (rt, foreign) = runtime(root, args, &files)?;
+    ensure!(
+        xtask::native::cross_host_of(root, &rt.out)?.is_none(),
+        "remote run-apk --scenario: {} is a cross host's out dir; its agent is this build machine's harness binary, so the target needs xtask-harness built for its arch (not built yet)",
+        rt.out.display()
+    );
+    let guest = guest_abi(&rt, foreign.as_ref());
+    // the scenario's network as a local run takes it (atld_run `offline`: the run script's atld under unshare on the target)
+    let network = scenarios::network(None, script);
+    println!("run-apk: network {}", network.name());
+    let files = bundled(&rt.out.join("run-apk").join("package"), files)?;
+    let work = rt.out.join("run-apk");
+    std::fs::create_dir_all(&work)?;
+    let rt = match a.declare_display {
+        Some(declared) => rt.with_declare_display(declared.to_arg()),
+        None => rt,
+    }
+    .with_desktop_env(&a.env)
+    .for_user_launch()
+    .with_agent_binary();
+    let rt = match network {
+        drive::Network::Offline => rt.offline(),
+        drive::Network::Online => rt,
+    };
+    let m = package(&rt, &files, pin.as_ref(), &args.target)?;
+    let run = run_of(&work, files, &m, &args.log_tags);
+    println!(
+        "run-apk: data root: fresh {} on the target (empty, the APK is installed into it)",
+        crate::atld_run::fresh_data_root(&run.root).display()
+    );
+    // the record first: the bundle is what the run reads (remote.rs `Target::of`)
+    rt.record_inputs(&run)?;
+    let target = remote::Target::of(root, &rt.out, "run-apk", &a.host, a.brk)?;
+    let row_logs = rt
+        .out
+        .join(REMOTE_DIR)
+        .join(target.log_dir())
+        .join("run-apk")
+        .join(&args.target);
+    // the scenario file rides in the run script (remote.rs `Agent::files`): the checkout is not bundled
+    let script_file = run.scratch.join("scenario.drive");
+    std::fs::create_dir_all(&run.scratch)?;
+    std::fs::copy(scenarios::path(root, &args.target), &script_file)
+        .with_context(|| format!("copying the scenario to {}", script_file.display()))?;
+    let mut agent_args: Vec<String> = vec![
+        "scenario-live".to_owned(),
+        "--root".to_owned(),
+        run.root.display().to_string(),
+        "--scratch".to_owned(),
+        run.scratch.display().to_string(),
+        "--package".to_owned(),
+        m.name.clone(),
+        "--script".to_owned(),
+        script_file.display().to_string(),
+    ];
+    if args.break_input {
+        agent_args.push("--break-input".to_owned());
+    }
+    if args.keep_shots.is_some() {
+        agent_args.push("--keep-shots".to_owned());
+    }
+    let (pushed, problems) = target.deliver("run-apk")?;
+    ensure!(
+        problems.is_empty(),
+        "{}",
+        verdict::gate("remote run-apk", &problems)
+    );
+    let logs = next_run_dir(&row_logs)?;
+    for name in kept_files().chain([LIVE_JSON, AGENT_RC, AGENT_LOG]) {
+        let _ = std::fs::remove_file(run.scratch.join(name));
+    }
+    for dir in [remote::PW_SAMPLES, AGENT_SHOTS] {
+        let _ = std::fs::remove_dir_all(run.scratch.join(dir));
+    }
+    // the agent proxies the session's socket, as the window gate's (window.rs `remote`)
+    let (display, why) = remote::probe_display(&a.host)?;
+    ensure!(
+        display == remote::Display::Session,
+        "remote run-apk --scenario: the agent drives only a session display; the target has {why}"
+    );
+    println!("remote run-apk: display: {why}");
+    // muted, as every unattended remote run: the target's own null sink for the run
+    let sink = format!("atl-run-apk-{}", std::process::id());
+    let audio = remote::RunAudio {
+        sink: Some(sink.clone()),
+    };
+    let rt = rt.with_remote_audio_sink(&sink);
+    println!("remote run-apk: audio muted: the run's own null sink {sink}");
+    let limit = window::LIMIT + script.bound();
+    let agent = Agent {
+        program: rt.harness_exe()?,
+        args: agent_args,
+        window: Vec::new(),
+        files: vec![script_file],
+        proxy: true,
+    };
+    let transcript = logs.join("transcript.log");
+    let rt = rt.with_site(
+        target
+            .run_site(&pushed, limit, transcript.clone(), display)?
+            .with_audio(audio)
+            .with_agent(agent),
+    );
+    let mut child = rt.start_atld(&run)?;
+    let bound = limit + remote::AGENT_MARGIN + TRANSFER_MARGIN;
+    let transfer = match wait_transfer(&mut child, bound, || {})? {
+        Some(status) => match rt.check_end(status, &run) {
+            // the display could not serve the run: undecided, its logs kept (as `remote`)
+            Err(e) if e.is::<remote::HostLimit>() => {
+                copy_logs(&run, &logs)?;
+                return Err(e);
+            }
+            ended => ended.map_err(|e| format!("{e:#}")),
+        },
+        None => Err(format!(
+            "the transfer to {} did not end within {} s and was stopped",
+            target.label(),
+            bound.as_secs()
+        )),
+    };
+    let text = std::fs::read_to_string(&transcript).unwrap_or_default();
+    for line in text.lines().filter(|l| l.starts_with("workspace: ")) {
+        println!("remote run-apk: {line}");
+    }
+    println!("remote run-apk: transcript {}", transcript.display());
+    let read = atl_diag::logfiles::read;
+    let read_trim = |name: &str| {
+        std::fs::read_to_string(run.scratch.join(name))
+            .map(|t| t.trim().to_owned())
+            .unwrap_or_default()
+    };
+    // the agent's own lines (each step, its diffs and fps), as a local run prints them
+    for line in read_trim(AGENT_LOG)
+        .lines()
+        .filter(|l| l.starts_with("drive: ") || l.starts_with("scenario-live: "))
+    {
+        println!("{line}");
+    }
+    let app = read(&run.log(&m.name));
+    let services = read(&run.log("services"));
+    let atld_log = read(&run.atld_log());
+    let record = transfer.and_then(|()| {
+        let rc = read_trim(AGENT_RC);
+        if rc != "0" {
+            println!(
+                "---- agent log\n{}",
+                window::tail(&read_trim(AGENT_LOG), window::TAIL)
+            );
+            return Err(format!(
+                "the scenario agent on the target exited {}",
+                if rc.is_empty() {
+                    "without a record"
+                } else {
+                    &rc
+                }
+            ));
+        }
+        serde_json::from_str::<ScenarioRecord>(&read_trim(LIVE_JSON))
+            .map_err(|e| format!("{LIVE_JSON}: {e}"))
+    });
+    let outcome = record.as_ref().map_err(Clone::clone).and_then(|rec| {
+        let (_, end_ms) = end_record(&run.scratch)?;
+        let ending = Ending {
+            complete: rec.waited,
+            atld_exited: rec.ended,
+            end_ms,
+            app_end: app_end(&services, &atld_log),
+        };
+        check_delivery(foreign.as_ref(), &m.name, &app)?;
+        judge_ending(
+            &services,
+            &app,
+            &ending,
+            window::WINDOW_MS,
+            true,
+            cadence_fps,
+        )
+    });
+    let outcome =
+        outcome.and_then(|ok| display_node_check(&atld_log).map(|gpu| format!("{ok}; {gpu}")));
+    // printed on its own too: an earlier failure must not hide where the sound went
+    let route = remote_route(&run.scratch.join(remote::PW_SAMPLES), Some(&sink));
+    println!("remote run-apk: {}", route.as_ref().unwrap_or_else(|e| e));
+    let outcome = outcome.and_then(|ok| route.map(|r| format!("{ok}; {r}")));
+    // the drive's failure first, as run_on: it says what the script could not do
+    let (passed, skipped, fps_judged, at_checkpoint) = match &record {
+        Ok(rec) => (
+            rec.passed,
+            rec.skipped.clone(),
+            rec.fps_judged,
+            rec.at_checkpoint,
+        ),
+        Err(_) => (0, Vec::new(), 0, false),
+    };
+    let outcome = match &record {
+        Ok(ScenarioRecord { error: Some(e), .. }) => Err(format!("drive: {e}")),
+        Ok(ScenarioRecord { waited: false, .. }) => {
+            outcome.and(Err("the script never ran".to_owned()))
+        }
+        _ => outcome,
+    };
+    copy_logs(&run, &logs)?;
+    let shots = run.scratch.join(AGENT_SHOTS);
+    if let (Some(dir), true) = (&args.keep_shots, shots.is_dir()) {
+        std::fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
+        for entry in std::fs::read_dir(&shots)? {
+            let p = entry?.path();
+            let name = p.file_name().context("a shot without a file name")?;
+            std::fs::rename(&p, dir.join(name))
+                .with_context(|| format!("moving {}", p.display()))?;
+        }
+        println!("remote run-apk: shots kept in {}", dir.display());
+    }
+    let _ = std::fs::remove_dir_all(&shots);
+    let failure = outcome.as_ref().err().cloned();
+    let atld_end = end_record(&run.scratch)
+        .ok()
+        .filter(|(rc, _)| !stopped_at_limit(*rc))
+        .map(|(rc, _)| format!("exit status: {rc}"));
+    finish(
+        outcome,
+        &app,
+        &services,
+        &logs.join("atld.log"),
+        atld_end.as_deref(),
+        &logs,
+        cadence_fps,
+    );
+    let verdict = scenarios::Verdict {
+        row: &args.target,
+        host: &args.host,
+        cpu: scenarios::remote_cpu(
+            &target.label(),
+            &std::fs::read_to_string(run.scratch.join(remote::CPU_INFO)).unwrap_or_default(),
+        ),
+        guest,
+        network,
+        passed,
+        skipped,
+        total: script.checkpoints(),
+        // only a run that got through: a failure before the expect-fps step is no tier verdict (as `scenario_run`)
+        fps_unjudged: failure.is_none() && script.expect_fps() > 0 && fps_judged == 0,
+        fps: fps_mean(&app),
+        tier: buffer_tier(&app).unwrap_or("none").to_owned(),
+        secs: started.elapsed().as_secs(),
+        unreachable: script.unreachable.iter().map(|(s, _)| s.as_str()).collect(),
+        failure: failure.as_deref(),
+    };
+    Ok(judged(
+        verdict.line(),
+        failure.is_some(),
+        at_checkpoint,
+        control,
+    ))
+}
+
+/// Hidden `scenario-live`: a remote scenario's drive on the target (see [`scenario_agent`]). Paths are the bundle's (the run script relocates them).
+#[derive(clap::Args)]
+pub struct ScenarioAgentArgs {
+    /// atld's runtime root: its logs and control socket.
+    #[arg(long)]
+    root: PathBuf,
+    /// The run's scratch: atld's log and pid, this agent's record.
+    #[arg(long)]
+    scratch: PathBuf,
+    /// The app's package: its log and the capture's window.
+    #[arg(long)]
+    package: String,
+    /// The scenario file (drive.rs grammar).
+    #[arg(long)]
+    script: PathBuf,
+    /// Control `break-input`: the proxy drops every injected event.
+    #[arg(long)]
+    break_input: bool,
+    /// Writes the shots as PNGs into the scratch's `shots/` (remote.rs `AGENT_SHOTS`), which the run returns.
+    #[arg(long)]
+    keep_shots: bool,
+    /// The target compositor's Wayland socket the proxy connects to.
+    #[arg(long)]
+    upstream: PathBuf,
+    /// The proxy's socket: atld's `WAYLAND_DISPLAY`.
+    #[arg(long)]
+    listen: PathBuf,
+}
+
+/// The agent, before atld: the proxy, whose socket starts atld (the run's sink is the run script's, remote.rs `RunAudio`). Then run_on's wait (resumed, settled, presented, the watch), the script
+/// against the window (pictures from the composer: the window content, never the desktop), atld stopped, the record written.
+pub fn scenario_agent(a: &ScenarioAgentArgs) -> Result<ExitCode> {
+    let text =
+        std::fs::read_to_string(&a.script).with_context(|| a.script.display().to_string())?;
+    let script = drive::parse(&text).with_context(|| a.script.display().to_string())?;
+    let run = Run {
+        root: a.root.clone(),
+        scratch: a.scratch.clone(),
+        launch: None,
+        packages: vec![],
+        libraries: vec![],
+        shell: None,
+        log_tags: String::new(),
+    };
+    let shots = a.scratch.join(remote::AGENT_SHOTS);
+    let _ = std::fs::remove_dir_all(&shots);
+    if a.keep_shots {
+        std::fs::create_dir_all(&shots).with_context(|| shots.display().to_string())?;
+    }
+    let proxy = crate::wayland_proxy::Proxy::start(&a.upstream, &a.listen)?;
+    if a.break_input {
+        proxy.drop_input();
+    }
+    let pid = window::agent_atld_pid(&run)?;
+    println!("scenario-live: atld pid {pid}");
+    let app_log = run.log(&a.package);
+    let services_log = run.log("services");
+    let atld_log = run.atld_log();
+    let read = atl_diag::logfiles::read;
+    let started = Instant::now();
+    let mut waited = false;
+    let mut ended = false;
+    loop {
+        let services = read(&services_log);
+        // run_on's `done` for a scenario (no hold, no pointer script)
+        if last_resumed(&services).is_some_and(|r| {
+            window::now_ms() >= r.ms + window::WINDOW_MS
+                && settled(&services)
+                && presented_after(&read(&app_log), r.ms)
+        }) {
+            waited = true;
+            break;
+        }
+        if !window::pid_alive(pid) || run.app_ended() {
+            ended = true;
+            break;
+        }
+        if started.elapsed() > window::LIMIT {
+            break;
+        }
+        std::thread::sleep(window::POLL);
+    }
+    let picture = a.scratch.join("picture.rgba");
+    let outcome = waited.then(|| {
+        timing::phase("run: script", || {
+            drive::run(
+                &script,
+                drive::Target {
+                    proxy: &proxy,
+                    pictures: drive::Pictures::Composer {
+                        root: &run.root,
+                        package: &a.package,
+                        file: &picture,
+                    },
+                    app_log: &app_log,
+                    services_log: &services_log,
+                    atld_log: &atld_log,
+                    log_dir: &run.root.join("log"),
+                    alive: &|| !run.app_ended(),
+                    break_blank: false,
+                    shots: if a.keep_shots {
+                        drive::Shots::Into(shots.clone())
+                    } else {
+                        drive::Shots::Memory
+                    },
+                },
+            )
+        })
+    });
+    // as run_on: an end during the script is the harness's stop, not atld's own end
+    window::agent_stop_atld(pid, &run)?;
+    let record = ScenarioRecord {
+        waited,
+        ended,
+        passed: outcome.as_ref().map_or(0, |o| o.passed),
+        skipped: outcome
+            .as_ref()
+            .map_or_else(Vec::new, |o| o.skipped.clone()),
+        fps_judged: outcome.as_ref().map_or(0, |o| o.fps_judged),
+        error: outcome
+            .as_ref()
+            .and_then(|o| o.error.as_ref().map(|e| format!("{e:#}"))),
+        at_checkpoint: outcome.as_ref().is_some_and(|o| o.at_checkpoint),
+    };
+    let path = a.scratch.join(remote::LIVE_JSON);
+    std::fs::write(&path, serde_json::to_vec(&record)?)
+        .with_context(|| format!("writing {}", path.display()))?;
+    println!("scenario-live: wrote {}", path.display());
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Index into `supported` of the ABI AOSP's `NativeLibraryHelper.findSupportedAbi` picks: the lowest index any `lib/<abi>/<file>.so` entry matches. The harness's own reading of the zip, needed before the

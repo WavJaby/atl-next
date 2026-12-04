@@ -159,6 +159,11 @@ pub fn native_cpu() -> String {
     format!("native({})", cpu_model(&info).unwrap_or("?"))
 }
 
+/// A remote target's CPU for the verdict: `remote(<alias>:<model name>)` from its /proc/cpuinfo `info` (the run's returned copy), `?` when unreadable.
+pub fn remote_cpu(alias: &str, info: &str) -> String {
+    format!("remote({alias}:{})", cpu_model(info).unwrap_or("?"))
+}
+
 fn cpu_model(info: &str) -> Option<&str> {
     ["model name", "uarch", "CPU part"].iter().find_map(|key| {
         info.lines().find_map(|l| {
@@ -258,45 +263,123 @@ pub struct Args {
     network: Option<Network>,
 }
 
+/// `rows` (`--only`), each checked to have a scenario; empty: every row that has one.
+fn selected(root: &Path, only: &[String]) -> Result<Vec<String>> {
+    let all = rows_with_scenario(root)?;
+    if only.is_empty() {
+        return Ok(all);
+    }
+    for r in only {
+        ensure!(
+            all.contains(r),
+            "--only {r}: no scenario (scenarios: {})",
+            all.join(", ")
+        );
+    }
+    Ok(only.to_vec())
+}
+
 /// `xtask test scenarios`: each selected row's scenario as its own `run-apk <row> --scenario` process, sequential; one `scenarios:` summary line.
 pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
-    let all = rows_with_scenario(root)?;
-    let rows: Vec<String> = if args.only.is_empty() {
-        all
-    } else {
-        for r in &args.only {
-            ensure!(
-                all.contains(r),
-                "--only {r}: no scenario (scenarios: {})",
-                all.join(", ")
-            );
-        }
-        args.only.clone()
-    };
+    let rows = selected(root, &args.only)?;
     let out = crate::build_state::gate_out(root, args.out.as_deref(), &args.host, "run-apk")?;
-    let logs = out.join("scenarios");
-    std::fs::create_dir_all(&logs).with_context(|| logs.display().to_string())?;
-    let exe = std::env::current_exe().context("the harness's own path")?;
-    let mut results = BTreeMap::new();
-    for row in &rows {
-        let log = logs.join(format!("{row}.log"));
-        let file = std::fs::File::create(&log).with_context(|| log.display().to_string())?;
-        let mut cmd = Command::new(&exe);
-        cmd.current_dir(root)
-            .args(["run-apk", row, "--host", &args.host, "--scenario", "--out"])
-            .arg(&out);
+    let host = args.host.clone();
+    let out_arg = out.display().to_string();
+    run_rows(root, &rows, &out.join("scenarios"), args.controls, |row| {
+        let mut words = vec![
+            "run-apk",
+            row,
+            "--host",
+            &host,
+            "--scenario",
+            "--out",
+            &out_arg,
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
         if args.controls {
-            cmd.arg("--controls");
+            words.push("--controls".to_owned());
         }
         if let Some(n) = args.network {
-            cmd.args(["--network", n.name()]);
+            words.extend(["--network".to_owned(), n.name().to_owned()]);
         }
+        words
+    })
+}
+
+/// `xtask remote test scenarios --host <alias> [--arch A]`: each selected row's `remote run-apk <row> --scenario --apply` as its own process, sequential, as [`run`]; logs under the build dir's
+/// `remote/<target>/scenarios/`. Each run pushes its own bundle (the row's APK and runtime) and opens its window on the target's desktop (an empty workspace where the compositor has them).
+pub fn remote(root: &Path, a: &crate::remote::TestArgs) -> Result<ExitCode> {
+    ensure!(
+        a.fixture_arch.is_none() && a.stage.is_none() && a.ui_break.is_none() && a.brk.is_none(),
+        "remote test scenarios takes --host, --arch, --out, --only, --controls, --apply"
+    );
+    let rows = selected(root, &a.only)?;
+    let arch = a.target_arch.resolve(root)?;
+    let out = crate::build_state::gate_out(root, a.out.as_deref(), &arch, "run-apk")?;
+    let logs = out
+        .join(crate::remote::REMOTE_DIR)
+        .join(crate::remote::log_dir_of(&a.host)?)
+        .join("scenarios");
+    if !a.apply {
+        println!(
+            "dry run: on {} ({arch}), one `remote run-apk <row> --scenario{} --apply` each, in turn: {}; logs to {}; --apply runs them",
+            a.host,
+            if a.controls { " --controls" } else { "" },
+            rows.join(", "),
+            logs.display()
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    let out_arg = out.display().to_string();
+    run_rows(root, &rows, &logs, a.controls, |row| {
+        let mut words = vec![
+            "remote",
+            "run-apk",
+            row,
+            "--scenario",
+            "--host",
+            &a.host,
+            "--arch",
+            &arch,
+            "--out",
+            &out_arg,
+            "--apply",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+        if a.controls {
+            words.push("--controls".to_owned());
+        }
+        words
+    })
+}
+
+/// Runs each of `rows` as one harness process with the words `command(row)`, output in `<logs>/<row>.log`, and prints its `scenario:` (and `control:`) lines; one `scenarios:` summary line.
+fn run_rows(
+    root: &Path,
+    rows: &[String],
+    logs: &Path,
+    controls: bool,
+    command: impl Fn(&str) -> Vec<String>,
+) -> Result<ExitCode> {
+    std::fs::create_dir_all(logs).with_context(|| logs.display().to_string())?;
+    let exe = std::env::current_exe().context("the harness's own path")?;
+    let mut results = BTreeMap::new();
+    for row in rows {
+        let log = logs.join(format!("{row}.log"));
+        let file = std::fs::File::create(&log).with_context(|| log.display().to_string())?;
+        let words = command(row);
+        let mut cmd = Command::new(&exe);
+        cmd.current_dir(root).args(&words);
         let started = Instant::now();
         let status = cmd
             .stdout(file.try_clone()?)
             .stderr(file)
             .status()
-            .with_context(|| format!("spawning xtask-harness run-apk {row} --scenario"))?;
+            .with_context(|| format!("spawning xtask-harness {}", words.join(" ")))?;
         let text = std::fs::read_to_string(&log).unwrap_or_default();
         let line = crate::check_gates::verdict_line(&text, "scenario").unwrap_or("no verdict line");
         // the control runs' lines, so both show without opening the log
@@ -319,7 +402,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             "scenarios: ok {} of {} rows{}",
             rows.len(),
             rows.len(),
-            if args.controls { ", controls red" } else { "" }
+            if controls { ", controls red" } else { "" }
         );
         Ok(ExitCode::SUCCESS)
     } else {
@@ -524,6 +607,11 @@ mod tests {
             Some("sifive,p550")
         );
         assert_eq!(cpu_model(""), None);
+        assert_eq!(
+            remote_cpu("laptop", "model name\t: AMD Ryzen 7 5800H\n"),
+            "remote(laptop:AMD Ryzen 7 5800H)"
+        );
+        assert_eq!(remote_cpu("laptop", ""), "remote(laptop:?)");
     }
 
     /// Every tracked scenario passes the lint against the real table (also what step `tables` checks).

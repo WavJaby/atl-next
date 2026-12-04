@@ -138,6 +138,7 @@ pub enum Remote {
     ///
     /// Dry run by default: prints the check it would run. `--apply` runs it over ssh (or locally for `local:`). `gl`: run `push --apply` first: a file the push did not deliver is named as missing.
     /// `app`: the headless subset (app.rs `remote`): records its run for `--arch`, pushes and checks it, runs atld headless on the target, judges the checks that need no compositor and names each one it skips.
+    /// `scenarios`: each row's `remote run-apk <row> --scenario` in turn (`--only`, `--controls`), one `scenarios:` summary line (scenarios.rs `remote`).
     Test(TestArgs),
     /// `run-apk` on the target: pushes the bundle of the run's record (its APK, the runtime, `lib/`), checks it there, then runs the APK under atld on the target's display for `--hold` seconds (its session's; with no session, the run's own headless labwc, which `--view` serves), with run-apk's verdict.
     ///
@@ -199,6 +200,12 @@ pub struct TestArgs {
     /// `window` only: the composer's deliberate break rule (`test window --break-<rule>`, e.g. `no-backpressure` for ui-block).
     #[arg(long, value_name = "RULE")]
     pub(crate) ui_break: Option<String>,
+    /// `scenarios` only: these rows (comma-separated), each with a scenario (scenarios.rs; default: every one).
+    #[arg(long, value_delimiter = ',')]
+    pub(crate) only: Vec<String>,
+    /// `scenarios` only: each row also runs under its declared controls, which must fail at a checkpoint (`run-apk --controls`).
+    #[arg(long)]
+    pub(crate) controls: bool,
 }
 
 /// `--arch` of a remote run (`remote test app`, `remote run-apk`): one declaration, one selection ([`TargetArch::resolve`]).
@@ -325,6 +332,14 @@ fn test(root: &Path, a: &TestArgs) -> Result<ExitCode> {
     if a.gate == "window" {
         return crate::window::remote(root, a);
     }
+    // `scenarios`: each row's `remote run-apk --scenario`, as `test scenarios` runs `run-apk --scenario`
+    if a.gate == "scenarios" {
+        return crate::scenarios::remote(root, a);
+    }
+    ensure!(
+        a.only.is_empty() && !a.controls,
+        "--only and --controls are `scenarios` options"
+    );
     ensure!(
         a.target_arch.arch.is_none() && a.fixture_arch.is_none(),
         "--arch and --fixture-arch are `app` options"
@@ -464,8 +479,10 @@ pub struct Agent {
     pub program: PathBuf,
     /// Its arguments before the proxy's sockets.
     pub args: Vec<String>,
-    /// After `--`: the window args of the run (stage and flags).
+    /// After `--`: the window args of the run (stage and flags); none: no `--`.
     pub window: Vec<String>,
+    /// Files this host wrote that the agent reads (a scenario's script): their content goes into the run script, as atld's written files do.
+    pub files: Vec<PathBuf>,
     /// Whether atld's window goes through the agent's proxy to the run's display (the UI stages): the script then gives the agent `--upstream`/`--listen` and atld the proxy's socket.
     pub proxy: bool,
 }
@@ -509,11 +526,15 @@ impl Site {
 const AGENT_WAIT_S: u32 = 10;
 /// The agent's margin over atld's limit (`timeout`): it stops atld, then joins its probe.
 const AGENT_MARGIN_S: u64 = 60;
+/// [`AGENT_MARGIN_S`] for a caller's wait on the transfer.
+pub const AGENT_MARGIN: Duration = Duration::from_secs(AGENT_MARGIN_S);
 /// Files the agent run adds to the run's scratch dir: atld's pid for the agent, the agent's exit, log and record.
 pub const ATLD_PID: &str = "atld.pid";
 pub const AGENT_RC: &str = "agent.rc";
 pub const AGENT_LOG: &str = "agent.log";
 pub const LIVE_JSON: &str = "live.json";
+/// A dir of pictures an agent keeps for the build host (a scenario's `--keep-shots`); absent when it keeps none.
+pub const AGENT_SHOTS: &str = "shots";
 /// The hidden `display-probe`'s answer line: atld's `--monitor` value.
 pub const DISPLAY_PROBE_LINE: &str = "display-probe: ";
 /// The display probe's bound: one Wayland roundtrip after the binary loads.
@@ -972,6 +993,7 @@ pub(crate) fn session_script(tag: &str) -> String {
 }
 
 /// One atld run as the target runs it: the command, its environment, and the files this host wrote for it, all with bundle paths (`@BASE@`). `root` and `scratch` are relative to the out dir, where the logs return.
+#[derive(Clone)]
 struct Plan {
     /// The run's name, its dir under the out dir, e.g. `gl/run`.
     tag: String,
@@ -1097,9 +1119,17 @@ impl Plan {
             s.push_str("ATL_EOF\n");
         }
         let shown = self.program.replace(&format!("{BASE_MARK}/"), "");
+        // a bundle path, or a wrapper the target's PATH names (an offline run's `unshare`, atld_run.rs `offline`: atld is then its argument)
+        let found = if self.program.contains('/') {
+            format!("[ -x {} ]", word(&self.program))
+        } else {
+            format!(
+                "PATH=/usr/local/bin:/usr/bin:/bin command -v {} > /dev/null",
+                word(&self.program)
+            )
+        };
         s.push_str(&format!(
-            "[ -x {} ] || {{ echo \"remote run {}: {} is not an executable\" >&2; exit 4; }}\n",
-            word(&self.program),
+            "{found} || {{ echo \"remote run {}: {} is not an executable\" >&2; exit 4; }}\n",
             self.tag,
             dq(&shown)
         ));
@@ -1189,6 +1219,8 @@ mkdir -p {pw_dir}
         // the agent first: its proxy socket must exist before atld connects to it
         let proxied = self.agent.as_ref().is_some_and(|a| a.proxy);
         if let Some(agent) = &self.agent {
+            // the agent polls for atld's pid from its start: an earlier run's must not be there
+            s.push_str(&format!("rm -f {}\n", scratch_file(ATLD_PID)));
             s.push_str("GATE_SOCK=\"/run/user/$(id -u)/atl-gate-$$.sock\"\n");
             let args: Vec<String> = agent.args.iter().map(|a| word(a)).collect();
             let window: Vec<String> = agent.window.iter().map(|a| word(a)).collect();
@@ -1197,13 +1229,17 @@ mkdir -p {pw_dir}
             } else {
                 ""
             };
+            let window = if window.is_empty() {
+                String::new()
+            } else {
+                format!(" -- {}", window.join(" "))
+            };
             s.push_str(&format!(
-                "env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=\"$HOME\" XDG_RUNTIME_DIR=\"/run/user/$(id -u)\" LD_LIBRARY_PATH={} timeout -k {KILL_GRACE} {} {} {}{sockets} -- {} < /dev/null > {} 2>&1 &\nAG=$!\n",
+                "env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=\"$HOME\" XDG_RUNTIME_DIR=\"/run/user/$(id -u)\" LD_LIBRARY_PATH={} timeout -k {KILL_GRACE} {} {} {}{sockets}{window} < /dev/null > {} 2>&1 &\nAG=$!\n",
                 word(&lib_path.join(":")),
                 self.limit + AGENT_MARGIN_S,
                 word(&agent.program.display().to_string()),
                 args.join(" "),
-                window.join(" "),
                 scratch_file(AGENT_LOG)
             ));
             if proxied {
@@ -1335,7 +1371,10 @@ mkdir -p {pw_dir}
             logs.push(format!("{}/{PW_SAMPLES}", self.scratch));
         }
         if self.agent.is_some() {
-            logs.extend([LIVE_JSON, AGENT_RC, AGENT_LOG].map(|f| format!("{}/{f}", self.scratch)));
+            logs.extend(
+                [LIVE_JSON, AGENT_RC, AGENT_LOG, AGENT_SHOTS]
+                    .map(|f| format!("{}/{f}", self.scratch)),
+            );
         }
         s.push_str(&tar_sh(&logs));
         s.push('\n');
@@ -1379,7 +1418,11 @@ impl RemoteRun {
             .map(|a| Ok(relocate(&utf8(a)?, roots)))
             .collect::<Result<Vec<_>>>()?;
         let mut files = display_files(self.display, &scratch_rel);
-        for path in written {
+        // atld's written files, then the agent's (a scenario's script)
+        for path in written
+            .iter()
+            .chain(self.agent.iter().flat_map(|a| &a.files))
+        {
             let body = std::fs::read_to_string(path)
                 .with_context(|| format!("reading {}", path.display()))?;
             files.push((
@@ -1409,6 +1452,7 @@ impl RemoteRun {
                         program: PathBuf::from(rel(&utf8(a.program.as_os_str())?)),
                         args: a.args.iter().map(|s| rel(s)).collect(),
                         window: a.window.iter().map(|s| rel(s)).collect(),
+                        files: Vec::new(),
                         proxy: a.proxy,
                     })
                 })
@@ -1801,7 +1845,14 @@ impl Target {
     pub fn log_dir(&self) -> String {
         self.host.log_dir()
     }
+}
 
+/// [`Target::log_dir`] of target `host` (ssh alias or `local:<dir>`), before any bundle exists.
+pub fn log_dir_of(host: &str) -> Result<String> {
+    Ok(Host::parse(host)?.log_dir())
+}
+
+impl Target {
     pub fn elf_count(&self) -> usize {
         self.elf.len()
     }
@@ -3986,6 +4037,7 @@ esac
                 program: PathBuf::from("@BASE@/out/cargo/debug/xtask-harness"),
                 args: vec!["window-live".to_owned()],
                 window: vec!["--stage".to_owned(), "widgets".to_owned()],
+                files: Vec::new(),
                 proxy: true,
             }),
         };
@@ -4018,9 +4070,37 @@ esac
         assert!(!s.contains("WAYLAND_DISPLAY=\"$WL\""), "{s}");
         assert!(
             s.ends_with(
-                " 'window/scratch/live.json' 'window/scratch/agent.rc' 'window/scratch/agent.log'\nexit\n}\n"
+                " 'window/scratch/live.json' 'window/scratch/agent.rc' 'window/scratch/agent.log' 'window/scratch/shots'\nexit\n}\n"
             ),
             "{s}"
+        );
+        // an offline run's program is the `unshare` wrapper (atld its argument): found on the target's PATH, not as a bundle file
+        let wrapped = Plan {
+            program: "unshare".to_owned(),
+            ..plan.clone()
+        };
+        let w = wrapped.script("b");
+        assert!(
+            w.contains("PATH=/usr/local/bin:/usr/bin:/bin command -v \"unshare\" > /dev/null || { echo \"remote run window: unshare is not an executable\" >&2; exit 4; }\n"),
+            "{w}"
+        );
+        assert!(
+            s.contains("[ -x \"$BASE/out/cargo/release/atld\" ] || "),
+            "{s}"
+        );
+        // an agent with no window args (scenario-live) gets no `--`
+        let bare = Plan {
+            agent: plan.agent.clone().map(|a| Agent {
+                window: Vec::new(),
+                ..a
+            }),
+            ..plan.clone()
+        };
+        assert!(
+            bare.script("b")
+                .contains(" --listen \"$GATE_SOCK\" < /dev/null > "),
+            "{}",
+            bare.script("b")
         );
         let headless = Plan {
             display: Display::Headless,

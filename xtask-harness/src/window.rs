@@ -56,6 +56,8 @@ mod webview;
 mod webview_overlay;
 mod widgets;
 
+pub(crate) use capture::composer_picture;
+
 #[derive(clap::Args)]
 pub struct Args {
     /// The host arch (an arches.toml row with `[host]`): the default --out.
@@ -3335,7 +3337,7 @@ fn libc_sigkill_status() -> i32 {
 }
 
 /// Whether `pid` runs: its /proc entry exists and is not a zombie (the run script reaps it).
-fn pid_alive(pid: u32) -> bool {
+pub(crate) fn pid_alive(pid: u32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
         stat.rsplit_once(") ")
             .is_some_and(|(_, rest)| !rest.starts_with('Z'))
@@ -4270,22 +4272,7 @@ pub fn agent(a: &AgentArgs) -> Result<ExitCode> {
         (Some(upstream), Some(listen)) => Some(Proxy::start(upstream, listen)?),
         _ => None,
     };
-    let pid_file = run.scratch.join(crate::remote::ATLD_PID);
-    let deadline = Instant::now() + PID_WAIT;
-    let pid = loop {
-        if let Some(pid) = std::fs::read_to_string(&pid_file)
-            .ok()
-            .and_then(|t| t.trim().parse::<u32>().ok())
-        {
-            break pid;
-        }
-        anyhow::ensure!(
-            Instant::now() < deadline,
-            "no atld pid in {} within {PID_WAIT:?}",
-            pid_file.display()
-        );
-        std::thread::sleep(POLL);
-    };
+    let pid = agent_atld_pid(&run)?;
     println!("window-live: atld pid {pid}, stage {}", args.stage.name());
     let mut atld = Atld::Pid(pid);
     let out = live(
@@ -4320,6 +4307,36 @@ pub fn agent(a: &AgentArgs) -> Result<ExitCode> {
         .with_context(|| format!("writing {}", path.display()))?;
     println!("window-live: wrote {}", path.display());
     Ok(ExitCode::SUCCESS)
+}
+
+/// A target agent's atld (the run script's child, not the agent's): its pid from the script's `atld.pid` (remote.rs `ATLD_PID`), written once atld started; none within [`PID_WAIT`] is an error.
+pub(crate) fn agent_atld_pid(run: &Run) -> Result<u32> {
+    let pid_file = run.scratch.join(crate::remote::ATLD_PID);
+    let deadline = Instant::now() + PID_WAIT;
+    loop {
+        if let Some(pid) = std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|t| t.trim().parse::<u32>().ok())
+        {
+            return Ok(pid);
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "no atld pid in {} within {PID_WAIT:?}",
+            pid_file.display()
+        );
+        std::thread::sleep(POLL);
+    }
+}
+
+/// A target agent's end of atld `pid` ([`Atld::stop`]: `stop` on the control socket, SIGKILL after [`STOP_WAIT`]); true when it had already ended by itself.
+pub(crate) fn agent_stop_atld(pid: u32, run: &Run) -> Result<bool> {
+    let mut atld = Atld::Pid(pid);
+    if atld.try_wait()?.is_some() {
+        return Ok(true);
+    }
+    atld.stop(run)?;
+    Ok(false)
 }
 
 /// Hidden `display-probe`: this host's first monitor as atld's `--monitor` value, on the line remote.rs `Target::display_model` reads. The monitor's own model (DisplayModel::from_monitor: size, rate,
@@ -4394,7 +4411,8 @@ pub fn remote(root: &Path, a: &crate::remote::TestArgs) -> Result<ExitCode> {
         args.verbose,
     )?
     .with_gralloc(root)?
-    .with_gl_driver(root)?;
+    .with_gl_driver(root)?
+    .with_agent_binary();
     anyhow::ensure!(
         xtask::native::cross_host_of(root, &rt.out)?.is_none(),
         "remote test window: a cross host's out dir; the agent is the build machine's harness binary (its ISA)"
@@ -4480,6 +4498,7 @@ pub fn remote(root: &Path, a: &crate::remote::TestArgs) -> Result<ExitCode> {
             "--stage".to_owned(),
             stage_word(args.stage).context("stage name")?,
         ],
+        files: Vec::new(),
         proxy: ui,
     };
     let rt = rt.with_monitor(display.to_arg()).with_site(
