@@ -6,8 +6,8 @@
 //! - baseline: the same guest loop calling the empty host function directly (loop + indirect call, no crossing), subtracted from guest->host.
 //!
 //! Reports median and min-max ns per call over the runs, and whether the CPU has FSGSBASE (without it the engine refuses to start).
-//! Gate: median per crossing (minus baseline) < BAND_NS for both directions, and the host target ran exactly RUNS x CALLS times.
-//! Starvation: cargo test has no third outcome, so a band failure stays a failure; its text names the gate's own CPU stall over the run (atl-host-load `Samples::stalled`, `starved cpu`), unknown outside a gate scope.
+//! Gate: FS restored, and the host target ran exactly RUNS x CALLS times. Prints the machine line `g4-crossing:` (medians, and the crossing span on CLOCK_MONOTONIC).
+//! The band (median per crossing minus baseline < BAND_NS, both directions) is judged by `xtask test nb-identity` (nb_identity.rs `band`), which reads that line and has the third outcome: a starved host there is undecided, not red. `cargo test` has none, so this binary judges no timing.
 //! Deliberate break: `--features break-g4_break` adds SYSCALLS_IN_BREAK `getppid` syscalls to the crossed path only -> guest->host must leave the band.
 //! Timing is wall clock on an uncontrolled host (WSL2 here): a band, not a measurement of record; run in release (`--release`) for numbers worth reporting.
 #![allow(
@@ -22,11 +22,8 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use atl_host_load::Sampler;
 use atl_native_bridge::engine::{Engine, HostThread, Tp, identity};
 
-/// Plan bridge1-plan step 3 g4: target < 50 ns per crossing.
-const BAND_NS: f64 = 50.0;
 /// Plan: 10 runs x 1e7 calls.
 const RUNS: usize = 10;
 const CALLS: usize = 10_000_000;
@@ -111,12 +108,13 @@ fn run() -> Result<String, String> {
     let target = host_target as *const () as usize;
     let lp = g4_guest_loop as *const () as usize;
     let empty = g4_guest_empty as *const () as usize;
-    let sampler = Sampler::start();
     let base = band(runs(|| {
         // SAFETY: the guest loop touches no TLS; host_target, called on the guest FS, only does an atomic add.
         unsafe { identity::Identity.call(ht, Tp::Guest(tcb), lp, &[CALLS, target, 0, 0]) };
     }));
     HOST_CALLS.store(0, Ordering::Relaxed);
+    // the crossing span: from before the first g2h run to after the last h2g run, on the samples' clock
+    let from = atl_host_load::monotonic_ns();
     let g2h = band(runs(|| {
         // SAFETY: as above; the thunk crosses back to crossed_target on the host FS.
         unsafe { identity::Identity.call(ht, Tp::Guest(tcb), lp, &[CALLS, thunk, 0, 0]) };
@@ -127,7 +125,7 @@ fn run() -> Result<String, String> {
             unsafe { identity::Identity.call(ht, Tp::Guest(tcb), empty, &[0; 4]) };
         }
     }));
-    let pressure = sampler.stop();
+    let to = atl_host_load::monotonic_ns();
     if identity::fs_base() != host {
         // SAFETY: this thread's own thread pointer, read above.
         unsafe { identity::set_fs_base(host) };
@@ -145,28 +143,14 @@ fn run() -> Result<String, String> {
         "g4: FSGSBASE yes; {RUNS} runs x {CALLS}: baseline loop+call {:.2} ns ({:.2}-{:.2}); guest->host {:.2} ns ({:.2}-{:.2}), net {g2h_net:.2}; host->guest {:.2} ns ({:.2}-{:.2})",
         base.0, base.1, base.2, g2h.0, g2h.1, g2h.2, h2g.0, h2g.1, h2g.2
     );
-    let band_judgement = if g2h_net >= BAND_NS || h2g.0 >= BAND_NS {
-        Err(format!(
-            "outside the band: guest->host net {g2h_net:.2} ns, host->guest {:.2} ns, band < {BAND_NS} ns",
-            h2g.0
-        ))
-    } else {
-        Ok(format!(
-            "net {g2h_net:.2} ns, host->guest {:.2} ns, band < {BAND_NS} ns",
-            h2g.0
-        ))
-    };
-    let stalled = pressure
-        .span()
-        .and_then(|span| Some((pressure.stalled(span)?, span.to_ns - span.from_ns)));
-    band_judgement.map_err(|e| match stalled {
-        Some((us, ns)) => format!(
-            "{e}; starved cpu {} ms of the run's {} ms",
-            us / 1000,
-            ns / 1_000_000
-        ),
-        None => format!("{e}; host load unknown"),
-    })
+    println!(
+        "g4-crossing: runs={RUNS} calls={CALLS} base_ns={:.2} g2h_ns={:.2} h2g_ns={:.2} from_ns={from} to_ns={to}",
+        base.0, g2h.0, h2g.0
+    );
+    Ok(format!(
+        "net {g2h_net:.2} ns, host->guest {:.2} ns (band: xtask test nb-identity)",
+        h2g.0
+    ))
 }
 
 fn main() -> ExitCode {

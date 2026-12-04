@@ -207,7 +207,7 @@ atl-bridgegen = { path = "../atl-bridgegen" }
 atl-sigaction-hook = { path = "../atl-sigaction-hook" }
 
 [dev-dependencies]
-# the gate's CPU stall over the run, which g4's band failure names; it judges nothing
+# g4's crossing span stamps (monotonic_ns, the samples' CLOCK_MONOTONIC) that nb-identity judges the band against; no timing is judged here
 atl-host-load = { path = "../atl-host-load" }
 
 [lints]

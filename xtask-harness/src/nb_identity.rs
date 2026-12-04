@@ -3,31 +3,46 @@
 //!
 //! Needs `<out>/nb/x86_64` (the x86_64 NB build) and what `xtask test app` stages: `<out>/app/root/system/lib64/x86_64` (the guest's libc++.so) and `<out>/app/jni-fixture/android-21` (the test libraries). A missing dir fails the run by name.
 //! Env per gate: `ATL_NB`, `ATL_NB_LIBCXX`, `ATL_NB_TESTLIB` (the fixture dir, then the NDK sysroot's lib dir with libc++_shared.so, as an APK's `lib/<abi>/` holds them). A break is the cargo feature `break-<name>` (names: atl-native-bridge build.rs `BREAKS`), never an environment variable.
-//! Pass: every gate's cargo test exits 0. Logs: `<out>/nb-identity/<gate>.log`.
-//! Default: mutating (cargo builds the gate targets, and each run writes its log).
+//! Pass: every gate's cargo test exits 0, and g4's crossing band holds (`g4_band`).
+//! The band is a wall-clock claim, so its miss is the starvation rule's `Late` over g4's crossing span: undecided (exit 4) on a starved host, red otherwise. Every other fault is judged.
+//! Logs: `<out>/nb-identity/<gate>.log`. Default: mutating (cargo builds the gate targets, and each run writes its log).
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use atl_host_load::Span;
 
 use crate::arches;
 use crate::out;
+use crate::starvation::{self, Budget};
 use crate::unit_use::{self, Echo, Units};
 use crate::verdict::{Failure, Verdict};
+use crate::wait::{self, Miss};
 
 pub(crate) const PACKAGE: &str = "atl-native-bridge";
 /// The identity gates: harness-less test targets of [`PACKAGE`], no feature.
 pub(crate) const GATES: [&str; 5] = ["g1", "g2", "g3", "g4", "g5"];
 /// The arches.toml row whose NB build and guest libraries this runs (the identity guest is the host arch).
 pub(crate) const ARCH: &str = "x86_64";
+const G4: &str = "g4";
+/// g4's break: built with feature `break-g4_break` (build.rs `BREAKS`).
+const G4_BREAK: &str = "g4_break";
+/// Plan bridge1-plan step 3 g4: target < 50 ns per crossing (moved here from tests/g4.rs, which prints the medians).
+const BAND_NS: f64 = 50.0;
+/// The band's wait name: a new name, never reused (the need ledger is per row + name).
+const G4_WAIT: &str = "g4-crossings";
 
 #[derive(clap::Args)]
 pub struct Args {
     /// Native out dir holding `nb/x86_64` and `app/` (default: this checkout's build dir, see `cargo xtask out show`; else <workspace>/out/native/x86_64).
     #[arg(long)]
     pub out: Option<PathBuf>,
+    /// Deliberate break: g4 built with `break-g4_break` (syscalls on the crossed path): the band must fail.
+    #[arg(long)]
+    pub break_g4: bool,
 }
 
 pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
@@ -36,10 +51,32 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let dir = out.join("nb-identity");
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let mut fails = Vec::new();
+    // the faults the starvation rule weighs: one Late (g4's band) alone is excused
+    let mut faults: Vec<Miss> = Vec::new();
     for gate in GATES {
-        if let Err(e) = gate_run(root, &dir, &env, gate) {
-            fails.push(Failure::step(gate, format!("{e:#}")));
+        let brk = (args.break_g4 && gate == G4).then_some(G4_BREAK);
+        match gate_run(root, &dir, &env, gate, brk) {
+            Ok(stdout) if gate == G4 => match g4_band(&stdout) {
+                Ok(text) => println!("g4 band: {text}"),
+                Err(miss) => {
+                    fails.push(Failure::step(gate, miss.text()));
+                    faults.push(miss);
+                }
+            },
+            Ok(_) => {}
+            Err(e) => {
+                fails.push(Failure::step(gate, format!("{e:#}")));
+                faults.push(Miss::Wrong(format!("{e:#}")));
+            }
         }
+    }
+    let judged = if faults.is_empty() {
+        None
+    } else {
+        starvation::judge_row("nb-identity", &faults, "", "")
+    };
+    if let Some(code) = judged {
+        return Ok(code);
     }
     let verdict = Verdict {
         cmd: "nb-identity",
@@ -86,9 +123,15 @@ pub(crate) fn identity_env(
     ])
 }
 
-/// One gate: its test executable (gate_build.rs `test_bin`, built by check's prebuild) run under `env` from the package dir, as `cargo test` runs it; log to `dir/<gate>.log`; a nonzero exit fails it.
-fn gate_run(root: &Path, dir: &Path, env: &[(&'static str, OsString)], gate: &str) -> Result<()> {
-    let exe = crate::gate_build::test_bin(root, PACKAGE, gate, None)?;
+/// One gate: its test executable (gate_build.rs `test_bin`, built by check's prebuild, or the `brk` break's build) run under `env` from the package dir, as `cargo test` runs it; log to `dir/<gate>.log`; a nonzero exit fails it. Ok: its stdout.
+fn gate_run(
+    root: &Path,
+    dir: &Path,
+    env: &[(&'static str, OsString)],
+    gate: &str,
+    brk: Option<&str>,
+) -> Result<String> {
+    let exe = crate::gate_build::test_bin(root, PACKAGE, gate, brk)?;
     let mut cmd = Command::new(exe);
     cmd.envs(env.iter().map(|(k, v)| (*k, v)))
         .current_dir(root.join("crates").join(PACKAGE));
@@ -105,5 +148,178 @@ fn gate_run(root: &Path, dir: &Path, env: &[(&'static str, OsString)], gate: &st
         run.status,
         log.display()
     );
-    Ok(())
+    Ok(run.stdout)
+}
+
+/// g4's crossing medians (ns per call) and its span (CLOCK_MONOTONIC ns), as tests/g4.rs prints them: `g4-crossing: runs= calls= base_ns= g2h_ns= h2g_ns= from_ns= to_ns=`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Crossing {
+    runs: u64,
+    calls: u64,
+    base: f64,
+    g2h: f64,
+    h2g: f64,
+    from: i64,
+    to: i64,
+}
+
+impl Crossing {
+    fn span(&self) -> Span {
+        Span {
+            from_ns: self.from,
+            to_ns: self.to,
+        }
+    }
+}
+
+/// The `g4-crossing:` line of g4's stdout; None when absent or a field does not parse.
+fn crossing(stdout: &str) -> Option<Crossing> {
+    let line = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("g4-crossing: "))?;
+    let field = |key: &str| {
+        line.split_whitespace()
+            .find_map(|w| w.strip_prefix(key)?.strip_prefix('='))
+    };
+    Some(Crossing {
+        runs: field("runs")?.parse().ok()?,
+        calls: field("calls")?.parse().ok()?,
+        base: field("base_ns")?.parse().ok()?,
+        g2h: field("g2h_ns")?.parse().ok()?,
+        h2g: field("h2g_ns")?.parse().ok()?,
+        from: field("from_ns")?.parse().ok()?,
+        to: field("to_ns")?.parse().ok()?,
+    })
+}
+
+/// The band: guest->host net (minus baseline) and host->guest, each median per crossing, both < [`BAND_NS`]. Ok: the measures; Err: the text naming the miss.
+fn band(c: &Crossing) -> Result<String, String> {
+    let net = c.g2h - c.base;
+    if net >= BAND_NS || c.h2g >= BAND_NS {
+        Err(format!(
+            "outside the band: guest->host net {net:.2} ns, host->guest {:.2} ns, band < {BAND_NS} ns",
+            c.h2g
+        ))
+    } else {
+        Ok(format!(
+            "net {net:.2} ns, host->guest {:.2} ns, band < {BAND_NS} ns",
+            c.h2g
+        ))
+    }
+}
+
+/// g4's band from its exit-0 stdout. Ok: the measures. Err: `Late` over the crossing span when the band misses (starvation rule), `Wrong` when g4 printed no crossing line.
+/// Records the wait on every evaluation (pass or fail). Bound: the span one run at both band edges takes (g2h at base + BAND_NS, h2g at BAND_NS, each runs x calls); text only.
+fn g4_band(stdout: &str) -> Result<String, Miss> {
+    let c =
+        crossing(stdout).ok_or_else(|| Miss::Wrong("g4 printed no crossing line".to_owned()))?;
+    let bound =
+        Duration::from_nanos((c.runs as f64 * c.calls as f64 * (c.base + 2.0 * BAND_NS)) as u64);
+    let took = starvation::elapsed(c.span());
+    let need = wait::derived_need(G4_WAIT);
+    wait::record(G4_WAIT, took, bound, need);
+    band(&c).map_err(|why| Miss::Late {
+        name: G4_WAIT.to_owned(),
+        why,
+        budget: Some(Budget {
+            wait: G4_WAIT.to_owned(),
+            bound,
+            need,
+            span: c.span(),
+        }),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::starvation::samples::load;
+    use crate::starvation::{Run, red};
+
+    /// A band miss over 0.5..1.5 s (took 1 s) with need 100 ms: the s6-app test shape. Hand Budget (the test's need, not a product one).
+    fn band_miss() -> Miss {
+        Miss::Late {
+            name: G4_WAIT.to_owned(),
+            why: "outside the band: guest->host net 59.00 ns".to_owned(),
+            budget: Some(Budget {
+                wait: G4_WAIT.to_owned(),
+                bound: Duration::from_secs(1),
+                need: Some(Duration::from_millis(100)),
+                span: Span {
+                    from_ns: 500_000_000,
+                    to_ns: 1_500_000_000,
+                },
+            }),
+        }
+    }
+
+    #[test]
+    fn the_crossing_line_round_trips() {
+        let out = "g4: FSGSBASE yes; ...\ng4-crossing: runs=10 calls=10000000 base_ns=4.50 g2h_ns=30.00 h2g_ns=20.25 from_ns=1000000000 to_ns=2000000000\n";
+        assert_eq!(
+            crossing(out),
+            Some(Crossing {
+                runs: 10,
+                calls: 10_000_000,
+                base: 4.5,
+                g2h: 30.0,
+                h2g: 20.25,
+                from: 1_000_000_000,
+                to: 2_000_000_000,
+            })
+        );
+        assert_eq!(crossing("g4: FSGSBASE yes\n"), None);
+    }
+
+    #[test]
+    fn a_band_miss_on_a_starved_host_is_undecided() {
+        let miss = band_miss();
+        let starved = load(490, 5, 500);
+        assert!(
+            red(&Run::cpu(G4, Some(&starved)), &[&miss], "").is_some(),
+            "starved host: undecided (Some)"
+        );
+        let quiet = load(0, 5, 500);
+        assert!(
+            red(&Run::cpu(G4, Some(&quiet)), &[&miss], "").is_none(),
+            "quiet host: the red stands (None)"
+        );
+    }
+
+    #[test]
+    fn a_band_miss_beside_another_gate_failure_is_judged() {
+        let miss = band_miss();
+        let wrong = Miss::Wrong("g1 exited 1".to_owned());
+        let starved = load(490, 5, 500);
+        assert!(
+            red(&Run::cpu(G4, Some(&starved)), &[&miss, &wrong], "").is_none(),
+            "two faults: no excuse, the red stands (None)"
+        );
+    }
+
+    #[test]
+    fn a_slow_host_to_guest_leaves_the_band() {
+        let slow_h2g = Crossing {
+            runs: 10,
+            calls: 10_000_000,
+            base: 4.5,
+            g2h: 34.5,
+            h2g: 52.25,
+            from: 0,
+            to: 1,
+        };
+        assert!(band(&slow_h2g).is_err(), "h2g 52.25 ns >= 50 ns");
+        let slow_g2h = Crossing {
+            g2h: 63.5,
+            h2g: 20.0,
+            ..slow_h2g
+        };
+        assert!(band(&slow_g2h).is_err(), "g2h net 59 ns >= 50 ns");
+        let inside = Crossing {
+            g2h: 34.5,
+            h2g: 40.0,
+            ..slow_h2g
+        };
+        assert!(band(&inside).is_ok(), "both under 50 ns");
+    }
 }
