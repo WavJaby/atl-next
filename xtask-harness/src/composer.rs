@@ -169,10 +169,9 @@ fn judge(
             kept.push(c);
             continue;
         }
-        // the wait a failing check is a consequence of: a slow frame loop that overran its bound, or the longest lockCanvas over its span. An off-grid step over a loop within its bound
-        // is not a late wait: its budget would excuse it on a quiet host once took < need
+        // the wait a failing check is a consequence of: a slow frame loop, or the longest lockCanvas over its span. The shared rule (starvation::cpu) excuses a loop only when it ran out its bound: an off-grid step over an on-time loop stays red
         let budget = match (&c.frames, &c.lock) {
-            (Some(f), _) if f.slow && starvation::elapsed(f.span) > f.bound => Some(Budget {
+            (Some(f), _) if f.slow => Some(Budget {
                 wait: LOOP_WAIT.to_owned(),
                 bound: f.bound,
                 need: need(LOOP_WAIT),

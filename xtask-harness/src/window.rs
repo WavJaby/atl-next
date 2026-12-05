@@ -2396,7 +2396,7 @@ pub(crate) const FRAME_LOOP: &str = "window-frame-loop";
 /// interval is longer than CADENCE_MAX_PERIODS periods. Times are the vsync's (the display clock's grid point each callback was scheduled for, not a wall-clock stamp of the app's own),
 /// so the mean does not depend on when the app ran its callbacks; a missed interval is a vsync the client did not ask for in time.
 /// Timed as one loop budget: span = first..last callback time (vsync CLOCK_MONOTONIC ns, wp_presentation clock_id 1 = the samples' clock), bound = (FRAME_CALLBACKS - 1) periods x (1 + tol).
-/// Only a slow loop carries the budget: starvation cannot make a client faster, and a short count has no span (judged). A span outside the samples is unknown -> judged.
+/// Only a slow loop carries the budget: starvation cannot make a client faster, and a short count has no span (judged). A slow loop inside its bound (one 2 P skip) is judged by the shared rule, which excuses only a span that ran out its bound ([`crate::starvation::cpu`]). A span outside the samples is unknown -> judged.
 pub(crate) fn cadence_timed(
     after: &[&str],
     refresh_hz: f32,
@@ -5767,6 +5767,16 @@ mod tests {
         let slow = frame_lines(31, |_| 20_000_000);
         assert_eq!(cadence_ruled(&slow, &load(490, 5, 500)), (true, false));
         assert_eq!(cadence_ruled(&slow, &load(0, 5, 500)), (false, true));
+    }
+
+    /// One 2 P skip in an on-time loop: 31 P over 30 intervals = 517 ms, bound 30 P x 1.1 = 550 ms. The mean holds, the longest interval fails (`Slow`), and the host is starved, yet the loop is on time: red.
+    #[test]
+    fn a_two_period_skip_in_an_on_time_loop_stays_red_on_a_starved_host() {
+        use crate::starvation::samples::load;
+        const STEP: u64 = 16_666_667;
+        let skipped = frame_lines(31, |i| if i == 15 { 2 * STEP } else { STEP });
+        assert_eq!(cadence_ruled(&skipped, &load(490, 5, 500)), (false, true));
+        assert_eq!(cadence_ruled(&skipped, &load(0, 5, 500)), (false, true));
     }
 
     /// One 10 ms interval (under P - 3 ms) among periods: starvation cannot make a client faster -> judged red on a starved host.

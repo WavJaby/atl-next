@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! The gates' one starvation rule: a miss is `undecided` (exit 4, neither pass nor fail) only when the host provably took the margin its bound assumed.
 //! Every other miss is judged: the default is red. Two supplies, one outcome:
-//! - CPU ([`Budget`]): a measured span that ran out its bound (a declared wait's `Miss::Late`, a fired timer, a composer frame loop, a spawn->window span). Starved when `elapsed(span) - stalled(span) < need`: what the host left of the span was less than a quiet run needs; a wait or timer has `elapsed` = its bound.
+//! - CPU ([`Budget`]): a measured span and its bound (a declared wait's `Miss::Late`, a fired timer, a composer frame loop, a window's slow cadence, a spawn->window span). Starved when the span ran out its bound (`elapsed >= bound`) and `elapsed(span) - stalled(span) < need`: what the host left of the span was less than a quiet run needs; a wait or timer has `elapsed` = its bound, so it counts as out. A span inside its bound is judged on any host: one rule for every CPU budget.
 //!   `stalled` is the gate's own cgroup stall, counted only where foreign CPU covers its own (atl-host-load `Samples::stalled`), so a sleeping deadlock (no stall) or a runaway inside the gate (own CPU) stays red.
 //!   `need` unset (not measured on a quiet host) = judged; no samples (no scope, a remote run's miss) = unknown = judged.
 //! - GPU ([`Render`]): a sub-check whose bound assumes the window renders within an interval (slow-display held / replaced, ui-block commits). Starved when the median of the paint lines' longest
@@ -89,7 +89,7 @@ pub struct Render {
     pub span: Option<(u64, u64)>,
 }
 
-/// A CPU budget over a measured `span` (CLOCK_MONOTONIC ns): the wait `wait` had `bound` (text only; the rule reads the span's length), a quiet host needs `need` (None: not measured yet, so judged).
+/// A CPU budget over a measured `span` (CLOCK_MONOTONIC ns): the wait `wait` had `bound`, which the rule reads: a span shorter than it is judged ([`cpu`]). A quiet host needs `need` (None: not measured yet, so judged).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Budget {
     pub(crate) wait: String,
@@ -158,7 +158,8 @@ pub(crate) fn elapsed(span: Span) -> Duration {
     Duration::from_nanos(u64::try_from(span.to_ns.saturating_sub(span.from_ns)).unwrap_or(0))
 }
 
-/// The CPU rule over a measured span: starved when `took - stalled(span) < need`, `took` = [`elapsed`]. The text names wait, took, bound, need and stall; unknown when nothing was measured.
+/// The CPU rule over a measured span: starved when the span ran out its bound (`took >= bound`, `took` = [`elapsed`]) and `took - stalled(span) < need`.
+/// A span inside its bound is judged on any host: a stall cannot have made it late. The text names wait, took, bound, need and stall; unknown when nothing was measured.
 pub(crate) fn cpu(b: &Budget, samples: Option<&Samples>) -> Ruling {
     let Some(samples) = samples else {
         return Ruling::unknown(format!("{}: no gate scope samples", b.wait));
@@ -179,7 +180,9 @@ pub(crate) fn cpu(b: &Budget, samples: Option<&Samples>) -> Ruling {
         stalled.as_millis()
     );
     match b.need {
-        Some(need) if took.saturating_sub(stalled) < need => Ruling::starved(Supply::Cpu, text),
+        Some(need) if took >= b.bound && took.saturating_sub(stalled) < need => {
+            Ruling::starved(Supply::Cpu, text)
+        }
         _ => Ruling::judged(text),
     }
 }
@@ -834,6 +837,59 @@ mod tests {
         let starved = cpu(&budget, Some(&over(span, 60)));
         assert_eq!(starved.judgement, Judgement::Starved(Supply::Cpu));
         assert!(starved.text.contains("took 533 ms"), "{}", starved.text);
+    }
+
+    /// The overrun clause: a span inside its bound (700 ms of bound 1 s) is judged on a starved host, where 680 of its 700 ms stalled leaves 20 ms < need 100 ms.
+    /// Starved there was the old rule's false excuse: the host's stall cannot make an on-time span late.
+    #[test]
+    fn a_span_inside_its_bound_is_judged_on_a_starved_host() {
+        let inside = Span {
+            from_ns: S / 2,
+            to_ns: S / 2 + 700_000_000,
+        };
+        let b = Budget {
+            span: inside,
+            ..budget(Some(100))
+        };
+        assert_eq!(
+            cpu(&b, Some(&over(inside, 680))).judgement,
+            Judgement::Judged
+        );
+    }
+
+    /// The overrun clause reaches a span exactly its bound (`>=`): a declared wait's or fired timer's span is its bound by construction, so it is starved as before.
+    /// 960 of its 1000 ms stalled leaves 40 ms < need 100 ms.
+    #[test]
+    fn a_span_exactly_its_bound_is_starved_on_a_starved_host() {
+        let exact = Span {
+            from_ns: S / 2,
+            to_ns: S / 2 + 1_000_000_000,
+        };
+        let b = Budget {
+            span: exact,
+            ..budget(Some(100))
+        };
+        assert_eq!(
+            cpu(&b, Some(&over(exact, 960))).judgement,
+            Judgement::Starved(Supply::Cpu)
+        );
+    }
+
+    /// The overrun clause for a span past its bound (1200 ms of bound 1 s): 1150 of its 1200 ms stalled leaves 50 ms < need 100 ms -> starved.
+    #[test]
+    fn a_span_that_ran_out_its_bound_is_starved_on_a_starved_host() {
+        let out = Span {
+            from_ns: S / 2,
+            to_ns: S / 2 + 1_200_000_000,
+        };
+        let b = Budget {
+            span: out,
+            ..budget(Some(100))
+        };
+        assert_eq!(
+            cpu(&b, Some(&over(out, 1150))).judgement,
+            Judgement::Starved(Supply::Cpu)
+        );
     }
 
     fn late(budget: Option<Budget>) -> Miss {
