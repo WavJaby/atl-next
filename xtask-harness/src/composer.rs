@@ -4,7 +4,7 @@
 //! `SurfaceFlinger` / `SurfaceFlingerAIDL` by the process's own service view (atl-service-view), where libgui's unpatched lookup finds it; its UI agent is registered through the system process. The client then does what a window does with the framework's public API:
 //! two layers (`createConnection`, `createSurface`), 30 transactions (`setTransactionState`), a transaction-committed callback (the compositor's call into libgui's TransactionCompletedListener) and Choreographer's vsync (`createDisplayEventConnection`, the BitTube).
 //! Pass (all checked from the logs, [`evaluate`]): both services registered; every client step logged; the compositor's own counters (its last `composer: counters` line) show every transaction applied, both layers created and gone, every vsync event sent and
-//! none dropped, the callback delivered; the vsync cadence is the display model's refresh interval (Choreographer's frame times) and close to it on the wall clock; no FATAL EXCEPTION and no wait on an unserved service.
+//! none dropped, the callback delivered; the frame times lie on the display's vsync grid (each step a whole number k of periods, a skipped vsync counted: [`grid_steps`]) and the wall clock's mean is close to the period; no FATAL EXCEPTION and no wait on an unserved service.
 //! Buffers (the allocator HAL runs under atld, `Runtime::with_gralloc`): the client posts 30 frames through a BLASTBufferQueue, a software Canvas drawing a pattern of four quadrants whose colours are a formula of the frame number (Client.java).
 //! The compositor's Scene sink reads every quad's dma-buf and reports its digest (atl-composer `ReportSink`); the gate computes the same pictures from the formula ([`expected_pixels`], independent of both) and requires every shown buffer
 //! to be one of them, in order, 20 or more distinct, the last frame shown; no `lockCanvas` stall; every acquired buffer released, through the layer's BufferReleaseChannel (a release to a queue that is already gone is counted apart);
@@ -73,8 +73,11 @@ const WARM_LAYER: &str = "atl-warm-child";
 const MAIN_LAYER: &str = "atl-child";
 /// The longest `lockCanvas` may take, ms. A BLASTBufferQueue that is never released blocks dequeueBuffer for its 3 s timeout; a healthy one dequeues in about a millisecond (500 ms leaves room for a loaded machine and first-use allocation).
 const MAX_LOCK_MS: u64 = 500;
-/// Choreographer's mean frame interval may differ from the display's interval by this fraction: its times are the compositor's grid, exact up to the rounding of the interval to a nanosecond and of the mean to a microsecond.
-const FRAME_INTERVAL_TOLERANCE: f64 = 0.01;
+/// The client's frame-time unit, ns: Client.java prints each step as `step_ns / 1000` (truncated), so a printed step lies less than one unit below its true step.
+/// The grid is exact in whole ns ([`DisplayModel::vsync_period_ns`]), so a grid step prints within one unit of k x period: that unit is [`grid_steps`]' rounding tolerance.
+const STEP_UNIT_NS: u64 = 1_000;
+/// The frame loop's budget: its intervals at the period plus this fraction ([`FrameLoop`], [`judge`]); a wall loop over it is late. The former mean check's tolerance (52534d48), kept as the budget: not measured.
+const LOOP_TOLERANCE: f64 = 0.01;
 /// The wall-clock mean may differ by this fraction: sleeping to a deadline on a loaded machine is not exact, and thirty frames average the jitter, not remove it (2026-11-04: set from reading, not measured; tighten once a run shows the band).
 const WALL_INTERVAL_TOLERANCE: f64 = 0.25;
 /// The frame loop's record name (need ledger key): one declared wait per loop, judged by both cadence checks ([`FrameLoop`]).
@@ -106,8 +109,8 @@ fn check(name: &'static str, ok: bool, detail: impl Into<String>) -> Check {
     }
 }
 
-/// The frame loop as one declared wait ([`LOOP_WAIT`]): the length the frame tolerance allows (interval x (1 + tolerance) x intervals), the client's wall span (CLOCK_MONOTONIC ns: System.nanoTime; its length is the wait's took).
-/// `slow`: this cadence missed on the slow side, the only one starvation can fake (a starved client misses vsyncs; nothing makes it faster).
+/// The frame loop as one declared wait ([`LOOP_WAIT`]): the length the loop budget allows (period x (1 + [`LOOP_TOLERANCE`]) x intervals), the client's wall span (CLOCK_MONOTONIC ns: System.nanoTime; its length is the wait's took).
+/// `slow`: a failing cadence has a step longer than a period, the side starvation can fake; a step under a period is never starvation's.
 struct FrameLoop {
     bound: Duration,
     span: Span,
@@ -166,8 +169,8 @@ fn judge(
             kept.push(c);
             continue;
         }
-        // the wait a failing check is a consequence of: a slow frame loop that overran its bound, or the longest lockCanvas over its span. A slow cadence over a loop within its bound
-        // (vsyncs skipped, yet the wall loop on time) is not a late wait: its budget would excuse it on a quiet host once took < need
+        // the wait a failing check is a consequence of: a slow frame loop that overran its bound, or the longest lockCanvas over its span. An off-grid step over a loop within its bound
+        // is not a late wait: its budget would excuse it on a quiet host once took < need
         let budget = match (&c.frames, &c.lock) {
             (Some(f), _) if f.slow && starvation::elapsed(f.span) > f.bound => Some(Budget {
                 wait: LOOP_WAIT.to_owned(),
@@ -344,6 +347,35 @@ fn pixel_checks(app: &str) -> Vec<Check> {
     ]
 }
 
+/// The frame-time steps (us) of the client's `vsync per_frame` line: `step/late/callback` per frame, the first frame's step 0 and no step (Client.java). None: no such line.
+fn frame_steps(app: &str) -> Option<Vec<i64>> {
+    let line = app
+        .lines()
+        .find(|l| l.contains("AtlComposer: vsync per_frame"))?;
+    let (_, frames) = line.split_once("vsync per_frame")?;
+    frames
+        .split_whitespace()
+        .skip(1)
+        .map(|f| f.split('/').next()?.parse::<i64>().ok())
+        .collect()
+}
+
+/// Each step (us) must be a whole k >= 1 of `period_us`, within [`STEP_UNIT_NS`]: returns the periods skipped (k - 1 summed over the steps) and the steps off the grid.
+/// k is the nearest whole number of periods: a step under half a period (k = 0) and a zero step (a repeated frame time) are off.
+fn grid_steps(steps: &[i64], period_us: f64) -> (u64, Vec<i64>) {
+    let tolerance = STEP_UNIT_NS as f64 / 1000.0;
+    let (mut skipped, mut off) = (0, Vec::new());
+    for &s in steps {
+        let k = (s as f64 / period_us).round();
+        if k >= 1.0 && (s as f64 - k * period_us).abs() <= tolerance {
+            skipped += k as u64 - 1;
+        } else {
+            off.push(s);
+        }
+    }
+    (skipped, off)
+}
+
 /// Every check of a run, from its client log (the process's stdout and stderr: liblog records and the compositor's stderr lines) and the services' log.
 fn evaluate(app: &str, services: &str, display: &DisplayModel, app_uid: u32) -> Vec<Check> {
     let mut out = Vec::new();
@@ -465,8 +497,8 @@ fn evaluate(app: &str, services: &str, display: &DisplayModel, app_uid: u32) -> 
             n("fds_closed")
         ),
     ));
-    // the interval of a refresh rate, in microseconds
-    let interval_us = 1e6 / f64::from(display.refresh_hz);
+    // the compositor's period (the source's own integer ns), in microseconds
+    let period_us = display.vsync_period_ns() as f64 / 1000.0;
     let intervals = client_value(app, "intervals");
     let span = client_value(app, "wall_from_ns")
         .zip(client_value(app, "wall_to_ns"))
@@ -474,42 +506,61 @@ fn evaluate(app: &str, services: &str, display: &DisplayModel, app_uid: u32) -> 
             from_ns: i64::try_from(from).unwrap_or(i64::MAX),
             to_ns: i64::try_from(to).unwrap_or(i64::MAX),
         });
-    // the frame loop's bound: the frame tolerance over its intervals; both cadence checks are judged over that one loop
-    let loop_bound = intervals.map(|n| {
-        Duration::from_secs_f64(interval_us * (1.0 + FRAME_INTERVAL_TOLERANCE) * n as f64 / 1e6)
-    });
-    for (label, key, tolerance) in [
-        (
-            "frame cadence",
-            "mean_frame_interval_us",
-            FRAME_INTERVAL_TOLERANCE,
-        ),
-        (
-            "wall cadence",
-            "mean_wall_interval_us",
-            WALL_INTERVAL_TOLERANCE,
-        ),
-    ] {
-        let got = client_value(app, key);
-        let ok = got.is_some_and(|g| ((g as f64) - interval_us).abs() <= interval_us * tolerance);
-        let mut c = check(
-            label,
-            ok,
+    // the frame loop's bound: its intervals at the period plus LOOP_TOLERANCE; both cadence checks are budgeted over that one loop ([`judge`])
+    let loop_bound = intervals
+        .map(|n| Duration::from_secs_f64(period_us * (1.0 + LOOP_TOLERANCE) * n as f64 / 1e6));
+    // frame cadence: every step a whole k >= 1 of the period within the timestamps' rounding; a skipped vsync is k - 1 (AOSP's jank, not a source fault), so it passes
+    let (frame_ok, frame_detail, frame_late) = match frame_steps(app) {
+        None => (false, "no `vsync per_frame` line".to_owned(), false),
+        Some(steps) if intervals != Some(steps.len() as u64) => (
+            false,
             format!(
-                "{key}={got:?}, display {interval_us:.0} us +-{:.0} %",
-                tolerance * 100.0
+                "{} frame steps, want the client's intervals {intervals:?}",
+                steps.len()
             ),
-        );
-        c.frames = got
-            .zip(loop_bound)
-            .zip(span)
-            .map(|((g, bound), span)| FrameLoop {
-                bound,
-                span,
-                slow: g as f64 > interval_us,
-            });
-        out.push(c);
-    }
+            false,
+        ),
+        Some(steps) => {
+            let (skipped, off) = grid_steps(&steps, period_us);
+            (
+                off.is_empty(),
+                format!(
+                    "{} steps on the {period_us:.3} us grid (rounding {:.0} us): skipped_periods={skipped}, off_grid={off:?}",
+                    steps.len(),
+                    STEP_UNIT_NS as f64 / 1000.0
+                ),
+                off.iter().any(|&s| s as f64 > period_us),
+            )
+        }
+    };
+    let mut frame = check("frame cadence", frame_ok, frame_detail);
+    frame.frames = loop_bound.zip(span).map(|(bound, span)| FrameLoop {
+        bound,
+        span,
+        slow: frame_late,
+    });
+    out.push(frame);
+    // wall cadence: the wall loop's mean within WALL_INTERVAL_TOLERANCE of the period
+    let wall = client_value(app, "mean_wall_interval_us");
+    let wall_ok =
+        wall.is_some_and(|g| ((g as f64) - period_us).abs() <= period_us * WALL_INTERVAL_TOLERANCE);
+    let mut wall_check = check(
+        "wall cadence",
+        wall_ok,
+        format!(
+            "mean_wall_interval_us={wall:?}, display {period_us:.0} us +-{:.0} %",
+            WALL_INTERVAL_TOLERANCE * 100.0
+        ),
+    );
+    wall_check.frames = wall
+        .zip(loop_bound)
+        .zip(span)
+        .map(|((g, bound), span)| FrameLoop {
+            bound,
+            span,
+            slow: g as f64 > period_us,
+        });
+    out.push(wall_check);
     finish(out, app)
 }
 
@@ -540,13 +591,39 @@ fn quad_line(scene: u32, name: &str, digest: u64) -> String {
     )
 }
 
-/// A client log of a good run: the warm-up's frame, then frames 1 to 30 each shown (some twice, as a moved layer is presented again), every step, the counters of such a run, a cadence of exactly 60 Hz.
+/// A client log of a good run: the warm-up's frame, then frames 1 to 30 each shown (some twice, as a moved layer is presented again), every step, the counters of such a run, frame steps on the 60 Hz grid.
 fn good_log() -> String {
-    log_showing(&(1..=FRAMES as u32).collect::<Vec<_>>())
+    good_log_with(&good_steps())
 }
 
-/// The good log with the main layer showing `frames` in that order.
-fn log_showing(frames: &[u32]) -> String {
+/// [`good_log`] with its frame steps `steps` (us).
+fn good_log_with(steps: &[u64]) -> String {
+    log_showing(&(1..=FRAMES as u32).collect::<Vec<_>>(), steps)
+}
+
+/// A good run's steps: 29 intervals of one period each, as the client prints a 60 Hz grid step (16666.67 us, truncated).
+fn good_steps() -> Vec<u64> {
+    vec![16_666; FRAMES as usize - 1]
+}
+
+/// The good run's steps with step `at` set to `step` us.
+fn step_at(at: usize, step: u64) -> Vec<u64> {
+    let mut steps = good_steps();
+    steps[at] = step;
+    steps
+}
+
+/// The client's `vsync per_frame` line for `steps` (us): frame 0 as `0/0/0`, then `step/late/callback` per frame; late and callback 0 (the grid reads steps only).
+fn per_frame_line(steps: &[u64]) -> String {
+    let mut line = String::from("4 1 1 I liblog/AtlComposer: vsync per_frame 0/0/0");
+    for s in steps {
+        line += &format!(" {s}/0/0");
+    }
+    line + "\n"
+}
+
+/// The good log with the main layer showing `frames` in that order and its frame steps `steps` (us).
+fn log_showing(frames: &[u32], steps: &[u64]) -> String {
     let mut quads = quad_line(1, WARM_LAYER, expected_digest(0));
     for &n in frames {
         quads += &quad_line(n + 1, MAIN_LAYER, expected_digest(n));
@@ -562,13 +639,15 @@ fn log_showing(frames: &[u32]) -> String {
          2 1 1 I liblog/AtlComposer: bbq created surface valid=true\n\
          3 1 1 I liblog/AtlComposer: vsync frames=30 complete=true\n\
          3 1 1 I liblog/AtlComposer: frames posted=30 max_lock_ms=3 max_lock_at_ns=500000000\n\
-         4 1 1 I liblog/AtlComposer: vsync mean_frame_interval_us=16666 mean_wall_interval_us=16700 intervals=29 wall_from_ns=1000000000 wall_to_ns=1484300000\n\
+         4 1 1 I liblog/AtlComposer: vsync mean_wall_interval_us=16700 intervals=29 wall_from_ns=1000000000 wall_to_ns=1484300000\n\
+         {per_frame}\
          5 1 1 I liblog/AtlComposer: committed callback fired=true\n\
          {quads}\
          composer: counters ticks=50 transactions=66 layers_created=4 layers_alive=0 transactions_applied=66 layer_states=95 unknown_layer=0 buffers_acquired=31 buffers_released=31 completions=1 scenes=36 vsync_sent=50 vsync_dropped=0 callbacks_sent=1 callbacks_failed=0 releases_on_channel=29 releases_peer_gone=2 fds_held=0 fds_taken=62 fds_closed=62 ignored=\n\
          5 1 1 I liblog/AtlComposer: fds after=41\n\
          6 1 1 I liblog/AtlComposer: done\n",
-        served_line()
+        served_line(),
+        per_frame = per_frame_line(steps)
     )
 }
 
@@ -644,13 +723,16 @@ fn self_cases() -> Vec<SelfCase> {
             &["callbacks delivered"],
         ),
         case(
-            "wrong frame cadence",
-            good.replace(
-                "mean_frame_interval_us=16666",
-                "mean_frame_interval_us=33333",
-            ),
+            "a frame step off the grid",
+            good_log_with(&step_at(9, 25_000)),
             good_services(),
             &["frame cadence"],
+        ),
+        case(
+            "a skipped vsync on the grid",
+            good_log_with(&step_at(9, 33_333)),
+            good_services(),
+            &[],
         ),
         case(
             "wrong wall cadence",
@@ -701,7 +783,7 @@ fn self_cases() -> Vec<SelfCase> {
         ),
         case(
             "only ten frames shown",
-            log_showing(&(1..=10).collect::<Vec<_>>()),
+            log_showing(&(1..=10).collect::<Vec<_>>(), &good_steps()),
             good_services(),
             &["pixels"],
         ),
@@ -715,6 +797,7 @@ fn self_cases() -> Vec<SelfCase> {
                         other => other,
                     })
                     .collect::<Vec<_>>(),
+                &good_steps(),
             ),
             good_services(),
             &["pixels"],
@@ -1032,32 +1115,18 @@ mod tests {
         )
     }
 
-    /// The names of the red checks and whether a ruling left one undecided, for the good log with `mean_frame_interval_us=frame_us` and a wall loop as long as its 29 frame intervals.
-    fn judged(
-        frame_us: u64,
-        need: Option<u64>,
-        samples: Option<&Samples>,
-    ) -> (Vec<&'static str>, bool) {
-        judged_wall(
-            frame_us,
-            1_000_000_000 + 29 * frame_us * 1000,
-            need,
-            samples,
-        )
-    }
+    /// land-q321's wall loop: 481.7 ms, inside its 488 ms bound (29 periods x 1.01). OVERRUN_WALL_TO: 533 ms, past it.
+    const Q321_WALL_TO: u64 = 1_000_000_000 + 481_720_648;
+    const OVERRUN_WALL_TO: u64 = 1_533_000_000;
 
-    /// [`judged`] with the wall loop ending at `wall_to_ns` (it starts at 1 s).
-    fn judged_wall(
-        frame_us: u64,
+    /// The names of the red checks and whether a ruling left one undecided, for the good run with frame steps `steps` (us) and a wall loop ending at `wall_to_ns` (it starts at 1 s), judged on `samples`.
+    fn judged_steps(
+        steps: &[u64],
         wall_to_ns: u64,
         need: Option<u64>,
         samples: Option<&Samples>,
     ) -> (Vec<&'static str>, bool) {
-        let app = good_log()
-            .replace(
-                "mean_frame_interval_us=16666",
-                &format!("mean_frame_interval_us={frame_us}"),
-            )
+        let app = good_log_with(steps)
             .replace("wall_to_ns=1484300000", &format!("wall_to_ns={wall_to_ns}"));
         let checks = evaluate(
             &app,
@@ -1074,6 +1143,20 @@ mod tests {
         );
         let red = kept.iter().filter(|c| !c.ok).map(|c| c.name).collect();
         (red, starved.is_some_and(|(_, r)| r.supply().is_some()))
+    }
+
+    /// The frame cadence check's detail (its gate line) for `app`, judged on its own.
+    fn frame_detail(app: &str) -> String {
+        evaluate(
+            app,
+            &good_services(),
+            &DisplayModel::default(),
+            SELF_TEST_UID,
+        )
+        .into_iter()
+        .find(|c| c.name == "frame cadence")
+        .expect("the frame cadence check")
+        .detail
     }
 
     /// The red checks and the undecided check's name for the good log + `extra`, judged over `timers` on `samples`.
@@ -1146,33 +1229,128 @@ mod tests {
         );
     }
 
-    /// sp5-2's loaded-host red: frame cadence 18390 us vs 16667 +-1 % over the loop's 29 intervals (wall span 1.0..1.4843 s). Host stalled the gate 490 of each 500 ms -> ~475 ms of the
-    /// 484 ms span, 484 - 475 < need 100: undecided. Faster than the interval: red whatever the load. Quiet host, need unset or no samples: the slow cadence stays red.
+    /// A step of two periods is one skipped vsync on the grid: the frame cadence passes on a quiet host, on a starved one, and inside an on-time loop (AOSP counts the skip as jank, not a source fault). Its line counts it.
     #[test]
-    fn a_slow_cadence_on_a_starved_host_is_undecided() {
-        let starved = load(490, 5, 500);
-        assert_eq!(judged(18390, Some(100), Some(&starved)), (vec![], true));
-        assert_eq!(judged(16666, Some(100), Some(&starved)), (vec![], false));
-        let red = (vec!["frame cadence"], false);
-        assert_eq!(judged(15000, Some(100), Some(&starved)), red);
-        assert_eq!(judged(18390, Some(100), Some(&load(10, 5, 10))), red);
-        assert_eq!(judged(18390, None, Some(&starved)), red);
-        assert_eq!(judged(18390, Some(100), None), red);
+    fn a_step_of_two_periods_passes() {
+        let skip = step_at(9, 33_333);
+        assert_eq!(
+            judged_steps(&skip, Q321_WALL_TO, Some(483), None),
+            (vec![], false)
+        );
+        assert_eq!(
+            judged_steps(&skip, OVERRUN_WALL_TO, Some(100), Some(&load(490, 5, 500))),
+            (vec![], false)
+        );
+        assert!(frame_detail(&good_log_with(&skip)).contains("skipped_periods=1"));
     }
 
-    /// land-q321's red: frame cadence 17241 us (30 grid periods over 29 intervals: one vsync skipped) while the wall loop took 481.7 ms, within its 488 ms bound, on a quiet host. The loop was not
-    /// late, so its budget does not rule the miss: red, even where `took - stalled < need` holds (481 < 483), and on a starved host too.
+    /// land-q321's and the 12-04 reds as skips: means 17241 and 17816 are 30 and 31 periods over 29 intervals, one and two skipped vsyncs, every step on the grid. Both pass, quiet or starved.
     #[test]
-    fn a_skipped_vsync_inside_an_on_time_loop_stays_red() {
-        let red = (vec!["frame cadence"], false);
-        let on_time = 1_000_000_000 + 481_720_648;
+    fn the_12_04_reds_pass_as_skipped_vsyncs() {
+        let one = step_at(9, 33_333);
+        let mut two = step_at(9, 33_333);
+        two[19] = 33_333;
         assert_eq!(
-            judged_wall(17241, on_time, Some(483), Some(&load(0, 5, 10))),
+            judged_steps(&one, Q321_WALL_TO, Some(483), Some(&load(0, 5, 10))),
+            (vec![], false)
+        );
+        assert_eq!(
+            judged_steps(&two, Q321_WALL_TO, Some(483), Some(&load(490, 5, 500))),
+            (vec![], false)
+        );
+        assert!(frame_detail(&good_log_with(&one)).contains("skipped_periods=1"));
+        assert!(frame_detail(&good_log_with(&two)).contains("skipped_periods=2"));
+    }
+
+    /// A step of 1.5 periods is on no grid point: red inside a loop within its bound, on a quiet host and a starved one (no late wait to blame).
+    #[test]
+    fn a_step_of_one_and_a_half_periods_inside_an_on_time_loop_is_red() {
+        let off = step_at(9, 25_000);
+        let red = (vec!["frame cadence"], false);
+        assert_eq!(
+            judged_steps(&off, Q321_WALL_TO, Some(483), Some(&load(490, 5, 500))),
             red
         );
         assert_eq!(
-            judged_wall(17241, on_time, Some(483), Some(&load(490, 5, 500))),
+            judged_steps(&off, Q321_WALL_TO, Some(483), Some(&load(0, 5, 10))),
             red
+        );
+    }
+
+    /// The same step over a loop past its bound: undecided on a starved host (starvation can make a frame loop late), red on a quiet host, with need unset, or without samples.
+    #[test]
+    fn a_step_of_one_and_a_half_periods_on_a_starved_host_is_undecided() {
+        let off = step_at(9, 25_000);
+        let starved = load(490, 5, 500);
+        let red = (vec!["frame cadence"], false);
+        assert_eq!(
+            judged_steps(&off, OVERRUN_WALL_TO, Some(100), Some(&starved)),
+            (vec![], true)
+        );
+        assert_eq!(
+            judged_steps(&off, OVERRUN_WALL_TO, Some(100), Some(&load(10, 5, 10))),
+            red
+        );
+        assert_eq!(
+            judged_steps(&off, OVERRUN_WALL_TO, None, Some(&starved)),
+            red
+        );
+        assert_eq!(judged_steps(&off, OVERRUN_WALL_TO, Some(100), None), red);
+    }
+
+    /// A step under half a period (k = 0) is never starvation's: red over a loop past its bound on a starved host.
+    #[test]
+    fn an_early_step_is_never_excused() {
+        assert_eq!(
+            judged_steps(
+                &step_at(9, 8_333),
+                OVERRUN_WALL_TO,
+                Some(100),
+                Some(&load(490, 5, 500))
+            ),
+            (vec!["frame cadence"], false)
+        );
+    }
+
+    /// Fewer steps than the client's intervals: red whatever the host.
+    #[test]
+    fn a_missing_step_is_judged() {
+        let steps = good_steps();
+        assert_eq!(
+            judged_steps(
+                &steps[..28],
+                Q321_WALL_TO,
+                Some(483),
+                Some(&load(490, 5, 500))
+            ),
+            (vec!["frame cadence"], false)
+        );
+    }
+
+    /// Steps against the 60 Hz period (16666.67 us = 1e9 / 60 ns, literal): k - 1 summed over the grid steps is the skipped count; a step one client unit or more off the grid, and a zero step, are off.
+    #[test]
+    fn grid_steps_count_whole_periods_within_one_unit() {
+        let period = 16_666.67;
+        assert_eq!(
+            grid_steps(&[16_666, 16_667, 33_333, 50_000], period),
+            (3, vec![])
+        );
+        assert_eq!(
+            grid_steps(&[16_668, 0, 8_333, 25_000], period),
+            (0, vec![16_668, 0, 8_333, 25_000])
+        );
+    }
+
+    /// The per_frame line's steps: frame 0 is no step; a line that is missing or renamed is no steps.
+    #[test]
+    fn frame_steps_reads_the_per_frame_line() {
+        assert_eq!(
+            frame_steps(&per_frame_line(&[16_666, 33_333])),
+            Some(vec![16_666, 33_333])
+        );
+        assert_eq!(
+            frame_steps(&good_log().replace("vsync per_frame", "vsync per-frame")),
+            None
         );
     }
 

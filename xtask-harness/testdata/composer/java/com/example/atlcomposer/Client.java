@@ -202,9 +202,8 @@ public class Client {
                 + " max_lock_at_ns=" + maxLockAtNs[0]);
         if (frameTimes.size() > 1) {
             int last = frameTimes.size() - 1;
-            long frameSpan = frameTimes.get(last) - frameTimes.get(0);
             long wallSpan = wallTimes.get(last) - wallTimes.get(0);
-            log("vsync mean_frame_interval_us=" + (frameSpan / last / 1000) + " mean_wall_interval_us=" + (wallSpan / last / 1000)
+            log("vsync mean_wall_interval_us=" + (wallSpan / last / 1000)
                     + " intervals=" + last + " wall_from_ns=" + wallTimes.get(0) + " wall_to_ns=" + wallTimes.get(last));
             // per frame, us: frame time step, start late after frame time, callback duration
             StringBuilder per = new StringBuilder("vsync per_frame");
