@@ -642,7 +642,9 @@ mod tests {
     /// The host's chain moves between two spawns (another link target, as a network change makes it): each spawn gets the file the chain names then, with its content.
     #[test]
     fn a_moved_resolver_chain_reaches_the_next_spawn() {
-        let dir = std::env::temp_dir().join(format!("atl-broker-resolv-{}", std::process::id()));
+        let name = format!("atl-broker-resolver-moved-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        let _ = fs::remove_dir_all(&dir);
         let (one, two) = (dir.join("one"), dir.join("two"));
         fs::create_dir_all(&one).unwrap();
         fs::create_dir_all(&two).unwrap();

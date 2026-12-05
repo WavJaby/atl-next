@@ -1788,7 +1788,8 @@ mod tests {
     /// A chain leaving the root: each link outside it recreated as written, the file mounted read-only at its own path; a dangling chain and a file the root shows give nothing.
     #[test]
     fn resolver_view_follows_the_chain() {
-        let dir = std::env::temp_dir().join(format!("atl-broker-resolv-{}", std::process::id()));
+        let name = format!("atl-broker-resolver-view-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("sub")).expect("test dir");
         let dir = fs::canonicalize(&dir).expect("canonical test dir");
