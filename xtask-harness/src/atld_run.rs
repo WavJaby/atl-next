@@ -423,20 +423,25 @@ const OFFLINE_NET: &str = r#"set -eu
 ip link set lo up
 exec "$@""#;
 
-/// A routed run's network setup inside its fresh namespace: loopback up, the dummy link `atl0` with its address and default route, then exec the command (no fork: the pid stays atld's).
+/// A routed run's network setup inside its fresh namespace: loopback up, the dummy link `atl0` with its address, the default route through it when `default_route`
+/// (else the gate adds it later: [`set_default_route`]), then exec the command (no fork: the pid stays atld's).
 /// Nothing keeps running beside it: a step comes from outside ([`set_default_route`]). A process started here would be atld's child outside the broker, which no `--die-with-parent` ends.
-const ROUTED_NET: &str = r#"set -eu
-ip link set lo up
-ip link add atl0 type dummy
-ip addr add 192.0.2.10/24 dev atl0
-ip link set atl0 up
-ip route add default via 192.0.2.1 dev atl0
-exec "$@""#;
+fn routed_net(default_route: bool) -> String {
+    let route = if default_route {
+        "ip route add default via 192.0.2.1 dev atl0\n"
+    } else {
+        ""
+    };
+    format!(
+        "set -eu\nip link set lo up\nip link add atl0 type dummy\nip addr add 192.0.2.10/24 dev atl0\nip link set atl0 up\n{route}exec \"$@\""
+    )
+}
 
-/// `inner` in a routed namespace ([`ROUTED_NET`]).
-fn routed(inner: &Command) -> Command {
+/// `inner` in a routed namespace ([`routed_net`]).
+fn routed(inner: &Command, default_route: bool) -> Command {
+    let script = routed_net(default_route);
     let mut cmd = Command::new("unshare");
-    cmd.args(["-Urn", "--", "sh", "-c", ROUTED_NET, "sh"])
+    cmd.args(["-Urn", "--", "sh", "-c", script.as_str(), "sh"])
         .arg(inner.get_program())
         .args(inner.get_args());
     cmd
@@ -615,6 +620,8 @@ pub struct Runtime {
     offline: bool,
     /// A routed run ([`Runtime::set_routed`]): atld in a user + network namespace with a dummy link and a default route through it; the gate removes and restores the route with `nsenter`.
     routed: bool,
+    /// Whether a routed start has its default route (the default); false: the route is added later by [`set_default_route`] (see [`Runtime::set_route_at_start`]).
+    default_route: bool,
     /// The gate this runtime was staged for: each run writes its record (remote.rs `record_path`) under `out`.
     gate: String,
     /// The AOSP tree (`src/aosp`): the record's root for the `src/aosp/` bundle names.
@@ -1221,6 +1228,7 @@ impl Runtime {
             fake_devices: None,
             offline: false,
             routed: false,
+            default_route: true,
             site: remote::Site::Host,
             data_root: None,
             agent_binary: false,
@@ -1254,6 +1262,11 @@ impl Runtime {
     /// The persistent data root set by [`Runtime::with_data_root`], if any.
     pub fn data_root(&self) -> Option<&Path> {
         self.data_root.as_deref()
+    }
+
+    /// [`Runtime::with_data_root`] for a runtime the caller holds: the next starts keep `dir` (None: a fresh `<root>.data` per start again, removed at each start).
+    pub fn set_data_root(&mut self, dir: Option<&Path>) {
+        self.data_root = dir.map(Path::to_path_buf);
     }
 
     /// Also starts keystore2 and AOSP's Rust software KeyMint HAL (gate_goals.rs `keystore`), declared by their own Android.bp `vintf_fragment_modules` files from the tree: keystore2's in /system, the HAL's keymint / sharedsecret / secureclock in /vendor.
@@ -1813,6 +1826,12 @@ impl Runtime {
     pub fn set_routed(&mut self, on: bool) {
         self.routed = on;
     }
+
+    /// Whether the next routed start has its default route (the default, true). False: the route is absent until the gate adds it with [`set_default_route`]
+    /// (a run that must not see a network at its start; restores put the default back with true).
+    pub fn set_route_at_start(&mut self, on: bool) {
+        self.default_route = on;
+    }
 }
 
 /// A gate's throwaway data root: `<root>.data` beside the run's root (atld refuses a data root inside the root), removed with the root at each start. Keeps gates hermetic: atld's default is the user's own.
@@ -2352,7 +2371,7 @@ impl Runtime {
             }
         };
         if self.routed {
-            cmd = routed(&cmd);
+            cmd = routed(&cmd, self.default_route);
         } else if self.offline {
             // outermost: the fake-kernel namespace (if any) nests inside it. unshare(1) leaves lo down in a new namespace; ns-root raises it (needs iproute2's `ip`), then execs on
             let inner = cmd;
@@ -3095,7 +3114,7 @@ mod tests {
         let mark = format!("{name}-{}", std::process::id());
         let mut inner = Command::new("sh");
         inner.args(["-c", script]);
-        let mut cmd = dying_with_parent(&routed(&inner), "KILL");
+        let mut cmd = dying_with_parent(&routed(&inner, true), "KILL");
         // a leaked process must not hold the test binary's output open (a piped `cargo test` would wait for it)
         cmd.env("ATL_ROUTED_MARK", &mark)
             .stdin(Stdio::null())

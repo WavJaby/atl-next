@@ -29,6 +29,8 @@
 //! - package broadcasts (PkgRecv in observer and in receiver; observer is targetSdk 25, not restricted, and sees both packages; receiver is targetSdk 36): on install the observer gets the sender's and the receiver's ADDED
 //!   once each (replacing false, user 0, two uids); the receiver gets none (a target-36 manifest receiver is restricted for implicit PACKAGE_*, and its own ADDED is skipped as its package's own). On update the observer gets the
 //!   receiver's REMOVED, ADDED, REPLACED once each (replacing true, the install's uid), the receiver its MY_PACKAGE_REPLACED once with no data URI; no row about the unchanged sender reaches either app. Absence is judged at the run's end.
+//! - job store (G5b, connectivity row): with the route absent, a persisted job, an unpersisted control and a cancelled job are scheduled; a caller without RECEIVE_BOOT_COMPLETED is refused
+//!   (IllegalArgumentException, AOSP's check). A restart on the same root (no app launch) restores only the persisted job, refuses a stale copy, and runs the job once when the route returns; a fresh root restores nothing.
 //!
 //! Failure prints the apps' and the services' log tails; the counters are printed always.
 
@@ -983,6 +985,20 @@ const JOB_PENDING: &str = "AtlJob: pending fence constrained started false";
 const JOB_RUN_1: &str = "AtlJob: constrained started run 1";
 const JOB_STOP: &str = "AtlJob: constrained stopped reason 7";
 const JOB_RUN_2: &str = "AtlJob: constrained started run 2";
+/// The store row (G5b, Main.scheduleStored and AtlNetJob): the no-boot caller's refusal (AOSP's IllegalArgumentException, JobSchedulerService.java:4834-4836), the schedule with the route
+/// absent, the restored run after the restart (id, namespace, extras), its fence (no other store job started), and the services' restore line (job_scheduler.rs: restored, refused).
+const NOBOOT_APP: &str = "xtask-harness/testdata/connectivity/nobootperm";
+/// The no-boot caller's package: launched by the fresh-root run (its log is named after the package).
+const NOBOOT_PACKAGE: &str = "com.example.atlnobootperm";
+const NOBOOT_REFUSED: &str = "AtlNoBoot: persisted refused IllegalArgumentException";
+const STORE_SCHEDULED: &str = "AtlStore: scheduled persisted 1 unpersisted 1";
+const STORE_RUN_1: &str = "AtlJob: persisted started run 1 id 5 ns atl.store extras ok";
+const STORE_FENCE: &str = "AtlJob: persisted fence others 0";
+const STORE_RESTORED: &str = "jobscheduler: store restored 1 job(s), refused 1";
+const FRESH_RESTORED: &str = "jobscheduler: store restored 0 job(s), refused 0";
+/// The store file in atld's state dir (`--system-dir` = `<data root>/system`) and the stale copy's app id: below FIRST_APP_UID, so no installed package holds it.
+const STORE_FILE: &str = "jobs.json";
+const STALE_APP_ID: u32 = 4242;
 
 /// The connectivity checks over the steps [`connectivity`] recorded. Each chain is the bool it replaces, in the order its steps ran; a failing check's cause is its first non-Ok step.
 fn net_checks(steps: &Steps) -> Vec<Check<'static>> {
@@ -1076,6 +1092,112 @@ fn net_checks(steps: &Steps) -> Vec<Check<'static>> {
             ],
             steps,
         ),
+        Check::chain(
+            "with the route absent the store row scheduled a persisted job, an unpersisted one and a cancelled one",
+            &[
+                "net-start",
+                "route-drop-1",
+                "net-lost",
+                "net-sticky-lost",
+                "job-pending-fence",
+                "route-restore-1",
+                "net-again",
+                "job-run-1",
+                "job-run-1-once",
+                "route-drop-2",
+                "job-stop",
+                "route-restore-2",
+                "job-run-2",
+                "route-drop-3",
+                "store-scheduled",
+            ],
+            steps,
+        ),
+        Check::chain(
+            "a caller without RECEIVE_BOOT_COMPLETED got AOSP's IllegalArgumentException for a persisted job (JobSchedulerService.java:4834-4836)",
+            &["noboot-refused"],
+            steps,
+        ),
+        Check::chain(
+            "a restart on the same root, with no app launch, restored the persisted job and refused the stale copy (a foreign app id)",
+            &[
+                "net-start",
+                "route-drop-1",
+                "net-lost",
+                "net-sticky-lost",
+                "job-pending-fence",
+                "route-restore-1",
+                "net-again",
+                "job-run-1",
+                "job-run-1-once",
+                "route-drop-2",
+                "job-stop",
+                "route-restore-2",
+                "job-run-2",
+                "route-drop-3",
+                "store-scheduled",
+                "stale-written",
+                "store-restored",
+            ],
+            steps,
+        ),
+        Check::chain(
+            "restoring the route ran the persisted job: its id, namespace and PersistableBundle intact",
+            &[
+                "net-start",
+                "route-drop-1",
+                "net-lost",
+                "net-sticky-lost",
+                "job-pending-fence",
+                "route-restore-1",
+                "net-again",
+                "job-run-1",
+                "job-run-1-once",
+                "route-drop-2",
+                "job-stop",
+                "route-restore-2",
+                "job-run-2",
+                "route-drop-3",
+                "store-scheduled",
+                "stale-written",
+                "store-restored",
+                "route-restore-3",
+                "store-run-1",
+            ],
+            steps,
+        ),
+        Check::chain(
+            "the persisted job ran once, and no other store job (unpersisted, cancelled, stale copy) started before its fence",
+            &[
+                "net-start",
+                "route-drop-1",
+                "net-lost",
+                "net-sticky-lost",
+                "job-pending-fence",
+                "route-restore-1",
+                "net-again",
+                "job-run-1",
+                "job-run-1-once",
+                "route-drop-2",
+                "job-stop",
+                "route-restore-2",
+                "job-run-2",
+                "route-drop-3",
+                "store-scheduled",
+                "stale-written",
+                "store-restored",
+                "route-restore-3",
+                "store-run-1",
+                "store-fence",
+                "store-once",
+            ],
+            steps,
+        ),
+        Check::chain(
+            "a fresh root restored no work and started no job",
+            &["fresh-restored", "fresh-empty"],
+            steps,
+        ),
     ]
 }
 
@@ -1087,11 +1209,20 @@ fn connectivity(root: &Path, rt: &mut Runtime, work: &Path, steps: &mut Steps) -
         .apk
         .build(&root.join(NET_APP), &dir.join("app"), &[], None, None)?;
     let package = manifest::read(&rt.apk.aapt2, &apk)?.name;
+    // the no-permission caller (G5b store row): its own package, started by the app at the store loss; installed in every run of the connectivity row
+    let noboot = rt.apk.build(
+        &root.join(NOBOOT_APP),
+        &dir.join("nobootperm"),
+        &[],
+        None,
+        None,
+    )?;
+    let apks = vec![apk, noboot];
     let run = Run {
         root: dir.join("root"),
         scratch: dir.join("scratch"),
         launch: Some(package.clone()),
-        packages: vec![Package::base(apk)],
+        packages: apks.iter().map(|p| Package::base(p.clone())).collect(),
         libraries: vec![],
         shell: None,
         log_tags: "*:i".into(),
@@ -1187,17 +1318,27 @@ fn connectivity(root: &Path, rt: &mut Runtime, work: &Path, steps: &mut Steps) -
     steps.gated("job-run-2", "route-restore-2", || {
         seen_job("job-run-2", JOB_RUN_2)
     });
+    // the store row (G5b): the third loss, with the route absent, schedules the persisted, unpersisted and cancelled jobs
+    steps.gated("route-drop-3", "job-run-2", || {
+        Step::from_bool(set_default_route(atld.id(), false).is_ok())
+    });
+    steps.gated("store-scheduled", "route-drop-3", || {
+        seen("store-scheduled", STORE_SCHEDULED)
+    });
     let _ = atld.kill();
     atld.wait()?;
+    // the restart rows share this run's root and log paths: this run's logs are read before they overwrite them
     let services = read(&run.log("services"));
+    let (app_log, job_log) = (read(&app), read(&job));
+    persist_restart(&dir, &apks, &package, rt, steps)?;
     if net_checks(steps).iter().any(|c| !c.ok()) {
         println!(
             "---- connectivity app log (last {TAIL})\n{}",
-            tail(&read(&app), TAIL)
+            tail(&app_log, TAIL)
         );
         println!(
             "---- connectivity job log (last {TAIL})\n{}",
-            tail(&read(&job), TAIL)
+            tail(&job_log, TAIL)
         );
         println!(
             "---- connectivity services log (last {TAIL})\n{}",
@@ -1205,6 +1346,150 @@ fn connectivity(root: &Path, rt: &mut Runtime, work: &Path, steps: &mut Steps) -
         );
     }
     Ok(services)
+}
+
+/// The stale copy of the store row (G5b): a copy of the first stored job under another namespace with a foreign app id. False when the store is missing or unreadable.
+/// The field names are the job store's (job_scheduler.rs `StoredJob`).
+fn stale_copy(store: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(store) else {
+        return false;
+    };
+    let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    let Some(jobs) = doc
+        .get_mut("jobs")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return false;
+    };
+    let Some(mut stale) = jobs.first().cloned() else {
+        return false;
+    };
+    stale["namespace"] = serde_json::json!("atl.stale");
+    stale["app_id"] = serde_json::json!(STALE_APP_ID);
+    jobs.push(stale);
+    let Ok(bytes) = serde_json::to_vec_pretty(&doc) else {
+        return false;
+    };
+    std::fs::write(store, bytes).is_ok()
+}
+
+/// The restart rows of the store (G5b), on the connectivity run's root: the stale copy goes into the store; atld restarts there with the route absent and no app launch (no
+/// reschedule); restoring the route runs the persisted job once, and the stale copy and the other store jobs never start. A fresh root restores nothing and starts no job.
+fn persist_restart(
+    dir: &Path,
+    apks: &[PathBuf],
+    package: &str,
+    rt: &mut Runtime,
+    steps: &mut Steps,
+) -> Result<()> {
+    let read = atl_diag::logfiles::read;
+    let packages = || -> Vec<Package> { apks.iter().map(|p| Package::base(p.clone())).collect() };
+    // atld's data root is `<root>.data` (fresh_data_root); a start removes it unless the runtime keeps it (set_data_root), so the restart below keeps it
+    let data = crate::atld_run::fresh_data_root(&dir.join("root"));
+    let store = data.join("system").join(STORE_FILE);
+    steps.gated("stale-written", "store-scheduled", || {
+        Step::from_bool(stale_copy(&store))
+    });
+    if !steps.ok("stale-written") {
+        let names: Vec<String> = std::fs::read_dir(data.join("system"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        println!(
+            "---- store {} not usable (missing, unreadable or no job); system dir holds {names:?}",
+            store.display()
+        );
+    }
+    // restart: the same root, the route absent from the start, no launch of the app (the job's own service is bound when the route returns)
+    let restart = Run {
+        root: dir.join("root"),
+        scratch: dir.join("restart"),
+        launch: None,
+        packages: packages(),
+        libraries: vec![],
+        shell: None,
+        log_tags: "*:i".into(),
+    };
+    rt.set_routed(true);
+    rt.set_route_at_start(false);
+    rt.set_data_root(Some(&data));
+    let started = rt.start_atld(&restart);
+    let mut atld = started?;
+    let services = restart.log("services");
+    let job = restart.log(&format!("{package}:job"));
+    let seen_in = |log: &Path, name: &'static str, marker: &str| -> Step {
+        let held = || read(log).contains(marker);
+        Step::of(until(&Wait::logs(
+            name,
+            format!("no {marker} line"),
+            NET_STEP,
+            LOOP_POLL,
+            &held,
+        )))
+    };
+    steps.gated("store-restored", "stale-written", || {
+        seen_in(&services, "store-restored", STORE_RESTORED)
+    });
+    steps.gated("route-restore-3", "store-restored", || {
+        Step::from_bool(set_default_route(atld.id(), true).is_ok())
+    });
+    steps.gated("store-run-1", "route-restore-3", || {
+        seen_in(&job, "store-run-1", STORE_RUN_1)
+    });
+    steps.gated("store-fence", "store-run-1", || {
+        seen_in(&job, "store-fence", STORE_FENCE)
+    });
+    steps.gated("store-once", "store-fence", || {
+        Step::from_bool(count(&read(&job), "AtlJob: persisted started") == 1)
+    });
+    let _ = atld.kill();
+    atld.wait()?;
+    if !steps.ok("store-once") {
+        println!(
+            "---- restart services log (last {TAIL})\n{}",
+            tail(&read(&services), TAIL)
+        );
+        println!(
+            "---- restart job log (last {TAIL})\n{}",
+            tail(&read(&job), TAIL)
+        );
+    }
+    // a fresh root: nothing to restore, so the services say so and no job runs; the harness launches the no-boot caller here (its refusal is judged in this run)
+    let fresh = Run {
+        root: dir.join("fresh-root"),
+        scratch: dir.join("fresh"),
+        launch: Some(NOBOOT_PACKAGE.to_owned()),
+        packages: packages(),
+        libraries: vec![],
+        shell: None,
+        log_tags: "*:i".into(),
+    };
+    rt.set_data_root(None);
+    rt.set_route_at_start(true);
+    rt.set_routed(true);
+    let started = rt.start_atld(&fresh);
+    rt.set_routed(false);
+    let mut atld = started?;
+    let fresh_services = fresh.log("services");
+    let fresh_job = fresh.log(&format!("{package}:job"));
+    steps.set(
+        "fresh-restored",
+        seen_in(&fresh_services, "fresh-restored", FRESH_RESTORED),
+    );
+    steps.gated("fresh-empty", "fresh-restored", || {
+        Step::from_bool(!read(&fresh_job).contains("AtlJob:"))
+    });
+    steps.set(
+        "noboot-refused",
+        seen_in(&fresh.log(NOBOOT_PACKAGE), "noboot-refused", NOBOOT_REFUSED),
+    );
+    let _ = atld.kill();
+    atld.wait()?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1236,7 +1521,7 @@ mod tests {
         }
     }
 
-    /// The connectivity steps, all Ok, in the live order.
+    /// Every step net_checks reads, all Ok, in the live order (the no-boot and fresh rows last: they read no connectivity step).
     fn net_ok() -> Steps {
         let mut steps = Steps::default();
         for name in [
@@ -1255,6 +1540,17 @@ mod tests {
             "job-stop",
             "route-restore-2",
             "job-run-2",
+            "route-drop-3",
+            "store-scheduled",
+            "stale-written",
+            "store-restored",
+            "route-restore-3",
+            "store-run-1",
+            "store-fence",
+            "store-once",
+            "noboot-refused",
+            "fresh-restored",
+            "fresh-empty",
         ] {
             steps.set(name, Step::Ok);
         }
@@ -1480,7 +1776,7 @@ mod tests {
         );
     }
 
-    /// A late loss: every step after it is Skipped, so the seven checks behind it (not the callback's start) share one fault and the starvation rule may excuse it.
+    /// A late loss: every step after it is Skipped, so the checks behind it (not the callback's start) share one fault and the starvation rule may excuse it.
     #[test]
     fn a_late_net_lost_is_one_fault() {
         let wait = late("net-lost");
@@ -1500,13 +1796,21 @@ mod tests {
                 "job-stop",
                 "route-restore-2",
                 "job-run-2",
+                "route-drop-3",
+                "store-scheduled",
+                "stale-written",
+                "store-restored",
+                "route-restore-3",
+                "store-run-1",
+                "store-fence",
+                "store-once",
             ],
         );
         let checks = net_checks(&steps);
         assert_eq!(
             checks.iter().filter(|c| c.ok()).count(),
-            1,
-            "only the start passes"
+            3,
+            "the start, and the no-boot and fresh rows that read no connectivity step, pass"
         );
         assert_eq!(faults(&checks), vec![wait.clone()]);
         assert!(
@@ -1545,6 +1849,14 @@ mod tests {
                 "job-stop",
                 "route-restore-2",
                 "job-run-2",
+                "route-drop-3",
+                "store-scheduled",
+                "stale-written",
+                "store-restored",
+                "route-restore-3",
+                "store-run-1",
+                "store-fence",
+                "store-once",
             ],
         );
         let faults = faults(&net_checks(&steps));
@@ -1569,7 +1881,20 @@ mod tests {
         steps.set("job-run-1-once", Step::Failed);
         skip(
             &mut steps,
-            &["route-drop-2", "job-stop", "route-restore-2", "job-run-2"],
+            &[
+                "route-drop-2",
+                "job-stop",
+                "route-restore-2",
+                "job-run-2",
+                "route-drop-3",
+                "store-scheduled",
+                "stale-written",
+                "store-restored",
+                "route-restore-3",
+                "store-run-1",
+                "store-fence",
+                "store-once",
+            ],
         );
         let checks = net_checks(&steps);
         assert!(
@@ -1582,7 +1907,7 @@ mod tests {
         );
     }
 
-    /// A late pending fence gates four checks; they share one fault.
+    /// A late pending fence gates every check that reads it; they share one fault.
     #[test]
     fn a_late_pending_fence_is_one_fault_across_its_checks() {
         let wait = late("job-pending-fence");
@@ -1597,13 +1922,25 @@ mod tests {
                 "job-stop",
                 "route-restore-2",
                 "job-run-2",
+                "route-drop-3",
+                "store-scheduled",
+                "stale-written",
+                "store-restored",
+                "route-restore-3",
+                "store-run-1",
+                "store-fence",
+                "store-once",
             ],
         );
         let checks = net_checks(&steps);
+        let ok: Vec<bool> = checks.iter().map(|c| c.ok()).collect();
         assert_eq!(
-            checks.iter().filter(|c| !c.ok()).count(),
-            4,
-            "checks 5 to 8"
+            ok,
+            [
+                true, true, true, true, false, false, false, false, false, true, false, false,
+                false, true
+            ],
+            "the fence gates checks 5 to 9 and 11 to 13; the no-boot and fresh rows (10, 14) read no connectivity step"
         );
         assert_eq!(faults(&checks), vec![wait.clone()]);
     }

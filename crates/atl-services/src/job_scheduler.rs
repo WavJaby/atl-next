@@ -10,11 +10,14 @@
 //! (battery not low, idle, storage not low, minimum latency, content triggers), and network or charging while its input is undeclared, is counted `constraint ignored (runs at once): <name>`.
 //! Periodic and rescheduled jobs stay stored after their run and do not run again (interval and backoff not modelled; counted). A running job that is cancelled gets stopJob and ends at
 //! acknowledgeStopMessage; one replaced by a different JobInfo keeps running on the new job's work (AOSP stops it; counted at its end as cancelled or replaced).
-//! Not modelled: persistence across restarts, quotas and the concurrency limit, the per-app 150-job limit (JobSchedulerService MAX_JOBS_PER_APP), user-initiated jobs, timeouts, the canPersistJobs and
-//! network-permission checks.
+//! Persisted jobs (`is_persisted`, which needs RECEIVE_BOOT_COMPLETED: JobSchedulerService.java:4834-4836) are kept in `jobs.json` in the services state dir ([`StoredJobs`], written when they change).
+//! A restart restores each one only to its owner (package name, app id, signer digests), while the service still requires BIND_JOB_SERVICE and the owner still holds RECEIVE_BOOT_COMPLETED;
+//! a refused one is dropped and counted. A restored job keeps its armed state; the live inputs judge its constraints (`reevaluate`).
+//! Not modelled: quotas and the concurrency limit, the per-app 150-job limit (JobSchedulerService MAX_JOBS_PER_APP), user-initiated jobs, timeouts, the network-permission checks.
 //! Counted UNKNOWN (the stub default): getAllPendingJobs (its java.util.Map reply has no codec; JobScheduler.getAllPendingJobs uses getAllPendingJobsInNamespace), scheduleAsPackage, getPendingJobReason(s), getPendingJobReasonsHistory, canRunUserInitiatedJobs, hasRunUserInitiatedJobsPermission, getStartedJobs, getAllJobSnapshots,
 //! and the @EnforcePermission observer methods after their permission check.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use atl_aidl::aidl::android::app::IServiceConnection::{BnServiceConnection, IServiceConnection};
@@ -30,14 +33,19 @@ use atl_parcelables::android::net::NetworkCapabilities;
 use atl_parcelables::codecs::android::net::NetworkCapabilities::{
     NET_CAPABILITY_NOT_SUSPENDED, bits,
 };
+use atl_parcelables::parts::Part;
+use binder::binder_impl::Parcel;
 use binder::{BinderFeatures, ExceptionCode, Interface, SpIBinder, Status, Strong, ThreadState};
+use serde::{Deserialize, Serialize};
 
 use crate::activity::ActivityManager;
 use crate::activity::log;
 use crate::battery::StableCharging;
 use crate::connectivity::NetworkListener;
-use crate::packages::{PackageTable, Permissions};
+use crate::package::signer_digests;
+use crate::packages::{PackageTable, Packages, Permissions};
 use crate::service_records::BIND_AUTO_CREATE;
+use crate::state_file;
 
 /// The interface name counters use.
 const INTERFACE: &str = "IJobScheduler";
@@ -55,6 +63,8 @@ pub struct Job {
     pub work: Vec<JobWorkItem>,
     /// Eligible to run once its constraints hold: set by schedule, cleared when a run ends rescheduled or periodic (not run again: the desktop policy).
     pub armed: bool,
+    /// Whom the job belongs to, as validated when it was scheduled; the store restores it only to that identity.
+    pub owner: Owner,
 }
 
 /// The job table (JobStore, in memory). Logic only, so it is unit-tested without binder.
@@ -76,12 +86,13 @@ impl JobTable {
     /// `info` replaces it, holding `work` if given. `same` is JobInfo.equals (here: equal wire bytes; a JobInfo that cannot be compared counts as different, so it replaces).
     pub fn schedule(
         &mut self,
-        uid: u32,
+        owner: Owner,
         namespace: Option<&str>,
         info: JobInfo,
         work: Option<JobWorkItem>,
         same: impl Fn(&JobInfo, &JobInfo) -> bool,
     ) {
+        let uid = owner.app_id;
         let at = self.position(uid, namespace, info.job_id);
         let work = work.map(|mut w| {
             self.next_work_id = self.next_work_id.wrapping_add(1);
@@ -105,6 +116,7 @@ impl JobTable {
             info,
             work: work.into_iter().collect(),
             armed: true,
+            owner,
         });
     }
 
@@ -186,6 +198,207 @@ impl JobTable {
     }
 }
 
+/// A job's owner: the package its service belongs to, with its app id and signer digests (the identity packages.json keeps: package_settings.rs `Entry`). A uid alone never
+/// identifies a job: the store restores it only to this identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Owner {
+    pub package: String,
+    pub app_id: u32,
+    pub signers: Vec<String>,
+}
+
+/// The job store's file in the services state dir (atld `--system-dir`), its envelope version (state_file.rs) and the counter label of its refusals.
+const STORE_FILE: &str = "jobs.json";
+const STORE_VERSION: u32 = 1;
+const STORE_DIAG: &str = "jobscheduler";
+/// JobSchedulerService.canPersistJobs (:4866-4870): the permission a persisted job needs, checked at schedule and at restore.
+const PERMISSION_RECEIVE_BOOT_COMPLETED: &str = "android.permission.RECEIVE_BOOT_COMPLETED";
+/// The refusal of a persisted job from an owner without that permission: an IllegalArgumentException (JobSchedulerService.java:4835-4836).
+const NOT_PERSISTABLE: &str = "Requested job cannot be persisted without holding android.permission.RECEIVE_BOOT_COMPLETED permission";
+
+/// One stored job, the store's explicit schema (a change bumps STORE_VERSION): the owner's identity, the key's namespace, whether it is armed, the JobInfo's wire form (every
+/// field, its PersistableBundle included: the JobInfo codec) and the work items' wire forms, pending first. A running job's executing items come first, as
+/// [`JobTable::finished`] puts them back, so a restart re-runs what the run had not completed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct StoredJob {
+    package: String,
+    app_id: u32,
+    signers: Vec<String>,
+    namespace: Option<String>,
+    armed: bool,
+    info: Vec<u8>,
+    work: Vec<Vec<u8>>,
+}
+
+/// The store's content: every persisted job, in table order.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct StoredJobs {
+    jobs: Vec<StoredJob>,
+}
+
+/// A Part's wire form: the parcel data of its write (the codec's own bytes; a Bundle holding binder objects refuses, INVALID_OPERATION).
+fn to_wire<T: Part>(v: &T) -> Result<Vec<u8>, binder::StatusCode> {
+    let mut parcel = Parcel::new();
+    v.write(&mut parcel.borrowed())?;
+    parcel.marshal()
+}
+
+/// The Part read back from its wire form (the reverse of [`to_wire`]).
+fn from_wire<T: Part>(bytes: &[u8]) -> Result<T, binder::StatusCode> {
+    let parcel = Parcel::unmarshal(bytes)?;
+    T::read(parcel.borrowed_ref())
+}
+
+fn stored(job: &Job, executing: &[JobWorkItem]) -> Result<StoredJob, binder::StatusCode> {
+    let mut work = Vec::with_capacity(executing.len() + job.work.len());
+    for w in executing.iter().chain(&job.work) {
+        work.push(to_wire(w)?);
+    }
+    Ok(StoredJob {
+        package: job.owner.package.clone(),
+        app_id: job.owner.app_id,
+        signers: job.owner.signers.clone(),
+        namespace: job.namespace.clone(),
+        armed: job.armed,
+        info: job.info.wire_bytes()?,
+        work,
+    })
+}
+
+impl StoredJobs {
+    /// The store the table and the running jobs make now: each persisted job, with its running items. A job whose wire form refuses is not stored, and counted.
+    fn of(st: &State) -> StoredJobs {
+        let mut jobs = Vec::new();
+        for job in st.table.all().filter(|j| j.info.is_persisted) {
+            let executing = st
+                .runs
+                .iter()
+                .find(|r| {
+                    r.uid == job.uid && r.namespace == job.namespace && r.job_id == job.info.job_id
+                })
+                .map_or(&[][..], |r| r.executing.as_slice());
+            match stored(job, executing) {
+                Ok(s) => jobs.push(s),
+                Err(_) => {
+                    atl_diag::refused(STORE_DIAG, "save: job not stored (its wire form refuses)");
+                }
+            }
+        }
+        StoredJobs { jobs }
+    }
+}
+
+/// Writes the store when the persisted jobs changed since the last write (state_file envelope: temp file, fsync, rename). A failed write is counted and logged; the jobs stand in memory.
+fn persist(st: &mut State) {
+    let Some(file) = st.store.clone() else {
+        return;
+    };
+    let now = StoredJobs::of(st);
+    if st.saved.as_ref() == Some(&now) {
+        return;
+    }
+    match state_file::save(&file, STORE_VERSION, &now) {
+        Ok(()) => st.saved = Some(now),
+        Err(e) => {
+            atl_diag::refused(STORE_DIAG, "save: not written, the jobs stand in memory");
+            log(format_args!(
+                "jobscheduler: store {} not written: {e}",
+                file.display()
+            ));
+        }
+    }
+}
+
+/// The owner a job of `uid` gets: its service exists in the registry, belongs to the uid and requires BIND_JOB_SERVICE, and a persisted job's owner holds
+/// RECEIVE_BOOT_COMPLETED (JobSchedulerService.java: enforceValidJobRequest, then canPersistJobs). The Err texts are AOSP's IllegalArgumentException messages.
+/// A restore asks the same question and compares the answer with the stored owner.
+fn owner_of(
+    packages: &Packages,
+    permissions: &Permissions,
+    uid: u32,
+    job: &JobInfo,
+) -> Result<Owner, String> {
+    let Some(service) = &job.service else {
+        return Err("JobInfo has no service".to_owned());
+    };
+    let (package, class) = (service.package.as_str(), service.class.as_str());
+    let shown = format!("ComponentInfo{{{package}/{class}}}");
+    let missing = || format!("Tried to schedule job for non-existent component: {shown}");
+    let Some(p) = packages.by_name(package) else {
+        return Err(missing());
+    };
+    let Some(si) = p.service(class) else {
+        return Err(missing());
+    };
+    if p.uid != uid {
+        return Err(format!("uid {uid} cannot schedule job in {package}"));
+    }
+    if si.permission.as_deref() != Some(PERMISSION_BIND) {
+        return Err(format!(
+            "Scheduled service {shown} does not require android.permission.BIND_JOB_SERVICE permission"
+        ));
+    }
+    if job.is_persisted && !permissions.holds(uid, &[PERMISSION_RECEIVE_BOOT_COMPLETED], false) {
+        return Err(NOT_PERSISTABLE.to_owned());
+    }
+    Ok(Owner {
+        package: package.to_owned(),
+        app_id: uid,
+        signers: signer_digests(p.info.signing_info.as_ref()),
+    })
+}
+
+/// One stored job's restore: the JobInfo and work items decode, and [`owner_of`] gives back the stored owner (same package, app id and signers); else the reason it is refused.
+fn restore_one(
+    packages: &Packages,
+    permissions: &Permissions,
+    s: &StoredJob,
+) -> Result<Job, String> {
+    let info: JobInfo =
+        from_wire(&s.info).map_err(|e| format!("JobInfo does not decode: {e:?}"))?;
+    let recorded = Owner {
+        package: s.package.clone(),
+        app_id: s.app_id,
+        signers: s.signers.clone(),
+    };
+    if owner_of(packages, permissions, s.app_id, &info)? != recorded {
+        return Err(
+            "owner changed: package, app id or signers differ from the registry".to_owned(),
+        );
+    }
+    let mut work = Vec::with_capacity(s.work.len());
+    for w in &s.work {
+        work.push(
+            from_wire::<JobWorkItem>(w).map_err(|e| format!("work item does not decode: {e:?}"))?,
+        );
+    }
+    Ok(Job {
+        uid: s.app_id,
+        namespace: s.namespace.clone(),
+        info,
+        work,
+        armed: s.armed,
+        owner: recorded,
+    })
+}
+
+impl JobTable {
+    /// The restore of one stored job (Inner::restore_store): false when its key is taken. Work ids continue past the restored ones.
+    fn restore(&mut self, job: Job) -> bool {
+        if self
+            .position(job.uid, job.namespace.as_deref(), job.info.job_id)
+            .is_some()
+        {
+            return false;
+        }
+        for w in &job.work {
+            self.next_work_id = self.next_work_id.max(w.work_id);
+        }
+        self.jobs.push(job);
+        true
+    }
+}
+
 /// What [`JobTable::finished`] did with the job.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Finished {
@@ -231,6 +444,10 @@ struct State {
     runs: Vec<Run>,
     next_generation: u64,
     conditions: Conditions,
+    /// `jobs.json` in the services state dir; None: nothing is persisted.
+    store: Option<PathBuf>,
+    /// The store's content as last read or written: [`persist`] writes only when the persisted jobs differ from it.
+    saved: Option<StoredJobs>,
 }
 
 impl State {
@@ -320,6 +537,54 @@ struct Inner {
 impl Inner {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Runs `f` under the lock, then persists the persisted jobs if they changed: every table change goes through here, so the store is never behind the table.
+    fn edit<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
+        let mut st = self.lock();
+        let r = f(&mut st);
+        persist(&mut st);
+        r
+    }
+
+    /// JobStore's boot read, after the packages are published and the inputs are wired: a stored job is restored when [`owner_of`] still gives its stored owner, else refused
+    /// and counted. The store is then rewritten without the refused ones, and armed jobs whose constraints hold start (`reevaluate`).
+    fn restore_store(&self) {
+        let mut st = self.lock();
+        let Some(file) = st.store.clone() else {
+            return;
+        };
+        let on_disk =
+            state_file::load::<StoredJobs>(&file, STORE_VERSION, STORE_DIAG).unwrap_or_default();
+        let packages = self.packages.snapshot();
+        let (mut restored, mut refused) = (0usize, 0usize);
+        for s in &on_disk.jobs {
+            let outcome = restore_one(&packages, &self.permissions, s).and_then(|job| {
+                if st.table.restore(job) {
+                    Ok(())
+                } else {
+                    Err("its key is taken".to_owned())
+                }
+            });
+            match outcome {
+                Ok(()) => restored += 1,
+                Err(why) => {
+                    refused += 1;
+                    atl_diag::refused(STORE_DIAG, "restore: job refused");
+                    log(format_args!(
+                        "jobscheduler: job of {} refused: {why}",
+                        s.package
+                    ));
+                }
+            }
+        }
+        log(format_args!(
+            "jobscheduler: store restored {restored} job(s), refused {refused}"
+        ));
+        st.saved = Some(on_disk);
+        persist(&mut st);
+        drop(st);
+        self.reevaluate();
     }
 
     /// JobServiceContext.executeRunnableJob: a job not already running gets a run and its service is bound (bindServiceAsUser as the system, BIND_AUTO_CREATE).
@@ -567,6 +832,7 @@ impl Inner {
                 reschedule,
                 run.constrained,
             );
+            persist(&mut st);
             let what = match outcome {
                 Finished::KeptRescheduled if run.constrained => {
                     "job stopped for a constraint: rescheduled, runs again when it holds"
@@ -596,30 +862,9 @@ impl Inner {
     }
 
     /// enforceValidJobRequest (JobSchedulerService.java): the service exists, belongs to the caller's uid and requires BIND_JOB_SERVICE; else IllegalArgumentException.
-    fn validate(&self, uid: u32, job: &JobInfo) -> binder::Result<()> {
-        let Some(service) = &job.service else {
-            return Err(illegal_argument("JobInfo has no service".to_owned()));
-        };
-        let (package, class) = (service.package.as_str(), service.class.as_str());
-        let shown = format!("ComponentInfo{{{package}/{class}}}");
+    fn validate(&self, uid: u32, job: &JobInfo) -> binder::Result<Owner> {
         let packages = self.packages.snapshot();
-        let p = packages.by_name(package);
-        let Some(si) = p.and_then(|p| p.service(class)) else {
-            return Err(illegal_argument(format!(
-                "Tried to schedule job for non-existent component: {shown}"
-            )));
-        };
-        if p.map(|p| p.uid) != Some(uid) {
-            return Err(illegal_argument(format!(
-                "uid {uid} cannot schedule job in {package}"
-            )));
-        }
-        if si.permission.as_deref() != Some(PERMISSION_BIND) {
-            return Err(illegal_argument(format!(
-                "Scheduled service {shown} does not require android.permission.BIND_JOB_SERVICE permission"
-            )));
-        }
-        Ok(())
+        owner_of(&packages, &self.permissions, uid, job).map_err(illegal_argument)
     }
 
     fn schedule(
@@ -630,14 +875,16 @@ impl Inner {
         method: &str,
     ) -> binder::Result<i32> {
         let uid = ThreadState::get_calling_uid();
-        self.validate(uid, job)?;
-        self.lock().table.schedule(
-            uid,
-            namespace,
-            job.clone(),
-            work.cloned(),
-            |a, b| matches!((a.wire_bytes(), b.wire_bytes()), (Ok(x), Ok(y)) if x == y),
-        );
+        let owner = self.validate(uid, job)?;
+        self.edit(|st| {
+            st.table.schedule(
+                owner,
+                namespace,
+                job.clone(),
+                work.cloned(),
+                |a, b| matches!((a.wire_bytes(), b.wire_bytes()), (Ok(x), Ok(y)) if x == y),
+            )
+        });
         atl_diag::answered(INTERFACE, method);
         self.stop_unrunnable();
         self.start(uid, namespace, job.job_id);
@@ -706,10 +953,10 @@ impl IJobScheduler for JobSchedulerService {
     }
 
     fn r#cancel(&self, namespace: Option<&str>, job_id: i32) -> binder::Result<()> {
-        self.0
-            .lock()
-            .table
-            .cancel(ThreadState::get_calling_uid(), namespace, job_id);
+        self.0.edit(|st| {
+            st.table
+                .cancel(ThreadState::get_calling_uid(), namespace, job_id)
+        });
         atl_diag::answered(INTERFACE, "cancel");
         self.0.stop_unrunnable();
         Ok(())
@@ -717,19 +964,17 @@ impl IJobScheduler for JobSchedulerService {
 
     fn r#cancelAll(&self) -> binder::Result<()> {
         self.0
-            .lock()
-            .table
-            .cancel_all(ThreadState::get_calling_uid(), None);
+            .edit(|st| st.table.cancel_all(ThreadState::get_calling_uid(), None));
         atl_diag::answered(INTERFACE, "cancelAll");
         self.0.stop_unrunnable();
         Ok(())
     }
 
     fn r#cancelAllInNamespace(&self, namespace: Option<&str>) -> binder::Result<()> {
-        self.0
-            .lock()
-            .table
-            .cancel_all(ThreadState::get_calling_uid(), Some(namespace));
+        self.0.edit(|st| {
+            st.table
+                .cancel_all(ThreadState::get_calling_uid(), Some(namespace))
+        });
         atl_diag::answered(INTERFACE, "cancelAllInNamespace");
         self.0.stop_unrunnable();
         Ok(())
@@ -857,13 +1102,15 @@ impl IJobCallback for JobCallback {
                 st.runs[i].namespace.clone(),
                 st.runs[i].job_id,
             );
-            match st.table.dequeue(uid, ns.as_deref(), id) {
+            let out = match st.table.dequeue(uid, ns.as_deref(), id) {
                 Some(w) => {
                     st.runs[i].executing.push(w.clone());
                     (Some(w), false)
                 }
                 None => (None, st.runs[i].executing.is_empty()),
-            }
+            };
+            persist(&mut st);
+            out
         };
         atl_diag::answered(INTERFACE, "dequeueWork");
         if finish {
@@ -887,6 +1134,9 @@ impl IJobCallback for JobCallback {
             .position(|w| w.work_id == work_id)
             .map(|at| executing.remove(at))
             .is_some();
+        if found {
+            persist(&mut st);
+        }
         atl_diag::answered(INTERFACE, "completeWork");
         Ok(found)
     }
@@ -906,18 +1156,28 @@ impl IJobCallback for JobCallback {
 pub struct Scheduler(Arc<Inner>);
 
 impl Scheduler {
+    /// `store_dir`: the services state dir holding `jobs.json` (None: nothing is persisted). [`Scheduler::restore`] reads it.
     pub fn new(
         packages: Arc<PackageTable>,
         permissions: Arc<Permissions>,
         runner: Option<ActivityManager>,
+        store_dir: Option<PathBuf>,
     ) -> Scheduler {
         Scheduler(Arc::new_cyclic(|me| Inner {
             packages,
             permissions,
-            state: Mutex::new(State::default()),
+            state: Mutex::new(State {
+                store: store_dir.map(|dir| dir.join(STORE_FILE)),
+                ..State::default()
+            }),
             runner,
             me: me.clone(),
         }))
+    }
+
+    /// The boot restore of the persisted jobs (see [`Inner::restore_store`]): after the packages and the connectivity and battery inputs are wired, before the binder is registered.
+    pub fn restore(&self) {
+        self.0.restore_store();
     }
 
     pub fn binder(&self) -> SpIBinder {
@@ -958,13 +1218,27 @@ mod tests {
     fn item() -> JobWorkItem {
         JobWorkItem::default()
     }
+    fn owner(uid: u32) -> Owner {
+        Owner {
+            package: format!("pkg{uid}"),
+            app_id: uid,
+            signers: Vec::new(),
+        }
+    }
+    fn persisted(id: i32) -> JobInfo {
+        JobInfo {
+            job_id: id,
+            is_persisted: true,
+            ..Default::default()
+        }
+    }
 
     /// JobIntentService enqueues the same JobInfo each time: the work piles up on one job (scheduleAsPackage :1814 enqueueWorkLocked).
     #[test]
     fn enqueue_same_job_appends_work() {
         let mut t = JobTable::default();
-        t.schedule(10, None, info(7, 0), Some(item()), same);
-        t.schedule(10, None, info(7, 0), Some(item()), same);
+        t.schedule(owner(10), None, info(7, 0), Some(item()), same);
+        t.schedule(owner(10), None, info(7, 0), Some(item()), same);
         let j = t.get(10, None, 7).expect("job");
         assert_eq!(j.work.len(), 2);
         assert_ne!(j.work[0].work_id, j.work[1].work_id);
@@ -974,8 +1248,8 @@ mod tests {
     #[test]
     fn different_job_replaces() {
         let mut t = JobTable::default();
-        t.schedule(10, None, info(7, 0), Some(item()), same);
-        t.schedule(10, None, info(7, 1), None, same);
+        t.schedule(owner(10), None, info(7, 0), Some(item()), same);
+        t.schedule(owner(10), None, info(7, 1), None, same);
         let j = t.get(10, None, 7).expect("job");
         assert!(j.work.is_empty());
         assert_eq!(j.info.flags, 1);
@@ -986,8 +1260,8 @@ mod tests {
     #[test]
     fn dequeue_then_finish() {
         let mut t = JobTable::default();
-        t.schedule(10, None, info(7, 0), Some(item()), same);
-        t.schedule(10, None, info(7, 0), Some(item()), same);
+        t.schedule(owner(10), None, info(7, 0), Some(item()), same);
+        t.schedule(owner(10), None, info(7, 0), Some(item()), same);
         let a = t.dequeue(10, None, 7).expect("first");
         let b = t.dequeue(10, None, 7).expect("second");
         assert!(a.work_id < b.work_id);
@@ -1008,8 +1282,8 @@ mod tests {
     #[test]
     fn finish_keeps_unfinished_work() {
         let mut t = JobTable::default();
-        t.schedule(10, None, info(7, 0), Some(item()), same);
-        t.schedule(10, None, info(7, 0), Some(item()), same);
+        t.schedule(owner(10), None, info(7, 0), Some(item()), same);
+        t.schedule(owner(10), None, info(7, 0), Some(item()), same);
         let a = t.dequeue(10, None, 7).expect("first");
         assert_eq!(
             t.finished((10, None, 7), vec![a.clone()], false, false),
@@ -1022,7 +1296,7 @@ mod tests {
         );
         let mut periodic = info(8, 0);
         periodic.is_periodic = true;
-        t.schedule(10, None, periodic, None, same);
+        t.schedule(owner(10), None, periodic, None, same);
         assert_eq!(
             t.finished((10, None, 8), Vec::new(), false, false),
             Finished::KeptPeriodic
@@ -1033,9 +1307,9 @@ mod tests {
     #[test]
     fn keys_and_cancel() {
         let mut t = JobTable::default();
-        t.schedule(10, None, info(1, 0), None, same);
-        t.schedule(10, Some("ns"), info(1, 0), None, same);
-        t.schedule(11, None, info(1, 0), None, same);
+        t.schedule(owner(10), None, info(1, 0), None, same);
+        t.schedule(owner(10), Some("ns"), info(1, 0), None, same);
+        t.schedule(owner(11), None, info(1, 0), None, same);
         assert_eq!(t.of(10).count(), 2);
         assert!(!t.cancel(10, None, 2));
         t.cancel_all(10, Some(Some("ns")));
@@ -1191,7 +1465,7 @@ mod tests {
     #[test]
     fn armed_follows_the_end_of_a_run() {
         let mut t = JobTable::default();
-        t.schedule(10, None, info(7, 0), None, same);
+        t.schedule(owner(10), None, info(7, 0), None, same);
         assert!(t.get(10, None, 7).expect("job").armed, "scheduled: armed");
         assert_eq!(
             t.finished((10, None, 7), Vec::new(), true, true),
@@ -1209,14 +1483,14 @@ mod tests {
             !t.get(10, None, 7).expect("job").armed,
             "app reschedule: not run again"
         );
-        t.schedule(10, None, info(7, 0), None, same);
+        t.schedule(owner(10), None, info(7, 0), None, same);
         assert!(
             t.get(10, None, 7).expect("job").armed,
             "scheduled again: armed"
         );
         let mut periodic = info(8, 0);
         periodic.is_periodic = true;
-        t.schedule(10, None, periodic, None, same);
+        t.schedule(owner(10), None, periodic, None, same);
         assert_eq!(
             t.finished((10, None, 8), Vec::new(), true, true),
             Finished::KeptRescheduled
@@ -1225,5 +1499,48 @@ mod tests {
             !t.get(10, None, 8).expect("job").armed,
             "periodic: never armed by a constraint stop"
         );
+    }
+
+    /// The store holds the persisted jobs only, with their owner and pending work; its JSON reads back equal.
+    #[test]
+    fn snapshot_holds_persisted_jobs_and_round_trips() {
+        let mut st = State::default();
+        st.table
+            .schedule(owner(10), None, persisted(1), Some(item()), same);
+        st.table.schedule(owner(10), None, info(2, 0), None, same);
+        let snap = StoredJobs::of(&st);
+        assert_eq!(snap.jobs.len(), 1, "the unpersisted job is not stored");
+        assert_eq!((snap.jobs[0].app_id, snap.jobs[0].work.len()), (10, 1));
+        let text = serde_json::to_string(&snap).expect("json");
+        assert_eq!(
+            serde_json::from_str::<StoredJobs>(&text).expect("read"),
+            snap
+        );
+    }
+
+    /// A restored job takes its key (a taken key refuses it), and the next work id continues past the restored ones.
+    #[test]
+    fn restore_refuses_a_taken_key_and_continues_work_ids() {
+        let mut t = JobTable::default();
+        let mut w = item();
+        w.work_id = 41;
+        let job = Job {
+            uid: 10,
+            namespace: None,
+            info: info(7, 0),
+            work: vec![w],
+            armed: true,
+            owner: owner(10),
+        };
+        assert!(t.restore(job.clone()));
+        assert!(!t.restore(job), "the key is taken");
+        t.schedule(owner(10), None, info(8, 0), Some(item()), same);
+        assert_eq!(t.get(10, None, 8).expect("job").work[0].work_id, 42);
+    }
+
+    /// Bytes that are no JobInfo parcel refuse at the read, so a store entry that does not decode is refused, not restored.
+    #[test]
+    fn undecodable_store_bytes_are_refused() {
+        assert!(from_wire::<JobInfo>(&[1, 2, 3]).is_err());
     }
 }

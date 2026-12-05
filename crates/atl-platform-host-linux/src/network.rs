@@ -143,12 +143,6 @@ impl NetworkSource for HostNetwork {
         let ctx = gtk4::glib::MainContext::default();
         while ctx.iteration(false) {}
         let monitor = gio::NetworkMonitor::default();
-        let connectivity = match monitor.connectivity() {
-            gio::NetworkConnectivity::Local => return Ok(None),
-            gio::NetworkConnectivity::Limited => Connectivity::Limited,
-            gio::NetworkConnectivity::Portal => Connectivity::Portal,
-            _ => Connectivity::Full,
-        };
         let read =
             |p: &str| std::fs::read_to_string(p).map_err(|e| NetworkError(format!("{p}: {e}")));
         let v4 = v4_defaults(&read(ROUTE_V4)?)?;
@@ -157,6 +151,12 @@ impl NetworkSource for HostNetwork {
         let best = |v: &[DefaultRoute]| v.iter().min_by_key(|r| r.metric).cloned();
         let Some(route) = best(&v4).or_else(|| best(&v6)) else {
             return Ok(None);
+        };
+        // Presence is the kernel table's: GIO's verdict stayed Local with a default route in the table (atld dispatches nothing that moves it), so GIO only grades the route found.
+        let connectivity = match monitor.connectivity() {
+            gio::NetworkConnectivity::Limited => Connectivity::Limited,
+            gio::NetworkConnectivity::Portal => Connectivity::Portal,
+            _ => Connectivity::Full,
         };
         let gateways = v4
             .iter()

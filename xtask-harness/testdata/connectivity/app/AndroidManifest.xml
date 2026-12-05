@@ -8,6 +8,8 @@
 
     <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="36" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- persisted jobs (Main.scheduleStored) need it: JobSchedulerService refuses a persisted job without it -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <application android:label="ATL network callback">
         <!-- no window, no hardware rendering: the activity holds the process in onCreate and finishes after it (Main.java) -->

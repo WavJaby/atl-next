@@ -590,6 +590,7 @@ fn main() -> Result<()> {
         Arc::clone(&table),
         Arc::clone(&permissions),
         (!a.no_job_runner).then(|| activity.clone()),
+        a.system_dir.clone(),
     );
     if !a.omit_service.iter().any(|s| s == CONNECTIVITY) {
         // the host's network comes from atld (control `Network`), never from GIO here: inside the sandbox GIO reaches no NetworkManager (DefaultNetwork doc)
@@ -758,6 +759,8 @@ fn main() -> Result<()> {
     )
     .context("addService alarm")?;
     if !a.omit_service.iter().any(|s| s == JOB_SCHEDULER) {
+        // the inputs were declared above (connectivity's listener at its start, before any restored job is judged)
+        jobs.restore();
         binder::add_service(JOB_SCHEDULER, jobs.binder()).context("addService jobscheduler")?;
     }
     if !a.no_sensor_service {

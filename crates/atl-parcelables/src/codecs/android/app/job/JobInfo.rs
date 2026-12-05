@@ -216,3 +216,48 @@ impl Part for JobInfo {
 }
 
 crate::codec!(JobInfo);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codecs::android::os::Bundle::Value;
+
+    /// Probe for the job store: a persisted JobInfo with every Bundle form the codec supports (String, Int, Long, Bool, Null, String[], int[]) reads back from its wire bytes
+    /// (`Parcel::unmarshal`, the store's path) field for field, and its re-written bytes are byte-equal. Doubles are not a codec form (Bundle::Value has none).
+    #[test]
+    fn persisted_info_round_trips_through_its_wire_bytes() {
+        let entries = vec![
+            ("s".to_owned(), Value::String(Some("text".to_owned()))),
+            ("i".to_owned(), Value::Int(42)),
+            ("l".to_owned(), Value::Long(1_234_567_890_123)),
+            ("b".to_owned(), Value::Bool(true)),
+            ("n".to_owned(), Value::Null),
+            (
+                "ss".to_owned(),
+                Value::StringArray(Some(vec![Some("a".to_owned()), None])),
+            ),
+            ("is".to_owned(), Value::IntArray(Some(vec![1, -2]))),
+        ];
+        let info = JobInfo {
+            job_id: 5,
+            extras: Some(Bundle::from_entries(entries.clone())),
+            service: Some(ComponentName {
+                package: "com.example.atlnet".to_owned(),
+                class: "com.example.atlnet.AtlNetJob".to_owned(),
+            }),
+            constraint_flags: 1,
+            is_persisted: true,
+            ..Default::default()
+        };
+        let bytes = info.wire_bytes().expect("wire bytes");
+        let parcel = Parcel::unmarshal(&bytes).expect("unmarshal");
+        let back = JobInfo::read(parcel.borrowed_ref()).expect("read");
+        assert_eq!(back.job_id, 5);
+        assert!(back.is_persisted);
+        assert_eq!(back.constraint_flags, 1);
+        assert_eq!(back.service, info.service);
+        let got = back.extras.expect("extras").entries().expect("entries");
+        assert_eq!(got, entries);
+        assert_eq!(back.wire_bytes().expect("re-written bytes"), bytes);
+    }
+}

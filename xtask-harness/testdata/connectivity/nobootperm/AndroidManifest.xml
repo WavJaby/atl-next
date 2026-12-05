@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: MIT -->
+<!-- `xtask test broadcast` (connectivity row, G5b store): a caller WITHOUT RECEIVE_BOOT_COMPLETED asks for a persisted job; atlnet's store row starts its Main. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.example.atlnobootperm"
+    android:versionCode="1"
+    android:versionName="1.0">
+
+    <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="36" />
+
+    <application android:label="ATL no boot permission">
+        <!-- launched by the harness's fresh-root run (broadcast.rs persist_restart); no window: it holds in onCreate, as atlnet's Main does -->
+        <activity android:name=".Main" android:exported="true"
+            android:hardwareAccelerated="false"
+            android:theme="@android:style/Theme.NoDisplay">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <!-- a valid job service (BIND_JOB_SERVICE), so the refusal is the persisted check, not the service check -->
+        <service android:name=".NoBootJob" android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+    </application>
+</manifest>

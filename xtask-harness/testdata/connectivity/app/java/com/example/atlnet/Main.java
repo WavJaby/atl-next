@@ -13,6 +13,7 @@ import android.net.Network;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.PersistableBundle;
 import android.util.Log;
 
 /**
@@ -26,7 +27,10 @@ public class Main extends Activity {
     static final String TAG = "AtlNet";
     /** The hold: longer than the harness's route steps (each waits up to 60 s); the harness stops atld when its checks are done. */
     static final long HOLD_MS = 300_000;
+    /** The loss that schedules the store row: the third (the harness's route-drop-3, after the constrained job's second run). */
+    static final int STORE_LOSS = 3;
     int available;
+    int lost;
     boolean jobsScheduled;
 
     @Override
@@ -56,6 +60,10 @@ public class Main extends Activity {
                     jobsScheduled = true;
                     scheduleJobs();
                 }
+                lost++;
+                if (lost == STORE_LOSS) {
+                    scheduleStored();
+                }
                 handler.postDelayed(new Runnable() {
                     public void run() {
                         sticky("after lost");
@@ -80,6 +88,36 @@ public class Main extends Activity {
                 .build());
         int control = js.schedule(new JobInfo.Builder(AtlNetJob.CONTROL, service).build());
         Log.i(TAG, "AtlJob: enqueued constrained result " + constrained + " control result " + control);
+    }
+
+    /**
+     * The store row (G5b; broadcast.rs persist checks), with the route absent: a persisted job with a PersistableBundle, an unpersisted control, and a persisted job cancelled at
+     * once. No job runs while the route is absent; the restart rows check the rest. (The no-permission caller is launched by the harness, not from here: another package's
+     * activity cannot be started from an app yet.)
+     */
+    void scheduleStored() {
+        JobScheduler js = ((JobScheduler) getSystemService(Context.JOB_SCHEDULER_SERVICE))
+                .forNamespace(AtlNetJob.STORE_NS);
+        ComponentName service = new ComponentName(this, AtlNetJob.class);
+        PersistableBundle extras = new PersistableBundle();
+        extras.putString("text", "atl");
+        extras.putInt("count", 42);
+        extras.putLong("big", 1234567890123L);
+        extras.putBoolean("flag", true);
+        int persisted = js.schedule(new JobInfo.Builder(AtlNetJob.PERSISTED, service)
+                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                .setPersisted(true)
+                .setExtras(extras)
+                .build());
+        int unpersisted = js.schedule(new JobInfo.Builder(AtlNetJob.UNPERSISTED, service)
+                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                .build());
+        js.schedule(new JobInfo.Builder(AtlNetJob.CANCELLED, service)
+                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                .setPersisted(true)
+                .build());
+        js.cancel(AtlNetJob.CANCELLED);
+        Log.i(TAG, "AtlStore: scheduled persisted " + persisted + " unpersisted " + unpersisted + ", cancelled " + AtlNetJob.CANCELLED);
     }
 
     /** registerReceiver(null, CONNECTIVITY_ACTION): the sticky as the system holds it now. */
