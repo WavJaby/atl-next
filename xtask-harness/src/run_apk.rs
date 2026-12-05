@@ -2522,9 +2522,11 @@ fn reports_present(line: &str) -> bool {
 /// Running totals, flushed when the clock parks and at each counters period's end (host.rs `deliver_frame`, `Composer::run`): the last line is the state after the last work, at most one period late.
 /// A line logged mid-take counts that scene early (transient). Not read: the sampled `ui: present` debug lines and the per-window fps lines. No counters line, or no field: 0.
 pub(crate) fn presented_total(app_log: &str) -> u64 {
-    let Some(line) = crate::composer::last_counters(app_log) else {
-        return 0;
-    };
+    crate::composer::last_counters(app_log).map_or(0, presented_of)
+}
+
+/// `scenes_taken` - `presents_refused` of one `composer: counters` line; no field: 0.
+fn presented_of(line: &str) -> u64 {
     match (
         crate::composer::field(line, "scenes_taken"),
         crate::composer::field(line, "presents_refused"),
@@ -2534,14 +2536,30 @@ pub(crate) fn presented_total(app_log: &str) -> u64 {
     }
 }
 
-/// Whether a frame was presented at or after `from_ms`: a present or fps report stamped there. A present line is logged only for a presented frame, so one is enough (an fps window closes at a later event, possibly past the watch).
+/// Whether a frame was presented at or after `from_ms`: a present or fps report stamped there, or the composer's count rising after it ([`counted_after`]). A present line is logged only for a presented frame,
+/// so one is enough; but it is sampled (n = 1, 2, 4, ...) and an fps window closes at a later event, possibly never: a quiet activity's few frames show only in the counters.
 fn presented_after(app_log: &str, from_ms: u64) -> bool {
-    app_log.lines().filter(|l| reports_present(l)).any(|l| {
-        l.split_whitespace()
-            .next()
-            .and_then(parse_stamp)
-            .is_some_and(|t| t >= from_ms)
-    })
+    app_log
+        .lines()
+        .filter(|l| reports_present(l))
+        .any(|l| stamp_of(l).is_some_and(|t| t >= from_ms))
+        || counted_after(app_log, from_ms)
+}
+
+fn stamp_of(line: &str) -> Option<u64> {
+    line.split_whitespace().next().and_then(parse_stamp)
+}
+
+/// Whether the presented count ([`presented_of`]) rose between two `composer: counters` lines stamped at or after `from_ms`: the first already counts every scene taken before it, so a rise is a scene presented after `from_ms`.
+fn counted_after(app_log: &str, from_ms: u64) -> bool {
+    let mut counts = app_log
+        .lines()
+        .filter(|l| l.contains("composer: counters ") && stamp_of(l).is_some_and(|t| t >= from_ms))
+        .map(presented_of);
+    let Some(first) = counts.next() else {
+        return false;
+    };
+    counts.any(|n| n > first)
 }
 
 /// Frames presented from `resume_ms` on, as the composer counts them: the `presented` of each completed FPS window stamped at or after it. One window (1 s nominal) can straddle resume, and an unclosed final window has no line, so this is a lower bound. None: no completed window in that span.
@@ -3210,6 +3228,33 @@ services: window add org.x/org.x.Consent type 2 attrs -2x-2 gravity 0x11 at 0,0 
                      2 I composer: fps presented=11 taken=11 buffer=1x1 window=1x1 elapsed_us=1000000\n";
         assert_eq!(presented_total(other), 0);
         assert_eq!(presented_total(""), 0);
+    }
+
+    /// The laptop session's shape (ri-laptop1, 2026-12-05): an activity resumed after the last sampled present line, its one frame only in the counters (187 -> 188 taken, none refused).
+    #[test]
+    fn a_frame_seen_only_in_the_counters_is_presented() {
+        let line = |s: &str, taken: u64, refused: u64| {
+            format!(
+                "{s} I composer: counters ticks=1 scenes_taken={taken} presents_refused={refused}\n"
+            )
+        };
+        let resume = 101_000;
+        let quiet = line("100.000", 187, 0) + &line("102.000", 187, 0);
+        assert!(!presented_after(&quiet, resume));
+        assert!(presented_after(
+            &(quiet.clone() + &line("103.000", 188, 0)),
+            resume
+        ));
+        // a rise across the resume may be a scene taken before it
+        assert!(!presented_after(
+            &(line("100.000", 186, 0) + &line("102.000", 187, 0)),
+            resume
+        ));
+        // a refused present is no frame: taken - refused stays 187
+        assert!(!presented_after(
+            &(quiet + &line("103.000", 188, 1)),
+            resume
+        ));
     }
 
     #[test]
