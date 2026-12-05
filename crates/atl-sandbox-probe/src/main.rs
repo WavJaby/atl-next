@@ -79,8 +79,7 @@ fn first_nameserver(text: &str) -> Option<&str> {
 
 /// Wayland wire (wayland.xml; connection.c): header = object id, `size << 16 | opcode`, native endian; a string = u32 length with the NUL, bytes, padding to 4.
 mod wire {
-    use std::io::{self, Read, Write};
-    use std::os::unix::net::UnixStream;
+    use std::io::{self, Read};
 
     pub const DISPLAY: u32 = 1;
     /// wl_display requests sync 0, get_registry 1; events error 0, delete_id 1. wl_registry request bind 0; event global 0. wl_callback event done 0.
@@ -102,15 +101,11 @@ mod wire {
         out.resize(out.len() + (len.div_ceil(4) * 4 - s.len()), 0);
     }
 
-    pub fn send(s: &mut UnixStream, object: u32, opcode: u16, body: &[u8]) -> io::Result<()> {
-        let mut m = Vec::with_capacity(8 + body.len());
-        word(object, &mut m);
-        word(
-            (((8 + body.len()) as u32) << 16) | u32::from(opcode),
-            &mut m,
-        );
-        m.extend_from_slice(body);
-        s.write_all(&m)
+    /// Appends one message to `out`: a caller writes each round's messages in one write (see `wayland_session`).
+    pub fn message(object: u32, opcode: u16, body: &[u8], out: &mut Vec<u8>) {
+        word(object, out);
+        word((((8 + body.len()) as u32) << 16) | u32::from(opcode), out);
+        out.extend_from_slice(body);
     }
 
     pub fn read_word(b: &[u8], at: usize) -> Option<u32> {
@@ -125,7 +120,7 @@ mod wire {
     }
 
     /// The next whole message: (object, opcode, body); None at end of stream.
-    pub fn next(s: &mut UnixStream) -> io::Result<Option<(u32, u16, Vec<u8>)>> {
+    pub fn next(s: &mut impl Read) -> io::Result<Option<(u32, u16, Vec<u8>)>> {
         let mut h = [0u8; 8];
         match s.read_exact(&mut h) {
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
@@ -142,7 +137,7 @@ mod wire {
 /// What a sync on `callback` ends in: `ok` (its done), `err:protocol:<interface error code>` (wl_display.error first), `err:closed` (the compositor hung up).
 /// `global` sees every wl_registry.global on the way.
 fn until_done(
-    s: &mut UnixStream,
+    s: &mut impl io::Read,
     registry: u32,
     callback: u32,
     mut global: impl FnMut(String),
@@ -168,44 +163,65 @@ fn until_done(
 }
 
 /// `wayland SOCKET NAME INTERFACE VERSION`: the interfaces the compositor at SOCKET offers this client, then a `wl_registry.bind` of global NAME as INTERFACE at VERSION (a global the gate saw offered outside the sandbox).
-/// Prints `probe: wayland interfaces=<sorted, comma-joined> bind=<outcome>`; bind is `ok`, `err:protocol:<code>` or `err:closed` (until_done), a connect failure `err:<errno>` for both.
+/// Prints `probe: wayland interfaces=<sorted, comma-joined> bind=<outcome>`; bind is `ok`, `err:protocol:<code>` or `err:closed` (until_done), an I/O failure `err:<errno>` for its own round (a connect failure: both).
 fn wayland(socket: &str, name: &str, interface: &str, version: &str) -> String {
-    let run = || -> io::Result<(Vec<String>, String)> {
-        let mut s = UnixStream::connect(socket)?;
-        let (registry, sync1, bound, sync2) = (2, 3, 4, 5);
-        let mut b = Vec::new();
-        wire::word(registry, &mut b);
-        wire::send(&mut s, wire::DISPLAY, wire::GET_REGISTRY, &b)?;
-        b.clear();
-        wire::word(sync1, &mut b);
-        wire::send(&mut s, wire::DISPLAY, wire::SYNC, &b)?;
-        let mut interfaces = Vec::new();
-        let listed = until_done(&mut s, registry, sync1, |i| interfaces.push(i))?;
-        if listed != "ok" {
-            return Ok((interfaces, format!("not-tried:{listed}")));
-        }
-        b.clear();
-        wire::word(name.parse().unwrap_or(0), &mut b);
-        wire::string(interface, &mut b);
-        wire::word(version.parse().unwrap_or(1), &mut b);
-        wire::word(bound, &mut b);
-        wire::send(&mut s, registry, wire::BIND, &b)?;
-        b.clear();
-        wire::word(sync2, &mut b);
-        wire::send(&mut s, wire::DISPLAY, wire::SYNC, &b)?;
-        Ok((interfaces, until_done(&mut s, registry, sync2, drop)?))
-    };
-    match run() {
-        Ok((mut interfaces, bind)) => {
-            interfaces.sort();
-            interfaces.dedup();
-            format!("wayland interfaces={} bind={bind}", interfaces.join(","))
-        }
+    let (interfaces, bind) = match UnixStream::connect(socket) {
+        Ok(mut s) => wayland_session(&mut s, name, interface, version),
         Err(e) => {
             let o = outcome(Err(e));
-            format!("wayland interfaces={o} bind={o}")
+            (o.clone(), o)
         }
+    };
+    format!("wayland interfaces={interfaces} bind={bind}")
+}
+
+/// [`wayland`]'s two rounds on a connected stream: (interfaces, bind outcome). Each round's requests go out in ONE write: after a refused bind the compositor posts wl_display.error and hangs up
+/// (libwayland), so a sync written after the bind races that hang-up and fails with EPIPE (labwc, 2026-12-05 strace: the bind answered "invalid global", close, then the probe's separate sync write: EPIPE).
+fn wayland_session(
+    s: &mut (impl io::Read + Write),
+    name: &str,
+    interface: &str,
+    version: &str,
+) -> (String, String) {
+    let (registry, sync1, bound, sync2) = (2u32, 3u32, 4u32, 5u32);
+    let mut out = Vec::new();
+    wire::message(
+        wire::DISPLAY,
+        wire::GET_REGISTRY,
+        &registry.to_ne_bytes(),
+        &mut out,
+    );
+    wire::message(wire::DISPLAY, wire::SYNC, &sync1.to_ne_bytes(), &mut out);
+    let mut interfaces = Vec::new();
+    let listed = s
+        .write_all(&out)
+        .and_then(|()| until_done(s, registry, sync1, |i| interfaces.push(i)));
+    interfaces.sort();
+    interfaces.dedup();
+    let listed = match listed {
+        Ok(l) => l,
+        Err(e) => {
+            let o = outcome(Err(e));
+            return (o.clone(), o);
+        }
+    };
+    let joined = interfaces.join(",");
+    if listed != "ok" {
+        return (joined, format!("not-tried:{listed}"));
     }
+    let mut b = Vec::new();
+    wire::word(name.parse().unwrap_or(0), &mut b);
+    wire::string(interface, &mut b);
+    wire::word(version.parse().unwrap_or(1), &mut b);
+    wire::word(bound, &mut b);
+    out.clear();
+    wire::message(registry, wire::BIND, &b, &mut out);
+    wire::message(wire::DISPLAY, wire::SYNC, &sync2.to_ne_bytes(), &mut out);
+    let bind = s
+        .write_all(&out)
+        .and_then(|()| until_done(s, registry, sync2, drop))
+        .unwrap_or_else(|e| outcome(Err(e)));
+    (joined, bind)
 }
 
 fn main() -> ExitCode {
@@ -298,4 +314,75 @@ fn main() -> ExitCode {
     line.push(format!("env={}", names.join(",")));
     let _ = writeln!(io::stdout(), "probe: {}", line.join(" "));
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A compositor that refuses a bind as libwayland does: wl_display.error, then hang-up. A write after the one carrying the bind fails with EPIPE, as on a closed socket.
+    #[derive(Default)]
+    struct RefusingPeer {
+        reply: Vec<u8>,
+        closed: bool,
+    }
+
+    impl Write for RefusingPeer {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.closed {
+                return Err(io::Error::from_raw_os_error(32));
+            }
+            let mut at = 0;
+            while let (Some(object), Some(second)) =
+                (wire::read_word(buf, at), wire::read_word(buf, at + 4))
+            {
+                let (opcode, body) = ((second & 0xffff) as u16, wire::read_word(buf, at + 8));
+                match (object, opcode) {
+                    // the listing's sync (callback 3): one global, then its done
+                    (wire::DISPLAY, wire::SYNC) if body == Some(3) => {
+                        let mut g = Vec::new();
+                        wire::word(1, &mut g);
+                        wire::string("wl_compositor", &mut g);
+                        wire::word(6, &mut g);
+                        wire::message(2, wire::GLOBAL, &g, &mut self.reply);
+                        wire::message(3, wire::DONE, &0u32.to_ne_bytes(), &mut self.reply);
+                    }
+                    // the bind: invalid_object (0) on wl_display, then the hang-up
+                    (2, wire::BIND) => {
+                        let mut e = Vec::new();
+                        wire::word(wire::DISPLAY, &mut e);
+                        wire::word(0, &mut e);
+                        wire::string("invalid global", &mut e);
+                        wire::message(wire::DISPLAY, wire::ERROR, &e, &mut self.reply);
+                        self.closed = true;
+                    }
+                    _ => {}
+                }
+                at += (second >> 16) as usize;
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl io::Read for RefusingPeer {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = buf.len().min(self.reply.len());
+            buf[..n].copy_from_slice(&self.reply[..n]);
+            self.reply.drain(..n);
+            Ok(n)
+        }
+    }
+
+    /// The hang-up after a refused bind reads as the refusal, never as an I/O error that also loses the listing (gate sandbox, wayland row: `interfaces=err:32`).
+    #[test]
+    fn refused_bind_reads_as_protocol_error_with_the_listing_kept() {
+        let mut peer = RefusingPeer::default();
+        let (interfaces, bind) = wayland_session(&mut peer, "9", "zwlr_screencopy_manager_v1", "3");
+        assert_eq!(interfaces, "wl_compositor");
+        assert_eq!(bind, "err:protocol:0");
+    }
 }
