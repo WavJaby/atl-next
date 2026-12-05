@@ -549,28 +549,16 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         &system_level,
     );
     reads.extend(internet_checks(&fence1, &s));
-    let (mut checks, mut faults) = read_checks(&reads);
-    // the downgrade and connectivity checks carry their chains' causes; the downgrade refusal is a plain check (Wrong)
-    let mut chains: Vec<Chained> = vec![
-        (
-            "a lower versionCode over the recorded one was refused INSTALL_FAILED_VERSION_DOWNGRADE, said in atld's one line naming both versionCodes",
-            refused3,
-            None,
-        ),
-        chained(
-            "after the refusal the installed version 2 stayed (the /data boot scan's), ran (its activity's onCreate) and atld exited 0 with its last app",
-            DOWNGRADE_CHAIN,
-            &steps,
-        ),
-    ];
+    // the downgrade refusal is a plain check (Wrong); the downgrade and connectivity checks carry their chains' causes
+    reads.push(Check::new("a lower versionCode over the recorded one was refused INSTALL_FAILED_VERSION_DOWNGRADE, said in atld's one line naming both versionCodes").clean(refused3));
     let services_net = connectivity(root, &mut rt, &work, &mut steps)?;
-    chains.extend(net_checks(&steps));
-    for fault in faults_of(&chains) {
-        if !faults.contains(&fault) {
-            faults.push(fault);
-        }
-    }
-    checks.extend(chains.iter().map(|(what, ok, _)| (*what, *ok)));
+    reads.push(Check::chain(
+        "after the refusal the installed version 2 stayed (the /data boot scan's), ran (its activity's onCreate) and atld exited 0 with its last app",
+        DOWNGRADE_CHAIN,
+        &steps,
+    ));
+    reads.extend(net_checks(&steps));
+    let (checks, faults) = read_checks(&reads);
     let mut whys = Vec::new();
     let total = checks.len();
     for (what, ok) in &checks {
@@ -611,34 +599,8 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     Ok(ExitCode::FAILURE)
 }
 
-/// A chain-judged check: its text, its judgement, and the cause of a failing one (a late wait, or Wrong; None = a plain bool, Wrong).
-type Chained = (&'static str, bool, Option<Miss>);
-
-/// A check judged by its chain of steps: holds when every step is Ok; a failing check's cause is the chain's first non-Ok step ([`Steps::cause`]).
-fn chained(what: &'static str, chain: &[&str], steps: &Steps) -> Chained {
-    let ok = chain.iter().all(|name| steps.ok(name));
-    (what, ok, (!ok).then(|| steps.cause(chain)))
-}
-
 /// The downgrade run's last check: the log's installed version and the atld exit, in the order they are judged (the wait, then the status).
 const DOWNGRADE_CHAIN: &[&str] = &["kept3", "broadcast-downgrade-exit", "exit-0"];
-
-/// The failing checks' causes, deduplicated (one wait instance = one fault). A plain check's cause is Wrong.
-fn faults_of(checks: &[Chained]) -> Vec<Miss> {
-    let mut faults: Vec<Miss> = Vec::new();
-    for (what, ok, cause) in checks {
-        if *ok {
-            continue;
-        }
-        let cause = cause
-            .clone()
-            .unwrap_or_else(|| Miss::Wrong((*what).to_owned()));
-        if !faults.contains(&cause) {
-            faults.push(cause);
-        }
-    }
-    faults
-}
 
 /// The sender's INTERNET rows (Main.java internetRows; the sender has no INTERNET): a loopback ServerSocket fails at socket() with EPERM, a name lookup throws SecurityException
 /// ("missing INTERNET permission?", libcore Inet6AddressImpl), and localhost still resolves from the hosts file. Each row is present when its `net <key>=` line is there (run 1's fence `f1`), clean when its value is right.
@@ -1023,24 +985,24 @@ const JOB_STOP: &str = "AtlJob: constrained stopped reason 7";
 const JOB_RUN_2: &str = "AtlJob: constrained started run 2";
 
 /// The connectivity checks over the steps [`connectivity`] recorded. Each chain is the bool it replaces, in the order its steps ran; a failing check's cause is its first non-Ok step.
-fn net_checks(steps: &Steps) -> Vec<Chained> {
+fn net_checks(steps: &Steps) -> Vec<Check<'static>> {
     vec![
-        chained(
+        Check::chain(
             "NetworkCallback got onAvailable at start, and the sticky was connected",
             &["net-start", "net-sticky-start"],
             steps,
         ),
-        chained(
+        Check::chain(
             "removing the default route in atld's namespace gave the callback onLost",
             &["net-start", "route-drop-1", "net-lost"],
             steps,
         ),
-        chained(
+        Check::chain(
             "the sticky after the loss said noConnectivity (sendLegacyNetworkBroadcast DISCONNECTED)",
             &["net-start", "route-drop-1", "net-lost", "net-sticky-lost"],
             steps,
         ),
-        chained(
+        Check::chain(
             "restoring the route gave onAvailable again (a new netId), and the sticky was connected",
             &[
                 "net-start",
@@ -1052,7 +1014,7 @@ fn net_checks(steps: &Steps) -> Vec<Chained> {
             ],
             steps,
         ),
-        chained(
+        Check::chain(
             "a network-constrained job stayed pending while the route was absent (the unconstrained control ran before its fence)",
             &[
                 "net-start",
@@ -1063,7 +1025,7 @@ fn net_checks(steps: &Steps) -> Vec<Chained> {
             ],
             steps,
         ),
-        chained(
+        Check::chain(
             "restoring the route started the constrained job exactly once, after its enqueue",
             &[
                 "net-start",
@@ -1078,7 +1040,7 @@ fn net_checks(steps: &Steps) -> Vec<Chained> {
             ],
             steps,
         ),
-        chained(
+        Check::chain(
             "dropping the route while the job ran stopped it with STOP_REASON_CONSTRAINT_CONNECTIVITY (7)",
             &[
                 "net-start",
@@ -1095,7 +1057,7 @@ fn net_checks(steps: &Steps) -> Vec<Chained> {
             ],
             steps,
         ),
-        chained(
+        Check::chain(
             "restoring the route after that stop started the job again (run 2, rescheduled by its onStopJob answer)",
             &[
                 "net-start",
@@ -1228,7 +1190,7 @@ fn connectivity(root: &Path, rt: &mut Runtime, work: &Path, steps: &mut Steps) -
     let _ = atld.kill();
     atld.wait()?;
     let services = read(&run.log("services"));
-    if net_checks(steps).iter().any(|(_, ok, _)| !ok) {
+    if net_checks(steps).iter().any(|c| !c.ok()) {
         println!(
             "---- connectivity app log (last {TAIL})\n{}",
             tail(&read(&app), TAIL)
@@ -1251,6 +1213,11 @@ mod tests {
     use crate::starvation::samples::{S, load};
     use crate::starvation::{Budget, Run, red};
     use atl_host_load::Span;
+
+    /// The checks' faults as the verdict takes them ([`read_checks`], the one dedupe).
+    fn faults(checks: &[Check]) -> Vec<Miss> {
+        read_checks(checks).1
+    }
 
     /// A late wait over [0.5 s, 1.5 s] of a 1 s bound, needing 100 ms quiet (system_scan.rs's `late`).
     fn late(name: &str) -> Miss {
@@ -1537,11 +1504,11 @@ mod tests {
         );
         let checks = net_checks(&steps);
         assert_eq!(
-            checks.iter().filter(|c| c.1).count(),
+            checks.iter().filter(|c| c.ok()).count(),
             1,
             "only the start passes"
         );
-        assert_eq!(faults_of(&checks), vec![wait.clone()]);
+        assert_eq!(faults(&checks), vec![wait.clone()]);
         assert!(
             red(
                 &Run::cpu("broadcast", Some(&load(490, 5, 500))),
@@ -1580,7 +1547,7 @@ mod tests {
                 "job-run-2",
             ],
         );
-        let faults = faults_of(&net_checks(&steps));
+        let faults = faults(&net_checks(&steps));
         assert_eq!(
             faults,
             vec![Miss::Wrong("step route-drop-1 did not hold".to_owned())]
@@ -1606,11 +1573,11 @@ mod tests {
         );
         let checks = net_checks(&steps);
         assert!(
-            !checks[5].1,
+            !checks[5].ok(),
             "restoring the route started the job exactly once"
         );
         assert_eq!(
-            faults_of(&checks),
+            faults(&checks),
             vec![Miss::Wrong("step job-run-1-once did not hold".to_owned())]
         );
     }
@@ -1633,8 +1600,12 @@ mod tests {
             ],
         );
         let checks = net_checks(&steps);
-        assert_eq!(checks.iter().filter(|c| !c.1).count(), 4, "checks 5 to 8");
-        assert_eq!(faults_of(&checks), vec![wait.clone()]);
+        assert_eq!(
+            checks.iter().filter(|c| !c.ok()).count(),
+            4,
+            "checks 5 to 8"
+        );
+        assert_eq!(faults(&checks), vec![wait.clone()]);
     }
 
     /// The downgrade run's exit, late with the installed version logged: one fault the starvation rule may excuse.
@@ -1645,9 +1616,9 @@ mod tests {
         steps.set("kept3", Step::Ok);
         steps.set("broadcast-downgrade-exit", Step::Missed(wait.clone()));
         steps.set("exit-0", Step::Skipped);
-        let check = chained("downgrade", DOWNGRADE_CHAIN, &steps);
-        assert!(!check.1);
-        assert_eq!(faults_of(&[check]), vec![wait.clone()]);
+        let check = Check::chain("downgrade", DOWNGRADE_CHAIN, &steps);
+        assert!(!check.ok());
+        assert_eq!(faults(&[check]), vec![wait.clone()]);
         assert!(
             red(
                 &Run::cpu("broadcast", Some(&load(490, 5, 500))),
@@ -1665,7 +1636,7 @@ mod tests {
         steps.set("kept3", Step::Ok);
         steps.set("broadcast-downgrade-exit", Step::Ok);
         steps.set("exit-0", Step::Failed);
-        let faults = faults_of(&[chained("downgrade", DOWNGRADE_CHAIN, &steps)]);
+        let faults = faults(&[Check::chain("downgrade", DOWNGRADE_CHAIN, &steps)]);
         assert_eq!(
             faults,
             vec![Miss::Wrong("step exit-0 did not hold".to_owned())]
@@ -1678,5 +1649,20 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// Two runs' late instances of one chained wait (equal misses, distinct steps) stay two faults: the dedupe keys by instance, not by Miss equality.
+    #[test]
+    fn two_runs_late_instances_of_one_chained_wait_are_two_faults() {
+        let wait = late("job-run");
+        let mut steps = Steps::default();
+        steps.set("job-run-1", Step::Missed(wait.clone()));
+        steps.set("job-run-2", Step::Missed(wait.clone()));
+        let checks = [
+            Check::chain("run 1", &["job-run-1"], &steps),
+            Check::chain("run 1 again", &["job-run-1"], &steps),
+            Check::chain("run 2", &["job-run-2"], &steps),
+        ];
+        assert_eq!(faults(&checks), vec![wait.clone(), wait]);
     }
 }

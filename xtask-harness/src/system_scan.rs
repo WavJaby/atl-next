@@ -179,24 +179,16 @@ fn worst(codes: &[ExitCode]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// A chain table's checks over the recorded steps: `(what, ok)` for [`judge_checks`] (ok = every step of its chain Ok), and the failing checks' causes, deduplicated (one wait instance = one fault).
+/// A chain table's checks over the recorded steps ([`Check::chain`]): `(what, ok)` for [`judge_checks`] and their faults ([`read_checks`]).
 fn chain_checks<'a>(
-    table: &[(&'a str, &[&str])],
+    table: &[(&'a str, &[&'a str])],
     steps: &Steps,
 ) -> (Vec<(&'a str, bool)>, Vec<Miss>) {
-    let mut checks = Vec::new();
-    let mut faults: Vec<Miss> = Vec::new();
-    for &(what, chain) in table {
-        let ok = chain.iter().all(|name| steps.ok(name));
-        checks.push((what, ok));
-        if !ok {
-            let cause = steps.cause(chain);
-            if !faults.contains(&cause) {
-                faults.push(cause);
-            }
-        }
-    }
-    (checks, faults)
+    let checks: Vec<Check<'a>> = table
+        .iter()
+        .map(|&(what, chain)| Check::chain(what, chain, steps))
+        .collect();
+    read_checks(&checks)
 }
 
 /// The fixture's own lines (Main.java): `AtlSystemScan: <field> <value>`.

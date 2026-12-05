@@ -476,16 +476,17 @@ impl Steps {
         matches!(self.0.get(name), Some(Step::Ok))
     }
 
-    /// A failing chain's cause: its first non-Ok step. A late wait's miss; a failed or skipped step is Wrong, named by the step (so two checks behind one failed step are one fault).
-    pub(crate) fn cause(&self, chain: &[&str]) -> Miss {
-        for name in chain {
-            match self.0.get(*name) {
+    /// A chain's cause keyed by its step (the instance: one wait run = one recorded step): its first non-Ok step, None when every step is Ok. A late wait's miss; a failed or
+    /// skipped step is Wrong, named by the step (so two checks behind one failed step are one fault).
+    pub(crate) fn cause<'a>(&self, chain: &[&'a str]) -> Option<(&'a str, Miss)> {
+        for &name in chain {
+            match self.0.get(name) {
                 Some(Step::Ok) => {}
-                Some(Step::Missed(miss)) => return miss.clone(),
-                _ => return Miss::Wrong(format!("step {name} did not hold")),
+                Some(Step::Missed(miss)) => return Some((name, miss.clone())),
+                _ => return Some((name, Miss::Wrong(format!("step {name} did not hold")))),
             }
         }
-        Miss::Wrong("check failed with every step Ok".to_owned())
+        None
     }
 }
 
@@ -498,10 +499,12 @@ pub(crate) struct Fence {
 /// A check reading a run's logs after its fences (the starvation rule's present/clean split): `ok = present && clean`. present: every line it needs is there; each missing need names the fences
 /// whose runs should have written it. clean: no present value wrong, no forbidden line present, no count above its want, order right, no state wrong (files are state: after a late run nothing
 /// is "missing", and a wrong delete stays red). A failing check is the late fence's consequence iff `!present && clean` and each missing need has a missed fence; else Wrong (an event).
+/// A chain check ([`Check::chain`]) is judged by its steps instead: its cause is the chain's first non-Ok step, keyed by that step.
 pub(crate) struct Check<'a> {
     pub(crate) what: &'a str,
     missing: Vec<Vec<&'a Fence>>,
     clean: bool,
+    step: Option<(&'a str, Miss)>,
 }
 
 impl<'a> Check<'a> {
@@ -510,6 +513,15 @@ impl<'a> Check<'a> {
             what,
             missing: Vec::new(),
             clean: true,
+            step: None,
+        }
+    }
+
+    /// A check judged by its chain of steps: holds when every step is Ok; else its cause is the first non-Ok step ([`Steps::cause`]).
+    pub(crate) fn chain(what: &'a str, chain: &[&'a str], steps: &Steps) -> Self {
+        Self {
+            step: steps.cause(chain),
+            ..Self::new(what)
         }
     }
 
@@ -545,11 +557,14 @@ impl<'a> Check<'a> {
     }
 
     pub(crate) fn ok(&self) -> bool {
-        self.missing.is_empty() && self.clean
+        self.missing.is_empty() && self.clean && self.step.is_none()
     }
 
-    /// A failing check's causes keyed by instance: the missed fences behind its missing needs, or one Wrong (unclean, or a need missing although its fences held).
+    /// A failing check's causes keyed by instance: its chain's failing step, the missed fences behind its missing needs, or one Wrong (unclean, or a need missing although its fences held).
     pub(crate) fn causes(&self) -> Vec<(&'a str, Miss)> {
+        if let Some(step) = &self.step {
+            return vec![step.clone()];
+        }
         if self.ok() {
             return Vec::new();
         }
@@ -573,7 +588,8 @@ impl<'a> Check<'a> {
     }
 }
 
-/// Log-reading checks as `(what, ok)` for [`judge_checks`] and their faults, deduplicated by instance (a fence's run, a Wrong's check): two runs' late fences of one wait are two faults.
+/// Checks as `(what, ok)` for [`judge_checks`] and their faults, deduplicated by instance (a fence's run, a chain's step, a Wrong's check): two runs' late fences of one wait are two
+/// faults. The one fault dedupe: every gate's checks go through it.
 pub(crate) fn read_checks<'a>(checks: &[Check<'a>]) -> (Vec<(&'a str, bool)>, Vec<Miss>) {
     let mut seen: Vec<&str> = Vec::new();
     let mut faults = Vec::new();
