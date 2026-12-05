@@ -169,14 +169,12 @@ pub fn relaunched() -> bool {
 
 /// Relaunches this process's binary and arguments into `atl-gate-<pid>.scope`: `systemd-run` replaces the process, runs the same command in the new scope, and the pid stays.
 /// Returns only on failure. A probe runs first (a scope from `systemd-run` whose cpu files read), so a host that cannot make a scope keeps this process and says why.
+/// Delegated as a managed row's scope is ([`scoped_command`]): without it atld moves itself into a scope of its own (atl-platform-host-linux `ensure_delegated`), and the stall the judge reads leaves out the app it starved.
 pub fn relaunch_self() -> Result<Infallible, String> {
     let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     probe()?;
-    let err = Command::new("systemd-run")
-        .args(USER_SCOPE_ARGS)
-        .arg(format!("--unit={UNIT_PREFIX}{}", std::process::id()))
-        .arg("--")
+    let err = scoped_command(&format!("{UNIT_PREFIX}{}", std::process::id()))
         .arg(exe)
         .args(args)
         .exec();
