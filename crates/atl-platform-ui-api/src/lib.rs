@@ -466,7 +466,7 @@ pub enum InputEvent {
 
 /// The input of one window.
 pub trait InputSource {
-    /// Sets the callback run for each event, replacing the previous one.
+    /// Sets the callback run for each event, replacing the previous one. Focus is a state, not an edge: a window already focused reports `Focus(true)` to the new callback first, so a callback set after the activation still learns it.
     fn on_events<F: FnMut(InputEvent) + 'static>(&self, on_event: F);
 }
 

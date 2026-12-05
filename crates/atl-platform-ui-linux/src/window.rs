@@ -1183,6 +1183,11 @@ impl FrameClock for GtkWindow {
 impl InputSource for GtkWindow {
     fn on_events<F: FnMut(InputEvent) + 'static>(&self, on_event: F) {
         self.shared.on_event.set(Box::new(on_event));
+        // an activation before this call went to an empty slot (is_active_notify fires once per change): replay the state
+        if self.window.is_active() {
+            tracing::info!("atl-platform-ui: focus true (replayed to the new callback)");
+            self.shared.on_event.call(|f| f(InputEvent::Focus(true)));
+        }
     }
 }
 
