@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: MIT
 //! The `account` service (Context.ACCOUNT_SERVICE, services/core/java/com/android/server/accounts/AccountManagerService.java): AccountManager's fetcher is getServiceOrThrow
 //! (SystemServiceRegistry.java:349-356), so without it getSystemService(AccountManager.class) is null (LINE's SplashActivity getAccountsByType NPE). SystemServer starts it on every device (:1619).
-//! Behaviour = a device with no accounts and no authenticator descriptions read (plan S8a; the account store + authenticator cache is S17):
+//! Behaviour = a device with no accounts, and the authenticators each package declares (plan S8a; the store is G6b):
 //! - getAccountsAsUser (:4584) / getAccountsByTypeForPackage (:4782): AppOps checkPackage, the cross-user check, then the visible accounts -> always empty. No GET_ACCOUNTS check exists on
 //!   this path: below targetSdk 26 the permission only widens visibility, above it visibility grants do; with no account neither changes the empty answer.
 //! - getAccountsForPackage (:4769): system uid only, else SecurityException.
-//! - getAuthenticatorTypes (:1685-1727): cross-user check, then the cached authenticators the caller may see. AOSP would list the caller's own authenticator (canCallerAccessPackage holds
-//!   for its own package); its `<account-authenticator>` XML is not read, so the list is empty and a declaring caller is counted (`authenticator not read`).
-//! - Managed types (getTypesForCaller :5975-5995): the types of authenticators signed like the caller. A caller declaring no authenticator service (action
-//!   android.accounts.AccountAuthenticator) manages none: addAccountExplicitly (:495-524), removeAccountExplicitly (:2433-2454), getPassword (:1571-1589), getUserData (:1651-1667) throw
-//!   AOSP's SecurityException. A declaring caller may manage the type, which is unknown without the XML: refused + counted, answered as for an account that does not exist (false / null).
+//! - getAuthenticatorTypes (:1685-1727): cross-user check, then the authenticators the caller may see (canCallerAccessPackage: its own package or one it can see, `Packages::visible`).
+//!   The descriptions are the installer's reads of each `<account-authenticator>` (installed.rs `Authenticator`, AccountAuthenticatorCache.java:52-79), never a guess from the manifest.
+//! - Managed types (getTypesForCaller :5975-5995, hasSignatureCapability AUTH): an authenticator whose package has the caller's signer. Rotation is not modelled (same_signers).
+//!   addAccountExplicitly (:495-524), removeAccountExplicitly (:2433-2454), getPassword (:1571-1589), getUserData (:1651-1667) throw AOSP's SecurityException for a type the caller
+//!   does not manage; for one it manages they are refused and counted (`no account store`) until G6b: the answer is that of an account that does not exist (false / null).
 //! - register/unregisterAccountListener (:940-1010): checkPackage, then per (type, package) counts; unregistering one never registered -> IllegalArgumentException. With no accounts no
 //!   LOGIN_ACCOUNTS_CHANGED-style broadcast is ever due.
 //!
@@ -21,19 +21,15 @@ use std::sync::{Arc, Mutex};
 use atl_aidl::aidl::android::accounts::IAccountManager::{BnAccountManager, IAccountManager};
 use atl_parcelables::android::accounts::{Account, AuthenticatorDescription};
 use atl_parcelables::android::os::Bundle;
-use atl_services_types::installer_output::Kind;
 use atl_services_types::permission;
 use binder::{BinderFeatures, ExceptionCode, Interface, SpIBinder, Status, ThreadState};
 
-use crate::packages::{PackageRecord, PackageTable, Permissions};
+use crate::package::same_signers;
+use crate::packages::{PackageTable, Permissions};
 
 /// The name the answers are counted under (`atl_diag::answered`, the app gate's SERVICE_CALLS).
 const ACCOUNT_MANAGER: &str = "IAccountManager";
-/// AccountManager.ACTION_AUTHENTICATOR_INTENT: the service action RegisteredServicesCache scans for authenticators.
-const AUTHENTICATOR_ACTION: &str = "android.accounts.AccountAuthenticator";
 const INTERACT_ACROSS_USERS_FULL: &str = "android.permission.INTERACT_ACROSS_USERS_FULL";
-/// The counter S17 drives to zero (plan S table).
-const NOT_READ: &str = "(authenticator not read)";
 
 struct AccountService {
     packages: Arc<PackageTable>,
@@ -54,21 +50,6 @@ fn illegal_argument(message: &str) -> Status {
 
 fn null_pointer(message: &str) -> Status {
     Status::new_exception_str(ExceptionCode::NULL_POINTER, Some(message))
-}
-
-/// The package declares a service with the authenticator action (RegisteredServicesCache's query); its `<account-authenticator>` meta-data, and so the type, is not read.
-pub fn declares_authenticator(p: &PackageRecord) -> bool {
-    p.intents
-        .iter()
-        .filter(|c| c.kind == Kind::ServiceIntents)
-        .flat_map(|c| c.intents.iter())
-        .filter_map(|i| i.intent_filter.as_ref())
-        .any(|f| {
-            f.actions
-                .iter()
-                .flatten()
-                .any(|a| a == AUTHENTICATOR_ACTION)
-        })
 }
 
 impl AccountService {
@@ -92,26 +73,31 @@ impl AccountService {
                 .holds(uid, &[INTERACT_ACROSS_USERS_FULL], false)
     }
 
-    /// Whether the caller's app declares an authenticator (any package of its app id).
-    fn caller_declares(&self, uid: u32) -> bool {
+    /// isAccountManagedByCaller (:5958-5964): an authenticator of this type is in a package signed like the caller's app (getTypesForCaller, isOtherwisePermitted false).
+    fn managed(&self, uid: u32, account_type: &str) -> bool {
         let packages = self.packages.snapshot();
-        packages
-            .by_app_id(permission::app_id(uid))
-            .any(declares_authenticator)
-    }
-
-    /// isAccountManagedByCaller (:5958-5964) where it is decidable: Some(false) for a caller with no authenticator, None (refused + counted as `what`) when the type is unread.
-    fn managed(&self, uid: u32, account_type: Option<&str>, what: &str) -> Option<bool> {
-        if account_type.is_none() || !self.caller_declares(uid) {
-            return Some(false);
-        }
-        atl_diag::refused(ACCOUNT_MANAGER, &format!("{what} {NOT_READ}"));
-        None
+        packages.by_app_id(permission::app_id(uid)).any(|caller| {
+            packages.all().iter().any(|p| {
+                same_signers(
+                    caller.info.signing_info.as_ref(),
+                    p.info.signing_info.as_ref(),
+                ) && p
+                    .authenticators
+                    .iter()
+                    .any(|a| a.description.r#type.as_deref() == Some(account_type))
+            })
+        })
     }
 
     fn empty_accounts(&self, what: &str) -> binder::Result<Option<Vec<Option<Account>>>> {
         atl_diag::answered(ACCOUNT_MANAGER, &format!("{what} (no accounts)"));
         Ok(Some(Vec::new()))
+    }
+
+    /// A managed type's write or secret read: the store does not exist yet (G6b), so it is refused and counted; the answer is that of a missing account.
+    fn refused_no_store<T>(&self, what: &str, answer: T) -> binder::Result<T> {
+        atl_diag::refused(ACCOUNT_MANAGER, &format!("{what} (no account store)"));
+        Ok(answer)
     }
 }
 
@@ -169,15 +155,16 @@ impl IAccountManager for AccountService {
                 permission::user_id(uid)
             )));
         }
-        if self.caller_declares(uid) {
-            atl_diag::refused(
-                ACCOUNT_MANAGER,
-                &format!("getAuthenticatorTypes {NOT_READ}"),
-            );
-        } else {
-            atl_diag::answered(ACCOUNT_MANAGER, "getAuthenticatorTypes (none)");
-        }
-        Ok(Some(Vec::new()))
+        let packages = self.packages.snapshot();
+        let types: Vec<Option<AuthenticatorDescription>> = packages
+            .all()
+            .iter()
+            .filter(|p| packages.visible(uid, p.name()).is_some())
+            .flat_map(|p| p.authenticators.iter())
+            .map(|a| Some(a.description.clone()))
+            .collect();
+        atl_diag::answered(ACCOUNT_MANAGER, "getAuthenticatorTypes (cached)");
+        Ok(Some(types))
     }
 
     fn r#addAccountExplicitly(
@@ -189,15 +176,15 @@ impl IAccountManager for AccountService {
     ) -> binder::Result<bool> {
         let account = account.ok_or_else(|| null_pointer("account cannot be null"))?;
         let uid = ThreadState::get_calling_uid();
-        match self.managed(uid, Some(&account.r#type), "addAccountExplicitly") {
-            Some(_) => Err(security(format!(
+        if !self.managed(uid, &account.r#type) {
+            return Err(security(format!(
                 "uid={uid}, package={} cannot explicitly add accounts of type: {}",
                 op_package_name.unwrap_or("null"),
                 account.r#type
-            ))),
-            // addAccountInternal's failure answer: no account is stored
-            None => Ok(false),
+            )));
         }
+        // addAccountInternal's failure answer: no account is stored
+        self.refused_no_store("addAccountExplicitly", false)
     }
 
     fn r#removeAccountExplicitly(&self, account: Option<&Account>) -> binder::Result<bool> {
@@ -205,25 +192,25 @@ impl IAccountManager for AccountService {
             return Ok(false);
         };
         let uid = ThreadState::get_calling_uid();
-        match self.managed(uid, Some(&account.r#type), "removeAccountExplicitly") {
-            Some(_) => Err(security(format!(
+        if !self.managed(uid, &account.r#type) {
+            return Err(security(format!(
                 "uid {uid} cannot explicitly remove accounts of type: {}",
                 account.r#type
-            ))),
-            None => Ok(false),
+            )));
         }
+        self.refused_no_store("removeAccountExplicitly", false)
     }
 
     fn r#getPassword(&self, account: Option<&Account>) -> binder::Result<Option<String>> {
         let account = account.ok_or_else(|| illegal_argument("account is null"))?;
         let uid = ThreadState::get_calling_uid();
-        match self.managed(uid, Some(&account.r#type), "getPassword") {
-            Some(_) => Err(security(format!(
+        if !self.managed(uid, &account.r#type) {
+            return Err(security(format!(
                 "uid {uid} cannot get secrets for accounts of type: {}",
                 account.r#type
-            ))),
-            None => Ok(None),
+            )));
         }
+        self.refused_no_store("getPassword", None)
     }
 
     fn r#getUserData(
@@ -234,13 +221,13 @@ impl IAccountManager for AccountService {
         let account = account.ok_or_else(|| null_pointer("account cannot be null"))?;
         key.ok_or_else(|| null_pointer("key cannot be null"))?;
         let uid = ThreadState::get_calling_uid();
-        match self.managed(uid, Some(&account.r#type), "getUserData") {
-            Some(_) => Err(security(format!(
+        if !self.managed(uid, &account.r#type) {
+            return Err(security(format!(
                 "uid {uid} cannot get user data for accounts of type: {}",
                 account.r#type
-            ))),
-            None => Ok(None),
+            )));
         }
+        self.refused_no_store("getUserData", None)
     }
 
     fn r#registerAccountListener(

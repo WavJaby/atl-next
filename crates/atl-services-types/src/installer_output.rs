@@ -10,6 +10,9 @@
 //!   Then writeStringList of getProtectedBroadcasts (manifest `<protected-broadcast>`; the services keep it for a system package only).
 //!   No static or SDK library lists: no test row or fixture declares one.
 //!
+//! - [`Kind::Authenticators`], one per `<account-authenticator>` the installer read (AccountAuthenticatorCache, per package service with the AccountAuthenticator action and a readable meta-data
+//!   resource): writeString of the service's class name, then the AuthenticatorDescription parcel (writeToParcel, no presence flag). Unreadable ones are skipped as AOSP skips them.
+//!
 //! The frame layer only splits; atl-services decodes the parcels (`installed`).
 
 use std::fmt;
@@ -24,16 +27,18 @@ pub enum Kind {
     ServiceIntents = 4,
     ProviderIntents = 5,
     PackageFields = 6,
+    Authenticators = 7,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 6] = [
+    pub const ALL: [Kind; 7] = [
         Kind::Package,
         Kind::ActivityIntents,
         Kind::ReceiverIntents,
         Kind::ServiceIntents,
         Kind::ProviderIntents,
         Kind::PackageFields,
+        Kind::Authenticators,
     ];
 
     fn from_u32(v: u32) -> Option<Kind> {
@@ -193,10 +198,11 @@ mod tests {
     #[test]
     fn unknown_kind_is_refused_by_name() {
         let mut data = two_frames();
-        data[0..4].copy_from_slice(&7u32.to_le_bytes());
+        // 8: the first kind past Authenticators (7)
+        data[0..4].copy_from_slice(&8u32.to_le_bytes());
         assert_eq!(
             frames(&data),
-            Err(FrameError::UnknownKind { at: 0, kind: 7 })
+            Err(FrameError::UnknownKind { at: 0, kind: 8 })
         );
     }
 }

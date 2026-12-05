@@ -59,6 +59,8 @@ pub struct PackageRecord {
     pub protected_broadcasts: Vec<String>,
     /// manifest `<property>`s (PackageProperty's index of this package): IPackageManager.queryProperty
     pub properties: Vec<crate::installed::Declared>,
+    /// the `<account-authenticator>`s read from this package's services (AccountAuthenticatorCache): the account service's types and managed types
+    pub authenticators: Vec<crate::installed::Authenticator>,
     pub uid: u32,
     /// The instruction set the process runs (arches.toml row key): primaryCpuAbi's, else the device's first (InstructionSets.getPrimaryInstructionSet); zygote's `--instruction-set`.
     pub instruction_set: String,
@@ -537,7 +539,7 @@ fn exported(p: &PackageRecord, kind: Kind, name: &str) -> bool {
         Kind::ReceiverIntents => p.receiver(name).is_some_and(|a| a.component.exported),
         Kind::ServiceIntents => p.service(name).is_some_and(|s| s.component.exported),
         Kind::ProviderIntents => p.provider(name).is_some_and(|x| x.component.exported),
-        Kind::Package | Kind::PackageFields => false,
+        Kind::Package | Kind::PackageFields | Kind::Authenticators => false,
     }
 }
 
@@ -1256,6 +1258,7 @@ pub mod fixture {
             queries: Queries::default(),
             protected_broadcasts: Vec::new(),
             properties: Vec::new(),
+            authenticators: Vec::new(),
             uid: 10_001,
             instruction_set: "x86_64".to_owned(),
         }

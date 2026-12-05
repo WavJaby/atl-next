@@ -48,6 +48,8 @@ import javax.net.ssl.X509TrustManager;
 public class Main extends Activity {
     /** A root every supported distro bundle carries (Let's Encrypt's). */
     private static final String ROOT = "CN=ISRG Root X1";
+    /** The G6a authenticator's account type (res/xml/authenticator.xml): synthetic and local (M80). */
+    private static final String AUTH_TYPE = "org.atl.fixture.account";
     /** The result round trip's request codes (app.rs RESULT): the child's, and the singleTop self-start's, which is cancelled. */
     private static final int REQUEST_CHILD = 7;
     private static final int REQUEST_SELF = 9;
@@ -1279,6 +1281,7 @@ public class Main extends Activity {
         Log.i("AtlTest", "battery: " + battery());
         Log.i("AtlTest", "netstats: " + netstats());
         Log.i("AtlTest", "account: " + accounts());
+        Log.i("AtlTest", "authtypes: " + authTypes());
         Log.i("AtlTest", "deviceidle: " + deviceIdle());
         Log.i("AtlTest", "uimode: " + uiMode());
         Log.i("AtlTest", "locale: " + locales());
@@ -1939,7 +1942,7 @@ public class Main extends Activity {
         }
     }
 
-    /** AccountManager on a device with no accounts: the fixture's own type, every type, the authenticator list; adding an account of a type it has no authenticator for is refused. "absent" when the manager is null. */
+    /** The fixture's own account type (res/xml/authenticator.xml) and the account-manager probe: no accounts, the authenticator list, and an explicit add of an account of its own type (the authenticator is this app's, so the add is managed, and refused until the account store exists: G6b). "absent" when the manager is null. */
     private String accounts() {
         try {
             android.accounts.AccountManager am = (android.accounts.AccountManager) getSystemService(ACCOUNT_SERVICE);
@@ -1948,12 +1951,34 @@ public class Main extends Activity {
             }
             String add;
             try {
-                add = "" + am.addAccountExplicitly(new android.accounts.Account("atl", getPackageName()), null, null);
+                add = "" + am.addAccountExplicitly(new android.accounts.Account("atl", AUTH_TYPE), null, null);
             } catch (SecurityException e) {
                 add = "SecurityException";
             }
-            return "byType=" + am.getAccountsByType(getPackageName()).length + " all=" + am.getAccounts().length
+            return "byType=" + am.getAccountsByType(AUTH_TYPE).length + " all=" + am.getAccounts().length
                     + " types=" + am.getAuthenticatorTypes().length + " add=" + add;
+        } catch (Throwable t) {
+            return "threw " + t;
+        }
+    }
+
+    /** AccountManager.getAuthenticatorTypes (AccountAuthenticatorCache): each description as the installer read it, its package and whether its label, icon and preferences ids are this app's R ids; then the count. */
+    private String authTypes() {
+        try {
+            android.accounts.AccountManager am = (android.accounts.AccountManager) getSystemService(ACCOUNT_SERVICE);
+            if (am == null) {
+                return "absent";
+            }
+            android.accounts.AuthenticatorDescription[] types = am.getAuthenticatorTypes();
+            StringBuilder out = new StringBuilder("count=" + types.length);
+            for (android.accounts.AuthenticatorDescription d : types) {
+                out.append(" ").append(d.type).append(" pkg=").append(d.packageName)
+                        .append(" label=").append(d.labelId == R.string.auth_label)
+                        .append(" icon=").append(d.iconId == R.drawable.auth_icon)
+                        .append(" prefs=").append(d.accountPreferencesId == R.string.auth_prefs)
+                        .append(" customTokens=").append(d.customTokens);
+            }
+            return out.toString();
         } catch (Throwable t) {
             return "threw " + t;
         }

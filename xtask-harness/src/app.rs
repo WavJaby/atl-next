@@ -255,18 +255,26 @@ const MEDIAPLAYER_START: &str = "MediaPlayerNative: start called in state 1";
 /// registerTelephonyCallback reaches the registry, which delivers nothing (validatePhoneId: the service sees no modem) -> calls=0; without the registry the register NPEs.
 /// batterystats: [`battery_want`] (the sticky ACTION_BATTERY_CHANGED read with a null receiver, isCharging, getIntProperty(CAPACITY)).
 /// netstats: Main.netstats: TrafficStats for the app's uid and the device total read null stats (NetworkStatsService's native-null answer, netstats.rs) -> UNSUPPORTED -1 (TrafficStats.java:1343-1345).
-/// account: Main.accounts on a device with no accounts: getAccountsByType / getAccounts -> AccountManagerService.getAccountsAsUser (:4584) empty; getAuthenticatorTypes (:1685) empty (no
-/// authenticator installed); the fixture declares no authenticator service, so addAccountExplicitly fails isAccountManagedByCaller -> SecurityException (:504-508).
+/// account: Main.accounts on a device with no accounts: getAccountsByType / getAccounts -> AccountManagerService.getAccountsAsUser (:4584) empty; getAuthenticatorTypes (:1685) lists the fixture's
+/// authenticator, read from its res/xml/authenticator.xml at install (AccountAuthenticatorCache.java:52-79; authtypes row). The fixture's own type is managed by it (isAccountManagedByCaller :5958-5964),
+/// so addAccountExplicitly is refused (false) and counted (no account store, G6b) instead of SecurityException (:504-508). Auth$Malformed (same action, no meta-data) is skipped by the installer.
 /// deviceidle: Main.deviceIdle: isIgnoringBatteryOptimizations (PowerManager.java:2701) -> isPowerSaveWhitelistApp (DeviceIdleController.java:2253-2259): no sysconfig allow-in-power-save entry and
 /// no user allowlist -> false.
 /// thermalservice: Main.thermal on a device with no thermal HAL (ThermalManagerService.onActivityManagerReady leaves mHalReady false, mStatus THROTTLING_NONE): status 0; the status listener is
 /// called once with 0 on register (postStatusListenerLocked); getThermalHeadroom NaN (HAL not ready); getThermalHeadroomThresholds IllegalStateException; registerThermalHeadroomListener false ->
 /// PowerManager's RuntimeException; the status listener's remove finds it. Without the methods the status-listener add throws RuntimeException (WeChat's death).
-const SERVICE_LINES: [(&str, &str, Option<&str>); 22] = [
+const SERVICE_LINES: [(&str, &str, Option<&str>); 23] = [
     (
         "account",
         "AtlTest: account: ",
-        Some("byType=0 all=0 types=0 add=SecurityException"),
+        Some("byType=0 all=0 types=1 add=false"),
+    ),
+    (
+        "authtypes",
+        "AtlTest: authtypes: ",
+        Some(
+            "count=1 org.atl.fixture.account pkg=com.example.atltest label=true icon=true prefs=true customTokens=true",
+        ),
     ),
     (
         "deviceidle",
@@ -469,8 +477,9 @@ const GRANTED_ONLY_CALLS: [&str; 2] = [
 /// locale: Main.locales' own getApplicationLocales: the empty list is also what a reply without a LocaleList would make of an app that sets none, so the count shows the service answered.
 /// netstats: a missing getUidStats / getTotalStats reads back as null stats = UNSUPPORTED -1 too; only the count tells them apart.
 /// account / deviceidle: a missing getAccountsAsUser / isPowerSaveWhitelistApp reads back as an empty array / false too; only the count tells them apart.
-const SERVICE_CALLS: [(&str, &str); 17] = [
+const SERVICE_CALLS: [(&str, &str); 18] = [
     ("account", "IAccountManager.getAccountsAsUser (no accounts)"),
+    ("account", "IAccountManager.getAuthenticatorTypes (cached)"),
     (
         "deviceidle",
         "IDeviceIdleController.isPowerSaveWhitelistApp (empty allowlist)",

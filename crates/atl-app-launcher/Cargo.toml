@@ -62,6 +62,7 @@ atl-gralloc = { path = "../atl-gralloc" }
 # the installer's output frames (installer.rs, package.rs)
 atl-services-types = { path = "../atl-services-types" }
 rustix.workspace = true
+tracing.workspace = true
 tracing-subscriber.workspace = true
 # the loader's `sigaction` interposer (loader.rs), whose hook the native bridge registers
 atl-sigaction-hook = { path = "../atl-sigaction-hook" }

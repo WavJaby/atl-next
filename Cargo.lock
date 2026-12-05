@@ -137,6 +137,7 @@ dependencies = [
  "atl-services-types",
  "atl-sigaction-hook",
  "rustix",
+ "tracing",
  "tracing-subscriber",
 ]
 

@@ -4,9 +4,10 @@
 
 use std::fmt;
 
+use atl_parcelables::android::accounts::AuthenticatorDescription;
 use atl_parcelables::android::content::Intent;
 use atl_parcelables::android::content::pm::{PackageInfo, PackageManager_Property};
-use atl_parcelables::parts::{ParsedIntentInfo, r_typed_list};
+use atl_parcelables::parts::{ParsedIntentInfo, Part, r_typed_list};
 use atl_services_types::installer_output::{FrameError, Kind, frames};
 use binder::StatusCode;
 use binder::binder_impl::{Parcel, UnstructuredParcelable};
@@ -144,6 +145,15 @@ pub struct Installed {
     pub protected_broadcasts: Vec<String>,
     /// manifest `<property>`s, application ones first, then per component kind (PackageProperty.addAllProperties order)
     pub properties: Vec<Declared>,
+    /// the `<account-authenticator>`s the installer read, in service order (AccountAuthenticatorCache)
+    pub authenticators: Vec<Authenticator>,
+}
+
+/// One authenticator: the service that declares it and the description read from its XML.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Authenticator {
+    pub service: String,
+    pub description: AuthenticatorDescription,
 }
 
 /// PackageManager.TYPE_ACTIVITY .. TYPE_APPLICATION (PackageManager.java:854-862): where a `<property>` is declared, queryProperty's `componentType`.
@@ -296,6 +306,7 @@ pub fn decode(data: &[u8]) -> Result<Installed, DecodeError> {
     let mut package = None;
     let mut fields = None;
     let mut intents = Vec::new();
+    let mut authenticators = Vec::new();
     for (frame, f) in frames.iter().enumerate() {
         let parcel = |status| parcel_error(frame, f.kind, status, Vec::new());
         let p = Parcel::unmarshal(f.parcel).map_err(parcel)?;
@@ -361,6 +372,16 @@ pub fn decode(data: &[u8]) -> Result<Installed, DecodeError> {
                     return Err(DecodeError::SecondPackageFields { frame });
                 }
             }
+            Value::Authenticator(service, description) => {
+                let service = service.ok_or(DecodeError::NullInIntents { frame })?;
+                authenticators.push((
+                    frame,
+                    Authenticator {
+                        service,
+                        description: *description,
+                    },
+                ));
+            }
             Value::Intents(name, list) => {
                 let name = name.ok_or(DecodeError::NullInIntents { frame })?;
                 let list = list
@@ -395,6 +416,20 @@ pub fn decode(data: &[u8]) -> Result<Installed, DecodeError> {
             }
         })
         .collect::<Result<_, _>>()?;
+    let authenticators = authenticators
+        .into_iter()
+        .map(|(frame, a)| {
+            if component_names(&package, Kind::ServiceIntents).any(|n| n == a.service) {
+                Ok(a)
+            } else {
+                Err(DecodeError::UnknownComponent {
+                    frame,
+                    kind: Kind::Authenticators,
+                    name: a.service,
+                })
+            }
+        })
+        .collect::<Result<_, _>>()?;
     Ok(Installed {
         package,
         intents,
@@ -404,6 +439,7 @@ pub fn decode(data: &[u8]) -> Result<Installed, DecodeError> {
         queries,
         protected_broadcasts,
         properties,
+        authenticators,
     })
 }
 
@@ -450,6 +486,7 @@ enum Value {
     Package(Box<PackageInfo>),
     Intents(Option<String>, Vec<Option<ParsedIntentInfo>>),
     Fields(Box<Fields>),
+    Authenticator(Option<String>, Box<AuthenticatorDescription>),
 }
 
 fn read(p: &Parcel, kind: Kind) -> Result<Value, StatusCode> {
@@ -475,6 +512,11 @@ fn read(p: &Parcel, kind: Kind) -> Result<Value, StatusCode> {
                 r_typed_list(b)?,
             ],
         })),
+        // Parcel.writeString of the class name, then AuthenticatorDescription.writeToParcel (no presence flag)
+        Kind::Authenticators => {
+            let service: Option<String> = b.read()?;
+            Value::Authenticator(service, Box::new(AuthenticatorDescription::read(b)?))
+        }
         _ => {
             let name: Option<String> = b.read()?;
             let list = r_typed_list(b)?.ok_or(StatusCode::UNEXPECTED_NULL)?;
@@ -541,7 +583,7 @@ pub fn component_names(package: &PackageInfo, kind: Kind) -> Box<dyn Iterator<It
         Kind::ReceiverIntents => names(&package.receivers, |c| &c.component.item.name),
         Kind::ServiceIntents => names(&package.services, |c| &c.component.item.name),
         Kind::ProviderIntents => names(&package.providers, |c| &c.component.item.name),
-        Kind::Package | Kind::PackageFields => Box::new(std::iter::empty()),
+        Kind::Package | Kind::PackageFields | Kind::Authenticators => Box::new(std::iter::empty()),
     }
 }
 

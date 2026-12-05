@@ -1039,6 +1039,7 @@ impl Parsed {
                 Vec::new()
             },
             properties: installed.properties,
+            authenticators: installed.authenticators,
             uid,
             instruction_set: isa,
         }

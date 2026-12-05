@@ -70,5 +70,18 @@
         <service android:name=".AtlFgs" android:process=":fgs" android:foregroundServiceType="dataSync" android:exported="false" />
         <service android:name=".AtlFgsNoType" android:exported="false" />
         <service android:name=".AtlFgsSilent" android:process=":fgstimeout" android:exported="false" />
+        <!-- Main.accounts' authenticator (Auth; app.rs SERVICE_LINES account, authtypes): the installer reads its res/xml/authenticator.xml into the AuthenticatorDescription list.
+             Auth$Malformed has the same action and no meta-data: AOSP skips it (RegisteredServicesCache.parseServiceInfo, "No ... meta-data"). -->
+        <service android:name=".Auth" android:exported="false">
+            <intent-filter>
+                <action android:name="android.accounts.AccountAuthenticator" />
+            </intent-filter>
+            <meta-data android:name="android.accounts.AccountAuthenticator" android:resource="@xml/authenticator" />
+        </service>
+        <service android:name=".Auth$Malformed" android:exported="false">
+            <intent-filter>
+                <action android:name="android.accounts.AccountAuthenticator" />
+            </intent-filter>
+        </service>
     </application>
 </manifest>
