@@ -185,10 +185,18 @@ impl Commits {
     }
 }
 
-/// [`Proxy::inhibit_idle`]: the driven run asked for an idle inhibitor on the window surface.
+/// [`Proxy::inhibit_idle`]: the driven run asked for an idle inhibitor on the window surface; `held` once [`donate_frame`] forwarded it.
 #[derive(Debug, Default)]
 pub struct Inhibit {
     wanted: AtomicBool,
+    held: AtomicBool,
+}
+
+impl Inhibit {
+    /// The window's connection has forwarded its inhibitor (the compositor's acceptance is the stage's probe, not this).
+    pub fn held(&self) -> bool {
+        self.held.load(Ordering::Relaxed)
+    }
 }
 
 /// A tiling compositor's layout ([`Proxy::tile`]): every `xdg_toplevel.configure` the compositor sends the window carries this size (logical px) instead of its own, the initial one included, as a tiling compositor sizes a window on its first configure without asking it.
@@ -690,6 +698,7 @@ fn donate_frame(ids: &mut Ids, object: u32, opcode: u16, body: &[u8]) -> Option<
     let mut args = callback.to_ne_bytes().to_vec();
     args.extend_from_slice(&object.to_ne_bytes());
     ids.inhibitor = Some(callback);
+    ids.inhibit.held.store(true, Ordering::Relaxed);
     Some((event(manager, CREATE_INHIBITOR, &args), callback))
 }
 
@@ -860,6 +869,11 @@ impl Proxy {
     /// Driven runs hold an idle inhibitor for as long as the window lives: once the window's connection has the manager (`zwp_idle_inhibit_manager_v1`), its first frame callback on the window surface becomes the inhibitor ([`donate_frame`]). Call before the client connects; a compositor without the manager reports no [`Event::IdleInhibited`].
     pub fn inhibit_idle(&self) {
         self.inhibit.wanted.store(true, Ordering::Relaxed);
+    }
+
+    /// The [`Inhibit`] state for the probe ([`Inhibit::held`]).
+    pub fn inhibit(&self) -> Arc<Inhibit> {
+        Arc::clone(&self.inhibit)
     }
 
     /// How the compositor treats the window around its map ([`AtMap`]): call before the client connects.
@@ -2045,6 +2059,7 @@ mod tests {
         assert_eq!(raw, msg(7, 1, &create));
         assert_eq!(callback, 20);
         assert_eq!(ids.inhibitor, Some(20));
+        assert!(ids.inhibit.held());
         assert!(ids.frame_callbacks.is_empty());
     }
 

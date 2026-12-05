@@ -179,6 +179,8 @@ pub const ROWS: &[Row] = &[
     Row::new(&["window", "--stage", "ime"], true, true),
     // display capture through atld: the quadrants at the opening size, a non-shell caller refused
     Row::new(&["window", "--stage", "capture"], true, true),
+    // idle inhibit: a driven window holds the compositor's idle notification off for 3x its timeout; the control idles before the window
+    Row::new(&["window", "--stage", "idle-inhibit"], true, true),
     // dialog: a dimming dialog and a popup over a window that resizes live (Main's configChanges: no relaunch, the stage names one)
     Row::new(&["window", "--stage", "dialog"], true, true),
     // gtk: map, readback, touch, ping-hold, post-draw, dmabuf tier, pong on the GTK window

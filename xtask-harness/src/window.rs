@@ -42,6 +42,7 @@ mod capture;
 mod dialog;
 mod gles1;
 mod gles2;
+mod idle_inhibit;
 mod ime;
 mod move_output;
 mod opening;
@@ -333,6 +334,8 @@ enum Stage {
     Capture,
     /// UI mode with `ro.atl.splash` set: the window shows the starting window before ART boots, and the app's first present replaces it; time-to-splash and time-to-first-app-frame (xtask-harness/src/window/splash.rs).
     Splash,
+    /// UI mode, the gtk fixture, driven through the proxy's idle inhibitor: a labwc idle notification before the window fires (control), and none fires while the window's inhibitor holds (xtask-harness/src/window/idle_inhibit.rs; brief idle-inhibit).
+    IdleInhibit,
 }
 
 impl Stage {
@@ -370,6 +373,7 @@ impl Stage {
             Stage::Title => "title",
             Stage::Capture => "capture",
             Stage::Splash => "splash",
+            Stage::IdleInhibit => "idle-inhibit",
         }
     }
 
@@ -391,7 +395,8 @@ impl Stage {
             | Stage::AppId
             | Stage::Title
             | Stage::Opening
-            | Stage::Splash => GTK_WINDOW_MS,
+            | Stage::Splash
+            | Stage::IdleInhibit => GTK_WINDOW_MS,
             Stage::Dialog => DIALOG_WINDOW_MS,
             Stage::SlowDisplay => slow_display::WINDOW_MS,
             Stage::Capture => capture::CAPTURE_WINDOW_MS,
@@ -641,6 +646,7 @@ fn marker(stage: Stage) -> &'static str {
         | Stage::Input
         | Stage::Gtk
         | Stage::Capture
+        | Stage::IdleInhibit
         | Stage::Portrait
         | Stage::Tiled
         | Stage::Orientation
@@ -2912,10 +2918,14 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let mut proxy = None;
     // declared before atld, so dropped after it; a hold keeps the desktop's compositor
     let mut nested = None;
+    // the idle-inhibit stage: the control's result, and the observer its probe takes over (idle_inhibit.rs)
+    let idle_seen: Arc<Mutex<idle_inhibit::Seen>> = Arc::default();
+    let mut idle_observer = None;
     let rt = match args.stage {
         Stage::Input => rt.with_headless_pointer(POINTER_SCRIPT),
         Stage::Gtk
         | Stage::Capture
+        | Stage::IdleInhibit
         | Stage::Portrait
         | Stage::Tiled
         | Stage::Orientation
@@ -2971,6 +2981,11 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
                 if matches!(args.stage, Stage::Move) {
                     // before atld starts: its app processes' contexts see Hyprland's policy (move_output.rs)
                     p.withhold_in_contexts(&move_output::WITHHELD);
+                }
+                if matches!(args.stage, Stage::IdleInhibit) {
+                    // before atld starts: the control notification needs a seat with no inhibitor
+                    p.inhibit_idle();
+                    idle_observer = Some(idle_inhibit::control(&n, &idle_seen)?);
                 }
                 if matches!(args.stage, Stage::Opening) {
                     opening::setup(&p, args.hold_enter);
@@ -3233,6 +3248,8 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             fake_ime,
             ime_breaks,
             started,
+            idle: idle_observer,
+            idle_seen,
         },
         &mut atld,
     )?;
@@ -3354,12 +3371,16 @@ struct LiveIn<'a> {
     ime_breaks: ime::Breaks,
     /// atld's start: the run's [`LIMIT`] counts from here.
     started: Instant,
+    /// The idle-inhibit stage's observer (its control ran before atld started) and the state the control and probe leave.
+    idle: Option<idle_inhibit::Observer>,
+    idle_seen: Arc<Mutex<idle_inhibit::Seen>>,
 }
 
 /// What the live half saw: the judge's inputs besides the logs.
 struct LiveOut {
     liveness: Result<Liveness, Miss>,
     captured: Arc<Mutex<capture::Seen>>,
+    idle_seen: Arc<Mutex<idle_inhibit::Seen>>,
     app_ids: Arc<Mutex<AppIdsSeen>>,
     titles: Arc<Mutex<Vec<String>>>,
     splash_shot: Option<Result<splash::Shot, String>>,
@@ -3396,6 +3417,8 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
         fake_ime,
         ime_breaks,
         started,
+        idle,
+        idle_seen,
     } = l;
     let atld_pid = atld.id();
     let outputs = nested.map(NestedCompositor::control);
@@ -3412,6 +3435,8 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
     let titles: Arc<Mutex<Vec<String>>> = Arc::default();
     // the probe records its pictures (and the capture stage's refused caller) in `captured`; the sub-gates read them once the probe is joined
     let captured: Arc<Mutex<capture::Seen>> = Arc::default();
+    let inhibit = proxy.as_ref().map(Proxy::inhibit);
+    let idle_seen_probe = Arc::clone(&idle_seen);
     let capture_probe = takes_pictures(args.stage).then(|| capture::Probe {
         root: run.root.clone(),
         package: package.to_owned(),
@@ -3451,6 +3476,12 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
                     capture::drive(p, &log, &services_log, capture_probe, atld_pid)
                 }
                 None => Err(Miss::Wrong("no capture probe".to_owned())),
+            },
+            (Stage::IdleInhibit, _, _) => match (idle, inhibit) {
+                (Some(observer), Some(inhibit)) => {
+                    idle_inhibit::drive(p, &log, observer, &inhibit, &idle_seen_probe)
+                }
+                _ => Err(Miss::Wrong("no idle observer or inhibit state".to_owned())),
             },
             (Stage::Ime, _, Some(ime)) => {
                 ime::drive(p, &log, ime, ime_breaks, atld_pid, &services_log, relaunch)
@@ -3614,6 +3645,7 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
     Ok(LiveOut {
         liveness,
         captured,
+        idle_seen,
         app_ids,
         titles,
         splash_shot,
@@ -3698,6 +3730,7 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
     let LiveOut {
         liveness,
         captured,
+        idle_seen,
         app_ids,
         titles,
         mut splash_shot,
@@ -3966,6 +3999,7 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
             ));
             c.subs
         }
+        (Stage::IdleInhibit, Some(_)) => idle_inhibit::checks(&idle_seen),
         (Stage::Splash, Some(_)) => {
             let mut sub = splash::checks(&app, splash_shot.take(), opening_size(display));
             sub.push((
@@ -4284,6 +4318,9 @@ pub fn agent(a: &AgentArgs) -> Result<ExitCode> {
             fake_ime: None,
             ime_breaks: ime::Breaks::default(),
             started: Instant::now(),
+            // the idle-inhibit control runs in the local setup only: a remote run judges it unrun
+            idle: None,
+            idle_seen: Arc::default(),
         },
         &mut atld,
     )?;
@@ -4549,6 +4586,7 @@ pub fn remote(root: &Path, a: &crate::remote::TestArgs) -> Result<ExitCode> {
     let out = LiveOut {
         liveness: record.liveness,
         captured: Arc::new(Mutex::new(record.captured)),
+        idle_seen: Arc::default(),
         app_ids: Arc::default(),
         titles: Arc::default(),
         splash_shot: None,
