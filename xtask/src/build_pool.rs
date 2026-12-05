@@ -53,7 +53,8 @@ impl Watch {
 static WATCHES: Mutex<BTreeMap<PathBuf, Arc<Watch>>> = Mutex::new(BTreeMap::new());
 
 /// The cross-process wakeup: inotify on the slot dir (`CLOSE_WRITE`: a holder's fd closes after `LOCK_UN`, on exit and SIGKILL alike, so holders of any xtask version wake waiters without cooperating) and on the queue (a ticket added, promoted or removed).
-/// Probes open slots read-only (`CLOSE_NOWRITE`, not watched), and [`try_take`] opens for writing only a slot a probe found free, so a refused try makes no event: waiters do not wake each other in a loop.
+/// Probes and tries lock slots on read-only fds (`CLOSE_NOWRITE`, not watched); a write fd opens only once a whole request is locked ([`hold`]) and closes at its release. So a refused or short try makes no event: a waiter is woken by a release or a queue change, never by its own or a peer's try.
+/// Holders of older xtask binaries record each slot as they win it and close those write fds on a short try: their tries still wake waiters here, which then retry without writing.
 /// `None` when inotify is unavailable: the waiter falls back to the backstop, logged once per pool dir.
 fn watch(dir: &Path, queue: &Path, report: &mut dyn FnMut(&str)) -> Option<Arc<Watch>> {
     use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
@@ -211,11 +212,6 @@ impl Class {
 pub struct Demand {
     pub mem_gib: u32,
     pub cores: f64,
-}
-
-/// Memory fits: `want` GiB beside `held` GiB within `budget`.
-fn mem_fits(budget: u32, held: u32, want: u32) -> bool {
-    held.saturating_add(want) <= budget
 }
 
 /// Soft CPU: `cores` fits the free CPU of `Snapshot::cpu_free`. No idle escape: a claim above the free CPU waits (`try_demand_grant` clamps it to the pool, so an idle pool always fits it).
@@ -579,19 +575,14 @@ pub fn try_take_all(ws: &Path, who: &Path) -> Result<std::result::Result<Grant, 
     check_nesting(&pool, &dir)?;
     let record = holder_record(who, "quiet");
     let _try = release_lock(&dir, Mode::Shared)?;
-    let mut files = Vec::new();
-    for path in all_slots(&dir, &pool) {
-        match try_take(&path, &record)? {
-            Some(f) => files.push(f),
-            None => {
-                let snap = snapshot(&dir, &pool)?;
-                return Ok(Err(format!(
-                    "pool: quiet window refused; held: {}",
-                    snap.held_list()
-                )));
-            }
-        }
-    }
+    let Some(locked) = try_lock_all(all_slots(&dir, &pool))? else {
+        let snap = snapshot(&dir, &pool)?;
+        return Ok(Err(format!(
+            "pool: quiet window refused; held: {}",
+            snap.held_list()
+        )));
+    };
+    let files = hold(locked, &record)?;
     let cpu = pool.cpu_slots.value;
     HELD.with(|h| *h.borrow_mut() = Some((record, cpu)));
     Ok(Ok(Grant {
@@ -663,14 +654,22 @@ fn shared_mem(pool: &PoolConfig) -> u32 {
 /// Every reserved file at once, or none; only interactive light asks (`acquire_with`).
 fn try_reserved(dir: &Path, pool: &PoolConfig, record: &str) -> Result<Option<Vec<Slot>>> {
     let _try = release_lock(dir, Mode::Shared)?;
-    let mut files = Vec::new();
-    for path in reserved_slots(dir, pool) {
-        match try_take(&path, record)? {
-            Some(f) => files.push(f),
+    let Some(locked) = try_lock_all(reserved_slots(dir, pool))? else {
+        return Ok(None);
+    };
+    Ok(Some(hold(locked, record)?))
+}
+
+/// Locks every slot of `paths`, or none ([`Locked`]: a refusal writes nothing).
+fn try_lock_all(paths: Vec<PathBuf>) -> Result<Option<Vec<Locked>>> {
+    let mut locked = Vec::new();
+    for path in paths {
+        match try_lock(&path)? {
+            Some(l) => locked.push(l),
             None => return Ok(None),
         }
     }
-    Ok(Some(files))
+    Ok(Some(locked))
 }
 
 fn holder_record(who: &Path, class: &str) -> String {
@@ -807,9 +806,14 @@ fn queue_position<T>(tickets: &[(String, T)], me: &str) -> (usize, usize) {
     crate::ticket::position(tickets, me)
 }
 
-/// Takes one slot without waiting. The holder record is written under the lock; a reader may see it half-written, which costs a garbled wait line, nothing else.
-/// The lock is taken on a read-only fd and the record written through a second, writable one, closed after the unlock ([`Slot`]): closing a write fd is the pool's wake event ([`watch`]), so a refused try (read-only fd) makes none and a release makes one.
-fn try_take(path: &Path, record: &str) -> Result<Option<Slot>> {
+/// One slot's exclusive lock, no holder record yet: the reservation while a try gathers its whole request. Taken on a read-only fd, so dropping it (a try short of its request) closes no write fd and makes no wake event ([`watch`]).
+struct Locked {
+    path: PathBuf,
+    lock: Flock,
+}
+
+/// Locks one slot without waiting; writes nothing ([`Locked`]). The only write is a slot file's first creation, once per file's life.
+fn try_lock(path: &Path) -> Result<Option<Locked>> {
     let open_ro = || OpenOptions::new().read(true).open(path);
     let file = match open_ro() {
         Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -825,21 +829,33 @@ fn try_take(path: &Path, record: &str) -> Result<Option<Slot>> {
         other => other,
     }
     .with_context(|| format!("opening {}", path.display()))?;
-    let Some(lock) = Flock::try_take(file, Mode::Exclusive)
+    Ok(Flock::try_take(file, Mode::Exclusive)
         .with_context(|| format!("flock {}", path.display()))?
-    else {
-        return Ok(None);
-    };
-    let mut rec = OpenOptions::new()
-        .write(true)
-        .open(path)
-        .with_context(|| format!("opening {}", path.display()))?;
-    rec.set_len(0)?;
-    rec.write_all(record.as_bytes())?;
-    Ok(Some(Slot {
-        _lock: lock,
-        _record: rec,
-    }))
+        .map(|lock| Locked {
+            path: path.to_owned(),
+            lock,
+        }))
+}
+
+/// Turns a whole request's locks into held slots: writes `record` into each through a second, writable fd, kept open until release ([`Slot`]). Called only once every slot of the request is locked, so a try that cannot be granted whole writes nothing.
+/// Closing that write fd is the pool's wake event ([`watch`]): a grant makes one per slot at its release, a refused or short try none -- waiters never wake each other (nor themselves) in a loop.
+/// A reader may see a record half-written or the previous holder's until this runs, which costs a garbled wait line or a briefly overstated demand, nothing else.
+fn hold(locked: Vec<Locked>, record: &str) -> Result<Vec<Slot>> {
+    locked
+        .into_iter()
+        .map(|Locked { path, lock }| {
+            let mut rec = OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .with_context(|| format!("opening {}", path.display()))?;
+            rec.set_len(0)?;
+            rec.write_all(record.as_bytes())?;
+            Ok(Slot {
+                _lock: lock,
+                _record: rec,
+            })
+        })
+        .collect()
 }
 
 /// A grant's slots. Released under the pool's release lock held exclusive ([`release_lock`]): a try holds it shared around its snapshot and takes, so it sees the grant whole or gone, never half released
@@ -864,7 +880,7 @@ impl Drop for Slots {
 
 const RELEASE_LOCK: &str = "release.lock";
 
-/// The pool-wide release lock [`RELEASE_LOCK`] in `mode`, blocking, made on first use (tries only: [`Slots`] never creates it). Opened read-only like a slot ([`try_take`]): a write close is the pool's wake event, so only its first use makes one.
+/// The pool-wide release lock [`RELEASE_LOCK`] in `mode`, blocking, made on first use (tries only: [`Slots`] never creates it). Opened read-only like a slot ([`try_lock`]): a write close is the pool's wake event, so only its first use makes one.
 fn release_lock(dir: &Path, mode: Mode) -> Result<Flock> {
     let path = dir.join(RELEASE_LOCK);
     let open_ro = || OpenOptions::new().read(true).open(&path);
@@ -911,7 +927,28 @@ fn probe(path: &Path) -> Result<Option<String>> {
     }
 }
 
-/// The whole request at once, or nothing: `mem_gib` memory slots, then CPU slots up to `cpu_max` and the free CPU (`Snapshot::class_cpu`), at least `cpu_min`. A partial take is released.
+/// Locks up to `want` free slots of `kind` (1..=`count`), in index order, appending to `locked`; returns how many it got.
+fn lock_up_to(
+    dir: &Path,
+    kind: &str,
+    count: u32,
+    want: u32,
+    locked: &mut Vec<Locked>,
+) -> Result<u32> {
+    let mut got = 0;
+    for i in 1..=count {
+        if got == want {
+            break;
+        }
+        if let Some(l) = try_lock(&slot(dir, kind, i))? {
+            locked.push(l);
+            got += 1;
+        }
+    }
+    Ok(got)
+}
+
+/// The whole request at once, or nothing: `mem_gib` memory slots, then CPU slots up to `cpu_max` and the free CPU (`Snapshot::class_cpu`), at least `cpu_min`. Slots are locked first and recorded only once the request is whole ([`hold`]); a short try drops its locks, writing nothing.
 fn try_grant(
     dir: &Path,
     pool: &PoolConfig,
@@ -920,34 +957,15 @@ fn try_grant(
 ) -> Result<Option<(u32, Vec<Slot>)>> {
     // one snapshot before any take: running demands' cores come off the free slots
     let cap = w.cpu_max.min(snapshot(dir, pool)?.class_cpu());
-    let mut files = Vec::new();
-    let mut mem = 0;
-    for i in 1..=shared_mem(pool) {
-        if mem == w.mem_gib {
-            break;
-        }
-        if let Some(f) = try_take(&slot(dir, "mem", i), record)? {
-            files.push(f);
-            mem += 1;
-        }
-    }
-    if mem < w.mem_gib {
+    let mut locked = Vec::new();
+    if lock_up_to(dir, "mem", shared_mem(pool), w.mem_gib, &mut locked)? < w.mem_gib {
         return Ok(None);
     }
-    let mut cpu = 0;
-    for i in 1..=pool.cpu_slots.value {
-        if cpu == cap {
-            break;
-        }
-        if let Some(f) = try_take(&slot(dir, "cpu", i), record)? {
-            files.push(f);
-            cpu += 1;
-        }
-    }
+    let cpu = lock_up_to(dir, "cpu", pool.cpu_slots.value, cap, &mut locked)?;
     if cpu < w.cpu_min {
         return Ok(None);
     }
-    Ok(Some((cpu, files)))
+    Ok(Some((cpu, hold(locked, record)?)))
 }
 
 /// One attempt's grant: a class's whole request ([`try_grant`]), or a demand's ([`try_demand_grant`]).
@@ -980,27 +998,13 @@ fn try_demand_grant(
     Ok(try_demand(dir, pool, d, record)?.map(|files| (cores.ceil().max(1.0) as u32, files)))
 }
 
-/// `d.mem_gib` memory slots at once, or none. Free slots are counted first, so a refused demand takes none; a take that loses a race is released with the rest.
+/// `d.mem_gib` memory slots at once, or none: locked first, recorded only when all are held ([`hold`]); a lock that loses a race leaves the try short, and its locks drop unwritten.
 fn try_demand(dir: &Path, pool: &PoolConfig, d: Demand, record: &str) -> Result<Option<Vec<Slot>>> {
-    let mut free = 0;
-    for i in 1..=shared_mem(pool) {
-        if probe(&slot(dir, "mem", i))?.is_none() {
-            free += 1;
-        }
-    }
-    if !mem_fits(shared_mem(pool), shared_mem(pool) - free, d.mem_gib) {
+    let mut locked = Vec::new();
+    if lock_up_to(dir, "mem", shared_mem(pool), d.mem_gib, &mut locked)? < d.mem_gib {
         return Ok(None);
     }
-    let mut files = Vec::new();
-    for i in 1..=shared_mem(pool) {
-        if files.len() == d.mem_gib as usize {
-            break;
-        }
-        if let Some(f) = try_take(&slot(dir, "mem", i), record)? {
-            files.push(f);
-        }
-    }
-    Ok((files.len() == d.mem_gib as usize).then_some(files))
+    Ok(Some(hold(locked, record)?))
 }
 
 /// What the pool holds right now: free slots per kind, and holders by record.
@@ -1200,13 +1204,6 @@ mod demand_tests {
         std::fs::create_dir_all(dir(&ws)).expect("pool dir");
         let pool = ws_config::load(&ws).expect("config").pool;
         (ws, pool)
-    }
-
-    /// Fixture: 6 + 4 fit a budget of 10, 6 + 5 cannot.
-    #[test]
-    fn mem_fits_is_the_budget_arithmetic() {
-        assert!(mem_fits(10, 6, 4));
-        assert!(!mem_fits(10, 6, 5));
     }
 
     /// The CPU claim is checked against the free CPU alone, busy or idle: an exact fit fits, a claim above it waits (no idle escape). The float sum is exact within CPU_EPS.
@@ -1562,6 +1559,106 @@ mod tests {
             assert!(took < BACKSTOP, "granted {took:?} after the release");
         }
         drop(release);
+    }
+
+    /// Counts the `CLOSE_WRITE` events on `dir`'s files (the pool's slot-dir wake event, [`watch`]) over `window`.
+    fn close_writes_over(dir: &Path, window: Duration) -> usize {
+        use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+        let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).unwrap();
+        inotify::add_watch(&fd, dir, WatchFlags::CLOSE_WRITE).unwrap();
+        std::thread::sleep(window);
+        let mut events = 0;
+        let mut buf = [0u8; 4096];
+        loop {
+            match rustix::io::read(&fd, &mut buf) {
+                Ok(n) => {
+                    // struct inotify_event: wd, mask, cookie, len (4 x u32), then `len` name bytes
+                    let mut at = 0;
+                    while at + 16 <= n {
+                        let len = u32::from_ne_bytes(buf[at + 12..at + 16].try_into().unwrap());
+                        at += 16 + len as usize;
+                        events += 1;
+                    }
+                }
+                Err(rustix::io::Errno::AGAIN) => return events,
+                Err(e) => panic!("reading inotify: {e}"),
+            }
+        }
+    }
+
+    /// A waiter whose request fits only in part writes nothing while it waits: no slot-file write closes over the window, whether memory or CPU is short, through its event wakes and its backstop tries alike.
+    /// Expected 0: no grant or release happens in the window, and those are the only slot-file write closes a pool makes ([`hold`], [`Slot`]). A try that wrote each slot it won and released a short take made one per won slot per try, and woke itself again (root-writer fatrace: 15-23 k/s).
+    #[test]
+    fn a_short_try_writes_no_slot_file() {
+        let ws = scratch_ws("short-try", Some("[pool]\ncpu_slots = 16\nmem_gib = 20\n"));
+        let pool = dir(&ws);
+        // memory short: 15 of 20 GiB held, native-full wants 7 (5 free: a short take of 5)
+        let holder = demand_contender(&ws, "holder", 15);
+        assert_eq!(holder.granted.recv_timeout(WAIT).unwrap(), "mem 15");
+        let waiters: Vec<Contender> = (0..3)
+            .map(|_| contender(&ws, "waiter", Class::NativeFull))
+            .collect();
+        for w in &waiters {
+            w.waits.recv_timeout(WAIT).expect("each waiter queued");
+        }
+        let n = close_writes_over(&pool, STILL_WAITING);
+        assert_eq!(n, 0, "slot-file write closes while memory is short");
+        holder.release.send(()).unwrap();
+        // 2 of 3 fit after the release (16 CPU / 8, 20 GiB / 7); which ones is arrival order, not spawn order
+        let deadline = Instant::now() + WAIT;
+        let mut granted = 0;
+        while granted < 2 && Instant::now() < deadline {
+            granted += waiters
+                .iter()
+                .filter(|w| w.granted.try_recv().is_ok())
+                .count();
+            std::thread::sleep(FAST);
+        }
+        assert_eq!(granted, 2, "waiters granted after the release");
+        drop(waiters);
+
+        // CPU short: cargo holds 15 of 16 CPU slots, native-full's cpu_min is 8 (memory fits: a short take of 7 GiB + 1 CPU)
+        let ws = scratch_ws(
+            "short-try-cpu",
+            Some("[pool]\ncpu_slots = 16\nmem_gib = 20\n"),
+        );
+        let pool = dir(&ws);
+        let cargo = contender(&ws, "cargo", Class::Cargo);
+        assert_eq!(cargo.granted.recv_timeout(WAIT).unwrap(), "cpu 15 mem 6");
+        let native = contender(&ws, "native", Class::NativeFull);
+        native.waits.recv_timeout(WAIT).expect("the native queued");
+        let n = close_writes_over(&pool, STILL_WAITING);
+        assert_eq!(n, 0, "slot-file write closes while CPU is short");
+        cargo.release.send(()).unwrap();
+        assert_eq!(native.granted.recv_timeout(WAIT).unwrap(), "cpu 8 mem 7");
+        native.release.send(()).unwrap();
+    }
+
+    /// A refused quiet window writes no slot file: it locks every slot before recording any.
+    #[test]
+    fn a_refused_quiet_window_writes_no_slot_file() {
+        let ws = scratch_ws(
+            "quiet-short",
+            Some("[pool]\ncpu_slots = 16\nmem_gib = 20\n"),
+        );
+        let holder = demand_contender(&ws, "holder", 1);
+        assert_eq!(holder.granted.recv_timeout(WAIT).unwrap(), "mem 1");
+        let pool = dir(&ws);
+        // the first try creates the CPU slot files (one write close each, once per file's life)
+        assert!(try_take_all(&ws, Path::new("quiet")).unwrap().is_err());
+        let tries = std::thread::spawn({
+            let ws = ws.clone();
+            move || {
+                let start = Instant::now();
+                while start.elapsed() < STILL_WAITING {
+                    assert!(try_take_all(&ws, Path::new("quiet")).unwrap().is_err());
+                }
+            }
+        });
+        let n = close_writes_over(&pool, STILL_WAITING);
+        tries.join().unwrap();
+        assert_eq!(n, 0, "slot-file write closes from refused quiet windows");
+        holder.release.send(()).unwrap();
     }
 
     /// Queue order holds among tickets that all fit (the gates lane takes its longest row's place first): A, B, C queued in that order and waited for in reverse, each later one refused before the earlier one starts, are granted A, B, C.
@@ -2354,9 +2451,10 @@ mod tests {
         );
         let pool = dir(&ws);
         std::fs::create_dir_all(&pool).unwrap();
-        let mut held: Vec<Slot> = (1..=15)
-            .map(|i| try_take(&slot(&pool, "cpu", i), "holder").unwrap().unwrap())
+        let locked = (1..=15)
+            .map(|i| try_lock(&slot(&pool, "cpu", i)).unwrap().unwrap())
             .collect();
+        let mut held = hold(locked, "holder").unwrap();
         let releasing = release_lock(&pool, Mode::Exclusive).unwrap();
         held.truncate(12);
         let harness = contender(&ws, "harness", Class::Harness);
@@ -2588,15 +2686,15 @@ mod tests {
         // wait until the child holds it
         let held = (0..250).any(|_| {
             std::thread::sleep(FAST);
-            try_take(&cpu1, "probe").unwrap().is_none()
+            try_lock(&cpu1).unwrap().is_none()
         });
         assert!(held, "flock(1) never took the slot");
-        assert!(try_take(&cpu1, "probe").unwrap().is_none());
+        assert!(try_lock(&cpu1).unwrap().is_none());
         child.kill().unwrap();
         child.wait().unwrap();
         let freed = (0..250).any(|_| {
             std::thread::sleep(FAST);
-            try_take(&cpu1, "after").unwrap().is_some()
+            try_lock(&cpu1).unwrap().is_some()
         });
         assert!(freed, "the killed holder's slot stayed held");
         std::fs::remove_dir_all(&dir).unwrap();
