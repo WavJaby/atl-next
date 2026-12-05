@@ -3,7 +3,7 @@
 //! 0. a cgroup subtree of its own (atl_platform_host::cgroup_scope): each app process gets a leaf there.
 //! 1. the runtime root `--root` (made fresh): `properties` (the property area of the processes started before the probes, atl-property-service), `properties.d/system` (the run's area after the probes: the services', the zygote's and so every app's, the shell command's),
 //!    `system/` (build.prop, `framework/` = the boot jars and shared libraries),
-//!    `install/` (the installer's frames of each session, read by the services), `log/<process>.log` (each process's stdout + stderr). The data root (`--data-root`, default the user's `$XDG_DATA_HOME/atl`, kept across runs): `apps/<package>/{apk,data,data_de,external}` and `device/data/{system,dalvik-cache}` ([`host_layout`]).
+//!    `install/` (the installer's frames of each session, read by the services), `log/<process>.log` (each process's stdout + stderr). The data root (`--data-root`, default the user's `$XDG_DATA_HOME/atl`, kept across runs): `apps/<package>/{apk,data,data_de,external}` and `device/data/{system,dalvik-cache}` (`atl-data-root`).
 //! 2. the install sessions: each `--package` (its APK files) is a session the services install at their start (maintainer option I, 2026-11-13): they own the package list; atld does installd's
 //!    file work on their request (control `Install`: stage under session names (hard links where possible) + run atl-installer in the broker's installer profile; `Commit`: rename each file by its
 //!    parsed split (`base.apk`, `split_<name>.apk`), then the dir to `/data/app/<package>`, create the data dirs).
@@ -77,7 +77,6 @@ use signal_hook::iterator::Signals;
 mod applog;
 mod cacerts;
 mod code_swap;
-mod host_layout;
 mod host_props;
 mod installed_code;
 mod processes;
@@ -619,7 +618,7 @@ fn kernel_line(line: &str) -> String {
     })
 }
 
-/// The runtime root's layout: `root` is removed and made again at start; `data_root` (`--data-root`, [`host_layout`]) is kept across runs.
+/// The runtime root's layout: `root` is removed and made again at start; `data_root` (`--data-root`, `atl-data-root`) is kept across runs.
 struct Root {
     root: PathBuf,
     data_root: PathBuf,
@@ -645,11 +644,11 @@ impl Root {
     }
     /// /data's state not kept per package: `system/`, `dalvik-cache/`, install staging.
     fn data(&self) -> PathBuf {
-        host_layout::device_data(&self.data_root)
+        atl_data_root::device_data(&self.data_root)
     }
     /// `package`'s dir `item` (`apps/<package>/<item>`).
-    fn package(&self, package: &str, item: host_layout::Item) -> PathBuf {
-        host_layout::package_dir(&self.data_root, package, item)
+    fn package(&self, package: &str, item: atl_data_root::Item) -> PathBuf {
+        atl_data_root::package_dir(&self.data_root, package, item)
     }
     fn properties(&self) -> PathBuf {
         self.root.join("properties")
@@ -829,7 +828,8 @@ impl PipeWire {
 }
 
 /// /system/framework/<name> of each boot jar, the boot classpath as the sandbox sees it; /system's CA store from the distro bundle.
-fn system_layout(a: &Args, r: &Root) -> Result<Vec<String>> {
+/// `files`: every file placed in the root, the `--file` rows and the partition sources (`partitions`), each (host, path below the root).
+fn system_layout(a: &Args, r: &Root, files: &[(PathBuf, PathBuf)]) -> Result<Vec<String>> {
     let framework = r.system().join("framework");
     std::fs::create_dir_all(&framework)?;
     // every partition exists, empty or not: each is bound into the sandboxes
@@ -851,7 +851,7 @@ fn system_layout(a: &Args, r: &Root) -> Result<Vec<String>> {
         .map(|jar| link_into_framework(r, jar))
         .collect::<Result<Vec<_>>>()?;
     cacerts::write_store(&cacerts::distro_bundle()?, &r.system().join(CACERTS))?;
-    for (host, rel) in &a.files {
+    for (host, rel) in files {
         let at = r.root.join(rel);
         ensure!(!at.exists(), "two files at {}", at.display());
         std::fs::create_dir_all(at.parent().context("a path below a partition")?)?;
@@ -1124,7 +1124,7 @@ impl Host {
                     "install session {session}: install skipped: unchanged ({p}'s installed code, parsed in place)"
                 ));
                 (
-                    self.root.package(p, host_layout::Item::Apk),
+                    self.root.package(p, atl_data_root::Item::Apk),
                     Path::new(DATA_APP).join(p),
                 )
             }
@@ -1328,7 +1328,7 @@ impl Host {
                     // the data root keeps the code across runs: the new code replaces an earlier install's, and the old code goes to the staging dir in the same syscall
                     code_swap::replace(
                         &staged_dir,
-                        &self.root.package(package, host_layout::Item::Apk),
+                        &self.root.package(package, atl_data_root::Item::Apk),
                     )
                 }
             }
@@ -1375,7 +1375,7 @@ impl Host {
             .filter(|n| i.data_packages.contains(*n));
         let (tag, mounts, args): (String, Vec<Mount>, Vec<OsString>) = match data {
             Some(name) => {
-                let host_dir = self.root.package(name, host_layout::Item::Apk);
+                let host_dir = self.root.package(name, atl_data_root::Item::Apk);
                 let lib = Path::new(dir).join(LIB_DIR_NAME);
                 std::fs::create_dir_all(host_dir.join(LIB_DIR_NAME))?;
                 (
@@ -1536,7 +1536,7 @@ impl Host {
             valid_package_name(package),
             "{package:?}: not a package name"
         );
-        let dir = self.root.package(package, host_layout::Item::Apk);
+        let dir = self.root.package(package, atl_data_root::Item::Apk);
         if dir.exists() {
             std::fs::remove_dir_all(&dir)?;
             log(format_args!("removed code of {package}"));
@@ -1552,7 +1552,7 @@ impl Host {
             "{package:?}: not a package name"
         );
         let mut removed = 0;
-        for item in [host_layout::Item::Data, host_layout::Item::DataDe] {
+        for item in [atl_data_root::Item::Data, atl_data_root::Item::DataDe] {
             let dir = self.root.package(package, item).join("code_cache");
             let entries = match std::fs::read_dir(&dir) {
                 Ok(e) => e,
@@ -1577,7 +1577,7 @@ impl Host {
 
     /// installd createAppData: the package's data dirs and its external dirs.
     fn create_app_data(&self, package: &str) -> Result<()> {
-        use host_layout::Item;
+        use atl_data_root::Item;
         for item in [Item::Data, Item::DataDe] {
             std::fs::create_dir_all(self.root.package(package, item))?;
         }
@@ -1594,13 +1594,14 @@ impl Host {
 fn property_area(
     a: &Args,
     r: &Root,
+    files: &[(PathBuf, PathBuf)],
     tier: LinearTier,
     host_vendor: &[Property],
 ) -> Result<Vec<Property>> {
     let mut text = std::fs::read_to_string(&a.build_prop)
         .with_context(|| format!("reading {}", a.build_prop.display()))?;
     let vendor = Path::new("vendor/build.prop");
-    if let Some((host, _)) = a.files.iter().find(|(_, at)| at == vendor) {
+    if let Some((host, _)) = files.iter().find(|(_, at)| at == vendor) {
         text.push('\n');
         text += &std::fs::read_to_string(host)
             .with_context(|| format!("reading {}", host.display()))?;
@@ -1803,7 +1804,7 @@ struct Host {
     notifications: PlatformNotifications,
     /// Packages whose post found no notification service, logged once each.
     unshown: Mutex<BTreeSet<String>>,
-    /// Packages [`host_layout::migrate`] refused (data in both trees): never started this run.
+    /// Packages [`atl_data_root::migrate`] refused (data in both trees): never started this run.
     unmigrated: BTreeSet<String>,
 }
 
@@ -2112,9 +2113,9 @@ impl Host {
     }
 
     /// A package's own directories (as commit made them): its APKs and native libraries read-only at /data/app/<package> (a `system` package's code is in its partition, bound for every app),
-    /// its data and device-protected data read-write. Never the whole /data. Host side: the package's `apps/<package>/{apk,data,data_de}` ([`host_layout`]).
+    /// its data and device-protected data read-write. Never the whole /data. Host side: the package's `apps/<package>/{apk,data,data_de}` (`atl-data-root`).
     fn package_mounts(&self, package: &str, system: bool) -> Vec<Mount> {
-        use host_layout::Item;
+        use atl_data_root::Item;
         let code = (!system).then(|| (Item::Apk, format!("{DATA_APP}/{package}"), false));
         code.into_iter()
             .chain([
@@ -2132,7 +2133,7 @@ impl Host {
     /// A package's own external dirs (`apps/<package>/external/{data,obb}`), bound at Android/{data,obb}/<package> under the shared storage root, with /sdcard linked to that root: no permission needed,
     /// never the root itself (plan Storage/SAF).
     fn external_storage(&self, package: &str) -> ([Mount; 2], Link) {
-        let external = self.root.package(package, host_layout::Item::External);
+        let external = self.root.package(package, atl_data_root::Item::External);
         let shared = PathBuf::from(SHARED_STORAGE);
         (
             ["data", "obb"].map(|d| Mount {
@@ -2700,11 +2701,7 @@ fn run(a: &Args) -> Result<ExitCode> {
         }
     }
     let root = std::path::absolute(&a.root)?;
-    let data_root = match &a.data_root {
-        Some(d) => std::path::absolute(d)?,
-        None => atl_platform_host::user_data_root()
-            .context("no default data root: neither XDG_DATA_HOME nor HOME names an absolute dir; pass --data-root")?,
-    };
+    let data_root = atl_data_root::resolve(a.data_root.as_deref())?;
     ensure!(
         !data_root.starts_with(&root),
         "--data-root {}: inside --root {}, which is removed at start",
@@ -2713,9 +2710,9 @@ fn run(a: &Args) -> Result<ExitCode> {
     );
     log(format_args!("data root {}", data_root.display()));
     // one atld per data root, for this run's life (shared-atld T3): before anything in the root is read or moved
-    let _data_root_lock = host_layout::lock(&data_root)?;
+    let _data_root_lock = atl_data_root::lock(&data_root)?;
     // before anything installs or creates package dirs: the old tree's package dirs move into apps/<package>/
-    let migration = host_layout::migrate(&data_root)?;
+    let migration = atl_data_root::migrate(&data_root)?;
     for (package, items) in &migration.moved {
         log(format_args!(
             "migrate {package}: {items:?} -> apps/{package}"
@@ -2738,6 +2735,10 @@ fn run(a: &Args) -> Result<ExitCode> {
         std::fs::remove_dir_all(&a.root)?;
     }
     let r = Root { root, data_root };
+    // the per-user partition sources (`<data root>/partitions/{product,system_ext}`) join the `--file` rows: every reader takes this one list, and their dir is bound read-only once
+    let mut placed = a.files.clone();
+    placed.extend(atl_data_root::partitions(&r.data_root)?);
+    let partitions_dir = Some(atl_data_root::partitions_dir(&r.data_root)).filter(|d| d.is_dir());
     std::fs::create_dir_all(r.root.join("log"))?;
     // bound before any child exists, served after the last one is ready: whatever line a caller waits on, a connect then succeeds. Binding after `wait_ready` raced callers that acted on the services' or an app's lines
     let control_path = r.root.join(CONTROL_SOCKET);
@@ -2755,8 +2756,8 @@ fn run(a: &Args) -> Result<ExitCode> {
     for m in &host_vendor.refused {
         log(format_args!("{}: {m}", host_props::HOST_VENDOR_PROP));
     }
-    let mut defaults = property_area(a, &r, tier, &host_vendor.props)?;
-    let boot = system_layout(a, &r)?;
+    let mut defaults = property_area(a, &r, &placed, tier, &host_vendor.props)?;
+    let boot = system_layout(a, &r, &placed)?;
     let fonts = font_layout(a, &r)?;
     vintf_layout(a, &r)?;
     let mut libraries = Vec::new();
@@ -2849,6 +2850,7 @@ fn run(a: &Args) -> Result<ExitCode> {
                 .map(|(_, lib)| Path::new(&lib.file)),
         )
         .chain(a.files.iter().map(|(host, _)| host.as_path()))
+        .chain(partitions_dir.as_deref())
         .collect();
     shared_ro.extend(linked.into_iter().map(ro_at_own_path));
     let system_spawn = |name: &str,
@@ -2975,7 +2977,7 @@ fn run(a: &Args) -> Result<ExitCode> {
     // the guest cpuinfo before any app can start: the probe under the installed engine, with /system as apps see it
     let mut cpuinfo = BTreeMap::new();
     if let Some(probe) = &a.cpuinfo_probe {
-        for isa in staged_engines(&a.abis, &a.files) {
+        for isa in staged_engines(&a.abis, &placed) {
             let name = format!("cpuinfo-probe-{isa}");
             let cached = r.root.join(format!("cpuinfo.{isa}"));
             let mut spawn = system_spawn(&name, probe, vec![isa.clone().into()], false, None)?;
@@ -3555,7 +3557,7 @@ fn run(a: &Args) -> Result<ExitCode> {
         rustix::process::PidfdFlags::empty(),
     )?;
     let host = Arc::new(Host {
-        seapp: load_seapp(&a.files)?,
+        seapp: load_seapp(&placed)?,
         app_env,
         app_devices,
         cpuinfo,
@@ -3641,6 +3643,7 @@ fn run(a: &Args) -> Result<ExitCode> {
                 })
                 .chain(std::iter::once(ro_at_own_path(&a.framework_res)))
                 .chain(a.files.iter().map(|(host, _)| ro_at_own_path(host)))
+                .chain(partitions_dir.as_deref().map(ro_at_own_path))
                 .collect(),
             data_packages: data_packages.iter().cloned().collect(),
             staged: Mutex::new(BTreeMap::new()),
@@ -3751,7 +3754,7 @@ fn run(a: &Args) -> Result<ExitCode> {
     // SystemConfig's permission files lie in the root's partitions: system (mounted for every process) and vendor (HOST_FEATURES_FILE and `--file` placements), by host path
     services_args.extend(["--partitions".into(), r.root.clone().into_os_string()]);
     // the services' own state (shortcut_service, package_state), kept across runs in the data root and writable by them alone
-    let system_dir = host_layout::system_dir(&r.data_root);
+    let system_dir = atl_data_root::system_dir(&r.data_root);
     std::fs::create_dir_all(&system_dir)?;
     services_args.extend(["--system-dir".into(), system_dir.clone().into_os_string()]);
     // the installed /data packages, scanned in place by the services after the system packages (PMS's boot order)

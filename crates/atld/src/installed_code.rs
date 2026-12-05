@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Which installed package an install session would reinstall unchanged. The data root keeps each package's code (`apps/<package>/apk`, host_layout.rs) across runs; it is the install record, and
+//! Which installed package an install session would reinstall unchanged. The data root keeps each package's code (`apps/<package>/apk`, atl-data-root) across runs; it is the install record, and
 //! the only one: a session whose APKs equal one package's installed APKs byte for byte is that package, already installed. AOSP never re-extracts an installed package's native libraries at boot
 //! (PackageManagerService parses /data/app in place and keeps the install's ABI; NativeLibraryHelper copies at install only), so atld parses such a session in place (installer `--installed`)
 //! instead of restaging it into an empty dir, where every library would be copied and fsynced again.
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use atl_android_paths::valid_package_name;
 
-use crate::host_layout::{Item, package_dir};
+use atl_data_root::{Item, package_dir};
 
 /// Compare buffer: two of these live at once, one per file.
 const CHUNK: usize = 1 << 20;

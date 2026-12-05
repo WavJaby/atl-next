@@ -7,6 +7,8 @@
 //! - row `platform`: package `android` (framework-res, scanned from /system/framework) is uid 1000, FLAG_SYSTEM, at that path, signed by the platform role (`getPackageInfo("android", GET_SIGNING_CERTIFICATES)` in the fixture).
 //! - row `signature` (`signature_arm`): a platform-signed fixture (java/platform-fixture) holds package android's signature permission GRANT_RUNTIME_PERMISSIONS; a testkey-signed control does not.
 //! - row `privapp` (`privapp_arm`): the same fixture in /product/priv-app holds android's signature|privileged CHANGE_COMPONENT_ENABLED_STATE only by the product privapp allowlist; no row fails the start.
+//! - row `user-partition` (`user_partition_arm`, plan u1a): the privapp row's fixture and allowlist, as plain copies under a fresh data root's `partitions/product` (no `--file`), are scanned,
+//!   pass the privapp checks, and the sandbox write fails EROFS; a deny-permission run of the same package does not hold the privileged permission; a file under `partitions/vendor/`, and a path given by both `--file` and the source, each stop atld at start.
 //!
 //! `--break-as-session` installs the same APK as an install session instead (not placed): the FLAG_SYSTEM, sourceDir and EROFS checks must fail.
 //!
@@ -28,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use atl_layout::Layout;
 
 use crate::app::kill_pid;
@@ -158,6 +160,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         launch_arm(root, args, &work, &apk)?,
         signature_arm(root, args, &work)?,
         privapp_arm(root, args, &work)?,
+        user_partition_arm(root, args, &work)?,
         persistent_system(root, args, &work, &apk)?,
         persistent_data(root, args, &work, &apk)?,
         identity(root, args, &work, &apk)?,
@@ -1242,6 +1245,11 @@ fn privapp_run(
             ),
         );
     }
+    privapp_start(rt, &dir)
+}
+
+/// Starts atld on `rt` with the fixture launched and waits for its done line or its exit; the run's root and scratch lie under `dir`.
+fn privapp_start(rt: Runtime, dir: &Path) -> Result<PrivappLeft> {
     let run = Run {
         root: dir.join("root"),
         scratch: dir.join("scratch"),
@@ -1356,6 +1364,143 @@ fn privapp_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
         &work.join("privapp"),
         || None,
     ))
+}
+
+/// A fresh data root `dir/<name>/data` (emptied first) holding `files` (host file, path below `partitions/`) as plain copies: the per-user partition sources atld scans.
+fn partition_data(dir: &Path, name: &str, files: &[(&Path, &str)]) -> Result<PathBuf> {
+    let data = dir.join(name).join("data");
+    if data.exists() {
+        std::fs::remove_dir_all(&data)?;
+    }
+    for (host, rel) in files {
+        let at = data.join("partitions").join(rel);
+        std::fs::create_dir_all(at.parent().context("a file below partitions")?)?;
+        std::fs::copy(host, &at)
+            .with_context(|| format!("copying {} to {}", host.display(), at.display()))?;
+    }
+    Ok(data)
+}
+
+/// Row `user-partition` (plan u1a, D-G3 a): row `privapp`'s fixture and allowlist as a per-user partition source, plain copies in a fresh data root's `partitions/product`, no `--file`.
+/// atld places them in the runtime root's /product, and the privapp checks hold for them: scanned beside the platform packages; FLAG_SYSTEM and a sourceDir in /product; the allowlisted
+/// privileged permission GRANTED (the grant needs the privileged flag, and the product sourceDir is the partition; the fixture cannot read privateFlags, a hidden API); no allowlist
+/// violation; a sandbox write to the sourceDir fails EROFS. Controls: a file under `partitions/vendor/` stops atld at start, the log naming it; the same path given by a `--file` row
+/// and by the source stops atld at start (`two files at`). The deny run (the allowlist row as `<deny-permission>`) leaves the permission DENIED: placement grants nothing the allowlist does not.
+fn user_partition_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
+    let rt = fixture_runtime(root, args)?;
+    let platform = rt
+        .out
+        .join("partitions/product/app")
+        .join(PLATFORM_MODULE)
+        .join(format!("{PLATFORM_MODULE}.apk"));
+    ensure!(
+        platform.is_file(),
+        "missing input {} (xtask native builds goal {PLATFORM_MODULE})",
+        platform.display()
+    );
+    let scanned = format!(
+        "scan: {} system packages, 0 skipped",
+        rt.platform_packages() + 1
+    );
+    let allow = root.join(PRIVAPP_FILE);
+    let apk_rel = format!("product/priv-app/{PLATFORM_MODULE}/{PLATFORM_MODULE}.apk");
+    let allow_rel = "product/etc/permissions/privapp-permissions-atl-fixture.xml";
+    let at = format!(
+        "{}/priv-app/{PLATFORM_MODULE}/{PLATFORM_MODULE}.apk",
+        atl_android_paths::PRODUCT
+    );
+    let dir = work.join("user-partition");
+    let source = [
+        (platform.as_path(), apk_rel.as_str()),
+        (allow.as_path(), allow_rel),
+    ];
+    let data = partition_data(&dir, "source", &source)?;
+    let left = privapp_start(rt.with_data_root(&data), &dir.join("source"))?;
+    let mut checks: Vec<(String, bool)> = vec![
+        (
+            "row user-partition: the services scanned the fixture beside the platform packages"
+                .into(),
+            left.logs.contains(&scanned),
+        ),
+        (
+            "row user-partition: FLAG_SYSTEM, sourceDir in /product".into(),
+            left.app
+                .contains(&format!("{PLATFORM_MODULE}: system true source {at}")),
+        ),
+        (
+            format!(
+                "row user-partition: allowlisted, platform-signed partition package holds {PRIVILEGED}"
+            ),
+            left.app
+                .contains(&format!("{PLATFORM_MODULE}: self {PRIVILEGED} GRANTED")),
+        ),
+        (
+            "row user-partition: no allowlist violation".into(),
+            !left
+                .logs
+                .lines()
+                .any(|l| l.contains(VIOLATION) && l.contains(FIXTURE_PACKAGE)),
+        ),
+        (
+            "row user-partition: a sandbox write to the sourceDir fails EROFS".into(),
+            left.app
+                .contains(&format!("{PLATFORM_MODULE}: write EROFS")),
+        ),
+        (
+            "row user-partition: the fixture runs to its done line".into(),
+            !left.exited && left.app.contains(PLATFORM_DONE),
+        ),
+    ];
+    // negative arm: privapp's deny run on the partition (the allowlist row as <deny-permission>): the same package does not hold the privileged permission
+    let deny_allow = dir.join("deny-allowlist.xml");
+    let deny_text =
+        std::fs::read_to_string(&allow)?.replace("<permission name=", "<deny-permission name=");
+    std::fs::write(&deny_allow, deny_text)?;
+    let deny = partition_data(
+        &dir,
+        "deny",
+        &[
+            (platform.as_path(), apk_rel.as_str()),
+            (deny_allow.as_path(), allow_rel),
+        ],
+    )?;
+    let denied = privapp_start(
+        fixture_runtime(root, args)?.with_data_root(&deny),
+        &dir.join("deny"),
+    )?;
+    checks.push((
+        format!(
+            "row user-partition: a deny-permission row, the same package does not hold {PRIVILEGED}"
+        ),
+        !denied.exited
+            && denied
+                .app
+                .contains(&format!("{PLATFORM_MODULE}: self {PRIVILEGED} DENIED")),
+    ));
+    // control 1: a file under partitions/vendor/ (no partition source) stops atld at start, and the log names the file
+    let vendor_rel = "vendor/etc/permissions/atl-vendor-probe.xml";
+    let vendor = partition_data(&dir, "vendor", &[(allow.as_path(), vendor_rel)])?;
+    let vendor_file = vendor.join("partitions").join(vendor_rel);
+    let refused = privapp_start(
+        fixture_runtime(root, args)?.with_data_root(&vendor),
+        &dir.join("vendor"),
+    )?;
+    checks.push((
+        "row user-partition: a file under partitions/vendor/ stops atld at start, naming it".into(),
+        refused.exited && refused.logs.contains(&vendor_file.display().to_string()),
+    ));
+    // control 2: the same path given by a --file row and by the source stops atld at start
+    let dup = partition_data(&dir, "dup", &source)?;
+    let rt = fixture_runtime(root, args)?
+        .with_fixture_file(platform.clone(), &at)
+        .with_data_root(&dup);
+    let twice = privapp_start(rt, &dir.join("dup"))?;
+    checks.push((
+        "row user-partition: a path given by --file and by the source stops atld at start (two files at)".into(),
+        twice.exited && twice.logs.contains("two files at ") && twice.logs.contains(&apk_rel),
+    ));
+    let checks: Vec<(&str, bool)> = checks.iter().map(|(n, ok)| (n.as_str(), *ok)).collect();
+    Ok(judge_rows("user-partition", &checks, &dir, || None))
 }
 
 /// The system arm: the fixture in /product (FLAG_SYSTEM, nonprivileged), no launch. One start at boot with no Activity; its host pid killed, then a new start, logged as a persistent

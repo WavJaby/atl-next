@@ -363,10 +363,9 @@ fn data_root_name(target: &str) -> String {
     format!("apk-{stem}")
 }
 
-/// `--user-data`'s dir: atld's default data root, the rule an installed ATL keeps its data by (atl-platform-host `user_data_root`, which reads the environment).
+/// `--user-data`'s dir: atld's default data root, the rule an installed ATL keeps its data by (atl-data-root `resolve`, the user's data dir from the environment).
 fn user_data_dir() -> Result<PathBuf> {
-    atl_platform_host::user_data_root()
-        .context("--user-data: no data dir: neither XDG_DATA_HOME nor HOME names an absolute dir")
+    atl_data_root::resolve(None).context("--user-data")
 }
 
 /// The data root of a run: a fresh one in the run dir (with the run dir's lock, held for the run), or the reused one of `--reuse-data-root DIR` / `--user-data`. Prints `run-apk: data root: fresh|reused <path>`.

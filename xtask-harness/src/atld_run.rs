@@ -1822,10 +1822,14 @@ pub fn fresh_data_root(root: &Path) -> PathBuf {
     root.with_file_name(name)
 }
 
-/// `package`'s data dirs under `data_root` as atld lays them out (crates/atld host_layout.rs): `apps/<p>/{data,data_de,external}`. Its code is `apps/<p>/apk`.
+/// `package`'s data dirs under `data_root` as atld lays them out (atl-data-root `package_dir`): `apps/<p>/{data,data_de,external}`. Its code is `apps/<p>/apk`.
 pub fn package_data_dirs(data_root: &Path, package: &str) -> [PathBuf; 3] {
-    let app = data_root.join("apps").join(package);
-    [app.join("data"), app.join("data_de"), app.join("external")]
+    [
+        atl_data_root::Item::Data,
+        atl_data_root::Item::DataDe,
+        atl_data_root::Item::External,
+    ]
+    .map(|item| atl_data_root::package_dir(data_root, package, item))
 }
 
 /// `pm clear` of `package` on the persistent `data_root` (run-apk `--clear-data`): its user and device-protected data dirs and its external dirs ([`package_data_dirs`]).
@@ -1850,9 +1854,9 @@ pub fn clear_package_data(data_root: &Path, package: &str) -> Result<()> {
             std::fs::remove_dir_all(&dir).with_context(|| format!("clearing {}", dir.display()))?;
         }
     }
-    // ShortcutService.handlePackageDataCleared drops the package's shortcuts: its file in the services' state dir (atld host_layout::system_dir, atl_services::shortcut::package_file)
-    let shortcuts = data_root
-        .join("system/shortcut_service/packages")
+    // ShortcutService.handlePackageDataCleared drops the package's shortcuts: its file in the services' state dir (atl_data_root::system_dir, atl_services::shortcut::package_file)
+    let shortcuts = atl_data_root::system_dir(data_root)
+        .join("shortcut_service/packages")
         .join(format!("{package}.json"));
     if shortcuts.exists() {
         std::fs::remove_file(&shortcuts)

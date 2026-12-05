@@ -39,10 +39,16 @@ uses = ["binder", "android-paths", "diag"]
 crates = ["atl-android-paths"]
 exports = ["atl-android-paths"]
 
+# the data root's layout (`--data-root`, default `$XDG_DATA_HOME/atl`): apps/<package>/, device/data, system/, the per-user partition sources partitions/, the lock; the one home of those paths for atld, the gates and run-apk (plan U1a)
+[data-root]
+crates = ["atl-data-root"]
+exports = ["atl-data-root"]
+uses = ["platform-host", "android-paths"]
+
 # M2 wiring: binderd, servicemanager, the services and the apps, each a process started through the broker; serves the services' process control; the install step reads the package records (services' plain types); the VINTF manifests declare the graphics HALs (gralloc's definitions); the system font files come from the desktop's fonts (fonts); the run's end summary parses every process's counter lines (diag); its web engine probe loads the WebView module through the facade (platform-ui) to decide FEATURE_WEBVIEW; the services' notifications go to the desktop through platform-host under the app's desktop id (launch: `app_id`)
 [atld]
 crates = ["atld"]
-uses = ["binder", "broker", "diag", "gralloc", "launch", "platform-host", "platform-ui", "property-service", "services", "services-types", "services-wire", "android-paths", "fonts", "fonts-table", "sepolicy"]
+uses = ["binder", "broker", "diag", "gralloc", "launch", "platform-host", "platform-ui", "property-service", "services", "services-types", "services-wire", "android-paths", "fonts", "fonts-table", "sepolicy", "data-root"]
 
 # the user's launch surface (plan gpu-selection S2.5): `run --gpu`, the per-app GPU preference, the `.desktop` writer; it execs the ATL command (or switcherooctl) and links no ATL crate; exports the app's desktop id (`app_id`), which atld's notifications, the app's window (composer) and its audio streams (launcher) carry
 [launch]
@@ -296,8 +302,8 @@ uses = ["layout", "services-types", "android-paths", "fonts-table", "exec-fixtur
 # the runtime harness: `cargo xtask test|run-apk|remote` and the check steps that need product logic (gl-proxies), run by xtask as a process
 [xtask-harness]
 crates = ["xtask-harness"]
-# xtask: its library; broker: its control protocol, mounts and launcher, used by the runtime gates; services-types: the package manifest records the gates write for atld; gralloc: the VINTF declarations and mapper library name the gralloc gate and atld share; native-bridge: its library name, staged for atld runs, its binding table (step gl-proxies) and its `isSupported` classifier the jni-fixture gate runs on the fixture; android-paths: the guest paths of the records it writes; platform-host: the app sandbox's access and the PipeWire socket; host-load: the gate's host-load record and its live samples (the starvation rule); generators: the aarch64 thunk-pool emitter (atl_bridgegen::aarch64) writes the QEMU spike fixture's pool, and the spike check reads it back; property-service: the default property set the installer gate maps, with the device ABI list replaced for its break abi-arm64; fonts + fonts-table: the product's font list over the desktop's fontconfig, as atld builds it (step host-fonts); sepolicy: the service access table and spawn domains the sepolicy gate checks; labwc-setup: the outputs and seat devices of every headless labwc (nested_wayland.rs); wayland-wire: the wire client and fd forwarding (nested_wayland.rs, wayland_proxy.rs); exec-fixture: the fake tools of its gates and tests (dev-dependency)
-uses = ["xtask", "layout", "broker", "services-types", "gralloc", "platform-host", "native-bridge", "android-paths", "host-load", "generators", "property-service", "diag", "fonts", "fonts-table", "sepolicy", "labwc-setup", "wayland-wire", "exec-fixture"]
+# xtask: its library; broker: its control protocol, mounts and launcher, used by the runtime gates; services-types: the package manifest records the gates write for atld; gralloc: the VINTF declarations and mapper library name the gralloc gate and atld share; native-bridge: its library name, staged for atld runs, its binding table (step gl-proxies) and its `isSupported` classifier the jni-fixture gate runs on the fixture; android-paths: the guest paths of the records it writes; platform-host: the app sandbox's access and the PipeWire socket; host-load: the gate's host-load record and its live samples (the starvation rule); generators: the aarch64 thunk-pool emitter (atl_bridgegen::aarch64) writes the QEMU spike fixture's pool, and the spike check reads it back; property-service: the default property set the installer gate maps, with the device ABI list replaced for its break abi-arm64; fonts + fonts-table: the product's font list over the desktop's fontconfig, as atld builds it (step host-fonts); sepolicy: the service access table and spawn domains the sepolicy gate checks; labwc-setup: the outputs and seat devices of every headless labwc (nested_wayland.rs); wayland-wire: the wire client and fd forwarding (nested_wayland.rs, wayland_proxy.rs); exec-fixture: the fake tools of its gates and tests (dev-dependency); data-root: the data root's package dirs and shortcut file the gates read and clear (atld_run.rs), run-apk's default data dir (run_apk.rs)
+uses = ["xtask", "layout", "broker", "services-types", "gralloc", "platform-host", "native-bridge", "android-paths", "host-load", "generators", "property-service", "diag", "fonts", "fonts-table", "sepolicy", "labwc-setup", "wayland-wire", "exec-fixture", "data-root"]
 
 # test support: writes executables that no fork of this process holds a write fd on at exec (ETXTBSY); dev-dependency of xtask, xtask-harness and atl-launch only
 [exec-fixture]

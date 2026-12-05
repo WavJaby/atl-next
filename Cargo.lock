@@ -283,6 +283,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "atl-data-root"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "atl-android-paths",
+ "atl-platform-host",
+ "rustix",
+]
+
+[[package]]
 name = "atl-diag"
 version = "0.0.0"
 dependencies = [
@@ -893,6 +903,7 @@ dependencies = [
  "atl-android-paths",
  "atl-binderd",
  "atl-broker",
+ "atl-data-root",
  "atl-diag",
  "atl-fonts",
  "atl-fonts-table",
@@ -3100,6 +3111,7 @@ dependencies = [
  "atl-android-paths",
  "atl-bridgegen",
  "atl-broker",
+ "atl-data-root",
  "atl-diag",
  "atl-exec-fixture",
  "atl-fonts",

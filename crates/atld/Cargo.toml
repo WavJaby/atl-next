@@ -12,6 +12,7 @@ anyhow.workspace = true
 atl-binderd = { path = "../atl-binderd" }
 atl-android-paths = { path = "../atl-android-paths" }
 atl-broker = { path = "../atl-broker" }
+atl-data-root = { path = "../atl-data-root" }
 atl-diag = { path = "../atl-diag" }
 atl-fonts = { path = "../atl-fonts" }
 atl-fonts-table = { path = "../atl-fonts-table" }

@@ -12,6 +12,8 @@ anyhow.workspace = true
 atl-android-paths = { path = "../crates/atl-android-paths" }
 atl-bridgegen = { path = "../crates/atl-bridgegen" }
 atl-broker = { path = "../crates/atl-broker" }
+# the data root's layout: the gates' package dirs and shortcut file (atld_run.rs), run-apk's --user-data (run_apk.rs)
+atl-data-root = { path = "../crates/atl-data-root" }
 # the zygote gate's plan channel (zygote.rs)
 atl-specialize = { path = "../crates/atl-specialize" }
 atl-fonts = { path = "../crates/atl-fonts" }

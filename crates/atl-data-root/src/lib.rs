@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
 //! The data root's layout (`--data-root`, default `$XDG_DATA_HOME/atl`, kept across runs) and the one-time move of the old single device tree into it.
 //! - `apps/<package>/`: one host root per package (maintainer layout 2026-10-29): `apk` (code, ro at `/data/app/<package>`), `data` (`/data/user/0/<package>`, its `cache`/`code_cache` inside as on AOSP),
 //!   `data_de` (device-protected `/data/user_de/0/<package>`), `external/{data,obb}` (`/storage/emulated/0/Android/{data,obb}/<package>`). System packages' data lives here like any package's.
@@ -6,6 +7,8 @@
 //!   Later slices move them (system state -> `system/`, regenerable state -> the XDG cache root).
 //! - `system/`: the services' own state, no Android path (atl-services `--system-dir`): `shortcut_service/`, user 0's shortcuts (atl_services::shortcut); `package-state.json`, user 0's component enabled settings (atl_services::package_state);
 //!   `packages.json`, every package's appId, code path, version and flags and the shared users' appIds (atl_services::package_settings, packages.xml's role).
+//! - `partitions/{product,system_ext}/`: the per-user partition sources (plan U1a, D-G3 a): every file below them is placed at the same path in the runtime root's /product or /system_ext at start ([`partitions`]).
+//!   Nothing else is a source: a file under another name, a link or a special file refuses the start. Read-only in every process that sees a partition.
 //! - `.lock`: held by the one atld using the root ([`lock`]), its pid inside.
 
 use std::io::Write;
@@ -13,6 +16,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use atl_android_paths::valid_package_name;
+
+/// The Android partitions a per-user partition source may hold, as their paths in the runtime root (`/product`, `/system_ext`); the source dir names are these without `/`.
+pub const PARTITION_SOURCES: [&str; 2] =
+    [atl_android_paths::PRODUCT, atl_android_paths::SYSTEM_EXT];
 
 /// One per-package dir: its name under `apps/<package>/` and where the old device tree (`device/`, before 2026-11-17's per-package layout) kept it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +96,65 @@ pub fn system_dir(data_root: &Path) -> PathBuf {
     data_root.join("system")
 }
 
+/// `partitions`: the per-user partition sources, `<data_root>/partitions/{product,system_ext}/`.
+pub fn partitions_dir(data_root: &Path) -> PathBuf {
+    data_root.join("partitions")
+}
+
+/// The regular files below the partition sources: (host path, path relative to the root, i.e. the Android path without `/`), each dir in name order.
+/// Absent `partitions/`: none. Any other entry below it (a file outside a source, a link, a special file) refuses the start, naming its host path.
+pub fn partitions(data_root: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
+    let base = partitions_dir(data_root);
+    let mut out = Vec::new();
+    if base.is_dir() {
+        walk(&base, &base, &mut out)?;
+    }
+    Ok(out)
+}
+
+/// [`partitions`]' walk of `dir` below `base`.
+fn walk(base: &Path, dir: &Path, out: &mut Vec<(PathBuf, PathBuf)>) -> Result<()> {
+    let mut entries = std::fs::read_dir(dir)
+        .with_context(|| format!("reading {}", dir.display()))?
+        .collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for e in entries {
+        let host = e.path();
+        let kind = e.file_type()?;
+        if kind.is_dir() {
+            walk(base, &host, out)?;
+            continue;
+        }
+        let rel = host.strip_prefix(base)?.to_path_buf();
+        let in_source = rel.components().count() > 1
+            && rel.components().next().is_some_and(|first| {
+                PARTITION_SOURCES
+                    .iter()
+                    .any(|s| first.as_os_str() == s.trim_start_matches('/'))
+            });
+        if kind.is_file() && in_source {
+            out.push((host, rel));
+        } else {
+            anyhow::bail!(
+                "{}: not a plain file below a partition source ({})",
+                host.display(),
+                PARTITION_SOURCES.join(", ")
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The data root: `explicit` (`--data-root`) made absolute, else atl-platform-host's user data root (XDG, then HOME).
+pub fn resolve(explicit: Option<&Path>) -> Result<PathBuf> {
+    match explicit {
+        Some(d) => Ok(std::path::absolute(d)?),
+        None => atl_platform_host::user_data_root().context(
+            "no default data root: neither XDG_DATA_HOME nor HOME names an absolute dir; pass an explicit data root",
+        ),
+    }
+}
+
 /// What [`migrate`] did: per package, the items moved, and the packages refused because an item exists in both trees.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Migration {
@@ -152,7 +218,7 @@ mod tests {
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("atl-host-layout-{name}-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("atl-data-root-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -266,6 +332,63 @@ mod tests {
         assert_eq!(m.moved, vec![("d.e".to_owned(), vec![Item::DataDe])]);
         assert_eq!(read(&r, "apps/d.e/data_de/x").as_deref(), Some("de"));
         assert!(!r.join("apps/d.e/data").exists());
+        std::fs::remove_dir_all(&r).unwrap();
+    }
+
+    /// Each file below product/ or system_ext/ is listed with its path below `partitions/`, in name order at every level.
+    #[test]
+    fn partitions_lists_sources() {
+        let r = scratch("sources");
+        plant(&r, "partitions/system_ext/app/B/B.apk", "b");
+        plant(&r, "partitions/product/priv-app/A/A.apk", "a");
+        plant(&r, "partitions/product/etc/permissions/p.xml", "p");
+        let found = partitions(&r).unwrap();
+        let rels: Vec<PathBuf> = found.iter().map(|(_, rel)| rel.clone()).collect();
+        assert_eq!(
+            rels,
+            [
+                "product/etc/permissions/p.xml",
+                "product/priv-app/A/A.apk",
+                "system_ext/app/B/B.apk",
+            ]
+            .map(PathBuf::from)
+        );
+        assert_eq!(
+            found[0].0,
+            r.join("partitions/product/etc/permissions/p.xml")
+        );
+        std::fs::remove_dir_all(&r).unwrap();
+    }
+
+    /// A file under no source, and a link under a source, each refuse the start: the error names the host path.
+    #[test]
+    fn partitions_refuses_other_entries() {
+        let r = scratch("refuse");
+        plant(&r, "partitions/product/x.xml", "ok");
+        plant(&r, "partitions/vendor/etc/permissions/v.xml", "v");
+        let vendor = r.join("partitions/vendor/etc/permissions/v.xml");
+        let err = partitions(&r).unwrap_err();
+        assert!(
+            format!("{err:#}").contains(&vendor.display().to_string()),
+            "{err:#}"
+        );
+        std::fs::remove_dir_all(r.join("partitions/vendor")).unwrap();
+        let link = r.join("partitions/product/link.xml");
+        std::os::unix::fs::symlink(r.join("partitions/product/x.xml"), &link).unwrap();
+        let err = partitions(&r).unwrap_err();
+        assert!(
+            format!("{err:#}").contains(&link.display().to_string()),
+            "{err:#}"
+        );
+        std::fs::remove_dir_all(&r).unwrap();
+    }
+
+    /// No `partitions/` dir (a data root from before U1a): no sources, so nothing is placed.
+    #[test]
+    fn partitions_absent_is_empty() {
+        let r = scratch("absent");
+        assert!(partitions(&r).unwrap().is_empty());
+        assert_eq!(partitions_dir(&r), r.join("partitions"));
         std::fs::remove_dir_all(&r).unwrap();
     }
 }
