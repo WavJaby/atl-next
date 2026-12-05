@@ -40,8 +40,12 @@ pub(crate) const PRESENT_LINE: &str = "atl-composer: ui: present";
 /// What a remote run returns under its scratch dir besides the logs: atld's log, its exit code (`atld.rc`) and its end time (`end.ms`, the target's clock).
 const END_FILES: [&str; 3] = ["atld.log", "atld.rc", "end.ms"];
 /// The scratch files a remote run keeps in its numbered dir: the next run uses the same scratch, and what stayed only there would be overwritten or read as that run's.
+/// The agent's log (stdout + stderr of `scenario-live` / `--interactive`: its proxy's tier line) is one of them; a driven run that drops it loses the proxy's tier.
 fn kept_files() -> impl Iterator<Item = &'static str> {
-    END_FILES.into_iter().chain(remote::DISPLAY_LOGS)
+    END_FILES
+        .into_iter()
+        .chain(remote::DISPLAY_LOGS)
+        .chain([remote::AGENT_LOG])
 }
 /// How long past the target's limit the transfer may run (its tar and ssh) before it is stopped and the run fails.
 pub(crate) const TRANSFER_MARGIN: Duration = Duration::from_secs(60);
@@ -344,8 +348,9 @@ impl Args {
     }
 }
 
-/// The fresh data root's name in the run dir for `target`: a row as it is (lowercase letters, digits, `-`), an APK path as `apk-<file stem>` with every byte outside `[a-z0-9._-]` mapped to `-`.
-fn data_root_name(target: &str) -> String {
+/// The run's name for `target`, the fresh data root's and the remote row's: a row as it is (lowercase letters, digits, `-`), an APK path as `apk-<file stem>` with every byte outside `[a-z0-9._-]` mapped to `-`.
+/// Always one path component: a user path is never joined onto a dir ([`remote_row_logs`]).
+fn run_name(target: &str) -> String {
     if test_apks::names_row(target) {
         return target.to_owned();
     }
@@ -361,6 +366,14 @@ fn data_root_name(target: &str) -> String {
         })
         .collect();
     format!("apk-{stem}")
+}
+
+/// The remote row of `target` under `out`: `out/<REMOTE_DIR>/<log_dir>/run-apk/<run_name>`, one dir per run of it ([`next_run_dir`]).
+fn remote_row_logs(out: &Path, log_dir: &str, target: &str) -> PathBuf {
+    out.join(remote::REMOTE_DIR)
+        .join(log_dir)
+        .join("run-apk")
+        .join(run_name(target))
 }
 
 /// `--user-data`'s dir: atld's default data root, the rule an installed ATL keeps its data by (atl-data-root `resolve`, the user's data dir from the environment).
@@ -379,7 +392,7 @@ fn data_root(root: &Path, args: &Args) -> Result<(PathBuf, Option<xtask::build_p
     };
     Ok(match reused {
         None => {
-            let (dir, held) = xtask::out_run::fresh_root(root, &data_root_name(&args.target))?;
+            let (dir, held) = xtask::out_run::fresh_root(root, &run_name(&args.target))?;
             println!(
                 "run-apk: data root: fresh {} (empty, the APK is installed into it)",
                 dir.display()
@@ -1002,12 +1015,6 @@ pub fn remote(root: &Path, a: &RemoteArgs) -> Result<ExitCode> {
     let work = rt.out.join("run-apk");
     std::fs::create_dir_all(&work)?;
     let m = package(&rt, &files, pin.as_ref(), &a.target)?;
-    let stem = files[0]
-        .path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("apk")
-        .to_owned();
     let run = run_of(&work, files, &m, &args.log_tags);
     // atld_run `fresh_data_root`: beside the target's copy of the run root, removed with it at the start
     println!(
@@ -1017,17 +1024,7 @@ pub fn remote(root: &Path, a: &RemoteArgs) -> Result<ExitCode> {
     // the record first: the bundle is what the run reads (remote.rs `Target::of`)
     rt.record_inputs(&run)?;
     let target = remote::Target::of(root, &rt.out, "run-apk", &a.host, a.brk)?;
-    let stem = if test_apks::names_row(&a.target) {
-        a.target.clone()
-    } else {
-        stem
-    };
-    let row_logs = rt
-        .out
-        .join(remote::REMOTE_DIR)
-        .join(target.log_dir())
-        .join("run-apk")
-        .join(&stem);
+    let row_logs = remote_row_logs(&rt.out, &target.log_dir(), &a.target);
     let script = Duration::from_millis(a.pointer.as_deref().map_or(0, script_wait_ms));
     let limit = window::LIMIT + Duration::from_secs(hold) + script;
     if !a.apply {
@@ -1403,7 +1400,7 @@ fn remote_scenario_run(
     job: RemoteDrive<'_>,
     control: Option<&str>,
 ) -> Result<ScenarioVerdict> {
-    use crate::remote::{AGENT_LOG, AGENT_RC, AGENT_SHOTS, Agent, LIVE_JSON, REMOTE_DIR};
+    use crate::remote::{AGENT_LOG, AGENT_RC, AGENT_SHOTS, Agent, LIVE_JSON};
     let started = Instant::now();
     let (pin, files) = source(root, &args.target)?;
     let cadence_fps = pin.as_ref().and_then(|row| row.cadence_fps);
@@ -1443,12 +1440,7 @@ fn remote_scenario_run(
     // the record first: the bundle is what the run reads (remote.rs `Target::of`)
     rt.record_inputs(&run)?;
     let target = remote::Target::of(root, &rt.out, "run-apk", &a.host, a.brk)?;
-    let row_logs = rt
-        .out
-        .join(REMOTE_DIR)
-        .join(target.log_dir())
-        .join("run-apk")
-        .join(&args.target);
+    let row_logs = remote_row_logs(&rt.out, &target.log_dir(), &args.target);
     std::fs::create_dir_all(&run.scratch)?;
     let mut agent_args: Vec<String> = vec![
         "scenario-live".to_owned(),
@@ -1500,7 +1492,7 @@ fn remote_scenario_run(
         verdict::gate("remote run-apk", &problems)
     );
     let logs = next_run_dir(&row_logs)?;
-    for name in kept_files().chain([LIVE_JSON, AGENT_RC, AGENT_LOG]) {
+    for name in kept_files().chain([LIVE_JSON, AGENT_RC]) {
         let _ = std::fs::remove_file(run.scratch.join(name));
     }
     for dir in [remote::PW_SAMPLES, AGENT_SHOTS] {
@@ -2911,6 +2903,47 @@ mod tests {
         assert_eq!(next_run_dir(&row).unwrap(), row.join("8"));
         assert!(first.join("shot.png").exists());
         std::fs::remove_dir_all(&row).unwrap();
+    }
+
+    /// An APK path names its row by its file stem; `join` with the path itself would replace the log dir (the run then fails "creating <apk>: File exists").
+    #[test]
+    fn a_path_target_gets_a_row_under_the_log_dir() {
+        let out = Path::new("/out/remote");
+        let logs = out.join(remote::REMOTE_DIR).join("laptop_local/run-apk");
+        let row = remote_row_logs(out, "laptop_local", "/home/u/apks/Unciv 1288.apk");
+        assert_eq!(row, logs.join("apk-unciv-1288"));
+        assert_eq!(
+            remote_row_logs(out, "laptop_local", "fossify-math"),
+            logs.join("fossify-math")
+        );
+    }
+
+    /// The agent's log (its proxy's tier line among it) comes back with the run's logs.
+    #[test]
+    fn an_agent_log_comes_back_with_the_run() {
+        let work = std::env::temp_dir().join(format!("atl-agent-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        let run = Run {
+            root: work.join("root"),
+            scratch: work.join("scratch"),
+            launch: None,
+            packages: vec![],
+            libraries: vec![],
+            shell: None,
+            log_tags: String::new(),
+        };
+        std::fs::create_dir_all(&run.scratch).unwrap();
+        let line = "idle inhibit: held on the window surface";
+        std::fs::write(
+            run.scratch.join(remote::AGENT_LOG),
+            format!("drive: 1\n{line}\n"),
+        )
+        .unwrap();
+        let to = work.join("1");
+        copy_logs(&run, &to).unwrap();
+        let back = std::fs::read_to_string(to.join(remote::AGENT_LOG)).unwrap();
+        assert!(back.lines().any(|l| l == line), "{back}");
+        std::fs::remove_dir_all(&work).unwrap();
     }
 
     /// Every print_summary block is forwarded (API, prop, a future family); other atld lines are not.
