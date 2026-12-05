@@ -21,7 +21,7 @@ extern crate gui_aidl_types_rs;
 mod capture;
 mod compositor;
 
-use atl_parcelables::android::accounts::Account;
+use atl_parcelables::android::accounts::{Account, AuthenticatorDescription};
 use atl_parcelables::android::app::ActivityManager_MemoryInfo;
 use atl_parcelables::android::app::ActivityManager_PendingIntentInfo;
 use atl_parcelables::android::app::ActivityManager_RunningAppProcessInfo;
@@ -405,6 +405,9 @@ fn round_trip(class: &str, input: &[u8], mode: i32) -> Result<Vec<u8>, String> {
         "android.os.storage.StorageVolume" => round_trip_as::<StorageVolume>(input, mode),
         "android.os.LocaleList" => round_trip_as::<LocaleList>(input, mode),
         "android.accounts.Account" => round_trip_as::<Account>(input, mode),
+        "android.accounts.AuthenticatorDescription" => {
+            round_trip_as::<AuthenticatorDescription>(input, mode)
+        }
         "android.content.pm.ShortcutInfo" => {
             round_trip_as::<atl_parcelables::android::content::pm::ShortcutInfo>(input, mode)
         }

@@ -403,6 +403,8 @@ public class ParcelTruth {
         check("LocaleList:empty", LocaleList.getEmptyLocaleList(), LocaleList.CREATOR);
         // an app's own Account argument to the account service (atl-services account.rs: addAccountExplicitly, getPassword, ...); accessId null
         check("Account", new android.accounts.Account("atl", "com.example.atltest"), android.accounts.Account.CREATOR);
+        // an installer-read authenticator (atl-app-launcher package.rs; account.rs getAuthenticatorTypes): label/icon/prefs ids as the XML's resources give them, customTokens set
+        check("AuthenticatorDescription", new android.accounts.AuthenticatorDescription("org.atl.fixture.account", "com.example.atltest", 0x7f0f0001, 0x7f020001, 0x7f020002, 0x7f050001, true), android.accounts.AuthenticatorDescription.CREATOR);
         checkInputChannel("InputChannel");
         check("PointerIcon", systemIcon(PointerIcon.TYPE_ARROW), PointerIcon.CREATOR);
         // TYPE_CUSTOM as AOSP writes it into a Parcel: in place (768 B), ashmem (16 KB > 12 KB), with a gainmap, and a nested gainmap (refused)

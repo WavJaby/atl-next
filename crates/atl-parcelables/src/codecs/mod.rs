@@ -6,6 +6,7 @@
 pub mod android {
     pub mod accounts {
         pub mod Account;
+        pub mod AuthenticatorDescription;
     }
     pub mod app {
         pub mod ActivityManager_MemoryInfo;
