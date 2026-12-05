@@ -110,16 +110,75 @@ fn series(version: &str) -> &str {
     }
 }
 
-/// The names the baseline library exports (defined, global, dynamic): the GTK 4.14 set. The deb is extracted into a fresh per-process directory of the cache (check and a runtime run's staging may read it at once), removed after reading; nothing in it is run.
+/// The names the baseline library exports (defined, global, dynamic): the GTK 4.14 set, cached per deb sha ([`symbols_in`]). A miss extracts the deb into a per-process dir of the cache, removed after reading; nothing in it is run.
 pub fn symbols(root: &Path) -> Result<BTreeSet<String>> {
     let row = load(root)?;
-    let deb = deb(root)?;
-    let dir = cache_dir(root)?.join(format!("x-{}-{}", row.sha256, std::process::id()));
-    let names = extracted_symbols(&row, &deb, &dir);
+    symbols_in(&cache_dir(root)?, &row, || deb(root), extracted_symbols)
+}
+
+/// [`symbols`] over an injected cache dir, deb source and extractor. The set is cached per deb sha (`symbols-<sha>.txt`): a hit skips the deb and the extraction; a miss runs `deb` then `extract` on a per-process dir, removed after reading. `deb` runs on a miss only; `extract` gets the row, the deb and the dir it may use.
+fn symbols_in(
+    cache: &Path,
+    row: &Row,
+    deb: impl FnOnce() -> Result<PathBuf>,
+    extract: impl FnOnce(&Row, &Path, &Path) -> Result<BTreeSet<String>>,
+) -> Result<BTreeSet<String>> {
+    let file = cache.join(format!("symbols-{}.txt", row.sha256));
+    if let Some(names) = read_cache(&file, row) {
+        return Ok(names);
+    }
+    let deb = deb()?;
+    let dir = cache.join(format!("x-{}-{}", row.sha256, std::process::id()));
+    let names = extract(row, &deb, &dir);
     if dir.exists() {
         std::fs::remove_dir_all(&dir).with_context(|| dir.display().to_string())?;
     }
-    names
+    let names = names?;
+    write_cache(cache, &file, row, &names)?;
+    Ok(names)
+}
+
+/// First line of a cache file: format version, deb sha, name count. Then one name per line, sorted; the file ends with a newline.
+const CACHE_HEADER: &str = "# gtk-baseline symbols v1";
+
+/// The cached set, or None when the file is absent or fails the check: header with this row's sha and the count, the count's number of unique non-empty names, the final newline (a cut file has neither the count nor the newline).
+fn read_cache(path: &Path, row: &Row) -> Option<BTreeSet<String>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let body = text.strip_suffix('\n')?;
+    let mut lines = body.split('\n');
+    let want = format!("{CACHE_HEADER} sha256={} count=", row.sha256);
+    let count: usize = lines.next()?.strip_prefix(&want)?.parse().ok()?;
+    let names: Vec<&str> = lines.collect();
+    if names.len() != count || names.iter().any(|n| n.is_empty()) {
+        return None;
+    }
+    let set: BTreeSet<String> = names.iter().map(|n| (*n).to_owned()).collect();
+    (set.len() == count).then_some(set)
+}
+
+/// Writes the cache file atomically: a `.<pid>.part` beside it, then rename, so a reader never sees a partial file; concurrent misses each write, the last rename wins with the same content.
+fn write_cache(cache: &Path, path: &Path, row: &Row, names: &BTreeSet<String>) -> Result<()> {
+    ensure!(
+        names.iter().all(|n| !n.contains('\n')),
+        "{}: a symbol name holds a newline",
+        path.display()
+    );
+    let mut text = format!(
+        "{CACHE_HEADER} sha256={} count={}\n",
+        row.sha256,
+        names.len()
+    );
+    for name in names {
+        text.push_str(name);
+        text.push('\n');
+    }
+    std::fs::create_dir_all(cache).with_context(|| cache.display().to_string())?;
+    let part = PathBuf::from(format!("{}.{}.part", path.display(), std::process::id()));
+    let result = std::fs::write(&part, text).and_then(|()| std::fs::rename(&part, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    result.with_context(|| path.display().to_string())
 }
 
 /// [`symbols`] of `deb` extracted into `dir`.
@@ -257,6 +316,7 @@ fn cache_dir(root: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
     const VALID: &str = r#"
 [gtk-4-14]
@@ -288,5 +348,73 @@ library = "usr/lib/riscv64-linux-gnu/libgtk-4.so.1"
         assert_eq!(series("4.14.5+ds-0ubuntu0.10"), "4.14");
         assert_eq!(series("4.14.0"), "4.14");
         assert_ne!(series("4.18.6"), "4.14");
+    }
+
+    /// A cache dir of its own under the system temp dir, emptied first.
+    fn scratch(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("xtask-gtk-baseline-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    fn gtk_names() -> BTreeSet<String> {
+        ["gtk_alpha", "gtk_beta", "gtk_gamma"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn a_second_call_reads_the_cache_not_the_deb() {
+        let cache = scratch("hit");
+        let row = parse(VALID).expect("well formed");
+        let (fetches, extracts) = (Cell::new(0), Cell::new(0));
+        let call = || {
+            symbols_in(
+                &cache,
+                &row,
+                || {
+                    fetches.set(fetches.get() + 1);
+                    Ok(PathBuf::from("unused.deb"))
+                },
+                |_, _, _| {
+                    extracts.set(extracts.get() + 1);
+                    Ok(gtk_names())
+                },
+            )
+        };
+        assert_eq!(call().expect("first call"), gtk_names());
+        assert_eq!(call().expect("second call"), gtk_names());
+        assert_eq!(extracts.get(), 1, "second call extracted again");
+        assert_eq!(fetches.get(), 1, "second call took the deb again");
+    }
+
+    #[test]
+    fn a_truncated_cache_file_is_rejected_and_rebuilt() {
+        let cache = scratch("trunc");
+        let row = parse(VALID).expect("well formed");
+        let file = cache.join(format!("symbols-{}.txt", row.sha256));
+        // header claims 3 names; the cut lands mid-name, so no final newline
+        let full = format!(
+            "# gtk-baseline symbols v1 sha256={} count=3\ngtk_alpha\ngtk_beta\ngtk_gamma\n",
+            row.sha256
+        );
+        std::fs::write(&file, &full[..full.len() - 6]).expect("write truncated");
+        let extracts = Cell::new(0);
+        let got = symbols_in(
+            &cache,
+            &row,
+            || Ok(PathBuf::from("unused.deb")),
+            |_, _, _| {
+                extracts.set(extracts.get() + 1);
+                Ok(gtk_names())
+            },
+        )
+        .expect("rebuilt");
+        assert_eq!(got, gtk_names());
+        assert_eq!(extracts.get(), 1, "truncated cache file was trusted");
+        assert_eq!(std::fs::read_to_string(&file).expect("rewritten"), full);
     }
 }
