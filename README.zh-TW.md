@@ -5,6 +5,12 @@
 
 讓 Android 應用程式以原生 Linux 桌面程式執行：ART 16 與 AOSP 框架讓每個應用程式在各自的行程中執行，hwui 透過 GPU 繪製到 GTK4 視窗，其他架構的原生程式碼則經由行程內的 QEMU 引擎執行。每個應用程式行程都在自己的 namespaces 中，以 Landlock 與 seccomp 進行沙箱隔離（`atl-sandbox`）。
 
+<img src="https://github.com/WavJaby/atl-next/releases/download/readme-media/demo.webp" alt="在 ATL 上執行 Fossify Calculator">
+
+在 ATL 上執行 Fossify Calculator。
+
+https://github.com/user-attachments/assets/28ad83d3-8dd3-480b-9ec5-bbe02d91e687
+
 ## 狀態
 
 仍在早期階段，僅供開發者使用：目前還沒有可安裝的套件。尚未提供：安裝目錄樹、`atl` 啟動器、桌面項目（desktop entry）、相容性表。

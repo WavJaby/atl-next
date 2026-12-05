@@ -5,6 +5,12 @@ English | [繁體中文](README.zh-TW.md)
 
 Run Android apps as native Linux desktop programs: ART 16 and the AOSP framework run each app in its own process, hwui draws on the GPU into a GTK4 window, and foreign-arch native code runs through an in-process QEMU engine. Each app process is sandboxed in its own namespaces with Landlock and seccomp (`atl-sandbox`).
 
+<img src="https://github.com/WavJaby/atl-next/releases/download/readme-media/demo.webp" alt="Fossify Calculator running on ATL">
+
+Fossify Calculator running on ATL.
+
+https://github.com/user-attachments/assets/28ad83d3-8dd3-480b-9ec5-bbe02d91e687
+
 ## Status
 
 Early and developer-only: there is no installable package yet. Not yet: an install tree, an `atl` launcher, a desktop entry, a compatibility table.
