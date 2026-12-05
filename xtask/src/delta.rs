@@ -2598,11 +2598,10 @@ mod tests {
         std::fs::write(base.join("build.ninja"), "rule cc\n").unwrap();
         std::fs::write(base.join("gone.o"), "x").unwrap();
         let build = ws.join("build.sh");
-        std::fs::write(
+        atl_exec_fixture::write_exe(
             &build,
             "set -e; d=$1; cd \"$d\"\necho a2 >> target/debug/deps/a.rlib\necho rule ld > build.ninja.tmp && mv build.ninja.tmp build.ninja\nln target/debug/deps/b.rlib target/debug/deps/b-hl.rlib\nrm gone.o\nmkdir -p gen/x && echo g > gen/x/y.h\ntouch -d 2001-02-03 target/debug/deps/a.rlib\nfind . -path ./.delta -prune -o -type d -printf '%P d\\n' -o -type f -printf '%P f %s %n\\n' | sort > \"$2\"\nfind . -type f ! -name .delta -exec cksum {} + | sort >> \"$2\"\nstat -c '%n %Y' target/debug/deps/a.rlib target/debug/deps/b.rlib >> \"$2\"\n",
-        )
-        .unwrap();
+        );
         // pool: a copy
         let pool_dir = out::dir_of(&ws, "p");
         std::fs::create_dir_all(pool_dir.parent().unwrap()).unwrap();

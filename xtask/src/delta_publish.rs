@@ -443,8 +443,8 @@ touch -d 2003-01-01 newdir
             work.display()
         );
         let (build, lister) = (root.join("build.sh"), root.join("list.sh"));
-        std::fs::write(&build, BUILD).unwrap();
-        std::fs::write(&lister, LIST).unwrap();
+        atl_exec_fixture::write_exe(&build, BUILD);
+        atl_exec_fixture::write_exe(&lister, LIST);
         in_userns(
             "set -e; mount -t overlay overlay -o \"$1\" \"$2\"; sh \"$4\" \"$2\"; sh \"$5\" \"$2\" \"$3\"",
             &[Path::new(&opts), &mnt, &list, &build, &lister],
