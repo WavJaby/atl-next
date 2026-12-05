@@ -266,7 +266,8 @@ pub fn build_dir_staleness(root: &Path, explicit: Option<&Path>) -> Result<Optio
 
 /// The record keys gate `gate` needs in guest `isa`'s foreign graph: its declared nb goals as `nb:<isa>:<module>`. The one list both [`foreign_out`] checks and `native --native-bridge <isa> --for <gate>` builds.
 pub fn foreign_goals(root: &Path, gate: &str, isa: &str) -> Result<BTreeSet<String>> {
-    Ok(crate::gate_goals::of(root, gate)?
+    // union, not `of`: it also takes `all-gates` (required_guests)
+    Ok(crate::gate_goals::union(root, &[gate.to_owned()])?
         .nb
         .iter()
         .map(|m| crate::gate_goals::nb_key(isa, m))

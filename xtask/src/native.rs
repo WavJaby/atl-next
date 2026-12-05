@@ -2010,20 +2010,26 @@ mod tests {
         );
     }
 
-    /// The command run-apk's refusal names builds what it gates on: `--native-bridge <isa> --for <gate>` records every goal `build_state::foreign_out` checks, for each foreign guest of the identity host.
+    /// The command a refusal names builds what it gates on: `--native-bridge <isa> --for <gate>` records every goal `build_state::foreign_out` (run-apk) and `gate_out` (all-gates) check, for each foreign guest of the identity host;
+    /// so does refresh_foreign's inner run (no `--for`), which builds what all-gates requires.
     #[test]
     fn foreign_for_builds_the_gated_set() {
         let root = crate::test_root();
         let arches = arches::load(&root).unwrap();
+        let all = crate::gate_goals::ALL;
+        let cases: [(&[&str], &str); 3] = [(&["run-apk"], "run-apk"), (&[all], all), (&[], all)];
         let mut guests = 0;
-        for (isa, row) in &arches {
+        for ((for_gates, gate), (isa, row)) in cases
+            .iter()
+            .flat_map(|c| arches.iter().map(move |r| (c, r)))
+        {
             if row.guest.is_none() || isa == "x86_64" {
                 continue;
             }
             guests += 1;
             let args = Args {
                 goals: Vec::new(),
-                for_gates: vec!["run-apk".to_owned()],
+                for_gates: for_gates.iter().map(|g| (*g).to_owned()).collect(),
                 host: "x86_64".to_owned(),
                 native_bridge: Some(isa.clone()),
                 keys: None,
@@ -2038,10 +2044,10 @@ mod tests {
                 verbose: false,
             };
             let built = args.resolved(&root).unwrap().recorded_goals();
-            let gated = crate::build_state::foreign_goals(&root, "run-apk", isa).unwrap();
-            assert!(!gated.is_empty(), "{isa}");
+            let gated = crate::build_state::foreign_goals(&root, gate, isa).unwrap();
+            assert!(!gated.is_empty(), "{gate} {isa}");
             let lacking: Vec<_> = gated.difference(&built).collect();
-            assert!(lacking.is_empty(), "{isa}: {lacking:?}");
+            assert!(lacking.is_empty(), "{gate} {isa}: {lacking:?}");
         }
         assert!(guests > 0, "arches.toml names no foreign guest");
     }
