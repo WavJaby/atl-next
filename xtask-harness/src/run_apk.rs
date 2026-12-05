@@ -445,7 +445,7 @@ const SUN_PATH: usize = 108;
 pub(crate) fn session_dir(dir: &Path) -> Result<PathBuf> {
     let dir = std::path::absolute(dir)?;
     std::fs::create_dir_all(&dir).with_context(|| format!("making {}", dir.display()))?;
-    let control = dir.join(drive::CONTROL);
+    let control = dir.join(xtask::session::CONTROL);
     ensure!(
         control.as_os_str().len() < SUN_PATH,
         "--interactive: {} is too long for a socket path ({} bytes max): name a shorter dir",
@@ -844,7 +844,7 @@ pub(crate) fn run_on(
                     }
                     (None, Some(dir)) => {
                         let limit = Duration::from_secs(args.session_limit.unwrap_or(0));
-                        let control = session_dir(dir)?.join(drive::CONTROL);
+                        let control = session_dir(dir)?.join(xtask::session::CONTROL);
                         Some(timing::phase("run: session", || {
                             drive::serve(&control, Instant::now() + limit, target)
                         }))
@@ -1364,7 +1364,7 @@ fn remote_session(root: &Path, a: &RemoteArgs, dir: &Path, limit: Duration) -> R
             a.target,
             a.host,
             limit.as_secs(),
-            dir.join(drive::CONTROL).display()
+            dir.join(xtask::session::CONTROL).display()
         );
         return Ok(ExitCode::SUCCESS);
     }
@@ -1533,7 +1533,9 @@ fn remote_scenario_run(
     );
     let mut child = rt.start_atld(&run)?;
     // a session: its socket here reaches the agent's there; `info` polled until the agent serves, then the ready line
-    let here = session.as_ref().map(|(dir, _)| dir.join(drive::CONTROL));
+    let here = session
+        .as_ref()
+        .map(|(dir, _)| dir.join(xtask::session::CONTROL));
     let forward = match (&session, &here) {
         (Some((_, sock)), Some(here)) => remote::forward_socket(&a.host, here, sock)?,
         _ => None,
@@ -1547,7 +1549,7 @@ fn remote_scenario_run(
             && asked.elapsed() >= Duration::from_secs(1)
         {
             asked = Instant::now();
-            if let Ok(info) = drive::ask(here, "info") {
+            if let Ok(info) = xtask::session::ask(here, "info") {
                 ready = true;
                 println!("session: serving {} ({info})", here.display());
             }

@@ -3,15 +3,16 @@
 //! Input goes through the window proxy (wayland_proxy.rs), captures from [`Pictures`], compared in memory: locally the nested compositor's output (screencopy.rs), which holds the window at output (0, 0) ([`NestedCompositor::start_placed`]) at output scale 1;
 //! on a remote target's desktop (run_apk.rs `scenario_agent`) the composer's capture of the window content, never the desktop around it.
 //! The grammar is [`GRAMMAR`], also `run-apk --help`'s text for `--drive`: one source.
-//! A session (`run-apk --interactive`, [`serve`]) is the same driver fed one command at a time from a Unix socket, each answered when done ([`SESSION_GRAMMAR`], client [`send`]).
+//! A session (`run-apk --interactive`, [`serve`]) is the same driver fed one command at a time from a Unix socket, each answered when done (wire, grammar and client: xtask session.rs).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
 use std::time::{Duration, Instant};
+
+use xtask::session::Reply;
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -845,12 +846,6 @@ pub fn run(script: &Script, target: Target<'_>) -> Outcome {
     }
 }
 
-/// The session's socket in its dir (`run-apk --interactive DIR`): the run's server binds it locally; a remote run's is an ssh forward to the target agent's.
-pub const CONTROL: &str = "control.sock";
-/// A session's command grammar (`cargo xtask session --help`).
-pub const SESSION_GRAMMAR: &str = "One command per call, answered when it is done: `session: ok <step>` (exit 0), `session: error <why>` (exit 1, the session goes on), or `session: shot <DIR>/shot-<n>.png <W>x<H>` (written here, whatever host runs the app).
-Commands: any one-line `--drive` step (`run-apk --help`: tap X Y, swipe X1 Y1 X2 Y2 MS (a drag: lists scroll), touch, touch-swipe, key NAME, key-down, key-up, leave, wait MS, wait-frames, wait-log, wait-changed, wait-stable, mark, expect-*, resize) | `shot` (the window content only, never the desktop) | `info` (content size and the coordinate frame) | `quit` (stops the app; the run prints its verdict).
-Coordinates: pixels of the latest `shot` PNG, scaled per axis to the live content, so a point read off the picture lands where it was seen whatever the density or window scale; before any shot, the content's physical pixels (`--pointer`'s unit).";
 /// How long a connection may take to send its command line: a client writes it at once.
 const COMMAND_READ: Duration = Duration::from_secs(5);
 
@@ -1001,18 +996,14 @@ fn answer(
                 hands.set_frame(session_frame(*last_shot));
                 let mut png = Vec::new();
                 image.encode_png(&mut png, png::Compression::default())?;
-                let blank = if image.is_blank() { " blank" } else { "" };
-                println!(
-                    "session: {line} -> png {}x{}{blank}",
-                    image.width, image.height
-                );
-                writeln!(
-                    out,
-                    "png {} {} {}{blank}",
-                    image.width,
-                    image.height,
-                    png.len()
-                )?;
+                let head = Reply::Png {
+                    width: image.width,
+                    height: image.height,
+                    len: png.len(),
+                    blank: image.is_blank(),
+                };
+                println!("session: {line} -> {}", head.line());
+                writeln!(out, "{}", head.line())?;
                 out.write_all(&png)?;
                 return Ok(false);
             }
@@ -1021,107 +1012,12 @@ fn answer(
         Ok(Command::Step(step)) => (hands.run_step(&step).map(|()| show(&step)), false),
     };
     let reply = match reply {
-        Ok(text) => format!("ok {text}"),
-        // one line: the client reads one
-        Err(e) => format!("error {}", format!("{e:#}").replace('\n', "; ")),
+        Ok(text) => Reply::Ok(text),
+        Err(e) => Reply::Error(format!("{e:#}")),
     };
-    println!("session: {line} -> {reply}");
-    writeln!(out, "{reply}")?;
+    println!("session: {line} -> {}", reply.line());
+    writeln!(out, "{}", reply.line())?;
     Ok(quit)
-}
-
-/// `cargo xtask session DIR WORDS...`: sends one command to the session serving `DIR` ([`CONTROL`]) and prints its reply; a shot is written to `DIR/shot-<n>.png`.
-pub fn send(dir: &Path, words: &[String]) -> Result<ExitCode> {
-    // a word with a space was one shell word: quoted again, as the grammar reads it
-    let line = words
-        .iter()
-        .map(|w| {
-            if w.contains(char::is_whitespace) {
-                format!("\"{w}\"")
-            } else {
-                w.clone()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    // a bad command fails here, before the round trip
-    parse_command(&line)?;
-    let sock = dir.join(CONTROL);
-    let (head, mut r) = exchange(&sock, &line)?;
-    let head = head.as_str();
-    let (kind, rest) = head.split_once(' ').unwrap_or((head, ""));
-    match kind {
-        "ok" => {
-            println!("session: ok {rest}");
-            Ok(ExitCode::SUCCESS)
-        }
-        "error" => {
-            println!("session: error {rest}");
-            Ok(ExitCode::FAILURE)
-        }
-        "png" => {
-            let f: Vec<&str> = rest.split(' ').collect();
-            let [w, h, len, blank @ ..] = f.as_slice() else {
-                bail!("a png reply without its size: {head:?}");
-            };
-            let mut png = vec![0; num(len)?];
-            r.read_exact(&mut png)?;
-            let path = next_shot(dir)?;
-            std::fs::write(&path, &png).with_context(|| format!("writing {}", path.display()))?;
-            let blank = if blank.is_empty() {
-                ""
-            } else {
-                " (one colour)"
-            };
-            println!("session: shot {} {w}x{h}{blank}", path.display());
-            Ok(ExitCode::SUCCESS)
-        }
-        "" => bail!(
-            "no answer from {} (the app is not ready yet, or the session ended)",
-            sock.display()
-        ),
-        _ => bail!("not a reply: {head:?}"),
-    }
-}
-
-/// One command's round trip on the socket `sock`: the reply's head line (empty: no answer) and the reader holding what follows it.
-fn exchange(sock: &Path, line: &str) -> Result<(String, BufReader<UnixStream>)> {
-    let mut stream = UnixStream::connect(sock).with_context(|| {
-        format!(
-            "no session serves {} (not started, not ready yet, or ended)",
-            sock.display()
-        )
-    })?;
-    writeln!(stream, "{line}")?;
-    let mut r = BufReader::new(stream);
-    let mut head = String::new();
-    r.read_line(&mut head)?;
-    Ok((head.trim_end().to_owned(), r))
-}
-
-/// The `ok` text of `line` from the session on `sock`; any other reply, or none, is an error (a remote run's readiness probe).
-pub fn ask(sock: &Path, line: &str) -> Result<String> {
-    let (head, _) = exchange(sock, line)?;
-    head.strip_prefix("ok ")
-        .map(str::to_owned)
-        .with_context(|| format!("{line}: {head:?}"))
-}
-
-/// `dir/shot-<n>.png`, n = 1 + the highest there.
-fn next_shot(dir: &Path) -> Result<PathBuf> {
-    let mut n = 0;
-    for entry in std::fs::read_dir(dir).with_context(|| dir.display().to_string())? {
-        let name = entry?.file_name();
-        if let Some(k) = name.to_str().and_then(|s| {
-            s.strip_prefix("shot-")?
-                .strip_suffix(".png")?
-                .parse::<u32>()
-                .ok()
-        }) {
-            n = n.max(k);
-        }
-    }
-    Ok(dir.join(format!("shot-{:03}.png", n + 1)))
 }
 
 /// The phase a script step's time counts in: waits and shots on the app's own clock, input, resizes, checkpoints.
@@ -1899,6 +1795,7 @@ impl Driver<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::ExitCode;
 
     fn steps(script: &str) -> Vec<Step> {
         parse(script).unwrap().steps
@@ -2000,7 +1897,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("atl-session-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let control = dir.join(CONTROL);
+        let control = dir.join(xtask::session::CONTROL);
         let server = {
             let control = control.clone();
             std::thread::spawn(move || {
@@ -2020,14 +1917,16 @@ mod tests {
             std::thread::sleep(POLL);
         }
         let send = |words: &[&str]| {
-            send(
+            xtask::session::send(
                 &dir,
                 &words.iter().map(|w| w.to_string()).collect::<Vec<_>>(),
             )
             .unwrap()
         };
         assert_eq!(send(&["tap", "1", "2"]), ExitCode::SUCCESS);
+        // a step that fails and a line that is none: answered, the session goes on
         assert_eq!(send(&["leave"]), ExitCode::FAILURE);
+        assert_eq!(send(&["tap", "1"]), ExitCode::FAILURE);
         assert_eq!(send(&["wait-log", "app", "a b", "5"]), ExitCode::SUCCESS);
         assert_eq!(send(&["shot"]), ExitCode::SUCCESS);
         assert_eq!(send(&["info"]), ExitCode::SUCCESS);

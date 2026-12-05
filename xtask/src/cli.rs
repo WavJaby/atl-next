@@ -124,9 +124,15 @@ enum Command {
     /// Runtime tests over build outputs (xtask-harness; `test --help` lists them). Not `cargo test`: they need built AOSP artifacts and ART.
     #[command(disable_help_flag = true)]
     Test(Passthrough),
-    /// Sends one command to an interactive run-apk session (`run-apk --interactive DIR`, local or remote) and prints its answer (xtask-harness; `session --help` for the grammar).
-    #[command(disable_help_flag = true)]
-    Session(Passthrough),
+    /// Sends one command to an interactive run-apk session (`run-apk --interactive DIR`, local or remote) and prints its answer (`session --help`: the grammar and the coordinate unit).
+    #[command(long_about = crate::session::GRAMMAR)]
+    Session {
+        /// The session's dir, as given to `--interactive`.
+        dir: std::path::PathBuf,
+        /// The command's words, e.g. `tap 120 300`, `swipe 500 1500 500 500 400`, `key back`, `shot`, `quit`.
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
 }
 
 /// A harness command's arguments, passed through unparsed: the harness owns their syntax, help and verdict line.
@@ -173,9 +179,9 @@ fn namespace(command: &Command) -> (Namespace, &'static str) {
             B,
             "harness gates read their build dir (build_state::gate_out)",
         ),
-        Command::Session(_) => (
+        Command::Session { .. } => (
             Outside,
-            "a client of a running session's socket in the dir it names; reads no build dir",
+            "a client of the session's socket in the dir it names; a running session's namespace holds the checkout's mount lock",
         ),
         Command::Keys(_) => (Outside, "the workspace's key dir only"),
         Command::GateNeed => (
@@ -327,7 +333,7 @@ pub fn main() -> Result<ExitCode> {
         Command::RunApk(p) => harness::pass_through(&root, "run-apk", &p.args),
         Command::Remote(p) => harness::pass_through(&root, "remote", &p.args),
         Command::Test(p) => harness::pass_through(&root, "test", &p.args),
-        Command::Session(p) => harness::pass_through(&root, "session", &p.args),
+        Command::Session { dir, command } => crate::session::send(&dir, &command),
     };
     let result = if builds_trees {
         out::after_build(&root, result)
