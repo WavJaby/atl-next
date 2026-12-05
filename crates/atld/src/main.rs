@@ -31,6 +31,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitCode, ExitStatus};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -1773,6 +1774,8 @@ struct Host {
     exit_with_last_app: bool,
     /// why the run ends: the `--run-class` command's exit or an explicit stop
     done: Sender<End>,
+    /// set once the run's `End` is taken (main, before `kill_apps`): from then an app's death is atld's own teardown, not a last-app judgement ([`last_app_rule`])
+    ending: AtomicBool,
     /// atl-am (`--am`): what the control command `start` runs
     am: Option<PathBuf>,
     /// atl-screencap (`--screencap`): what the control command `capture` runs
@@ -1862,6 +1865,32 @@ enum End {
     Signal(i32),
     /// the zygote exited: no app process can start, and the ones there were its children (AOSP: system_server restarts with the zygote)
     Zygote,
+}
+
+/// How a `LastAppEnded` is judged ([`Host::last_app_ended`]); the first rule that holds decides.
+#[derive(Debug, PartialEq, Eq)]
+enum LastAppRule {
+    /// atld's end has begun: its own `kill_apps` killed the app. The run is ending already, so no judgement and no line
+    Teardown,
+    /// `--exit-with-last-app false`: the run goes on
+    Off,
+    /// the app finished (window closed, or its last activity finished): the run ends
+    Finished,
+    /// the app died with a live activity: its exit status decides (exit 0: the run ends)
+    ExitStatus,
+}
+
+/// The rule for one `LastAppEnded`; `ending` is [`Host::ending`], read on the control thread.
+fn last_app_rule(ending: bool, exit_with_last_app: bool, finished: bool) -> LastAppRule {
+    if ending {
+        LastAppRule::Teardown
+    } else if !exit_with_last_app {
+        LastAppRule::Off
+    } else if finished {
+        LastAppRule::Finished
+    } else {
+        LastAppRule::ExitStatus
+    }
 }
 
 /// ANDROID_ROOT & co. and the library path: the environment of an ART process (the converter's staged ART root `art`); app processes and the installer.
@@ -2305,19 +2334,28 @@ impl Host {
 
     /// The services' `LastAppEnded`: with `--exit-with-last-app` the run ends when the app finished (window closed, or its last activity finished), or when it died with a live activity
     /// and its process exited 0 (its own exit; a crash or a signal is not a normal end, and the run goes on as without the setting). The status is waited for off the control thread.
+    /// Once the run's end has begun it does nothing ([`last_app_rule`]): atld's own `kill_apps` killed the app.
     fn last_app_ended(self: &Arc<Self>, pid: i32, finished: bool) {
-        if !self.exit_with_last_app {
-            log(format_args!(
-                "last app ended (pid {pid}): the run goes on (--exit-with-last-app false)"
-            ));
-            return;
-        }
-        if finished {
-            log(format_args!(
-                "last app ended (pid {pid}, finished): the run ends"
-            ));
-            let _ = self.done.send(End::LastApp);
-            return;
+        match last_app_rule(
+            self.ending.load(Ordering::Acquire),
+            self.exit_with_last_app,
+            finished,
+        ) {
+            LastAppRule::Teardown => return,
+            LastAppRule::Off => {
+                log(format_args!(
+                    "last app ended (pid {pid}): the run goes on (--exit-with-last-app false)"
+                ));
+                return;
+            }
+            LastAppRule::Finished => {
+                log(format_args!(
+                    "last app ended (pid {pid}, finished): the run ends"
+                ));
+                let _ = self.done.send(End::LastApp);
+                return;
+            }
+            LastAppRule::ExitStatus => {}
         }
         let host = Arc::clone(self);
         let spawned = std::thread::Builder::new()
@@ -3538,6 +3576,7 @@ fn run(a: &Args) -> Result<ExitCode> {
         exits: Mutex::new(BTreeMap::new()),
         exit_with_last_app: a.exit_with_last_app.unwrap_or(a.ui.is_some()),
         done: done_tx,
+        ending: AtomicBool::new(false),
         am: a.am.clone(),
         screencap: a.screencap.clone(),
         wayland,
@@ -3807,6 +3846,8 @@ fn run(a: &Args) -> Result<ExitCode> {
             Err(RecvTimeoutError::Disconnected) => bail!("the run's end channel closed"),
         }
     };
+    // the run's end has begun: from here an app's death is the teardown's (kill_apps below), not a last-app judgement ([`last_app_rule`])
+    host.ending.store(true, Ordering::Release);
     // a daemon that died after the last poll still gets its verdict, and is not stopped below
     reap_died(
         system_processes(&mut sm, gralloc.as_mut(), &mut daemons),
@@ -4375,5 +4416,27 @@ mod tests {
         );
         assert_eq!(cpuinfo_mount(&cpuinfo, Some("x86_64")), None);
         assert_eq!(cpuinfo_mount(&cpuinfo, None), None);
+    }
+
+    /// The last-app rule: a death once the run's end has begun is atld's own teardown (`kill_apps`), not the last app's outcome; with `stop` it logged `not a normal end` after `control: stop`.
+    /// Before the end the rule is as before: a finished app ends the run, `--exit-with-last-app false` lets it go on, a live app's death waits for its exit status.
+    /// Rows: (ending, exit_with_last_app, finished) -> rule, from that spec, not from the code.
+    #[test]
+    fn last_app_death_during_teardown_is_not_judged() {
+        let rows = [
+            ((true, true, false), LastAppRule::Teardown),
+            ((true, true, true), LastAppRule::Teardown),
+            ((true, false, false), LastAppRule::Teardown),
+            ((false, true, false), LastAppRule::ExitStatus),
+            ((false, true, true), LastAppRule::Finished),
+            ((false, false, false), LastAppRule::Off),
+        ];
+        for ((ending, exit_with_last_app, finished), want) in rows {
+            assert_eq!(
+                last_app_rule(ending, exit_with_last_app, finished),
+                want,
+                "ending {ending}, exit_with_last_app {exit_with_last_app}, finished {finished}"
+            );
+        }
     }
 }
