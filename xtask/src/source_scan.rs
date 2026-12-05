@@ -12,7 +12,7 @@ use crate::spdx::Tree;
 type Rule = (&'static str, fn(&Path, &Tree) -> Result<()>);
 
 /// Report order = the old step order.
-pub const RULES: [Rule; 10] = [
+pub const RULES: [Rule; 11] = [
     // SPDX header on every tracked or new, non-ignored file
     ("spdx", crate::spdx::check),
     // libbinder's driver I/O goes only through BinderDriver.h (patches/aosp/frameworks/native 0002), in the AOSP tree this checkout builds (not the tracked tree)
@@ -33,6 +33,8 @@ pub const RULES: [Rule; 10] = [
     ("timerfd", timerfd_only_in_the_platform),
     // the boot clock (CLOCK_BOOTTIME, rustix ClockId::Boottime) only in the -linux platform crates; the rest reads both clocks through atl_platform_host::now()
     ("boottime", boottime_only_in_the_platform),
+    // a `@@` note marker opening a doc or comment line of a committed .rs file: the note belongs in docs/.agent/hidden-note (notes.py extract), not in the repo
+    ("hidden-notes", hidden_note_markers),
 ];
 
 /// Runs every rule over one walk; fails naming each failed rule (`<rule>: <error>`, one per line, the first failed rule first).
@@ -119,6 +121,35 @@ fn only_in_the_platform(
     Ok(())
 }
 
+/// Rule `hidden-notes`: a `.rs` line whose doc or comment text opens with `@@` (`/// @@x`, `//! @@x`, `// @@x`) fails, naming file:line.
+/// Such a line is a note directive: `notes.py extract --write` moves its text to docs/.agent/hidden-note and strips the marker, so a committed copy would ship the note.
+fn hidden_note_markers(_root: &Path, tree: &Tree) -> Result<()> {
+    let mut bad = Vec::new();
+    for (path, text) in tree.texts(|f| f.ends_with(".rs"))? {
+        for (n, line) in text.lines().enumerate() {
+            if is_note_marker(line) {
+                bad.push(format!("{path}:{}: {}", n + 1, line.trim()));
+            }
+        }
+    }
+    if !bad.is_empty() {
+        bail!(
+            "note marker in committed source; move each note to docs/.agent/hidden-note with `notes.py extract --write` (`--checkout DIR` in a worktree), which strips the marker:\n{}",
+            bad.join("\n")
+        );
+    }
+    Ok(())
+}
+
+/// A line comment (`//`, `///`, `//!`) whose text after the marker starts with `@@`.
+fn is_note_marker(line: &str) -> bool {
+    let Some(rest) = line.trim_start().strip_prefix("//") else {
+        return false;
+    };
+    let rest = rest.strip_prefix(['/', '!']).unwrap_or(rest);
+    rest.trim_start().starts_with("@@")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,6 +221,31 @@ mod tests {
             format!("{err:#}").contains("crates/atl-platform-host-api/src/lib.rs:2"),
             "{err:#}"
         );
+    }
+
+    /// A planted `/// @@x` fails at its own line with the fix; a marker mid-sentence or inside a string passes.
+    #[test]
+    fn a_planted_note_marker_fails_at_its_line() {
+        let tree = Tree::of(&[(
+            "crates/atl-x/src/lib.rs",
+            b"//! crate doc\n/// Plain doc @@ mid-sentence passes.\nlet s = \"@@\";\n/// @@x\npub fn f() {}\n",
+        )]);
+        let err = hidden_note_markers(Path::new("/"), &tree).expect_err("a marker line is refused");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("crates/atl-x/src/lib.rs:4: /// @@x"), "{msg}");
+        assert!(msg.contains("notes.py extract --write"), "{msg}");
+        assert!(!msg.contains("lib.rs:2:"), "{msg}");
+    }
+
+    /// Only a comment line whose text opens with the marker is a directive: `///`, `//!` and `//` alike.
+    #[test]
+    fn only_a_comment_line_opening_with_the_marker_is_refused() {
+        assert!(is_note_marker("/// @@x"));
+        assert!(is_note_marker("    //! @@ note"));
+        assert!(is_note_marker("// @@x"));
+        assert!(is_note_marker("///@@x"));
+        assert!(!is_note_marker("/// a note @@ mid-sentence"));
+        assert!(!is_note_marker("let s = \"@@\";"));
     }
 
     #[test]
