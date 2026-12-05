@@ -2600,6 +2600,58 @@ fn liveness_floor(cadence_fps: u64, watch_ms: u64) -> u64 {
     (cadence_fps * watch_ms).div_ceil(LIVENESS_DIVISOR * MS_PER_S)
 }
 
+/// Frozen-window threshold, derived: [`FROZEN_FRAME_PERIODS`] frame periods at [`SLOWEST_LIVE_FPS`], the slowest rate this rule holds a live window to (one take per second: the composer's FPS window, atl-composer frame_rate.rs PERIOD_NS).
+/// Five periods outlast a single slow frame or a transient; a freeze (screen off, frame clock stopped) lasts minutes.
+const SLOWEST_LIVE_FPS: u64 = 1;
+const FROZEN_FRAME_PERIODS: u64 = 5;
+const FROZEN_MS: u64 = FROZEN_FRAME_PERIODS * MS_PER_S / SLOWEST_LIVE_FPS;
+
+/// A window that stopped taking scenes while the composer latched unpainted: `since_ms` is its last take (or the first counters line after the input); the counters moved by `unpainted_rise` over `span_ms`.
+struct Frozen {
+    since_ms: u64,
+    unpainted_rise: u64,
+    span_ms: u64,
+}
+
+/// The app's last accepted input (`input: finished seq N handled B` with B true, atl-composer input/mod.rs, debug level): its stamp in ms.
+fn last_accepted_input_ms(app: &str) -> Option<u64> {
+    app.lines()
+        .filter(|l| l.contains("input: finished seq ") && l.trim_end().ends_with("handled true"))
+        .filter_map(stamp_of)
+        .next_back()
+}
+
+/// Frozen after `input_ms`: `latches_unpainted` rose for [`FROZEN_MS`] while `scenes_taken` did not move, counted from the last take. The counters are logged at most once per period (host.rs COUNTERS_PERIOD_NS), so the span is sampled.
+fn frozen_window(app: &str, input_ms: u64) -> Option<Frozen> {
+    // (stamp, scenes_taken, latches_unpainted) where the current flat stretch of scenes_taken began
+    let mut anchor: Option<(u64, u64, u64)> = None;
+    for line in app.lines().filter(|l| l.contains("composer: counters ")) {
+        let Some(at) = stamp_of(line).filter(|t| *t >= input_ms) else {
+            continue;
+        };
+        let (Some(taken), Some(unpainted)) = (
+            crate::composer::field(line, "scenes_taken"),
+            crate::composer::field(line, "latches_unpainted"),
+        ) else {
+            continue;
+        };
+        match anchor {
+            Some((since, base_taken, base_unpainted)) if taken == base_taken => {
+                let span_ms = at.saturating_sub(since);
+                if unpainted > base_unpainted && span_ms >= FROZEN_MS {
+                    return Some(Frozen {
+                        since_ms: since,
+                        unpainted_rise: unpainted - base_unpainted,
+                        span_ms,
+                    });
+                }
+            }
+            _ => anchor = Some((at, taken, unpainted)),
+        }
+    }
+    None
+}
+
 /// The run's verdict over its two logs, about the last activity the app resumed: the services are settled (nothing pending after that resume), no fault in the app log within
 /// `watch_ms` after it (`atld_exited` is a fault at the window's end), the watch was run to its end (`complete`), and a frame was presented after it.
 /// `app_end` ([`app_end`]): the app ended normally, so the run may end early, atld's exit is that end, and a self-kill line is no fault (a FATAL still is). Ok: the pass line, naming that end; Err: the first failed part.
@@ -2642,6 +2694,16 @@ fn judge(
         return Err(format!(
             "the run ended before the {watch_ms} ms watch after {} was over",
             last.class
+        ));
+    }
+    // before the presented check: a frame before the freeze satisfies that check, and the window froze anyway
+    let frozen = last_accepted_input_ms(app).and_then(|input_ms| frozen_window(app, input_ms));
+    if let Some(frozen) = frozen {
+        return Err(format!(
+            "window stopped presenting after {}: latches_unpainted +{}, scenes_taken +0 over the last {} s",
+            window::stamp_text(frozen.since_ms),
+            frozen.unpainted_rise,
+            frozen.span_ms / MS_PER_S
         ));
     }
     let presented = if let Some(cadence) = cadence_fps {
@@ -3083,6 +3145,92 @@ services: window add org.x/org.x.Consent type 2 attrs -2x-2 gravity 0x11 at 0,0 
         let app = format!("{earlier}{FPS_AT_RESUME}");
         let ok = judge(&services, &app, true, false, 2_000, None, Some(2)).unwrap();
         assert!(ok.contains("3 reported by fps"), "{ok}");
+    }
+
+    /// A composer counters line at `t` s: the window's takes and the composer's unpainted latches so far.
+    fn counters_at(t: f64, taken: u64, unpainted: u64) -> String {
+        format!(
+            "{t:.3}  INFO composer: counters ticks=1 latches=1 scenes_taken={taken} latches_unpainted={unpainted} scenes_dropped=0 presents_refused=0\n"
+        )
+    }
+
+    /// The app finished an input at `t` s and handled it (atl-composer input/mod.rs `input: finished seq N handled B`).
+    fn accepted_at(t: f64) -> String {
+        format!("{t:.3} D atl-composer: input: finished seq 1 handled true\n")
+    }
+
+    /// The window takes nothing after the last accepted input while the composer latches unpainted for FROZEN_MS: red, though a frame came before (the freeze the run saw as ok for 9 min).
+    #[test]
+    fn a_window_frozen_after_the_last_input_is_red() {
+        let mut app = format!(
+            "{PRESENT}{}{}",
+            counters_at(100.9, 3, 0),
+            accepted_at(101.5)
+        );
+        for i in 1..=10u64 {
+            app.push_str(&counters_at(101.5 + i as f64, 3, i));
+        }
+        let err = judge(RESUME, &app, true, false, 20_000, None, None).unwrap_err();
+        assert!(
+            err.contains("window stopped presenting after 102.500"),
+            "{err}"
+        );
+        assert!(
+            err.contains("latches_unpainted +5, scenes_taken +0 over the last 5 s"),
+            "{err}"
+        );
+    }
+
+    /// Takes after the last accepted input restart the count: the window that takes is not frozen, though the composer latched unpainted in between.
+    #[test]
+    fn a_window_that_takes_after_the_input_is_not_red() {
+        let mut app = format!(
+            "{PRESENT}{}{}",
+            counters_at(100.9, 3, 0),
+            accepted_at(101.5)
+        );
+        for i in 1..=10u64 {
+            app.push_str(&counters_at(101.5 + i as f64, 3 + i, i));
+        }
+        let ok = judge(RESUME, &app, true, false, 20_000, None, None);
+        assert!(ok.is_ok(), "{ok:?}");
+    }
+
+    /// A freeze of 3 s (under FROZEN_MS) is not red: the take that follows it restarts the count.
+    #[test]
+    fn a_freeze_shorter_than_the_threshold_is_not_red() {
+        let mut app = format!(
+            "{PRESENT}{}{}",
+            counters_at(100.9, 3, 0),
+            accepted_at(101.5)
+        );
+        for (i, taken, unpainted) in [
+            (1u64, 3u64, 1u64),
+            (2, 3, 2),
+            (3, 3, 3),
+            (4, 3, 4),
+            (5, 4, 4),
+            (6, 5, 4),
+        ] {
+            app.push_str(&counters_at(101.5 + i as f64, taken, unpainted));
+        }
+        let ok = judge(RESUME, &app, true, false, 20_000, None, None);
+        assert!(ok.is_ok(), "{ok:?}");
+    }
+
+    /// The rule starts at the last accepted input: a freeze before it is not judged here.
+    #[test]
+    fn a_freeze_before_the_last_input_is_not_red() {
+        let mut app = format!("{PRESENT}{}", counters_at(100.9, 3, 0));
+        for i in 1..=6u64 {
+            app.push_str(&counters_at(101.5 + i as f64, 3, i));
+        }
+        app.push_str(&accepted_at(108.2));
+        for i in 0..3u64 {
+            app.push_str(&counters_at(108.5 + i as f64, 4 + i, 6));
+        }
+        let ok = judge(RESUME, &app, true, false, 20_000, None, None);
+        assert!(ok.is_ok(), "{ok:?}");
     }
 
     // Break: fall back to a present report for a row that requires fps windows.
