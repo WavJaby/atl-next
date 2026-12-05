@@ -124,14 +124,14 @@ mod imp {
 
         fn snapshot(&self, snapshot: &gtk4::Snapshot) {
             let start = crate::window::monotonic_ns();
-            self.snapshot_scene(snapshot);
+            self.snapshot_scene(snapshot, &self.pieces.borrow());
             self.snapshot_ns
                 .set(Some(crate::window::monotonic_ns() - start));
         }
     }
 
     impl SceneView {
-        pub(super) fn snapshot_scene(&self, snapshot: &gtk4::Snapshot) {
+        pub(super) fn snapshot_scene(&self, snapshot: &gtk4::Snapshot, pieces: &[Piece]) {
             let widget = self.obj();
             // an Android display shows black where no layer covers it
             snapshot.append_color(
@@ -140,7 +140,7 @@ mod imp {
             );
             let to_logical = (1.0 / widget.scale().get()) as f32;
             let placed = self.placed.borrow();
-            for piece in self.pieces.borrow().iter() {
+            for piece in pieces {
                 match piece {
                     Piece::Node(node) => {
                         snapshot.save();
@@ -293,10 +293,15 @@ impl SceneView {
     /// What the view draws now (its scene and the sideband children), in physical pixels: the picture `Window::capture` reads.
     /// The view's own snapshot of the presented pieces, not `gtk4::WidgetPaintable`: that shows the widget's last painted render node, so a capture right after `present` read the frame before.
     pub fn picture(&self) -> Option<gsk::RenderNode> {
+        self.picture_of(&self.imp().pieces.borrow())
+    }
+
+    /// `picture` of `pieces` instead of the presented ones: a scene's picture before it is shown. Sideband children are drawn where the view places them now (`show_pieces` is not called).
+    pub fn picture_of(&self, pieces: &[Piece]) -> Option<gsk::RenderNode> {
         let scale = self.scale().get() as f32;
         let snapshot = gtk4::Snapshot::new();
         snapshot.scale(scale, scale);
-        self.imp().snapshot_scene(&snapshot);
+        self.imp().snapshot_scene(&snapshot, pieces);
         snapshot.to_node()
     }
 

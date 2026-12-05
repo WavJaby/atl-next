@@ -5,6 +5,7 @@
 //!   its buffers at the latch that replaced them (a replaced, never-shown buffer goes back with its acquire fence, Layer.cpp:852-870).
 //! - Hold set per buffer: a buffer is held from the take of a scene that shows it until the toolkit reports it released (after its paint, with the read fence). The core releases a replaced buffer
 //!   only once it is not held ([`atl_compositor::model::Compositor::set_held`]).
+//! - Pins: a capture reads the slot's scene without a take ([`Mailbox::pin`]); its buffers are held until [`Mailbox::unpin`]. No paint follows a capture, so nothing waits for one: unpin asks the clock to release.
 //! - Lock rule: the toolkit thread takes only this mutex, never the core's; the clock takes it inside the core lock ([`Mailbox::latch`]: order core -> mailbox), so a take and a latch never interleave.
 //!   Nobody holds it across a blocking call: the longest hold is one latch (fence polls with no wait).
 
@@ -40,6 +41,8 @@ struct Inner {
     taker: Option<i32>,
     /// Held buffer id -> its layer id.
     held: BTreeMap<u64, i32>,
+    /// Buffer id -> the captures pinning it ([`Mailbox::pin`]); a pin is not a take, so no paint is awaited for it.
+    pinned: BTreeMap<u64, u32>,
     /// Read fences of the buffers reported released since the clock last looked, by buffer id.
     fences: HashMap<u64, OwnedFd>,
     /// A report arrived since the clock last looked.
@@ -54,6 +57,15 @@ pub struct Taken {
     added: Vec<u64>,
 }
 
+/// A capture's read of the slot's scene ([`Mailbox::pin`]): a copy of the scene, and the buffers it pins until [`Mailbox::unpin`].
+#[derive(Debug)]
+pub struct ScenePin {
+    /// The scene the slot held when the capture began.
+    pub scene: Scene,
+    /// One entry per quad buffer of `scene`.
+    ids: Vec<u64>,
+}
+
 /// The mailbox.
 #[derive(Debug, Default)]
 pub struct Mailbox {
@@ -66,9 +78,14 @@ pub struct Latch<'a> {
 }
 
 impl Latch<'_> {
-    /// The buffers held now.
+    /// The buffers held now: taken and not yet reported released, and those a capture pins ([`Mailbox::pin`]).
     pub fn held(&self) -> BTreeSet<u64> {
-        self.inner.held.keys().copied().collect()
+        self.inner
+            .held
+            .keys()
+            .chain(self.inner.pinned.keys())
+            .copied()
+            .collect()
     }
 
     /// The read fences reported since the last look (buffer id -> sync_file), or None when no report arrived.
@@ -137,6 +154,31 @@ impl Mailbox {
             }
         }
         Some(Taken { scene, added })
+    }
+
+    /// A capture reads the slot's scene without taking it: a copy of it, its buffers pinned until [`Mailbox::unpin`]. The slot keeps its scene for the window's next take; None: the slot is empty.
+    pub fn pin(&self) -> Option<ScenePin> {
+        let mut s = self.lock();
+        let scene = s.scene.clone()?;
+        let ids: Vec<u64> = buffers(&scene).map(|(id, _)| id).collect();
+        for id in &ids {
+            *s.pinned.entry(*id).or_default() += 1;
+        }
+        Some(ScenePin { scene, ids })
+    }
+
+    /// Ends a capture's pin: its buffers are unpinned, and the clock is asked to re-check releases at its next tick, so a buffer replaced while pinned goes back then.
+    pub fn unpin(&self, pin: ScenePin) {
+        let mut s = self.lock();
+        for id in pin.ids {
+            if let Some(n) = s.pinned.get_mut(&id) {
+                *n -= 1;
+                if *n == 0 {
+                    s.pinned.remove(&id);
+                }
+            }
+        }
+        s.reported = true;
     }
 
     /// The toolkit could not present `taken`: it keeps showing what it showed, so the buffers the take added are not held; the clock gets a report to act on.
@@ -288,5 +330,44 @@ mod tests {
         m.refused(t);
         assert_eq!(m.latch().held(), BTreeSet::from([10]));
         assert!(m.has_report());
+    }
+
+    /// A capture pins the slot's scene: its buffers stay held until `unpin`, across the publish that replaces the scene and the window's next take; the slot keeps the scene for that take.
+    #[test]
+    fn a_pinned_scene_is_held_until_unpin() {
+        let m = Mailbox::default();
+        m.latch().publish(scene(1, &[(7, 10)]), 1);
+        let pin = m.pin().expect("a scene");
+        assert_eq!(pin.scene.frame, 1);
+        m.latch().publish(scene(2, &[(7, 11)]), 2);
+        assert_eq!(m.latch().held(), BTreeSet::from([10]), "pinned, not taken");
+        let t = m.take().expect("the slot still holds the newer scene");
+        assert_eq!(t.scene.frame, 2);
+        assert_eq!(m.latch().held(), BTreeSet::from([10, 11]));
+        m.unpin(pin);
+        assert_eq!(
+            m.latch().held(),
+            BTreeSet::from([11]),
+            "unpinned: released at the clock's next tick"
+        );
+        assert!(m.has_report(), "unpin asks the clock to re-check releases");
+        assert_eq!(m.stats().taken, 1, "a pin is not a take");
+    }
+
+    /// Captures with the frame clock frozen (no take, no paint) hold nothing: each pins the newest scene and unpins it. N = 64, the AOSP BufferQueue's slot count (ui/BufferQueueDefs.h NUM_BUFFER_SLOTS): more captures than the app has buffers.
+    #[test]
+    fn captures_with_a_frozen_clock_hold_nothing() {
+        const CAPTURES: u64 = 64;
+        let m = Mailbox::default();
+        for i in 0..CAPTURES {
+            m.latch().publish(scene(i, &[(7, 100 + i)]), i as i64);
+            let pin = m.pin().expect("a scene");
+            m.unpin(pin);
+        }
+        assert!(
+            m.latch().held().is_empty(),
+            "no buffer left held by the captures"
+        );
+        assert_eq!(m.stats().taken, 0);
     }
 }

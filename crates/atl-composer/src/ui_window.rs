@@ -114,7 +114,7 @@ pub fn available() -> bool {
     INVOKER.get().is_some()
 }
 
-/// Serves one capture on the display thread: presents the scene the clock published and not yet shown (if any), reads the window back, and calls `answer` with the picture (or why there is none) on the
+/// Serves one capture on the display thread: reads the scene the clock published and not yet taken, offscreen and pinned (never presented; the picture shown when there is none), and calls `answer` with the picture (or why there is none) on the
 /// outbox: the answer allocates a buffer and replies to the listener, binder calls the window's thread does not make (outbox.rs). The clock is not asked for a frame: the caller polls, and the next publish presents as usual.
 pub fn capture(answer: Box<dyn FnOnce(Result<Capture, UiError>) + Send>) {
     let (Some(invoker), Some(outbox)) = (INVOKER.get(), OUTBOX.get()) else {
@@ -130,15 +130,13 @@ pub fn capture(answer: Box<dyn FnOnce(Result<Capture, UiError>) + Send>) {
             let Some(window) = session.window.as_ref() else {
                 return answer(Err(UiError::Capture("the window is not open".to_owned())));
             };
-            if let Some(taken) = session.mailbox.take() {
-                let shown = window.present(&taken.scene);
-                if let Err(e) = shown {
-                    tracing::warn!("atl-composer: ui present: {e}");
-                    session.mailbox.refused(taken);
-                    session.composer.presenter_reported();
-                }
+            // pinned, never taken: the window keeps showing what it showed, and the pin's buffers go back at the unpin (no paint follows a capture)
+            let pin = session.mailbox.pin();
+            let picture = window.capture(pin.as_ref().map(|pin| &pin.scene));
+            if let Some(pin) = pin {
+                session.mailbox.unpin(pin);
             }
-            answer(window.capture());
+            answer(picture);
         });
     }));
 }

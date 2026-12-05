@@ -331,7 +331,7 @@ fn composite_scene(width: u32, height: u32) -> Result<(Vec<OwnedFd>, Scene)> {
 }
 
 fn save(out: &std::path::Path, name: &str, window: &PlatformWindow) -> Result<String> {
-    let capture = window.capture()?;
+    let capture = window.capture(None)?;
     let expect = capture.size.width as usize * capture.size.height as usize * 4;
     ensure!(capture.rgba.len() == expect, "capture size mismatch");
     let path = out.join(name);

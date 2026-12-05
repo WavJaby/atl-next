@@ -1012,9 +1012,10 @@ pub struct UiVtable {
     /// `Window::on_painted`.
     pub window_on_painted:
         unsafe extern "C" fn(window: *mut WindowHandle, f: Callback<PaintedView>),
-    /// `Window::capture`: RGBA into `pixels`, the extent into `size`.
+    /// `Window::capture`: `scene` (null = None) is borrowed for the call; RGBA into `pixels`, the extent into `size`.
     pub window_capture: unsafe extern "C" fn(
         window: *mut WindowHandle,
+        scene: *const SceneView,
         size: *mut PhysSize,
         pixels: *mut BytesOut,
         err: *mut BytesOut,

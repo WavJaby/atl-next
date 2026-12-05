@@ -299,12 +299,14 @@ unsafe extern "C" fn window_on_painted(w: *mut WindowHandle, mut f: Callback<Pai
 
 unsafe extern "C" fn window_capture(
     w: *mut WindowHandle,
+    scene: *const SceneView,
     size: *mut PhysSize,
     pixels: *mut BytesOut,
     err: *mut BytesOut,
 ) -> Status {
-    // SAFETY: a live window.
-    match unsafe { win(w) }.capture() {
+    // SAFETY: a live window; a non-null scene view is borrowed for this call.
+    let (w, scene) = unsafe { (win(w), (!scene.is_null()).then(|| (*scene).get())) };
+    match w.capture(scene.as_ref()) {
         Ok(c) => {
             // SAFETY: the caller's out-parameter and sink.
             unsafe {

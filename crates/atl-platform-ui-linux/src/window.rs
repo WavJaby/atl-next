@@ -936,7 +936,7 @@ impl Window for GtkWindow {
         self.shared.on_painted.set(Box::new(on_painted));
     }
 
-    fn capture(&self) -> Result<Capture, UiError> {
+    fn capture(&self, scene: Option<&Scene>) -> Result<Capture, UiError> {
         let fail = |what: &str| UiError::Capture(what.to_owned());
         let renderer = self
             .window
@@ -949,8 +949,20 @@ impl Window for GtkWindow {
         let area = graphene::Rect::new(0.0, 0.0, size.width as f32, size.height as f32);
         let background = gsk::ColorNode::new(&gdk::RGBA::BLACK, &area);
         let mut nodes: Vec<gsk::RenderNode> = vec![background.upcast()];
-        // the widget's own picture, so sideband children (WebKit) are in it
-        nodes.extend(self.view.picture());
+        // the shown picture, or the scene as a present would draw it, built but not shown: `shown`, `retired` and `paint_pending` are not touched; sideband children (WebKit) come from the view
+        match scene {
+            None => nodes.extend(self.view.picture()),
+            Some(scene) => {
+                let (pieces, _built) = scene::build(
+                    &WidgetExt::display(&self.window),
+                    scene,
+                    self.buffer_device,
+                    &self.shared.shown.borrow(),
+                )
+                .map_err(|e| UiError::Capture(e.to_string()))?;
+                nodes.extend(self.view.picture_of(&pieces));
+            }
+        }
         let root = gsk::ContainerNode::new(&nodes);
         let texture = renderer.render_texture(&root, Some(&area));
         let mut downloader = gdk::TextureDownloader::new(&texture);

@@ -234,8 +234,9 @@ pub trait Window: FrameClock + InputSource + Sized {
     /// Calls `on_painted` once after each frame the toolkit painted following a present (the frame clock's after-paint), replacing the previous callback. Nothing painted, no call: a hidden window keeps its buffers.
     fn on_painted<F: FnMut(Painted) + 'static>(&self, on_painted: F);
 
-    /// What the window content shows now, rendered by the toolkit's own renderer from the presented scene (the platform's screenshot: `UiAutomation.takeScreenshot`, tests).
-    fn capture(&self) -> Result<Capture, UiError>;
+    /// The window content as the toolkit's renderer draws it, read back offscreen: `scene` (the caller's copy, read within the call), or None: the picture now shown (the platform's screenshot: `UiAutomation.takeScreenshot`, tests).
+    /// Renders offscreen only: presents, shows and releases nothing, so the shown scene and its buffers stay as they were.
+    fn capture(&self, scene: Option<&Scene>) -> Result<Capture, UiError>;
 
     /// Calls `on_resize` with the content's size in physical pixels once it has one, then on each change. A tiling compositor resizes every window: the content follows the window, and the caller re-lays out and presents at the new size.
     fn on_resize<F: FnMut(PhysSize) + 'static>(&self, on_resize: F);

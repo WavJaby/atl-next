@@ -234,12 +234,18 @@ impl Window for PlatformWindow {
         })
     }
 
-    fn capture(&self) -> Result<Capture, UiError> {
+    fn capture(&self, scene: Option<&Scene>) -> Result<Capture, UiError> {
+        let mut scratch = self.scratch.borrow_mut();
+        let SceneScratch { quads, fds } = &mut *scratch;
+        let view = scene.map(|scene| SceneView::of(scene, quads, fds));
+        let view_ptr = view
+            .as_ref()
+            .map_or(std::ptr::null(), |v| v as *const SceneView);
         let mut size = PhysSize::default();
         let ((status, rgba), err) = BytesOut::collect(|err| {
-            // SAFETY: a live window; the out-parameter and both sinks live for the call.
+            // SAFETY: a live window; the scene view (or null), the out-parameter and both sinks live for the call.
             BytesOut::collect(|pixels| unsafe {
-                (self.vt.window_capture)(self.h, &mut size, pixels, err)
+                (self.vt.window_capture)(self.h, view_ptr, &mut size, pixels, err)
             })
         });
         if status != abi::OK {
