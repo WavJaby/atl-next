@@ -25,13 +25,17 @@
 //! Rows `store-lost` ([`store_lost`]: the update's store row lost) and `preinstalled` ([`preinstalled`]: a system copy arriving over a /data install; mismatch / newer / older) and `parse-fail` ([`parse_fail`]: a corrupt /data and system copy) use the same versions.
 //!
 //! The upgrade row (SP4-4, [`upgrade`]): a changed partitions fingerprint empties every package's code cache at boot.
+//! - row `import` (`import_arm`, plan U1b): the user-supplied Google apps import of the privapp fixture as a GApps-shaped zip and directory: the shipped Google set refuses it, the platform set
+//!   imports it and the next start passes the privapp checks; remove; microG, locked-root, layout and vending refusals/controls.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use atl_layout::Layout;
+use atl_system_import::{ApkSigner, Fingerprint, GOOGLE_SIGNERS};
 
 use crate::app::kill_pid;
 use crate::atld_run::{Package, Run, Runtime, Signer};
@@ -161,6 +165,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         signature_arm(root, args, &work)?,
         privapp_arm(root, args, &work)?,
         user_partition_arm(root, args, &work)?,
+        import_arm(root, args, &work)?,
         persistent_system(root, args, &work, &apk)?,
         persistent_data(root, args, &work, &apk)?,
         identity(root, args, &work, &apk)?,
@@ -1501,6 +1506,273 @@ fn user_partition_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode>
     ));
     let checks: Vec<(&str, bool)> = checks.iter().map(|(n, ok)| (n.as_str(), *ok)).collect();
     Ok(judge_rows("user-partition", &checks, &dir, || None))
+}
+
+/// Row `import` (plan U1b, D-G3 a, D-G5, D-G6): the user-supplied Google apps import (atl-system-import) of the privapp fixture as a GApps-shaped layout (`system/product/...`, META-INF noise),
+/// as a directory and as a zip. Checks: the shipped Google set refuses the platform-signed APK, naming it and its SHA-256, and writes nothing; the platform set imports one APK, `trusted yes`;
+/// the next start passes row `user-partition`'s privapp checks; remove deletes `partitions/` and the next start scans one package fewer; a testkey copy renamed `com.google.android.gms`,
+/// installed as a session by atld, makes the import refuse `microG installed`; an atld holding the root refuses it naming its pid; an entry under `system/app/` refuses, naming it;
+/// the billing stub is not placed beside an import and is placed without one (control). The expected digest is openssl's over the role's certificate, not the code under test's.
+fn import_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
+    const MICROG: &str = "com.google.android.gms";
+    let rt = fixture_runtime(root, args)?;
+    let platform = rt
+        .out
+        .join("partitions/product/app")
+        .join(PLATFORM_MODULE)
+        .join(format!("{PLATFORM_MODULE}.apk"));
+    ensure!(
+        platform.is_file(),
+        "missing input {} (xtask native builds goal {PLATFORM_MODULE})",
+        platform.display()
+    );
+    let dir = work.join("import");
+    std::fs::create_dir_all(&dir)?;
+    let apk_rel = format!("product/priv-app/{PLATFORM_MODULE}/{PLATFORM_MODULE}.apk");
+    let allow_rel = "product/etc/permissions/privapp-permissions-atl-fixture.xml";
+    let noise = dir.join("CERT.RSA");
+    std::fs::write(&noise, b"META-INF noise: never read")?;
+    // the GApps layout: (path in the package, host file)
+    let layout = [
+        (format!("system/{apk_rel}"), platform.clone()),
+        (format!("system/{allow_rel}"), root.join(PRIVAPP_FILE)),
+        ("META-INF/CERT.RSA".to_owned(), noise),
+    ];
+    let tree = dir.join("tree");
+    write_tree(&tree, &layout)?;
+    let zip = dir.join("gapps.zip");
+    write_zip(&zip, &layout)?;
+    let platform_sha = signing::role_digest(&keys::dev_dir(&Layout::of(root)?), "platform")?;
+    let platform_fp = fingerprint_of(&platform_sha)?;
+    let at = format!(
+        "{}/priv-app/{PLATFORM_MODULE}/{PLATFORM_MODULE}.apk",
+        atl_android_paths::PRODUCT
+    );
+    let scanned = format!(
+        "scan: {} system packages, 0 skipped",
+        rt.platform_packages() + 1
+    );
+    let base_scan = format!(
+        "scan: {} system packages, 0 skipped",
+        rt.platform_packages()
+    );
+    let mut checks: Vec<(String, bool)> = Vec::new();
+
+    let refused_data = fresh_data_dir(&dir, "refused")?;
+    let refused = atl_system_import::import(&tree, &refused_data, GOOGLE_SIGNERS);
+    let msg = failure(&refused);
+    checks.push((
+        format!("row import: the Google set refuses the platform-signed APK, naming it and its SHA-256 {platform_sha}"),
+        msg.contains("not Google-signed") && msg.contains(&apk_rel) && msg.contains(&platform_sha),
+    ));
+    checks.push((
+        "row import: the refusal writes nothing".into(),
+        !refused_data.join("partitions").exists()
+            && !refused_data.join("partitions.import").exists(),
+    ));
+
+    let good = fresh_data_dir(&dir, "good")?;
+    let signed = atl_system_import::import(&zip, &good, &[platform_fp]);
+    checks.push((
+        "row import: the platform set imports the zip: one APK, its signer line trusted yes".into(),
+        matches!(signed.as_deref(), Ok([s]) if s.path == apk_rel && s.sha256 == platform_sha),
+    ));
+    let started = privapp_start(
+        fixture_runtime(root, args)?.with_data_root(&good),
+        &dir.join("good-start"),
+    )?;
+    checks.push((
+        format!(
+            "row import: the next start scans the import beside the platform packages ({scanned})"
+        ),
+        started.logs.contains(&scanned),
+    ));
+    checks.push((
+        "row import: FLAG_SYSTEM, sourceDir in /product".into(),
+        started
+            .app
+            .contains(&format!("{PLATFORM_MODULE}: system true source {at}")),
+    ));
+    checks.push((
+        format!("row import: the allowlisted, platform-signed import holds {PRIVILEGED}"),
+        started
+            .app
+            .contains(&format!("{PLATFORM_MODULE}: self {PRIVILEGED} GRANTED")),
+    ));
+    checks.push((
+        "row import: the fixture runs to its done line".into(),
+        !started.exited && started.app.contains(PLATFORM_DONE),
+    ));
+
+    let removed = atl_system_import::remove(&good)?;
+    checks.push((
+        "row import: remove deletes partitions/".into(),
+        removed && !good.join("partitions").exists(),
+    ));
+    let after = identity_run(
+        fixture_runtime(root, args)?.with_data_root(&good),
+        &dir,
+        "import-removed",
+        vec![],
+        || true,
+    )?;
+    let after_logs = format!("{}{}", after.services, after.atld);
+    checks.push((
+        "row import: the start after remove scans no import".into(),
+        after_logs.contains(&base_scan) && !after_logs.contains(&scanned),
+    ));
+
+    let mg_src = dir.join("microg-src");
+    if mg_src.exists() {
+        std::fs::remove_dir_all(&mg_src)?;
+    }
+    copy_tree(&root.join(FIXTURE), &mg_src)?;
+    let manifest = mg_src.join("AndroidManifest.xml");
+    let text = std::fs::read_to_string(&manifest)?;
+    let from = format!("package=\"{PACKAGE}\"");
+    ensure!(text.contains(&from), "{}: no {from}", manifest.display());
+    std::fs::write(
+        &manifest,
+        text.replace(&from, &format!("package=\"{MICROG}\"")),
+    )?;
+    let mg_apk = rt
+        .apk
+        .build(&mg_src, &dir.join("microg-build"), &[], None, None)?;
+    let mg_data = fresh_data_dir(&dir, "microg")?;
+    let mg = identity_run(
+        fixture_runtime(root, args)?.with_data_root(&mg_data),
+        &dir,
+        "import-microg",
+        vec![Package::base(mg_apk)],
+        || true,
+    )?;
+    checks.push((
+        format!("row import: a testkey copy named {MICROG} is installed by atld"),
+        uid_of(&mg.atld, MICROG).is_some(),
+    ));
+    let mg_refused = atl_system_import::import(&zip, &mg_data, &[platform_fp]);
+    let msg = failure(&mg_refused);
+    checks.push((
+        "row import: microG installed refuses the import, naming the package, writing nothing"
+            .into(),
+        msg.contains("microG installed")
+            && msg.contains(MICROG)
+            && !mg_data.join("partitions").exists(),
+    ));
+
+    let locked_data = fresh_data_dir(&dir, "locked")?;
+    let locked = identity_run(
+        fixture_runtime(root, args)?.with_data_root(&locked_data),
+        &dir,
+        "import-locked",
+        vec![],
+        || {
+            let holder = std::fs::read_to_string(locked_data.join(".lock")).unwrap_or_default();
+            let holder = holder.trim();
+            let msg = failure(&atl_system_import::import(
+                &zip,
+                &locked_data,
+                &[platform_fp],
+            ));
+            !holder.is_empty()
+                && msg.contains(&format!("in use by atld pid {holder}"))
+                && !locked_data.join("partitions").exists()
+        },
+    )?;
+    checks.push((
+        "row import: an atld holding the root refuses the import, naming its pid".into(),
+        locked.during == Some(true),
+    ));
+
+    let bad_tree = dir.join("bad-tree");
+    write_tree(
+        &bad_tree,
+        &[("system/app/Bad/Bad.apk".to_owned(), platform.clone())],
+    )?;
+    let bad_data = fresh_data_dir(&dir, "bad")?;
+    let msg = failure(&atl_system_import::import(
+        &bad_tree,
+        &bad_data,
+        &[platform_fp],
+    ));
+    checks.push((
+        "row import: an entry under system/ outside product, system_ext and addon.d refuses, naming it, writing nothing".into(),
+        msg.contains("system/app/Bad/Bad.apk") && !bad_data.join("partitions").exists(),
+    ));
+
+    let with_import = fresh_data_dir(&dir, "vending")?;
+    atl_system_import::import(&zip, &with_import, &[platform_fp])?;
+    let with = fixture_runtime(root, args)?
+        .with_data_root(&with_import)
+        .with_billing_unavailable()?;
+    checks.push((
+        "row import: with an import present the billing stub is not placed".into(),
+        !with.places_vending(),
+    ));
+    let without = fixture_runtime(root, args)?
+        .with_data_root(&fresh_data_dir(&dir, "no-import")?)
+        .with_billing_unavailable()?;
+    checks.push((
+        "row import: without an import the billing stub is placed (control)".into(),
+        without.places_vending(),
+    ));
+
+    let checks: Vec<(&str, bool)> = checks.iter().map(|(n, ok)| (n.as_str(), *ok)).collect();
+    Ok(judge_rows("import", &checks, &dir, || None))
+}
+
+/// `dir/<name>/data`, emptied: a fresh data root for one import row.
+fn fresh_data_dir(dir: &Path, name: &str) -> Result<PathBuf> {
+    let data = dir.join(name).join("data");
+    if data.exists() {
+        std::fs::remove_dir_all(&data)?;
+    }
+    std::fs::create_dir_all(&data)?;
+    Ok(data)
+}
+
+/// The GApps-shaped layout as a directory: each (path in the package, host file) copied to `tree`, emptied first.
+fn write_tree(tree: &Path, layout: &[(String, PathBuf)]) -> Result<()> {
+    if tree.exists() {
+        std::fs::remove_dir_all(tree)?;
+    }
+    for (name, host) in layout {
+        let at = tree.join(name);
+        std::fs::create_dir_all(at.parent().context("a layout file has a parent dir")?)?;
+        std::fs::copy(host, &at)
+            .with_context(|| format!("copying {} to {}", host.display(), at.display()))?;
+    }
+    Ok(())
+}
+
+/// The same layout as a zip (deflated), entries named as in the package.
+fn write_zip(zip_path: &Path, layout: &[(String, PathBuf)]) -> Result<()> {
+    let mut z = zip::ZipWriter::new(std::fs::File::create(zip_path)?);
+    for (name, host) in layout {
+        z.start_file(name.as_str(), zip::write::SimpleFileOptions::default())?;
+        z.write_all(&std::fs::read(host)?)?;
+    }
+    z.finish()?;
+    Ok(())
+}
+
+/// A lowercase hex SHA-256 (openssl's `-r` digest) as bytes.
+fn fingerprint_of(hex: &str) -> Result<Fingerprint> {
+    ensure!(hex.len() == 64, "{hex}: not a SHA-256 digest");
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16)?;
+    }
+    Ok(out)
+}
+
+/// The refusal text of an import; empty when it was accepted.
+fn failure(result: &Result<Vec<ApkSigner>>) -> String {
+    result
+        .as_ref()
+        .err()
+        .map(|e| format!("{e:#}"))
+        .unwrap_or_default()
 }
 
 /// The system arm: the fixture in /product (FLAG_SYSTEM, nonprivileged), no launch. One start at boot with no Activity; its host pid killed, then a new start, logged as a persistent

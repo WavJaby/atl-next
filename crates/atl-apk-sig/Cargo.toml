@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "atl-apk-sig"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The signing certificate of an APK (APK Signature Scheme v2/v3), read without any ATL runtime crate so xtask's bootstrap closure can use it (definition crates only).
+# Moved from xtask/src/apk_sig.rs (plan U1b): one implementation for the xtask test APKs and the user-supplied Google apps import (atl-system-import).
+
+[dependencies]
+anyhow.workspace = true
+
+[lints]
+workspace = true

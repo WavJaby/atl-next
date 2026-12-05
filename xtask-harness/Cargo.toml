@@ -14,6 +14,8 @@ atl-bridgegen = { path = "../crates/atl-bridgegen" }
 atl-broker = { path = "../crates/atl-broker" }
 # the data root's layout: the gates' package dirs and shortcut file (atld_run.rs), run-apk's --user-data (run_apk.rs)
 atl-data-root = { path = "../crates/atl-data-root" }
+# the user-supplied Google apps import under test (system-scan row `import`)
+atl-system-import = { path = "../crates/atl-system-import" }
 # the zygote gate's plan channel (zygote.rs)
 atl-specialize = { path = "../crates/atl-specialize" }
 atl-fonts = { path = "../crates/atl-fonts" }

@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "atl-system-import"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The user-supplied Google apps import (plan U1b, D-G3 a, D-G5): maps a GApps zip or directory the user already has into the data root's partition sources; the signer check; the APK certificate reader is `atl-apk-sig` (re-exported as `apk_sig`).
+
+[dependencies]
+anyhow.workspace = true
+atl-apk-sig = { path = "../atl-apk-sig" }
+atl-data-root = { path = "../atl-data-root" }
+sha2.workspace = true
+zip.workspace = true
+
+[lints]
+workspace = true

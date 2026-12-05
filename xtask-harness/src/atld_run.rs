@@ -1685,9 +1685,23 @@ impl Runtime {
 
     /// The billing-unavailable desktop adaptation (M62 D1; `run-apk --billing-unavailable`): the run places the responder `com.android.vending` ([`vending_row`]), so a Play Billing client binds it
     /// and reads "billing unavailable". Off unless a run asks: without it the run holds no vending package, exact AOSP without Play.
+    /// Not placed beside a user-supplied import (plan U1b): a genuine Play Store there would be a second `com.android.vending`.
     pub fn with_billing_unavailable(mut self) -> Result<Self> {
-        self.platform_files.push(vending_row(&self.out)?);
+        let imported = self
+            .data_root
+            .as_deref()
+            .is_some_and(|d| atl_data_root::partitions_dir(d).is_dir());
+        if !imported {
+            self.platform_files.push(vending_row(&self.out)?);
+        }
         Ok(self)
+    }
+
+    /// Whether the run places the billing stub ([`Runtime::with_billing_unavailable`]).
+    pub fn places_vending(&self) -> bool {
+        self.platform_files
+            .iter()
+            .any(|(_, a)| a.ends_with(VENDING))
     }
 
     /// The WebView provider break (`test app --webview-provider-break`): the run places no provider package ([`webview_provider_row`]), so webviewupdate has no current package.

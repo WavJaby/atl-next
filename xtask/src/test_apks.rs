@@ -13,7 +13,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::apk_sig;
+use atl_apk_sig as apk_sig;
 use atl_layout::Layout;
 
 pub const FILE: &str = "test-apks.toml";

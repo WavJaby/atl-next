@@ -117,6 +117,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "atl-apk-sig"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+]
+
+[[package]]
 name = "atl-app-launcher"
 version = "0.0.0"
 dependencies = [
@@ -476,7 +483,9 @@ name = "atl-launch"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "atl-data-root",
  "atl-exec-fixture",
+ "atl-system-import",
  "clap",
  "serde",
  "thiserror",
@@ -846,6 +855,17 @@ dependencies = [
  "seccompiler",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "atl-system-import"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "atl-apk-sig",
+ "atl-data-root",
+ "sha2",
+ "zip",
 ]
 
 [[package]]
@@ -3088,6 +3108,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "atl-android-paths",
+ "atl-apk-sig",
  "atl-exec-fixture",
  "atl-fonts-table",
  "atl-layout",
@@ -3128,6 +3149,7 @@ dependencies = [
  "atl-services-types",
  "atl-sigaction-hook",
  "atl-specialize",
+ "atl-system-import",
  "atl-wayland-wire",
  "clap",
  "object",
