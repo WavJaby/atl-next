@@ -166,9 +166,10 @@ fn judge(
             kept.push(c);
             continue;
         }
-        // the wait a failing check is a consequence of: a slow frame loop, or the longest lockCanvas over its span
+        // the wait a failing check is a consequence of: a slow frame loop that overran its bound, or the longest lockCanvas over its span. A slow cadence over a loop within its bound
+        // (vsyncs skipped, yet the wall loop on time) is not a late wait: its budget would excuse it on a quiet host once took < need
         let budget = match (&c.frames, &c.lock) {
-            (Some(f), _) if f.slow => Some(Budget {
+            (Some(f), _) if f.slow && starvation::elapsed(f.span) > f.bound => Some(Budget {
                 wait: LOOP_WAIT.to_owned(),
                 bound: f.bound,
                 need: need(LOOP_WAIT),
@@ -1031,16 +1032,33 @@ mod tests {
         )
     }
 
-    /// The names of the red checks and whether a ruling left one undecided, for the good log with `mean_frame_interval_us=frame_us`.
+    /// The names of the red checks and whether a ruling left one undecided, for the good log with `mean_frame_interval_us=frame_us` and a wall loop as long as its 29 frame intervals.
     fn judged(
         frame_us: u64,
         need: Option<u64>,
         samples: Option<&Samples>,
     ) -> (Vec<&'static str>, bool) {
-        let app = good_log().replace(
-            "mean_frame_interval_us=16666",
-            &format!("mean_frame_interval_us={frame_us}"),
-        );
+        judged_wall(
+            frame_us,
+            1_000_000_000 + 29 * frame_us * 1000,
+            need,
+            samples,
+        )
+    }
+
+    /// [`judged`] with the wall loop ending at `wall_to_ns` (it starts at 1 s).
+    fn judged_wall(
+        frame_us: u64,
+        wall_to_ns: u64,
+        need: Option<u64>,
+        samples: Option<&Samples>,
+    ) -> (Vec<&'static str>, bool) {
+        let app = good_log()
+            .replace(
+                "mean_frame_interval_us=16666",
+                &format!("mean_frame_interval_us={frame_us}"),
+            )
+            .replace("wall_to_ns=1484300000", &format!("wall_to_ns={wall_to_ns}"));
         let checks = evaluate(
             &app,
             &good_services(),
@@ -1140,6 +1158,22 @@ mod tests {
         assert_eq!(judged(18390, Some(100), Some(&load(10, 5, 10))), red);
         assert_eq!(judged(18390, None, Some(&starved)), red);
         assert_eq!(judged(18390, Some(100), None), red);
+    }
+
+    /// land-q321's red: frame cadence 17241 us (30 grid periods over 29 intervals: one vsync skipped) while the wall loop took 481.7 ms, within its 488 ms bound, on a quiet host. The loop was not
+    /// late, so its budget does not rule the miss: red, even where `took - stalled < need` holds (481 < 483), and on a starved host too.
+    #[test]
+    fn a_skipped_vsync_inside_an_on_time_loop_stays_red() {
+        let red = (vec!["frame cadence"], false);
+        let on_time = 1_000_000_000 + 481_720_648;
+        assert_eq!(
+            judged_wall(17241, on_time, Some(483), Some(&load(0, 5, 10))),
+            red
+        );
+        assert_eq!(
+            judged_wall(17241, on_time, Some(483), Some(&load(490, 5, 500))),
+            red
+        );
     }
 
     /// The good log with its lock line replaced by `max_lock_ms=<ms>` and, when given, `max_lock_at_ns=<at>`.

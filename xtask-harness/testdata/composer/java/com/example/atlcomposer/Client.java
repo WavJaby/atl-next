@@ -147,6 +147,7 @@ public class Client {
         final CountDownLatch frames = new CountDownLatch(FRAMES);
         final List<Long> frameTimes = new ArrayList<>();
         final List<Long> wallTimes = new ArrayList<>();
+        final List<Long> doneTimes = new ArrayList<>();
         final long[] maxLockMs = new long[1];
         // the start (System.nanoTime) of the lock that took maxLockMs: the span the composer gate judges a starved stall over
         final long[] maxLockAtNs = new long[1];
@@ -190,6 +191,7 @@ public class Client {
                         if (n < FRAMES) {
                             c.postFrameCallback(this);
                         }
+                        doneTimes.add(System.nanoTime());
                     }
                 });
             }
@@ -204,6 +206,14 @@ public class Client {
             long wallSpan = wallTimes.get(last) - wallTimes.get(0);
             log("vsync mean_frame_interval_us=" + (frameSpan / last / 1000) + " mean_wall_interval_us=" + (wallSpan / last / 1000)
                     + " intervals=" + last + " wall_from_ns=" + wallTimes.get(0) + " wall_to_ns=" + wallTimes.get(last));
+            // per frame, us: frame time step, start late after frame time, callback duration
+            StringBuilder per = new StringBuilder("vsync per_frame");
+            for (int i = 0; i <= last && i < doneTimes.size(); i++) {
+                long step = i == 0 ? 0 : frameTimes.get(i) - frameTimes.get(i - 1);
+                per.append(' ').append(step / 1000).append('/').append((wallTimes.get(i) - frameTimes.get(i)) / 1000).append('/')
+                        .append((doneTimes.get(i) - wallTimes.get(i)) / 1000);
+            }
+            log(per.toString());
         }
         boolean gotCallback = committed.await(CALLBACK_TIMEOUT_MS, TimeUnit.MILLISECONDS);
         log("committed callback fired=" + gotCallback);
