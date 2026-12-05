@@ -692,7 +692,11 @@ pub(crate) fn run_on(
             (None, false) => Some(NestedCompositor::start(&work.join("nested"))?),
         };
         let proxy = match (&nested, driven_run) {
-            (Some(n), true) => Some(window::start_proxy(&n.socket)?),
+            (Some(n), true) => {
+                let p = window::start_proxy(&n.socket)?;
+                p.inhibit_idle();
+                Some(p)
+            }
             _ => None,
         };
         if let (Some(p), true) = (&proxy, args.break_input) {
@@ -1780,6 +1784,7 @@ pub fn scenario_agent(a: &ScenarioAgentArgs) -> Result<ExitCode> {
         std::fs::create_dir_all(&shots).with_context(|| shots.display().to_string())?;
     }
     let proxy = crate::wayland_proxy::Proxy::start(&a.upstream, &a.listen)?;
+    proxy.inhibit_idle();
     if a.break_input {
         proxy.drop_input();
     }

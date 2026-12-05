@@ -185,6 +185,12 @@ impl Commits {
     }
 }
 
+/// [`Proxy::inhibit_idle`]: the driven run asked for an idle inhibitor on the window surface.
+#[derive(Debug, Default)]
+pub struct Inhibit {
+    wanted: AtomicBool,
+}
+
 /// A tiling compositor's layout ([`Proxy::tile`]): every `xdg_toplevel.configure` the compositor sends the window carries this size (logical px) instead of its own, the initial one included, as a tiling compositor sizes a window on its first configure without asking it.
 #[derive(Debug, Default)]
 pub struct Tile {
@@ -392,6 +398,9 @@ const WL_SHM_CREATE_POOL: u16 = 0;
 const READ_BYTES: usize = 64 * 1024;
 const WM_BASE: &str = "xdg_wm_base";
 const SHM: &str = "wl_shm";
+/// idle-inhibit-unstable-v1.xml: the manager's `create_inhibitor(id: new_id, surface)` is request 1 (`destroy` is 0).
+const IDLE_INHIBIT_MANAGER: &str = "zwp_idle_inhibit_manager_v1";
+const CREATE_INHIBITOR: u16 = 1;
 
 /// What the proxy saw, in order, stamped with the time it saw it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -419,6 +428,8 @@ pub enum Event {
     Title { title: String },
     /// The client's `xdg_toplevel.set_minimized` on the window: it asked the desktop to minimize it.
     Minimized,
+    /// [`Proxy::inhibit_idle`]: the window's connection now holds an idle inhibitor on the window surface ([`donate_frame`]).
+    IdleInhibited,
     /// The window's first `wl_surface.commit`: the initial one, which carries no buffer; the desktop matches the window's rules on it, before any frame.
     FirstCommit,
     /// The window's first commit with a buffer: it maps ([`AtMap::first`] is its geometry).
@@ -446,6 +457,11 @@ struct Ids {
     keyboard: Option<u32>,
     /// The client's `wl_touch`, the proxy's own (see [`Proxy::inject_touch`]).
     touch: Option<u32>,
+    /// The idle inhibitor [`donate_frame`] made of the window's first frame callback, once per connection.
+    inhibitor: Option<u32>,
+    /// The proxy-wide [`Inhibit`], and whether this connection's tier line (`idle inhibit: none`) is printed.
+    inhibit: Arc<Inhibit>,
+    inhibit_logged: bool,
     /// The version the client bound `wl_seat` at, which its `wl_pointer` inherits: events newer than it must not be sent.
     seat_version: Option<u32>,
     /// The `wl_surface` of the first `xdg_surface`: the window.
@@ -659,6 +675,24 @@ fn note_request(ids: &mut Ids, object: u32, opcode: u16, body: &[u8]) -> Option<
 }
 
 /// Splits `buf` into complete messages and calls `note` on each; returns the byte count of the complete prefix.
+/// The window's first `wl_surface.frame` while [`Proxy::inhibit_idle`] is on and the connection has the manager becomes `create_inhibitor(callback, surface)` on the manager: the compositor holds an idle inhibitor on the window surface, which Hyprland honours only while that surface is mapped and takes input.
+/// Returns the request bytes and the callback id, which is now the inhibitor's: the caller queues the client's `done` ([`Injection::FrameDone`]). Never a frame callback (`note_request` does not track it: the throttle would wait for a `done` the compositor never sends). Once per connection; the inhibit ends with the connection.
+fn donate_frame(ids: &mut Ids, object: u32, opcode: u16, body: &[u8]) -> Option<(Vec<u8>, u32)> {
+    if !ids.inhibit.wanted.load(Ordering::Relaxed)
+        || ids.inhibitor.is_some()
+        || ids.surface != Some(object)
+        || opcode != WL_SURFACE_FRAME
+    {
+        return None;
+    }
+    let manager = ids.id_of(IDLE_INHIBIT_MANAGER)?;
+    let callback = word(body, 0)?;
+    let mut args = callback.to_ne_bytes().to_vec();
+    args.extend_from_slice(&object.to_ne_bytes());
+    ids.inhibitor = Some(callback);
+    Some((event(manager, CREATE_INHIBITOR, &args), callback))
+}
+
 fn scan(buf: &[u8], mut note: impl FnMut(u32, u16, &[u8])) -> usize {
     let mut at = 0;
     while let Some((object, opcode, size)) = message(&buf[at..]) {
@@ -736,6 +770,10 @@ enum Injection {
     },
     /// `xdg_toplevel.close` event: the desktop closed the window (the capture stage's close row).
     ToplevelClose,
+    /// `wl_callback.done` of the window's donated frame callback ([`donate_frame`]): the client still gets its frame. The id stays with the client (never `delete_id`: the compositor's inhibitor holds it).
+    FrameDone {
+        callback: u32,
+    },
 }
 
 /// The proxy: accepts clients on `listen`, relays them to `upstream`, reports [`Event`]s.
@@ -752,6 +790,7 @@ pub struct Proxy {
     tile: Arc<Tile>,
     withheld: Arc<Withheld>,
     at_map: Arc<AtMap>,
+    inhibit: Arc<Inhibit>,
 }
 
 /// An injected input event's timestamp: CLOCK_MONOTONIC in ms, truncated to u32 -- the base wlroots and weston stamp input with. The protocol leaves the base undefined, but clients that turn it into Android event times read it as uptimeMillis (CLOCK_MONOTONIC), so a private epoch dates every event hours in the past.
@@ -776,6 +815,7 @@ impl Proxy {
         let tile: Arc<Tile> = Arc::default();
         let withheld: Arc<Withheld> = Arc::default();
         let at_map: Arc<AtMap> = Arc::default();
+        let inhibit: Arc<Inhibit> = Arc::default();
         let hub = Hub {
             upstream: upstream.to_owned(),
             in_context: false,
@@ -791,6 +831,7 @@ impl Proxy {
                 tile: Arc::clone(&tile),
                 withheld: Arc::clone(&withheld),
                 at_map: Arc::clone(&at_map),
+                inhibit: Arc::clone(&inhibit),
             },
         };
         thread::spawn(move || {
@@ -812,7 +853,13 @@ impl Proxy {
             tile,
             withheld,
             at_map,
+            inhibit,
         })
+    }
+
+    /// Driven runs hold an idle inhibitor for as long as the window lives: once the window's connection has the manager (`zwp_idle_inhibit_manager_v1`), its first frame callback on the window surface becomes the inhibitor ([`donate_frame`]). Call before the client connects; a compositor without the manager reports no [`Event::IdleInhibited`].
+    pub fn inhibit_idle(&self) {
+        self.inhibit.wanted.store(true, Ordering::Relaxed);
     }
 
     /// How the compositor treats the window around its map ([`AtMap`]): call before the client connects.
@@ -974,6 +1021,7 @@ struct Counters {
     tile: Arc<Tile>,
     withheld: Arc<Withheld>,
     at_map: Arc<AtMap>,
+    inhibit: Arc<Inhibit>,
 }
 
 /// What every connection of one proxy shares. A security context's relayed connections ([`relay_context`]) share it too, with the proxy's context listener as their upstream.
@@ -1009,6 +1057,7 @@ fn serve(client: UnixStream, hub: &Hub) -> Result<()> {
         },
         withheld: Arc::clone(&hub.counters.withheld),
         at_map: Arc::clone(&hub.counters.at_map),
+        inhibit: Arc::clone(&hub.counters.inhibit),
         ..Ids::default()
     }));
     let wake = eventfd(0, EventfdFlags::CLOEXEC)?;
@@ -1062,12 +1111,37 @@ fn client_to_server(
         fds.extend(received);
         // an ack of an injected configure is absorbed: the compositor never sent that serial, so forwarding it is a protocol error that drops the client
         let mut mapped = None;
+        // donated frame callbacks: their `wl_callback.done` is written after the batch that holds their requests
+        let mut donated: Vec<u32> = Vec::new();
         let (complete, forwarded) = {
             let mut ids = ids.lock().map_err(|_| anyhow::anyhow!("ids poisoned"))?;
             let mut forwarded = Vec::new();
             let mut at = 0;
             while let Some((object, opcode, size)) = message(&pending[at..]) {
                 let raw = &pending[at..at + size];
+                if let Some((request, callback)) =
+                    donate_frame(&mut ids, object, opcode, &raw[HEADER_BYTES..])
+                {
+                    eprintln!("idle inhibit: held on the window surface");
+                    forwarded.extend(request);
+                    donated.push(callback);
+                    let _ = events.send((Instant::now(), Event::IdleInhibited));
+                    at += size;
+                    continue;
+                }
+                if ids.inhibit.wanted.load(Ordering::Relaxed)
+                    && !ids.inhibit_logged
+                    && ids.surface == Some(object)
+                    && opcode == WL_SURFACE_FRAME
+                {
+                    // the window's first frame and no manager: the compositor cannot inhibit (WSLg's Weston has none)
+                    ids.inhibit_logged = true;
+                    if ids.id_of(IDLE_INHIBIT_MANAGER).is_none() {
+                        eprintln!(
+                            "idle inhibit: none (compositor offers no zwp_idle_inhibit_manager_v1)"
+                        );
+                    }
+                }
                 // the touch is the proxy's: its requests (release) never reach the compositor
                 let on_touch = ids.touch == Some(object);
                 let event = note_request(&mut ids, object, opcode, &raw[HEADER_BYTES..]);
@@ -1107,6 +1181,13 @@ fn client_to_server(
         };
         if !forwarded.is_empty() {
             forward(server.as_fd(), &forwarded, &mut fds)?;
+        }
+        for callback in donated {
+            enqueue(
+                &hub.injections,
+                &hub.wakes,
+                Injection::FrameDone { callback },
+            )?;
         }
         pending.drain(..complete);
         if let Some((policy, (width, height))) = mapped {
@@ -1599,6 +1680,10 @@ fn server_to_client(
                         continue;
                     }
                 },
+                // the donated callback's frame: `wl_callback.done(data)` with the input clock's time
+                Injection::FrameDone { callback } => {
+                    event(callback, WL_CALLBACK_DONE, &input_time_ms().to_ne_bytes())
+                }
             };
             forward(client.as_fd(), &bytes, &mut Vec::new())?;
         }
@@ -1924,6 +2009,68 @@ mod tests {
         body.extend_from_slice(&version.to_ne_bytes());
         body.extend_from_slice(&new_id.to_ne_bytes());
         msg(registry, WL_REGISTRY_BIND, &body)
+    }
+
+    /// Registry at 2 binds the manager as 7 and `xdg_wm_base` as 6; `get_xdg_surface(8, surface 5)` makes 5 the window. Shared setup of the idle-inhibit tests.
+    fn window_with_manager(manager: bool) -> (Ids, Arc<Inhibit>) {
+        let mut stream = msg(1, WL_DISPLAY_GET_REGISTRY, &2u32.to_ne_bytes());
+        if manager {
+            stream.extend(bind(2, 40, "zwp_idle_inhibit_manager_v1", 1, 7));
+        }
+        stream.extend(bind(2, 14, "xdg_wm_base", 1, 6));
+        let mut body = 8u32.to_ne_bytes().to_vec();
+        body.extend_from_slice(&5u32.to_ne_bytes());
+        stream.extend(msg(6, XDG_WM_BASE_GET_XDG_SURFACE, &body));
+        let inhibit: Arc<Inhibit> = Arc::default();
+        inhibit.wanted.store(true, Ordering::Relaxed);
+        let mut ids = Ids {
+            inhibit: Arc::clone(&inhibit),
+            ..Ids::default()
+        };
+        scan(&stream, |o, op, b| {
+            note_request(&mut ids, o, op, b);
+        });
+        (ids, inhibit)
+    }
+
+    /// idle-inhibit-unstable-v1.xml: `zwp_idle_inhibit_manager_v1` requests `destroy` 0, `create_inhibitor(new_id, surface)` 1. The window's first `wl_surface.frame` (callback 20, surface 5) becomes `create_inhibitor(20, 5)` on manager 7; the callback is not a frame callback for the throttle to wait on.
+    #[test]
+    fn window_frame_becomes_the_idle_inhibitor() {
+        let (mut ids, _) = window_with_manager(true);
+        let frame = msg(5, WL_SURFACE_FRAME, &20u32.to_ne_bytes());
+        let (raw, callback) = donate_frame(&mut ids, 5, WL_SURFACE_FRAME, &frame[HEADER_BYTES..])
+            .expect("the window's first frame is donated");
+        let mut create = 20u32.to_ne_bytes().to_vec();
+        create.extend_from_slice(&5u32.to_ne_bytes());
+        assert_eq!(raw, msg(7, 1, &create));
+        assert_eq!(callback, 20);
+        assert_eq!(ids.inhibitor, Some(20));
+        assert!(ids.frame_callbacks.is_empty());
+    }
+
+    /// Only the first frame is donated: the next one on the window surface (callback 21) is a plain frame and is tracked as one.
+    #[test]
+    fn second_window_frame_is_forwarded_unchanged() {
+        let (mut ids, _) = window_with_manager(true);
+        let first = msg(5, WL_SURFACE_FRAME, &20u32.to_ne_bytes());
+        assert!(donate_frame(&mut ids, 5, WL_SURFACE_FRAME, &first[HEADER_BYTES..]).is_some());
+        let second = msg(5, WL_SURFACE_FRAME, &21u32.to_ne_bytes());
+        assert!(donate_frame(&mut ids, 5, WL_SURFACE_FRAME, &second[HEADER_BYTES..]).is_none());
+        let event = note_request(&mut ids, 5, WL_SURFACE_FRAME, &second[HEADER_BYTES..]);
+        assert_eq!(event, None);
+        assert_eq!(ids.frame_callbacks, [21]);
+    }
+
+    /// Policy off, or no manager bound on the connection: the frame is not donated and is tracked as today.
+    #[test]
+    fn frame_is_not_donated_without_policy_or_manager() {
+        let frame = msg(5, WL_SURFACE_FRAME, &20u32.to_ne_bytes());
+        let (mut off, inhibit) = window_with_manager(true);
+        inhibit.wanted.store(false, Ordering::Relaxed);
+        assert!(donate_frame(&mut off, 5, WL_SURFACE_FRAME, &frame[HEADER_BYTES..]).is_none());
+        let (mut none, _) = window_with_manager(false);
+        assert!(donate_frame(&mut none, 5, WL_SURFACE_FRAME, &frame[HEADER_BYTES..]).is_none());
+        assert_eq!(none.inhibitor, None);
     }
 
     /// The wire layout is libwayland's (wayland-util: header words, strings with NUL padded to 4): the bytes here are written out by hand from that, not by this module's encoder. A pong for the bound id decodes, an other id's does not.
