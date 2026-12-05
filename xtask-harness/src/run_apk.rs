@@ -843,7 +843,6 @@ pub(crate) fn run_on(
     }
     if ended.is_none() {
         timing::phase("run: stop", || -> Result<()> {
-            window::stop_apps(atld.id());
             run.stop(&mut atld)?;
             Ok(())
         })?;

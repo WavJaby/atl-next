@@ -1458,7 +1458,7 @@ fn title_timed(titles: &[String], liveness: &Result<Liveness, String>) -> Timed 
     )
 }
 
-/// Stops the app processes atld started, before atld is killed: an app whose atld dies under it aborts on its binder calls (DEAD_OBJECT, ~5 s after onResume). SIGTERM, then up to STOP_WAIT for them to exit.
+/// Stops the app processes atld started, before a hung atld is killed (the no-exit fallback of [`crate::atld_run::stop_in_order`]; a normal end leaves them to atld's `stop`): an app whose atld dies under it aborts on its binder calls (DEAD_OBJECT, ~5 s after onResume). SIGTERM, then up to STOP_WAIT for them to exit.
 pub(crate) fn stop_apps(atld: u32) {
     let apps = app_pids(atld);
     for pid in &apps {
@@ -3286,24 +3286,20 @@ impl Atld {
         }
     }
 
-    /// [`Run::stop`] for either kind: `stop` on the control socket, SIGKILL after [`STOP_WAIT`].
+    /// [`Run::stop`] for either kind ([`crate::atld_run::stop_in_order`]): `stop` on the control socket; [`stop_apps`] and SIGKILL only after [`STOP_WAIT`] with no exit.
     fn stop(&mut self, run: &Run) -> Result<std::process::ExitStatus> {
         match self {
             Atld::Child(c) => run.stop(c),
-            Atld::Pid(_) => {
-                if let Some(s) = self.try_wait()? {
-                    return Ok(s);
-                }
-                let asked = run.control("stop");
-                let deadline = Instant::now() + STOP_WAIT;
-                while Instant::now() < deadline {
-                    if let Some(s) = self.try_wait()? {
-                        return Ok(s);
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                println!("atld: no exit {STOP_WAIT:?} after stop ({asked:?}): killed");
-                self.kill()
+            Atld::Pid(pid) => {
+                let pid = *pid;
+                crate::atld_run::stop_in_order(
+                    self,
+                    || run.control("stop"),
+                    Atld::try_wait,
+                    STOP_WAIT,
+                    || stop_apps(pid),
+                    Atld::kill,
+                )
             }
         }
     }
@@ -3584,8 +3580,9 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
     let teardown = Instant::now();
     let mut stopped = None;
     if ended.is_none() {
-        stop_apps(atld_pid);
         stopped = Some(if args.break_atld_stop {
+            // the no-exit fallback's order (stop_in_order): the apps first, then atld's SIGKILL
+            stop_apps(atld_pid);
             atld.kill()?
         } else {
             atld.stop(run)?
@@ -5895,7 +5892,7 @@ mod tests {
     }
 
     /// A bounded stage's watch ends WINDOW_MS after its probe: a crash 1.9 s after the probe's end is still in the watched log and fails, one at 2.1 s comes after the stop and is not seen.
-    /// The log is cut where the loop stops the apps (stop_apps), which is what the judge reads. The 1.9 / 2.1 s offsets straddle the 2 s grace (WINDOW_MS's own derivation) by 0.1 s.
+    /// The log is cut where the loop's teardown starts (atld's `stop`, which kills the apps), which is what the judge reads. The 1.9 / 2.1 s offsets straddle the 2 s grace (WINDOW_MS's own derivation) by 0.1 s.
     #[test]
     fn a_bounded_watch_sees_a_crash_inside_the_grace_only() {
         const T: u64 = 1_000_000;

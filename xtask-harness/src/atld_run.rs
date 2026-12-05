@@ -711,23 +711,20 @@ impl Run {
         UnixStream::connect(self.root.join(CONTROL_SOCKET)).is_ok()
     }
 
-    /// Ends the run the way it ends (maintainer decision 2026-11-06): `stop` on the control socket, then waits for atld. SIGKILL only when atld does not answer or exit within [`STOP_WAIT`]
-    /// (its processes then stay: the caller's stop_apps ends the apps first).
+    /// Ends the run the way it ends (maintainer decision 2026-11-06): [`stop_in_order`] with `stop` on the control socket and [`crate::window::stop_apps`] as the no-exit fallback.
     pub fn stop(&self, atld: &mut Child) -> Result<ExitStatus> {
-        if let Some(s) = atld.try_wait()? {
-            return Ok(s);
-        }
-        let asked = self.control("stop");
-        let deadline = Instant::now() + STOP_WAIT;
-        while Instant::now() < deadline {
-            if let Some(s) = atld.try_wait()? {
-                return Ok(s);
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        println!("atld: no exit {STOP_WAIT:?} after stop ({asked:?}): killed");
-        let _ = atld.kill();
-        Ok(atld.wait()?)
+        let pid = atld.id();
+        stop_in_order(
+            atld,
+            || self.control("stop"),
+            |c| Ok(c.try_wait()?),
+            STOP_WAIT,
+            || crate::window::stop_apps(pid),
+            |c| {
+                let _ = c.kill();
+                Ok(c.wait()?)
+            },
+        )
     }
 
     /// Whether the first app process the services started has ended (atld's `started ... host pid <n>`, then `process <n> ended`): the run goes on without it, so a gate that ends with the
@@ -787,6 +784,36 @@ const CONTROL_SOCKET: &str = "control.sock";
 const CONTROL_REPLY: Duration = Duration::from_secs(30);
 /// How long atld may take to exit after `stop`: it kills the sandboxes and waits for the services and servicemanager.
 const STOP_WAIT: Duration = Duration::from_secs(10);
+
+/// The run's end in order: `ask` (atld's `stop`), then up to `wait` for atld to exit, its own teardown doing the work (atld main.rs: apps SIGKILLed, then system processes SIGTERMed in
+/// order), so a normal end sends app processes no signal from here (an app SIGTERMed by the harness reads as an external death: services schedule its bound services' restarts). Only when
+/// atld does not exit in time: `end_apps` first (SIGKILL of atld leaves its processes, and an app whose atld dies under it aborts on binder calls), then `kill`.
+pub(crate) fn stop_in_order<T, S>(
+    atld: &mut T,
+    ask: impl FnOnce() -> Result<String>,
+    mut exited: impl FnMut(&mut T) -> Result<Option<S>>,
+    wait: Duration,
+    end_apps: impl FnOnce(),
+    kill: impl FnOnce(&mut T) -> Result<S>,
+) -> Result<S> {
+    if let Some(s) = exited(atld)? {
+        return Ok(s);
+    }
+    let asked = ask();
+    let deadline = Instant::now() + wait;
+    loop {
+        if let Some(s) = exited(atld)? {
+            return Ok(s);
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    println!("atld: no exit {wait:?} after stop ({asked:?}): stopping its apps, then killed");
+    end_apps();
+    kill(atld)
+}
 
 /// [`Run::control`] for a run's `root`, for a thread that holds no Run (the ime probe).
 pub fn control_at(root: &Path, command: &str) -> Result<String> {
@@ -2718,6 +2745,39 @@ static RUNTIME_SINKS: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The steps [`stop_in_order`] took against a fake atld that exits after `exits_after` polls (None: never), each step's name in order.
+    fn stop_steps(exits_after: Option<u32>) -> Vec<&'static str> {
+        let steps = std::cell::RefCell::new(Vec::new());
+        let mut polls = 0u32;
+        let r = stop_in_order(
+            &mut polls,
+            || {
+                steps.borrow_mut().push("stop");
+                Ok("ok".to_owned())
+            },
+            |n| {
+                *n += 1;
+                Ok(exits_after.filter(|&e| *n > e).map(|_| "exited"))
+            },
+            Duration::ZERO,
+            || steps.borrow_mut().push("stop_apps"),
+            |_| {
+                steps.borrow_mut().push("kill");
+                Ok("killed")
+            },
+        );
+        assert!(r.is_ok());
+        steps.into_inner()
+    }
+
+    /// A normal end (atld exits on `stop`) sends the apps nothing: atld's own teardown ends them. Only a hung atld gets the harness's stop_apps, before its SIGKILL. An atld already gone is not asked.
+    #[test]
+    fn stop_apps_only_when_atld_does_not_exit() {
+        assert_eq!(stop_steps(Some(1)), ["stop"]);
+        assert_eq!(stop_steps(None), ["stop", "stop_apps", "kill"]);
+        assert!(stop_steps(Some(0)).is_empty());
+    }
 
     /// LN7-1 (D1 (a)): every preloadable name of the staged list loads on the host, as the Android-branch zygote preloads each and aborts on the first miss (public_libraries.cpp
     /// `preloadable_public_libraries`, library_namespaces.cpp `Initialize`). The misses are LN7-0's measured U1 rows (`dlopen` through atl-bionic in the zygote's env): each must be mapped by
