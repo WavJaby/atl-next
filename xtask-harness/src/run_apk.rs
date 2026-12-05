@@ -93,6 +93,13 @@ pub struct Args {
     /// A drive script run against the window on the headless compositor (`--help` for its grammar).
     #[arg(long, value_name = "FILE", conflicts_with = "hold", long_help = drive::GRAMMAR)]
     drive: Option<PathBuf>,
+    /// An interactive session on the headless compositor (drive.rs `serve`): once run-apk's wait is over, the app takes one command at a time from `cargo xtask session DIR <command>`
+    /// (its `--help`: the grammar and the coordinate unit) until `quit` or --session-limit; DIR (made if missing) holds the control socket and the shots. Prints `session: serving <DIR>/control.sock` when ready.
+    #[arg(long, value_name = "DIR", requires = "session_limit", conflicts_with_all = ["drive", "hold", "pointer"])]
+    interactive: Option<PathBuf>,
+    /// With --interactive: the session ends this many seconds after it starts serving, if no `quit` came first.
+    #[arg(long, value_name = "SECONDS", requires = "interactive")]
+    session_limit: Option<u64>,
     /// Deliberate-failure check of --drive: every shot is blanked, so the first one must fail the run.
     #[arg(long, requires = "drive")]
     break_blank_capture: bool,
@@ -105,7 +112,7 @@ pub struct Args {
     break_route: bool,
     /// Runs the row's tracked scenario `xtask-harness/scenarios/<ROW>.drive` (scenarios.rs) on a fresh data root, as every run; shots stay in memory.
     /// Prints `scenario: ok|FAILED <row> host= cpu= guest= <k> judged, <s> skipped (<reasons>), <n> checkpoints fps= tier= <secs>s [FPS NOT JUDGED: ..] [unreachable: ..]` (scenarios.rs `Verdict::line`).
-    #[arg(long, conflicts_with_all = ["drive", "hold", "pointer", "reuse_data_root", "user_data"])]
+    #[arg(long, conflicts_with_all = ["drive", "hold", "pointer", "reuse_data_root", "user_data", "interactive"])]
     scenario: bool,
     /// With --scenario: one more run under each of the scenario's `control` breaks, which must end FAILED at a checkpoint (`control:` line); one that passes, or fails elsewhere, turns the scenario red.
     #[arg(long, requires = "scenario")]
@@ -166,7 +173,7 @@ pub struct RemoteArgs {
     #[arg(long)]
     host: String,
     /// Keeps the app up this many seconds after its resume, its window open on the target's display: the session's, or with no session the run's own headless labwc (`--view` shows it).
-    #[arg(long, value_name = "SECONDS", required_unless_present = "scenario")]
+    #[arg(long, value_name = "SECONDS", required_unless_present_any = ["scenario", "interactive"])]
     hold: Option<u64>,
     /// Runs the row's tracked scenario (as `run-apk --scenario`) on the target's session display: the harness's hidden `scenario-live` runs beside atld there, proxies the window (an empty
     /// workspace where the compositor has them), drives it and judges pictures of the window content from the composer's capture, never the desktop. Muted as every remote run; fresh data root.
@@ -179,6 +186,13 @@ pub struct RemoteArgs {
     /// With --scenario: the scenario's shots come back as PNGs into DIR; without it none is written on the target or here.
     #[arg(long, value_name = "DIR", requires = "scenario")]
     keep_shots: Option<PathBuf>,
+    /// An interactive session on the target's session display (as `run-apk --interactive`): the hidden `scenario-live` serves commands there beside atld, reached through an ssh forward of
+    /// `DIR/control.sock`; `cargo xtask session DIR <command>` drives it from here, shots come back into DIR (window content only, never the desktop). Muted, fresh data root. With --apply.
+    #[arg(long, value_name = "DIR", requires = "session_limit", conflicts_with_all = ["hold", "scenario", "pointer", "observe", "shot", "audible", "break_mix", "view", "render_node"])]
+    interactive: Option<PathBuf>,
+    /// With --interactive: the session ends this many seconds after the app's launch at most (the target's atld limit is the run's limit plus this), if no `quit` came first.
+    #[arg(long, value_name = "SECONDS", requires = "interactive")]
+    session_limit: Option<u64>,
     /// atld `--declare-display WxH` (dp): the apps see a display of this size on the target's monitor's density. Omitted: the target's own monitor is the display, read by atld on the target's desktop.
     #[arg(long, value_name = "WxH", value_parser = Declaration::parse_arg)]
     declare_display: Option<Declaration>,
@@ -285,6 +299,8 @@ impl Args {
             break_webview_engine: false,
             pointer: None,
             drive: None,
+            interactive: None,
+            session_limit: None,
             break_blank_capture,
             break_input,
             break_route: false,
@@ -398,6 +414,9 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         return scenario(root, args);
     }
     let (pin, files) = source(root, &args.target)?;
+    if let Some(dir) = &args.interactive {
+        session_dir(dir)?;
+    }
     // a bad script fails before anything starts
     let steps = match &args.drive {
         Some(file) => {
@@ -417,6 +436,23 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let _admitted = xtask::out_run::admit_run(root, &data_root)?;
     let rt = rt.with_data_root(&data_root).for_user_launch();
     Ok(run_on(&rt, args, foreign.as_ref(), pin.as_ref(), files, steps)?.code())
+}
+
+/// Bytes of a Unix socket path, its NUL included: `sun_path` of `struct sockaddr_un` (unix(7)).
+const SUN_PATH: usize = 108;
+
+/// `--interactive`'s dir, absolute and made; refused when its control socket's path would not fit a socket address.
+pub(crate) fn session_dir(dir: &Path) -> Result<PathBuf> {
+    let dir = std::path::absolute(dir)?;
+    std::fs::create_dir_all(&dir).with_context(|| format!("making {}", dir.display()))?;
+    let control = dir.join(drive::CONTROL);
+    ensure!(
+        control.as_os_str().len() < SUN_PATH,
+        "--interactive: {} is too long for a socket path ({} bytes max): name a shorter dir",
+        control.display(),
+        SUN_PATH - 1
+    );
+    Ok(dir)
 }
 
 /// `--scenario` (`--controls`): the row's scenario, then one run under each control; the exit code is the `scenario:` verdict's.
@@ -647,16 +683,17 @@ pub(crate) fn run_on(
 ) -> Result<Ran> {
     let work = rt.out.join("run-apk");
     std::fs::create_dir_all(&work)?;
+    // a script's or a session's: the window placed for pictures, its input through the proxy
+    let driven_run = steps.is_some() || args.interactive.is_some();
     // without --hold nobody watches the window: it maps in the gate's own compositor, which outlives atld (declared before it)
     let (nested, proxy) = timing::phase("run: compositor", || -> Result<_> {
-        let nested = match (args.hold, &steps) {
+        let nested = match (args.hold, driven_run) {
             (Some(_), _) => None,
-            (None, Some(_)) => Some(NestedCompositor::start_placed(&work.join("nested"))?),
-            (None, None) => Some(NestedCompositor::start(&work.join("nested"))?),
+            (None, true) => Some(NestedCompositor::start_placed(&work.join("nested"))?),
+            (None, false) => Some(NestedCompositor::start(&work.join("nested"))?),
         };
-        // a script's input goes through the proxy
-        let proxy = match (&nested, &steps) {
-            (Some(n), Some(_)) => Some(window::start_proxy(&n.socket)?),
+        let proxy = match (&nested, driven_run) {
+            (Some(n), true) => Some(window::start_proxy(&n.socket)?),
             _ => None,
         };
         if let (Some(p), true) = (&proxy, args.break_input) {
@@ -785,7 +822,7 @@ pub(crate) fn run_on(
         if done {
             complete = true;
             done_at = Some(Instant::now());
-            if let (Some(steps), Some(proxy), Some(nested)) = (&steps, &proxy, &nested) {
+            if let (Some(proxy), Some(nested)) = (&proxy, &nested) {
                 let target = drive::Target {
                     proxy,
                     pictures: drive::Pictures::Output(nested),
@@ -801,7 +838,19 @@ pub(crate) fn run_on(
                         (None, false) => drive::Shots::AsNamed,
                     },
                 };
-                driven = Some(timing::phase("run: script", || drive::run(steps, target)));
+                driven = match (&steps, &args.interactive) {
+                    (Some(steps), _) => {
+                        Some(timing::phase("run: script", || drive::run(steps, target)))
+                    }
+                    (None, Some(dir)) => {
+                        let limit = Duration::from_secs(args.session_limit.unwrap_or(0));
+                        let control = session_dir(dir)?.join(drive::CONTROL);
+                        Some(timing::phase("run: session", || {
+                            drive::serve(&control, Instant::now() + limit, target)
+                        }))
+                    }
+                    (None, None) => None,
+                };
             }
             break;
         }
@@ -867,7 +916,7 @@ pub(crate) fn run_on(
         end_ms: window::now_ms(),
         app_end: app_end(&services, &read(&run.atld_log())),
     };
-    let scripted = args.pointer.is_some() || steps.is_some();
+    let scripted = args.pointer.is_some() || driven_run;
     // printed on its own too, as the remote run's: an earlier failure (a drive's, a scenario's) must not hide where the sound went
     if let Some(r) = &route {
         println!("run-apk: {}", r.as_ref().unwrap_or_else(|e| e));
@@ -885,7 +934,7 @@ pub(crate) fn run_on(
     // a run the route check stopped: its leak first, it is why the app or the script did not finish. Else the drive's failure first: it says what the script could not do, the verdict
     // only what the app did
     let excusable = excusable(stopped, &outcome, driven.as_ref(), atld_end.is_some(), &app);
-    let outcome = match (&driven, steps.is_some()) {
+    let outcome = match (&driven, driven_run) {
         _ if stopped => Err(leak.unwrap_or_else(|| "audio-route: the run was stopped".into())),
         (Some(drive::Outcome { error: Some(e), .. }), _) => Err(format!("drive: {e:#}")),
         (None, true) => outcome.and(Err("the script never ran".to_owned())),
@@ -916,7 +965,10 @@ pub fn remote(root: &Path, a: &RemoteArgs) -> Result<ExitCode> {
     if a.scenario {
         return remote_scenario(root, a);
     }
-    let hold = a.hold.context("--hold or --scenario")?;
+    if let (Some(dir), Some(limit)) = (&a.interactive, a.session_limit) {
+        return remote_session(root, a, dir, Duration::from_secs(limit));
+    }
+    let hold = a.hold.context("--hold, --scenario or --interactive")?;
     let mut shots = a.shot.clone();
     shots.sort_unstable();
     shots.dedup();
@@ -1228,6 +1280,8 @@ impl RemoteArgs {
             break_webview_engine: false,
             pointer: self.pointer.clone(),
             drive: None,
+            interactive: self.interactive.clone(),
+            session_limit: self.session_limit,
             break_blank_capture: false,
             break_input: false,
             break_route: false,
@@ -1296,17 +1350,54 @@ fn remote_scenario(root: &Path, a: &RemoteArgs) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     with_controls(&args, &script, |args, control| {
-        remote_scenario_run(root, a, args, &script, control)
+        remote_scenario_run(root, a, args, RemoteDrive::Script(&script), control)
     })
 }
 
-/// One scenario run on the target: the bundle pushed and checked, the agent `scenario-live` and atld started there by the run script (remote.rs `Plan::script`; the workspace switch on Hyprland),
-/// the logs, the agent's record and cpuinfo returned; judged here as [`scenario_run`] judges a local one.
+/// `remote run-apk --interactive DIR`: one session on the target ([`RemoteDrive::Session`]); the exit code is the run-apk verdict's.
+fn remote_session(root: &Path, a: &RemoteArgs, dir: &Path, limit: Duration) -> Result<ExitCode> {
+    let dir = session_dir(dir)?;
+    let args = a.run_args(root)?;
+    if !a.apply {
+        println!(
+            "dry run: pushes {}'s bundle to {}, then serves an interactive session there for at most {} s through {}; --apply runs it",
+            a.target,
+            a.host,
+            limit.as_secs(),
+            dir.join(drive::CONTROL).display()
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    let ran = remote_scenario_run(
+        root,
+        a,
+        &args,
+        RemoteDrive::Session { dir: &dir, limit },
+        None,
+    )?;
+    Ok(if ran.ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+/// What a remote driven run's agent does on the target.
+#[derive(Clone, Copy)]
+enum RemoteDrive<'a> {
+    /// A tracked scenario (`--scenario`).
+    Script(&'a drive::Script),
+    /// `--interactive`: commands from `dir`'s control socket (an ssh forward to the agent's), for at most `limit` once it serves.
+    Session { dir: &'a Path, limit: Duration },
+}
+
+/// One driven run on the target: the bundle pushed and checked, the agent `scenario-live` and atld started there by the run script (remote.rs `Plan::script`; the workspace switch on Hyprland),
+/// the logs, the agent's record and cpuinfo returned; judged here as [`scenario_run`] judges a local one. A session's verdict is the run-apk line alone (`line` empty).
 fn remote_scenario_run(
     root: &Path,
     a: &RemoteArgs,
     args: &Args,
-    script: &drive::Script,
+    job: RemoteDrive<'_>,
     control: Option<&str>,
 ) -> Result<ScenarioVerdict> {
     use crate::remote::{AGENT_LOG, AGENT_RC, AGENT_SHOTS, Agent, LIVE_JSON, REMOTE_DIR};
@@ -1320,8 +1411,11 @@ fn remote_scenario_run(
         rt.out.display()
     );
     let guest = guest_abi(&rt, foreign.as_ref());
-    // the scenario's network as a local run takes it (atld_run `offline`: the run script's atld under unshare on the target)
-    let network = scenarios::network(None, script);
+    // the scenario's network as a local run takes it (atld_run `offline`: the run script's atld under unshare on the target); a session's as a local run-apk's
+    let network = match job {
+        RemoteDrive::Script(script) => scenarios::network(None, script),
+        RemoteDrive::Session { .. } => drive::Network::Online,
+    };
     println!("run-apk: network {}", network.name());
     let files = bundled(&rt.out.join("run-apk").join("package"), files)?;
     let work = rt.out.join("run-apk");
@@ -1352,11 +1446,7 @@ fn remote_scenario_run(
         .join(target.log_dir())
         .join("run-apk")
         .join(&args.target);
-    // the scenario file rides in the run script (remote.rs `Agent::files`): the checkout is not bundled
-    let script_file = run.scratch.join("scenario.drive");
     std::fs::create_dir_all(&run.scratch)?;
-    std::fs::copy(scenarios::path(root, &args.target), &script_file)
-        .with_context(|| format!("copying the scenario to {}", script_file.display()))?;
     let mut agent_args: Vec<String> = vec![
         "scenario-live".to_owned(),
         "--root".to_owned(),
@@ -1365,9 +1455,35 @@ fn remote_scenario_run(
         run.scratch.display().to_string(),
         "--package".to_owned(),
         m.name.clone(),
-        "--script".to_owned(),
-        script_file.display().to_string(),
     ];
+    let mut agent_files = Vec::new();
+    // the target's limit: atld's, from its start; a session's adds a step's slack past its end, so the agent ends it before atld's timeout does
+    let (limit, session) = match job {
+        RemoteDrive::Script(script) => {
+            // the scenario file rides in the run script (remote.rs `Agent::files`): the checkout is not bundled
+            let script_file = run.scratch.join("scenario.drive");
+            std::fs::copy(scenarios::path(root, &args.target), &script_file)
+                .with_context(|| format!("copying the scenario to {}", script_file.display()))?;
+            agent_args.extend(["--script".to_owned(), script_file.display().to_string()]);
+            agent_files.push(script_file);
+            (window::LIMIT + script.bound(), None)
+        }
+        RemoteDrive::Session { dir, limit } => {
+            // the agent's socket in the target user's runtime dir: short, and gone with the session; reached from here through `dir`'s
+            let sock = format!(
+                "/run/user/{}/atl-session-{}.sock",
+                remote::target_uid(&a.host)?,
+                std::process::id()
+            );
+            agent_args.extend([
+                "--control".to_owned(),
+                sock.clone(),
+                "--session-limit".to_owned(),
+                limit.as_secs().to_string(),
+            ]);
+            (window::LIMIT + limit + drive::STEP_SLACK, Some((dir, sock)))
+        }
+    };
     if args.break_input {
         agent_args.push("--break-input".to_owned());
     }
@@ -1391,7 +1507,7 @@ fn remote_scenario_run(
     let (display, why) = remote::probe_display(&a.host)?;
     ensure!(
         display == remote::Display::Session,
-        "remote run-apk --scenario: the agent drives only a session display; the target has {why}"
+        "remote run-apk --scenario|--interactive: the agent drives only a session display; the target has {why}"
     );
     println!("remote run-apk: display: {why}");
     // muted, as every unattended remote run: the target's own null sink for the run
@@ -1401,12 +1517,11 @@ fn remote_scenario_run(
     };
     let rt = rt.with_remote_audio_sink(&sink);
     println!("remote run-apk: audio muted: the run's own null sink {sink}");
-    let limit = window::LIMIT + script.bound();
     let agent = Agent {
         program: rt.harness_exe()?,
         args: agent_args,
         window: Vec::new(),
-        files: vec![script_file],
+        files: agent_files,
         proxy: true,
     };
     let transcript = logs.join("transcript.log");
@@ -1417,8 +1532,35 @@ fn remote_scenario_run(
             .with_agent(agent),
     );
     let mut child = rt.start_atld(&run)?;
+    // a session: its socket here reaches the agent's there; `info` polled until the agent serves, then the ready line
+    let here = session.as_ref().map(|(dir, _)| dir.join(drive::CONTROL));
+    let forward = match (&session, &here) {
+        (Some((_, sock)), Some(here)) => remote::forward_socket(&a.host, here, sock)?,
+        _ => None,
+    };
+    let mut ready = here.is_none();
+    // one try a second: each try through ssh is a forwarded connection
+    let mut asked = Instant::now();
     let bound = limit + remote::AGENT_MARGIN + TRANSFER_MARGIN;
-    let transfer = match wait_transfer(&mut child, bound, || {})? {
+    let waited = wait_transfer(&mut child, bound, || {
+        if let (false, Some(here)) = (ready, &here)
+            && asked.elapsed() >= Duration::from_secs(1)
+        {
+            asked = Instant::now();
+            if let Ok(info) = drive::ask(here, "info") {
+                ready = true;
+                println!("session: serving {} ({info})", here.display());
+            }
+        }
+    });
+    if let Some(mut f) = forward {
+        let _ = f.kill();
+        let _ = f.wait();
+    }
+    if let Some(here) = &here {
+        let _ = std::fs::remove_file(here);
+    }
+    let transfer = match waited? {
         Some(status) => match rt.check_end(status, &run) {
             // the display could not serve the run: undecided, its logs kept (as `remote`)
             Err(e) if e.is::<remote::HostLimit>() => {
@@ -1445,10 +1587,11 @@ fn remote_scenario_run(
             .unwrap_or_default()
     };
     // the agent's own lines (each step, its diffs and fps), as a local run prints them
-    for line in read_trim(AGENT_LOG)
-        .lines()
-        .filter(|l| l.starts_with("drive: ") || l.starts_with("scenario-live: "))
-    {
+    for line in read_trim(AGENT_LOG).lines().filter(|l| {
+        ["drive: ", "scenario-live: ", "session: "]
+            .iter()
+            .any(|p| l.starts_with(p))
+    }) {
         println!("{line}");
     }
     let app = read(&run.log(&m.name));
@@ -1541,6 +1684,13 @@ fn remote_scenario_run(
         &logs,
         cadence_fps,
     );
+    let RemoteDrive::Script(script) = job else {
+        // a session: the run-apk line above is its verdict
+        return Ok(ScenarioVerdict {
+            line: String::new(),
+            ok: failure.is_none(),
+        });
+    };
     let verdict = scenarios::Verdict {
         row: &args.target,
         host: &args.host,
@@ -1582,8 +1732,14 @@ pub struct ScenarioAgentArgs {
     #[arg(long)]
     package: String,
     /// The scenario file (drive.rs grammar).
-    #[arg(long)]
-    script: PathBuf,
+    #[arg(long, required_unless_present = "control", conflicts_with = "control")]
+    script: Option<PathBuf>,
+    /// Instead of a script: an interactive session (drive.rs `serve`) on this socket, the build host's `remote run-apk --interactive` forwarding its own to it.
+    #[arg(long, requires = "session_limit")]
+    control: Option<PathBuf>,
+    /// With --control: the session ends this many seconds after it starts serving, if no `quit` came first.
+    #[arg(long, requires = "control")]
+    session_limit: Option<u64>,
     /// Control `break-input`: the proxy drops every injected event.
     #[arg(long)]
     break_input: bool,
@@ -1601,9 +1757,13 @@ pub struct ScenarioAgentArgs {
 /// The agent, before atld: the proxy, whose socket starts atld (the run's sink is the run script's, remote.rs `RunAudio`). Then run_on's wait (resumed, settled, presented, the watch), the script
 /// against the window (pictures from the composer: the window content, never the desktop), atld stopped, the record written.
 pub fn scenario_agent(a: &ScenarioAgentArgs) -> Result<ExitCode> {
-    let text =
-        std::fs::read_to_string(&a.script).with_context(|| a.script.display().to_string())?;
-    let script = drive::parse(&text).with_context(|| a.script.display().to_string())?;
+    let script = match &a.script {
+        Some(file) => {
+            let text = std::fs::read_to_string(file).with_context(|| file.display().to_string())?;
+            Some(drive::parse(&text).with_context(|| file.display().to_string())?)
+        }
+        None => None,
+    };
     let run = Run {
         root: a.root.clone(),
         scratch: a.scratch.clone(),
@@ -1652,31 +1812,38 @@ pub fn scenario_agent(a: &ScenarioAgentArgs) -> Result<ExitCode> {
         std::thread::sleep(window::POLL);
     }
     let picture = a.scratch.join("picture.rgba");
+    let log_dir = run.root.join("log");
+    let alive = || !run.app_ended();
     let outcome = waited.then(|| {
-        timing::phase("run: script", || {
-            drive::run(
-                &script,
-                drive::Target {
-                    proxy: &proxy,
-                    pictures: drive::Pictures::Composer {
-                        root: &run.root,
-                        package: &a.package,
-                        file: &picture,
-                    },
-                    app_log: &app_log,
-                    services_log: &services_log,
-                    atld_log: &atld_log,
-                    log_dir: &run.root.join("log"),
-                    alive: &|| !run.app_ended(),
-                    break_blank: false,
-                    shots: if a.keep_shots {
-                        drive::Shots::Into(shots.clone())
-                    } else {
-                        drive::Shots::Memory
-                    },
-                },
-            )
-        })
+        let target = drive::Target {
+            proxy: &proxy,
+            pictures: drive::Pictures::Composer {
+                root: &run.root,
+                package: &a.package,
+                file: &picture,
+            },
+            app_log: &app_log,
+            services_log: &services_log,
+            atld_log: &atld_log,
+            log_dir: &log_dir,
+            alive: &alive,
+            break_blank: false,
+            shots: if a.keep_shots {
+                drive::Shots::Into(shots.clone())
+            } else {
+                drive::Shots::Memory
+            },
+        };
+        match (&script, &a.control) {
+            (Some(script), _) => timing::phase("run: script", || drive::run(script, target)),
+            (None, Some(control)) => {
+                let limit = Duration::from_secs(a.session_limit.unwrap_or(0));
+                timing::phase("run: session", || {
+                    drive::serve(control, Instant::now() + limit, target)
+                })
+            }
+            (None, None) => unreachable!("clap requires --script or --control"),
+        }
     });
     // as run_on: an end during the script is the harness's stop, not atld's own end
     window::agent_stop_atld(pid, &run)?;

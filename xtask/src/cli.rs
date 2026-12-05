@@ -124,6 +124,9 @@ enum Command {
     /// Runtime tests over build outputs (xtask-harness; `test --help` lists them). Not `cargo test`: they need built AOSP artifacts and ART.
     #[command(disable_help_flag = true)]
     Test(Passthrough),
+    /// Sends one command to an interactive run-apk session (`run-apk --interactive DIR`, local or remote) and prints its answer (xtask-harness; `session --help` for the grammar).
+    #[command(disable_help_flag = true)]
+    Session(Passthrough),
 }
 
 /// A harness command's arguments, passed through unparsed: the harness owns their syntax, help and verdict line.
@@ -169,6 +172,10 @@ fn namespace(command: &Command) -> (Namespace, &'static str) {
         Command::Test(_) | Command::RunApk(_) | Command::Remote(_) => (
             B,
             "harness gates read their build dir (build_state::gate_out)",
+        ),
+        Command::Session(_) => (
+            Outside,
+            "a client of a running session's socket in the dir it names; reads no build dir",
         ),
         Command::Keys(_) => (Outside, "the workspace's key dir only"),
         Command::GateNeed => (
@@ -320,6 +327,7 @@ pub fn main() -> Result<ExitCode> {
         Command::RunApk(p) => harness::pass_through(&root, "run-apk", &p.args),
         Command::Remote(p) => harness::pass_through(&root, "remote", &p.args),
         Command::Test(p) => harness::pass_through(&root, "test", &p.args),
+        Command::Session(p) => harness::pass_through(&root, "session", &p.args),
     };
     let result = if builds_trees {
         out::after_build(&root, result)
@@ -419,6 +427,7 @@ mod tests {
             (&["run-apk", "x"], b),
             (&["remote", "x"], b),
             (&["test", "x"], b),
+            (&["session", "d", "shot"], o),
         ];
         let mut seen = BTreeSet::new();
         let mut wrong = Vec::new();

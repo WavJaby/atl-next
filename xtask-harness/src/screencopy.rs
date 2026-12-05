@@ -132,7 +132,16 @@ impl Image {
             std::fs::create_dir_all(dir)?;
         }
         let out = File::create(file).with_context(|| format!("creating {}", file.display()))?;
-        let mut encoder = png::Encoder::new(std::io::BufWriter::new(out), self.width, self.height);
+        self.encode_png(std::io::BufWriter::new(out), compression)
+    }
+
+    /// The picture as PNG into `out` (a session's `shot` reply streams it, drive.rs `serve`).
+    pub fn encode_png(
+        &self,
+        out: impl std::io::Write,
+        compression: png::Compression,
+    ) -> Result<()> {
+        let mut encoder = png::Encoder::new(out, self.width, self.height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
         encoder.set_compression(compression);

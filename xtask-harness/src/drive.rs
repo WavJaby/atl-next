@@ -3,10 +3,14 @@
 //! Input goes through the window proxy (wayland_proxy.rs), captures from [`Pictures`], compared in memory: locally the nested compositor's output (screencopy.rs), which holds the window at output (0, 0) ([`NestedCompositor::start_placed`]) at output scale 1;
 //! on a remote target's desktop (run_apk.rs `scenario_agent`) the composer's capture of the window content, never the desktop around it.
 //! The grammar is [`GRAMMAR`], also `run-apk --help`'s text for `--drive`: one source.
+//! A session (`run-apk --interactive`, [`serve`]) is the same driver fed one command at a time from a Unix socket, each answered when done ([`SESSION_GRAMMAR`], client [`send`]).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -316,7 +320,7 @@ impl Script {
 }
 
 /// Per step of [`Script::bound`]: a capture, an input or a log read beyond the step's own timeout. A composer capture of a 2160x1350 window is one spawn and a readback; 2 s covers a loaded host.
-const STEP_SLACK: Duration = Duration::from_secs(2);
+pub(crate) const STEP_SLACK: Duration = Duration::from_secs(2);
 
 fn bound_of(steps: &[Step]) -> Duration {
     steps
@@ -765,38 +769,42 @@ struct Driver<'a> {
     late: Option<Miss>,
 }
 
-/// Runs `script`, stopping at the first failure.
-pub fn run(script: &Script, target: Target<'_>) -> Outcome {
+/// An outcome that failed before any step: the window never placed.
+fn unplaced(error: anyhow::Error) -> Outcome {
+    Outcome {
+        passed: 0,
+        skipped: Vec::new(),
+        fps_judged: 0,
+        error: Some(error),
+        at_checkpoint: false,
+        late: None,
+    }
+}
+
+/// The driver of `target` once its window is placed: its first present logged the content's origin and scale. `size`: the script's `size` header.
+fn driver(
+    target: Target<'_>,
+    size: Option<(f64, f64)>,
+    ffmpeg: Option<String>,
+) -> Result<Driver<'_>> {
     // the content origin is logged at the window's first present: the wait holds before the read
     let waited = window::await_presented(target.app_log).map_err(|m| m.text());
     let log = atl_diag::logfiles::read(target.app_log);
-    let placed = waited
+    let (x, y, scale) = waited
         .and_then(|_| window::content_origin(&log))
         .and_then(|(x, y)| {
             // the scale: one content pixel past the origin, in surface units
             let one = window::content_to_surface(&log, (1.0, 0.0))?;
             Ok((x, y, 1.0 / (one.0 - f64::from(x))))
-        });
-    let (x, y, scale) = match placed {
-        Ok(p) => p,
-        Err(e) => {
-            return Outcome {
-                passed: 0,
-                skipped: Vec::new(),
-                fps_judged: 0,
-                error: Some(anyhow::Error::msg(e)),
-                at_checkpoint: false,
-                late: None,
-            };
-        }
-    };
-    let mut d = Driver {
+        })
+        .map_err(anyhow::Error::msg)?;
+    Ok(Driver {
         passed: 0,
         skipped: Vec::new(),
         fps_judged: 0,
         failed_checkpoint: false,
         t: target,
-        size: script.size,
+        size,
         origin: (x.round() as i32, y.round() as i32),
         origin_log: log,
         scale,
@@ -805,9 +813,17 @@ pub fn run(script: &Script, target: Target<'_>) -> Outcome {
         marks: HashMap::new(),
         cursors: [0; 3],
         recording: None,
-        ffmpeg: script.ffmpeg.clone(),
+        ffmpeg,
         records: 0,
         late: None,
+    })
+}
+
+/// Runs `script`, stopping at the first failure.
+pub fn run(script: &Script, target: Target<'_>) -> Outcome {
+    let mut d = match driver(target, script.size, script.ffmpeg.clone()) {
+        Ok(d) => d,
+        Err(e) => return unplaced(e),
     };
     let mut error = d.steps(&script.steps, "").err();
     // the failing step's own Late only: a recording's failure below has none
@@ -827,6 +843,285 @@ pub fn run(script: &Script, target: Target<'_>) -> Outcome {
         error,
         late,
     }
+}
+
+/// The session's socket in its dir (`run-apk --interactive DIR`): the run's server binds it locally; a remote run's is an ssh forward to the target agent's.
+pub const CONTROL: &str = "control.sock";
+/// A session's command grammar (`cargo xtask session --help`).
+pub const SESSION_GRAMMAR: &str = "One command per call, answered when it is done: `session: ok <step>` (exit 0), `session: error <why>` (exit 1, the session goes on), or `session: shot <DIR>/shot-<n>.png <W>x<H>` (written here, whatever host runs the app).
+Commands: any one-line `--drive` step (`run-apk --help`: tap X Y, swipe X1 Y1 X2 Y2 MS (a drag: lists scroll), touch, touch-swipe, key NAME, key-down, key-up, leave, wait MS, wait-frames, wait-log, wait-changed, wait-stable, mark, expect-*, resize) | `shot` (the window content only, never the desktop) | `info` (content size and the coordinate frame) | `quit` (stops the app; the run prints its verdict).
+Coordinates: pixels of the latest `shot` PNG, scaled per axis to the live content, so a point read off the picture lands where it was seen whatever the density or window scale; before any shot, the content's physical pixels (`--pointer`'s unit).";
+/// How long a connection may take to send its command line: a client writes it at once.
+const COMMAND_READ: Duration = Duration::from_secs(5);
+
+/// One session command.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Command {
+    Step(Step),
+    Shot,
+    Info,
+    Quit,
+}
+
+/// A session command line; an error says why it is none.
+pub fn parse_command(line: &str) -> Result<Command> {
+    let words = words(line)?;
+    let w: Vec<&str> = words.iter().map(String::as_str).collect();
+    Ok(match w.as_slice() {
+        [] => bail!("an empty command"),
+        ["shot"] => Command::Shot,
+        ["info"] => Command::Info,
+        ["quit"] => Command::Quit,
+        ["shot", ..] => {
+            bail!("shot takes no file in a session: the client writes <DIR>/shot-<n>.png")
+        }
+        ["record", ..] => bail!("record runs in a --drive script only"),
+        ["if-log" | "if-same" | "end", ..] => bail!("branches run in a --drive script only"),
+        ["size", ..] => bail!("size: a session's coordinates are the latest shot's pixels"),
+        _ => Command::Step(parse_step(&w)?),
+    })
+}
+
+/// The drive `size` of a session: the latest shot's picture size, so a point read off that PNG scales to the live content ([`scale_point`]); None before any shot (content pixels).
+fn session_frame(last_shot: Option<(u32, u32)>) -> Option<(f64, f64)> {
+    last_shot.map(|(w, h)| (f64::from(w), f64::from(h)))
+}
+
+/// What a session needs of a driver; [`Driver`] in a run, a fake in the tests.
+trait Hands {
+    fn run_step(&mut self, step: &Step) -> Result<()>;
+    fn picture(&mut self) -> Result<Image>;
+    fn content_size(&mut self) -> Result<(f64, f64)>;
+    fn set_frame(&mut self, frame: Option<(f64, f64)>);
+    fn alive(&self) -> bool;
+}
+
+impl Hands for Driver<'_> {
+    fn run_step(&mut self, step: &Step) -> Result<()> {
+        self.steps(std::slice::from_ref(step), "")
+    }
+
+    fn picture(&mut self) -> Result<Image> {
+        self.content()
+    }
+
+    fn content_size(&mut self) -> Result<(f64, f64)> {
+        self.content_px()
+    }
+
+    fn set_frame(&mut self, frame: Option<(f64, f64)>) {
+        self.size = frame;
+    }
+
+    fn alive(&self) -> bool {
+        (self.t.alive)()
+    }
+}
+
+/// Serves commands on `control` against `target` until `quit`, the `deadline` or the app's end (an error). A failed step is the caller's answer, not the session's end.
+pub fn serve(control: &Path, deadline: Instant, target: Target<'_>) -> Outcome {
+    let mut d = match driver(target, None, None) {
+        Ok(d) => d,
+        Err(e) => return unplaced(e),
+    };
+    let error = serve_with(control, deadline, &mut d).err();
+    Outcome {
+        passed: d.passed,
+        skipped: d.skipped,
+        fps_judged: d.fps_judged,
+        error,
+        at_checkpoint: false,
+        late: None,
+    }
+}
+
+fn serve_with(control: &Path, deadline: Instant, hands: &mut impl Hands) -> Result<()> {
+    let _ = std::fs::remove_file(control);
+    let listener =
+        UnixListener::bind(control).with_context(|| format!("binding {}", control.display()))?;
+    listener.set_nonblocking(true)?;
+    println!("session: serving {}", control.display());
+    let mut last_shot = None;
+    let ended = loop {
+        // the limit first: a remote atld's timeout follows it by a step's slack, and an app it ended is no failure
+        if Instant::now() >= deadline {
+            println!("session: its limit is reached");
+            break Ok(());
+        }
+        if !hands.alive() {
+            break Err(anyhow::anyhow!("the app ended during the session"));
+        }
+        let stream = match listener.accept() {
+            Ok((s, _)) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(POLL);
+                continue;
+            }
+            Err(e) => break Err(e.into()),
+        };
+        match answer(&stream, hands, &mut last_shot) {
+            Ok(true) => break Ok(()),
+            Ok(false) => {}
+            // the caller went away: its command ran or not, the session goes on
+            Err(e) => println!("session: connection: {e:#}"),
+        }
+    };
+    let _ = std::fs::remove_file(control);
+    ended
+}
+
+/// One connection: its command line run, the reply written; true on `quit`.
+fn answer(
+    stream: &UnixStream,
+    hands: &mut impl Hands,
+    last_shot: &mut Option<(u32, u32)>,
+) -> Result<bool> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(COMMAND_READ))?;
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line)?;
+    let line = line.trim();
+    let mut out = stream;
+    let (reply, quit) = match parse_command(line) {
+        Err(e) => (Err(e), false),
+        Ok(Command::Quit) => (Ok("quit".to_owned()), true),
+        Ok(Command::Info) => (
+            hands.content_size().map(|(w, h)| {
+                let frame = match last_shot {
+                    Some((fw, fh)) => format!("pixels of the latest shot, {fw}x{fh}"),
+                    None => "the content's pixels (no shot yet)".to_owned(),
+                };
+                format!("content {w}x{h} px; coordinates: {frame}")
+            }),
+            false,
+        ),
+        Ok(Command::Shot) => match hands.picture() {
+            Ok(image) => {
+                *last_shot = Some((image.width, image.height));
+                hands.set_frame(session_frame(*last_shot));
+                let mut png = Vec::new();
+                image.encode_png(&mut png, png::Compression::default())?;
+                let blank = if image.is_blank() { " blank" } else { "" };
+                println!(
+                    "session: {line} -> png {}x{}{blank}",
+                    image.width, image.height
+                );
+                writeln!(
+                    out,
+                    "png {} {} {}{blank}",
+                    image.width,
+                    image.height,
+                    png.len()
+                )?;
+                out.write_all(&png)?;
+                return Ok(false);
+            }
+            Err(e) => (Err(e), false),
+        },
+        Ok(Command::Step(step)) => (hands.run_step(&step).map(|()| show(&step)), false),
+    };
+    let reply = match reply {
+        Ok(text) => format!("ok {text}"),
+        // one line: the client reads one
+        Err(e) => format!("error {}", format!("{e:#}").replace('\n', "; ")),
+    };
+    println!("session: {line} -> {reply}");
+    writeln!(out, "{reply}")?;
+    Ok(quit)
+}
+
+/// `cargo xtask session DIR WORDS...`: sends one command to the session serving `DIR` ([`CONTROL`]) and prints its reply; a shot is written to `DIR/shot-<n>.png`.
+pub fn send(dir: &Path, words: &[String]) -> Result<ExitCode> {
+    // a word with a space was one shell word: quoted again, as the grammar reads it
+    let line = words
+        .iter()
+        .map(|w| {
+            if w.contains(char::is_whitespace) {
+                format!("\"{w}\"")
+            } else {
+                w.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    // a bad command fails here, before the round trip
+    parse_command(&line)?;
+    let sock = dir.join(CONTROL);
+    let (head, mut r) = exchange(&sock, &line)?;
+    let head = head.as_str();
+    let (kind, rest) = head.split_once(' ').unwrap_or((head, ""));
+    match kind {
+        "ok" => {
+            println!("session: ok {rest}");
+            Ok(ExitCode::SUCCESS)
+        }
+        "error" => {
+            println!("session: error {rest}");
+            Ok(ExitCode::FAILURE)
+        }
+        "png" => {
+            let f: Vec<&str> = rest.split(' ').collect();
+            let [w, h, len, blank @ ..] = f.as_slice() else {
+                bail!("a png reply without its size: {head:?}");
+            };
+            let mut png = vec![0; num(len)?];
+            r.read_exact(&mut png)?;
+            let path = next_shot(dir)?;
+            std::fs::write(&path, &png).with_context(|| format!("writing {}", path.display()))?;
+            let blank = if blank.is_empty() {
+                ""
+            } else {
+                " (one colour)"
+            };
+            println!("session: shot {} {w}x{h}{blank}", path.display());
+            Ok(ExitCode::SUCCESS)
+        }
+        "" => bail!(
+            "no answer from {} (the app is not ready yet, or the session ended)",
+            sock.display()
+        ),
+        _ => bail!("not a reply: {head:?}"),
+    }
+}
+
+/// One command's round trip on the socket `sock`: the reply's head line (empty: no answer) and the reader holding what follows it.
+fn exchange(sock: &Path, line: &str) -> Result<(String, BufReader<UnixStream>)> {
+    let mut stream = UnixStream::connect(sock).with_context(|| {
+        format!(
+            "no session serves {} (not started, not ready yet, or ended)",
+            sock.display()
+        )
+    })?;
+    writeln!(stream, "{line}")?;
+    let mut r = BufReader::new(stream);
+    let mut head = String::new();
+    r.read_line(&mut head)?;
+    Ok((head.trim_end().to_owned(), r))
+}
+
+/// The `ok` text of `line` from the session on `sock`; any other reply, or none, is an error (a remote run's readiness probe).
+pub fn ask(sock: &Path, line: &str) -> Result<String> {
+    let (head, _) = exchange(sock, line)?;
+    head.strip_prefix("ok ")
+        .map(str::to_owned)
+        .with_context(|| format!("{line}: {head:?}"))
+}
+
+/// `dir/shot-<n>.png`, n = 1 + the highest there.
+fn next_shot(dir: &Path) -> Result<PathBuf> {
+    let mut n = 0;
+    for entry in std::fs::read_dir(dir).with_context(|| dir.display().to_string())? {
+        let name = entry?.file_name();
+        if let Some(k) = name.to_str().and_then(|s| {
+            s.strip_prefix("shot-")?
+                .strip_suffix(".png")?
+                .parse::<u32>()
+                .ok()
+        }) {
+            n = n.max(k);
+        }
+    }
+    Ok(dir.join(format!("shot-{:03}.png", n + 1)))
 }
 
 /// The phase a script step's time counts in: waits and shots on the app's own clock, input, resizes, checkpoints.
@@ -1607,6 +1902,157 @@ mod tests {
 
     fn steps(script: &str) -> Vec<Step> {
         parse(script).unwrap().steps
+    }
+
+    #[test]
+    fn session_commands_parse() {
+        assert_eq!(parse_command("shot").unwrap(), Command::Shot);
+        assert_eq!(parse_command(" info ").unwrap(), Command::Info);
+        assert_eq!(parse_command("quit").unwrap(), Command::Quit);
+        assert_eq!(
+            parse_command("tap 10 20.5").unwrap(),
+            Command::Step(Step::Tap(10.0, 20.5))
+        );
+        assert_eq!(
+            parse_command("swipe 1 2 3 4 500").unwrap(),
+            Command::Step(Step::Swipe {
+                from: (1.0, 2.0),
+                to: (3.0, 4.0),
+                ms: 500
+            })
+        );
+        // KEY_ENTER = 28 (linux/input-event-codes.h)
+        assert_eq!(
+            parse_command("key enter").unwrap(),
+            Command::Step(Step::Key(28))
+        );
+        assert_eq!(
+            parse_command("wait-log app \"two words\" 900").unwrap(),
+            Command::Step(Step::WaitLog {
+                source: Source::App,
+                text: "two words".to_owned(),
+                ms: 900
+            })
+        );
+        for (line, why) in [
+            ("", "empty"),
+            ("shot a.png", "no file"),
+            ("record a.webp 10 1000", "--drive script only"),
+            ("if-log app x 100", "--drive script only"),
+            ("end", "--drive script only"),
+            ("size 100 100", "latest shot"),
+            ("tap 10", "not a step"),
+            ("key nosuch", "no key named"),
+        ] {
+            let e = format!("{:#}", parse_command(line).unwrap_err());
+            assert!(e.contains(why), "{line:?}: {e}");
+        }
+    }
+
+    /// By hand: a 720x450 shot of a 1440x900 content is half size per axis, so its pixel (100, 50) is content pixel (200, 100); before any shot a point is a content pixel.
+    #[test]
+    fn a_session_point_is_a_pixel_of_the_latest_shot() {
+        let content = (1440.0, 900.0);
+        assert_eq!(
+            scale_point((100.0, 50.0), session_frame(Some((720, 450))), content),
+            (200.0, 100.0)
+        );
+        assert_eq!(
+            scale_point((100.0, 50.0), session_frame(None), content),
+            (100.0, 50.0)
+        );
+        // a non-square frame: x and y keep their own axis
+        assert_eq!(
+            scale_point((10.0, 10.0), session_frame(Some((1440, 450))), content),
+            (10.0, 20.0)
+        );
+    }
+
+    /// The session's hands in a test: records the steps, fails `leave`, a 4x2 picture.
+    struct Fake {
+        steps: Vec<Step>,
+        frame: Option<(f64, f64)>,
+    }
+
+    impl Hands for Fake {
+        fn run_step(&mut self, step: &Step) -> Result<()> {
+            ensure!(*step != Step::Leave, "no pointer to leave");
+            self.steps.push(step.clone());
+            Ok(())
+        }
+        fn picture(&mut self) -> Result<Image> {
+            Ok(image(4, 2, [10, 20, 30]))
+        }
+        fn content_size(&mut self) -> Result<(f64, f64)> {
+            Ok((8.0, 4.0))
+        }
+        fn set_frame(&mut self, frame: Option<(f64, f64)>) {
+            self.frame = frame;
+        }
+        fn alive(&self) -> bool {
+            true
+        }
+    }
+
+    /// The client and the server over a real socket: replies and exit codes, a shot written on the client's side and setting the frame, quit ending the server.
+    #[test]
+    fn a_session_round_trip() {
+        let dir = std::env::temp_dir().join(format!("atl-session-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let control = dir.join(CONTROL);
+        let server = {
+            let control = control.clone();
+            std::thread::spawn(move || {
+                let mut fake = Fake {
+                    steps: Vec::new(),
+                    frame: None,
+                };
+                let ended = serve_with(
+                    &control,
+                    Instant::now() + Duration::from_secs(60),
+                    &mut fake,
+                );
+                (fake, ended)
+            })
+        };
+        while !control.exists() {
+            std::thread::sleep(POLL);
+        }
+        let send = |words: &[&str]| {
+            send(
+                &dir,
+                &words.iter().map(|w| w.to_string()).collect::<Vec<_>>(),
+            )
+            .unwrap()
+        };
+        assert_eq!(send(&["tap", "1", "2"]), ExitCode::SUCCESS);
+        assert_eq!(send(&["leave"]), ExitCode::FAILURE);
+        assert_eq!(send(&["wait-log", "app", "a b", "5"]), ExitCode::SUCCESS);
+        assert_eq!(send(&["shot"]), ExitCode::SUCCESS);
+        assert_eq!(send(&["info"]), ExitCode::SUCCESS);
+        assert_eq!(send(&["quit"]), ExitCode::SUCCESS);
+        let (fake, ended) = server.join().unwrap();
+        ended.unwrap();
+        assert_eq!(
+            fake.steps,
+            vec![
+                Step::Tap(1.0, 2.0),
+                Step::WaitLog {
+                    source: Source::App,
+                    text: "a b".to_owned(),
+                    ms: 5
+                }
+            ]
+        );
+        assert_eq!(fake.frame, Some((4.0, 2.0)));
+        let png = png::Decoder::new(std::io::BufReader::new(
+            std::fs::File::open(dir.join("shot-001.png")).unwrap(),
+        ));
+        let info = png.read_info().unwrap().info().clone();
+        assert_eq!((info.width, info.height), (4, 2));
+        assert!(!control.exists(), "the socket outlived the session");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// By hand: wait-log 1000 + slack 2000; if-log 500 + its body (tap 0 + 2000) + slack 2000; wait 100 + 2000 = 3000 + 4500 + 2100 ms.

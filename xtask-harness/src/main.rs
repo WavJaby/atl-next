@@ -146,6 +146,15 @@ enum Command {
     /// The window gate's live half on a remote target (window.rs `agent`), started by `remote test window`'s run script; needs no checkout.
     #[command(hide = true)]
     WindowLive(window::AgentArgs),
+    /// Sends one command to the interactive run-apk session serving DIR (`run-apk --interactive DIR`, or `remote run-apk --interactive DIR`) and prints its answer; needs no checkout.
+    #[command(long_about = drive::SESSION_GRAMMAR)]
+    Session {
+        /// The session's dir, as given to `--interactive`.
+        dir: PathBuf,
+        /// The command's words, e.g. `tap 120 300`, `swipe 500 1500 500 500 400`, `key back`, `shot`, `quit`.
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
     /// A remote scenario's drive on the target (run_apk.rs `scenario_agent`), started by `remote run-apk --scenario`'s run script; needs no checkout.
     #[command(hide = true)]
     ScenarioLive(run_apk::ScenarioAgentArgs),
@@ -394,6 +403,7 @@ fn main() -> Result<ExitCode> {
         Command::WindowLive(args) => return window::agent(args),
         Command::DisplayProbe => return window::display_probe(),
         Command::ScenarioLive(args) => return run_apk::scenario_agent(args),
+        Command::Session { dir, command } => return drive::send(dir, command),
         Command::HostLoadChild(args) => return host_load::child(args),
         Command::AdbHost(args) => return adb::host(args),
         Command::ScopeSupervise {
@@ -600,6 +610,7 @@ fn main() -> Result<ExitCode> {
         } => check_step(&root, step, &out, gpu_starved_ok),
         Command::WindowLive(_)
         | Command::ScenarioLive(_)
+        | Command::Session { .. }
         | Command::DisplayProbe
         | Command::HostLoadChild(_)
         | Command::AdbHost(_)
@@ -755,6 +766,7 @@ fn verdict_name(command: &Command) -> Option<&'static str> {
         Command::CheckStep { .. }
         | Command::WindowLive(_)
         | Command::ScenarioLive(_)
+        | Command::Session { .. }
         | Command::DisplayProbe
         | Command::HostLoadChild(_)
         | Command::AdbHost(_)

@@ -715,6 +715,45 @@ pub fn probe_display(host: &str) -> Result<(Display, String)> {
     parse_probe(&Host::parse(host)?.run_script(&probe_script())?)
 }
 
+/// The target user's uid on `host` (ssh alias or `local:<dir>`): names its `/run/user/<uid>`, where a session agent's socket lives (run_apk.rs `remote_session`).
+pub fn target_uid(host: &str) -> Result<u32> {
+    let out = Host::parse(host)?.run_script("id -u\n")?;
+    out.trim()
+        .parse()
+        .with_context(|| format!("`id -u` on {host} answered {:?}", out.trim()))
+}
+
+/// `local` (a socket path here) made to reach the socket `remote` on `host`: an ssh forward (`-L`, the child to kill after the run) for an alias; for `local:<dir>`, the same machine, a symlink (None).
+pub fn forward_socket(host: &str, local: &Path, remote: &str) -> Result<Option<Child>> {
+    let _ = std::fs::remove_file(local);
+    match Host::parse(host)? {
+        Host::Ssh(alias) => {
+            let mut c = Command::new("ssh");
+            c.args(ssh_opts())
+                .args([
+                    "-N",
+                    "-o",
+                    "ExitOnForwardFailure=yes",
+                    "-o",
+                    "StreamLocalBindUnlink=yes",
+                    "-L",
+                ])
+                .arg(format!("{}:{remote}", local.display()))
+                .arg(&alias)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null());
+            Ok(Some(c.spawn().with_context(|| {
+                format!("starting the socket forward to {alias}")
+            })?))
+        }
+        Host::Local(_) => {
+            std::os::unix::fs::symlink(remote, local)
+                .with_context(|| format!("linking {} to {remote}", local.display()))?;
+            Ok(None)
+        }
+    }
+}
+
 /// The Wayland display a test run on target `host` gets, and why ([`test_probe_script`], read only): the run's own headless labwc wherever the target has labwc, whatever the session has (decision 2026-11-23); else the session's one socket; else headless.
 pub fn probe_test_display(host: &str) -> Result<(Display, String)> {
     parse_probe(&Host::parse(host)?.run_script(&test_probe_script(SESSION_DIR))?)
