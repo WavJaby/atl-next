@@ -1449,7 +1449,10 @@ fn part(root: &Path, ws: &Path, arch: &str, execute: bool) -> Result<ExitCode> {
         head_base: bases(ws)?.contains(&head),
         clean: git(Some(root), &["status", "--porcelain"])?.is_empty(),
         no_task_copies: crate::tree::overlays_of(root)?.is_empty(),
-        built_from: crate::build_state::ensure_matches(&state, &src),
+        built_from: crate::build_state::ensure_matches(&state, &src, &format!("the {arch} part"))
+            .map_err(|c| {
+                crate::build_state::refusal(arch, crate::gate_goals::ALL, None, format!("{c:#}"))
+            }),
         lower_ancestor: is_lower_ancestor(root, ws, &lower_base, &head)?,
         lower_arch_free: !base_has_arch(ws, &lower_base, arch),
     };

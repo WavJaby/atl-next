@@ -228,7 +228,8 @@ pub fn check_own(root: &Path) -> Result<Option<String>> {
 fn own_graph(root: &Path, layout: &Layout) -> Result<Result<(String, PathBuf), String>> {
     let id = crate::out::checkout_id(root)?;
     let required = crate::gate_goals::all_converter(root)?;
-    select_graph(layout.workspace(), &id, &required)
+    let host = crate::build_state::build_machine_host(root)?;
+    select_graph(layout.workspace(), &id, &required, &host)
 }
 
 /// The graph of build dir `id` under `ws`, refused (Err) when its argument file lacks a goal of `required`. No other build dir is read: another checkout's graph may be mid-conversion from other code.
@@ -236,28 +237,25 @@ fn select_graph(
     ws: &Path,
     id: &str,
     required: &BTreeSet<String>,
+    host: &str,
 ) -> Result<Result<(String, PathBuf), String>> {
-    const FIX: &str = "cargo xtask native --for all-gates";
     let label = format!("ws/{id}");
     let dir = crate::out::dir_of(ws, id);
+    let refused =
+        |cause: String| crate::build_state::refusal(host, crate::gate_goals::ALL, None, cause);
     if !dir.join(NINJA).is_file() {
         return Ok(Err(format!(
-            "no {}: run `{FIX}`",
-            dir.join(NINJA).display()
+            "{:#}",
+            refused(format!("{label} has no {NINJA}"))
         )));
     }
     let converted = crate::native::converter_goals(&dir)?.unwrap_or_default();
-    let missing: Vec<&str> = required
-        .iter()
-        .filter(|g| !converted.contains(*g))
-        .map(String::as_str)
-        .collect();
-    ensure!(
-        missing.is_empty(),
-        "{label}'s graph was not converted for every gate's goals, so it lacks the reads of {} goal(s): {}: run `{FIX}`",
-        missing.len(),
-        missing.join(" ")
-    );
+    let missing = required.iter().filter(|g| !converted.contains(*g)).count();
+    if missing > 0 {
+        return Err(refused(format!(
+            "{label}'s graph lacks the reads of {missing} goal(s)"
+        )));
+    }
     Ok(Ok((label, dir)))
 }
 
@@ -1236,25 +1234,28 @@ mod tests {
     #[test]
     fn reads_only_the_own_build_dir() {
         let ws = scratch_ws("own");
-        let got = select_graph(&ws, "b", &full())
+        let got = select_graph(&ws, "b", &full(), "x86_64")
             .expect("full set")
             .expect("a graph");
         assert_eq!(got, ("ws/b".to_owned(), crate::out::dir_of(&ws, "b")));
         fs::remove_dir_all(&ws).expect("cleanup");
     }
 
-    /// A graph converted for fewer goals is refused, naming the build dir, each missing goal and the command.
+    /// A graph converted for fewer goals is refused, naming the build dir, how many goals are missing, and the command.
     #[test]
     fn partial_goal_set_is_refused() {
         let ws = scratch_ws("partial");
-        let err = select_graph(&ws, "c", &full()).expect_err("partial set");
+        let err = select_graph(&ws, "c", &full(), "x86_64").expect_err("partial set");
         let msg = format!("{err:#}");
         assert!(
-            msg.contains("ws/c") && msg.contains("1 goal(s): nb:b"),
+            msg.contains("ws/c") && msg.contains("lacks the reads of 1 goal(s)"),
             "{msg}"
         );
-        assert!(msg.contains("cargo xtask native --for all-gates"), "{msg}");
-        let unbuilt = select_graph(&ws, "d", &full())
+        assert!(
+            msg.ends_with("run `cargo xtask native --host x86_64 --for all-gates`"),
+            "{msg}"
+        );
+        let unbuilt = select_graph(&ws, "d", &full(), "x86_64")
             .expect("no graph")
             .expect_err("skip");
         assert!(unbuilt.contains("build.ninja"), "{unbuilt}");

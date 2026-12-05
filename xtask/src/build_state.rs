@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use crate::verdict::Failure;
 
@@ -200,29 +200,43 @@ pub fn record(out: &Path, state: &str, goals: &BTreeSet<String>, failed: &[Failu
     std::fs::write(out.join(RECORD), text).context("writing the build record")
 }
 
-/// Gate `gate`'s native out dir (`--out`, else the build dir): refused unless built from the checkout at `root` as it is now, with every goal the gate declares (gate_goals.rs; `all-gates` = every gate's, land's build stage) and the foreign guest graphs it requires ([`required_guests`]).
+/// The one refusal of this module: `cause` says what is not current for gate `gate` on host `host` (`guest`: the foreign graph refused, else the host dir); the message ends with the one command that makes it current.
+/// all-gates builds every guest of the host ([`required_guests`]), so its command names none. The verdict shows `verdict::FIRST_ERROR_CHARS` of a message: causes stay short, so the command is inside that window.
+pub fn refusal(
+    host: &str,
+    gate: &str,
+    guest: Option<&str>,
+    cause: impl std::fmt::Display,
+) -> anyhow::Error {
+    let fix = match guest {
+        Some(isa) if gate != crate::gate_goals::ALL => {
+            format!("cargo xtask native --host {host} --native-bridge {isa} --for {gate}")
+        }
+        _ => format!("cargo xtask native --host {host} --for {gate}"),
+    };
+    anyhow!("gate `{gate}`: {cause}: run `{fix}`")
+}
+
+/// Gate `gate`'s native out dir (`--out`, else the build dir): refused unless built from the checkout at `root` as it is now, with every goal the gate declares (gate_goals.rs; `all-gates` = every gate's, land's build stage) and the foreign guest graphs it requires ([`required_guests`]); each refusal is [`refusal`]'s.
 pub fn gate_out(root: &Path, explicit: Option<&Path>, host: &str, gate: &str) -> Result<PathBuf> {
     let out = crate::native::host_out(root, explicit, host)?;
-    ensure_current(root, &out).with_context(|| {
-        format!(
-            "gate `{gate}`: the build dir is not current: run `cargo xtask native --host {host} --for {gate}`"
-        )
-    })?;
+    let now = of_build(root)?;
+    host_refusal(
+        &now,
+        &out,
+        &crate::native::guest_graphs(root, &out)?,
+        host,
+        gate,
+    )?;
     let built = read(&out).map(Record::goals).unwrap_or_default();
     crate::gate_goals::ensure_built(root, gate, host, &built)?;
     let arches = crate::arches::load(root)?;
     let row = crate::arches::host(&arches, host)?;
     let guests = required_guests(gate, &row.host.native_bridge);
     if !guests.is_empty() {
-        ensure_guests(
-            &of_build(root)?,
-            &out,
-            row.arch_name,
-            host,
-            gate,
-            guests,
-            |isa| foreign_goals(root, gate, isa),
-        )?;
+        ensure_guests(&now, &out, row.arch_name, host, gate, guests, |isa| {
+            foreign_goals(root, gate, isa)
+        })?;
     }
     Ok(out)
 }
@@ -257,9 +271,8 @@ fn ensure_guests(
 
 /// None when the build dir (`explicit`, else the checkout's) was built from `root` as it is now with every gate's goals for the build machine's host, else why not (gate_out's refusal). Land's `--build-dir` reports it; `check` refuses a full run on it before step 1.
 pub fn build_dir_staleness(root: &Path, explicit: Option<&Path>) -> Result<Option<String>> {
-    let arches = crate::arches::load(root)?;
-    let host = crate::arches::build_machine(root, &arches)?.0;
-    Ok(gate_out(root, explicit, host, crate::gate_goals::ALL)
+    let host = build_machine_host(root)?;
+    Ok(gate_out(root, explicit, &host, crate::gate_goals::ALL)
         .err()
         .map(|e| format!("{e:#}")))
 }
@@ -274,7 +287,7 @@ pub fn foreign_goals(root: &Path, gate: &str, isa: &str) -> Result<BTreeSet<Stri
         .collect())
 }
 
-/// Run-time gate `gate`'s foreign native-bridge graph for guest `isa` (native.rs `graph_dir` under the host's out dir `out`): refused unless built from the checkout now with every goal of [`foreign_goals`], else naming the `native --native-bridge <isa> --for <gate>` command that builds them.
+/// Run-time gate `gate`'s foreign native-bridge graph for guest `isa` (native.rs `graph_dir` under the host's out dir `out`): refused unless built from the checkout now with every goal of [`foreign_goals`], else [`refusal`] names the `native --host <host> --native-bridge <isa> --for <gate>` command that builds them.
 pub fn foreign_out(root: &Path, out: &Path, host: &str, isa: &str, gate: &str) -> Result<PathBuf> {
     // graph dirs are keyed by the host's arch (a variant host's own guest is its arch's)
     let arches = crate::arches::load(root)?;
@@ -291,7 +304,7 @@ pub fn foreign_out(root: &Path, out: &Path, host: &str, isa: &str, gate: &str) -
     Ok(dir)
 }
 
-/// Guest `isa`'s graph dir `dir` was built from `now`, every native gate passed, with every goal of `wanted`; else the refusal names the `native --native-bridge` command that builds it.
+/// Guest `isa`'s graph dir `dir` was built from `now`, every native gate passed, with every goal of `wanted`; else [`refusal`] names the command that builds it (all-gates: the host's all-gates build, which builds every guest).
 fn ensure_foreign(
     now: &str,
     dir: &Path,
@@ -300,22 +313,19 @@ fn ensure_foreign(
     isa: &str,
     gate: &str,
 ) -> Result<()> {
-    let fix = format!("cargo xtask native --host {host} --native-bridge {isa} --for {gate}");
-    ensure_matches(now, dir).with_context(|| {
-        format!("gate `{gate}`: the {isa} native-bridge graph is not current: run `{fix}`")
-    })?;
+    let guest = Some(isa);
+    ensure_matches(now, dir, &format!("the {isa} native-bridge graph"))
+        .map_err(|c| refusal(host, gate, guest, format!("{c:#}")))?;
     let built = read(dir).map(Record::goals).unwrap_or_default();
-    let missing: Vec<&str> = wanted
-        .iter()
-        .filter(|g| !built.contains(*g))
-        .map(String::as_str)
-        .collect();
-    ensure!(
-        missing.is_empty(),
-        "gate `{gate}`: the {isa} native-bridge graph lacks {} goal(s): {}: run `{fix}`",
-        missing.len(),
-        missing.join(" ")
-    );
+    let missing = wanted.iter().filter(|g| !built.contains(*g)).count();
+    if missing > 0 {
+        return Err(refusal(
+            host,
+            gate,
+            guest,
+            format!("the {isa} native-bridge graph lacks {missing} native goal(s)"),
+        ));
+    }
     Ok(())
 }
 
@@ -336,44 +346,62 @@ fn with_overlays(root: &Path, overlays: &[crate::tree::Overlay]) -> Result<Strin
     Ok(s)
 }
 
-/// A gate's guard: `out`, with the foreign graphs in it, was built from the checkout at `root` as it is now and every native gate passed.
+/// The check path's guard (check's full run and `--only` steps, launcher-closure, gl-proxies): the build machine's build dir `out` was built from `root` as it is now with every native gate passed; else refused with all-gates' command, which builds every gate.
 pub fn ensure_current(root: &Path, out: &Path) -> Result<()> {
+    let host = build_machine_host(root)?;
     let now = of_build(root)?;
-    ensure_matches(&now, out)?;
-    ensure_graphs(&now, &crate::native::guest_graphs(root, out)?)
+    host_refusal(
+        &now,
+        out,
+        &crate::native::guest_graphs(root, out)?,
+        &host,
+        crate::gate_goals::ALL,
+    )
 }
 
-fn ensure_graphs(now: &str, graphs: &[(String, PathBuf)]) -> Result<()> {
+/// Host dir `out` and its held foreign graphs judged against the checkout's state `now`: the first cause, Ok when current.
+fn ensure_judged(now: &str, out: &Path, graphs: &[(String, PathBuf)]) -> Result<()> {
+    ensure_matches(now, out, "the build dir")?;
     for (arch, dir) in graphs {
-        ensure_matches(now, dir).with_context(|| format!("the {arch} native-bridge graph"))?;
+        ensure_matches(now, dir, &format!("the {arch} native-bridge graph"))?;
     }
     Ok(())
 }
 
-pub(crate) fn ensure_matches(now: &str, out: &Path) -> Result<()> {
+/// [`ensure_judged`] as gate `gate`'s refusal on host `host`: its cause under [`refusal`], the host's own command (it refreshes its held graphs too).
+fn host_refusal(
+    now: &str,
+    out: &Path,
+    graphs: &[(String, PathBuf)],
+    host: &str,
+    gate: &str,
+) -> Result<()> {
+    ensure_judged(now, out, graphs).map_err(|c| refusal(host, gate, None, format!("{c:#}")))
+}
+
+/// The build machine's host row name (arches.toml `build_machine`).
+pub fn build_machine_host(root: &Path) -> Result<String> {
+    let arches = crate::arches::load(root)?;
+    Ok(crate::arches::build_machine(root, &arches)?.0.to_owned())
+}
+
+/// Why `out` is not built from `now`, as a cause: `subject` first ("the build dir", "the arm64 native-bridge graph"), then the state. Names no command: [`refusal`] adds it.
+/// The state is not in the cause (a hash pair is longer than the verdict window).
+pub(crate) fn ensure_matches(now: &str, out: &Path, subject: &str) -> Result<()> {
     let Some(Record { state, run }) = read(out) else {
-        bail!(
-            "{} holds no record of the tree it was built from (a native run never finished there): run `cargo xtask native`",
-            out.display()
-        )
+        bail!("{subject} holds no record of its tree")
     };
     let source = |s: &str| s.rsplit_once(GATES).map_or(s, |(s, _)| s).to_owned();
     ensure!(
         state == now || source(&state) != source(now),
-        "{} was gated by other gate code ({state}, the checkout is {now}): run `cargo xtask native`: nothing recompiles, its gates rerun",
-        out.display()
+        "{subject} was gated by other gate code"
     );
     ensure!(
         state == now,
-        "{} was built from another source state ({state}, the checkout is {now}): run `cargo xtask native`",
-        out.display()
+        "{subject} was built from another source state"
     );
     if let Run::Red(gates) = run {
-        bail!(
-            "{}: the last native run from this source state FAILED: {}: fix it, then run `cargo xtask native`",
-            out.display(),
-            gates.join(", ")
-        );
+        bail!("{subject} has a red native run: {}", gates.join(", "));
     }
     Ok(())
 }
@@ -467,9 +495,13 @@ mod tests {
         let out = d.with_extension("out");
         std::fs::create_dir_all(&out).unwrap();
         // the fake repo has no sources.toml: the plain build's state, no overlays
-        let ensure_current = |d: &Path, out: &Path| ensure_matches(&with_overlays(d, &[])?, out);
+        let ensure_current =
+            |d: &Path, out: &Path| ensure_matches(&with_overlays(d, &[])?, out, "the build dir");
         let e = ensure_current(&d, &out).expect_err("no record");
-        assert!(format!("{e}").contains("run `cargo xtask native`"), "{e}");
+        assert!(
+            format!("{e}").contains("holds no record of its tree"),
+            "{e}"
+        );
         let state = with_overlays(&d, &[]).unwrap();
         assert!(forget(&out, &state).unwrap().is_empty());
         let goals: BTreeSet<String> = ["a".to_owned()].into();
@@ -487,8 +519,12 @@ mod tests {
             copy: copy.clone(),
             target: d.join("p"),
         }];
-        let e = ensure_matches(&with_overlays(&d, &bound).unwrap(), &out).expect_err("task build");
-        assert!(format!("{e}").contains(" p="), "{e}");
+        let e = ensure_matches(&with_overlays(&d, &bound).unwrap(), &out, "the build dir")
+            .expect_err("task build");
+        assert!(
+            format!("{e}").contains("was built from another source state"),
+            "{e}"
+        );
         let _ = std::fs::remove_dir_all(&copy);
         std::fs::write(d.join("xtask/g.rs"), "gate edit").unwrap();
         std::fs::write(d.join("xtask/src/out.rs"), "unlisted edit").unwrap();
@@ -531,16 +567,21 @@ mod tests {
         let out = d.with_extension("out");
         std::fs::create_dir_all(&out).unwrap();
         let now = || with_overlays(&d, &[]).unwrap();
-        let refusal = || format!("{}", ensure_matches(&now(), &out).expect_err("refused"));
+        let refusal = || {
+            format!(
+                "{}",
+                ensure_matches(&now(), &out, "the build dir").expect_err("refused")
+            )
+        };
         let goals: BTreeSet<String> = ["a".to_owned()].into();
         let base = now();
         for file in LISTED {
             record(&out, &base, &goals, &[]).unwrap();
-            ensure_matches(&now(), &out).expect("gated by this code");
+            ensure_matches(&now(), &out, "the build dir").expect("gated by this code");
             std::fs::write(d.join(file), "stricter").unwrap();
             let e = refusal();
             assert!(e.contains("was gated by other gate code"), "{file}: {e}");
-            assert!(e.contains("run `cargo xtask native`"), "{e}");
+            assert!(!e.contains("run `"), "{e}");
             assert!(!e.contains("another source state"), "{e}");
             assert!(forget(&out, &now()).unwrap().is_empty(), "{file}");
             std::fs::write(d.join(file), "g").unwrap();
@@ -686,42 +727,181 @@ mod tests {
             Failure::step("fronts gate", "y"),
         ];
         record(&out, "s", &goals, &[]).unwrap();
-        ensure_matches("s", &out).expect("every gate passed");
+        ensure_matches("s", &out, "the build dir").expect("every gate passed");
         assert_eq!(read(&out).unwrap().goals(), goals);
         // the pass does not survive a red run from the same state
         record(&out, "s", &goals, &failed).unwrap();
-        let e = format!("{}", ensure_matches("s", &out).expect_err("red"));
-        assert!(e.contains("FAILED: licence gate, fronts gate:"), "{e}");
+        let e = format!(
+            "{}",
+            ensure_matches("s", &out, "the build dir").expect_err("red")
+        );
+        assert!(
+            e.contains("has a red native run: licence gate, fronts gate"),
+            "{e}"
+        );
         assert!(!e.contains("another source state"), "{e}");
         assert!(forget(&out, "s").unwrap().is_empty(), "a red run's goal");
         record(&out, "s", &goals, &failed).unwrap();
-        let e = format!("{}", ensure_matches("t", &out).expect_err("other state"));
-        assert!(e.contains("another source state (s,"), "{e}");
+        let e = format!(
+            "{}",
+            ensure_matches("t", &out, "the build dir").expect_err("other state")
+        );
+        assert!(
+            e.contains("the build dir was built from another source state"),
+            "{e}"
+        );
         record(&out, "s", &goals, &[]).unwrap();
-        ensure_matches("s", &out).expect("passed after the red run");
+        ensure_matches("s", &out, "the build dir").expect("passed after the red run");
         let _ = std::fs::remove_dir_all(&out);
     }
 
     /// A host dir is current only with its foreign graphs: an unfinished, red or stale one refuses it, naming the arch.
     #[test]
     fn a_red_foreign_graph_refuses_its_host() {
-        let dir = std::env::temp_dir().join(format!("xtask-build-fgn-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("xtask-build-fgn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (host, dir) = (root.join("host"), root.join("nb-graph-arm64"));
+        std::fs::create_dir_all(&host).unwrap();
         std::fs::create_dir_all(&dir).unwrap();
         let graphs = [("arm64".to_owned(), dir.clone())];
         let none = BTreeSet::new();
-        let refusal = || format!("{:#}", ensure_graphs("s", &graphs).expect_err("refused"));
+        record(&host, "s", &none, &[]).unwrap();
+        let refusal = || {
+            format!(
+                "{:#}",
+                ensure_judged("s", &host, &graphs).expect_err("refused")
+            )
+        };
         let e = refusal();
-        assert!(e.contains("arm64 native-bridge graph: "), "{e}");
-        assert!(e.contains("no record"), "{e}");
+        assert!(
+            e.contains("the arm64 native-bridge graph holds no record of its tree"),
+            "{e}"
+        );
         record(&dir, "s", &none, &[Failure::step("guest abi gate", "x")]).unwrap();
         let e = refusal();
-        assert!(e.contains("FAILED: guest abi gate:"), "{e}");
+        assert!(
+            e.contains("the arm64 native-bridge graph has a red native run: guest abi gate"),
+            "{e}"
+        );
         record(&dir, "r", &none, &[]).unwrap();
         let e = refusal();
-        assert!(e.contains("another source state"), "{e}");
+        assert!(
+            e.contains("the arm64 native-bridge graph was built from another source state"),
+            "{e}"
+        );
         record(&dir, "s", &none, &[]).unwrap();
-        ensure_graphs("s", &graphs).expect("every graph passed");
-        let _ = std::fs::remove_dir_all(&dir);
+        ensure_judged("s", &host, &graphs).expect("every graph passed");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Each refusal kind ends with the one command: `--host` and `--for` name the host and gate; a guest names its own graph, except all-gates, which builds every guest of the host.
+    /// Literal expectations, from the command's spec, not from the code.
+    #[test]
+    fn a_refusal_ends_with_the_one_command() {
+        let root = std::env::temp_dir().join(format!("xtask-build-cmds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (host, graph) = (root.join("host"), root.join("nb-graph-arm64"));
+        std::fs::create_dir_all(&host).unwrap();
+        std::fs::create_dir_all(&graph).unwrap();
+        let none = BTreeSet::new();
+        let refused = |r: Result<()>| format!("{:#}", r.expect_err("refused"));
+        let graphs = [("arm64".to_owned(), graph.clone())];
+        // host dir: missing record, another source state, red run; a held guest graph missing
+        assert_eq!(
+            refused(host_refusal("s", &host, &[], "x86_64", "run-apk")),
+            "gate `run-apk`: the build dir holds no record of its tree: run `cargo xtask native --host x86_64 --for run-apk`"
+        );
+        record(&host, "t", &none, &[]).unwrap();
+        assert_eq!(
+            refused(host_refusal("s", &host, &[], "x86_64", "all-gates")),
+            "gate `all-gates`: the build dir was built from another source state: run `cargo xtask native --host x86_64 --for all-gates`"
+        );
+        record(&host, "s", &none, &[Failure::step("licence gate", "x")]).unwrap();
+        assert_eq!(
+            refused(host_refusal("s", &host, &[], "x86_64", "all-gates")),
+            "gate `all-gates`: the build dir has a red native run: licence gate: run `cargo xtask native --host x86_64 --for all-gates`"
+        );
+        record(&host, "s", &none, &[]).unwrap();
+        assert_eq!(
+            refused(host_refusal("s", &host, &graphs, "x86_64", "run-apk")),
+            "gate `run-apk`: the arm64 native-bridge graph holds no record of its tree: run `cargo xtask native --host x86_64 --for run-apk`"
+        );
+        // a full build's missing guest: all-gates' command, which builds every guest
+        let wanted = |isa: &str| Ok(BTreeSet::from([format!("nb:{isa}:libc")]));
+        let arm64 = ["arm64".to_owned()];
+        assert_eq!(
+            refused(ensure_guests(
+                "s",
+                &root,
+                "x86_64",
+                "x86_64",
+                "all-gates",
+                &arm64,
+                wanted
+            )),
+            "gate `all-gates`: the arm64 native-bridge graph holds no record of its tree: run `cargo xtask native --host x86_64 --for all-gates`"
+        );
+        // an app's guest (run-apk): its own --native-bridge command
+        let one_goal = BTreeSet::from(["nb:arm64:libc".to_owned()]);
+        assert_eq!(
+            refused(ensure_foreign(
+                "s", &graph, &one_goal, "x86_64", "arm64", "run-apk"
+            )),
+            "gate `run-apk`: the arm64 native-bridge graph holds no record of its tree: run `cargo xtask native --host x86_64 --native-bridge arm64 --for run-apk`"
+        );
+        record(&graph, "s", &none, &[]).unwrap();
+        assert_eq!(
+            refused(ensure_foreign(
+                "s", &graph, &one_goal, "x86_64", "arm64", "run-apk"
+            )),
+            "gate `run-apk`: the arm64 native-bridge graph lacks 1 native goal(s): run `cargo xtask native --host x86_64 --native-bridge arm64 --for run-apk`"
+        );
+        assert_eq!(
+            refused(ensure_guests(
+                "s",
+                &root,
+                "x86_64",
+                "x86_64",
+                "all-gates",
+                &arm64,
+                wanted
+            )),
+            "gate `all-gates`: the arm64 native-bridge graph lacks 1 native goal(s): run `cargo xtask native --host x86_64 --for all-gates`"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The verdict shows `FIRST_ERROR_CHARS` of a refusal: the command is seen only inside that window, so the longest form of each kind must fit.
+    #[test]
+    fn refusal_fits_the_verdict_window() {
+        let window = crate::verdict::FIRST_ERROR_CHARS;
+        for e in [
+            refusal(
+                "x86_64",
+                "all-gates",
+                None,
+                "the build dir has a red native run: licence gate, fronts gate",
+            ),
+            refusal(
+                "x86_64",
+                "run-apk",
+                Some("arm64"),
+                "the arm64 native-bridge graph was built from another source state",
+            ),
+            refusal(
+                "x86_64",
+                "run-apk",
+                Some("arm64"),
+                "the arm64 native-bridge graph lacks 14 native goal(s)",
+            ),
+        ] {
+            let msg = format!("{e:#}");
+            assert!(
+                msg.contains("run `cargo xtask native --host x86_64 --"),
+                "{msg}"
+            );
+            assert!(msg.chars().count() <= window, "{msg}");
+        }
     }
 
     /// A full build requires each declared guest's graph under `nb-graph-<guest>`, built from this state with its goals, and names the command that builds a missing one; no other gate requires a guest graph.
@@ -741,11 +921,11 @@ mod tests {
         };
         let e = refusal();
         assert!(
-            e.contains("the arm native-bridge graph is not current"),
+            e.contains("the arm native-bridge graph holds no record of its tree"),
             "{e}"
         );
         assert!(
-            e.contains("native --host x86_64 --native-bridge arm --for all-gates"),
+            e.ends_with("run `cargo xtask native --host x86_64 --for all-gates`"),
             "{e}"
         );
         let arm = out.join("nb-graph-arm");
@@ -753,7 +933,7 @@ mod tests {
         record(&arm, "s", &wanted("arm").unwrap(), &[]).unwrap();
         let e = refusal();
         assert!(
-            e.contains("the arm64 native-bridge graph is not current"),
+            e.contains("the arm64 native-bridge graph holds no record of its tree"),
             "{e}"
         );
         let arm64 = out.join("nb-graph-arm64");
@@ -761,7 +941,8 @@ mod tests {
         record(&arm64, "s", &BTreeSet::new(), &[]).unwrap();
         let e = refusal();
         assert!(
-            e.contains("arm64 native-bridge graph lacks 1 goal(s): nb:arm64:libc"),
+            e.contains("the arm64 native-bridge graph lacks 1 native goal(s)")
+                && e.ends_with("run `cargo xtask native --host x86_64 --for all-gates`"),
             "{e}"
         );
         record(&arm64, "s", &wanted("arm64").unwrap(), &[]).unwrap();

@@ -456,7 +456,7 @@ fn names() -> String {
     GATES.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", ")
 }
 
-/// Refuses unless `built` (the record's goals) holds all of gate `name`'s, naming the missing ones and the command that builds them.
+/// Refuses unless `built` (the record's goals) holds all of gate `name`'s: how many are missing, and the command that builds them ([`crate::build_state::refusal`]).
 /// The nb goals count here only on an identity host (arches.toml `identity`: its guest is part of the host graph); elsewhere the host graph has none (native.rs `resolved`) and the foreign guest's graph is checked by build_state.rs `foreign_out`.
 pub fn ensure_built(
     root: &Path,
@@ -475,10 +475,12 @@ pub fn ensure_built(
     };
     let missing: Vec<String> = wanted.into_iter().filter(|g| !built.contains(g)).collect();
     if !missing.is_empty() {
-        bail!(
-            "gate `{name}`: the build dir was not built with native goal(s) {}: run `cargo xtask native --host {host_arch} --for {name}`",
-            missing.join(" ")
-        );
+        return Err(crate::build_state::refusal(
+            host_arch,
+            name,
+            None,
+            format!("the build dir lacks {} native goal(s)", missing.len()),
+        ));
     }
     Ok(())
 }
@@ -511,14 +513,25 @@ mod tests {
         let e = ensure_built(&root, "binder", "x86_64", &built)
             .unwrap_err()
             .to_string();
-        // binder needs `service` too (binder.rs goals)
-        assert!(e.contains(" service") && e.contains("--for binder"), "{e}");
+        // binder needs `service` too (binder.rs goals): the count is the gate's, not named
+        assert!(
+            e.contains("the build dir lacks") && e.contains("native goal(s)"),
+            "{e}"
+        );
+        assert!(
+            e.ends_with("run `cargo xtask native --host x86_64 --for binder`"),
+            "{e}"
+        );
         let app = of(&root, "app").unwrap();
-        let nb = app.nb.iter().next().expect("app needs the nb guest");
+        assert!(!app.nb.is_empty(), "app needs the nb guest");
         let e = ensure_built(&root, "app", "x86_64", &app.host)
             .unwrap_err()
             .to_string();
-        assert!(e.contains(&nb_key("x86_64", nb)), "{e}");
+        assert!(
+            e.contains("native goal(s)")
+                && e.ends_with("run `cargo xtask native --host x86_64 --for app`"),
+            "{e}"
+        );
         assert!(ensure_built(&root, "app", "x86_64", &app.recorded("x86_64")).is_ok());
     }
 

@@ -2010,7 +2010,7 @@ mod tests {
         );
     }
 
-    /// The command a refusal names builds what it gates on: `--native-bridge <isa> --for <gate>` records every goal `build_state::foreign_out` (run-apk) and `gate_out` (all-gates) check, for each foreign guest of the identity host;
+    /// The command a refusal names builds what it checks: `--native-bridge <isa> --for <gate>` records every goal `build_state::foreign_out` (run-apk) checks for guest `isa`; `--host <host> --for all-gates` records those `gate_out` checks for every foreign guest of the host;
     /// so does refresh_foreign's inner run (no `--for`), which builds what all-gates requires.
     #[test]
     fn foreign_for_builds_the_gated_set() {

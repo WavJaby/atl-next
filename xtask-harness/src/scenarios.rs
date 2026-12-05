@@ -435,10 +435,10 @@ mod tests {
     /// A row that stopped before its verdict shows its error: a refused gate names the command that clears it without opening the log.
     #[test]
     fn a_row_without_a_verdict_shows_its_error() {
-        let log = "runtime: work=run-apk\nremote: FAILED; first error: \"gate `run-apk`: the arm64 ...\"\nError: gate `run-apk`: the arm64 native-bridge graph is not current: run `cargo xtask native --host x86_64 --native-bridge arm64 --for run-apk`\n\nCaused by:\n    /o/nb-graph-arm64 holds no record\n";
+        let log = "runtime: work=run-apk\nremote: FAILED; first error: \"gate `run-apk`: the arm64 ...\"\nError: gate `run-apk`: the arm64 native-bridge graph holds no record of its tree: run `cargo xtask native --host x86_64 --native-bridge arm64 --for run-apk`\n";
         assert_eq!(
             row_line(log),
-            "no verdict line; Error: gate `run-apk`: the arm64 native-bridge graph is not current: run `cargo xtask native --host x86_64 --native-bridge arm64 --for run-apk`"
+            "no verdict line; Error: gate `run-apk`: the arm64 native-bridge graph holds no record of its tree: run `cargo xtask native --host x86_64 --native-bridge arm64 --for run-apk`"
         );
         assert_eq!(row_line("runtime: work=run-apk\n"), "no verdict line");
         let ok = "scenario: ok fossify-math host=x86_64 9 judged\nError: later noise\n";
