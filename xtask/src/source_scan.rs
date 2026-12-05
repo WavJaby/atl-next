@@ -33,7 +33,7 @@ pub const RULES: [Rule; 11] = [
     ("timerfd", timerfd_only_in_the_platform),
     // the boot clock (CLOCK_BOOTTIME, rustix ClockId::Boottime) only in the -linux platform crates; the rest reads both clocks through atl_platform_host::now()
     ("boottime", boottime_only_in_the_platform),
-    // a `@@` note marker opening a doc or comment line of a committed .rs file: the note belongs in docs/.agent/hidden-note (notes.py extract), not in the repo
+    // a `@@` note marker opening a doc or comment line of a committed .rs file: a private note directive, kept out of the repo
     ("hidden-notes", hidden_note_markers),
 ];
 
@@ -122,7 +122,7 @@ fn only_in_the_platform(
 }
 
 /// Rule `hidden-notes`: a `.rs` line whose doc or comment text opens with `@@` (`/// @@x`, `//! @@x`, `// @@x`) fails, naming file:line.
-/// Such a line is a note directive: `notes.py extract --write` moves its text to docs/.agent/hidden-note and strips the marker, so a committed copy would ship the note.
+/// Such a line is a private note directive: the note tool moves its text out of the source and strips the marker, so a committed copy would ship the note.
 fn hidden_note_markers(_root: &Path, tree: &Tree) -> Result<()> {
     let mut bad = Vec::new();
     for (path, text) in tree.texts(|f| f.ends_with(".rs"))? {
@@ -134,7 +134,7 @@ fn hidden_note_markers(_root: &Path, tree: &Tree) -> Result<()> {
     }
     if !bad.is_empty() {
         bail!(
-            "note marker in committed source; move each note to docs/.agent/hidden-note with `notes.py extract --write` (`--checkout DIR` in a worktree), which strips the marker:\n{}",
+            "note directive (`@@` comment line) in committed source; extract the note with the note tool, which strips the marker, or delete the line:\n{}",
             bad.join("\n")
         );
     }
@@ -233,7 +233,7 @@ mod tests {
         let err = hidden_note_markers(Path::new("/"), &tree).expect_err("a marker line is refused");
         let msg = format!("{err:#}");
         assert!(msg.contains("crates/atl-x/src/lib.rs:4: /// @@x"), "{msg}");
-        assert!(msg.contains("notes.py extract --write"), "{msg}");
+        assert!(msg.contains("note directive"), "{msg}");
         assert!(!msg.contains("lib.rs:2:"), "{msg}");
     }
 
