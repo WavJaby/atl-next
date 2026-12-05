@@ -9,8 +9,6 @@ Run Android apps as native Linux desktop programs: ART 16 and the AOSP framework
 
 Fossify Calculator running on ATL.
 
-https://github.com/user-attachments/assets/28ad83d3-8dd3-480b-9ec5-bbe02d91e687
-
 ## Status
 
 Early and developer-only: there is no installable package yet. Not yet: an install tree, an `atl` launcher, a desktop entry, a compatibility table.
