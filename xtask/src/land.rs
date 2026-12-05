@@ -442,7 +442,7 @@ impl Plan {
                 fetch::MAIN_REF
             ),
             Stage::Build => format!(
-                "build in {land}: `cargo xtask native --host {} --for {}` unless ws/{} is current for the branch's tree",
+                "build in {land}: `cargo xtask native --host {} --for {}` (host graph + the arches.toml native_bridge guests' graphs) unless ws/{} is current for the branch's tree",
                 self.host,
                 crate::gate_goals::ALL,
                 out::LAND_ID

@@ -86,9 +86,9 @@ impl Args {
             let identity = own.host.identity;
             match (&a.native_bridge, identity) {
                 (None, true) => a.native_bridge = Some(own_arch.clone()),
-                // no identity guest: this run builds the host goals; the gates' foreign guest is a second run with --native-bridge <arch>
+                // no identity guest: this run builds the host goals; the gates' foreign guest is a second run with --native-bridge <arch>, or this run's own once its gates require it (refresh_foreign)
                 (None, false) => println!(
-                    "native: --host {} has no identity engine (arches.toml): building the host goals of --for {}; its guest goals need --native-bridge <arch>",
+                    "native: --host {} has no identity engine (arches.toml): building the host goals of --for {}; its guest goals need --native-bridge <arch> (all-gates builds the host's native_bridge guests after the host graph)",
                     a.host,
                     self.for_gates.join(",")
                 ),
@@ -1021,12 +1021,29 @@ pub fn graph_dir(out: &Path, host: &str, arch: &str) -> PathBuf {
     }
 }
 
-/// Refreshes each foreign guest graph `out` holds at the host run's state: one inner run per graph. Its goals are the foreign set ([`Args::resolved`]), so it takes none of its own.
-/// Returns a failure per graph that did not build; that run's verdict is printed above.
+/// Takes each foreign guest graph to the host run's state: those `out` holds, and those the run's `--for` gates require (build_state::required_guests: a full build's arches.toml `native_bridge` guests), so a base land publishes holds them. One inner run per graph.
+/// Its goals are the foreign set ([`Args::resolved`]), so it takes none of its own. Returns a failure per graph that did not build; that run's verdict is printed above.
 fn refresh_foreign(root: &Path, args: &Args, out: &Path) -> Result<Vec<Failure>> {
+    let arches = arches::load(root)?;
+    let declared = &arches::host(&arches, &args.host)?.host.native_bridge;
+    let required: Vec<String> = args
+        .for_gates
+        .iter()
+        .flat_map(|g| crate::build_state::required_guests(g, declared))
+        .cloned()
+        .collect();
+    let held: Vec<String> = guest_graphs(root, out)?
+        .into_iter()
+        .map(|(a, _)| a)
+        .collect();
     let mut failed = Vec::new();
-    for (arch, _) in guest_graphs(root, out)? {
-        println!("native: foreign graph {arch}: refresh at this run's state");
+    for arch in foreign_to_build(&held, &required) {
+        let what = if held.contains(&arch) {
+            "refresh"
+        } else {
+            "build"
+        };
+        println!("native: foreign graph {arch}: {what} at this run's state");
         let inner = Args {
             native_bridge: Some(arch.clone()),
             goals: Vec::new(),
@@ -1043,6 +1060,12 @@ fn refresh_foreign(root: &Path, args: &Args, out: &Path) -> Result<Vec<Failure>>
         }
     }
     Ok(failed)
+}
+
+/// The foreign graphs a host run takes to its state: those it holds (`held`) and those its gates require (`required`), each once, sorted.
+fn foreign_to_build(held: &[String], required: &[String]) -> Vec<String> {
+    let all: BTreeSet<&String> = held.iter().chain(required).collect();
+    all.into_iter().cloned().collect()
 }
 
 /// The foreign graphs of out dir `out` as (guest arch, dir): those a host run refreshes and a reader of `out` judges with it (build_state::ensure_current). A dir of an arch that is no guest any more is neither.
@@ -2030,6 +2053,22 @@ mod tests {
         let mut goals = vec!["nb:libm".to_owned(), "libbase".to_owned()];
         with_nb_goals(&mut goals, &nb);
         assert_eq!(goals, ["nb:libm", "libbase", "nb:libc"]);
+    }
+
+    /// A host run takes every graph it holds and every graph its gates require to its state, each once: a held graph no gate requires stays refreshed, a required one not held yet is built.
+    #[test]
+    fn a_host_run_builds_held_and_required_graphs() {
+        let v = |s: &[&str]| s.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(foreign_to_build(&[], &[]).is_empty());
+        assert_eq!(foreign_to_build(&v(&["riscv64"]), &[]), ["riscv64"]);
+        assert_eq!(
+            foreign_to_build(&[], &v(&["arm64", "arm"])),
+            ["arm", "arm64"]
+        );
+        assert_eq!(
+            foreign_to_build(&v(&["arm64"]), &v(&["arm", "arm64", "arm"])),
+            ["arm", "arm64"]
+        );
     }
 
     /// Only `nb-graph-<arch>` directories count as foreign graphs: a file of that name, and the host's own dirs, do not.

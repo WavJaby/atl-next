@@ -5,7 +5,7 @@
 //! Tracked only: `add -A` stored every untracked, unignored file (stray build outputs included) as a blob in `.git`; a new source file counts once it is `git add`ed. The top-level entries listed in [`GATE_SIDE`] are left out of the hash; the gate code native judges with ([`GATE_CODE`]) is a word of its own, so a stricter gate makes the record stale without any artifact being.
 //! `native` deletes the record when it starts and writes it after its gates (the state taken before the build, so an edit during the build reads as a mismatch); a gate compares it with the checkout's state now.
 //! A record of goals means: this graph was built from this state and every native gate passed. A red run leaves [`RED`] and the failed gates' names instead, which no reader takes as built: `check` does not run native's gates and land skips a current build dir, so the record is their only sight of a red one.
-//! Each graph (the host's, each foreign guest's `nb-graph-<arch>`) holds its own verdict; a dir is current when its record and those of the foreign graphs in it are ([`ensure_current`]).
+//! Each graph (the host's, each foreign guest's `nb-graph-<arch>`) holds its own verdict; a dir is current when its record and those of the foreign graphs in it are ([`ensure_current`]), and a full build (`all-gates`) also holds each foreign guest the host translates ([`required_guests`]).
 //! The record also lists the goals built from that state (line 1 state, then one goal per line, nb goals as `nb:<arch>:<module>`): a run from the same state adds its goals to the
 //! previous record's, a run from another state starts over, since the older goals' outputs are stale. A gate refuses a build dir lacking its goals (gate_goals.rs).
 
@@ -200,7 +200,7 @@ pub fn record(out: &Path, state: &str, goals: &BTreeSet<String>, failed: &[Failu
     std::fs::write(out.join(RECORD), text).context("writing the build record")
 }
 
-/// Gate `gate`'s native out dir (`--out`, else the build dir): refused unless built from the checkout at `root` as it is now, with every goal the gate declares (gate_goals.rs; `all-gates` = every gate's, land's build stage).
+/// Gate `gate`'s native out dir (`--out`, else the build dir): refused unless built from the checkout at `root` as it is now, with every goal the gate declares (gate_goals.rs; `all-gates` = every gate's, land's build stage) and the foreign guest graphs it requires ([`required_guests`]).
 pub fn gate_out(root: &Path, explicit: Option<&Path>, host: &str, gate: &str) -> Result<PathBuf> {
     let out = crate::native::host_out(root, explicit, host)?;
     ensure_current(root, &out).with_context(|| {
@@ -210,7 +210,49 @@ pub fn gate_out(root: &Path, explicit: Option<&Path>, host: &str, gate: &str) ->
     })?;
     let built = read(&out).map(Record::goals).unwrap_or_default();
     crate::gate_goals::ensure_built(root, gate, host, &built)?;
+    let arches = crate::arches::load(root)?;
+    let row = crate::arches::host(&arches, host)?;
+    let guests = required_guests(gate, &row.host.native_bridge);
+    if !guests.is_empty() {
+        ensure_guests(
+            &of_build(root)?,
+            &out,
+            row.arch_name,
+            host,
+            gate,
+            guests,
+            |isa| foreign_goals(root, gate, isa),
+        )?;
+    }
     Ok(out)
+}
+
+/// The foreign guest graphs gate `gate` requires in a host's out dir beyond those it holds ([`ensure_current`] judges those): a full build (`all-gates`: land's build stage, check's full run) holds one per guest of the host row's arches.toml `native_bridge` (`declared`),
+/// as AOSP's product build builds the native-bridge variants of TARGET_NATIVE_BRIDGE_ARCH / _2ND_ARCH with the rest; so a base published from it serves an app of any ABI the host translates. Any other gate: none (run-apk checks its app's ABI itself, [`foreign_out`]).
+/// The one decision: `native --for all-gates` builds these (native.rs `refresh_foreign`), [`gate_out`] requires them.
+pub fn required_guests<'a>(gate: &str, declared: &'a [String]) -> &'a [String] {
+    if gate == crate::gate_goals::ALL {
+        declared
+    } else {
+        &[]
+    }
+}
+
+/// Each guest of `guests` has its graph under host out dir `out` (`own` = the host's arch, native.rs `graph_dir`) built from `now` with `wanted(guest)`: [`ensure_foreign`] per guest, the first refusal returned.
+fn ensure_guests(
+    now: &str,
+    out: &Path,
+    own: &str,
+    host: &str,
+    gate: &str,
+    guests: &[String],
+    wanted: impl Fn(&str) -> Result<BTreeSet<String>>,
+) -> Result<()> {
+    for isa in guests {
+        let dir = crate::native::graph_dir(out, own, isa);
+        ensure_foreign(now, &dir, &wanted(isa)?, host, isa, gate)?;
+    }
+    Ok(())
 }
 
 /// None when the build dir (`explicit`, else the checkout's) was built from `root` as it is now with every gate's goals for the build machine's host, else why not (gate_out's refusal). Land's `--build-dir` reports it; `check` refuses a full run on it before step 1.
@@ -237,14 +279,35 @@ pub fn foreign_out(root: &Path, out: &Path, host: &str, isa: &str, gate: &str) -
     let arches = crate::arches::load(root)?;
     let own = crate::arches::find_host(&arches, host).map_or(host, |h| h.arch_name);
     let dir = crate::native::graph_dir(out, own, isa);
+    ensure_foreign(
+        &of_build(root)?,
+        &dir,
+        &foreign_goals(root, gate, isa)?,
+        host,
+        isa,
+        gate,
+    )?;
+    Ok(dir)
+}
+
+/// Guest `isa`'s graph dir `dir` was built from `now`, every native gate passed, with every goal of `wanted`; else the refusal names the `native --native-bridge` command that builds it.
+fn ensure_foreign(
+    now: &str,
+    dir: &Path,
+    wanted: &BTreeSet<String>,
+    host: &str,
+    isa: &str,
+    gate: &str,
+) -> Result<()> {
     let fix = format!("cargo xtask native --host {host} --native-bridge {isa} --for {gate}");
-    ensure_current(root, &dir).with_context(|| {
+    ensure_matches(now, dir).with_context(|| {
         format!("gate `{gate}`: the {isa} native-bridge graph is not current: run `{fix}`")
     })?;
-    let built = read(&dir).map(Record::goals).unwrap_or_default();
-    let missing: Vec<String> = foreign_goals(root, gate, isa)?
-        .into_iter()
-        .filter(|g| !built.contains(g))
+    let built = read(dir).map(Record::goals).unwrap_or_default();
+    let missing: Vec<&str> = wanted
+        .iter()
+        .filter(|g| !built.contains(*g))
+        .map(String::as_str)
         .collect();
     ensure!(
         missing.is_empty(),
@@ -252,7 +315,7 @@ pub fn foreign_out(root: &Path, out: &Path, host: &str, isa: &str, gate: &str) -
         missing.len(),
         missing.join(" ")
     );
-    Ok(dir)
+    Ok(())
 }
 
 /// What a native build reads: the checkout's state, then each AOSP task copy bound over `src/aosp` (tree::overlays) as ` <project>=<its state>`, so a plain and a task build of one checkout differ; last the gate code it is judged by ([`GATE_CODE`]).
@@ -658,6 +721,51 @@ mod tests {
         record(&dir, "s", &none, &[]).unwrap();
         ensure_graphs("s", &graphs).expect("every graph passed");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A full build requires each declared guest's graph under `nb-graph-<guest>`, built from this state with its goals, and names the command that builds a missing one; no other gate requires a guest graph.
+    #[test]
+    fn a_full_build_requires_each_declared_guest() {
+        let out = std::env::temp_dir().join(format!("xtask-build-guests-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        std::fs::create_dir_all(&out).unwrap();
+        let all = crate::gate_goals::ALL;
+        let declared = ["arm".to_owned(), "arm64".to_owned()];
+        assert!(required_guests("run-apk", &declared).is_empty());
+        let guests = required_guests(all, &declared);
+        let wanted = |isa: &str| Ok(BTreeSet::from([format!("nb:{isa}:libc")]));
+        let refusal = || {
+            let e = ensure_guests("s", &out, "x86_64", "x86_64", all, guests, wanted);
+            format!("{:#}", e.expect_err("refused"))
+        };
+        let e = refusal();
+        assert!(
+            e.contains("the arm native-bridge graph is not current"),
+            "{e}"
+        );
+        assert!(
+            e.contains("native --host x86_64 --native-bridge arm --for all-gates"),
+            "{e}"
+        );
+        let arm = out.join("nb-graph-arm");
+        std::fs::create_dir_all(&arm).unwrap();
+        record(&arm, "s", &wanted("arm").unwrap(), &[]).unwrap();
+        let e = refusal();
+        assert!(
+            e.contains("the arm64 native-bridge graph is not current"),
+            "{e}"
+        );
+        let arm64 = out.join("nb-graph-arm64");
+        std::fs::create_dir_all(&arm64).unwrap();
+        record(&arm64, "s", &BTreeSet::new(), &[]).unwrap();
+        let e = refusal();
+        assert!(
+            e.contains("arm64 native-bridge graph lacks 1 goal(s): nb:arm64:libc"),
+            "{e}"
+        );
+        record(&arm64, "s", &wanted("arm64").unwrap(), &[]).unwrap();
+        ensure_guests("s", &out, "x86_64", "x86_64", all, guests, wanted).expect("both built");
+        let _ = std::fs::remove_dir_all(&out);
     }
 
     /// The root manifest counts only where a native build reads it: the release profile (minus xtask's override), members, workspace deps.
