@@ -247,6 +247,28 @@ pub(crate) fn interpreter(exe: &Path) -> Result<PathBuf> {
     bail!("{}: no PT_INTERP", exe.display())
 }
 
+/// The step's built inputs in `out`: `Some(why)` (a skip) without a launcher; refused when the launcher was built without its runtime or installer. Each names all-gates' command on `host` (check's guard).
+fn built_inputs(out: &Path, host: &str) -> Result<Option<String>> {
+    let hint = |p: &Path| {
+        crate::build_state::hint(
+            host,
+            crate::gate_goals::ALL,
+            None,
+            format!("no {}", p.display()),
+        )
+    };
+    let bin_dir = crate::packages::target_dir(out).join("release");
+    let launcher = bin_dir.join(LAUNCHER);
+    if !launcher.is_file() {
+        return Ok(Some(hint(&launcher)));
+    }
+    let runtime = out.join("crates").join(LAUNCHER).join("lib").join(RUNTIME);
+    ensure!(runtime.is_file(), "{}", hint(&runtime));
+    let installer = bin_dir.join(INSTALLER);
+    ensure!(installer.is_file(), "{}", hint(&installer));
+    Ok(None)
+}
+
 /// Step `launcher-closure` on this checkout's build dir; `Some(why)` (a skip) without a built launcher. The table's build-free rules are checked first.
 pub fn check_own(root: &Path) -> Result<Option<String>> {
     let table = load(root)?;
@@ -254,26 +276,13 @@ pub fn check_own(root: &Path) -> Result<Option<String>> {
         atl_layout::Layout::of(root)?.workspace(),
         &crate::out::checkout_id(root)?,
     );
-    let bin_dir = crate::packages::target_dir(&out).join("release");
-    let launcher = bin_dir.join(LAUNCHER);
-    if !launcher.is_file() {
-        return Ok(Some(format!(
-            "no {}: run `cargo xtask native` first",
-            launcher.display()
-        )));
+    let host = crate::build_state::build_machine_host(root)?;
+    if let Some(why) = built_inputs(&out, &host)? {
+        return Ok(Some(why));
     }
+    let bin_dir = crate::packages::target_dir(&out).join("release");
+    let (launcher, installer) = (bin_dir.join(LAUNCHER), bin_dir.join(INSTALLER));
     let runtime = out.join("crates").join(LAUNCHER).join("lib").join(RUNTIME);
-    ensure!(
-        runtime.is_file(),
-        "no {}: `cargo xtask native` builds and installs it with the launcher",
-        runtime.display()
-    );
-    let installer = bin_dir.join(INSTALLER);
-    ensure!(
-        installer.is_file(),
-        "no {}: `cargo xtask native` builds it with the launcher",
-        installer.display()
-    );
     // reads built binaries: a build from another source state would judge a stale launcher
     crate::build_state::ensure_current(root, &out)?;
     let libs = crate::host_art::runtime_libs(&out)?;
@@ -694,6 +703,29 @@ pub fn judge_bindings(table: &Table, records: &[Binding], module: &str) -> Judge
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each missing built input ends with all-gates' command: the launcher as a skip, its runtime and installer as refusals.
+    #[test]
+    fn missing_built_inputs_name_the_command() {
+        let out = std::env::temp_dir().join(format!("xtask-lc-inputs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        let fix = "run `cargo xtask native --host x86_64 --for all-gates`";
+        let skip = built_inputs(&out, "x86_64").unwrap().expect("skip");
+        assert!(skip.ends_with(&format!("{LAUNCHER}: {fix}")), "{skip}");
+        let bin = crate::packages::target_dir(&out).join("release");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join(LAUNCHER), b"").unwrap();
+        let e = format!("{:#}", built_inputs(&out, "x86_64").unwrap_err());
+        assert!(e.ends_with(&format!("{RUNTIME}: {fix}")), "{e}");
+        let lib = out.join("crates").join(LAUNCHER).join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(lib.join(RUNTIME), b"").unwrap();
+        let e = format!("{:#}", built_inputs(&out, "x86_64").unwrap_err());
+        assert!(e.ends_with(&format!("{INSTALLER}: {fix}")), "{e}");
+        std::fs::write(bin.join(INSTALLER), b"").unwrap();
+        assert_eq!(built_inputs(&out, "x86_64").unwrap(), None);
+        let _ = std::fs::remove_dir_all(&out);
+    }
 
     fn providers() -> toml::Table {
         toml::from_str(

@@ -479,7 +479,11 @@ pub fn ensure_built(
             host_arch,
             name,
             None,
-            format!("the build dir lacks {} native goal(s)", missing.len()),
+            format!(
+                "the build dir lacks {} native goal(s): {}",
+                missing.len(),
+                missing.join(" ")
+            ),
         ));
     }
     Ok(())
@@ -513,11 +517,13 @@ mod tests {
         let e = ensure_built(&root, "binder", "x86_64", &built)
             .unwrap_err()
             .to_string();
-        // binder needs `service` too (binder.rs goals): the count is the gate's, not named
+        // binder needs `service` too (binder.rs goals): named, and the built one is not
         assert!(
-            e.contains("the build dir lacks") && e.contains("native goal(s)"),
+            e.contains("the build dir lacks") && e.contains("native goal(s): "),
             "{e}"
         );
+        assert!(e.contains(" service"), "{e}");
+        assert!(!e.contains("servicemanager"), "{e}");
         assert!(
             e.ends_with("run `cargo xtask native --host x86_64 --for binder`"),
             "{e}"

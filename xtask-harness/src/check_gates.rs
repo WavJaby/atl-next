@@ -514,7 +514,7 @@ fn judge_rows(
     for (name, d) in names.iter().zip(done) {
         match d.outcome {
             Outcome::Pass => {}
-            // the path leads: check quotes its first error at 160 chars (verdict.rs FIRST_ERROR_CHARS), and the verdict line lands in it
+            // the path leads: check quotes this note as its first error
             Outcome::Fail => failed.push(d.note.clone()),
             // --gpu-starved-ok: a final ruling that names host GPU starvation is not judged (named, not counted, not failed); a cpu or unnamed supply counts as before
             Outcome::Undecided if gpu_starved_ok && d.supply() == Some(Supply::Gpu) => {

@@ -568,12 +568,7 @@ fn callbacks(root: &Path, args: &Args) -> Result<ExitCode> {
     let partner = others
         .iter()
         .min_by_key(|(_, other_bits, _)| *other_bits != bits)
-        .with_context(|| {
-            format!(
-                "no other guest's linker config under {}: the graph runs need another ABI; build one with `cargo xtask native --host {host} --native-bridge <arch> --for app`",
-                out.display()
-            )
-        })?;
+        .with_context(|| no_partner(&out, host))?;
     let partner_src = atld_run::nb_linker_config_row(&partner.2, &partner.0)?.0;
     let mut rows = vec![own.clone()];
     for (other, _, other_graph) in &others {
@@ -734,6 +729,19 @@ fn stage_files(stage: &Path, files: &[(PathBuf, String)]) -> Result<()> {
 }
 
 /// The other guests whose graph dir holds a linker config (`native::graph_dir` per arches.toml `[guest]`): (arch, pointer bits, graph dir).
+/// The graph runs need a second guest's linker config and `out` holds none: `<arch>` stands for any other guest of the host.
+fn no_partner(out: &Path, host: &str) -> String {
+    crate::build_state::hint(
+        host,
+        "app",
+        Some("<arch>"),
+        format!(
+            "no other guest's linker config under {}: the graph runs need another ABI; build one",
+            out.display()
+        ),
+    )
+}
+
 fn other_graphs(
     root: &Path,
     out: &Path,
@@ -1181,4 +1189,18 @@ pub(crate) fn harness_in(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_partner_names_the_guest_command() {
+        let msg = no_partner(Path::new("/o"), "x86_64");
+        assert_eq!(
+            msg,
+            "no other guest's linker config under /o: the graph runs need another ABI; build one: run `cargo xtask native --host x86_64 --native-bridge <arch> --for app`"
+        );
+    }
 }

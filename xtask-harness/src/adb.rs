@@ -438,6 +438,11 @@ fn serve(dir: &Path, state: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A binary the gate runs is not built: `b`, then adb's command on `host`.
+fn missing(b: &Path, host: &str) -> String {
+    crate::build_state::hint(host, "adb", None, format!("{} missing", b.display()))
+}
+
 pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let out = crate::build_state::gate_out(root, args.out.as_deref(), &args.host, "adb")?;
     let device = out.join("device");
@@ -452,12 +457,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         &device.join("toolbox/toolbox"),
         &adb_client,
     ] {
-        ensure!(
-            b.is_file(),
-            "{} missing: cargo xtask native --host {} --for adb",
-            b.display(),
-            args.host
-        );
+        ensure!(b.is_file(), "{}", missing(b, &args.host));
     }
     // a host without the helpers cannot run the profile at all: its own verdict, not a failure
     if let Some(helper) = missing_helper(&std::env::var_os("PATH").unwrap_or_default()) {
@@ -665,6 +665,14 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_binary_names_the_command() {
+        assert_eq!(
+            missing(Path::new("/o/device/adbd/adbd"), "x86_64"),
+            "/o/device/adbd/adbd missing: run `cargo xtask native --host x86_64 --for adb`"
+        );
+    }
 
     /// The init namespace's map (user_namespaces(7): identity over the whole range) maps root; an unprivileged namespace (xtask's tree namespace: `1000 1000 1`) does not, nor
     /// does a map whose root row has count 0.

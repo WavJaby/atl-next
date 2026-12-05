@@ -140,13 +140,16 @@ impl Step {
     }
 
     /// Why the step has nothing to check here, when its input is absent: printed and counted, not a failure.
-    fn skip(self, out: &Path) -> Option<String> {
+    /// `host`: the build machine's row, named in the command (check's guard builds all-gates).
+    fn skip(self, out: &Path, host: &str) -> Option<String> {
         match self {
             // both read a native out dir; a checkout without one (main's land verify) has nothing to check
             Step::ConverterPackages | Step::Gates if !out.join("graph.json").is_file() => {
-                Some(format!(
-                    "no {}: run `cargo xtask native` first",
-                    out.join("graph.json").display()
+                Some(build_state::hint(
+                    host,
+                    crate::gate_goals::ALL,
+                    None,
+                    format!("no {}", out.join("graph.json").display()),
                 ))
             }
             _ => None,
@@ -171,14 +174,8 @@ impl Step {
             // the packages link the build dir's converter rlibs: a build from before a rebase fails late (E0432 on main's new parcelables), so refuse it by name, as the runtime gates do
             crate::build_state::ensure_current(root, out)?;
             let unchecked = packages::check(root, out)?;
-            return Ok((!unchecked.is_empty())
-                .then(|| {
-                    format!(
-                        "not checked: {}: run `cargo xtask native` first",
-                        unchecked.join(", ")
-                    )
-                })
-                .into());
+            let host = build_state::build_machine_host(root)?;
+            return Ok(unchecked_note(&host, &unchecked).into());
         }
         if self == Step::Gates {
             // runs the built runtime: a build from another source state would test stale binaries
@@ -272,18 +269,31 @@ impl Step {
     }
 }
 
+/// Step converter-packages' partial skip: the packages it could not check, then the command that builds their inputs; None when every package was checked.
+fn unchecked_note(host: &str, unchecked: &[String]) -> Option<String> {
+    (!unchecked.is_empty()).then(|| {
+        build_state::hint(
+            host,
+            crate::gate_goals::ALL,
+            None,
+            format!("not checked: {}", unchecked.join(", ")),
+        )
+    })
+}
+
 pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let steps: Vec<Step> = ALL
         .into_iter()
         .filter(|s| args.only.is_empty() || args.only.contains(s))
         .collect();
     let out = out::out_dir(root, args.out.as_deref())?;
+    let host = build_state::build_machine_host(root)?;
     // refused before step 1, with the text the late guard prints (build_state): a full run needs every gate's goals (land's build stage), --only only the guards its steps reach
     let refusal = if args.only.is_empty() {
         build_state::build_dir_staleness(root, args.out.as_deref())?
     } else if steps
         .iter()
-        .any(|s| s.reads_build_dir() && s.skip(&out).is_none())
+        .any(|s| s.reads_build_dir() && s.skip(&out, &host).is_none())
     {
         build_state::ensure_current(root, &out)
             .err()
@@ -325,7 +335,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         let meter = timing::CpuMeter::start();
         let rows_before = timing::row_cpu_so_far();
         // every step ends with one `== check: <step> (<s>) <outcome>` line: the time sits on the line that names the outcome
-        let outcome = if let Some(why) = step.skip(&out) {
+        let outcome = if let Some(why) = step.skip(&out, &host) {
             skipped.push(step.name());
             format!("skipped: {why}")
         } else {
@@ -637,11 +647,26 @@ mod tests {
     fn converter_packages_skips_only_without_a_graph() {
         let dir = std::env::temp_dir().join(format!("xtask-check-skip-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("test dir");
-        assert!(Step::ConverterPackages.skip(&dir).is_some());
-        assert!(Step::Fmt.skip(&dir).is_none());
+        let why = Step::ConverterPackages
+            .skip(&dir, "x86_64")
+            .expect("skipped");
+        assert!(
+            why.ends_with("graph.json: run `cargo xtask native --host x86_64 --for all-gates`"),
+            "{why}"
+        );
+        assert!(Step::Fmt.skip(&dir, "x86_64").is_none());
         std::fs::write(dir.join("graph.json"), b"{}").expect("test graph");
-        assert!(Step::ConverterPackages.skip(&dir).is_none());
+        assert!(Step::ConverterPackages.skip(&dir, "x86_64").is_none());
         std::fs::remove_dir_all(&dir).expect("test dir cleanup");
+    }
+
+    #[test]
+    fn unchecked_packages_name_the_command() {
+        assert_eq!(unchecked_note("x86_64", &[]), None);
+        assert_eq!(
+            unchecked_note("x86_64", &["a".to_owned(), "b".to_owned()]).as_deref(),
+            Some("not checked: a, b: run `cargo xtask native --host x86_64 --for all-gates`")
+        );
     }
 
     #[test]

@@ -442,9 +442,8 @@ impl Plan {
                 fetch::MAIN_REF
             ),
             Stage::Build => format!(
-                "build in {land}: `cargo xtask native --host {} --for {}` (host graph + the arches.toml native_bridge guests' graphs) unless ws/{} is current for the branch's tree",
-                self.host,
-                crate::gate_goals::ALL,
+                "build in {land}: `{}` (host graph + the arches.toml native_bridge guests' graphs) unless ws/{} is current for the branch's tree",
+                crate::build_state::native_command(&self.host, crate::gate_goals::ALL, None),
                 out::LAND_ID
             ),
             Stage::Verify => format!(
@@ -2015,6 +2014,14 @@ mod tests {
             ]
         );
         let lines = plan.describe(&stages);
+        assert!(
+            lines[1].contains(&format!(
+                "`cargo xtask native --host {} --for all-gates`",
+                plan.host
+            )),
+            "{}",
+            lines[1]
+        );
         assert!(
             lines[3].contains(&format!("{}:refs/heads/main", branch_tip(&env))),
             "{}",

@@ -201,20 +201,29 @@ pub fn record(out: &Path, state: &str, goals: &BTreeSet<String>, failed: &[Failu
 }
 
 /// The one refusal of this module: `cause` says what is not current for gate `gate` on host `host` (`guest`: the foreign graph refused, else the host dir); the message ends with the one command that makes it current.
-/// all-gates builds every guest of the host ([`required_guests`]), so its command names none. The verdict shows `verdict::FIRST_ERROR_CHARS` of a message: causes stay short, so the command is inside that window.
+/// all-gates builds every guest of the host ([`required_guests`]), so its command names none. The command stays last: the verdict quotes the whole line, and a reader acts on its tail.
 pub fn refusal(
     host: &str,
     gate: &str,
     guest: Option<&str>,
     cause: impl std::fmt::Display,
 ) -> anyhow::Error {
-    let fix = match guest {
+    anyhow!("gate `{gate}`: {}", hint(host, gate, guest, cause))
+}
+
+/// `<cause>: run \`<command>\``: a missing or stale native input outside a gate refusal (a check step's skip, a harness's missing artifact), the command last.
+pub fn hint(host: &str, gate: &str, guest: Option<&str>, cause: impl std::fmt::Display) -> String {
+    format!("{cause}: run `{}`", native_command(host, gate, guest))
+}
+
+/// The one command that builds gate `gate`'s inputs on host `host`: `--native-bridge <guest>` for a guest's own graph, none for all-gates, which builds every guest of the host. The only place the command text is formed.
+pub fn native_command(host: &str, gate: &str, guest: Option<&str>) -> String {
+    match guest {
         Some(isa) if gate != crate::gate_goals::ALL => {
             format!("cargo xtask native --host {host} --native-bridge {isa} --for {gate}")
         }
         _ => format!("cargo xtask native --host {host} --for {gate}"),
-    };
-    anyhow!("gate `{gate}`: {cause}: run `{fix}`")
+    }
 }
 
 /// Gate `gate`'s native out dir (`--out`, else the build dir): refused unless built from the checkout at `root` as it is now, with every goal the gate declares (gate_goals.rs; `all-gates` = every gate's, land's build stage) and the foreign guest graphs it requires ([`required_guests`]); each refusal is [`refusal`]'s.
@@ -317,13 +326,21 @@ fn ensure_foreign(
     ensure_matches(now, dir, &format!("the {isa} native-bridge graph"))
         .map_err(|c| refusal(host, gate, guest, format!("{c:#}")))?;
     let built = read(dir).map(Record::goals).unwrap_or_default();
-    let missing = wanted.iter().filter(|g| !built.contains(*g)).count();
-    if missing > 0 {
+    let missing: Vec<&str> = wanted
+        .iter()
+        .filter(|g| !built.contains(*g))
+        .map(String::as_str)
+        .collect();
+    if !missing.is_empty() {
         return Err(refusal(
             host,
             gate,
             guest,
-            format!("the {isa} native-bridge graph lacks {missing} native goal(s)"),
+            format!(
+                "the {isa} native-bridge graph lacks {} native goal(s): {}",
+                missing.len(),
+                missing.join(" ")
+            ),
         ));
     }
     Ok(())
@@ -386,7 +403,7 @@ pub fn build_machine_host(root: &Path) -> Result<String> {
 }
 
 /// Why `out` is not built from `now`, as a cause: `subject` first ("the build dir", "the arm64 native-bridge graph"), then the state. Names no command: [`refusal`] adds it.
-/// The state is not in the cause (a hash pair is longer than the verdict window).
+/// The state pair `(<recorded>, the checkout is <now>)` follows a mismatch: it tells which side moved.
 pub(crate) fn ensure_matches(now: &str, out: &Path, subject: &str) -> Result<()> {
     let Some(Record { state, run }) = read(out) else {
         bail!("{subject} holds no record of its tree")
@@ -394,11 +411,11 @@ pub(crate) fn ensure_matches(now: &str, out: &Path, subject: &str) -> Result<()>
     let source = |s: &str| s.rsplit_once(GATES).map_or(s, |(s, _)| s).to_owned();
     ensure!(
         state == now || source(&state) != source(now),
-        "{subject} was gated by other gate code"
+        "{subject} was gated by other gate code ({state}, the checkout is {now})"
     );
     ensure!(
         state == now,
-        "{subject} was built from another source state"
+        "{subject} was built from another source state ({state}, the checkout is {now})"
     );
     if let Run::Red(gates) = run {
         bail!("{subject} has a red native run: {}", gates.join(", "));
@@ -814,7 +831,7 @@ mod tests {
         record(&host, "t", &none, &[]).unwrap();
         assert_eq!(
             refused(host_refusal("s", &host, &[], "x86_64", "all-gates")),
-            "gate `all-gates`: the build dir was built from another source state: run `cargo xtask native --host x86_64 --for all-gates`"
+            "gate `all-gates`: the build dir was built from another source state (t, the checkout is s): run `cargo xtask native --host x86_64 --for all-gates`"
         );
         record(&host, "s", &none, &[Failure::step("licence gate", "x")]).unwrap();
         assert_eq!(
@@ -854,7 +871,7 @@ mod tests {
             refused(ensure_foreign(
                 "s", &graph, &one_goal, "x86_64", "arm64", "run-apk"
             )),
-            "gate `run-apk`: the arm64 native-bridge graph lacks 1 native goal(s): run `cargo xtask native --host x86_64 --native-bridge arm64 --for run-apk`"
+            "gate `run-apk`: the arm64 native-bridge graph lacks 1 native goal(s): nb:arm64:libc: run `cargo xtask native --host x86_64 --native-bridge arm64 --for run-apk`"
         );
         assert_eq!(
             refused(ensure_guests(
@@ -866,42 +883,33 @@ mod tests {
                 &arm64,
                 wanted
             )),
-            "gate `all-gates`: the arm64 native-bridge graph lacks 1 native goal(s): run `cargo xtask native --host x86_64 --for all-gates`"
+            "gate `all-gates`: the arm64 native-bridge graph lacks 1 native goal(s): nb:arm64:libc: run `cargo xtask native --host x86_64 --for all-gates`"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// The verdict shows `FIRST_ERROR_CHARS` of a refusal: the command is seen only inside that window, so the longest form of each kind must fit.
+    /// A refusal with its full detail (two state hashes) still ends a check verdict with its command.
     #[test]
-    fn refusal_fits_the_verdict_window() {
-        let window = crate::verdict::FIRST_ERROR_CHARS;
-        for e in [
-            refusal(
-                "x86_64",
-                "all-gates",
-                None,
-                "the build dir has a red native run: licence gate, fronts gate",
-            ),
-            refusal(
-                "x86_64",
-                "run-apk",
-                Some("arm64"),
-                "the arm64 native-bridge graph was built from another source state",
-            ),
-            refusal(
-                "x86_64",
-                "run-apk",
-                Some("arm64"),
-                "the arm64 native-bridge graph lacks 14 native goal(s)",
-            ),
-        ] {
-            let msg = format!("{e:#}");
-            assert!(
-                msg.contains("run `cargo xtask native --host x86_64 --"),
-                "{msg}"
-            );
-            assert!(msg.chars().count() <= window, "{msg}");
+    fn a_long_refusal_keeps_its_command_in_the_verdict() {
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let e = refusal(
+            "x86_64",
+            "all-gates",
+            None,
+            format!("the build dir was built from another source state ({a}, the checkout is {b})"),
+        );
+        let line = crate::verdict::Verdict {
+            cmd: "check",
+            total: Some((18, "steps")),
+            skipped: vec![],
+            failures: vec![crate::verdict::Failure::step("native", format!("{e:#}"))],
         }
+        .line();
+        assert!(line.contains(&b), "{line}");
+        assert!(
+            line.ends_with("run `cargo xtask native --host x86_64 --for all-gates`\""),
+            "{line}"
+        );
     }
 
     /// A full build requires each declared guest's graph under `nb-graph-<guest>`, built from this state with its goals, and names the command that builds a missing one; no other gate requires a guest graph.

@@ -4,12 +4,9 @@
 //! Success: `<cmd>: ok`, or `<cmd>: ok (<n> <unit>)` when the run counts its steps.
 //! Failure: `<cmd>: FAILED[ <k> of <n> <unit>][ (<s> skipped: <step>, ...)][: <step>, ...]; first error[ (<step>)]: "<line>"`.
 //! Skipped steps (`Verdict::skipped`) with nothing to check are named, not failed: `, <s> skipped: <step>, ...` in the ok parenthesis, `(<s> skipped: ...)` after the FAILED count.
-//! `<line>` is the first failing check's first error line: one line, cut to `FIRST_ERROR_CHARS` chars, quoted with `{:?}` so it stays one line whatever the text holds.
-//! atl-out and atl-job (scripts/.agent) read this line: keep its shape.
+//! `<line>` is the first failing check's first error line: one line, whole, quoted with `{:?}` so it stays one line whatever the text holds.
+//! atl-out and atl-job (scripts/.agent) read this line: keep its shape. They parse only the `<cmd>: ok|FAILED` prefix, so its length is free.
 //! Trap: a gate that prints its own check lines names no step; its quoted line is its first failing message. The full text is in the log.
-
-/// Cut of the quoted first error line, in chars (`...` follows a cut). 160: two 80-column rows, so one tool result shows the verdict whole; the full line is in the log.
-pub const FIRST_ERROR_CHARS: usize = 160;
 
 /// Exit code of a gate run whose property could not be judged on this host ([`Outcome::Undecided`]): distinct from 1 (failure, anyhow), 2 (clap) and land's REBASE_CONFLICT 3.
 pub const UNDECIDED_EXIT: u8 = 4;
@@ -183,23 +180,15 @@ pub fn error(cmd: &str, err: &anyhow::Error) -> String {
     .line()
 }
 
-/// The first non-blank line of `text`, trimmed, cut to `FIRST_ERROR_CHARS` chars plus `...`, in `{:?}` form.
+/// The first non-blank line of `text`, trimmed, whole, in `{:?}` form.
+/// Do not add a length cut back: a refusal ends with the command that fixes it, and a 160-char cut hid exactly that tail.
 pub fn quote(text: &str) -> String {
     let first = text
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
         .unwrap_or("(no error text)");
-    let shown: String = if first.chars().count() > FIRST_ERROR_CHARS {
-        first
-            .chars()
-            .take(FIRST_ERROR_CHARS)
-            .chain("...".chars())
-            .collect()
-    } else {
-        first.to_owned()
-    };
-    format!("{shown:?}")
+    format!("{first:?}")
 }
 
 /// The verdict line `cmd` ended `output` with: the last line starting `<cmd>: `.
@@ -457,22 +446,25 @@ mod tests {
         assert_eq!(quote("\n  \n"), r#""(no error text)""#);
     }
 
+    /// A first error longer than the old 160-char cut keeps its tail: the verdict ends with the refusal's command.
     #[test]
-    fn quote_cuts_at_the_char_cap() {
-        let at_cap = "a".repeat(FIRST_ERROR_CHARS);
-        assert_eq!(quote(&at_cap), format!("\"{at_cap}\""));
-        let over = "a".repeat(FIRST_ERROR_CHARS + 1);
-        assert_eq!(
-            quote(&over),
-            format!("\"{}...\"", "a".repeat(FIRST_ERROR_CHARS))
+    fn verdict_keeps_the_command_of_a_long_first_error() {
+        let cmd = "run `cargo xtask native --host x86_64 --for all-gates`";
+        let err = format!(
+            "gate `all-gates`: the build dir was built from another source state ({} != {}): {cmd}",
+            "a".repeat(64),
+            "b".repeat(64)
         );
-    }
-
-    #[test]
-    fn quote_counts_chars_not_bytes() {
-        // 160 two-byte chars: at the cap, not over it
-        let at_cap = "é".repeat(FIRST_ERROR_CHARS);
-        assert_eq!(quote(&at_cap), format!("\"{at_cap}\""));
+        assert!(err.chars().count() > 160);
+        let line = Verdict {
+            cmd: "check",
+            total: Some((12, "steps")),
+            skipped: vec![],
+            failures: vec![Failure::step("native", err.clone())],
+        }
+        .line();
+        assert!(line.ends_with(&format!("{cmd}\"")), "{line}");
+        assert!(line.contains(&"b".repeat(64)), "{line}");
     }
 
     #[test]
