@@ -1044,7 +1044,7 @@ pub fn new_binder(
     activity: ActivityManager,
     system_dir: Option<PathBuf>,
 ) -> SpIBinder {
-    let sessions = Sessions::new(activity.clone());
+    let sessions = Sessions::new(activity.clone(), packages.clone());
     BnAccountManager::new_binder(
         AccountService {
             packages,

@@ -15,7 +15,8 @@ import android.os.Process;
 /**
  * The authenticator fixture. Auth answers G6a's type org.atl.fixture.account (res/xml/authenticator.xml, customTokens=true); {@link Tokens} answers org.atl.fixture.tokens
  * (res/xml/authenticator_tokens.xml, customTokens=false) in its own process `:auth`, so the killed-authenticator row ends only that process. Tokens and accounts are synthetic (M80).
- * - getAuthToken: KEY_AUTHTOKEN `<prefix><n>`, n counting this service's calls (c for Auth, t for Tokens): a token the service stored comes back unchanged, a fresh call does not.
+ * - getAuthToken: KEY_AUTHTOKEN `<prefix><n>`, n counting the calls in this process (c for Auth, t for Tokens; each in its own process): a token the service stored comes back unchanged,
+ *   a fresh call does not.
  * - getAuthTokenLabel: a fixed label (the grant path asks only for it).
  * - addAccount: KEY_INTENT naming this app's Main; with token type {@link #EVIL} the client fixture's Main instead (another signer: checkKeyIntent's control).
  * - hasFeatures: true when the account is {@link #FEATURE_ACCOUNT} and every feature is {@link #FEATURE}; account {@link #KILL} kills this process mid-session.
@@ -27,7 +28,8 @@ public class Auth extends Service {
     static final String FEATURE = "feature.a";
     static final String FEATURE_ACCOUNT = "tok";
     private AbstractAccountAuthenticator authenticator;
-    private int tokens;
+    /** Per process, not per instance: every session unbinds at its end, so the next one gets a new Service instance (AccountManagerService.Session.close -> unbindService). */
+    private static int tokens;
 
     /** The token prefix of this service. */
     protected String prefix() {
