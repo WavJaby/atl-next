@@ -50,6 +50,13 @@ public class Main extends Activity {
     private static final String ROOT = "CN=ISRG Root X1";
     /** The G6a authenticator's account type (res/xml/authenticator.xml): synthetic and local (M80). */
     private static final String AUTH_TYPE = "org.atl.fixture.account";
+    /** The account the fixture adds (app.rs ACCOUNT rows), its password and one user-data key; synthetic and local (M80). */
+    private static final String ACCOUNT_NAME = "atl";
+    private static final String ACCOUNT_PASSWORD = "atl-pw";
+    private static final String USER_DATA_KEY = "atl.key";
+    private static final String USER_DATA_VALUE = "atl-v1";
+    /** The package that is made visible to the account (the client fixture, testdata/account-client). */
+    private static final String CLIENT_PACKAGE = "com.example.atlclient";
     /** The result round trip's request codes (app.rs RESULT): the child's, and the singleTop self-start's, which is cancelled. */
     private static final int REQUEST_CHILD = 7;
     private static final int REQUEST_SELF = 9;
@@ -1942,21 +1949,34 @@ public class Main extends Activity {
         }
     }
 
-    /** The fixture's own account type (res/xml/authenticator.xml) and the account-manager probe: no accounts, the authenticator list, and an explicit add of an account of its own type (the authenticator is this app's, so the add is managed, and refused until the account store exists: G6b). "absent" when the manager is null. */
+    /**
+     * The account lifecycle (app.rs ACCOUNT rows and restart rows). No phase: a root with no account adds ACCOUNT_NAME with a password and a user-data key, and makes CLIENT_PACKAGE visible;
+     * a root that holds it (a restart) checks the restored password and user data, then removes it. The visibility change is AccountChange's.
+     * The fixture is the managing authenticator, so every call here is managed. "absent" when the manager is null.
+     */
     private String accounts() {
         try {
             android.accounts.AccountManager am = (android.accounts.AccountManager) getSystemService(ACCOUNT_SERVICE);
             if (am == null) {
                 return "absent";
             }
-            String add;
-            try {
-                add = "" + am.addAccountExplicitly(new android.accounts.Account("atl", AUTH_TYPE), null, null);
-            } catch (SecurityException e) {
-                add = "SecurityException";
+            android.accounts.Account a = new android.accounts.Account(ACCOUNT_NAME, AUTH_TYPE);
+            int before = am.getAccountsByType(AUTH_TYPE).length;
+            String head = "byType=" + before + " all=" + am.getAccounts().length + " types=" + am.getAuthenticatorTypes().length;
+            if (before == 0) {
+                Bundle extras = new Bundle();
+                extras.putString(USER_DATA_KEY, USER_DATA_VALUE);
+                boolean added = am.addAccountExplicitly(a, ACCOUNT_PASSWORD, extras);
+                boolean visible = am.setAccountVisibility(a, CLIENT_PACKAGE, android.accounts.AccountManager.VISIBILITY_VISIBLE);
+                return head + " add=" + added + " pw=" + ACCOUNT_PASSWORD.equals(am.getPassword(a))
+                        + " data=" + USER_DATA_VALUE.equals(am.getUserData(a, USER_DATA_KEY))
+                        + " visible=" + visible + " after=" + am.getAccountsByType(AUTH_TYPE).length;
             }
-            return "byType=" + am.getAccountsByType(AUTH_TYPE).length + " all=" + am.getAccounts().length
-                    + " types=" + am.getAuthenticatorTypes().length + " add=" + add;
+            boolean pw = ACCOUNT_PASSWORD.equals(am.getPassword(a));
+            boolean data = USER_DATA_VALUE.equals(am.getUserData(a, USER_DATA_KEY));
+            boolean removed = am.removeAccountExplicitly(a);
+            return head + " pw=" + pw + " data=" + data + " removed=" + removed
+                    + " after=" + am.getAccountsByType(AUTH_TYPE).length;
         } catch (Throwable t) {
             return "threw " + t;
         }

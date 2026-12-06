@@ -663,7 +663,12 @@ fn main() -> Result<()> {
     if !a.omit_service.iter().any(|s| s == ACCOUNT) {
         binder::add_service(
             ACCOUNT,
-            atl_services::account::new_binder(Arc::clone(&table), Arc::clone(&permissions)),
+            atl_services::account::new_binder(
+                Arc::clone(&table),
+                Arc::clone(&permissions),
+                activity.clone(),
+                a.system_dir.clone(),
+            ),
         )
         .context("addService account")?;
     }

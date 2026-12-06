@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: MIT -->
+<!-- `xtask test app`: the account client (app.rs ACCOUNT_RESTART rows). Another signer than the authenticator (the app fixture), so it is not managed: it sees the account only
+     through the visibility the app set. The same APK is installed again as com.example.atlhidden (app.rs copies it and changes only the package), the package the app never made visible. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.example.atlclient"
+    android:versionCode="1"
+    android:versionName="1.0">
+
+    <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="36" />
+
+    <application android:label="ATL account client">
+        <!-- no window and no hardware rendering: the rows are about the account service (the same reason as the broadcast sender) -->
+        <activity android:name="com.example.atlclient.Main" android:exported="true" android:hardwareAccelerated="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <!-- the hidden check (Probe): an explicit broadcast from the client, in this package and in the hidden copy -->
+        <receiver android:name="com.example.atlclient.Probe" android:exported="true" />
+    </application>
+</manifest>

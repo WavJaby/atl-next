@@ -56,6 +56,8 @@
         </service>
         <!-- Main.receiverInfo's receiver (app.rs SERVICE_LINES receiver) -->
         <receiver android:name=".AtlReceiver" android:exported="false" />
+        <!-- G6b's visibility change (app.rs ACCOUNT_CHANGE): the account client sends it explicitly; it makes the client not visible -->
+        <receiver android:name=".AccountChange" android:exported="true" />
         <!-- Main.componentState's receivers (app.rs LOG_LINES componentstate): one enabled, one disabled in the manifest -->
         <receiver android:name=".AtlStateReceiver" android:exported="false" />
         <receiver android:name=".AtlOffReceiver" android:enabled="false" android:exported="false" />

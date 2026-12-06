@@ -257,7 +257,8 @@ const MEDIAPLAYER_START: &str = "MediaPlayerNative: start called in state 1";
 /// netstats: Main.netstats: TrafficStats for the app's uid and the device total read null stats (NetworkStatsService's native-null answer, netstats.rs) -> UNSUPPORTED -1 (TrafficStats.java:1343-1345).
 /// account: Main.accounts on a device with no accounts: getAccountsByType / getAccounts -> AccountManagerService.getAccountsAsUser (:4584) empty; getAuthenticatorTypes (:1685) lists the fixture's
 /// authenticator, read from its res/xml/authenticator.xml at install (AccountAuthenticatorCache.java:52-79; authtypes row). The fixture's own type is managed by it (isAccountManagedByCaller :5958-5964),
-/// so addAccountExplicitly is refused (false) and counted (no account store, G6b) instead of SecurityException (:504-508). Auth$Malformed (same action, no meta-data) is skipped by the installer.
+/// so the managed add is stored (G6b: password, user data, visibility for the client package), and on a root that holds the account the restored state is removed (restart rows, [`account_restarts`]).
+/// Auth$Malformed (same action, no meta-data) is skipped by the installer.
 /// deviceidle: Main.deviceIdle: isIgnoringBatteryOptimizations (PowerManager.java:2701) -> isPowerSaveWhitelistApp (DeviceIdleController.java:2253-2259): no sysconfig allow-in-power-save entry and
 /// no user allowlist -> false.
 /// thermalservice: Main.thermal on a device with no thermal HAL (ThermalManagerService.onActivityManagerReady leaves mHalReady false, mStatus THROTTLING_NONE): status 0; the status listener is
@@ -267,7 +268,7 @@ const SERVICE_LINES: [(&str, &str, Option<&str>); 23] = [
     (
         "account",
         "AtlTest: account: ",
-        Some("byType=0 all=0 types=1 add=false"),
+        Some("byType=0 all=0 types=1 add=true pw=true data=true visible=true after=1"),
     ),
     (
         "authtypes",
@@ -478,7 +479,7 @@ const GRANTED_ONLY_CALLS: [&str; 2] = [
 /// netstats: a missing getUidStats / getTotalStats reads back as null stats = UNSUPPORTED -1 too; only the count tells them apart.
 /// account / deviceidle: a missing getAccountsAsUser / isPowerSaveWhitelistApp reads back as an empty array / false too; only the count tells them apart.
 const SERVICE_CALLS: [(&str, &str); 18] = [
-    ("account", "IAccountManager.getAccountsAsUser (no accounts)"),
+    ("account", "IAccountManager.getAccountsAsUser"),
     ("account", "IAccountManager.getAuthenticatorTypes (cached)"),
     (
         "deviceidle",
@@ -2846,11 +2847,50 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         m.target_sdk,
         activity
     );
+    // G6b's client: another signer than the app, so not managed. Its hidden copy is the same APK as package HIDDEN_PACKAGE (never made visible). Both are installed in every run here.
+    let account_signer = rt.apk.signer.with_keystore(
+        &rt.apk.jdk,
+        &work.join("account-client.keystore"),
+        "CN=ATL account client",
+    )?;
+    let client_apk = rt.apk.build_signed(
+        &account_signer,
+        &root.join(CLIENT_FIXTURE),
+        &work.join("account-client"),
+        &[],
+        None,
+        None,
+        &[],
+    )?;
+    let hidden_src = work.join("account-hidden-src");
+    crate::broadcast::copy_tree(&root.join(CLIENT_FIXTURE), &hidden_src)?;
+    let hidden_manifest = hidden_src.join("AndroidManifest.xml");
+    let text = std::fs::read_to_string(&hidden_manifest)?;
+    std::fs::write(
+        &hidden_manifest,
+        text.replace(
+            &format!("package=\"{CLIENT_PACKAGE}\""),
+            &format!("package=\"{HIDDEN_PACKAGE}\""),
+        ),
+    )?;
+    let hidden_apk = rt.apk.build_signed(
+        &account_signer,
+        &hidden_src,
+        &work.join("account-hidden"),
+        &[],
+        None,
+        None,
+        &[],
+    )?;
+    let account_apks = vec![apk.clone(), client_apk, hidden_apk];
     let run = Run {
         root: work.join("root"),
         scratch: work.join("scratch"),
         launch: Some(m.name.clone()),
-        packages: vec![Package::base(apk)],
+        packages: account_apks
+            .iter()
+            .map(|p| Package::base(p.clone()))
+            .collect(),
         libraries: vec![],
         shell: None,
         log_tags: args.log_tags.clone(),
@@ -2948,7 +2988,8 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     // the notification rows' desktop: a private bus with the fake freedesktop service (session_bus.rs); atld finds it through its environment only
     let bus = crate::session_bus::PrivateBus::start(&work.join("bus"))?;
     let fake = crate::session_bus::FakeNotifications::serve(&bus)?;
-    let rt = rt.with_desktop_env(&[("DBUS_SESSION_BUS_ADDRESS".to_owned(), bus.address.clone())]);
+    let mut rt =
+        rt.with_desktop_env(&[("DBUS_SESSION_BUS_ADDRESS".to_owned(), bus.address.clone())]);
     let mut atld_child = rt.start_atld(&run)?;
     let app_log = run.log(&m.name);
     let start = Instant::now();
@@ -3075,7 +3116,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         None if elapsed > LIMIT => format!("no marker after {LIMIT:?}"),
         None => "no marker".to_owned(),
     };
-    judge(&AppJudge {
+    let code = judge(&AppJudge {
         run: &run,
         app_name: &m.name,
         verbose: args.verbose,
@@ -3099,7 +3140,102 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         foreground: &foreground,
         desktop: Some(fake.calls()),
         grant_notifications: args.grant_notifications,
-    })
+    })?;
+    if !account_restarts(&mut rt, &work, &account_apks, &m.name, &args.log_tags)? {
+        return Ok(ExitCode::FAILURE);
+    }
+    Ok(code)
+}
+
+/// The account client fixture (testdata/account-client): another signer than the app, so not managed. Its package, and the hidden copy the client starts (the same APK under HIDDEN_PACKAGE).
+const CLIENT_FIXTURE: &str = "xtask-harness/testdata/account-client";
+const CLIENT_PACKAGE: &str = "com.example.atlclient";
+const HIDDEN_PACKAGE: &str = "com.example.atlhidden";
+/// G6b's account rows, each a line of the run's own log (contains). Client: the app made it visible in the first run, a restart keeps that, it is refused the managed calls, and its
+/// listener gets ACTION_VISIBLE_ACCOUNTS_CHANGED once. Hidden: no visibility, sees none. App: the change, the restored state, and the account gone after the restart.
+const ACCOUNT_CLIENT_LINE: &str =
+    "AtlAccountClient: client byType=1 secured=SecurityException,SecurityException";
+const ACCOUNT_LISTENER_LINE: &str = "AtlAccountClient: client listener=ok";
+const ACCOUNT_VISIBLE_LINE: &str = "AtlAccountClient: visible changed 1 byType=0";
+const ACCOUNT_HIDDEN_LINE: &str = "AtlAccountClient: hidden byType=0";
+const ACCOUNT_CHANGE_LINE: &str = "AtlTest: account: change visibility=true";
+const ACCOUNT_RESTORED_LINE: &str =
+    "AtlTest: account: byType=1 all=1 types=1 pw=true data=true removed=true after=0";
+const ACCOUNT_GONE_LINE: &str =
+    "AtlTest: account: byType=0 all=0 types=1 add=true pw=true data=true visible=true after=1";
+
+/// G6b's restart rows on the app run's root (its data root kept across the runs: set_data_root), after the run's own judge. Run B launches the client (restored visibility, the
+/// listener, the change the app makes when the client starts it with atl.phase=change, the hidden copy); run C launches the app, which finds the password and user data and
+/// removes the account; run D launches the app again: no account before its add. Each run's rows are read from its own log. Returns whether every row held.
+fn account_restarts(
+    rt: &mut Runtime,
+    work: &Path,
+    apks: &[PathBuf],
+    app: &str,
+    log_tags: &str,
+) -> Result<bool> {
+    let data = crate::atld_run::fresh_data_root(&work.join("root"));
+    rt.set_data_root(Some(&data));
+    let run = |scratch: &str, launch: &str| Run {
+        root: work.join("root"),
+        scratch: work.join(scratch),
+        launch: Some(launch.to_owned()),
+        packages: apks.iter().map(|p| Package::base(p.clone())).collect(),
+        libraries: vec![],
+        shell: None,
+        log_tags: log_tags.to_owned(),
+    };
+    let client_run = run("acc-client", CLIENT_PACKAGE);
+    let client_rows = [
+        (client_run.log(CLIENT_PACKAGE), ACCOUNT_CLIENT_LINE),
+        (client_run.log(CLIENT_PACKAGE), ACCOUNT_LISTENER_LINE),
+        (client_run.log(CLIENT_PACKAGE), ACCOUNT_VISIBLE_LINE),
+        (client_run.log(HIDDEN_PACKAGE), ACCOUNT_HIDDEN_LINE),
+        (client_run.log(app), ACCOUNT_CHANGE_LINE),
+    ];
+    let mut ok = account_run(rt, &client_run, &client_rows)?;
+    let restored = run("acc-restored", app);
+    ok &= account_run(rt, &restored, &[(restored.log(app), ACCOUNT_RESTORED_LINE)])?;
+    let gone = run("acc-gone", app);
+    ok &= account_run(rt, &gone, &[(gone.log(app), ACCOUNT_GONE_LINE)])?;
+    rt.set_data_root(None);
+    Ok(ok)
+}
+
+/// One restart row: atld starts with `run`, the rows are waited for (each line in its file), atld stops; a missing row is printed with its file.
+fn account_run(rt: &mut Runtime, run: &Run, rows: &[(PathBuf, &str)]) -> Result<bool> {
+    let read = atl_diag::logfiles::read;
+    let mut child = rt.start_atld(run)?;
+    let present = || {
+        rows.iter()
+            .all(|(f, want)| read(f).lines().any(|l| l.contains(want)))
+    };
+    let _ = wait::until(&Wait::logs(
+        "account-run",
+        "account rows missing",
+        LIMIT,
+        LOOP_POLL,
+        &present,
+    ));
+    run.stop(&mut child)?;
+    let mut ok = true;
+    for (file, want) in rows {
+        if !read(file).lines().any(|l| l.contains(want)) {
+            println!("app: account row missing in {}: {want}", file.display());
+            let text = read(file);
+            let seen: Vec<&str> = text
+                .lines()
+                .filter(|l| l.contains("AtlAccountClient") || l.contains("AtlTest: account"))
+                .collect();
+            println!(
+                "---- {}: account lines seen (none = no file)\n{}",
+                file.display(),
+                seen.join("\n")
+            );
+            ok = false;
+        }
+    }
+    Ok(ok)
 }
 
 /// The STICKY case's processes (S6c): AtlSticky (START_STICKY) in `:sticky`, AtlNotSticky (START_NOT_STICKY) in `:notsticky`; each in its own process, so its log is
