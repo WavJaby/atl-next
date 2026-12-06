@@ -142,6 +142,8 @@ public class ParcelTruth {
     static final int MODE_FD_SELF = 3;
     /// Bundle only: the input is two marshalled Bundles, A then B; the result is A with putAll(B).
     static final int MODE_PUT_ALL = 4;
+    /// Bundle only: the input is a count and that many Account writeToParcel forms; the result is the KEY_ACCOUNTS Bundle of them.
+    static final int MODE_ACCOUNTS = 5;
     /// The driver's argument (args[3], parcel.rs BREAK_PLAYER_CARD): the PlayerIdCard case runs with MODE_CORRUPT, so it must fail.
     static final String BREAK_PLAYER_CARD = "--break-player-card";
     static int failures = 0;
@@ -369,6 +371,9 @@ public class ParcelTruth {
         more.putString("none", null);
         more.putLong("long", -5000000000L);
         checkPutAll("Bundle:put-all", entries, more);
+        // the account service's KEY_ACCOUNTS (getAccountsByFeatures, AccountManager.java:232): Parcelable[] of Account, length-prefixed (Parcel.isLengthPrefixed)
+        checkAccounts("Bundle:accounts", new android.accounts.Account[] {
+            new android.accounts.Account("tok", "org.atl.fixture.tokens"), new android.accounts.Account("second", "org.atl.fixture.tokens") });
         // objects in Bundles: androidx's InstrumentationConnection broadcasts extras that hold a binder (AOSP Bundles carry binders)
         Binder echo = new Echo();
         checkBinder("Bundle:binder", echo);
@@ -1690,6 +1695,38 @@ public class ParcelTruth {
         again.recycle();
         boolean ok = consumed && Arrays.equals(java, bytes) && back.equals(sent);
         result(ok, name, ok ? java.length + " bytes, flattened tags: java -> rust -> java byte-equal" : "consumed " + consumed + ", java re-encodes rust's bytes differently at byte " + firstDiff(java, bytes));
+    }
+
+    /// The account service's KEY_ACCOUNTS Bundle (getAccountsByFeatures): Rust decodes the accounts (count, then each writeToParcel) and writes the Bundle with a Parcelable[] value;
+    /// the bytes must equal Java's putParcelableArray Bundle's, and Java must read the accounts back.
+    static void checkAccounts(String name, android.accounts.Account[] accounts) {
+        Parcel in = Parcel.obtain();
+        in.writeInt(accounts.length);
+        for (android.accounts.Account a : accounts) {
+            a.writeToParcel(in, 0);
+        }
+        byte[] input = in.marshall();
+        in.recycle();
+        Bundle bundle = new Bundle();
+        bundle.putParcelableArray("accounts", accounts);
+        byte[] rust = roundTrip("android.os.Bundle", input, MODE_ACCOUNTS);
+        if (rust == null) {
+            result(false, name, "rust: " + lastError());
+            return;
+        }
+        byte[] java = marshal(bundle);
+        if (!Arrays.equals(java, rust)) {
+            result(false, name, "rust bytes differ from java's at byte " + firstDiff(java, rust) + " (" + rust.length + " vs " + java.length + ")");
+            return;
+        }
+        Parcel back = Parcel.obtain();
+        back.unmarshall(rust, 0, rust.length);
+        back.setDataPosition(0);
+        Bundle read = back.readBundle(android.accounts.Account.class.getClassLoader());
+        back.recycle();
+        android.accounts.Account[] got = read.getParcelableArray("accounts", android.accounts.Account.class);
+        boolean ok = Arrays.equals(accounts, got);
+        result(ok, name, ok ? java.length + " bytes, byte-equal, " + got.length + " accounts read back" : "java reads " + Arrays.toString(got));
     }
 
     /// Bundle.putAll: the codec merges A and B (both marshalled into one input); the bytes must equal Java's merged Bundle's, and Java must read them back as the merged map.

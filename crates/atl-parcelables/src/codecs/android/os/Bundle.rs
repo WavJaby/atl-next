@@ -111,7 +111,8 @@ pub enum Value {
     StringArray(Option<Vec<Option<String>>>),
     /// int[] (VAL_INTARRAY, writeIntArray: int32 count, -1 = null, then the ints); not length-prefixed.
     IntArray(Option<Vec<i32>>),
-    /// Parcelable[] (VAL_PARCELABLEARRAY, writeParcelableArray: int32 count, then per item its class name and writeToParcel bytes); write only (a read is refused).
+    /// Parcelable[] (VAL_PARCELABLEARRAY, writeParcelableArray: int32 count, then per item its class name and writeToParcel bytes); length-prefixed like Parcelable (isLengthPrefixed,
+    /// Parcel.java:5107-5120). Write only (a read is refused).
     ParcelableArray {
         class: String,
         bodies: Vec<Vec<u8>>,
@@ -140,6 +141,17 @@ impl Value {
             class: class.to_owned(),
             body: marshal_part(v)?,
         })
+    }
+
+    /// The reverse of [`Value::parcelable`] (Bundle.getParcelable(key, clazz)): `T` read from the body when this is a Parcelable of `class`; None for another value or class.
+    pub fn as_parcelable<T: Part>(&self, class: &str) -> Result<Option<T>> {
+        match self {
+            Value::Parcelable { class: c, body } if c == class => {
+                let parcel = Parcel::unmarshal(body)?;
+                T::read(parcel.borrowed_ref()).map(Some)
+            }
+            _ => Ok(None),
+        }
     }
 
     /// `items` as a Parcelable[] of `class` (Bundle.putParcelableArray).
@@ -445,11 +457,18 @@ impl Bundle {
                 }
                 Value::ParcelableArray { class, bodies } => {
                     body.extend_from_slice(&tag(VAL_PARCELABLEARRAY));
-                    put_count(&mut body, Some(bodies.len()));
+                    let mut prefixed = Vec::new();
+                    put_count(&mut prefixed, Some(bodies.len()));
                     for object in bodies {
-                        put_string(&mut body, &Some(class.clone()));
-                        body.extend_from_slice(object);
+                        put_string(&mut prefixed, &Some(class.clone()));
+                        prefixed.extend_from_slice(object);
                     }
+                    body.extend_from_slice(
+                        &i32::try_from(prefixed.len())
+                            .unwrap_or(i32::MAX)
+                            .to_ne_bytes(),
+                    );
+                    body.extend_from_slice(&prefixed);
                 }
             }
         }
@@ -469,10 +488,27 @@ impl Bundle {
         )
     }
 
-    /// Bundle.putAll: `other`'s entries replace this one's of the same key. Refuses (counted) a Bundle with a value kind outside [`Value`], or with binder or file descriptor objects; this one is then unchanged.
+    /// Bundle.putAll: `other`'s entries replace this one's of the same key; mHasIntent stays this one's (BaseBundle.putAll copies only the map). Refuses (counted) a Bundle with a value kind
+    /// outside [`Value`], or with binder or file descriptor objects; this one is then unchanged.
     pub fn put_all(&mut self, other: &Bundle) -> Result<()> {
+        let has_intent = self.has_intent;
         let merged = Bundle::from_entries(self.entries()?.into_iter().chain(other.entries()?));
-        *self = merged;
+        *self = Bundle {
+            has_intent,
+            ..merged
+        };
+        Ok(())
+    }
+
+    /// Bundle.put*: `value` under `key`, replacing an entry of that key; mHasIntent kept. Refused as [`Bundle::put_all`].
+    pub fn put(&mut self, key: &str, value: Value) -> Result<()> {
+        let has_intent = self.has_intent;
+        let merged =
+            Bundle::from_entries(self.entries()?.into_iter().chain([(key.to_owned(), value)]));
+        *self = Bundle {
+            has_intent,
+            ..merged
+        };
         Ok(())
     }
 
@@ -660,5 +696,49 @@ mod tests {
             has_intent: false,
         };
         assert!(b.texts().is_err());
+    }
+
+    /// A Parcelable value reads back as the type it was written from, only under its own class; `put` replaces the key and keeps mHasIntent.
+    #[test]
+    fn parcelable_value_round_trip_and_put() {
+        use crate::codecs::android::content::ComponentName::ComponentName;
+        use crate::codecs::android::content::Intent::Intent;
+        let intent = Intent {
+            action: Some("a.b.ACTION".into()),
+            component: Some(ComponentName {
+                package: "p.q".into(),
+                class: "p.q.Act".into(),
+            }),
+            ..Default::default()
+        };
+        let v = Value::parcelable("android.content.Intent", &intent).expect("write");
+        let back: Intent = v
+            .as_parcelable("android.content.Intent")
+            .expect("read")
+            .expect("an Intent");
+        assert_eq!(back.action.as_deref(), Some("a.b.ACTION"));
+        assert_eq!(
+            back.component.map(|c| (c.package, c.class)),
+            Some(("p.q".to_owned(), "p.q.Act".to_owned()))
+        );
+        assert!(
+            v.as_parcelable::<Intent>("android.os.Bundle")
+                .expect("read")
+                .is_none()
+        );
+
+        let mut b = Bundle {
+            has_intent: true,
+            ..Bundle::from_strings(&[("k", "old"), ("x", "y")])
+        };
+        b.put("k", Value::Int(3)).expect("put");
+        assert!(b.has_intent);
+        assert_eq!(
+            b.entries().expect("entries"),
+            vec![
+                ("k".to_owned(), Value::Int(3)),
+                ("x".to_owned(), Value::String(Some("y".to_owned())))
+            ]
+        );
     }
 }

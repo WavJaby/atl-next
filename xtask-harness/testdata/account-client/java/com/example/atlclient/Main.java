@@ -3,6 +3,7 @@ package com.example.atlclient;
 
 import android.accounts.Account;
 import android.accounts.AccountManager;
+import android.accounts.AccountManagerFuture;
 import android.accounts.OnAccountsUpdateListener;
 import android.app.Activity;
 import android.content.BroadcastReceiver;
@@ -12,6 +13,7 @@ import android.content.IntentFilter;
 import android.os.Bundle;
 import android.util.Log;
 
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -25,6 +27,9 @@ public class Main extends Activity {
     private static final String APP = "com.example.atltest";
     private static final String HIDDEN = "com.example.atlhidden";
     private static final String AUTH_TYPE = "org.atl.fixture.account";
+    /** The app's non-custom authenticator type (G6c). */
+    private static final String TOKENS_TYPE = "org.atl.fixture.tokens";
+    private static final long WAIT_S = 20;
     private static final String ACCOUNT_NAME = "atl";
     /** @hide in AccountManager (AccountManager.java:487), so the literal. */
     private static final String ACTION_VISIBLE = "android.accounts.action.VISIBLE_ACCOUNTS_CHANGED";
@@ -70,6 +75,58 @@ public class Main extends Activity {
         Intent probe = new Intent();
         probe.setClassName(HIDDEN, "com.example.atlclient.Probe");
         sendBroadcast(probe);
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                Log.i(TAG, "tokens " + sessions(am));
+                // the app's own-token rows (AccountTokens) start only now: its killed-authenticator row must not cut one of these sessions
+                Intent tokens = new Intent();
+                tokens.setClassName(APP, "com.example.atltest.AccountTokens");
+                sendBroadcast(tokens);
+            }
+        }, "sessions").start();
+    }
+
+    /**
+     * G6c's session rows (app.rs ACCOUNT_TOKENS), run off the main thread (AccountManagerFuture refuses it): `grant=` the KEY_INTENT component class of getAuthToken on the app's
+     * non-custom account (no grant: AOSP's grant intent), `add=` the KEY_INTENT component of addAccount (the authenticator's own activity), `evil=` addAccount whose authenticator
+     * names this package's activity (checkKeyIntent refuses it), `features=` the account names getAccountsByTypeAndFeatures returns for the feature, `none=` for another feature.
+     */
+    private static String sessions(AccountManager am) {
+        Account tok = new Account("tok", TOKENS_TYPE);
+        String grant = intentOf(am.getAuthToken(tok, "fixture", null, false, null, null), true);
+        String add = intentOf(am.addAccount(AUTH_TYPE, null, null, null, null, null, null), false);
+        String evil = intentOf(am.addAccount(AUTH_TYPE, "atl.evil", null, null, null, null, null), false);
+        return "grant=" + grant + " add=" + add + " evil=" + evil
+                + " features=" + names(am, "feature.a") + " none=" + names(am, "feature.b");
+    }
+
+    /** The result's KEY_INTENT component (its class only, or package/class), or the exception's class and message. */
+    private static String intentOf(AccountManagerFuture<Bundle> future, boolean classOnly) {
+        try {
+            Intent intent = future.getResult(WAIT_S, TimeUnit.SECONDS).getParcelable(AccountManager.KEY_INTENT, Intent.class);
+            if (intent == null || intent.getComponent() == null) {
+                return "null";
+            }
+            return classOnly ? intent.getComponent().getClassName() : intent.getComponent().flattenToString();
+        } catch (Exception e) {
+            return e.getClass().getSimpleName() + ":" + e.getMessage();
+        }
+    }
+
+    /** getAccountsByTypeAndFeatures of the non-custom type for one feature: the names, comma-joined; or the exception's class. */
+    private static String names(AccountManager am, String feature) {
+        try {
+            Account[] found = am.getAccountsByTypeAndFeatures(TOKENS_TYPE, new String[] { feature }, null, null)
+                    .getResult(WAIT_S, TimeUnit.SECONDS);
+            StringBuilder out = new StringBuilder();
+            for (Account a : found) {
+                out.append(out.length() == 0 ? "" : ",").append(a.name);
+            }
+            return out.toString();
+        } catch (Exception e) {
+            return e.getClass().getSimpleName();
+        }
     }
 
     /** `getPassword` (read) or `addAccountExplicitly` (write) of a managed type: AOSP throws SecurityException for this caller. */

@@ -60,6 +60,7 @@ use atl_parcelables::android::window::{
     ClientWindowFrames, ImeOnBackInvokedDispatcher, OnBackInvokedCallbackInfo,
     SizeConfigurationBuckets,
 };
+use atl_parcelables::codecs::android::os::Bundle::Value;
 use atl_parcelables::com::android::internal::app::MessageSamplingConfig;
 use atl_parcelables::com::android::internal::infra::AndroidFuture;
 use atl_parcelables::com::android::internal::inputmethod::{
@@ -79,6 +80,8 @@ const MODE_CORRUPT: i32 = 1;
 const MODE_FD_SELF: i32 = 3;
 /// android.os.Bundle only: the input holds two marshalled Bundles, A then B; the result is A with `putAll(B)` (`put_all_test`).
 const MODE_PUT_ALL: i32 = 4;
+/// android.os.Bundle only: the input is an int32 count and that many Account writeToParcel forms; the result is the Bundle of KEY_ACCOUNTS = those accounts (`accounts_test`).
+const MODE_ACCOUNTS: i32 = 5;
 
 unsafe extern "C" {
     fn AParcel_marshal(parcel: *const AParcel, buffer: *mut u8, start: usize, len: usize) -> i32;
@@ -305,7 +308,30 @@ fn put_all_test(input: &[u8]) -> Result<Vec<u8>, String> {
     finish(&out, MODE_PLAIN)
 }
 
+/// The account service's KEY_ACCOUNTS Bundle (Bundle.putParcelableArray("accounts", Account[])): the accounts decoded by the Account codec, written with `Value::parcelable_array`.
+fn accounts_test(input: &[u8]) -> Result<Vec<u8>, String> {
+    let p = unmarshal(input)?;
+    let n: i32 = p.read().map_err(|e| format!("count: {e:?}"))?;
+    let accounts = (0..n)
+        .map(|_| Account::read(p.borrowed_ref()).map_err(|e| format!("Account refused: {e:?}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let value = Value::parcelable_array("android.accounts.Account", &accounts)
+        .map_err(|e| format!("Parcelable[] refused: {e:?}"))?;
+    let bundle = Bundle::from_entries([("accounts".to_owned(), value)]);
+    let mut out = Parcel::new();
+    bundle
+        .write_to_parcel(&mut out.borrowed())
+        .map_err(|e| format!("encode refused: {e:?}"))?;
+    finish(&out, MODE_PLAIN)
+}
+
 fn round_trip(class: &str, input: &[u8], mode: i32) -> Result<Vec<u8>, String> {
+    if mode == MODE_ACCOUNTS {
+        return match class {
+            "android.os.Bundle" => accounts_test(input),
+            _ => Err(format!("MODE_ACCOUNTS writes a Bundle, not {class}")),
+        };
+    }
     if mode == MODE_PUT_ALL {
         return match class {
             "android.os.Bundle" => put_all_test(input),

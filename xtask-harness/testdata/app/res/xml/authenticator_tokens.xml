@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: MIT -->
+<!-- G6c fixture authenticator (Auth$Tokens): a non-custom type, so getAuthToken checks the caller's grant and stores tokens (AccountManagerService.getAuthToken :3093-3145). Synthetic and local (M80). -->
+<account-authenticator xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accountType="org.atl.fixture.tokens"
+    android:label="@string/auth_label"
+    android:icon="@drawable/auth_icon"
+    android:accountPreferences="@string/auth_prefs"
+    android:customTokens="false" />

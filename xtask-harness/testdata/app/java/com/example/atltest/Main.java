@@ -50,6 +50,8 @@ public class Main extends Activity {
     private static final String ROOT = "CN=ISRG Root X1";
     /** The G6a authenticator's account type (res/xml/authenticator.xml): synthetic and local (M80). */
     private static final String AUTH_TYPE = "org.atl.fixture.account";
+    /** G6c's non-custom authenticator type (Auth$Tokens). */
+    private static final String TOKENS_TYPE = "org.atl.fixture.tokens";
     /** The account the fixture adds (app.rs ACCOUNT rows), its password and one user-data key; synthetic and local (M80). */
     private static final String ACCOUNT_NAME = "atl";
     private static final String ACCOUNT_PASSWORD = "atl-pw";
@@ -1952,6 +1954,7 @@ public class Main extends Activity {
     /**
      * The account lifecycle (app.rs ACCOUNT rows and restart rows). No phase: a root with no account adds ACCOUNT_NAME with a password and a user-data key, and makes CLIENT_PACKAGE visible;
      * a root that holds it (a restart) checks the restored password and user data, then removes it. The visibility change is AccountChange's.
+     * G6c: the same add (visible to CLIENT_PACKAGE) and remove of {@link Auth#FEATURE_ACCOUNT} of the non-custom type, the account of the session rows (`tok=`).
      * The fixture is the managing authenticator, so every call here is managed. "absent" when the manager is null.
      */
     private String accounts() {
@@ -1961,6 +1964,7 @@ public class Main extends Activity {
                 return "absent";
             }
             android.accounts.Account a = new android.accounts.Account(ACCOUNT_NAME, AUTH_TYPE);
+            android.accounts.Account tok = new android.accounts.Account(Auth.FEATURE_ACCOUNT, TOKENS_TYPE);
             int before = am.getAccountsByType(AUTH_TYPE).length;
             String head = "byType=" + before + " all=" + am.getAccounts().length + " types=" + am.getAuthenticatorTypes().length;
             if (before == 0) {
@@ -1968,15 +1972,18 @@ public class Main extends Activity {
                 extras.putString(USER_DATA_KEY, USER_DATA_VALUE);
                 boolean added = am.addAccountExplicitly(a, ACCOUNT_PASSWORD, extras);
                 boolean visible = am.setAccountVisibility(a, CLIENT_PACKAGE, android.accounts.AccountManager.VISIBILITY_VISIBLE);
+                boolean tokAdded = am.addAccountExplicitly(tok, null, null)
+                        && am.setAccountVisibility(tok, CLIENT_PACKAGE, android.accounts.AccountManager.VISIBILITY_VISIBLE);
                 return head + " add=" + added + " pw=" + ACCOUNT_PASSWORD.equals(am.getPassword(a))
                         + " data=" + USER_DATA_VALUE.equals(am.getUserData(a, USER_DATA_KEY))
-                        + " visible=" + visible + " after=" + am.getAccountsByType(AUTH_TYPE).length;
+                        + " visible=" + visible + " after=" + am.getAccountsByType(AUTH_TYPE).length + " tok=" + tokAdded;
             }
             boolean pw = ACCOUNT_PASSWORD.equals(am.getPassword(a));
             boolean data = USER_DATA_VALUE.equals(am.getUserData(a, USER_DATA_KEY));
             boolean removed = am.removeAccountExplicitly(a);
+            boolean tokRemoved = am.removeAccountExplicitly(tok);
             return head + " pw=" + pw + " data=" + data + " removed=" + removed
-                    + " after=" + am.getAccountsByType(AUTH_TYPE).length;
+                    + " after=" + am.getAccountsByType(AUTH_TYPE).length + " tok=" + tokRemoved;
         } catch (Throwable t) {
             return "threw " + t;
         }

@@ -256,8 +256,9 @@ const MEDIAPLAYER_START: &str = "MediaPlayerNative: start called in state 1";
 /// batterystats: [`battery_want`] (the sticky ACTION_BATTERY_CHANGED read with a null receiver, isCharging, getIntProperty(CAPACITY)).
 /// netstats: Main.netstats: TrafficStats for the app's uid and the device total read null stats (NetworkStatsService's native-null answer, netstats.rs) -> UNSUPPORTED -1 (TrafficStats.java:1343-1345).
 /// account: Main.accounts on a device with no accounts: getAccountsByType / getAccounts -> AccountManagerService.getAccountsAsUser (:4584) empty; getAuthenticatorTypes (:1685) lists the fixture's
-/// authenticator, read from its res/xml/authenticator.xml at install (AccountAuthenticatorCache.java:52-79; authtypes row). The fixture's own type is managed by it (isAccountManagedByCaller :5958-5964),
-/// so the managed add is stored (G6b: password, user data, visibility for the client package), and on a root that holds the account the restored state is removed (restart rows, [`account_restarts`]).
+/// authenticators, read from res/xml/authenticator.xml (customTokens) and authenticator_tokens.xml (G6c's non-custom type) at install (AccountAuthenticatorCache.java:52-79; authtypes row).
+/// The fixture's own types are managed by it (isAccountManagedByCaller :5958-5964), so the managed adds are stored (G6b: password, user data, visibility for the client package; G6c: the
+/// `tok` account of the session rows), and on a root that holds them the restored state is removed (restart rows, [`account_restarts`]).
 /// Auth$Malformed (same action, no meta-data) is skipped by the installer.
 /// deviceidle: Main.deviceIdle: isIgnoringBatteryOptimizations (PowerManager.java:2701) -> isPowerSaveWhitelistApp (DeviceIdleController.java:2253-2259): no sysconfig allow-in-power-save entry and
 /// no user allowlist -> false.
@@ -268,13 +269,14 @@ const SERVICE_LINES: [(&str, &str, Option<&str>); 23] = [
     (
         "account",
         "AtlTest: account: ",
-        Some("byType=0 all=0 types=1 add=true pw=true data=true visible=true after=1"),
+        Some("byType=0 all=0 types=2 add=true pw=true data=true visible=true after=1 tok=true"),
     ),
     (
         "authtypes",
         "AtlTest: authtypes: ",
         Some(
-            "count=1 org.atl.fixture.account pkg=com.example.atltest label=true icon=true prefs=true customTokens=true",
+            "count=2 org.atl.fixture.account pkg=com.example.atltest label=true icon=true prefs=true customTokens=true \
+             org.atl.fixture.tokens pkg=com.example.atltest label=true icon=true prefs=true customTokens=false",
         ),
     ),
     (
@@ -3160,9 +3162,19 @@ const ACCOUNT_VISIBLE_LINE: &str = "AtlAccountClient: visible changed 1 byType=0
 const ACCOUNT_HIDDEN_LINE: &str = "AtlAccountClient: hidden byType=0";
 const ACCOUNT_CHANGE_LINE: &str = "AtlTest: account: change visibility=true";
 const ACCOUNT_RESTORED_LINE: &str =
-    "AtlTest: account: byType=1 all=1 types=1 pw=true data=true removed=true after=0";
-const ACCOUNT_GONE_LINE: &str =
-    "AtlTest: account: byType=0 all=0 types=1 add=true pw=true data=true visible=true after=1";
+    "AtlTest: account: byType=1 all=2 types=2 pw=true data=true removed=true after=0 tok=true";
+const ACCOUNT_GONE_LINE: &str = "AtlTest: account: byType=0 all=0 types=2 add=true pw=true data=true visible=true after=1 tok=true";
+/// G6c's session rows in run B (AccountManagerService.Session :5003-5450). Client (another signer, no grant): getAuthToken on the app's non-custom account -> the grant intent
+/// (getAuthTokenLabel :3197-3221); addAccount -> the authenticator's KEY_INTENT naming its own activity, made explicit by checkKeyIntent (:5090-5132); an authenticator KEY_INTENT naming the
+/// client's activity (another signer) -> ERROR_CODE_INVALID_RESPONSE "invalid intent in bundle returned" (:5336-5342; AccountManager maps it to AuthenticatorException);
+/// getAccountsByTypeAndFeatures -> the account whose hasFeatures answers true, none for another feature (:4914-4948).
+/// App (managing, granted): getAuthToken of the non-custom type -> t1, stored (saveAuthTokenToDatabase :2705), so the second call and peekAuthToken read t1 without the authenticator
+/// (:3134-3145); the customTokens type asks the authenticator each time (c1, c2) and stores nothing (:3093-3099, peek null); an authenticator process killed mid-session -> onError
+/// REMOTE_EXCEPTION "disconnected" (onServiceDisconnected :5262-5267), not a hang (the fixture's wait is bounded at 20 s; a hang prints OperationCanceledException).
+const ACCOUNT_SESSIONS_LINE: &str = "AtlAccountClient: tokens grant=android.accounts.GrantCredentialsPermissionActivity \
+     add=com.example.atltest/com.example.atltest.Main evil=AuthenticatorException:invalid intent in bundle returned features=tok none=";
+const ACCOUNT_TOKENS_LINE: &str = "AtlTest: account: tokens own=t1 again=t1 peek=t1 custom=c1,c2 customPeek=null \
+     killed=AuthenticatorException:disconnected";
 
 /// G6b's restart rows on the app run's root (its data root kept across the runs: set_data_root), after the run's own judge. Run B launches the client (restored visibility, the
 /// listener, the change the app makes when the client starts it with atl.phase=change, the hidden copy); run C launches the app, which finds the password and user data and
@@ -3192,6 +3204,8 @@ fn account_restarts(
         (client_run.log(CLIENT_PACKAGE), ACCOUNT_VISIBLE_LINE),
         (client_run.log(HIDDEN_PACKAGE), ACCOUNT_HIDDEN_LINE),
         (client_run.log(app), ACCOUNT_CHANGE_LINE),
+        (client_run.log(CLIENT_PACKAGE), ACCOUNT_SESSIONS_LINE),
+        (client_run.log(app), ACCOUNT_TOKENS_LINE),
     ];
     let mut ok = account_run(rt, &client_run, &client_rows)?;
     let restored = run("acc-restored", app);

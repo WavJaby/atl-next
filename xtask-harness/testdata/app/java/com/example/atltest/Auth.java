@@ -4,18 +4,35 @@ package com.example.atltest;
 import android.accounts.AbstractAccountAuthenticator;
 import android.accounts.Account;
 import android.accounts.AccountAuthenticatorResponse;
+import android.accounts.AccountManager;
 import android.accounts.NetworkErrorException;
 import android.app.Service;
 import android.content.Intent;
 import android.os.Bundle;
 import android.os.IBinder;
+import android.os.Process;
 
 /**
- * The G6a authenticator fixture: the service with the android.accounts.AccountAuthenticator action and its meta-data (res/xml/authenticator.xml, type org.atl.fixture.account).
- * Sessions answer null: getAuthToken, addAccount and the rest belong to G6c. {@link Malformed} carries the action with no meta-data, which AOSP skips.
+ * The authenticator fixture. Auth answers G6a's type org.atl.fixture.account (res/xml/authenticator.xml, customTokens=true); {@link Tokens} answers org.atl.fixture.tokens
+ * (res/xml/authenticator_tokens.xml, customTokens=false) in its own process `:auth`, so the killed-authenticator row ends only that process. Tokens and accounts are synthetic (M80).
+ * - getAuthToken: KEY_AUTHTOKEN `<prefix><n>`, n counting this service's calls (c for Auth, t for Tokens): a token the service stored comes back unchanged, a fresh call does not.
+ * - getAuthTokenLabel: a fixed label (the grant path asks only for it).
+ * - addAccount: KEY_INTENT naming this app's Main; with token type {@link #EVIL} the client fixture's Main instead (another signer: checkKeyIntent's control).
+ * - hasFeatures: true when the account is {@link #FEATURE_ACCOUNT} and every feature is {@link #FEATURE}; account {@link #KILL} kills this process mid-session.
+ * {@link Malformed} carries the action with no meta-data, which AOSP skips.
  */
 public class Auth extends Service {
+    static final String EVIL = "atl.evil";
+    static final String KILL = "atl.kill";
+    static final String FEATURE = "feature.a";
+    static final String FEATURE_ACCOUNT = "tok";
     private AbstractAccountAuthenticator authenticator;
+    private int tokens;
+
+    /** The token prefix of this service. */
+    protected String prefix() {
+        return "c";
+    }
 
     @Override
     public void onCreate() {
@@ -29,7 +46,15 @@ public class Auth extends Service {
             @Override
             public Bundle addAccount(AccountAuthenticatorResponse response, String accountType, String authTokenType,
                     String[] requiredFeatures, Bundle options) throws NetworkErrorException {
-                return null;
+                Intent intent = new Intent();
+                if (EVIL.equals(authTokenType)) {
+                    intent.setClassName("com.example.atlclient", "com.example.atlclient.Main");
+                } else {
+                    intent.setClassName(getPackageName(), "com.example.atltest.Main");
+                }
+                Bundle result = new Bundle();
+                result.putParcelable(AccountManager.KEY_INTENT, intent);
+                return result;
             }
 
             @Override
@@ -41,12 +66,16 @@ public class Auth extends Service {
             @Override
             public Bundle getAuthToken(AccountAuthenticatorResponse response, Account account, String authTokenType,
                     Bundle options) throws NetworkErrorException {
-                return null;
+                Bundle result = new Bundle();
+                result.putString(AccountManager.KEY_ACCOUNT_NAME, account.name);
+                result.putString(AccountManager.KEY_ACCOUNT_TYPE, account.type);
+                result.putString(AccountManager.KEY_AUTHTOKEN, prefix() + (++tokens));
+                return result;
             }
 
             @Override
             public String getAuthTokenLabel(String authTokenType) {
-                return null;
+                return "ATL fixture token";
             }
 
             @Override
@@ -58,7 +87,16 @@ public class Auth extends Service {
             @Override
             public Bundle hasFeatures(AccountAuthenticatorResponse response, Account account, String[] features)
                     throws NetworkErrorException {
-                return null;
+                if (KILL.equals(account.name)) {
+                    Process.killProcess(Process.myPid());
+                }
+                boolean has = FEATURE_ACCOUNT.equals(account.name);
+                for (String f : features) {
+                    has &= FEATURE.equals(f);
+                }
+                Bundle result = new Bundle();
+                result.putBoolean(AccountManager.KEY_BOOLEAN_RESULT, has);
+                return result;
             }
         };
     }
@@ -66,6 +104,14 @@ public class Auth extends Service {
     @Override
     public IBinder onBind(Intent intent) {
         return authenticator.getIBinder();
+    }
+
+    /** The non-custom type's authenticator (org.atl.fixture.tokens), in process `:auth`. */
+    public static class Tokens extends Auth {
+        @Override
+        protected String prefix() {
+            return "t";
+        }
     }
 
     /** The malformed control: the authenticator action, no `android.accounts.AccountAuthenticator` meta-data. */

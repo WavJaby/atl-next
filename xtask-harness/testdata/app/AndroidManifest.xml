@@ -58,6 +58,8 @@
         <receiver android:name=".AtlReceiver" android:exported="false" />
         <!-- G6b's visibility change (app.rs ACCOUNT_CHANGE): the account client sends it explicitly; it makes the client not visible -->
         <receiver android:name=".AccountChange" android:exported="true" />
+        <!-- G6c's own-token rows (app.rs ACCOUNT_TOKENS): the account client sends it explicitly once its own session rows are done -->
+        <receiver android:name=".AccountTokens" android:exported="true" />
         <!-- Main.componentState's receivers (app.rs LOG_LINES componentstate): one enabled, one disabled in the manifest -->
         <receiver android:name=".AtlStateReceiver" android:exported="false" />
         <receiver android:name=".AtlOffReceiver" android:enabled="false" android:exported="false" />
@@ -79,6 +81,13 @@
                 <action android:name="android.accounts.AccountAuthenticator" />
             </intent-filter>
             <meta-data android:name="android.accounts.AccountAuthenticator" android:resource="@xml/authenticator" />
+        </service>
+        <!-- G6c's non-custom type (org.atl.fixture.tokens, res/xml/authenticator_tokens.xml): in its own process, which the killed-authenticator row ends (app.rs ACCOUNT_TOKENS rows) -->
+        <service android:name=".Auth$Tokens" android:process=":auth" android:exported="false">
+            <intent-filter>
+                <action android:name="android.accounts.AccountAuthenticator" />
+            </intent-filter>
+            <meta-data android:name="android.accounts.AccountAuthenticator" android:resource="@xml/authenticator_tokens" />
         </service>
         <service android:name=".Auth$Malformed" android:exported="false">
             <intent-filter>

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! AccountManagerService.Session (:5003-5450): one call an authenticator answers. The authenticator is bound as the system (bindServiceAsUser, BIND_AUTO_CREATE,
 //! :5444-5470); onServiceConnected (:5249) gives its IAccountAuthenticator, called with our IAccountAuthenticatorResponse. onResult (:5314) is checked (checkKeyIntent
-//! :5090-5142: a KEY_INTENT names a component of the authenticator's own package) and handed to `done`. onError (:5418) and a disconnect (:5262) end the session with
+//! :5090-5171: a KEY_INTENT must resolve to an activity signed like the authenticator, see `check_key_intent`) and handed to `done`. onError (:5418) and a disconnect (:5262) end the session with
 //! REMOTE_EXCEPTION. The binding is removed at every end.
 //! Not modelled: the 15-minute timeout (:208, :5295, needs a timer); onRequestContinued (:5413): the intent is returned to the caller, never started here.
 
@@ -16,12 +16,24 @@ use atl_parcelables::android::accounts::Account;
 use atl_parcelables::android::content::ComponentName;
 use atl_parcelables::android::os::Bundle;
 use atl_parcelables::codecs::android::content::Intent::Intent;
-use binder::{BinderFeatures, Interface, SpIBinder, Strong};
+use atl_parcelables::codecs::android::content::pm::ResolveInfo::Resolved;
+use atl_parcelables::codecs::android::os::Bundle::Value;
+use atl_services_types::permission;
+use binder::{BinderFeatures, Interface, SpIBinder, Strong, ThreadState};
 
 use crate::activity::ActivityManager;
+use crate::package::{resolve_activity, same_signers};
+use crate::packages::{PackageTable, Packages};
 
 /// AccountManager.ERROR_CODE_REMOTE_EXCEPTION (AccountManager.java:178).
 pub(crate) const ERROR_REMOTE_EXCEPTION: i32 = 1;
+/// AccountManager.ERROR_CODE_INVALID_RESPONSE (AccountManager.java:181).
+pub(crate) const ERROR_INVALID_RESPONSE: i32 = 5;
+/// Intent's class name, the Parcelable class of a KEY_INTENT value.
+const INTENT_CLASS: &str = "android.content.Intent";
+/// Intent.FLAG_GRANT_READ_URI_PERMISSION | FLAG_GRANT_WRITE_URI_PERMISSION | FLAG_GRANT_PERSISTABLE_URI_PERMISSION | FLAG_GRANT_PREFIX_URI_PERMISSION (0x1, 0x2, 0x40, 0x80):
+/// checkKeyIntentParceledCorrectly's prohibitedFlags (:5166-5170).
+const PROHIBITED_FLAGS: i32 = 0x1 | 0x2 | 0x40 | 0x80;
 /// Context.BIND_AUTO_CREATE.
 const BIND_AUTO_CREATE: i64 = 1;
 /// AccountManager.KEY_INTENT (AccountManager.java:223).
@@ -35,6 +47,9 @@ pub(crate) enum Call {
         account: Account,
         token_type: String,
         options: Bundle,
+    },
+    GetAuthTokenLabel {
+        token_type: String,
     },
     AddAccount {
         account_type: String,
@@ -67,13 +82,16 @@ pub(crate) struct Target {
 /// The sessions in flight. A session stays here until it ends: its connection and response hold only weak references.
 pub(crate) struct Sessions {
     activity: ActivityManager,
+    /// checkKeyIntent resolves the authenticator's KEY_INTENT against the installed packages
+    packages: Arc<PackageTable>,
     live: Mutex<Vec<Arc<Session>>>,
 }
 
 impl Sessions {
-    pub(crate) fn new(activity: ActivityManager) -> Arc<Sessions> {
+    pub(crate) fn new(activity: ActivityManager, packages: Arc<PackageTable>) -> Arc<Sessions> {
         Arc::new(Sessions {
             activity,
+            packages,
             live: Mutex::new(Vec::new()),
         })
     }
@@ -145,7 +163,8 @@ impl Session {
         let Some(binder) = service.filter(|_| !dead) else {
             return self.finish(Reply::Error(
                 ERROR_REMOTE_EXCEPTION,
-                "authenticator disconnected".to_owned(),
+                // onServiceDisconnected's message (:5266-5267)
+                "disconnected".to_owned(),
             ));
         };
         let Ok(auth) = binder.clone().into_interface::<dyn IAccountAuthenticator>() else {
@@ -171,6 +190,9 @@ impl Session {
                 Some(token_type.as_str()),
                 Some(options),
             ),
+            Call::GetAuthTokenLabel { token_type } => {
+                auth.r#getAuthTokenLabel(Some(&response), Some(token_type.as_str()))
+            }
             Call::AddAccount {
                 account_type,
                 token_type,
@@ -195,16 +217,19 @@ impl Session {
         }
     }
 
-    /// onResult. checkKeyIntent (:5090-5142) is not applied yet: it must refuse a KEY_INTENT outside `target.package`, which needs the intent's component
-    /// decoded from its bytes (no bytes -> Parcel reader in the parcel layer yet). Such intents pass and are counted (`KEY_INTENT passed unchecked`).
-    fn on_result(&self, bundle: Bundle) {
-        if bundle
-            .entries()
-            .is_ok_and(|entries| entries.iter().any(|(key, _)| key == KEY_INTENT))
-        {
-            atl_diag::answered(INTERFACE, "KEY_INTENT passed unchecked");
-        }
-        self.finish(Reply::Result(bundle));
+    /// onResult (:5314-5345): a Bundle checkKeyIntent refuses ends the session with ERROR_CODE_INVALID_RESPONSE (:5336-5342). `auth_uid` is the caller of onResult (Binder.getCallingUid).
+    fn on_result(&self, bundle: Bundle, auth_uid: u32) {
+        let Some(sessions) = self.sessions.upgrade() else {
+            return;
+        };
+        let reply = match check_key_intent(&sessions.packages.snapshot(), auth_uid, bundle) {
+            Some(bundle) => Reply::Result(bundle),
+            None => Reply::Error(
+                ERROR_INVALID_RESPONSE,
+                "invalid intent in bundle returned".to_owned(),
+            ),
+        };
+        self.finish(reply);
     }
 
     /// The end: leave the registry, unbind, run `done`. A second end finds `done` taken and does nothing.
@@ -224,6 +249,70 @@ impl Session {
         }
         done(reply);
     }
+}
+
+/// Session.checkKeyIntent (:5090-5132) with checkKeyIntentParceledCorrectly (:5142-5171): the Bundle to relay, or None to refuse it. No KEY_INTENT (or a null one) passes as it is.
+/// A KEY_INTENT must decode as an Intent, carry no FLAG_GRANT_*_URI_PERMISSION flag, resolve to an activity (resolveActivityAsUser as the system, flags 0, the authenticator's user), have no
+/// `content` scheme, and that activity's package must be signed like the authenticator (hasSignatureCapability: same signers, no lineage, see `same_signers`). The intent is then made
+/// explicit to the resolved activity and put back. A Bundle the codec cannot list is refused (counted): its KEY_INTENT cannot be checked.
+/// Not modelled: isExportedSystemActivity (:5173-5182, the framework's own account activities); the empty ClipData AOSP sets (the Intent codec has no clipData).
+fn check_key_intent(packages: &Packages, auth_uid: u32, mut bundle: Bundle) -> Option<Bundle> {
+    let Ok(entries) = bundle.entries() else {
+        atl_diag::refused(INTERFACE, "onResult (a Bundle checkKeyIntent cannot read)");
+        return None;
+    };
+    let Some((_, value)) = entries.iter().find(|(key, _)| key == KEY_INTENT) else {
+        return Some(bundle);
+    };
+    if matches!(value, Value::Null) {
+        return Some(bundle);
+    }
+    let mut intent: Intent = value.as_parcelable(INTENT_CLASS).ok().flatten()?;
+    if intent.flags & PROHIBITED_FLAGS != 0 {
+        return None;
+    }
+    let found = resolve_activity(
+        packages,
+        permission::SYSTEM_UID,
+        &intent,
+        intent.r#type.as_deref(),
+        0,
+        permission::user_id(auth_uid) as i32,
+    )?;
+    let Resolved::Activity(activity) = found.info else {
+        return None;
+    };
+    if intent
+        .data
+        .as_deref()
+        .is_some_and(|d| d.starts_with("content:"))
+    {
+        return None;
+    }
+    let item = activity.component.item;
+    let (package, class) = (item.package_name?, item.name?);
+    let target = packages.by_name(&package)?;
+    let signed_like = packages
+        .by_app_id(permission::app_id(auth_uid))
+        .any(|auth| {
+            same_signers(
+                auth.info.signing_info.as_ref(),
+                target.info.signing_info.as_ref(),
+            )
+        });
+    if !signed_like {
+        // AOSP logs it (:5119-5124); counted here
+        atl_diag::refused(
+            INTERFACE,
+            "onResult (KEY_INTENT outside the authenticator's signer)",
+        );
+        return None;
+    }
+    intent.component = Some(ComponentName { package, class });
+    bundle
+        .put(KEY_INTENT, Value::parcelable(INTENT_CLASS, &intent).ok()?)
+        .ok()?;
+    Some(bundle)
 }
 
 /// The ServiceConnection of one session (JobServiceContext's style: a weak reference to the session).
@@ -260,7 +349,7 @@ impl IAccountAuthenticatorResponse for Response {
             let bundle = value
                 .cloned()
                 .unwrap_or_else(|| Bundle::from_entries(std::iter::empty()));
-            session.on_result(bundle);
+            session.on_result(bundle, ThreadState::get_calling_uid());
         }
         Ok(())
     }

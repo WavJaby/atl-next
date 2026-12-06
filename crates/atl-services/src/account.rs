@@ -30,7 +30,7 @@ use atl_parcelables::codecs::android::os::Bundle::Value;
 use atl_services_types::permission;
 use binder::{BinderFeatures, ExceptionCode, Interface, SpIBinder, Status, Strong, ThreadState};
 
-use crate::account_session::{self, Call, Done, Reply, Sessions, Target};
+use crate::account_session::{self, Call, Done, ERROR_INVALID_RESPONSE, Reply, Sessions, Target};
 use crate::account_store::{
     Entry, Store, VISIBILITY_NOT_VISIBLE, VISIBILITY_UNDEFINED,
     VISIBILITY_USER_MANAGED_NOT_VISIBLE, VISIBILITY_USER_MANAGED_VISIBLE, VISIBILITY_VISIBLE,
@@ -53,6 +53,10 @@ const KEY_AUTHTOKEN: &str = "authtoken";
 const KEY_ACCOUNTS: &str = "accounts";
 const KEY_BOOLEAN_RESULT: &str = "booleanResult";
 const KEY_INTENT: &str = "intent";
+/// AccountManager.KEY_AUTH_TOKEN_LABEL (AccountManager.java:238).
+const KEY_AUTH_TOKEN_LABEL: &str = "authTokenLabelKey";
+/// Intent.FLAG_ACTIVITY_NEW_TASK.
+const FLAG_ACTIVITY_NEW_TASK: i32 = 0x1000_0000;
 const ACCOUNT_CLASS: &str = "android.accounts.Account";
 const GRANT_ACTIVITY: &str = "android.accounts.GrantCredentialsPermissionActivity";
 /// AccountManager.ERROR_CODE_BAD_ARGUMENTS (AccountManager.java:183).
@@ -621,8 +625,9 @@ impl IAccountManager for AccountService {
             .unwrap_or(VISIBILITY_UNDEFINED))
     }
 
-    /// getAuthToken (:3048-3270): the grant intent when the caller has no grant (:3364; the authenticator is not asked), else the cached token (non-custom types),
-    /// else the authenticator's answer, whose token is cached for non-custom types (saveAuthTokenToDatabase :2705).
+    /// getAuthToken (:3048-3270). customTokens (:3093-3099) skips the grant check and the token store. Otherwise: a granted caller gets the stored token (:3134-3145) if any; one
+    /// without a grant has the authenticator asked only for the token's label (getAuthTokenLabel :3197-3198) and gets the grant intent (:3209-3221). The authenticator's token answer
+    /// is checked and stored for non-custom types (`token_reply`). Not modelled: the custom-token TokenCache (:3147-3172, :3248-3258), the notifyOnAuthFailure notification (:3262).
     fn r#getAuthToken(
         &self,
         response: Option<&Strong<dyn IAccountManagerResponse>>,
@@ -651,15 +656,8 @@ impl IAccountManager for AccountService {
             return Ok(());
         };
         let custom = description.custom_tokens;
-        if !custom && !self.permission_granted(uid, &account, &token_type) {
-            let intent = grant_intent()?;
-            relay(
-                &response,
-                Reply::Result(Bundle::from_entries([(KEY_INTENT.to_owned(), intent)])),
-            );
-            return Ok(());
-        }
-        if !custom {
+        let granted = custom || self.permission_granted(uid, &account, &token_type);
+        if !custom && granted {
             let cached = locked(&self.store)
                 .get(&account.r#type, &account.name)
                 .and_then(|e| e.auth_tokens.get(&token_type).cloned());
@@ -668,19 +666,37 @@ impl IAccountManager for AccountService {
                 return Ok(());
             }
         }
-        let store = self.store.clone();
-        let cached_account = account.clone();
-        let done: Done = Box::new(move |reply| {
-            if let (false, Reply::Result(bundle)) = (custom, &reply) {
-                cache_token(&store, &cached_account, &token_type, bundle);
+        let call = if granted {
+            Call::GetAuthToken {
+                account: account.clone(),
+                token_type: token_type.clone(),
+                options: options.cloned().unwrap_or_else(empty_bundle),
             }
+        } else {
+            Call::GetAuthTokenLabel {
+                token_type: token_type.clone(),
+            }
+        };
+        let store = self.store.clone();
+        let done: Done = Box::new(move |reply| {
+            let reply = match reply {
+                Reply::Result(bundle) if has_key(&bundle, KEY_AUTH_TOKEN_LABEL) => {
+                    match grant_intent() {
+                        Ok(intent) => {
+                            Reply::Result(Bundle::from_entries([(KEY_INTENT.to_owned(), intent)]))
+                        }
+                        Err(e) => {
+                            Reply::Error(ERROR_INVALID_RESPONSE, format!("grant intent: {e}"))
+                        }
+                    }
+                }
+                Reply::Result(bundle) => {
+                    token_reply(&store, custom, &account.r#type, &token_type, bundle)
+                }
+                error => error,
+            };
             relay(&response, reply);
         });
-        let call = Call::GetAuthToken {
-            account,
-            token_type: auth_token_type.unwrap_or_default().to_owned(),
-            options: options.cloned().unwrap_or_else(empty_bundle),
-        };
         account_session::start(&self.sessions, target, call, done);
         Ok(())
     }
@@ -940,16 +956,25 @@ fn accounts_bundle(accounts: &[Account]) -> binder::Result<Bundle> {
     Ok(Bundle::from_entries([(KEY_ACCOUNTS.to_owned(), value)]))
 }
 
-/// The KEY_INTENT of the framework's grant activity (AccountManagerService.newGrantCredentialsPermissionIntent :3364). Its extras are not modelled (no Intent extras codec).
+/// The KEY_INTENT of the framework's grant activity (newGrantCredentialsPermissionIntent :3364-3385, startInNewTask: FLAG_ACTIVITY_NEW_TASK). Not modelled: the extras and the
+/// category: EXTRAS_RESPONSE is the live session's binder, which an object-free Bundle body cannot hold, and there is no grant UI to answer it (brief: no grant UI of our own).
 fn grant_intent() -> binder::Result<Value> {
     let intent = Intent {
         component: Some(ComponentName {
             package: "android".to_owned(),
             class: GRANT_ACTIVITY.to_owned(),
         }),
+        flags: FLAG_ACTIVITY_NEW_TASK,
         ..Default::default()
     };
     Ok(Value::parcelable("android.content.Intent", &intent)?)
+}
+
+/// Whether the Bundle lists `key` (Bundle.containsKey); an unlistable Bundle has none.
+fn has_key(bundle: &Bundle, key: &str) -> bool {
+    bundle
+        .entries()
+        .is_ok_and(|entries| entries.iter().any(|(k, _)| k == key))
 }
 
 /// The Bundle of a token served from the cache (KEY_ACCOUNT_NAME, KEY_ACCOUNT_TYPE, KEY_AUTHTOKEN).
@@ -961,23 +986,46 @@ fn token_bundle(account: &Account, token: &str) -> Bundle {
     ])
 }
 
-/// saveAuthTokenToDatabase (:2705) for the token of an authenticator's answer, if it holds one.
-fn cache_token(store: &Mutex<Store>, account: &Account, token_type: &str, bundle: &Bundle) {
-    let Ok(texts) = bundle.texts() else {
-        return;
+/// The getAuthToken session's onResult for a token answer (:3223-3247): a KEY_AUTHTOKEN needs a non-empty KEY_ACCOUNT_NAME and a KEY_ACCOUNT_TYPE equal to the asked type, else
+/// ERROR_CODE_INVALID_RESPONSE; for non-custom types it is stored under the answer's account (saveAuthTokenToDatabase :2705). An answer without a token passes as it is.
+fn token_reply(
+    store: &Mutex<Store>,
+    custom: bool,
+    account_type: &str,
+    token_type: &str,
+    bundle: Bundle,
+) -> Reply {
+    let texts = bundle.texts().unwrap_or_default();
+    let text = |key: &str| {
+        texts
+            .iter()
+            .find(|(k, _)| k == key)
+            .and_then(|(_, v)| v.clone())
     };
-    let Some(token) = texts
-        .into_iter()
-        .find(|(key, _)| key == KEY_AUTHTOKEN)
-        .and_then(|(_, value)| value)
-    else {
-        return;
+    let Some(token) = text(KEY_AUTHTOKEN) else {
+        return Reply::Result(bundle);
     };
-    let mut store = locked(store);
-    if let Some(entry) = store.get_mut(&account.r#type, &account.name) {
-        entry.auth_tokens.insert(token_type.to_owned(), token);
-        store.changed();
+    let (name, kind) = (
+        text(KEY_ACCOUNT_NAME).unwrap_or_default(),
+        text(KEY_ACCOUNT_TYPE).unwrap_or_default(),
+    );
+    if name.is_empty() || kind.is_empty() {
+        return Reply::Error(
+            ERROR_INVALID_RESPONSE,
+            "the type and name should not be empty".to_owned(),
+        );
     }
+    if kind != account_type {
+        return Reply::Error(ERROR_INVALID_RESPONSE, "incorrect account type".to_owned());
+    }
+    if !custom {
+        let mut store = locked(store);
+        if let Some(entry) = store.get_mut(&kind, &name) {
+            entry.auth_tokens.insert(token_type.to_owned(), token);
+            store.changed();
+        }
+    }
+    Reply::Result(bundle)
 }
 
 /// A Bool value under `key` (booleanResult).
