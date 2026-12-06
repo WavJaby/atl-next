@@ -3,7 +3,7 @@
 //! visibility per package name. One file, `accounts.json` in the services state dir (atld `--system-dir`), in [`state_file`]'s envelope, written after every change. Accounts are keyed by
 //! (type, name), never by a uid. Missing or unreadable file = no accounts (state_file counts it).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,9 @@ pub struct Entry {
     /// token type -> token (AccountsDb authtokens table)
     pub auth_tokens: BTreeMap<String, String>,
     pub visibility: BTreeMap<String, i32>,
+    /// AccountsDb grants: token type -> packages the user let use the account's token (keyed by package name, not uid: uids are reassigned across installs).
+    #[serde(default)]
+    pub grants: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// The store's content: the explicit schema of version 1 (a change bumps STORE_VERSION).

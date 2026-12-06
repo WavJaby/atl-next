@@ -130,6 +130,9 @@ types = [
     # the netstats service (netstats.rs): TrafficStats.init in every app process
     "android.net.INetworkStatsService",
     "android.accounts.IAccountManager", # the account service (account.rs)
+    # the authenticator the account service binds (account_session.rs): its proxy, and the response it calls back (our server)
+    "android.accounts.IAccountAuthenticator",
+    "android.accounts.IAccountAuthenticatorResponse",
     "android.os.IDeviceIdleController", # the deviceidle service (device_idle.rs): PowerExemptionManager / DeviceIdleManager
     "android.content.pm.IShortcutService", # the shortcut service (shortcut.rs)
     # the sec_key_att_app_id_provider service (key_attestation.rs): keystore2's attestation application id

@@ -58,6 +58,8 @@ pub mod window_layout;
 #[cfg(feature = "converter")]
 pub mod account;
 #[cfg(feature = "converter")]
+pub mod account_session;
+#[cfg(feature = "converter")]
 pub mod account_store;
 #[cfg(feature = "converter")]
 pub mod activity;

@@ -111,25 +111,42 @@ pub enum Value {
     StringArray(Option<Vec<Option<String>>>),
     /// int[] (VAL_INTARRAY, writeIntArray: int32 count, -1 = null, then the ints); not length-prefixed.
     IntArray(Option<Vec<i32>>),
+    /// Parcelable[] (VAL_PARCELABLEARRAY, writeParcelableArray: int32 count, then per item its class name and writeToParcel bytes); write only (a read is refused).
+    ParcelableArray {
+        class: String,
+        bodies: Vec<Vec<u8>>,
+    },
+}
+
+/// `v`'s writeToParcel bytes. Refused (counted) when it writes a binder or file descriptor.
+fn marshal_part<T: Part>(v: &T) -> Result<Vec<u8>> {
+    let mut parcel = Parcel::new();
+    v.write(&mut parcel.borrowed())?;
+    parcel.marshal().map_err(|e| {
+        if e == StatusCode::INVALID_OPERATION {
+            crate::refuse(
+                "android.os.Bundle (a Parcelable value with binder or file descriptor objects)",
+            )
+        } else {
+            e
+        }
+    })
 }
 
 impl Value {
-    /// `v` as a Parcelable value of `class`: its writeToParcel bytes. Refused (counted) when it writes a binder or file descriptor.
+    /// `v` as a Parcelable value of `class`: its writeToParcel bytes.
     pub fn parcelable<T: Part>(class: &str, v: &T) -> Result<Value> {
-        let mut parcel = Parcel::new();
-        v.write(&mut parcel.borrowed())?;
-        let body = parcel.marshal().map_err(|e| {
-            if e == StatusCode::INVALID_OPERATION {
-                crate::refuse(
-                    "android.os.Bundle (a Parcelable value with binder or file descriptor objects)",
-                )
-            } else {
-                e
-            }
-        })?;
         Ok(Value::Parcelable {
             class: class.to_owned(),
-            body,
+            body: marshal_part(v)?,
+        })
+    }
+
+    /// `items` as a Parcelable[] of `class` (Bundle.putParcelableArray).
+    pub fn parcelable_array<T: Part>(class: &str, items: &[T]) -> Result<Value> {
+        Ok(Value::ParcelableArray {
+            class: class.to_owned(),
+            bodies: items.iter().map(marshal_part).collect::<Result<_>>()?,
         })
     }
 }
@@ -424,6 +441,14 @@ impl Bundle {
                     put_count(&mut body, a.as_ref().map(Vec::len));
                     for i in a.iter().flatten() {
                         body.extend_from_slice(&i.to_ne_bytes());
+                    }
+                }
+                Value::ParcelableArray { class, bodies } => {
+                    body.extend_from_slice(&tag(VAL_PARCELABLEARRAY));
+                    put_count(&mut body, Some(bodies.len()));
+                    for object in bodies {
+                        put_string(&mut body, &Some(class.clone()));
+                        body.extend_from_slice(object);
                     }
                 }
             }

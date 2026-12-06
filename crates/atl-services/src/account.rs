@@ -12,7 +12,8 @@
 //!   every registered receiver), ACTION_VISIBLE_ACCOUNTS_CHANGED to the packages registered for the type (:1028-1035, REGISTERED_ONLY).
 //! - register/unregisterAccountListener (:940-1010): checkPackage, then per (type, package) counts; unregistering one never registered -> IllegalArgumentException.
 //!
-//! Not modelled: session methods (getAuthToken, addAccount, hasFeatures, ...: G6c, UNKNOWN_TRANSACTION, counted); the Map codec (addAccountExplicitlyWithVisibility,
+//! Sessions ([`crate::account_session`]): getAuthToken, addAccount, hasFeatures, getAccountsByFeatures (per-account hasFeatures); updateAppPermission writes the grants the
+//! getAuthToken grant check reads. Not modelled: removeAccount, confirmCredentials, updateCredentials, startAddAccountSession and the rest (UNKNOWN_TRANSACTION, counted); the Map codec (addAccountExplicitlyWithVisibility,
 //! getAccountsAndVisibilityForPackage: UNKNOWN_TRANSACTION); pre-O GET_ACCOUNTS visibility (no target SDK read here).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -20,13 +21,16 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use atl_aidl::aidl::android::accounts::IAccountManager::{BnAccountManager, IAccountManager};
+use atl_aidl::aidl::android::accounts::IAccountManagerResponse::IAccountManagerResponse;
 use atl_parcelables::android::accounts::{Account, AuthenticatorDescription};
+use atl_parcelables::android::content::ComponentName;
 use atl_parcelables::android::os::Bundle;
 use atl_parcelables::codecs::android::content::Intent::Intent;
 use atl_parcelables::codecs::android::os::Bundle::Value;
 use atl_services_types::permission;
-use binder::{BinderFeatures, ExceptionCode, Interface, SpIBinder, Status, ThreadState};
+use binder::{BinderFeatures, ExceptionCode, Interface, SpIBinder, Status, Strong, ThreadState};
 
+use crate::account_session::{self, Call, Done, Reply, Sessions, Target};
 use crate::account_store::{
     Entry, Store, VISIBILITY_NOT_VISIBLE, VISIBILITY_UNDEFINED,
     VISIBILITY_USER_MANAGED_NOT_VISIBLE, VISIBILITY_USER_MANAGED_VISIBLE, VISIBILITY_VISIBLE,
@@ -42,6 +46,17 @@ const GET_ACCOUNTS_PRIVILEGED: &str = "android.permission.GET_ACCOUNTS_PRIVILEGE
 /// AccountManager.LOGIN_ACCOUNTS_CHANGED_ACTION (AccountManager.java:462) and ACTION_VISIBLE_ACCOUNTS_CHANGED (:487).
 const LOGIN_ACCOUNTS_CHANGED: &str = "android.accounts.LOGIN_ACCOUNTS_CHANGED";
 const ACTION_VISIBLE_ACCOUNTS_CHANGED: &str = "android.accounts.action.VISIBLE_ACCOUNTS_CHANGED";
+/// AccountManager's KEY_* names (AccountManager.java:216-232) and the framework's grant activity (AccountManagerService :3364).
+const KEY_ACCOUNT_NAME: &str = "authAccount";
+const KEY_ACCOUNT_TYPE: &str = "accountType";
+const KEY_AUTHTOKEN: &str = "authtoken";
+const KEY_ACCOUNTS: &str = "accounts";
+const KEY_BOOLEAN_RESULT: &str = "booleanResult";
+const KEY_INTENT: &str = "intent";
+const ACCOUNT_CLASS: &str = "android.accounts.Account";
+const GRANT_ACTIVITY: &str = "android.accounts.GrantCredentialsPermissionActivity";
+/// AccountManager.ERROR_CODE_BAD_ARGUMENTS (AccountManager.java:183).
+const ERROR_BAD_ARGUMENTS: i32 = 7;
 
 /// One package's registration for an account type (UserAccounts.mReceiversForType): its uid (the broadcast's target) and how many times it registered.
 #[derive(Debug, Clone, Copy)]
@@ -56,7 +71,9 @@ struct AccountService {
     activity: ActivityManager,
     /// account type (None = any) -> package -> registration.
     listeners: Mutex<HashMap<Option<String>, HashMap<String, Listener>>>,
-    store: Mutex<Store>,
+    /// shared with the sessions' done callbacks (a token cached when an authenticator answers)
+    store: Arc<Mutex<Store>>,
+    sessions: Arc<Sessions>,
 }
 
 impl Interface for AccountService {}
@@ -190,6 +207,52 @@ impl AccountService {
             store.changed();
         }
         Some(out)
+    }
+
+    /// The authenticator of `account_type` a session binds: its package and service class, with its description (installed.rs `Authenticator`).
+    fn authenticator(&self, account_type: &str) -> Option<(Target, AuthenticatorDescription)> {
+        let packages = self.packages.snapshot();
+        packages.all().iter().find_map(|p| {
+            p.authenticators
+                .iter()
+                .find(|a| a.description.r#type.as_deref() == Some(account_type))
+                .map(|a| {
+                    (
+                        Target {
+                            package: p.info.package_name.clone().unwrap_or_default(),
+                            class: a.service.clone(),
+                        },
+                        a.description.clone(),
+                    )
+                })
+        })
+    }
+
+    /// The package the caller's app is (a grant is keyed by package name: uids are reassigned across installs).
+    fn package_of(&self, uid: u32) -> Option<String> {
+        self.packages
+            .snapshot()
+            .by_app_id(permission::app_id(uid))
+            .next()
+            .and_then(|p| p.info.package_name.clone())
+    }
+
+    /// permissionIsGranted (:5838-5875): the system, an authenticator signed like the caller, or a grant the user gave the caller's package for the token type.
+    /// Not modelled: the privileged-app check (no platform flag read here).
+    fn permission_granted(&self, uid: u32, account: &Account, token_type: &str) -> bool {
+        if permission::app_id(uid) == permission::SYSTEM_UID || self.managed(uid, &account.r#type) {
+            return true;
+        }
+        let Some(package) = self.package_of(uid) else {
+            return false;
+        };
+        locked(&self.store)
+            .get(&account.r#type, &account.name)
+            .is_some_and(|e| {
+                e.grants
+                    .get(token_type)
+                    .is_some_and(|packages| packages.contains(&package))
+            })
     }
 
     /// The broadcasts of a store change for `account_type`: LOGIN_ACCOUNTS_CHANGED to the registered receivers, ACTION_VISIBLE_ACCOUNTS_CHANGED to each package registered for
@@ -558,6 +621,211 @@ impl IAccountManager for AccountService {
             .unwrap_or(VISIBILITY_UNDEFINED))
     }
 
+    /// getAuthToken (:3048-3270): the grant intent when the caller has no grant (:3364; the authenticator is not asked), else the cached token (non-custom types),
+    /// else the authenticator's answer, whose token is cached for non-custom types (saveAuthTokenToDatabase :2705).
+    fn r#getAuthToken(
+        &self,
+        response: Option<&Strong<dyn IAccountManagerResponse>>,
+        account: Option<&Account>,
+        auth_token_type: Option<&str>,
+        _notify_on_auth_failure: bool,
+        _expect_activity_launch: bool,
+        options: Option<&Bundle>,
+    ) -> binder::Result<()> {
+        let response = response
+            .ok_or_else(|| null_pointer("response is null"))?
+            .clone();
+        let account = account
+            .ok_or_else(|| illegal_argument("account is null"))?
+            .clone();
+        let token_type = auth_token_type
+            .ok_or_else(|| illegal_argument("authTokenType is null"))?
+            .to_owned();
+        let uid = ThreadState::get_calling_uid();
+        atl_diag::answered(ACCOUNT_MANAGER, "getAuthToken");
+        let Some((target, description)) = self.authenticator(&account.r#type) else {
+            relay(
+                &response,
+                Reply::Error(ERROR_BAD_ARGUMENTS, "account type not found".to_owned()),
+            );
+            return Ok(());
+        };
+        let custom = description.custom_tokens;
+        if !custom && !self.permission_granted(uid, &account, &token_type) {
+            let intent = grant_intent()?;
+            relay(
+                &response,
+                Reply::Result(Bundle::from_entries([(KEY_INTENT.to_owned(), intent)])),
+            );
+            return Ok(());
+        }
+        if !custom {
+            let cached = locked(&self.store)
+                .get(&account.r#type, &account.name)
+                .and_then(|e| e.auth_tokens.get(&token_type).cloned());
+            if let Some(token) = cached {
+                relay(&response, Reply::Result(token_bundle(&account, &token)));
+                return Ok(());
+            }
+        }
+        let store = self.store.clone();
+        let cached_account = account.clone();
+        let done: Done = Box::new(move |reply| {
+            if let (false, Reply::Result(bundle)) = (custom, &reply) {
+                cache_token(&store, &cached_account, &token_type, bundle);
+            }
+            relay(&response, reply);
+        });
+        let call = Call::GetAuthToken {
+            account,
+            token_type: auth_token_type.unwrap_or_default().to_owned(),
+            options: options.cloned().unwrap_or_else(empty_bundle),
+        };
+        account_session::start(&self.sessions, target, call, done);
+        Ok(())
+    }
+
+    /// addAccount (:3422-3535): the authenticator's answer goes to the caller as it is (checkKeyIntent applies to a KEY_INTENT it returns).
+    fn r#addAccount(
+        &self,
+        response: Option<&Strong<dyn IAccountManagerResponse>>,
+        account_type: Option<&str>,
+        auth_token_type: Option<&str>,
+        required_features: Option<&[Option<String>]>,
+        _expect_activity_launch: bool,
+        options: Option<&Bundle>,
+    ) -> binder::Result<()> {
+        let response = response
+            .ok_or_else(|| null_pointer("response is null"))?
+            .clone();
+        let account_type = account_type
+            .ok_or_else(|| illegal_argument("accountType is null"))?
+            .to_owned();
+        atl_diag::answered(ACCOUNT_MANAGER, "addAccount");
+        let Some((target, _)) = self.authenticator(&account_type) else {
+            relay(
+                &response,
+                Reply::Error(ERROR_BAD_ARGUMENTS, "account type not found".to_owned()),
+            );
+            return Ok(());
+        };
+        let call = Call::AddAccount {
+            account_type,
+            token_type: auth_token_type.map(str::to_owned),
+            features: required_features.map(<[_]>::to_vec),
+            options: options.cloned().unwrap_or_else(empty_bundle),
+        };
+        account_session::start(&self.sessions, target, call, relay_done(response));
+        Ok(())
+    }
+
+    /// hasFeatures (:2077-2165): the authenticator answers whether `account` has all `features` (booleanResult).
+    fn r#hasFeatures(
+        &self,
+        response: Option<&Strong<dyn IAccountManagerResponse>>,
+        account: Option<&Account>,
+        features: Option<&[Option<String>]>,
+        _user_id: i32,
+        _op_package_name: Option<&str>,
+    ) -> binder::Result<()> {
+        let response = response
+            .ok_or_else(|| null_pointer("response is null"))?
+            .clone();
+        let account = account
+            .ok_or_else(|| illegal_argument("account is null"))?
+            .clone();
+        atl_diag::answered(ACCOUNT_MANAGER, "hasFeatures");
+        let Some((target, _)) = self.authenticator(&account.r#type) else {
+            relay(
+                &response,
+                Reply::Error(ERROR_BAD_ARGUMENTS, "account type not found".to_owned()),
+            );
+            return Ok(());
+        };
+        let call = Call::HasFeatures {
+            account,
+            features: features.map(<[_]>::to_vec).unwrap_or_default(),
+        };
+        account_session::start(&self.sessions, target, call, relay_done(response));
+        Ok(())
+    }
+
+    /// getAccountsByFeatures (:4914-4948): the visible accounts of the type, each asked hasFeatures in turn; KEY_ACCOUNTS holds those that answer true.
+    fn r#getAccountsByFeatures(
+        &self,
+        response: Option<&Strong<dyn IAccountManagerResponse>>,
+        account_type: Option<&str>,
+        features: Option<&[Option<String>]>,
+        op_package_name: Option<&str>,
+    ) -> binder::Result<()> {
+        let response = response
+            .ok_or_else(|| null_pointer("response is null"))?
+            .clone();
+        let uid = ThreadState::get_calling_uid();
+        atl_diag::answered(ACCOUNT_MANAGER, "getAccountsByFeatures");
+        let account_type = account_type.ok_or_else(|| illegal_argument("accountType is null"))?;
+        let accounts: Vec<Account> = self
+            .visible_accounts(uid, op_package_name.unwrap_or_default(), Some(account_type))
+            .into_iter()
+            .flatten()
+            .collect();
+        let Some((target, _)) = self.authenticator(account_type) else {
+            relay(&response, Reply::Result(accounts_bundle(&[])?));
+            return Ok(());
+        };
+        let features = features.map(<[_]>::to_vec).unwrap_or_default();
+        scan_features(
+            self.sessions.clone(),
+            response,
+            Scan {
+                target,
+                features,
+                remaining: accounts,
+                matched: Vec::new(),
+            },
+        );
+        Ok(())
+    }
+
+    /// updateAppPermission: the grant a user gave the uid's package for a token type (a grant record in the store, read by permission_granted).
+    fn r#updateAppPermission(
+        &self,
+        account: Option<&Account>,
+        auth_token_type: Option<&str>,
+        uid: i32,
+        value: bool,
+    ) -> binder::Result<()> {
+        let account = account.ok_or_else(|| null_pointer("account is null"))?;
+        let token_type =
+            auth_token_type.ok_or_else(|| illegal_argument("authTokenType is null"))?;
+        let caller = ThreadState::get_calling_uid();
+        if !self.managed_or_system(caller, &account.r#type) {
+            return Err(security(format!(
+                "uid {caller} cannot update app permissions of account type: {}",
+                account.r#type
+            )));
+        }
+        let package = u32::try_from(uid)
+            .ok()
+            .and_then(|uid| self.package_of(uid))
+            .ok_or_else(|| illegal_argument("no package for uid"))?;
+        atl_diag::answered(ACCOUNT_MANAGER, "updateAppPermission");
+        self.with_account(account, |e| {
+            let changed = if value {
+                e.grants
+                    .entry(token_type.to_owned())
+                    .or_default()
+                    .insert(package)
+            } else {
+                e.grants
+                    .get_mut(token_type)
+                    .is_some_and(|packages| packages.remove(&package))
+            };
+            ((), changed)
+        });
+        Ok(())
+    }
+
     fn r#registerAccountListener(
         &self,
         account_types: Option<&[Option<String>]>,
@@ -603,6 +871,124 @@ impl IAccountManager for AccountService {
     }
 }
 
+/// A getAccountsByFeatures scan: the authenticator, the features asked, the accounts still to ask and those that answered true.
+struct Scan {
+    target: Target,
+    features: Vec<Option<String>>,
+    remaining: Vec<Account>,
+    matched: Vec<Account>,
+}
+
+/// Asks the next account's hasFeatures; the last answer ends the scan with KEY_ACCOUNTS of the matches.
+fn scan_features(
+    sessions: Arc<Sessions>,
+    response: Strong<dyn IAccountManagerResponse>,
+    mut scan: Scan,
+) {
+    if scan.remaining.is_empty() {
+        relay(
+            &response,
+            match accounts_bundle(&scan.matched) {
+                Ok(bundle) => Reply::Result(bundle),
+                Err(e) => Reply::Error(ERROR_BAD_ARGUMENTS, format!("accounts: {e}")),
+            },
+        );
+        return;
+    }
+    let account = scan.remaining.remove(0);
+    let call = Call::HasFeatures {
+        account: account.clone(),
+        features: scan.features.clone(),
+    };
+    let target = scan.target.clone();
+    let next = sessions.clone();
+    let done: Done = Box::new(move |reply| match reply {
+        Reply::Result(bundle) => {
+            if bundle_flag(&bundle, KEY_BOOLEAN_RESULT) {
+                scan.matched.push(account);
+            }
+            scan_features(next, response, scan);
+        }
+        error => relay(&response, error),
+    });
+    account_session::start(&sessions, target, call, done);
+}
+
+/// The reply to the caller: onResult / onError of its IAccountManagerResponse. A failed binder call is dropped (the caller is gone).
+fn relay(response: &Strong<dyn IAccountManagerResponse>, reply: Reply) {
+    match reply {
+        Reply::Result(bundle) => {
+            let _ = response.r#onResult(Some(&bundle));
+        }
+        Reply::Error(code, message) => {
+            let _ = response.r#onError(code, Some(&message));
+        }
+    }
+}
+
+fn relay_done(response: Strong<dyn IAccountManagerResponse>) -> Done {
+    Box::new(move |reply| relay(&response, reply))
+}
+
+fn empty_bundle() -> Bundle {
+    Bundle::from_entries(std::iter::empty())
+}
+
+/// The KEY_ACCOUNTS Bundle (Parcelable[] of Account).
+fn accounts_bundle(accounts: &[Account]) -> binder::Result<Bundle> {
+    let value = Value::parcelable_array(ACCOUNT_CLASS, accounts)?;
+    Ok(Bundle::from_entries([(KEY_ACCOUNTS.to_owned(), value)]))
+}
+
+/// The KEY_INTENT of the framework's grant activity (AccountManagerService.newGrantCredentialsPermissionIntent :3364). Its extras are not modelled (no Intent extras codec).
+fn grant_intent() -> binder::Result<Value> {
+    let intent = Intent {
+        component: Some(ComponentName {
+            package: "android".to_owned(),
+            class: GRANT_ACTIVITY.to_owned(),
+        }),
+        ..Default::default()
+    };
+    Ok(Value::parcelable("android.content.Intent", &intent)?)
+}
+
+/// The Bundle of a token served from the cache (KEY_ACCOUNT_NAME, KEY_ACCOUNT_TYPE, KEY_AUTHTOKEN).
+fn token_bundle(account: &Account, token: &str) -> Bundle {
+    Bundle::from_strings(&[
+        (KEY_ACCOUNT_NAME, account.name.as_str()),
+        (KEY_ACCOUNT_TYPE, account.r#type.as_str()),
+        (KEY_AUTHTOKEN, token),
+    ])
+}
+
+/// saveAuthTokenToDatabase (:2705) for the token of an authenticator's answer, if it holds one.
+fn cache_token(store: &Mutex<Store>, account: &Account, token_type: &str, bundle: &Bundle) {
+    let Ok(texts) = bundle.texts() else {
+        return;
+    };
+    let Some(token) = texts
+        .into_iter()
+        .find(|(key, _)| key == KEY_AUTHTOKEN)
+        .and_then(|(_, value)| value)
+    else {
+        return;
+    };
+    let mut store = locked(store);
+    if let Some(entry) = store.get_mut(&account.r#type, &account.name) {
+        entry.auth_tokens.insert(token_type.to_owned(), token);
+        store.changed();
+    }
+}
+
+/// A Bool value under `key` (booleanResult).
+fn bundle_flag(bundle: &Bundle, key: &str) -> bool {
+    bundle.entries().is_ok_and(|entries| {
+        entries
+            .iter()
+            .any(|(k, v)| k == key && matches!(v, Value::Bool(true)))
+    })
+}
+
 /// The `account` binder, for `addService`. `system_dir` is the services state dir (None: the accounts stand in memory only); `activity` sends the change broadcasts.
 pub fn new_binder(
     packages: Arc<PackageTable>,
@@ -610,13 +996,15 @@ pub fn new_binder(
     activity: ActivityManager,
     system_dir: Option<PathBuf>,
 ) -> SpIBinder {
+    let sessions = Sessions::new(activity.clone());
     BnAccountManager::new_binder(
         AccountService {
             packages,
             permissions,
             activity,
             listeners: Mutex::new(HashMap::new()),
-            store: Mutex::new(Store::load(system_dir.as_deref())),
+            store: Arc::new(Mutex::new(Store::load(system_dir.as_deref()))),
+            sessions,
         },
         BinderFeatures::default(),
     )
