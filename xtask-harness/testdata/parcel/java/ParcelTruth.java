@@ -52,6 +52,7 @@ import android.graphics.Bitmap;
 import android.graphics.Gainmap;
 import android.graphics.Rect;
 import android.hardware.OverlayProperties;
+import android.hardware.display.WifiDisplayStatus;
 import android.view.Display;
 import android.view.DisplayInfo;
 import android.view.InputChannel;
@@ -400,6 +401,8 @@ public class ParcelTruth {
         check("Rect", new Rect(1, 2, 3, 4), Rect.CREATOR);
         // IDisplayManager.getOverlaySupport's reply (atl-services display.rs overlay_support): AOSP's no-HWC default, built by its own native nCreateDefault
         check("OverlayProperties", OverlayProperties.getDefault(), OverlayProperties.CREATOR);
+        // IDisplayManager.getWifiDisplayStatus's reply (atl-services display.rs): DisplayManagerService's status without a WifiDisplayAdapter
+        check("WifiDisplayStatus", new WifiDisplayStatus(), WifiDisplayStatus.CREATOR);
         // the mount service's volume as StorageService builds it (StorageVolume.Builder: internal path = path; owner = user 0)
         check("StorageVolume", new StorageVolume.Builder("emulated", new File("/storage/emulated/0"), "Internal shared storage", UserHandle.SYSTEM, "mounted").setPrimary(true).setEmulated(true).build(), StorageVolume.CREATOR);
         // the locale service's replies (atl-services locale.rs): getSystemLocales (several tags, one tag) and getApplicationLocales with no per-app locales (the empty list)

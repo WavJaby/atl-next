@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT
 //! The `display` service (Context.DISPLAY_SERVICE): the converter's IDisplayManager stub answering for display 0 from the display the Tasks own (tasks.rs `Tasks::display`: computed from atld's `--monitor` and `--declare-display` at start, then from each window's monitor via registry REPORT_MONITOR); registered callbacks hear each change ([`DisplayCallbacks`]).
-//! getDisplayInfo is display 0's record (DisplayManagerService.getDisplayInfo: null for any other id) and getDisplayIds lists display 0; getOverlaySupport is AOSP's no-HWC default.
+//! getDisplayInfo is display 0's record (DisplayManagerService.getDisplayInfo: null for any other id) and getDisplayIds lists display 0; getOverlaySupport is AOSP's no-HWC default; getWifiDisplayStatus is AOSP's status without a WifiDisplayAdapter.
 //! Every other method keeps the stub's default body, so each call is counted by the reply hook (atl-diag) and answered UNKNOWN_TRANSACTION.
 
 use atl_aidl::aidl::android::hardware::display::IDisplayManager::{
     BnDisplayManager, EnforcePermission, IDisplayManager,
 };
 use atl_parcelables::android::hardware::OverlayProperties;
+use atl_parcelables::android::hardware::display::WifiDisplayStatus;
 use atl_parcelables::android::view::DisplayInfo;
 use atl_parcelables::codecs::android::hardware::OverlayProperties::SupportedBufferCombinations;
 use atl_parcelables::parts::DisplayMode;
@@ -161,6 +162,12 @@ impl IDisplayManager for DisplayManager {
     /// BT709 / sRGB / full range, mixed colour spaces supported. Display.getOverlaySupport:1734 gives that same default to non-internal displays.
     fn r#getOverlaySupport(&self) -> binder::Result<Option<OverlayProperties>> {
         Ok(Some(overlay_support()))
+    }
+
+    /// DisplayManagerService.getWifiDisplayStatusInternal: no WifiDisplayAdapter (config_enableWifiDisplay off; no Miracast sink on a desktop) -> `new WifiDisplayStatus()`,
+    /// never null: MediaRouter.updateWifiDisplayStatus dereferences it while MediaRouter is constructed (Context.MEDIA_ROUTER_SERVICE).
+    fn r#getWifiDisplayStatus(&self) -> binder::Result<Option<WifiDisplayStatus>> {
+        Ok(Some(WifiDisplayStatus::default()))
     }
 
     /// DisplayManagerService.getDisplayIds: display 0, whether or not disabled displays are asked for (the model has no other).

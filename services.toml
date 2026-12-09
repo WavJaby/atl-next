@@ -187,6 +187,9 @@ mirrors = [
     "frameworks/base/core/jni/android_hardware_OverlayProperties.cpp#android_hardware_OverlayProperties_createDefault",
     "frameworks/base/core/java/android/hardware/OverlayProperties.java#writeToParcel",
     "frameworks/native/libs/gui/aidl/android/gui/OverlayProperties.aidl",
+    "frameworks/base/services/core/java/com/android/server/display/DisplayManagerService.java#getWifiDisplayStatusInternal",
+    "frameworks/base/core/java/android/hardware/display/WifiDisplayStatus.java#writeToParcel",
+    "frameworks/base/core/java/android/hardware/display/WifiDisplaySessionInfo.java#writeToParcel",
 ]
 
 [window]

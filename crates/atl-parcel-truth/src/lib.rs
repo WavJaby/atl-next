@@ -41,6 +41,7 @@ use atl_parcelables::android::content::res::{CompatibilityInfo, Configuration};
 use atl_parcelables::android::content::{ComponentName, Intent, IntentFilter};
 use atl_parcelables::android::graphics::Rect;
 use atl_parcelables::android::hardware::OverlayProperties;
+use atl_parcelables::android::hardware::display::WifiDisplayStatus;
 use atl_parcelables::android::media::{
     AudioAttributes, AudioDeviceAttributes, PlayerBase_PlayerIdCard, VolumeInfo,
 };
@@ -403,6 +404,9 @@ fn round_trip(class: &str, input: &[u8], mode: i32) -> Result<Vec<u8>, String> {
         "android.view.DisplayInfo" => round_trip_as::<DisplayInfo>(input, mode),
         "android.graphics.Rect" => round_trip_as::<Rect>(input, mode),
         "android.hardware.OverlayProperties" => round_trip_as::<OverlayProperties>(input, mode),
+        "android.hardware.display.WifiDisplayStatus" => {
+            round_trip_as::<WifiDisplayStatus>(input, mode)
+        }
         "android.media.AudioAttributes" => round_trip_as::<AudioAttributes>(input, mode),
         "android.media.AudioDeviceAttributes" => {
             round_trip_as::<AudioDeviceAttributes>(input, mode)

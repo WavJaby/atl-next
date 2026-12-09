@@ -63,6 +63,9 @@ pub mod android {
     }
     pub mod hardware {
         pub mod OverlayProperties;
+        pub mod display {
+            pub mod WifiDisplayStatus;
+        }
     }
     pub mod media {
         pub mod AudioAttributes;
