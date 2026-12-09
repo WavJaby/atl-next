@@ -203,3 +203,33 @@ fn unsigned_apk_is_refused_naming_it() {
     assert!(err.contains("product/priv-app/X/X.apk"), "{err}");
     assert!(!root.join("partitions").exists());
 }
+
+/// A flashable zip's installer files beside a product APK are skipped: the refusal is the APK's signer, not the layout.
+#[test]
+fn installer_files_are_skipped_not_refused_as_layout() {
+    let work = scratch("installer");
+    let tree = work.join("tree");
+    std::fs::create_dir_all(tree.join("META-INF/com/google/android")).unwrap();
+    std::fs::write(
+        tree.join("META-INF/com/google/android/update-binary"),
+        b"installer",
+    )
+    .unwrap();
+    std::fs::write(tree.join("build.prop"), b"ro.build.version.sdk=36").unwrap();
+    std::fs::write(tree.join("toybox"), b"toybox").unwrap();
+    let dir = tree.join("system/product/priv-app/X");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("X.apk"), b"PK\x03\x04 no signing block").unwrap();
+    let root = work.join("root");
+    let out = google_apps(&[
+        "import",
+        tree.to_str().unwrap(),
+        "--data-root",
+        root.to_str().unwrap(),
+    ]);
+    assert!(!out.status.success());
+    let err = text(&out.stderr);
+    assert!(err.contains("product/priv-app/X/X.apk"), "{err}");
+    assert!(!err.contains("not in the GApps layout"), "{err}");
+    assert!(!root.join("partitions").exists());
+}

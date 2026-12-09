@@ -1508,7 +1508,7 @@ fn user_partition_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode>
     Ok(judge_rows("user-partition", &checks, &dir, || None))
 }
 
-/// Row `import` (plan U1b, D-G3 a, D-G5, D-G6): the user-supplied Google apps import (atl-system-import) of the privapp fixture as a GApps-shaped layout (`system/product/...`, META-INF noise),
+/// Row `import` (plan U1b, D-G3 a, D-G5, D-G6): the user-supplied Google apps import (atl-system-import) of the privapp fixture as a GApps-shaped layout (`system/product/...`, installer noise: META-INF, top-level build.prop and toybox),
 /// as a directory and as a zip. Checks: the shipped Google set refuses the platform-signed APK, naming it and its SHA-256, and writes nothing; the platform set imports one APK, `trusted yes`;
 /// the next start passes row `user-partition`'s privapp checks; remove deletes `partitions/` and the next start scans one package fewer; a testkey copy renamed `com.google.android.gms`,
 /// installed as a session by atld, makes the import refuse `microG installed`; an atld holding the root refuses it naming its pid; an entry under `system/app/` refuses, naming it;
@@ -1530,13 +1530,23 @@ fn import_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
     std::fs::create_dir_all(&dir)?;
     let apk_rel = format!("product/priv-app/{PLATFORM_MODULE}/{PLATFORM_MODULE}.apk");
     let allow_rel = "product/etc/permissions/privapp-permissions-atl-fixture.xml";
-    let noise = dir.join("CERT.RSA");
-    std::fs::write(&noise, b"META-INF noise: never read")?;
+    // the flashable zip's installer files: skipped by the import, never read
+    let [cert, update_binary, build_prop, toybox] =
+        ["CERT.RSA", "update-binary", "build.prop", "toybox"].map(|n| dir.join(n));
+    for f in [&cert, &update_binary, &build_prop, &toybox] {
+        std::fs::write(f, b"installer noise: never read")?;
+    }
     // the GApps layout: (path in the package, host file)
     let layout = [
         (format!("system/{apk_rel}"), platform.clone()),
         (format!("system/{allow_rel}"), root.join(PRIVAPP_FILE)),
-        ("META-INF/CERT.RSA".to_owned(), noise),
+        ("META-INF/CERT.RSA".to_owned(), cert),
+        (
+            "META-INF/com/google/android/update-binary".to_owned(),
+            update_binary,
+        ),
+        ("build.prop".to_owned(), build_prop),
+        ("toybox".to_owned(), toybox),
     ];
     let tree = dir.join("tree");
     write_tree(&tree, &layout)?;

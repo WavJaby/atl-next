@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 //! User-supplied Google apps (plan U1b, D-G3 a, D-G5, D-G6: "user-supplied Google apps (uncertified)"). [`import`] maps a GApps zip or directory the user already has into the data root's
 //! partition sources (`partitions/{product,system_ext}`, [`atl_data_root::partitions`]), which atld places at every start. Nothing is fetched (L4): the package is the user's.
-//! - Layout: `system/product/**` and `system/system_ext/**` are placed; `system/addon.d/` is accepted and not copied (install-time scripts); `META-INF/` is ignored; any other entry refuses, naming it.
+//! - Layout: `system/product/**` and `system/system_ext/**` are placed. The flashable zip's installer entries are skipped, never read or placed: `META-INF/**`, the top-level `build.prop` and `toybox`, and `system/addon.d/**`. Any other entry refuses, naming it.
 //!   Symlinks, special files and absolute or `..` names refuse.
 //! - Signer: every `.apk` placed must be signed by a digest of the trusted set (the shipped command binds [`GOOGLE_SIGNERS`]; the gate binds the platform role's).
 //!   Identity only: AOSP's ApkSignatureVerifier still verifies each signature at the scan.
@@ -230,7 +230,7 @@ fn plain(name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// The partition-relative path an entry of the layout places at, or None for an entry the import ignores. Anything else refuses, naming it.
+/// The partition-relative path an entry of the layout places at, or None for an installer entry (skipped: `META-INF/**`, top-level `build.prop` and `toybox`, `system/addon.d/**`). Anything else refuses, naming it.
 fn place(name: &Path) -> Result<Option<PathBuf>> {
     let parts = name
         .iter()
@@ -240,10 +240,10 @@ fn place(name: &Path) -> Result<Option<PathBuf>> {
         })
         .collect::<Result<Vec<&str>>>()?;
     Ok(match parts.as_slice() {
-        ["META-INF", ..] | ["system", "addon.d", ..] => None,
+        ["META-INF", ..] | ["build.prop"] | ["toybox"] | ["system", "addon.d", ..] => None,
         ["system", "product" | "system_ext", _, ..] => Some(parts[1..].iter().collect()),
         _ => bail!(
-            "{}: refused, not under system/product, system/system_ext or system/addon.d (the GApps layout)",
+            "{}: refused, not in the GApps layout: only system/product and system/system_ext are imported; META-INF/, build.prop, toybox and system/addon.d are skipped",
             name.display()
         ),
     })
@@ -323,7 +323,15 @@ mod tests {
     fn layout_places_product_and_system_ext_only() {
         let at = |s: &str| place(Path::new(s)).map_err(|e| format!("{e:#}"));
         assert_eq!(at("META-INF/CERT.RSA"), Ok(None));
+        assert_eq!(at("META-INF/com/google/android/update-binary"), Ok(None));
+        assert_eq!(at("build.prop"), Ok(None));
+        assert_eq!(at("toybox"), Ok(None));
         assert_eq!(at("system/addon.d/70-gapps.sh"), Ok(None));
+        // installer names match exactly: below them, nested, or elsewhere, they refuse
+        assert!(at("build.prop/x").is_err());
+        assert!(at("toybox/x").is_err());
+        assert!(at("tools/toybox").is_err());
+        assert!(at("system/build.prop").is_err());
         assert_eq!(
             at("system/product/etc/permissions/x.xml"),
             Ok(Some(PathBuf::from("product/etc/permissions/x.xml")))
