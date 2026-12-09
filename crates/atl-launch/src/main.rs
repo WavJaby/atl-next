@@ -2,14 +2,16 @@
 //! atl-launch: run an ATL app on the chosen GPU, set an app's GPU preference, write its `.desktop` entry, import the user's own Google apps (crate docs in lib.rs).
 #![forbid(unsafe_code)]
 
+// Binary-only, like every `google-apps` path: the lib is linked into app processes and atld (atl-app-launcher, atl-composer, atld use `app_id`), and this module's
+// data-root -> platform-host-linux (gtk4, pipewire) link would join their host closure (launcher-closure step red, 2026-12-10). Do not move it into lib.rs.
+mod google_apps;
+
 use std::ffi::OsString;
 use std::io::{IsTerminal as _, Write};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use atl_launch::{
-    DesktopApp, Gpu, Settings, argv, desktop_entry, desktop_file_name, exec, google_apps,
-};
+use atl_launch::{DesktopApp, Gpu, Settings, argv, desktop_entry, desktop_file_name, exec};
 use atl_system_import::GOOGLE_SIGNERS;
 use clap::{Parser, Subcommand};
 

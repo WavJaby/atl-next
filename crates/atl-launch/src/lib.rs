@@ -4,10 +4,7 @@
 //! - `discrete`: from a terminal the command is re-executed through `switcherooctl launch` (switcheroo-control), which applies the desktop's own offload env for the non-default GPU;
 //!   from a desktop launcher the generated `.desktop` entry carries `PrefersNonDefaultGPU=true` (Desktop Entry spec 1.4) and the launcher applies it. No switcherooctl -> [`LaunchError::NoSwitcheroo`], never a silent fallback.
 //! - the per-app preference lives in one TOML file ([`Settings`]); the `.desktop` writer reads it.
-//! - [`google_apps`]: `google-apps setup`, the guided install step for user-supplied Google apps (uncertified).
 #![forbid(unsafe_code)]
-
-pub mod google_apps;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
