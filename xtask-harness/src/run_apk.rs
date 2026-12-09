@@ -2,6 +2,7 @@
 //! `xtask run-apk <ROW|PATH>`: a test APK row of test-apks.toml, or an APK file given by path (unpinned), started by atld the way an app is (its launcher activity), in UI mode: the app's window is a GTK window of this desktop with --hold, else of the gate's headless compositor (nested_wayland.rs).
 //! Staging is the window gate's runtime setup (Runtime::new, gralloc, the display) under run-apk's own key (`<out>/run-apk`, `run-apk-art`, `run-apk-fonts`): the APK copied into the run's work dir, the package file from the APK's real manifest (manifest::read).
 //! Every run starts from a clean install (maintainer 2026-11-22): a fresh, empty data root `<run dir>/<name>` (xtask out_run.rs `fresh_root`, `cargo xtask out show --run`; name = the row, or `apk-<file stem>`), emptied at the run's start, the APK installed into it. Nothing is carried from an earlier run.
+//! `--package NAME --reuse-data-root DIR` (or `--user-data`) starts a package already installed on that root (e.g. Play Store imported by `atl-launch google-apps import`): no APK is read or installed, atld `--launch NAME`; atld refuses a name the root does not hold. A fresh root is refused.
 //! `--reuse-data-root DIR` is the explicit opt-in for a human relaunching on one root (and the app-data gate's launches): atld `--data-root DIR`, kept across launches, `--clear-data` = `pm clear` of the package. `--user-data` is the same on atld's default root (the user's own, `atl_platform_host::user_data_root`), for a human play session only. The line `run-apk: data root: fresh|reused <path>` names which, so no report can hide a reused root.
 //! No probe; injected input only with `--pointer` (a scripted tap sequence the app runs from its first present). The verdict is about the last activity the app resumed (`services: activity resumed <class>`, sent after onResume returns). The run waits until the services
 //! are settled (`services: activity settled`: no launch, start or lifecycle step unacknowledged), so a Splash that starts Main is judged on Main. Pass: that resume is the last one, a frame is
@@ -54,8 +55,13 @@ pub(crate) const TRANSFER_MARGIN: Duration = Duration::from_secs(60);
 pub struct Args {
     /// A row of test-apks.toml (lowercase letters, digits, `-`): its pinned APK is downloaded and verified into `<workspace>/cache/test-apks` on first use.
     /// Any other argument is a file path (it holds `.`, `/` or `\`), relative to the current directory: that APK runs unpinned, no row checks it.
-    #[arg(value_name = "ROW|PATH")]
-    target: String,
+    /// Omitted with --package: nothing is installed or read, the package already on the --reuse-data-root / --user-data root is started.
+    #[arg(
+        value_name = "ROW|PATH",
+        required_unless_present = "package",
+        conflicts_with = "package"
+    )]
+    target: Option<String>,
     /// The host arch (an arches.toml row with `[host]`): the default --out.
     #[arg(long)]
     host: String,
@@ -116,7 +122,7 @@ pub struct Args {
     break_route: bool,
     /// Runs the row's tracked scenario `xtask-harness/scenarios/<ROW>.drive` (scenarios.rs) on a fresh data root, as every run; shots stay in memory.
     /// Prints `scenario: ok|FAILED <row> host= cpu= guest= <k> judged, <s> skipped (<reasons>), <n> checkpoints fps= tier= <secs>s [FPS NOT JUDGED: ..] [unreachable: ..]` (scenarios.rs `Verdict::line`).
-    #[arg(long, conflicts_with_all = ["drive", "hold", "pointer", "reuse_data_root", "user_data", "interactive"])]
+    #[arg(long, conflicts_with_all = ["drive", "hold", "pointer", "reuse_data_root", "user_data", "interactive", "package"])]
     scenario: bool,
     /// With --scenario: one more run under each of the scenario's `control` breaks, which must end FAILED at a checkpoint (`control:` line); one that passes, or fails elsewhere, turns the scenario red.
     #[arg(long, requires = "scenario")]
@@ -164,6 +170,10 @@ pub struct Args {
     /// For a human play session on the main build: launches on the user's own data root (atld's default, `$XDG_DATA_HOME/atl`, else `~/.local/share/atl`), kept across launches as after a release install. Tests and agents do not use it.
     #[arg(long, conflicts_with_all = ["reuse_data_root", "clear_data"])]
     user_data: bool,
+    /// Starts the package PACKAGE already installed on the --reuse-data-root / --user-data root (atld `--launch`, no APK): Play Store on a root `atl-launch google-apps import` filled is one.
+    /// Needs one of those two roots (a fresh root has nothing installed); atld refuses a package the root does not hold ("not an installed package"). Not with ROW|PATH or --scenario.
+    #[arg(long, value_name = "PACKAGE", conflicts_with = "scenario")]
+    package: Option<String>,
 }
 
 /// `xtask remote run-apk` (remote.rs `Remote::RunApk`): the same run on a target's display. `--hold` or `--scenario` is required: `--hold` watches the window on the target's Wayland session,
@@ -295,7 +305,7 @@ impl Args {
         break_input: bool,
     ) -> Self {
         Self {
-            target: apk.display().to_string(),
+            target: Some(apk.display().to_string()),
             host: host.to_owned(),
             out,
             java_out,
@@ -324,12 +334,18 @@ impl Args {
             clear_data: false,
             reuse_data_root: None,
             user_data: false,
+            package: None,
             scenario: false,
             controls: false,
             network: None,
             keep_shots: None,
             declare_display: None,
         }
+    }
+
+    /// The ROW|PATH of the run; empty under --package, which reads no APK (run() takes that form before any reader of it).
+    fn row_or_path(&self) -> &str {
+        self.target.as_deref().unwrap_or_default()
     }
 
     /// The same scenario run under control `name` (`CONTROLS`): the break's own flag set.
@@ -399,7 +415,7 @@ fn data_root(root: &Path, args: &Args) -> Result<(PathBuf, Option<xtask::build_p
     };
     Ok(match reused {
         None => {
-            let (dir, held) = xtask::out_run::fresh_root(root, &run_name(&args.target))?;
+            let (dir, held) = xtask::out_run::fresh_root(root, &run_name(args.row_or_path()))?;
             println!(
                 "run-apk: data root: fresh {} (empty, the APK is installed into it)",
                 dir.display()
@@ -428,11 +444,36 @@ fn data_root(root: &Path, args: &Args) -> Result<(PathBuf, Option<xtask::build_p
     })
 }
 
+/// The APK of a run: its row or path, none under `--package` (an installed package starts; nothing is read or installed).
+fn sources(root: &Path, args: &Args) -> Result<(Option<test_apks::Row>, Vec<PackageFile>)> {
+    match args.package {
+        Some(_) => Ok((None, Vec::new())),
+        None => source(root, args.row_or_path()),
+    }
+}
+
+/// The argument rules of `--package`: the root must be one that holds packages (`--reuse-data-root` or `--user-data`; a fresh root has nothing installed), and the name a package name.
+fn check_package(args: &Args) -> Result<()> {
+    let Some(package) = &args.package else {
+        return Ok(());
+    };
+    ensure!(
+        args.reuse_data_root.is_some() || args.user_data,
+        "--package {package}: needs --reuse-data-root DIR (a root that holds it, e.g. one `atl-launch google-apps import <file> --data-root DIR` filled) or --user-data: a fresh root has nothing installed"
+    );
+    ensure!(
+        atl_android_paths::valid_package_name(package),
+        "--package {package:?}: not a package name"
+    );
+    Ok(())
+}
+
 pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     if args.scenario {
         return scenario(root, args);
     }
-    let (pin, files) = source(root, &args.target)?;
+    check_package(args)?;
+    let (pin, files) = sources(root, args)?;
     if let Some(dir) = &args.interactive {
         session_dir(dir)?;
     }
@@ -449,11 +490,11 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         }
         None => None,
     };
-    let (rt, foreign) = runtime(root, args, &files)?;
     let (data_root, _held) = data_root(root, args)?;
+    let (rt, foreign) = runtime(root, args, &files, Some(&data_root))?;
     // a run dir's data root: its tier's line + counter, a ram run's store reservation held until the run ends
     let _admitted = xtask::out_run::admit_run(root, &data_root)?;
-    let rt = rt.with_data_root(&data_root).for_user_launch();
+    let rt = rt.for_user_launch();
     Ok(run_on(&rt, args, foreign.as_ref(), pin.as_ref(), files, steps)?.code())
 }
 
@@ -477,12 +518,12 @@ pub(crate) fn session_dir(dir: &Path) -> Result<PathBuf> {
 /// `--scenario` (`--controls`): the row's scenario, then one run under each control; the exit code is the `scenario:` verdict's.
 fn scenario(root: &Path, args: &Args) -> Result<ExitCode> {
     ensure!(
-        test_apks::names_row(&args.target),
+        test_apks::names_row(args.row_or_path()),
         "--scenario takes a row of {}, not a path",
         test_apks::FILE
     );
     // a bad script fails before anything starts
-    let script = scenarios::load(root, &args.target)?;
+    let script = scenarios::load(root, args.row_or_path())?;
     with_controls(args, &script, |args, control| {
         scenario_run(root, args, &script, control)
     })
@@ -507,7 +548,7 @@ fn with_controls(
     if !red.is_empty() {
         println!(
             "scenario: FAILED {} control {} did not fail at a checkpoint",
-            args.target,
+            args.row_or_path(),
             red.join(", ")
         );
     }
@@ -532,14 +573,14 @@ fn scenario_run(
     control: Option<&str>,
 ) -> Result<ScenarioVerdict> {
     let started = Instant::now();
-    let (pin, files) = source(root, &args.target)?;
-    let (rt, foreign) = runtime(root, args, &files)?;
+    let (pin, files) = source(root, args.row_or_path())?;
     let (data_root, _held) = data_root(root, args)?;
+    let (rt, foreign) = runtime(root, args, &files, Some(&data_root))?;
     let _admitted = xtask::out_run::admit_run(root, &data_root)?;
     let guest = guest_abi(&rt, foreign.as_ref());
     let network = scenarios::network(args.network, script);
     println!("run-apk: network {}", network.name());
-    let rt = rt.with_data_root(&data_root).for_user_launch();
+    let rt = rt.for_user_launch();
     let rt = match network {
         drive::Network::Offline => rt.offline(),
         drive::Network::Online => rt,
@@ -570,7 +611,7 @@ fn scenario_run(
     };
     let failure = failure.or_else(|| (!ran.ok).then(|| "run-apk: FAILED (above)".to_owned()));
     let verdict = scenarios::Verdict {
-        row: &args.target,
+        row: args.row_or_path(),
         host: &args.host,
         cpu: scenarios::native_cpu(),
         guest,
@@ -772,22 +813,33 @@ pub(crate) fn run_on(
         }
         (None, _) => rt,
     };
-    let m = timing::phase("run: package", || package(&rt, &files, pin, &args.target))?;
+    // the APK's manifest names the package; `--package` names one installed on the root (no APK, nothing read or installed)
+    let name = match &args.package {
+        Some(name) => {
+            println!("run-apk: {name}: installed on the data root, no APK");
+            name.clone()
+        }
+        None => {
+            timing::phase("run: package", || {
+                package(&rt, &files, pin, args.row_or_path())
+            })?
+            .name
+        }
+    };
     // the name becomes the log and data paths below: refuse a name that is no package name before any is built
     ensure!(
-        atl_android_paths::valid_package_name(&m.name),
-        "run-apk: the manifest's package {:?} is no package name: nothing started",
-        m.name
+        atl_android_paths::valid_package_name(&name),
+        "run-apk: package {name:?} is no package name: nothing started"
     );
     if args.clear_data {
         let data_root = rt
             .data_root()
             .context("--clear-data: no persistent data root (run() sets one)")?;
-        crate::atld_run::clear_package_data(data_root, &m.name)?;
-        println!("run-apk: --clear-data: {} starts from empty data", m.name);
+        crate::atld_run::clear_package_data(data_root, &name)?;
+        println!("run-apk: --clear-data: {name} starts from empty data");
     }
-    let run = run_of(&work, files, &m, &args.log_tags);
-    let app_log = run.log(&m.name);
+    let run = run_of(&work, files, &name, &args.log_tags);
+    let app_log = run.log(&name);
     let services_log = run.log("services");
     let atld_log = run.atld_log();
     let log_dir = run.root.join("log");
@@ -945,7 +997,7 @@ pub(crate) fn run_on(
         println!("run-apk: {}", r.as_ref().unwrap_or_else(|e| e));
     }
     let leak = route.as_ref().and_then(|r| r.as_ref().err().cloned());
-    let outcome = check_delivery(foreign, &m.name, &app)
+    let outcome = check_delivery(foreign, &name, &app)
         .and_then(|()| judge_ending(&services, &app, &ending, watch_ms, scripted, cadence_fps))
         .and_then(|ok| {
             render_path_check(&read(&run.atld_log()), &app).map(|p| format!("{ok}; {p}"))
@@ -1009,7 +1061,7 @@ pub fn remote(root: &Path, a: &RemoteArgs) -> Result<ExitCode> {
     let (pin, files) = source(root, &a.target)?;
     let args = a.run_args(root)?;
     // no `--monitor`: atld reads the target's own monitor, as on the product's host (host_display); this host's monitor is not the target's
-    let (rt, foreign) = runtime(root, &args, &files)?;
+    let (rt, foreign) = runtime(root, &args, &files, None)?;
     // the run's APK is bundled: its copy under the out dir, as the record and the bundle take only the out, java and tree roots
     let files = bundled(&rt.out.join("run-apk").join("package"), files)?;
     let rt = match a.declare_display {
@@ -1022,7 +1074,7 @@ pub fn remote(root: &Path, a: &RemoteArgs) -> Result<ExitCode> {
     let work = rt.out.join("run-apk");
     std::fs::create_dir_all(&work)?;
     let m = package(&rt, &files, pin.as_ref(), &a.target)?;
-    let run = run_of(&work, files, &m, &args.log_tags);
+    let run = run_of(&work, files, &m.name, &args.log_tags);
     // atld_run `fresh_data_root`: beside the target's copy of the run root, removed with it at the start
     println!(
         "run-apk: data root: fresh {} on the target (empty, the APK is installed into it)",
@@ -1273,7 +1325,7 @@ impl RemoteArgs {
     /// The run's `run-apk` arguments: the target's arch as `--host`, the remote run's toggles, `--hold` or `--scenario`.
     fn run_args(&self, root: &Path) -> Result<Args> {
         Ok(Args {
-            target: self.target.clone(),
+            target: Some(self.target.clone()),
             host: self.target_arch.resolve(root)?,
             out: self.out.clone(),
             java_out: None,
@@ -1302,6 +1354,7 @@ impl RemoteArgs {
             clear_data: false,
             reuse_data_root: None,
             user_data: false,
+            package: None,
             scenario: self.scenario,
             controls: self.controls,
             network: None,
@@ -1410,9 +1463,9 @@ fn remote_scenario_run(
 ) -> Result<ScenarioVerdict> {
     use crate::remote::{AGENT_LOG, AGENT_RC, AGENT_SHOTS, Agent, LIVE_JSON};
     let started = Instant::now();
-    let (pin, files) = source(root, &args.target)?;
+    let (pin, files) = source(root, args.row_or_path())?;
     let cadence_fps = pin.as_ref().and_then(|row| row.cadence_fps);
-    let (rt, foreign) = runtime(root, args, &files)?;
+    let (rt, foreign) = runtime(root, args, &files, None)?;
     ensure!(
         xtask::native::cross_host_of(root, &rt.out)?.is_none(),
         "remote run-apk --scenario: {} is a cross host's out dir; its agent is this build machine's harness binary, so the target needs xtask-harness built for its arch (not built yet)",
@@ -1439,8 +1492,8 @@ fn remote_scenario_run(
         drive::Network::Offline => rt.offline(),
         drive::Network::Online => rt,
     };
-    let m = package(&rt, &files, pin.as_ref(), &args.target)?;
-    let run = run_of(&work, files, &m, &args.log_tags);
+    let m = package(&rt, &files, pin.as_ref(), args.row_or_path())?;
+    let run = run_of(&work, files, &m.name, &args.log_tags);
     println!(
         "run-apk: data root: fresh {} on the target (empty, the APK is installed into it)",
         crate::atld_run::fresh_data_root(&run.root).display()
@@ -1448,7 +1501,7 @@ fn remote_scenario_run(
     // the record first: the bundle is what the run reads (remote.rs `Target::of`)
     rt.record_inputs(&run)?;
     let target = remote::Target::of(root, &rt.out, "run-apk", &a.host, a.brk)?;
-    let row_logs = remote_row_logs(&rt.out, &target.log_dir(), &args.target);
+    let row_logs = remote_row_logs(&rt.out, &target.log_dir(), args.row_or_path());
     std::fs::create_dir_all(&run.scratch)?;
     let mut agent_args: Vec<String> = vec![
         "scenario-live".to_owned(),
@@ -1465,7 +1518,7 @@ fn remote_scenario_run(
         RemoteDrive::Script(script) => {
             // the scenario file rides in the run script (remote.rs `Agent::files`): the checkout is not bundled
             let script_file = run.scratch.join("scenario.drive");
-            std::fs::copy(scenarios::path(root, &args.target), &script_file)
+            std::fs::copy(scenarios::path(root, args.row_or_path()), &script_file)
                 .with_context(|| format!("copying the scenario to {}", script_file.display()))?;
             agent_args.extend(["--script".to_owned(), script_file.display().to_string()]);
             agent_files.push(script_file);
@@ -1697,7 +1750,7 @@ fn remote_scenario_run(
         });
     };
     let verdict = scenarios::Verdict {
-        row: &args.target,
+        row: args.row_or_path(),
         host: &args.host,
         cpu: scenarios::remote_cpu(
             &target.label(),
@@ -1922,10 +1975,12 @@ fn foreign_abi(
 }
 
 /// The staged runtime of a run of `args` for the package `files`, [`configure`]d for the package's foreign ABI, which is returned for the delivery check.
+/// `data`: the run's data root, set before configure: the billing stub is placed only where no import is (`with_billing_unavailable` reads it). None: a fresh root (remote runs).
 fn runtime(
     root: &Path,
     args: &Args,
     files: &[PackageFile],
+    data: Option<&Path>,
 ) -> Result<(Runtime, Option<SupportedAbi>)> {
     let rt = Runtime::new(
         root,
@@ -1936,6 +1991,10 @@ fn runtime(
         "run-apk",
         args.verbose,
     )?;
+    let rt = match data {
+        Some(dir) => rt.with_data_root(dir),
+        None => rt,
+    };
     let foreign = foreign_abi(rt.abis(), &args.host, files)?;
     let rt = configure(root, args, rt, foreign.as_ref())?;
     Ok((rt, foreign))
@@ -2137,13 +2196,17 @@ fn package(
     Ok(m)
 }
 
-/// The run's dirs and its one package, started at its launcher activity.
-fn run_of(work: &Path, files: Vec<PackageFile>, m: &Manifest, log_tags: &str) -> Run {
+/// The run's dirs and its package `package` (none to install when `files` is empty: `--package`), started at its launcher activity.
+fn run_of(work: &Path, files: Vec<PackageFile>, package: &str, log_tags: &str) -> Run {
     Run {
         root: work.join("root"),
         scratch: work.join("scratch"),
-        launch: Some(m.name.clone()),
-        packages: vec![Package { files }],
+        launch: Some(package.to_owned()),
+        packages: if files.is_empty() {
+            Vec::new()
+        } else {
+            vec![Package { files }]
+        },
         libraries: vec![],
         shell: None,
         log_tags: log_tags.to_owned(),
@@ -2749,6 +2812,94 @@ fn judge(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
+
+    #[derive(clap::Parser)]
+    struct Cli {
+        #[command(flatten)]
+        args: Args,
+    }
+
+    /// `run-apk` arguments as the CLI parses them (`--host x86_64` added).
+    fn parse(argv: &[&str]) -> Result<Args, clap::Error> {
+        let mut full = vec!["run-apk", "--host", "x86_64"];
+        full.extend_from_slice(argv);
+        Cli::try_parse_from(full).map(|c| c.args)
+    }
+
+    /// A row or a path alone runs as before: no package, the target as given.
+    #[test]
+    fn row_or_path_runs_without_package() {
+        let a = parse(&["fossify-notes"]).unwrap();
+        assert_eq!(a.row_or_path(), "fossify-notes");
+        assert!(a.package.is_none() && check_package(&a).is_ok());
+    }
+
+    /// `--package` takes no positional: the row is required without it, refused with it.
+    #[test]
+    fn package_and_row_or_path_exclude_each_other() {
+        assert!(parse(&[]).is_err());
+        let both = parse(&[
+            "fossify-notes",
+            "--package",
+            "com.android.vending",
+            "--user-data",
+        ]);
+        assert!(both.is_err());
+        let alone = parse(&["--package", "com.android.vending", "--user-data"]).unwrap();
+        assert_eq!(alone.package.as_deref(), Some("com.android.vending"));
+        assert!(alone.target.is_none());
+    }
+
+    /// `--package` is no scenario: a scenario is a row's script on a fresh root.
+    #[test]
+    fn package_conflicts_with_scenario() {
+        assert!(
+            parse(&[
+                "--scenario",
+                "--package",
+                "com.android.vending",
+                "--user-data"
+            ])
+            .is_err()
+        );
+    }
+
+    /// A fresh root holds nothing installed: the refusal names both roots that do.
+    #[test]
+    fn package_needs_a_root_that_holds_packages() {
+        let fresh = parse(&["--package", "com.android.vending"]).unwrap();
+        let err = format!("{:#}", check_package(&fresh).unwrap_err());
+        assert!(
+            err.contains("--reuse-data-root DIR") && err.contains("--user-data"),
+            "{err}"
+        );
+        let reused = parse(&[
+            "--package",
+            "com.android.vending",
+            "--reuse-data-root",
+            "/d",
+        ])
+        .unwrap();
+        assert!(check_package(&reused).is_ok());
+        let user = parse(&["--package", "com.android.vending", "--user-data"]).unwrap();
+        assert!(check_package(&user).is_ok());
+    }
+
+    /// The name is the package's, as its log and data paths take it.
+    #[test]
+    fn package_name_must_be_a_package_name() {
+        let bad = parse(&["--package", "Not A Name", "--user-data"]).unwrap();
+        assert!(check_package(&bad).is_err());
+    }
+
+    /// An installed package's run has no APK to install: launch only, no package to place.
+    #[test]
+    fn installed_package_run_installs_nothing() {
+        let run = run_of(Path::new("/w"), Vec::new(), "com.android.vending", "*:i");
+        assert!(run.packages.is_empty());
+        assert_eq!(run.launch.as_deref(), Some("com.android.vending"));
+    }
 
     /// A drive that failed at a declared wait's Late (`late` Some) or at its own judgement (None).
     fn failed_drive(late: Option<Miss>) -> drive::Outcome {
