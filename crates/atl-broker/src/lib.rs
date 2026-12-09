@@ -33,7 +33,7 @@ use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::{MemfdFlags, memfd_create};
@@ -445,32 +445,92 @@ pub enum Right {
     Camera,
 }
 
-/// The files `program` needs to start: itself, its interpreter (PT_INTERP, at the path it names), and every DT_NEEDED library, transitively, found in the interpreter's canonical directory (the loader's default search path holds it; no other is consulted).
+/// The files `program` needs to start: itself, its interpreter (PT_INTERP, at the path it names), and every DT_NEEDED library, transitively, found in the loader's own system search path (`loader_dirs`; no other is consulted).
 /// A library that is not there fails: a sandbox missing it would end binderd at start with only the loader's message.
 pub fn elf_closure(program: &Path) -> io::Result<Vec<PathBuf>> {
     let (interp, mut needed) = elf_deps(program)?;
     let interp = interp.ok_or_else(|| other(format!("{}: no PT_INTERP", program.display())))?;
-    let dir = std::fs::canonicalize(&interp)?
-        .parent()
-        .map(Path::to_path_buf)
-        .ok_or_else(|| other(format!("{}: no directory", interp.display())))?;
-    let mut files = vec![program.to_path_buf(), interp];
+    let dirs = loader_dirs(&interp)?;
+    let mut files = vec![program.to_path_buf(), interp.clone()];
     while let Some(name) = needed.pop() {
-        let lib = dir.join(&name);
-        if files.contains(&lib) {
+        // glibc: a NEEDED naming the loader is the loader (libc.so.6 lists its own ld.so)
+        if interp.file_name() == Some(OsStr::new(&name)) {
             continue;
         }
-        if !lib.is_file() {
-            return Err(other(format!(
-                "{}: {name} is not in {}",
-                program.display(),
-                dir.display()
-            )));
+        let Some(lib) = find_in(&dirs, &name) else {
+            return Err(lib_not_found(program, &name, &dirs));
+        };
+        if files.contains(&lib) {
+            continue;
         }
         needed.extend(elf_deps(&lib)?.1);
         files.push(lib);
     }
     Ok(files)
+}
+
+/// The first of `dirs` holding a file `name`.
+fn find_in(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+    dirs.iter().map(|d| d.join(name)).find(|p| p.is_file())
+}
+
+fn lib_not_found(program: &Path, name: &str, dirs: &[PathBuf]) -> io::Error {
+    let dirs: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
+    other(format!(
+        "{}: {name} is not in {}",
+        program.display(),
+        dirs.join(", ")
+    ))
+}
+
+/// The loader's default search path: the system dirs of `interp --help` (glibc >= 2.33), cached per interpreter.
+/// Runs `interp`, not a read: `elf_closure` inputs must be trusted binaries.
+fn loader_dirs(interp: &Path) -> io::Result<Vec<PathBuf>> {
+    static CACHE: Mutex<std::collections::BTreeMap<PathBuf, Vec<PathBuf>>> =
+        Mutex::new(std::collections::BTreeMap::new());
+    let cached = CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(interp)
+        .cloned();
+    if let Some(dirs) = cached {
+        return Ok(dirs);
+    }
+    // the host's own loader, --help only: unsandboxed by design (env cleared, LC_ALL=C; no app starts)
+    let out = runtime_command(
+        interp,
+        vec!["--help".into()],
+        vec![("LC_ALL".into(), "C".into())],
+    )
+    .output()
+    .map_err(|e| other(format!("{}: --help: {e}", interp.display())))?;
+    let dirs = match parse_system_search_path(&String::from_utf8_lossy(&out.stdout)) {
+        Some(dirs) if out.status.success() => dirs,
+        _ => {
+            return Err(other(format!(
+                "{}: --help: no system search path",
+                interp.display()
+            )));
+        }
+    };
+    CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(interp.to_path_buf(), dirs.clone());
+    Ok(dirs)
+}
+
+/// The `(system search path)` dirs under a loader's "Shared library search path:" heading, up to its blank line.
+fn parse_system_search_path(help: &str) -> Option<Vec<PathBuf>> {
+    let dirs: Vec<PathBuf> = help
+        .lines()
+        .skip_while(|l| *l != "Shared library search path:")
+        .skip(1)
+        .take_while(|l| !l.is_empty())
+        .filter_map(|l| l.trim_start().strip_suffix(" (system search path)"))
+        .map(PathBuf::from)
+        .collect();
+    (!dirs.is_empty()).then_some(dirs)
 }
 
 /// `path`'s PT_INTERP and DT_NEEDED names; 32- and 64-bit ELF (an arm32 game's libraries are ELFCLASS32).
@@ -688,7 +748,7 @@ fn power_supply_view(class: &Path) -> io::Result<(Vec<Mount>, Vec<Link>)> {
 }
 
 /// Read-only mounts of what `program`'s loader finds through RUNPATH: each object's own RUNPATH dirs ([`tree_mounts`]) and the DT_NEEDED libraries in them, followed in turn (a RUNPATH serves only the object that has it).
-/// `$ORIGIN` is the object's directory. LD_LIBRARY_PATH's dirs are the caller's environment (its Spawn env); the default search path is the interpreter's directory ([`elf_closure`]).
+/// `$ORIGIN` is the object's directory. LD_LIBRARY_PATH's dirs are the caller's environment (its Spawn env); the default search path is the loader's own (`loader_dirs`, used by [`elf_closure`]).
 pub fn runpath_mounts(program: &Path) -> io::Result<Vec<Mount>> {
     runpath_mounts_of(&[program.to_path_buf()])
 }
@@ -833,6 +893,22 @@ fn launch_sandbox(
     })
 }
 
+/// The broker's one spawn point (plan Q5, F1.2): atl-sandbox and the loader probe start their child from this command.
+/// `env` replaces the whole environment; the caller sets stdio, then spawns or runs it.
+#[expect(
+    clippy::disallowed_types,
+    reason = "the broker's one spawn point (plan Q5, F1.2): atl-sandbox launches and the loader probe"
+)]
+fn runtime_command(
+    program: &Path,
+    argv: Vec<OsString>,
+    env: Vec<(OsString, OsString)>,
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    cmd.env_clear().args(argv).envs(env);
+    cmd
+}
+
 /// Spawns atl-sandbox `sandbox` running `l` and returns it with the pid its info record reports and the pidfd it carries: the init's, in the pid namespace the launcher forks it in (the broker's,
 /// or a joined one's). The launcher, the init's parent, opens that pidfd before it can reap the init, so it names the init even when the program has already ended.
 /// `flags`: descriptor flags beyond the plan's and the info's (`--join-*`), each fd inherited by the launcher; `inherit` and `maps` as [`launch_sandbox`].
@@ -874,17 +950,9 @@ fn start_sandbox(
     for fd in &inherit {
         fcntl_setfd(fd, FdFlags::empty())?;
     }
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the broker's launcher of atl-sandbox: the sandbox is built in the child, from the plan"
-    )]
-    let child = std::process::Command::new(sandbox)
-        .env_clear()
-        .args(own)
-        .arg("--")
-        .arg(l.program)
-        .args(l.args)
-        .envs(l.env)
+    own.extend(["--".into(), l.program.as_os_str().to_owned()]);
+    own.extend_from_slice(l.args);
+    let child = runtime_command(sandbox, own, l.env)
         .stdin(l.stdin)
         .stdout(l.stdout)
         .stderr(l.stderr)
@@ -1933,7 +2001,7 @@ mod tests {
         assert!(rights_of::<&str>(&[]).is_empty());
     }
 
-    /// The closure of this test binary (dynamically linked like binderd): itself first, then the interpreter its PT_INTERP names, and glibc's libc.so.6 (every glibc program needs it) from the interpreter's directory.
+    /// The closure of this test binary (dynamically linked like binderd): itself first, then the interpreter its PT_INTERP names, and glibc's libc.so.6 (every glibc program needs it) from the loader's dirs; the loader is listed once (libc.so.6 NEEDs it by name).
     #[test]
     fn closure_holds_loader_and_libc() {
         let exe = std::env::current_exe().unwrap();
@@ -1941,11 +2009,73 @@ mod tests {
         assert_eq!(files[0], exe);
         let interp = &files[1];
         assert!(interp.is_absolute() && interp.is_file(), "{interp:?}");
+        // compared by file identity: the loader's dirs may spell one differently (usrmerge: /lib -> usr/lib)
+        let ids: Vec<PathBuf> = files
+            .iter()
+            .map(|f| std::fs::canonicalize(f).unwrap())
+            .collect();
         let dir = std::fs::canonicalize(interp).unwrap();
-        let libc = dir.parent().unwrap().join("libc.so.6");
-        assert!(files.contains(&libc), "{files:?}");
-        // a library missing from that directory fails instead of yielding a sandbox binderd cannot start in
+        assert!(
+            ids.contains(&dir.parent().unwrap().join("libc.so.6")),
+            "{ids:?}"
+        );
+        assert_eq!(ids.iter().filter(|f| **f == dir).count(), 1, "{ids:?}");
+        // no program, no closure
         assert!(elf_closure(Path::new("/nonexistent")).is_err());
+    }
+
+    /// Each loader sample's `(system search path)` dirs (hand-typed expectations); a help without that section gives None.
+    #[test]
+    fn loader_help_system_dirs() {
+        let debian = include_str!("../testdata/ld-help-debian-x86_64.txt");
+        let want = [
+            "/lib/x86_64-linux-gnu",
+            "/usr/lib/x86_64-linux-gnu",
+            "/lib",
+            "/usr/lib",
+        ];
+        assert_eq!(
+            parse_system_search_path(debian).unwrap(),
+            want.map(PathBuf::from)
+        );
+        let suse = include_str!("../testdata/ld-help-opensuse-riscv64.txt");
+        let want = ["/lib64/lp64d", "/usr/lib64/lp64d"];
+        assert_eq!(
+            parse_system_search_path(suse).unwrap(),
+            want.map(PathBuf::from)
+        );
+        assert_eq!(parse_system_search_path("Usage: ld.so\n"), None);
+        // the section is there, but no entry is a system dir
+        assert_eq!(
+            parse_system_search_path("Shared library search path:\n  /opt/x (hwcaps)\n\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn loader_dirs_needs_a_search_path() {
+        // /bin/true's --help has no loader section; a missing program fails to spawn
+        assert!(loader_dirs(Path::new("/bin/true")).is_err());
+        assert!(loader_dirs(Path::new("/nonexistent")).is_err());
+    }
+
+    #[test]
+    fn library_in_first_loader_dir() {
+        let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+        let dirs = [PathBuf::from("/nonexistent-dir"), testdata.clone()];
+        let sample = "ld-help-debian-x86_64.txt";
+        assert_eq!(find_in(&dirs, sample), Some(testdata.join(sample)));
+        assert_eq!(find_in(&dirs, "absent.so"), None);
+    }
+
+    #[test]
+    fn missing_library_names_searched_dirs() {
+        let dirs = [PathBuf::from("/lib"), PathBuf::from("/usr/lib")];
+        let e = lib_not_found(Path::new("/app/bin"), "libfoo.so.1", &dirs);
+        assert_eq!(
+            e.to_string(),
+            "/app/bin: libfoo.so.1 is not in /lib, /usr/lib"
+        );
     }
 
     #[test]
