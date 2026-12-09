@@ -199,11 +199,11 @@ pub fn emit_mappings(addrs: &[usize]) {
 
 /// Writes the module line of a guest fault for `addr`, the host address of the guest pc (`atl_engine.fault_pc`; the guest pc at -B 0); 0 when the engine did not resolve it.
 /// `atl-native-bridge: fault module: <name> <class>`: `name` is the base name of the mapping covering `addr` in /proc/self/maps (the process's own view of the paths), or `[anon]` (covered, no path), `[unmapped]` (nothing covers `addr`), `[unresolved]` (addr 0), or a kernel label such as `[vdso]`.
-/// `class`: `ours` (the Android system and vendor trees: our runtime's libraries), `app` (the app's install and data dirs), `other` (any other path), `none` (no file). No offset, no symbol, no backtrace.
+/// `class`: `ours` (the Android system and vendor trees: our runtime's libraries), `app` (the app's install and data dirs), `other` (any other path), `none` (no file). A file-backed name carries `+0x<file offset>` of `addr`; no symbol, no backtrace.
 pub fn emit_module(addr: usize) {
     let mut line = [0u8; 512];
     let n = match raw_open(c"/proc/self/maps") {
-        fd if fd < 0 => render(&mut line, b"[unreadable]", None),
+        fd if fd < 0 => render(&mut line, b"[unreadable]", None, None),
         fd => {
             let n = module_text(|buf| raw_read(fd, buf), addr, &mut line);
             raw_close(fd);
@@ -216,7 +216,7 @@ pub fn emit_module(addr: usize) {
 /// The module text for `addr` over the maps text `read` streams (`\n`-terminated lines, any read size), into `out`; returns its length. Stops at the first covering line.
 fn module_text(mut read: impl FnMut(&mut [u8]) -> isize, addr: usize, out: &mut [u8]) -> usize {
     if addr == 0 {
-        return render(out, b"[unresolved]", None);
+        return render(out, b"[unresolved]", None, None);
     }
     let mut buf = [0u8; 8192];
     let mut have = 0;
@@ -239,7 +239,7 @@ fn module_text(mut read: impl FnMut(&mut [u8]) -> isize, addr: usize, out: &mut 
     if let Some(len) = covering_text(&buf[..have], addr, out) {
         return len;
     }
-    render(out, b"[unmapped]", None)
+    render(out, b"[unmapped]", None, None)
 }
 
 /// The module text of the maps line covering `addr`, into `out`; None when `line` does not cover it.
@@ -248,7 +248,19 @@ fn covering_text(line: &[u8], addr: usize, out: &mut [u8]) -> Option<usize> {
         return None;
     }
     let (name, class) = describe(path_field(line));
-    Some(render(out, name, class))
+    let offset = (!name.starts_with(b"["))
+        .then(|| file_offset(line, addr))
+        .flatten();
+    Some(render(out, name, offset, class))
+}
+
+/// The file offset of `addr` in the maps line covering it: `addr - start + offset` (fields 1 and 3, hex).
+fn file_offset(line: &[u8], addr: usize) -> Option<usize> {
+    let hex = |s: &[u8]| usize::from_str_radix(std::str::from_utf8(s).ok()?, 16).ok();
+    let mut fields = line.split(|c| *c == b' ');
+    let start = hex(fields.next()?.split(|c| *c == b'-').next()?)?;
+    let off = hex(fields.nth(1)?)?;
+    Some(addr - start + off)
 }
 
 /// The path of a maps line: the text after its five leading fields (`start-end perms offset dev inode`). Empty for an anonymous mapping.
@@ -312,8 +324,8 @@ fn under(path: &[u8], root: &str) -> bool {
         .is_some_and(|rest| rest.starts_with(b"/"))
 }
 
-/// Writes `atl-native-bridge: fault module: <name> <class>` and a newline into `out`; returns the length written, cut short when `out` is too small. `class` None prints `none`.
-fn render(out: &mut [u8], name: &[u8], class: Option<Class>) -> usize {
+/// Writes `atl-native-bridge: fault module: <name>[+0x<offset>] <class>` and a newline into `out`; returns the length written, cut short when `out` is too small. `class` None prints `none`.
+fn render(out: &mut [u8], name: &[u8], offset: Option<usize>, class: Option<Class>) -> usize {
     let total = out.len();
     let text: &[u8] = match class {
         Some(Class::Ours) => b"ours",
@@ -324,6 +336,9 @@ fn render(out: &mut [u8], name: &[u8], class: Option<Class>) -> usize {
     let mut w = out;
     let _ = w.write_all(b"atl-native-bridge: fault module: ");
     let _ = w.write_all(name);
+    if let Some(off) = offset {
+        let _ = write!(w, "+{off:#x}");
+    }
     let _ = w.write_all(b" ");
     let _ = w.write_all(text);
     let _ = w.write_all(b"\n");
@@ -386,14 +401,14 @@ mod tests {
     /// The covering mapping names the module; ranges are half-open, so a pc at a mapping's end belongs to the next mapping or to none.
     #[test]
     fn module_names_the_covering_mapping() {
-        assert_eq!(module(0x0040_0000), line("linker64", "ours"));
-        assert_eq!(module(0x0040_1fff), line("linker64", "ours"));
-        assert_eq!(module(0x0040_2000), line("libpairipcore.so", "app"));
-        assert_eq!(module(0x0040_2fff), line("libpairipcore.so", "app"));
+        assert_eq!(module(0x0040_0000), line("linker64+0x0", "ours"));
+        assert_eq!(module(0x0040_1fff), line("linker64+0x1fff", "ours"));
+        assert_eq!(module(0x0040_2000), line("libpairipcore.so+0x0", "app"));
+        assert_eq!(module(0x0040_2fff), line("libpairipcore.so+0xfff", "app"));
         assert_eq!(module(0x0040_3000), line("[unmapped]", "none"));
         assert_eq!(module(0x7f00_0fff), line("[anon]", "none"));
-        assert_eq!(module(0x7f00_1000), line("plain.so", "other"));
-        assert_eq!(module(0x7f00_2abc), line("libc.so", "ours"));
+        assert_eq!(module(0x7f00_1000), line("plain.so+0x0", "other"));
+        assert_eq!(module(0x7f00_2abc), line("libc.so+0xabc", "ours"));
         assert_eq!(module(0x7f00_3000), line("[vdso]", "other"));
         assert_eq!(module(0x7e00_0000), line("[unmapped]", "none"));
     }
