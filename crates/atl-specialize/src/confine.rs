@@ -18,7 +18,7 @@ const WANT: ABI = ABI::V6;
 const SOCK_FILTER_LEN: usize = 8;
 
 /// The log line of a process started without Landlock under [`Landlock::WhenAvailable`].
-pub(crate) const ABSENT_LINE: &str = "landlock absent: the kernel does not implement Landlock; no file-access confinement (landlock when-available)";
+pub(crate) const ABSENT_LINE: &str = "landlock absent: the kernel has no Landlock (not built in or disabled at boot); no file-access confinement (landlock when-available)";
 
 /// What the Landlock layer achieved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,7 +27,7 @@ pub(crate) enum Effect {
     Off,
     /// Enforced at this ABI.
     Abi(i32),
-    /// Kernel without Landlock, skipped by [`Landlock::WhenAvailable`].
+    /// Kernel without usable Landlock (not built in / off at boot), skipped by [`Landlock::WhenAvailable`].
     Absent,
 }
 
@@ -36,7 +36,7 @@ pub(crate) struct Confined {
     pub landlock: Effect,
 }
 
-/// The verdict on `restrict_self`'s answer under `mode`: NotImplemented is [`Effect::Absent`] under WhenAvailable only; a ruleset the kernel did not enforce fails in every mode
+/// The verdict on `restrict_self`'s answer under `mode`: NotImplemented / NotEnabled (built without it, or off at boot via `lsm=`) are [`Effect::Absent`] under WhenAvailable only; a ruleset the kernel did not enforce fails in every mode
 /// (partial enforcement, an older ABI than [`WANT`], passes as before).
 fn verdict(
     mode: Landlock,
@@ -49,7 +49,11 @@ fn verdict(
         {
             Ok(Effect::Abi(effective_abi as i32))
         }
-        LandlockStatus::NotImplemented if mode == Landlock::WhenAvailable => Ok(Effect::Absent),
+        LandlockStatus::NotImplemented | LandlockStatus::NotEnabled
+            if mode == Landlock::WhenAvailable =>
+        {
+            Ok(Effect::Absent)
+        }
         _ => Err(format!(
             "not enforced: ruleset {ruleset:?}, landlock {kernel:?}"
         )),
@@ -199,13 +203,14 @@ mod tests {
     use landlock::ABI;
 
     #[test]
-    fn not_implemented_is_absent_only_when_available() {
-        let none = LandlockStatus::NotImplemented;
-        assert_eq!(
-            verdict(Landlock::WhenAvailable, RulesetStatus::NotEnforced, none),
-            Ok(Effect::Absent)
-        );
-        assert!(verdict(Landlock::Required, RulesetStatus::NotEnforced, none).is_err());
+    fn no_landlock_is_absent_only_when_available() {
+        for none in [LandlockStatus::NotImplemented, LandlockStatus::NotEnabled] {
+            assert_eq!(
+                verdict(Landlock::WhenAvailable, RulesetStatus::NotEnforced, none),
+                Ok(Effect::Absent)
+            );
+            assert!(verdict(Landlock::Required, RulesetStatus::NotEnforced, none).is_err());
+        }
     }
 
     #[test]
@@ -225,14 +230,5 @@ mod tests {
                 Ok(Effect::Abi(3))
             );
         }
-        // compiled in, disabled at boot: not "absent"
-        assert!(
-            verdict(
-                Landlock::WhenAvailable,
-                RulesetStatus::NotEnforced,
-                LandlockStatus::NotEnabled
-            )
-            .is_err()
-        );
     }
 }

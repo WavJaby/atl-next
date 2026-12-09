@@ -233,7 +233,7 @@ struct Args {
     #[arg(long)]
     no_app_seccomp: bool,
     /// The sandboxes' Landlock layer (file-access confinement; namespaces and seccomp are on in every mode): `required` fails a start on a kernel without Landlock;
-    /// `when-available` (desktop adaptation for kernels built without it) enforces it where the kernel implements it and otherwise starts without it, each such process logging `landlock absent`.
+    /// `when-available` (desktop adaptation for kernels built without it or with it off at boot) enforces it where the kernel has it and otherwise starts without it, each such process logging `landlock absent`.
     #[arg(long, default_value = "required")]
     landlock: atl_broker::Landlock,
     /// A variable every app process gets (repeat): `KEY=VALUE`. The only way besides the desktop's forwarded names (atl-broker app_env::APP_ENV) a value reaches an app; e.g. a run's RUST_LOG or GDK_DEBUG. Not the allocator, the probes or the services.

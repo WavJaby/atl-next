@@ -231,7 +231,7 @@ pub enum Landlock {
     Off,
     /// Enforced; a kernel without it (or a ruleset it does not enforce) fails the start.
     Required,
-    /// Enforced where the kernel implements Landlock; a kernel built without it (NotImplemented) skips this layer only, logged as absent. A not-enforced ruleset still fails.
+    /// Enforced where the kernel has Landlock; a kernel built without it or with it off at boot skips this layer only, logged as absent. A not-enforced ruleset still fails.
     /// Desktop adaptation for vendor kernels without CONFIG_SECURITY_LANDLOCK (atld `--landlock when-available`).
     WhenAvailable,
 }
