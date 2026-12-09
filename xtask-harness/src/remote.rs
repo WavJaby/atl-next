@@ -441,7 +441,8 @@ fn runtime_half(root: &Path, a: &TestArgs, target: &Target, out: &Path) -> Resul
 pub enum Site {
     #[default]
     Host,
-    Remote(RemoteRun),
+    /// Boxed: a run's fields are large and `Host` carries none (clippy large_enum_variant).
+    Remote(Box<RemoteRun>),
 }
 
 /// A remote site: the target, the bundle's directory there, the library search path `test` checked, atld's time limit, and the transcript the transfers append to.
@@ -464,11 +465,11 @@ pub struct RemoteRun {
     manifest_sha256: String,
     /// The run's audio on the target ([`RunAudio`]); None: no sink made, no route sampled.
     audio: Option<RunAudio>,
-    /// `--view`'s port: wayvnc serves the run's own labwc on the target's loopback there ([`view_script`]); None: no view.
-    view: Option<u16>,
+    /// `--view`'s server ([`View`]); None: no view.
+    view: Option<View>,
     /// [`Target`]'s: the run's own labwc is asked for a client dmabuf import before atld ([`dmabuf_probe_sh`]).
     dmabuf_probe: bool,
-    /// labwc's render node, `WLR_RENDER_DRM_DEVICE` ([`labwc_words`]): None = wlroots' choice. Only with [`Display::NestedHeadless`] (`--render-node`; refused elsewhere). Boxed: most runs have none, and a bigger `RemoteRun` trips clippy's large_enum_variant on `Site`.
+    /// labwc's render node, `WLR_RENDER_DRM_DEVICE` ([`labwc_words`]): None = wlroots' choice. Only with [`Display::NestedHeadless`] (`--render-node`; refused elsewhere).
     render_node: Option<Box<str>>,
 }
 
@@ -512,11 +513,11 @@ impl Site {
         }
     }
 
-    /// This site with `--view` on `port` ([`view_script`]); None or a host site: returned as it is.
-    pub fn with_view(self, port: Option<u16>) -> Site {
+    /// This site with `--view`'s server ([`Target::check_view`]); None or a host site: returned as it is.
+    pub fn with_view(self, view: Option<View>) -> Site {
         match self {
             Site::Remote(mut r) => {
-                r.view = port;
+                r.view = view;
                 Site::Remote(r)
             }
             host => host,
@@ -907,19 +908,89 @@ fn view_script(port: u16, log: &str, logs: &str) -> String {
     )
 }
 
-/// The `--view` check ([`Target::check_view`]), read only: `wayvnc` when it is on the target's PATH, else `missing`.
-fn view_probe_script() -> String {
-    "if command -v wayvnc >/dev/null 2>&1; then echo wayvnc; else echo missing; fi\n".to_owned()
+/// x0vncserver on the X display the run's labwc nests in (`XD`, `XA` from [`nested_script`]): the whole X desktop, the session's own, for a human. RFB on the unix socket `sock` only (mode 0600 in the
+/// user's 0700 runtime dir, TCP off: `-rfbport -1`), so only the ssh user reaches it, through `ssh -L PORT:sock`; no VNC password then. `XV` = its pid; the EXIT trap ends it and the nest on any exit,
+/// the normal end does too ([`Plan::script`]). Exit 5 when x0vncserver is gone 2 s on (its log comes back: `logs`).
+fn x0vnc_script(sock: &str, log: &str, logs: &str) -> String {
+    let sock = sh_quote(sock);
+    format!(
+        "XVNC=$(command -v x0vncserver) || {{ echo \"remote run-apk: x0vncserver is not on PATH on the target\" >&2; {logs}; exit 5; }}\nrm -f {sock}\nenv -i PATH=/usr/local/bin:/usr/bin:/bin HOME=\"$HOME\" DISPLAY=\"$XD\" XAUTHORITY=\"$XA\" \"$XVNC\" -rfbport -1 -rfbunixpath {sock} -rfbunixmode 384 -SecurityTypes None < /dev/null > {log} 2>&1 &\nXV=$!\nview_end() {{\n  kill -TERM \"$XV\" 2>/dev/null\n  kill -TERM \"$LW\" 2>/dev/null\n  rm -f {sock}\n}}\ntrap view_end EXIT\ntrap 'exit 129' HUP\ntrap 'exit 130' INT\ntrap 'exit 141' PIPE\ntrap 'exit 143' TERM\nsleep 2\nkill -0 \"$XV\" 2>/dev/null || {{ echo \"remote run-apk: x0vncserver exited at once (its log comes back with the run)\" >&2; {logs}; exit 5; }}\n"
+    )
 }
 
-/// Reads [`view_probe_script`]'s line: refuses by name when wayvnc is missing.
-fn parse_view_probe(out: &str) -> Result<()> {
-    match out.lines().next().unwrap_or_default().trim() {
-        "wayvnc" => Ok(()),
-        "missing" => bail!(
-            "remote run-apk --view: wayvnc is not on PATH on the target (the run installs nothing there)"
+/// `--view`'s server, picked by the target's display ([`Target::check_view`]): what serves the window and how the ssh user reaches it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum View {
+    /// wayvnc on the run's own headless labwc ([`Display::NestedHeadless`], [`view_script`]), bound to the target's loopback `port`.
+    Wayvnc { port: u16 },
+    /// x0vncserver on the X display an X11 nest runs in ([`Display::NestedX11`], [`x0vnc_script`]), on the unix socket `sock`; `port` = the local end of the tunnel.
+    X0vnc { port: u16, sock: String },
+}
+
+/// x0vncserver's log in a run's scratch dir (`--view` on an X11 nest).
+const X0VNC_LOG: &str = "x0vncserver.log";
+
+impl View {
+    /// The lines run-apk prints: what serves, the tunnel to keep open (`host` = the ssh alias), how to connect.
+    pub fn lines(&self, host: &str) -> [String; 2] {
+        match self {
+            View::Wayvnc { port } => [
+                format!(
+                    "remote run-apk: view: wayvnc on the target's loopback 127.0.0.1:{port} for this run; the tunnel, in another shell and kept open: ssh -N -L {port}:127.0.0.1:{port} {host}"
+                ),
+                format!(
+                    "remote run-apk: view: connect a VNC client to localhost:{port} while the tunnel is up (no password: only the target's loopback serves it)"
+                ),
+            ],
+            View::X0vnc { port, sock } => [
+                format!(
+                    "remote run-apk: view: x0vncserver on the target's X display (the whole X desktop) at unix socket {sock} for this run; the tunnel, in another shell and kept open: ssh -N -L {port}:{sock} {host}"
+                ),
+                format!(
+                    "remote run-apk: view: connect a VNC client to localhost:{port} while the tunnel is up (no password: the socket is 0600 in the ssh user's runtime dir)"
+                ),
+            ],
+        }
+    }
+}
+
+/// The `--view` check ([`Target::check_view`]), read only: the server `display` needs when it is on the target's PATH, else `missing`; x0vncserver's line also names the user's runtime dir.
+fn view_probe_script(display: Display) -> String {
+    match display {
+        Display::NestedX11 => format!(
+            "if command -v x0vncserver >/dev/null 2>&1; then echo x0vncserver {SESSION_DIR}; else echo missing; fi\n"
         ),
-        other => bail!("view probe: unexpected answer {other:?}"),
+        _ => "if command -v wayvnc >/dev/null 2>&1; then echo wayvnc; else echo missing; fi\n"
+            .to_owned(),
+    }
+}
+
+/// Reads [`view_probe_script`]'s line into the server for `display`, on local `port`; the X11 socket is named by `run` (this run-apk's pid, so runs never share one). Refuses by name when the server is
+/// missing, and a display no server serves (the session's own: the window is already on its screen).
+fn parse_view_probe(display: Display, out: &str, port: u16, run: u32) -> Result<View> {
+    let line = out.lines().next().unwrap_or_default().trim();
+    match (display, line.split_once(' ').unwrap_or((line, ""))) {
+        (Display::NestedHeadless, ("wayvnc", "")) => Ok(View::Wayvnc { port }),
+        (Display::NestedX11, ("x0vncserver", dir)) if dir.starts_with('/') => Ok(View::X0vnc {
+            port,
+            sock: format!("{dir}/atl-view-{run}.sock"),
+        }),
+        (Display::NestedHeadless | Display::NestedX11, ("missing", "")) => {
+            let server = if display == Display::NestedX11 {
+                "x0vncserver"
+            } else {
+                "wayvnc"
+            };
+            bail!(
+                "remote run-apk --view: {server} is not on PATH on the target (the run installs nothing there)"
+            )
+        }
+        (Display::NestedHeadless | Display::NestedX11, _) => {
+            bail!("view probe: unexpected answer {line:?}")
+        }
+        (Display::Session | Display::Headless, _) => bail!(
+            "remote run-apk --view: the window is on the target's own session (or no display); --view serves the run's own headless labwc or the X display an X11 nest runs in"
+        ),
     }
 }
 
@@ -1093,8 +1164,8 @@ struct Plan {
     /// SHA-256 of the [`MANIFEST`] this gate staged: the run refuses a dir whose manifest differs ([`stale_sh`]).
     manifest_sha256: String,
     audio: Option<RunAudio>,
-    /// `--view`'s port ([`RemoteRun::view`]): only with [`Display::NestedHeadless`].
-    view: Option<u16>,
+    /// `--view`'s server ([`RemoteRun::view`]): [`View::Wayvnc`] only with [`Display::NestedHeadless`], [`View::X0vnc`] only with [`Display::NestedX11`].
+    view: Option<View>,
     /// [`RemoteRun::dmabuf_probe`]: only with [`Display::NestedHeadless`] (its helper is the probe).
     dmabuf_probe: bool,
     /// [`RemoteRun::render_node`]: only with [`Display::NestedHeadless`].
@@ -1227,12 +1298,23 @@ impl Plan {
                     s.push_str(&workspace_script(&self.tag));
                 }
             }
-            Display::NestedX11 => s.push_str(&nested_script(
-                &self.tag,
-                &word(&out_path(&labwc_dir(&self.scratch))),
-                &labwc_log,
-                &tar_sh(&display_logs),
-            )),
+            Display::NestedX11 => {
+                s.push_str(&nested_script(
+                    &self.tag,
+                    &word(&out_path(&labwc_dir(&self.scratch))),
+                    &labwc_log,
+                    &tar_sh(&display_logs),
+                ));
+                if let Some(View::X0vnc { sock, .. }) = &self.view {
+                    let log = format!("{}/{X0VNC_LOG}", self.scratch);
+                    display_logs.push(log.clone());
+                    s.push_str(&x0vnc_script(
+                        sock,
+                        &word(&out_path(&log)),
+                        &tar_sh(&display_logs),
+                    ));
+                }
+            }
             Display::NestedHeadless => {
                 display_logs.push(format!("{}/{LABWC_SETUP_LOG}", self.scratch));
                 // atld's sibling: both come from one release dir ([`RUN_PROGRAMS`]), a cross host's under its triple
@@ -1260,7 +1342,7 @@ impl Plan {
                         &tar_sh(&logs),
                     ));
                 }
-                if let Some(port) = self.view {
+                if let Some(View::Wayvnc { port }) = self.view {
                     // tar --ignore-failed-read: the log may not exist yet on a failure before wayvnc starts
                     let log = format!("{}/{VIEW_LOG}", self.scratch);
                     display_logs.push(log.clone());
@@ -1399,11 +1481,18 @@ mkdir -p {pw_dir}
                 s.push_str(crate::audio_pcm::holder_end_sh());
             }
         }
-        // the view ends with the run: wayvnc goes before the labwc whose socket it serves
-        if self.view.is_some() && self.display == Display::NestedHeadless {
-            s.push_str(
+        // the view ends with the run: wayvnc goes before the labwc whose socket it serves; x0vncserver with its socket
+        match &self.view {
+            Some(View::Wayvnc { .. }) if self.display == Display::NestedHeadless => s.push_str(
                 "kill -TERM \"$VN\" 2>/dev/null || true\nwait \"$VN\" 2>/dev/null || true\n",
-            );
+            ),
+            Some(View::X0vnc { sock, .. }) if self.display == Display::NestedX11 => {
+                s.push_str(&format!(
+                    "kill -TERM \"$XV\" 2>/dev/null || true\nwait \"$XV\" 2>/dev/null || true\nrm -f {}\n",
+                    sh_quote(sock)
+                ))
+            }
+            _ => {}
         }
         // the labwc setup helper ends first: its devices go with labwc's socket, and the run's labwc log keeps labwc's own end
         if self.display == Display::NestedHeadless {
@@ -1523,7 +1612,7 @@ impl RemoteRun {
             lib_dirs: self.lib_dirs.clone(),
             limit: self.limit.as_secs(),
             display: self.display,
-            view: self.view,
+            view: self.view.clone(),
             agent: self
                 .agent
                 .as_ref()
@@ -1994,7 +2083,7 @@ impl Target {
         log: PathBuf,
         display: Display,
     ) -> Result<Site> {
-        Ok(Site::Remote(RemoteRun {
+        Ok(Site::Remote(Box::new(RemoteRun {
             manifest_sha256: pushed.0.clone(),
             host: self.host.clone(),
             base: self.host.base(&self.dir_name),
@@ -2007,7 +2096,7 @@ impl Target {
             view: None,
             dmabuf_probe: self.dmabuf_probe,
             render_node: None,
-        }))
+        })))
     }
 
     /// atld's `--monitor` value from the target's own display (the harness's hidden `display-probe`, window.rs `display_probe`, under the session's `WAYLAND_DISPLAY`): what a remote UI stage
@@ -2043,10 +2132,18 @@ impl Target {
         self.host.run_bounded(script, limit)
     }
 
-    /// Refuses `--view` unless wayvnc is on the target's PATH ([`view_probe_script`], read only).
-    pub fn check_view(&self) -> Result<()> {
-        let out = self.run_bounded(&view_probe_script(), DISPLAY_PROBE_LIMIT)?;
-        parse_view_probe(&String::from_utf8_lossy(&out))
+    /// `--view`'s server for `display` on local `port` ([`parse_view_probe`]): refused unless it is on the target's PATH ([`view_probe_script`], read only), and on a session's own display.
+    pub fn check_view(&self, display: Display, port: u16) -> Result<View> {
+        if matches!(display, Display::Session | Display::Headless) {
+            return parse_view_probe(display, "", port, std::process::id());
+        }
+        let out = self.run_bounded(&view_probe_script(display), DISPLAY_PROBE_LIMIT)?;
+        parse_view_probe(
+            display,
+            &String::from_utf8_lossy(&out),
+            port,
+            std::process::id(),
+        )
     }
 }
 
@@ -4456,7 +4553,7 @@ esac
     /// `--view` serves the run's own labwc on the target's loopback only: wayvnc on its socket after labwc is up and before atld, ended before the labwc it shows and by the EXIT trap on any other exit; its log rides in the tar.
     #[test]
     fn view_serves_the_run_labwc_on_loopback_and_ends_with_it() {
-        let plan = |view: Option<u16>| Plan {
+        let plan = |view: Option<View>| Plan {
             manifest_sha256: TEST_SHA.to_owned(),
             dmabuf_probe: false,
             render_node: None,
@@ -4475,7 +4572,7 @@ esac
             view,
             agent: None,
         };
-        let s = plan(Some(5900)).script("atl-next-run/x");
+        let s = plan(Some(View::Wayvnc { port: 5900 })).script("atl-next-run/x");
         let at = |needle: &str| {
             s.find(needle)
                 .unwrap_or_else(|| panic!("{needle:?} in\n{s}"))
@@ -4502,26 +4599,127 @@ esac
         assert!(!none.contains("wayvnc") && !none.contains("$VN"), "{none}");
     }
 
-    /// `--view` refuses by name when the target has no wayvnc on its PATH; with one, the check passes. The probe runs here with a PATH of the test's own.
+    /// `--view` on an X11 nest: x0vncserver on the nest's X display, after labwc is up and before atld, on the unix socket only (TCP off, mode 0600, no VNC password), ended and its socket removed
+    /// at the normal end and by the EXIT trap (which ends the nest too) on any other exit; its log rides in the tar. No wayvnc there.
     #[test]
-    fn view_check_refuses_a_target_without_wayvnc() {
+    fn view_serves_the_x11_nest_display_on_a_unix_socket_and_ends_with_it() {
+        let sock = "/run/user/1000/atl-view-42.sock";
+        let plan = |view: Option<View>| Plan {
+            manifest_sha256: TEST_SHA.to_owned(),
+            dmabuf_probe: false,
+            render_node: None,
+            audio: None,
+            tag: "app".to_owned(),
+            root: "app/root".to_owned(),
+            scratch: "app/scratch".to_owned(),
+            env: Vec::new(),
+            session_env: Vec::new(),
+            program: "@BASE@/out/cargo/release/atld".to_owned(),
+            args: vec!["--ui".to_owned(), "gtk".to_owned()],
+            files: Vec::new(),
+            lib_dirs: vec!["lib".to_owned()],
+            limit: 60,
+            display: Display::NestedX11,
+            view,
+            agent: None,
+        };
+        let s = plan(Some(View::X0vnc {
+            port: 5901,
+            sock: sock.to_owned(),
+        }))
+        .script("atl-next-run/x");
+        let at = |needle: &str| {
+            s.find(needle)
+                .unwrap_or_else(|| panic!("{needle:?} in\n{s}"))
+        };
+        let server = "DISPLAY=\"$XD\" XAUTHORITY=\"$XA\" \"$XVNC\" -rfbport -1 -rfbunixpath '/run/user/1000/atl-view-42.sock' -rfbunixmode 384 -SecurityTypes None < /dev/null > ";
+        assert!(s.contains(server), "{s}");
+        assert!(!s.contains("wayvnc") && !s.contains("127.0.0.1"), "{s}");
+        assert!(
+            at("\nLW=$!\n") < at(server) && at(server) < at(" setsid timeout "),
+            "{s}"
+        );
+        assert!(at("trap view_end EXIT\n") > at(server), "{s}");
+        assert!(
+            s.contains(
+                "view_end() {\n  kill -TERM \"$XV\" 2>/dev/null\n  kill -TERM \"$LW\" 2>/dev/null\n  rm -f '/run/user/1000/atl-view-42.sock'\n}\n"
+            ),
+            "{s}"
+        );
+        assert!(
+            at("wait \"$XV\" 2>/dev/null || true\nrm -f '/run/user/1000/atl-view-42.sock'\n")
+                < at("kill -TERM \"$LW\" 2>/dev/null || true"),
+            "{s}"
+        );
+        assert!(s.contains(" 'app/scratch/x0vncserver.log'"), "{s}");
+        let none = plan(None).script("atl-next-run/x");
+        assert!(
+            !none.contains("x0vncserver") && !none.contains("$XV"),
+            "{none}"
+        );
+    }
+
+    /// The `--view` server by the target's display (expected values by hand): the run's own labwc -> wayvnc on loopback; an X11 nest -> x0vncserver on a socket in the runtime dir the probe names, keyed
+    /// by the run; a missing server refused by name; a session's own display refused. The probe runs here with a PATH of the test's own.
+    #[test]
+    fn view_check_picks_the_server_by_display_and_refuses_a_missing_one() {
         let dir = temp("view-check");
         let _ = std::fs::remove_dir_all(&dir);
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        let ask = || {
+        std::os::unix::fs::symlink("/usr/bin/id", bin.join("id")).unwrap();
+        let ask = |display: Display| {
             let out = Command::new("/bin/sh")
-                .args(["-c", &view_probe_script()])
+                .args(["-c", &view_probe_script(display)])
                 .env("PATH", &bin)
                 .output()
                 .unwrap();
-            parse_view_probe(&String::from_utf8_lossy(&out.stdout))
+            parse_view_probe(display, &String::from_utf8_lossy(&out.stdout), 5901, 42)
         };
-        let err = format!("{:#}", ask().unwrap_err());
+        let err = format!("{:#}", ask(Display::NestedHeadless).unwrap_err());
         assert!(err.contains("wayvnc is not on PATH"), "{err}");
+        let err = format!("{:#}", ask(Display::NestedX11).unwrap_err());
+        assert!(err.contains("x0vncserver is not on PATH"), "{err}");
         atl_exec_fixture::write_exe(&bin.join("wayvnc"), "#!/bin/sh\nexit 0\n");
-        assert!(ask().is_ok());
+        atl_exec_fixture::write_exe(&bin.join("x0vncserver"), "#!/bin/sh\nexit 0\n");
+        assert_eq!(
+            ask(Display::NestedHeadless).unwrap(),
+            View::Wayvnc { port: 5901 }
+        );
+        let uid = String::from_utf8(Command::new("id").arg("-u").output().unwrap().stdout).unwrap();
+        assert_eq!(
+            ask(Display::NestedX11).unwrap(),
+            View::X0vnc {
+                port: 5901,
+                sock: format!("/run/user/{}/atl-view-42.sock", uid.trim()),
+            }
+        );
+        let err = format!(
+            "{:#}",
+            parse_view_probe(Display::Session, "", 5901, 42).unwrap_err()
+        );
+        assert!(err.contains("the target's own session"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The printed tunnel lines (by hand): loopback TCP forward for wayvnc, a unix socket forward for x0vncserver.
+    #[test]
+    fn view_lines_name_the_tunnel() {
+        let [serve, _] = View::Wayvnc { port: 5900 }.lines("sifive");
+        assert!(
+            serve.ends_with("ssh -N -L 5900:127.0.0.1:5900 sifive"),
+            "{serve}"
+        );
+        let [serve, connect] = View::X0vnc {
+            port: 5901,
+            sock: "/run/user/1000/atl-view-42.sock".to_owned(),
+        }
+        .lines("ademo");
+        assert!(
+            serve.ends_with("ssh -N -L 5901:/run/user/1000/atl-view-42.sock ademo"),
+            "{serve}"
+        );
+        assert!(connect.contains("localhost:5901"), "{connect}");
     }
 
     /// The run-apk probe by capability ([`probe_script_at`] over a fake runtime dir with real sockets, fake environ files and an X11 socket dir; PATH holds a labwc or nothing). Expected values

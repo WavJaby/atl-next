@@ -263,8 +263,9 @@ pub struct RemoteArgs {
     /// Shots of the app's window, ms after its first present, comma-separated (`5000,20000`): `grim -g` of the window's rect only, never the desktop. Implies `--observe`.
     #[arg(long, value_name = "MS", value_delimiter = ',')]
     shot: Vec<u64>,
-    /// Serves the run's own headless labwc over VNC for the run: wayvnc on the target's loopback at PORT (default 5900), its tunnel line printed. Only a target with no session (the run's own
-    /// labwc); refused by name when wayvnc is not on the target's PATH. Installs nothing.
+    /// Serves the window's display over VNC for the run, its tunnel line printed; PORT (default 5900) is the local end. The server follows the target's display: the run's own headless labwc (no
+    /// session) -> wayvnc on the target's loopback at PORT; labwc nested in an X11 session -> x0vncserver on that X display (the whole X desktop) on a 0600 unix socket in the ssh user's runtime dir,
+    /// tunnelled to PORT. Refused on a session's own Wayland display, and by name when the server is not on the target's PATH. Installs nothing.
     #[arg(long, value_name = "PORT", num_args = 0..=1, default_missing_value = "5900")]
     view: Option<u16>,
     /// labwc's render node on the run's own headless labwc (`WLR_RENDER_DRM_DEVICE`): `/dev/dri/renderD<n>`, e.g. sifive's on-chip PowerVR `renderD128` (its GTX 1050 is `renderD129`). Refused where the window is on the session's or an X11 nest's labwc, which the run does not start.
@@ -1105,7 +1106,7 @@ pub fn remote(root: &Path, a: &RemoteArgs) -> Result<ExitCode> {
         }
         if let Some(port) = a.view {
             println!(
-                "view: on, port {port}: --apply serves the run's own labwc (wayvnc on the target) when the target has no session, and prints the tunnel line"
+                "view: on, port {port}: --apply serves the run's own labwc (wayvnc) on a target with no session, or the X display of an X11 nest (x0vncserver, unix socket), and prints the tunnel line"
             );
         }
         return Ok(ExitCode::SUCCESS);
@@ -1135,19 +1136,14 @@ pub fn remote(root: &Path, a: &RemoteArgs) -> Result<ExitCode> {
         );
         println!("remote run-apk: labwc renders on {node} (WLR_RENDER_DRM_DEVICE)");
     }
-    if let Some(port) = a.view {
-        ensure!(
-            display == remote::Display::NestedHeadless,
-            "remote run-apk --view: the window is on the target's session or an X11 nest; --view serves only the run's own headless labwc (a target with no session)"
-        );
-        target.check_view()?;
-        println!(
-            "remote run-apk: view: wayvnc on the target's loopback 127.0.0.1:{port} for this run; the tunnel, in another shell and kept open: ssh -N -L {port}:127.0.0.1:{port} {}",
-            a.host
-        );
-        println!(
-            "remote run-apk: view: connect a VNC client to localhost:{port} while the tunnel is up (no password: only the target's loopback serves it)"
-        );
+    let view = a
+        .view
+        .map(|port| target.check_view(display, port))
+        .transpose()?;
+    if let Some(v) = &view {
+        for line in v.lines(&a.host) {
+            println!("{line}");
+        }
     }
     // muted unless a human asked to hear it: the target's own null sink for the run, named by this run
     let audio = remote::RunAudio {
@@ -1173,7 +1169,7 @@ pub fn remote(root: &Path, a: &RemoteArgs) -> Result<ExitCode> {
         target
             .run_site(&pushed, limit, logs.join("transcript.log"), display)?
             .with_audio(audio.clone())
-            .with_view(a.view)
+            .with_view(view)
             .with_render_node(a.render_node.clone()),
     );
     // before the transfer: the run's root is cleared on the target then, so a present line the watch reads is this run's
