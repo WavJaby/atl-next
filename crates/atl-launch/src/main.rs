@@ -3,11 +3,13 @@
 #![forbid(unsafe_code)]
 
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{IsTerminal as _, Write};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use atl_launch::{DesktopApp, Gpu, Settings, argv, desktop_entry, desktop_file_name, exec};
+use atl_launch::{
+    DesktopApp, Gpu, Settings, argv, desktop_entry, desktop_file_name, exec, google_apps,
+};
 use atl_system_import::GOOGLE_SIGNERS;
 use clap::{Parser, Subcommand};
 
@@ -76,6 +78,18 @@ enum GoogleAppsCmd {
     Status {
         #[arg(long)]
         data_root: Option<PathBuf>,
+    },
+    /// The guided step: what works and what will not, the terms (accepted by typing), where to get a package (you download it), the import of the file you name, then how to start Play Store and register the device. Nothing is downloaded.
+    Setup {
+        /// The data root (default: `atl-gapps` beside the user's ATL data root, e.g. `~/.local/share/atl-gapps`).
+        #[arg(long)]
+        data_root: Option<PathBuf>,
+        /// Non-interactive runs only (stdin not a terminal; refused in a terminal): `google-licence-uncertified-device` accepts the terms the run prints: Google's apps are licensed by Google, not by ATL; you obtained the package yourself; the device is uncertified, so integrity-gated apps refuse.
+        #[arg(long, value_name = "WHAT", requires = "package")]
+        acknowledge: Option<String>,
+        /// With --acknowledge: the package file you downloaded.
+        #[arg(long, requires = "acknowledge")]
+        package: Option<PathBuf>,
     },
 }
 
@@ -153,6 +167,16 @@ fn google_apps(command: GoogleAppsCmd) -> Result<()> {
             for f in files {
                 writeln!(out, "{f}")?;
             }
+        }
+        GoogleAppsCmd::Setup {
+            data_root,
+            acknowledge,
+            package,
+        } => {
+            let stdin = std::io::stdin();
+            let consent = google_apps::consent(acknowledge.zip(package), stdin.is_terminal())?;
+            let root = google_apps::data_root(data_root.as_deref())?;
+            google_apps::setup(&consent, &root, GOOGLE_SIGNERS, &mut stdin.lock(), &mut out)?;
         }
     }
     Ok(())

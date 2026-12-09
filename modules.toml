@@ -55,7 +55,7 @@ uses = ["binder", "broker", "diag", "gralloc", "launch", "platform-host", "platf
 [launch]
 crates = ["atl-launch"]
 exports = ["atl-launch"]
-# system-import: `google-apps import|remove|status`, data-root: the data root the import writes (its lock and partitions); exec-fixture: the tests' fake tools, written with write_exe (dev-dependency)
+# system-import: `google-apps import|remove|status|setup`, data-root: the data root the import writes (its lock and partitions) and setup's GSF path; exec-fixture: the tests' fake tools, written with write_exe (dev-dependency)
 uses = ["exec-fixture", "system-import", "data-root"]
 
 # the APK certificate reader (plan U1b): the signing certificate of an APK, with no ATL runtime crate so xtask's bootstrap closure may use it; xtask's test APKs and system-import read signers through it

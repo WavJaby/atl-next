@@ -67,6 +67,69 @@ fn entry_outside_the_layout_is_refused_naming_it_and_nothing_is_written() {
     assert!(!root.join("partitions.import").exists());
 }
 
+/// `setup` with `typed` on stdin (a pipe, so not a terminal).
+fn setup(args: &[&str], typed: &str) -> Output {
+    use std::io::Write;
+    let mut child = Command::new(bin())
+        .args(["google-apps", "setup"])
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(typed.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn setup_without_typed_consent_is_refused_and_writes_nothing() {
+    let root = scratch("setup-consent").join("root");
+    let out = setup(&["--data-root", root.to_str().unwrap()], "yes\n");
+    assert!(!out.status.success());
+    assert!(text(&out.stdout).contains("Step 2 of 5: the terms you accept by continuing"));
+    let err = text(&out.stderr);
+    assert!(err.contains("consent not given (typed \"yes\")"), "{err}");
+    assert!(!root.exists());
+}
+
+/// The shipped set is Google's only: an acknowledged run over a package with an unsigned APK stops at the signer check, naming the APK and the fix.
+#[test]
+fn acknowledged_setup_keeps_the_strict_signer_check() {
+    let work = scratch("setup-signer");
+    let dir = work.join("tree/system/product/priv-app/X");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("X.apk"), b"PK\x03\x04 no signing block").unwrap();
+    let root = work.join("root");
+    let out = setup(
+        &[
+            "--data-root",
+            root.to_str().unwrap(),
+            "--acknowledge",
+            "google-licence-uncertified-device",
+            "--package",
+            work.join("tree").to_str().unwrap(),
+        ],
+        "",
+    );
+    assert!(!out.status.success());
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("import refused: product/priv-app/X/X.apk"),
+        "{err}"
+    );
+    assert!(
+        err.contains("use the package as downloaded from its project, unmodified"),
+        "{err}"
+    );
+    assert!(!root.join("partitions").exists());
+}
+
 #[test]
 fn unsigned_apk_is_refused_naming_it() {
     let work = scratch("unsigned");

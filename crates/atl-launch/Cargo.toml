@@ -9,7 +9,7 @@ publish.workspace = true
 
 # The user-facing launch surface (plan gpu-selection S2.5): `run --gpu=default|discrete`, the per-app GPU preference, and the `.desktop` entry carrying `PrefersNonDefaultGPU`.
 # Selects no GPU itself: discrete goes through the desktop (switcheroo-control's `switcherooctl launch`, or the desktop honouring the `.desktop` key), which sets the offload env.
-# `google-apps` (plan U1b) imports the user's own GApps package: atl-system-import with the Google signer set; nothing else of this crate depends on it.
+# `google-apps` (plan U1b) imports the user's own GApps package: atl-system-import with the Google signer set; `google-apps setup` (req:16, module google_apps) is the guided install step around it. Nothing else of this crate depends on it.
 
 [dependencies]
 anyhow.workspace = true
