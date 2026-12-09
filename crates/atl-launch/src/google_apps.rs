@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! `google-apps setup` (req:16): the guided step of ATL's install flow for user-supplied Google apps (uncertified); one call a future installer makes.
+//! `google-apps setup` (req:16): the guided step of ATL's install flow for user-supplied Google apps (uncertified); one call a future installer makes. Also the one data root of every `google-apps` subcommand ([`data_root`]).
 //! Order ([`setup`]): what works / what will not -> the terms + consent -> where the package comes from (project name and page; the user downloads it) -> the file path -> signer check + import
 //! ([`atl_system_import::import`], strict: every APK signed by the trusted set) -> how to start Play Store, read the GSF android_id and register it. Every refusal comes before any write, names the cause and the fix.
 //! Consent ([`consent`]): interactive = the user types [`CONSENT_PHRASE`] after the terms; no default, anything else (EOF included) stops. Non-interactive (developers, CI) = `--acknowledge` naming
@@ -18,7 +18,7 @@ use atl_system_import::{ApkSigner, Fingerprint};
 pub const CONSENT_PHRASE: &str = "I accept";
 /// `--acknowledge`'s only accepted value: names what is accepted (Google's licence, not ATL's; an uncertified device).
 pub const ACKNOWLEDGEMENT: &str = "google-licence-uncertified-device";
-/// The flow's default data root, beside the user's ATL root (`<data home>/atl-gapps`; H1 decision 2026-12-10): removal is deleting one dir, the play root is never touched.
+/// The default data root of every `google-apps` subcommand, beside the user's ATL root (`<data home>/atl-gapps`; H1 decision 2026-12-10): removal is deleting one dir, the play root is never touched.
 pub const DEFAULT_ROOT_NAME: &str = "atl-gapps";
 /// The Android release ATL implements (sources.toml AOSP tag `android-16.0.0_r1`): the package must be built for it.
 const ANDROID_RELEASE: &str = "Android 16";
@@ -62,7 +62,7 @@ pub fn consent(
     }
 }
 
-/// The flow's data root: `explicit` (`--data-root`), else [`DEFAULT_ROOT_NAME`] beside the user's ATL data root.
+/// The data root of every `google-apps` subcommand (setup, import, remove, status): `explicit` (`--data-root`), else [`DEFAULT_ROOT_NAME`] beside the user's ATL data root.
 pub fn data_root(explicit: Option<&Path>) -> Result<PathBuf> {
     match explicit {
         Some(_) => atl_data_root::resolve(explicit),

@@ -53,11 +53,25 @@ enum Command {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
     },
-    /// User-supplied Google apps (uncertified): import a GApps package you already have, show it, or remove it. Nothing is downloaded.
+    /// User-supplied Google apps (uncertified): the guided setup, or import a GApps package you already have, show it, or remove it. Nothing is downloaded.
     GoogleApps {
         #[command(subcommand)]
         command: GoogleAppsCmd,
     },
+}
+
+/// The data root every `google-apps` subcommand works on.
+#[derive(clap::Args)]
+struct GoogleAppsRoot {
+    /// The data root (default: `atl-gapps` beside the user's ATL data root, e.g. `~/.local/share/atl-gapps`, kept apart from the ATL root).
+    #[arg(long)]
+    data_root: Option<PathBuf>,
+}
+
+impl GoogleAppsRoot {
+    fn resolve(&self) -> Result<PathBuf> {
+        google_apps::data_root(self.data_root.as_deref())
+    }
 }
 
 #[derive(Subcommand)]
@@ -65,25 +79,23 @@ enum GoogleAppsCmd {
     /// Map PATH (a GApps zip or directory: `system/product/**`, `system/system_ext/**`) into the data root's partitions. Refused unless every APK is signed by Google's certificate, while microG is installed, and while atld holds the data root.
     Import {
         path: PathBuf,
-        /// The data root (default: the user's ATL data root).
-        #[arg(long)]
-        data_root: Option<PathBuf>,
+        #[command(flatten)]
+        root: GoogleAppsRoot,
     },
     /// Remove the import (`partitions/`). The next atld start has no Google apps.
     Remove {
-        #[arg(long)]
-        data_root: Option<PathBuf>,
+        #[command(flatten)]
+        root: GoogleAppsRoot,
     },
     /// List the files of the import below the data root's partitions; `none` when absent.
     Status {
-        #[arg(long)]
-        data_root: Option<PathBuf>,
+        #[command(flatten)]
+        root: GoogleAppsRoot,
     },
     /// The guided step: what works and what will not, the terms (accepted by typing), where to get a package (you download it), the import of the file you name, then how to start Play Store and register the device. Nothing is downloaded.
     Setup {
-        /// The data root (default: `atl-gapps` beside the user's ATL data root, e.g. `~/.local/share/atl-gapps`).
-        #[arg(long)]
-        data_root: Option<PathBuf>,
+        #[command(flatten)]
+        root: GoogleAppsRoot,
         /// Non-interactive runs only (stdin not a terminal; refused in a terminal): `google-licence-uncertified-device` accepts the terms the run prints: Google's apps are licensed by Google, not by ATL; you obtained the package yourself; the device is uncertified, so integrity-gated apps refuse.
         #[arg(long, value_name = "WHAT", requires = "package")]
         acknowledge: Option<String>,
@@ -137,8 +149,8 @@ fn main() -> Result<()> {
 fn google_apps(command: GoogleAppsCmd) -> Result<()> {
     let mut out = std::io::stdout();
     match command {
-        GoogleAppsCmd::Import { path, data_root } => {
-            let root = atl_data_root::resolve(data_root.as_deref())?;
+        GoogleAppsCmd::Import { path, root } => {
+            let root = root.resolve()?;
             for s in atl_system_import::import(&path, &root, GOOGLE_SIGNERS)? {
                 writeln!(out, "signer {} trusted yes {}", s.sha256, s.path)?;
             }
@@ -148,8 +160,8 @@ fn google_apps(command: GoogleAppsCmd) -> Result<()> {
                 root.display()
             )?;
         }
-        GoogleAppsCmd::Remove { data_root } => {
-            let root = atl_data_root::resolve(data_root.as_deref())?;
+        GoogleAppsCmd::Remove { root } => {
+            let root = root.resolve()?;
             let removed = atl_system_import::remove(&root)?;
             let what = if removed {
                 "removed"
@@ -158,8 +170,8 @@ fn google_apps(command: GoogleAppsCmd) -> Result<()> {
             };
             writeln!(out, "user-supplied Google apps (uncertified): {what}")?;
         }
-        GoogleAppsCmd::Status { data_root } => {
-            let root = atl_data_root::resolve(data_root.as_deref())?;
+        GoogleAppsCmd::Status { root } => {
+            let root = root.resolve()?;
             let files = atl_system_import::status(&root)?;
             if files.is_empty() {
                 writeln!(out, "user-supplied Google apps (uncertified): none")?;
@@ -169,13 +181,13 @@ fn google_apps(command: GoogleAppsCmd) -> Result<()> {
             }
         }
         GoogleAppsCmd::Setup {
-            data_root,
+            root,
             acknowledge,
             package,
         } => {
             let stdin = std::io::stdin();
             let consent = google_apps::consent(acknowledge.zip(package), stdin.is_terminal())?;
-            let root = google_apps::data_root(data_root.as_deref())?;
+            let root = root.resolve()?;
             google_apps::setup(&consent, &root, GOOGLE_SIGNERS, &mut stdin.lock(), &mut out)?;
         }
     }

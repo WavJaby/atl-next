@@ -35,6 +35,60 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// Without `--data-root` every subcommand works on `<data home>/atl-gapps`, never the ATL root `<data home>/atl` (XDG data home set for the child only: test environment, read by the platform layer's XDG lookup).
+#[test]
+fn every_subcommand_defaults_to_the_atl_gapps_root() {
+    let home = scratch("default-root");
+    let run = |args: &[&str], stdin: &str| {
+        use std::io::Write;
+        let mut child = Command::new(bin())
+            .arg("google-apps")
+            .args(args)
+            .env("XDG_DATA_HOME", &home)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let gapps_file = home.join("atl-gapps/partitions/product/app/G/G.apk");
+    let atl_file = home.join("atl/partitions/product/app/A/A.apk");
+    for f in [&gapps_file, &atl_file] {
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, b"x").unwrap();
+    }
+    let status = run(&["status"], "");
+    assert!(status.status.success(), "{}", text(&status.stderr));
+    assert_eq!(text(&status.stdout), "product/app/G/G.apk\n");
+    let import = run(&["import", home.join("absent.zip").to_str().unwrap()], "");
+    assert!(!import.status.success());
+    assert!(
+        text(&import.stderr).contains("atl-gapps: partitions/ exists"),
+        "{}",
+        text(&import.stderr)
+    );
+    let setup = run(&["setup"], "no\n");
+    assert!(!setup.status.success());
+    let shown = format!("into the data root '{}/atl-gapps'", home.display());
+    assert!(
+        text(&setup.stdout).contains(&shown),
+        "{}",
+        text(&setup.stdout)
+    );
+    let removed = run(&["remove"], "");
+    assert!(removed.status.success());
+    assert!(text(&removed.stdout).contains("user-supplied Google apps (uncertified): removed"));
+    assert!(!home.join("atl-gapps/partitions").exists());
+    assert!(atl_file.is_file(), "the ATL root was touched");
+}
+
 #[test]
 fn absent_import_reads_none_and_removes_nothing() {
     let root = scratch("none");
