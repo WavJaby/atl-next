@@ -83,7 +83,7 @@ fn plan(uid: u32, pkg: &str, net: bool, extra: Vec<Mount>) -> Plan {
         nested_userns: false,
         keep_caps: 0,
         proc: false,
-        landlock: true,
+        landlock: atl_specialize::Landlock::Required,
         cwd: None,
     }
 }
@@ -534,7 +534,7 @@ fn parent_plan() -> Result<Plan, String> {
         keep_caps: u64::MAX,
         proc: true,
         nice: false,
-        landlock: false,
+        landlock: atl_specialize::Landlock::Off,
         seccomp: None,
         cwd: None,
     })

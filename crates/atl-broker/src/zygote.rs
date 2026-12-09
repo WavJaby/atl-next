@@ -187,13 +187,19 @@ fn own(p: &Path, grant: Grant) -> atl_specialize::Mount {
 }
 
 /// The sandbox plan of zygote child `spawn` (its mounts completed) over `root`: an exec'd app's plan ([`crate::plan_of`]) with the zygote's view as bind sources, and what a fork differs in.
-fn plan(spawn: &Spawn, root: &[RootEntry], seccomp: Vec<u8>, nice: bool) -> Plan {
+fn plan(
+    spawn: &Spawn,
+    root: &[RootEntry],
+    seccomp: Vec<u8>,
+    nice: bool,
+    landlock: atl_specialize::Landlock,
+) -> Plan {
     let src = Sources {
         stage: Path::new(STAGE),
         hwbinder: Some(Path::new(HWBINDER)),
         area: Some(Path::new(PROPERTY_AREA)),
     };
-    let mut plan = plan_of(spawn, Profile::App, root, &src, seccomp, nice);
+    let mut plan = plan_of(spawn, Profile::App, root, &src, seccomp, nice, landlock);
     // no pid namespace of its own: the zygote's hidepid /proc, writable as a plain procfs (a web process's launcher writes its uid_map and max_user_namespaces through it; what the app's uid may not write stays refused by procfs itself)
     plan.proc = false;
     plan.mounts.insert(0, own(Path::new("/proc"), Grant::Rw));
@@ -235,7 +241,7 @@ fn zygote_plan(spawn: &Spawn, root: &[RootEntry], stage: &Path) -> Plan {
         keep_caps: u64::MAX,
         proc: true,
         nice: false,
-        landlock: false,
+        landlock: atl_specialize::Landlock::Off,
         seccomp: None,
         cwd: None,
     }
@@ -451,7 +457,13 @@ impl Broker {
         zygote.view.complete(&mut spawn)?;
         let inet = spawn.inet();
         let program = app_seccomp(Profile::App, inet, self.app_seccomp)?;
-        let mut plan = plan(&spawn, &host_root()?, program, self.app_seccomp);
+        let mut plan = plan(
+            &spawn,
+            &host_root()?,
+            program,
+            self.app_seccomp,
+            self.landlock,
+        );
         let group = AppGroup::new()?;
         let mut fds = vec![
             FdRole::Cgroup,

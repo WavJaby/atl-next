@@ -35,7 +35,13 @@ fn gate() -> std::io::Result<ExitCode> {
     let log = std::fs::File::create(&log_path)?;
     // nothing spawned here, so the stage stays unused
     let stage = log_path.with_extension("stage");
-    let (broker, mut process) = atl_broker::Broker::start(&exe, SANDBOX.as_ref(), &stage, log)?;
+    let (broker, mut process) = atl_broker::Broker::start(
+        &exe,
+        SANDBOX.as_ref(),
+        &stage,
+        log,
+        atl_broker::Landlock::Required,
+    )?;
     let status = process.child.wait()?;
     drop(broker);
     let _ = std::fs::remove_dir(&stage);

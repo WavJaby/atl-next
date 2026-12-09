@@ -196,6 +196,7 @@ pub(crate) fn start_binderd(root: &Path, out: &Path, log: &Path) -> Result<(Brok
         // beside the log: a dir of the gate's own, never a bind source
         &log.with_extension("stage"),
         std::fs::File::create(log)?,
+        atl_broker::Landlock::Required,
     )
     .context("starting atl-binderd")
 }

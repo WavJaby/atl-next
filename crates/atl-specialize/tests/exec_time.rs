@@ -71,7 +71,7 @@ fn plan(case: &str) -> Plan {
         keep_caps: 0,
         proc: true,
         nice: false,
-        landlock: false,
+        landlock: atl_specialize::Landlock::Off,
         seccomp: None,
         cwd: None,
     }
@@ -551,7 +551,7 @@ fn unbound_path_refused_by_landlock() {
         "control: without Landlock `/` lists"
     );
     let mut p = plan("landlock");
-    p.landlock = true;
+    p.landlock = atl_specialize::Landlock::Required;
     let (out, code, err) = run(&p, script);
     assert_eq!((out.as_str(), code), ("refused\nexec\n", Some(0)), "{err}");
     assert!(err.contains("atl-sandbox: landlock abi="), "{err}");

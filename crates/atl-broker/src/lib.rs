@@ -11,7 +11,7 @@
 pub mod adb;
 pub mod app_env;
 mod cgroup;
-pub use atl_specialize::ChildExit;
+pub use atl_specialize::{ChildExit, Landlock};
 pub use cgroup::AppGroup;
 pub mod control;
 pub mod gpu;
@@ -318,7 +318,11 @@ fn covered(spawn: &Spawn, name: &str) -> bool {
 
 /// binderd's plan ([`Profile::BinderDaemon`]): `files` (its executable's ELF closure, [`elf_closure`]) read-only at their own paths on an empty root (tmpfs at `stage`), Landlock over exactly those.
 /// Its own user namespace as nobody (65534), every namespace but net (its admin socket is stdin), a new session, no capability, no /proc or /dev: its only fds are the admin socket, stderr, and the sockets it creates or receives.
-fn binderd_plan(files: &[PathBuf], stage: &Path) -> io::Result<atl_specialize::Plan> {
+fn binderd_plan(
+    files: &[PathBuf],
+    stage: &Path,
+    landlock: atl_specialize::Landlock,
+) -> io::Result<atl_specialize::Plan> {
     Ok(atl_specialize::Plan {
         uid: BINDERD_ID,
         id_map: atl_specialize::IdMap::Single,
@@ -342,7 +346,7 @@ fn binderd_plan(files: &[PathBuf], stage: &Path) -> io::Result<atl_specialize::P
         keep_caps: 0,
         proc: false,
         nice: false,
-        landlock: true,
+        landlock,
         seccomp: Some(seccomp::filter(Profile::BinderDaemon, true)?),
         cwd: None,
     })
@@ -370,6 +374,7 @@ fn plan_of(
     src: &Sources<'_>,
     seccomp: Vec<u8>,
     nice: bool,
+    landlock: atl_specialize::Landlock,
 ) -> atl_specialize::Plan {
     let installer = profile == Profile::Installer;
     let web = profile == Profile::WebProcess;
@@ -410,7 +415,7 @@ fn plan_of(
         keep_caps: 0,
         proc: true,
         nice,
-        landlock: true,
+        landlock,
         seccomp: Some(seccomp),
         cwd: spawn.cwd.clone(),
     }
@@ -824,6 +829,8 @@ pub struct Broker {
     spawning: Arc<Mutex<()>>,
     /// Whether apps get the thread-priority rule of the app seccomp filter (seccomp.rs); off only for the `--no-app-seccomp` check. The INTERNET rules are on regardless.
     app_seccomp: bool,
+    /// The Landlock layer of every sandbox but the zygote's (atld `--landlock`).
+    landlock: atl_specialize::Landlock,
     /// atl-sandbox, the exec-time launcher ([`launch_sandbox`]): every process but the zygote's children runs under it, web processes joined to their app's ([`WebSpawner::start`]).
     sandbox: PathBuf,
     /// An empty dir of the broker's own each launch mounts its root on, inside its own mount namespace: launches never see each other's ([`Sources::stage`]).
@@ -846,6 +853,7 @@ pub struct WebSpawnHost {
 struct WebSpawner {
     sandbox: PathBuf,
     app_seccomp: bool,
+    landlock: atl_specialize::Landlock,
     loose: bool,
     spawning: Arc<Mutex<()>>,
     /// The app's leaf's `cgroup.procs` (zygote route): each web process joins it, as it shares no pid namespace of the app's own to die with.
@@ -996,12 +1004,13 @@ fn start_sandbox(
 impl Broker {
     /// Starts binderd (`program`) on atl-sandbox `sandbox` in [`Profile::BinderDaemon`] ([`binderd_plan`]) with its admin connection on stdin and its stderr (counters) to `log`, and the broker over the other end of that connection.
     /// Dropping the Broker closes admin, which ends binderd; the returned process is the launcher, which exits with binderd's status.
-    /// `stage`: the root's mount point, made here and kept empty (no bind source may lie under it).
+    /// `stage`: the root's mount point, made here and kept empty (no bind source may lie under it). `landlock`: the Landlock layer of binderd and every later sandbox but the zygote's.
     pub fn start(
         program: &Path,
         sandbox: &Path,
         stage: &Path,
         log: File,
+        landlock: atl_specialize::Landlock,
     ) -> io::Result<(Broker, Process)> {
         fs::create_dir_all(stage)?;
         let (admin, theirs) = socketpair(
@@ -1010,7 +1019,7 @@ impl Broker {
             SocketFlags::CLOEXEC,
             None,
         )?;
-        let plan = binderd_plan(&elf_closure(program)?, stage)?;
+        let plan = binderd_plan(&elf_closure(program)?, stage, landlock)?;
         let process = launch_sandbox(
             sandbox,
             SandboxLaunch {
@@ -1027,7 +1036,7 @@ impl Broker {
             None,
         )
         .map_err(|e| other(format!("starting binderd {}: {e}", program.display())))?;
-        Ok((Broker::new(admin, sandbox, stage), process))
+        Ok((Broker::new(admin, sandbox, stage, landlock), process))
     }
 
     /// The broker's own view as a plan's bind sources: host `/dev/null` behind `/dev/hwbinder`, the spawn's property area.
@@ -1045,11 +1054,17 @@ impl Broker {
         rustix::net::shutdown(&self.admin, rustix::net::Shutdown::Both).map_err(io::Error::from)
     }
 
-    fn new(admin: OwnedFd, sandbox: &Path, stage: &Path) -> Self {
+    fn new(
+        admin: OwnedFd,
+        sandbox: &Path,
+        stage: &Path,
+        landlock: atl_specialize::Landlock,
+    ) -> Self {
         Broker {
             admin,
             spawning: Arc::new(Mutex::new(())),
             app_seccomp: true,
+            landlock,
             sandbox: sandbox.to_path_buf(),
             stage: stage.to_path_buf(),
             webspawn: None,
@@ -1100,6 +1115,7 @@ impl Broker {
             &self.sources(&spawn),
             seccomp,
             self.app_seccomp,
+            self.landlock,
         );
         // the desktop's variables the sandbox reads (app_env::APP_ENV), then the spawn's own (later winning on a clash); nothing else of atld's environment
         let mut env = host_env();
@@ -1218,6 +1234,7 @@ impl Broker {
         let spawner = WebSpawner {
             sandbox: self.sandbox.clone(),
             app_seccomp: self.app_seccomp,
+            landlock: self.landlock,
             loose: self.loose_web,
             spawning: Arc::clone(&self.spawning),
             cgroup,
@@ -1305,6 +1322,7 @@ impl WebSpawner {
             &src,
             seccomp,
             false,
+            self.landlock,
         );
         if self.loose {
             sandbox_plan.nested_userns = true;
@@ -1375,6 +1393,7 @@ impl Broker {
             &self.sources(&spawn),
             seccomp::filter(Profile::Installer, true)?,
             false,
+            self.landlock,
         );
         launch_sandbox(
             &self.sandbox,
@@ -1412,6 +1431,7 @@ impl Broker {
             &self.sources(&spawn),
             seccomp::filter(Profile::Adb, true)?,
             false,
+            self.landlock,
         );
         plan.id_map = atl_specialize::IdMap::External;
         plan.keep_caps = adb::ADBD_CAPS;
@@ -1603,7 +1623,15 @@ mod tests {
             hwbinder: Some(Path::new(HOST_NULL)),
             area: sp.property_area.as_deref(),
         };
-        plan_of(sp, profile, root, &src, vec![0; 8], true)
+        plan_of(
+            sp,
+            profile,
+            root,
+            &src,
+            vec![0; 8],
+            true,
+            atl_specialize::Landlock::Required,
+        )
     }
 
     /// A plan's binds as (sandbox path, grant), in mount order.
@@ -1737,7 +1765,13 @@ mod tests {
             )]
         );
         assert_eq!((p.uid, p.stage.as_path()), (10_123, Path::new("/s")));
-        assert!(p.proc && p.net && p.nice && p.landlock && p.seccomp.is_some());
+        assert!(
+            p.proc
+                && p.net
+                && p.nice
+                && p.landlock == atl_specialize::Landlock::Required
+                && p.seccomp.is_some()
+        );
         assert!(!p.isolate && !p.new_session && !p.nested_userns && p.keep_caps == 0);
         assert_eq!(p.cwd, None);
     }
@@ -1768,12 +1802,18 @@ mod tests {
     #[test]
     fn binderd_plan_shape() {
         let files: Vec<PathBuf> = vec!["/b/atl-binderd".into(), "/lib64/ld.so".into()];
-        let p = binderd_plan(&files, Path::new("/s")).expect("plan");
+        let p = binderd_plan(&files, Path::new("/s"), atl_specialize::Landlock::Required)
+            .expect("plan");
         assert_eq!(
             (p.uid, p.id_map),
             (BINDERD_ID, atl_specialize::IdMap::Single)
         );
-        assert!(p.isolate && p.new_session && p.landlock && p.seccomp.is_some());
+        assert!(
+            p.isolate
+                && p.new_session
+                && p.landlock == atl_specialize::Landlock::Required
+                && p.seccomp.is_some()
+        );
         assert!(!p.net && !p.nested_userns && !p.proc && !p.nice && p.keep_caps == 0);
         assert!(
             p.cwd.is_none()
@@ -1925,7 +1965,13 @@ mod tests {
             ]
         );
         assert_eq!(p.uid, INSTALLER_UID);
-        assert!(p.proc && !p.net && p.new_session && p.landlock && p.seccomp.is_some());
+        assert!(
+            p.proc
+                && !p.net
+                && p.new_session
+                && p.landlock == atl_specialize::Landlock::Required
+                && p.seccomp.is_some()
+        );
     }
 
     /// Golden plan of Profile::WebProcess, written from flatpak-spawn `--sandbox --no-network` (webspawn.rs): the app's uid, no hwbinder node, no `/dev/socket`, no context file but an empty
@@ -1960,7 +2006,11 @@ mod tests {
         );
         assert_eq!(p.uid, 10_123);
         assert!(p.proc && !p.net && p.isolate && p.new_session && !p.nested_userns);
-        assert!(p.landlock && p.keep_caps == 0 && p.seccomp.is_some());
+        assert!(
+            p.landlock == atl_specialize::Landlock::Required
+                && p.keep_caps == 0
+                && p.seccomp.is_some()
+        );
     }
 
     /// The installer profile refuses what it does not give: another uid, a device, a manifest right, a link, the context-manager role. The spawn it accepts has none of them.

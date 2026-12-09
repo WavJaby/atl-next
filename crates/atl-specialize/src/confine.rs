@@ -10,20 +10,53 @@ use landlock::{
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use rustix::thread::{CapabilitySet, CapabilitySets};
 
-use crate::{Error, Grant, Plan, Step};
+use crate::{Error, Grant, Landlock, Plan, Step};
 
 /// The newest Landlock ABI asked for (the launcher's `WANT`).
 const WANT: ABI = ABI::V6;
 /// One `struct sock_filter`: code u16, jt u8, jf u8, k u32.
 const SOCK_FILTER_LEN: usize = 8;
 
-/// What confinement achieved, for the launcher's log line.
-pub(crate) struct Confined {
-    /// The Landlock ABI in effect; None: the plan asked for no Landlock.
-    pub landlock_abi: Option<i32>,
+/// The log line of a process started without Landlock under [`Landlock::WhenAvailable`].
+pub(crate) const ABSENT_LINE: &str = "landlock absent: the kernel does not implement Landlock; no file-access confinement (landlock when-available)";
+
+/// What the Landlock layer achieved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Effect {
+    /// The plan asked for none.
+    Off,
+    /// Enforced at this ABI.
+    Abi(i32),
+    /// Kernel without Landlock, skipped by [`Landlock::WhenAvailable`].
+    Absent,
 }
 
-fn landlock(plan: &Plan) -> Result<i32, Error> {
+/// What confinement achieved, for the launcher's log line.
+pub(crate) struct Confined {
+    pub landlock: Effect,
+}
+
+/// The verdict on `restrict_self`'s answer under `mode`: NotImplemented is [`Effect::Absent`] under WhenAvailable only; a ruleset the kernel did not enforce fails in every mode
+/// (partial enforcement, an older ABI than [`WANT`], passes as before).
+fn verdict(
+    mode: Landlock,
+    ruleset: RulesetStatus,
+    kernel: LandlockStatus,
+) -> Result<Effect, String> {
+    match kernel {
+        LandlockStatus::Available { effective_abi, .. }
+            if ruleset != RulesetStatus::NotEnforced =>
+        {
+            Ok(Effect::Abi(effective_abi as i32))
+        }
+        LandlockStatus::NotImplemented if mode == Landlock::WhenAvailable => Ok(Effect::Absent),
+        _ => Err(format!(
+            "not enforced: ruleset {ruleset:?}, landlock {kernel:?}"
+        )),
+    }
+}
+
+fn landlock(plan: &Plan) -> Result<Effect, Error> {
     let err = |e: landlock::RulesetError| std::io::Error::other(e.to_string());
     let read = AccessFs::Execute | AccessFs::ReadFile | AccessFs::ReadDir;
     let write = read
@@ -75,17 +108,10 @@ fn landlock(plan: &Plan) -> Result<i32, Error> {
         .restrict_self()
         .map_err(err)
         .step("landlock restrict")?;
-    match status.landlock {
-        LandlockStatus::Available { effective_abi, .. }
-            if status.ruleset != RulesetStatus::NotEnforced =>
-        {
-            Ok(effective_abi as i32)
-        }
-        _ => Err(Error {
-            step: "landlock enforce",
-            source: std::io::Error::other(format!("not enforced: {status:?}")),
-        }),
-    }
+    verdict(plan.landlock, status.ruleset, status.landlock).map_err(|e| Error {
+        step: "landlock enforce",
+        source: std::io::Error::other(e),
+    })
 }
 
 /// Drops every capability but `keep` (bit n = capability n): from the bounding set, the three sets, and ambient, where the kept ones are raised so they survive exec without file capabilities.
@@ -156,14 +182,57 @@ pub(crate) fn confine(plan: &Plan) -> Result<Confined, Error> {
         )
         .step("rlimit nice")?;
     }
-    let landlock_abi = if plan.landlock {
-        Some(landlock(plan)?)
-    } else {
-        None
+    let landlock = match plan.landlock {
+        Landlock::Off => Effect::Off,
+        Landlock::Required | Landlock::WhenAvailable => landlock(plan)?,
     };
     drop_capabilities(plan.keep_caps)?;
     if let Some(program) = &plan.seccomp {
         seccomp(program)?;
     }
-    Ok(Confined { landlock_abi })
+    Ok(Confined { landlock })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Effect, Landlock, LandlockStatus, RulesetStatus, verdict};
+    use landlock::ABI;
+
+    #[test]
+    fn not_implemented_is_absent_only_when_available() {
+        let none = LandlockStatus::NotImplemented;
+        assert_eq!(
+            verdict(Landlock::WhenAvailable, RulesetStatus::NotEnforced, none),
+            Ok(Effect::Absent)
+        );
+        assert!(verdict(Landlock::Required, RulesetStatus::NotEnforced, none).is_err());
+    }
+
+    #[test]
+    fn not_enforced_on_a_landlock_kernel_fails_in_both_modes() {
+        let on = LandlockStatus::Available {
+            effective_abi: ABI::V3,
+            kernel_abi: Some(3),
+        };
+        for mode in [Landlock::Required, Landlock::WhenAvailable] {
+            assert!(verdict(mode, RulesetStatus::NotEnforced, on).is_err());
+            assert_eq!(
+                verdict(mode, RulesetStatus::FullyEnforced, on),
+                Ok(Effect::Abi(3))
+            );
+            assert_eq!(
+                verdict(mode, RulesetStatus::PartiallyEnforced, on),
+                Ok(Effect::Abi(3))
+            );
+        }
+        // compiled in, disabled at boot: not "absent"
+        assert!(
+            verdict(
+                Landlock::WhenAvailable,
+                RulesetStatus::NotEnforced,
+                LandlockStatus::NotEnabled
+            )
+            .is_err()
+        );
+    }
 }

@@ -391,6 +391,7 @@ fn serve(dir: &Path, state: &Path) -> Result<()> {
         &bin.join("atl-sandbox"),
         &dir.join("binderd.stage"),
         std::fs::File::create(dir.join(BINDERD_LOG))?,
+        atl_broker::Landlock::Required,
     )
     .context("starting atl-binderd")?;
     let view = dir.join(VIEW);

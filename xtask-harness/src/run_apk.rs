@@ -133,6 +133,9 @@ pub struct Args {
     /// atld `--tilt-keys`: held left / right (or a / d) tilt the device for accelerometer games, at atld's default angle, ramp and rate.
     #[arg(long)]
     tilt_keys: bool,
+    /// atld `--landlock`: `required` (atld's default) or `when-available`, for a target whose kernel has no Landlock.
+    #[arg(long, default_value = "required")]
+    landlock: atl_broker::Landlock,
     /// atld `--mouse-touch`: the left mouse button (a drive's `tap` / `swipe`) reaches the app as one finger. atld's default, on; `false` is exact AOSP input.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     mouse_touch: bool,
@@ -203,6 +206,9 @@ pub struct RemoteArgs {
     /// atld `--tilt-keys`, as for `run-apk`.
     #[arg(long)]
     tilt_keys: bool,
+    /// atld `--landlock`, as for `run-apk`: `when-available` for a target whose kernel has no Landlock.
+    #[arg(long, default_value = "required")]
+    landlock: atl_broker::Landlock,
     /// atld `--mouse-touch`, as for `run-apk`.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     mouse_touch: bool,
@@ -309,6 +315,7 @@ impl Args {
             break_input,
             break_route: false,
             tilt_keys: false,
+            landlock: atl_broker::Landlock::Required,
             mouse_touch: false,
             esc_back: false,
             exit_with_last_app: false,
@@ -1286,6 +1293,7 @@ impl RemoteArgs {
             break_input: false,
             break_route: false,
             tilt_keys: self.tilt_keys,
+            landlock: self.landlock,
             mouse_touch: self.mouse_touch,
             esc_back: self.esc_back,
             exit_with_last_app: self.exit_with_last_app,
@@ -2009,7 +2017,7 @@ pub(crate) fn configure(
     } else {
         rt
     };
-    Ok(rt.with_app_env(&args.app_env))
+    Ok(rt.with_app_env(&args.app_env).with_landlock(args.landlock))
 }
 
 /// The foreign ABI the APKs `apks` share ([`foreign_abi`] of each): one configured runtime serves them all, so they must agree.

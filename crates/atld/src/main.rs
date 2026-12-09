@@ -232,6 +232,10 @@ struct Args {
     /// Test only: apps start without the thread-priority rule of the app seccomp filter (atl-broker seccomp.rs), the deliberate-failure check of that rule: without it queued-work-looper dies with SecurityException. The INTERNET rules stay.
     #[arg(long)]
     no_app_seccomp: bool,
+    /// The sandboxes' Landlock layer (file-access confinement; namespaces and seccomp are on in every mode): `required` fails a start on a kernel without Landlock;
+    /// `when-available` (desktop adaptation for kernels built without it) enforces it where the kernel implements it and otherwise starts without it, each such process logging `landlock absent`.
+    #[arg(long, default_value = "required")]
+    landlock: atl_broker::Landlock,
     /// A variable every app process gets (repeat): `KEY=VALUE`. The only way besides the desktop's forwarded names (atl-broker app_env::APP_ENV) a value reaches an app; e.g. a run's RUST_LOG or GDK_DEBUG. Not the allocator, the probes or the services.
     #[arg(long = "app-env", value_parser = app_env_var)]
     app_env: Vec<(OsString, OsString)>,
@@ -2800,6 +2804,7 @@ fn run(a: &Args) -> Result<ExitCode> {
         &sandbox,
         &r.stage(),
         std::fs::File::create(r.log("binderd"))?,
+        a.landlock,
     )?;
     let broker = if a.no_app_seccomp {
         broker.without_app_seccomp()

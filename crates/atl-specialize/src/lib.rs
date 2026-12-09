@@ -224,6 +224,44 @@ pub enum IdMap {
     External,
 }
 
+/// The Landlock layer of a plan. Namespaces and seccomp are not affected by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Landlock {
+    /// No Landlock: a process that confines its own children (the zygote).
+    Off,
+    /// Enforced; a kernel without it (or a ruleset it does not enforce) fails the start.
+    Required,
+    /// Enforced where the kernel implements Landlock; a kernel built without it (NotImplemented) skips this layer only, logged as absent. A not-enforced ruleset still fails.
+    /// Desktop adaptation for vendor kernels without CONFIG_SECURITY_LANDLOCK (atld `--landlock when-available`).
+    WhenAvailable,
+}
+
+impl std::str::FromStr for Landlock {
+    type Err = String;
+
+    /// The setting's values: `required`, `when-available` (`off` is the zygote's own, not a setting).
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "required" => Ok(Landlock::Required),
+            "when-available" => Ok(Landlock::WhenAvailable),
+            _ => Err(format!(
+                "{s:?}: landlock mode is `required` or `when-available`"
+            )),
+        }
+    }
+}
+
+/// The setting's value as [`FromStr`](std::str::FromStr) reads it; `off` for the zygote's.
+impl fmt::Display for Landlock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Landlock::Off => "off",
+            Landlock::Required => "required",
+            Landlock::WhenAvailable => "when-available",
+        })
+    }
+}
+
 /// What one sandboxed process becomes: a zygote child ([`specialize`]) or an exec'd program ([`exec::run`]).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Plan {
@@ -256,7 +294,7 @@ pub struct Plan {
     /// Raise the soft RLIMIT_NICE to the hard limit (atl-broker `NiceTiers`).
     pub nice: bool,
     /// Landlock over exactly the plan's paths; off only for a process that confines its own children (the zygote).
-    pub landlock: bool,
+    pub landlock: Landlock,
     /// The seccomp program as atl-broker's `seccomp_filter` bytes (`struct sock_filter` array, host byte order), installed last; None: no filter.
     pub seccomp: Option<Vec<u8>>,
     /// Working directory in the new root; None: `/`.
@@ -315,12 +353,32 @@ pub fn specialize(plan: &Plan) -> Result<(), Error> {
     if plan.new_session {
         rustix::process::setsid().step("setsid")?;
     }
-    confine::confine(plan).map(drop)
+    let confined = confine::confine(plan)?;
+    if confined.landlock == confine::Effect::Absent {
+        let _ = std::io::Write::write_all(
+            &mut std::io::stderr(),
+            format!("atl-specialize: {}\n", confine::ABSENT_LINE).as_bytes(),
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::ChildExit;
+    use super::{ChildExit, Landlock};
+
+    #[test]
+    fn landlock_modes_parse_and_off_is_no_setting() {
+        assert_eq!("required".parse::<Landlock>(), Ok(Landlock::Required));
+        assert_eq!(
+            "when-available".parse::<Landlock>(),
+            Ok(Landlock::WhenAvailable)
+        );
+        assert!("off".parse::<Landlock>().is_err());
+        assert!("Required".parse::<Landlock>().is_err());
+        assert_eq!(Landlock::WhenAvailable.to_string(), "when-available");
+        assert_eq!(Landlock::Required.to_string(), "required");
+    }
 
     #[test]
     fn a_child_exit_round_trips_and_nothing_else_parses() {

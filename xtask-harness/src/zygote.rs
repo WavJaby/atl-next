@@ -184,7 +184,7 @@ fn plan(uid: u32, work: &Path, build: &[PathBuf]) -> Result<Plan> {
         nested_userns: false,
         keep_caps: 0,
         proc: false,
-        landlock: true,
+        landlock: atl_specialize::Landlock::Required,
         cwd: None,
     })
 }
@@ -332,7 +332,7 @@ fn zygote_plan(work: &Path, stage: &Path) -> Result<Plan> {
         keep_caps: u64::MAX,
         proc: true,
         nice: false,
-        landlock: false,
+        landlock: atl_specialize::Landlock::Off,
         seccomp: None,
         cwd: None,
     })

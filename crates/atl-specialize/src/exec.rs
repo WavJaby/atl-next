@@ -508,8 +508,10 @@ fn program_main(plan: &Plan, program: &OsString, args: &[OsString]) -> Error {
             .step("capset effective")?;
         }
         let confined = confine::confine(plan)?;
-        if let Some(abi) = confined.landlock_abi {
-            say(&format!("landlock abi={abi}"));
+        match confined.landlock {
+            confine::Effect::Abi(abi) => say(&format!("landlock abi={abi}")),
+            confine::Effect::Absent => say(&confine::ABSENT_LINE),
+            confine::Effect::Off => {}
         }
         Ok::<(), Error>(())
     })();

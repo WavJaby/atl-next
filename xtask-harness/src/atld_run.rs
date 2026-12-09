@@ -608,6 +608,8 @@ pub struct Runtime {
     omitted_services: Vec<String>,
     /// atld `--tilt-keys` plus these extra atld args (`--tilt-max-deg` ...), when set.
     tilt_keys: Option<Vec<String>>,
+    /// atld `--landlock`; `required` (atld's default) unless a run asks.
+    landlock: atl_broker::Landlock,
     /// atld `--mouse-touch`: the left button is one finger. Off unless a run asks: a gate asserts exact AOSP input by default.
     mouse_touch: bool,
     /// atld `--esc-back`: an unhandled Esc falls back to Back (the keyboard map's overlay). Off unless a run asks, as `mouse_touch`.
@@ -1222,6 +1224,7 @@ impl Runtime {
             sensor_service: true,
             omitted_services: Vec::new(),
             tilt_keys: None,
+            landlock: atl_broker::Landlock::Required,
             mouse_touch: false,
             esc_back: false,
             exit_with_last_app: false,
@@ -1810,6 +1813,12 @@ impl Runtime {
     /// atld `--tilt-keys` (the desktop key tilt) with `extra` atld args, e.g. `--tilt-max-deg 30`.
     pub fn with_tilt_keys(mut self, extra: &[String]) -> Self {
         self.tilt_keys = Some(extra.to_vec());
+        self
+    }
+
+    /// atld `--landlock mode`.
+    pub fn with_landlock(mut self, mode: atl_broker::Landlock) -> Self {
+        self.landlock = mode;
         self
     }
 
@@ -2556,6 +2565,7 @@ impl Runtime {
         if self.break_vk_driver_files {
             cmd.arg("--break-vk-driver-files");
         }
+        cmd.arg("--landlock").arg(self.landlock.to_string());
         if !self.app_seccomp {
             cmd.arg("--no-app-seccomp");
         }
