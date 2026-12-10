@@ -662,6 +662,12 @@ mirrors = [
     "frameworks/base/services/core/java/com/android/server/slice/SliceManagerService.java#SliceManagerService",
 ]
 
+[device_policy]
+src = ["crates/atl-services/src/device_policy.rs"]
+mirrors = [
+    "frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/DevicePolicyManagerService.java#DevicePolicyManagerService",
+]
+
 [sec_key_att_app_id_provider]
 src = ["crates/atl-services/src/key_attestation.rs"]
 mirrors = [

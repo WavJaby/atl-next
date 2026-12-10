@@ -84,6 +84,8 @@ pub mod content;
 #[cfg(feature = "converter")]
 pub mod device_idle;
 #[cfg(feature = "converter")]
+pub mod device_policy;
+#[cfg(feature = "converter")]
 pub mod display;
 #[cfg(feature = "converter")]
 pub mod input;

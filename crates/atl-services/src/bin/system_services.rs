@@ -196,6 +196,8 @@ const DEVICE_IDLE: &str = "deviceidle";
 const SHORTCUT: &str = "shortcut";
 /// Context.SLICE_SERVICE (SliceManager's constructor looks ISliceManager up by it).
 const SLICE: &str = "slice";
+/// Context.DEVICE_POLICY_SERVICE (DevicePolicyManager comes from getServiceOrThrow on it).
+const DEVICE_POLICY: &str = "device_policy";
 /// BatteryStats.SERVICE_NAME and BatteryService's registrar name: BatteryManager needs both (SystemServiceRegistry.java:507); `--omit-service batterystats` omits both.
 const BATTERY_STATS: &str = "batterystats";
 const BATTERY_PROPERTIES: &str = "batteryproperties";
@@ -708,6 +710,8 @@ fn main() -> Result<()> {
         atl_services::slice::new_binder(Arc::clone(&table), Arc::clone(&permissions)),
     )
     .context("addService slice")?;
+    binder::add_service(DEVICE_POLICY, atl_services::device_policy::new_binder())
+        .context("addService device_policy")?;
     if !a.omit_service.iter().any(|s| s == BATTERY_STATS) {
         // BatteryService's constructor waits for the declared health HAL (HealthServiceWrapperAidl); undeclared = atld ran without `--health`: no battery services, said so
         if binder::is_declared(atl_services::battery::IHEALTH).context("isDeclared IHealth")? {
