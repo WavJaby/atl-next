@@ -37,9 +37,11 @@ pub const FLATPAK_INFO: &str = "/.flatpak-info";
 pub const FDS: usize = 4;
 /// The largest request accepted: WebKit forwards its whole environment (`--env=` per variable, FlatpakLauncher.cpp).
 pub const MAX_MESSAGE: usize = 256 * 1024;
-/// The programs a request may name: (directory name, file name) of WebKit's web process; a path qualifies only under `/usr` (host-installed, read-only in every sandbox).
-/// The network process is absent: WebKit spawns it directly, with the app's rights (ProcessLauncherGLib: only `--sandbox` processes go through flatpak-spawn).
-pub const PROGRAMS: &[(&str, &str)] = &[("webkitgtk-6.0", "WebKitWebProcess")];
+/// The file name a request may name: WebKit's web process. Its directory is WebKitGTK's build-time PKGLIBEXECDIR, which distros pick freely (Debian `/usr/lib/<triplet>/webkitgtk-6.0`,
+/// others `/usr/libexec/libwebkitgtk-6_0-0`); no host-side source names it (a string in libwebkitgtk's rodata only), so the directory is judged by trust, not name: under `/usr`, and the file
+/// and every ancestor owned like `/` and not group/other-writable ([`system_file`]) -- what only the host's package manager can put there.
+/// The network and GPU processes are absent: WebKit spawns them directly, with the app's rights (ProcessLauncherGLib: only `--sandbox` processes go through flatpak-spawn).
+pub const PROGRAM: &str = "WebKitWebProcess";
 /// `--sandbox-flag` values WebKit passes (FlatpakLauncher.cpp); `share-gpu` gives the app's DRM nodes, `share-sound` the host's PulseAudio-protocol socket ([`AppView::pulse`], the web process's only
 /// sound grant: WebKitGTK plays through GStreamer's autoaudiosink, which picks pulsesink), the rest give nothing (no session bus, no display socket is shown).
 pub const SANDBOX_FLAGS: &[&str] = &[
@@ -154,16 +156,23 @@ fn plain(p: &Path) -> bool {
             .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
 }
 
-/// Whether `p` names a [`PROGRAMS`] row under `/usr` (by text; [`admit`] also requires it be the canonical path of a regular file).
+/// Whether `p` names [`PROGRAM`] under `/usr` (by text; [`admit`] also requires it be canonical and a [`system_file`]).
 pub fn program_allowed(p: &Path) -> bool {
-    fn name(q: Option<&Path>) -> Option<&str> {
-        q.and_then(Path::file_name).and_then(|n| n.to_str())
-    }
-    plain(p)
-        && p.starts_with("/usr")
-        && PROGRAMS
-            .iter()
-            .any(|(dir, file)| name(Some(p)) == Some(*file) && name(p.parent()) == Some(*dir))
+    plain(p) && p.starts_with("/usr") && p.file_name().is_some_and(|n| n == PROGRAM)
+}
+
+/// `p` is a regular file, and it and every ancestor dir are owned by `/`'s owner and not group/other-writable: no user (the app's uid included) can have placed or swapped it.
+/// `/`'s owner, not uid 0: inside a user namespace host root shows as the overflow uid.
+pub fn system_file(p: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(root) = std::fs::metadata("/").map(|m| m.uid()) else {
+        return false;
+    };
+    let trusted = |q: &Path| {
+        std::fs::symlink_metadata(q).is_ok_and(|m| m.uid() == root && m.mode() & 0o022 == 0)
+    };
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file())
+        && p.ancestors().all(trusted)
 }
 
 /// Variables the web process does not get: the loader's (the paths they name are not in its view), the broker's own fds, and libpulse's (`share-sound` alone names its server).
@@ -181,12 +190,12 @@ fn ro_bound(p: &Path) -> bool {
         .any(|d| p.starts_with(Path::new("/").join(d)))
 }
 
-/// Checks `req` against the app's view. `canonical`: a path's canonical form on the host (None = absent); `is_file`: whether a host path is a regular file. Refusals are not counted here ([`admit`] counts).
+/// Checks `req` against the app's view. `canonical`: a path's canonical form on the host (None = absent); `system_file`: [`system_file`] on the host. Refusals are not counted here ([`admit`] counts).
 pub fn check(
     req: &Request,
     app: &AppView,
     canonical: impl Fn(&Path) -> Option<PathBuf>,
-    is_file: impl Fn(&Path) -> bool,
+    system_file: impl Fn(&Path) -> bool,
 ) -> Result<Plan, Refusal> {
     if !req.sandbox {
         return Err(refuse("unsandboxed", "no --sandbox"));
@@ -200,7 +209,7 @@ pub fn check(
     let program = PathBuf::from(&req.program);
     if !program_allowed(&program)
         || canonical(&program).as_deref() != Some(program.as_path())
-        || !is_file(&program)
+        || !system_file(&program)
     {
         return Err(refuse("program", req.program.clone()));
     }
@@ -290,7 +299,7 @@ pub const SOUND_NO_SERVER: &str = "sound-no-server";
 
 /// [`check`] on the host's filesystem, a refusal counted (`refused WebProcessSpawn.<what>`) and answered.
 pub fn admit(req: &Request, app: &AppView) -> Result<Plan, Reply> {
-    check(req, app, |p| std::fs::canonicalize(p).ok(), Path::is_file)
+    check(req, app, |p| std::fs::canonicalize(p).ok(), system_file)
         .inspect(|plan| {
             for _ in &plan.already_bound {
                 atl_diag::answered(INTERFACE, RO_EXPOSE_ALREADY_BOUND);
@@ -478,8 +487,36 @@ mod tests {
                     Some(p.to_path_buf())
                 }
             },
-            |p| p.to_string_lossy().ends_with("Process"),
+            |p| {
+                let s = p.to_string_lossy();
+                s.ends_with("Process") && !s.contains("writable")
+            },
         )
+    }
+
+    /// The web process is admitted wherever the distro's WebKitGTK keeps its libexec dir: Debian multiarch, a plain libexec name, ademo's `libwebkitgtk-6_0-0`.
+    #[test]
+    fn web_process_in_any_system_libexec_dir_is_admitted() {
+        for p in [
+            WEB,
+            "/usr/lib/riscv64-linux-gnu/webkitgtk-6.0/WebKitWebProcess",
+            "/usr/libexec/webkitgtk-6.0/WebKitWebProcess",
+            "/usr/libexec/libwebkitgtk-6_0-0/WebKitWebProcess",
+        ] {
+            let req = Request {
+                program: p.into(),
+                ..web()
+            };
+            assert!(fs_check(&req).is_ok(), "{p} must be admitted");
+        }
+    }
+
+    /// Root-owned system files pass; a file the user owns (this test binary) does not, nor a missing one.
+    #[test]
+    fn system_file_needs_root_ownership() {
+        assert!(system_file(Path::new("/etc/passwd")));
+        assert!(!system_file(&std::env::current_exe().unwrap()));
+        assert!(!system_file(Path::new("/usr/missing/WebKitWebProcess")));
     }
 
     fn expose(path: &str, writable: bool, must_exist: bool) -> Request {
@@ -606,7 +643,7 @@ mod tests {
         assert_eq!(plan.env, vec![("HOME".into(), "/tmp".into())]);
     }
 
-    /// Only WebKit's web process under /usr is spawnable: another binary, WebKit's other helpers, a copy outside /usr, a path that is not plain or not canonical are refused as `program`.
+    /// Only WebKit's web process under /usr is spawnable: another binary, WebKit's other helpers, a copy outside /usr, a path that is not plain, not canonical or not a system file are refused as `program`.
     #[test]
     fn only_the_web_process_is_spawnable() {
         for p in [
@@ -618,7 +655,7 @@ mod tests {
             "/usr/lib/../../data/data/com.example/webkitgtk-6.0/WebKitWebProcess",
             "usr/lib/webkitgtk-6.0/WebKitWebProcess",
             "/usr/lib/link/webkitgtk-6.0/WebKitWebProcess",
-            "/usr/lib/webkitgtk-4.1/WebKitWebProcess",
+            "/usr/local/writable/WebKitWebProcess",
         ] {
             let req = Request {
                 program: p.into(),
