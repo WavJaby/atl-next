@@ -158,11 +158,7 @@ fn google_apps(command: GoogleAppsCmd) -> Result<()> {
                 writeln!(out, "signer {} trusted yes {}", s.sha256, s.path)?;
             }
             for s in &imported.skipped {
-                writeln!(
-                    out,
-                    "skipped (not Google-signed): {} signer sha256 {}",
-                    s.path, s.sha256
-                )?;
+                writeln!(out, "{}", s.line())?;
             }
             writeln!(
                 out,

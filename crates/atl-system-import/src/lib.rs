@@ -5,7 +5,8 @@
 //! - Layout: `system/product/**` and `system/system_ext/**` are placed. The flashable zip's installer entries are skipped, never read or placed: `META-INF/**`, the top-level `build.prop` and `toybox`, and `system/addon.d/**`. Any other entry refuses, naming it.
 //!   Symlinks, special files and absolute or `..` names refuse.
 //! - Signer: a core app ([`CORE_PACKAGES`], matched by manifest package name) must be signed by a digest of the trusted set (the shipped command binds [`GOOGLE_SIGNERS`]; the gate binds the platform role's).
-//!   Every other `.apk` signed by the set is placed; one that is not is skipped with its app dir (see [`app_dir`]) and listed in [`Imported::skipped`]. Identity only: AOSP's ApkSignatureVerifier still verifies each signature at the scan.
+//!   Any other `.apk` the set signed is placed. One it did not sign, or whose signer cannot be read, is skipped with its app dir (see [`app_dir`]) and listed in [`Imported::skipped`]. An APK whose manifest cannot be read is not a core app.
+//!   Identity only: AOSP's ApkSignatureVerifier still verifies each signature at the scan.
 //! - Refused, nothing written: a core app not signed by the set, microG installed (`apps/<gms|gsf>/apk/base.apk` signed outside the set), `partitions/` present (`remove` first), an atld holding the data root ([`atl_data_root::lock`]).
 //!   The Play Store is not checked for microG: ATL's billing stub has its name and is signed by the platform role.
 //! - Writes: staged in `partitions.import/`, then renamed to `partitions/` (one rename; a crash leaves only the staging dir, which the next import or `remove` clears).
@@ -51,11 +52,43 @@ pub struct ApkSigner {
     pub sha256: String,
 }
 
-/// What [`import`] did: the APKs placed, and the ones skipped as not Google-signed (listed, not copied), each with its signer; both in path order.
+/// What [`import`] did: the APKs placed, and the ones skipped as not verified (listed, not copied), each with why; both in path order.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Imported {
     pub placed: Vec<ApkSigner>,
-    pub skipped: Vec<ApkSigner>,
+    pub skipped: Vec<Skipped>,
+}
+
+/// An APK not placed: its path under the partition root and why it is not verified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skipped {
+    pub path: String,
+    pub why: Unverified,
+}
+
+/// Why a skipped APK is not verified: its signer was read and is not in the trusted set, or no signer could be read (the reader's reason).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unverified {
+    NotGoogle { sha256: String },
+    NoSigner { reason: String },
+}
+
+impl Unverified {
+    fn text(&self) -> String {
+        match self {
+            Unverified::NotGoogle { sha256 } => {
+                format!("not Google-signed (signer sha256 {sha256})")
+            }
+            Unverified::NoSigner { reason } => format!("no signer read ({reason})"),
+        }
+    }
+}
+
+impl Skipped {
+    /// The line the tools print: `skipped: <path>: <why>`.
+    pub fn line(&self) -> String {
+        format!("skipped: {}: {}", self.path, self.why.text())
+    }
 }
 
 /// Imports `src` (a GApps zip or a directory) into `data_root`'s partition sources. A core app must be signed by a digest in `trusted`; another APK not signed by one is skipped with its app dir.
@@ -272,55 +305,54 @@ struct Checked {
     skipped_at: Vec<PathBuf>,
 }
 
-/// Reads each APK's signer and package name. A core app not signed by `trusted` refuses, as does a core app sharing a dir with a skipped one.
-/// Any other APK is placed when `trusted` signed it, else skipped with its [`app_dir`]. Refuses an input with no APK.
+/// Reads each APK's signer and package name. An APK `trusted` signed is placed. Any other is skipped with its [`app_dir`], unless it is a core app by name: that refuses.
+/// A placed APK sharing a dir with a skipped one refuses too: the skip would drop it with its dir. An unreadable name means not a core app, and an unreadable signer means not verified: both skip.
+/// Refuses an input with no APK.
 fn check(input: &mut Input, entries: &[Entry], trusted: &[Fingerprint]) -> Result<Checked> {
     let mut imported = Imported::default();
     let mut skipped_at = Vec::new();
-    let mut core_at = Vec::new();
+    let mut placed_at = Vec::new();
     for e in entries
         .iter()
         .filter(|e| e.rel.extension().is_some_and(|x| x == "apk"))
     {
         let path = e.rel.display().to_string();
         let bytes = input.read(&e.source)?;
-        let cert = apk_sig::signing_certificate(&bytes)
-            .with_context(|| format!("{path}: no signer read"))?;
-        let fp = fingerprint(cert);
-        let package =
-            package_name(&bytes).with_context(|| format!("{path}: no package name read"))?;
-        let signer = ApkSigner {
-            path,
-            sha256: hex(&fp),
+        let signer = apk_sig::signing_certificate(&bytes)
+            .map(fingerprint)
+            .map_err(|e| format!("{e:#}"));
+        let core = package_name(&bytes).is_ok_and(|p| CORE_PACKAGES.contains(&p.as_str()));
+        let why = match signer {
+            Ok(fp) if trusted.contains(&fp) => {
+                placed_at.push(e.rel.clone());
+                imported.placed.push(ApkSigner {
+                    path,
+                    sha256: hex(&fp),
+                });
+                continue;
+            }
+            Ok(fp) => Unverified::NotGoogle { sha256: hex(&fp) },
+            Err(reason) => Unverified::NoSigner { reason },
         };
-        let signed_by_trusted = trusted.contains(&fp);
-        if CORE_PACKAGES.contains(&package.as_str()) {
-            ensure!(
-                signed_by_trusted,
-                "{}: not Google-signed (signer sha256 {}); the import takes only the Google signer set",
-                signer.path,
-                signer.sha256
-            );
-            core_at.push(e.rel.clone());
-            imported.placed.push(signer);
-        } else if signed_by_trusted {
-            imported.placed.push(signer);
-        } else {
-            skipped_at.push(app_dir(&e.rel));
-            imported.skipped.push(signer);
-        }
+        ensure!(
+            !core,
+            "{path}: {}; a core app must be signed by the Google signer set",
+            why.text()
+        );
+        skipped_at.push(app_dir(&e.rel));
+        imported.skipped.push(Skipped { path, why });
     }
     ensure!(
         !imported.placed.is_empty() || !imported.skipped.is_empty(),
         "no APK under system/product or system/system_ext: nothing to import"
     );
-    if let Some(core) = core_at
+    if let Some(placed) = placed_at
         .iter()
         .find(|c| skipped_at.iter().any(|dir| c.starts_with(dir)))
     {
         bail!(
-            "{}: shares its directory with an app that is not Google-signed (skipped); the import takes this core app, so it cannot skip that directory",
-            core.display()
+            "{}: shares its directory with an app that is not Google-signed (skipped); the import places this app, so it cannot skip that directory",
+            placed.display()
         );
     }
     Ok(Checked {
@@ -363,7 +395,9 @@ fn stage(input: &mut Input, entries: &[Entry], data_root: &Path) -> Result<()> {
         .with_context(|| format!("placing {}", staging.display()))
 }
 
+/// Writes `entries` under `staging`, which exists after this even when nothing is placed (every APK skipped): the rename to `partitions/` needs it.
 fn write_entries(input: &mut Input, entries: &[Entry], staging: &Path) -> Result<()> {
+    std::fs::create_dir_all(staging)?;
     for e in entries {
         let dest = staging.join(&e.rel);
         std::fs::create_dir_all(dest.parent().context("a placed file has a parent dir")?)?;

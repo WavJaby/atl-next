@@ -152,9 +152,9 @@ fn setup_without_typed_consent_is_refused_and_writes_nothing() {
     assert!(!root.exists());
 }
 
-/// The shipped set is Google's only: an acknowledged run over a package with an unsigned APK stops at the signer check, naming the APK and the fix.
+/// An acknowledged run over a package with an APK no signer can be read from goes on: the APK is skipped and listed, and not copied.
 #[test]
-fn acknowledged_setup_keeps_the_strict_signer_check() {
+fn acknowledged_setup_skips_an_unsigned_app_and_lists_it() {
     let work = scratch("setup-signer");
     let dir = work.join("tree/system/product/priv-app/X");
     std::fs::create_dir_all(&dir).unwrap();
@@ -171,21 +171,18 @@ fn acknowledged_setup_keeps_the_strict_signer_check() {
         ],
         "",
     );
-    assert!(!out.status.success());
-    let err = text(&out.stderr);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
     assert!(
-        err.contains("import refused: product/priv-app/X/X.apk"),
-        "{err}"
+        stdout.contains("skipped: product/priv-app/X/X.apk: no signer read ("),
+        "{stdout}"
     );
-    assert!(
-        err.contains("use the package as downloaded from its project, unmodified"),
-        "{err}"
-    );
-    assert!(!root.join("partitions").exists());
+    assert!(!root.join("partitions/product/priv-app/X").exists());
 }
 
+/// An APK no signer can be read from is skipped and listed, not refused: the import goes on and copies nothing of it.
 #[test]
-fn unsigned_apk_is_refused_naming_it() {
+fn unsigned_apk_is_skipped_and_listed() {
     let work = scratch("unsigned");
     let tree = work.join("tree");
     let dir: &Path = &tree.join("system/product/priv-app/X");
@@ -198,13 +195,16 @@ fn unsigned_apk_is_refused_naming_it() {
         "--data-root",
         root.to_str().unwrap(),
     ]);
-    assert!(!out.status.success());
-    let err = text(&out.stderr);
-    assert!(err.contains("product/priv-app/X/X.apk"), "{err}");
-    assert!(!root.join("partitions").exists());
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    assert!(
+        stdout.contains("skipped: product/priv-app/X/X.apk: no signer read ("),
+        "{stdout}"
+    );
+    assert!(!root.join("partitions/product/priv-app/X").exists());
 }
 
-/// A flashable zip's installer files beside a product APK are skipped: the refusal is the APK's signer, not the layout.
+/// A flashable zip's installer files beside a product APK are skipped; the APK is skipped by its signer, and the layout is not refused.
 #[test]
 fn installer_files_are_skipped_not_refused_as_layout() {
     let work = scratch("installer");
@@ -227,9 +227,12 @@ fn installer_files_are_skipped_not_refused_as_layout() {
         "--data-root",
         root.to_str().unwrap(),
     ]);
-    assert!(!out.status.success());
-    let err = text(&out.stderr);
-    assert!(err.contains("product/priv-app/X/X.apk"), "{err}");
-    assert!(!err.contains("not in the GApps layout"), "{err}");
-    assert!(!root.join("partitions").exists());
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    assert!(
+        stdout.contains("skipped: product/priv-app/X/X.apk"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("not in the GApps layout"), "{stdout}");
+    assert!(!root.join("partitions/product/priv-app/X").exists());
 }

@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use atl_layout::Layout;
-use atl_system_import::{Fingerprint, GOOGLE_SIGNERS, Imported};
+use atl_system_import::{Fingerprint, GOOGLE_SIGNERS, Imported, Unverified};
 
 use crate::app::kill_pid;
 use crate::atld_run::{Package, Run, Runtime, Signer};
@@ -1509,7 +1509,7 @@ fn user_partition_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode>
 }
 
 /// Row `import` (plan U1b, D-G3 a, D-G5, D-G6): the user-supplied Google apps import (atl-system-import) of the privapp fixture as a GApps-shaped layout (`system/product/...`, installer noise: META-INF, top-level build.prop and toybox),
-/// as a directory and as a zip. Checks: the shipped Google set skips the platform-signed APK (non-core), listing it with its SHA-256; a core-named APK under another key refuses, writing nothing; the platform set imports one APK, `trusted yes`;
+/// as a directory and as a zip. Checks: the shipped Google set skips the platform-signed APK (non-core), listing it with its SHA-256, and an APK with no readable signer, listing it with the reason; a core-named APK under another key refuses, writing nothing; the platform set imports one APK, `trusted yes`;
 /// the next start passes row `user-partition`'s privapp checks; remove deletes `partitions/` and the next start scans one package fewer; a testkey copy renamed `com.google.android.gms`,
 /// installed as a session by atld, makes the import refuse `microG installed`; an atld holding the root refuses it naming its pid; an entry under `system/app/` refuses, naming it;
 /// the billing stub is not placed beside an import and is placed without one (control). The expected digest is openssl's over the role's certificate, not the code under test's.
@@ -1574,7 +1574,30 @@ fn import_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
     checks.push((
         format!("row import: the Google set skips the non-core platform-signed APK, listing it with its SHA-256 {platform_sha}"),
         skipped.placed.is_empty()
-            && matches!(skipped.skipped.as_slice(), [s] if s.path == apk_rel && s.sha256 == platform_sha),
+            && matches!(skipped.skipped.as_slice(), [s] if s.path == apk_rel
+                && matches!(&s.why, Unverified::NotGoogle { sha256 } if *sha256 == platform_sha)),
+    ));
+    // an APK no signer can be read from (no signing block) is not verified either: skipped with its reason, the platform APK still skipped
+    let unsigned_rel = "product/app/Unsigned/Unsigned.apk";
+    let unsigned_src = dir.join("unsigned.apk");
+    std::fs::write(&unsigned_src, b"no signing block: not a signed APK")?;
+    let mut with_unsigned = layout.to_vec();
+    with_unsigned.push((format!("system/{unsigned_rel}"), unsigned_src));
+    let tree_unsigned = dir.join("tree-unsigned");
+    write_tree(&tree_unsigned, &with_unsigned)?;
+    let unsigned_data = fresh_data_dir(&dir, "unsigned")?;
+    let unsigned = atl_system_import::import(&tree_unsigned, &unsigned_data, GOOGLE_SIGNERS);
+    checks.push((
+        "row import: an APK no signer can be read from is skipped and listed with its reason, the Google set's refusal not applied to a non-core APK".into(),
+        matches!(&unsigned, Ok(i) if i.placed.is_empty() && i.skipped.len() == 2
+            && i.skipped.iter().any(|s| s.path == unsigned_rel && matches!(&s.why, Unverified::NoSigner { .. }))
+            && i.skipped.iter().any(|s| s.path == apk_rel && matches!(s.why, Unverified::NotGoogle { .. }))),
+    ));
+    checks.push((
+        "row import: the skipped unsigned APK's dir is not placed".into(),
+        !unsigned_data
+            .join("partitions/product/app/Unsigned")
+            .exists(),
     ));
     checks.push((
         "row import: the skipped APK's dir is not placed".into(),

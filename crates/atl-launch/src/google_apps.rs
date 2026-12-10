@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! `google-apps setup` (req:16): the guided step of ATL's install flow for user-supplied Google apps (uncertified); one call a future installer makes. Also the one data root of every `google-apps` subcommand ([`data_root`]).
 //! Order ([`setup`]): what works / what will not -> the terms + consent -> where the package comes from (project name and page; the user downloads it) -> the file path -> signer check + import
-//! ([`atl_system_import::import`]: core apps signed by the trusted set; other APKs not Google-signed are skipped and listed) -> how to start Play Store, read the GSF android_id and register it. Every refusal comes before any write, names the cause and the fix.
+//! ([`atl_system_import::import`]: core apps signed by the trusted set; other APKs not verified as Google-signed are skipped and listed) -> how to start Play Store, read the GSF android_id and register it. Every refusal comes before any write, names the cause and the fix.
 //! Consent ([`consent`]): interactive = the user types [`CONSENT_PHRASE`] after the terms; no default, anything else (EOF included) stops. Non-interactive (developers, CI) = `--acknowledge` naming
 //! [`ACKNOWLEDGEMENT`] plus `--package`, only when stdin is not a terminal, so no flag skips the reading in a terminal; the whole text is printed either way.
 //! No network path, by construction: the flow's only I/O is the reader and writer it is given and the import's filesystem reads and writes; the crate links no network crate (test
@@ -100,7 +100,7 @@ pub fn setup(
          - Google's apps (Google Play services, Google Services Framework, Play Store) are Google's proprietary software, licensed by Google, not by ATL. ATL does not ship, download or license them.\n\
          - You obtain the package yourself, from its project, and you are responsible for following Google's terms and the package project's terms.\n\
          - Google's help says Google apps on devices that are not Play Protect certified are not licensed by Google ({UNCERTIFIED_HELP}).\n\
-         - ATL checks that Google Play services, Google Services Framework and Play Store are signed by Google's certificate. Other apps in the package that are not Google-signed are not copied; they are listed as skipped. ATL copies the rest unchanged into the data root {root}.\n\
+         - ATL checks that Google Play services, Google Services Framework and Play Store are signed by Google's certificate. Other apps in the package that ATL cannot verify as Google-signed (not signed by Google, or signer unreadable) are not copied; they are listed as skipped. ATL copies the rest unchanged into the data root {root}.\n\
          - To undo: atl-launch google-apps remove --data-root {root}"
     )?;
     let package = match consent {
@@ -167,11 +167,7 @@ pub fn setup(
         writeln!(out, "signer {} trusted yes {}", s.sha256, s.path)?;
     }
     for s in &imported.skipped {
-        writeln!(
-            out,
-            "skipped (not Google-signed): {} signer sha256 {}",
-            s.path, s.sha256
-        )?;
+        writeln!(out, "{}", s.line())?;
     }
     let gservices = quote(&package_dir(data_root, GSF, Item::Data).join(GSERVICES_DB));
     writeln!(
@@ -277,15 +273,25 @@ mod tests {
 
     /// A test-key APK: a real zip whose `AndroidManifest.xml` names `package`, with the signing block (certificate `cert`) before the central directory, as APKs are laid out.
     fn fixture_apk(package: &str, cert: &[u8]) -> Vec<u8> {
+        fixture_with(
+            &atl_system_import::apk_sig::manifest_xml(package),
+            Some(cert),
+        )
+    }
+
+    /// A zip with `manifest` as its `AndroidManifest.xml`; the signing block for `cert` before the central directory when `cert` is Some, none (unsigned) otherwise.
+    fn fixture_with(manifest: &[u8], cert: Option<&[u8]>) -> Vec<u8> {
         use std::io::Write as _;
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         let stored = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Stored);
         zip.start_file("AndroidManifest.xml", stored)
             .expect("entry");
-        zip.write_all(&atl_system_import::apk_sig::manifest_xml(package))
-            .expect("manifest");
+        zip.write_all(manifest).expect("manifest");
         let mut file = zip.finish().expect("zip").into_inner();
+        let Some(cert) = cert else {
+            return file;
+        };
         // the EOCD record (no comment) is the last 22 bytes; its central-directory offset moves with the block
         let eocd = file.len() - 22;
         let cd = u32::from_le_bytes(file[eocd + 16..eocd + 20].try_into().expect("4")) as usize;
@@ -534,15 +540,101 @@ mod tests {
             imported.skipped[0].path,
             "product/app/MarkupGoogle_v2/MarkupGoogle_v2.apk"
         );
-        assert_eq!(imported.skipped[0].sha256, OTHER_CERT_SHA256);
+        assert_eq!(
+            imported.skipped[0].why,
+            atl_system_import::Unverified::NotGoogle {
+                sha256: OTHER_CERT_SHA256.to_owned()
+            }
+        );
         assert!(text.contains(&format!(
-            "skipped (not Google-signed): product/app/MarkupGoogle_v2/MarkupGoogle_v2.apk signer sha256 {OTHER_CERT_SHA256}"
+            "skipped: product/app/MarkupGoogle_v2/MarkupGoogle_v2.apk: not Google-signed (signer sha256 {OTHER_CERT_SHA256})"
         )), "{text}");
         assert!(!root.join("partitions/product/app/MarkupGoogle_v2").exists());
         assert!(
             root.join("partitions/product/etc/permissions/privapp-permissions-markup.xml")
                 .is_file()
         );
+    }
+
+    /// A non-core APK with no readable signer (no signing block) is not verified: skipped and listed with the reader's reason; the rest is imported.
+    #[test]
+    fn non_core_app_without_a_readable_signer_is_skipped_and_listed() {
+        let unsigned = fixture_with(
+            &atl_system_import::apk_sig::manifest_xml("com.example.unsigned"),
+            None,
+        );
+        let unsigned_rel = "system/product/app/Unsigned/Unsigned.apk";
+        let (_dir, pkg, root) = tree("no-signer", &core(), &[(unsigned_rel, &unsigned[..])]);
+        let typed = format!("I accept\n{}\n", pkg.display());
+        let (r, text) = run(&Consent::Interactive, &root, &trusted(), &typed);
+        let imported = r.expect("imported");
+        assert_eq!(imported.placed.len(), 3);
+        assert_eq!(imported.skipped.len(), 1);
+        assert_eq!(
+            imported.skipped[0].path,
+            "product/app/Unsigned/Unsigned.apk"
+        );
+        assert!(
+            matches!(&imported.skipped[0].why, atl_system_import::Unverified::NoSigner { reason }
+                if reason.contains("no APK signing block before the central directory")),
+            "{:?}",
+            imported.skipped[0]
+        );
+        assert!(
+            text.contains(
+                "skipped: product/app/Unsigned/Unsigned.apk: no signer read (no APK signing block"
+            ),
+            "{text}"
+        );
+        assert!(!root.join("partitions/product/app/Unsigned").exists());
+    }
+
+    /// A core app with no readable signer refuses, naming it: a core app is never skipped, and nothing is written.
+    #[test]
+    fn core_app_without_a_readable_signer_is_refused() {
+        let unsigned = fixture_with(
+            &atl_system_import::apk_sig::manifest_xml("com.google.android.gms"),
+            None,
+        );
+        let (_dir, pkg, root) = tree(
+            "core-no-signer",
+            &[(GSF, CERT), (PLAY_STORE, CERT)],
+            &[(GMS.0, &unsigned[..])],
+        );
+        let typed = format!("I accept\n{}\n", pkg.display());
+        let e = err(run(&Consent::Interactive, &root, &trusted(), &typed).0);
+        assert!(
+            e.contains(
+                "product/priv-app/GmsCore/GmsCore.apk: no signer read (no APK signing block"
+            ),
+            "{e}"
+        );
+        assert!(
+            e.contains("a core app must be signed by the Google signer set"),
+            "{e}"
+        );
+        assert!(!root.join("partitions").exists());
+    }
+
+    /// An APK whose manifest cannot be read is not classed as a core app: under another key it is skipped and listed, not refused.
+    #[test]
+    fn unreadable_manifest_under_another_key_is_skipped_not_refused() {
+        let unnamed = fixture_with(b"not a binary manifest", Some(OTHER_CERT));
+        let rel = "system/product/app/Unnamed/Unnamed.apk";
+        let (_dir, pkg, root) = tree("no-name", &core(), &[(rel, &unnamed[..])]);
+        let typed = format!("I accept\n{}\n", pkg.display());
+        let imported = run(&Consent::Interactive, &root, &trusted(), &typed)
+            .0
+            .expect("imported");
+        assert_eq!(imported.placed.len(), 3);
+        assert_eq!(imported.skipped.len(), 1);
+        assert_eq!(
+            imported.skipped[0].why,
+            atl_system_import::Unverified::NotGoogle {
+                sha256: OTHER_CERT_SHA256.to_owned()
+            }
+        );
+        assert!(!root.join("partitions/product/app/Unnamed").exists());
     }
 
     /// A package without a core app imports the rest: a missing core app is not an error, only a present one is checked.
@@ -574,6 +666,28 @@ mod tests {
         let e = err(run(&Consent::Interactive, &root, &trusted(), &typed).0);
         assert!(
             e.contains("shares its directory with an app that is not Google-signed"),
+            "{e}"
+        );
+        assert!(!root.join("partitions").exists());
+    }
+
+    /// A Google-signed non-core APK sharing its dir with a skipped APK would be dropped with that dir: refused, nothing placed.
+    #[test]
+    fn placed_app_sharing_a_dir_with_a_skipped_apk_is_refused() {
+        let mut apks = core();
+        apks.push((
+            ("system/product/app/Shared/Shared.apk", "com.example.shared"),
+            CERT,
+        ));
+        apks.push((
+            ("system/product/app/Shared/Other.apk", "com.example.other"),
+            OTHER_CERT,
+        ));
+        let (_dir, pkg, root) = tree("placed-shared-dir", &apks, &[]);
+        let typed = format!("I accept\n{}\n", pkg.display());
+        let e = err(run(&Consent::Interactive, &root, &trusted(), &typed).0);
+        assert!(
+            e.contains("product/app/Shared/Shared.apk: shares its directory with an app that is not Google-signed"),
             "{e}"
         );
         assert!(!root.join("partitions").exists());
