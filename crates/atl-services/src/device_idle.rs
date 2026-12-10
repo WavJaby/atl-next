@@ -2,8 +2,10 @@
 //! The `deviceidle` service (DeviceIdleController.BinderService, apex/jobscheduler/service/java/com/android/server/DeviceIdleController.java :2130): PowerExemptionManager's constructor (:529-531) and
 //! DeviceIdleManager wrap it, so without it PowerManager.isIgnoringBatteryOptimizations (:2701-2702) NPEs. SystemServer publishes it on every device (:2696 publishBinderService).
 //! Allowlists: the system ones come from SystemConfig `allow-in-power-save(-except-idle)` (services/core/java/com/android/server/SystemConfig.java :1069-1096), the user one from Settings'
-//! battery-optimisation screen. No sysconfig file of this runtime declares either tag (its sysconfig inputs: atld's feature file and AOSP's framework-sysconfig.xml, which has neither) and nothing adds to the user set (every mutator needs
-//! DEVICE_POWER, signature), so every list is empty and every package reads "not exempt": AOSP's answer for a third-party app on a fresh device. ATL never dozes apps, but AOSP answers the
+//! battery-optimisation screen. ATL's own sysconfig inputs (atld's feature file, AOSP's framework-sysconfig.xml) declare neither tag; user-imported system packages may (system_config.rs reads them,
+//! and the activity service's background service-start check honours allow-in-power-save: activity.rs `on_device_idle_allowlist`). This binder does not read them yet: it answers every list empty and
+//! every package "not exempt", AOSP's answer for a third-party app on a fresh device, wrong only for a sysconfig-listed system package. Nothing adds to the user set (every mutator needs
+//! DEVICE_POWER, signature). ATL never dozes apps, but AOSP answers the
 //! allowlist state whether or not idle restrictions are active, so the answer stays (behaviour decision 3 does not change what an app observes here).
 //! - isPowerSaveWhitelistApp / ...ExceptIdleApp (:2245-2259): filterAppAccess (invisible package -> false), then the sets (:3153-3165) -> false either way.
 //! - get*Whitelist* (:3055-3190): the (empty) sets, filtered by visibility.

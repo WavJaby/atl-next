@@ -233,14 +233,14 @@ pub(crate) enum Lookup {
     Denied(String),
 }
 
-/// The service a lookup found: its component, uid, process and ServiceInfo, and what the background-start check reads (targetSdk, FLAG_PERSISTENT).
+/// The service a lookup found: its component, uid, process and ServiceInfo, and what the background-start check reads (targetSdk, the service-start exemption: FLAG_PERSISTENT or the device-idle allowlist).
 pub(crate) struct Looked {
     pub(crate) component: (String, String),
     pub(crate) uid: u32,
     pub(crate) process: String,
     pub(crate) info: ServiceInfo,
     pub(crate) target_sdk: i32,
-    pub(crate) persistent: bool,
+    pub(crate) exempt: bool,
 }
 
 /// A ComponentName the binder answers with, as ActiveServices builds its sentinels: "!" a permission, "?" a background start, "!!" a failed process start.
@@ -358,7 +358,7 @@ impl Inner {
             process,
             info: package::service_info(p, &packages, decl, package::STOCK_PM_FLAGS),
             target_sdk: p.app().target_sdk_version,
-            persistent: self.persistent_app(&component.package),
+            exempt: self.service_start_exempt(&component.package, p.uid),
         }))
     }
 
@@ -508,7 +508,7 @@ impl Inner {
             &st.uids,
             looked.uid,
             looked.target_sdk,
-            looked.persistent,
+            looked.exempt,
             started,
             require_foreground,
             self.now_ms(),
@@ -833,10 +833,10 @@ impl Inner {
             let Some(p) = packages.by_name(&component.0) else {
                 continue;
             };
-            let persistent = self.persistent_app(&component.0);
+            let exempt = self.service_start_exempt(&component.0, uid);
             if st
                 .uids
-                .start_mode(uid, p.app().target_sdk_version, persistent, now)
+                .start_mode(uid, p.app().target_sdk_version, exempt, now)
                 == StartMode::Normal
             {
                 continue;

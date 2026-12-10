@@ -311,6 +311,8 @@ fn main() -> Result<()> {
     };
     // the allow list goes to the activity service, whose sends add INCLUDE_BACKGROUND to its actions; the libraries below are the rest
     let implicit_broadcasts = system.implicit_broadcasts;
+    // allow-in-power-save goes to the activity service: its system packages' uids are exempt from the background service-start check (AMS mDeviceIdleAllowlist)
+    let power_save = system.power_save;
     // the privapp-permissions lists go to the permission states: a system priv-app's privileged permission of android's needs its row (ro.control_privapp_permissions=enforce)
     let privapp = system.privapp;
     let mut libraries: BTreeMap<String, Library> = a.shared_libraries.into_iter().collect();
@@ -408,6 +410,7 @@ fn main() -> Result<()> {
         notices.clone(),
         a.hw_timeouts,
         implicit_broadcasts,
+        power_save,
     );
     // the boot's sessions: one batch, published once (Installer::publish); the permissions and the table are the ones the services already hold
     let installed = install::Installer::new(

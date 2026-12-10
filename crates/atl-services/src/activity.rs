@@ -862,6 +862,8 @@ struct Inner {
     kill_armed: Mutex<std::collections::BTreeSet<TaskId>>,
     /// the sysconfig allow list (SystemConfig.getAllowImplicitBroadcasts, system_config.rs): send_broadcast_locked adds INCLUDE_BACKGROUND to an intent of one of these actions
     implicit_broadcasts: std::collections::BTreeSet<String>,
+    /// SystemConfig.getAllowInPowerSave (system_config.rs): package names; their system packages' appIds are AMS's mDeviceIdleAllowlist ([`Inner::on_device_idle_allowlist`])
+    power_save: std::collections::BTreeSet<String>,
     /// the activity service's delayed messages (am_handler.rs): removeTask's kill, the uid settle sweep, an empty headless process's grace
     handler: AmHandler<Timer, Timer>,
     /// the clock of the delayed messages: uid_state's times are elapsed ms from here ([`Inner::now_ms`])
@@ -1014,6 +1016,7 @@ impl ActivityManager {
     /// and a turned Task's window is resized through them. `display_callbacks` are the display service's: a display change reaches them.
     /// `back_finish` false is the test-only break (`--no-back-finish`): see [`ActivityClientController::back_finish`]. `root_back`: see [`RootBack`]. `orientation_reshape`: see [`OrientationReshape`]. `bind_services` false is the test-only
     /// break `--no-bind-service`: every bindService answers 0. `hw`: the multiplier of the process-start and broadcast timers ([`HwTimeouts`]). `implicit_broadcasts`: the sysconfig allow list ([`Inner::implicit_broadcasts`]).
+    /// `power_save`: the sysconfig allow-in-power-save packages ([`Inner::power_save`]).
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         packages: Arc<PackageTable>,
@@ -1031,6 +1034,7 @@ impl ActivityManager {
         notices: Arc<dyn crate::notification::ForegroundNotices>,
         hw: HwTimeouts,
         implicit_broadcasts: std::collections::BTreeSet<String>,
+        power_save: std::collections::BTreeSet<String>,
     ) -> Self {
         let buckets = Arc::new(ReportedBuckets::default());
         ActivityManager {
@@ -1073,6 +1077,7 @@ impl ActivityManager {
                     stopping: AtomicBool::new(false),
                     kill_armed: Mutex::default(),
                     implicit_broadcasts,
+                    power_save,
                     handler: {
                         let inner = inner.clone();
                         AmHandler::spawn("ActivityHandler", move |timer: Timer| {
@@ -1847,6 +1852,25 @@ impl Inner {
             .snapshot()
             .by_name(package)
             .is_some_and(is_persistent)
+    }
+
+    /// AMS isOnDeviceIdleAllowlistLOSP(uid, allowExceptIdleToo=false) (:6427-6436), system part: `uid`'s appId is the appId of a system package named by allow-in-power-save
+    /// (DeviceIdleController :2656-2675 resolves each name with MATCH_SYSTEM_ONLY; a missing or non-system one adds nothing). The user allowlist is always empty here (device_idle.rs);
+    /// the temp lists are uid_state's.
+    fn on_device_idle_allowlist(&self, uid: u32) -> bool {
+        let packages = self.packages.snapshot();
+        self.power_save.iter().any(|name| {
+            packages.by_name(name).is_some_and(|p| {
+                p.app().flags & crate::packages::FLAG_SYSTEM != 0
+                    && permission::app_id(p.uid) == permission::app_id(uid)
+            })
+        })
+    }
+
+    /// appServicesRestrictedInBackgroundLOSP's exemptions before the common criteria (AMS :6327-6353): a persistent package, or a uid on the device-idle allowlist.
+    /// The background allowlist (uidOnBackgroundAllowlistLOSP, config_backgroundAllowlist) is not modelled.
+    pub(crate) fn service_start_exempt(&self, package: &str, uid: u32) -> bool {
+        self.persistent_app(package) || self.on_device_idle_allowlist(uid)
     }
 
     /// ActivityManagerService.startPersistentApps, run once after the services are registered (system_services.rs): each persistent package's main process starts with no launch,
@@ -4249,6 +4273,15 @@ mod tests {
 
     /// A manager whose live table holds `list`, its processes going through `control`.
     fn manager_over(control: Arc<dyn ProcessControl>, list: Vec<PackageRecord>) -> ActivityManager {
+        manager_power_save(control, list, &[])
+    }
+
+    /// [`manager_over`] with the sysconfig allow-in-power-save packages `power_save`.
+    fn manager_power_save(
+        control: Arc<dyn ProcessControl>,
+        list: Vec<PackageRecord>,
+        power_save: &[&str],
+    ) -> ActivityManager {
         let packages = Arc::new(PackageTable::new(Packages::new(list, Default::default())));
         let permissions = Arc::new(Permissions::new(&packages.snapshot()));
         ActivityManager::new(
@@ -4267,6 +4300,7 @@ mod tests {
             Arc::new(crate::notification::NoForegroundNotices),
             HwTimeouts::default(),
             std::collections::BTreeSet::new(),
+            power_save.iter().map(|s| (*s).to_owned()).collect(),
         )
     }
 
@@ -4756,6 +4790,7 @@ mod tests {
             Arc::new(crate::notification::NoForegroundNotices),
             HwTimeouts::default(),
             std::collections::BTreeSet::new(),
+            std::collections::BTreeSet::new(),
         )
     }
 
@@ -4908,6 +4943,7 @@ mod tests {
             Arc::new(crate::notification::NoForegroundNotices),
             HwTimeouts::default(),
             std::collections::BTreeSet::new(),
+            std::collections::BTreeSet::new(),
         );
         let receiver = |pkg: &str, uid: u32| crate::broadcast_dispatch::Receiver {
             target: crate::broadcast_dispatch::Target::Manifest(
@@ -5025,6 +5061,39 @@ mod tests {
         let am = manager_over(control.clone(), vec![app]);
         am.start_persistent_apps();
         assert!(control.starts.lock().expect("starts").is_empty());
+    }
+
+    /// AMS isOnDeviceIdleAllowlistLOSP via appServicesRestrictedInBackgroundLOSP (:6337-6353): a system package named by allow-in-power-save exempts its appId from the background-start check,
+    /// another package sharing that uid included (the check is by appId); a non-system package of that name, or a package not named, is not exempt (DeviceIdleController :2656-2675 MATCH_SYSTEM_ONLY).
+    #[test]
+    fn allow_in_power_save_exempts_a_system_package_uid() {
+        let mut named = fixture::record("com.example.listed");
+        named.uid = 10_400;
+        if let Some(app) = named.info.application_info.as_mut() {
+            app.flags |= crate::packages::FLAG_SYSTEM;
+        }
+        let mut shared = fixture::record("com.example.shared");
+        shared.uid = 10_400;
+        let mut data = fixture::record("com.example.data");
+        data.uid = 10_401;
+        let mut other = fixture::record("com.example.other");
+        other.uid = 10_402;
+        let am = manager_power_save(
+            Arc::new(NoProcesses),
+            vec![named, shared, data, other],
+            &[
+                "com.example.listed",
+                "com.example.data",
+                "com.example.absent",
+            ],
+        );
+        assert!(am.inner.service_start_exempt("com.example.listed", 10_400));
+        assert!(am.inner.service_start_exempt("com.example.shared", 10_400));
+        assert!(
+            !am.inner.service_start_exempt("com.example.data", 10_401),
+            "not a system package"
+        );
+        assert!(!am.inner.service_start_exempt("com.example.other", 10_402));
     }
 
     /// A force stop or a freeze ends the process with its record, so the death that follows finds no record and restarts nothing; a frozen package starts nothing either.

@@ -6,6 +6,7 @@
 //! `<allow-implicit-broadcast action>` adds the action in a masked partition's file, else the row is ignored (readPermissionsFromXml :1195-1208).
 //! `<privapp-permissions package>` with `<permission name>` (allow) / `<deny-permission name>` (deny) rows fills the file's partition's privileged-app allowlist ([`PrivappAllowlist`], :1356-1385,
 //! readPermissionAllowlist :1980-2015): vendor and odm share one list; oem may not declare one (its rows are ignored, :737-739); a repeat of a permission keeps the last row read.
+//! `<allow-in-power-save package>` / `<allow-in-power-save-except-idle package>` (:1069-1095) fill the device-idle system allowlists, only from [`OVERRIDE_APP_RESTRICTIONS_PARTITIONS`].
 //! Not modelled: `notLowRam` (only filters when `ro.config.low_ram` is true, which ATL never sets), SKU subdirectories (`ro.boot.product.*.sku` unset), apex dirs (ATL ships no apex permission files), `<apex-library>`.
 //! A file AOSP would log and skip (bad root, unparsable XML, a library or allow-list row without name or action) is an error here: every file under these dirs is ATL's own placement, so a bad one is a build bug, not a device quirk.
 //! [`permissions_xml`] writes the same format, for the features atld derives from the host at start (vendor partition, as a device's hardware features come from its vendor build).
@@ -28,6 +29,9 @@ pub const PUBLIC_NATIVE_DIRS: [&str; 3] = ["system/etc", "system_ext/etc", "prod
 /// The partitions whose permission files may declare allow-implicit-broadcast (ALLOW_IMPLICIT_BROADCASTS, SystemConfig.java:100): system and system_ext are ALLOW_ALL (:688, :774), product's mask has the bit (:751).
 /// Not vendor (:696), odm (:720) or oem (:738): their rows are ignored.
 pub const IMPLICIT_BROADCAST_PARTITIONS: [&str; 3] = ["system", "product", "system_ext"];
+/// The partitions whose files may declare allow-in-power-save(-except-idle) (ALLOW_OVERRIDE_APP_RESTRICTIONS, :99, read at :890): system and system_ext ALLOW_ALL, product's mask has the bit (:751);
+/// vendor (:695-696, DEVICE_INITIAL_SDK_INT above O_MR1), odm and oem lack it, their rows are ignored. Same set as [`IMPLICIT_BROADCAST_PARTITIONS`] by AOSP's masks, kept as its own name: two flags.
+pub const OVERRIDE_APP_RESTRICTIONS_PARTITIONS: [&str; 3] = ["system", "product", "system_ext"];
 
 /// What SystemConfig reads from the permission files: the features, the shared libraries and the implicit-broadcast allow list.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -39,6 +43,10 @@ pub struct SystemConfig {
     pub implicit_broadcasts: BTreeSet<String>,
     /// SystemConfig.getPermissionAllowlist's privileged-app lists.
     pub privapp: PrivappAllowlist,
+    /// SystemConfig.getAllowInPowerSave (`<allow-in-power-save package>`): DeviceIdleController's system allowlist (:2656-2675), which AMS reads as mDeviceIdleAllowlist.
+    pub power_save: BTreeSet<String>,
+    /// SystemConfig.getAllowInPowerSaveExceptIdle (`<allow-in-power-save-except-idle package>`, :2639-2655).
+    pub power_save_except_idle: BTreeSet<String>,
 }
 
 /// The privileged-app allowlists (PermissionAllowlist's system / vendor / product / system_ext privileged-app maps): (list, package) -> permission -> allowed (true) or denied (false).
@@ -189,6 +197,8 @@ struct Accumulator {
     libraries: BTreeMap<String, Library>,
     implicit_broadcasts: BTreeSet<String>,
     privapp: PrivappAllowlist,
+    power_save: BTreeSet<String>,
+    power_save_except_idle: BTreeSet<String>,
 }
 
 impl Accumulator {
@@ -196,6 +206,7 @@ impl Accumulator {
     fn file(&mut self, text: &str, partition: &str) -> Result<()> {
         let implicit_allowed = IMPLICIT_BROADCAST_PARTITIONS.contains(&partition);
         let privapp_list = allowlist_partition(partition);
+        let override_allowed = OVERRIDE_APP_RESTRICTIONS_PARTITIONS.contains(&partition);
         let doc = roxmltree::Document::parse(text)?;
         let root = doc.root_element();
         let tag = root.tag_name().name();
@@ -248,6 +259,20 @@ impl Accumulator {
                         .attribute("action")
                         .context("<allow-implicit-broadcast> without action")?;
                     self.implicit_broadcasts.insert(action.to_owned());
+                }
+                // readPermissionsFromXml :1069-1095: a row of a partition without the flag is logged and skipped (`_`)
+                tag @ ("allow-in-power-save" | "allow-in-power-save-except-idle")
+                    if override_allowed =>
+                {
+                    let package = e
+                        .attribute("package")
+                        .with_context(|| format!("<{tag}> without package"))?;
+                    let set = if tag == "allow-in-power-save" {
+                        &mut self.power_save
+                    } else {
+                        &mut self.power_save_except_idle
+                    };
+                    set.insert(package.to_owned());
                 }
                 "privapp-permissions" => {
                     let Some(list) = privapp_list else {
@@ -308,6 +333,8 @@ impl Accumulator {
             libraries: self.libraries,
             implicit_broadcasts: self.implicit_broadcasts,
             privapp: self.privapp,
+            power_save: self.power_save,
+            power_save_except_idle: self.power_save_except_idle,
         }
     }
 }
@@ -556,6 +583,35 @@ mod tests {
             r#"<permissions><privapp-permissions package="p"><deny-permission/></privapp-permissions></permissions>"#
         ])
         .is_err());
+    }
+
+    /// allow-in-power-save(-except-idle) rows (SystemConfig :1069-1095): read only from partitions with ALLOW_OVERRIDE_APP_RESTRICTIONS (system, product, system_ext; :695-696, :749-751);
+    /// vendor, odm and oem rows are skipped; a row without package is refused (a build bug here).
+    #[test]
+    fn power_save_rows_only_from_override_partitions() {
+        let root =
+            std::env::temp_dir().join(format!("atl-system-config-power-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for part in PARTITIONS {
+            let dir = root.join(part).join("etc/sysconfig");
+            std::fs::create_dir_all(&dir).unwrap();
+            let row = format!(
+                r#"<config><allow-in-power-save package="p.{part}"/><allow-in-power-save-except-idle package="e.{part}"/></config>"#
+            );
+            std::fs::write(dir.join("power.xml"), row).unwrap();
+        }
+        let c = SystemConfig::read(&root).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        let names = |s: &BTreeSet<String>| s.iter().cloned().collect::<Vec<_>>();
+        assert_eq!(
+            names(&c.power_save),
+            ["p.product", "p.system", "p.system_ext"]
+        );
+        assert_eq!(
+            names(&c.power_save_except_idle),
+            ["e.product", "e.system", "e.system_ext"]
+        );
+        assert!(SystemConfig::from_texts([r#"<config><allow-in-power-save/></config>"#]).is_err());
     }
 
     /// getPrivilegedPermissionAllowlistState's list by partition flag (ApplicationInfo PRIVATE_FLAG_PRODUCT 1<<19, PRIVATE_FLAG_SYSTEM_EXT 1<<21).

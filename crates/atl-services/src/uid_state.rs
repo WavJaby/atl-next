@@ -128,19 +128,19 @@ pub fn fgs_bg_restricted(service_target_sdk: i32, caller_target_sdk: Option<i32>
 }
 
 /// ActiveServices.startServiceLocked's background check (:1080-1105): refused (`?`) when the start is neither of a started service nor a foreground one
-/// (AS: `forcedStandby || (!r.startRequested && !fgRequired)`, forcedStandby not modelled) and the target uid's start mode is not NORMAL.
+/// (AS: `forcedStandby || (!r.startRequested && !fgRequired)`, forcedStandby not modelled) and the target uid's start mode is not NORMAL. `exempt`: see [`Uids::start_mode`].
 pub fn background_start_refused(
     uids: &Uids,
     uid: u32,
     target_sdk: i32,
-    persistent: bool,
+    exempt: bool,
     start_requested: bool,
     require_foreground: bool,
     now: u64,
 ) -> bool {
     !start_requested
         && !require_foreground
-        && uids.start_mode(uid, target_sdk, persistent, now) != StartMode::Normal
+        && uids.start_mode(uid, target_sdk, exempt, now) != StartMode::Normal
 }
 
 /// BroadcastOptions temp allowlist type FOREGROUND_SERVICE_ALLOWED (PowerExemptionManager.java :94) and FOREGROUND_SERVICE_NOT_ALLOWED (:98).
@@ -356,13 +356,13 @@ impl Uids {
         }
     }
 
-    /// AMS getAppStartModeLOSP (:6360-6420), reduced: a non-idle uid is NORMAL (:6369, :6419); an idle one is NORMAL when persistent (:6329) or temp-granted (:6347, mPendingTempAllowlist);
-    /// otherwise DELAYED_RIGID for targetSdk >= O (:6281). Legacy targetSdk keeps the default app op (NORMAL).
-    pub fn start_mode(&self, uid: u32, target_sdk: i32, persistent: bool, now: u64) -> StartMode {
+    /// AMS getAppStartModeLOSP (:6360-6420), reduced: a non-idle uid is NORMAL (:6369, :6419); an idle one is NORMAL when `exempt` (the caller's: persistent :6329, or on the system
+    /// device-idle allowlist :6346) or temp-granted (:6347, mPendingTempAllowlist); otherwise DELAYED_RIGID for targetSdk >= O (:6281). Legacy targetSdk keeps the default app op (NORMAL).
+    pub fn start_mode(&self, uid: u32, target_sdk: i32, exempt: bool, now: u64) -> StartMode {
         if !self.is_idle(uid) {
             return StartMode::Normal;
         }
-        if persistent || self.temp_valid(uid, now) {
+        if exempt || self.temp_valid(uid, now) {
             return StartMode::Normal;
         }
         if target_sdk >= SDK_O {
