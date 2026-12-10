@@ -68,8 +68,22 @@ pub(crate) struct Lib {
     pub(crate) mmap_lock: MmapLockFn,
     pub(crate) mmap_unlock: MmapLockFn,
     /// `cpu_restore_state` (accel/tcg/translate-all.c): the guest pc of a host pc in translated code ([`crate::signal::fault_host_pc`]).
+    #[cfg_attr(
+        not(feature = "engine-so"),
+        allow(
+            dead_code,
+            reason = "read by the C ABI's fault_pc only (lib.rs, engine-so)"
+        )
+    )]
     pub(crate) cpu_restore_state: CpuRestoreStateFn,
     /// `adjust_signal_pc` (accel/tcg/user-exec.c): QEMU's pc choice for a host fault, as its own handler makes it.
+    #[cfg_attr(
+        not(feature = "engine-so"),
+        allow(
+            dead_code,
+            reason = "read by the C ABI's fault_pc only (lib.rs, engine-so)"
+        )
+    )]
     pub(crate) adjust_signal_pc: AdjustSignalPcFn,
     /// What a host-attached CPU needs from linux-user (attach.rs).
     pub(crate) thread: crate::attach::Api,

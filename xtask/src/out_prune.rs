@@ -34,12 +34,13 @@ const SECS_PER_DAY: u64 = 86_400;
 const MIB: f64 = 1_048_576.0;
 const GIB: f64 = 1_073_741_824.0;
 /// Target roots directly under a build dir: xtask's `--target-dir` names, and `target`, what a checkout's `target/` links to (out.rs). Cargo units key on the checkout path, so `out::refresh` keeps these from the checkout's own dir.
-pub const DIR_ROOTS: [&str; 7] = [
+pub const DIR_ROOTS: [&str; 8] = [
     "cargo",
     crate::packages::TARGET_DIR,
     crate::packages::TEST_TARGET_DIR,
     crate::packages::LINT_TARGET_DIR,
     crate::packages::FAULT_TARGET_DIR,
+    crate::check::ENGINE_TARGET_DIR,
     "target",
     crate::out::BOOTSTRAP_DIR,
 ];
@@ -1694,6 +1695,7 @@ mod tests {
                 "cargo-converter-fault",
                 "cargo-converter-lint",
                 "cargo-converter-test",
+                "cargo-engine",
                 "egl-driver/cargo",
                 "gl/cargo",
                 "gl/cargo-undefined-gl",

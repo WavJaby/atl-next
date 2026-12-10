@@ -67,13 +67,15 @@ enum Step {
     Runtimes,
     /// clippy + unit tests on the packages that link converter modules (feature `converter`), against the native out dir's graph; skipped without one
     ConverterPackages,
+    /// clippy on atl-qemu-engine with features `qemu` and `engine-so` (the engine `.so`'s staticlib) against the build dir's `-fPIC` QEMU build of each `native_bridge` guest of the build machine's host row (`xtask native --for all-gates` builds them, so a land's base holds them); a guest without one is named and not checked
+    EnginePackages,
     /// the runtime gates listed in xtask-harness check_gates.rs `ROWS` (deterministic on a build machine, each well under a minute), each as `cargo xtask test` runs it, on the native out dir: among them gl-proxies, drive-tap, host-fonts and gtk-imports; a row with nothing to check here is named on the step's skip line; skipped without a native out dir
     Gates,
     /// atl-bionic's generation (its build script, `cargo check --target`) for every cross host whose sysroot and rust std are present, so a cross-only refusal shows before a cross build; a host without them is skipped and named
     CrossBionic,
 }
 
-const ALL: [Step; 18] = [
+const ALL: [Step; 19] = [
     Step::Fmt,
     Step::SourceScan,
     Step::Tables,
@@ -90,6 +92,7 @@ const ALL: [Step; 18] = [
     Step::Libcxx,
     Step::Runtimes,
     Step::ConverterPackages,
+    Step::EnginePackages,
     Step::Gates,
     Step::CrossBionic,
 ];
@@ -113,6 +116,7 @@ impl Step {
             Step::Libcxx => "libcxx",
             Step::Runtimes => "runtimes",
             Step::ConverterPackages => "converter-packages",
+            Step::EnginePackages => "engine-packages",
             Step::Gates => "gates",
             Step::CrossBionic => "cross-bionic",
         }
@@ -129,6 +133,7 @@ impl Step {
             | Step::Bootstrap
             | Step::Converter
             | Step::ConverterPackages
+            | Step::EnginePackages
             | Step::CrossBionic => Class::Cargo,
             _ => Class::Light,
         })
@@ -181,6 +186,9 @@ impl Step {
             // runs the built runtime: a build from another source state would test stale binaries
             crate::build_state::ensure_current(root, out)?;
             return crate::harness::check_step(root, "gates", out, gpu_starved_ok);
+        }
+        if self == Step::EnginePackages {
+            return engine_packages(root, out).map(Into::into);
         }
         if self == Step::CrossBionic {
             return cross_bionic(root).map(Into::into);
@@ -264,6 +272,7 @@ impl Step {
             Step::LauncherClosure => unreachable!("run handles launcher-closure"),
             Step::ConverterPackages => unreachable!("run handles converter-packages"),
             Step::Gates => unreachable!("run handles gates"),
+            Step::EnginePackages => unreachable!("run handles engine-packages"),
             Step::CrossBionic => unreachable!("run handles cross-bionic"),
         }
     }
@@ -593,6 +602,60 @@ fn cross_bionic(root: &Path) -> Result<Option<String>> {
         )
         .with_context(|| format!("atl-bionic generation for host {arch}"))?;
         eprintln!("cross-bionic: {arch} ok");
+    }
+    Ok((!skipped.is_empty()).then(|| format!("not checked: {}", skipped.join(", "))))
+}
+
+/// The engine builds each guest's PIC build is checked with, (features, cargo targets): the rlib and the spike tests that link it (`qemu`, all targets), and the engine `.so`'s staticlib (`engine-so`, lib only, as xtask-harness qemu_spike `engine_staticlib` builds it: the spike tests drive the rlib API, which `engine-so` drops). Their cfg splits differ (atl-qemu-engine Cargo.toml).
+const ENGINE_BUILDS: [(&str, &str); 2] = [("qemu", "--all-targets"), ("engine-so", "--lib")];
+/// [`engine_packages`]' cargo target dir under the out dir (out_prune's roots): apart from `<out>/cargo`, as its build script reads `ATL_QEMU_BUILD`; guests alternate there, rerunning only atl-qemu-engine's.
+pub const ENGINE_TARGET_DIR: &str = "cargo-engine";
+
+/// clippy on atl-qemu-engine per [`ENGINE_BUILDS`] against each build-machine `native_bridge` guest's PIC QEMU build in `out` (native.rs `engine_pic`). A guest whose build `out` lacks (a base from before native built them) is named, not checked.
+fn engine_packages(root: &Path, out: &Path) -> Result<Option<String>> {
+    let arches = arches::load(root)?;
+    let (build, _) = arches::build_machine(root, &arches)?;
+    let guests = arches::host(&arches, build)?.host.native_bridge.clone();
+    let target = out.join(ENGINE_TARGET_DIR);
+    let target = target.to_str().context("engine target dir is not UTF-8")?;
+    let mut skipped = Vec::new();
+    for arch in &guests {
+        let b = crate::qemu::plan(root, arch, Some(out), true)?;
+        let dir = b.build_dir();
+        if !dir.join("compile_commands.json").is_file() {
+            skipped.push(format!(
+                "{arch} (no {}: `{}`)",
+                dir.display(),
+                build_state::native_command(build, crate::gate_goals::ALL, None)
+            ));
+            continue;
+        }
+        let env = [("ATL_QEMU_BUILD".to_owned(), dir.display().to_string())];
+        for (features, targets) in ENGINE_BUILDS {
+            cargo_with(
+                root,
+                &[
+                    "clippy",
+                    "-p",
+                    "atl-qemu-engine",
+                    "--features",
+                    features,
+                    targets,
+                    "--locked",
+                    "--target-dir",
+                    target,
+                    "--",
+                    "-D",
+                    "warnings",
+                ],
+                Units::Recorded,
+                &env,
+            )
+            .with_context(|| {
+                format!("atl-qemu-engine --features {features} against {arch}'s PIC QEMU")
+            })?;
+        }
+        eprintln!("engine-packages: {arch} ok");
     }
     Ok((!skipped.is_empty()).then(|| format!("not checked: {}", skipped.join(", "))))
 }

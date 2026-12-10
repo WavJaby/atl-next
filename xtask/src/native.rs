@@ -675,6 +675,9 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
                 }
             }
         }
+        if !foreign {
+            failed.extend(phases.timed("engine PIC QEMU", || engine_pic(root, args))?);
+        }
         failed.extend(native_gates::table(&table));
         // after this graph's last gate: check and land read native's verdict only here (build_state::ensure_current)
         build_state::record(&graph_out, &state, &built_goals, &failed)?;
@@ -1024,14 +1027,7 @@ pub fn graph_dir(out: &Path, host: &str, arch: &str) -> PathBuf {
 /// Takes each foreign guest graph to the host run's state: those `out` holds, and those the run's `--for` gates require (build_state::required_guests: a full build's arches.toml `native_bridge` guests), so a base land publishes holds them. One inner run per graph.
 /// Its goals are the foreign set ([`Args::resolved`]), so it takes none of its own. Returns a failure per graph that did not build; that run's verdict is printed above.
 fn refresh_foreign(root: &Path, args: &Args, out: &Path) -> Result<Vec<Failure>> {
-    let arches = arches::load(root)?;
-    let declared = &arches::host(&arches, &args.host)?.host.native_bridge;
-    let required: Vec<String> = args
-        .for_gates
-        .iter()
-        .flat_map(|g| crate::build_state::required_guests(g, declared))
-        .cloned()
-        .collect();
+    let required = required_guests(root, args)?;
     let held: Vec<String> = guest_graphs(root, out)?
         .into_iter()
         .map(|(a, _)| a)
@@ -1057,6 +1053,36 @@ fn refresh_foreign(root: &Path, args: &Args, out: &Path) -> Result<Vec<Failure>>
                 &format!("native-bridge {arch} graph"),
                 "not refreshed: see its verdict above",
             ));
+        }
+    }
+    Ok(failed)
+}
+
+/// The guests the run's `--for` gates require (build_state::required_guests: a full build's arches.toml `native_bridge` guests of `--host`), each once, in the row's order.
+fn required_guests(root: &Path, args: &Args) -> Result<Vec<String>> {
+    let arches = arches::load(root)?;
+    let declared = &arches::host(&arches, &args.host)?.host.native_bridge;
+    let mut required: Vec<String> = Vec::new();
+    for g in &args.for_gates {
+        for arch in crate::build_state::required_guests(g, declared) {
+            if !required.contains(arch) {
+                required.push(arch.clone());
+            }
+        }
+    }
+    Ok(required)
+}
+
+/// The `-fPIC` QEMU build (`xtask qemu --pic`) of each guest [`required_guests`] names, for `--host`: what atl-qemu-engine's features `qemu` / `engine-so` compile against (its build.rs `ATL_QEMU_BUILD`).
+/// In the host run, so a base land publishes holds them and `check`'s engine-packages step compiles the engine in every checkout made from it. Up to date -> no pool grant (qemu::execute). One failure per guest that did not build.
+fn engine_pic(root: &Path, args: &Args) -> Result<Vec<Failure>> {
+    let mut failed = Vec::new();
+    for arch in required_guests(root, args)? {
+        let built = crate::qemu::plan_on(root, &arch, Some(&args.host), args.out.as_deref(), true)
+            .and_then(|b| crate::qemu::execute(root, &b).map(|_| b.build_dir()));
+        match built {
+            Ok(dir) => println!("native: engine PIC QEMU {arch} -> {}", dir.display()),
+            Err(e) => failed.push(Failure::step(&format!("qemu-pic {arch}"), format!("{e:#}"))),
         }
     }
     Ok(failed)

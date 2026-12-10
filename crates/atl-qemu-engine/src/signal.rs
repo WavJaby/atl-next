@@ -199,6 +199,10 @@ fn host_pc(uc: *mut c_void) -> usize {
 }
 
 /// ABI 4.3 `fault_pc`: the host address of the guest pc a fault on this thread interrupted, the pc QEMU's own handler restores (`adjust_signal_pc`, then `cpu_restore_state`). 0 when this thread has no guest CPU or the host pc is not in translated code. Signal context; restores the guest CPU's pc as QEMU's handler does, and leaves the rest to it.
+#[cfg_attr(
+    not(feature = "engine-so"),
+    allow(dead_code, reason = "the C ABI's fault_pc (lib.rs, engine-so)")
+)]
 pub(crate) fn fault_host_pc(uc: *mut c_void) -> usize {
     let slot = CPU_SLOT.with(Cell::get) as *const *mut u8;
     if slot.is_null() {
@@ -358,6 +362,10 @@ fn count(reason: Reason) {
 }
 
 /// The special handler for SIGSEGV and SIGBUS (`art::SigchainAction::sc_sigaction`): true when the engine took the signal. A guest fault goes to QEMU's handler, which may not return; anything else is declined unless [`host_disposition`] ends it. Declines everything before [`install`].
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "a sigchain special handler: info / uc are the kernel's for this delivery, never a Rust caller's"
+)]
 pub extern "C" fn special(sig: c_int, info: *mut libc::siginfo_t, uc: *mut c_void) -> bool {
     let Some(qemu) = QEMU.get() else {
         return false;

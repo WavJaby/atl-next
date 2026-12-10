@@ -720,7 +720,11 @@ mod tests {
             .skip(1)
             .map(str::trim_start)
             .collect();
-        let known = ["\"ninja\"", "&format!(\"native-bridge {arch} graph\")"];
+        let known = [
+            "\"ninja\"",
+            "&format!(\"native-bridge {arch} graph\")",
+            "&format!(\"qemu-pic {arch}\")",
+        ];
         for step in &steps {
             assert!(
                 known.iter().any(|k| step.starts_with(k)),

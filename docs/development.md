@@ -62,10 +62,10 @@ flowchart LR
 | `cargo xtask out show` | this checkout's build dir, run dir and the pool; `--run` prints only the run dir |
 | `cargo xtask run-apk <row or path.apk> --host x86_64 --hold 600` | runs an app in a window for 600 s after it resumes (row = a `test-apks.toml` row) |
 | `cargo xtask test <gate>` | one runtime gate; `cargo xtask test --help` lists them |
-| `cargo xtask check --only fmt --only clippy --only test` | the quick steps; run before every commit |
+| `cargo xtask check --only fmt --only clippy --only test --only engine-packages` | the quick steps; run before every commit (`engine-packages` lints the QEMU engine's `qemu` / `engine-so` builds, which plain `clippy` never compiles) |
 | `cargo xtask check` | every step: the definition of done |
 
-`cargo fmt` reformats; `check` never changes files. `check` keeps going after a failure, so one run reports every problem, each step on its own verdict line. Its steps, in order (`cargo xtask check --help` describes each): `fmt`, `source-scan`, `tables`, `deps`, `keepset`, `launcher-closure`, `modules`, `bootstrap`, `drift`, `clippy`, `deny`, `test`, `converter`, `libcxx`, `runtimes`, `converter-packages`, `gates`, `cross-bionic`. Steps that read a build (`keepset`, `launcher-closure`, `converter-packages`, `gates`) say `skipped` without one.
+`cargo fmt` reformats; `check` never changes files. `check` keeps going after a failure, so one run reports every problem, each step on its own verdict line. Its steps, in order (`cargo xtask check --help` describes each): `fmt`, `source-scan`, `tables`, `deps`, `keepset`, `launcher-closure`, `modules`, `bootstrap`, `drift`, `clippy`, `deny`, `test`, `converter`, `libcxx`, `runtimes`, `converter-packages`, `engine-packages`, `gates`, `cross-bionic`. Steps that read a build (`keepset`, `launcher-closure`, `converter-packages`, `engine-packages`, `gates`) say `skipped` without one.
 
 ## Tests
 

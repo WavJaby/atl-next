@@ -179,7 +179,7 @@ mod capi {
     }
 
     fn is_engine(engine: *mut AtlEngineHandle) -> bool {
-        engine as usize == &raw const ENGINE as usize
+        std::ptr::addr_eq(engine, &raw const ENGINE)
     }
 
     /// BOOT and REPORT through the trap callback: eight registers in, the first argument register's answer out.

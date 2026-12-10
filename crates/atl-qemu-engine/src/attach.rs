@@ -160,6 +160,13 @@ fn env_cpu(env: *mut u8) -> *mut u8 {
 }
 
 /// The CPUArchState of `cpu`: [`env_cpu`]'s inverse.
+#[cfg_attr(
+    not(feature = "engine-so"),
+    allow(
+        dead_code,
+        reason = "read by the C ABI's fault_pc only (lib.rs, engine-so)"
+    )
+)]
 pub(crate) fn cpu_env(cpu: *mut u8) -> *mut u8 {
     cpu.wrapping_add(SIZEOF_CPUSTATE)
 }

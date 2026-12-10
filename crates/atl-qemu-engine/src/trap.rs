@@ -50,6 +50,10 @@ thread_local! {
 }
 
 /// ABI `end_call`: the innermost CALL / BIND trap running on this thread, when it returns, ends the guest call it interrupted with its answer (x0), instead of resuming the guest after the svc. False when no such trap runs.
+#[cfg_attr(
+    not(feature = "engine-so"),
+    allow(dead_code, reason = "the C ABI's end_call (lib.rs, engine-so)")
+)]
 pub(crate) fn end_call() -> bool {
     if DEPTH.with(Cell::get) == 0 {
         return false;

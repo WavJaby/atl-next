@@ -69,8 +69,9 @@ mod spike {
     static TABLE: AtomicU32 = AtomicU32::new(0);
     /// What the CALL trap does now: `a` check gate (a)'s arguments, `b` call fx_inner.
     static PHASE: AtomicU8 = AtomicU8::new(0);
-    /// Gate (a)'s trap observations: (r0..r3, four stack words, thumb).
-    static A_SEEN: Mutex<Vec<([u64; 4], [Option<u64>; 4], bool)>> = Mutex::new(Vec::new());
+    /// Gate (a)'s trap observation: (r0..r3, four stack words, thumb).
+    type ASeen = ([u64; 4], [Option<u64>; 4], bool);
+    static A_SEEN: Mutex<Vec<ASeen>> = Mutex::new(Vec::new());
     static REPORTS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
     static RESULTS: Mutex<Vec<(char, Result<(), String>)>> = Mutex::new(Vec::new());
 
@@ -376,7 +377,8 @@ mod spike {
 
     /// Gates (a)-(e), (w) and (p) on the boot CPU, inside BOOT. Each prints `(x) run` first: a gate the process dies in (QEMU's fatal guest signal) leaves it as the last line.
     fn boot_gates(g: Guest) {
-        let gates: [(char, fn(Guest) -> Result<(), String>); 7] = [
+        type Gate = fn(Guest) -> Result<(), String>;
+        let gates: [(char, Gate); 7] = [
             ('a', gate_a),
             ('b', gate_b),
             ('c', gate_c),
@@ -486,8 +488,7 @@ mod spike {
         };
         #[cfg(atl_qe_sigchain)]
         sigchain::register();
-        #[cfg(not(atl_qe_sigchain))]
-        {
+        if cfg!(not(atl_qe_sigchain)) {
             println!("spike-arm: FAIL no sigchain (ATL_QEMU_SIGCHAIN_OBJ unset)");
             return 1;
         }

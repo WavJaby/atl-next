@@ -214,7 +214,15 @@ mod spike {
 
     unsafe extern "C" {
         fn atl_managed_probe(p: *mut u64) -> u64;
+        #[cfg_attr(
+            not(atl_qe_sigchain),
+            allow(dead_code, reason = "read by the sigchain stand-in only (mod chain)")
+        )]
         fn atl_managed_probe_end();
+        #[cfg_attr(
+            not(atl_qe_sigchain),
+            allow(dead_code, reason = "read by the sigchain stand-in only (mod chain)")
+        )]
         fn atl_npe_stub();
     }
 
@@ -300,8 +308,7 @@ mod spike {
             println!("spike: SKIP (ATL_QEMU_SPIKE_SO / ATL_QEMU_SPIKE_FIXTURE unset)");
             return;
         };
-        #[cfg(not(atl_qe_sigchain))]
-        {
+        if cfg!(not(atl_qe_sigchain)) {
             println!("spike: SKIP (ATL_QEMU_SIGCHAIN_OBJ unset: no libsigchain)");
             return;
         }
@@ -1793,12 +1800,16 @@ mod engine_so {
     type AuxWord = u64;
 
     /// The entry `key` of the auxv at `auxv` (identity addresses: the host address is the guest's).
+    #[allow(
+        clippy::useless_conversion,
+        reason = "AuxWord is u32 on the arm guest, u64 otherwise"
+    )]
     fn at(auxv: u64, key: u64) -> Result<u64, String> {
         let mut p = auxv as *const AuxWord;
         loop {
             // SAFETY: auxv is QEMU's (type, value) array of guest words for the boot executable, ended by AT_NULL; its stack stays mapped (the boot thread is parked in BOOT).
             let (t, v) = unsafe { (u64::from(*p), u64::from(*p.add(1))) };
-            if t == libc::AT_NULL as u64 {
+            if t == libc::AT_NULL {
                 return Err(format!("auxv has no entry {key}"));
             }
             if t == key {
