@@ -5,7 +5,7 @@
 //! `push` bundles that record, mapped to `out/`, `java/` and `src/aosp/` names, plus `lib/`: Debian's LLVM 19 runtimes (a labelled patch until our pinned runtimes ship in an install tree, plan L1 / D1).
 //! A directory is replicated with its symlinks kept as links and never followed (the ART tree's `com.android.art -> .` would loop); files are hard links, copies across filesystems.
 //! Every name of one source file stays one file on the target (staged as hard links, synced with `rsync -H`): a library reached by two names (an `app-art/lib64` link and its `device/` file) would otherwise load twice with separate state -- ANGLE's EGL loader opens `libGLESv2_angle.so` beside itself while DT_NEEDED finds the other copy, so its EGL current context and its GL entries part.
-//! Dry run by default. `--apply` stages the bundle under `<out>/remote/bundle/<gate>` (with a manifest of sha256 + size, or the link target) and runs `rsync -aH --delete` to `~/atl-next-run/<name>/` on the host.
+//! Dry run by default. `--apply` stages the bundle under `<out>/remote/bundle/<gate>` (with a manifest of sha256 + size, or the link target) and runs `rsync -aH --delete` to `<name>/` under the host's run root (`~/atl-next-run/`; the laptop's is `~/Projects/atl-next/run/`).
 //! `test` runs the prerequisite check on the target first: `ldd` over every ELF of the bundle, with the bundle's directories on `LD_LIBRARY_PATH`. Each `not found` soname is named with the file that needs it, a file the push did not deliver is named, a login whose user manager makes no scope is named (atld's cgroup delegation needs that manager: [`user_scope_sh`]), and any of them is red. Then the runtime half ([`runtime_half`]): `gl` runs here, each of its atld runs runs on the target from the bundle ([`RemoteRun::spawn`]), and its judge reads the logs the target returns.
 //! Host: an ssh alias from the operator's WSL `~/.ssh/config`. The alias is the only handle: no address, user or key goes into the repo or a flag. `local:<absolute dir>` is a directory standing in for the target (the local gate).
 //! Limit: `ldd` here also searches this host's own libraries, so on WSL a missing bundle copy still resolves. The `drop-libunwind` break is red only on a host without its own `libunwind.so.1`.
@@ -87,8 +87,6 @@ pub(crate) const DISPLAY_LOGS: [&str; 3] = [LABWC_LOG, LABWC_SETUP_LOG, VIEW_LOG
 const ATLD_RC: &str = "atld.rc";
 /// Bundle names of a record's roots: the build dir, the java out and the AOSP tree.
 const ROOT_NAMES: [(&str, &str); 3] = [("out", "out"), ("java", "java"), ("tree", "src/aosp")];
-/// The target's directory for a build dir's bundle, relative to the host's home: `~/atl-next-run/<name>/`.
-const REMOTE_ROOT: &str = "atl-next-run";
 /// `<out>/remote/...`: the record and the staged bundle.
 pub use xtask::native::REMOTE_DIR;
 /// In a run's scratch on the target: its CPU possible list, online list and `nproc`, then [`ZONE_SH`]'s two lines, one per line (app.rs HostFacts).
@@ -131,7 +129,7 @@ const MIB: f64 = 1024.0 * 1024.0;
 pub enum Remote {
     /// Bundles a gate's runtime inputs (its last run's record in the build dir) and `lib/`, and copies them to an ssh alias or a local dir.
     ///
-    /// Dry run by default: prints the bundle summary (`--list`: every entry) and the rsync it would run. `--apply` stages the bundle under `<out>/remote/bundle/<gate>` with a manifest, then runs `rsync -a --delete` to `~/atl-next-run/<name>/` on the host.
+    /// Dry run by default: prints the bundle summary (`--list`: every entry) and the rsync it would run. `--apply` stages the bundle under `<out>/remote/bundle/<gate>` with a manifest, then runs `rsync -a --delete` to `<name>/` under the host's run root (`~/atl-next-run/`; the laptop's is `~/Projects/atl-next/run/`).
     /// The record is written by a gate's run in the build dir (`xtask test <gate>`); without it this names that command.
     Push(PushArgs),
     /// The prerequisite check on the target: `ldd` over the bundle, every `not found` named with the file that needs it. Then the gate's runtime half: its atld runs execute on the target (`gl`, `app`).
@@ -144,7 +142,7 @@ pub enum Remote {
     ///
     /// Dry run by default: prints the bundle and the plan. `--apply` pushes, checks and runs. The window is on the target's Wayland session, or on the run's own headless labwc when the target has no session (`--view` serves it); the logs come back when the run ends.
     RunApk(crate::run_apk::RemoteArgs),
-    /// Lists the target's run dirs (`~/atl-next-run/`) and classifies each: `live` (a checkout of this repository, or `<id>-<arch>` for a host arch), `orphan` (its checkout is gone), `unknown` (not a checkout's name: never touched).
+    /// Lists the target's run dirs (the host's run root: `~/atl-next-run/`, the laptop's `~/Projects/atl-next/run/`) and classifies each: `live` (a checkout of this repository, or `<id>-<arch>` for a host arch), `orphan` (its checkout is gone), `unknown` (not a checkout's name: never touched).
     ///
     /// Dry run by default: prints each dir with its size and the total `--execute` would remove. `--execute` removes the orphans no run or check holds (`.run.lock`), one dir at a time; a held one is skipped.
     Prune(PruneArgs),
@@ -1730,6 +1728,19 @@ fn utf8(s: &std::ffi::OsStr) -> Result<String> {
         .with_context(|| format!("{s:?} is not UTF-8"))
 }
 
+/// Run root of an ssh host that [`REMOTE_ROOTS`] does not list: `~/atl-next-run/`.
+const DEFAULT_REMOTE_ROOT: &str = "atl-next-run";
+/// Run roots (home-relative) that differ from [`DEFAULT_REMOTE_ROOT`], per ssh alias. The laptop keeps everything of this project in `~/Projects/atl-next/` (manager 2026-12-10).
+const REMOTE_ROOTS: [(&str, &str); 1] = [("laptop", "Projects/atl-next/run")];
+
+/// The run root of ssh alias `alias`: each bundle's dir is `<root>/<name>/` under the host's home dir.
+fn remote_root(alias: &str) -> &'static str {
+    REMOTE_ROOTS
+        .iter()
+        .find(|(a, _)| *a == alias)
+        .map_or(DEFAULT_REMOTE_ROOT, |(_, root)| *root)
+}
+
 /// The host a bundle goes to.
 #[derive(Clone)]
 enum Host {
@@ -1772,17 +1783,17 @@ impl Host {
         }
     }
 
-    /// Where the bundle sits on the target: `~/atl-next-run/<name>` (relative to the home dir), or the local dir.
+    /// Where the bundle sits on the target: `<remote_root>/<name>` (relative to the home dir), or the local dir.
     fn base(&self, dir_name: &str) -> String {
         match self {
-            Host::Ssh(_) => format!("{REMOTE_ROOT}/{dir_name}"),
+            Host::Ssh(alias) => format!("{}/{dir_name}", remote_root(alias)),
             Host::Local(dir) => dir.display().to_string(),
         }
     }
 
     fn target(&self, dir_name: &str) -> String {
         match self {
-            Host::Ssh(alias) => format!("{alias}:{REMOTE_ROOT}/{dir_name}/"),
+            Host::Ssh(alias) => format!("{alias}:{}/", self.base(dir_name)),
             Host::Local(dir) => format!("{}/", dir.display()),
         }
     }
@@ -1807,15 +1818,15 @@ impl Host {
     fn sync(&self, stage: &Path, dir_name: &str) -> Result<()> {
         let src = format!("{}/", stage.display());
         let out = match self {
-            Host::Ssh(alias) => Command::new("rsync")
+            Host::Ssh(_) => Command::new("rsync")
                 .args(RSYNC)
                 .args(["-e", &format!("ssh {}", ssh_opts_sh())])
                 .arg(format!(
                     "--rsync-path={}",
-                    push_lock_sh(&format!("{REMOTE_ROOT}/{dir_name}"))
+                    push_lock_sh(&self.base(dir_name))
                 ))
                 .arg(&src)
-                .arg(format!("{alias}:{REMOTE_ROOT}/{dir_name}/"))
+                .arg(self.target(dir_name))
                 .stderr(Stdio::piped())
                 .output(),
             Host::Local(dir) => {
@@ -2003,7 +2014,7 @@ impl Target {
         &self.bundle.entries
     }
 
-    /// `alias:~/atl-next-run/<name>/` (or the local dir): where the bundle goes.
+    /// `alias:<remote_root>/<name>/` (or the local dir): where the bundle goes.
     pub fn target(&self) -> String {
         self.host.target(&self.dir_name)
     }
@@ -2122,7 +2133,7 @@ impl Target {
             .with_context(|| format!("display-probe: no `{DISPLAY_PROBE_LINE}` line in {out:?}"))
     }
 
-    /// The bundle dir on the target, where a run's `out/` lives: `~/atl-next-run/<name>` relative to home, or the local dir.
+    /// The bundle dir on the target, where a run's `out/` lives: `<remote_root>/<name>` relative to home, or the local dir.
     pub fn base(&self) -> String {
         self.host.base(&self.dir_name)
     }
@@ -2973,11 +2984,12 @@ fn size_label(kib: Option<u64>) -> String {
 
 /// `remote prune --host <alias> [--execute]`: classifies the target's run dirs ([`classify`]). Dry run by default; `--execute` removes the free orphans, the ones no run or check holds.
 fn prune(root: &Path, a: &PruneArgs) -> Result<ExitCode> {
-    let host = Host::Ssh(ssh_alias(&a.host)?);
+    let alias = ssh_alias(&a.host)?;
+    let host = Host::Ssh(alias.clone());
     host.reach()?;
     let live = out::live_ids_of(root)?;
     let host_arches = host_arch_names(root)?;
-    let failed = prune_dirs(&host, REMOTE_ROOT, &live, &host_arches, a.execute)?;
+    let failed = prune_dirs(&host, remote_root(&alias), &live, &host_arches, a.execute)?;
     Ok(if failed == 0 {
         ExitCode::SUCCESS
     } else {
@@ -5448,6 +5460,24 @@ esac
                 Listed::Other("README".to_owned()),
                 Listed::Other("dir\tbroken line".to_owned()),
             ]
+        );
+    }
+
+    #[test]
+    fn run_root_is_per_host() {
+        assert_eq!(remote_root("laptop"), "Projects/atl-next/run");
+        assert_eq!(remote_root("sifive"), "atl-next-run");
+        assert_eq!(remote_root("rvvm"), "atl-next-run");
+        let laptop = Host::Ssh("laptop".to_owned());
+        assert_eq!(laptop.base("x9"), "Projects/atl-next/run/x9");
+        assert_eq!(laptop.target("x9"), "laptop:Projects/atl-next/run/x9/");
+        let sifive = Host::Ssh("sifive".to_owned());
+        assert_eq!(sifive.base("x9"), "atl-next-run/x9");
+        assert_eq!(sifive.target("x9"), "sifive:atl-next-run/x9/");
+        let s = remove_script(remote_root("laptop"), &["slot-2".to_owned()]).expect("script");
+        assert!(
+            s.starts_with("cd 'Projects/atl-next/run' || exit 2\n"),
+            "{s}"
         );
     }
 
