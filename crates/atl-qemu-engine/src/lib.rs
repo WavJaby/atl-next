@@ -32,10 +32,22 @@ mod thunk {
     include!(concat!(env!("OUT_DIR"), "/thunk_constants.rs"));
 }
 
+/// `si_code` of a SIGSEGV protection violation (uapi asm-generic/siginfo.h); the libc crate does not export it.
+#[cfg_attr(not(feature = "qemu"), allow(dead_code, reason = "read by the fault path only"))]
+pub(crate) const SEGV_ACCERR: std::ffi::c_int = 2;
+
 #[cfg(feature = "qemu")]
 mod attach;
 #[cfg(feature = "qemu")]
 mod engine;
+#[cfg_attr(
+    not(feature = "qemu"),
+    allow(
+        dead_code,
+        reason = "the fault entry is used by signal only; decode and split are unit-tested on every host"
+    )
+)]
+mod host_riscv64;
 #[cfg(feature = "qemu")]
 pub mod signal;
 #[cfg(feature = "qemu")]

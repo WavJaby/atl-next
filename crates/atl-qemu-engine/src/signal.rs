@@ -8,6 +8,7 @@
 //! No-return: QEMU's handler leaves a guest fault by `siglongjmp` into its CPU loop (`cpu_loop_exit_sigsegv`). Without `SIGCHAIN_ALLOW_NORETURN` sigchain sets its per-thread "handling" flag around the special and the longjmp skips the restore, so that thread's later faults skip every special (sigchain.cc 440-470). The mask sigchain sets for the special (`sc_mask`) does not outlive the longjmp: QEMU restores the interrupted mask first (`host_sigsegv_handler`: `sigprocmask(SIG_SETMASK, host_signal_mask(uc))`).
 //! A fault is a guest fault when its thread is a guest thread and QEMU's own tests say so, in QEMU's order: `helper_retaddr != 0` (a helper or the translator touching guest memory, accel/tcg/user-exec.c `adjust_signal_pc`); the host pc in the code buffer (`in_code_gen_buffer(pc - tcg_splitwx_diff)`); or a write with SEGV_ACCERR to a guest page with `PAGE_WRITE_ORG`, which QEMU write-protected for translated code.
 //! The last case is the one QEMU un-protects (`page_unprotect` invalidates the translations; the host write retries). For any other SEGV_ACCERR write QEMU dies, so only that case is routed.
+//! Before a Code fault reaches QEMU, a host access fault on a misaligned scalar access of translated code is completed in place and resumed ([`crate::host_riscv64`]): the guest access was legal, only the host hart refused its alignment.
 //! Guest threads: every bridge guest thread is a host thread with an attached CPU, registered at attach (attach.rs); the BOOT thread at [`install`]; a raw guest clone (QEMU's own clone path) at its THREAD trap (trap.rs). Detach unregisters. A raw clone that faults before its THREAD trap is classified as a host fault; closing that window needs a QEMU thread-start hook, which is a patch (maintainer decision).
 //! `sigaction` route: the plain symbol, the one QEMU's own objects bind to (in the engine `.so` both share one dynamic reference; xtask qemu_spike.rs checks it is undefined there). The process's global lookup binds it: libsigchain's in an ART process, whose launcher lists libsigchain before libc (xtask packages.rs). Engine and QEMU therefore always read and write the same table. Raw syscalls only where sigchain must be bypassed ([`kernel_default`], the fatal unblock).
 //! Signal context: atomics, thread-local `Cell`s, data set before install, `in_code_gen_buffer`, `page_get_flags` (QEMU's own handler calls it in the same context; it may take QEMU's mmap lock) and `sigaction`; nothing allocates. [`special`] holds no value with a destructor: QEMU's handler may longjmp over its frame.
@@ -17,14 +18,13 @@ use std::ffi::{c_int, c_void};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use crate::SEGV_ACCERR;
 use crate::attach::{cpu_env, thread_cpu_slot};
 use crate::engine::{Guest, helper_retaddr_slot, lib};
 
 const SIGNALS: [c_int; 2] = [libc::SIGSEGV, libc::SIGBUS];
 /// QEMU's `PAGE_WRITE_ORG` (include/exec/page-protection.h): the page is writable for the guest; QEMU clears the host write permission while it holds translated code.
 const PAGE_WRITE_ORG: c_int = 0x0010;
-/// `si_code` of a SIGSEGV protection violation (uapi asm-generic/siginfo.h); the libc crate does not export it.
-const SEGV_ACCERR: c_int = 2;
 
 /// The other host signals `signal_init` takes: `core_dump_signal` minus SEGV/BUS, mapped 1:1. Not SIGABRT: QEMU remaps the guest's to a host realtime signal (`signal_table_init`) and installs on that, leaving host SIGABRT alone.
 /// QEMU needs none of them on a host thread, and its handler there loads `get_task_state(thread_cpu)` with `thread_cpu` NULL before anything else (`host_signal_handler`), so a host `ud2` / `__builtin_trap` died by SIGSEGV instead of SIGILL. [`install`] gives them back to the process.
@@ -72,6 +72,8 @@ pub struct Routed {
     pub code: u64,
     /// A write to a write-protected translated-code page: QEMU un-protects it and the write retries.
     pub accerr: u64,
+    /// A host access fault on a misaligned scalar access of translated code, completed in aligned pieces ([`crate::host_riscv64`]): the guest never sees it.
+    pub split: u64,
     /// Not a guest fault: passed on to the user action (or ended as the kernel would, [`host_disposition`]).
     pub host: u64,
 }
@@ -79,6 +81,7 @@ pub struct Routed {
 static HELPER_FAULTS: AtomicU64 = AtomicU64::new(0);
 static CODE_FAULTS: AtomicU64 = AtomicU64::new(0);
 static ACCERR_FAULTS: AtomicU64 = AtomicU64::new(0);
+static SPLIT_FAULTS: AtomicU64 = AtomicU64::new(0);
 static HOST_FAULTS: AtomicU64 = AtomicU64::new(0);
 
 /// The C host's `fault_report` + its ctx, set by `create` before QEMU runs; unset for an in-process Rust host (no report).
@@ -105,6 +108,7 @@ pub fn routed() -> Routed {
         helper: HELPER_FAULTS.load(Ordering::Relaxed),
         code: CODE_FAULTS.load(Ordering::Relaxed),
         accerr: ACCERR_FAULTS.load(Ordering::Relaxed),
+        split: SPLIT_FAULTS.load(Ordering::Relaxed),
         host: HOST_FAULTS.load(Ordering::Relaxed),
     }
 }
@@ -335,6 +339,15 @@ fn host_disposition(sig: c_int, info: *mut libc::siginfo_t) -> bool {
     }
 }
 
+/// Counts a completed split; the first one leaves a stderr line (async-signal-safe write), so a run log shows the path was taken.
+fn split_done() {
+    if SPLIT_FAULTS.fetch_add(1, Ordering::Relaxed) == 0 {
+        let line = b"atl-qemu-engine: host access fault on a misaligned access in translated code, completed in aligned pieces (first; later ones not logged)\n";
+        // SAFETY: write(2) of a static buffer to fd 2.
+        unsafe { libc::write(2, line.as_ptr().cast(), line.len()) };
+    }
+}
+
 fn count(reason: Reason) {
     let counter = match reason {
         Reason::Helper => &HELPER_FAULTS,
@@ -359,6 +372,13 @@ pub extern "C" fn special(sig: c_int, info: *mut libc::siginfo_t, uc: *mut c_voi
         classify(info, uc)
     };
     if let Some(reason) = reason {
+        // SAFETY: this delivery's siginfo / ucontext; a Code fault's host pc is translated code.
+        if matches!(reason, Reason::Code)
+            && unsafe { crate::host_riscv64::complete_refused(info, uc) }
+        {
+            split_done();
+            return true;
+        }
         count(reason);
         // a guest fault leaves a report before QEMU takes the guest's action (a crash handler re-raising with SIG_DFL leaves no ART dump); not Accerr: an internal translated-code page unprotect, no guest signal. break `no-fault-report` (gate s1) skips it.
         if !matches!(reason, Reason::Accerr)
