@@ -40,7 +40,7 @@ pub struct GateReading {
     pub usage_us: u64,
 }
 
-/// One reading. `stall_us`, `io_us`, `mem_us`: system-wide `some` totals (us). `busy_us`: busy CPU of the sampler's CPU set since boot (user, nice, system, irq, softirq, steal).
+/// One reading. `stall_us`, `io_us`, `mem_us`: system-wide `some` totals (us). `busy_us`: busy CPU of the sampler's CPU set, a counter whose differences are busy time (elapsed less idle and iowait, see `busy_us_of`).
 /// `late_ns`: the sampler's wake lateness since the previous reading less its own run delay, i.e. how late the sampler itself woke, not the host's.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -285,7 +285,8 @@ impl Host for Files<'_> {
     }
     fn busy_us(&mut self) -> Option<u64> {
         let stat = fs::read_to_string(PROC_STAT).ok()?;
-        busy_us_of(&stat, self.cpus?, clock_ticks_per_second())
+        let now_us = u64::try_from(clock_ns(ClockId::Monotonic) / 1_000).ok()?;
+        busy_us_of(&stat, self.cpus?, clock_ticks_per_second(), now_us)
     }
 }
 
@@ -349,12 +350,14 @@ fn usage_us_of(text: &str) -> Option<u64> {
         .ok()
 }
 
-/// Busy CPU (us) of the CPUs in `cpus` from `/proc/stat`'s `cpuN` lines. Busy is user, nice, system, irq, softirq and steal: every field but idle and iowait.
-/// Fields are USER_HZ ticks, `hz` per second.
-fn busy_us_of(stat: &str, cpus: &[u32], hz: u64) -> Option<u64> {
-    const FIELDS: [usize; 6] = [0, 1, 2, 5, 6, 7];
+/// Busy CPU (us) of the CPUs in `cpus` at CLOCK_MONOTONIC `now_us`: their elapsed time (`now_us` each) less their idle + iowait from `/proc/stat`'s `cpuN` lines. A counter: only differences mean busy time.
+/// Not the sum of the busy fields: those are tick-sampled, and a VM without steal accounting (WSL2: no PARAVIRT_TIME_ACCOUNTING, steal always 0) loses every tick while its vCPU is descheduled,
+/// measured 126 of 200 ticks in 2 s on a CPU one spinner kept busy. The gate's `cpu.pressure` and `usage_usec` run on the scheduler clock and count that time, so a tick busy undercounts foreign CPU
+/// against them. Under NO_HZ the kernel derives idle and iowait from ktime (CLOCK_MONOTONIC) at idle exit, so wall less them is busy on the stall's clock. Fields are USER_HZ ticks, `hz` per second.
+fn busy_us_of(stat: &str, cpus: &[u32], hz: u64, now_us: u64) -> Option<u64> {
+    const IDLE_FIELDS: [usize; 2] = [3, 4];
     let mut ticks = 0_u64;
-    let mut seen = false;
+    let mut seen = 0_u64;
     for line in stat.lines() {
         let mut words = line.split_whitespace();
         let Some(cpu) = words
@@ -367,13 +370,13 @@ fn busy_us_of(stat: &str, cpus: &[u32], hz: u64) -> Option<u64> {
             continue;
         }
         let fields: Vec<u64> = words.map(|w| w.parse().ok()).collect::<Option<_>>()?;
-        ticks += FIELDS
+        ticks += IDLE_FIELDS
             .iter()
             .map(|&i| fields.get(i).copied())
             .sum::<Option<u64>>()?;
-        seen = true;
+        seen += 1;
     }
-    seen.then(|| ticks * 1_000_000 / hz.max(1))
+    (seen > 0).then(|| (seen * now_us).saturating_sub(ticks * 1_000_000 / hz.max(1)))
 }
 
 /// The CPUs this process may run on: `Cpus_allowed_list` of `/proc/self/status` (`0-3,8`).
@@ -461,13 +464,15 @@ mod tests {
         assert_eq!(parse_cpu_list(""), None);
     }
 
-    /// Busy = user + nice + system + irq + softirq + steal, in ticks, then us at 100 ticks per second: cpu0 = 100+0+50+5+5+0 = 160 ticks = 1.6 s; cpu1 = 40+0+10 = 50 ticks; idle and iowait never count.
+    /// Busy = elapsed - (idle + iowait), ticks at 100 per second: at 10 s, cpu0 idle 800 + iowait 10 = 8.1 s -> 1.9 s busy; cpu1 idle 900 = 9 s -> 1 s. The busy fields never count:
+    /// cpu0's user 100 + system 50 + irq 5 + softirq 5 = 1.6 s is what its ticks saw of the 1.9 s (ticks lost in a descheduled vCPU).
     #[test]
-    fn busy_counts_the_set_in_us() {
+    fn busy_is_elapsed_less_idle_in_us() {
         let stat = "cpu 999 0 999 999 0 0 0 0 0 0\ncpu0 100 0 50 800 10 5 5 0 0 0\ncpu1 40 0 10 900 0 0 0 0 0 0\nintr 1\n";
-        assert_eq!(busy_us_of(stat, &[0], 100), Some(1_600_000));
-        assert_eq!(busy_us_of(stat, &[0, 1], 100), Some(2_100_000));
-        assert_eq!(busy_us_of(stat, &[7], 100), None);
+        let now_us = 10_000_000;
+        assert_eq!(busy_us_of(stat, &[0], 100, now_us), Some(1_900_000));
+        assert_eq!(busy_us_of(stat, &[0, 1], 100, now_us), Some(2_900_000));
+        assert_eq!(busy_us_of(stat, &[7], 100, now_us), None);
     }
 
     /// Step 50.2 ms with 0.1 ms of run delay: 0.1 ms late. On time, or early by timer rounding: 0.
