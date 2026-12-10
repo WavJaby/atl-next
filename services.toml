@@ -567,6 +567,14 @@ mirrors = [
     "frameworks/base/services/core/java/com/android/server/pm/permission/PermissionManagerServiceImpl.java#checkPermissionInternal",
 ]
 
+[permission_checker]
+src = ["crates/atl-services/src/permission_checker.rs", "crates/atl-services-types/src/app_ops.rs"]
+mirrors = [
+    "frameworks/base/services/core/java/com/android/server/pm/permission/PermissionManagerService.java#PermissionCheckerService",
+    "frameworks/base/core/java/android/app/AppOpsManager.java#permissionToOpCode",
+    "frameworks/base/core/java/android/app/AppOpsManager.java#resolvePackageName",
+]
+
 [permission]
 src = ["crates/atl-services/src/permission_controller.rs"]
 mirrors = [

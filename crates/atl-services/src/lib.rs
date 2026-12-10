@@ -118,6 +118,8 @@ pub mod packages;
 #[cfg(feature = "converter")]
 pub mod pending_intent;
 #[cfg(feature = "converter")]
+pub mod permission_checker;
+#[cfg(feature = "converter")]
 pub mod permission_controller;
 #[cfg(feature = "converter")]
 pub mod permission_manager;

@@ -687,6 +687,14 @@ struct Table {
     states: BTreeMap<u32, BTreeMap<String, PermissionState>>,
 }
 
+/// How PermissionCheckerService checks a defined permission: app-op, runtime, or any other (a plain grant check).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionKind {
+    AppOp,
+    Runtime,
+    Other,
+}
+
 impl Permissions {
     /// AOSP's states: [`Permissions::with_defaults`] with no desktop default and an empty privapp allowlist.
     pub fn new(packages: &Packages) -> Self {
@@ -948,6 +956,19 @@ impl Permissions {
     /// `uid`'s grant of runtime permission `p` when its state holds one (the app requested it), else None: the permissions PermissionPolicyService syncs app-op modes from.
     pub fn runtime_grant(&self, uid: u32, p: &str) -> Option<bool> {
         self.state(uid, p).filter(|s| s.runtime).map(|s| s.granted)
+    }
+
+    /// PermissionInfo.isAppOp / isRuntime of the registered definition, tested in that order (PermissionCheckerService.checkPermission); None = undefined.
+    pub fn kind(&self, p: &str) -> Option<PermissionKind> {
+        self.table().registry.get(p).map(|d| {
+            if d.is_app_op() {
+                PermissionKind::AppOp
+            } else if d.is_runtime() {
+                PermissionKind::Runtime
+            } else {
+                PermissionKind::Other
+            }
+        })
     }
 
     /// The registered definition is runtime or an app-op permission (AppOpsService.shouldCollectNotes' test); an undefined one is neither.

@@ -141,18 +141,35 @@ impl AppOps {
         device: i32,
         raw: bool,
     ) -> binder::Result<i32> {
-        let default = app_ops::default_mode(code).ok_or_else(|| bad_op(code))?;
         let mode = match package {
-            _ if device != DEVICE_ID_DEFAULT => app_ops::IGNORED,
-            None => app_ops::IGNORED,
-            Some(package) => match self.verify(ThreadState::get_calling_uid(), uid, package) {
-                Verified::Invalid | Verified::WrongUid => default,
-                Verified::Ok if raw => self.mode(code, uid)?,
-                Verified::Ok => self.evaluated(code, uid)?,
-            },
+            Some(package) if device == DEVICE_ID_DEFAULT => {
+                self.check_mode(ThreadState::get_calling_uid(), code, uid, package, raw)?
+            }
+            _ => {
+                app_ops::default_mode(code).ok_or_else(|| bad_op(code))?;
+                app_ops::IGNORED
+            }
         };
         atl_diag::answered(INTERFACE, method);
         Ok(mode)
+    }
+
+    /// checkOperation(Raw) of `package` for `uid` on the default device, read as `caller`: an invalid or foreign package -> the op's default mode, else the uid's mode (evaluated unless `raw`).
+    /// The permission_checker service reads app-op modes through this (unsafeCheckOpRawNoThrow, checkOpNoThrow).
+    pub fn check_mode(
+        &self,
+        caller: u32,
+        code: i32,
+        uid: i32,
+        package: &str,
+        raw: bool,
+    ) -> binder::Result<i32> {
+        let default = app_ops::default_mode(code).ok_or_else(|| bad_op(code))?;
+        Ok(match self.verify(caller, uid, package) {
+            Verified::Invalid | Verified::WrongUid => default,
+            Verified::Ok if raw => self.mode(code, uid)?,
+            Verified::Ok => self.evaluated(code, uid)?,
+        })
     }
 
     /// noteOperationUnchecked's mode of `code` for `package` of `uid`, read as `caller`: an invalid or foreign package is MODE_ERRORED, else the uid's mode with MODE_FOREGROUND evaluated (:3480-3510).

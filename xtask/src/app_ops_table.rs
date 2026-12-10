@@ -2,12 +2,25 @@
 //! Step `tables` of `xtask check`: `atl_services_types::app_ops::OPS` and `NUM_OP` equal AppOpsManager.sAppOpInfos at the pin, row by row (default mode, switch op, permission) and in length (`_NUM_OP`).
 //! The pinned Java is read with `git show` at the commit `sources.toml` pins, never the checkout's working tree. Parsing is textual, like `service_mirrors`: comments go first, and each `new AppOpInfo.Builder(...)` chain is read as a sequence of calls, so a call split over lines and two calls on one line parse alike.
 //! A flag-gated permission `Flags.f() ? A : B` takes B: the flag is assumed off, because aconfig values are read only by the converter (atl-parcelables/src/aconfig.rs). The flag names come back so the step prints them.
+//! Also the three op lists permissionToOpCode is built from (RUNTIME_PERMISSION_OPS, APP_OP_PERMISSION_PACKAGE_OPS, APP_OP_PERMISSION_UID_OPS), element by element; a flag-gated element `Flags.f() ? OP_X : OP_NONE` takes the off branch, and OP_NONE is skipped as the static initializer skips it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail, ensure};
-use atl_services_types::app_ops::{NUM_OP, OPS};
+use atl_services_types::app_ops::{
+    APP_OP_PERMISSION_PACKAGE_OPS, APP_OP_PERMISSION_UID_OPS, NUM_OP, OPS, RUNTIME_PERMISSION_OPS,
+};
+
+/// The `int[]` op lists checked, by their Java name, with ATL's copy.
+const PERMISSION_LISTS: [(&str, &[usize]); 3] = [
+    ("RUNTIME_PERMISSION_OPS", &RUNTIME_PERMISSION_OPS),
+    (
+        "APP_OP_PERMISSION_PACKAGE_OPS",
+        &APP_OP_PERMISSION_PACKAGE_OPS,
+    ),
+    ("APP_OP_PERMISSION_UID_OPS", &APP_OP_PERMISSION_UID_OPS),
+];
 
 use crate::git::git_raw;
 use crate::sources::Aosp;
@@ -65,8 +78,16 @@ pub fn check(aosp: &Aosp, repo_of: &dyn Fn(&str) -> PathBuf) -> Result<Summary> 
     let at = format!("{PROJECT}@{commit}:{FILE}");
     let text = git_raw(&repo_of(PROJECT), &["show", &format!("{commit}:{FILE}")])
         .with_context(|| at.clone())?;
-    let pin = parse(&text).with_context(|| at.clone())?;
+    let mut pin = parse(&text).with_context(|| at.clone())?;
     let mut errors = Vec::new();
+    for (name, ours) in PERMISSION_LISTS {
+        let theirs = op_list(&text, name, &mut pin).with_context(|| at.clone())?;
+        if ours != theirs.as_slice() {
+            errors.push(format!(
+                "{name}: {ours:?} in app_ops, {theirs:?} at the pin"
+            ));
+        }
+    }
     if NUM_OP != pin.num_op {
         errors.push(format!(
             "_NUM_OP: OPS has {NUM_OP} rows, the pin {}",
@@ -159,6 +180,48 @@ pub fn parse(java: &str) -> Result<Table> {
         });
     }
     Ok(Table { ops, num_op, flags })
+}
+
+/// The `static final int[] name = {...}` op list of AppOpsManager.java text as op codes, resolved by `table`'s op names. A flag-gated element `Flags.f() ? A : B` takes B (its flag joins `table.flags`); OP_NONE is skipped.
+pub fn op_list(java: &str, name: &str, table: &mut Table) -> Result<Vec<usize>> {
+    let code = strip_comments(java);
+    let head = format!("static final int[] {name} = {{");
+    let at = code.find(&head).with_context(|| format!("no `{head}`"))?;
+    let open = at + head.len() - 1;
+    let body = &code[open + 1..close_of(&code, open)? - 1];
+    let mut out = Vec::new();
+    for arg in split_args(body) {
+        let arg = normalize(arg);
+        if arg.is_empty() {
+            continue; // trailing comma
+        }
+        let op = match arg.split_once('?') {
+            None => arg.as_str(),
+            Some((cond, branches)) => {
+                let call = cond
+                    .trim()
+                    .strip_suffix("()")
+                    .with_context(|| format!("{name}: `{arg}` condition is not `Flags.f()`"))?;
+                let (_on, off) = branches
+                    .split_once(':')
+                    .with_context(|| format!("{name}: `{arg}` has no `:`"))?;
+                table
+                    .flags
+                    .insert(call.rsplit('.').next().unwrap_or(call).to_owned());
+                off.trim()
+            }
+        };
+        if op == "OP_NONE" {
+            continue;
+        }
+        let i = table
+            .ops
+            .iter()
+            .position(|o| o.name == op)
+            .with_context(|| format!("{name}: `{op}` names no op in sAppOpInfos"))?;
+        out.push(i);
+    }
+    Ok(out)
 }
 
 /// One `new AppOpInfo.Builder(...)` chain: its op constant and the calls read here, expressions whitespace-normalized.
@@ -496,6 +559,22 @@ mod tests {
             ]
         );
         assert!(t.flags.is_empty());
+    }
+
+    /// RUNTIME_PERMISSION_OPS shape at the pin (AppOpsManager.java:2692-2756): comments, a flag-gated element, a trailing comma.
+    #[test]
+    fn op_lists_resolve_names_and_skip_flag_off_elements() {
+        let mut src = java(4, FIRST_FOUR);
+        src.push_str(
+            "private static final int[] RUNTIME_PERMISSION_OPS = {\n// Location\nOP_COARSE_LOCATION,\nOP_FINE_LOCATION,\nFlags.rangingPermissionEnabled() ? OP_GPS : OP_NONE,\nOP_VIBRATE,\n};\n",
+        );
+        let mut t = parse(&src).expect("fixture parses");
+        let list = op_list(&src, "RUNTIME_PERMISSION_OPS", &mut t).expect("list parses");
+        assert_eq!(list, vec![0, 1, 3]);
+        assert!(t.flags.contains("rangingPermissionEnabled"));
+        src.push_str("static final int[] BAD = { OP_NOPE };\n");
+        let err = op_list(&src, "BAD", &mut t).unwrap_err();
+        assert!(err.to_string().contains("OP_NOPE"), "{err}");
     }
 
     #[test]

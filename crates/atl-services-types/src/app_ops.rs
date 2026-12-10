@@ -210,6 +210,30 @@ pub fn should_collect_notes(code: i32, runtime_or_app_op: impl Fn(&str) -> bool)
     Some(i == FORCE_COLLECT_NOTES || permission.is_some_and(runtime_or_app_op))
 }
 
+/// AppOpsManager.RUNTIME_PERMISSION_OPS at the pin, op codes in order; flag-gated rows (`Flags.f() ? OP_X : OP_NONE`: RANGING, the health and XR ops) taken flag-off -> absent.
+/// These three lists are checked against the pin by `cargo xtask check` step `tables` (xtask/src/app_ops_table.rs).
+#[rustfmt::skip]
+pub const RUNTIME_PERMISSION_OPS: [usize; 40] = [
+    4, 5, 62, 8, 9, 20, 16, 14, 19, 18, 57, 59, 60, 90, 0, 1, 51, 65, 13, 6, 7, 52, 53, 54, 69, 74, 27, 26, 56, 79, 81, 83, 85, 123, 77, 111, 114, 112, 116, 11,
+];
+/// AppOpsManager.APP_OP_PERMISSION_PACKAGE_OPS at the pin.
+pub const APP_OP_PERMISSION_PACKAGE_OPS: [usize; 10] = [25, 24, 23, 43, 66, 76, 80, 75, 68, 95];
+/// AppOpsManager.APP_OP_PERMISSION_UID_OPS at the pin.
+#[rustfmt::skip]
+pub const APP_OP_PERMISSION_UID_OPS: [usize; 15] = [92, 93, 103, 105, 107, 110, 61, 122, 127, 131, 133, 136, 139, 143, 153];
+
+/// AppOpsManager.permissionToOpCode: sPermToOp built from the three lists in its static order (a later put wins), each op's permission as key. None = OP_NONE.
+/// The HealthConnectManager.isHealthPermission fallback is absent: ATL ships no health-connect permissions.
+pub fn permission_to_op(permission: &str) -> Option<usize> {
+    RUNTIME_PERMISSION_OPS
+        .iter()
+        .chain(&APP_OP_PERMISSION_PACKAGE_OPS)
+        .chain(&APP_OP_PERMISSION_UID_OPS)
+        .rev()
+        .copied()
+        .find(|&op| OPS[op].2 == Some(permission))
+}
+
 /// AppOpsManager.opToDefaultMode: what checkOperation answers for a package it cannot verify.
 pub fn default_mode(code: i32) -> Option<i32> {
     OPS.get(usize::try_from(code).ok()?).map(|op| op.0)
@@ -247,6 +271,21 @@ mod tests {
         assert_eq!(should_collect_notes(0, runtime), Some(true));
         assert_eq!(should_collect_notes(120, |_| false), Some(true));
         assert_eq!(should_collect_notes(163, runtime), None);
+    }
+
+    /// permissionToOpCode: runtime CAMERA -> OP_CAMERA 26, app-op SYSTEM_ALERT_WINDOW -> 24, MANAGE_EXTERNAL_STORAGE -> 92; a normal permission -> none.
+    #[test]
+    fn permissions_map_to_their_ops() {
+        assert_eq!(permission_to_op("android.permission.CAMERA"), Some(26));
+        assert_eq!(
+            permission_to_op("android.permission.SYSTEM_ALERT_WINDOW"),
+            Some(24)
+        );
+        assert_eq!(
+            permission_to_op("android.permission.MANAGE_EXTERNAL_STORAGE"),
+            Some(92)
+        );
+        assert_eq!(permission_to_op("android.permission.INTERNET"), None);
     }
 
     /// AppOpsManager._NUM_OP at the pin is 163; every switch names an op.

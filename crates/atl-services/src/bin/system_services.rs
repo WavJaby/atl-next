@@ -199,6 +199,8 @@ const BATTERY_STATS: &str = "batterystats";
 const BATTERY_PROPERTIES: &str = "batteryproperties";
 /// Context.APP_OPS_SERVICE.
 const APP_OPS: &str = "appops";
+/// Context.PERMISSION_CHECKER_SERVICE.
+const PERMISSION_CHECKER: &str = "permission_checker";
 /// WebViewFactory.WEBVIEW_UPDATE_SERVICE_NAME.
 const WEBVIEW_UPDATE: &str = "webviewupdate";
 /// keystore2's attestation application id source (SystemServer.java:1579-1581, KeyAttestationApplicationIdProviderService).
@@ -726,6 +728,20 @@ fn main() -> Result<()> {
                 atl_services::battery::IHEALTH
             )?;
         }
+    }
+    if !a.omit_service.iter().any(|s| s == PERMISSION_CHECKER) {
+        binder::add_service(
+            PERMISSION_CHECKER,
+            atl_services::permission_checker::new_binder(
+                Arc::clone(&permissions),
+                atl_services::appops::AppOps::new(
+                    Arc::clone(&permissions),
+                    Arc::clone(&table),
+                    Arc::clone(&uid_views),
+                ),
+            ),
+        )
+        .context("addService permission_checker")?;
     }
     if !a.omit_service.iter().any(|s| s == APP_OPS) {
         binder::add_service(
