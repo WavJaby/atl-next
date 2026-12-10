@@ -1561,23 +1561,26 @@ mod tests {
         drop(release);
     }
 
-    /// Counts the `CLOSE_WRITE` events on `dir`'s files (the pool's slot-dir wake event, [`watch`]) over `window`.
-    fn close_writes_over(dir: &Path, window: Duration) -> usize {
+    /// The `CLOSE_WRITE` events on `dir`'s files (the pool's slot-dir wake event, [`watch`]) over `window`, each as `file (mask 0x..)`: a failing assertion names the file that was written.
+    fn close_writes_over(dir: &Path, window: Duration) -> Vec<String> {
         use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
         let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).unwrap();
         inotify::add_watch(&fd, dir, WatchFlags::CLOSE_WRITE).unwrap();
         std::thread::sleep(window);
-        let mut events = 0;
+        let mut events = Vec::new();
         let mut buf = [0u8; 4096];
         loop {
             match rustix::io::read(&fd, &mut buf) {
                 Ok(n) => {
-                    // struct inotify_event: wd, mask, cookie, len (4 x u32), then `len` name bytes
+                    // struct inotify_event: wd, mask, cookie, len (4 x u32), then `len` name bytes (NUL-padded)
                     let mut at = 0;
                     while at + 16 <= n {
-                        let len = u32::from_ne_bytes(buf[at + 12..at + 16].try_into().unwrap());
-                        at += 16 + len as usize;
-                        events += 1;
+                        let mask = u32::from_ne_bytes(buf[at + 4..at + 8].try_into().unwrap());
+                        let len =
+                            u32::from_ne_bytes(buf[at + 12..at + 16].try_into().unwrap()) as usize;
+                        let name = String::from_utf8_lossy(&buf[at + 16..at + 16 + len]);
+                        events.push(format!("{} (mask {mask:#x})", name.trim_end_matches('\0')));
+                        at += 16 + len;
                     }
                 }
                 Err(rustix::io::Errno::AGAIN) => return events,
@@ -1601,8 +1604,12 @@ mod tests {
         for w in &waiters {
             w.waits.recv_timeout(WAIT).expect("each waiter queued");
         }
-        let n = close_writes_over(&pool, STILL_WAITING);
-        assert_eq!(n, 0, "slot-file write closes while memory is short");
+        let events = close_writes_over(&pool, STILL_WAITING);
+        assert_eq!(
+            events.len(),
+            0,
+            "slot-file write closes while memory is short: {events:?}"
+        );
         holder.release.send(()).unwrap();
         // 2 of 3 fit after the release (16 CPU / 8, 20 GiB / 7); which ones is arrival order, not spawn order
         let deadline = Instant::now() + WAIT;
@@ -1627,8 +1634,12 @@ mod tests {
         assert_eq!(cargo.granted.recv_timeout(WAIT).unwrap(), "cpu 15 mem 6");
         let native = contender(&ws, "native", Class::NativeFull);
         native.waits.recv_timeout(WAIT).expect("the native queued");
-        let n = close_writes_over(&pool, STILL_WAITING);
-        assert_eq!(n, 0, "slot-file write closes while CPU is short");
+        let events = close_writes_over(&pool, STILL_WAITING);
+        assert_eq!(
+            events.len(),
+            0,
+            "slot-file write closes while CPU is short: {events:?}"
+        );
         cargo.release.send(()).unwrap();
         assert_eq!(native.granted.recv_timeout(WAIT).unwrap(), "cpu 8 mem 7");
         native.release.send(()).unwrap();
@@ -1655,9 +1666,13 @@ mod tests {
                 }
             }
         });
-        let n = close_writes_over(&pool, STILL_WAITING);
+        let events = close_writes_over(&pool, STILL_WAITING);
         tries.join().unwrap();
-        assert_eq!(n, 0, "slot-file write closes from refused quiet windows");
+        assert_eq!(
+            events.len(),
+            0,
+            "slot-file write closes from refused quiet windows: {events:?}"
+        );
         holder.release.send(()).unwrap();
     }
 
