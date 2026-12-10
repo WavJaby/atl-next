@@ -364,15 +364,16 @@ fn null_node_props(name: &str, class: &str, extra: &str) -> String {
 /// How long a remote run's holder may wait for its sink to show in the graph, in tenths of a second (the shell's poll step): [`ROUTE_LIMIT`].
 const HOLDER_POLLS: u128 = ROUTE_LIMIT.as_millis() / 100;
 
-/// Shell (POSIX sh, the remote run's script) that makes the run's own null sink `name` before atld starts: a `pw-cli` holder fed one line through a fifo (`pw-cli` ignores the EOF after
-/// it, measured on 1.4, so it ends only when killed; `timeout` bounds it at `limit_s` if the script dies before [`holder_end_sh`]), then a wait for the node to show; exit 6 if it does not.
+/// Shell (POSIX sh, the remote run's script) that makes the run's own null sink `name` before atld starts: a `pw-cli` holder fed one line through a fifo, then a wait for the node to show; exit 6 if it does not.
+/// The holder's stdin is the fifo opened read-write (`0<>`), so `pw-cli` holds a writer itself and the fifo never reaches EOF. A closed writer makes `pw-cli` spin (0.99 core, libpipewire 1.4.2, WSL, 2026-12-11); with `0<>` it blocks.
+/// `timeout` bounds the holder at `limit_s` if the script dies before [`holder_end_sh`].
 /// Sets `SK` (the holder's pid); holds no fd (fd 9 is the run lock). `dir`: a shell word naming the run's scratch dir. The sink goes with the holder. Same node and target as the local [`Routing`].
 pub(crate) fn holder_sh(name: &str, dir: &str, limit_s: u64) -> String {
     let props = null_node_props(name, "Audio/Sink", "");
     let rt = "XDG_RUNTIME_DIR=\"/run/user/$(id -u)\"";
     format!(
         "rm -f {dir}/sink.fifo; mkfifo {dir}/sink.fifo || exit 6\n\
-         {rt} timeout -k 2 {limit_s} pw-cli < {dir}/sink.fifo > {dir}/sink.log 2>&1 &\nSK=$!\n\
+         {rt} timeout -k 2 {limit_s} pw-cli 0<>{dir}/sink.fifo > {dir}/sink.log 2>&1 &\nSK=$!\n\
          printf '%s\\n' 'create-node adapter {props}' > {dir}/sink.fifo\n\
          i=0\nuntil {rt} pw-cli ls Node 2>/dev/null | grep -qF 'node.name = \"{name}\"'; do\n  i=$((i + 1))\n  [ \"$i\" -le {HOLDER_POLLS} ] || {{ echo \"remote run: the run's null sink {name} does not show in the graph\" >&2; kill \"$SK\"; exit 6; }}\n  sleep 0.1\ndone\n\
          echo \"remote run: audio into the run's own null sink {name}\" >&2\n"
@@ -1269,7 +1270,7 @@ mod tests {
     fn holder_script_makes_and_ends_a_non_lingering_sink() {
         let sh = holder_sh("atl-run-apk-1", "\"$D\"", 90);
         assert!(
-            sh.contains("timeout -k 2 90 pw-cli < \"$D\"/sink.fifo"),
+            sh.contains("timeout -k 2 90 pw-cli 0<>\"$D\"/sink.fifo"),
             "{sh}"
         );
         assert!(
