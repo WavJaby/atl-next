@@ -493,6 +493,32 @@ impl Packages {
             || granted)
             .then_some(p)
     }
+
+    /// ComputerEngine.getPackagesForUidInternalBody (:2004-2033) as `caller` sees it: the packages of `uid`'s app id, each dropped when filtered from the caller (shouldFilterApplication);
+    /// None when none is left (ArrayUtils.trimToSize gives null for size 0). PackageManager.getPackagesForUid and the permission checker's resolvePackageName read this.
+    pub fn packages_for_uid(&self, caller: u32, uid: u32) -> Option<Vec<&str>> {
+        let names: Vec<&str> = self
+            .by_app_id(permission::app_id(uid))
+            .filter(|p| self.visible(caller, p.name()).is_some())
+            .map(PackageRecord::name)
+            .collect();
+        (!names.is_empty()).then_some(names)
+    }
+
+    /// ComputerEngine.getNameForUid (:4387-4420) as `caller` sees it: a shared user's app id -> `<sharedUserId>:<appId>`, a package's -> its name; None when the app id has none or the caller
+    /// may see none of them (shouldFilterApplicationIncludingUninstalled; a shared user is filtered only when every member is). No instant apps, sdk sandboxes or isolated compute apps exist here.
+    pub fn name_for_uid(&self, caller: u32, uid: u32) -> Option<String> {
+        let app_id = permission::app_id(uid);
+        let mut members = self.by_app_id(app_id).peekable();
+        let first = *members.peek()?;
+        if !members.any(|p| self.visible(caller, p.name()).is_some()) {
+            return None;
+        }
+        Some(match first.info.shared_user_id.as_deref() {
+            Some(shared) => format!("{shared}:{app_id}"),
+            None => first.name().to_owned(),
+        })
+    }
 }
 
 /// The package list the services read (PackageManagerService.snapshotComputer): a whole Packages at a time, replaced by publish; snapshots already taken keep theirs.
@@ -2341,5 +2367,64 @@ mod tests {
         }
         // the parse's own flag (1<<2) is kept beside the added one
         assert_eq!(r.app().flags, (1 << 2) | 1);
+    }
+
+    /// Shared user `org.shared` (app id 10200) with members org.s1 and org.s2, plain package org.p (10201), and the caller org.c (10202), which queries only `queried`.
+    fn uid_names(queried: &[&str]) -> Packages {
+        let member = |name: &str, uid: u32, shared: Option<&str>| {
+            let mut r = record(name);
+            r.uid = uid;
+            r.info.shared_user_id = shared.map(str::to_owned);
+            r
+        };
+        let mut c = member("org.c", 10_202, None);
+        c.queries.packages = queried.iter().map(|q| (*q).to_owned()).collect();
+        Packages::new(
+            vec![
+                member("org.s1", 10_200, Some("org.shared")),
+                member("org.s2", 10_200, Some("org.shared")),
+                member("org.p", 10_201, None),
+                c,
+            ],
+            BTreeMap::new(),
+        )
+    }
+
+    /// getNameForUid (ComputerEngine :4387-4420): a shared user's app id -> `<sharedUserId>:<appId>` (SharedUserSetting name + mAppId), a package's -> its name, an unused app id -> null;
+    /// a shared user is filtered only when every member is (shouldFilterApplicationIncludingUninstalled over the SharedUserSetting), a package when it is.
+    #[test]
+    fn name_for_uid_names_the_shared_user_unless_every_member_is_filtered() {
+        let one_member = uid_names(&["org.s2"]);
+        assert_eq!(
+            one_member.name_for_uid(10_202, 10_200).as_deref(),
+            Some("org.shared:10200")
+        );
+        assert_eq!(one_member.name_for_uid(10_202, 10_201), None);
+        assert_eq!(one_member.name_for_uid(10_202, 10_300), None);
+        let none = uid_names(&["org.p"]);
+        assert_eq!(none.name_for_uid(10_202, 10_200), None);
+        assert_eq!(none.name_for_uid(10_202, 10_201).as_deref(), Some("org.p"));
+        // the system sees every package
+        assert_eq!(
+            none.name_for_uid(1000, 10_200).as_deref(),
+            Some("org.shared:10200")
+        );
+    }
+
+    /// getPackagesForUid (ComputerEngine :2004-2033): each member is filtered on its own (shouldFilterApplication per PackageState), null when none is left (ArrayUtils.trimToSize of size 0).
+    #[test]
+    fn packages_for_uid_keeps_only_the_members_the_caller_sees() {
+        let p = uid_names(&["org.s2"]);
+        assert_eq!(p.packages_for_uid(10_202, 10_200), Some(vec!["org.s2"]));
+        assert_eq!(p.packages_for_uid(10_202, 10_201), None);
+        assert_eq!(
+            p.packages_for_uid(10_202, 10_202),
+            Some(vec!["org.c"]),
+            "its own uid"
+        );
+        assert_eq!(
+            p.packages_for_uid(1000, 10_200),
+            Some(vec!["org.s1", "org.s2"])
+        );
     }
 }

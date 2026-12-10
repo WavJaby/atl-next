@@ -6,15 +6,18 @@
 //!   then the rest of the chain recursively. Per-node grant (:1375-1404) = Context.checkPermission of the node's uid, false when the node renounced it and holds RENOUNCE_PERMISSIONS.
 //! - checkOp (:1455-1520): no op or no package -> HARD_DENIED, else the op transaction per link; ERRORED -> HARD, IGNORED -> SOFT.
 //! - The op transaction (performOpTransaction :1522-1690): a preflight reads raw modes (unsafeCheckOpRawNoThrow); a data delivery notes (or starts) the op and, for an attributedOp, checks
-//!   the permission's own op first; the result is max(checked, noted). A proxy link (noteProxyOp) = the proxy's note mode unless skipped, then the proxied node's.
+//!   the permission's own op first; the result is max(checked, noted). A self-access note of a uid that is not the caller's throws in AppOps (verifyIncomingUid) and falls back to a proxy
+//!   note over the unresolved link; a proxy link = AppOps' noteProxyOperation rule ([`AppOps::note_proxy_operation`]), whose SecurityException leaves the checker.
+//! - A node without package takes the first of getPackagesForUid as the caller sees it (Packages::packages_for_uid).
 //!
 //! Not modelled, with what ATL answers instead:
 //! - Attribution-source registry: IPermissionManager.registerAttributionSource / isRegisteredAttributionSource are not implemented, so no node is trusted (AttributionSource.isTrusted);
 //!   any chain with a proxy link other than a datasource's single receiver answers HARD_DENIED, AOSP's answer for unregistered sources.
-//! - AppOps records nothing: a started op answers its note mode, attribution flags and chain ids are not computed, finishDataDelivery has nothing to finish (answers, counted).
+//! - AppOps records nothing: a started op answers its note mode, attribution flags and chain ids are not computed, finishDataDelivery has nothing to finish (answers, counted, a start
+//!   granted or failed alike).
 //! - The hotword-detection isolated-uid grant (no isolated processes) and the HealthConnect permission fallback of permissionToOpCode (no health permissions).
-//! - Virtual devices: the node's deviceId is ignored (only the default device exists).
-//! - AppOps calls run with the checker's caller as calling uid, as an in-process binder call in system_server keeps it.
+//! - Virtual devices: a node's non-default deviceId is read as the default device (counted; only the default device exists).
+//! - AppOps and PackageManager calls run with the checker's caller as calling uid, as an in-process call in system_server keeps it.
 
 use std::sync::Arc;
 
@@ -25,8 +28,8 @@ use atl_aidl::aidl::android::permission::IPermissionChecker::{
 use atl_services_types::app_ops;
 use binder::{BinderFeatures, ExceptionCode, Interface, SpIBinder, Status, ThreadState};
 
-use crate::appops::AppOps;
-use crate::packages::{PermissionKind, Permissions};
+use crate::appops::{AppOps, resolve_package_name};
+use crate::packages::{PackageTable, PermissionKind, Permissions};
 
 /// The name the answers are counted under.
 const INTERFACE: &str = "IPermissionChecker";
@@ -36,6 +39,8 @@ pub const SOFT_DENIED: i32 = 1;
 pub const HARD_DENIED: i32 = 2;
 /// AppOpsManager.OP_NONE.
 const OP_NONE: i32 = -1;
+/// Context.DEVICE_ID_DEFAULT.
+const DEVICE_ID_DEFAULT: i32 = 0;
 const RENOUNCE_PERMISSIONS: &str = "android.permission.RENOUNCE_PERMISSIONS";
 
 /// One node of an attribution chain: what the rules read of an AttributionSource.
@@ -46,11 +51,14 @@ pub struct Node {
     pub renounced: Vec<String>,
 }
 
-/// The chain of `state`: the node, then `next[0]` and so on.
+/// The chain of `state`: the node, then `next[0]` and so on. A node on a virtual device is read as on the default one (counted).
 pub fn chain_of(state: &AttributionSourceState) -> Vec<Node> {
     let mut out = Vec::new();
     let mut cur = Some(state);
     while let Some(s) = cur {
+        if s.deviceId != DEVICE_ID_DEFAULT {
+            atl_diag::answered(INTERFACE, "virtual deviceId read as the default device");
+        }
         out.push(Node {
             uid: s.uid,
             package: s.packageName.clone(),
@@ -71,7 +79,8 @@ pub fn chain_of(state: &AttributionSourceState) -> Vec<Node> {
     out
 }
 
-/// What the rules ask of the system: permission definitions and grants, app-op modes, packages, trust.
+/// What the rules ask of the system: permission definitions and grants, app-op modes, packages, trust. Every answer is read as the checker's caller: the checker runs in system_server
+/// without clearing the calling identity, so its in-process AppOps and PackageManager calls see the app's uid (AppOpsService.verifyIncomingUid, ComputerEngine's filtering).
 pub trait Env {
     /// The definition's kind; None = undefined.
     fn kind(&self, permission: &str) -> Option<PermissionKind>;
@@ -79,35 +88,28 @@ pub trait Env {
     fn granted(&self, uid: i32, permission: &str) -> bool;
     /// AttributionSource.isTrusted of chain node `node`.
     fn trusted(&self, node: &Node) -> bool;
-    /// PackageManager.getPackagesForUid(uid)[0].
+    /// PackageManager.getPackagesForUid(uid)[0] as the caller sees it.
     fn first_package(&self, uid: i32) -> Option<String>;
     /// checkOperation(Raw) of `op` for `package` of `uid` (unsafeCheckOpRawNoThrow when `raw`, else checkOpNoThrow).
     fn check_mode(&self, op: i32, uid: i32, package: &str, raw: bool) -> binder::Result<i32>;
-    /// noteOpNoThrow / startOpNoThrow (startIfModeDefault false): the op's note mode.
-    fn note_mode(&self, op: i32, uid: i32, package: &str) -> binder::Result<i32>;
+    /// noteOpNoThrow / startOpNoThrow (startIfModeDefault false): the op's note mode; SecurityException when `uid` is not the caller's and the caller lacks UPDATE_APP_OPS_STATS.
+    fn note_op(&self, op: i32, uid: i32, package: &str) -> binder::Result<i32>;
+    /// noteProxyOpNoThrow / startProxyOpNoThrow over `proxy` and its next node `proxied`: SecurityException when the proxy is not the caller and the caller lacks UPDATE_APP_OPS_STATS.
+    fn note_proxy_op(
+        &self,
+        op: i32,
+        proxy: &Node,
+        proxied: Option<&Node>,
+        skip_proxy: bool,
+    ) -> binder::Result<i32>;
 }
 
 /// resolvePackageName (:1718-1733): the node's package, else the uid's first package, else AppOpsManager.resolvePackageName's special uids.
 fn resolve_package(env: &dyn Env, node: &Node) -> Option<String> {
-    if let Some(p) = &node.package {
-        return Some(p.clone());
-    }
-    if let Some(p) = env.first_package(node.uid) {
-        return Some(p);
-    }
-    // AppOpsManager.resolvePackageName (AppOpsManager.java:8730-8745): Process ROOT 0, SHELL 2000, MEDIA 1013, AUDIOSERVER 1041, CAMERASERVER 1047, SYSTEM 1000 (null package)
-    Some(
-        match node.uid {
-            0 => "root",
-            2000 => "com.android.shell",
-            1013 => "media",
-            1041 => "audioserver",
-            1047 => "cameraserver",
-            1000 => "android",
-            _ => return None,
-        }
-        .to_owned(),
-    )
+    node.package
+        .clone()
+        .or_else(|| env.first_package(node.uid))
+        .or_else(|| resolve_package_name(node.uid, None))
 }
 
 /// The per-node grant (:1375-1404): granted, and not renounced by a RENOUNCE_PERMISSIONS holder.
@@ -164,35 +166,22 @@ fn perform(
         noted_op = t.attributed_op;
     }
     let noted = if t.self_access {
-        env.note_mode(noted_op, source.uid, &package)?
+        match env.note_op(noted_op, source.uid, &package) {
+            // a datasource without UPDATE_APP_OPS_STATS (:1630-1640): the fallback proxy note blames the unresolved link `i` and its next node; a throw here leaves the checker
+            Err(e) if e.exception_code() == ExceptionCode::SECURITY => {
+                env.note_proxy_op(noted_op, &chain[i], chain.get(i + 1), t.skip_proxy)?
+            }
+            r => r?,
+        }
     } else {
-        proxy_mode(env, chain, accessor, noted_op, &package, t.skip_proxy)?
+        // the resolved accessor (:1617-1619); AOSP rethrows a SecurityException with the chain in its message
+        let resolved = Node {
+            package: Some(package),
+            ..source.clone()
+        };
+        env.note_proxy_op(noted_op, &resolved, chain.get(accessor + 1), t.skip_proxy)?
     };
     Ok(checked.max(noted))
-}
-
-/// noteProxyOperation / startProxyOperation over `chain[proxy]` and its next node: the proxy's note mode unless skipped (a non-ALLOWED one stands), then the proxied node's.
-fn proxy_mode(
-    env: &dyn Env,
-    chain: &[Node],
-    proxy: usize,
-    op: i32,
-    proxy_package: &str,
-    skip_proxy: bool,
-) -> binder::Result<i32> {
-    if !skip_proxy {
-        let mode = env.note_mode(op, chain[proxy].uid, proxy_package)?;
-        if mode != app_ops::ALLOWED {
-            return Ok(mode);
-        }
-    }
-    let Some(proxied) = chain.get(proxy + 1) else {
-        return Ok(app_ops::ERRORED);
-    };
-    match resolve_package(env, proxied) {
-        Some(p) => env.note_mode(op, proxied.uid, &p),
-        None => Ok(app_ops::ERRORED),
-    }
 }
 
 /// PermissionCheckerService.checkPermission (static, :1139-1180) over `chain` (node 0 = the source asked about). No startDataDelivery flag: a start answers as a note here.
@@ -366,9 +355,10 @@ pub fn check_op(env: &dyn Env, op: i32, chain: &[Node], for_data: bool) -> binde
     }
 }
 
-/// The system's answers: the permission registry and grants, the appops policy read as the checker's caller.
+/// The system's answers: the permission registry and grants, the package table and the appops policy, read as the checker's caller.
 struct SystemEnv<'a> {
     permissions: &'a Permissions,
+    packages: &'a PackageTable,
     app_ops: &'a AppOps,
     caller: u32,
 }
@@ -389,22 +379,41 @@ impl Env for SystemEnv<'_> {
     }
 
     fn first_package(&self, uid: i32) -> Option<String> {
-        u32::try_from(uid)
-            .ok()
-            .and_then(|uid| self.app_ops.package_of_uid(uid))
+        let uid = u32::try_from(uid).ok()?;
+        let packages = self.packages.snapshot();
+        let names = packages.packages_for_uid(self.caller, uid)?;
+        names.first().map(|n| (*n).to_owned())
     }
 
     fn check_mode(&self, op: i32, uid: i32, package: &str, raw: bool) -> binder::Result<i32> {
         self.app_ops.check_mode(self.caller, op, uid, package, raw)
     }
 
-    fn note_mode(&self, op: i32, uid: i32, package: &str) -> binder::Result<i32> {
-        self.app_ops.note_mode(self.caller, op, uid, package)
+    fn note_op(&self, op: i32, uid: i32, package: &str) -> binder::Result<i32> {
+        self.app_ops
+            .note_operation(self.caller, op, uid, Some(package))
+    }
+
+    fn note_proxy_op(
+        &self,
+        op: i32,
+        proxy: &Node,
+        proxied: Option<&Node>,
+        skip_proxy: bool,
+    ) -> binder::Result<i32> {
+        self.app_ops.note_proxy_operation(
+            self.caller,
+            op,
+            (proxy.uid, proxy.package.as_deref()),
+            proxied.map(|n| (n.uid, n.package.as_deref())),
+            skip_proxy,
+        )
     }
 }
 
 struct PermissionChecker {
     permissions: Arc<Permissions>,
+    packages: Arc<PackageTable>,
     app_ops: AppOps,
 }
 
@@ -414,6 +423,7 @@ impl PermissionChecker {
     fn env(&self) -> SystemEnv<'_> {
         SystemEnv {
             permissions: &self.permissions,
+            packages: &self.packages,
             app_ops: &self.app_ops,
             caller: ThreadState::get_calling_uid(),
         }
@@ -441,12 +451,7 @@ impl IPermissionChecker for PermissionChecker {
             from_datasource,
             attributed_op,
         )?;
-        if start && result == HARD_DENIED {
-            atl_diag::answered(
-                INTERFACE,
-                "checkPermission: failed start, nothing to finish",
-            );
-        }
+        count_start("checkPermission", start, result);
         atl_diag::answered(INTERFACE, "checkPermission");
         Ok(result)
     }
@@ -472,12 +477,23 @@ impl IPermissionChecker for PermissionChecker {
     ) -> binder::Result<i32> {
         // an op past _NUM_OP throws in AppOps (verifyIncomingOp), reached through the op transaction
         let result = check_op(&self.env(), op, &chain_of(non_null(source)?), for_data)?;
-        if start && result != GRANTED {
-            atl_diag::answered(INTERFACE, "checkOp: failed start, nothing to finish");
-        }
+        count_start("checkOp", start, result);
         atl_diag::answered(INTERFACE, "checkOp");
         Ok(result)
     }
+}
+
+/// A startDataDelivery answered as a note (AppOps records no started op): a granted start registers nothing, a failed one has nothing to finish.
+fn count_start(method: &str, start: bool, result: i32) {
+    if !start {
+        return;
+    }
+    let what = if result == GRANTED {
+        "granted start answered as a note"
+    } else {
+        "failed start, nothing to finish"
+    };
+    atl_diag::answered(INTERFACE, &format!("{method}: {what}"));
 }
 
 /// Objects.requireNonNull / the AttributionSource constructor on a null argument.
@@ -486,10 +502,15 @@ fn non_null<T>(v: Option<T>) -> binder::Result<T> {
 }
 
 /// The `permission_checker` binder, for `addService`; `app_ops` is a second handle on the appops policy (same Arcs), not a second policy.
-pub fn new_binder(permissions: Arc<Permissions>, app_ops: AppOps) -> SpIBinder {
+pub fn new_binder(
+    permissions: Arc<Permissions>,
+    packages: Arc<PackageTable>,
+    app_ops: AppOps,
+) -> SpIBinder {
     BnPermissionChecker::new_binder(
         PermissionChecker {
             permissions,
+            packages,
             app_ops,
         },
         BinderFeatures::default(),
@@ -507,12 +528,17 @@ mod tests {
     const SAW: &str = "android.permission.SYSTEM_ALERT_WINDOW"; // app-op, OP_SYSTEM_ALERT_WINDOW 24
     const OP_CAMERA: i32 = 26;
 
-    /// Grants per uid, one mode per (op, uid), packages per uid, nothing trusted.
+    /// Grants per uid, one mode per (op, uid), packages per uid, nothing trusted; `caller` None = a caller holding UPDATE_APP_OPS_STATS (notes any uid, keeps skipProxy).
     #[derive(Default)]
     struct Fake {
         grants: Vec<(i32, &'static str)>,
         modes: BTreeMap<(i32, i32), i32>,
         packages: BTreeMap<i32, &'static str>,
+        caller: Option<i32>,
+    }
+
+    fn security() -> Status {
+        Status::new_exception(ExceptionCode::SECURITY, None)
     }
 
     impl Env for Fake {
@@ -536,8 +562,31 @@ mod tests {
         fn check_mode(&self, op: i32, uid: i32, _: &str, _: bool) -> binder::Result<i32> {
             Ok(*self.modes.get(&(op, uid)).unwrap_or(&app_ops::ALLOWED))
         }
-        fn note_mode(&self, op: i32, uid: i32, p: &str) -> binder::Result<i32> {
+        fn note_op(&self, op: i32, uid: i32, p: &str) -> binder::Result<i32> {
+            if self.caller.is_some_and(|c| c != uid) {
+                return Err(security());
+            }
             self.check_mode(op, uid, p, false)
+        }
+        fn note_proxy_op(
+            &self,
+            op: i32,
+            proxy: &Node,
+            proxied: Option<&Node>,
+            skip_proxy: bool,
+        ) -> binder::Result<i32> {
+            if self.caller.is_some_and(|c| c != proxy.uid) {
+                return Err(security());
+            }
+            if !(skip_proxy && self.caller.is_none()) {
+                let mode = self.check_mode(op, proxy.uid, "", false)?;
+                if mode != app_ops::ALLOWED {
+                    return Ok(mode);
+                }
+            }
+            proxied.map_or(Ok(app_ops::IGNORED), |n| {
+                self.check_mode(op, n.uid, "", false)
+            })
         }
     }
 
@@ -655,5 +704,111 @@ mod tests {
             check_op(&env, OP_NONE, &[node(10100, Some("a"))], false).unwrap(),
             HARD_DENIED
         );
+    }
+
+    /// The real policy: framework-res defines CAMERA dangerous (protectionLevel 0x1 -> runtime); org.a (uid 10100) and org.b (10101) request it and hold it when named in `granted`;
+    /// org.a queries org.b, org.b queries nothing (so org.b cannot see org.a); every uid is TOP.
+    fn system(granted: &[&str]) -> (Arc<Permissions>, Arc<PackageTable>, AppOps) {
+        use crate::packages::{Packages, fixture};
+        use crate::uid_state::{ProcessState, UidView, UidViews};
+        let app = |name: &str, uid: u32| {
+            let mut r = fixture::record(name);
+            r.uid = uid;
+            r.info.requested_permissions = Some(vec![Some(CAMERA.to_owned())]);
+            r
+        };
+        let mut a = app("org.a", 10100);
+        a.queries.packages = vec!["org.b".to_owned()];
+        let b = app("org.b", 10101);
+        let table = Arc::new(PackageTable::new(Packages::new(
+            vec![fixture::framework(&[(CAMERA, 0x1)]), a.clone(), b.clone()],
+            BTreeMap::new(),
+        )));
+        let permissions = Arc::new(Permissions::new(&table.snapshot()));
+        for r in [&a, &b] {
+            if granted.contains(&r.name()) {
+                permissions
+                    .grant_runtime(r, CAMERA)
+                    .expect("a requested runtime permission");
+            }
+        }
+        let top: UidViews = Arc::new(|_| UidView {
+            state: Some(ProcessState::Top),
+            top_since: None,
+            restricted_since: None,
+            now: 0,
+        });
+        let app_ops = AppOps::new(Arc::clone(&permissions), Arc::clone(&table), top);
+        (permissions, table, app_ops)
+    }
+
+    /// A data delivery noted for a single node that is not the caller: noteOp's verifyIncomingUid (AppOpsService :4681-4690) throws, the fallback noteProxyOpNoThrow over the same node
+    /// (performOpTransaction :1640-1650) throws again in verifyIncomingProxyUid (:4667-4679: not the caller, untrusted, no UPDATE_APP_OPS_STATS) -> SecurityException out of checkPermission.
+    /// The node's own uid as caller notes its op: GRANTED.
+    #[test]
+    fn data_delivery_for_a_foreign_single_node_throws() {
+        let (permissions, packages, app_ops) = system(&["org.a"]);
+        let env = |caller| SystemEnv {
+            permissions: &permissions,
+            packages: &packages,
+            app_ops: &app_ops,
+            caller,
+        };
+        let a = [node(10100, Some("org.a"))];
+        let r = check_permission(&env(10101), CAMERA, &a, true, false, OP_NONE);
+        assert_eq!(
+            r.map_err(|e| e.exception_code()),
+            Err(ExceptionCode::SECURITY)
+        );
+        assert_eq!(
+            check_permission(&env(10100), CAMERA, &a, true, false, OP_NONE).unwrap(),
+            GRANTED
+        );
+    }
+
+    /// fromDatasource with one receiver: the receiver's self note is not the caller's (the datasource's) uid -> SecurityException -> noteProxyOpNoThrow over the datasource node; skipProxy is
+    /// dropped (isCallerAndAttributionTrusted :4767-4779: the datasource is the caller and lacks UPDATE_APP_OPS_STATS), so the datasource's own CAMERA mode decides first (IGNORED when not
+    /// granted -> SOFT_DENIED), then the receiver's.
+    #[test]
+    fn datasource_single_receiver_notes_the_datasource_first() {
+        let pair = [node(10100, Some("org.a")), node(10101, Some("org.b"))];
+        let run = |granted: &[&str]| {
+            let (permissions, packages, app_ops) = system(granted);
+            let env = SystemEnv {
+                permissions: &permissions,
+                packages: &packages,
+                app_ops: &app_ops,
+                caller: 10100,
+            };
+            check_permission(&env, CAMERA, &pair, true, true, OP_NONE).expect("no exception")
+        };
+        assert_eq!(run(&["org.b"]), SOFT_DENIED);
+        assert_eq!(run(&["org.a", "org.b"]), GRANTED);
+    }
+
+    /// A node without package resolves through getPackagesForUid as the caller sees it (ComputerEngine :2004-2033, shouldFilterApplication per package): org.b cannot see org.a, so a
+    /// preflight for uid 10100 asked by 10101 finds no package -> MODE_ERRORED (performOpTransaction :1538-1541) -> HARD_DENIED; org.a sees org.b (queries) and gets GRANTED for 10101.
+    #[test]
+    fn null_package_resolves_only_through_packages_the_caller_sees() {
+        let (permissions, packages, app_ops) = system(&["org.a", "org.b"]);
+        let env = |caller| SystemEnv {
+            permissions: &permissions,
+            packages: &packages,
+            app_ops: &app_ops,
+            caller,
+        };
+        let check = |caller, uid| {
+            check_permission(
+                &env(caller),
+                CAMERA,
+                &[node(uid, None)],
+                false,
+                false,
+                OP_NONE,
+            )
+            .unwrap()
+        };
+        assert_eq!(check(10101, 10100), HARD_DENIED);
+        assert_eq!(check(10100, 10101), GRANTED);
     }
 }

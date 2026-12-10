@@ -922,46 +922,26 @@ impl IPackageManager for PackageManager {
         ))
     }
 
-    /// ComputerEngine.getPackagesForUid:1987: the packages of the uid's app id; null when none, or when the caller may not see them (an app sees its own uid only).
+    /// ComputerEngine.getPackagesForUid:1987: `Packages::packages_for_uid` as the caller sees it.
     fn r#getPackagesForUid(&self, uid: i32) -> binder::Result<Option<Vec<Option<String>>>> {
         let Ok(uid) = u32::try_from(uid) else {
             return Ok(None);
         };
-        let caller = ThreadState::get_calling_uid();
-        if !permission::is_system_or_root(caller)
-            && permission::app_id(caller) != permission::app_id(uid)
-        {
-            return Ok(None);
-        }
         let packages = self.packages.snapshot();
-        let names: Vec<Option<String>> = packages
-            .by_app_id(permission::app_id(uid))
-            .map(|p| Some(p.name().to_owned()))
-            .collect();
-        Ok((!names.is_empty()).then_some(names))
+        Ok(packages
+            .packages_for_uid(ThreadState::get_calling_uid(), uid)
+            .map(|names| names.into_iter().map(|n| Some(n.to_owned())).collect()))
     }
 
-    /// ComputerEngine.getNameForUid:4387-4420: a shared user's app id -> `<sharedUserId>:<appId>`, a package's -> its name; null when the app id has none or the caller may see none of them
-    /// (shouldFilterApplicationIncludingUninstalled; a shared user is filtered only when every member is). No instant apps, sdk sandboxes or isolated compute apps exist here.
+    /// ComputerEngine.getNameForUid:4387-4420: `Packages::name_for_uid` as the caller sees it.
     fn r#getNameForUid(&self, uid: i32) -> binder::Result<Option<String>> {
         let Ok(uid) = u32::try_from(uid) else {
             return Ok(None);
         };
-        let caller = ThreadState::get_calling_uid();
-        let app_id = permission::app_id(uid);
-        let packages = self.packages.snapshot();
-        let members: Vec<_> = packages.by_app_id(app_id).collect();
-        let visible = members
-            .iter()
-            .any(|p| packages.visible(caller, p.name()).is_some());
-        let name =
-            members
-                .first()
-                .filter(|_| visible)
-                .map(|p| match p.info.shared_user_id.as_deref() {
-                    Some(shared) => format!("{shared}:{app_id}"),
-                    None => p.name().to_owned(),
-                });
+        let name = self
+            .packages
+            .snapshot()
+            .name_for_uid(ThreadState::get_calling_uid(), uid);
         atl_diag::answered("IPackageManager", "getNameForUid");
         Ok(name)
     }

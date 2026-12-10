@@ -741,6 +741,7 @@ fn main() -> Result<()> {
             PERMISSION_CHECKER,
             atl_services::permission_checker::new_binder(
                 Arc::clone(&permissions),
+                Arc::clone(&table),
                 atl_services::appops::AppOps::new(
                     Arc::clone(&permissions),
                     Arc::clone(&table),

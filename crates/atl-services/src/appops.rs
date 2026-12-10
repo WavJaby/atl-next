@@ -3,6 +3,7 @@
 //! Behaviour = AppOpsService for a device where nobody changed a mode (app_ops.rs): checkOperation and its Raw / ForDevice forms (checkOperationImpl:2992 -> checkOperationUnchecked), noteOperation (noteOperationImpl:3356 ->
 //! noteOperationUnchecked: the mode, nothing recorded), checkPackage (:3186), shouldCollectNotes and the not-sampled stack-trace config (AppOpsManager's first noted op needs both). Package validity = isIncomingPackageValid (installed + visible to the caller, Packages::visible); the
 //! package/uid match = verifyAndGetBypass. Not modelled: op history, watchers and callbacks, started ops, proxies, restrictions, async-noted ops; those methods answer UNKNOWN_TRANSACTION (counted).
+//! noteProxyOperation's rule exists for in-process use only ([`AppOps::note_proxy_operation`], the permission checker's proxy notes); its binder method stays unimplemented.
 //! MODE_FOREGROUND (ops 32 TAKE_AUDIO_FOCUS, 154 CONTROL_AUDIO, 155 CONTROL_AUDIO_PARTIAL by default) is evaluated against the uid's state (uid_state::UidView, the activity manager's) as
 //! AppOpsUidStateTrackerImpl.evalMode (:132-161) does, in checkOperation and noteOperation alike; see [`eval_mode`].
 
@@ -187,6 +188,94 @@ impl AppOps {
         })
     }
 
+    /// The caller holds UPDATE_APP_OPS_STATS (root and system hold every permission). No caller is in this process (binderd's services are other processes), so AppOpsService's
+    /// `Binder.getCallingPid() == Process.myPid()` exemption never applies.
+    fn updates_stats(&self, caller: u32) -> bool {
+        permission::is_system_or_root(caller)
+            || self
+                .permissions
+                .holds(caller, &[UPDATE_APP_OPS_STATS], false)
+    }
+
+    /// verifyIncomingUid (:4681-4690): `uid` is the caller's, or the caller holds UPDATE_APP_OPS_STATS; else SecurityException.
+    fn verify_incoming_uid(&self, method: &str, caller: u32, uid: i32) -> binder::Result<()> {
+        if i64::from(caller) == i64::from(uid) || self.updates_stats(caller) {
+            return Ok(());
+        }
+        Err(Status::new_exception_str(
+            ExceptionCode::SECURITY,
+            Some(format!(
+                "{method}: uid {caller} lacks {UPDATE_APP_OPS_STATS} for uid {uid}"
+            )),
+        ))
+    }
+
+    /// noteOperationImpl (:3356-3396) as `caller`: verifyIncomingUid, verifyIncomingOp, then [`AppOps::note_mode`]. Nothing is recorded. The `noteOperation` binder and the permission
+    /// checker's self-access note (AppOpsManager.noteOpNoThrow, which lets the SecurityException through) both come here. A null package is resolved by [`resolve_package_name`]: none for
+    /// an app uid -> MODE_IGNORED.
+    pub fn note_operation(
+        &self,
+        caller: u32,
+        code: i32,
+        uid: i32,
+        package: Option<&str>,
+    ) -> binder::Result<i32> {
+        self.verify_incoming_uid("noteOperation", caller, uid)?;
+        app_ops::default_mode(code).ok_or_else(|| bad_op(code))?;
+        match package
+            .map(str::to_owned)
+            .or_else(|| resolve_package_name(uid, None))
+        {
+            Some(package) => self.note_mode(caller, code, uid, &package),
+            None => Ok(app_ops::IGNORED),
+        }
+    }
+
+    /// noteProxyOperationImpl (:3244-3317) as `caller`, for the proxy (uid, package) and its next node `proxied` (None = no next: Process.INVALID_UID, null package). No attribution source is
+    /// trusted (no IPermissionManager.registerAttributionSource registry), so: verifyIncomingProxyUid (:4667-4679) = the proxy is the caller or the caller holds UPDATE_APP_OPS_STATS, else
+    /// SecurityException; skipProxyOperation stands only for an UPDATE_APP_OPS_STATS caller (isCallerAndAttributionTrusted :4767-4779). A package the caller cannot see -> MODE_ERRORED
+    /// (isIncomingPackageValid); an unresolved null package -> MODE_IGNORED (AppOpsManager.resolvePackageName gives an app uid none); then the proxy's note mode unless skipped (a non-ALLOWED
+    /// one stands), then the proxied node's. Proxy / proxied flags only mark the (unrecorded) history.
+    pub fn note_proxy_operation(
+        &self,
+        caller: u32,
+        code: i32,
+        proxy: (i32, Option<&str>),
+        proxied: Option<(i32, Option<&str>)>,
+        skip_proxy: bool,
+    ) -> binder::Result<i32> {
+        let (proxy_uid, proxy_package) = proxy;
+        let (proxied_uid, proxied_package) = proxied.unwrap_or((INVALID_UID, None));
+        if i64::from(caller) != i64::from(proxy_uid) && !self.updates_stats(caller) {
+            return Err(Status::new_exception_str(
+                ExceptionCode::SECURITY,
+                Some(format!(
+                    "noteProxyOperation: uid {caller} lacks {UPDATE_APP_OPS_STATS} for proxy uid {proxy_uid}"
+                )),
+            ));
+        }
+        app_ops::default_mode(code).ok_or_else(|| bad_op(code))?;
+        let snapshot = self.packages.snapshot();
+        let valid = |p: Option<&str>| p.is_none_or(|p| snapshot.visible(caller, p).is_some());
+        if !valid(proxied_package) || !valid(proxy_package) {
+            return Ok(app_ops::ERRORED);
+        }
+        let skip_proxy = skip_proxy && self.updates_stats(caller);
+        let Some(proxy_package) = resolve_package_name(proxy_uid, proxy_package) else {
+            return Ok(app_ops::IGNORED);
+        };
+        if !skip_proxy {
+            let mode = self.note_mode(caller, code, proxy_uid, &proxy_package)?;
+            if mode != app_ops::ALLOWED {
+                return Ok(mode);
+            }
+        }
+        match resolve_package_name(proxied_uid, proxied_package) {
+            Some(p) => self.note_mode(caller, code, proxied_uid, &p),
+            None => Ok(app_ops::IGNORED),
+        }
+    }
+
     /// HardeningEnforcer.getPackNameForUid's lookup: the uid's first package, read with the caller cleared (no visibility filter); None when its app id has none.
     pub fn package_of_uid(&self, uid: u32) -> Option<String> {
         self.packages
@@ -205,6 +294,24 @@ impl AppOps {
         let view = (self.uids)(u32::try_from(uid).unwrap_or(u32::MAX));
         Ok(eval_mode(code, mode, &view))
     }
+}
+
+/// Process.INVALID_UID: AttributionSource.getNextUid without a next node.
+const INVALID_UID: i32 = -1;
+
+/// AppOpsManager.resolvePackageName (AppOpsManager.java :8730-8745): Process ROOT 0, SHELL 2000, MEDIA 1013, AUDIOSERVER 1041, CAMERASERVER 1047 get their fixed names whatever `package` is,
+/// SYSTEM 1000 "android" only for a null package; else `package`.
+pub fn resolve_package_name(uid: i32, package: Option<&str>) -> Option<String> {
+    let fixed = match uid {
+        0 => "root",
+        2000 => "com.android.shell",
+        1013 => "media",
+        1041 => "audioserver",
+        1047 => "cameraserver",
+        1000 if package.is_none() => "android",
+        _ => return package.map(str::to_owned),
+    };
+    Some(fixed.to_owned())
 }
 
 /// verifyIncomingOp's IllegalArgumentException.
@@ -303,7 +410,7 @@ impl IAppOpsService for AppOps {
         )
     }
 
-    /// noteOperation: another uid's op needs UPDATE_APP_OPS_STATS (verifyIncomingUid); an invalid or foreign package is MODE_ERRORED; else the uid's mode. Nothing is recorded.
+    /// noteOperation: [`AppOps::note_operation`] as the binder caller. Nothing is recorded.
     fn r#noteOperation(
         &self,
         code: i32,
@@ -314,31 +421,13 @@ impl IAppOpsService for AppOps {
         _message: Option<&str>,
         _should_collect_message: bool,
     ) -> binder::Result<Option<SyncNotedAppOp>> {
-        let caller = ThreadState::get_calling_uid();
-        if i64::from(caller) != i64::from(uid)
-            && !permission::is_system_or_root(caller)
-            && !self
-                .permissions
-                .holds(caller, &[UPDATE_APP_OPS_STATS], false)
-        {
-            return Err(Status::new_exception_str(
-                ExceptionCode::SECURITY,
-                Some(format!(
-                    "noteOperation: uid {caller} lacks {UPDATE_APP_OPS_STATS} for uid {uid}"
-                )),
-            ));
-        }
-        if app_ops::default_mode(code).is_none() {
-            return Err(bad_op(code));
-        }
-        let package = non_null(package)?;
-        let op_mode = self.note_mode(caller, code, uid, package)?;
+        let op_mode = self.note_operation(ThreadState::get_calling_uid(), code, uid, package)?;
         atl_diag::answered(INTERFACE, "noteOperation (not recorded)");
         Ok(Some(SyncNotedAppOp {
             op_mode,
             op_code: code,
             attribution_tag: attribution_tag.map(str::to_owned),
-            package_name: Some(package.to_owned()),
+            package_name: package.map(str::to_owned),
         }))
     }
 
