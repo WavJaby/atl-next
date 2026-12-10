@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use atl_layout::Layout;
-use atl_system_import::{ApkSigner, Fingerprint, GOOGLE_SIGNERS};
+use atl_system_import::{Fingerprint, GOOGLE_SIGNERS, Imported};
 
 use crate::app::kill_pid;
 use crate::atld_run::{Package, Run, Runtime, Signer};
@@ -1509,7 +1509,7 @@ fn user_partition_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode>
 }
 
 /// Row `import` (plan U1b, D-G3 a, D-G5, D-G6): the user-supplied Google apps import (atl-system-import) of the privapp fixture as a GApps-shaped layout (`system/product/...`, installer noise: META-INF, top-level build.prop and toybox),
-/// as a directory and as a zip. Checks: the shipped Google set refuses the platform-signed APK, naming it and its SHA-256, and writes nothing; the platform set imports one APK, `trusted yes`;
+/// as a directory and as a zip. Checks: the shipped Google set skips the platform-signed APK (non-core), listing it with its SHA-256; a core-named APK under another key refuses, writing nothing; the platform set imports one APK, `trusted yes`;
 /// the next start passes row `user-partition`'s privapp checks; remove deletes `partitions/` and the next start scans one package fewer; a testkey copy renamed `com.google.android.gms`,
 /// installed as a session by atld, makes the import refuse `microG installed`; an atld holding the root refuses it naming its pid; an entry under `system/app/` refuses, naming it;
 /// the billing stub is not placed beside an import and is placed without one (control). The expected digest is openssl's over the role's certificate, not the code under test's.
@@ -1568,24 +1568,28 @@ fn import_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
     );
     let mut checks: Vec<(String, bool)> = Vec::new();
 
-    let refused_data = fresh_data_dir(&dir, "refused")?;
-    let refused = atl_system_import::import(&tree, &refused_data, GOOGLE_SIGNERS);
-    let msg = failure(&refused);
+    // a non-core app is not the Google set's: skipped and listed, its dir not placed
+    let skipped_data = fresh_data_dir(&dir, "skipped")?;
+    let skipped = atl_system_import::import(&tree, &skipped_data, GOOGLE_SIGNERS)?;
     checks.push((
-        format!("row import: the Google set refuses the platform-signed APK, naming it and its SHA-256 {platform_sha}"),
-        msg.contains("not Google-signed") && msg.contains(&apk_rel) && msg.contains(&platform_sha),
+        format!("row import: the Google set skips the non-core platform-signed APK, listing it with its SHA-256 {platform_sha}"),
+        skipped.placed.is_empty()
+            && matches!(skipped.skipped.as_slice(), [s] if s.path == apk_rel && s.sha256 == platform_sha),
     ));
     checks.push((
-        "row import: the refusal writes nothing".into(),
-        !refused_data.join("partitions").exists()
-            && !refused_data.join("partitions.import").exists(),
+        "row import: the skipped APK's dir is not placed".into(),
+        !skipped_data
+            .join("partitions")
+            .join(format!("product/priv-app/{PLATFORM_MODULE}"))
+            .exists(),
     ));
 
     let good = fresh_data_dir(&dir, "good")?;
     let signed = atl_system_import::import(&zip, &good, &[platform_fp]);
     checks.push((
-        "row import: the platform set imports the zip: one APK, its signer line trusted yes".into(),
-        matches!(signed.as_deref(), Ok([s]) if s.path == apk_rel && s.sha256 == platform_sha),
+        "row import: the platform set imports the zip: one APK placed, its signer line trusted yes, none skipped".into(),
+        matches!(&signed, Ok(i) if i.skipped.is_empty()
+            && matches!(i.placed.as_slice(), [s] if s.path == apk_rel && s.sha256 == platform_sha)),
     ));
     let started = privapp_start(
         fixture_runtime(root, args)?.with_data_root(&good),
@@ -1648,6 +1652,27 @@ fn import_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
     let mg_apk = rt
         .apk
         .build(&mg_src, &dir.join("microg-build"), &[], None, None)?;
+    // a core app under the test key is not Google-signed: refused, naming it, writing nothing
+    let core_tree = dir.join("core-tree");
+    write_tree(
+        &core_tree,
+        &[(
+            format!("system/product/priv-app/{MICROG}/{MICROG}.apk"),
+            mg_apk.clone(),
+        )],
+    )?;
+    let core_data = fresh_data_dir(&dir, "core")?;
+    let core_msg = failure(&atl_system_import::import(
+        &core_tree,
+        &core_data,
+        GOOGLE_SIGNERS,
+    ));
+    checks.push((
+        format!("row import: the Google set refuses the core app {MICROG} signed by another key, naming it and its SHA-256, writing nothing"),
+        core_msg.contains("not Google-signed (signer sha256 ")
+            && core_msg.contains(&format!("product/priv-app/{MICROG}/{MICROG}.apk"))
+            && !core_data.join("partitions").exists(),
+    ));
     let mg_data = fresh_data_dir(&dir, "microg")?;
     let mg = identity_run(
         fixture_runtime(root, args)?.with_data_root(&mg_data),
@@ -1777,7 +1802,7 @@ fn fingerprint_of(hex: &str) -> Result<Fingerprint> {
 }
 
 /// The refusal text of an import; empty when it was accepted.
-fn failure(result: &Result<Vec<ApkSigner>>) -> String {
+fn failure(result: &Result<Imported>) -> String {
     result
         .as_ref()
         .err()

@@ -22,6 +22,7 @@ toml.workspace = true
 
 [dev-dependencies]
 atl-exec-fixture = { path = "../atl-exec-fixture" }
+zip.workspace = true
 
 [lints]
 workspace = true

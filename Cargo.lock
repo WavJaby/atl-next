@@ -490,6 +490,7 @@ dependencies = [
  "serde",
  "thiserror",
  "toml",
+ "zip",
 ]
 
 [[package]]

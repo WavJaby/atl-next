@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! `google-apps setup` (req:16): the guided step of ATL's install flow for user-supplied Google apps (uncertified); one call a future installer makes. Also the one data root of every `google-apps` subcommand ([`data_root`]).
 //! Order ([`setup`]): what works / what will not -> the terms + consent -> where the package comes from (project name and page; the user downloads it) -> the file path -> signer check + import
-//! ([`atl_system_import::import`], strict: every APK signed by the trusted set) -> how to start Play Store, read the GSF android_id and register it. Every refusal comes before any write, names the cause and the fix.
+//! ([`atl_system_import::import`]: core apps signed by the trusted set; other APKs not Google-signed are skipped and listed) -> how to start Play Store, read the GSF android_id and register it. Every refusal comes before any write, names the cause and the fix.
 //! Consent ([`consent`]): interactive = the user types [`CONSENT_PHRASE`] after the terms; no default, anything else (EOF included) stops. Non-interactive (developers, CI) = `--acknowledge` naming
 //! [`ACKNOWLEDGEMENT`] plus `--package`, only when stdin is not a terminal, so no flag skips the reading in a terminal; the whole text is printed either way.
 //! No network path, by construction: the flow's only I/O is the reader and writer it is given and the import's filesystem reads and writes; the crate links no network crate (test
@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use atl_data_root::{Item, package_dir};
-use atl_system_import::{ApkSigner, Fingerprint};
+use atl_system_import::{Fingerprint, Imported};
 
 /// What the user types in a terminal to accept the terms; exact, after trimming the line's surrounding whitespace.
 pub const CONSENT_PHRASE: &str = "I accept";
@@ -75,15 +75,15 @@ fn beside(user_root: &Path) -> PathBuf {
     user_root.with_file_name(DEFAULT_ROOT_NAME)
 }
 
-/// Runs the guided step on `data_root`, reading answers from `input` and writing the text to `out`; APKs must be signed by `trusted` (the shipped command binds `GOOGLE_SIGNERS`).
-/// Returns the imported APKs' signers. A refusal writes nothing to the data root.
+/// Runs the guided step on `data_root`, reading answers from `input` and writing the text to `out`; core apps must be signed by `trusted` (the shipped command binds `GOOGLE_SIGNERS`).
+/// Returns what was placed and what was skipped (both printed too). A refusal writes nothing to the data root.
 pub fn setup(
     consent: &Consent,
     data_root: &Path,
     trusted: &[Fingerprint],
     input: &mut dyn BufRead,
     out: &mut dyn Write,
-) -> Result<Vec<ApkSigner>> {
+) -> Result<Imported> {
     let root = quote(data_root);
     let (project, page) = PACKAGE_PROJECT;
     writeln!(
@@ -100,7 +100,7 @@ pub fn setup(
          - Google's apps (Google Play services, Google Services Framework, Play Store) are Google's proprietary software, licensed by Google, not by ATL. ATL does not ship, download or license them.\n\
          - You obtain the package yourself, from its project, and you are responsible for following Google's terms and the package project's terms.\n\
          - Google's help says Google apps on devices that are not Play Protect certified are not licensed by Google ({UNCERTIFIED_HELP}).\n\
-         - ATL only checks that every app in the package is signed by Google's certificate, then copies the files unchanged into the data root {root}.\n\
+         - ATL checks that Google Play services, Google Services Framework and Play Store are signed by Google's certificate. Other apps in the package that are not Google-signed are not copied; they are listed as skipped. ATL copies the rest unchanged into the data root {root}.\n\
          - To undo: atl-launch google-apps remove --data-root {root}"
     )?;
     let package = match consent {
@@ -154,17 +154,24 @@ pub fn setup(
         }
     };
     writeln!(out, "package: {}", package.display())?;
-    let signers = match atl_system_import::import(&package, data_root, trusted) {
-        Ok(s) => s,
+    let imported = match atl_system_import::import(&package, data_root, trusted) {
+        Ok(i) => i,
         Err(e) => bail!(
             "import refused: {e:#}; nothing was changed. Fix, by the cause named: not found -> give the path of the file you downloaded; \
-             not Google-signed, no signer or not in the GApps layout -> use the package as downloaded from its project, unmodified, built for {ANDROID_RELEASE}; \
+             a core app (Google Play services, Google Services Framework, Play Store) not Google-signed, no signer, or not in the GApps layout -> use the package as downloaded from its project, unmodified, built for {ANDROID_RELEASE}; \
              partitions/ exists -> keep that import, or run `atl-launch google-apps remove --data-root {root}` and setup again; \
              microG installed -> remove microG from this data root; in use by atld -> stop that atld, then run setup again"
         ),
     };
-    for s in &signers {
+    for s in &imported.placed {
         writeln!(out, "signer {} trusted yes {}", s.sha256, s.path)?;
+    }
+    for s in &imported.skipped {
+        writeln!(
+            out,
+            "skipped (not Google-signed): {} signer sha256 {}",
+            s.path, s.sha256
+        )?;
     }
     let gservices = quote(&package_dir(data_root, GSF, Item::Data).join(GSERVICES_DB));
     writeln!(
@@ -179,7 +186,7 @@ pub fn setup(
          3. Register that number with your own Google account at Google's page for uncertified devices: {REGISTRATION_PAGE}\n\
          4. Wait 10-20 minutes, start Play Store again and sign in yourself."
     )?;
-    Ok(signers)
+    Ok(imported)
 }
 
 /// Writes `prompt`, reads one line: `None` at end of input, else the line without its surrounding whitespace.
@@ -244,9 +251,14 @@ mod tests {
         out
     }
 
-    /// A test-key APK the import's signer reader accepts: a local entry, an APK Signature Scheme v2 block whose first signer's certificate is [`CERT`], the zip records.
-    fn fixture_apk() -> Vec<u8> {
-        let signed = [field(&field(b"digest")), field(&field(CERT)), field(b"")].concat();
+    /// SHA-256 of [`OTHER_CERT`], computed outside the code under test (`printf 'ATL other certificate' | sha256sum`).
+    const OTHER_CERT: &[u8] = b"ATL other certificate";
+    const OTHER_CERT_SHA256: &str =
+        "4075d31cf83d7a251a97078282b40071867a816edd592a38c0651387a32c1a32";
+
+    /// The v2 signing block (ID-value pair + footer) whose first signer's certificate is `cert`.
+    fn signing_block(cert: &[u8]) -> Vec<u8> {
+        let signed = [field(&field(b"digest")), field(&field(cert)), field(b"")].concat();
         let signer = [field(&signed), field(b"signature"), field(b"public key")].concat();
         let value = field(&field(&signer));
         let mut pair = u64::try_from(value.len() + 4)
@@ -255,31 +267,80 @@ mod tests {
             .to_vec();
         pair.extend_from_slice(&0x7109_871a_u32.to_le_bytes());
         pair.extend_from_slice(&value);
-        let mut file = b"PK\x03\x04 local entry".to_vec();
         let size = u64::try_from(pair.len() + 24).expect("small").to_le_bytes();
-        file.extend_from_slice(&size);
-        file.extend_from_slice(&pair);
-        file.extend_from_slice(&size);
-        file.extend_from_slice(b"APK Sig Block 42");
-        let cd = u32::try_from(file.len()).expect("small");
-        file.extend_from_slice(b"PK\x01\x02 central directory entry");
-        let cd_size = u32::try_from(file.len()).expect("small") - cd;
-        file.extend_from_slice(b"PK\x05\x06\0\0\0\0\x01\0\x01\0");
-        file.extend_from_slice(&cd_size.to_le_bytes());
-        file.extend_from_slice(&cd.to_le_bytes());
-        file.extend_from_slice(&[0, 0]);
+        let mut block = size.to_vec();
+        block.extend_from_slice(&pair);
+        block.extend_from_slice(&size);
+        block.extend_from_slice(b"APK Sig Block 42");
+        block
+    }
+
+    /// A test-key APK: a real zip whose `AndroidManifest.xml` names `package`, with the signing block (certificate `cert`) before the central directory, as APKs are laid out.
+    fn fixture_apk(package: &str, cert: &[u8]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("AndroidManifest.xml", stored)
+            .expect("entry");
+        zip.write_all(&atl_system_import::apk_sig::manifest_xml(package))
+            .expect("manifest");
+        let mut file = zip.finish().expect("zip").into_inner();
+        // the EOCD record (no comment) is the last 22 bytes; its central-directory offset moves with the block
+        let eocd = file.len() - 22;
+        let cd = u32::from_le_bytes(file[eocd + 16..eocd + 20].try_into().expect("4")) as usize;
+        let block = signing_block(cert);
+        file.splice(cd..cd, block.iter().copied());
+        let moved = u32::try_from(cd + block.len()).expect("small");
+        file[eocd + block.len() + 16..eocd + block.len() + 20]
+            .copy_from_slice(&moved.to_le_bytes());
         file
     }
 
-    /// A scratch dir holding a GApps-shaped package dir (`system/product/priv-app/Fixture/Fixture.apk`, test key) and the path of a data root inside it (not created).
-    fn scratch(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+    /// The GApps core apps: (path in the package, manifest package).
+    const GMS: (&str, &str) = (
+        "system/product/priv-app/GmsCore/GmsCore.apk",
+        "com.google.android.gms",
+    );
+    const GSF: (&str, &str) = (
+        "system/product/priv-app/GsfProxy/GsfProxy.apk",
+        "com.google.android.gsf",
+    );
+    const PLAY_STORE: (&str, &str) = (
+        "system/product/app/Phonesky/Phonesky.apk",
+        "com.android.vending",
+    );
+
+    /// A scratch dir with a package dir holding one APK per `(rel, package, cert)` and the path of a data root inside it (not created).
+    fn tree(
+        name: &str,
+        apks: &[((&str, &str), &[u8])],
+        extra: &[(&str, &[u8])],
+    ) -> (PathBuf, PathBuf, PathBuf) {
         let dir =
             std::env::temp_dir().join(format!("atl-gapps-setup-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let apk_dir = dir.join("package/system/product/priv-app/Fixture");
-        std::fs::create_dir_all(&apk_dir).expect("scratch");
-        std::fs::write(apk_dir.join("Fixture.apk"), fixture_apk()).expect("fixture");
-        (dir.clone(), dir.join("package"), dir.join("root"))
+        let package = dir.join("package");
+        for ((rel, pkg), cert) in apks {
+            let path = package.join(rel);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("scratch");
+            std::fs::write(&path, fixture_apk(pkg, cert)).expect("fixture");
+        }
+        for (rel, bytes) in extra {
+            let path = package.join(rel);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("scratch");
+            std::fs::write(&path, bytes).expect("extra");
+        }
+        (dir.clone(), package, dir.join("root"))
+    }
+
+    /// The three core apps, all signed by the trusted test key.
+    fn core() -> Vec<((&'static str, &'static str), &'static [u8])> {
+        [GMS, GSF, PLAY_STORE].map(|app| (app, CERT)).to_vec()
+    }
+
+    fn scratch(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        tree(name, &core(), &[])
     }
 
     fn run(
@@ -287,13 +348,13 @@ mod tests {
         root: &Path,
         trusted: &[Fingerprint],
         typed: &str,
-    ) -> (Result<Vec<ApkSigner>>, String) {
+    ) -> (Result<Imported>, String) {
         let mut out = Vec::new();
         let r = setup(consent, root, trusted, &mut typed.as_bytes(), &mut out);
         (r, String::from_utf8(out).expect("utf-8"))
     }
 
-    fn err(r: Result<Vec<ApkSigner>>) -> String {
+    fn err(r: Result<Imported>) -> String {
         format!("{:#}", r.expect_err("refused"))
     }
 
@@ -358,12 +419,12 @@ mod tests {
         let (_dir, pkg, root) = scratch("steps");
         let typed = format!("I accept\n'{}'\n", pkg.display());
         let (r, text) = run(&Consent::Interactive, &root, &trusted(), &typed);
-        let signers = r.expect("imported");
-        assert_eq!(signers.len(), 1);
-        assert_eq!(signers[0].path, "product/priv-app/Fixture/Fixture.apk");
-        assert_eq!(signers[0].sha256, CERT_SHA256);
+        let imported = r.expect("imported");
+        assert_eq!(imported.placed.len(), 3);
+        assert!(imported.placed.iter().all(|s| s.sha256 == CERT_SHA256));
+        assert!(imported.skipped.is_empty());
         assert!(
-            root.join("partitions/product/priv-app/Fixture/Fixture.apk")
+            root.join("partitions/product/priv-app/GmsCore/GmsCore.apk")
                 .is_file()
         );
         let order = [
@@ -376,7 +437,7 @@ mod tests {
             "MindTheGapps project: https://github.com/MindTheGapps",
             "Step 4 of 5: import",
             "Path of the package file you downloaded",
-            &format!("signer {CERT_SHA256} trusted yes product/priv-app/Fixture/Fixture.apk"),
+            &format!("signer {CERT_SHA256} trusted yes product/app/Phonesky/Phonesky.apk"),
             "user-supplied Google apps (uncertified): imported into",
             "Step 5 of 5: start Play Store and register this device",
             "--launch com.android.vending",
@@ -400,7 +461,7 @@ mod tests {
             package: pkg,
         };
         let (r, text) = run(&c, &root, &trusted(), "");
-        assert_eq!(r.expect("imported").len(), 1);
+        assert_eq!(r.expect("imported").placed.len(), 3);
         assert!(text.contains("Step 2 of 5: the terms"), "{text}");
         assert!(
             text.contains("Accepted by --acknowledge google-licence-uncertified-device."),
@@ -408,23 +469,111 @@ mod tests {
         );
         assert!(!text.contains("Type \"I accept\""), "{text}");
         assert!(
-            root.join("partitions/product/priv-app/Fixture/Fixture.apk")
+            root.join("partitions/product/priv-app/GmsCore/GmsCore.apk")
                 .is_file()
         );
     }
 
-    /// Strict signer refusal: the fixture under a set without its key is refused, naming the APK and the fix; nothing placed.
+    /// A core app under a set without its key is refused, naming the APK and the fix; nothing placed.
     #[test]
-    fn foreign_signer_is_refused_with_its_fix() {
+    fn core_app_with_a_foreign_signer_is_refused_with_its_fix() {
         let (_dir, pkg, root) = scratch("signer");
         let typed = format!("I accept\n{}\n", pkg.display());
         let e = err(run(&Consent::Interactive, &root, &[[0u8; 32]], &typed).0);
-        assert!(
-            e.contains("product/priv-app/Fixture/Fixture.apk: not Google-signed"),
-            "{e}"
-        );
+        assert!(e.contains(": not Google-signed (signer sha256 "), "{e}");
         assert!(
             e.contains("use the package as downloaded from its project, unmodified"),
+            "{e}"
+        );
+        assert!(!root.join("partitions").exists());
+    }
+
+    /// A core app signed by another key refuses the import even when the others are Google-signed; nothing placed.
+    #[test]
+    fn core_app_signed_by_another_key_refuses_and_writes_nothing() {
+        let mut apks = core();
+        apks[0].1 = OTHER_CERT;
+        let (_dir, pkg, root) = tree("core-other", &apks, &[]);
+        let typed = format!("I accept\n{}\n", pkg.display());
+        let e = err(run(&Consent::Interactive, &root, &trusted(), &typed).0);
+        assert!(
+            e.contains("product/priv-app/GmsCore/GmsCore.apk: not Google-signed (signer sha256 "),
+            "{e}"
+        );
+        assert!(!root.join("partitions").exists());
+    }
+
+    /// A non-core APK under another key is skipped with its app dir and listed; the rest is imported, the privapp XML kept.
+    #[test]
+    fn non_core_app_with_a_foreign_signer_is_skipped_and_listed() {
+        let mut apks = core();
+        apks.push((
+            (
+                "system/product/app/MarkupGoogle_v2/MarkupGoogle_v2.apk",
+                "com.google.android.markup",
+            ),
+            OTHER_CERT,
+        ));
+        let extra: [(&str, &[u8]); 2] = [
+            (
+                "system/product/app/MarkupGoogle_v2/oat/arm64/MarkupGoogle_v2.odex",
+                b"odex",
+            ),
+            (
+                "system/product/etc/permissions/privapp-permissions-markup.xml",
+                b"<permissions/>",
+            ),
+        ];
+        let (_dir, pkg, root) = tree("non-core", &apks, &extra);
+        let typed = format!("I accept\n{}\n", pkg.display());
+        let (r, text) = run(&Consent::Interactive, &root, &trusted(), &typed);
+        let imported = r.expect("imported");
+        assert_eq!(imported.placed.len(), 3);
+        assert_eq!(imported.skipped.len(), 1);
+        assert_eq!(
+            imported.skipped[0].path,
+            "product/app/MarkupGoogle_v2/MarkupGoogle_v2.apk"
+        );
+        assert_eq!(imported.skipped[0].sha256, OTHER_CERT_SHA256);
+        assert!(text.contains(&format!(
+            "skipped (not Google-signed): product/app/MarkupGoogle_v2/MarkupGoogle_v2.apk signer sha256 {OTHER_CERT_SHA256}"
+        )), "{text}");
+        assert!(!root.join("partitions/product/app/MarkupGoogle_v2").exists());
+        assert!(
+            root.join("partitions/product/etc/permissions/privapp-permissions-markup.xml")
+                .is_file()
+        );
+    }
+
+    /// A package without a core app imports the rest: a missing core app is not an error, only a present one is checked.
+    #[test]
+    fn package_missing_a_core_app_imports_the_rest() {
+        let apks: Vec<_> = core()
+            .into_iter()
+            .filter(|(app, _)| app.1 != "com.android.vending")
+            .collect();
+        let (_dir, pkg, root) = tree("missing-core", &apks, &[]);
+        let typed = format!("I accept\n{}\n", pkg.display());
+        let imported = run(&Consent::Interactive, &root, &trusted(), &typed)
+            .0
+            .expect("imported");
+        assert_eq!(imported.placed.len(), 2);
+        assert!(imported.skipped.is_empty());
+    }
+
+    /// A core app sharing its dir with a skipped APK would be dropped with it: refused, nothing placed.
+    #[test]
+    fn core_app_sharing_a_dir_with_a_skipped_apk_is_refused() {
+        let mut apks = core();
+        apks.push((
+            ("system/product/app/Phonesky/Other.apk", "com.example.other"),
+            OTHER_CERT,
+        ));
+        let (_dir, pkg, root) = tree("shared-dir", &apks, &[]);
+        let typed = format!("I accept\n{}\n", pkg.display());
+        let e = err(run(&Consent::Interactive, &root, &trusted(), &typed).0);
+        assert!(
+            e.contains("shares its directory with an app that is not Google-signed"),
             "{e}"
         );
         assert!(!root.join("partitions").exists());
