@@ -158,6 +158,7 @@ mirrors = [
     "frameworks/base/services/core/java/com/android/server/pm/PackageInstallerService.java#registerCallback",
     "frameworks/base/services/core/java/com/android/server/pm/PackageInstallerService.java#unregisterCallback",
     "frameworks/base/services/core/java/com/android/server/pm/ComputerEngine.java#getPackagesForUid",
+    "frameworks/base/services/core/java/com/android/server/pm/ComputerEngine.java#getNameForUid",
     "frameworks/base/services/core/java/com/android/server/pm/ComputerEngine.java#checkSignatures",
     "frameworks/base/services/core/java/com/android/server/pm/ComputerEngine.java#getInstrumentationInfoAsUser",
     "frameworks/base/services/core/java/com/android/server/pm/ComputerEngine.java#getInstalledPackages",

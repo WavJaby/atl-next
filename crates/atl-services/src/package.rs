@@ -941,6 +941,31 @@ impl IPackageManager for PackageManager {
         Ok((!names.is_empty()).then_some(names))
     }
 
+    /// ComputerEngine.getNameForUid:4387-4420: a shared user's app id -> `<sharedUserId>:<appId>`, a package's -> its name; null when the app id has none or the caller may see none of them
+    /// (shouldFilterApplicationIncludingUninstalled; a shared user is filtered only when every member is). No instant apps, sdk sandboxes or isolated compute apps exist here.
+    fn r#getNameForUid(&self, uid: i32) -> binder::Result<Option<String>> {
+        let Ok(uid) = u32::try_from(uid) else {
+            return Ok(None);
+        };
+        let caller = ThreadState::get_calling_uid();
+        let app_id = permission::app_id(uid);
+        let packages = self.packages.snapshot();
+        let members: Vec<_> = packages.by_app_id(app_id).collect();
+        let visible = members
+            .iter()
+            .any(|p| packages.visible(caller, p.name()).is_some());
+        let name =
+            members
+                .first()
+                .filter(|_| visible)
+                .map(|p| match p.info.shared_user_id.as_deref() {
+                    Some(shared) => format!("{shared}:{app_id}"),
+                    None => p.name().to_owned(),
+                });
+        atl_diag::answered("IPackageManager", "getNameForUid");
+        Ok(name)
+    }
+
     /// PackageManagerService.notifyDexLoad:5611-5628: the system or the loading package's own uid may report; others are ignored (logged in AOSP). The report then goes to ART Service's
     /// dexopt bookkeeping, which ATL does not have: an accepted report is dropped, counted `answered IPackageManager.notifyDexLoad (not recorded)` (the app gate's evidence it arrived).
     fn r#notifyDexLoad(
