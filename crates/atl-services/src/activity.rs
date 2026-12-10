@@ -464,7 +464,7 @@ struct Effects {
 const SETTINGS_APP_PACKAGE: &str = "com.android.settings";
 
 /// PMS resolveContentProvider, user 0: the first package with a provider of `authority` (ProviderInfo.authority is `;`-separated), resolved as process_providers does for its process.
-fn resolve_provider<'a>(
+pub(crate) fn resolve_provider<'a>(
     packages: &'a Packages,
     authority: &str,
 ) -> Option<(&'a PackageRecord, ProviderInfo)> {

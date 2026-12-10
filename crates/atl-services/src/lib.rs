@@ -138,6 +138,8 @@ pub mod shell_command;
 #[cfg(feature = "converter")]
 pub mod shortcut;
 #[cfg(feature = "converter")]
+pub mod slice;
+#[cfg(feature = "converter")]
 pub mod storage;
 #[cfg(feature = "converter")]
 pub mod system_config;

@@ -63,16 +63,11 @@ fn security(message: String) -> Status {
 }
 
 impl TelephonyRegistry {
-    /// AppOpsManager.checkPackage(callingUid, package): the package must be installed, visible to the caller and the caller's own; else SecurityException.
-    fn check_package(&self, method: &str, package: Option<&str>) -> binder::Result<()> {
-        let uid = ThreadState::get_calling_uid();
-        let packages = self.packages.snapshot();
-        match package {
-            Some(p) if packages.visible(uid, p).is_some() && packages.is_same_app(p, uid) => Ok(()),
-            _ => Err(security(format!(
-                "{method}: package {package:?} does not belong to uid {uid}"
-            ))),
-        }
+    /// mAppOps.checkPackage(callingUid, package).
+    fn check_package(&self, package: Option<&str>) -> binder::Result<()> {
+        self.packages
+            .snapshot()
+            .check_package(ThreadState::get_calling_uid(), package)
     }
 
     /// add(): a subscriptions listener registered and, with no notification ever having occurred, not called back.
@@ -81,7 +76,7 @@ impl TelephonyRegistry {
         method: &str,
         package: Option<&str>,
     ) -> binder::Result<()> {
-        self.check_package(method, package)?;
+        self.check_package(package)?;
         atl_diag::answered(
             TELEPHONY_REGISTRY,
             &format!("{method} (no modem: never notified)"),
@@ -135,7 +130,7 @@ impl ITelephonyRegistry for TelephonyRegistry {
                 Some("listenWithEventList: events is null"),
             )
         })?;
-        self.check_package("listenWithEventList", calling_package)?;
+        self.check_package(calling_package)?;
         if events.is_empty() {
             atl_diag::answered(TELEPHONY_REGISTRY, "listenWithEventList (unregistered)");
             return Ok(());

@@ -137,6 +137,7 @@ types = [
     "android.accounts.IAccountAuthenticatorResponse",
     "android.os.IDeviceIdleController", # the deviceidle service (device_idle.rs): PowerExemptionManager / DeviceIdleManager
     "android.content.pm.IShortcutService", # the shortcut service (shortcut.rs)
+    "android.app.slice.ISliceManager", # the slice service (slice.rs)
     # the sec_key_att_app_id_provider service (key_attestation.rs): keystore2's attestation application id
     "android.security.keystore.IKeyAttestationApplicationIdProvider",
     # test only (atl-aidl-probe --enforce): the smallest framework interface with @EnforcePermission methods

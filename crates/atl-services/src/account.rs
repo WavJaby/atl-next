@@ -113,15 +113,9 @@ fn string_extras(extras: Option<&Bundle>) -> BTreeMap<String, String> {
 }
 
 impl AccountService {
-    /// AppOpsManager.checkPackage (AppOpsManager.java :10010-10018).
+    /// mAppOpsManager.checkPackage(uid, package).
     fn check_package(&self, uid: u32, package: Option<&str>) -> binder::Result<()> {
-        let package = package.unwrap_or_default();
-        if self.packages.snapshot().is_same_app(package, uid) {
-            return Ok(());
-        }
-        Err(security(format!(
-            "Package {package} does not belong to {uid}"
-        )))
+        self.packages.snapshot().check_package(uid, package)
     }
 
     /// `userId != UserHandle.getCallingUserId() && callingUid != SYSTEM_UID && !INTERACT_ACROSS_USERS_FULL` (isCrossUser :1729-1735 and the inline copies).

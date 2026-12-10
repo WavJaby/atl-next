@@ -17,7 +17,7 @@ use atl_services_types::packages::{Library, LibraryNode, used_libraries};
 use atl_services_types::permission::{self, PermissionState};
 use atl_services_types::system_config::{PrivappAllowlist, allowlist_of};
 
-use crate::activity::{filter_of, intent_key};
+use crate::activity::{filter_of, intent_key, security};
 use crate::activity_start::Declared;
 use crate::broadcast;
 use crate::desktop_bounds::{ActivityInput, ActivityOrientation};
@@ -346,16 +346,48 @@ impl Packages {
         .map(PackageRecord::name)
     }
 
-    /// PMS's "exactly one" lookups: the system packages' (MATCH_SYSTEM_ONLY: ApplicationInfo FLAG_SYSTEM) components of `kind` (activities or services) with an intent filter `filter` admits, enabled
-    /// ones only unless `disabled_too` (MATCH_DISABLED_COMPONENTS); the package of the single match, None for none or several. Matches are counted per component, as the ResolveInfo lists are.
+    /// The home app of a device where none was chosen (SliceManagerService.getDefaultHome :590-617, as ShortcutService's): the system home activity of the highest priority, the last of equals;
+    /// None without one. A filter of a non-privileged app counts as priority 0 at most (ComponentResolver.adjustPriority).
+    pub fn system_home(&self) -> Option<&str> {
+        const CATEGORY_HOME: &str = "android.intent.category.HOME";
+        let home = |i: &ParsedIntentInfo| {
+            has(i, ACTION_MAIN, CATEGORY_HOME) && has(i, ACTION_MAIN, CATEGORY_DEFAULT)
+        };
+        self.system_matches(Kind::ActivityIntents, false, home)
+            .max_by_key(|(p, priority)| {
+                if p.app().private_flags & PRIVATE_FLAG_PRIVILEGED != 0 {
+                    *priority
+                } else {
+                    (*priority).min(0)
+                }
+            })
+            .map(|(p, _)| p.name())
+    }
+
+    /// PMS's "exactly one" lookups: the package of the single [`Self::system_matches`] entry, None for none or several.
     fn sole_system_match(
         &self,
         kind: Kind,
         disabled_too: bool,
         filter: impl Fn(&ParsedIntentInfo) -> bool,
     ) -> Option<&PackageRecord> {
+        let mut matches = self.system_matches(kind, disabled_too, filter);
+        match (matches.next(), matches.next()) {
+            (Some((only, _)), None) => Some(only),
+            _ => None,
+        }
+    }
+
+    /// The system packages' (MATCH_SYSTEM_ONLY: ApplicationInfo FLAG_SYSTEM) components of `kind` (activities or services) with an intent filter `filter` admits, enabled ones only unless
+    /// `disabled_too` (MATCH_DISABLED_COMPONENTS): per component, as the ResolveInfo lists are, its package and the first such filter's priority.
+    fn system_matches(
+        &self,
+        kind: Kind,
+        disabled_too: bool,
+        filter: impl Fn(&ParsedIntentInfo) -> bool,
+    ) -> impl Iterator<Item = (&PackageRecord, i32)> {
         let filter = &filter;
-        let mut matches = self
+        let matches: Vec<(&PackageRecord, i32)> = self
             .list
             .iter()
             .filter(|p| p.app().flags & FLAG_SYSTEM != 0)
@@ -368,16 +400,14 @@ impl Packages {
                 components
                     .into_iter()
                     .filter(move |c| disabled_too || self.enabled(c, 0))
-                    .filter(move |c| {
+                    .filter_map(move |c| {
                         let name = c.item.name.as_deref().unwrap_or_default();
-                        p.intents(kind, name).iter().any(filter)
+                        let hit = p.intents(kind, name).iter().find(|i| filter(i))?;
+                        Some((p, hit.intent_filter.as_ref().map_or(0, |f| f.priority)))
                     })
-                    .map(move |_| p)
-            });
-        let (Some(only), None) = (matches.next(), matches.next()) else {
-            return None;
-        };
-        Some(only)
+            })
+            .collect();
+        matches.into_iter()
     }
 
     pub fn by_name(&self, name: &str) -> Option<&PackageRecord> {
@@ -397,6 +427,17 @@ impl Packages {
         let app_id = permission::app_id(uid);
         PLATFORM_PACKAGES.contains(&(package, app_id))
             || self.by_app_id(app_id).any(|p| p.name() == package)
+    }
+
+    /// AppOpsManager.checkPackage (AppOpsManager.java :10010-10018): SecurityException unless `package` is one of `uid`'s.
+    pub fn check_package(&self, uid: u32, package: Option<&str>) -> binder::Result<()> {
+        let package = package.unwrap_or_default();
+        if self.is_same_app(package, uid) {
+            return Ok(());
+        }
+        Err(security(&format!(
+            "Package {package} does not belong to {uid}"
+        )))
     }
 
     /// Every package, in install order.
@@ -2059,6 +2100,46 @@ mod tests {
             ]),
             None
         );
+    }
+
+    /// getDefaultHome's loop: system apps only, the highest priority, the last of equals.
+    #[test]
+    fn system_home_is_the_highest_priority_system_home_activity() {
+        let home = |pkg: &str, flags: i32, private_flags: i32, priority: i32| {
+            let mut r = record(pkg);
+            r.info.activities = Some(vec![Some(activity(pkg, ".Home"))]);
+            let mut f = filter(
+                &[ACTION_MAIN],
+                &["android.intent.category.HOME", CATEGORY_DEFAULT],
+            );
+            if let Some(i) = f.intent_filter.as_mut() {
+                i.priority = priority;
+            }
+            r.intents.push(ComponentIntents {
+                kind: Kind::ActivityIntents,
+                name: ".Home".to_owned(),
+                intents: vec![f],
+            });
+            if let Some(a) = r.info.application_info.as_mut() {
+                a.flags = flags;
+                a.private_flags = private_flags;
+            }
+            r
+        };
+        let of = |list: Vec<PackageRecord>| {
+            Packages::new(list, BTreeMap::new())
+                .system_home()
+                .map(str::to_owned)
+        };
+        assert_eq!(of(vec![record("org.x"), home("org.user", 0, 0, 5)]), None);
+        let privileged = home("sys.wizard", FLAG_SYSTEM, PRIVATE_FLAG_PRIVILEGED, 5);
+        let plain = home("sys.launcher", FLAG_SYSTEM, 0, 9);
+        assert_eq!(
+            of(vec![privileged, plain.clone()]).as_deref(),
+            Some("sys.wizard")
+        );
+        let equal = home("sys.other", FLAG_SYSTEM, 0, 0);
+        assert_eq!(of(vec![plain, equal]).as_deref(), Some("sys.other"));
     }
 
     /// Temple Run's base (aapt2 xmltree, row `temple-run`): `com.google.firebase.components.ComponentDiscoveryService` exported=false directBootAware=true, whose meta-data lists the Firebase

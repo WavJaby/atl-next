@@ -111,17 +111,8 @@ impl IntentKey {
         Some(uri_decode(&data[start..end]))
     }
 
-    /// Uri.parseAuthority: the text after the `//` that follows the scheme separator, up to '/', '\', '?' or '#'. None = no authority.
     fn authority(&self) -> Option<&str> {
-        let data = self.data.as_deref()?;
-        let start = self.scheme_end().map_or(0, |end| end + 1);
-        let after = data[start..].strip_prefix("//")?;
-        Some(
-            after
-                .split(['/', '\\', '?', '#'])
-                .next()
-                .unwrap_or_default(),
-        )
+        uri_authority(self.data.as_deref()?)
     }
 
     /// Uri.getHost (decoded): after the last '@', before the port.
@@ -293,7 +284,14 @@ fn fold_eq(x: char, y: char) -> bool {
     x == y || ux == uy || single(ux.to_lowercase(), ux) == single(uy.to_lowercase(), uy)
 }
 
-/// Uri.findPortSeparator: the last ':' when only ASCII digits follow it, else None.
+/// Uri.parseAuthority of a URI's text: after the `//` that follows the scheme separator, up to '/', '\', '?' or '#'. None = no authority.
+pub(crate) fn uri_authority(uri: &str) -> Option<&str> {
+    let start = uri.find(':').map_or(0, |end| end + 1);
+    let after = uri[start..].strip_prefix("//")?;
+    after.split(['/', '\\', '?', '#']).next()
+}
+
+/// Uri.findPortSeparator:the last ':' when only ASCII digits follow it, else None.
 fn port_separator(authority: &str) -> Option<usize> {
     for (i, b) in authority.bytes().enumerate().rev() {
         if b == b':' {

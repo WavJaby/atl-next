@@ -656,6 +656,12 @@ mirrors = [
     "frameworks/base/apex/jobscheduler/service/java/com/android/server/DeviceIdleController.java#isPowerSaveWhitelistExceptIdleAppInternal",
 ]
 
+[slice]
+src = ["crates/atl-services/src/slice.rs"]
+mirrors = [
+    "frameworks/base/services/core/java/com/android/server/slice/SliceManagerService.java#SliceManagerService",
+]
+
 [sec_key_att_app_id_provider]
 src = ["crates/atl-services/src/key_attestation.rs"]
 mirrors = [
