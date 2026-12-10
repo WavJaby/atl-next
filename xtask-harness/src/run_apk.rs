@@ -219,6 +219,9 @@ pub struct RemoteArgs {
     /// atld `--landlock`, as for `run-apk`: `when-available` for a target whose kernel has no Landlock.
     #[arg(long, default_value = "required")]
     landlock: atl_broker::Landlock,
+    /// atld `--app-env KEY=VALUE` (repeat), as for `run-apk`.
+    #[arg(long = "app-env", value_name = "KEY=VALUE")]
+    app_env: Vec<String>,
     /// atld `--mouse-touch`, as for `run-apk`.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     mouse_touch: bool,
@@ -1346,7 +1349,7 @@ impl RemoteArgs {
             esc_back: self.esc_back,
             exit_with_last_app: self.exit_with_last_app,
             billing_unavailable: self.billing_unavailable,
-            app_env: Vec::new(),
+            app_env: self.app_env.clone(),
             clear_data: false,
             reuse_data_root: None,
             user_data: false,
