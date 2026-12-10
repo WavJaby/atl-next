@@ -33,7 +33,10 @@ mod thunk {
 }
 
 /// `si_code` of a SIGSEGV protection violation (uapi asm-generic/siginfo.h); the libc crate does not export it.
-#[cfg_attr(not(feature = "qemu"), allow(dead_code, reason = "read by the fault path only"))]
+#[cfg_attr(
+    not(feature = "qemu"),
+    allow(dead_code, reason = "read by the fault path only")
+)]
 pub(crate) const SEGV_ACCERR: std::ffi::c_int = 2;
 
 #[cfg(feature = "qemu")]
