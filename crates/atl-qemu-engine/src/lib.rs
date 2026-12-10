@@ -44,10 +44,10 @@ mod attach;
 #[cfg(feature = "qemu")]
 mod engine;
 #[cfg_attr(
-    not(feature = "qemu"),
+    not(all(feature = "qemu", target_arch = "riscv64")),
     allow(
         dead_code,
-        reason = "the fault entry is used by signal only; decode and split are unit-tested on every host"
+        reason = "decode / split / complete run only behind signal's riscv64 fault entry (other hosts get its stub); unit-tested on every host"
     )
 )]
 mod host_riscv64;

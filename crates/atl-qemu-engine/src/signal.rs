@@ -380,8 +380,8 @@ pub extern "C" fn special(sig: c_int, info: *mut libc::siginfo_t, uc: *mut c_voi
         classify(info, uc)
     };
     if let Some(reason) = reason {
-        // SAFETY: this delivery's siginfo / ucontext; a Code fault's host pc is translated code.
         if matches!(reason, Reason::Code)
+            // SAFETY: this delivery's siginfo / ucontext; a Code fault's host pc is translated code.
             && unsafe { crate::host_riscv64::complete_refused(info, uc) }
         {
             split_done();
