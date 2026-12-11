@@ -1995,8 +1995,50 @@ fn runtime(
         None => rt,
     };
     let foreign = foreign_abi(rt.abis(), &args.host, files)?;
-    let rt = configure(root, args, rt, foreign.as_ref())?;
+    let mut rt = configure(root, args, rt, foreign.as_ref())?;
+    if let Some(dir) = data.filter(|_| args.package.is_some()) {
+        for a in installed_foreign(rt.abis(), &args.host, &dir.join("partitions"))? {
+            rt = with_foreign_guest(root, args, rt, &a)?;
+        }
+    }
     Ok((rt, foreign))
+}
+
+/// The foreign ABIs of the system packages imported under `partitions` (`--package` gives no APK to read), one per ISA: the services' scan runs each package on the ABI its APK picks.
+/// /data installs of the root are not read.
+fn installed_foreign(
+    abis: &[SupportedAbi],
+    host: &str,
+    partitions: &Path,
+) -> Result<Vec<SupportedAbi>> {
+    let mut found: Vec<SupportedAbi> = Vec::new();
+    let mut dirs = vec![partitions.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        if !dir.is_dir() {
+            continue;
+        }
+        for entry in
+            std::fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))?
+        {
+            let path = entry?.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|e| e == "apk")
+                && let Some(a) = foreign_abi(abis, host, &[PackageFile { path }])?
+                && !found.iter().any(|f| f.isa == a.isa)
+            {
+                found.push(a);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// `rt` with foreign ABI `a`'s guest and QEMU engine, its guest graph checked first.
+fn with_foreign_guest(root: &Path, args: &Args, rt: Runtime, a: &SupportedAbi) -> Result<Runtime> {
+    crate::build_state::foreign_out(root, &rt.out, &args.host, &a.isa, "run-apk")?;
+    rt.with_native_bridge_guest(&a.isa)?
+        .with_qemu_engine(root, &a.isa)
 }
 
 /// The run-apk configuration of the staged runtime `rt` for `args` and the APKs' foreign ABI `foreign`: the window gate's staging with the GL driver, the native bridge guest of the host (identity hosts only) and the GTK UI; for a foreign ISA, that ISA's guest and QEMU engine; then `args`' toggles.
@@ -2014,11 +2056,7 @@ pub(crate) fn configure(
         .with_keystore(root)?;
     let rt = rt.with_ui("gtk");
     let rt = match foreign {
-        Some(a) => {
-            crate::build_state::foreign_out(root, &rt.out, &args.host, &a.isa, "run-apk")?;
-            rt.with_native_bridge_guest(&a.isa)?
-                .with_qemu_engine(root, &a.isa)?
-        }
+        Some(a) => with_foreign_guest(root, args, rt, a)?,
         None => rt,
     };
     let rt = if args.no_app_seccomp {
