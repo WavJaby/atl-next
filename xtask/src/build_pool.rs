@@ -19,6 +19,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use rustix::fs::{Mode as RawMode, OFlags};
+
 use crate::flock::{Flock, Mode};
 use crate::timing::PoolWaits;
 use anyhow::{Context, Result, bail, ensure};
@@ -812,23 +814,17 @@ struct Locked {
     lock: Flock,
 }
 
-/// Locks one slot without waiting; writes nothing ([`Locked`]). The only write is a slot file's first creation, once per file's life.
+/// `path` opened read-only, created when missing. Never through a write fd, not even for the creation: a write close is the pool's wake event ([`watch`]), and a child forked while one is open closes it at its exec, at any later time.
+fn open_ro(path: &Path) -> Result<File> {
+    let flags = OFlags::RDONLY | OFlags::CREATE | OFlags::CLOEXEC;
+    let fd = rustix::fs::open(path, flags, RawMode::from_raw_mode(0o666))
+        .with_context(|| format!("opening {}", path.display()))?;
+    Ok(fd.into())
+}
+
+/// Locks one slot without waiting; writes nothing ([`Locked`]).
 fn try_lock(path: &Path) -> Result<Option<Locked>> {
-    let open_ro = || OpenOptions::new().read(true).open(path);
-    let file = match open_ro() {
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            // a slot's first use: one write close, once per slot file's life
-            OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(path)
-                .with_context(|| format!("creating {}", path.display()))?;
-            open_ro()
-        }
-        other => other,
-    }
-    .with_context(|| format!("opening {}", path.display()))?;
+    let file = open_ro(path)?;
     Ok(Flock::try_take(file, Mode::Exclusive)
         .with_context(|| format!("flock {}", path.display()))?
         .map(|lock| Locked {
@@ -880,23 +876,10 @@ impl Drop for Slots {
 
 const RELEASE_LOCK: &str = "release.lock";
 
-/// The pool-wide release lock [`RELEASE_LOCK`] in `mode`, blocking, made on first use (tries only: [`Slots`] never creates it). Opened read-only like a slot ([`try_lock`]): a write close is the pool's wake event, so only its first use makes one.
+/// The pool-wide release lock [`RELEASE_LOCK`] in `mode`, blocking, made on first use (tries only: [`Slots`] never creates it). Opened like a slot ([`open_ro`]), so it makes no wake event.
 fn release_lock(dir: &Path, mode: Mode) -> Result<Flock> {
     let path = dir.join(RELEASE_LOCK);
-    let open_ro = || OpenOptions::new().read(true).open(&path);
-    let file = match open_ro() {
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&path)
-                .with_context(|| format!("creating {}", path.display()))?;
-            open_ro()
-        }
-        other => other,
-    }
-    .with_context(|| format!("opening {}", path.display()))?;
+    let file = open_ro(&path)?;
     Flock::take(file, mode).with_context(|| format!("flock {}", path.display()))
 }
 
@@ -1655,13 +1638,13 @@ mod tests {
         let holder = demand_contender(&ws, "holder", 1);
         assert_eq!(holder.granted.recv_timeout(WAIT).unwrap(), "mem 1");
         let pool = dir(&ws);
-        // the first try creates the CPU slot files (one write close each, once per file's life)
-        assert!(try_take_all(&ws, Path::new("quiet")).unwrap().is_err());
         let tries = std::thread::spawn({
             let ws = ws.clone();
             move || {
+                // into the window: the first try creates the CPU slot files, which must be as silent
+                std::thread::sleep(FAST);
                 let start = Instant::now();
-                while start.elapsed() < STILL_WAITING {
+                while start.elapsed() < STILL_WAITING / 2 {
                     assert!(try_take_all(&ws, Path::new("quiet")).unwrap().is_err());
                 }
             }
