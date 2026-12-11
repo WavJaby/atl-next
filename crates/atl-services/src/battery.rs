@@ -556,7 +556,7 @@ impl IBatteryStats for BatteryStats {
     /// AOSP posts the work to its handler; the reply is a oneway call either way. A dead receiver is ResultReceiver.send's caught RemoteException.
     fn r#takeUidSnapshotsAsync(
         &self,
-        uids: &[i32],
+        uids: Option<&[i32]>,
         result: Option<&ResultReceiver>,
     ) -> binder::Result<()> {
         let Some(receiver) = result
@@ -565,6 +565,7 @@ impl IBatteryStats for BatteryStats {
         else {
             return Ok(());
         };
+        let uids = uids.unwrap_or_default();
         let caller = ThreadState::get_calling_uid();
         let only_caller = uids.iter().all(|&u| u32::try_from(u) == Ok(caller));
         let (code, data) = if !only_caller && !self.1.holds(caller, &[BATTERY_STATS], false) {
@@ -590,7 +591,7 @@ impl IBatteryStats for BatteryStats {
             )
         };
         atl_diag::answered(STATS, "takeUidSnapshotsAsync");
-        let _ = receiver.send(code, &data);
+        let _ = receiver.send(code, Some(&data));
         Ok(())
     }
 
