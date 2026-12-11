@@ -136,22 +136,7 @@ impl IntentKey {
 
     /// Uri.getPath (decoded): the path after the authority, cut at '?' / '#'. None = opaque URI (no '/' after the scheme separator).
     fn path(&self) -> Option<String> {
-        let data = self.data.as_deref()?;
-        let rest = match self.scheme_end() {
-            Some(end) if data[end + 1..].starts_with('/') => &data[end + 1..],
-            Some(_) => return None,
-            None => data,
-        };
-        // after the authority the path starts at its '/' or '\'; a '?' or '#' first leaves it empty
-        let path = match rest.strip_prefix("//") {
-            Some(after) => match after.find(['/', '\\', '?', '#']) {
-                Some(i) if matches!(after.as_bytes()[i], b'/' | b'\\') => &after[i..],
-                _ => "",
-            },
-            None => rest,
-        };
-        let end = path.find(['?', '#']).unwrap_or(path.len());
-        Some(uri_decode(&path[..end]))
+        uri_path(self.data.as_deref()?)
     }
 }
 
@@ -289,6 +274,44 @@ pub(crate) fn uri_authority(uri: &str) -> Option<&str> {
     let start = uri.find(':').map_or(0, |end| end + 1);
     let after = uri[start..].strip_prefix("//")?;
     after.split(['/', '\\', '?', '#']).next()
+}
+
+/// Uri.getAuthority: decode the authority without converting '+' to space.
+pub(crate) fn uri_authority_decoded(uri: &str) -> Option<String> {
+    uri_authority(uri).map(uri_decode)
+}
+
+/// Uri.getPath: decode the hierarchical path; opaque URIs have no path.
+pub(crate) fn uri_path(uri: &str) -> Option<String> {
+    Some(uri_decode(uri_encoded_path(uri)?))
+}
+
+/// Uri.getPathSegments: split the encoded path first, then decode each non-empty segment.
+pub(crate) fn uri_path_segments(uri: &str) -> Option<Vec<String>> {
+    Some(
+        uri_encoded_path(uri)?
+            .split('/')
+            .filter(|segment| !segment.is_empty())
+            .map(uri_decode)
+            .collect(),
+    )
+}
+
+fn uri_encoded_path(uri: &str) -> Option<&str> {
+    let rest = match uri.find(':') {
+        Some(end) if uri[end + 1..].starts_with('/') => &uri[end + 1..],
+        Some(_) => return None,
+        None => uri,
+    };
+    let path = match rest.strip_prefix("//") {
+        Some(after) => match after.find(['/', '\\', '?', '#']) {
+            Some(i) if matches!(after.as_bytes()[i], b'/' | b'\\') => &after[i..],
+            _ => "",
+        },
+        None => rest,
+    };
+    let end = path.find(['?', '#']).unwrap_or(path.len());
+    Some(&path[..end])
 }
 
 /// Uri.findPortSeparator:the last ':' when only ASCII digits follow it, else None.
