@@ -60,10 +60,10 @@ pub enum PresentError {
     },
 }
 
-/// One frame the toolkit painted after a [`Window::present`]: the buffers that frame no longer shows, which the toolkit read up to that frame.
+/// One frame the toolkit painted after a [`Window::present`], or the window's end ([`Window::destroy`]): the buffers no longer shown, which the toolkit read up to then.
 #[derive(Debug, Default)]
 pub struct Painted {
-    /// One per buffer shown before and not in the painted scene.
+    /// One per buffer shown before and not in the painted scene; at the window's end, every one left.
     pub releases: Vec<QuadRelease>,
 }
 
@@ -199,8 +199,15 @@ pub trait Window: FrameClock + InputSource + Sized {
     /// The window's one text input: idle until [`TextInput::focus_in`].
     fn text_input(&self) -> &Self::TextInput;
 
-    /// Creates the window and shows it; it is mapped (on screen) some main-loop passes later, see [`is_mapped`](Window::is_mapped).
+    /// Creates the window hidden: no toplevel exists on the desktop until [`raise`](Window::raise). A hidden window has no frame clock: a requested tick runs once it is shown.
     fn create(ui: &Self::Ui, attributes: &WindowAttributes) -> Result<Self, UiError>;
+
+    /// Shows the window (the first call maps it, some main-loop passes later, see [`is_mapped`](Window::is_mapped)) and asks the desktop to bring it to the front: a hint the desktop's focus policy may
+    /// ignore (Wayland xdg-activation).
+    fn raise(&self);
+
+    /// Destroys the toplevel: it leaves the desktop. Within this call [`on_painted`](Window::on_painted) runs once more, with every buffer the window still had and its read fence; no callback runs after it. Later calls on the window do nothing visible.
+    fn destroy(&self);
 
     /// Asks for a content size. A request, not a command: the shell decides.
     fn set_size(&self, size: PhysSize);
@@ -231,7 +238,7 @@ pub trait Window: FrameClock + InputSource + Sized {
     /// The toolkit reads the buffers on its GPU while it paints, and keeps every buffer of the shown scene until a later scene replaces it: [`on_painted`](Window::on_painted) reports when it stops.
     fn present(&self, scene: &Scene) -> Result<(), PresentError>;
 
-    /// Calls `on_painted` once after each frame the toolkit painted following a present (the frame clock's after-paint), replacing the previous callback. Nothing painted, no call: a hidden window keeps its buffers.
+    /// Calls `on_painted` once after each frame the toolkit painted following a present (the frame clock's after-paint) and once at [`destroy`](Window::destroy), replacing the previous callback. Nothing painted, no call: a hidden window keeps its buffers.
     fn on_painted<F: FnMut(Painted) + 'static>(&self, on_painted: F);
 
     /// The window content as the toolkit's renderer draws it, read back offscreen: `scene` (the caller's copy, read within the call), or None: the picture now shown (the platform's screenshot: `UiAutomation.takeScreenshot`, tests).

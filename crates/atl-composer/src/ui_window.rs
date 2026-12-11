@@ -6,8 +6,9 @@
 //! The window is one Task's toplevel (freeform: the display is the services' answer to the monitor, not this window): one per process that has a Task (none for a provider, service or receiver process), opened at its Task's size and app id (registry TASK_INFO, start.rs) (the app's first traversal waits for a vsync, which this window's frame clock supplies). Its size changes go to the services as the Task's bounds and the monitor it is on as a report (task_reports.rs); the display the services answer (the monitor, or a declared display at the monitor's density) becomes this process's compositor display (Composer::set_display).
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -34,13 +35,30 @@ struct Session {
     /// the window's size and monitor changes go here (the Task's bounds and the display in the services)
     reports: Arc<TaskReports>,
     window: Option<Rc<PlatformWindow>>,
+    /// CLOSE_TASK came while a Task this one opened had not presented: the window stays, showing its last picture, until that one presents or closes ([`close_task`])
+    held: bool,
+    /// the window is shown: at its open (the launch window), else at its Task's first content (the frame requester raises it)
+    shown: Arc<AtomicBool>,
+    /// when [`open`] made the window, for the first present's line
+    opened_at: Instant,
+}
+
+/// What [`open`] keeps of a window on the display thread until [`install`] wires it.
+struct Opened {
+    window: Rc<PlatformWindow>,
+    shown: bool,
+    opened_at: Instant,
 }
 
 thread_local! {
     /// The installed sessions, by Task number.
     static SESSIONS: RefCell<BTreeMap<i32, Session>> = const { RefCell::new(BTreeMap::new()) };
     /// The windows [`open`] made, on the display thread, by Task, until [`install`] wires each into [`SESSIONS`].
-    static OPENED: RefCell<BTreeMap<i32, Rc<PlatformWindow>>> = const { RefCell::new(BTreeMap::new()) };
+    static OPENED: RefCell<BTreeMap<i32, Opened>> = const { RefCell::new(BTreeMap::new()) };
+    /// Tasks CLOSE_TASK named before their window was opened: an OPEN_TASK still on its way opens nothing for them.
+    static CLOSED: RefCell<BTreeSet<i32>> = const { RefCell::new(BTreeSet::new()) };
+    /// Each Task OPEN_TASK announced whose window has not presented yet -> the Task whose start made it: that one's CLOSE_TASK waits ([`expect`]).
+    static AWAITED: RefCell<BTreeMap<i32, i32>> = const { RefCell::new(BTreeMap::new()) };
 }
 
 /// Runs `f` on the display thread with Task `task`'s wired window, from any thread; nothing when the toolkit is not attached or the Task has no window (headless mode has none).
@@ -94,6 +112,137 @@ pub fn set_title(task: i32, title: String) {
         tracing::info!("atl-composer: ui: title {title:?}");
         window.set_title(&title);
     });
+}
+
+/// OPEN_TASK of Task `task`, started by Task `opener`, was received: `opener`'s window is held at its CLOSE_TASK from here until `task`'s presents, closes or fails ([`abandoned`]). Called on the binder thread before the
+/// window's bring-up starts: a trampoline's CLOSE_TASK follows OPEN_TASK within ms, before the window exists, and the display thread runs both in their binder order. A Task that has its window, or left, is not awaited.
+pub(crate) fn expect(ui: &PlatformUi, task: i32, opener: i32) {
+    ui.invoker().invoke(Box::new(move || {
+        let known = OPENED.with_borrow(|o| o.contains_key(&task))
+            || SESSIONS.with_borrow(|s| s.contains_key(&task))
+            || CLOSED.with_borrow(|c| c.contains(&task));
+        if !known {
+            AWAITED.with_borrow_mut(|a| a.insert(task, opener));
+        }
+    }));
+}
+
+/// Task `task`'s window could not be brought up: nothing waits for it.
+pub(crate) fn abandoned(ui: &PlatformUi, task: i32) {
+    ui.invoker().invoke(Box::new(move || settled(task)));
+}
+
+/// Nothing waits for Task `task`'s window any more (it presented, closed or failed): each held window without another awaited successor closes. On the display thread, with no session borrowed.
+fn settled(task: i32) {
+    AWAITED.with_borrow_mut(|a| a.remove(&task));
+    let released: Vec<i32> = SESSIONS.with_borrow(|sessions| {
+        sessions
+            .iter()
+            .filter(|(t, s)| s.held && awaited_successor(**t).is_none())
+            .map(|(t, _)| *t)
+            .collect()
+    });
+    for held in released {
+        close_now(held);
+    }
+}
+
+/// CLOSE_TASK of Task `task` (it left, its process lives on), from any thread. A window whose Task opened another that has not presented yet stays, held, until that one presents or closes;
+/// any other closes at once (multi-task-windows S3). A Task with no window yet opens none. Logged as `atl-composer: ui: task <n> close held for task <m>` and `atl-composer: ui: task <n> closed`.
+pub fn close_task(task: i32) {
+    let Some(invoker) = INVOKER.get() else {
+        return;
+    };
+    invoker.invoke(Box::new(move || close_on_display(task)));
+}
+
+/// [`close_task`]'s work, on the display thread.
+fn close_on_display(task: i32) {
+    let opening = OPENED.with_borrow(|o| o.contains_key(&task));
+    let installed = SESSIONS.with_borrow(|s| s.contains_key(&task));
+    if !opening && !installed {
+        CLOSED.with_borrow_mut(|c| c.insert(task));
+        tracing::info!("atl-composer: ui: task {task} closed before its window opened");
+        settled(task);
+        return;
+    }
+    // break `close-no-hold`: CLOSE_TASK acts at once, whether a successor has presented or not
+    let successor = if cfg!(feature = "break-close-no-hold") {
+        None
+    } else {
+        SESSIONS.with_borrow_mut(|sessions| {
+            let successor = awaited_successor(task)?;
+            sessions.get_mut(&task)?.held = true;
+            Some(successor)
+        })
+    };
+    match successor {
+        Some(successor) => {
+            tracing::info!("atl-composer: ui: task {task} close held for task {successor}");
+        }
+        None => close_now(task),
+    }
+}
+
+/// A Task `task` opened whose window has not presented yet.
+fn awaited_successor(task: i32) -> Option<i32> {
+    AWAITED.with_borrow(|a| a.iter().find(|(_, o)| **o == task).map(|(t, _)| *t))
+}
+
+/// Destroys Task `task`'s window and drops its session, then closes each held window no successor holds any more. On the display thread, with no session borrowed.
+fn close_now(task: i32) {
+    CLOSED.with_borrow_mut(|c| c.insert(task));
+    if let Some(opened) = OPENED.with_borrow_mut(|o| o.remove(&task)) {
+        opened.window.destroy();
+    }
+    let session = SESSIONS.with_borrow_mut(|s| s.remove(&task));
+    if let Some(session) = session {
+        // its buffers go back in this call through on_painted (wire), with their read fences
+        if let Some(window) = &session.window {
+            window.destroy();
+        }
+        session.mailbox.closed();
+        session.process.composer.presenter_reported();
+        session.process.task_closed(task);
+        tracing::info!("atl-composer: ui: task {task} closed");
+    }
+    // the in-app input method follows the newest window left (atl-ime keeps one)
+    let newest = SESSIONS.with_borrow(|s| s.values().rev().find_map(|s| s.window.clone()));
+    if let Some(window) = newest {
+        atl_ime::attach(window);
+    }
+    settled(task);
+}
+
+/// Task `task`'s window was given its first scene of the app: logged. A window held for it closes at the paint that commits that scene ([`wire`] on_painted), so the desktop never shows neither.
+fn first_present(task: i32) {
+    SESSIONS.with_borrow(|sessions| {
+        if let Some(session) = sessions.get(&task) {
+            tracing::info!(
+                "atl-composer: ui: task {task} first present after_open_ms={}",
+                session.opened_at.elapsed().as_millis()
+            );
+        }
+    });
+}
+
+/// The desktop asked to close Task `task`'s window: a held window's Task no longer exists in the services, so the window goes here (true); else the services remove the Task (false).
+fn close_if_held(task: i32) -> bool {
+    let held = SESSIONS.with_borrow(|s| s.get(&task).is_some_and(|s| s.held));
+    if held {
+        close_now(task);
+    }
+    held
+}
+
+/// Shows Task `task`'s hidden window at its first content and asks for the tick that takes it; on the display thread.
+fn show_at_first_content(task: i32) {
+    let window = SESSIONS.with_borrow(|s| s.get(&task).and_then(|s| s.window.clone()));
+    if let Some(window) = window {
+        tracing::info!("atl-composer: ui: task {task} shown at its first content");
+        window.raise();
+        window.request_frame();
+    }
 }
 
 /// Whether captures can be served: UI mode attached the toolkit (a headless compositor has no window to read back).
@@ -200,13 +349,15 @@ impl OpenWindow {
     }
 }
 
-/// A token dropped before [`install`] (the compositor failed to start) closes its window on the display thread, as dropping the window itself did.
+/// A token dropped before [`install`] (the compositor failed to start) destroys its window on the display thread.
 impl Drop for OpenWindow {
     fn drop(&mut self) {
         if let Some(ui) = &self.ui {
             let task = self.task;
             ui.invoker().invoke(Box::new(move || {
-                drop(OPENED.with_borrow_mut(|o| o.remove(&task)))
+                if let Some(opened) = OPENED.with_borrow_mut(|o| o.remove(&task)) {
+                    opened.window.destroy();
+                }
             }));
         }
     }
@@ -243,22 +394,38 @@ fn splash_scene(splash: Splash, size: atl_platform_ui::PhysSize) -> Scene {
 /// The splash quad's layer id: below every id the compositor hands out (its ids start at 1), so it names no app layer.
 const SPLASH_LAYER: i32 = 0;
 
+/// How a Task's window comes on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Showing {
+    /// at its open: the launch window, which shows the starting window before ART boots
+    AtOpen,
+    /// at its Task's first content (a window OPEN_TASK opens): it is never shown blank
+    AtFirstContent,
+}
+
 /// Opens Task `task`'s window on the display thread of `ui` (by `call`, from any app thread), before it is wired to the compositor, and presents the starting window into it. With no `splash` (`ro.atl.splash` unset)
-/// the window opens empty, logged `splash: none (no spec)` and counted. The window's frame clock is not wired to anything until [`install`].
+/// the window opens empty, logged splash: none (no spec) and counted. The window frame clock is not wired to anything until install. showing: shown now, or hidden until its first content.
+/// None: the Task has its window already (brought to front if shown), or CLOSE_TASK named it before.
 pub(crate) fn open(
     ui: Arc<PlatformUi>,
     task: i32,
+    showing: Showing,
     attributes: WindowAttributes,
     splash: Option<Splash>,
     started: Instant,
     painted: Arc<PaintedFlag>,
-) -> Result<OpenWindow, String> {
+) -> Result<Option<OpenWindow>, String> {
     let invoker = ui.invoker();
     let failed = Arc::clone(&painted);
     match atl_platform_ui::call(&invoker, move || {
-        open_on_display(ui, task, &attributes, splash, started, painted)
+        open_on_display(ui, task, showing, &attributes, splash, started, painted)
     }) {
-        Some(Ok(opened)) => Ok(opened),
+        Some(Ok(opened)) => {
+            if opened.is_none() {
+                failed.set();
+            }
+            Ok(opened)
+        }
         Some(Err(error)) => {
             failed.set();
             Err(error)
@@ -270,18 +437,48 @@ pub(crate) fn open(
     }
 }
 
+/// Brings Task `task`'s window to front when it is open and shown; true when the Task has a window (opened or installed). On the display thread.
+fn raise_existing(task: i32) -> bool {
+    if OPENED.with_borrow(|o| o.contains_key(&task)) {
+        return true;
+    }
+    let shown = SESSIONS.with_borrow(|s| {
+        s.get(&task)
+            .map(|s| s.window.clone().filter(|_| s.shown.load(Ordering::Acquire)))
+    });
+    match shown {
+        None => false,
+        Some(window) => {
+            if let Some(window) = window {
+                tracing::info!("atl-composer: ui: task {task} to front");
+                window.raise();
+            }
+            true
+        }
+    }
+}
+
 /// [`open`]'s work, on the display thread: the window goes to [`OPENED`], the token back to the caller.
 fn open_on_display(
     ui: Arc<PlatformUi>,
     task: i32,
+    showing: Showing,
     attributes: &WindowAttributes,
     splash: Option<Splash>,
     started: Instant,
     painted: Arc<PaintedFlag>,
-) -> Result<OpenWindow, String> {
-    tracing::info!("atl-composer: ui: opening the window");
+) -> Result<Option<OpenWindow>, String> {
+    if raise_existing(task) || CLOSED.with_borrow(|c| c.contains(&task)) {
+        painted.set();
+        return Ok(None);
+    }
+    tracing::info!("atl-composer: ui: opening the window of task {task}");
     let window =
         Rc::new(PlatformWindow::create(&ui, attributes).map_err(|e| format!("ui window: {e}"))?);
+    let shown = showing == Showing::AtOpen;
+    if shown {
+        window.raise();
+    }
     match splash {
         Some(splash) => {
             window
@@ -305,13 +502,22 @@ fn open_on_display(
             painted.set();
         }
     }
-    OPENED.with_borrow_mut(|opened| opened.insert(task, window));
-    Ok(OpenWindow {
+    OPENED.with_borrow_mut(|opened| {
+        opened.insert(
+            task,
+            Opened {
+                window,
+                shown,
+                opened_at: Instant::now(),
+            },
+        )
+    });
+    Ok(Some(OpenWindow {
         task,
         ui: Some(ui),
         started,
         splash: splash.is_some(),
-    })
+    }))
 }
 
 /// Keeps the Task's session on the display thread that opened `opened` (by `call`, from any app thread: returns once it is installed, so the window is wired before the caller goes on) and wires the window to
@@ -350,28 +556,40 @@ fn install_on_display(
         return;
     };
     drop(opened);
-    let Some(window) = OPENED.with_borrow_mut(|o| o.remove(&task)) else {
-        tracing::warn!(
-            "atl-composer: ui: install without an opened window of task {task} on this thread"
-        );
+    let Some(opened) = OPENED.with_borrow_mut(|o| o.remove(&task)) else {
+        // CLOSE_TASK came between the open and this install: nothing to wire
+        tracing::info!("atl-composer: ui: task {task} has no opened window to install");
+        process.task_closed(task);
         return;
     };
     // before the invoker: `available` reads the invoker, and `capture` needs both
     let _ = OUTBOX.set(Arc::clone(&process.outbox));
     let _ = INVOKER.set(ui.invoker());
+    let shown = Arc::new(AtomicBool::new(opened.shown));
     SESSIONS.with_borrow_mut(|sessions| {
         sessions.entry(task).or_insert(Session {
             process,
             mailbox,
             reports,
             window: None,
+            held: false,
+            shown: Arc::clone(&shown),
+            opened_at: opened.opened_at,
         });
     });
-    wire(task, stack, window, splash.then_some(started));
+    wire(task, stack, opened.window, splash.then_some(started), shown);
 }
 
 /// Connects the window to Task `task`'s session (its root in layer stack `stack`), once, on the display thread. `splash_started`: the launcher's start when a splash is shown, for the `splash: replaced` line at the app's first present.
-fn wire(task: i32, stack: u32, window: Rc<PlatformWindow>, splash_started: Option<Instant>) {
+/// `raised` false: the window is hidden until the clock's first publish into its mailbox, which raises it (an unrealised window has no frame clock, so only a shown one ticks and takes a scene).
+fn wire(
+    task: i32,
+    stack: u32,
+    window: Rc<PlatformWindow>,
+    splash_started: Option<Instant>,
+    raised: Arc<AtomicBool>,
+) {
+    let mut first_content = None;
     SESSIONS.with_borrow_mut(|sessions| {
         let Some(session) = sessions.get_mut(&task) else {
             return;
@@ -392,10 +610,21 @@ fn wire(task: i32, stack: u32, window: Rc<PlatformWindow>, splash_started: Optio
         let mut tick_count = 0u32;
         let mut rate = FrameRate::default();
         let requester = window.frame_requester();
+        let request: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if raised.swap(true, Ordering::AcqRel) {
+                requester.request_frame();
+            } else if let Some(invoker) = INVOKER.get() {
+                invoker.invoke(Box::new(move || show_at_first_content(task)));
+            }
+        });
         session
             .process
             .composer
-            .set_frame_requester(stack, Arc::new(move || requester.request_frame()));
+            .set_frame_requester(stack, Arc::clone(&request));
+        // a scene published before the requester was set asked no one
+        if session.mailbox.pending() {
+            first_content = Some(request);
+        }
         window.on_tick(move |tick| {
             let time_ns = tick.time_ns;
             if let Some(taken) = mailbox.take() {
@@ -426,6 +655,7 @@ fn wire(task: i32, stack: u32, window: Rc<PlatformWindow>, splash_started: Optio
                         tracing::info!("splash: replaced after={}", after_ms(started));
                     }
                     let _ = first_frame.send(Message::FirstFrame(task));
+                    first_present(task);
                 }
             }
             if tick_count == 0 {
@@ -436,6 +666,7 @@ fn wire(task: i32, stack: u32, window: Rc<PlatformWindow>, splash_started: Optio
         // a paint ends the GPU reads of the buffers it stopped showing: they leave the hold set with their read fences (none = export failed, reusable now), and the clock releases them
         let reports = Arc::clone(&session.mailbox);
         let composer = Arc::clone(&session.process.composer);
+        let mut first_paint = true;
         window.on_painted(move |p| {
             reports.released(
                 p.releases
@@ -443,6 +674,9 @@ fn wire(task: i32, stack: u32, window: Rc<PlatformWindow>, splash_started: Optio
                     .map(|r| (r.buffer_key, r.release_fence)),
             );
             composer.presenter_reported();
+            if std::mem::take(&mut first_paint) {
+                settled(task);
+            }
         });
         // the presented frames' timings (the display's feedback) choose the clock's vsync source tier; vsync-marked ones are its phase
         let presented = Arc::clone(&session.process.composer);
@@ -455,9 +689,13 @@ fn wire(task: i32, stack: u32, window: Rc<PlatformWindow>, splash_started: Optio
                 sizes.submit_size(size, w.scale());
             }
         });
-        // the desktop closing the window is the Shell removing its Task (REMOVE_TASK, task_reports.rs)
+        // the desktop closing the window is the Shell removing its Task (REMOVE_TASK, task_reports.rs); a held window's Task is gone already, so it closes here
         let closes = Arc::clone(&session.reports);
-        window.on_close_requested(move || closes.submit_remove_task());
+        window.on_close_requested(move || {
+            if !close_if_held(task) {
+                closes.submit_remove_task();
+            }
+        });
         // the monitor goes to the services; their reply is this process's display (its vsync interval, SurfaceFlinger's display info), taken in task_reports.rs
         let monitors = Arc::clone(&session.reports);
         window.on_monitor(move |m| {
@@ -474,9 +712,13 @@ fn wire(task: i32, stack: u32, window: Rc<PlatformWindow>, splash_started: Optio
         // after on_monitor: a placement already answered replays at once, behind the monitor the window is on
         let placed = Arc::clone(&session.reports);
         window.on_placed(move || placed.placed());
+        // a hidden window has no frame clock: this request waits for its realise, which replays it (atl-platform-ui-linux window.rs wire_frame_clock)
         window.request_frame();
-        // the in-app input method's desktop side: the window's TextInput (its calls on the editor's connection go to the outbox, atl-ime field.rs)
+        // the in-app input method's desktop side: the newest window's TextInput (its calls on the editor's connection go to the outbox, atl-ime field.rs)
         atl_ime::attach(Rc::clone(&window));
         session.window = Some(window);
     });
+    if let Some(request) = first_content {
+        request();
+    }
 }

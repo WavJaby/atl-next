@@ -39,6 +39,8 @@ static VTABLE: UiVtable = UiVtable {
     window_set_title,
     window_set_cursor,
     window_minimize,
+    window_raise,
+    window_destroy,
     window_size,
     window_scale,
     window_is_mapped,
@@ -243,6 +245,16 @@ unsafe extern "C" fn window_set_cursor(w: *mut WindowHandle, shape: CursorShape)
 unsafe extern "C" fn window_minimize(w: *mut WindowHandle) {
     // SAFETY: a live window.
     unsafe { win(w) }.minimize()
+}
+
+unsafe extern "C" fn window_raise(w: *mut WindowHandle) {
+    // SAFETY: a live window.
+    unsafe { win(w) }.raise()
+}
+
+unsafe extern "C" fn window_destroy(w: *mut WindowHandle) {
+    // SAFETY: a live window.
+    unsafe { win(w) }.destroy()
 }
 
 unsafe extern "C" fn window_size(w: *mut WindowHandle) -> PhysSize {

@@ -184,6 +184,67 @@ impl IUiAgent for UiAgent {
         Ok(())
     }
 
+    /// Opens Task `task`'s window, or brings the open one to front (idempotent): `open` then `bring_up` on a short-lived thread, so the binder thread never waits for the display thread. The window stays
+    /// hidden until its Task's first content (ui_window `Showing::AtFirstContent`). Headless mode has no toplevel: counted, nothing opened (multi-task-windows W3). A bad size or dpi is the caller's bug.
+    fn open_task(
+        &self,
+        task: i32,
+        opener: i32,
+        width: i32,
+        height: i32,
+        dpi: i32,
+        package: &str,
+    ) -> Result<(), StatusCode> {
+        let Some(process) = self.process.clone() else {
+            atl_diag::count("ui-agent", "open-task", Some("headless"));
+            tracing::info!("atl-composer: ui: task {task} has no window: headless");
+            return Ok(());
+        };
+        let (Ok(width @ 1..), Ok(height @ 1..), Some(scale), 1..) = (
+            u32::try_from(width),
+            u32::try_from(height),
+            crate::start::window_scale(dpi),
+            task,
+        ) else {
+            return Err(StatusCode::BAD_VALUE);
+        };
+        let spec = crate::start::TaskSpec {
+            task,
+            size: atl_platform_ui::PhysSize { width, height },
+            scale,
+            package: package.to_owned(),
+            splash: None,
+            showing: crate::ui_window::Showing::AtFirstContent,
+        };
+        if opener > 0 {
+            crate::ui_window::expect(process.toolkit(), task, opener);
+        }
+        let painted = Arc::new(crate::ui_window::PaintedFlag::new());
+        std::thread::Builder::new()
+            .name("atl-ui-open".to_owned())
+            .spawn(move || {
+                let opened =
+                    crate::start::open(process.toolkit(), spec, std::time::Instant::now(), painted);
+                let result = match opened {
+                    Ok(Some(opened)) => crate::start::bring_up(&process, opened).map(drop),
+                    Ok(None) => Ok(()),
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = result {
+                    tracing::warn!("atl-composer: ui: task {task} window: {e}");
+                    crate::ui_window::abandoned(process.toolkit(), task);
+                }
+            })
+            .map(drop)
+            .map_err(|_| StatusCode::NO_MEMORY)
+    }
+
+    /// The Task left while this process lives on: its window closes, held for a successor it opened (ui_window::close_task).
+    fn close_task(&self, task: i32) -> Result<(), StatusCode> {
+        crate::ui_window::close_task(task);
+        Ok(())
+    }
+
     /// The task's title as recents shows it: the TaskDescription label when it has text, else the root activity's label loaded by the app's PackageManager (Launcher3 TaskIconCache's fallback,
     /// ActivityInfo.loadLabel). The one place the window's title is decided after it opens. A failed lookup keeps the current title.
     fn task_title(

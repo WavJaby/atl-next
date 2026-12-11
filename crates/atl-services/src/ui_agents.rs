@@ -251,6 +251,8 @@ pub(crate) mod tests_support {
         pub(crate) surfaces: Arc<Mutex<Vec<String>>>,
         /// the displays pushed to it (DISPLAY), in order
         pub(crate) displays: Arc<Mutex<Vec<String>>>,
+        /// OPEN_TASK and CLOSE_TASK, in order: `open <task> opener <task> <w>x<h> <dpi> <package>`, `close <task>`
+        pub(crate) tasks: Arc<Mutex<Vec<String>>>,
     }
 
     impl Interface for RecordingAgent {}
@@ -288,6 +290,27 @@ pub(crate) mod tests_support {
                 .push(display.to_owned());
             Ok(())
         }
+        fn open_task(
+            &self,
+            task: i32,
+            opener: i32,
+            width: i32,
+            height: i32,
+            dpi: i32,
+            package: &str,
+        ) -> Result<(), StatusCode> {
+            self.tasks.lock().expect("tasks").push(format!(
+                "open {task} opener {opener} {width}x{height} {dpi} {package}"
+            ));
+            Ok(())
+        }
+        fn close_task(&self, task: i32) -> Result<(), StatusCode> {
+            self.tasks
+                .lock()
+                .expect("tasks")
+                .push(format!("close {task}"));
+            Ok(())
+        }
         fn task_title(&self, _: i32, _: Option<&str>, _: &str, _: &str) -> Result<(), StatusCode> {
             Ok(())
         }
@@ -322,6 +345,16 @@ pub(crate) mod tests_support {
         (
             BnUiAgent::new_binder(agent, BinderFeatures::default()).as_binder(),
             displays,
+        )
+    }
+
+    /// A recording agent as a local binder, with the OPEN_TASK and CLOSE_TASK calls made on it.
+    pub(crate) fn task_agent() -> (SpIBinder, Arc<Mutex<Vec<String>>>) {
+        let agent = RecordingAgent::default();
+        let tasks = Arc::clone(&agent.tasks);
+        (
+            BnUiAgent::new_binder(agent, BinderFeatures::default()).as_binder(),
+            tasks,
         )
     }
 

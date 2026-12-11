@@ -42,6 +42,8 @@ break-size-at-measured-scale = []
 break-skip-display-push = []
 # the services' display push is adopted 2 s late (ui_agent.rs set_display), after the apps heard of the change: the move stage's watch-order row must fail
 break-late-display-push = []
+# CLOSE_TASK closes a window at once, also while a Task it opened has not presented (ui_window.rs close_on_display): the tasks stage's toplevel count touches 0, or window 1 goes before window 2's first commit
+break-close-no-hold = []
 
 [dependencies]
 atl-aidl = { path = "../atl-aidl" }

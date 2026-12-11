@@ -186,6 +186,16 @@ impl Window for PlatformWindow {
         unsafe { (self.vt.window_minimize)(self.h) }
     }
 
+    fn raise(&self) {
+        // SAFETY: a live window.
+        unsafe { (self.vt.window_raise)(self.h) }
+    }
+
+    fn destroy(&self) {
+        // SAFETY: a live window.
+        unsafe { (self.vt.window_destroy)(self.h) }
+    }
+
     fn size(&self) -> PhysSize {
         // SAFETY: a live window.
         unsafe { (self.vt.window_size)(self.h) }

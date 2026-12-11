@@ -156,8 +156,7 @@ impl Shared {
         self.monotonic(kind, t, [t])[0]
     }
 
-    /// After-paint of a frame that followed a present: the buffers that frame no longer shows go back, each with the reservation fences of its dma-buf as release fence (`DMA_BUF_IOCTL_EXPORT_SYNC_FILE` for a write: every pending GPU read of it, by this paint or an earlier one; design §3.4).
-    /// A driver that attaches no implicit fences (WSL: GSK on llvmpipe, which finishes rendering before the swap) yields an already-signalled fence.
+    /// After-paint of a frame that followed a present: the buffers that frame no longer shows go back ([`Shared::release`]).
     /// The first of them with the window on a monitor grants the opening size ([`SceneView::grant_opening`]): a compositor sends the preferred fractional scale with the surface's enter, so it precedes that paint. The window keeps its logical size, the user's or the compositor's, at every scale (AOSP keeps a window's dp size across displays).
     fn painted(&self, view: Option<&SceneView>) {
         if !self.paint_pending.replace(false) {
@@ -167,7 +166,13 @@ impl Shared {
             tracing::info!("atl-platform-ui: opening size granted");
         }
         let retired = std::mem::take(&mut *self.retired.borrow_mut());
-        let releases = retired
+        self.release(retired);
+    }
+
+    /// Gives `buffers` back, each with the reservation fences of its dma-buf as release fence (`DMA_BUF_IOCTL_EXPORT_SYNC_FILE` for a write: every pending GPU read of it, by the last paint or an earlier one; design §3.4).
+    /// A driver that attaches no implicit fences (WSL: GSK on llvmpipe, which finishes rendering before the swap) yields an already-signalled fence.
+    fn release(&self, buffers: Vec<scene::Shown>) {
+        let releases = buffers
             .into_iter()
             .map(|s| {
                 let release_fence = match export_sync_file(s.dmabuf.as_fd(), SYNC_WRITE) {
@@ -692,7 +697,7 @@ impl Window for GtkWindow {
 
     fn create(ui: &GtkUi, attributes: &WindowAttributes) -> Result<Self, UiError> {
         ui.check_thread()?;
-        // GTK takes the xdg app_id from the program name at realise (inside `present`): the initial commit carries it and the compositor matches window rules on that commit, so it is set first. Process-wide: valid while one Android package runs per app process; a shared-uid second package keeps the first's id.
+        // GTK takes the xdg app_id from the program name at realise (inside the first `raise`): the initial commit carries it and the compositor matches window rules on that commit, so it is set first. Process-wide: valid while one Android package runs per app process; a shared-uid second package keeps the first's id.
         if let Some(app_id) = &attributes.app_id {
             glib::set_prgname(Some(app_id.as_str()));
         }
@@ -819,8 +824,22 @@ impl Window for GtkWindow {
         this.set_title(&attributes.title);
         this.view.open_at(attributes.scale);
         this.set_size(attributes.size);
-        this.window.present();
         Ok(this)
+    }
+
+    /// `gtk_window_present`: the first call realises and maps the toplevel (GTK takes the xdg app_id from the program name at that realise); each call asks for activation.
+    fn raise(&self) {
+        tracing::info!("atl-platform-ui: raise");
+        self.window.present();
+    }
+
+    /// `gtk_window_destroy`: the xdg_toplevel and its surface go; GTK drops its own reference to the window. No paint follows, so every buffer it still had goes back here, after the last submit that reads it.
+    fn destroy(&self) {
+        tracing::info!("atl-platform-ui: destroy");
+        self.window.destroy();
+        let mut buffers = std::mem::take(&mut *self.shared.shown.borrow_mut());
+        buffers.append(&mut self.shared.retired.borrow_mut());
+        self.shared.release(buffers);
     }
 
     fn set_size(&self, size: PhysSize) {

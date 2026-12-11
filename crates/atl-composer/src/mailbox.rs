@@ -224,6 +224,19 @@ impl Mailbox {
         s.stats.max_held_per_layer = s.stats.max_held_per_layer.max(most);
     }
 
+    /// The slot holds a scene the toolkit has not taken.
+    pub fn pending(&self) -> bool {
+        self.lock().scene.is_some()
+    }
+
+    /// The window is gone: the slot's untaken scene is dropped, and the clock gets a report to act on. The buffers the window held come back through [`Mailbox::released`] with their read fences (platform `Window::destroy`). Pins stay theirs.
+    pub fn closed(&self) {
+        let mut s = self.lock();
+        s.scene = None;
+        s.pending_since = None;
+        s.reported = true;
+    }
+
     /// The counts so far.
     pub fn stats(&self) -> MailboxStats {
         self.lock().stats
@@ -307,6 +320,32 @@ mod tests {
         );
         m.take().expect("a scene");
         assert_eq!(m.latch().pending_since(), None, "taken");
+    }
+
+    /// A closed window's mailbox: the shown buffer goes by the window's release report, its read fence with it, the untaken scene by the close, and a capture's pin stays.
+    #[test]
+    fn a_closed_window_holds_nothing() {
+        let m = Mailbox::default();
+        m.latch().publish(scene(1, &[(7, 10)]), 1);
+        m.take().expect("a scene");
+        m.latch().publish(scene(2, &[(7, 11)]), 2);
+        let pin = m.pin().expect("a pending scene");
+        assert!(m.pending());
+        let (fence, _writer) = std::io::pipe().expect("a pipe");
+        m.released([(10, Some(fence.into()))]);
+        m.closed();
+        assert!(!m.pending(), "the untaken scene is dropped");
+        let mut latch = m.latch();
+        assert_eq!(latch.held(), BTreeSet::from([11]), "only the pin is left");
+        assert_eq!(latch.pending_since(), None);
+        let report = latch.take_report().expect("the clock re-checks releases");
+        assert!(
+            report.contains_key(&10),
+            "the close keeps the released buffer's read fence"
+        );
+        drop(latch);
+        m.unpin(pin);
+        assert!(m.latch().held().is_empty());
     }
 
     /// A buffer stays held from its take until its release report; the report's fence reaches the clock once, with the report flag.

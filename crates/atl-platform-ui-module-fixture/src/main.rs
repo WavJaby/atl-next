@@ -175,6 +175,7 @@ fn paint_window(ui: &Arc<PlatformUi>, timeout: Duration) -> Result<u64> {
                 scale: Scale::ONE,
             },
         )?);
+        window.raise();
         // the colour the harness may look for in a capture; any opaque colour shows a paint
         let scene = color_scene(width, height, [0.2, 0.6, 0.9]);
         let weak = Rc::downgrade(&window);

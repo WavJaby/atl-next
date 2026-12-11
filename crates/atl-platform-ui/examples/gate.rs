@@ -566,6 +566,7 @@ fn main() -> Result<()> {
         };
         atl_platform_ui::call(&*invoker, move || -> Result<()> {
             let window = Rc::new(PlatformWindow::create(&session, &attributes)?);
+            window.raise();
             window.on_monitor(move |m| *locked(&monitor_hz) = m.refresh_hz);
             window.on_presented(move |p| locked(&presents).push((p, monotonic_ns())));
             WINDOW.set(Some(window));

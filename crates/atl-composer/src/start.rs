@@ -104,6 +104,8 @@ pub struct TaskSpec {
     /// the Task's package: the window's app id and first title
     pub package: String,
     pub splash: Option<Splash>,
+    /// shown at its open (the launch window), or at its Task's first content (OPEN_TASK)
+    pub showing: ui_window::Showing,
 }
 
 /// The launch Task's background bring-up, with an app-mode splash wait shared with the launcher.
@@ -149,6 +151,14 @@ impl Process {
             reports.window_added();
         }
     }
+
+    /// Task task's window closed (ui_window close_task): its reports go.
+    pub(crate) fn task_closed(&self, task: i32) {
+        self.reports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&task);
+    }
 }
 
 /// Physical pixels per desktop logical pixel at `dpi`: 1 dp is 1 logical pixel. The one conversion (a per-app density multiplier would divide here).
@@ -182,6 +192,7 @@ fn task_info() -> Result<Option<TaskSpec>, String> {
             scale,
             package,
             splash: None,
+            showing: ui_window::Showing::AtOpen,
         })),
         _ => Err(format!(
             "task info task {task} {width}x{height} at {dpi} dpi: not a Task and size"
@@ -242,7 +253,7 @@ pub fn open_window(
                 Err(error) => Err(format!("ui toolkit attach: {error}")),
             };
             let opened = match opened {
-                Ok(opened) => Some(opened),
+                Ok(opened) => opened,
                 Err(error) => {
                     thread_painted.set();
                     use std::io::Write;
@@ -272,7 +283,7 @@ pub(crate) fn open(
     spec: TaskSpec,
     started: Instant,
     painted: Arc<crate::ui_window::PaintedFlag>,
-) -> Result<OpenWindow, String> {
+) -> Result<Option<OpenWindow>, String> {
     // Titled by the package until the first activity's setTaskDescription (onApplyThemeResource, in its create) brings the task label (UI agent TASK_TITLE): resolving that needs the app's Java side.
     let attributes = WindowAttributes {
         title: spec.package.clone(),
@@ -283,6 +294,7 @@ pub(crate) fn open(
     ui_window::open(
         Arc::clone(ui),
         spec.task,
+        spec.showing,
         attributes,
         spec.splash,
         started,

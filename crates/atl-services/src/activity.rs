@@ -1316,7 +1316,7 @@ impl ActivityManager {
     }
 
     /// A start chose a Task to show (activity_task::Started.open), after the machine lock: a new Task counts for its uid as a launch Task does (open_tasks, uid state). The window: OPEN_TASK
-    /// to the host process with no lock held (the app side lands with it).
+    /// to the host process after the state lock is dropped (the same call for a reused Task: its window, to front).
     pub(crate) fn task_opened(&self, uid: u32, open: TaskOpen) {
         if open.new {
             let now = self.inner.now_ms();
@@ -1330,6 +1330,7 @@ impl ActivityManager {
             open.opener.map_or(0, TaskId::raw),
             atl_diag::wall_stamp()
         ));
+        self.inner.send_open_task(open.task, open.opener);
     }
 
     /// The process `task` was launched in ([`Self::task_of_process`]'s inverse): the process whose window shows the Task. None when none lives.
@@ -1412,6 +1413,8 @@ impl Inner {
         let (Some(package), Some(uid)) = (self.tasks.package(task), self.tasks.owner(task)) else {
             return;
         };
+        // before the state lock (task_agent takes it) and before `Tasks::remove` (it reads the host); called only in the kept branch, after the lock
+        let agent = self.task_agent(task);
         let pids: Vec<i32> = {
             let mut st = self.state();
             let held = st
@@ -1428,8 +1431,10 @@ impl Inner {
                     "task {} removed: a process of {package} holds another Task, kept",
                     task.raw()
                 ));
-                // the Task is gone and its process lives on (AOSP: the Task leaves when its last activity does, only removeTask kills); its window closes by CLOSE_TASK (app side)
+                // the Task is gone and its process lives on (AOSP: the Task leaves when its last activity does, only removeTask kills); its window closes by CLOSE_TASK
                 self.tasks.remove(task);
+                drop(st);
+                self.send_close_task(task, agent);
                 return;
             }
             let mut pids = Vec::new();
@@ -1707,6 +1712,37 @@ impl Inner {
         }
     }
 
+    /// OPEN_TASK of `task` (opened by `opener`) to its host process's UI agent; call with no lock held. No agent yet: nothing, [`Inner::ui_registered`] sends it at REGISTER.
+    fn send_open_task(&self, task: TaskId, opener: Option<TaskId>) {
+        let Some(agent) = self.task_agent(task) else {
+            log(format_args!(
+                "task {}: no UI agent yet, opened at register",
+                task.raw()
+            ));
+            return;
+        };
+        let (Some((size, dpi)), Some(package)) =
+            (self.tasks.size_and_dpi(task), self.tasks.package(task))
+        else {
+            return;
+        };
+        let opener = opener.map_or(0, TaskId::raw);
+        if let Err(e) = agent.open_task(task.raw(), opener, size.width, size.height, dpi, &package)
+        {
+            log(format_args!("task {}: open task: {e:?}", task.raw()));
+        }
+    }
+
+    /// CLOSE_TASK of `task`, which left while its process lives on, to `agent` (resolved before the Task was removed); call with no lock held.
+    fn send_close_task(&self, task: TaskId, agent: Option<Strong<dyn IUiAgent>>) {
+        let Some(agent) = agent else {
+            return;
+        };
+        if let Err(e) = agent.close_task(task.raw()) {
+            log(format_args!("task {}: close task: {e:?}", task.raw()));
+        }
+    }
+
     /// The UI agent of the process `task`'s window is in ([`Inner::process_of_task`]); None when no process has the Task or no agent is registered.
     fn task_agent(&self, task: TaskId) -> Option<Strong<dyn IUiAgent>> {
         let process = self.process_of_task(task)?;
@@ -1827,11 +1863,18 @@ impl Inner {
         }
     }
 
-    /// A registered UI agent releases a pending process to bind.
+    /// A registered UI agent releases a pending process to bind. Every Task the process hosts beyond the one TASK_INFO answered (the oldest, [`ActivityManager::task_of_process`]) gets its
+    /// OPEN_TASK now: a start whose OPEN_TASK found no agent yet (a bind at the deadline, before REGISTER). If the oldest left before REGISTER, the window TASK_INFO opened is the next one's and
+    /// that one is skipped: kept, since TASK_INFO answers the oldest hosted Task too.
     fn ui_registered(&self, process: AppProcess) {
-        let mut st = self.state();
-        if let Err(e) = self.bind_locked(&mut st, process, "register") {
-            log(format_args!("bind {} by=register: {e}", process));
+        {
+            let mut st = self.state();
+            if let Err(e) = self.bind_locked(&mut st, process, "register") {
+                log(format_args!("bind {} by=register: {e}", process));
+            }
+        }
+        for task in self.tasks.hosted_by(process.pid).into_iter().skip(1) {
+            self.send_open_task(task, None);
         }
     }
 
@@ -5176,6 +5219,119 @@ mod tests {
         assert_eq!(
             events.configurations.lock().expect("configurations").len(),
             1
+        );
+    }
+
+    /// OPEN_TASK (multi-task-windows W1b): REGISTER opens every hosted Task but the oldest (TASK_INFO's), and a start's Task goes to the registered agent with its opener.
+    #[test]
+    fn open_task_reaches_the_host_at_register_and_at_a_start() {
+        let (am, process) = bind_gate_manager();
+        let size = crate::tasks::TaskSize {
+            width: 700,
+            height: 900,
+        };
+        let launch = am
+            .inner
+            .tasks
+            .new_task(BIND_UID, BIND_PACKAGE, BIND_PID, size);
+        let early = am
+            .inner
+            .tasks
+            .new_task(BIND_UID, BIND_PACKAGE, BIND_PID, size);
+        let dpi = am.inner.tasks.display().dpi;
+        let (agent, calls) = crate::ui_agents::tests_support::task_agent();
+        am.inner
+            .agents
+            .insert(
+                process,
+                agent,
+                crate::ui_agents::tests_support::local_binder(),
+            )
+            .expect("register UI agent");
+        am.inner.ui_registered(process);
+        let opened = |task: TaskId, opener: i32| {
+            format!(
+                "open {} opener {opener} 700x900 {dpi} {BIND_PACKAGE}",
+                task.raw()
+            )
+        };
+        assert_eq!(
+            *calls.lock().expect("calls"),
+            vec![opened(early, 0)],
+            "the launch Task {} is TASK_INFO's",
+            launch.raw()
+        );
+        let started = am
+            .inner
+            .tasks
+            .new_task(BIND_UID, BIND_PACKAGE, BIND_PID, size);
+        am.task_opened(
+            BIND_UID,
+            TaskOpen {
+                task: started,
+                opener: Some(launch),
+                new: true,
+            },
+        );
+        // a reused Task: the same call, its window to front
+        am.task_opened(
+            BIND_UID,
+            TaskOpen {
+                task: launch,
+                opener: Some(started),
+                new: false,
+            },
+        );
+        assert_eq!(
+            *calls.lock().expect("calls"),
+            vec![
+                opened(early, 0),
+                opened(started, launch.raw()),
+                opened(launch, started.raw())
+            ]
+        );
+    }
+
+    /// OPEN_TASK for a hosted Task still reaches an attached process when REGISTER follows attach.
+    #[test]
+    fn open_task_reaches_host_when_attach_precedes_register() {
+        let (am, process) = bind_gate_manager();
+        let size = crate::tasks::TaskSize {
+            width: 700,
+            height: 900,
+        };
+        let launch = am
+            .inner
+            .tasks
+            .new_task(BIND_UID, BIND_PACKAGE, BIND_PID, size);
+        let early = am
+            .inner
+            .tasks
+            .new_task(BIND_UID, BIND_PACKAGE, BIND_PID, size);
+        let dpi = am.inner.tasks.display().dpi;
+        let (thread, _) = binding_caller();
+        mark_pending_bind_process(&am, process, &thread);
+        let (agent, calls) = crate::ui_agents::tests_support::task_agent();
+        am.inner
+            .agents
+            .insert(
+                process,
+                agent,
+                crate::ui_agents::tests_support::local_binder(),
+            )
+            .expect("register UI agent");
+
+        am.inner.ui_registered(process);
+
+        assert!(am.inner.state().processes[0].attach.is_bound());
+        assert_eq!(
+            *calls.lock().expect("calls"),
+            vec![format!(
+                "open {} opener 0 700x900 {dpi} {BIND_PACKAGE}",
+                early.raw()
+            )],
+            "the oldest Task {} remains TASK_INFO's",
+            launch.raw()
         );
     }
 

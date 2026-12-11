@@ -108,7 +108,9 @@ pub enum Presenter {
     /// Headless: the present thread hands each scene to the sink, then delivers that tick's calls.
     Sink(Box<dyn SceneSink>),
     /// UI mode: the clock publishes each layer stack's scene into that stack's mailbox ([`Composer::mailbox`]; the Task's window takes the latest on its own thread) and asks that window for a frame
-    /// ([`Composer::set_frame_requester`]). Stack [`NO_TASK_STACK`] has no window: its scenes are counted (`scenes_unshown`) and dropped.
+    /// ([`Composer::set_frame_requester`]). Stack [`NO_TASK_STACK`] has no window: its scenes are counted (`scenes_unshown`) and dropped. A scene with nothing to show is not published either
+    /// (counted the same): its Task's window keeps its last picture (its activities are gone, its successor's window not drawn yet: multi-task-windows S3), and a hidden window stays hidden until
+    /// its Task's first content.
     Window,
 }
 
@@ -224,7 +226,7 @@ pub struct Stats {
     pub layers_created: u64,
     /// Scenes handed to the sink (headless) or published into a window's mailbox (UI mode).
     pub scenes: u64,
-    /// UI mode: scenes of [`NO_TASK_STACK`], which no window shows (dropped).
+    /// UI mode: scenes no window shows (dropped): those of [`NO_TASK_STACK`], and those with no quad.
     pub scenes_unshown: u64,
     /// Vsync events written to a client.
     pub vsync_sent: u64,
@@ -1186,7 +1188,7 @@ impl Composer {
             if !ui {
                 st.stats.scenes += 1;
                 shown.push(scene);
-            } else if stack == NO_TASK_STACK {
+            } else if stack == NO_TASK_STACK || scene.quads.is_empty() {
                 st.stats.scenes_unshown += 1;
             } else {
                 st.stats.scenes += 1;

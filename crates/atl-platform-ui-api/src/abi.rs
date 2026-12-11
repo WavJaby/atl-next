@@ -994,6 +994,10 @@ pub struct UiVtable {
         unsafe extern "C" fn(window: *mut WindowHandle, shape: crate::CursorShape),
     /// `Window::minimize`.
     pub window_minimize: unsafe extern "C" fn(window: *mut WindowHandle),
+    /// `Window::raise`.
+    pub window_raise: unsafe extern "C" fn(window: *mut WindowHandle),
+    /// `Window::destroy`.
+    pub window_destroy: unsafe extern "C" fn(window: *mut WindowHandle),
     /// `Window::size`.
     pub window_size: unsafe extern "C" fn(window: *mut WindowHandle) -> PhysSize,
     /// `Window::scale`, as the factor.
