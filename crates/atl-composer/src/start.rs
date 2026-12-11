@@ -94,6 +94,8 @@ fn display() -> Result<DisplayModel, String> {
 
 /// What TASK_INFO answers for a process with a Task.
 struct TaskInfo {
+    /// the Task's number (tasks.rs TaskId::raw)
+    task: i32,
     size: PhysSize,
     /// The scale `size` is expressed in.
     scale: Scale,
@@ -105,7 +107,7 @@ pub(crate) fn window_scale(dpi: i32) -> Option<Scale> {
     Scale::new(f64::from(dpi) / f64::from(DENSITY_DEFAULT))
 }
 
-/// The TASK_INFO transaction: the size this process's window opens at, its scale and its Task's package, from the services (compositor_registry.rs); None for a process with no Task (empty package). With a Task the size must be positive.
+/// The TASK_INFO transaction: the size this process's window opens at, its scale, its Task's package and number, from the services (compositor_registry.rs); None for a process with no Task (empty package). With a Task the size and the number must be positive.
 fn task_info() -> Result<Option<TaskInfo>, String> {
     let proxy = registry()?;
     let binder = proxy.as_binder();
@@ -119,18 +121,20 @@ fn task_info() -> Result<Option<TaskInfo>, String> {
     let package: String = reply
         .read()
         .map_err(|e| format!("task info package: {e}"))?;
+    let task: i32 = reply.read().map_err(|e| format!("task info task: {e}"))?;
     if package.is_empty() {
         return Ok(None);
     }
     let side = |v: i32| u32::try_from(v).ok().filter(|v| *v > 0);
     match (side(width), side(height), window_scale(dpi)) {
-        (Some(width), Some(height), Some(scale)) => Ok(Some(TaskInfo {
+        (Some(width), Some(height), Some(scale)) if task > 0 => Ok(Some(TaskInfo {
+            task,
             size: PhysSize { width, height },
             scale,
             package,
         })),
         _ => Err(format!(
-            "task info {width}x{height} at {dpi} dpi: not a size"
+            "task info task {task} {width}x{height} at {dpi} dpi: not a Task and size"
         )),
     }
 }
@@ -167,6 +171,7 @@ fn register(ui_agent: &SpIBinder, composer: &SpIBinder) -> Result<(), String> {
 /// No Task (a provider, service or receiver process): no window -- AOSP shows none, and a second toplevel took the desktop focus from the app's.
 pub fn open_window(ui: PlatformUi, started: Instant) -> Result<Option<OpenWindow>, String> {
     let Some(TaskInfo {
+        task,
         size,
         scale,
         package,
@@ -185,7 +190,7 @@ pub fn open_window(ui: PlatformUi, started: Instant) -> Result<Option<OpenWindow
         scale,
     };
     // TASK_INFO above is a binder call: it stays on this app thread, never on the display thread (display-thread plan D2 rule B1); the window is made there by `call`
-    ui_window::open(ui, attributes, splash, started).map(Some)
+    ui_window::open(ui, task, attributes, splash, started).map(Some)
 }
 
 /// Starts this process's compositor and registers it. Call it with libbinder's thread pool running (the registry's reply and libgui's calls arrive on its threads) and before anything uses libgui.
@@ -253,7 +258,7 @@ pub fn start(host: Arc<dyn VmHost>, window: Option<OpenWindow>) -> Result<Arc<Co
         let mailbox = composer
             .mailbox(ONLY_TASK as u32)
             .ok_or_else(|| "ui window: the composer has no mailboxes".to_owned())?;
-        let reports = TaskReports::new(Arc::clone(&outbox), Arc::clone(&composer));
+        let reports = TaskReports::new(window.task(), Arc::clone(&outbox), Arc::clone(&composer));
         ui_window::install(
             window,
             Arc::clone(&composer),

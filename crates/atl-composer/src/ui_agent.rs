@@ -30,8 +30,8 @@ pub(crate) fn adopt(composer: &Composer, model: DisplayModel) {
 /// PixelFormat.RGBA_8888 (`HAL_PIXEL_FORMAT_RGBA_8888` = 1), the format of every window layer.
 const RGBA_8888: u32 = 1;
 
-/// The agent of this process: its windows are layers of its compositor, and their input channels go to the input thread. `reports` takes the window's Task, named by its first window's
-/// WINDOW_SURFACE or INPUT_SERVER; None in headless mode, which has no toplevel to size.
+/// The agent of this process: its windows are layers of its compositor, and their input channels go to the input thread. `reports` hears of the Task's window adds (WINDOW_SURFACE,
+/// INPUT_SERVER); None in headless mode, which has no toplevel to size.
 struct UiAgent {
     composer: Arc<Composer>,
     input: InputSender<Message>,
@@ -47,10 +47,10 @@ struct UiAgent {
 impl Interface for UiAgent {}
 
 impl UiAgent {
-    /// A window of Task `task` is added: the reports send under its number.
-    fn name_task(&self, task: i32) {
+    /// A window of Task `task` is added (TaskReports::window_added).
+    fn window_added(&self, _task: i32) {
         if let Some(reports) = &self.reports {
-            reports.set_task(task);
+            reports.window_added();
         }
     }
 }
@@ -66,7 +66,7 @@ impl IUiAgent for UiAgent {
     }
 
     fn window_surface(&self, task: i32, layer_name: &str) -> Result<SurfaceControl, StatusCode> {
-        self.name_task(task);
+        self.window_added(task);
         // shown at creation: the window service shows and hides a window through its own state, not this layer's flags
         let (handle, layer_id) =
             self.composer
@@ -96,7 +96,7 @@ impl IUiAgent for UiAgent {
         fd: OwnedFd,
         flags: i32,
     ) -> Result<(), StatusCode> {
-        self.name_task(task);
+        self.window_added(task);
         self.input
             .send(Message::Window {
                 task: ONLY_TASK,

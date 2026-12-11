@@ -144,6 +144,8 @@ pub fn capture(answer: Box<dyn FnOnce(Result<Capture, UiError>) + Send>) {
 /// The Task's window, opened by the launcher before ART boots ([`open`]) and showing the starting window ([`Splash`]) until [`install`] hands it to the compositor and the app's first present replaces it.
 /// A Send token: the window itself stays on the display thread ([`OPENED`]); the caller holds only the session handle (Send + Sync, no toolkit object) and the splash's paint flag.
 pub struct OpenWindow {
+    /// the Task the window shows (its number, TASK_INFO)
+    task: i32,
     /// taken by [`install`]; Some until then
     ui: Option<PlatformUi>,
     /// the splash's first paint has happened (or there is no splash to wait for); set on the display thread
@@ -207,6 +209,11 @@ impl OpenWindow {
         self.painted.wait(timeout)
     }
 
+    /// The Task the window shows.
+    pub(crate) fn task(&self) -> i32 {
+        self.task
+    }
+
     /// The display thread's invoker (the in-app input method's calls into the window).
     pub(crate) fn invoker(&self) -> Option<<PlatformUi as Ui>::Invoker> {
         self.ui.as_ref().map(Ui::invoker)
@@ -257,13 +264,14 @@ const SPLASH_LAYER: i32 = 0;
 /// the window opens empty, logged `splash: none (no spec)` and counted. The window's frame clock is not wired to anything until [`install`].
 pub fn open(
     ui: PlatformUi,
+    task: i32,
     attributes: WindowAttributes,
     splash: Option<Splash>,
     started: Instant,
 ) -> Result<OpenWindow, String> {
     let invoker = ui.invoker();
     atl_platform_ui::call(&invoker, move || {
-        open_on_display(ui, &attributes, splash, started)
+        open_on_display(ui, task, &attributes, splash, started)
     })
     .ok_or_else(|| "ui window: the display thread ended".to_owned())?
 }
@@ -271,6 +279,7 @@ pub fn open(
 /// [`open`]'s work, on the display thread: the window goes to [`OPENED`], the token back to the caller.
 fn open_on_display(
     ui: PlatformUi,
+    task: i32,
     attributes: &WindowAttributes,
     splash: Option<Splash>,
     started: Instant,
@@ -303,6 +312,7 @@ fn open_on_display(
     }
     OPENED.set(Some(window));
     Ok(OpenWindow {
+        task,
         ui: Some(ui),
         painted,
         started,

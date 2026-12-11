@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 //! What the window reports to the services about its Task (compositor_registry; tasks.rs there): its content size as the Task's bounds (`SET_BOUNDS`) and the monitor it is on (`REPORT_MONITOR`).
-//! The monitor's reply is the display the services answer with; this process's compositor takes it as its display ([`Composer::set_display`]). The registry needs only the app's uid for a monitor (the Task exists from process start), so a monitor goes at once; the size and the removal need the Task's number and wait for it.
+//! The monitor's reply is the display the services answer with; this process's compositor takes it as its display ([`Composer::set_display`]). The registry needs only the app's uid for a monitor (the Task exists from process start), and the Task's number is known from the window's birth (TASK_INFO), so every report goes at once.
 //! The platform reports at each change, many in a burst during a drag: only the latest of each is kept and sent, so a burst costs one transaction, not one per step. The monitor goes before the size: a size measured on the new monitor belongs to the new display.
 //! The window's thread only stores the values. A transaction is a blocking binder call and runs on the outbox (outbox.rs): one flush is posted when a value arrives and none is pending, so the toolkit's loop never stalls.
-//! One window per process, so one Task: a different number named later is refused, and nothing is ever sent under the first Task's number for it.
+//! One instance per Task window: its number is fixed at construction.
 //! The desktop closing the window is `REMOVE_TASK`, the Shell's removeTask: sent after any pending size, once per close request.
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -16,10 +16,9 @@ use atl_services_types::display_model::DisplayModel;
 use binder::binder_impl::IBinderInternal;
 use binder::{SpIBinder, Strong};
 
-/// The Task the window is (none until the services name it), the latest values not yet sent, and whether a flush is already posted.
-#[derive(Default)]
+/// The Task the window is, the latest values not yet sent, and whether a flush is already posted.
 struct Pending {
-    task: Option<i32>,
+    task: i32,
     /// The content size and the window scale it was measured at; converted to the display's pixels only when sent ([`Measured::at`]).
     size: Option<Measured>,
     monitor: Option<DisplayModel>,
@@ -31,6 +30,8 @@ struct Pending {
     placed: bool,
     /// A monitor is taken and its answer not yet adopted.
     monitor_sending: bool,
+    /// The UI agent added the Task's first window (its WINDOW_SURFACE or INPUT_SERVER): read by break `bind-before-placed` only.
+    window_added: bool,
 }
 
 /// A size as the window measured it: physical px at the window's scale then. Before the window's opening is granted that scale is the opening's (TASK_INFO, the display at process start),
@@ -67,24 +68,36 @@ enum Report {
 }
 
 impl Pending {
-    /// The next report to send: the monitor first (it needs no Task number), then the size and the removal once the Task is named.
+    fn new(task: i32) -> Self {
+        Pending {
+            task,
+            size: None,
+            monitor: None,
+            remove: false,
+            flushing: false,
+            placed: false,
+            monitor_sending: false,
+            window_added: false,
+        }
+    }
+
+    /// The next report to send: the monitor first, then the size, then the removal.
     fn take(&mut self) -> Option<Report> {
         if let Some(monitor) = self.take_monitor() {
             self.monitor_sending = true;
             return Some(Report::Monitor(monitor));
         }
-        let task = self.task?;
         if let Some(size) = self.size.take() {
-            return Some(Report::Size(task, size));
+            return Some(Report::Size(self.task, size));
         }
-        std::mem::take(&mut self.remove).then_some(Report::RemoveTask(task))
+        std::mem::take(&mut self.remove).then_some(Report::RemoveTask(self.task))
     }
 
-    /// Whether the pending monitor may go now. break `bind-before-placed` (with start.rs not waiting): it waits for the Task (named at the first window add), so the app binds on the start
-    /// monitor by construction and the report relaunches it.
+    /// Whether the pending monitor may go now. break `bind-before-placed` (with start.rs not waiting): it waits for the Task's first window add, so the app binds on the start monitor by
+    /// construction and the report relaunches it.
     fn monitor_sendable(&self) -> bool {
         self.monitor.is_some()
-            && !(cfg!(feature = "break-bind-before-placed") && self.task.is_none())
+            && !(cfg!(feature = "break-bind-before-placed") && !self.window_added)
     }
 
     /// The window's display is settled for binding: the first commit answered, and the monitor it entered (if any) sent and its answer adopted.
@@ -102,8 +115,7 @@ impl Pending {
 
     /// Whether a change needs a flush posted: something is sendable and no flush is pending. Marks the flush pending.
     fn needs_flush(&mut self) -> bool {
-        let sendable = self.monitor_sendable()
-            || (self.task.is_some() && (self.size.is_some() || self.remove));
+        let sendable = self.monitor_sendable() || self.size.is_some() || self.remove;
         let post = sendable && !self.flushing;
         self.flushing |= post;
         post
@@ -127,26 +139,19 @@ pub struct TaskReports {
 }
 
 impl TaskReports {
-    /// The handle the window submits values to and the UI agent names the Task to; transactions run on `outbox`, and `composer` takes the display the services answer with.
-    pub fn new(outbox: Arc<dyn LooperPoster>, composer: Arc<Composer>) -> Arc<Self> {
+    /// The handle the window of Task `task` (its number, TASK_INFO) submits values to; transactions run on `outbox`, and `composer` takes the display the services answer with.
+    pub fn new(task: i32, outbox: Arc<dyn LooperPoster>, composer: Arc<Composer>) -> Arc<Self> {
         Arc::new(TaskReports {
-            pending: Mutex::new(Pending::default()),
+            pending: Mutex::new(Pending::new(task)),
             settled: Condvar::new(),
             outbox,
             composer,
         })
     }
 
-    /// The window's Task (the UI agent's TASK). A number different from the one already named is refused and logged; the same number again changes nothing.
-    pub fn set_task(self: &Arc<Self>, task: i32) {
-        self.change(|pending| match pending.task {
-            Some(current) if current != task => {
-                tracing::warn!(
-                    "atl-composer: task reports: task {task} refused: the window is task {current}"
-                );
-            }
-            _ => pending.task = Some(task),
-        });
+    /// The UI agent added a window of this Task (WINDOW_SURFACE or INPUT_SERVER); only break `bind-before-placed` reads it.
+    pub fn window_added(self: &Arc<Self>) {
+        self.change(|p| p.window_added = true);
     }
 
     /// A size change on the window's thread, `size` in physical px at the window's `scale`: replaces the pending size, so a size overtaken before it was sent is never sent.
@@ -339,46 +344,40 @@ mod tests {
         );
     }
 
-    /// The monitor goes without the Task (the registry checks the uid's Task only); the size waits for the Task. Each goes once, the latest: the monitor before the size.
+    /// Each report goes once, the latest, under the Task given at construction: the monitor before the size.
     #[test]
-    fn the_monitor_goes_first_and_needs_no_task() {
-        let mut p = Pending::default();
+    fn the_monitor_goes_first() {
+        let mut p = Pending::new(3);
         let first = DisplayModel::from_monitor(1920, 1080, None, 1.0, 0, None);
         let second = DisplayModel::from_monitor(2560, 1600, Some(120.0), 1.6, 0, None);
         p.size = Some(size(800, 600));
         p.monitor = Some(first);
         p.monitor = Some(second);
         assert!(matches!(p.take(), Some(Report::Monitor(d)) if d == second));
-        assert!(p.take().is_none(), "the size waits for the Task");
-        p.task = Some(3);
         assert!(matches!(p.take(), Some(Report::Size(3, s)) if s == size(800, 600)));
         assert!(p.take().is_none());
     }
 
-    /// A close waits for the Task, goes after a pending size, and two requests before the send are one removal.
+    /// A close goes after a pending size, and two requests before the send are one removal.
     #[test]
     fn remove_task_goes_last_once() {
         let mut p = Pending {
             remove: true,
             size: Some(size(800, 600)),
-            ..Pending::default()
+            ..Pending::new(3)
         };
-        assert!(p.take().is_none());
-        p.task = Some(3);
         p.remove = true;
         assert!(matches!(p.take(), Some(Report::Size(3, _))));
         assert!(matches!(p.take(), Some(Report::RemoveTask(3))));
         assert!(p.take().is_none());
     }
 
-    /// One flush per burst: nothing is posted for a size before the Task, the first sendable change posts, later ones join that flush; the flush ending (nothing left) lets the next change post again.
+    /// One flush per burst: the first change posts, later ones join that flush; the flush ending (nothing left) lets the next change post again. A size needs no window add.
     #[test]
     fn a_burst_posts_one_flush() {
-        let mut p = Pending::default();
+        let mut p = Pending::new(3);
         p.size = Some(size(800, 600));
-        assert!(!p.needs_flush(), "no Task: nothing to send");
-        p.task = Some(3);
-        assert!(p.needs_flush(), "the Task named: the first flush");
+        assert!(p.needs_flush(), "the first change: the first flush");
         p.size = Some(size(801, 600));
         assert!(!p.needs_flush(), "a flush is pending");
         assert!(matches!(p.next(), Some(Report::Size(3, s)) if s == size(801, 600)));
@@ -387,12 +386,15 @@ mod tests {
         assert!(p.needs_flush(), "the flush ended: a new change posts again");
     }
 
-    /// A monitor posts a flush with no Task named: the registry takes it from the uid alone.
+    /// A monitor posts a flush before any window is added (break `bind-before-placed` holds it until then).
     #[test]
-    fn a_monitor_posts_before_the_task_is_named() {
-        let mut p = Pending::default();
+    fn a_monitor_posts_before_a_window_is_added() {
+        let mut p = Pending::new(3);
         p.monitor = Some(DisplayModel::from_monitor(1920, 1080, None, 1.0, 0, None));
-        assert!(p.needs_flush(), "a monitor needs no Task");
+        assert_eq!(p.needs_flush(), !cfg!(feature = "break-bind-before-placed"));
+        p.window_added = true;
+        p.flushing = false;
+        assert!(p.needs_flush());
         assert!(matches!(p.next(), Some(Report::Monitor(_))));
         assert!(p.next().is_none());
     }
