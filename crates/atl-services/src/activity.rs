@@ -2776,8 +2776,9 @@ impl Inner {
                 }
             }
             log(format_args!(
-                "process {} (pid {pid}) died",
-                rec.process_name
+                "process {} (pid {pid}) died at={}",
+                rec.process_name,
+                atl_diag::wall_stamp()
             ));
             let mut fx = match rec.instr.take() {
                 Some(instr) => {
