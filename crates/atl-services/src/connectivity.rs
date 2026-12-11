@@ -849,7 +849,7 @@ mod tests {
             hw_address: None,
             gateways: Vec::new(),
             dns: Vec::new(),
-            search: Vec::new(),
+            search: None,
             mtu: Some(1500),
             metered: false,
             connectivity,
