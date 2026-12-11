@@ -29,8 +29,8 @@ const UNCERTIFIED_HELP: &str = "https://support.google.com/android/answer/716597
 /// Google's page for registering an uncertified device's GSF id.
 const REGISTRATION_PAGE: &str = "https://g.co/AndroidDeviceRegistration";
 const PLAY_STORE: &str = "com.android.vending";
-const GSF: &str = "com.google.android.gsf";
-/// Below GSF's data dir: where it keeps the device's android_id (table `main`, per the Waydroid FAQ's sqlite3 step).
+const GMS: &str = "com.google.android.gms";
+/// Below Google Play services' data dir: where the device's GSF android_id is (table `main`). Older packages kept this database under com.google.android.gsf, the path most guides and Google's registration page still name.
 const GSERVICES_DB: &str = "databases/gservices.db";
 
 /// How the user accepts the terms.
@@ -169,7 +169,7 @@ pub fn setup(
     for s in &imported.skipped {
         writeln!(out, "{}", s.line())?;
     }
-    let gservices = quote(&package_dir(data_root, GSF, Item::Data).join(GSERVICES_DB));
+    let gservices = quote(&package_dir(data_root, GMS, Item::Data).join(GSERVICES_DB));
     writeln!(
         out,
         "user-supplied Google apps (uncertified): imported into {root}\n\
@@ -447,7 +447,7 @@ mod tests {
             "user-supplied Google apps (uncertified): imported into",
             "Step 5 of 5: start Play Store and register this device",
             "--launch com.android.vending",
-            "/apps/com.google.android.gsf/data/databases/gservices.db",
+            "/apps/com.google.android.gms/data/databases/gservices.db",
             "https://g.co/AndroidDeviceRegistration",
         ];
         let mut at = 0;
