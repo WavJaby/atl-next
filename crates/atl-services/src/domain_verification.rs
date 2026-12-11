@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! The `domain_verification` service: DomainVerificationService's binder (DomainVerificationManagerStub), part of PackageManagerService, always present. Without it `Context.getSystemService(DomainVerificationManager.class)` is null and Play services' `queryValidVerificationPackageNames` dereferences it.
-//! ATL has no domain verification agent: AOSP's proxy is `DomainVerificationProxyUnavailable`, so `isCallerVerifier` is false for every uid and no host is ever verified, approved or selected. Every method runs AOSP's DomainVerificationEnforcer checks, in its order, then:
-//! - queryValidVerificationPackageNames / setDomainVerificationStatus: only root, shell and system pass the enforcer; an app, whatever it holds, fails `assertApprovedVerifier` (its own SecurityException texts).
+//! The verification agent is picked once at start, as PackageManagerService does (`Packages::domain_verification_agent`: a system package holding DOMAIN_VERIFICATION_AGENT with an enabled DOMAINS_NEED_VERIFICATION receiver; none -> AOSP's `DomainVerificationProxyUnavailable`, `isCallerVerifier` false for every uid). `isCallerVerifier(uid)` = the uid is the agent package's. Every method runs AOSP's DomainVerificationEnforcer checks, in its order, then:
+//! - queryValidVerificationPackageNames / setDomainVerificationStatus: root, shell, system and the agent pass the enforcer; any other app, whatever it holds, fails `assertApprovedVerifier` (its own SecurityException texts).
 //! - getUriRelativeFilterGroups: no check; the groups are only ever set by a verification agent, so every package answers an empty Bundle. setUriRelativeFilterGroups: DOMAIN_VERIFICATION_AGENT, then an empty Bundle returns.
 //! - getDomainVerificationInfo / getDomainVerificationUserState: an unknown (or, for the user state, invisible) package is the manager's NameNotFoundException (ServiceSpecificException 1).
 //! - setDomainVerificationLinkHandlingAllowed / setDomainVerificationUserSelection / getOwnersForDomain: the permission and user checks.
@@ -43,6 +43,8 @@ const STATE_FIRST_VERIFIER_DEFINED: i32 = 1 << 10;
 struct DomainVerification {
     packages: Arc<PackageTable>,
     permissions: Arc<Permissions>,
+    /// DomainVerificationProxy's verifier package (PackageManagerService.java:2443-2450, once at boot); None = DomainVerificationProxyUnavailable.
+    agent: Option<String>,
 }
 
 impl Interface for DomainVerification {}
@@ -93,6 +95,27 @@ fn is_uuid(text: &str) -> bool {
 }
 
 impl DomainVerification {
+    fn new(packages: Arc<PackageTable>, permissions: Arc<Permissions>) -> Self {
+        let agent = packages
+            .snapshot()
+            .domain_verification_agent(|p| {
+                permissions.holds(p.uid, &[DOMAIN_VERIFICATION_AGENT], false)
+            })
+            .map(str::to_owned);
+        Self {
+            packages,
+            permissions,
+            agent,
+        }
+    }
+
+    /// DomainVerificationProxy.isCallerVerifier: `uid` belongs to the agent package.
+    fn is_caller_verifier(&self, uid: u32) -> bool {
+        self.agent
+            .as_deref()
+            .is_some_and(|a| self.packages.snapshot().is_same_app(a, uid))
+    }
+
     fn holds(&self, uid: u32, permission: &str) -> bool {
         self.permissions.holds(uid, &[permission], false)
     }
@@ -115,7 +138,7 @@ impl DomainVerification {
         ))
     }
 
-    /// assertApprovedVerifier with no verification agent: the permission gates, then `isCallerVerifier` is false for everyone.
+    /// assertApprovedVerifier: the permission gates, then `isCallerVerifier`.
     fn assert_approved_verifier(&self, method: &str, uid: u32) -> binder::Result<()> {
         if internal_uid(uid) {
             return Ok(());
@@ -138,6 +161,9 @@ impl DomainVerification {
                 QUERY_ALL_PACKAGES,
                 &format!("Caller {uid} does not hold {QUERY_ALL_PACKAGES}"),
             )?;
+        }
+        if self.is_caller_verifier(uid) {
+            return Ok(());
         }
         Err(thrown(
             method,
@@ -238,14 +264,20 @@ impl IDomainVerificationManager for DomainVerification {
         let method = "getDomainVerificationInfo";
         let package_name = non_null(method, package_name)?;
         let uid = ThreadState::get_calling_uid();
-        // assertApprovedQuerent: no agent is the caller, so everyone but root / shell / system needs DUMP
+        // assertApprovedQuerent: the agent needs QUERY_ALL_PACKAGES, any other caller but root / shell / system DUMP
         if !internal_uid(uid) {
-            self.enforce(
-                method,
-                uid,
-                DUMP,
-                &format!("Caller {uid} is not allowed to query domain verification state"),
-            )?;
+            let (permission, message) = if self.is_caller_verifier(uid) {
+                (
+                    QUERY_ALL_PACKAGES,
+                    format!("Caller {uid} does not hold {QUERY_ALL_PACKAGES}"),
+                )
+            } else {
+                (
+                    DUMP,
+                    format!("Caller {uid} is not allowed to query domain verification state"),
+                )
+            };
+            self.enforce(method, uid, permission, &message)?;
         }
         if self.packages.snapshot().by_name(package_name).is_none() {
             return Err(name_not_found(method, package_name));
@@ -396,10 +428,7 @@ impl IDomainVerificationManager for DomainVerification {
 /// The `domain_verification` binder, for `addService`.
 pub fn new_binder(packages: Arc<PackageTable>, permissions: Arc<Permissions>) -> SpIBinder {
     BnDomainVerificationManager::new_binder(
-        DomainVerification {
-            packages,
-            permissions,
-        },
+        DomainVerification::new(packages, permissions),
         BinderFeatures::default(),
     )
     .as_binder()
@@ -427,13 +456,122 @@ mod tests {
             std::collections::BTreeMap::new(),
         )));
         let permissions = Arc::new(Permissions::new(&table.snapshot()));
-        (
-            DomainVerification {
-                packages: table,
-                permissions,
-            },
-            uid,
+        (DomainVerification::new(table, permissions), uid)
+    }
+
+    const RECEIVER: &str = ".DomainsReceiver";
+
+    /// A scanned package at `uid`: FLAG_SYSTEM (+ privileged) as flagged, requesting `requests`, with a DOMAINS_NEED_VERIFICATION receiver when `receiver`.
+    fn candidate(
+        name: &str,
+        uid: u32,
+        (system, privileged): (bool, bool),
+        requests: &[&str],
+        receiver: bool,
+    ) -> crate::packages::PackageRecord {
+        use crate::packages::{FLAG_SYSTEM, PRIVATE_FLAG_PRIVILEGED, fixture};
+        let mut r = fixture::record(name);
+        r.uid = uid;
+        r.info.requested_permissions =
+            Some(requests.iter().map(|p| Some((*p).to_owned())).collect());
+        if let Some(a) = r.info.application_info.as_mut() {
+            if system {
+                a.flags |= FLAG_SYSTEM;
+            }
+            if privileged {
+                a.private_flags |= PRIVATE_FLAG_PRIVILEGED;
+            }
+        }
+        if receiver {
+            r.info.receivers = Some(vec![Some(fixture::activity(name, RECEIVER))]);
+            r.intents.push(crate::installed::ComponentIntents {
+                kind: atl_services_types::installer_output::Kind::ReceiverIntents,
+                name: RECEIVER.to_owned(),
+                intents: vec![fixture::filter(
+                    &["android.intent.action.DOMAINS_NEED_VERIFICATION"],
+                    &[],
+                )],
+            });
+        }
+        r
+    }
+
+    /// PackageManagerService's pick over `list` (plus framework-res defining the two permissions, DOMAIN_VERIFICATION_AGENT as `signature|privileged` = 0x12, QUERY_ALL_PACKAGES normal) and the
+    /// privapp allowlist naming DOMAIN_VERIFICATION_AGENT for every package of `list`.
+    fn booted(list: Vec<crate::packages::PackageRecord>) -> DomainVerification {
+        let rows: String = list
+            .iter()
+            .map(|p| {
+                format!(
+                    r#"<privapp-permissions package="{}"><permission name="{DOMAIN_VERIFICATION_AGENT}"/></privapp-permissions>"#,
+                    p.name()
+                )
+            })
+            .collect();
+        let allowlist = atl_services_types::system_config::SystemConfig::from_texts([format!(
+            "<permissions>{rows}</permissions>"
         )
+        .as_str()])
+        .expect("allowlist")
+        .privapp;
+        let mut all = vec![crate::packages::fixture::framework(&[
+            (DOMAIN_VERIFICATION_AGENT, 0x12),
+            (QUERY_ALL_PACKAGES, 0),
+        ])];
+        all.extend(list);
+        let table = Arc::new(PackageTable::new(crate::packages::Packages::new(
+            all,
+            std::collections::BTreeMap::new(),
+        )));
+        let permissions = Arc::new(Permissions::with_defaults(
+            &table.snapshot(),
+            atl_services_types::permission::InstallDefaults::default(),
+            allowlist,
+            &atl_services_types::default_permissions::DefaultGrants::default(),
+        ));
+        DomainVerification::new(table, permissions)
+    }
+
+    /// getDomainVerificationAgentComponentNameLPr + isCallerVerifier: only a system privileged package that holds DOMAIN_VERIFICATION_AGENT and has the receiver is the agent; each of the
+    /// three missing, or a package that is not a system one, leaves the caller refused at `assertApprovedVerifier` (or, without the permission, at its first gate). Expected from AOSP's rule, not the code.
+    #[test]
+    fn the_agent_is_the_system_package_with_the_permission_and_the_receiver() {
+        const ASKS: [&str; 2] = [DOMAIN_VERIFICATION_AGENT, QUERY_ALL_PACKAGES];
+        let sys = (true, true);
+        let s = booted(vec![
+            candidate("org.agent", 10_001, sys, &ASKS, true),
+            candidate("org.no.receiver", 10_002, sys, &ASKS, false),
+            candidate(
+                "org.no.permission",
+                10_003,
+                sys,
+                &[QUERY_ALL_PACKAGES],
+                true,
+            ),
+            candidate("org.user.app", 10_004, (false, false), &ASKS, true),
+        ]);
+        assert_eq!(s.agent.as_deref(), Some("org.agent"));
+        s.assert_approved_verifier("m", 10_001)
+            .expect("the agent passes the enforcer");
+        for (uid, text) in [
+            (10_002, "is not the approved domain verification agent"),
+            (
+                10_003,
+                "does not hold android.permission.DOMAIN_VERIFICATION_AGENT",
+            ),
+            (
+                10_004,
+                "does not hold android.permission.DOMAIN_VERIFICATION_AGENT",
+            ),
+        ] {
+            let e = s
+                .assert_approved_verifier("m", uid)
+                .expect_err("not the agent");
+            assert_eq!(e.exception_code(), ExceptionCode::SECURITY, "uid {uid}");
+            assert!(e.get_description().contains(text), "uid {uid}: {e:?}");
+        }
+        // the agent is also the querent of getDomainVerificationInfo (QUERY_ALL_PACKAGES, not DUMP)
+        assert!(s.is_caller_verifier(10_001) && !s.is_caller_verifier(10_002));
     }
 
     /// With no verification agent an app is refused at the first gate, root / shell / system pass the enforcer.

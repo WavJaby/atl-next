@@ -32,6 +32,7 @@ pub use crate::package_state::MATCH_DISABLED_COMPONENTS;
 const ACTION_MAIN: &str = "android.intent.action.MAIN";
 const CATEGORY_LAUNCHER: &str = "android.intent.category.LAUNCHER";
 const ACTION_MANAGE_PERMISSIONS: &str = "android.intent.action.MANAGE_PERMISSIONS";
+const ACTION_DOMAINS_NEED_VERIFICATION: &str = "android.intent.action.DOMAINS_NEED_VERIFICATION";
 const CATEGORY_DEFAULT: &str = "android.intent.category.DEFAULT";
 /// Build.VERSION_CODES.R: FILTER_APPLICATION_QUERY is enabled from R on (PackageManager.java:5684-5686), so an app below it sees every package.
 const VERSION_CODES_R: i32 = 30;
@@ -365,6 +366,38 @@ impl Packages {
             .map(|(p, _)| p.name())
     }
 
+    /// getDomainVerificationAgentComponentNameLPr (PackageManagerService.java:2751-2785): among the system packages' enabled receivers for ACTION_DOMAINS_NEED_VERIFICATION, those whose package
+    /// `holds` DOMAIN_VERIFICATION_AGENT; the highest priority wins, the first of equals (`cur.priority > best.priority`); None without one. A filter of a non-privileged app counts as priority 0 at
+    /// most (ComponentResolver.adjustPriority). Not modelled: the legacy v1 agent (ACTION_INTENT_FILTER_NEEDS_VERIFICATION), which DomainVerificationProxy.makeProxy only pairs with a v2 agent of its package.
+    pub fn domain_verification_agent(
+        &self,
+        holds: impl Fn(&PackageRecord) -> bool,
+    ) -> Option<&str> {
+        let mut best: Option<(&PackageRecord, i32)> = None;
+        let candidates = self.system_matches(Kind::ReceiverIntents, false, |i| {
+            i.intent_filter.as_ref().is_some_and(|f| {
+                f.actions
+                    .iter()
+                    .flatten()
+                    .any(|a| a == ACTION_DOMAINS_NEED_VERIFICATION)
+            })
+        });
+        for (p, priority) in candidates {
+            if !holds(p) {
+                continue;
+            }
+            let priority = if p.app().private_flags & PRIVATE_FLAG_PRIVILEGED != 0 {
+                priority
+            } else {
+                priority.min(0)
+            };
+            if best.is_none_or(|(_, b)| priority > b) {
+                best = Some((p, priority));
+            }
+        }
+        best.map(|(p, _)| p.name())
+    }
+
     /// PMS's "exactly one" lookups: the package of the single [`Self::system_matches`] entry, None for none or several.
     fn sole_system_match(
         &self,
@@ -379,7 +412,7 @@ impl Packages {
         }
     }
 
-    /// The system packages' (MATCH_SYSTEM_ONLY: ApplicationInfo FLAG_SYSTEM) components of `kind` (activities or services) with an intent filter `filter` admits, enabled ones only unless
+    /// The system packages' (MATCH_SYSTEM_ONLY: ApplicationInfo FLAG_SYSTEM) components of `kind` (activities, receivers or services) with an intent filter `filter` admits, enabled ones only unless
     /// `disabled_too` (MATCH_DISABLED_COMPONENTS): per component, as the ResolveInfo lists are, its package and the first such filter's priority.
     fn system_matches(
         &self,
@@ -395,6 +428,7 @@ impl Packages {
             .flat_map(|p| {
                 let components: Vec<&ComponentInfo> = match kind {
                     Kind::ActivityIntents => p.activities().map(|a| &a.component).collect(),
+                    Kind::ReceiverIntents => p.receivers().map(|r| &r.component).collect(),
                     Kind::ServiceIntents => p.services().map(|s| &s.component).collect(),
                     _ => Vec::new(),
                 };
