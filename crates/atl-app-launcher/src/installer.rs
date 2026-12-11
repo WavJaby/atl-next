@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! The installer process (plan item 4b, slices M1-M4a): AOSP's own package parsing and native-code choice in a VM of its own. Started as `atl-installer [--feature=<name>...] [VM options...] <package dir> <native library root>`;
 //! the dir holds the base APK and its splits (AOSP names them `base.apk`, `split_<name>.apk`), the root receives the chosen ABI's libraries under `<root>/<isa>`. No root (a system scan: the
-//! partition is read-only, PMS copies nothing there): parse only, no ABI choice, primaryCpuAbi unset. The VM options name the api-impl dex (`-Djava.class.path=`), whose ParsingPackageUtils.Callback forwarder the full parse needs.
+//! partition is read-only, PMS copies nothing there): the ABI is chosen from the APK, nothing is copied. The VM options name the api-impl dex (`-Djava.class.path=`), whose ParsingPackageUtils.Callback forwarder the full parse needs.
 //! `--feature=<name>`: a feature this device declares (PMS hasSystemFeature, the parse's `hasFeature`); the spawner passes the set atld's PackageManager answers with.
 //! `--installed`: the dir is an installed package's code and the root its own library root (PMS's boot scan of an installed package): no library is copied, the ABI is the install's choice (`Cluster::install_natives`).
 //! Steps: the app process's start up to the VM (lib.rs steps 0-3), plus `-Xhidden-api-policy:just-warn` (installer VM only: it calls `@hide` framework code from JNI); libandroid_runtime around the VM (step 5a: the framework's natives, ApkAssets and NativeLibraryHelper among them);
@@ -91,15 +91,13 @@ fn run(argv: Vec<OsString>) -> Result<()> {
     let parsed = package::parse(&vm, &dir, &package::Device { features })?;
     let parse_ms = parse_start.elapsed().as_millis();
     let natives_start = Instant::now();
-    let natives = lib_root
-        .map(|root| cluster.install_natives(&root, installed))
-        .transpose()?;
+    let natives = cluster.install_natives(lib_root.as_deref(), installed)?;
     let natives_ms = natives_start.elapsed().as_millis();
     let frames = parsed.frames(
         &vm,
         &package::Abi {
-            primary: natives.as_ref().and_then(|n| n.primary_abi.as_deref()),
-            lib_dir: natives.as_ref().and_then(|n| n.lib_dir.as_deref()),
+            primary: natives.primary_abi.as_deref(),
+            lib_dir: natives.lib_dir.as_deref(),
         },
     )?;
     let mut out = std::io::stdout().lock();

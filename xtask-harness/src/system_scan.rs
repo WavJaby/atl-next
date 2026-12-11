@@ -10,6 +10,9 @@
 //! - row `user-partition` (`user_partition_arm`, plan u1a): the privapp row's fixture and allowlist, as plain copies under a fresh data root's `partitions/product` (no `--file`), are scanned,
 //!   pass the privapp checks, and the sandbox write fails EROFS; a deny-permission run of the same package does not hold the privileged permission; a file under `partitions/vendor/`, and a path given by both `--file` and the source, each stop atld at start.
 //!
+//! - row `foreign-abi` (same run): the placed APK's only native library is arm64-v8a, and the class loader finds it inside the APK, so the scan chose that ABI as PMS's does
+//!   (ScanPackageUtils -> derivePackageAbi; a system app's libraries are not extracted).
+//!
 //! `--break-as-session` installs the same APK as an install session instead (not placed): the FLAG_SYSTEM, sourceDir and EROFS checks must fail.
 //!
 //! The persistent arms (plan play-g8) run the same manifest (persistent) with no launch, so only the services' own starts reach the app:
@@ -38,7 +41,7 @@ use atl_layout::Layout;
 use atl_system_import::{Fingerprint, GOOGLE_SIGNERS, Imported, Unverified};
 
 use crate::app::kill_pid;
-use crate::atld_run::{Package, Run, Runtime, Signer};
+use crate::atld_run::{NativeLibs, Package, Run, Runtime, Signer};
 use crate::keys;
 use crate::signing;
 use crate::wait::{
@@ -81,6 +84,7 @@ const TAIL: usize = 30;
 /// Process.SYSTEM_UID (AOSP): the uid of package android (framework-res) and of its shared user android.uid.system.
 const SYSTEM_UID: u32 = 1000;
 
+const FOREIGN_ABI: &str = "arm64-v8a";
 const READ: &str = "AtlSystemScan: read zip";
 const EROFS: &str = "AtlSystemScan: write EROFS";
 const DONE: &str = "AtlSystemScan: done";
@@ -160,8 +164,27 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             .build(&root.join(FIXTURE), &work.join("app"), &[], None, None)?;
         (work, apk)
     };
+    // the launch row's copy also carries a library of another ABI than the host's (a name only: nothing loads it)
+    let foreign = {
+        let rt = fixture_runtime(root, args)?;
+        let lib = work.join("libatlscanprobe.so");
+        std::fs::create_dir_all(&work)?;
+        std::fs::write(&lib, b"not loaded")?;
+        let native = NativeLibs {
+            abi: FOREIGN_ABI.into(),
+            libs: vec![lib],
+            min_sdk: 24,
+        };
+        rt.apk.build(
+            &root.join(FIXTURE),
+            &work.join("app-foreign"),
+            &[],
+            Some(&native),
+            None,
+        )?
+    };
     let codes = [
-        launch_arm(root, args, &work, &apk)?,
+        launch_arm(root, args, &work, &foreign)?,
         signature_arm(root, args, &work)?,
         privapp_arm(root, args, &work)?,
         user_partition_arm(root, args, &work)?,
@@ -1040,6 +1063,7 @@ fn launch_arm(root: &Path, args: &Args, work: &Path, apk: &Path) -> Result<ExitC
         "AtlSystemScan: platform uid {SYSTEM_UID} system true source /system/framework/framework-res.apk signer {}",
         signing::role_digest(&keys, "platform")?
     );
+    let library = format!("AtlSystemScan: library {at}!/lib/{FOREIGN_ABI}/libatlscanprobe.so");
     let checks = [
         (
             "the services scanned the fixture beside the platform packages",
@@ -1055,6 +1079,10 @@ fn launch_arm(root: &Path, args: &Args, work: &Path, apk: &Path) -> Result<ExitC
         ),
         ("the app sandbox reads the APK", text.contains(READ)),
         ("a write there fails EROFS", text.contains(EROFS)),
+        (
+            "row foreign-abi: the class loader finds the APK's arm64-v8a library",
+            args.break_as_session || text.contains(&library),
+        ),
     ];
     let mut whys = match &outcome {
         Err(late @ Miss::Late { .. }) => stopped_at("system-scan", &checks, late),

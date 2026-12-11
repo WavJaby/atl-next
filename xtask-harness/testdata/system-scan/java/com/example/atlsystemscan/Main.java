@@ -10,6 +10,7 @@ import android.system.ErrnoException;
 import android.system.Os;
 import android.system.OsConstants;
 import android.util.Log;
+import dalvik.system.BaseDexClassLoader;
 import java.io.File;
 import java.io.FileDescriptor;
 import java.io.FileInputStream;
@@ -32,6 +33,8 @@ public class Main extends Activity {
             // FLAG_UPDATED_SYSTEM_APP (ApplicationInfo.java:240; hidden API, absent from the fixture's android.jar)
             Log.i(TAG, "updated " + ((ai.flags & (1 << 7)) != 0));
             Log.i(TAG, marker());
+            // where the class loader finds the APK's own library (null: the package got no primaryCpuAbi for it)
+            Log.i(TAG, "library " + ((BaseDexClassLoader) getClassLoader()).findLibrary("atlscanprobe"));
             // probes (plan play-g8): does the installed persistent flag and the signer reach the app
             Log.i(TAG, "persistent " + ((ai.flags & ApplicationInfo.FLAG_PERSISTENT) != 0));
             Log.i(TAG, "signer " + signerDigest());
