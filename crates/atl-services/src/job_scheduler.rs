@@ -9,7 +9,7 @@
 //! judged from inputs the connectivity and battery services push ([`Scheduler`]). A passed override deadline overrides them (JobStatus.isReady). A run that loses one is stopped with
 //! STOP_REASON_CONSTRAINT_*; it runs again when the constraint holds, unless the app's onStopJob answer drops it. Every other constraint
 //! (battery not low, idle, storage not low, content triggers), and network or charging while its input is undeclared, is counted `constraint ignored (runs at once): <name>`.
-//! A running job that is cancelled or replaced gets stopJob and ends at acknowledgeStopMessage; the replacement runs after it.
+//! A running job that is cancelled or replaced gets stopJob and ends at acknowledgeStopMessage; the replacement runs after it, holding the old job's executing and pending work.
 //! Persisted jobs (`is_persisted`, which needs RECEIVE_BOOT_COMPLETED: JobSchedulerService.java:4834-4836) are kept in `jobs.json` in the services state dir ([`StoredJobs`], written when they change).
 //! A restart restores each one only to its owner (package name, app id, signer digests), while the service still requires BIND_JOB_SERVICE and the owner still holds RECEIVE_BOOT_COMPLETED;
 //! a refused one is dropped and counted. A restored job keeps its time window (stored as wall-clock times, as JobStore does), not its failure counts.
@@ -87,8 +87,9 @@ impl JobTable {
         })
     }
 
-    /// scheduleAsPackage (:1790-1860): with work, a pending job whose JobInfo equals `info` takes the item (enqueueWorkLocked) and stays; otherwise the old job (and its work) is cancelled and
-    /// `info` replaces it, holding `work` if given. `same` is JobInfo.equals (here: equal wire bytes; a JobInfo that cannot be compared counts as different, so it replaces).
+    /// scheduleAsPackage (:1718-1920): with work, a job whose JobInfo equals `info` takes the item (enqueueWorkLocked) and stays; otherwise `info` replaces the old job, with or without work, and
+    /// inherits its pending work (JobStatus.stopTrackingJobLocked(incomingJob)), then takes `work`. Returns the replaced instance's serial: its run's executing items follow ([`JobTable::inherit`]).
+    /// `same` is JobInfo.equals (here: equal wire bytes; a JobInfo that cannot be compared counts as different, so it replaces).
     pub fn schedule(
         &mut self,
         owner: Owner,
@@ -97,7 +98,7 @@ impl JobTable {
         work: Option<JobWorkItem>,
         now: i64,
         same: impl Fn(&JobInfo, &JobInfo) -> bool,
-    ) {
+    ) -> Option<u64> {
         let uid = owner.app_id;
         let at = self.position(uid, namespace, info.job_id);
         let work = work.map(|mut w| {
@@ -110,11 +111,13 @@ impl JobTable {
             && same(&self.jobs[i].info, &info)
         {
             self.jobs[i].work.push(w.clone());
-            return;
+            return None;
         }
-        if let Some(i) = at {
-            self.jobs.remove(i);
-        }
+        let (replaced, mut pending) = match at.map(|i| self.jobs.remove(i)) {
+            Some(old) => (Some(old.serial), old.work),
+            None => (None, Vec::new()),
+        };
+        pending.extend(work);
         self.next_serial += 1;
         self.jobs.push(Job {
             uid,
@@ -122,9 +125,23 @@ impl JobTable {
             timing: Timing::scheduled(&info, now),
             serial: self.next_serial,
             info,
-            work: work.into_iter().collect(),
+            work: pending,
             owner,
         });
+        replaced
+    }
+
+    /// The executing items of a replaced job go to the front of its replacement's pending work, where they came from; their delivery counts stay.
+    pub fn inherit(
+        &mut self,
+        uid: u32,
+        namespace: Option<&str>,
+        job_id: i32,
+        executing: Vec<JobWorkItem>,
+    ) {
+        if let Some(job) = self.get_mut(uid, namespace, job_id) {
+            job.work.splice(0..0, executing);
+        }
     }
 
     /// The next time after `now` at which some job's window opens or deadline passes: what the timer waits for.
@@ -300,9 +317,7 @@ impl StoredJobs {
             let executing = st
                 .runs
                 .iter()
-                .find(|r| {
-                    r.uid == job.uid && r.namespace == job.namespace && r.job_id == job.info.job_id
-                })
+                .find(|r| r.serial == job.serial)
                 .map_or(&[][..], |r| r.executing.as_slice());
             match stored(job, executing, st.rtc_offset) {
                 Ok(s) => jobs.push(s),
@@ -968,14 +983,18 @@ impl Inner {
         let uid = ThreadState::get_calling_uid();
         let owner = self.validate(uid, job)?;
         self.edit(|st| {
-            st.table.schedule(
+            let replaced = st.table.schedule(
                 owner,
                 namespace,
                 job.clone(),
                 work.cloned(),
                 elapsed_ms(),
                 |a, b| matches!((a.wire_bytes(), b.wire_bytes()), (Ok(x), Ok(y)) if x == y),
-            )
+            );
+            if let Some(run) = st.runs.iter_mut().find(|r| Some(r.serial) == replaced) {
+                let executing = std::mem::take(&mut run.executing);
+                st.table.inherit(uid, namespace, job.job_id, executing);
+            }
         });
         atl_diag::answered(INTERFACE, method);
         self.stop_unrunnable();
@@ -1185,15 +1204,16 @@ impl IJobCallback for JobCallback {
             let Some(i) = st.run(self.generation) else {
                 return Ok(None);
             };
-            if st.runs[i].verb == Verb::Stopping {
-                // doDequeueWork: a job on its way out dispatches no more work
-                return Ok(None);
-            }
             let (uid, ns, id) = (
                 st.runs[i].uid,
                 st.runs[i].namespace.clone(),
                 st.runs[i].job_id,
             );
+            let current = st.table.get(uid, ns.as_deref(), id).map(|j| j.serial);
+            if st.runs[i].verb == Verb::Stopping || current != Some(st.runs[i].serial) {
+                // doDequeueWork: a job on its way out dispatches no more work; a replaced one's work is its replacement's
+                return Ok(None);
+            }
             let out = match st.table.dequeue(uid, ns.as_deref(), id) {
                 Some(w) => {
                     st.runs[i].executing.push(w.clone());
@@ -1369,16 +1389,41 @@ mod tests {
         assert_ne!(j.work[0].work_id, j.work[1].work_id);
     }
 
-    /// A different JobInfo under the same id replaces the job and drops its work (cancelJobImplLocked before the new one).
+    /// A different JobInfo under the same id replaces the job; the running item w1 comes first with its delivery count, then the new w2 (stopTrackingJobLocked, then enqueueWorkLocked).
     #[test]
-    fn different_job_replaces() {
+    fn replacement_inherits_work() {
         let mut t = JobTable::default();
         t.schedule(owner(10), None, info(7, 0), Some(item()), 0, same);
-        t.schedule(owner(10), None, info(7, 1), None, 0, same);
+        t.schedule(owner(10), None, info(7, 0), Some(item()), 0, same);
+        let running = t.dequeue(10, None, 7).expect("running");
+        let waiting = t.get(10, None, 7).expect("job").work[0].work_id;
+        let old = t.get(10, None, 7).expect("job").serial;
+        assert_eq!(
+            t.schedule(owner(10), None, info(7, 1), Some(item()), 0, same),
+            Some(old)
+        );
+        t.inherit(10, None, 7, vec![running.clone()]);
         let j = t.get(10, None, 7).expect("job");
-        assert!(j.work.is_empty());
+        let got: Vec<_> = j
+            .work
+            .iter()
+            .map(|w| (w.work_id, w.delivery_count))
+            .collect();
+        // ids count up from 1 in enqueue order
+        assert_eq!(got, [(running.work_id, 1), (waiting, 0), (3, 0)]);
         assert_eq!(j.info.flags, 1);
         assert_eq!(t.of(10).count(), 1);
+    }
+
+    /// A plain schedule replaces too, and the new job inherits the work all the same (cancelJobImplLocked(toCancel, jobStatus) does not look at `work`).
+    #[test]
+    fn plain_schedule_keeps_work() {
+        let mut t = JobTable::default();
+        t.schedule(owner(10), None, info(7, 0), Some(item()), 0, same);
+        t.schedule(owner(10), None, info(7, 0), None, 0, same);
+        let j = t.get(10, None, 7).expect("job");
+        assert_eq!(j.work.len(), 1);
+        assert_eq!(j.work[0].work_id, 1);
     }
 
     /// JobIntentService's run: two items dequeued in order with delivery count 1 (JobStatus.dequeueWorkLocked bumps it from 0), then none; the finished one-off job leaves the table.
