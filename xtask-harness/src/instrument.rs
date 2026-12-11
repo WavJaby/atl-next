@@ -19,8 +19,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail, ensure};
 
-use atl_services_types::packages::Library;
-
 use crate::atld_run::{Package, Run, Runtime, Shell, counter_lines};
 use crate::manifest;
 use crate::verdict::{Failure, Verdict};
@@ -54,17 +52,6 @@ const SHELL_UID: u32 = 2000;
 const AM_CLASS: &str = "com.android.commands.am.Am";
 /// Where the Java pipeline puts the dex jars (bp2ninja java.go): `device/<module>/aligned/<stem>.jar`.
 const AM_JAR: &str = "device/am/aligned/am.jar";
-/// The shared libraries the fixture's manifest uses (`<uses-library>`): library name, the java_sdk_library `.impl` module whose dex jar is it.
-/// and the libraries it depends on, as frameworks/base/data/etc/platform.xml declares them (`<library name="android.test.runner" ... dependency="android.test.base:android.test.mock" />`).
-const LIBRARIES: [(&str, &str, &[&str]); 3] = [
-    (
-        "android.test.runner",
-        "android.test.runner.impl",
-        &["android.test.base", "android.test.mock"],
-    ),
-    ("android.test.base", "android.test.base.impl", &[]),
-    ("android.test.mock", "android.test.mock.impl", &[]),
-];
 /// The class jar the fixture's tests compile against (JUnit3's TestCase is in android.test.base, not in android.jar): javac's output of that module.
 const TEST_BASE_CLASSES: &str = "device/android.test.base.impl/javac/android.test.base.jar";
 /// The instrumentation the fixture's manifest declares and the test classes the runs name (`am instrument -e class`).
@@ -459,33 +446,14 @@ fn am_jar(rt: &Runtime) -> PathBuf {
     rt.java_out.join(AM_JAR)
 }
 
-/// The shared libraries every test run installs (name, library), from the Java pipeline's out; each must have been built.
-pub fn libraries(rt: &Runtime) -> Result<Vec<(String, Library)>> {
-    let mut libraries = Vec::new();
-    for (name, module, dependencies) in LIBRARIES {
-        let jar = rt
-            .java_out
-            .join(format!("device/{module}/aligned/{name}.jar"));
-        ensure!(
-            jar.is_file(),
-            "missing {}: build `{module}` with the Java pipeline",
-            jar.display()
-        );
-        libraries.push((
-            name.to_owned(),
-            Library {
-                file: jar.display().to_string(),
-                dependencies: dependencies.iter().map(|d| (*d).to_owned()).collect(),
-                native: false,
-            },
-        ));
-    }
+/// `am`'s jar must have been built.
+pub fn check_am(rt: &Runtime) -> Result<()> {
     ensure!(
         am_jar(rt).is_file(),
         "missing {}: build it with the Java pipeline (see --java-out)",
         am_jar(rt).display()
     );
-    Ok(libraries)
+    Ok(())
 }
 
 /// `am <args>` as the shell user runs it.
@@ -510,7 +478,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         args.verbose,
     )?;
     let java = |rel: &str| rt.java_out.join(rel);
-    let libraries = libraries(&rt)?;
+    check_am(&rt)?;
     let test_base = java(TEST_BASE_CLASSES);
     ensure!(
         test_base.is_file(),
@@ -594,7 +562,6 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             scratch: work.join(format!("scratch-{label}")),
             packages: vec![Package::base(apk.clone())],
             launch: None,
-            libraries: libraries.clone(),
             shell: Some(am_shell(
                 &rt,
                 ["instrument", "-w", "-r", "-e", "class", class, &component]

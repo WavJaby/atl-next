@@ -329,7 +329,6 @@ fn run_client(
         scratch: work.join("scratch"),
         launch: None,
         packages: vec![Package::base(apk.to_path_buf())],
-        libraries: vec![],
         shell: Some(Shell {
             class: CLIENT_CLASS.to_owned(),
             uid: rt.first_app_uid(),

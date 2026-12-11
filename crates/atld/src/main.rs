@@ -66,7 +66,6 @@ use atl_property_service::{LinearTier, Property};
 use atl_services_types::compositor_registry;
 use atl_services_types::display_model::{Declaration, DisplayModel};
 use atl_services_types::native_libs::LIB_DIR_NAME;
-use atl_services_types::packages::Library;
 use atl_services_types::permission::SYSTEM_PROCESS;
 use atl_services_types::system_packages;
 use clap::Parser;
@@ -173,10 +172,6 @@ struct Args {
     /// /vendor/lib64/egl/<name>; a preinstalled package: /product/app/<Name>/<Name>.apk, scanned at start).
     #[arg(long = "file", value_parser = partition_file)]
     files: Vec<(PathBuf, PathBuf)>,
-    /// A shared library packages may `<uses-library>` (repeat): `<name>=<host jar>[,<dependency name>...]`, linked as /system/framework/<file name> and registered with the package manager
-    /// (SystemConfig's `<library name file dependency>`).
-    #[arg(long = "shared-library", value_parser = Library::parse_arg)]
-    shared_libraries: Vec<(String, Library)>,
     /// A package to install (repeat; session i, in uid order, after the preinstalled packages): a JSON file `{"files": [{"split": null|<name>, "path": <host path>}]}`, base first. None: only the
     /// preinstalled packages.
     #[arg(long = "package")]
@@ -2777,11 +2772,6 @@ fn run(a: &Args) -> Result<ExitCode> {
     let boot = system_layout(a, &r, &placed)?;
     let fonts = font_layout(a, &r)?;
     vintf_layout(a, &r)?;
-    let mut libraries = Vec::new();
-    for (name, lib) in &a.shared_libraries {
-        let installed = link_into_framework(&r, Path::new(&lib.file))?;
-        libraries.push(lib.to_arg(name, &installed));
-    }
     let run_boot = a
         .run_boot_jars
         .iter()
@@ -2862,11 +2852,6 @@ fn run(a: &Args) -> Result<ExitCode> {
         .chain(std::iter::once(system_dir.as_path()))
         .chain(a.boot_jars.iter().map(PathBuf::as_path))
         .chain(a.run_boot_jars.iter().map(PathBuf::as_path))
-        .chain(
-            a.shared_libraries
-                .iter()
-                .map(|(_, lib)| Path::new(&lib.file)),
-        )
         .chain(a.files.iter().map(|(host, _)| host.as_path()))
         .chain(partitions_dir.as_deref())
         .collect();
@@ -3695,9 +3680,6 @@ fn run(a: &Args) -> Result<ExitCode> {
     let mut services_args: Vec<OsString> = session_args;
     for abi in &a.abis {
         services_args.extend(["--abi".into(), abi.into()]);
-    }
-    for library in &libraries {
-        services_args.extend(["--shared-library".into(), library.into()]);
     }
     if let Some(p) = &a.launch {
         services_args.extend(["--launch".into(), p.into()]);

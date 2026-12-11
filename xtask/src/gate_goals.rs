@@ -95,6 +95,19 @@ pub const EXTRACTOR_PLUGINS: [&str; 3] = ["liboggextractor", "libwavextractor", 
 pub const FRAMEWORK_JNI: [&str; 2] = ["libsoundpool", "libmedia_jni"];
 /// NDK libraries implemented by AOSP's own source as-is on the host: libOpenSLES (frameworks/wilhelm) and libaaudio (frameworks/av/media/libaaudio, legacy AudioStreamTrack path), both over libaudioclient. Staged like [`FRAMEWORK_JNI`]: stage_art links every built `device/<module>/*.so` into the ART lib dir, so an app's `DT_NEEDED libOpenSLES.so` resolves there.
 pub const NDK_FRONTS: [&str; 2] = ["libOpenSLES", "libaaudio"];
+/// The platform shared libraries a package may `<uses-library>`: the `java_sdk_library`s of the pinned tree that AOSP's phone product installs (build/make/target/product base_system.mk, media_system.mk, generic_system.mk), by implementation module. atld_run's `platform_rows` places each jar and permission file.
+pub const PLATFORM_LIBRARIES: [&str; 10] = [
+    "android.test.base.impl",
+    "android.test.mock.impl",
+    "android.test.runner.impl",
+    "com.android.future.usb.accessory.impl",
+    "com.android.location.provider.impl",
+    "com.android.media.remotedisplay.impl",
+    "com.android.mediadrm.signer.impl",
+    "com.android.nfc_extras.impl",
+    "javax.obex.impl",
+    "org.apache.http.legacy.impl",
+];
 /// The native-bridge guest's linker and main executable (NBS modules; `app_process64` = argv[1] of the guest linker, atl-native-bridge engine/mod.rs).
 pub const NB_LINKER: &str = "native_bridge_guest_linker";
 pub const NB_EXE: &str = "native_bridge_guest_app_process";
@@ -163,8 +176,6 @@ pub fn runtime() -> Goals {
         "libgui_aidl_types_rs",
         "librustutils",
         APK_SIGNER,
-        // org.apache.http.legacy: the platform library every run registers (external/apache-http java_sdk_library; its jar and permission file, platform_rows)
-        "org.apache.http.legacy.impl",
         // AOSP's default health HAL (hardware/interfaces/health/aidl/default) atld starts in every run, and its Rust backend the battery service calls (atl-services battery.rs)
         "android.hardware.health-service.example",
         "android.hardware.health-V4-rust",
@@ -174,6 +185,7 @@ pub fn runtime() -> Goals {
         crate::native::ACONFIG_STORAGE_GOAL,
     ])
     .with(Goals::host(&EXTRACTOR_PLUGINS))
+    .with(Goals::host(&PLATFORM_LIBRARIES))
     .with(Goals::host(&FRAMEWORK_JNI))
     .with(Goals::host(&NDK_FRONTS))
     .with(Goals::codec_store())
@@ -244,6 +256,7 @@ const HOST_ART: [&str; 9] = [
 fn native_load() -> Goals {
     Goals::host(&HOST_ART)
         .with(Goals::host(&EXTRACTOR_PLUGINS))
+        .with(Goals::host(&PLATFORM_LIBRARIES))
         .with(Goals::host(&[
             "servicemanager",
             "service",
@@ -264,12 +277,7 @@ fn keystore_daemons() -> Goals {
 
 /// What `am instrument` runs need (gate cts builds its rows' APKs itself).
 fn instrument() -> Goals {
-    runtime().with(Goals::host(&[
-        "am",
-        "android.test.runner.impl",
-        "android.test.base.impl",
-        "android.test.mock.impl",
-    ]))
+    runtime().with(Goals::host(&["am"]))
 }
 
 /// The converter-built test APK the instrument gate runs beside its own fixture (xtask-harness instrument.rs, case `libcore`): an `android_test` of libcore, 79 ninja edges.

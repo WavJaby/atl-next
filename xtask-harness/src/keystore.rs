@@ -279,7 +279,6 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         scratch: work.join("scratch"),
         launch: None,
         packages: vec![Package::base(apk.clone())],
-        libraries: vec![],
         shell: Some(Shell {
             class: PROBE_CLASS.to_owned(),
             // an app: the run's only package's uid
@@ -407,7 +406,6 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             scratch: work.join(format!("app{n}")).join("scratch"),
             launch: Some(PACKAGE.to_owned()),
             packages: vec![Package::base(apk.clone())],
-            libraries: vec![],
             shell: None,
             log_tags: "*:i".to_owned(),
         };

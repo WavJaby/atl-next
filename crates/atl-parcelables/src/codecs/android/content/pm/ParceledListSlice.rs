@@ -1,11 +1,18 @@
 // SPDX-License-Identifier: MIT
 //! android.content.pm.ParceledListSlice: content/pm/BaseParceledListSlice.java writeToParcel (:172-195) / BaseParceledListSlice(Parcel) (:60-100). Wire: int32 N; for N > 0 the element class name
-//! (writeParcelableCreator: writeString of the class name), then N times int32 1 and the element's writeToParcel. ParceledListSlice never splits a list (mInlineCountLimit is Integer.MAX_VALUE), but
-//! BaseParceledListSlice's size limit (:185) would; a list whose elements outgrow `IBinder.getSuggestedMaxIpcSizeBytes()` is refused here rather than half-written.
+//! (writeParcelableCreator: writeString of the class name), then int32 1 and the element's writeToParcel for each element while the parcel is below `IBinder.getSuggestedMaxIpcSizeBytes()`; if some are
+//! left, int32 0 and a binder the reader asks for the rest ([`Retriever`]).
 //! The Java class is generic and AIDL names it raw, so the stubs decode it without knowing the element type: the class name on the wire picks the element codec from [`elements!`]'s table. A class with no
 //! row is refused (counted, and named on stderr): inline elements carry no length, so an element no codec reads cannot be skipped. Adding an element kind is one row.
 
+use std::ffi::CStr;
 use std::io::Write;
+use std::sync::OnceLock;
+
+use binder::binder_impl::{
+    Binder, BorrowedParcel, FIRST_CALL_TRANSACTION, InterfaceClass, Remotable, TransactionCode,
+};
+use binder::{Interface, StatusCode};
 
 use super::FeatureInfo::FeatureInfo;
 use super::InstrumentationInfo::InstrumentationInfo;
@@ -153,6 +160,63 @@ impl<T> std::fmt::Debug for ParceledListSlice<T> {
     }
 }
 
+/// Writes int32 1 and the element for each of `items` while the parcel is below [`MAX_IPC_SIZE`]; how many it wrote.
+fn write_elements(p: &mut In<'_>, items: &[Element]) -> Result<usize> {
+    let mut n = 0;
+    for item in items {
+        if p.get_data_size() >= MAX_IPC_SIZE {
+            break;
+        }
+        w_i32(p, 1)?;
+        item.write(p)?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// The binder a split list ends with (BaseParceledListSlice.writeToParcel's anonymous Binder): FIRST_CALL_TRANSACTION with an index answers no exception, then the elements from that index while the reply is
+/// below the limit, then int32 0 if some are left. Java calls it with a plain Parcel, so its class takes no interface token.
+struct Retriever {
+    items: Vec<Element>,
+}
+
+impl Remotable for Retriever {
+    fn get_descriptor() -> &'static str {
+        "atl.ParceledListSliceRetriever"
+    }
+
+    fn on_transact(
+        &self,
+        code: TransactionCode,
+        data: &BorrowedParcel<'_>,
+        reply: &mut BorrowedParcel<'_>,
+    ) -> Result<()> {
+        if code != FIRST_CALL_TRANSACTION {
+            return Err(StatusCode::UNKNOWN_TRANSACTION);
+        }
+        let from = usize::try_from(r_i32(data)?).map_err(|_| StatusCode::BAD_VALUE)?;
+        let rest = self.items.get(from..).ok_or(StatusCode::BAD_VALUE)?;
+        w_i32(reply, 0)?; // Parcel.writeNoException
+        if write_elements(reply, rest)? < rest.len() {
+            w_i32(reply, 0)?;
+        }
+        Ok(())
+    }
+
+    fn on_dump(&self, _: &mut dyn Write, _: &[&CStr]) -> Result<()> {
+        Ok(())
+    }
+
+    fn on_shell_command(&self, _: &mut dyn Write, _: &mut dyn Write, _: &[&CStr]) -> Result<i32> {
+        Err(StatusCode::UNKNOWN_TRANSACTION)
+    }
+
+    fn get_class() -> InterfaceClass {
+        static CLASS: OnceLock<InterfaceClass> = OnceLock::new();
+        *CLASS.get_or_init(|| InterfaceClass::new::<Binder<Retriever>>().without_interface_token())
+    }
+}
+
 impl<T> Part for ParceledListSlice<T> {
     fn write(&self, p: &mut In<'_>) -> Result<()> {
         w_i32(p, len_i32(self.items.len())?)?;
@@ -161,17 +225,18 @@ impl<T> Part for ParceledListSlice<T> {
         };
         let class = first.class();
         w_str16(p, &Some(class.to_owned()))?;
-        for item in &self.items {
-            if item.class() != class {
-                return Err(crate::refuse(
-                    "android.content.pm.ParceledListSlice (mixed classes)",
-                ));
-            }
-            w_i32(p, 1)?;
-            item.write(p)?;
+        if self.items.iter().any(|item| item.class() != class) {
+            return Err(crate::refuse(
+                "android.content.pm.ParceledListSlice (mixed classes)",
+            ));
         }
-        if p.get_data_size() > MAX_IPC_SIZE {
-            return Err(crate::refuse("android.content.pm.ParceledListSlice (size)"));
+        let inline = write_elements(p, &self.items)?;
+        if inline < self.items.len() {
+            w_i32(p, 0)?;
+            let rest = Retriever {
+                items: self.items.clone(),
+            };
+            w_binder(p, &Some(Binder::new(rest).as_binder()))?;
         }
         Ok(())
     }

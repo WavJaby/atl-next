@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Derived from the Android Open Source Project: frameworks/base/services/core/java/com/android/server/pm/ComputerEngine.java, frameworks/base/services/core/java/com/android/server/pm/PackageManagerService.java, frameworks/base/services/core/java/com/android/server/pm/IPackageManagerBase.java, frameworks/base/services/core/java/com/android/server/pm/parsing/PackageInfoUtils.java
-//! IPackageManager, subset: getApplicationInfo, getPackageInfo, getActivityInfo, getServiceInfo, getProviderInfo, resolveContentProvider, hasSystemFeature, getSystemAvailableFeatures, getPackagesForUid, notifyDexLoad,
+//! IPackageManager, subset: getApplicationInfo, getPackageInfo, getActivityInfo, getServiceInfo, getProviderInfo, resolveContentProvider, hasSystemFeature, getSystemAvailableFeatures, getSystemSharedLibraryNames, getPackagesForUid, notifyDexLoad,
 //! getInstrumentationInfoAsUser, queryInstrumentationAsUser, checkSignatures, queryIntentServices, queryIntentActivities, resolveIntent, requestPackageChecksums, getInstallerPackageName, getInstallSourceInfo,
 //! setComponentEnabledSetting, getComponentEnabledSetting, getApplicationEnabledSetting (user 0's state: crate::package_state), queryProperty, isDeviceUpgrading, getSetupWizardPackageName,
 //! getSdkSandboxPackageName, register/unregisterPackageMonitorCallback (crate::package_monitor). Every other method is counted unimplemented (counters).
@@ -840,6 +840,13 @@ impl IPackageManager for PackageManager {
         Ok(Some(ParceledListSlice::new(
             self.system_available_features(),
         )))
+    }
+
+    /// IPackageManagerBase.getSystemSharedLibraryNames:810: every name of the shared library registry (any caller), null when there is none.
+    fn r#getSystemSharedLibraryNames(&self) -> binder::Result<Option<Vec<Option<String>>>> {
+        let packages = self.packages.snapshot();
+        let names: Vec<_> = packages.libraries().keys().cloned().map(Some).collect();
+        Ok((!names.is_empty()).then_some(names))
     }
 
     /// IPackageManagerBase.queryIntentServices:1094: queryIntentServicesInternal for the calling uid, never null. A null Intent is Java's NullPointerException.

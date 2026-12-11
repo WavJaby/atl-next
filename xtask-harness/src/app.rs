@@ -217,6 +217,10 @@ const SOUNDPOOL_CALLS: [&str; 2] = ["trackPlayer", "releasePlayer"];
 const MEDIAPLAYER: &str = "AtlTest: mediaplayer: ";
 /// AOSP's ALOGE in MediaPlayer::start for a player in Idle (mediaplayer.cpp:364, tag MediaPlayerNative, state 1 = MEDIA_PLAYER_IDLE): start() reached the native player and was refused there. Java's _start throws nothing for that (android_media_MediaPlayer.cpp), so this line is the only evidence the native path ran.
 const MEDIAPLAYER_START: &str = "MediaPlayerNative: start called in state 1";
+/// The names for which an ordinary app's getSystemService answers null today (`!`: throws): services ATL does not publish, or that a phone also hides from an app without the hardware or the permission.
+/// The literal is what the run shows, not what a phone answers: publishing a service takes its name out.
+const NULL_SERVICES: &str = "adb advanced_protection ambient_context app_function app_hibernation app_prediction appwidget attestation_verification authentication_policy biometric blocked_numbers broadcastradio bugreport color_display! consumer_ir content_capture contexthub contextual_search crossprofileapps dataloader_manager device_lock device_state! domain_verification dream dropbox dynamic_system ecm_enhanced_confirmation ethernet face file_integrity fingerprint font game grammatical_inflection hardware_properties hdmi_control healthconnect incremental intrusion_detection ipsec iris legacy_permission lights media_metrics media_quality media_router! midi nearby netd netpolicy network_score network_watchlist oem_lock on_device_intelligence pac_proxy people permission_controller! persistent_data_block ranging reboot_readiness recovery restrictions role rttmanager safety_center search! search_ui security_state sensor_privacy serial servicediscovery shared_connectivity smartspace soundtrigger storagestats supervision system_update test_network! textservices time_detector time_manager time_zone_detector translation transparency tv_ad tv_input tv_interactive_app tv_tuner_resource_mgr ui_translation usb uwb virtualdevice virtualization vpn_management! vrmanager wallpaper_effects_generation wearable_sensing webviewupdate wifi wifi_usd wifiaware wifip2p wifirtt wifiscanner";
+
 /// Main.onCreate's lines for services an app reaches through a manager that is null without them: (servicemanager name, line prefix, expected value; None = derived from the host, [`service_want`]). A missing service logs `absent`.
 /// connectivity: [`connectivity_want`].
 /// permissionmgr: PackageManager.checkPermission for the fixture itself: ACCESS_NETWORK_STATE is requested + NORMAL -> granted (0, permission.rs rule A); CAMERA is not requested -> denied (-1).
@@ -262,11 +266,28 @@ const MEDIAPLAYER_START: &str = "MediaPlayerNative: start called in state 1";
 /// Auth$Malformed (same action, no meta-data) is skipped by the installer.
 /// deviceidle: Main.deviceIdle: isIgnoringBatteryOptimizations (PowerManager.java:2701) -> isPowerSaveWhitelistApp (DeviceIdleController.java:2253-2259): no sysconfig allow-in-power-save entry and
 /// no user allowlist -> false.
+/// sharedlibs: Main.sharedLibraries: the manifest's optional `<uses-library>` com.android.location.provider is on the class path (the jar and permission file are in every run).
+/// bigquery: Main.bigQuery: six services with 12000-character meta-data -> BaseParceledListSlice splits the reply and the app fetches the rest from its binder.
 /// credential: Main.credential on a device with no enabled provider: CredentialManagerService.isEnabledCredentialProviderService false; executeGetCredential reports TYPE_NO_CREDENTIAL.
 /// thermalservice: Main.thermal on a device with no thermal HAL (ThermalManagerService.onActivityManagerReady leaves mHalReady false, mStatus THROTTLING_NONE): status 0; the status listener is
 /// called once with 0 on register (postStatusListenerLocked); getThermalHeadroom NaN (HAL not ready); getThermalHeadroomThresholds IllegalStateException; registerThermalHeadroomListener false ->
 /// PowerManager's RuntimeException; the status listener's remove finds it. Without the methods the status-listener add throws RuntimeException (WeChat's death).
-const SERVICE_LINES: [(&str, &str, Option<&str>); 25] = [
+const SERVICE_LINES: [(&str, &str, Option<&str>); 28] = [
+    (
+        "sharedlibs",
+        "AtlTest: sharedlibs: ",
+        Some("geofence=GeofenceProvider location=true obex=true runner=true"),
+    ),
+    (
+        "bigquery",
+        "AtlTest: bigquery: ",
+        Some("n=6 chars=72000 component=1"),
+    ),
+    (
+        "nullservices",
+        "AtlTest: nullservices: ",
+        Some(NULL_SERVICES),
+    ),
     (
         "credential",
         "AtlTest: credential: ",
@@ -2951,7 +2972,6 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             .iter()
             .map(|p| Package::base(p.clone()))
             .collect(),
-        libraries: vec![],
         shell: None,
         log_tags: args.log_tags.clone(),
     };
@@ -3251,7 +3271,6 @@ fn account_restarts(
         scratch: work.join(scratch),
         launch: Some(launch.to_owned()),
         packages: apks.iter().map(|p| Package::base(p.clone())).collect(),
-        libraries: vec![],
         shell: None,
         log_tags: log_tags.to_owned(),
     };

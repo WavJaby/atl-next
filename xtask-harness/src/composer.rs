@@ -946,7 +946,6 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         scratch: work.join("scratch"),
         launch: None,
         packages: vec![Package::base(apk.clone())],
-        libraries: vec![],
         shell: Some(Shell {
             class: CLIENT_CLASS.to_owned(),
             uid: app_uid,

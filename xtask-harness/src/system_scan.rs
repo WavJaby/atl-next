@@ -131,7 +131,6 @@ fn launch_free(work: &Path, name: &str, packages: Vec<Package>) -> Run {
         scratch: dir.join("scratch"),
         launch: None,
         packages,
-        libraries: vec![],
         shell: None,
         log_tags: "*:i".into(),
     }
@@ -628,7 +627,6 @@ fn updated_run(
         scratch: dir.join("scratch"),
         launch: Some(PACKAGE.to_owned()),
         packages,
-        libraries: vec![],
         shell: None,
         log_tags: "*:i".into(),
     };
@@ -1025,7 +1023,6 @@ fn launch_arm(root: &Path, args: &Args, work: &Path, apk: &Path) -> Result<ExitC
         scratch: work.join("scratch"),
         launch: Some(PACKAGE.to_owned()),
         packages,
-        libraries: vec![],
         shell: None,
         log_tags: "*:i".into(),
     };
@@ -1151,7 +1148,6 @@ fn signature_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
         scratch: arm.join("scratch"),
         launch: Some(FIXTURE_PACKAGE.to_owned()),
         packages: vec![Package::base(control)],
-        libraries: vec![],
         shell: None,
         log_tags: "*:i".into(),
     };
@@ -1288,7 +1284,6 @@ fn privapp_start(rt: Runtime, dir: &Path) -> Result<PrivappLeft> {
         scratch: dir.join("scratch"),
         launch: Some(FIXTURE_PACKAGE.to_owned()),
         packages: vec![],
-        libraries: vec![],
         shell: None,
         log_tags: "*:i".into(),
     };

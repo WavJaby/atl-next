@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Fri, 11 Dec 2026 23:18:26 +0800
+Subject: [PATCH] libbinder_rs: classes without an interface token
+
+A binder a Rust service hands to Java code that calls it with a plain
+Parcel (BaseParceledListSlice's retriever sends only the index) must
+accept transactions without writeInterfaceToken. libbinder_ndk has
+AIBinder_Class_disableInterfaceTokenHeader; expose it on InterfaceClass.
+
+Upstream-Status: Pending
+Patch-Reason: the class pointer is private to libbinder_rs, so no code outside the crate can call the NDK function on it
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: Apache-2.0
+ libs/binder/rust/src/binder.rs | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/libs/binder/rust/src/binder.rs b/libs/binder/rust/src/binder.rs
+index d35a259b55699407385688fa543f8d7af60fd155..04fe62e8781fc1e68e8c838c4ecf3771a0d0aef1 100644
+--- a/libs/binder/rust/src/binder.rs
++++ b/libs/binder/rust/src/binder.rs
+@@ -344,6 +344,12 @@ pub trait IBinder {
+ #[derive(Copy, Clone, PartialEq, Eq)]
+ pub struct InterfaceClass(*const sys::AIBinder_Class);
+ 
++// Safety: a defined class is never freed and, once its setup is done, only
++// read, so any thread may hold it (a `OnceLock` static outside this crate).
++unsafe impl Send for InterfaceClass {}
++// Safety: as above.
++unsafe impl Sync for InterfaceClass {}
++
+ impl InterfaceClass {
+     /// Get a Binder NDK `AIBinder_Class` pointer for this object type.
+     ///
+@@ -377,6 +383,15 @@ impl InterfaceClass {
+         InterfaceClass(ptr)
+     }
+ 
++    /// Transactions on binders of this class carry no interface token, as those
++    /// on a plain Java `Binder` do not. Call it on a new class, before any binder
++    /// of the class exists.
++    pub fn without_interface_token(self) -> InterfaceClass {
++        // Safety: `self.0` is the valid, non-null class pointer of a defined class.
++        unsafe { sys::AIBinder_Class_disableInterfaceTokenHeader(self.0.cast_mut()) };
++        self
++    }
++
+     /// Construct an `InterfaceClass` out of a raw, non-null `AIBinder_Class`
+     /// pointer.
+     ///

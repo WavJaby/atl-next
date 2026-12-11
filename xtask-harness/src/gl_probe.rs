@@ -282,7 +282,6 @@ fn run_probe(
         scratch: dir.join("scratch"),
         launch: None,
         packages: vec![Package::base(apk.to_path_buf())],
-        libraries: vec![],
         shell: Some(Shell {
             class: PROBE_CLASS.to_owned(),
             // the probe runs as an app: the run's only package's uid, as the allocator hands it out

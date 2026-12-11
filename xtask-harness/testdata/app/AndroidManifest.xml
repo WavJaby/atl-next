@@ -24,6 +24,8 @@
         <!-- app.rs NATIVE_LIBS: the run places a public native list with libatlext.atltest.so (not libatlabsent.atltest.so), so the first is in ApplicationInfo.sharedLibraryInfos and the second is absent: both optional, the install goes on -->
         <uses-native-library android:name="libatlext.atltest.so" android:required="false" />
         <uses-native-library android:name="libatlabsent.atltest.so" android:required="false" />
+        <!-- Main.sharedLibraries: a framework shared library asked for optionally is on the class path when the platform has it -->
+        <uses-library android:name="com.android.location.provider" android:required="false" />
         <!-- app.rs SYSANSWERS_WANT props / actprops: IPackageManager.queryProperty finds these through the installer's PackageFields frame -->
         <property android:name="atl.test.prop" android:value="v1" />
         <activity android:name=".Main" android:exported="true" android:launchMode="singleTop">
@@ -104,6 +106,31 @@
             <intent-filter>
                 <action android:name="android.accounts.AccountAuthenticator" />
             </intent-filter>
+        </service>
+        <!-- Main.bigQuery: six services whose meta-data make the queryIntentServices reply outgrow one parcel; only queried, never started -->
+        <service android:name=".Big1" android:exported="false">
+            <intent-filter><action android:name="atl.test.BIG" /></intent-filter>
+            <meta-data android:name="atl.test.big" android:value="@string/atl_big" />
+        </service>
+        <service android:name=".Big2" android:exported="false">
+            <intent-filter><action android:name="atl.test.BIG" /></intent-filter>
+            <meta-data android:name="atl.test.big" android:value="@string/atl_big" />
+        </service>
+        <service android:name=".Big3" android:exported="false">
+            <intent-filter><action android:name="atl.test.BIG" /></intent-filter>
+            <meta-data android:name="atl.test.big" android:value="@string/atl_big" />
+        </service>
+        <service android:name=".Big4" android:exported="false">
+            <intent-filter><action android:name="atl.test.BIG" /></intent-filter>
+            <meta-data android:name="atl.test.big" android:value="@string/atl_big" />
+        </service>
+        <service android:name=".Big5" android:exported="false">
+            <intent-filter><action android:name="atl.test.BIG" /></intent-filter>
+            <meta-data android:name="atl.test.big" android:value="@string/atl_big" />
+        </service>
+        <service android:name=".Big6" android:exported="false">
+            <intent-filter><action android:name="atl.test.BIG" /></intent-filter>
+            <meta-data android:name="atl.test.big" android:value="@string/atl_big" />
         </service>
     </application>
 </manifest>

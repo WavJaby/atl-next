@@ -118,7 +118,6 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         scratch: work.join("scratch"),
         launch: Some(PACKAGE.to_owned()),
         packages: vec![Package::base(apk)],
-        libraries: vec![],
         shell: None,
         log_tags: "*:i".into(),
     };

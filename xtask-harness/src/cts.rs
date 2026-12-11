@@ -241,7 +241,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let work = rt.out.join("cts");
     std::fs::create_dir_all(&work)?;
     let ws = Layout::of(root)?.workspace().to_owned();
-    let libraries = instrument::libraries(&rt)?;
+    instrument::check_am(&rt)?;
     let limit = Duration::from_secs(args.limit_secs);
     let mut modules = Vec::new();
     let mut all_counters = Vec::new();
@@ -290,7 +290,6 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             scratch: work.join(format!("scratch-{module}")),
             packages,
             launch: None,
-            libraries: libraries.clone(),
             shell: Some(instrument::am_shell(&rt, am_args(row, &component))),
             log_tags: "*:i".to_owned(),
         };

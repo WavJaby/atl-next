@@ -1826,7 +1826,6 @@ pub fn scenario_agent(a: &ScenarioAgentArgs) -> Result<ExitCode> {
         scratch: a.scratch.clone(),
         launch: None,
         packages: vec![],
-        libraries: vec![],
         shell: None,
         log_tags: String::new(),
     };
@@ -2244,7 +2243,6 @@ fn run_of(work: &Path, files: Vec<PackageFile>, package: &str, log_tags: &str) -
         } else {
             vec![Package { files }]
         },
-        libraries: vec![],
         shell: None,
         log_tags: log_tags.to_owned(),
     }
@@ -3019,7 +3017,6 @@ mod tests {
             scratch: work.join("scratch"),
             launch: None,
             packages: vec![],
-            libraries: vec![],
             shell: None,
             log_tags: String::new(),
         };
@@ -3124,7 +3121,6 @@ mod tests {
             scratch: work.join("scratch"),
             launch: None,
             packages: vec![],
-            libraries: vec![],
             shell: None,
             log_tags: String::new(),
         };

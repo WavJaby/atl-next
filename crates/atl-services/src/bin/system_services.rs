@@ -12,7 +12,6 @@ extern crate rustutils;
 // the converter's one libatl_diag, which the AIDL crates' reply hook counts into (atl-services lib.rs)
 extern crate atl_diag;
 
-use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -34,7 +33,6 @@ use atl_services_types::compositor_registry;
 use atl_services_types::display_model::{Declaration, DisplayModel};
 use atl_services_types::hw_timeouts::HwTimeouts;
 use atl_services_types::native_libs::SupportedAbi;
-use atl_services_types::packages::Library;
 use atl_services_types::system_config::SystemConfig;
 use binder::{BinderFeatures, ProcessState};
 use clap::Parser;
@@ -57,9 +55,6 @@ struct Args {
     /// Omitted: that state is kept in memory only and starts empty.
     #[arg(long)]
     system_dir: Option<PathBuf>,
-    /// A shared library an app may `<uses-library>`: `<name>=<jar path as the app processes see it>[,<dependency name>...]` (repeat). SystemConfig's `<library name file dependency>`.
-    #[arg(long = "shared-library", value_parser = Library::parse_arg)]
-    shared_libraries: Vec<(String, Library)>,
     /// A package whose launcher activity starts once the services are up (the stand-in for a home screen tap at boot; later starts come as startActivity with no caller app, `atl-am`).
     #[arg(long)]
     launch: Option<String>,
@@ -323,7 +318,7 @@ fn main() -> Result<()> {
     let config = install::Config {
         abis: a.abis.clone(),
     };
-    // the runtime's permission files (SystemConfig's <library> rows, system_config.rs) and the --shared-library rows make one registry, read before the scan (PMS reads SystemConfig before it scans); a name given by both is an error
+    // the runtime's permission files, read before the scan as PMS reads SystemConfig; their <library> rows are the shared library registry (system_config.rs)
     let system = match &a.partitions {
         Some(root) => SystemConfig::read(root)?,
         None => SystemConfig::default(),
@@ -334,12 +329,7 @@ fn main() -> Result<()> {
     let power_save_except_idle = system.power_save_except_idle;
     // the privapp-permissions lists go to the permission states: a system priv-app's privileged permission of android's needs its row (ro.control_privapp_permissions=enforce)
     let privapp = system.privapp;
-    let mut libraries: BTreeMap<String, Library> = a.shared_libraries.into_iter().collect();
-    for (name, lib) in system.libraries {
-        if libraries.insert(name.clone(), lib).is_some() {
-            bail!("shared library {name}: given by --shared-library and by a permission file");
-        }
-    }
+    let libraries = system.libraries;
     // one appId pool across the scans and the sessions, system packages first (PMS's boot order), rebuilt from packages.json (Settings.readLPw)
     let mut identity = identity(a.system_dir.as_deref(), &a.data_packages)?;
     // PMS's upgrade check (PackageManagerService.java:2242-2246): the partitions' fingerprint against the stored one; the new value is saved with the boot's publish

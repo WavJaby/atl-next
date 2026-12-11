@@ -15,11 +15,11 @@ use atl_layout::Layout;
 use atl_property_service::abilist;
 use atl_services_types::display_model::DisplayModel;
 use atl_services_types::native_libs::SupportedAbi;
-use atl_services_types::packages::Library;
 use serde::Serialize;
 
 use crate::gate_goals::{
     ANGLE_FRONTS, EXTRACTOR_PLUGINS, GL_FRONTS, NB_EXE, NB_GUEST_LIBS, NB_LINKER, NDK_PROXIED,
+    PLATFORM_LIBRARIES,
 };
 use crate::host_art::{self, HostArt};
 use crate::nested_wayland::dying_with_parent;
@@ -279,14 +279,24 @@ pub(crate) fn platform_rows(out: &Path, aosp: &Path) -> Result<Vec<(PathBuf, Str
             format!("{system}/etc/permissions/{file}"),
         ));
     }
-    // org.apache.http.legacy (in every runtime's goals): its implementation jar at the Soong install path, and the permission file the converter writes from the java_sdk_library (sdklibxml.go)
+    // the platform shared libraries: each implementation jar at the Soong install path, and the permission file the converter writes from the java_sdk_library (sdklibxml.go)
+    for module in PLATFORM_LIBRARIES {
+        let lib = module
+            .strip_suffix(".impl")
+            .with_context(|| format!("platform library goal {module} is no `.impl` module"))?;
+        rows.push((
+            out.join(format!("device/{module}/aligned/{lib}.jar")),
+            format!("{system}/framework/{lib}.jar"),
+        ));
+        rows.push((
+            out.join(format!("gen/etc/permissions/{lib}.xml")),
+            format!("{system}/etc/permissions/{lib}.xml"),
+        ));
+    }
+    // AOSP's platform.xml as-is, read after the files above (system_config.rs): android.test.runner's dependencies are only there
     rows.push((
-        out.join("device/org.apache.http.legacy.impl/aligned/org.apache.http.legacy.jar"),
-        format!("{system}/framework/org.apache.http.legacy.jar"),
-    ));
-    rows.push((
-        out.join("gen/etc/permissions/org.apache.http.legacy.xml"),
-        format!("{system}/etc/permissions/org.apache.http.legacy.xml"),
+        aosp.join("frameworks/base/data/etc/platform.xml"),
+        format!("{system}/etc/permissions/platform.xml"),
     ));
     // AOSP's framework-sysconfig.xml as-is at its install path (frameworks/base/data/etc/Android.bp prebuilt_etc, sub_dir sysconfig): the implicit-broadcast allow list (atl_services_types::system_config)
     rows.push((
@@ -692,8 +702,6 @@ pub struct Run {
     /// Each package's files, in install order: on a fresh run the i-th gets uid [`Runtime::first_app_uid`] + i.
     pub packages: Vec<Package>,
     pub launch: Option<String>,
-    /// Shared libraries by name; `file` is the host jar.
-    pub libraries: Vec<(String, Library)>,
     pub shell: Option<Shell>,
     pub log_tags: String,
 }
@@ -2292,10 +2300,9 @@ impl Runtime {
             ensure!(
                 self.fake_devices.is_none()
                     && self.wayland.is_none()
-                    && run.libraries.is_empty()
                     && self.data_root.is_none()
                     && (self.ui.is_none() || target.has_display()),
-                "remote run {}: not remotable yet (sensor injection, a gate's own Wayland socket, shared libraries, a persistent data root, and a UI without a target display need a target runner)",
+                "remote run {}: not remotable yet (sensor injection, a gate's own Wayland socket, a persistent data root, and a UI without a target display need a target runner)",
                 run.root.display()
             );
             // fontconfig's `<dir>` and `<cachedir>` name this host's paths: the run reads a copy that the script relocates
@@ -2636,9 +2643,6 @@ impl Runtime {
             )?;
             written.push(file.clone());
             cmd.arg("--package").arg(file);
-        }
-        for (name, lib) in &run.libraries {
-            cmd.arg("--shared-library").arg(lib.to_arg(name, &lib.file));
         }
         if let Some(p) = &run.launch {
             cmd.args(["--launch", p]);

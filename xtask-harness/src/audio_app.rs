@@ -752,7 +752,6 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         scratch: work.join("scratch"),
         launch: Some(m.name.clone()),
         packages: vec![Package::base(apk), Package::base(ducker)],
-        libraries: vec![],
         shell: None,
         log_tags: args.log_tags.clone(),
     };

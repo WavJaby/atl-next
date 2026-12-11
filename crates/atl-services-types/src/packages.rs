@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Package-side plain types shared by atld, the services and xtask: SystemConfig's shared libraries (`--shared-library`), PermissionDecl, and the ActivityInfo.screenOrientation values the services name.
+//! Package-side plain types shared by atld, the services and xtask: SystemConfig's shared libraries, PermissionDecl, and the ActivityInfo.screenOrientation values the services name.
 //! The installed packages themselves are the services' (atl-services `packages`: the installer's PackageInfo); framework-res (package `android`) is one of them, scanned from /system/framework.
 
 use std::collections::BTreeMap;
@@ -42,36 +42,6 @@ pub struct Library {
     pub dependencies: Vec<String>,
     /// SystemConfig's isNative: a public native library (`public.libraries*.txt`), not a jar
     pub native: bool,
-}
-
-impl Library {
-    /// The command-line form `<name>=<file>[,<dependency>...]` (atld's `--shared-library` and the services'): the name, the file, and the names of the libraries it depends on.
-    pub fn parse_arg(s: &str) -> Result<(String, Library), String> {
-        let (name, rest) = s
-            .split_once('=')
-            .ok_or_else(|| format!("{s}: not <name>=<file>[,<dependency>...]"))?;
-        let mut parts = rest.split(',');
-        let file = parts.next().unwrap_or_default();
-        if name.is_empty() || file.is_empty() {
-            return Err(format!("{s}: not <name>=<file>[,<dependency>...]"));
-        }
-        Ok((
-            name.to_owned(),
-            Library {
-                file: file.to_owned(),
-                dependencies: parts.map(str::to_owned).collect(),
-                native: false,
-            },
-        ))
-    }
-
-    /// [`Library::parse_arg`]'s form of this library, with `file` in place of its own (atld installs the jar elsewhere).
-    pub fn to_arg(&self, name: &str, file: &str) -> String {
-        std::iter::once(format!("{name}={file}"))
-            .chain(self.dependencies.iter().cloned())
-            .collect::<Vec<_>>()
-            .join(",")
-    }
 }
 
 /// A library a package uses and the ones it depends on ([`used_libraries`]). `native`: the registry entry's isNative (SharedLibraryInfo.isNative); `file` is then the soname.
@@ -219,32 +189,5 @@ mod tests {
             used_libraries(&libraries, ["runner"], ["libatlext.atltest.so"], 30),
             vec![java]
         );
-    }
-
-    #[test]
-    fn library_arguments() {
-        let (name, lib) =
-            Library::parse_arg("android.test.runner=/f/r.jar,android.test.base,android.test.mock")
-                .expect("parse");
-        assert_eq!(name, "android.test.runner");
-        assert_eq!(lib.file, "/f/r.jar");
-        assert_eq!(lib.dependencies, ["android.test.base", "android.test.mock"]);
-        assert_eq!(
-            lib.to_arg(
-                &name,
-                &format!("{}/r.jar", atl_android_paths::SYSTEM_FRAMEWORK)
-            ),
-            "android.test.runner=/system/framework/r.jar,android.test.base,android.test.mock"
-        );
-        assert_eq!(
-            Library::parse_arg("x=/y.jar")
-                .expect("parse")
-                .1
-                .dependencies,
-            Vec::<String>::new()
-        );
-        for bad in ["x", "=y", "x=", "x=,dep"] {
-            assert!(Library::parse_arg(bad).is_err(), "{bad}");
-        }
     }
 }

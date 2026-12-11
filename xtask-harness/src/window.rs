@@ -3261,7 +3261,6 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         scratch: work.join("scratch"),
         launch: Some(m.name.clone()),
         packages: vec![Package::base(apk)],
-        libraries: vec![],
         shell: None,
         log_tags: args.log_tags.clone(),
     };
@@ -4412,7 +4411,6 @@ pub fn agent(a: &AgentArgs) -> Result<ExitCode> {
         scratch: a.work.join("scratch"),
         launch: None,
         packages: vec![],
-        libraries: vec![],
         shell: None,
         log_tags: String::new(),
     };
@@ -4597,7 +4595,6 @@ pub fn remote(root: &Path, a: &crate::remote::TestArgs) -> Result<ExitCode> {
         scratch: work.join("scratch"),
         launch: Some(m.name.clone()),
         packages: vec![Package::base(apk)],
-        libraries: vec![],
         shell: None,
         log_tags: args.log_tags.clone(),
     };

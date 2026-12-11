@@ -12,7 +12,7 @@
 //! [`permissions_xml`] writes the same format, for the features atld derives from the host at start (vendor partition, as a device's hardware features come from its vendor build).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
 
@@ -98,19 +98,28 @@ impl PrivappAllowlist {
 impl SystemConfig {
     /// Every permission file under `root`'s partitions; a missing partition or directory adds nothing (SystemConfig.readPermissions skips it).
     pub fn read(root: &Path) -> Result<SystemConfig> {
-        let mut acc = Accumulator::default();
+        let mut acc = Accumulator {
+            root: Some(root.to_owned()),
+            ..Accumulator::default()
+        };
         for part in PARTITIONS {
             for dir in DIRS {
                 let d = root.join(part).join(dir);
                 let Ok(entries) = std::fs::read_dir(&d) else {
                     continue;
                 };
+                let mut files = Vec::new();
                 for e in entries {
                     let path = e?.path();
                     // readPermissions: only regular `.xml` files (metadata follows the symlinks atld places)
                     if path.extension().is_none_or(|x| x != "xml") || !path.is_file() {
                         continue;
                     }
+                    files.push(path);
+                }
+                // readPermissions reads etc/permissions/platform.xml after the directory's other files, so its rows win (SystemConfig.java:817-830)
+                files.sort_by_key(|p| p.ends_with("etc/permissions/platform.xml"));
+                for path in files {
                     let text = read_text(&path)?;
                     acc.file(&text, part)
                         .with_context(|| format!("permission file {}", path.display()))?;
@@ -192,6 +201,8 @@ impl Features {
 
 #[derive(Default)]
 struct Accumulator {
+    /// the partitions' root, under which a `<library file>` must exist; None for [`SystemConfig::from_texts`], which has no files
+    root: Option<PathBuf>,
     available: BTreeMap<String, i32>,
     unavailable: BTreeSet<String>,
     libraries: BTreeMap<String, Library>,
@@ -236,6 +247,12 @@ impl Accumulator {
                     let file = e
                         .attribute("file")
                         .with_context(|| format!("<library {name}> without file"))?;
+                    // readPermissionsFromXml :1002-1010: a library whose file does not exist is ignored (platform.xml names jars a product may not install)
+                    if let Some(root) = &self.root
+                        && !root.join(file.trim_start_matches('/')).exists()
+                    {
+                        continue;
+                    }
                     // readPermissionsFromXml: `dependency` is colon-separated library names
                     let dependencies = e
                         .attribute("dependency")
@@ -634,6 +651,24 @@ mod tests {
         std::fs::create_dir_all(&ven).unwrap();
         std::fs::write(sys.join("android.hardware.touchscreen.xml"), TOUCHSCREEN).unwrap();
         std::fs::write(sys.join("org.apache.http.legacy.xml"), APACHE_HTTP_LEGACY).unwrap();
+        let framework = root.join("system/framework");
+        std::fs::create_dir_all(&framework).unwrap();
+        for jar in ["org.apache.http.legacy.jar", "a.jar", "b.jar"] {
+            std::fs::write(framework.join(jar), "").unwrap();
+        }
+        // a row whose jar is not there is ignored; platform.xml is read last, whatever the directory order, so its dependency wins
+        std::fs::write(
+            sys.join("platform.xml"),
+            r#"<permissions><library name="a" file="/system/framework/a.jar" dependency="b"/><library name="b" file="/system/framework/b.jar"/><library name="gone" file="/system/framework/gone.jar"/></permissions>"#,
+        )
+        .unwrap();
+        for name in ["a", "zz"] {
+            std::fs::write(
+                sys.join(format!("{name}.xml")),
+                r#"<permissions><library name="a" file="/system/framework/a.jar"/></permissions>"#,
+            )
+            .unwrap();
+        }
         std::fs::write(sys.join("notes.txt"), "<not xml").unwrap();
         std::fs::write(
             ven.join("atl.xml"),
@@ -645,8 +680,9 @@ mod tests {
         assert!(c.features.has("android.hardware.opengles.aep", 0));
         assert_eq!(
             c.libraries.keys().collect::<Vec<_>>(),
-            ["org.apache.http.legacy"]
+            ["a", "b", "org.apache.http.legacy"]
         );
+        assert_eq!(c.libraries["a"].dependencies, ["b"]);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -693,6 +729,8 @@ mod tests {
             r#"<permissions><library name="libacme.so" file="/system/framework/acme.jar"/></permissions>"#,
         )
         .unwrap();
+        std::fs::create_dir_all(root.join("system/framework")).unwrap();
+        std::fs::write(root.join("system/framework/acme.jar"), "").unwrap();
         let c = SystemConfig::read(&root).unwrap();
         assert_eq!(
             c.libraries.keys().collect::<Vec<_>>(),

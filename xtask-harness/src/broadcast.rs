@@ -316,7 +316,6 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         scratch: work.join("scratch"),
         launch: Some(sender.clone()),
         packages,
-        libraries: vec![],
         shell: None,
         log_tags: "*:i".into(),
     };
@@ -407,7 +406,6 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             Package::base(receiver_v2),
             Package::base(apk_paths[2].clone()),
         ],
-        libraries: vec![],
         shell: None,
         log_tags: "*:i".into(),
     };
@@ -480,7 +478,6 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             Package::base(apk_paths[1].clone()),
             Package::base(apk_paths[2].clone()),
         ],
-        libraries: vec![],
         shell: None,
         log_tags: "*:i".into(),
     };
@@ -1223,7 +1220,6 @@ fn connectivity(root: &Path, rt: &mut Runtime, work: &Path, steps: &mut Steps) -
         scratch: dir.join("scratch"),
         launch: Some(package.clone()),
         packages: apks.iter().map(|p| Package::base(p.clone())).collect(),
-        libraries: vec![],
         shell: None,
         log_tags: "*:i".into(),
     };
@@ -1410,7 +1406,6 @@ fn persist_restart(
         scratch: dir.join("restart"),
         launch: None,
         packages: packages(),
-        libraries: vec![],
         shell: None,
         log_tags: "*:i".into(),
     };
@@ -1464,7 +1459,6 @@ fn persist_restart(
         scratch: dir.join("fresh"),
         launch: Some(NOBOOT_PACKAGE.to_owned()),
         packages: packages(),
-        libraries: vec![],
         shell: None,
         log_tags: "*:i".into(),
     };

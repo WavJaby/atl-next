@@ -1298,6 +1298,9 @@ public class Main extends Activity {
         Log.i("AtlTest", "shortcut: " + shortcuts());
         Log.i("AtlTest", "keyguard: " + keyguard());
         Log.i("AtlTest", "credential: " + credential());
+        Log.i("AtlTest", "sharedlibs: " + sharedLibraries());
+        Log.i("AtlTest", "bigquery: " + bigQuery());
+        Log.i("AtlTest", "nullservices: " + nullServices());
         Log.i("AtlTest", "user: " + userProfile());
         Log.i("AtlTest", "zen: " + zen());
         Log.i("AtlTest", "receiver: " + receiverInfo());
@@ -2598,6 +2601,66 @@ public class Main extends Activity {
         } catch (Throwable t) {
             return "threw " + t;
         }
+    }
+
+    /** A `<uses-library>` framework library: its class loads, and the package manager lists the platform's libraries. */
+    private String sharedLibraries() {
+        try {
+            java.util.List<String> names = java.util.Arrays.asList(getPackageManager().getSystemSharedLibraryNames());
+            Class<?> geofence = getClassLoader().loadClass("com.android.location.provider.GeofenceProvider");
+            return "geofence=" + geofence.getSimpleName() + " location=" + names.contains("com.android.location.provider")
+                    + " obex=" + names.contains("javax.obex") + " runner=" + names.contains("android.test.runner");
+        } catch (Throwable t) {
+            return "threw " + t;
+        }
+    }
+
+    /** queryIntentServices with a reply over one parcel (the six atl.test.BIG services' meta-data), asked as a job scheduler does (package and extras), then by component. */
+    private String bigQuery() {
+        try {
+            android.content.pm.PackageManager pm = getPackageManager();
+            java.util.List<android.content.pm.ResolveInfo> all = pm.queryIntentServices(
+                    new Intent("atl.test.BIG").setPackage(getPackageName()).putExtra("tag", "task"), android.content.pm.PackageManager.GET_META_DATA);
+            int chars = 0;
+            for (android.content.pm.ResolveInfo ri : all) {
+                chars += ri.serviceInfo.metaData.getString("atl.test.big").length();
+            }
+            int one = pm.queryIntentServices(new Intent().setComponent(new android.content.ComponentName(getPackageName(), getPackageName() + ".Big3")), 0).size();
+            return "n=" + all.size() + " chars=" + chars + " component=" + one;
+        } catch (Throwable t) {
+            return "threw " + t;
+        }
+    }
+
+    /** Every name SystemServiceRegistry registers at the pinned release, but performance_hint: nothing serves it, and its fetcher waits for the service without end. */
+    private static final String SERVICE_NAMES = "accessibility account activity activity_task adb advanced_protection alarm ambient_context app_function app_hibernation app_prediction appops appwidget attestation_verification "
+            + "audio audio_device_volume authentication_policy autofill background_install_control batterymanager batterystats biometric blocked_numbers bluetooth broadcastradio bugreport camera "
+            + "captioning carrier_config clipboard color_display companiondevice connectivity connectivity_diagnostics consumer_ir contact_keys content_capture content_suggestions contexthub "
+            + "contextual_search credential crossprofileapps dataloader_manager device_lock device_policy device_state display display_hash domain_verification download dream dropbox "
+            + "dynamic_system ecm_enhanced_confirmation ethernet euicc euicc_card face file_integrity fingerprint font game grammatical_inflection hardware_properties hdmi_control healthconnect "
+            + "incident incremental input input_method intrusion_detection ipsec iris jobscheduler keyguard keystore launcherapps layout_inflater legacy_permission lights locale location "
+            + "media_communication media_metrics media_projection media_quality media_router media_session media_transcoding midi mms music_recognition nearby netd netpolicy netstats "
+            + "network_score network_watchlist nfc notification oem_lock on_device_intelligence overlay pac_proxy people permission permission_checker permission_controller "
+            + "permission_enforcer persistent_data_block phone power power_exemption print profiling ranging reboot_readiness recovery restrictions role rttmanager safety_center satellite search "
+            + "search_ui security_state sensor sensor_privacy serial servicediscovery shared_connectivity shortcut slice smartspace sms soundtrigger statusbar storage storagestats supervision "
+            + "system_config system_update systemhealth telecom telephony_ims telephony_registry telephony_subscription_service test_network tethering textclassification textservices "
+            + "time_detector time_manager time_zone_detector translation transparency trust tv_ad tv_input tv_interactive_app tv_tuner_resource_mgr ui_translation uimode uri_grants usagestats usb "
+            + "user uwb vibrator vibrator_manager virtualdevice virtualization vpn_management vrmanager wallpaper wallpaper_effects_generation wearable_sensing webviewupdate wifi wifi_usd "
+            + "wifiaware wifinl80211 wifip2p wifirtt wifiscanner window";
+
+    /** The names of SERVICE_NAMES for which getSystemService answers null (`!` after one that throws). */
+    private String nullServices() {
+        StringBuilder r = new StringBuilder();
+        for (String name : SERVICE_NAMES.split(" ")) {
+            try {
+                if (getSystemService(name) == null) {
+                    r.append(name).append(' ');
+                }
+            } catch (Throwable t) {
+                r.append(name).append("! ");
+            }
+        }
+        return r.toString().trim();
     }
 
     /** CredentialManager on a device whose user enabled no provider: the app's own component is not enabled, and getCredential ends in the no-credential error; "absent" without the manager; else what it threw. */
