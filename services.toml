@@ -851,3 +851,20 @@ mirrors = [
     "frameworks/base/services/core/java/com/android/server/DropBoxManagerService.java#checkPermission",
     "frameworks/base/services/core/java/com/android/server/DropBoxManagerService.java#getNextEntry",
 ]
+
+[statusbar]
+src = ["crates/atl-services/src/status_bar.rs"]
+mirrors = [
+    "frameworks/base/services/core/java/com/android/server/statusbar/StatusBarManagerService.java#requestTileServiceListeningState",
+    "frameworks/base/services/core/java/com/android/server/statusbar/StatusBarManagerService.java#requestAddTile",
+    "frameworks/base/services/core/java/com/android/server/statusbar/StatusBarManagerService.java#checkCallingUidPackage",
+    "frameworks/base/services/core/java/com/android/server/statusbar/StatusBarManagerService.java#isComponentValidTileService",
+    "frameworks/base/services/core/java/com/android/server/statusbar/StatusBarManagerService.java#checkCanCollapseStatusBar",
+    "frameworks/base/services/core/java/com/android/server/statusbar/StatusBarManagerService.java#enforceStatusBar",
+    "frameworks/base/services/core/java/com/android/server/statusbar/StatusBarManagerService.java#enforceStatusBarOrShell",
+    "frameworks/base/services/core/java/com/android/server/statusbar/StatusBarManagerService.java#enforceExpandStatusBar",
+    "frameworks/base/services/core/java/com/android/server/statusbar/StatusBarManagerService.java#enforceStatusBarService",
+    "frameworks/base/services/core/java/com/android/server/statusbar/StatusBarManagerService.java#enforceBiometricDialog",
+    "frameworks/base/services/core/java/com/android/server/statusbar/StatusBarManagerService.java#enforceControlDeviceStatePermission",
+    "frameworks/base/services/core/java/com/android/server/statusbar/StatusBarManagerService.java#setNavBarMode",
+]

@@ -163,6 +163,8 @@ pub mod slice;
 #[cfg(feature = "converter")]
 pub mod statsmanager;
 #[cfg(feature = "converter")]
+pub mod status_bar;
+#[cfg(feature = "converter")]
 pub mod storage;
 #[cfg(feature = "converter")]
 pub mod system_config;

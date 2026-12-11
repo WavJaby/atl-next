@@ -427,6 +427,11 @@ public class ParcelTruth {
         check("InputDevice", inputDevice(-1, "Virtual", "atl:virtual-keyboard", InputDevice.SOURCE_KEYBOARD, InputDevice.KEYBOARD_TYPE_ALPHABETIC, keymap), InputDevice.CREATOR);
         check("InputDevice:pointer", inputDevice(1, "ATL pointer", "atl:pointer", InputDevice.SOURCE_MOUSE, 0, keymap), InputDevice.CREATOR);
         check("Rect", new Rect(1, 2, 3, 4), Rect.CREATOR);
+        // IStatusBarService.requestAddTile's icon (atl-services status_bar.rs): a resource, a tinted one with a blend mode, a URI one
+        check("Icon:resource", android.graphics.drawable.Icon.createWithResource("com.example.app", 0x7f080001), android.graphics.drawable.Icon.CREATOR);
+        check("Icon:tinted", android.graphics.drawable.Icon.createWithResource("com.example.app", 0x7f080002).setTintList(android.content.res.ColorStateList.valueOf(0xff112233)).setTintBlendMode(android.graphics.BlendMode.SRC_OVER), android.graphics.drawable.Icon.CREATOR);
+        check("Icon:uri", android.graphics.drawable.Icon.createWithContentUri("content://com.example.app/icon"), android.graphics.drawable.Icon.CREATOR);
+        checkIconBitmapRefused("Icon:bitmap");
         // IDisplayManager.getStableDisplaySize's reply (atl-services display.rs): the default display's natural size
         check("Point", new android.graphics.Point(2880, 1800), android.graphics.Point.CREATOR);
         // IDisplayManager.getOverlaySupport's reply (atl-services display.rs overlay_support): AOSP's no-HWC default, built by its own native nCreateDefault
@@ -692,6 +697,15 @@ public class ParcelTruth {
         in.setDataPosition(0);
         boolean refused = roundTripParcel(PointerIcon.class.getName(), in, Parcel.obtain()) == -1 && lastError().contains("encode refused");
         result(refused, name, refused ? want + (ashmem ? " (ashmem)" : " (in place)") + ", re-encode refused" : "re-encode not refused: " + lastError());
+    }
+
+    /// A bitmap Icon as AOSP writes it: the codec reads it with every byte consumed (the pixels are not kept), so the re-encode must be refused.
+    static void checkIconBitmapRefused(String name) {
+        Parcel in = Parcel.obtain();
+        android.graphics.drawable.Icon.createWithBitmap(Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888)).writeToParcel(in, 0);
+        in.setDataPosition(0);
+        boolean refused = roundTripParcel(android.graphics.drawable.Icon.class.getName(), in, Parcel.obtain()) == -1 && lastError().contains("encode refused");
+        result(refused, name, refused ? "decoded, re-encode refused" : "re-encode not refused: " + lastError());
     }
 
     /// A gainmap whose contents carry a gainmap of their own: AOSP writes it, the codec refuses the nesting (counted in refused()).

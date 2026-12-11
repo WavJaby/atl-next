@@ -222,6 +222,8 @@ const DEVICE_IDENTIFIERS: &str = "device_identifiers";
 const LEGACY_PERMISSION: &str = "legacy_permission";
 /// Context.DROPBOX_SERVICE: SystemServer always starts DropBoxManagerService.
 const DROPBOX: &str = "dropbox";
+/// Context.STATUS_BAR_SERVICE: SystemServer always starts StatusBarManagerService; the desktop has no IStatusBar, so every method answers its mBar-null path.
+const STATUS_BAR: &str = "statusbar";
 /// Context.PERMISSION_CHECKER_SERVICE.
 const PERMISSION_CHECKER: &str = "permission_checker";
 /// WebViewFactory.WEBVIEW_UPDATE_SERVICE_NAME.
@@ -853,6 +855,17 @@ fn main() -> Result<()> {
             ),
         )
         .context("addService dropbox")?;
+    }
+    if !a.omit_service.iter().any(|s| s == STATUS_BAR) {
+        binder::add_service(
+            STATUS_BAR,
+            atl_services::status_bar::new_binder(
+                Arc::clone(&table),
+                Arc::clone(&permissions),
+                Arc::clone(&uid_views),
+            ),
+        )
+        .context("addService statusbar")?;
     }
     if !a.omit_service.iter().any(|s| s == BATTERY_STATS) {
         // BatteryService's constructor waits for the declared health HAL (HealthServiceWrapperAidl); undeclared = atld ran without `--health`: no battery services, said so

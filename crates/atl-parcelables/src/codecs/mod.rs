@@ -70,6 +70,9 @@ pub mod android {
     pub mod graphics {
         pub mod Point;
         pub mod Rect;
+        pub mod drawable {
+            pub mod Icon;
+        }
     }
     pub mod location {
         pub mod GnssCapabilities;

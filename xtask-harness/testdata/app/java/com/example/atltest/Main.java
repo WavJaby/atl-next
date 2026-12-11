@@ -1303,6 +1303,7 @@ public class Main extends Activity {
         Log.i("AtlTest", "safetycenter: " + safetyCenter());
         Log.i("AtlTest", "serial: " + serial());
         Log.i("AtlTest", "dropbox: " + dropBox());
+        Log.i("AtlTest", "statusbar: " + statusBar());
         Log.i("AtlTest", "legacypermission: " + legacyPermission());
         Log.i("AtlTest", "netdeath: " + netDeath());
         Log.i("AtlTest", "sharedlibs: " + sharedLibraries());
@@ -2851,6 +2852,24 @@ public class Main extends Activity {
                 next = "SecurityException";
             }
             return "enabled=" + enabled + " add=returned next=" + next;
+        } catch (Throwable t) {
+            return "threw " + t;
+        }
+    }
+
+    /** StatusBarManager (hidden API, by reflection) as an ordinary app with no status bar registered: collapsePanels needs STATUS_BAR (targetSdk 36), which the app lacks: SecurityException; requestTileServiceListeningState for its own package returns (the mBar-null tail Play services meets), for package android it is SecurityException (not the caller's package); "absent" without the manager. */
+    private String statusBar() {
+        try {
+            Object manager = getSystemService("statusbar");
+            if (manager == null) {
+                return "absent";
+            }
+            java.lang.reflect.Method collapse = manager.getClass().getMethod("collapsePanels");
+            java.lang.reflect.Method listen = manager.getClass().getMethod("requestTileServiceListeningState", android.content.ComponentName.class);
+            String collapsed = outcome(manager, collapse);
+            String own = outcome(manager, listen, new android.content.ComponentName(getPackageName(), "atl.Tile"));
+            String other = outcome(manager, listen, new android.content.ComponentName("android", "atl.Tile"));
+            return "collapse=" + collapsed + " own=" + own + " other=" + other;
         } catch (Throwable t) {
             return "threw " + t;
         }

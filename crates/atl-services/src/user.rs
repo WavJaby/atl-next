@@ -45,6 +45,53 @@ fn security(message: String) -> Status {
     Status::new_exception_str(ExceptionCode::SECURITY, Some(message))
 }
 
+/// handleIncomingUser with ALLOW_NON_FULL: either permission lets a caller name another user (UserController.handleIncomingUser :2828-2844).
+const INTERACT_ACROSS_USERS_FULL: &str = "android.permission.INTERACT_ACROSS_USERS_FULL";
+/// UserHandle.USER_CURRENT / USER_CURRENT_OR_SELF.
+const USER_CURRENT: i32 = -2;
+const USER_CURRENT_OR_SELF: i32 = -3;
+/// UserController.mCurrentUserId: ATL runs the system user only.
+pub const CURRENT_USER: i32 = 0;
+
+/// UserController.handleIncomingUser(allowAll = false, ALLOW_NON_FULL) :2806: the caller's own user passes; root, system and holders of INTERACT_ACROSS_USERS(_FULL) may name another;
+/// else USER_CURRENT_OR_SELF falls back to the caller's user and anything else is SecurityException. A special user left negative is IllegalArgumentException.
+pub(crate) fn incoming_user(
+    permissions: &Permissions,
+    method: &str,
+    uid: u32,
+    user_id: i32,
+) -> binder::Result<i32> {
+    let own = i32::try_from(permission::user_id(uid)).unwrap_or(i32::MAX);
+    if user_id == own {
+        return Ok(own);
+    }
+    let target = match user_id {
+        USER_CURRENT | USER_CURRENT_OR_SELF => CURRENT_USER,
+        u => u,
+    };
+    let allowed = permission::is_system_or_root(uid)
+        || permissions.holds(
+            uid,
+            &[INTERACT_ACROSS_USERS_FULL, INTERACT_ACROSS_USERS],
+            true,
+        );
+    if !allowed {
+        if user_id != USER_CURRENT_OR_SELF {
+            return Err(security(format!(
+                "Permission Denial: {method} asks to run as user {user_id} but is calling from uid {uid}; this requires {INTERACT_ACROSS_USERS_FULL} or {INTERACT_ACROSS_USERS}"
+            )));
+        }
+        return Ok(own);
+    }
+    if target < 0 {
+        return Err(Status::new_exception_str(
+            ExceptionCode::ILLEGAL_ARGUMENT,
+            Some(format!("Call does not support special user #{user_id}")),
+        ));
+    }
+    Ok(target)
+}
+
 /// UserManagerService.checkQueryOrCreateUsersPermission (:4201) = hasQueryOrCreateUsersPermission (:4280): the system and root uids (hasManageUsersPermission :4240), or a holder of MANAGE_USERS,
 /// CREATE_USERS or QUERY_USERS (hasPermissionGranted = checkComponentPermission). `holds(uid, any of)` is that check.
 fn check_query_or_create_users(

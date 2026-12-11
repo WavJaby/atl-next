@@ -39,6 +39,7 @@ use atl_parcelables::android::content::pm::{
 };
 use atl_parcelables::android::content::res::{CompatibilityInfo, Configuration};
 use atl_parcelables::android::content::{ComponentName, Intent, IntentFilter};
+use atl_parcelables::android::graphics::drawable::Icon;
 use atl_parcelables::android::graphics::{Point, Rect};
 use atl_parcelables::android::hardware::OverlayProperties;
 use atl_parcelables::android::hardware::display::WifiDisplayStatus;
@@ -225,6 +226,7 @@ fn copy_class(
         "android.app.Notification" => copy_as::<Notification>(src, dst),
         "android.view.InputChannel" => copy_as::<InputChannel>(src, dst),
         "android.view.PointerIcon" => copy_as::<PointerIcon>(src, dst),
+        "android.graphics.drawable.Icon" => copy_as::<Icon>(src, dst),
         "android.view.SurfaceControl" => copy_as::<SurfaceControl>(src, dst),
         "android.app.servertransaction.ClientTransaction" => copy_as::<ClientTransaction>(src, dst),
         "android.window.ImeOnBackInvokedDispatcher" => {
@@ -441,6 +443,7 @@ fn round_trip(class: &str, input: &[u8], mode: i32) -> Result<Vec<u8>, String> {
         "android.view.DisplayInfo" => round_trip_as::<DisplayInfo>(input, mode),
         "android.graphics.Rect" => round_trip_as::<Rect>(input, mode),
         "android.graphics.Point" => round_trip_as::<Point>(input, mode),
+        "android.graphics.drawable.Icon" => round_trip_as::<Icon>(input, mode),
         "android.hardware.OverlayProperties" => round_trip_as::<OverlayProperties>(input, mode),
         "android.hardware.display.WifiDisplayStatus" => {
             round_trip_as::<WifiDisplayStatus>(input, mode)

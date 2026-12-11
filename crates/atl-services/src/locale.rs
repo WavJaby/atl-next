@@ -22,20 +22,12 @@ use binder::{BinderFeatures, ExceptionCode, Interface, SpIBinder, Status, Thread
 use crate::activity::global_configuration;
 use crate::packages::{PackageTable, Permissions};
 use crate::tasks::Tasks;
+use crate::user::incoming_user;
 
 /// The name the answers are counted under (`atl_diag::answered`, the app gate's SERVICE_CALLS).
 const LOCALE_MANAGER: &str = "ILocaleManager";
 /// enforceReadAppSpecificLocalesPermission's permission.
 const READ_APP_SPECIFIC_LOCALES: &str = "android.permission.READ_APP_SPECIFIC_LOCALES";
-/// handleIncomingUser with ALLOW_NON_FULL: either permission lets a caller name another user (UserController.handleIncomingUser :2828-2844).
-const INTERACT_ACROSS_USERS: &str = "android.permission.INTERACT_ACROSS_USERS";
-const INTERACT_ACROSS_USERS_FULL: &str = "android.permission.INTERACT_ACROSS_USERS_FULL";
-/// UserHandle.USER_CURRENT / USER_CURRENT_OR_SELF.
-const USER_CURRENT: i32 = -2;
-const USER_CURRENT_OR_SELF: i32 = -3;
-/// UserController.mCurrentUserId: ATL runs the system user only.
-const CURRENT_USER: i32 = 0;
-
 struct LocaleService {
     packages: Arc<PackageTable>,
     permissions: Arc<Permissions>,
@@ -53,39 +45,6 @@ fn illegal_argument(message: String) -> Status {
 }
 
 impl LocaleService {
-    /// UserController.handleIncomingUser(allowAll = false, ALLOW_NON_FULL) :2806: the caller's own user passes; root, system and holders of INTERACT_ACROSS_USERS(_FULL) may name another;
-    /// else USER_CURRENT_OR_SELF falls back to the caller's user and anything else is SecurityException. A special user left negative is IllegalArgumentException.
-    fn incoming_user(&self, method: &str, uid: u32, user_id: i32) -> binder::Result<i32> {
-        let own = i32::try_from(permission::user_id(uid)).unwrap_or(i32::MAX);
-        if user_id == own {
-            return Ok(own);
-        }
-        let target = match user_id {
-            USER_CURRENT | USER_CURRENT_OR_SELF => CURRENT_USER,
-            u => u,
-        };
-        let allowed = permission::is_system_or_root(uid)
-            || self.permissions.holds(
-                uid,
-                &[INTERACT_ACROSS_USERS_FULL, INTERACT_ACROSS_USERS],
-                true,
-            );
-        if !allowed {
-            if user_id != USER_CURRENT_OR_SELF {
-                return Err(security(format!(
-                    "Permission Denial: {method} asks to run as user {user_id} but is calling from uid {uid}; this requires {INTERACT_ACROSS_USERS_FULL} or {INTERACT_ACROSS_USERS}"
-                )));
-            }
-            return Ok(own);
-        }
-        if target < 0 {
-            return Err(illegal_argument(format!(
-                "Call does not support special user #{user_id}"
-            )));
-        }
-        Ok(target)
-    }
-
     /// getPackageUid (getPackageUidAsUser in the caller's identity, so package visibility applies): the platform package is framework-res, uid SYSTEM_UID (ATL's package list holds apps only).
     fn package_uid(&self, caller: u32, package: &str) -> Option<u32> {
         if package == permission::PLATFORM_PACKAGE {
@@ -107,7 +66,7 @@ impl ILocaleManager for LocaleService {
         let package =
             package_name.ok_or_else(|| Status::new_exception(ExceptionCode::NULL_POINTER, None))?;
         let uid = ThreadState::get_calling_uid();
-        let user = self.incoming_user("getApplicationLocales", uid, user_id)?;
+        let user = incoming_user(&self.permissions, "getApplicationLocales", uid, user_id)?;
         let Some(target) = self.package_uid(uid, package) else {
             return Err(illegal_argument(format!(
                 "Unknown package: {package} for user {user}"
@@ -141,7 +100,8 @@ impl ILocaleManager for LocaleService {
         user_id: i32,
     ) -> binder::Result<Option<LocaleConfig>> {
         package_name.ok_or_else(|| Status::new_exception(ExceptionCode::NULL_POINTER, None))?;
-        self.incoming_user(
+        incoming_user(
+            &self.permissions,
             "getOverrideLocaleConfig",
             ThreadState::get_calling_uid(),
             user_id,

@@ -273,6 +273,7 @@ const NULL_SERVICES: &str = "adb advanced_protection ambient_context app_functio
 /// netdeath: Main.netDeath: two processes of the app in turn register 60 network callbacks and are killed holding them; a uid may hold 99, so the second gets all of its 60 only if the death released the first's.
 /// crossprofileapps: Main.crossProfile on the one user without profiles: no target user, nothing allowed across profiles; startMainActivity even into the own user is "cannot access unrelated user".
 /// dropbox: Main.dropBox, every tag disabled and no store: isTagEnabled false, addText dropped, getNextEntry refused for want of READ_DROPBOX_DATA (targetSdk past U).
+/// statusbar: Main.statusBar, no IStatusBar registered (AOSP mBar-null paths): collapsePanels needs STATUS_BAR (targetSdk past S), which the app lacks -> SecurityException; requestTileServiceListeningState for the own package returns, for package `android` (not the caller's, checkCallingUidPackage) SecurityException.
 /// legacy_permission: Main.legacyPermission, an app asks about its own uid with its sandbox pid, and about uid 0: both SecurityException (the pid check sees the host pid). The allowed and denied answers are unit tests (legacy_permission.rs).
 /// device_identifiers: Main.serial, Build.getSerial() of an app that holds no device-identifier access: TelephonyPermissions refuses it with SecurityException (the answer to a permitted caller is `ro.serialno`, else "unknown").
 /// safety_center: Main.safetyCenter with no Safety Center resources APK (AOSP's disabled path): an app without the privileged permissions fails each call's permission check, after the SafetyEvent was read.
@@ -280,11 +281,16 @@ const NULL_SERVICES: &str = "adb advanced_protection ambient_context app_functio
 /// thermalservice: Main.thermal on a device with no thermal HAL (ThermalManagerService.onActivityManagerReady leaves mHalReady false, mStatus THROTTLING_NONE): status 0; the status listener is
 /// called once with 0 on register (postStatusListenerLocked); getThermalHeadroom NaN (HAL not ready); getThermalHeadroomThresholds IllegalStateException; registerThermalHeadroomListener false ->
 /// PowerManager's RuntimeException; the status listener's remove finds it. Without the methods the status-listener add throws RuntimeException (WeChat's death).
-const SERVICE_LINES: [(&str, &str, Option<&str>); 35] = [
+const SERVICE_LINES: [(&str, &str, Option<&str>); 36] = [
     (
         "dropbox",
         "AtlTest: dropbox: ",
         Some("enabled=false add=returned next=SecurityException"),
+    ),
+    (
+        "statusbar",
+        "AtlTest: statusbar: ",
+        Some("collapse=SecurityException own=returned other=SecurityException"),
     ),
     (
         "legacy_permission",
