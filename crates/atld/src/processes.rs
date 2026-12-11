@@ -76,11 +76,11 @@ impl<T> Processes<T> {
         Some(sent)
     }
 
-    /// The process whose record matches `is` ended: its host pid and record, removed.
-    pub fn ended(&self, is: impl Fn(&T) -> bool) -> Option<(i32, T)> {
+    /// The process whose record matches `is` ended: its host pid, whether the services' kill went out, and the record, removed.
+    pub fn ended(&self, is: impl Fn(&T) -> bool) -> Option<(i32, bool, T)> {
         let mut live = self.lock();
         let pid = *live.iter().find(|(_, l)| is(&l.record))?.0;
-        let gone = live.remove(&pid).map(|l| (pid, l.record));
+        let gone = live.remove(&pid).map(|l| (pid, l.killed, l.record));
         self.ended.notify_all();
         gone
     }
@@ -178,7 +178,7 @@ mod tests {
         let processes = Processes::default();
         start(&processes, 41, 2, "com.a");
         start(&processes, 43, 3, "com.a");
-        assert_eq!(processes.ended(|z| *z == 3), Some((43, 3)));
+        assert_eq!(processes.ended(|z| *z == 3), Some((43, false, 3)));
         assert!(processes.ended(|z| *z == 3).is_none(), "ended once");
         assert!(processes.controlled(41, |_| ()).is_some());
     }

@@ -2189,7 +2189,7 @@ impl Host {
     /// Anything left in its cgroup leaf (a web process) is killed with it and the leaf removed (ProcessList.killProcessGroup): nothing an app started outlives it.
     /// `pid`: in the zygote's namespace; `wait_status`: as waitpid gives it.
     fn app_ended(&self, pid: i32, wait_status: i32) {
-        let Some((host_pid, app)) = self.processes.ended(|a| a.process.pid == pid) else {
+        let Some((host_pid, killed, app)) = self.processes.ended(|a| a.process.pid == pid) else {
             log(format_args!(
                 "zygote child {pid} ended (status {wait_status:#x}): not an app process atld started"
             ));
@@ -2197,6 +2197,15 @@ impl Host {
         };
         let status = <ExitStatus as std::os::unix::process::ExitStatusExt>::from_raw(wait_status);
         log(format_args!("process {host_pid} ended: {status}"));
+        // who asked: the services' kill (`killed process`) and the run's end (`left at the end`) have their lines; any other signal came from no part of ATL
+        if !killed
+            && !self.ending.load(Ordering::Acquire)
+            && std::os::unix::process::ExitStatusExt::signal(&status).is_some()
+        {
+            log(format_args!(
+                "process {host_pid}: the signal was not asked for by the services or atld: the process itself, another process, or the kernel"
+            ));
+        }
         if let Err(e) = app.process.group.end() {
             log(format_args!("process {host_pid}: its cgroup leaf: {e}"));
         }
