@@ -272,6 +272,7 @@ struct DecisionMethod {
     line: usize,
 }
 
+/// Require bodies for int check*/note* AIDL calls: Java proxies read an empty reply as 0; native proxies receive UNKNOWN_TRANSACTION as an error.
 fn check_decision_calls(
     root: &Path,
     service: &str,
