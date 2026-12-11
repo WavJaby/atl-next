@@ -30,8 +30,9 @@ pub(crate) const ARCH: &str = "x86_64";
 const G4: &str = "g4";
 /// g4's break: built with feature `break-g4_break` (build.rs `BREAKS`).
 const G4_BREAK: &str = "g4_break";
-/// Plan bridge1-plan step 3 g4: target < 50 ns per crossing (moved here from tests/g4.rs, which prints the medians).
-const BAND_NS: f64 = 50.0;
+/// Plan bridge1-plan step 3 g4: target < 50 ns per crossing, judged as ratios to the round's baseline (moved here from tests/g4.rs, which prints the ratios).
+/// Derivation: the idle reference host's baseline is 5.1 ns; 50 / 5.1 = 9.8, rounded to 10 baselines.
+const BAND_BASELINES: f64 = 10.0;
 /// The band's wait name: a new name, never reused (the need ledger is per row + name).
 const G4_WAIT: &str = "g4-crossings";
 
@@ -151,7 +152,8 @@ fn gate_run(
     Ok(run.stdout)
 }
 
-/// g4's crossing medians (ns per call) and its span (CLOCK_MONOTONIC ns), as tests/g4.rs prints them: `g4-crossing: runs= calls= base_ns= g2h_ns= h2g_ns= from_ns= to_ns=`.
+/// g4's crossing figures and its span (CLOCK_MONOTONIC ns), as tests/g4.rs prints them: `g4-crossing: runs= calls= base_ns= g2h_ns= h2g_ns= g2h_ratio= h2g_ratio= from_ns= to_ns=`.
+/// The ratios (median round per direction) are judged; the ns minima are information.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Crossing {
     runs: u64,
@@ -159,6 +161,8 @@ struct Crossing {
     base: f64,
     g2h: f64,
     h2g: f64,
+    g2h_ratio: f64,
+    h2g_ratio: f64,
     from: i64,
     to: i64,
 }
@@ -187,34 +191,41 @@ fn crossing(stdout: &str) -> Option<Crossing> {
         base: field("base_ns")?.parse().ok()?,
         g2h: field("g2h_ns")?.parse().ok()?,
         h2g: field("h2g_ns")?.parse().ok()?,
+        g2h_ratio: field("g2h_ratio")?.parse().ok()?,
+        h2g_ratio: field("h2g_ratio")?.parse().ok()?,
         from: field("from_ns")?.parse().ok()?,
         to: field("to_ns")?.parse().ok()?,
     })
 }
 
-/// The band: guest->host net (minus baseline) and host->guest, each median per crossing, both < [`BAND_NS`]. Ok: the measures; Err: the text naming the miss.
+/// The band: guest->host net and host->guest, each the median round's ratio to the baseline, both < [`BAND_BASELINES`]. Ok: the measures; Err: the text naming the miss.
+/// The ns minima ride along for the reader; the verdict is the ratios.
 fn band(c: &Crossing) -> Result<String, String> {
-    let net = c.g2h - c.base;
-    if net >= BAND_NS || c.h2g >= BAND_NS {
+    let ns = format!(
+        "(min ns: baseline {:.2}, guest->host {:.2}, host->guest {:.2})",
+        c.base, c.g2h, c.h2g
+    );
+    if c.g2h_ratio >= BAND_BASELINES || c.h2g_ratio >= BAND_BASELINES {
         Err(format!(
-            "outside the band: guest->host net {net:.2} ns, host->guest {:.2} ns, band < {BAND_NS} ns",
-            c.h2g
+            "outside the band: guest->host net {:.2} baselines, host->guest {:.2} baselines, band < {BAND_BASELINES} baselines {ns}",
+            c.g2h_ratio, c.h2g_ratio
         ))
     } else {
         Ok(format!(
-            "net {net:.2} ns, host->guest {:.2} ns, band < {BAND_NS} ns",
-            c.h2g
+            "net {:.2} baselines, host->guest {:.2} baselines, band < {BAND_BASELINES} baselines {ns}",
+            c.g2h_ratio, c.h2g_ratio
         ))
     }
 }
 
 /// g4's band from its exit-0 stdout. Ok: the measures. Err: `Late` over the crossing span when the band misses (starvation rule), `Wrong` when g4 printed no crossing line.
-/// Records the wait on every evaluation (pass or fail). Bound: the span one run at both band edges takes (g2h at base + BAND_NS, h2g at BAND_NS, each runs x calls); text only.
+/// Records the wait on every evaluation (pass or fail). Bound: a round with every loop at the band edge takes baseline (1) + guest->host (1 + BAND_BASELINES) + host->guest (BAND_BASELINES) = 2 + 2 x BAND_BASELINES baselines per call, x runs x calls, at the baseline minimum; text only.
 fn g4_band(stdout: &str) -> Result<String, Miss> {
     let c =
         crossing(stdout).ok_or_else(|| Miss::Wrong("g4 printed no crossing line".to_owned()))?;
-    let bound =
-        Duration::from_nanos((c.runs as f64 * c.calls as f64 * (c.base + 2.0 * BAND_NS)) as u64);
+    let bound = Duration::from_nanos(
+        (c.runs as f64 * c.calls as f64 * c.base * (2.0 + 2.0 * BAND_BASELINES)) as u64,
+    );
     let took = starvation::elapsed(c.span());
     let need = wait::derived_need(G4_WAIT);
     wait::record(G4_WAIT, took, bound, need);
@@ -255,7 +266,7 @@ mod tests {
 
     #[test]
     fn the_crossing_line_round_trips() {
-        let out = "g4: FSGSBASE yes; ...\ng4-crossing: runs=10 calls=10000000 base_ns=4.50 g2h_ns=30.00 h2g_ns=20.25 from_ns=1000000000 to_ns=2000000000\n";
+        let out = "g4: FSGSBASE yes; ...\ng4-crossing: runs=10 calls=10000000 base_ns=4.50 g2h_ns=30.00 h2g_ns=20.25 g2h_ratio=2.5000 h2g_ratio=4.5000 from_ns=1000000000 to_ns=2000000000\n";
         assert_eq!(
             crossing(out),
             Some(Crossing {
@@ -264,6 +275,8 @@ mod tests {
                 base: 4.5,
                 g2h: 30.0,
                 h2g: 20.25,
+                g2h_ratio: 2.5,
+                h2g_ratio: 4.5,
                 from: 1_000_000_000,
                 to: 2_000_000_000,
             })
@@ -305,21 +318,26 @@ mod tests {
             base: 4.5,
             g2h: 34.5,
             h2g: 52.25,
+            g2h_ratio: 3.0,
+            h2g_ratio: 11.5,
             from: 0,
             to: 1,
         };
-        assert!(band(&slow_h2g).is_err(), "h2g 52.25 ns >= 50 ns");
+        assert!(band(&slow_h2g).is_err(), "h2g ratio 11.5 >= 10 baselines");
         let slow_g2h = Crossing {
-            g2h: 63.5,
-            h2g: 20.0,
+            g2h_ratio: 10.5,
+            h2g_ratio: 2.0,
             ..slow_h2g
         };
-        assert!(band(&slow_g2h).is_err(), "g2h net 59 ns >= 50 ns");
+        assert!(
+            band(&slow_g2h).is_err(),
+            "g2h net ratio 10.5 >= 10 baselines"
+        );
         let inside = Crossing {
-            g2h: 34.5,
-            h2g: 40.0,
+            g2h_ratio: 3.0,
+            h2g_ratio: 9.5,
             ..slow_h2g
         };
-        assert!(band(&inside).is_ok(), "both under 50 ns");
+        assert!(band(&inside).is_ok(), "both under 10 baselines");
     }
 }
