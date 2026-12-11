@@ -17,7 +17,7 @@
 //! Counted UNKNOWN (the stub default): getAllPendingJobs (its java.util.Map reply has no codec; JobScheduler.getAllPendingJobs uses getAllPendingJobsInNamespace), scheduleAsPackage, getPendingJobReason(s), getPendingJobReasonsHistory, canRunUserInitiatedJobs, hasRunUserInitiatedJobsPermission, getStartedJobs, getAllJobSnapshots,
 //! and the @EnforcePermission observer methods after their permission check.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use atl_aidl::aidl::android::app::IServiceConnection::{BnServiceConnection, IServiceConnection};
@@ -247,6 +247,8 @@ pub struct Owner {
 /// The job store's file in the services state dir (atld `--system-dir`), its envelope version (state_file.rs) and the counter label of its refusals.
 const STORE_FILE: &str = "jobs.json";
 const STORE_VERSION: u32 = 2;
+/// Version 1 stored `armed` (may run once its constraints hold) instead of a time window; [`read_store`] converts it.
+const STORE_VERSION_ARMED: u32 = 1;
 const STORE_DIAG: &str = "jobscheduler";
 /// JobSchedulerService.canPersistJobs (:4866-4870): the permission a persisted job needs, checked at schedule and at restore.
 const PERMISSION_RECEIVE_BOOT_COMPLETED: &str = "android.permission.RECEIVE_BOOT_COMPLETED";
@@ -272,6 +274,33 @@ struct StoredJob {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct StoredJobs {
     jobs: Vec<StoredJob>,
+}
+
+/// The stored jobs, of this version or the armed one; None when there is no readable file (an unreadable or unknown-version one is counted). An armed job of version 1 has no window, so it is
+/// due at once; a disarmed one (periodic or rescheduled after its run, which that build did not run again) gets a window that never opens, until the app schedules it anew.
+fn read_store(file: &Path) -> Option<StoredJobs> {
+    let versions = [STORE_VERSION, STORE_VERSION_ARMED];
+    let (version, mut doc) =
+        state_file::load_any::<serde_json::Value>(file, &versions, STORE_DIAG)?;
+    if version == STORE_VERSION_ARMED {
+        let jobs = doc.get_mut("jobs").and_then(|j| j.as_array_mut());
+        for job in jobs.into_iter().flatten() {
+            if job.get("armed") == Some(&serde_json::Value::Bool(false)) {
+                job["earliest"] = i64::MAX.into();
+            }
+        }
+    }
+    match serde_json::from_value(doc) {
+        Ok(jobs) => Some(jobs),
+        Err(e) => {
+            atl_diag::refused(STORE_DIAG, "load: unreadable file, default state");
+            log(format_args!(
+                "jobscheduler: store {}: unreadable ({e}): default state",
+                file.display()
+            ));
+            None
+        }
+    }
 }
 
 /// A Part's wire form: the parcel data of its write (the codec's own bytes; a Bundle holding binder objects refuses, INVALID_OPERATION).
@@ -640,8 +669,7 @@ impl Inner {
         let Some(file) = st.store.clone() else {
             return;
         };
-        let on_disk =
-            state_file::load::<StoredJobs>(&file, STORE_VERSION, STORE_DIAG).unwrap_or_default();
+        let on_disk = read_store(&file).unwrap_or_default();
         let packages = self.packages.snapshot();
         let (mut restored, mut refused) = (0usize, 0usize);
         for s in &on_disk.jobs {
@@ -1751,6 +1779,32 @@ mod tests {
         assert!(!t.restore(job), "the key is taken");
         t.schedule(owner(10), None, info(8, 0), Some(item()), 0, same);
         assert_eq!(t.get(10, None, 8).expect("job").work[0].work_id, 42);
+    }
+
+    /// A version 1 document by hand: the armed job has no window (due at once), the disarmed one a window that never opens. Another version is refused.
+    #[test]
+    fn version_1_store_is_converted_and_unknown_refused() {
+        let file = std::env::temp_dir().join(format!("atl-jobs-v1-{}.json", std::process::id()));
+        let job = |id: u32, armed: bool| {
+            format!(
+                r#"{{"package":"p","app_id":{id},"signers":[],"namespace":null,"armed":{armed},"info":[1],"work":[[2]]}}"#
+            )
+        };
+        let jobs = format!("[{},{}]", job(10, true), job(11, false));
+        std::fs::write(&file, format!(r#"{{"version":1,"jobs":{jobs}}}"#)).expect("write");
+        let read = read_store(&file).expect("version 1 reads");
+        let windows: Vec<_> = read
+            .jobs
+            .iter()
+            .map(|j| (j.app_id, j.earliest, j.latest, j.work.len()))
+            .collect();
+        assert_eq!(
+            windows,
+            [(10, None, None, 1), (11, Some(i64::MAX), None, 1)]
+        );
+        std::fs::write(&file, format!(r#"{{"version":3,"jobs":{jobs}}}"#)).expect("write");
+        assert!(read_store(&file).is_none());
+        std::fs::remove_file(&file).expect("remove");
     }
 
     /// Bytes that are no JobInfo parcel refuse at the read, so a store entry that does not decode is refused, not restored.

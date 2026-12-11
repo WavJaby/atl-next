@@ -22,24 +22,33 @@ struct VersionOnly {
 
 /// The state in `file` written by [`save`] with `version`; None when the file is missing or unreadable (the latter counted under `diag` and logged).
 pub fn load<T: DeserializeOwned>(file: &Path, version: u32, diag: &str) -> Option<T> {
+    load_any(file, &[version], diag).map(|(_, state)| state)
+}
+
+/// [`load`] for a reader of several versions (the current one first): the file's version with its state.
+pub fn load_any<T: DeserializeOwned>(
+    file: &Path,
+    versions: &[u32],
+    diag: &str,
+) -> Option<(u32, T)> {
     let bytes = match std::fs::read(file) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => return unreadable(file, diag, &e.to_string()),
     };
     match serde_json::from_slice::<VersionOnly>(&bytes) {
-        Ok(v) if v.version != version => {
+        Ok(v) if !versions.contains(&v.version) => {
             return unreadable(
                 file,
                 diag,
-                &format!("version {} (this build reads {version})", v.version),
+                &format!("version {} (this build reads {versions:?})", v.version),
             );
         }
         Ok(_) => {}
         Err(e) => return unreadable(file, diag, &e.to_string()),
     }
     match serde_json::from_slice::<Versioned<T>>(&bytes) {
-        Ok(v) => Some(v.state),
+        Ok(v) => Some((v.version, v.state)),
         Err(e) => unreadable(file, diag, &e.to_string()),
     }
 }
