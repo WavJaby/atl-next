@@ -15,9 +15,9 @@ use atl_services_wire::ui_agent::{BnUiAgent, IUiAgent};
 use binder::{BinderFeatures, Interface, SpIBinder, StatusCode};
 
 use crate::host::{Composer, VmHost};
-use crate::input::{InputSender, Message, ONLY_TASK};
+use crate::input::{InputSender, Message};
 use crate::service;
-use crate::task_reports::TaskReports;
+use crate::start::Process;
 
 /// `model` becomes the composer's display; a change is logged (`atl-composer: ui: display <d>`), whichever route brought it (the services' push or a report's reply, task_reports.rs).
 pub(crate) fn adopt(composer: &Composer, model: DisplayModel) {
@@ -30,14 +30,12 @@ pub(crate) fn adopt(composer: &Composer, model: DisplayModel) {
 /// PixelFormat.RGBA_8888 (`HAL_PIXEL_FORMAT_RGBA_8888` = 1), the format of every window layer.
 const RGBA_8888: u32 = 1;
 
-/// The agent of this process: its windows are layers of its compositor, and their input channels go to the input thread. `reports` hears of the Task's window adds (WINDOW_SURFACE,
-/// INPUT_SERVER); None in headless mode, which has no toplevel to size.
+/// The agent of this process: its windows are layers of its compositor in their Task's layer stack, and their input channels go to the input thread under their Task. `process`: UI mode's
+/// Task windows (their reports hear of each window add, WINDOW_SURFACE and INPUT_SERVER) and the in-app input method; None in headless mode, which has no toplevel.
 struct UiAgent {
     composer: Arc<Composer>,
     input: InputSender<Message>,
-    reports: Option<Arc<TaskReports>>,
-    /// the in-app input method (atl-ime) IMMS-lite binds (INPUT_METHOD); None in headless mode
-    input_method: Option<SpIBinder>,
+    process: Option<Arc<Process>>,
     /// dim layers (DIM_LAYER) by the dimming window's layer id: the handle that keeps the layer alive, and its id
     dims: Mutex<HashMap<i32, (SpIBinder, i32)>>,
     /// the launcher's VM: the task title's label lookup (TASK_TITLE)
@@ -48,9 +46,9 @@ impl Interface for UiAgent {}
 
 impl UiAgent {
     /// A window of Task `task` is added (TaskReports::window_added).
-    fn window_added(&self, _task: i32) {
-        if let Some(reports) = &self.reports {
-            reports.window_added();
+    fn window_added(&self, task: i32) {
+        if let Some(process) = &self.process {
+            process.window_added(task);
         }
     }
 }
@@ -66,11 +64,12 @@ impl IUiAgent for UiAgent {
     }
 
     fn window_surface(&self, task: i32, layer_name: &str) -> Result<SurfaceControl, StatusCode> {
+        let stack = crate::host::task_stack(task).ok_or(StatusCode::BAD_VALUE)?;
         self.window_added(task);
         // shown at creation: the window service shows and hides a window through its own state, not this layer's flags
-        let (handle, layer_id) =
-            self.composer
-                .create_layer(layer_name, None, ONLY_TASK as u32, false, 0)?;
+        let (handle, layer_id) = self
+            .composer
+            .create_layer(layer_name, None, stack, false, 0)?;
         let display = self.composer.display();
         Ok(SurfaceControl {
             name: Some(layer_name.to_owned()),
@@ -99,7 +98,7 @@ impl IUiAgent for UiAgent {
         self.window_added(task);
         self.input
             .send(Message::Window {
-                task: ONLY_TASK,
+                task,
                 token,
                 fd,
                 flags,
@@ -141,24 +140,24 @@ impl IUiAgent for UiAgent {
 
     /// To the display thread's window (ui_window); headless mode has none and ignores it.
     fn input_method(&self) -> Result<Option<SpIBinder>, StatusCode> {
-        Ok(self.input_method.clone())
+        Ok(self.process.as_ref().map(|p| p.input_method.clone()))
     }
 
-    fn pointer_icon(&self, _task: i32, kind: i32) -> Result<(), StatusCode> {
-        crate::ui_window::set_pointer_icon(kind);
+    fn pointer_icon(&self, task: i32, kind: i32) -> Result<(), StatusCode> {
+        crate::ui_window::set_pointer_icon(task, kind);
         Ok(())
     }
 
-    fn minimize(&self, _task: i32) -> Result<(), StatusCode> {
-        crate::ui_window::minimize();
+    fn minimize(&self, task: i32) -> Result<(), StatusCode> {
+        crate::ui_window::minimize(task);
         Ok(())
     }
 
     /// A non-positive size is the caller's bug: refused, nothing asked of the window.
-    fn resize(&self, _task: i32, width: i32, height: i32) -> Result<(), StatusCode> {
+    fn resize(&self, task: i32, width: i32, height: i32) -> Result<(), StatusCode> {
         match (u32::try_from(width), u32::try_from(height)) {
             (Ok(width @ 1..), Ok(height @ 1..)) => {
-                crate::ui_window::resize(width, height);
+                crate::ui_window::resize(task, width, height);
                 Ok(())
             }
             _ => Err(StatusCode::BAD_VALUE),
@@ -189,7 +188,7 @@ impl IUiAgent for UiAgent {
     /// ActivityInfo.loadLabel). The one place the window's title is decided after it opens. A failed lookup keeps the current title.
     fn task_title(
         &self,
-        _task: i32,
+        task: i32,
         label: Option<&str>,
         package: &str,
         class: &str,
@@ -199,7 +198,7 @@ impl IUiAgent for UiAgent {
             None => self.host.activity_label(package, class),
         };
         match title {
-            Some(title) => crate::ui_window::set_title(title),
+            Some(title) => crate::ui_window::set_title(task, title),
             None => tracing::warn!("atl-composer: ui: no label for {package}/{class}"),
         }
         Ok(())
@@ -250,20 +249,18 @@ impl IUiAgent for UiAgent {
     }
 }
 
-/// A new UI agent binder of `composer`; `input` takes the windows' input channels, `reports` the window's Task, `input_method` is the app's IInputMethod, `host` answers the title's label lookup.
+/// A new UI agent binder of `composer`; `input` takes the windows' input channels, `process` holds UI mode's Task windows (None headless), `host` answers the title's label lookup.
 pub fn new_binder(
     composer: Arc<Composer>,
     input: InputSender<Message>,
-    reports: Option<Arc<TaskReports>>,
-    input_method: Option<SpIBinder>,
+    process: Option<Arc<Process>>,
     host: Arc<dyn VmHost>,
 ) -> SpIBinder {
     BnUiAgent::new_binder(
         UiAgent {
             composer,
             input,
-            reports,
-            input_method,
+            process,
             dims: Mutex::default(),
             host,
         },

@@ -3,7 +3,8 @@
 //! goes to the registry in the system process (atl_services_types::compositor_registry has the protocol). The display comes from the registry (GET_DISPLAY) before the compositor is made; the rest of
 //! the process's environment from its own property area, as atld wrote it.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use atl_services_types::compositor_registry::{
@@ -15,10 +16,10 @@ use binder::binder_impl::{Binder, BorrowedParcel, IBinderInternal, TransactionCo
 use binder::{Interface, SpIBinder, StatusCode, Strong, declare_binder_interface};
 
 use atl_compositor::model::CompositorConfig;
-use atl_platform_ui::{LooperPoster, PhysSize, PlatformUi, Scale, WindowAttributes};
+use atl_platform_ui::{LooperPoster, PhysSize, PlatformUi, Scale, Ui, WindowAttributes};
 
 use crate::host::{Composer, ComposerConfig, Presenter, VmHost};
-use crate::input::{self, Message, ONLY_TASK};
+use crate::input::{self, InputSender, Message};
 use crate::outbox::Outbox;
 use crate::sink::{FirstFrame, ReportSink};
 use crate::task_reports::TaskReports;
@@ -92,14 +93,48 @@ fn display() -> Result<DisplayModel, String> {
     DisplayModel::parse_arg(&arg)
 }
 
-/// What TASK_INFO answers for a process with a Task.
-struct TaskInfo {
-    /// the Task's number (tasks.rs TaskId::raw)
-    task: i32,
-    size: PhysSize,
-    /// The scale `size` is expressed in.
-    scale: Scale,
-    package: String,
+/// The Task a window opens for: what TASK_INFO answers for the launch Task, with the starting window to show.
+pub struct TaskSpec {
+    /// the Task's number (tasks.rs TaskId::raw): the window's layer stack, input and reports are keyed by it
+    pub task: i32,
+    /// the opening size, physical px at `scale`
+    pub size: PhysSize,
+    pub scale: Scale,
+    /// the Task's package: the window's app id and first title
+    pub package: String,
+    pub splash: Option<Splash>,
+}
+
+/// What every Task window of a UI-mode process shares, made once at the compositor's start: the compositor, the input thread's sender, the outbox (outbox.rs), the in-app input method and the toolkit
+/// (kept attached for the process). Its windows' reports, by Task, so the UI agent reaches them.
+pub struct Process {
+    pub(crate) composer: Arc<Composer>,
+    pub(crate) input: InputSender<Message>,
+    pub(crate) outbox: Arc<dyn LooperPoster>,
+    /// the app's IInputMethod (atl-ime), IMMS-lite binds it (UI agent INPUT_METHOD)
+    pub(crate) input_method: SpIBinder,
+    toolkit: Arc<PlatformUi>,
+    reports: Mutex<BTreeMap<i32, Arc<TaskReports>>>,
+}
+
+impl Process {
+    /// The toolkit every Task window of the process opens on ([`open`]).
+    pub fn toolkit(&self) -> &Arc<PlatformUi> {
+        &self.toolkit
+    }
+
+    /// A window of Task `task` was added (UI agent WINDOW_SURFACE or INPUT_SERVER): its reports hear of it. A Task with no window brought up has none.
+    pub(crate) fn window_added(&self, task: i32) {
+        let reports = self
+            .reports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&task)
+            .cloned();
+        if let Some(reports) = reports {
+            reports.window_added();
+        }
+    }
 }
 
 /// Physical pixels per desktop logical pixel at `dpi`: 1 dp is 1 logical pixel. The one conversion (a per-app density multiplier would divide here).
@@ -107,8 +142,8 @@ pub(crate) fn window_scale(dpi: i32) -> Option<Scale> {
     Scale::new(f64::from(dpi) / f64::from(DENSITY_DEFAULT))
 }
 
-/// The TASK_INFO transaction: the size this process's window opens at, its scale, its Task's package and number, from the services (compositor_registry.rs); None for a process with no Task (empty package). With a Task the size and the number must be positive.
-fn task_info() -> Result<Option<TaskInfo>, String> {
+/// The TASK_INFO transaction: the size this process's window opens at, its scale, its Task's package and number, from the services (compositor_registry.rs), no splash; None for a process with no Task (empty package). With a Task the size and the number must be positive.
+fn task_info() -> Result<Option<TaskSpec>, String> {
     let proxy = registry()?;
     let binder = proxy.as_binder();
     let data = binder.prepare_transact().map_err(|e| e.to_string())?;
@@ -127,11 +162,12 @@ fn task_info() -> Result<Option<TaskInfo>, String> {
     }
     let side = |v: i32| u32::try_from(v).ok().filter(|v| *v > 0);
     match (side(width), side(height), window_scale(dpi)) {
-        (Some(width), Some(height), Some(scale)) if task > 0 => Ok(Some(TaskInfo {
+        (Some(width), Some(height), Some(scale)) if task > 0 => Ok(Some(TaskSpec {
             task,
             size: PhysSize { width, height },
             scale,
             package,
+            splash: None,
         })),
         _ => Err(format!(
             "task info task {task} {width}x{height} at {dpi} dpi: not a Task and size"
@@ -166,31 +202,61 @@ fn register(ui_agent: &SpIBinder, composer: &SpIBinder) -> Result<(), String> {
     Ok(())
 }
 
-/// UI mode's window, opened before ART boots (launcher step 1d): the services' size and package for this process's Task (TASK_INFO, a main-thread transaction: no thread pool is needed for a synchronous call),
-/// the window at that size, so its first bounds report changes nothing, with the app id named before its first commit, showing the starting window from `ro.atl.splash`. `started`: the launcher's start, the origin of the `splash:` lines.
+/// UI mode's launch window, opened before ART boots (launcher step 1d): the services' Task, size and package for this process (TASK_INFO, a main-thread transaction: no thread pool is needed for a synchronous call),
+/// showing the starting window from `ro.atl.splash` ([`open`]). The token carries the toolkit to [`start`]'s [`Process`]. `started`: the launcher's start, the origin of the `splash:` lines.
 /// No Task (a provider, service or receiver process): no window -- AOSP shows none, and a second toplevel took the desktop focus from the app's.
 pub fn open_window(ui: PlatformUi, started: Instant) -> Result<Option<OpenWindow>, String> {
-    let Some(TaskInfo {
-        task,
-        size,
-        scale,
-        package,
-    }) = task_info()?
-    else {
+    let Some(mut spec) = task_info()? else {
         return Ok(None);
     };
-    let splash = optional_property(SPLASH_PROPERTY)?
+    spec.splash = optional_property(SPLASH_PROPERTY)?
         .map(|arg| Splash::parse_arg(&arg))
         .transpose()?;
+    // TASK_INFO above is a binder call: it stays on this app thread, never on the display thread (display-thread plan D2 rule B1); the window is made there by `call`
+    open(&Arc::new(ui), spec, started).map(Some)
+}
+
+/// Opens the toplevel of Task `spec.task` on `ui`'s display thread (by `call`, from any app thread but that one), at its size, so its first bounds report changes nothing, with the app id named before
+/// its first commit, showing its starting window. Nothing is wired to the compositor until [`bring_up`]. `started`: the origin of the `splash:` lines.
+pub fn open(ui: &Arc<PlatformUi>, spec: TaskSpec, started: Instant) -> Result<OpenWindow, String> {
     // Titled by the package until the first activity's setTaskDescription (onApplyThemeResource, in its create) brings the task label (UI agent TASK_TITLE): resolving that needs the app's Java side.
     let attributes = WindowAttributes {
-        title: package.clone(),
-        app_id: Some(atl_launch::app_id(&package).map_err(|e| e.to_string())?),
-        size,
-        scale,
+        title: spec.package.clone(),
+        app_id: Some(atl_launch::app_id(&spec.package).map_err(|e| e.to_string())?),
+        size: spec.size,
+        scale: spec.scale,
     };
-    // TASK_INFO above is a binder call: it stays on this app thread, never on the display thread (display-thread plan D2 rule B1); the window is made there by `call`
-    ui_window::open(ui, task, attributes, splash, started).map(Some)
+    ui_window::open(Arc::clone(ui), spec.task, attributes, spec.splash, started)
+}
+
+/// Installs the window `opened` in `process`: its Task's mailbox and reports, its session on the display thread, wired to the compositor (from here its scenes replace the starting window).
+/// Blocks until installed (`call`): any app thread but the display thread, the outbox, and main after attach. Returns the Task's reports (the caller may wait for its display: `wait_settled`).
+pub fn bring_up(process: &Arc<Process>, opened: OpenWindow) -> Result<Arc<TaskReports>, String> {
+    let task = opened.task();
+    let stack = crate::host::task_stack(task)
+        .ok_or_else(|| format!("ui window: task {task} is no Task"))?;
+    let mailbox = process
+        .composer
+        .mailbox(stack)
+        .ok_or_else(|| "ui window: the composer has no mailboxes".to_owned())?;
+    let reports = TaskReports::new(
+        task,
+        Arc::clone(&process.outbox),
+        Arc::clone(&process.composer),
+    );
+    process
+        .reports
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(task, Arc::clone(&reports));
+    ui_window::install(
+        opened,
+        Arc::clone(process),
+        stack,
+        mailbox,
+        Arc::clone(&reports),
+    )?;
+    Ok(reports)
 }
 
 /// Starts this process's compositor and registers it. Call it with libbinder's thread pool running (the registry's reply and libgui's calls arrive on its threads) and before anything uses libgui.
@@ -244,29 +310,25 @@ pub fn start(host: Arc<dyn VmHost>, window: Option<OpenWindow>) -> Result<Arc<Co
         crate::tilt::spawn(tilt, move || composer.display().rotation)?;
     }
     // the in-app input method exists only with a window: its desktop side is the window's TextInput (headless: none, IMMS-lite answers NO_IME)
-    let mut input_method = None;
-    let reports = if let Some(window) = window {
-        let invoker = window
-            .invoker()
+    let process = if let Some(window) = window {
+        let toolkit = window
+            .toolkit()
             .ok_or_else(|| "ui window: already installed".to_owned())?;
         // the outbox first: the input method's connection calls are sent there (display-thread rule B1)
         let outbox: Arc<dyn LooperPoster> = Arc::new(Outbox::spawn(threads)?);
-        input_method = Some(atl_ime::new_binder(Arc::new(invoker), Arc::clone(&outbox)));
+        let input_method = atl_ime::new_binder(Arc::new(toolkit.invoker()), Arc::clone(&outbox));
         composer
             .start(threads, Presenter::Window)
             .map_err(|e| format!("frame clock thread: {e}"))?;
-        let mailbox = composer
-            .mailbox(ONLY_TASK as u32)
-            .ok_or_else(|| "ui window: the composer has no mailboxes".to_owned())?;
-        let reports = TaskReports::new(window.task(), Arc::clone(&outbox), Arc::clone(&composer));
-        ui_window::install(
-            window,
-            Arc::clone(&composer),
-            mailbox,
-            input_tx.clone(),
-            Arc::clone(&reports),
+        let process = Arc::new(Process {
+            composer: Arc::clone(&composer),
+            input: input_tx.clone(),
             outbox,
-        )?;
+            input_method,
+            toolkit,
+            reports: Mutex::default(),
+        });
+        let reports = bring_up(&process, window)?;
         // the window's display before REGISTER, so before bindApplication: its first commit answered and the monitor it entered adopted (task_reports.rs wait_settled)
         let waited = Instant::now();
         reports.wait_settled();
@@ -275,7 +337,7 @@ pub fn start(host: Arc<dyn VmHost>, window: Option<OpenWindow>) -> Result<Arc<Co
             waited.elapsed().as_micros(),
             composer.display().to_arg()
         );
-        Some(reports)
+        Some(process)
     } else {
         let first_frame = input_tx.clone();
         composer
@@ -296,13 +358,8 @@ pub fn start(host: Arc<dyn VmHost>, window: Option<OpenWindow>) -> Result<Arc<Co
     let surface_flinger_aidl = service::new_binder(Arc::clone(&composer));
     // the registry gets its own reference: the service view takes the object below
     let registered_composer = surface_flinger_aidl.clone();
-    let ui_agent = ui_agent::new_binder(
-        Arc::clone(&composer),
-        input_tx,
-        reports,
-        input_method,
-        Arc::clone(&host),
-    );
+    let ui_agent =
+        ui_agent::new_binder(Arc::clone(&composer), input_tx, process, Arc::clone(&host));
     if cfg!(feature = "break-no-serve") {
         // break `no-serve` (xtask composer `--break-view`): the binders die with this frame, nothing serves the names, so libgui's lookup must fail the gate
         drop((surface_flinger, surface_flinger_aidl));

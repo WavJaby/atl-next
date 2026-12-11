@@ -139,6 +139,11 @@ pub const BACKPRESSURE_BOUND_NS: i64 = 100_000_000;
 /// A Task's window root is in the stack numbered by its Task (positive, tasks.rs in the services), so no Task's stack is this one. Headless, the sink shows every stack.
 pub const NO_TASK_STACK: u32 = 0;
 
+/// The layer stack of Task `task`'s window root: its number; None for a number that is no Task's (not positive).
+pub fn task_stack(task: i32) -> Option<u32> {
+    u32::try_from(task).ok().filter(|s| *s != NO_TASK_STACK)
+}
+
 /// What a UI-mode tick does with the core, for one layer stack's mailbox.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Latching {
