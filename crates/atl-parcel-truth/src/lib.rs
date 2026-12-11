@@ -39,7 +39,7 @@ use atl_parcelables::android::content::pm::{
 };
 use atl_parcelables::android::content::res::{CompatibilityInfo, Configuration};
 use atl_parcelables::android::content::{ComponentName, Intent, IntentFilter};
-use atl_parcelables::android::graphics::Rect;
+use atl_parcelables::android::graphics::{Point, Rect};
 use atl_parcelables::android::hardware::OverlayProperties;
 use atl_parcelables::android::hardware::display::WifiDisplayStatus;
 use atl_parcelables::android::location::provider::ProviderProperties;
@@ -410,6 +410,7 @@ fn round_trip(class: &str, input: &[u8], mode: i32) -> Result<Vec<u8>, String> {
         }
         "android.view.DisplayInfo" => round_trip_as::<DisplayInfo>(input, mode),
         "android.graphics.Rect" => round_trip_as::<Rect>(input, mode),
+        "android.graphics.Point" => round_trip_as::<Point>(input, mode),
         "android.hardware.OverlayProperties" => round_trip_as::<OverlayProperties>(input, mode),
         "android.hardware.display.WifiDisplayStatus" => {
             round_trip_as::<WifiDisplayStatus>(input, mode)

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 //! The `display` service (Context.DISPLAY_SERVICE): the converter's IDisplayManager stub answering for display 0 from the display the Tasks own (tasks.rs `Tasks::display`: computed from atld's `--monitor` and `--declare-display` at start, then from each window's monitor via registry REPORT_MONITOR); registered callbacks hear each change ([`DisplayCallbacks`]).
-//! getDisplayInfo is display 0's record (DisplayManagerService.getDisplayInfo: null for any other id) and getDisplayIds lists display 0; getOverlaySupport is AOSP's no-HWC default; getWifiDisplayStatus is AOSP's status without a WifiDisplayAdapter.
+//! getStableDisplaySize is its natural size; getDisplayInfo is display 0's record (DisplayManagerService.getDisplayInfo: null for any other id) and getDisplayIds lists display 0; getOverlaySupport is AOSP's no-HWC default; getWifiDisplayStatus is AOSP's status without a WifiDisplayAdapter.
 //! Every other method keeps the stub's default body, so each call is counted by the reply hook (atl-diag) and answered UNKNOWN_TRANSACTION.
 
 use atl_aidl::aidl::android::hardware::display::IDisplayManager::{
     BnDisplayManager, EnforcePermission, IDisplayManager,
 };
+use atl_parcelables::android::graphics::Point;
 use atl_parcelables::android::hardware::OverlayProperties;
 use atl_parcelables::android::hardware::display::WifiDisplayStatus;
 use atl_parcelables::android::view::DisplayInfo;
@@ -170,6 +171,12 @@ impl IDisplayManager for DisplayManager {
         Ok(Some(WifiDisplayStatus::default()))
     }
 
+    /// DisplayManagerService.getStableDisplaySize:4715 -> getStableDisplaySizeInternal: never null (`new Point()` when no size is recorded). AOSP records the default display's natural size at first boot
+    /// (recordStableDisplayStatsIfNeededLocked:2708, persisted); here the model's natural size is read at each call, so a rotation never changes it. The size persists nowhere: a monitor change moves it.
+    fn r#getStableDisplaySize(&self) -> binder::Result<Option<Point>> {
+        Ok(Some(stable_display_size(&self.tasks.display())))
+    }
+
     /// DisplayManagerService.getDisplayIds: display 0, whether or not disabled displays are asked for (the model has no other).
     fn r#getDisplayIds(&self, _include_disabled: bool) -> binder::Result<Option<Vec<i32>>> {
         Ok(Some(vec![DEFAULT_DISPLAY]))
@@ -209,6 +216,12 @@ impl DisplayManager {
             .register(ThreadState::get_calling_pid(), callback, mask)
             .map_err(Status::from)
     }
+}
+
+/// DisplayInfo.getNaturalWidth / getNaturalHeight of the display: the unrotated size.
+fn stable_display_size(m: &DisplayModel) -> Point {
+    let (x, y) = m.natural_size();
+    Point { x, y }
 }
 
 /// Millimetres per inch: the unit of the panel's size (`DisplayModel::physical_mm`) and of the dpi.
@@ -344,6 +357,15 @@ mod tests {
         let (x, y) = physical_dpi(&shown);
         assert!((x - 242.2).abs() < 0.05, "{x}");
         assert!((y - 241.9).abs() < 0.05, "{y}");
+    }
+
+    /// getStableDisplaySize is the natural size: a landscape 2880x1800 panel and the same panel turned a quarter (shown 1800x2880) both answer 2880x1800 (AOSP getNaturalWidth / Height, hand values).
+    #[test]
+    fn stable_size_is_unrotated() {
+        let landscape = DisplayModel::from_monitor(2880, 1800, None, 1.6, 0, None);
+        assert_eq!(stable_display_size(&landscape), Point { x: 2880, y: 1800 });
+        let turned = DisplayModel::from_monitor(1800, 2880, None, 1.6, 1, None);
+        assert_eq!(stable_display_size(&turned), Point { x: 2880, y: 1800 });
     }
 
     /// No panel size (a host that reports 0 mm, or a declared display with no panel): the physical dpi is the density on both axes.

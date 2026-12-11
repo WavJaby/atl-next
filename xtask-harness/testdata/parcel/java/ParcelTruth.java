@@ -421,6 +421,8 @@ public class ParcelTruth {
         check("InputDevice", inputDevice(-1, "Virtual", "atl:virtual-keyboard", InputDevice.SOURCE_KEYBOARD, InputDevice.KEYBOARD_TYPE_ALPHABETIC, keymap), InputDevice.CREATOR);
         check("InputDevice:pointer", inputDevice(1, "ATL pointer", "atl:pointer", InputDevice.SOURCE_MOUSE, 0, keymap), InputDevice.CREATOR);
         check("Rect", new Rect(1, 2, 3, 4), Rect.CREATOR);
+        // IDisplayManager.getStableDisplaySize's reply (atl-services display.rs): the default display's natural size
+        check("Point", new android.graphics.Point(2880, 1800), android.graphics.Point.CREATOR);
         // IDisplayManager.getOverlaySupport's reply (atl-services display.rs overlay_support): AOSP's no-HWC default, built by its own native nCreateDefault
         check("OverlayProperties", OverlayProperties.getDefault(), OverlayProperties.CREATOR);
         // IDisplayManager.getWifiDisplayStatus's reply (atl-services display.rs): DisplayManagerService's status without a WifiDisplayAdapter
