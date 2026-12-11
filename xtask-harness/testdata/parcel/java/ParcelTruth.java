@@ -480,7 +480,7 @@ public class ParcelTruth {
         checkImeDispatcher("ImeOnBackInvokedDispatcher");
         // IBatteryStats.takeUidSnapshotsAsync: the receiver's binder, and the snapshot a uid with no battery data gets (an empty writer)
         checkResultReceiver("ResultReceiver");
-        check("HealthStatsParceler", new android.os.health.HealthStatsParceler(new android.os.health.HealthStatsWriter(android.os.health.UidHealthStats.CONSTANTS)), android.os.health.HealthStatsParceler.CREATOR);
+        checkHealthStatsParceler("HealthStatsParceler");
         // IWindowSession.setOnBackInvokedCallbackInfo's argument (atl-services window.rs)
         checkBackCallbackInfo("OnBackInvokedCallbackInfo");
         // show/hideSoftInput's token and getInputMethodList's empty answer (atl-services input_method.rs)
@@ -540,6 +540,29 @@ public class ParcelTruth {
         p.setLong(v);
         p.setString(s);
         return p;
+    }
+
+    /// HealthStatsParceler throws on re-parcel once built from a Parcel, so no javaAgain: bytes equal Java's, then Java reads them whole and yields its HealthStats.
+    static void checkHealthStatsParceler(String name) {
+        Parcelable p = new android.os.health.HealthStatsParceler(new android.os.health.HealthStatsWriter(android.os.health.UidHealthStats.CONSTANTS));
+        byte[] java = marshal(p);
+        byte[] rust = roundTrip(p.getClass().getName(), java, MODE_PLAIN);
+        if (rust == null) {
+            result(false, name, "rust: " + lastError());
+            return;
+        }
+        if (!Arrays.equals(java, rust)) {
+            result(false, name, "rust bytes differ from java's at byte " + firstDiff(java, rust) + " (" + rust.length + " vs " + java.length + ")");
+            return;
+        }
+        Parcel parcel = Parcel.obtain();
+        parcel.unmarshall(rust, 0, rust.length);
+        parcel.setDataPosition(0);
+        android.os.health.HealthStatsParceler back = android.os.health.HealthStatsParceler.CREATOR.createFromParcel(parcel);
+        int stopped = parcel.dataPosition();
+        parcel.recycle();
+        boolean ok = stopped == rust.length && back.getHealthStats() != null;
+        result(ok, name, ok ? java.length + " bytes, java reads rust's bytes into a HealthStats" : "java read " + stopped + " of " + rust.length + " bytes");
     }
 
     static void checkImeToken(String name) {
