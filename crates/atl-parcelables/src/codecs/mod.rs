@@ -103,6 +103,7 @@ pub mod android {
         pub mod LocaleList;
         pub mod Message;
         pub mod Messenger;
+        pub mod UserHandle;
         pub mod WorkSource;
         pub mod storage {
             pub mod StorageVolume;

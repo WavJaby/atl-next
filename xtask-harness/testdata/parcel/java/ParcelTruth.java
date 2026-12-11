@@ -491,6 +491,7 @@ public class ParcelTruth {
         // IBatteryPropertiesRegistrar.getProperty's out value (atl-services battery.rs): both fields set, and the string left null as every numeric property leaves it
         check("BatteryProperty", batteryProperty(42L, "x"), android.os.BatteryProperty.CREATOR);
         check("BatteryProperty:null-string", batteryProperty(-7L, null), android.os.BatteryProperty.CREATOR);
+        check("UserHandle", android.os.UserHandle.of(10), android.os.UserHandle.CREATOR);
 
         selfTests(config, intent, entries);
         System.out.println("pt summary " + failures + " failed");

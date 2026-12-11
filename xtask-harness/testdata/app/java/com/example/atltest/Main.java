@@ -1298,6 +1298,7 @@ public class Main extends Activity {
         Log.i("AtlTest", "shortcut: " + shortcuts());
         Log.i("AtlTest", "keyguard: " + keyguard());
         Log.i("AtlTest", "credential: " + credential());
+        Log.i("AtlTest", "crossprofileapps: " + crossProfile());
         Log.i("AtlTest", "sharedlibs: " + sharedLibraries());
         Log.i("AtlTest", "bigquery: " + bigQuery());
         Log.i("AtlTest", "nullservices: " + nullServices());
@@ -2690,6 +2691,25 @@ public class Main extends Activity {
                     });
             done.await(10, java.util.concurrent.TimeUnit.SECONDS);
             return "enabled=" + enabled + " get=" + outcome[0];
+        } catch (Throwable t) {
+            return "threw " + t;
+        }
+    }
+
+    /** CrossProfileApps on a user without profiles: targets, what is allowed across profiles, and a start into the own user; "absent" without the manager; else what it threw. */
+    private String crossProfile() {
+        try {
+            android.content.pm.CrossProfileApps apps = getSystemService(android.content.pm.CrossProfileApps.class);
+            if (apps == null) {
+                return "absent";
+            }
+            String start = "started";
+            try {
+                apps.startMainActivity(getComponentName(), android.os.Process.myUserHandle());
+            } catch (SecurityException e) {
+                start = "SecurityException";
+            }
+            return "targets=" + apps.getTargetUserProfiles().size() + " interact=" + apps.canInteractAcrossProfiles() + " request=" + apps.canRequestInteractAcrossProfiles() + " start=" + start;
         } catch (Throwable t) {
             return "threw " + t;
         }

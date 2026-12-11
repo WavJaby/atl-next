@@ -747,6 +747,24 @@ mirrors = [
     "packages/modules/StatsD/service/java/com/android/server/stats/StatsManagerService.java#waitForStatsd",
 ]
 
+[crossprofileapps]
+src = ["crates/atl-services/src/cross_profile_apps.rs"]
+mirrors = [
+    "frameworks/base/services/core/java/com/android/server/pm/CrossProfileAppsServiceImpl.java#getTargetUserProfiles",
+    "frameworks/base/services/core/java/com/android/server/pm/CrossProfileAppsServiceImpl.java#getTargetUserProfilesUnchecked",
+    "frameworks/base/services/core/java/com/android/server/pm/CrossProfileAppsServiceImpl.java#startActivityAsUser",
+    "frameworks/base/services/core/java/com/android/server/pm/CrossProfileAppsServiceImpl.java#startActivityAsUserByIntent",
+    "frameworks/base/services/core/java/com/android/server/pm/CrossProfileAppsServiceImpl.java#canInteractAcrossProfiles",
+    "frameworks/base/services/core/java/com/android/server/pm/CrossProfileAppsServiceImpl.java#canRequestInteractAcrossProfiles",
+    "frameworks/base/services/core/java/com/android/server/pm/CrossProfileAppsServiceImpl.java#canConfigureInteractAcrossProfiles",
+    "frameworks/base/services/core/java/com/android/server/pm/CrossProfileAppsServiceImpl.java#canUserAttemptToConfigureInteractAcrossProfiles",
+    "frameworks/base/services/core/java/com/android/server/pm/CrossProfileAppsServiceImpl.java#setInteractAcrossProfilesAppOp",
+    "frameworks/base/services/core/java/com/android/server/pm/CrossProfileAppsServiceImpl.java#resetInteractAcrossProfilesAppOps",
+    "frameworks/base/services/core/java/com/android/server/pm/CrossProfileAppsServiceImpl.java#clearInteractAcrossProfilesAppOps",
+    "frameworks/base/services/core/java/com/android/server/pm/CrossProfileAppsServiceImpl.java#verifyCallingPackage",
+    "frameworks/base/services/core/java/com/android/server/pm/UserManagerService.java#getProfileIds",
+]
+
 [credential]
 src = ["crates/atl-services/src/credential.rs"]
 mirrors = [

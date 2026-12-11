@@ -85,6 +85,8 @@ pub mod content;
 #[cfg(feature = "converter")]
 pub mod credential;
 #[cfg(feature = "converter")]
+pub mod cross_profile_apps;
+#[cfg(feature = "converter")]
 pub mod device_idle;
 #[cfg(feature = "converter")]
 pub mod device_policy;
