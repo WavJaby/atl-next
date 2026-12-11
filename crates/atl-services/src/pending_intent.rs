@@ -59,6 +59,34 @@ pub const INTENT_SENDER_FOREGROUND_SERVICE: i32 = 5;
 pub const INTENT_SENDER_UNKNOWN: i32 = 0;
 /// PendingIntent.FLAG_IMMUTABLE (PendingIntent.java:266): not a lookup flag, so it stays in the key, where getInfoForIntentSender reads it.
 pub const FLAG_IMMUTABLE: i32 = 1 << 26;
+/// PendingIntent.FLAG_MUTABLE, FLAG_ALLOW_UNSAFE_IMPLICIT_INTENT (PendingIntent.java:281, 304).
+const FLAG_MUTABLE: i32 = 1 << 25;
+const FLAG_ALLOW_UNSAFE_IMPLICIT_INTENT: i32 = 1 << 24;
+/// BLOCK_MUTABLE_IMPLICIT_PENDING_INTENT is @EnabledSince(UPSIDE_DOWN_CAKE) (PendingIntent.java:174-177).
+const UPSIDE_DOWN_CAKE: i32 = 34;
+
+/// The IllegalArgumentException message for a new mutable PendingIntent around an implicit intent (ActivityManagerService.java:5509-5529, rule
+/// PendingIntent.isNewMutableDisallowedImplicitPendingIntent); None: allowed. The activity-result kind is exempt. `target_sdk`: the creator package's, None if unknown.
+pub fn refuse_mutable_implicit(
+    kind: i32,
+    flags: i32,
+    intent: &Intent,
+    package: &str,
+    target_sdk: Option<i32>,
+) -> Option<String> {
+    let refused = kind != INTENT_SENDER_ACTIVITY_RESULT
+        && flags & FLAG_NO_CREATE == 0
+        && flags & FLAG_MUTABLE != 0
+        && flags & FLAG_ALLOW_UNSAFE_IMPLICIT_INTENT == 0
+        && intent.component.is_none()
+        && intent.package.is_none()
+        && target_sdk.is_none_or(|sdk| sdk >= UPSIDE_DOWN_CAKE);
+    refused.then(|| {
+        format!(
+            "{package}: Targeting U+ (version {UPSIDE_DOWN_CAKE} and above) disallows creating or retrieving a PendingIntent with FLAG_MUTABLE, an implicit Intent within and without FLAG_NO_CREATE and FLAG_ALLOW_UNSAFE_IMPLICIT_INTENT for security reasons. To retrieve an already existing PendingIntent, use FLAG_NO_CREATE, however, to create a new PendingIntent with an implicit Intent use FLAG_IMMUTABLE."
+        )
+    })
+}
 
 /// BroadcastOptions Bundle keys (BroadcastOptions.java :123-142) and BroadcastOptions.FLAG_IS_ALARM_BROADCAST (:88): set on every alarm send, and only SYSTEM_UID may send it.
 pub const KEY_TEMP_DURATION: &str = "android:broadcast.temporaryAppAllowlistDuration";
@@ -525,5 +553,30 @@ mod tests {
         fill_in(&mut base, &other, FILL_IN_ACTION);
         assert_eq!(base.action.as_deref(), Some("a.SENT"));
         assert_eq!(base.data.as_deref(), Some("content://base"));
+    }
+
+    /// Expected values from PendingIntent.java:478-493 and its EnabledSince(34); bits 25 MUTABLE, 24 ALLOW_UNSAFE, 26 IMMUTABLE, 29 NO_CREATE.
+    #[test]
+    fn mutable_implicit_is_refused_from_target_34() {
+        let implicit = intent(Some("a.ACT"), None, None, 0);
+        let refused = |flags: i32, i: &Intent, sdk| {
+            refuse_mutable_implicit(INTENT_SENDER_BROADCAST, flags, i, "p.app", Some(sdk)).is_some()
+        };
+        let mutable = 1 << 25;
+        assert!(refused(mutable, &implicit, 34));
+        assert!(!refused(mutable, &implicit, 33));
+        assert!(!refused(mutable, &intent(None, None, Some("p.app"), 0), 34));
+        let explicit = Intent {
+            component: Some(Default::default()),
+            ..Intent::default()
+        };
+        assert!(!refused(mutable, &explicit, 34));
+        assert!(!refused(1 << 26, &implicit, 34));
+        assert!(!refused(mutable | 1 << 29, &implicit, 34));
+        assert!(!refused(mutable | 1 << 24, &implicit, 34));
+        let result_kind = INTENT_SENDER_ACTIVITY_RESULT;
+        assert!(
+            refuse_mutable_implicit(result_kind, mutable, &implicit, "p.app", Some(34)).is_none()
+        );
     }
 }

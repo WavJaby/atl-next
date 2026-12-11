@@ -3890,10 +3890,16 @@ impl IActivityManager for ActivityManager {
         user_id: i32,
     ) -> binder::Result<Option<Strong<dyn IIntentSender>>> {
         let uid = ThreadState::get_calling_uid();
+        let package = package.unwrap_or_default();
+        let packages = self.inner.packages.snapshot();
         if let Some(intents) = intents {
             if intents.is_empty() {
                 return Err(illegal_argument("Intents array length must be >= 1"));
             }
+            // CompatChanges.isChangeEnabled of the named package; an unknown one gets the change's default, enabled
+            let target_sdk = packages
+                .by_name(package)
+                .map(|p| p.app().target_sdk_version);
             for intent in intents.iter().flatten() {
                 if kind == pending_intent::INTENT_SENDER_BROADCAST
                     && intent.flags & FLAG_RECEIVER_BOOT_UPGRADE != 0
@@ -3902,6 +3908,11 @@ impl IActivityManager for ActivityManager {
                         "Can't use FLAG_RECEIVER_BOOT_UPGRADE here",
                     ));
                 }
+                if let Some(msg) = pending_intent::refuse_mutable_implicit(
+                    kind, flags, intent, package, target_sdk,
+                ) {
+                    return Err(illegal_argument(&msg));
+                }
             }
             if resolved_types.is_some_and(|t| t.len() != intents.len()) {
                 return Err(illegal_argument(
@@ -3909,8 +3920,6 @@ impl IActivityManager for ActivityManager {
                 ));
             }
         }
-        let package = package.unwrap_or_default();
-        let packages = self.inner.packages.snapshot();
         let owned = permission::is_system_or_root(uid) || packages.is_same_app(package, uid);
         if !owned {
             return Err(security(&format!(
