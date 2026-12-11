@@ -203,6 +203,8 @@ const BATTERY_STATS: &str = "batterystats";
 const BATTERY_PROPERTIES: &str = "batteryproperties";
 /// Context.APP_OPS_SERVICE.
 const APP_OPS: &str = "appops";
+/// Context.USAGE_STATS_SERVICE (Context.java): SystemServer starts UsageStatsService on every phone.
+const USAGE_STATS: &str = "usagestats";
 /// Context.PERMISSION_CHECKER_SERVICE.
 const PERMISSION_CHECKER: &str = "permission_checker";
 /// WebViewFactory.WEBVIEW_UPDATE_SERVICE_NAME.
@@ -725,6 +727,19 @@ fn main() -> Result<()> {
     .context("addService slice")?;
     binder::add_service(DEVICE_POLICY, atl_services::device_policy::new_binder())
         .context("addService device_policy")?;
+    binder::add_service(
+        USAGE_STATS,
+        atl_services::usagestats::new_binder(
+            Arc::clone(&table),
+            Arc::clone(&permissions),
+            atl_services::appops::AppOps::new(
+                Arc::clone(&permissions),
+                Arc::clone(&table),
+                Arc::clone(&uid_views),
+            ),
+        ),
+    )
+    .context("addService usagestats")?;
     if !a.omit_service.iter().any(|s| s == BATTERY_STATS) {
         // BatteryService's constructor waits for the declared health HAL (HealthServiceWrapperAidl); undeclared = atld ran without `--health`: no battery services, said so
         if binder::is_declared(atl_services::battery::IHEALTH).context("isDeclared IHealth")? {

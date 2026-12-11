@@ -10,6 +10,8 @@ pub const IGNORED: i32 = 1;
 pub const ERRORED: i32 = 2;
 pub const DEFAULT: i32 = 3;
 pub const FOREGROUND: i32 = 4;
+/// AppOpsManager.OP_GET_USAGE_STATS (AppOpsManager.java).
+pub const GET_USAGE_STATS: i32 = 43;
 
 /// One op's AppOpInfo: default mode, switch code, permission.
 pub type Op = (i32, usize, Option<&'static str>);
@@ -63,7 +65,7 @@ pub const OPS: [Op; 163] = [
     (ALLOWED, 40, Some("android.permission.WAKE_LOCK")), // 40 WAKE_LOCK
     (ALLOWED, 0, None), // 41 MONITOR_LOCATION
     (ALLOWED, 0, None), // 42 MONITOR_HIGH_POWER_LOCATION
-    (DEFAULT, 43, Some("android.permission.PACKAGE_USAGE_STATS")), // 43 GET_USAGE_STATS
+    (DEFAULT, GET_USAGE_STATS as usize, Some("android.permission.PACKAGE_USAGE_STATS")), // 43 GET_USAGE_STATS
     (ALLOWED, 44, None), // 44 MUTE_MICROPHONE
     (ALLOWED, 45, None), // 45 TOAST_WINDOW
     (IGNORED, 46, None), // 46 PROJECT_MEDIA

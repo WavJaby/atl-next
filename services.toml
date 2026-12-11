@@ -668,6 +668,17 @@ mirrors = [
     "frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/DevicePolicyManagerService.java#DevicePolicyManagerService",
 ]
 
+[usagestats]
+src = ["crates/atl-services/src/usagestats.rs"]
+mirrors = [
+    "frameworks/base/services/java/com/android/server/SystemServer.java#startOtherServices",
+    "frameworks/base/services/usage/java/com/android/server/usage/UsageStatsService.java#UsageStatsService",
+    "frameworks/base/services/usage/java/com/android/server/usage/UsageStatsService.java#hasQueryPermission",
+    "frameworks/base/apex/jobscheduler/service/java/com/android/server/usage/AppStandbyController.java#getAppStandbyBucket",
+    "frameworks/base/apex/jobscheduler/service/java/com/android/server/usage/AppStandbyController.java#getAppMinBucket",
+    "frameworks/base/apex/jobscheduler/service/java/com/android/server/usage/AppIdleHistory.java#getAppStandbyBuckets",
+]
+
 [sec_key_att_app_id_provider]
 src = ["crates/atl-services/src/key_attestation.rs"]
 mirrors = [

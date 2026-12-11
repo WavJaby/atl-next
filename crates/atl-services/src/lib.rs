@@ -156,6 +156,8 @@ pub mod ui_agents;
 #[cfg(feature = "converter")]
 pub mod uimode;
 #[cfg(feature = "converter")]
+pub mod usagestats;
+#[cfg(feature = "converter")]
 pub mod user;
 #[cfg(feature = "converter")]
 pub mod volume_listeners;
