@@ -871,6 +871,19 @@ impl Inner {
 
     /// The services' outbound effects under `st`: the calls go out in order, then the foreground changes the rules made are applied (foreground_effects_locked).
     fn services_out(&self, st: &mut State, calls: Vec<Call<Svc>>) {
+        // every way a service comes (back) up ends in a create: a start, a bind, a restart timer, an attach
+        for call in &calls {
+            let Call::Create { token, .. } = call else {
+                continue;
+            };
+            if let Some((package, class)) = st.services.component_of(token) {
+                atl_diag::answered(AM, "service created (realStartServiceLocked)");
+                log(format_args!(
+                    "create service {package}/{class} at={}",
+                    atl_diag::wall_stamp()
+                ));
+            }
+        }
         self.service_calls.post(calls);
         self.foreground_effects_locked(st);
     }
