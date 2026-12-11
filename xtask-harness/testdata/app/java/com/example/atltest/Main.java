@@ -1299,6 +1299,7 @@ public class Main extends Activity {
         Log.i("AtlTest", "keyguard: " + keyguard());
         Log.i("AtlTest", "credential: " + credential());
         Log.i("AtlTest", "crossprofileapps: " + crossProfile());
+        Log.i("AtlTest", "netdeath: " + netDeath());
         Log.i("AtlTest", "sharedlibs: " + sharedLibraries());
         Log.i("AtlTest", "bigquery: " + bigQuery());
         Log.i("AtlTest", "nullservices: " + nullServices());
@@ -2695,6 +2696,61 @@ public class Main extends Activity {
             return "threw " + t;
         }
     }
+
+    /** Callbacks one process asks for and then the next, each killed while holding them: "first=<accepted> second=<accepted>". Both fit the uid's limit of 99 only if a death gives them back. */
+    private String netDeath() {
+        try {
+            return "first=" + holdAndDie(NetHolder.First.class) + " second=" + holdAndDie(NetHolder.Second.class);
+        } catch (Throwable t) {
+            return "threw " + t;
+        }
+    }
+
+    /** NET_HELD callbacks registered by `holder`'s process (asked again while the services may not have seen the previous death yet), which is then killed. */
+    private int holdAndDie(Class<?> holder) throws Exception {
+        final java.util.concurrent.CompletableFuture<android.os.IBinder> bound = new java.util.concurrent.CompletableFuture<>();
+        android.content.ServiceConnection connection = new android.content.ServiceConnection() {
+            @Override
+            public void onServiceConnected(android.content.ComponentName name, android.os.IBinder service) {
+                bound.complete(service);
+            }
+
+            @Override
+            public void onServiceDisconnected(android.content.ComponentName name) {}
+        };
+        java.util.concurrent.ExecutorService executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            if (!bindService(new android.content.Intent(this, holder), android.content.Context.BIND_AUTO_CREATE, executor, connection)) {
+                throw new IllegalStateException("not bound: " + holder.getSimpleName());
+            }
+            android.os.IBinder service = bound.get(30, java.util.concurrent.TimeUnit.SECONDS);
+            int held = 0;
+            for (int attempt = 0; attempt < 50 && held < NET_HELD; attempt++) {
+                if (attempt > 0) {
+                    Thread.sleep(100);
+                }
+                android.os.Parcel data = android.os.Parcel.obtain();
+                android.os.Parcel reply = android.os.Parcel.obtain();
+                data.writeInt(NET_HELD - held);
+                service.transact(NetHolder.REGISTER, data, reply, 0);
+                held += reply.readInt();
+                data.recycle();
+                reply.recycle();
+            }
+            final java.util.concurrent.CountDownLatch dead = new java.util.concurrent.CountDownLatch(1);
+            service.linkToDeath(dead::countDown, 0);
+            unbindService(connection);
+            service.transact(NetHolder.DIE, android.os.Parcel.obtain(), null, android.os.IBinder.FLAG_ONEWAY);
+            if (!dead.await(30, java.util.concurrent.TimeUnit.SECONDS)) {
+                throw new IllegalStateException("still alive: " + holder.getSimpleName());
+            }
+            return held;
+        } finally {
+            executor.shutdown();
+        }
+    }
+
+    private static final int NET_HELD = 60;
 
     /** CrossProfileApps on a user without profiles: targets, what is allowed across profiles, and a start into the own user; "absent" without the manager; else what it threw. */
     private String crossProfile() {

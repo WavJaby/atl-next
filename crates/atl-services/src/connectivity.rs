@@ -196,7 +196,13 @@ struct Registration {
     /// Where its callbacks go.
     messenger: SpIBinder,
     /// Releases the registration when the caller's binder dies; unlinked by dropping.
-    _death: Option<DeathRecipient>,
+    _death: Option<ClientDeath>,
+}
+
+/// A death link on a caller's binder. The proxy is held with it: libbinder unlinks every recipient when a proxy's last strong reference drops, and the death is then never told.
+struct ClientDeath {
+    _recipient: DeathRecipient,
+    _client: SpIBinder,
 }
 
 /// NetworkCapabilities.satisfiedByNetworkCapabilities of `want` against our agent's `have`. The agent names no uid set, owner or requestor, so satisfiedByUids and satisfiedByRequestor always hold;
@@ -471,7 +477,10 @@ impl Shared {
             if client.link_to_death(&mut recipient).is_err() {
                 return Ok(request);
             }
-            death = Some(recipient);
+            death = Some(ClientDeath {
+                _recipient: recipient,
+                _client: client,
+            });
         }
         requests.push(Registration {
             uid,
