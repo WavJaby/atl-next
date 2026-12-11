@@ -5,16 +5,17 @@
 //! No default route -> no agent: the answers of a device with none (null network, metered, no callback).
 //! Changes: the host's watch (rtnetlink, atl-platform-host) says something changed; the services ask atld for the host's network over the control connection ([`HostNetwork`]). They never read GIO
 //! themselves: inside the sandbox GIO reaches no NetworkManager (DefaultNetwork doc).
-//! Transitions (ConnectivityService, pinned Connectivity module): TRACK_DEFAULT callbacks AVAILABLE / LOST / CAP_CHANGED / IP_CHANGED, and the sticky CONNECTIVITY_ACTION (sendConnectedBroadcast,
+//! Transitions (ConnectivityService, pinned Connectivity module): callbacks AVAILABLE / LOST / CAP_CHANGED / IP_CHANGED, and the sticky CONNECTIVITY_ACTION (sendConnectedBroadcast,
 //! sendLegacyNetworkBroadcast DISCONNECTED) with maxManifestReceiverApiLevel M.
-//! Network callbacks: requestNetwork of type TRACK_DEFAULT (ConnectivityManager.registerDefaultNetworkCallback) answers its NetworkRequest and, with an agent, sends CALLBACK_AVAILABLE to the caller's Messenger
-//! as ConnectivityService.callCallbackForRequest builds it. Not modelled (counted or silent): other request types, the client's death, onLosing (linger) on a default-network switch,
+//! Network callbacks: requestNetwork of type TRACK_DEFAULT (registerDefaultNetworkCallback) and listenForNetwork (registerNetworkCallback) share one registry: each answers its NetworkRequest, hears the
+//! agent only while the agent satisfies the request's capabilities, and is dropped on release or the death of the caller's binder. Messages as ConnectivityService.callCallbackForRequest builds them.
+//! Not modelled (counted or silent): other request types, the PendingIntent forms, onLosing (linger) on a default-network switch, blocked reasons (always none),
 //! FLAG_RECEIVER_REGISTERED_ONLY_BEFORE_BOOT (S9), EXTRA_INET_CONDITION, delivery groups.
 //! Known divergence: getNetworkInfo(type) for a type without an agent answers null where AOSP makes a fake DISCONNECTED NetworkInfo (getFilteredNetworkInfoForType -> makeFakeNetworkInfo).
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use atl_aidl::aidl::android::net::IConnectivityManager::{
     BnConnectivityManager, IConnectivityManager,
@@ -30,14 +31,35 @@ use atl_parcelables::codecs::android::net::NetworkCapabilities::*;
 use atl_parcelables::codecs::android::os::Bundle::Value;
 use atl_platform_host::{Connectivity, DefaultNetwork, LinkKind, NetworkSource, PlatformNetwork};
 use binder::{
-    BinderFeatures, ExceptionCode, FromIBinder, Interface, SpIBinder, Status, ThreadState,
+    BinderFeatures, DeathRecipient, ExceptionCode, FromIBinder, IBinder, Interface, SpIBinder,
+    Status, ThreadState,
 };
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use crate::packages::Permissions;
+use crate::packages::{PackageTable, Permissions};
 
 /// ConnectivityService.enforceAccessPermission: every query below needs it.
 const ACCESS_NETWORK_STATE: &str = "android.permission.ACCESS_NETWORK_STATE";
+/// hasWifiNetworkListenPermission: this one replaces ACCESS_NETWORK_STATE for a listen on Wi-Fi alone.
+const ACCESS_WIFI_STATE: &str = "android.permission.ACCESS_WIFI_STATE";
+/// restrictBackgroundRequestForCaller: its holders may see background networks.
+const CHANGE_NETWORK_STATE: &str = "android.permission.CHANGE_NETWORK_STATE";
+/// hasSettingsPermission: either one.
+const SETTINGS_PERMISSIONS: [&str; 2] = [
+    "android.permission.NETWORK_SETTINGS",
+    "android.permission.MAINLINE_NETWORK_STACK",
+];
+const SIGNAL_STRENGTH_WAKEUP: &str = "android.permission.NETWORK_SIGNAL_STRENGTH_WAKEUP";
+/// RequestInfoPerUidCounter(MAX_NETWORK_REQUESTS_PER_UID - 1) and the system uid's (ConnectivityService.java:501-505, :1851-1854): registrations one uid may hold.
+const MAX_REQUESTS_PER_UID: usize = 99;
+const MAX_REQUESTS_SYSTEM_UID: usize = 249;
+const SYSTEM_UID: u32 = 1000;
+/// ConnectivityManager.Errors.TOO_MANY_REQUESTS (:4486).
+const TOO_MANY_REQUESTS: i32 = 1;
+/// ConnectivityManager.TYPE_NONE: a listen request has no legacy type.
+const TYPE_NONE: i32 = -1;
+/// NetworkCapabilities.NET_ENTERPRISE_ID_1.
+const NET_ENTERPRISE_ID_1: u32 = 1;
 /// NetIdManager.MIN_NET_ID (NetIdManager.java:43): the first netId ConnectivityService gives an agent.
 const MIN_NET_ID: i32 = 100;
 /// ConnectivityManager.TYPE_WIFI / TYPE_ETHERNET, the legacy types the Wi-Fi and Ethernet agents declare (ClientModeImpl, EthernetNetworkFactory).
@@ -46,6 +68,7 @@ const TYPE_ETHERNET: i32 = 9;
 /// NetworkRequest.Type ordinals (NetworkRequest.java:235-244) and names.
 const TRACK_DEFAULT: i32 = 2;
 const TRACK_DEFAULT_NAME: &str = "TRACK_DEFAULT";
+const LISTEN_NAME: &str = "LISTEN";
 /// ConnectivityManager.CALLBACK_* (ConnectivityManager.java:4504-4516).
 const CALLBACK_AVAILABLE: i32 = 2;
 const CALLBACK_LOST: i32 = 4;
@@ -166,14 +189,86 @@ struct State {
     last_net_id: i32,
 }
 
+/// One registered NetworkCallback: ConnectivityService's NetworkRequestInfo.
+struct Registration {
+    uid: u32,
+    request: NetworkRequest,
+    /// Where its callbacks go.
+    messenger: SpIBinder,
+    /// Releases the registration when the caller's binder dies; unlinked by dropping.
+    _death: Option<DeathRecipient>,
+}
+
+/// NetworkCapabilities.satisfiedByNetworkCapabilities of `want` against our agent's `have`. The agent names no uid set, owner or requestor, so satisfiedByUids and satisfiedByRequestor always hold;
+/// no specifier crosses the parcel codec.
+fn satisfies(have: &NetworkCapabilities, want: &NetworkCapabilities) -> bool {
+    have.capabilities & want.capabilities == want.capabilities
+        && have.capabilities & want.forbidden == 0
+        && (want.transports == 0 || have.transports & want.transports != 0)
+        && want.link_up_kbps <= have.link_up_kbps
+        && want.link_down_kbps <= have.link_down_kbps
+        && (have.enterprise_id & want.enterprise_id == want.enterprise_id
+            || (have.enterprise_id == 0 && want.enterprise_id == 1 << NET_ENTERPRISE_ID_1))
+        && want.signal_strength <= have.signal_strength
+        && (want.ssid.is_none() || want.ssid == have.ssid)
+        && (want.sub_ids.is_empty() || have.sub_ids.iter().any(|s| want.sub_ids.contains(s)))
+        && want.reservation_id == have.reservation_id
+}
+
+/// The callbacks a request wanting `want` hears when the agent goes from `old` to `new`, in order: (code, whether it is about `new`).
+/// A network it did not match before is AVAILABLE, one it no longer matches is LOST; a replaced network is the new AVAILABLE then the old LOST.
+fn transition(
+    want: &NetworkCapabilities,
+    old: Option<&Agent>,
+    new: Option<&Agent>,
+) -> Vec<(i32, bool)> {
+    let old = old.filter(|a| satisfies(&a.capabilities, want));
+    let new = new.filter(|a| satisfies(&a.capabilities, want));
+    match (old, new) {
+        (None, None) => Vec::new(),
+        (None, Some(_)) => vec![(CALLBACK_AVAILABLE, true)],
+        (Some(_), None) => vec![(CALLBACK_LOST, false)],
+        (Some(o), Some(n)) if o.net_id != n.net_id => {
+            vec![(CALLBACK_AVAILABLE, true), (CALLBACK_LOST, false)]
+        }
+        (Some(o), Some(n)) => {
+            let mut out = Vec::new();
+            if o.capabilities != n.capabilities {
+                out.push((CALLBACK_CAP_CHANGED, true));
+            }
+            if o.link != n.link {
+                out.push((CALLBACK_IP_CHANGED, true));
+            }
+            out
+        }
+    }
+}
+
+/// RequestInfoPerUidCounter.incrementCountOrThrow: `held` registrations leave room for one more of `uid`.
+fn within_limit(uid: u32, held: usize) -> binder::Result<()> {
+    let max = if uid == SYSTEM_UID {
+        MAX_REQUESTS_SYSTEM_UID
+    } else {
+        MAX_REQUESTS_PER_UID
+    };
+    if held < max {
+        return Ok(());
+    }
+    Err(Status::new_service_specific_error_str(
+        TOO_MANY_REQUESTS,
+        Some(format!("Uid {uid} exceeded its allotted requests limit")),
+    ))
+}
+
 /// The service's state, shared by the binder and the watch thread.
 struct Shared {
     permissions: Arc<Permissions>,
     state: Mutex<State>,
     /// ConnectivityService.mNextNetworkRequestId.
     next_request_id: AtomicI32,
-    /// The registered callbacks: each request with the Messenger its callbacks go to.
-    requests: Mutex<Vec<(NetworkRequest, SpIBinder)>>,
+    /// The registered callbacks.
+    requests: Mutex<Vec<Registration>>,
+    packages: Arc<PackageTable>,
     sticky: StickyBroadcast,
     /// Orders each change with its deliveries (listener, callbacks, sticky): held across apply and publish, never inside `state` or `requests`.
     order: Mutex<()>,
@@ -302,7 +397,7 @@ impl Shared {
     /// ConnectivityService's transitions for the host's network becoming `next` (module doc). The same network changing its link or capabilities keeps its netId.
     fn apply(&self, next: Option<DefaultNetwork>) {
         let _order = locked(&self.order);
-        let (old, new, requests) = {
+        let (old, new) = {
             let mut st = locked(&self.state);
             let old = st.agent.clone();
             let new = match (&old, next) {
@@ -319,64 +414,92 @@ impl Shared {
                 (_, None) => None,
             };
             st.agent = new.clone();
-            let requests = locked(&self.requests).clone();
-            (old, new, requests)
+            (old, new)
         };
         // the listener before the callbacks: an app that hears this change must find the job scheduler's input already moved
         (self.listener)(new.as_ref().map(|a| a.capabilities.clone()));
-        match (old, new) {
-            (None, None) => {}
-            (None, Some(n)) => {
-                for (r, m) in &requests {
-                    send_callback(r, m, CALLBACK_AVAILABLE, n.net_id, available_entries(&n));
+        let requests: Vec<(NetworkRequest, SpIBinder)> = locked(&self.requests)
+            .iter()
+            .map(|r| (r.request.clone(), r.messenger.clone()))
+            .collect();
+        for (request, messenger) in &requests {
+            for (code, about_new) in transition(&request.capabilities, old.as_ref(), new.as_ref()) {
+                let agent = if about_new { &new } else { &old };
+                if let Some(agent) = agent {
+                    send_agent_callback(request, messenger, code, agent);
                 }
-                self.sticky_send(connectivity_action(&n.info, false));
             }
+        }
+        match (old, new) {
+            (None, Some(n)) => self.sticky_send(connectivity_action(&n.info, false)),
             (Some(o), None) => {
-                for (r, m) in &requests {
-                    send_callback(r, m, CALLBACK_LOST, o.net_id, Ok(Vec::new()));
-                }
                 let mut info = o.info.clone();
                 info.state = "DISCONNECTED".to_owned();
                 info.detailed_state = "DISCONNECTED".to_owned();
                 self.sticky_send(connectivity_action(&info, true));
             }
             (Some(o), Some(n)) if o.net_id != n.net_id => {
-                for (r, m) in &requests {
-                    send_callback(r, m, CALLBACK_AVAILABLE, n.net_id, available_entries(&n));
-                }
-                for (r, m) in &requests {
-                    send_callback(r, m, CALLBACK_LOST, o.net_id, Ok(Vec::new()));
-                }
                 atl_diag::answered(CM, "default network switch: onLosing not modelled");
                 self.sticky_send(connectivity_action(&n.info, false));
             }
-            (Some(o), Some(n)) => {
-                if o.source.connectivity != n.source.connectivity
-                    || o.source.metered != n.source.metered
-                {
-                    for (r, m) in &requests {
-                        send_callback(
-                            r,
-                            m,
-                            CALLBACK_CAP_CHANGED,
-                            n.net_id,
-                            cap_entries(&n.capabilities),
-                        );
-                    }
-                }
-                if o.source.gateways != n.source.gateways
-                    || o.source.dns != n.source.dns
-                    || o.source.search != n.source.search
-                    || o.source.mtu != n.source.mtu
-                {
-                    for (r, m) in &requests {
-                        send_callback(r, m, CALLBACK_IP_CHANGED, n.net_id, link_entries(&n.link));
-                    }
-                }
-            }
+            _ => {}
         }
     }
+
+    /// Files `request` for the calling uid (trackUidAndRegisterNetworkRequest): counted against its limit, tied to the life of `client`, and told of the agent at once when it matches.
+    fn register(
+        self: &Arc<Self>,
+        uid: u32,
+        request: NetworkRequest,
+        messenger: &SpIBinder,
+        client: Option<&SpIBinder>,
+    ) -> binder::Result<NetworkRequest> {
+        // under `order`: no change is delivered between the registration and its first callback
+        let _order = locked(&self.order);
+        let mut requests = locked(&self.requests);
+        within_limit(uid, requests.iter().filter(|r| r.uid == uid).count())?;
+        let mut death = None;
+        if let Some(mut client) = client.cloned().filter(|c| c.is_remote()) {
+            let weak: Weak<Shared> = Arc::downgrade(self);
+            let id = request.request_id;
+            let mut recipient = DeathRecipient::new(move || {
+                if let Some(shared) = weak.upgrade() {
+                    locked(&shared.requests).retain(|r| r.request.request_id != id);
+                }
+            });
+            // NetworkRequestInfo.linkDeathRecipient: a binder already dead releases the request at once
+            if client.link_to_death(&mut recipient).is_err() {
+                return Ok(request);
+            }
+            death = Some(recipient);
+        }
+        requests.push(Registration {
+            uid,
+            request: request.clone(),
+            messenger: messenger.clone(),
+            _death: death,
+        });
+        drop(requests);
+        // oneway: ConnectivityManager holds sCallbacks while this call runs, so its handler finds the request registered when the message arrives
+        if let Some(agent) = self
+            .agent()
+            .filter(|a| satisfies(&a.capabilities, &request.capabilities))
+        {
+            send_agent_callback(&request, messenger, CALLBACK_AVAILABLE, &agent);
+        }
+        Ok(request)
+    }
+}
+
+/// `code` about `agent`, with the entries that code carries.
+fn send_agent_callback(request: &NetworkRequest, messenger: &SpIBinder, code: i32, agent: &Agent) {
+    let extra = match code {
+        CALLBACK_AVAILABLE => available_entries(agent),
+        CALLBACK_CAP_CHANGED => cap_entries(&agent.capabilities),
+        CALLBACK_IP_CHANGED => link_entries(&agent.link),
+        _ => Ok(Vec::new()),
+    };
+    send_callback(request, messenger, code, agent.net_id, extra);
 }
 
 struct ConnectivityService {
@@ -397,6 +520,70 @@ impl ConnectivityService {
             ExceptionCode::SECURITY,
             Some(format!("{method}: caller lacks {ACCESS_NETWORK_STATE}")),
         ))
+    }
+
+    /// The checks of listenForNetwork, in its order, and the capabilities it files: `asked` restricted to what the caller may name.
+    fn listen_capabilities(
+        &self,
+        uid: u32,
+        asked: &NetworkCapabilities,
+        package: Option<&str>,
+    ) -> binder::Result<NetworkCapabilities> {
+        let holds = |names: &[&str]| self.shared.permissions.holds(uid, names, false);
+        let settings = SETTINGS_PERMISSIONS.iter().any(|p| holds(&[p]));
+        if asked.transports != bits(&[TRANSPORT_WIFI]) || !holds(&[ACCESS_WIFI_STATE]) {
+            self.enforce_access("listenForNetwork")?;
+        }
+        let security = |what: &str| {
+            Status::new_exception_str(
+                ExceptionCode::SECURITY,
+                Some(format!(
+                    "Insufficient permissions to request a specific {what}"
+                )),
+            )
+        };
+        if asked.ssid.is_some() && !settings {
+            return Err(security("SSID"));
+        }
+        if asked.signal_strength != SIGNAL_STRENGTH_UNSPECIFIED
+            && !settings
+            && !holds(&[SIGNAL_STRENGTH_WAKEUP])
+        {
+            return Err(security("signal strength"));
+        }
+        self.shared
+            .packages
+            .snapshot()
+            .check_package(uid, package)?;
+        let illegal = |what: &str| {
+            Status::new_exception_str(ExceptionCode::ILLEGAL_ARGUMENT, Some(what.to_owned()))
+        };
+        if asked.private_dns_broken {
+            return Err(illegal("Can't request broken private DNS"));
+        }
+        if !asked.allowed_uids.is_empty() {
+            return Err(illegal("Can't request access UIDs"));
+        }
+        let mut nc = asked.clone();
+        // restrictRequestUidsForCallerAndSetRequestorInfo
+        if !settings && nc.uids.is_some() {
+            nc.uids = Some(vec![UidRange {
+                start: uid as i32,
+                stop: uid as i32,
+            }]);
+        }
+        nc.requestor_uid = uid as i32;
+        nc.requestor_package_name = package.map(str::to_owned);
+        nc.administrator_uids = Vec::new();
+        nc.owner_uid = INVALID_UID;
+        if !holds(&[CHANGE_NETWORK_STATE]) {
+            nc.capabilities |= bits(&[NET_CAPABILITY_FOREGROUND]);
+        }
+        Ok(nc)
+    }
+
+    fn next_request_id(&self) -> i32 {
+        self.shared.next_request_id.fetch_add(1, Ordering::Relaxed)
     }
 
     fn network(&self) -> Option<Network> {
@@ -506,6 +693,40 @@ impl IConnectivityManager for ConnectivityService {
         Ok(self.shared.agent().is_none_or(|a| a.metered))
     }
 
+    /// listenForNetwork (registerNetworkCallback): a LISTEN request, which hears every network that satisfies it; here that is the one agent or none.
+    fn r#listenForNetwork(
+        &self,
+        capabilities: Option<&NetworkCapabilities>,
+        messenger: Option<&Messenger>,
+        binder: Option<&SpIBinder>,
+        _callback_flags: i32,
+        package: Option<&str>,
+        _tag: Option<&str>,
+        _declared_methods: i32,
+    ) -> binder::Result<Option<NetworkRequest>> {
+        let (Some(capabilities), Some(messenger)) = (capabilities, messenger) else {
+            return Err(Status::new_exception_str(
+                ExceptionCode::NULL_POINTER,
+                Some("listenForNetwork: null NetworkCapabilities or Messenger"),
+            ));
+        };
+        let uid = ThreadState::get_calling_uid();
+        let request = NetworkRequest {
+            capabilities: self.listen_capabilities(uid, capabilities, package)?,
+            legacy_type: TYPE_NONE,
+            request_id: self.next_request_id(),
+            request_type: LISTEN_NAME.to_owned(),
+        };
+        self.shared
+            .register(uid, request, &messenger.target, binder)
+            .map(Some)
+    }
+
+    /// getEnabledConnectivityManagerFeatures: none of the flagged ones. Without USE_DECLARED_METHODS_FOR_CALLBACKS the client declares every method and is sent every callback.
+    fn r#getEnabledConnectivityManagerFeatures(&self) -> binder::Result<i64> {
+        Ok(0)
+    }
+
     /// requestNetwork, TRACK_DEFAULT only (registerDefaultNetworkCallback): copyDefaultNetworkCapabilitiesForUid's capabilities (the default request's: INTERNET, NOT_VCN_MANAGED, constructor defaults without NOT_VPN)
     /// for the caller's uid, with the requestor set (restrictRequestUidsForCallerAndSetRequestorInfo); then CALLBACK_AVAILABLE when there is a default network.
     fn r#requestNetwork(
@@ -515,7 +736,7 @@ impl IConnectivityManager for ConnectivityService {
         req_type: i32,
         messenger: Option<&Messenger>,
         _timeout: i32,
-        _binder: Option<&SpIBinder>,
+        binder: Option<&SpIBinder>,
         legacy: i32,
         _callback_flags: i32,
         package: Option<&str>,
@@ -547,27 +768,21 @@ impl IConnectivityManager for ConnectivityService {
         let request = NetworkRequest {
             capabilities: nc,
             legacy_type: legacy,
-            request_id: self.shared.next_request_id.fetch_add(1, Ordering::Relaxed),
+            request_id: self.next_request_id(),
             request_type: TRACK_DEFAULT_NAME.to_owned(),
         };
-        locked(&self.shared.requests).push((request.clone(), messenger.target.clone()));
-        // oneway: ConnectivityManager holds sCallbacks while this call runs, so its handler finds the request registered when the message arrives
-        if let Some(agent) = self.shared.agent() {
-            send_callback(
-                &request,
-                &messenger.target,
-                CALLBACK_AVAILABLE,
-                agent.net_id,
-                available_entries(&agent),
-            );
-        }
-        Ok(Some(request))
+        self.shared
+            .register(uid as u32, request, &messenger.target, binder)
+            .map(Some)
     }
 
-    /// releaseNetworkRequest: forgets the request (ConnectivityService.handleReleaseNetworkRequest). No UNAVAIL callback: AOSP sends none on release.
+    /// releaseNetworkRequest: forgets the caller's own request, or any for the system uid (getNriForAppRequest). No UNAVAIL callback: AOSP sends none on release.
     fn r#releaseNetworkRequest(&self, request: Option<&NetworkRequest>) -> binder::Result<()> {
         if let Some(r) = request {
-            locked(&self.shared.requests).retain(|(have, _)| have.request_id != r.request_id);
+            let uid = ThreadState::get_calling_uid();
+            locked(&self.shared.requests).retain(|have| {
+                have.request.request_id != r.request_id || (uid != SYSTEM_UID && uid != have.uid)
+            });
         }
         Ok(())
     }
@@ -577,6 +792,7 @@ impl IConnectivityManager for ConnectivityService {
 /// `host` asks atld; `sticky` sends the CONNECTIVITY_ACTION broadcasts through the activity manager; `listener` gets the network at each change and once at start (subscribe, then snapshot).
 pub fn start(
     permissions: Arc<Permissions>,
+    packages: Arc<PackageTable>,
     host: HostNetwork,
     sticky: StickyBroadcast,
     listener: NetworkListener,
@@ -589,6 +805,7 @@ pub fn start(
         }),
         next_request_id: AtomicI32::new(1),
         requests: Mutex::new(Vec::new()),
+        packages,
         sticky,
         order: Mutex::new(()),
         listener,
@@ -619,4 +836,82 @@ pub fn start(
         )
         .as_binder(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn host(connectivity: Connectivity) -> DefaultNetwork {
+        DefaultNetwork {
+            interface: "eth0".to_owned(),
+            kind: LinkKind::Ethernet,
+            hw_address: None,
+            gateways: Vec::new(),
+            dns: Vec::new(),
+            search: Vec::new(),
+            mtu: Some(1500),
+            metered: false,
+            connectivity,
+        }
+    }
+
+    /// What NetworkRequest.Builder asks for with `capabilities` added to the defaults.
+    fn want(capabilities: &[u32]) -> NetworkCapabilities {
+        let mut nc = NetworkCapabilities::new();
+        nc.capabilities |= bits(capabilities);
+        nc
+    }
+
+    #[test]
+    fn a_listen_matches_by_capability_and_transport() {
+        let have = Agent::of(&host(Connectivity::Full), 100).capabilities;
+        assert!(satisfies(&have, &want(&[NET_CAPABILITY_INTERNET])));
+        assert!(satisfies(&have, &want(&[NET_CAPABILITY_VALIDATED])));
+        assert!(!satisfies(&have, &want(&[NET_CAPABILITY_CAPTIVE_PORTAL])));
+        let mut wifi = want(&[]);
+        wifi.transports = bits(&[TRANSPORT_WIFI]);
+        assert!(!satisfies(&have, &wifi));
+        wifi.transports = bits(&[TRANSPORT_WIFI, TRANSPORT_ETHERNET]);
+        assert!(satisfies(&have, &wifi));
+        let mut unmetered_forbidden = want(&[]);
+        unmetered_forbidden.forbidden = bits(&[NET_CAPABILITY_NOT_METERED]);
+        assert!(!satisfies(&have, &unmetered_forbidden));
+    }
+
+    #[test]
+    fn a_request_hears_only_the_networks_it_matches() {
+        let full = Agent::of(&host(Connectivity::Full), 100);
+        let limited = Agent::of(&host(Connectivity::Limited), 100);
+        let replaced = Agent::of(&host(Connectivity::Full), 101);
+        let internet = want(&[NET_CAPABILITY_INTERNET]);
+        let validated = want(&[NET_CAPABILITY_VALIDATED]);
+        assert_eq!(transition(&validated, None, Some(&limited)), []);
+        assert_eq!(
+            transition(&validated, Some(&limited), Some(&full)),
+            [(CALLBACK_AVAILABLE, true)]
+        );
+        assert_eq!(
+            transition(&validated, Some(&full), Some(&limited)),
+            [(CALLBACK_LOST, false)]
+        );
+        assert_eq!(
+            transition(&internet, Some(&full), Some(&limited)),
+            [(CALLBACK_CAP_CHANGED, true)]
+        );
+        assert_eq!(
+            transition(&internet, Some(&full), Some(&replaced)),
+            [(CALLBACK_AVAILABLE, true), (CALLBACK_LOST, false)]
+        );
+        assert_eq!(transition(&validated, Some(&limited), None), []);
+    }
+
+    #[test]
+    fn a_uid_holds_at_most_99_requests() {
+        assert!(within_limit(10_001, 98).is_ok());
+        let refused = within_limit(10_001, 99).expect_err("the 100th");
+        assert_eq!(refused.service_specific_error(), TOO_MANY_REQUESTS);
+        assert!(within_limit(SYSTEM_UID, 248).is_ok());
+        assert!(within_limit(SYSTEM_UID, 249).is_err());
+    }
 }

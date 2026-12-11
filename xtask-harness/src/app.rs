@@ -1287,10 +1287,10 @@ const COMPONENT_STATE_RECEIVE: Line = Line {
 /// its kind from sysfs (`wireless` dir -> Wi-Fi agent "WIFI", else Ethernet agent "Ethernet"); the Internet verdict and metered flag as GIO's network monitor takes them from NetworkManager (`nmcli`: connectivity none -> offline,
 /// full / unknown -> VALIDATED, limited / portal -> not; device GENERAL.METERED yes) and, without NetworkManager, as its netlink base does (a default route = full, not metered).
 /// Online: the active network's NetworkInfo is CONNECTED (NetworkAgent.markConnected), INTERNET is held, and the default-network callback delivers the same network with the same values.
+/// A registerNetworkCallback for INTERNET hears that network once and nothing after unregister; one for the cellular transport hears nothing.
 /// Offline: ConnectivityService with no agent (getActiveNetworkInfo null, isActiveNetworkMetered true) and no callback.
 fn connectivity_want() -> String {
-    const OFFLINE: &str =
-        "active=null metered=true internet=false validated=false iface=null callback=none";
+    const OFFLINE: &str = "active=null metered=true internet=false validated=false iface=null callback=none listen=0 cellular=0 after=0";
     let run = |args: &[&str]| -> Option<String> {
         let out = std::process::Command::new(args[0])
             .args(&args[1..])
@@ -1351,7 +1351,7 @@ fn connectivity_want() -> String {
         "Ethernet"
     };
     format!(
-        "active={kind}/CONNECTED metered={metered} internet=true validated={validated} iface={iface} callback=same validated={validated} iface={iface}"
+        "active={kind}/CONNECTED metered={metered} internet=true validated={validated} iface={iface} callback=same validated={validated} iface={iface} listen=1 cellular=0 after=0"
     )
 }
 

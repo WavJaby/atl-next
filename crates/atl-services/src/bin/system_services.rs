@@ -627,6 +627,7 @@ fn main() -> Result<()> {
         let sticky_activity = activity.clone();
         let connectivity = atl_services::connectivity::start(
             Arc::clone(&permissions),
+            Arc::clone(&table),
             Arc::new(move || host_control.network()),
             Arc::new(move |intent, max| {
                 sticky_activity.broadcast_as_system_max_api(intent, true, max);

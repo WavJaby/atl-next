@@ -596,6 +596,11 @@ mirrors = [
     "packages/modules/Connectivity/service/src/com/android/server/ConnectivityService.java#getAllNetworks",
     "packages/modules/Connectivity/service/src/com/android/server/ConnectivityService.java#isActiveNetworkMetered",
     "packages/modules/Connectivity/service/src/com/android/server/ConnectivityService.java#enforceAccessPermission",
+    "packages/modules/Connectivity/service/src/com/android/server/ConnectivityService.java#listenForNetwork",
+    "packages/modules/Connectivity/service/src/com/android/server/ConnectivityService.java#releaseNetworkRequest",
+    "packages/modules/Connectivity/service/src/com/android/server/ConnectivityService.java#getEnabledConnectivityManagerFeatures",
+    "packages/modules/Connectivity/service/src/com/android/server/ConnectivityService.java#ensureSufficientPermissionsForRequest",
+    "packages/modules/Connectivity/service/src/com/android/server/ConnectivityService.java#restrictRequestUidsForCallerAndSetRequestorInfo",
 ]
 
 [permissionmgr]

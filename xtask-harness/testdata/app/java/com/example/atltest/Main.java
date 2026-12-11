@@ -1559,6 +1559,7 @@ public class Main extends Activity {
 
     /** How long the default-network callback may take: online it arrives at registration; offline none comes, and this is the wait that shows it. */
     private static final long CALLBACK_WAIT_MS = 5000;
+    private static final long AFTER_UNREGISTER_MS = 500;
 
     /**
      * "active=<type>/<state> metered=<bool> internet=<bool> validated=<bool> iface=<name> callback=<cb>" from ConnectivityManager: the active NetworkInfo's type name and state ("null" without one), isActiveNetworkMetered,
@@ -1604,10 +1605,43 @@ public class Main extends Activity {
             cm.registerDefaultNetworkCallback(cb);
             done.await(CALLBACK_WAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
             cm.unregisterNetworkCallback(cb);
-            return line + " callback=" + got.get();
+            return line + " callback=" + got.get() + listen(cm);
         } catch (Throwable t) {
             return "threw " + t;
         }
+    }
+
+    /**
+     * " listen=<n> cellular=<n> after=<n>": the onAvailable calls of a registerNetworkCallback for INTERNET and of one for the cellular transport, which no desktop network has, within CALLBACK_WAIT_MS;
+     * then, both unregistered, the further calls of the first within AFTER_UNREGISTER_MS.
+     */
+    private String listen(android.net.ConnectivityManager cm) throws InterruptedException {
+        final java.util.concurrent.CountDownLatch first = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.atomic.AtomicInteger internet = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicInteger cellular = new java.util.concurrent.atomic.AtomicInteger();
+        android.net.ConnectivityManager.NetworkCallback a = new android.net.ConnectivityManager.NetworkCallback() {
+            @Override
+            public void onAvailable(android.net.Network n) {
+                internet.incrementAndGet();
+                first.countDown();
+            }
+        };
+        android.net.ConnectivityManager.NetworkCallback b = new android.net.ConnectivityManager.NetworkCallback() {
+            @Override
+            public void onAvailable(android.net.Network n) {
+                cellular.incrementAndGet();
+            }
+        };
+        cm.registerNetworkCallback(new android.net.NetworkRequest.Builder()
+                .addTransportType(android.net.NetworkCapabilities.TRANSPORT_CELLULAR).build(), b);
+        cm.registerNetworkCallback(new android.net.NetworkRequest.Builder()
+                .addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET).build(), a);
+        first.await(CALLBACK_WAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
+        cm.unregisterNetworkCallback(a);
+        cm.unregisterNetworkCallback(b);
+        final int heard = internet.get();
+        Thread.sleep(AFTER_UNREGISTER_MS);
+        return " listen=" + heard + " cellular=" + cellular.get() + " after=" + (internet.get() - heard);
     }
 
     /**
