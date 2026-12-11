@@ -1297,6 +1297,7 @@ public class Main extends Activity {
         Log.i("AtlTest", "locale: " + locales());
         Log.i("AtlTest", "shortcut: " + shortcuts());
         Log.i("AtlTest", "keyguard: " + keyguard());
+        Log.i("AtlTest", "credential: " + credential());
         Log.i("AtlTest", "user: " + userProfile());
         Log.i("AtlTest", "zen: " + zen());
         Log.i("AtlTest", "receiver: " + receiverInfo());
@@ -2594,6 +2595,38 @@ public class Main extends Activity {
             return "sim=" + tm.getSimState() + " voice=" + tm.isVoiceCapable() + " deviceVoice=" + tm.isDeviceVoiceCapable() + " sms=" + tm.isSmsCapable()
                     + " modems=" + tm.getActiveModemCount() + "/" + tm.getPhoneCount() + "/" + tm.getSupportedModemCount() + " features=" + features + " phone=" + tm.getPhoneType() + " operator=[" + tm.getNetworkOperator() + "] data=" + tm.getDataState()
                     + " callback=registered calls=" + cb.calls;
+        } catch (Throwable t) {
+            return "threw " + t;
+        }
+    }
+
+    /** CredentialManager on a device whose user enabled no provider: the app's own component is not enabled, and getCredential ends in the no-credential error; "absent" without the manager; else what it threw. */
+    private String credential() {
+        try {
+            android.credentials.CredentialManager manager = getSystemService(android.credentials.CredentialManager.class);
+            if (manager == null) {
+                return "absent";
+            }
+            boolean enabled = manager.isEnabledCredentialProviderService(new android.content.ComponentName(this, "com.example.atltest.NoProvider"));
+            final String[] outcome = {"none"};
+            final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
+            android.credentials.CredentialOption option = new android.credentials.CredentialOption.Builder("com.example.atltest.TYPE", new android.os.Bundle(), new android.os.Bundle()).build();
+            manager.getCredential(this, new android.credentials.GetCredentialRequest.Builder(new android.os.Bundle()).addCredentialOption(option).build(), null, Runnable::run,
+                    new android.os.OutcomeReceiver<android.credentials.GetCredentialResponse, android.credentials.GetCredentialException>() {
+                        @Override
+                        public void onResult(android.credentials.GetCredentialResponse response) {
+                            outcome[0] = "response";
+                            done.countDown();
+                        }
+
+                        @Override
+                        public void onError(android.credentials.GetCredentialException e) {
+                            outcome[0] = e.getType();
+                            done.countDown();
+                        }
+                    });
+            done.await(10, java.util.concurrent.TimeUnit.SECONDS);
+            return "enabled=" + enabled + " get=" + outcome[0];
         } catch (Throwable t) {
             return "threw " + t;
         }

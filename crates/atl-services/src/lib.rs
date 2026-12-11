@@ -83,6 +83,8 @@ pub mod connectivity;
 #[cfg(feature = "converter")]
 pub mod content;
 #[cfg(feature = "converter")]
+pub mod credential;
+#[cfg(feature = "converter")]
 pub mod device_idle;
 #[cfg(feature = "converter")]
 pub mod device_policy;
@@ -148,6 +150,8 @@ pub mod shell_command;
 pub mod shortcut;
 #[cfg(feature = "converter")]
 pub mod slice;
+#[cfg(feature = "converter")]
+pub mod statsmanager;
 #[cfg(feature = "converter")]
 pub mod storage;
 #[cfg(feature = "converter")]

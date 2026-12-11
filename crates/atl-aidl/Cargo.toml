@@ -61,6 +61,8 @@ include_dirs = [
     "frameworks/base/keystore/aaid/aidl",
     # IPlayer (the player handle PlayerBase gives trackPlayer; audio.rs ducks through it): libaudioclient's AIDL root, where frameworks/av declares it
     "frameworks/av/media/libaudioclient/aidl",
+    # framework-statsd's AIDL (packages/modules/StatsD/aidl): IStatsManagerService and its callbacks
+    "packages/modules/StatsD/aidl",
 ]
 types = [
     "android.hardware.display.IDisplayManager",
@@ -143,6 +145,11 @@ types = [
     "android.app.slice.ISliceManager", # the slice service (slice.rs)
     "android.app.admin.IDevicePolicyManager", # the device_policy service (device_policy.rs)
     "android.app.usage.IUsageStatsManager", # the usage stats service (usagestats.rs)
+    "android.os.IStatsManagerService", # the statsmanager service (statsmanager.rs)
+    # its callbacks belong to the unstable aidl_interface statsd-aidl: naming them compiles it into this crate
+    "android.os.IPullAtomCallback",
+    "android.os.IStatsQueryCallback",
+    "android.credentials.ICredentialManager", # the credential service (credential.rs)
     # the sec_key_att_app_id_provider service (key_attestation.rs): keystore2's attestation application id
     "android.security.keystore.IKeyAttestationApplicationIdProvider",
     # test only (atl-aidl-probe --enforce): the smallest framework interface with @EnforcePermission methods

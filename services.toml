@@ -738,3 +738,21 @@ mirrors = [
     "frameworks/base/services/core/java/com/android/server/security/KeyAttestationApplicationIdProviderService.java#KeyAttestationApplicationIdProviderService",
     "frameworks/base/services/core/java/com/android/server/security/KeyAttestationApplicationIdProviderService.java#getKeyAttestationApplicationId",
 ]
+
+[statsmanager]
+src = ["crates/atl-services/src/statsmanager.rs"]
+mirrors = [
+    "packages/modules/StatsD/service/java/com/android/server/stats/StatsManagerService.java#StatsManagerService",
+    "packages/modules/StatsD/service/java/com/android/server/stats/StatsManagerService.java#enforceDumpAndUsageStatsPermission",
+    "packages/modules/StatsD/service/java/com/android/server/stats/StatsManagerService.java#waitForStatsd",
+]
+
+[credential]
+src = ["crates/atl-services/src/credential.rs"]
+mirrors = [
+    "frameworks/base/services/java/com/android/server/SystemServer.java#startOtherServices",
+    "frameworks/base/services/credentials/java/com/android/server/credentials/CredentialManagerService.java#CredentialManagerService",
+    "frameworks/base/services/credentials/java/com/android/server/credentials/CredentialManagerService.java#executeGetCredential",
+    "frameworks/base/services/credentials/java/com/android/server/credentials/CredentialManagerService.java#enforceCallingPackage",
+    "frameworks/base/services/credentials/java/com/android/server/credentials/CredentialManagerService.java#isEnabledCredentialProviderService",
+]

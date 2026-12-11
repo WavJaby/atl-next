@@ -371,6 +371,24 @@ fn round_trip(class: &str, input: &[u8], mode: i32) -> Result<Vec<u8>, String> {
         "android.content.Intent" => round_trip_as::<Intent>(input, mode),
         "android.content.IntentFilter" => round_trip_as::<IntentFilter>(input, mode),
         "android.content.ComponentName" => round_trip_as::<ComponentName>(input, mode),
+        "android.credentials.GetCredentialRequest" => round_trip_as::<
+            atl_parcelables::android::credentials::GetCredentialRequest,
+        >(input, mode),
+        "android.credentials.CreateCredentialRequest" => round_trip_as::<
+            atl_parcelables::android::credentials::CreateCredentialRequest,
+        >(input, mode),
+        "android.credentials.ClearCredentialStateRequest" => round_trip_as::<
+            atl_parcelables::android::credentials::ClearCredentialStateRequest,
+        >(input, mode),
+        "android.credentials.RegisterCredentialDescriptionRequest" => round_trip_as::<
+            atl_parcelables::android::credentials::RegisterCredentialDescriptionRequest,
+        >(input, mode),
+        "android.credentials.UnregisterCredentialDescriptionRequest" => round_trip_as::<
+            atl_parcelables::android::credentials::UnregisterCredentialDescriptionRequest,
+        >(input, mode),
+        "android.credentials.PrepareGetCredentialResponseInternal" => round_trip_as::<
+            atl_parcelables::android::credentials::PrepareGetCredentialResponseInternal,
+        >(input, mode),
         "android.content.pm.ConfigurationInfo" => round_trip_as::<ConfigurationInfo>(input, mode),
         "android.content.pm.InstallSourceInfo" => round_trip_as::<InstallSourceInfo>(input, mode),
         "android.content.pm.PackageManager$Property" => {

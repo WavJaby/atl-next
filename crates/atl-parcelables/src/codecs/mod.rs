@@ -58,6 +58,14 @@ pub mod android {
             pub mod Configuration;
         }
     }
+    pub mod credentials {
+        pub mod ClearCredentialStateRequest;
+        pub mod CreateCredentialRequest;
+        pub mod GetCredentialRequest;
+        pub mod PrepareGetCredentialResponseInternal;
+        pub mod RegisterCredentialDescriptionRequest;
+        pub mod UnregisterCredentialDescriptionRequest;
+    }
     pub mod graphics {
         pub mod Point;
         pub mod Rect;

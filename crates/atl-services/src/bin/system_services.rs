@@ -212,6 +212,10 @@ const BATTERY_PROPERTIES: &str = "batteryproperties";
 const APP_OPS: &str = "appops";
 /// Context.USAGE_STATS_SERVICE (Context.java): SystemServer starts UsageStatsService on every phone.
 const USAGE_STATS: &str = "usagestats";
+/// Context.STATS_MANAGER: StatsCompanion publishes StatsManagerService on every device.
+const STATS_MANAGER: &str = "statsmanager";
+/// Context.CREDENTIAL_SERVICE: SystemServer starts CredentialManagerService with FEATURE_CREDENTIALS, which every phone declares.
+const CREDENTIAL: &str = "credential";
 /// Context.PERMISSION_CHECKER_SERVICE.
 const PERMISSION_CHECKER: &str = "permission_checker";
 /// WebViewFactory.WEBVIEW_UPDATE_SERVICE_NAME.
@@ -764,6 +768,23 @@ fn main() -> Result<()> {
         ),
     )
     .context("addService usagestats")?;
+    binder::add_service(
+        STATS_MANAGER,
+        atl_services::statsmanager::new_binder(
+            Arc::clone(&permissions),
+            atl_services::appops::AppOps::new(
+                Arc::clone(&permissions),
+                Arc::clone(&table),
+                Arc::clone(&uid_views),
+            ),
+        ),
+    )
+    .context("addService statsmanager")?;
+    binder::add_service(
+        CREDENTIAL,
+        atl_services::credential::new_binder(Arc::clone(&table), Arc::clone(&permissions)),
+    )
+    .context("addService credential")?;
     if !a.omit_service.iter().any(|s| s == BATTERY_STATS) {
         // BatteryService's constructor waits for the declared health HAL (HealthServiceWrapperAidl); undeclared = atld ran without `--health`: no battery services, said so
         if binder::is_declared(atl_services::battery::IHEALTH).context("isDeclared IHealth")? {

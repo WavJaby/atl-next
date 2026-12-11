@@ -298,6 +298,7 @@ public class ParcelTruth {
         check("ParsedIntentInfo", intentInfo, ParsedIntentInfoImpl.CREATOR);
         check("ParsedIntentInfo:plain", new ParsedIntentInfoImpl(), ParsedIntentInfoImpl.CREATOR);
         check("ComponentName", new ComponentName("com.example.app", "com.example.app.Runner"), ComponentName.CREATOR);
+        credentials();
         check("ConfigurationInfo", configurationInfo(), ConfigurationInfo.CREATOR);
         // IPackageManager.getInstallSourceInfo: every name set (String8 update owner included) and a package source; then the services' answer, all null (no installer of record)
         check("InstallSourceInfo", new android.content.pm.InstallSourceInfo("com.example.init", null, "com.example.orig", "com.example.inst", "com.example.owner", 3),
@@ -1612,6 +1613,25 @@ public class ParcelTruth {
         FeatureInfo f = new FeatureInfo();
         f.reqGlEsVersion = 0x30002;
         return f;
+    }
+
+    /// The credential service's requests: an option with allowed providers (an ArraySet of ComponentNames) and one with none.
+    static void credentials() {
+        android.os.Bundle data = new android.os.Bundle();
+        data.putString("k", "v");
+        java.util.Set<ComponentName> providers = java.util.Set.of(new ComponentName("com.example.app", "com.example.app.Provider"), new ComponentName("com.example.other", ".P"));
+        android.credentials.CredentialOption restricted = new android.credentials.CredentialOption.Builder("type.a", data, new android.os.Bundle()).setAllowedProviders(providers).build();
+        android.credentials.CredentialOption open = new android.credentials.CredentialOption.Builder("type.b", new android.os.Bundle(), data).setIsSystemProviderRequired(true).build();
+        check("GetCredentialRequest", new android.credentials.GetCredentialRequest.Builder(data).addCredentialOption(restricted).addCredentialOption(open).setOrigin("https://example.com").build(),
+                android.credentials.GetCredentialRequest.CREATOR);
+        check("GetCredentialRequest:plain", new android.credentials.GetCredentialRequest.Builder(new android.os.Bundle()).addCredentialOption(open).build(), android.credentials.GetCredentialRequest.CREATOR);
+        check("CreateCredentialRequest", new android.credentials.CreateCredentialRequest.Builder("type.a", data, new android.os.Bundle()).setOrigin("https://example.com").build(),
+                android.credentials.CreateCredentialRequest.CREATOR);
+        check("ClearCredentialStateRequest", new android.credentials.ClearCredentialStateRequest(data), android.credentials.ClearCredentialStateRequest.CREATOR);
+        android.credentials.CredentialDescription description = new android.credentials.CredentialDescription("type.a", java.util.Set.of("element"), new java.util.ArrayList<>());
+        check("RegisterCredentialDescriptionRequest", new android.credentials.RegisterCredentialDescriptionRequest(description), android.credentials.RegisterCredentialDescriptionRequest.CREATOR);
+        check("UnregisterCredentialDescriptionRequest", new android.credentials.UnregisterCredentialDescriptionRequest(description), android.credentials.UnregisterCredentialDescriptionRequest.CREATOR);
+        check("PrepareGetCredentialResponseInternal", new android.credentials.PrepareGetCredentialResponseInternal(true, null, false, false, null), android.credentials.PrepareGetCredentialResponseInternal.CREATOR);
     }
 
     static void check(String name, Parcelable p, Parcelable.Creator<?> creator) {

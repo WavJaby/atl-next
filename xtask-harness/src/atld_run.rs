@@ -240,8 +240,9 @@ pub(crate) fn nb_linker_config_row(graph: &Path, isa: &str) -> Result<(PathBuf, 
 const FEATURE_FILES_DIR: &str = "frameworks/native/data/etc";
 /// The system features every ATL run has, whatever the host: AOSP's own files as-is, placed in /system/etc/permissions where SystemConfig reads them (atl_services_types::system_config).
 /// Host-dependent features (touchscreen per the mouse-touch setting, opengles.aep per the GL probe) are atld's vendor file, not rows here. A row is added only for what ATL provides:
-/// a desktop window takes either orientation (AOSP's pc_core_hardware.xml declares both); audio output is the audio service over PipeWire.
-const FEATURE_FILES: [&str; 3] = [
+/// a desktop window takes either orientation (AOSP's pc_core_hardware.xml declares both); audio output is the audio service over PipeWire; credentials is the credential service (CredentialManager, no provider enabled).
+const FEATURE_FILES: [&str; 4] = [
+    "android.software.credentials.xml",
     "android.hardware.screen.landscape.xml",
     "android.hardware.screen.portrait.xml",
     "android.hardware.audio.output.xml",

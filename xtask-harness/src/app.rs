@@ -262,10 +262,16 @@ const MEDIAPLAYER_START: &str = "MediaPlayerNative: start called in state 1";
 /// Auth$Malformed (same action, no meta-data) is skipped by the installer.
 /// deviceidle: Main.deviceIdle: isIgnoringBatteryOptimizations (PowerManager.java:2701) -> isPowerSaveWhitelistApp (DeviceIdleController.java:2253-2259): no sysconfig allow-in-power-save entry and
 /// no user allowlist -> false.
+/// credential: Main.credential on a device with no enabled provider: CredentialManagerService.isEnabledCredentialProviderService false; executeGetCredential reports TYPE_NO_CREDENTIAL.
 /// thermalservice: Main.thermal on a device with no thermal HAL (ThermalManagerService.onActivityManagerReady leaves mHalReady false, mStatus THROTTLING_NONE): status 0; the status listener is
 /// called once with 0 on register (postStatusListenerLocked); getThermalHeadroom NaN (HAL not ready); getThermalHeadroomThresholds IllegalStateException; registerThermalHeadroomListener false ->
 /// PowerManager's RuntimeException; the status listener's remove finds it. Without the methods the status-listener add throws RuntimeException (WeChat's death).
-const SERVICE_LINES: [(&str, &str, Option<&str>); 24] = [
+const SERVICE_LINES: [(&str, &str, Option<&str>); 25] = [
+    (
+        "credential",
+        "AtlTest: credential: ",
+        Some("enabled=false get=android.credentials.GetCredentialException.TYPE_NO_CREDENTIAL"),
+    ),
     (
         "account",
         "AtlTest: account: ",
