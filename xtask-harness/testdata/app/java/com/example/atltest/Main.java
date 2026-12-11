@@ -1304,6 +1304,7 @@ public class Main extends Activity {
         Log.i("AtlTest", "serial: " + serial());
         Log.i("AtlTest", "dropbox: " + dropBox());
         Log.i("AtlTest", "statusbar: " + statusBar());
+        Log.i("AtlTest", "domainverification: " + domainVerification());
         Log.i("AtlTest", "legacypermission: " + legacyPermission());
         Log.i("AtlTest", "netdeath: " + netDeath());
         Log.i("AtlTest", "sharedlibs: " + sharedLibraries());
@@ -2852,6 +2853,28 @@ public class Main extends Activity {
                 next = "SecurityException";
             }
             return "enabled=" + enabled + " add=returned next=" + next;
+        } catch (Throwable t) {
+            return "threw " + t;
+        }
+    }
+
+    /** DomainVerificationManager as an ordinary app on a device with no domain verification agent: the system-API queries need the verifier (queryValidVerificationPackageNames: no DOMAIN_VERIFICATION_AGENT) or UPDATE_DOMAIN_VERIFICATION_USER_SELECTION (getOwnersForDomain), which the app lacks -> SecurityException; the user state of a package that does not exist is NameNotFoundException; "absent" without the manager. */
+    private String domainVerification() {
+        try {
+            android.content.pm.verify.domain.DomainVerificationManager manager = getSystemService(android.content.pm.verify.domain.DomainVerificationManager.class);
+            if (manager == null) {
+                return "absent";
+            }
+            String query = outcome(manager, manager.getClass().getMethod("queryValidVerificationPackageNames"));
+            String unknown;
+            try {
+                manager.getDomainVerificationUserState("atl.no.such.package");
+                unknown = "returned";
+            } catch (android.content.pm.PackageManager.NameNotFoundException e) {
+                unknown = "NameNotFoundException";
+            }
+            String owners = outcome(manager, manager.getClass().getMethod("getOwnersForDomain", String.class), "example.com");
+            return "query=" + query + " unknown=" + unknown + " owners=" + owners;
         } catch (Throwable t) {
             return "threw " + t;
         }

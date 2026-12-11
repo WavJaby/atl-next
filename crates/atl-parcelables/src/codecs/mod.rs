@@ -53,6 +53,14 @@ pub mod android {
             pub mod ServiceInfo;
             pub mod ShortcutInfo;
             pub mod UserInfo;
+            pub mod verify {
+                pub mod domain {
+                    pub mod DomainOwner;
+                    pub mod DomainSet;
+                    pub mod DomainVerificationInfo;
+                    pub mod DomainVerificationUserState;
+                }
+            }
         }
         pub mod res {
             pub mod CompatibilityInfo;

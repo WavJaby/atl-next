@@ -95,6 +95,8 @@ pub mod device_policy;
 #[cfg(feature = "converter")]
 pub mod display;
 #[cfg(feature = "converter")]
+pub mod domain_verification;
+#[cfg(feature = "converter")]
 pub mod dropbox;
 #[cfg(feature = "converter")]
 pub mod input;

@@ -159,6 +159,7 @@ types = [
     "android.permission.ILegacyPermissionManager", # the legacy_permission service (legacy_permission.rs)
     "com.android.internal.os.IDropBoxManagerService", # the dropbox service (dropbox.rs)
     "com.android.internal.statusbar.IStatusBarService", # the statusbar service (status_bar.rs)
+    "android.content.pm.verify.domain.IDomainVerificationManager", # the domain_verification service (domain_verification.rs)
     "android.safetycenter.ISafetyCenterManager", # the safety_center service (safety_center.rs)
     # the sec_key_att_app_id_provider service (key_attestation.rs): keystore2's attestation application id
     "android.security.keystore.IKeyAttestationApplicationIdProvider",

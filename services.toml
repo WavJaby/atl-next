@@ -868,3 +868,22 @@ mirrors = [
     "frameworks/base/services/core/java/com/android/server/statusbar/StatusBarManagerService.java#enforceControlDeviceStatePermission",
     "frameworks/base/services/core/java/com/android/server/statusbar/StatusBarManagerService.java#setNavBarMode",
 ]
+
+[domain_verification]
+src = ["crates/atl-services/src/domain_verification.rs"]
+mirrors = [
+    "frameworks/base/services/core/java/com/android/server/pm/verify/domain/DomainVerificationService.java#queryValidVerificationPackageNames",
+    "frameworks/base/services/core/java/com/android/server/pm/verify/domain/DomainVerificationService.java#getDomainVerificationInfo",
+    "frameworks/base/services/core/java/com/android/server/pm/verify/domain/DomainVerificationService.java#getDomainVerificationUserState",
+    "frameworks/base/services/core/java/com/android/server/pm/verify/domain/DomainVerificationService.java#getOwnersForDomain",
+    "frameworks/base/services/core/java/com/android/server/pm/verify/domain/DomainVerificationService.java#setDomainVerificationStatus",
+    "frameworks/base/services/core/java/com/android/server/pm/verify/domain/DomainVerificationService.java#setDomainVerificationLinkHandlingAllowed",
+    "frameworks/base/services/core/java/com/android/server/pm/verify/domain/DomainVerificationService.java#setDomainVerificationUserSelection",
+    "frameworks/base/services/core/java/com/android/server/pm/verify/domain/DomainVerificationService.java#setUriRelativeFilterGroups",
+    "frameworks/base/services/core/java/com/android/server/pm/verify/domain/DomainVerificationService.java#getUriRelativeFilterGroups",
+    "frameworks/base/services/core/java/com/android/server/pm/verify/domain/DomainVerificationEnforcer.java#assertApprovedVerifier",
+    "frameworks/base/services/core/java/com/android/server/pm/verify/domain/DomainVerificationEnforcer.java#assertApprovedQuerent",
+    "frameworks/base/services/core/java/com/android/server/pm/verify/domain/DomainVerificationEnforcer.java#assertApprovedUserStateQuerent",
+    "frameworks/base/services/core/java/com/android/server/pm/verify/domain/DomainVerificationEnforcer.java#assertApprovedUserSelector",
+    "frameworks/base/services/core/java/com/android/server/pm/verify/domain/DomainVerificationEnforcer.java#assertOwnerQuerent",
+]

@@ -1147,3 +1147,91 @@ impl Part for DisplayMode {
         })
     }
 }
+
+// DomainVerificationUtils (core/java/android/content/pm/verify/domain/DomainVerificationUtils.java writeHostMap / readHostMap / writeHostSet / readHostSet :43-170), the host collections of the domain verification parcelables.
+// A bool "target size exceeded" (the collection estimated bytes, 2 per char + 12 each, past STRINGS_TARGET_BYTE_SIZE = 1 MiB), then the collection inline, or as a blob of it when exceeded; the blob form is refused both ways (counted): a package manifest domains are far under the limit.
+// The map is Parcel.writeMap (the count, then writeValue(key), writeValue(value): VAL_STRING 0 + String16, VAL_INTEGER 1 + int); the set is the count then each String16.
+// Parcel.VAL_STRING / VAL_INTEGER.
+const VAL_STRING: i32 = 0;
+const VAL_INTEGER: i32 = 1;
+/// DomainVerificationUtils.STRINGS_TARGET_BYTE_SIZE.
+const STRINGS_TARGET_BYTE_SIZE: usize = 1024 * 1024;
+
+fn estimated_bytes(hosts: impl Iterator<Item = usize>) -> usize {
+    hosts.map(|chars| chars * 2 + 12).sum()
+}
+
+fn check_size<'a>(hosts: impl Iterator<Item = &'a String>, what: &'static str) -> Result<()> {
+    if estimated_bytes(hosts.map(|h| h.chars().count())) > STRINGS_TARGET_BYTE_SIZE {
+        return Err(crate::refuse(what));
+    }
+    Ok(())
+}
+
+fn r_exceeded(p: &In<'_>, what: &'static str) -> Result<()> {
+    if r_bool(p)? {
+        return Err(crate::refuse(what));
+    }
+    Ok(())
+}
+
+/// writeHostMap of a `Map<String, Integer>`, in the order given (an ArrayMap's).
+pub fn w_host_map(p: &mut In<'_>, map: &[(String, i32)]) -> Result<()> {
+    const WHAT: &str =
+        "android.content.pm.verify.domain.DomainVerificationUtils.writeHostMap (blob form)";
+    check_size(map.iter().map(|(k, _)| k), WHAT)?;
+    w_bool(p, false)?;
+    w_i32(p, len_i32(map.len())?)?;
+    for (host, state) in map {
+        w_i32(p, VAL_STRING)?;
+        w_str16(p, &Some(host.clone()))?;
+        w_i32(p, VAL_INTEGER)?;
+        w_i32(p, *state)?;
+    }
+    Ok(())
+}
+
+/// readHostMap: only String keys with Integer values are a host map.
+pub fn r_host_map(p: &In<'_>) -> Result<Vec<(String, i32)>> {
+    const WHAT: &str =
+        "android.content.pm.verify.domain.DomainVerificationUtils.readHostMap (blob form)";
+    r_exceeded(p, WHAT)?;
+    let n = r_i32(p)?;
+    (0..n.max(0))
+        .map(|_| {
+            if r_i32(p)? != VAL_STRING {
+                return Err(crate::refuse(
+                    "android.content.pm.verify.domain host map key (not a String)",
+                ));
+            }
+            let host = r_str16(p)?.unwrap_or_default();
+            if r_i32(p)? != VAL_INTEGER {
+                return Err(crate::refuse(
+                    "android.content.pm.verify.domain host map value (not an Integer)",
+                ));
+            }
+            Ok((host, r_i32(p)?))
+        })
+        .collect()
+}
+
+/// writeHostSet.
+pub fn w_host_set(p: &mut In<'_>, set: &[String]) -> Result<()> {
+    const WHAT: &str =
+        "android.content.pm.verify.domain.DomainVerificationUtils.writeHostSet (blob form)";
+    check_size(set.iter(), WHAT)?;
+    w_bool(p, false)?;
+    w_i32(p, len_i32(set.len())?)?;
+    set.iter().try_for_each(|h| w_str16(p, &Some(h.clone())))
+}
+
+/// readHostSet: a null set (-1) reads as an empty one, as DomainSet's callers see no difference (the service takes `getDomains()` of a non-null set).
+pub fn r_host_set(p: &In<'_>) -> Result<Vec<String>> {
+    const WHAT: &str =
+        "android.content.pm.verify.domain.DomainVerificationUtils.readHostSet (blob form)";
+    r_exceeded(p, WHAT)?;
+    let n = r_i32(p)?;
+    (0..n.max(0))
+        .map(|_| Ok(r_str16(p)?.unwrap_or_default()))
+        .collect()
+}

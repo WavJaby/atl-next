@@ -222,6 +222,8 @@ const DEVICE_IDENTIFIERS: &str = "device_identifiers";
 const LEGACY_PERMISSION: &str = "legacy_permission";
 /// Context.DROPBOX_SERVICE: SystemServer always starts DropBoxManagerService.
 const DROPBOX: &str = "dropbox";
+/// Context.DOMAIN_VERIFICATION_SERVICE: PackageManagerService always creates its DomainVerificationService; ATL has no verification agent.
+const DOMAIN_VERIFICATION: &str = "domain_verification";
 /// Context.STATUS_BAR_SERVICE: SystemServer always starts StatusBarManagerService; the desktop has no IStatusBar, so every method answers its mBar-null path.
 const STATUS_BAR: &str = "statusbar";
 /// Context.PERMISSION_CHECKER_SERVICE.
@@ -855,6 +857,16 @@ fn main() -> Result<()> {
             ),
         )
         .context("addService dropbox")?;
+    }
+    if !a.omit_service.iter().any(|s| s == DOMAIN_VERIFICATION) {
+        binder::add_service(
+            DOMAIN_VERIFICATION,
+            atl_services::domain_verification::new_binder(
+                Arc::clone(&table),
+                Arc::clone(&permissions),
+            ),
+        )
+        .context("addService domain_verification")?;
     }
     if !a.omit_service.iter().any(|s| s == STATUS_BAR) {
         binder::add_service(
