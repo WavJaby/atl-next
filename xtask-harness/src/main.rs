@@ -80,6 +80,7 @@ mod starvation;
 mod system_scan;
 mod test_binary;
 mod test_fonts;
+mod toplevels;
 mod tree_gate;
 mod ui_module;
 mod vk_driver;

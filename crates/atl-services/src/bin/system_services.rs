@@ -95,6 +95,9 @@ struct Args {
     /// Test only: onBackPressed sends no requestFinish, the deliberate break of the dialog gate's back sub-gate (no activity finishes on an unhandled Back).
     #[arg(long)]
     no_back_finish: bool,
+    /// Test only: the services withhold CLOSE_TASK after a Task leaves while its process lives.
+    #[arg(long)]
+    no_close_task: bool,
     /// Test only: every bindService answers 0 (no such service), the deliberate break of the app gate's bound-service and jobscheduler lines (no ServiceConnection connects, no job starts).
     #[arg(long)]
     no_bind_service: bool,
@@ -424,6 +427,7 @@ fn main() -> Result<()> {
         !a.no_bind_service,
         a.empty_process_grace_ms,
         a.window_close_stops_services,
+        !a.no_close_task,
         notices.clone(),
         a.hw_timeouts,
         implicit_broadcasts,

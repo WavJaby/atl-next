@@ -52,6 +52,7 @@ mod splash;
 pub(crate) use splash::BACKGROUND as SPLASH_BACKGROUND;
 mod surface_view;
 mod suspended;
+mod tasks;
 mod ui_block;
 mod webview;
 mod webview_overlay;
@@ -226,6 +227,15 @@ pub struct Args {
     /// start monitor's scale and the bounds sub-gate must fail.
     #[arg(long, requires = "start_monitor_other")]
     break_size_at_measured_scale: bool,
+    /// Stage tasks only: the opener does not finish, so two windows live until the desktop closes the first (window-tasks-stay).
+    #[arg(long)]
+    opener_stays: bool,
+    /// Stage tasks only: CLOSE_TASK closes the window at once, whether the Task it opened has presented or not (atl-composer feature `break-close-no-hold`), so the toplevels and hold sub-gates must fail.
+    #[arg(long, conflicts_with = "opener_stays")]
+    break_close_no_hold: bool,
+    /// Stage tasks only: the services withhold CLOSE_TASK after the opener leaves, so two toplevels stay up and the toplevels and hold rows must fail.
+    #[arg(long, conflicts_with_all = ["opener_stays", "break_close_no_hold"])]
+    break_no_close_task: bool,
     /// Stage capture only: the refusal sub-gate expects the fixture served, so it must fail on the registry's SECURITY (the gate's deliberate break, harness-side).
     #[arg(long)]
     break_capture_caller: bool,
@@ -293,6 +303,8 @@ enum Stage {
     Declared,
     /// The declared stage on window-start: the launcher starts Main (startActivity) and finishes; Main resumes, and each resize reaches it as onConfigurationChanged.
     StartFinish,
+    /// UI mode: an activity starts a singleInstance one, a second Task with a window of its own in the same process, and finishes (`--opener-stays`: does not) (xtask-harness/src/window/tasks.rs).
+    Tasks,
     /// Two outputs, the second at scale 1.6: the first goes off, the window moves, and Android's density follows (xtask-harness/src/window/move_output.rs).
     Move,
     /// One output at scale 1.6 and a compositor that never resizes a floating window after its map, as Hyprland: the window's first commit must be its Task's dp size (xtask-harness/src/window/opening.rs).
@@ -358,6 +370,7 @@ impl Stage {
             Stage::Relaunch => "relaunch",
             Stage::Declared => "declared",
             Stage::StartFinish => "start-finish",
+            Stage::Tasks => "tasks",
             Stage::Move => "move",
             Stage::Opening => "opening",
             Stage::SurfaceView => "surface-view",
@@ -413,6 +426,7 @@ impl Stage {
             | Stage::Relaunch
             | Stage::Declared
             | Stage::StartFinish
+            | Stage::Tasks
             | Stage::Move
             | Stage::Suspended => RESIZE_WINDOW_MS,
             Stage::AuxProcess => aux_process::WINDOW_MS,
@@ -428,7 +442,12 @@ impl Stage {
 fn probe_bounds_watch(stage: Stage) -> bool {
     matches!(
         stage,
-        Stage::SurfaceView | Stage::Tiled | Stage::Ime | Stage::WebViewOverlay | Stage::WebView
+        Stage::SurfaceView
+            | Stage::Tiled
+            | Stage::Ime
+            | Stage::WebViewOverlay
+            | Stage::WebView
+            | Stage::Tasks
     )
 }
 
@@ -520,6 +539,7 @@ fn takes_pictures(stage: Stage) -> bool {
             | Stage::Relaunch
             | Stage::Declared
             | Stage::StartFinish
+            | Stage::Tasks
     )
 }
 
@@ -667,6 +687,7 @@ fn marker(stage: Stage) -> &'static str {
         | Stage::Relaunch
         | Stage::Declared
         | Stage::StartFinish
+        | Stage::Tasks
         | Stage::Move
         | Stage::Opening
         | Stage::UiBlock
@@ -2885,6 +2906,9 @@ pub fn work_key(args: &Args) -> String {
     if let Some(declared) = args.declare_display {
         key = format!("{key}-{}", declared.to_arg());
     }
+    if args.opener_stays {
+        key.push_str("-stay");
+    }
     if args.hold.is_some() {
         key.push_str("-hold");
     }
@@ -2946,6 +2970,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         | Stage::Relaunch
         | Stage::Declared
         | Stage::StartFinish
+        | Stage::Tasks
         | Stage::Move
         | Stage::Opening
         | Stage::SurfaceView
@@ -3034,6 +3059,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
                         "atl-composer/break-late-display-push",
                     ),
                     (args.break_outbox, "atl-composer/break-outbox"),
+                    (args.break_close_no_hold, "atl-composer/break-close-no-hold"),
                     (
                         args.break_bind_before_placed,
                         "atl-composer/break-bind-before-placed",
@@ -3136,6 +3162,11 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     } else {
         rt
     };
+    let rt = if args.break_no_close_task {
+        rt.without_close_task()
+    } else {
+        rt
+    };
     let rt = if args.break_root_minimize {
         rt.with_root_back_close()
     } else {
@@ -3187,7 +3218,11 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         .as_ref()
         .filter(|_| matches!(args.stage, Stage::Move))
         .map(|n| n.output_display(1));
-    let fixture = fixture(args.stage, args.declare_display.is_some());
+    let fixture = fixture(
+        args.stage,
+        args.declare_display.is_some(),
+        args.opener_stays,
+    );
     // the GLES2 fixture's library is built for the host arch (the identity guest), as its static gate builds it
     let native = match args.stage {
         Stage::Gles2 => Some(gles2_fixture::apk_libs(
@@ -3417,6 +3452,9 @@ struct LiveOut {
     tiled: u64,
     /// The window's map as the proxy recorded it (stage opening); None: no proxy, or a remote run.
     opened: Option<opening::Record>,
+    /// The toplevels off the wire and what the probe saw (stage tasks); no record: no proxy, or a remote run.
+    toplevels: Option<Arc<crate::toplevels::Toplevels>>,
+    tasks: Arc<Mutex<tasks::Seen>>,
     /// The marker's wait ran out [`LIMIT`] (never on the app's or atld's end: a death is not excused), with its budget on this host's clock. Local only: `LiveRecord` does not carry it,
     /// so a remote run's miss is judged.
     marker_late: Option<Miss>,
@@ -3443,6 +3481,7 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
     let outputs = nested.map(NestedCompositor::control);
     // the probe drives the client through its proxy from here on
     let stage = args.stage;
+    let break_no_close_task = args.break_no_close_task;
     let break_mouse_back = args.break_mouse_back;
     let esc_back = args.esc_back;
     let tap_origin = args.tap_origin;
@@ -3479,6 +3518,11 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
     let opened = proxy.as_ref().map(opening::Record::of);
     let throttle = proxy.as_ref().map(Proxy::throttle);
     let commits = proxy.as_ref().map(Proxy::commits);
+    let toplevels = proxy.as_ref().map(Proxy::toplevels);
+    let tasks_seen: Arc<Mutex<tasks::Seen>> = Arc::default();
+    let tasks_probe = Arc::clone(&tasks_seen);
+    let opener_stays = args.opener_stays;
+    let atld_log = run.atld_log();
     let probe = proxy.map(|p| {
         let log = run.log(package);
         let services_log = run.log("services");
@@ -3550,6 +3594,18 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
                     None => Err(Miss::Wrong("no capture probe".to_owned())),
                 }
             }
+            (Stage::Tasks, _, _) => match &capture_probe {
+                Some(capture_probe) => tasks::drive(
+                    p,
+                    &log,
+                    capture_probe,
+                    &atld_log,
+                    opener_stays,
+                    break_no_close_task,
+                    &tasks_probe,
+                ),
+                None => Err(Miss::Wrong("no capture probe".to_owned())),
+            },
             (Stage::AppId, _, _) => drive_app_id(p, &log, &seen),
             (Stage::Title, _, _) => drive_title(p, &log, &titles_seen),
             (Stage::AuxProcess, _, _) => aux_process::drive(p, &log),
@@ -3606,8 +3662,8 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
             break (now_ms(), WatchEnd::Ended);
         }
         // the app's end is the run's end for a gate, as when atld ended with it; not in the ime stage, whose probe kills the app and relaunches it (its death sub-gate), nor in the capture
-        // stage, whose close ends the app (its `ended` sub-gate)
-        if !matches!(args.stage, Stage::Ime | Stage::Capture) && run.app_ended() {
+        // and tasks stages, whose close ends the app (their `ended` sub-gates)
+        if !matches!(args.stage, Stage::Ime | Stage::Capture | Stage::Tasks) && run.app_ended() {
             let at = now_ms();
             ended = Some(atld.stop(run)?);
             break (at, WatchEnd::Ended);
@@ -3688,6 +3744,8 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
         commits: commits.map(|c| c.times_ns()),
         tiled: tile.map_or(0, |t| t.rewritten()),
         opened,
+        toplevels,
+        tasks: tasks_seen,
         marker_late,
     })
 }
@@ -3773,6 +3831,8 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
         commits,
         tiled,
         opened,
+        toplevels,
+        tasks: tasks_seen,
         marker_late,
     } = out;
     // the probe's miss is judged once, by `settle` below; the checks read its text
@@ -3919,6 +3979,18 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
                 args.user_resize,
             ),
             None => vec![("outputs", Err("no nested compositor".to_owned()))],
+        },
+        (Stage::Tasks, Some(_)) => match &toplevels {
+            Some(record) => tasks::checks(
+                &app,
+                record,
+                &captured,
+                opening_size(display),
+                args.opener_stays,
+                args.break_no_close_task,
+                &tasks_seen,
+            ),
+            None => vec![("toplevels", Err("no proxy".to_owned()))],
         },
         (Stage::Opening, Some(_)) => match &opened {
             Some(record) => opening::checks(
@@ -4253,8 +4325,10 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
 }
 
 /// The stage's fixture dir.
-fn fixture(stage: Stage, declared: bool) -> &'static str {
+fn fixture(stage: Stage, declared: bool, opener_stays: bool) -> &'static str {
     match stage {
+        Stage::Tasks if opener_stays => tasks::STAYS_FIXTURE,
+        Stage::Tasks => tasks::FIXTURE,
         Stage::Widgets | Stage::Ime | Stage::MouseTouch => widgets::FIXTURE,
         Stage::Relaunch => SIZED_FIXTURE,
         Stage::Declared => DECLARED_FIXTURE,
@@ -4502,7 +4576,11 @@ pub fn remote(root: &Path, a: &crate::remote::TestArgs) -> Result<ExitCode> {
     let rt = rt.with_app_env(&[format!("GDK_DEBUG={}", crate::gdk_dmabuf::GDK_DEBUG)]);
     let work = rt.out.join(&key);
     let apk = rt.apk.build(
-        &root.join(fixture(args.stage, args.declare_display.is_some())),
+        &root.join(fixture(
+            args.stage,
+            args.declare_display.is_some(),
+            args.opener_stays,
+        )),
         &work.join("apk"),
         &[],
         None,
@@ -4644,6 +4722,8 @@ pub fn remote(root: &Path, a: &crate::remote::TestArgs) -> Result<ExitCode> {
         tiled: 0,
         opened: None,
         // the target's clock: a remote marker miss is judged
+        toplevels: None,
+        tasks: Arc::default(),
         marker_late: None,
     };
     judge(

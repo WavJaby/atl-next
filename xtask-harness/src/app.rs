@@ -909,6 +909,54 @@ const FLAG_LINES: [Line; 7] = [
     ),
 ];
 
+/// S1 expectations from AOSP ActivityStarter.java:2169, :2695, :2703, :2919, :2957, :3006 and RootWindowContainer.java:355-430.
+const TASK_LINES: [Line; 7] = [
+    task_line(
+        "tasks-single-instance",
+        "AtlTest: tasks-single-instance: ",
+        "other=true root=true samePid=true openerFinished=true processLives=true",
+    ),
+    task_line(
+        "tasks-single-instance-again",
+        "AtlTest: tasks-single-instance-again: ",
+        "onNewIntent=1 instances=1",
+    ),
+    task_line(
+        "tasks-single-instance-for-result",
+        "AtlTest: tasks-single-instance-for-result: ",
+        "callerTask=true delivered=true",
+    ),
+    task_line(
+        "tasks-from-single-instance",
+        "AtlTest: tasks-from-single-instance: ",
+        "packageTask=true sourceTask=false root=false",
+    ),
+    task_line(
+        "tasks-empty-affinity",
+        "AtlTest: tasks-empty-affinity: ",
+        "distinct=true bothRoot=true",
+    ),
+    task_line(
+        "tasks-multiple-task",
+        "AtlTest: tasks-multiple-task: ",
+        "distinct=true bothRoot=true",
+    ),
+    task_line(
+        "tasks-per-task",
+        "AtlTest: tasks-per-task: ",
+        "other=true root=true instances=1",
+    ),
+];
+
+const fn task_line(row: &'static str, prefix: &'static str, want: &'static str) -> Line {
+    Line {
+        row,
+        prefix,
+        want: Want::Exact(want),
+        timing: Timing::Async,
+    }
+}
+
 const fn flag_line(row: &'static str, prefix: &'static str, want: &'static str) -> Line {
     Line {
         row,
@@ -918,9 +966,12 @@ const fn flag_line(row: &'static str, prefix: &'static str, want: &'static str) 
     }
 }
 
-/// Every judged prefix line: LOG_LINES, then FLAG_LINES.
+/// Every judged prefix line: LOG_LINES, FLAG_LINES and TASK_LINES.
 fn judged_lines() -> impl Iterator<Item = &'static Line> {
-    LOG_LINES.iter().chain(FLAG_LINES.iter())
+    LOG_LINES
+        .iter()
+        .chain(FLAG_LINES.iter())
+        .chain(TASK_LINES.iter())
 }
 
 /// When the fixture logs a judged line. `Async`: from a binder or WebView callback after onCreate; the watch waits for it while awaited lines keep arriving ([`watch_on`]).

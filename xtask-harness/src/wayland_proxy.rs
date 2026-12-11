@@ -40,6 +40,8 @@ use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd, poll};
 use rustix::io::{read, write};
 use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
 
+use crate::toplevels::{LiveToplevels, Stamp, Toplevels};
+
 /// Message header: object id and `size << 16 | opcode`.
 const HEADER_BYTES: usize = 8;
 /// presentation-time.xml: `wp_presentation` request 1 `feedback(surface, callback new_id)`; `wp_presentation_feedback` events `presented` 1 (args tv_sec_hi, tv_sec_lo, tv_nsec, refresh,
@@ -319,6 +321,15 @@ fn monotonic_ns() -> u64 {
     let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
     t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
 }
+
+/// Now, on both clocks of a [`Stamp`].
+fn stamp() -> Stamp {
+    Stamp {
+        mono_ns: monotonic_ns(),
+        wall_ms: crate::window::now_ms(),
+    }
+}
+
 /// `wl_display` is object 1; its request 1 is `get_registry(new_id)`.
 const WL_DISPLAY_ID: u32 = 1;
 const WL_DISPLAY_GET_REGISTRY: u16 = 1;
@@ -335,6 +346,8 @@ const XDG_SURFACE_ACK_CONFIGURE: u16 = 4;
 const XDG_SURFACE_GET_TOPLEVEL: u16 = 1;
 const XDG_SURFACE_SET_WINDOW_GEOMETRY: u16 = 3;
 const XDG_TOPLEVEL: &str = "xdg_toplevel";
+/// `xdg_toplevel.destroy()`, request 0.
+const XDG_TOPLEVEL_DESTROY: u16 = 0;
 /// `xdg_toplevel.set_title(title: string)`, request 2, and `set_app_id(app_id: string)`, request 3 (xdg-shell.xml: destroy 0, set_parent 1).
 const XDG_TOPLEVEL_SET_TITLE: u16 = 2;
 const XDG_TOPLEVEL_SET_APP_ID: u16 = 3;
@@ -488,6 +501,8 @@ struct Ids {
     inhibit_logged: bool,
     /// The version the client bound `wl_seat` at, which its `wl_pointer` inherits: events newer than it must not be sent.
     seat_version: Option<u32>,
+    /// The connection's live toplevels. "The window" below is the oldest: when it is destroyed, the next takes its place (injections and enters go there).
+    live: LiveToplevels,
     /// The `wl_surface` of the first `xdg_surface`: the window.
     surface: Option<u32>,
     /// The window's first commit was reported.
@@ -612,6 +627,7 @@ fn note_request(ids: &mut Ids, object: u32, opcode: u16, body: &[u8]) -> Option<
         // new_id: u32, surface: object
         let (xdg, surface) = (word(body, 0)?, word(body, 4)?);
         ids.interfaces.insert(xdg, XDG_SURFACE.to_owned());
+        ids.live.xdg_surface(xdg, surface);
         ids.surface.get_or_insert(surface);
         ids.xdg_surface.get_or_insert(xdg);
         return None;
@@ -626,7 +642,29 @@ fn note_request(ids: &mut Ids, object: u32, opcode: u16, body: &[u8]) -> Option<
         let toplevel = word(body, 0)?;
         ids.interfaces.insert(toplevel, XDG_TOPLEVEL.to_owned());
         ids.toplevel.get_or_insert(toplevel);
+        ids.live.created(object, toplevel, stamp());
         return None;
+    }
+    if opcode == XDG_TOPLEVEL_DESTROY
+        && ids
+            .interfaces
+            .get(&object)
+            .is_some_and(|i| i == XDG_TOPLEVEL)
+    {
+        let oldest = ids.live.destroyed(object, stamp());
+        if ids.toplevel == Some(object) {
+            ids.surface = oldest.map(|r| r.surface);
+            ids.xdg_surface = oldest.map(|r| r.xdg_surface);
+            ids.toplevel = oldest.map(|r| r.toplevel);
+        }
+        return None;
+    }
+    match opcode {
+        WL_SURFACE_ATTACH => ids
+            .live
+            .attached(object, word(body, 0).is_some_and(|b| b != 0)),
+        WL_SURFACE_COMMIT => ids.live.committed(object, stamp()),
+        _ => {}
     }
     if Some(object) == ids.surface && opcode == WL_SURFACE_FRAME {
         ids.frame_callbacks.extend(word(body, 0));
@@ -681,8 +719,12 @@ fn note_request(ids: &mut Ids, object: u32, opcode: u16, body: &[u8]) -> Option<
         (Some(XDG_SURFACE), XDG_SURFACE_ACK_CONFIGURE) => Some(Event::Acked {
             serial: word(body, 0)?,
         }),
-        (Some(XDG_SURFACE), XDG_SURFACE_SET_WINDOW_GEOMETRY) if ids.xdg_surface == Some(object) => {
+        (Some(XDG_SURFACE), XDG_SURFACE_SET_WINDOW_GEOMETRY) => {
             let size = (word(body, 8)? as i32, word(body, 12)? as i32);
+            ids.live.geometry(object, size);
+            if ids.xdg_surface != Some(object) {
+                return None;
+            }
             ids.geometry = Some(size);
             if let Ok(mut last) = ids.at_map.last.lock() {
                 *last = Some(size);
@@ -816,6 +858,7 @@ pub struct Proxy {
     withheld: Arc<Withheld>,
     at_map: Arc<AtMap>,
     inhibit: Arc<Inhibit>,
+    toplevels: Arc<Toplevels>,
 }
 
 /// An injected input event's timestamp: CLOCK_MONOTONIC in ms, truncated to u32 -- the base wlroots and weston stamp input with. The protocol leaves the base undefined, but clients that turn it into Android event times read it as uptimeMillis (CLOCK_MONOTONIC), so a private epoch dates every event hours in the past.
@@ -841,6 +884,7 @@ impl Proxy {
         let withheld: Arc<Withheld> = Arc::default();
         let at_map: Arc<AtMap> = Arc::default();
         let inhibit: Arc<Inhibit> = Arc::default();
+        let toplevels: Arc<Toplevels> = Arc::default();
         let hub = Hub {
             upstream: upstream.to_owned(),
             in_context: false,
@@ -857,6 +901,7 @@ impl Proxy {
                 withheld: Arc::clone(&withheld),
                 at_map: Arc::clone(&at_map),
                 inhibit: Arc::clone(&inhibit),
+                toplevels: Arc::clone(&toplevels),
             },
         };
         thread::spawn(move || {
@@ -879,6 +924,7 @@ impl Proxy {
             withheld,
             at_map,
             inhibit,
+            toplevels,
         })
     }
 
@@ -959,6 +1005,11 @@ impl Proxy {
     /// The tile's handle ([`Tile::rewritten`]), valid after the proxy moves.
     pub fn tiled(&self) -> Arc<Tile> {
         Arc::clone(&self.tile)
+    }
+
+    /// Every toplevel the clients opened so far ([`Toplevels`]); the handle stays valid after the proxy moves.
+    pub fn toplevels(&self) -> Arc<Toplevels> {
+        Arc::clone(&self.toplevels)
     }
 
     /// The window surface's commits so far ([`Commits`]); the handle stays valid after the proxy moves.
@@ -1074,6 +1125,7 @@ struct Counters {
     withheld: Arc<Withheld>,
     at_map: Arc<AtMap>,
     inhibit: Arc<Inhibit>,
+    toplevels: Arc<Toplevels>,
 }
 
 /// What every connection of one proxy shares. A security context's relayed connections ([`relay_context`]) share it too, with the proxy's context listener as their upstream.
@@ -1110,6 +1162,7 @@ fn serve(client: UnixStream, hub: &Hub) -> Result<()> {
         withheld: Arc::clone(&hub.counters.withheld),
         at_map: Arc::clone(&hub.counters.at_map),
         inhibit: Arc::clone(&hub.counters.inhibit),
+        live: LiveToplevels::of(Arc::clone(&hub.counters.toplevels)),
         ..Ids::default()
     }));
     let wake = eventfd(0, EventfdFlags::CLOEXEC)?;

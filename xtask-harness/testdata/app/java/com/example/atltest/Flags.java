@@ -88,6 +88,7 @@ public final class Flags {
     private static void next() {
         index++;
         if (index >= SCENARIOS.length) {
+            Tasks.start(main);
             return;
         }
         unwinding = false;

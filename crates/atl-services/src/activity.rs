@@ -922,6 +922,8 @@ struct Inner {
     empty_grace_ms: u64,
     /// `--window-close-stops-services`: a window's close ends its processes' services without a restart (AOSP restarts STICKY ones)
     window_close_stops_services: bool,
+    /// `--no-close-task` withholds CLOSE_TASK after a Task leaves while its process lives.
+    close_task: bool,
     /// the foreground service notifications (ServiceRecord.postNotification): posted and cancelled as the app's own (notification.rs)
     notices: Arc<dyn crate::notification::ForegroundNotices>,
     /// bindApplication's `services` (mAppBindArgs, [`common_services`]), built at the first bind
@@ -1066,6 +1068,7 @@ impl ActivityManager {
     /// and a turned Task's window is resized through them. `display_callbacks` are the display service's: a display change reaches them.
     /// `back_finish` false is the test-only break (`--no-back-finish`): see [`ActivityClientController::back_finish`]. `root_back`: see [`RootBack`]. `orientation_reshape`: see [`OrientationReshape`]. `bind_services` false is the test-only
     /// break `--no-bind-service`: every bindService answers 0. `hw`: the multiplier of the process-start and broadcast timers ([`HwTimeouts`]). `implicit_broadcasts`: the sysconfig allow list ([`Inner::implicit_broadcasts`]).
+    /// `close_task` false is the test-only break `--no-close-task`: `send_close_task` withholds CLOSE_TASK for a removed Task whose process lives.
     /// `power_save`: the boot-resolved shared device-idle allowlist ([`Inner::power_save`]).
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -1081,6 +1084,7 @@ impl ActivityManager {
         bind_services: bool,
         empty_grace_ms: u64,
         window_close_stops_services: bool,
+        close_task: bool,
         notices: Arc<dyn crate::notification::ForegroundNotices>,
         hw: HwTimeouts,
         implicit_broadcasts: std::collections::BTreeSet<String>,
@@ -1140,6 +1144,7 @@ impl ActivityManager {
                     origin: std::time::Instant::now(),
                     empty_grace_ms,
                     window_close_stops_services,
+                    close_task,
                     notices,
                     common_services: std::sync::OnceLock::new(),
                 }
@@ -1735,6 +1740,13 @@ impl Inner {
 
     /// CLOSE_TASK of `task`, which left while its process lives on, to `agent` (resolved before the Task was removed); call with no lock held.
     fn send_close_task(&self, task: TaskId, agent: Option<Strong<dyn IUiAgent>>) {
+        if !self.close_task {
+            log(format_args!(
+                "task {}: CLOSE_TASK withheld (--no-close-task)",
+                task.raw()
+            ));
+            return;
+        }
         let Some(agent) = agent else {
             return;
         };
@@ -4571,6 +4583,7 @@ mod tests {
             true,
             uid_state::BACKGROUND_SETTLE_TIME_MS,
             true,
+            true,
             Arc::new(crate::notification::NoForegroundNotices),
             HwTimeouts::default(),
             std::collections::BTreeSet::new(),
@@ -5461,6 +5474,7 @@ mod tests {
             true,
             uid_state::BACKGROUND_SETTLE_TIME_MS,
             true,
+            true,
             Arc::new(crate::notification::NoForegroundNotices),
             HwTimeouts::default(),
             std::collections::BTreeSet::new(),
@@ -5615,6 +5629,7 @@ mod tests {
             OrientationReshape::default(),
             true,
             uid_state::BACKGROUND_SETTLE_TIME_MS,
+            true,
             true,
             Arc::new(crate::notification::NoForegroundNotices),
             HwTimeouts::default(),

@@ -1543,6 +1543,9 @@ public class Main extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (Tasks.onActivityResult(requestCode, resultCode, data)) {
+            return;
+        }
         String extra = data == null ? null : data.getStringExtra(ResultChild.EXTRA);
         Log.i("AtlTest", "result request=" + requestCode + " code=" + resultCode + " extra=" + (extra == null ? "none" : extra));
         if (requestCode == REQUEST_CHILD) {

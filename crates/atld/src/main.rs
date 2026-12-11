@@ -254,6 +254,9 @@ struct Args {
     /// Test only: passed to the services (`--no-back-finish`), the deliberate break of the dialog gate's back sub-gate.
     #[arg(long)]
     no_back_finish: bool,
+    /// Test only: passed to the services (`--no-close-task`), the deliberate break of the tasks stage's Task-close message.
+    #[arg(long)]
+    no_close_task: bool,
     /// Test only: passed to the services (`--no-bind-service`), the deliberate break of the app gate's bound-service and jobscheduler lines: every bindService answers 0.
     #[arg(long)]
     no_bind_service: bool,
@@ -3718,6 +3721,9 @@ fn run(a: &Args) -> Result<ExitCode> {
     }
     if a.no_back_finish {
         services_args.push("--no-back-finish".into());
+    }
+    if a.no_close_task {
+        services_args.push("--no-close-task".into());
     }
     if a.no_bind_service {
         services_args.push("--no-bind-service".into());

@@ -598,6 +598,8 @@ pub struct Runtime {
     grant_notifications: bool,
     /// An unhandled Back finishes an activity unless this is cleared (`--no-back-finish`, the dialog gate's back sub-gate's deliberate break).
     back_finish: bool,
+    /// CLOSE_TASK is sent when a Task leaves while its process lives unless this is cleared (`--no-close-task`, the tasks stage's deliberate break).
+    close_task: bool,
     /// An unhandled Back on the root closes it instead of minimizing (atld `--root-back close`, the dialog gate's minimize sub-gate's deliberate break).
     root_back_close: bool,
     /// Orientation requests reshape only non-resizeable activities' windows (atld `--orientation-reshape unresizeable`, AOSP's rule: the window gate's orientation stage's deliberate break).
@@ -1219,6 +1221,7 @@ impl Runtime {
             job_runner: true,
             grant_notifications: true,
             back_finish: true,
+            close_task: true,
             root_back_close: false,
             orientation_unresizeable: false,
             sensor_service: true,
@@ -1765,6 +1768,12 @@ impl Runtime {
     /// An unhandled Back finishes nothing (atld `--no-back-finish`): the dialog gate's back sub-gate must then fail.
     pub fn without_back_finish(mut self) -> Self {
         self.back_finish = false;
+        self
+    }
+
+    /// Withhold CLOSE_TASK after a Task leaves while its process lives (atld `--no-close-task`): the tasks stage's toplevel count must then fail.
+    pub fn without_close_task(mut self) -> Self {
+        self.close_task = false;
         self
     }
 
@@ -2600,6 +2609,9 @@ impl Runtime {
         ]);
         if !self.back_finish {
             cmd.arg("--no-back-finish");
+        }
+        if !self.close_task {
+            cmd.arg("--no-close-task");
         }
         if self.root_back_close {
             cmd.args(["--root-back", "close"]);
