@@ -863,7 +863,7 @@ struct Inner {
     /// the sysconfig allow list (SystemConfig.getAllowImplicitBroadcasts, system_config.rs): send_broadcast_locked adds INCLUDE_BACKGROUND to an intent of one of these actions
     implicit_broadcasts: std::collections::BTreeSet<String>,
     /// SystemConfig.getAllowInPowerSave (system_config.rs): package names; their system packages' appIds are AMS's mDeviceIdleAllowlist ([`Inner::on_device_idle_allowlist`])
-    power_save: std::collections::BTreeSet<String>,
+    power_save: Arc<crate::device_idle::PowerSaveAllowlist>,
     /// the activity service's delayed messages (am_handler.rs): removeTask's kill, the uid settle sweep, an empty headless process's grace
     handler: AmHandler<Timer, Timer>,
     /// the clock of the delayed messages: uid_state's times are elapsed ms from here ([`Inner::now_ms`])
@@ -1016,7 +1016,7 @@ impl ActivityManager {
     /// and a turned Task's window is resized through them. `display_callbacks` are the display service's: a display change reaches them.
     /// `back_finish` false is the test-only break (`--no-back-finish`): see [`ActivityClientController::back_finish`]. `root_back`: see [`RootBack`]. `orientation_reshape`: see [`OrientationReshape`]. `bind_services` false is the test-only
     /// break `--no-bind-service`: every bindService answers 0. `hw`: the multiplier of the process-start and broadcast timers ([`HwTimeouts`]). `implicit_broadcasts`: the sysconfig allow list ([`Inner::implicit_broadcasts`]).
-    /// `power_save`: the sysconfig allow-in-power-save packages ([`Inner::power_save`]).
+    /// `power_save`: the boot-resolved shared device-idle allowlist ([`Inner::power_save`]).
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         packages: Arc<PackageTable>,
@@ -1034,7 +1034,7 @@ impl ActivityManager {
         notices: Arc<dyn crate::notification::ForegroundNotices>,
         hw: HwTimeouts,
         implicit_broadcasts: std::collections::BTreeSet<String>,
-        power_save: std::collections::BTreeSet<String>,
+        power_save: Arc<crate::device_idle::PowerSaveAllowlist>,
     ) -> Self {
         let buckets = Arc::new(ReportedBuckets::default());
         ActivityManager {
@@ -1855,16 +1855,10 @@ impl Inner {
     }
 
     /// AMS isOnDeviceIdleAllowlistLOSP(uid, allowExceptIdleToo=false) (:6427-6436), system part: `uid`'s appId is the appId of a system package named by allow-in-power-save
-    /// (DeviceIdleController :2656-2675 resolves each name with MATCH_SYSTEM_ONLY; a missing or non-system one adds nothing). The user allowlist is always empty here (device_idle.rs);
+    /// (DeviceIdleController :2656-2675 resolves each name with MATCH_ANY_USER | MATCH_SYSTEM_ONLY; a missing or non-system one adds nothing). The user allowlist is always empty here (device_idle.rs);
     /// the temp lists are uid_state's.
     fn on_device_idle_allowlist(&self, uid: u32) -> bool {
-        let packages = self.packages.snapshot();
-        self.power_save.iter().any(|name| {
-            packages.by_name(name).is_some_and(|p| {
-                p.app().flags & crate::packages::FLAG_SYSTEM != 0
-                    && permission::app_id(p.uid) == permission::app_id(uid)
-            })
-        })
+        self.power_save.contains_full_app_id(uid)
     }
 
     /// appServicesRestrictedInBackgroundLOSP's exemptions before the common criteria (AMS :6327-6353): a persistent package, or a uid on the device-idle allowlist.
@@ -4304,6 +4298,12 @@ mod tests {
     ) -> ActivityManager {
         let packages = Arc::new(PackageTable::new(Packages::new(list, Default::default())));
         let permissions = Arc::new(Permissions::new(&packages.snapshot()));
+        let power_save_names = power_save.iter().map(|s| (*s).to_owned()).collect();
+        let power_save = Arc::new(crate::device_idle::PowerSaveAllowlist::resolve(
+            &packages.snapshot(),
+            &power_save_names,
+            &std::collections::BTreeSet::new(),
+        ));
         ActivityManager::new(
             packages,
             permissions,
@@ -4320,7 +4320,7 @@ mod tests {
             Arc::new(crate::notification::NoForegroundNotices),
             HwTimeouts::default(),
             std::collections::BTreeSet::new(),
-            power_save.iter().map(|s| (*s).to_owned()).collect(),
+            power_save,
         )
     }
 
@@ -4810,7 +4810,7 @@ mod tests {
             Arc::new(crate::notification::NoForegroundNotices),
             HwTimeouts::default(),
             std::collections::BTreeSet::new(),
-            std::collections::BTreeSet::new(),
+            Arc::new(crate::device_idle::PowerSaveAllowlist::default()),
         )
     }
 
@@ -4963,7 +4963,7 @@ mod tests {
             Arc::new(crate::notification::NoForegroundNotices),
             HwTimeouts::default(),
             std::collections::BTreeSet::new(),
-            std::collections::BTreeSet::new(),
+            Arc::new(crate::device_idle::PowerSaveAllowlist::default()),
         );
         let receiver = |pkg: &str, uid: u32| crate::broadcast_dispatch::Receiver {
             target: crate::broadcast_dispatch::Target::Manifest(
@@ -5084,7 +5084,7 @@ mod tests {
     }
 
     /// AMS isOnDeviceIdleAllowlistLOSP via appServicesRestrictedInBackgroundLOSP (:6337-6353): a system package named by allow-in-power-save exempts its appId from the background-start check,
-    /// another package sharing that uid included (the check is by appId); a non-system package of that name, or a package not named, is not exempt (DeviceIdleController :2656-2675 MATCH_SYSTEM_ONLY).
+    /// another package sharing that uid included (the check is by appId); a non-system package of that name, or a package not named, is not exempt (DeviceIdleController :2656-2675 MATCH_ANY_USER | MATCH_SYSTEM_ONLY).
     #[test]
     fn allow_in_power_save_exempts_a_system_package_uid() {
         let mut named = fixture::record("com.example.listed");

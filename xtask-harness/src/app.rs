@@ -485,7 +485,7 @@ const SERVICE_CALLS: [(&str, &str); 18] = [
     ("account", "IAccountManager.getAuthenticatorTypes (cached)"),
     (
         "deviceidle",
-        "IDeviceIdleController.isPowerSaveWhitelistApp (empty allowlist)",
+        "IDeviceIdleController.isPowerSaveWhitelistApp",
     ),
     (
         "netstats",

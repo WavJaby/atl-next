@@ -315,10 +315,10 @@ fn main() -> Result<()> {
         Some(root) => SystemConfig::read(root)?,
         None => SystemConfig::default(),
     };
-    // the allow list goes to the activity service, whose sends add INCLUDE_BACKGROUND to its actions; the libraries below are the rest
+    // Resolve both power-save lists once against the boot package table; ActivityManager and deviceidle share the result.
     let implicit_broadcasts = system.implicit_broadcasts;
-    // allow-in-power-save goes to the activity service: its system packages' uids are exempt from the background service-start check (AMS mDeviceIdleAllowlist)
     let power_save = system.power_save;
+    let power_save_except_idle = system.power_save_except_idle;
     // the privapp-permissions lists go to the permission states: a system priv-app's privileged permission of android's needs its row (ro.control_privapp_permissions=enforce)
     let privapp = system.privapp;
     let mut libraries: BTreeMap<String, Library> = a.shared_libraries.into_iter().collect();
@@ -366,6 +366,11 @@ fn main() -> Result<()> {
         .with_disabled(std::mem::take(&mut identity.disabled))
         .with_user_state_arc(Arc::clone(&state));
     let table = Arc::new(PackageTable::new(packages));
+    let power_save = Arc::new(atl_services::device_idle::PowerSaveAllowlist::resolve(
+        &table.snapshot(),
+        &power_save,
+        &power_save_except_idle,
+    ));
     // the permission states every service checks callers against: the packages' definitions in scan order (framework-res's first), then their requests (permission::initial_states, then runtime grants)
     let permissions = Arc::new(Permissions::with_defaults(
         &table.snapshot(),
@@ -416,7 +421,7 @@ fn main() -> Result<()> {
         notices.clone(),
         a.hw_timeouts,
         implicit_broadcasts,
-        power_save,
+        Arc::clone(&power_save),
     );
     // the boot's sessions: one batch, published once (Installer::publish); the permissions and the table are the ones the services already hold
     let installed = install::Installer::new(
@@ -688,7 +693,11 @@ fn main() -> Result<()> {
     if !a.omit_service.iter().any(|s| s == DEVICE_IDLE) {
         binder::add_service(
             DEVICE_IDLE,
-            atl_services::device_idle::new_binder(Arc::clone(&permissions)),
+            atl_services::device_idle::new_binder(
+                Arc::clone(&table),
+                Arc::clone(&permissions),
+                Arc::clone(&power_save),
+            ),
         )
         .context("addService deviceidle")?;
     }
