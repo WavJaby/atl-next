@@ -1290,7 +1290,7 @@ const COMPONENT_STATE_RECEIVE: Line = Line {
 /// A registerNetworkCallback for INTERNET hears that network once and nothing after unregister; one for the cellular transport hears nothing.
 /// Offline: ConnectivityService with no agent (getActiveNetworkInfo null, isActiveNetworkMetered true) and no callback.
 fn connectivity_want() -> String {
-    const OFFLINE: &str = "active=null metered=true internet=false validated=false iface=null callback=none listen=0 cellular=0 after=0";
+    const OFFLINE: &str = "active=null metered=true internet=false validated=false iface=null of=null callback=none listen=0 cellular=0 after=0";
     let run = |args: &[&str]| -> Option<String> {
         let out = std::process::Command::new(args[0])
             .args(&args[1..])
@@ -1351,7 +1351,7 @@ fn connectivity_want() -> String {
         "Ethernet"
     };
     format!(
-        "active={kind}/CONNECTED metered={metered} internet=true validated={validated} iface={iface} callback=same validated={validated} iface={iface} listen=1 cellular=0 after=0"
+        "active={kind}/CONNECTED metered={metered} internet=true validated={validated} iface={iface} of={kind}/CONNECTED callback=same validated={validated} iface={iface} listen=1 cellular=0 after=0"
     )
 }
 

@@ -615,6 +615,17 @@ impl IConnectivityManager for ConnectivityService {
         Ok(self.shared.agent().map(|a| a.info))
     }
 
+    /// getNetworkInfoForUid, behind ConnectivityManager.getNetworkInfo(Network): the NetworkInfo of `network` (nothing blocks a uid), null for a network that is not ours.
+    fn r#getNetworkInfoForUid(
+        &self,
+        network: Option<&Network>,
+        _uid: i32,
+        _ignore_blocked: bool,
+    ) -> binder::Result<Option<NetworkInfo>> {
+        self.enforce_access("getNetworkInfoForUid")?;
+        Ok(self.agent_of(network).map(|a| a.info))
+    }
+
     /// getNetworkInfo(type): the agent's NetworkInfo when its legacy type is `network_type` (see the module doc's divergence otherwise).
     fn r#getNetworkInfo(&self, network_type: i32) -> binder::Result<Option<NetworkInfo>> {
         self.enforce_access("getNetworkInfo")?;

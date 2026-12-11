@@ -1563,7 +1563,7 @@ public class Main extends Activity {
 
     /**
      * "active=<type>/<state> metered=<bool> internet=<bool> validated=<bool> iface=<name> callback=<cb>" from ConnectivityManager: the active NetworkInfo's type name and state ("null" without one), isActiveNetworkMetered,
-     * the active network's INTERNET / VALIDATED capabilities and link interface; cb = what registerDefaultNetworkCallback delivered within CALLBACK_WAIT_MS: "same validated=<bool> iface=<name>" when its network equals
+     * the active network's INTERNET / VALIDATED capabilities and link interface; of = getNetworkInfo of that network; cb = what registerDefaultNetworkCallback delivered within CALLBACK_WAIT_MS: "same validated=<bool> iface=<name>" when its network equals
      * getActiveNetwork ("other ..." when not), "none" when nothing came. "absent" when getSystemService returns null (Cut the Rope's NPE); else what it threw.
      */
     private String connectivity() {
@@ -1582,6 +1582,9 @@ public class Main extends Activity {
                     + " internet=" + (nc != null && nc.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET))
                     + " validated=" + (nc != null && nc.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED))
                     + " iface=" + (lp == null ? "null" : lp.getInterfaceName());
+            // getNetworkInfo(Network) is getNetworkInfoForUid for the own uid
+            android.net.NetworkInfo of = active == null ? null : cm.getNetworkInfo(active);
+            line += " of=" + (of == null ? "null" : of.getTypeName() + "/" + of.getState());
             final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
             final AtomicReference<String> got = new AtomicReference<>("none");
             final android.net.Network expect = active;
