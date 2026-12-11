@@ -29,6 +29,8 @@ use crate::packages::Permissions;
 const WAKE_LOCK: &str = "android.permission.WAKE_LOCK";
 /// Manifest.permission.DEVICE_POWER: DOZE_WAKE_LOCK and SYSTEM_WAKELOCK acquires.
 const DEVICE_POWER: &str = "android.permission.DEVICE_POWER";
+/// Manifest.permission.UPDATE_DEVICE_STATS: an acquire that names a non-empty WorkSource (acquireWakeLock :5927).
+const UPDATE_DEVICE_STATS: &str = "android.permission.UPDATE_DEVICE_STATS";
 /// PowerManager level / flag constants (PowerManager.java).
 const WAKE_LOCK_LEVEL_MASK: i32 = 0x0000_ffff;
 const PARTIAL_WAKE_LOCK: i32 = 0x1;
@@ -112,7 +114,7 @@ impl IPowerManager for PowerService {
         flags: i32,
         tag: Option<&str>,
         package_name: Option<&str>,
-        _ws: Option<&WorkSource>,
+        ws: Option<&WorkSource>,
         _history_tag: Option<&str>,
         _display_id: i32,
         _callback: Option<&Strong<dyn IWakeLockCallback>>,
@@ -133,6 +135,9 @@ impl IPowerManager for PowerService {
             return Err(illegal(format!(
                 "Acquiring an unsupported wake lock: flags={flags}, tag={tag}"
             )));
+        }
+        if ws.is_some_and(|ws| !ws.is_empty()) {
+            self.enforce("acquireWakeLock", UPDATE_DEVICE_STATS)?;
         }
         let uid = ThreadState::get_calling_uid();
         let mut locks = self.wake_locks.lock().unwrap_or_else(|e| e.into_inner());

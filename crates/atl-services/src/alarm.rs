@@ -6,7 +6,7 @@
 //! A prioritized alarm (FLAG_PRIORITIZE, kept for a non-core caller) needs SCHEDULE_PRIORITIZED_ALARM (signature|privileged, install-time), listener or operation: else SecurityException (setImpl, AlarmManagerService.java:2752-2755).
 //! The power allow-lists have no store here (device_idle.rs): counted, so no caller is exempt by them. Not modelled: user-set AppOp modes, doze, battery saver, app standby, quota, app-start gating, EXTRA_ALARM_COUNT in the delivered intent (:5359), users other than 0.
 //! A delivery that fails (a listener or an operation whose process is gone) is counted and dropped; no process is started for it.
-//! WorkSource and AlarmManager.AlarmClockInfo have no codec: a non-null one is refused and counted by atl-parcelables, so no alarm clock is ever held and getNextAlarmClock answers null (AOSP would answer the user's next clock, :3703).
+//! AlarmManager.AlarmClockInfo has no codec: a non-null one is refused and counted by atl-parcelables, so no alarm clock is ever held and getNextAlarmClock answers null (AOSP would answer the user's next clock, :3703).
 //! Counted UNKNOWN (the stub default): getNextWakeFromIdleTime, and setTime / setTimeZone / getConfigVersion after their permission check.
 
 use std::sync::{Arc, Mutex, MutexGuard};

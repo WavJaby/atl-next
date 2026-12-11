@@ -49,7 +49,7 @@ use atl_parcelables::android::media::{
 };
 use atl_parcelables::android::os::LocaleList;
 use atl_parcelables::android::os::storage::StorageVolume;
-use atl_parcelables::android::os::{BatteryProperty, Bundle};
+use atl_parcelables::android::os::{BatteryProperty, Bundle, WorkSource};
 use atl_parcelables::android::util::MergedConfiguration;
 use atl_parcelables::android::view::inputmethod::{
     EditorInfo, ImeTracker_Token, InputBinding, SurroundingText,
@@ -442,6 +442,7 @@ fn round_trip(class: &str, input: &[u8], mode: i32) -> Result<Vec<u8>, String> {
         }
         "android.os.storage.StorageVolume" => round_trip_as::<StorageVolume>(input, mode),
         "android.os.LocaleList" => round_trip_as::<LocaleList>(input, mode),
+        "android.os.WorkSource" => round_trip_as::<WorkSource>(input, mode),
         "android.accounts.Account" => round_trip_as::<Account>(input, mode),
         "android.accounts.AuthenticatorDescription" => {
             round_trip_as::<AuthenticatorDescription>(input, mode)

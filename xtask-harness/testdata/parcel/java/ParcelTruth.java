@@ -433,6 +433,13 @@ public class ParcelTruth {
         check("LocaleList", LocaleList.forLanguageTags("zh-TW,en-US"), LocaleList.CREATOR);
         check("LocaleList:one", LocaleList.forLanguageTags("en-US"), LocaleList.CREATOR);
         check("LocaleList:empty", LocaleList.getEmptyLocaleList(), LocaleList.CREATOR);
+        // an app's WorkSource argument to IPowerManager.acquireWakeLock / IAlarmManager.set (atl-services power.rs): one uid with and without a package name, and chains (the count -1 / >= 0 forms)
+        check("WorkSource", new android.os.WorkSource(10123, "com.google.android.gms"), android.os.WorkSource.CREATOR);
+        check("WorkSource:uid", new android.os.WorkSource(10123), android.os.WorkSource.CREATOR);
+        android.os.WorkSource chained = new android.os.WorkSource(10123, "com.google.android.gms");
+        chained.createWorkChain().addNode(10123, "sync").addNode(10124, null);
+        chained.createWorkChain().addNode(10125, "job");
+        check("WorkSource:chains", chained, android.os.WorkSource.CREATOR);
         // an app's own Account argument to the account service (atl-services account.rs: addAccountExplicitly, getPassword, ...); accessId null
         check("Account", new android.accounts.Account("atl", "com.example.atltest"), android.accounts.Account.CREATOR);
         // an installer-read authenticator (atl-app-launcher package.rs; account.rs getAuthenticatorTypes): label/icon/prefs ids as the XML's resources give them, customTokens set
