@@ -578,7 +578,11 @@ fn main() -> Result<()> {
         atl_services::volume_listeners::new_binder(volume_listeners),
     )
     .context("addService audio volume registry")?;
-    binder::add_service(USER, atl_services::user::new_binder()).context("addService user")?;
+    binder::add_service(
+        USER,
+        atl_services::user::new_binder(Arc::clone(&permissions)),
+    )
+    .context("addService user")?;
     binder::add_service(
         PROCESS_INFO,
         atl_services::process_info::new_binder(activity.clone()),
