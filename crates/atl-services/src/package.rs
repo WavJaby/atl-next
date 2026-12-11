@@ -2352,6 +2352,7 @@ mod tests {
         );
     }
 
+    /// Expected values: PackageManagerServiceUtils.compareSignatureArrays (set equality) and ComputerEngine.checkSignaturesInternal (the oldest lineage signer on a mismatch).
     #[test]
     fn check_signatures_follows_aosp() {
         let a = signed(&[1], &[]);

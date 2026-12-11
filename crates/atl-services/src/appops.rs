@@ -574,7 +574,6 @@ mod tests {
     }
 
     /// AppOpsService.checkAudioOperationImpl returns checkOperation's ignored/allowed mode when no audio restriction is stored.
-    /// AppOpsService.checkAudioOperationImpl returns checkOperation's ignored/allowed mode when no audio restriction is stored.
     #[test]
     fn check_audio_operation_uses_the_shared_op_decision() {
         let app = crate::packages::fixture::record("org.app");
@@ -614,6 +613,7 @@ mod tests {
         );
     }
 
+    /// The AudioService path (HardeningEnforcer.noteOp): an installed package of the caller (uid 10_001) reads its uid's state, MODE_FOREGROUND evaluated; a package the caller cannot see is MODE_ERRORED.
     #[test]
     fn note_mode_reads_the_uid_state_of_an_installed_package() {
         let table = Arc::new(PackageTable::new(crate::packages::Packages::new(
