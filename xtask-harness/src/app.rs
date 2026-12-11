@@ -268,13 +268,22 @@ const NULL_SERVICES: &str = "adb advanced_protection ambient_context app_functio
 /// no user allowlist -> false.
 /// sharedlibs: Main.sharedLibraries: the manifest's optional `<uses-library>` com.android.location.provider is on the class path (the jar and permission file are in every run).
 /// bigquery: Main.bigQuery: six services with 12000-character meta-data -> BaseParceledListSlice splits the reply and the app fetches the rest from its binder.
+/// channelgroups: Main.channelGroups: createNotificationChannelGroup (GMS's first notification call; the list slice's element class was refused, so the app got IllegalArgumentException), a channel naming the group,
+/// the group read back with that one channel, a channel naming an unknown group refused (PreferencesHelper.createNotificationChannel :1093), and deleting the group deleting the channel.
 /// netdeath: Main.netDeath: two processes of the app in turn register 60 network callbacks and are killed holding them; a uid may hold 99, so the second gets all of its 60 only if the death released the first's.
 /// crossprofileapps: Main.crossProfile on the one user without profiles: no target user, nothing allowed across profiles; startMainActivity even into the own user is "cannot access unrelated user".
 /// credential: Main.credential on a device with no enabled provider: CredentialManagerService.isEnabledCredentialProviderService false; executeGetCredential reports TYPE_NO_CREDENTIAL.
 /// thermalservice: Main.thermal on a device with no thermal HAL (ThermalManagerService.onActivityManagerReady leaves mHalReady false, mStatus THROTTLING_NONE): status 0; the status listener is
 /// called once with 0 on register (postStatusListenerLocked); getThermalHeadroom NaN (HAL not ready); getThermalHeadroomThresholds IllegalStateException; registerThermalHeadroomListener false ->
 /// PowerManager's RuntimeException; the status listener's remove finds it. Without the methods the status-listener add throws RuntimeException (WeChat's death).
-const SERVICE_LINES: [(&str, &str, Option<&str>); 30] = [
+const SERVICE_LINES: [(&str, &str, Option<&str>); 31] = [
+    (
+        "notification",
+        "AtlTest: channelgroups: ",
+        Some(
+            "name=ATL group channels=1 groups=1 unknown=IllegalArgumentException after=0 channel=gone",
+        ),
+    ),
     (
         "netdeath",
         "AtlTest: netdeath: ",

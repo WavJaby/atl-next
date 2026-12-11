@@ -21,6 +21,7 @@ use super::PackageManager_Property::PackageManager_Property;
 use super::ResolveInfo::ResolveInfo;
 use super::ShortcutInfo::ShortcutInfo;
 use crate::codecs::android::app::NotificationChannel::NotificationChannel;
+use crate::codecs::android::app::NotificationChannelGroup::NotificationChannelGroup;
 use crate::codecs::android::app::ServiceStartArgs::ServiceStartArgs;
 use crate::codecs::android::app::job::JobInfo::JobInfo;
 use crate::parcel::*;
@@ -94,6 +95,8 @@ elements! {
     ResolveInfo => "android.content.pm.ResolveInfo",
     // INotificationManager.createNotificationChannels / getNotificationChannels
     NotificationChannel => "android.app.NotificationChannel",
+    // INotificationManager.createNotificationChannelGroups / getNotificationChannelGroups(WithoutChannels)
+    NotificationChannelGroup => "android.app.NotificationChannelGroup",
     // IJobScheduler.getAllPendingJobs / getAllPendingJobsInNamespace
     JobInfo => "android.app.job.JobInfo",
     // IApplicationThread.scheduleServiceArgs: the delivered starts of a started service

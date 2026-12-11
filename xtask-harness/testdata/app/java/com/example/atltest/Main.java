@@ -1285,6 +1285,7 @@ public class Main extends Activity {
         Log.i("AtlTest", "connectivity: " + connectivity());
         Log.i("AtlTest", "permission: " + permission());
         Log.i("AtlTest", "notification: " + channels());
+        Log.i("AtlTest", "channelgroups: " + channelGroups());
         Log.i("AtlTest", "power: " + power());
         Log.i("AtlTest", "thermal: " + thermal());
         Log.i("AtlTest", "battery: " + battery());
@@ -1698,6 +1699,45 @@ public class Main extends Activity {
             // the package-level answers, both from POST_NOTIFICATIONS (NMS areNotificationsEnabled / getPackageImportance)
             return read + " count=" + count + " absent=" + absent + " raised=" + (again == null ? "none" : again.getImportance()) + " notify=" + posted
                     + " enabled=" + nm.areNotificationsEnabled() + " packageImportance=" + nm.getImportance();
+        } catch (Throwable t) {
+            return "threw " + t;
+        }
+    }
+
+    /**
+     * "name=<group name> channels=<n> groups=<n> unknown=<exception> after=<n> channel=<gone|kept>": GMS's first NotificationManager call is createNotificationChannelGroup; the group lists the
+     * channel that names it, a channel naming an unknown group is IllegalArgumentException, and deleting the group deletes its channel.
+     */
+    private String channelGroups() {
+        try {
+            android.app.NotificationManager nm =
+                    (android.app.NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            nm.createNotificationChannelGroup(new android.app.NotificationChannelGroup("atl.group", "ATL group"));
+            android.app.NotificationChannel in = new android.app.NotificationChannel(
+                    "atl.grouped", "Grouped", android.app.NotificationManager.IMPORTANCE_LOW);
+            in.setGroup("atl.group");
+            nm.createNotificationChannel(in);
+            android.app.NotificationChannelGroup g = nm.getNotificationChannelGroup("atl.group");
+            int groups = nm.getNotificationChannelGroups().size();
+            android.app.NotificationChannel stray = new android.app.NotificationChannel(
+                    "atl.stray", "Stray", android.app.NotificationManager.IMPORTANCE_LOW);
+            stray.setGroup("atl.nogroup");
+            String unknown;
+            try {
+                nm.createNotificationChannel(stray);
+                unknown = "none";
+            } catch (Throwable t) {
+                unknown = t.getClass().getSimpleName();
+            }
+            nm.deleteNotificationChannelGroup("atl.group");
+            String channel = "gone";
+            for (android.app.NotificationChannel c : nm.getNotificationChannels()) {
+                if ("atl.grouped".equals(c.getId())) {
+                    channel = "kept";
+                }
+            }
+            return "name=" + (g == null ? "none" : g.getName()) + " channels=" + (g == null ? -1 : g.getChannels().size())
+                    + " groups=" + groups + " unknown=" + unknown + " after=" + nm.getNotificationChannelGroups().size() + " channel=" + channel;
         } catch (Throwable t) {
             return "threw " + t;
         }

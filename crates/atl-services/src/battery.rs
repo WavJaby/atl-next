@@ -7,7 +7,8 @@
 //!   config_lowBatteryWarningLevel 20, close bump 5, config.xml :1448/:1459, LOW_POWER_MODE_TRIGGER_LEVEL unset), the change test (:757-771) and its broadcasts: POWER_CONNECTED / DISCONNECTED, BATTERY_LOW /
 //!   OKAY (:874-959), sticky ACTION_BATTERY_CHANGED to USER_ALL (sendBatteryChangedIntentLocked :1005-1035, broadcastBatteryChangedIntent :1070) through the activity service as the system.
 //! - BatteryPropertiesRegistrar.getProperty (:1845-1864 -> HealthServiceWrapperAidl.getPropertyInternal :116-180); scheduleUpdate -> IHealth.update.
-//! - IBatteryStats.isCharging = BatteryStatsImpl.mCharging ([`Charging`]); computeChargeTimeRemaining (:15390-15406, BatteryStatsService ms). Every other IBatteryStats method: UNKNOWN_TRANSACTION, counted.
+//! - IBatteryStats.isCharging = BatteryStatsImpl.mCharging ([`Charging`]); computeChargeTimeRemaining (:15390-15406, BatteryStatsService ms); takeUidSnapshotsAsync (:3664-3699) with no per-uid
+//!   battery data (BatteryStatsImpl keeps none here: getHealthStatsForUidLocked's bare writer for every uid). Every other IBatteryStats method: UNKNOWN_TRANSACTION, counted.
 //!
 //! Not sent / not modelled, each counted when reached: `icon-small` (framework-res's stat_sys_battery ids are not read by the services), ACTION_BATTERY_LEVEL_CHANGED (BATTERY_STATS holders only), the charge
 //! step tracker's estimate, the aconfig flags (stateOfHealthPublic, batteryPartStatusApi, rateLimitBatteryChangedBroadcast: off), invalid-charger uevents (0), shutdown on empty / hot battery (desktop: the host's own).
@@ -21,13 +22,15 @@ use atl_aidl::aidl::android::os::IBatteryPropertiesRegistrar::{
 use atl_aidl::aidl::com::android::internal::app::IBatteryStats::{
     BnBatteryStats, EnforcePermission, IBatteryStats,
 };
+use atl_aidl::aidl::com::android::internal::os::IResultReceiver::IResultReceiver;
 use atl_aidl::health::aidl::android::hardware::health::HealthInfo::HealthInfo;
 use atl_aidl::health::aidl::android::hardware::health::IHealth::IHealth;
 use atl_aidl::health::aidl::android::hardware::health::IHealthInfoCallback::{
     BnHealthInfoCallback, IHealthInfoCallback,
 };
 use atl_parcelables::android::content::Intent;
-use atl_parcelables::android::os::{BatteryProperty, Bundle};
+use atl_parcelables::android::os::health::HealthStatsParceler;
+use atl_parcelables::android::os::{BatteryProperty, Bundle, ResultReceiver};
 use atl_parcelables::codecs::android::os::Bundle::Value;
 use binder::{
     BinderFeatures, ExceptionCode, Interface, SpIBinder, Status, StatusCode, Strong, ThreadState,
@@ -43,6 +46,14 @@ const PROPERTIES: &str = "IBatteryPropertiesRegistrar";
 const STATS: &str = "IBatteryStats";
 /// Manifest.permission.BATTERY_STATS: the guarded property ids (BatteryPropertiesRegistrar.getProperty :1849-1861).
 const BATTERY_STATS: &str = "android.permission.BATTERY_STATS";
+/// IBatteryStats.RESULT_OK / RESULT_SECURITY_EXCEPTION / KEY_UID_SNAPSHOTS / KEY_EXCEPTION_MESSAGE (IBatteryStats.aidl :38-50).
+const RESULT_OK: i32 = 0;
+const RESULT_SECURITY_EXCEPTION: i32 = 2;
+const KEY_UID_SNAPSHOTS: &str = "uid_snapshots";
+const KEY_EXCEPTION_MESSAGE: &str = "exception";
+/// UidHealthStats.CONSTANTS' data type (HealthKeys.Constants: the key class's simple name) and HealthStatsParceler's Java class (writeParcelable's name).
+const UID_HEALTH_STATS: &str = "UidHealthStats";
+const HEALTH_STATS_PARCELER: &str = "android.os.health.HealthStatsParceler";
 /// BatteryManager.BATTERY_PROPERTY_* (BatteryManager.java).
 const PROPERTY_CHARGE_COUNTER: i32 = 1;
 const PROPERTY_CURRENT_NOW: i32 = 2;
@@ -538,6 +549,49 @@ impl IBatteryStats for BatteryStats {
             ExceptionCode::SECURITY,
             Some(format!("{method}: caller lacks {permission:?}")),
         ))
+    }
+
+    /// takeUidSnapshotsAsync (BatteryStatsService :3664-3699): a caller asking for other uids than its own needs BATTERY_STATS, else the receiver gets RESULT_SECURITY_EXCEPTION with Context's message;
+    /// then RESULT_OK with `uid_snapshots`, one HealthStatsParceler per uid. BatteryStatsImpl has no uid record here, so every one is the bare writer getHealthStatsForUidLocked starts from.
+    /// AOSP posts the work to its handler; the reply is a oneway call either way. A dead receiver is ResultReceiver.send's caught RemoteException.
+    fn r#takeUidSnapshotsAsync(
+        &self,
+        uids: &[i32],
+        result: Option<&ResultReceiver>,
+    ) -> binder::Result<()> {
+        let Some(receiver) = result
+            .and_then(|r| r.target.clone())
+            .and_then(|b| b.into_interface::<dyn IResultReceiver>().ok())
+        else {
+            return Ok(());
+        };
+        let caller = ThreadState::get_calling_uid();
+        let only_caller = uids.iter().all(|&u| u32::try_from(u) == Ok(caller));
+        let (code, data) = if !only_caller && !self.1.holds(caller, &[BATTERY_STATS], false) {
+            let message = format!("Neither user {caller} nor current process has {BATTERY_STATS}.");
+            (
+                RESULT_SECURITY_EXCEPTION,
+                Bundle::from_entries([(
+                    KEY_EXCEPTION_MESSAGE.to_owned(),
+                    Value::String(Some(message)),
+                )]),
+            )
+        } else {
+            let bare = HealthStatsParceler {
+                data_type: UID_HEALTH_STATS.to_owned(),
+            };
+            let snapshots = vec![bare; uids.len()];
+            (
+                RESULT_OK,
+                Bundle::from_entries([(
+                    KEY_UID_SNAPSHOTS.to_owned(),
+                    Value::parcelable_array(HEALTH_STATS_PARCELER, &snapshots)?,
+                )]),
+            )
+        };
+        atl_diag::answered(STATS, "takeUidSnapshotsAsync");
+        let _ = receiver.send(code, &data);
+        Ok(())
     }
 
     fn r#isCharging(&self) -> binder::Result<bool> {

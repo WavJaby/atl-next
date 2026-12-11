@@ -21,7 +21,7 @@ use atl_aidl::aidl::android::app::INotificationManager::{
     BnNotificationManager, EnforcePermission, INotificationManager,
 };
 use atl_aidl::mangled::_7_android_3_app_22_ITransientNotification as ITransientNotification;
-use atl_parcelables::android::app::{Notification, NotificationChannel};
+use atl_parcelables::android::app::{Notification, NotificationChannel, NotificationChannelGroup};
 use atl_parcelables::android::content::pm::ParceledListSlice;
 use binder::{BinderFeatures, ExceptionCode, Interface, SpIBinder, Status, Strong, ThreadState};
 
@@ -570,6 +570,87 @@ impl INotificationManager for NotificationManager {
                 .map_err(ChannelError::status)?;
         }
         atl_diag::answered(INTERFACE, "createNotificationChannels");
+        Ok(())
+    }
+
+    /// createNotificationChannelGroups (:4778): each group in turn into the caller's store; the first refused one throws, the ones before it stay.
+    fn r#createNotificationChannelGroups(
+        &self,
+        pkg: Option<&str>,
+        list: Option<&ParceledListSlice>,
+    ) -> binder::Result<()> {
+        let pkg = pkg.ok_or_else(|| Status::new_exception(ExceptionCode::NULL_POINTER, None))?;
+        let uid = self
+            .0
+            .check_same_app("createNotificationChannelGroups", pkg)?;
+        let list = list.ok_or_else(|| Status::new_exception(ExceptionCode::NULL_POINTER, None))?;
+        let mut st = self.0.lock();
+        for group in list.of::<NotificationChannelGroup>() {
+            st.channels
+                .create_group(uid, pkg, group.clone())
+                .map_err(ChannelError::status)?;
+        }
+        atl_diag::answered(INTERFACE, "createNotificationChannelGroups");
+        Ok(())
+    }
+
+    /// getNotificationChannelGroup (:4988): the caller's group `group_id` with its live channels, or null.
+    fn r#getNotificationChannelGroup(
+        &self,
+        pkg: Option<&str>,
+        group_id: Option<&str>,
+    ) -> binder::Result<Option<NotificationChannelGroup>> {
+        let pkg = pkg.ok_or_else(|| Status::new_exception(ExceptionCode::NULL_POINTER, None))?;
+        let uid = self.0.check_same_app("getNotificationChannelGroup", pkg)?;
+        atl_diag::answered(INTERFACE, "getNotificationChannelGroup");
+        Ok(self.0.lock().channels.group(uid, pkg, group_id))
+    }
+
+    /// getNotificationChannelGroups (:4995): every group of the caller with its live channels.
+    fn r#getNotificationChannelGroups(
+        &self,
+        pkg: Option<&str>,
+    ) -> binder::Result<Option<ParceledListSlice>> {
+        let pkg = pkg.ok_or_else(|| Status::new_exception(ExceptionCode::NULL_POINTER, None))?;
+        let uid = self.0.check_same_app("getNotificationChannelGroups", pkg)?;
+        atl_diag::answered(INTERFACE, "getNotificationChannelGroups");
+        Ok(Some(ParceledListSlice::new(
+            self.0.lock().channels.groups(uid, pkg),
+        )))
+    }
+
+    /// getNotificationChannelGroupsWithoutChannels (:5003): the caller's groups as stored.
+    fn r#getNotificationChannelGroupsWithoutChannels(
+        &self,
+        pkg: Option<&str>,
+    ) -> binder::Result<Option<ParceledListSlice>> {
+        let pkg = pkg.ok_or_else(|| Status::new_exception(ExceptionCode::NULL_POINTER, None))?;
+        let uid = self
+            .0
+            .check_same_app("getNotificationChannelGroupsWithoutChannels", pkg)?;
+        atl_diag::answered(INTERFACE, "getNotificationChannelGroupsWithoutChannels");
+        Ok(Some(ParceledListSlice::new(
+            self.0.lock().channels.groups_without_channels(uid, pkg),
+        )))
+    }
+
+    /// deleteNotificationChannelGroup (:5013): an unknown group does nothing; else the group and the channels naming it go.
+    fn r#deleteNotificationChannelGroup(
+        &self,
+        pkg: Option<&str>,
+        group_id: Option<&str>,
+    ) -> binder::Result<()> {
+        let pkg = pkg.ok_or_else(|| Status::new_exception(ExceptionCode::NULL_POINTER, None))?;
+        let uid = self
+            .0
+            .check_same_app("deleteNotificationChannelGroup", pkg)?;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        if let Some(id) = group_id {
+            self.0.lock().channels.delete_group(uid, pkg, id, now_ms);
+        }
+        atl_diag::answered(INTERFACE, "deleteNotificationChannelGroup");
         Ok(())
     }
 

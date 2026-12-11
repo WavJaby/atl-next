@@ -10,6 +10,7 @@ import android.app.ApplicationErrorReport;
 import android.app.ContentProviderHolder;
 import android.app.Notification;
 import android.app.NotificationChannel;
+import android.app.NotificationChannelGroup;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.SyncNotedAppOp;
@@ -328,6 +329,10 @@ public class ParcelTruth {
         check("NotificationChannel:pattern", patternChannel(), NotificationChannel.CREATOR);
         // INotificationManager.createNotificationChannels' argument / getNotificationChannels' reply: the element class picks the codec
         check("ParceledListSlice:channels", new ParceledListSlice<>(Arrays.asList(notificationChannel("a"), patternChannel())), ParceledListSlice.CREATOR);
+        check("NotificationChannelGroup", notificationChannelGroup("g"), NotificationChannelGroup.CREATOR);
+        check("NotificationChannelGroup:bare", new NotificationChannelGroup("bare", "Bare"), NotificationChannelGroup.CREATOR);
+        // INotificationManager.createNotificationChannelGroups' argument / getNotificationChannelGroups' reply: each element carries a nested slice of channels
+        check("ParceledListSlice:groups", new ParceledListSlice<>(Arrays.asList(notificationChannelGroup("g"), new NotificationChannelGroup("bare", "Bare"))), ParceledListSlice.CREATOR);
         ClientTransaction transaction = new ClientTransaction();
         transaction.addTransactionItem(new LaunchActivityItem(null, intent, 3, activity, config, new Configuration(), 0,
                 "com.example.referrer", null, 2, null, null, null, null, null, true, null, null, null, null, false, null, null,
@@ -473,6 +478,9 @@ public class ParcelTruth {
         none.complete(null);
         check("AndroidFuture:null", none, AndroidFuture.CREATOR);
         checkImeDispatcher("ImeOnBackInvokedDispatcher");
+        // IBatteryStats.takeUidSnapshotsAsync: the receiver's binder, and the snapshot a uid with no battery data gets (an empty writer)
+        checkResultReceiver("ResultReceiver");
+        check("HealthStatsParceler", new android.os.health.HealthStatsParceler(new android.os.health.HealthStatsWriter(android.os.health.UidHealthStats.CONSTANTS)), android.os.health.HealthStatsParceler.CREATOR);
         // IWindowSession.setOnBackInvokedCallbackInfo's argument (atl-services window.rs)
         checkBackCallbackInfo("OnBackInvokedCallbackInfo");
         // show/hideSoftInput's token and getInputMethodList's empty answer (atl-services input_method.rs)
@@ -549,6 +557,27 @@ public class ParcelTruth {
         ImeTracker.Token back = ImeTracker.Token.CREATOR.createFromParcel(out);
         boolean ok = consumed && back.getBinder() == binder && t.getTag().equals(back.getTag());
         result(ok, name, ok ? "binder and tag survived java -> rust -> java" : "sizes " + in.dataSize() + "/" + out.dataSize() + ", binder " + back.getBinder() + ", tag " + back.getTag());
+        in.recycle();
+        out.recycle();
+    }
+
+    /// ResultReceiver is one strong binder: the codec must hand the same binder back.
+    static void checkResultReceiver(String name) {
+        Parcel in = Parcel.obtain();
+        new android.os.ResultReceiver(null).writeToParcel(in, 0);
+        in.setDataPosition(0);
+        IBinder sent = in.readStrongBinder();
+        in.setDataPosition(0);
+        Parcel out = Parcel.obtain();
+        if (roundTripParcel("android.os.ResultReceiver", in, out) != 0) {
+            result(false, name, "rust: " + lastError());
+            return;
+        }
+        boolean consumed = out.dataSize() == in.dataSize();
+        out.setDataPosition(0);
+        IBinder got = out.readStrongBinder();
+        boolean ok = consumed && sent != null && got == sent;
+        result(ok, name, ok ? "receiver's binder survived java -> rust -> java" : "sizes " + in.dataSize() + "/" + out.dataSize() + ", binder " + got + " vs " + sent);
         in.recycle();
         out.recycle();
     }
@@ -1399,6 +1428,16 @@ public class ParcelTruth {
         c.setOriginalImportance(NotificationManager.IMPORTANCE_LOW);
         c.lockFields(NotificationChannel.USER_LOCKED_SOUND);
         return c;
+    }
+
+    /// A NotificationChannelGroup with every parcelled field off its default: description, blocked, a locked field and one channel.
+    static NotificationChannelGroup notificationChannelGroup(String id) {
+        NotificationChannelGroup g = new NotificationChannelGroup(id, "Group " + id);
+        g.setDescription("about " + id);
+        g.setBlocked(true);
+        g.lockFields(NotificationChannelGroup.USER_LOCKED_BLOCKED_STATE);
+        g.addChannel(notificationChannel(id + ".a"));
+        return g;
     }
 
     /// A channel whose vibration pattern is set but whose VibrationEffect is null: setVibrationPattern would also build the effect (the effect API flag), so the field is set directly.

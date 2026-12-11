@@ -31,7 +31,7 @@ use atl_parcelables::android::app::ContentProviderHolder;
 use atl_parcelables::android::app::PendingIntent;
 use atl_parcelables::android::app::SyncNotedAppOp;
 use atl_parcelables::android::app::servertransaction::ClientTransaction;
-use atl_parcelables::android::app::{Notification, NotificationChannel};
+use atl_parcelables::android::app::{Notification, NotificationChannel, NotificationChannelGroup};
 use atl_parcelables::android::content::pm::{
     ActivityInfo, ApplicationInfo, ConfigurationInfo, InstallSourceInfo, InstrumentationInfo,
     PackageInfo, PackageManager_Property, ParceledListSlice, PermissionInfo, ProviderInfo,
@@ -227,6 +227,9 @@ fn copy_class(
         "android.window.ImeOnBackInvokedDispatcher" => {
             copy_as::<ImeOnBackInvokedDispatcher>(src, dst)
         }
+        "android.os.ResultReceiver" => {
+            copy_as::<atl_parcelables::android::os::ResultReceiver>(src, dst)
+        }
         "android.window.OnBackInvokedCallbackInfo" => {
             copy_as::<OnBackInvokedCallbackInfo>(src, dst)
         }
@@ -363,6 +366,12 @@ fn round_trip(class: &str, input: &[u8], mode: i32) -> Result<Vec<u8>, String> {
         }
         "android.content.pm.ParceledListSlice" => round_trip_as::<ParceledListSlice>(input, mode),
         "android.app.NotificationChannel" => round_trip_as::<NotificationChannel>(input, mode),
+        "android.os.health.HealthStatsParceler" => {
+            round_trip_as::<atl_parcelables::android::os::health::HealthStatsParceler>(input, mode)
+        }
+        "android.app.NotificationChannelGroup" => {
+            round_trip_as::<NotificationChannelGroup>(input, mode)
+        }
         "android.content.pm.InstrumentationInfo" => {
             round_trip_as::<InstrumentationInfo>(input, mode)
         }

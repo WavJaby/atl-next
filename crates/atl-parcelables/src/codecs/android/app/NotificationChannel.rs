@@ -46,7 +46,7 @@ pub struct NotificationChannel {
 }
 
 /// getTrimmedString: Java's `substring(0, MAX_TEXT_LENGTH)` counts UTF-16 units; a surrogate pair across the cut is dropped whole here, where Java would keep its lone high half.
-fn trimmed(s: Option<String>) -> Option<String> {
+pub(super) fn trimmed(s: Option<String>) -> Option<String> {
     s.map(|s| {
         let mut units = 0;
         let end = s
@@ -61,14 +61,14 @@ fn trimmed(s: Option<String>) -> Option<String> {
 }
 
 /// writeByte(1) + writeString, or writeByte(0) for null.
-fn w_flagged_str(p: &mut In<'_>, v: &Option<String>) -> Result<()> {
+pub(super) fn w_flagged_str(p: &mut In<'_>, v: &Option<String>) -> Result<()> {
     w_present(p, v.is_some())?;
     match v {
         Some(_) => w_str16(p, v),
         None => Ok(()),
     }
 }
-fn r_flagged_str(p: &In<'_>) -> Result<Option<String>> {
+pub(super) fn r_flagged_str(p: &In<'_>) -> Result<Option<String>> {
     if r_present(p)? {
         r_str16(p).map(trimmed)
     } else {

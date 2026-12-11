@@ -261,8 +261,15 @@ mirrors = [
 ]
 
 [notification]
-src = ["crates/atl-services/src/notification.rs"]
+src = ["crates/atl-services/src/notification.rs", "crates/atl-services/src/notification_channels.rs", "crates/atl-parcelables/src/codecs/android/app/NotificationChannelGroup.rs"]
 mirrors = [
+    "frameworks/base/core/java/android/app/NotificationChannelGroup.java#writeToParcel",
+    "frameworks/base/core/java/com/android/internal/notification/NotificationChannelGroupsHelper.java#getGroupsWithChannels",
+    "frameworks/base/core/java/com/android/internal/notification/NotificationChannelGroupsHelper.java#getGroupWithChannels",
+    "frameworks/base/services/core/java/com/android/server/notification/NotificationManagerService.java#createNotificationChannelGroups",
+    "frameworks/base/services/core/java/com/android/server/notification/NotificationManagerService.java#deleteNotificationChannelGroup",
+    "frameworks/base/services/core/java/com/android/server/notification/PreferencesHelper.java#createNotificationChannelGroup",
+    "frameworks/base/services/core/java/com/android/server/notification/PreferencesHelper.java#deleteNotificationChannelGroup",
     "frameworks/base/services/core/java/com/android/server/notification/NotificationManagerService.java#enqueueToast",
     "frameworks/base/services/core/java/com/android/server/notification/NotificationManagerService.java#enqueueTextToast",
     "frameworks/base/services/core/java/com/android/server/notification/NotificationManagerService.java#cancelToast",
@@ -510,6 +517,9 @@ mirrors = [
     "frameworks/base/services/core/java/com/android/server/power/stats/BatteryStatsImpl.java#setBatteryStateLocked",
     "frameworks/base/services/core/java/com/android/server/power/stats/BatteryStatsImpl.java#isOnBattery",
     "frameworks/base/services/core/java/com/android/server/power/stats/BatteryStatsImpl.java#computeChargeTimeRemaining",
+    "frameworks/base/services/core/java/com/android/server/am/BatteryStatsService.java#takeUidSnapshotsAsync",
+    "frameworks/base/services/core/java/com/android/server/am/BatteryStatsService.java#getHealthStatsForUidLocked",
+    "frameworks/base/core/java/android/os/health/HealthStatsWriter.java#flattenToParcel",
 ]
 
 ["batteryproperties"]

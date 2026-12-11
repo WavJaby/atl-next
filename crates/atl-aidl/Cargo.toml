@@ -133,6 +133,8 @@ types = [
     "android.hardware.input.IInputManager",
     # the batterystats and batteryproperties services (battery.rs): BatteryManager needs both
     "com.android.internal.app.IBatteryStats",
+    # the receiver IBatteryStats.takeUidSnapshotsAsync answers through (ResultReceiver's binder)
+    "com.android.internal.os.IResultReceiver",
     "android.os.IBatteryPropertiesRegistrar",
     # the netstats service (netstats.rs): TrafficStats.init in every app process
     "android.net.INetworkStatsService",

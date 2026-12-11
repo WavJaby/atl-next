@@ -19,6 +19,7 @@ pub mod android {
         pub mod ContentProviderHolder;
         pub mod Notification;
         pub mod NotificationChannel;
+        pub mod NotificationChannelGroup;
         pub mod PendingIntent;
         pub mod ServiceStartArgs;
         pub mod SyncNotedAppOp;
@@ -103,8 +104,12 @@ pub mod android {
         pub mod LocaleList;
         pub mod Message;
         pub mod Messenger;
+        pub mod ResultReceiver;
         pub mod UserHandle;
         pub mod WorkSource;
+        pub mod health {
+            pub mod HealthStatsParceler;
+        }
         pub mod storage {
             pub mod StorageVolume;
         }
