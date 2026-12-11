@@ -4,6 +4,7 @@
 //! the process's environment from its own property area, as atld wrote it.
 
 use std::collections::BTreeMap;
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -105,6 +106,19 @@ pub struct TaskSpec {
     pub splash: Option<Splash>,
 }
 
+/// The launch Task's background bring-up, with an app-mode splash wait shared with the launcher.
+pub struct UiStart {
+    parts: mpsc::Sender<StartParts>,
+    painted: Arc<crate::ui_window::PaintedFlag>,
+}
+
+impl UiStart {
+    /// Waits up to `timeout` for the launch window's first paint or an open failure.
+    pub fn wait_painted(&self, timeout: Duration) -> bool {
+        self.painted.wait(timeout)
+    }
+}
+
 /// What every Task window of a UI-mode process shares, made once at the compositor's start: the compositor, the input thread's sender, the outbox (outbox.rs), the in-app input method and the toolkit
 /// (kept attached for the process). Its windows' reports, by Task, so the UI agent reaches them.
 pub struct Process {
@@ -202,23 +216,63 @@ fn register(ui_agent: &SpIBinder, composer: &SpIBinder) -> Result<(), String> {
     Ok(())
 }
 
-/// UI mode's launch window, opened before ART boots (launcher step 1d): the services' Task, size and package for this process (TASK_INFO, a main-thread transaction: no thread pool is needed for a synchronous call),
-/// showing the starting window from `ro.atl.splash` ([`open`]). The token carries the toolkit to [`start`]'s [`Process`]. `started`: the launcher's start, the origin of the `splash:` lines.
-/// No Task (a provider, service or receiver process): no window -- AOSP shows none, and a second toplevel took the desktop focus from the app's.
-pub fn open_window(ui: PlatformUi, started: Instant) -> Result<Option<OpenWindow>, String> {
+/// Starts UI bring-up after main-thread TASK_INFO and Looper preparation; toolkit attach and open run on `atl-ui-start`.
+pub fn open_window(
+    started: Instant,
+    prepare_ui: impl FnOnce() -> Result<
+        (Box<dyn LooperPoster>, Option<atl_platform_ui::DeviceNumber>),
+        String,
+    >,
+) -> Result<Option<UiStart>, String> {
     let Some(mut spec) = task_info()? else {
         return Ok(None);
     };
     spec.splash = optional_property(SPLASH_PROPERTY)?
         .map(|arg| Splash::parse_arg(&arg))
         .transpose()?;
-    // TASK_INFO above is a binder call: it stays on this app thread, never on the display thread (display-thread plan D2 rule B1); the window is made there by `call`
-    open(&Arc::new(ui), spec, started).map(Some)
+    let (liveness, buffer_device) = prepare_ui()?;
+    let painted = Arc::new(crate::ui_window::PaintedFlag::new());
+    let thread_painted = Arc::clone(&painted);
+    let (parts, receive_parts) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("atl-ui-start".to_owned())
+        .spawn(move || {
+            let opened = match PlatformUi::attach(liveness, buffer_device) {
+                Ok(ui) => open(&Arc::new(ui), spec, started, Arc::clone(&thread_painted)),
+                Err(error) => Err(format!("ui toolkit attach: {error}")),
+            };
+            let opened = match opened {
+                Ok(opened) => Some(opened),
+                Err(error) => {
+                    thread_painted.set();
+                    use std::io::Write;
+                    let _ = writeln!(std::io::stderr(), "atl-app-launcher: no UI mode: {error}");
+                    None
+                }
+            };
+            let Ok(parts) = receive_parts.recv() else {
+                return;
+            };
+            if let Err(error) = finish(parts, opened) {
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "atl-app-launcher: no compositor: {error}"
+                );
+            }
+        })
+        .map_err(|error| format!("spawning atl-ui-start: {error}"))?;
+    Ok(Some(UiStart { parts, painted }))
 }
 
 /// Opens the toplevel of Task `spec.task` on `ui`'s display thread (by `call`, from any app thread but that one), at its size, so its first bounds report changes nothing, with the app id named before
 /// its first commit, showing its starting window. Nothing is wired to the compositor until [`bring_up`]. `started`: the origin of the `splash:` lines.
-pub fn open(ui: &Arc<PlatformUi>, spec: TaskSpec, started: Instant) -> Result<OpenWindow, String> {
+pub(crate) fn open(
+    ui: &Arc<PlatformUi>,
+    spec: TaskSpec,
+    started: Instant,
+    painted: Arc<crate::ui_window::PaintedFlag>,
+) -> Result<OpenWindow, String> {
     // Titled by the package until the first activity's setTaskDescription (onApplyThemeResource, in its create) brings the task label (UI agent TASK_TITLE): resolving that needs the app's Java side.
     let attributes = WindowAttributes {
         title: spec.package.clone(),
@@ -226,11 +280,18 @@ pub fn open(ui: &Arc<PlatformUi>, spec: TaskSpec, started: Instant) -> Result<Op
         size: spec.size,
         scale: spec.scale,
     };
-    ui_window::open(Arc::clone(ui), spec.task, attributes, spec.splash, started)
+    ui_window::open(
+        Arc::clone(ui),
+        spec.task,
+        attributes,
+        spec.splash,
+        started,
+        painted,
+    )
 }
 
 /// Installs the window `opened` in `process`: its Task's mailbox and reports, its session on the display thread, wired to the compositor (from here its scenes replace the starting window).
-/// Blocks until installed (`call`): any app thread but the display thread, the outbox, and main after attach. Returns the Task's reports (the caller may wait for its display: `wait_settled`).
+/// Blocks until installed on the display thread; runs on atl-ui-start, never on the display thread or outbox. Returns reports for wait_settled.
 pub fn bring_up(process: &Arc<Process>, opened: OpenWindow) -> Result<Arc<TaskReports>, String> {
     let task = opened.task();
     let stack = crate::host::task_stack(task)
@@ -259,11 +320,32 @@ pub fn bring_up(process: &Arc<Process>, opened: OpenWindow) -> Result<Arc<TaskRe
     Ok(reports)
 }
 
-/// Starts this process's compositor and registers it. Call it with libbinder's thread pool running (the registry's reply and libgui's calls arrive on its threads) and before anything uses libgui.
-/// The clock thread and the present thread come from `host` in both modes; the UI agent keeps it for the window title's label lookup. Headless (`window` None): scenes go to a report sink, and a scripted pointer goes in at the first frame. UI mode (`window`: the Task's window
-/// [`open_window`] opened): scenes go through a mailbox to it ([`ui_window`]), which takes the latest on its frame clock; the window's session is installed on the display thread (`call`) before the composer registers.
-pub fn start(host: Arc<dyn VmHost>, window: Option<OpenWindow>) -> Result<Arc<Composer>, String> {
-    let threads: &dyn VmHost = &*host;
+/// Hands the fast process parts to the UI bring-up thread, or finishes inline when there is no launch Task.
+pub fn start(host: Arc<dyn VmHost>, window: Option<UiStart>) -> Result<Arc<Composer>, String> {
+    let parts = prepare_start(host)?;
+    let composer = Arc::clone(&parts.composer);
+    if let Some(window) = window {
+        if let Err(error) = window.parts.send(parts) {
+            tracing::warn!(
+                "atl-composer: ui: bring-up thread ended before handoff; finishing without a window"
+            );
+            finish(error.0, None)?;
+        }
+    } else {
+        finish(parts, None)?;
+    }
+    Ok(composer)
+}
+
+struct StartParts {
+    host: Arc<dyn VmHost>,
+    composer: Arc<Composer>,
+    input: InputSender<Message>,
+    registered_composer: SpIBinder,
+}
+
+/// GET_DISPLAY, input, Composer::new, tilt and service-view names; no host-toolkit work.
+fn prepare_start(host: Arc<dyn VmHost>) -> Result<StartParts, String> {
     // asked at this process's start, not atld's: a monitor report since then changed the services' display
     let display = display()?;
     // the gates read the start display here: task_reports logs only a later change (set_display)
@@ -309,12 +391,42 @@ pub fn start(host: Arc<dyn VmHost>, window: Option<OpenWindow>) -> Result<Arc<Co
         let composer = Arc::clone(&composer);
         crate::tilt::spawn(tilt, move || composer.display().rotation)?;
     }
-    // the in-app input method exists only with a window: its desktop side is the window's TextInput (headless: none, IMMS-lite answers NO_IME)
+    let surface_flinger = surface_flinger::new_binder(Arc::clone(&composer));
+    let surface_flinger_aidl = service::new_binder(Arc::clone(&composer));
+    let registered_composer = surface_flinger_aidl.clone();
+    if cfg!(feature = "break-no-serve") {
+        // break `no-serve` (xtask composer `--break-view`): the binders die with this frame, nothing serves the names, so libgui's lookup must fail the gate
+        drop((surface_flinger, surface_flinger_aidl));
+    } else {
+        atl_service_view::serve(SURFACE_FLINGER, surface_flinger)?;
+        atl_service_view::serve(SURFACE_FLINGER_AIDL, surface_flinger_aidl)?;
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "composer: serving {SURFACE_FLINGER}, {SURFACE_FLINGER_AIDL} in-process"
+        );
+    }
+    Ok(StartParts {
+        host,
+        composer,
+        input: input_tx,
+        registered_composer,
+    })
+}
+
+/// Starts the presenter, wires the launch window, waits for its settled display, and registers the UI agent.
+fn finish(parts: StartParts, window: Option<OpenWindow>) -> Result<(), String> {
+    let StartParts {
+        host,
+        composer,
+        input: input_tx,
+        registered_composer,
+    } = parts;
+    let threads: &dyn VmHost = &*host;
     let process = if let Some(window) = window {
         let toolkit = window
             .toolkit()
             .ok_or_else(|| "ui window: already installed".to_owned())?;
-        // the outbox first: the input method's connection calls are sent there (display-thread rule B1)
         let outbox: Arc<dyn LooperPoster> = Arc::new(Outbox::spawn(threads)?);
         let input_method = atl_ime::new_binder(Arc::new(toolkit.invoker()), Arc::clone(&outbox));
         composer
@@ -329,7 +441,6 @@ pub fn start(host: Arc<dyn VmHost>, window: Option<OpenWindow>) -> Result<Arc<Co
             reports: Mutex::default(),
         });
         let reports = bring_up(&process, window)?;
-        // the window's display before REGISTER, so before bindApplication: its first commit answered and the monitor it entered adopted (task_reports.rs wait_settled)
         let waited = Instant::now();
         reports.wait_settled();
         tracing::info!(
@@ -346,7 +457,6 @@ pub fn start(host: Arc<dyn VmHost>, window: Option<OpenWindow>) -> Result<Arc<Co
                 Presenter::Sink(Box::new(FirstFrame::new(
                     ReportSink(std::io::stderr()),
                     move |task| {
-                        // the script goes in at the first frame; the input thread owns the publisher
                         let _ = first_frame.send(Message::FirstFrame(task));
                     },
                 ))),
@@ -354,25 +464,8 @@ pub fn start(host: Arc<dyn VmHost>, window: Option<OpenWindow>) -> Result<Arc<Co
             .map_err(|e| format!("frame clock thread: {e}"))?;
         None
     };
-    let surface_flinger = surface_flinger::new_binder(Arc::clone(&composer));
-    let surface_flinger_aidl = service::new_binder(Arc::clone(&composer));
-    // the registry gets its own reference: the service view takes the object below
-    let registered_composer = surface_flinger_aidl.clone();
     let ui_agent =
         ui_agent::new_binder(Arc::clone(&composer), input_tx, process, Arc::clone(&host));
-    if cfg!(feature = "break-no-serve") {
-        // break `no-serve` (xtask composer `--break-view`): the binders die with this frame, nothing serves the names, so libgui's lookup must fail the gate
-        drop((surface_flinger, surface_flinger_aidl));
-    } else {
-        atl_service_view::serve(SURFACE_FLINGER, surface_flinger)?;
-        atl_service_view::serve(SURFACE_FLINGER_AIDL, surface_flinger_aidl)?;
-        use std::io::Write;
-        let _ = writeln!(
-            std::io::stderr(),
-            "composer: serving {SURFACE_FLINGER}, {SURFACE_FLINGER_AIDL} in-process"
-        );
-    }
     register(&ui_agent, &registered_composer)?;
-    // the service view holds the binders, the registry the agent; the process holds the compositor (the clock or deliver thread does)
-    Ok(composer)
+    Ok(())
 }

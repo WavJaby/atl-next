@@ -10,8 +10,10 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use atl_services_types::display_model::{DENSITY_DEFAULT, Declaration, DisplayModel};
+use atl_services_types::hw_timeouts::PROC_START_TIMEOUT_BASE_MS;
 
 use super::move_output::{densities, display_reports};
 use super::{
@@ -20,7 +22,7 @@ use super::{
 };
 use crate::composer::word;
 use crate::nested_wayland::{GATE_OUTPUT, Output};
-use crate::wait::{Miss, Wait, until};
+use crate::wait::{Miss, POLL, Wait, until};
 use crate::wayland_proxy::{AtMap, FloatAtMap, Proxy, Withheld};
 
 /// The maintainer's laptop panel: 2880x1800 at 1.6, 1800x1125 logical.
@@ -46,6 +48,14 @@ impl Record {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigureRelease {
+    AfterAttach,
+    AfterAttachStartTimeout,
+}
+
+const CONFIGURE_HOLD: Duration = Duration::from_millis(PROC_START_TIMEOUT_BASE_MS + 1_000);
+
 /// `--start-monitor-other`'s atld monitor: `output`'s mode and rate at scale 1, density [`DENSITY_DEFAULT`].
 pub fn start_monitor(output: DisplayModel) -> DisplayModel {
     DisplayModel {
@@ -55,16 +65,70 @@ pub fn start_monitor(output: DisplayModel) -> DisplayModel {
 }
 
 /// Before atld starts.
-pub fn setup(proxy: &Proxy, hold_enter: bool) {
+pub fn setup(proxy: &Proxy, hold_enter: bool, hold_configure: bool) {
     proxy.withhold_in_contexts(&super::move_output::WITHHELD);
     proxy.float_at_map(FloatAtMap::Pin);
     if hold_enter {
         proxy.hold_enter();
     }
+    if hold_configure {
+        proxy.hold_configure();
+    }
 }
 
 /// The probe: keeps the proxy until the fixture drew and settled. `hold_enter`: the enter goes at the app's first onCreate, then the relaunched instance must draw.
-pub fn drive(proxy: Proxy, app_log: &Path, hold_enter: bool) -> Result<Liveness, Miss> {
+pub fn drive(
+    proxy: Proxy,
+    app_log: &Path,
+    services_log: &Path,
+    package: &str,
+    hold_enter: bool,
+    configure_release: Option<ConfigureRelease>,
+) -> Result<Liveness, Miss> {
+    if let Some(mode) = configure_release {
+        let opened_at = std::cell::Cell::new(None);
+        let hold_started_at = std::cell::Cell::new(None);
+        let hold = || {
+            let app = atl_diag::logfiles::read(app_log);
+            if opened_at.get().is_none() && app.contains("atl-composer: ui: opening the window") {
+                opened_at.set(Some(Instant::now()));
+            }
+            let services = atl_diag::logfiles::read(services_log);
+            let attached = services.lines().any(|line| {
+                line.contains(&format!("process {package} (pid "))
+                    && line.contains(" attached took=")
+            });
+            if attached {
+                proxy.note_attached();
+            }
+            let held = proxy.at_map().held_configures() > 0;
+            if held && attached && hold_started_at.get().is_none() {
+                hold_started_at.set(Some(Instant::now()));
+            }
+            let elapsed_after_attach = hold_started_at
+                .get()
+                .is_some_and(|at| at.elapsed() >= CONFIGURE_HOLD);
+            let elapsed = opened_at
+                .get()
+                .is_some_and(|at| at.elapsed() >= CONFIGURE_HOLD);
+            match mode {
+                ConfigureRelease::AfterAttach => held && (attached || elapsed),
+                ConfigureRelease::AfterAttachStartTimeout => held && elapsed_after_attach,
+            }
+        };
+        let wait = Wait::logs(
+            "configure release",
+            "the first xdg_surface.configure was not held",
+            ACK_WAIT,
+            POLL,
+            &hold,
+        );
+        if let Err(miss) = until(&wait) {
+            let _ = proxy.release_configure();
+            return Err(miss);
+        }
+        let _ = proxy.release_configure();
+    }
     if hold_enter {
         until(&Wait::log(
             "create",
@@ -97,7 +161,12 @@ pub fn drive(proxy: Proxy, app_log: &Path, hold_enter: bool) -> Result<Liveness,
     std::thread::sleep(INPUT_SETTLE);
     Ok(Liveness::default())
 }
-
+/// Inputs that select opening sub-gates beyond the observed app and services logs.
+pub struct CheckOptions<'a> {
+    pub package: &'a str,
+    pub hold_enter: bool,
+    pub configure_release: Option<ConfigureRelease>,
+}
 /// The sub-gates: policy (the proxy was Hyprland), geometry (the first buffer commit's window is the content at 1.6 plus the header, and stays), bounds (the window told the services no other size),
 /// layout (every layout at that size, one instance), instances (no relaunch), densities (the services took `display`'s density only, the app saw one change at most). `start`: atld's monitor, whose dp the Task opens at.
 pub fn checks(
@@ -107,8 +176,13 @@ pub fn checks(
     start: DisplayModel,
     declared: Option<Declaration>,
     record: &Record,
-    hold_enter: bool,
+    options: CheckOptions<'_>,
 ) -> Vec<Sub> {
+    let CheckOptions {
+        package,
+        hold_enter,
+        configure_release,
+    } = options;
     let (pinned, held) = record.at_map.counts();
     let withheld = record.withheld.dropped();
     let policy = format!(
@@ -190,7 +264,21 @@ pub fn checks(
         format!("bounds reported {bounds:?}, want none or {px:?}")
     };
     let judged = |ok: bool, text: String| if ok { Ok(text) } else { Err(text) };
-    vec![
+    // The first buffer commit cannot precede the configure release.
+    let ordering = configure_release.map(|mode| {
+        let held_configures = record.at_map.held_configures();
+        let released_after_attach = record.at_map.configure_released_after_attach();
+        let process_start = format!("process {package} (pid ");
+        let start_timeouts = services
+            .lines()
+            .filter(|line| line.contains(&process_start) && line.contains("failed to attach: start timeout"))
+            .count();
+        let bound_name = format!("process {package} bound waited=");
+        let bound = services.lines().filter(|line| line.contains(&bound_name)).count();
+        let ok = held_configures == 1 && released_after_attach && start_timeouts == 0 && bound == 1 && creates == 1 && relaunches == 0 && first.is_some();
+        (ok, format!("{mode:?}: held={held_configures}, attach before release={released_after_attach}, start timeouts={start_timeouts}, bound waits={bound}, onCreate={creates}, relaunches={relaunches}, first commit={first:?}"))
+    });
+    let mut checks = vec![
         ("policy", judged(pinned > 0 && withheld > 0, policy)),
         ("geometry", judged(sized && last == first, shown)),
         ("bounds", judged(bounds_ok, bounds_text)),
@@ -216,5 +304,9 @@ pub fn checks(
                 laid_out,
             ),
         ),
-    ]
+    ];
+    if let Some((ok, text)) = ordering {
+        checks.push(("attach-before-window", judged(ok, text)));
+    }
+    checks
 }

@@ -6,7 +6,8 @@
 //! 1. refuse to start without a property area: bionic's `__system_properties_init` maps `$ATL_PROP_AREA` (atl-android-paths `PROPERTY_AREA_ENV`), else `/dev/__properties__`; without it every property reads unset and the runtime runs on defaults no Android process sees.
 //!    Then (step 1b) the process's view of servicemanager (atl-service-view, feature `converter`): libbinder's default service manager, answering the names this process serves itself (its SurfaceFlinger) and forwarding the rest; it must precede any `defaultServiceManager()`.
 //!    Then (step 1c) the media services; app mode runs 1c at onZygoteInit ([`AppProcess::start`]), then 5b and 5b'.
-//!    Then (step 1d, app mode, UI mode) the Task's window, opened before ART boots and showing the starting window (`ro.atl.splash`) until the app's first frame (`open_window`); its toolkit is step 5b''.
+//!    Then (step 1d, app mode, UI mode) starts `atl-ui-start` to attach the toolkit and open the Task's starting window (`ro.atl.splash`).
+//!    The main thread waits up to 500 ms for first paint before ART boots; `onZygoteInit` later hands it the process parts for compositor bring-up.
 //! 2. `JNI_CreateJavaVM` through libnativehelper's JniInvocation, the VM options as dalvikvm takes them (`args`).
 //! 3. our logger via `__android_log_set_logger`, after the VM exists: ART's InitLogging (ART_TARGET_LINUX) installs libbase's StderrLogger through the same call (system/libbase/logging.cpp SetLogger), replacing any earlier one. The logger turns each message into a C6 record (`log`); liblog filters before calling it.
 //!
@@ -90,7 +91,6 @@ mod generated {
 }
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use atl_platform_ui::Ui;
 
 /// The compositor's view of the VM: its threads attached, as a binder thread is, and the activity label lookup through the app's own PackageManager.
 #[cfg(feature = "converter")]
@@ -121,16 +121,16 @@ impl atl_composer::VmHost for VmServices {
 }
 
 #[cfg(feature = "converter")]
-use atl_composer::OpenWindow;
+use atl_composer::UiStart;
 
 /// Without the converter's libraries there is no compositor, so no window to open.
 #[cfg(not(feature = "converter"))]
-enum OpenWindow {}
+enum UiStart {}
 
 /// Step 5b'. The compositor lives as long as the process (its clock or deliver thread holds it); a start that fails is reported and the app starts without one, and waits at its first libgui call.
 /// `window`: UI mode's window (step 1d), which the compositor shows.
 #[cfg(feature = "converter")]
-fn start_compositor(vm: ffi::VmHandle, window: Option<OpenWindow>) {
+fn start_compositor(vm: ffi::VmHandle, window: Option<UiStart>) {
     use std::io::Write;
     if let Err(e) = atl_composer::start(std::sync::Arc::new(VmServices(vm)), window) {
         let _ = writeln!(std::io::stderr(), "atl-app-launcher: no compositor: {e}");
@@ -138,7 +138,7 @@ fn start_compositor(vm: ffi::VmHandle, window: Option<OpenWindow>) {
 }
 
 #[cfg(not(feature = "converter"))]
-fn start_compositor(_vm: ffi::VmHandle, _window: Option<OpenWindow>) {}
+fn start_compositor(_vm: ffi::VmHandle, _window: Option<UiStart>) {}
 
 /// The line the hook writes first; the zygote gate counts it per child.
 const ZYGOTE_INIT_LINE: &str = "atl-app-launcher: onZygoteInit";
@@ -186,7 +186,8 @@ struct ZygoteProcess {
 
 impl ZygoteProcess {
     /// A child's onZygoteInit: what app mode does before and at ZygoteInit, from the request's launcher options (broker `spawn_app`): step 1b, the target SDK, 1d (UI mode), 1c, 5b, 5b'.
-    /// The window opens after ART's boot, which a fork does not repeat, and before ActivityThread attaches, so before bindApplication: the starting window's purpose (shown while the app starts) holds.
+    /// UI bring-up is asynchronous: the child starts atl-ui-start and the fast composer path before returning, but ActivityThread need not wait for the window or first placement.
+    /// Services gate bindApplication on REGISTER or their settle deadline.
     /// A 32-bit guest's process width is not answered here: Build is initialised before the fork, so such an app needs the second zygote (prefork plan P4).
     fn start_child(&self) -> Result<()> {
         let started = std::time::Instant::now();
@@ -205,7 +206,7 @@ impl ZygoteProcess {
         install_service_view()?;
         self.rt.set_target_sdk(launch.target_sdk);
         let window = if self.rt.property(c"ro.atl.ui").as_deref() == Some("gtk") {
-            open_window(&self.rt, started)
+            open_window(&self.rt, started, false)
         } else {
             None
         };
@@ -221,7 +222,7 @@ struct AppProcess {
     vm: ffi::VmHandle,
     android: ffi::AndroidRuntime,
     /// step 1d's, taken by the compositor
-    window: std::sync::Mutex<Option<OpenWindow>>,
+    window: std::sync::Mutex<Option<UiStart>>,
 }
 
 impl AppProcess {
@@ -250,16 +251,22 @@ fn attach_runtime(launch: &args::Launch, vm: &ffi::Vm) -> Result<ffi::AndroidRun
 #[cfg(feature = "converter")]
 const SPLASH_PAINT_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// Step 1d. UI mode's window before ART boots: the toolkit (step 5b''), the Task's window with the starting window in it (atl-composer `open_window`: the window stays on the display thread, this thread holds its Send token), and a wait until the display thread set the token's painted flag,
-/// so the desktop shows the starting window before ART's boot takes the CPU. During ART's boot the display thread keeps showing that frame.
+/// Step 1d. UI mode starts `atl-ui-start` before ART; that worker attaches the toolkit and opens the Task's starting window. Main prepares the Looper/liveness poster first and waits up to `SPLASH_PAINT_WAIT` for first paint.
+/// The worker later installs the process and waits for placement before REGISTER; if paint is slow, ART proceeds while bring-up continues.
 /// A process with no Task, or a window that fails to open, gets none (said on stderr) and runs as headless.
 #[cfg(feature = "converter")]
-fn open_window(rt: &ffi::Runtime, started: std::time::Instant) -> Option<OpenWindow> {
+fn open_window(
+    rt: &ffi::Runtime,
+    started: std::time::Instant,
+    wait_painted: bool,
+) -> Option<UiStart> {
     use std::io::Write;
-    let opened = std::ffi::CString::new(atl_gralloc::node::RENDER_NODE_PROPERTY)
-        .map_err(anyhow::Error::from)
-        .and_then(|name| start_ui(rt.property(&name)))
-        .and_then(|ui| atl_composer::open_window(ui, started).map_err(|e| anyhow!(e)));
+    let opened = atl_composer::open_window(started, || {
+        let name = std::ffi::CString::new(atl_gralloc::node::RENDER_NODE_PROPERTY)
+            .map_err(|error| error.to_string())?;
+        start_ui(rt.property(&name)).map_err(|error| format!("{error:#}"))
+    })
+    .map_err(|error| anyhow!(error));
     let window = match opened {
         Ok(Some(window)) => window,
         Ok(None) => return None,
@@ -268,7 +275,7 @@ fn open_window(rt: &ffi::Runtime, started: std::time::Instant) -> Option<OpenWin
             return None;
         }
     };
-    if !window.wait_painted(SPLASH_PAINT_WAIT) {
+    if wait_painted && !window.wait_painted(SPLASH_PAINT_WAIT) {
         let _ = writeln!(
             std::io::stderr(),
             "splash: not painted within {} ms; ART boots",
@@ -279,7 +286,11 @@ fn open_window(rt: &ffi::Runtime, started: std::time::Instant) -> Option<OpenWin
 }
 
 #[cfg(not(feature = "converter"))]
-fn open_window(_rt: &ffi::Runtime, _started: std::time::Instant) -> Option<OpenWindow> {
+fn open_window(
+    _rt: &ffi::Runtime,
+    _started: std::time::Instant,
+    _wait_painted: bool,
+) -> Option<UiStart> {
     None
 }
 
@@ -335,11 +346,16 @@ fn serve_media_services(_launch: &args::Launch) -> Result<()> {
     Ok(())
 }
 
-/// Step 5b''. UI mode (`ro.atl.ui=gtk`, atld `--ui gtk`): the main thread's Looper is made before Java (its MessageQueue adopts it; the liveness poster needs it now), then the platform module starts its display thread,
-/// where GTK runs its own main loop apart from this thread (display-thread plan D2). The liveness poster targets the main Looper: the toolkit answers a compositor ping only after a main Looper pass (D3), so a blocked main thread answers none.
+/// Step 5b''. UI mode (`ro.atl.ui=gtk`, atld `--ui gtk`): the main thread prepares its Looper before Java (its MessageQueue adopts it; the liveness poster needs it now).
+/// `atl-ui-start` attaches the toolkit and runs GTK's main loop on the display thread. The liveness poster targets the main Looper: the toolkit answers a compositor ping only after a main Looper pass (D3), so a blocked main thread answers none.
 /// `gralloc_node`: the run's node (`ro.atl.gpu.render_node`), whose device number every presented buffer must carry; unset: no gralloc, the window refuses every buffer.
 #[cfg_attr(not(feature = "converter"), allow(dead_code))]
-fn start_ui(gralloc_node: Option<String>) -> Result<atl_platform_ui::PlatformUi> {
+fn start_ui(
+    gralloc_node: Option<String>,
+) -> Result<(
+    Box<dyn atl_platform_ui::LooperPoster>,
+    Option<atl_platform_ui::DeviceNumber>,
+)> {
     let device = gralloc_node
         .map(|n| {
             atl_gralloc::node::device_number(std::path::Path::new(&n))
@@ -348,9 +364,7 @@ fn start_ui(gralloc_node: Option<String>) -> Result<atl_platform_ui::PlatformUi>
         .transpose()?;
     let main_looper = atl_looper::LooperApi::load()?.prepare_looper()?;
     let liveness = atl_looper::Poster::attach(&main_looper)?;
-    let ui = atl_platform_ui::PlatformUi::attach(Box::new(MainPoster(liveness)), device)
-        .map_err(|e| anyhow!("{e}"))?;
-    Ok(ui)
+    Ok((Box::new(MainPoster(liveness)), device))
 }
 
 /// The main thread's `post` executor as the platform's liveness poster: the toolkit's liveness token runs in the main Looper's poll, as AOSP's input events do.
@@ -473,9 +487,9 @@ fn run(argv: Vec<std::ffi::OsString>) -> Result<i32> {
         // no ZygoteInit runs, so no onZygoteInit
         serve_media_services(&launch)?;
     }
-    // before ART's boot takes the CPU (the starting window; the display thread precedes any Java), so before onZygoteInit
+    // Start the UI worker before ART and wait at most 500 ms for its first paint; onZygoteInit hands it composer parts later.
     let window = if launch.app && rt.property(c"ro.atl.ui").as_deref() == Some("gtk") {
-        open_window(&rt, started)
+        open_window(&rt, started, true)
     } else {
         None
     };

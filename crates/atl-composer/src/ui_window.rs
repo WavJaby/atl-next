@@ -128,21 +128,19 @@ pub fn capture(answer: Box<dyn FnOnce(Result<Capture, UiError>) + Send>) {
     }));
 }
 
-/// The Task's window, opened by the launcher before ART boots ([`open`]) and showing the starting window ([`Splash`]) until [`install`] hands it to the compositor and the app's first present replaces it.
-/// A Send token: the window itself stays on the display thread ([`OPENED`]); the caller holds only the session handle (Send + Sync, no toolkit object) and the splash's paint flag.
+/// The launch Task's window on the display thread, opened by atl-ui-start and wired into the composer before REGISTER.
+/// A Send token: the window stays in OPENED; atl-ui-start holds it while UiStart owns the separate paint-wait flag.
 pub struct OpenWindow {
     /// the Task the window shows (its number)
     task: i32,
     /// the process's toolkit, the window's display thread; taken by [`install`], Some until then
     ui: Option<Arc<PlatformUi>>,
-    /// the splash's first paint has happened (or there is no splash to wait for); set on the display thread
-    painted: Arc<PaintedFlag>,
     /// the launcher's start: the origin of the `splash:` lines' `after=`
     started: Instant,
     splash: bool,
 }
 
-// The token crosses from the launcher's thread to the display thread, and the window must not: checked at compile time.
+// The token crosses from atl-ui-start to the display thread, and the window must not: checked at compile time.
 const _: fn() = || {
     fn send<T: Send>() {}
     send::<OpenWindow>();
@@ -156,22 +154,22 @@ const _: fn() = || {
     let _ = <PlatformWindow as AmbiguousIfSend<_>>::check;
 };
 
-/// The splash's first paint, set once on the display thread and waited for on the launcher's thread.
-struct PaintedFlag {
+/// The splash's first paint, set once on the display thread and waited for on the launcher main thread.
+pub(crate) struct PaintedFlag {
     set: Mutex<bool>,
     cv: Condvar,
 }
 
 impl PaintedFlag {
-    fn new(set: bool) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            set: Mutex::new(set),
+            set: Mutex::new(false),
             cv: Condvar::new(),
         }
     }
 
     /// Sets the flag; true the first time.
-    fn set(&self) -> bool {
+    pub(crate) fn set(&self) -> bool {
         let mut set = self.set.lock().unwrap_or_else(|p| p.into_inner());
         let first = !*set;
         *set = true;
@@ -180,7 +178,7 @@ impl PaintedFlag {
     }
 
     /// Waits up to `timeout` for the flag; whether it is set.
-    fn wait(&self, timeout: Duration) -> bool {
+    pub(crate) fn wait(&self, timeout: Duration) -> bool {
         let set = self.set.lock().unwrap_or_else(|p| p.into_inner());
         let (set, _) = self
             .cv
@@ -190,13 +188,8 @@ impl PaintedFlag {
     }
 }
 
+/// The Task the window shows.
 impl OpenWindow {
-    /// Waits up to `timeout` until the splash has been painted (or there is none): the launcher's wait before ART boot. The display thread paints on its own loop, so this thread only waits; false = not painted in time.
-    pub fn wait_painted(&self, timeout: Duration) -> bool {
-        self.painted.wait(timeout)
-    }
-
-    /// The Task the window shows.
     pub(crate) fn task(&self) -> i32 {
         self.task
     }
@@ -252,18 +245,29 @@ const SPLASH_LAYER: i32 = 0;
 
 /// Opens Task `task`'s window on the display thread of `ui` (by `call`, from any app thread), before it is wired to the compositor, and presents the starting window into it. With no `splash` (`ro.atl.splash` unset)
 /// the window opens empty, logged `splash: none (no spec)` and counted. The window's frame clock is not wired to anything until [`install`].
-pub fn open(
+pub(crate) fn open(
     ui: Arc<PlatformUi>,
     task: i32,
     attributes: WindowAttributes,
     splash: Option<Splash>,
     started: Instant,
+    painted: Arc<PaintedFlag>,
 ) -> Result<OpenWindow, String> {
     let invoker = ui.invoker();
-    atl_platform_ui::call(&invoker, move || {
-        open_on_display(ui, task, &attributes, splash, started)
-    })
-    .ok_or_else(|| "ui window: the display thread ended".to_owned())?
+    let failed = Arc::clone(&painted);
+    match atl_platform_ui::call(&invoker, move || {
+        open_on_display(ui, task, &attributes, splash, started, painted)
+    }) {
+        Some(Ok(opened)) => Ok(opened),
+        Some(Err(error)) => {
+            failed.set();
+            Err(error)
+        }
+        None => {
+            failed.set();
+            Err("ui window: the display thread ended".to_owned())
+        }
+    }
 }
 
 /// [`open`]'s work, on the display thread: the window goes to [`OPENED`], the token back to the caller.
@@ -273,11 +277,11 @@ fn open_on_display(
     attributes: &WindowAttributes,
     splash: Option<Splash>,
     started: Instant,
+    painted: Arc<PaintedFlag>,
 ) -> Result<OpenWindow, String> {
     tracing::info!("atl-composer: ui: opening the window");
     let window =
         Rc::new(PlatformWindow::create(&ui, attributes).map_err(|e| format!("ui window: {e}"))?);
-    let painted = Arc::new(PaintedFlag::new(splash.is_none()));
     match splash {
         Some(splash) => {
             window
@@ -298,13 +302,13 @@ fn open_on_display(
         None => {
             atl_diag::count("splash", "none", Some("no spec"));
             tracing::info!("splash: none (no spec)");
+            painted.set();
         }
     }
     OPENED.with_borrow_mut(|opened| opened.insert(task, window));
     Ok(OpenWindow {
         task,
         ui: Some(ui),
-        painted,
         started,
         splash: splash.is_some(),
     })

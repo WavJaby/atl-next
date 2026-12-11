@@ -216,6 +216,12 @@ pub struct Args {
     /// REGISTER must not wait for it: the app binds on atld's start display, then the enter changes the density once (one relaunch). Expected rows change to that (opening.rs `checks`).
     #[arg(long, requires = "start_monitor_other")]
     hold_enter: bool,
+    /// Stage opening only: release the first `xdg_surface.configure` as soon as the services log the app attach.
+    #[arg(long, conflicts_with = "hold_configure_slow")]
+    hold_configure_until_attach: bool,
+    /// Stage opening only: release the first `xdg_surface.configure` 11 s after the window-opening log.
+    #[arg(long, conflicts_with = "hold_configure_until_attach")]
+    hold_configure_slow: bool,
     /// Stage opening, with `--start-monitor-other` only: the composer sends a size in the px it was measured in (atl-composer feature `break-size-at-measured-scale`), so the opening size goes at the
     /// start monitor's scale and the bounds sub-gate must fail.
     #[arg(long, requires = "start_monitor_other")]
@@ -2988,7 +2994,11 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
                     idle_observer = Some(idle_inhibit::control(&n, &idle_seen)?);
                 }
                 if matches!(args.stage, Stage::Opening) {
-                    opening::setup(&p, args.hold_enter);
+                    opening::setup(
+                        &p,
+                        args.hold_enter,
+                        args.hold_configure_until_attach || args.hold_configure_slow,
+                    );
                 }
                 if matches!(args.stage, Stage::Tiled) {
                     // before atld starts: the window's first configure is the tile's
@@ -3077,6 +3087,15 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     ensure!(
         !args.start_monitor_other || matches!(args.stage, Stage::Opening),
         "--start-monitor-other is for stage opening only"
+    );
+    let hold_configure = args.hold_configure_until_attach || args.hold_configure_slow;
+    ensure!(
+        !hold_configure || matches!(args.stage, Stage::Opening),
+        "--hold-configure flags are for stage opening only"
+    );
+    ensure!(
+        !(hold_configure && args.hold_enter),
+        "--hold-enter cannot be combined with --hold-configure"
     );
     // `--start-monitor-other`: atld starts on the output at scale 1, so the first monitor report changes the display (opening.rs)
     let start = if args.start_monitor_other {
@@ -3429,6 +3448,12 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
     let tap_origin = args.tap_origin;
     let break_suspended = args.break_suspended;
     let hold_enter = args.hold_enter;
+    let configure_release = match (args.hold_configure_until_attach, args.hold_configure_slow) {
+        (true, false) => Some(opening::ConfigureRelease::AfterAttach),
+        (false, true) => Some(opening::ConfigureRelease::AfterAttachStartTimeout),
+        _ => None,
+    };
+    let package_name = package.to_owned();
     // the app-id stage's probe leaves the window's app ids here; the sub-gates read them once the probe is joined
     let app_ids: Arc<Mutex<AppIdsSeen>> = Arc::default();
     // the title stage's probe leaves the window's titles here, in order
@@ -3529,7 +3554,14 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
             (Stage::Title, _, _) => drive_title(p, &log, &titles_seen),
             (Stage::AuxProcess, _, _) => aux_process::drive(p, &log),
             (Stage::Splash, _, _) => splash::drive(p, &log),
-            (Stage::Opening, _, _) => opening::drive(p, &log, hold_enter),
+            (Stage::Opening, _, _) => opening::drive(
+                p,
+                &log,
+                &services_log,
+                &package_name,
+                hold_enter,
+                configure_release,
+            ),
             (Stage::Suspended, _, _) => suspended::drive(p, &log, break_suspended),
             (Stage::Move, Some(outputs), _) => move_output::drive(p, &log, outputs, user_resize),
             _ => drive(p, &log),
@@ -3896,7 +3928,18 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
                 start,
                 args.declare_display,
                 record,
-                args.hold_enter,
+                opening::CheckOptions {
+                    package,
+                    hold_enter: args.hold_enter,
+                    configure_release: match (
+                        args.hold_configure_until_attach,
+                        args.hold_configure_slow,
+                    ) {
+                        (true, false) => Some(opening::ConfigureRelease::AfterAttach),
+                        (false, true) => Some(opening::ConfigureRelease::AfterAttachStartTimeout),
+                        _ => None,
+                    },
+                },
             ),
             None => vec![("policy", Err("no proxy".to_owned()))],
         },

@@ -174,7 +174,7 @@ impl TaskReports {
         self.change(|p| p.placed = true);
     }
 
-    /// On the launcher thread before REGISTER (start.rs; an app thread, display-thread rule B1): returns once the window's display is settled, so the app binds on it. A window on no monitor
+    /// On atl-ui-start before REGISTER (start.rs; an app thread, display-thread rule B1): returns once the window's display is settled, so the app binds on it. A window on no monitor
     /// at its first commit (a hidden workspace) settles at once on the services' current display; its later enter is an ordinary monitor report (a configuration change). No timer: the
     /// desktop answers a commit in one roundtrip. break `bind-before-placed`: returns at once.
     pub fn wait_settled(&self) {
