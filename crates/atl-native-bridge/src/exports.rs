@@ -50,12 +50,34 @@ fn refused(msg: &str) {
 }
 
 /// A failed guest load, said where it can be seen: the app log is the attempt's record for run-apk check_delivery. ART logs a failed dlopen at VLOG only, so no other line carries it.
+/// Also counted (atl-diag `refused`, key `native-bridge.load:<file>`): apps catch the UnsatisfiedLinkError and die later of a missing native.
 #[allow(
     clippy::print_stderr,
     reason = "the bridge has no logger; the launcher's stderr is the app process's log"
 )]
 fn load_failed(path: &Path, why: &str) {
     eprintln!("atl-native-bridge: load {} failed: {why}", path.display());
+    let (key, cause) = load_diag(path, why);
+    atl_diag::count_capped(atl_diag::REFUSED, &key, Some(&cause), LOAD_KEYS);
+}
+
+/// Distinct `refused` keys before further failed libraries share the overflow key.
+const LOAD_KEYS: usize = 64;
+
+/// The count's key and cause: library file name and loader error, no directory.
+fn load_diag(path: &Path, why: &str) -> (String, String) {
+    let name = path
+        .file_name()
+        .map_or_else(|| "?".into(), |n| n.to_string_lossy());
+    let full = path.to_string_lossy();
+    let mut cause = why.replace(full.as_ref(), &name);
+    // an `<apk>!/<entry>` error names the apk by itself
+    if let Some((apk, _)) = apk::split(&full)
+        && let Some((dir, _)) = apk.rsplit_once('/')
+    {
+        cause = cause.replace(&format!("{dir}/"), "");
+    }
+    (format!("native-bridge.load:{name}"), cause)
 }
 
 /// A failed namespace entry (create, link, exported lookup), said on stderr with its context; the text itself goes to `getError`.
@@ -486,6 +508,24 @@ pub unsafe fn isNativeBridgeFunctionPointer(method: *const c_void) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn load_diag_names_no_directory() {
+        let (key, cause) = load_diag(
+            Path::new("/d/app/x/base.apk!/lib/x86_64/liba.so"),
+            "/d/app/x/base.apk: entry lib/x86_64/liba.so is compressed",
+        );
+        assert_eq!(key, "native-bridge.load:liba.so");
+        assert_eq!(cause, "base.apk: entry lib/x86_64/liba.so is compressed");
+        let (_, cause) = load_diag(
+            Path::new("/d/lib/libb.so"),
+            "guest dlopen /d/lib/libb.so: dlopen failed: cannot locate symbol \"f\" referenced by \"/d/lib/libb.so\"...",
+        );
+        assert_eq!(
+            cause,
+            "guest dlopen libb.so: dlopen failed: cannot locate symbol \"f\" referenced by \"libb.so\"..."
+        );
+    }
 
     #[test]
     fn table_routes_without_a_guest() {
