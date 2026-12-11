@@ -271,6 +271,7 @@ public class ParcelTruth {
                         .setPowerUsage(ProviderProperties.POWER_USAGE_MEDIUM)
                         .setAccuracy(ProviderProperties.ACCURACY_COARSE)
                         .build(),
+                ProviderProperties.CREATOR);
         // getPackageInfo with GET_SIGNATURES | GET_SIGNING_CERTIFICATES (PackageInfoCommonUtils.generate:196-219): the signer array and the SigningInfo, whose public keys go as Serializable values
         check("PackageInfo:signatures", signedPackageInfo(ai, false), PackageInfo.CREATOR);
         // a signer with a rotation history (v3 lineage): signingInfo also carries the past certificates

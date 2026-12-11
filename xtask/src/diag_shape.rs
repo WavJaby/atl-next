@@ -30,13 +30,8 @@ const OTHER_SUBJECT: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/atl-composer/src/host.rs",
-        "a second frame requester refused",
+        "a second frame requester of stack {stack} refused",
         "UI-thread mailbox protocol inside the app's composer, no API call",
-    ),
-    (
-        "crates/atl-composer/src/task_reports.rs",
-        "task reports: task {task} refused",
-        "composer-internal routing of the window's task, no API call",
     ),
     (
         "crates/atl-audioflinger/src/track.rs",
