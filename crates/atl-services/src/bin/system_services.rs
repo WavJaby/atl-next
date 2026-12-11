@@ -842,7 +842,11 @@ fn main() -> Result<()> {
     binder::add_service(NOTIFICATION, notices.binder()).context("addService notification")?;
     binder::add_service(
         ALARM,
-        atl_services::alarm::new_binder(Arc::clone(&table), Arc::clone(&permissions)),
+        atl_services::alarm::new_binder(
+            Arc::clone(&table),
+            Arc::clone(&permissions),
+            Arc::clone(&power_save),
+        ),
     )
     .context("addService alarm")?;
     if !a.omit_service.iter().any(|s| s == JOB_SCHEDULER) {

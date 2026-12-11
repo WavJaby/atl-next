@@ -67,6 +67,8 @@ pub struct Alarm<O, L> {
 /// AlarmManager.FLAG_ALLOW_WHILE_IDLE (AlarmManager.java:216) and FLAG_PRIORITIZE (:254).
 pub const FLAG_ALLOW_WHILE_IDLE: i32 = 1 << 2;
 pub const FLAG_PRIORITIZE: i32 = 1 << 6;
+/// AlarmManager.FLAG_ALLOW_WHILE_IDLE_COMPAT (:245).
+pub const FLAG_ALLOW_WHILE_IDLE_COMPAT: i32 = 1 << 5;
 /// AlarmManagerService.java:729 DEFAULT_ALLOW_WHILE_IDLE_ALLOWLIST_DURATION (`10 * 1000`): the temp allowlist an alarm's delivery grants.
 pub const ALLOW_WHILE_IDLE_DURATION_MS: i64 = 10 * 1000;
 /// PowerExemptionManager.REASON_ALARM_MANAGER_WHILE_IDLE (:293).

@@ -4,7 +4,7 @@
 //! A _WAKEUP type delivers like its non-wakeup type: a desktop program does not wake the machine from suspend. An inexact alarm fires at its trigger (the window start); nothing is batched.
 //! An exact PendingIntent alarm at targetSdk S+ needs USE_EXACT_ALARM (install-time grant) or SCHEDULE_EXACT_ALARM (privileged grant at T+, the op's default below T), or an exempt caller: else SecurityException (set, AlarmManagerService.java:2794-2808).
 //! A prioritized alarm (FLAG_PRIORITIZE, kept for a non-core caller) needs SCHEDULE_PRIORITIZED_ALARM (signature|privileged, install-time), listener or operation: else SecurityException (setImpl, AlarmManagerService.java:2752-2755).
-//! The power allow-lists have no store here (device_idle.rs): counted, so no caller is exempt by them. Not modelled: user-set AppOp modes, doze, battery saver, app standby, quota, app-start gating, EXTRA_ALARM_COUNT in the delivered intent (:5359), users other than 0.
+//! Exempt: core uids and the full power-save allowlist (device_idle.rs `PowerSaveAllowlist`). Not modelled: SystemUI's uid, the user's allowlist, user-set AppOp modes, doze, battery saver, app standby, quota, app-start gating, EXTRA_ALARM_COUNT in the delivered intent (:5359), users other than 0.
 //! A delivery that fails (a listener or an operation whose process is gone) is counted and dropped; no process is started for it.
 //! AlarmManager.AlarmClockInfo has no codec: a non-null one is refused and counted by atl-parcelables, so no alarm clock is ever held and getNextAlarmClock answers null (AOSP would answer the user's next clock, :3703).
 //! Counted UNKNOWN (the stub default): getNextWakeFromIdleTime, and setTime / setTimeZone / getConfigVersion after their permission check.
@@ -26,9 +26,10 @@ use binder::{BinderFeatures, ExceptionCode, Interface, SpIBinder, Status, Strong
 
 use crate::activity::log;
 use crate::alarm_table::{
-    Alarm, AlarmTable, Clock, ELAPSED_REALTIME, FLAG_ALLOW_WHILE_IDLE, FLAG_PRIORITIZE,
-    IdleOptions, RTC_WAKEUP, idle_options,
+    Alarm, AlarmTable, Clock, ELAPSED_REALTIME, FLAG_ALLOW_WHILE_IDLE,
+    FLAG_ALLOW_WHILE_IDLE_COMPAT, FLAG_PRIORITIZE, IdleOptions, RTC_WAKEUP, idle_options,
 };
+use crate::device_idle::PowerSaveAllowlist;
 use crate::packages::PackageRecord;
 use crate::packages::PackageTable;
 use crate::packages::Permissions;
@@ -61,6 +62,7 @@ type Table = AlarmTable<SpIBinder, SpIBinder>;
 struct Inner {
     packages: Arc<PackageTable>,
     permissions: Arc<Permissions>,
+    power_save: Arc<PowerSaveAllowlist>,
     table: Mutex<Table>,
     timers: PlatformAlarmTimers,
 }
@@ -119,16 +121,18 @@ fn exact_change(target: i32) -> bool {
     target >= uid_state::SDK_S
 }
 
-/// isExemptFromExactAlarmPermissionNoLock (:2670): core uids (UserHandle.isCore). The power allow-lists (device idle, SystemUI's uid) have no store here: counted, not exempt.
-fn exempt(uid: u32) -> bool {
-    if permission::sees_all_packages(uid) {
-        return true;
+/// isExemptFromExactAlarmPermissionNoLock (:2670): core uids (UserHandle.isCore) and apps on DeviceIdleController.isAppOnWhitelist, which reads the full list, not except-idle.
+fn exempt(power_save: &PowerSaveAllowlist, uid: u32) -> bool {
+    permission::sees_all_packages(uid) || power_save.contains_full_app_id(uid)
+}
+
+/// The flags of an exact alarm that passed by exemption alone: allow-while-idle drops to the lower quota (setImpl lowerQuota, :2820-2825).
+fn exempt_flags(flags: i32) -> i32 {
+    if flags & FLAG_ALLOW_WHILE_IDLE != 0 {
+        (flags & !FLAG_ALLOW_WHILE_IDLE) | FLAG_ALLOW_WHILE_IDLE_COMPAT
+    } else {
+        flags
     }
-    atl_diag::refused(
-        INTERFACE,
-        "exact alarm: power allow-lists unavailable (not exempt)",
-    );
-    false
 }
 
 fn cannot_query(uid: u32, method: &str, package: &str) -> Status {
@@ -269,10 +273,12 @@ impl IAlarmManager for AlarmService {
         // needsPermission (:2794-2820): an exact PendingIntent alarm at targetSdk S+ needs USE_EXACT_ALARM or SCHEDULE_EXACT_ALARM, else an exempt caller, which takes
         // no exact grant (:2818). A listener or a prioritized alarm needs none.
         let exact = window_length == 0;
+        let mut by_exemption = false;
         let exact_grant = if operation.is_some() && exact && !prioritized && exact_change(target) {
             if self.0.has_use_exact(uid, target) || self.0.has_schedule_exact(uid, record) {
                 true
-            } else if exempt(uid) {
+            } else if exempt(&self.0.power_save, uid) {
+                by_exemption = true;
                 false
             } else {
                 atl_diag::refused(
@@ -300,6 +306,11 @@ impl IAlarmManager for AlarmService {
                 )
             })
             .flatten();
+        let flags = if by_exemption {
+            exempt_flags(flags)
+        } else {
+            flags
+        };
         let mut table = self.0.lock();
         table.set(Alarm {
             uid,
@@ -369,7 +380,7 @@ impl IAlarmManager for AlarmService {
         let answer = !exact_change(target)
             || self.0.has_use_exact(uid, target)
             || self.0.has_schedule_exact(uid, record)
-            || exempt(uid);
+            || exempt(&self.0.power_save, uid);
         atl_diag::answered(INTERFACE, "canScheduleExactAlarms");
         Ok(answer)
     }
@@ -497,11 +508,16 @@ impl IAlarmCompleteListener for Completion {
 }
 
 /// The service's binder, for `addService`: the packages decide who owns a package name, the permissions the @EnforcePermission methods. Starts the timer thread (one per service).
-pub fn new_binder(packages: Arc<PackageTable>, permissions: Arc<Permissions>) -> SpIBinder {
+pub fn new_binder(
+    packages: Arc<PackageTable>,
+    permissions: Arc<Permissions>,
+    power_save: Arc<PowerSaveAllowlist>,
+) -> SpIBinder {
     let timers = PlatformAlarmTimers::create().expect("alarm timers");
     let inner = Arc::new(Inner {
         packages,
         permissions,
+        power_save,
         table: Mutex::new(AlarmTable::default()),
         timers,
     });
@@ -511,4 +527,50 @@ pub fn new_binder(packages: Arc<PackageTable>, permissions: Arc<Permissions>) ->
         .spawn(move || run(timer_inner))
         .expect("alarm timer thread");
     BnAlarmManager::new_binder(AlarmService(inner), BinderFeatures::default()).as_binder()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::packages::{Packages, fixture};
+
+    /// A system app on the full list is exempt; one on except-idle only, or on neither, is not.
+    #[test]
+    fn only_the_full_power_save_list_exempts() {
+        let uid = |n| permission::FIRST_APPLICATION_UID + n;
+        let system = |name: &str, n| {
+            let mut p = fixture::record(name);
+            p.uid = uid(n);
+            if let Some(app) = p.info.application_info.as_mut() {
+                // ApplicationInfo.FLAG_SYSTEM
+                app.flags |= 1;
+            }
+            p
+        };
+        let packages = Packages::new(
+            vec![
+                system("a.full", 1),
+                system("a.idle", 2),
+                system("a.none", 3),
+            ],
+            Default::default(),
+        );
+        let list = PowerSaveAllowlist::resolve(
+            &packages,
+            &BTreeSet::from(["a.full".to_owned()]),
+            &BTreeSet::from(["a.idle".to_owned()]),
+        );
+        assert!(exempt(&list, uid(1)));
+        assert!(!exempt(&list, uid(2)));
+        assert!(!exempt(&list, uid(3)));
+    }
+
+    /// FLAG_ALLOW_WHILE_IDLE (4) becomes _COMPAT (32); FLAG_STANDALONE (1) stays.
+    #[test]
+    fn exempt_alarm_takes_the_lower_quota() {
+        assert_eq!(exempt_flags(5), 33);
+        assert_eq!(exempt_flags(1), 1);
+    }
 }
