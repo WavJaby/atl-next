@@ -21,8 +21,14 @@ src = [
     "crates/atl-services/src/running_processes.rs",
     "crates/atl-services/src/active_services.rs",
     "crates/atl-services/src/service_records.rs",
+    "crates/atl-services/src/provider_connections.rs",
 ]
 mirrors = [
+    "frameworks/base/services/core/java/com/android/server/am/ContentProviderHelper.java#refContentProvider",
+    "frameworks/base/services/core/java/com/android/server/am/ContentProviderHelper.java#removeContentProvider",
+    "frameworks/base/services/core/java/com/android/server/am/ContentProviderHelper.java#unstableProviderDied",
+    "frameworks/base/services/core/java/com/android/server/am/ContentProviderHelper.java#decProviderCountLocked",
+    "frameworks/base/services/core/java/com/android/server/am/ContentProviderConnection.java#adjustCounts",
     "frameworks/base/services/core/java/com/android/server/am/ActiveServices.java#bindServiceLocked",
     "frameworks/base/services/core/java/com/android/server/am/ActiveServices.java#requestServiceBindingLocked",
     "frameworks/base/services/core/java/com/android/server/am/ActiveServices.java#realStartServiceLocked",

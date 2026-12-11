@@ -78,6 +78,7 @@ use crate::pattern_matcher;
 use crate::pending_intent::{self, IntentSink, PendingIntents};
 use crate::pending_intent_table::Key;
 use crate::process_control::ProcessControl;
+use crate::provider_connections;
 use crate::running_processes;
 use crate::shared_memory::ApplicationSharedMemory;
 use crate::tasks::{DisplayChange, TaskId, TaskSize, Tasks};
@@ -433,6 +434,10 @@ struct ProviderRecord {
 }
 
 impl ProviderRecord {
+    fn key(&self) -> provider_connections::ProviderKey {
+        (self.package.clone(), self.class.clone())
+    }
+
     /// ContentProviderRecord.newHolder (ContentProviderRecord.java:89-96), no connection; noReleaseNeeded as its constructor (:75-76): a root or system uid provider, Settings app excepted.
     fn holder(&self) -> ContentProviderHolder {
         let uid = self.info.component.application_info.uid as u32;
@@ -570,6 +575,12 @@ enum Timer {
     FgsAnr(i32),
     /// a launch held behind its package's first-start boot broadcasts, released (due now) by BOOT_COMPLETED's final result: the launch runs here, off the state lock; by start_seq
     HeldLaunch(i64),
+    /// the delayed end of a provider connection's last reference (provider_connections.rs REMOVE_DELAY_MS); `seq` keeps each release its own message
+    ProviderRelease {
+        connection: u64,
+        stable: bool,
+        seq: u64,
+    },
     /// a launch's fixed-orientation turn that changed other Tasks' display (start_process_locked): its fan-out runs here, once the state lock is released (display_turned, "launch")
     LaunchTurn(DisplayChange),
 }
@@ -645,6 +656,10 @@ struct State {
     services: active_services::Services,
     /// ProviderMap: the providers asked for, starting or published
     providers: Vec<ProviderRecord>,
+    /// what the client processes hold of them
+    provider_connections: provider_connections::Connections,
+    /// counts the delayed releases (Timer::ProviderRelease)
+    provider_releases: u64,
     /// the uid state (uid_state.rs): each uid's launch Tasks, idle flag and settle sweep
     uids: uid_state::Uids,
     /// the launch Tasks counted in `uids`, with their uid: a Task leaves once (task_gone_locked)
@@ -1859,6 +1874,14 @@ impl Inner {
         match timer {
             Timer::KillTask(task) => self.kill_task_processes_on_timeout(task),
             Timer::UidSettle(uid) => self.settle_uid(uid),
+            Timer::ProviderRelease {
+                connection, stable, ..
+            } => {
+                let mut st = self.state();
+                if st.provider_connections.finish(connection, stable) {
+                    self.touch_all_locked(&mut st);
+                }
+            }
             Timer::EmptyProcess(seq) => self.end_headless(|r| r.start_seq == seq),
             Timer::Restart(component) => self.restart_service(component),
             Timer::ProcessStart(start_seq) => self.process_start_timed_out(start_seq),
@@ -2189,10 +2212,12 @@ impl Inner {
             started_service: held.started,
             auto_create_binding: held.bound,
             receiver: st.dispatcher.holds(&key),
-            provider: st
-                .providers
-                .iter()
-                .any(|p| p.package == r.package && p.process == r.process_name),
+            // one a client holds, or waits for
+            provider: st.providers.iter().any(|p| {
+                p.package == r.package
+                    && p.process == r.process_name
+                    && (!p.waiters.is_empty() || st.provider_connections.held(&p.key()))
+            }),
             instrumented: r.instr.is_some(),
             persistent: self.persistent_main(&r.package, &r.process_name),
         }
@@ -2465,13 +2490,14 @@ impl Inner {
     /// record found or made (mProviderMap); published -> the full holder; else its process starts through start_headless_locked unless its package runs one (:540-593), and the
     /// caller is kept as a waiter: told at publication (:620-648, ActivityThread.acquireProvider waits for it), or at the end of its process without attach (unattached_ended_locked).
     /// None: no such provider, its process failed to start (:570-575), or its process is held by another package (not modelled: AOSP installs the provider there, :540-546).
-    /// Not modelled: connections and their ref counts (holder.connection null), a provider able to run in the caller's process (multiprocess / same uid: ActivityThread finds its own first).
+    /// The holder carries the caller's connection, its count raised by this request (`stable` says which); a provider the caller runs itself has none.
     fn content_provider_locked(
         &self,
         st: &mut State,
         caller: &Strong<dyn IApplicationThread>,
         caller_uid: u32,
         authority: &str,
+        stable: bool,
     ) -> binder::Result<Option<ContentProviderHolder>> {
         let packages = self.packages.snapshot();
         let Some((p, info)) = resolve_provider(&packages, authority) else {
@@ -2527,7 +2553,7 @@ impl Inner {
             return Ok(Some(h));
         }
         if st.providers[i].provider.is_some() {
-            return Ok(Some(st.providers[i].holder()));
+            return Ok(Some(Self::connected_holder(st, i, caller, stable)));
         }
         // A provider is published only by its own package's process (r#publishContentProviders matches the publisher's package), so a wait needs a record of
         // (package, process). Without one, start_headless_locked starts it; a record of (process, uid) owned by another package answers Ok(false) and leaves no way to publish here: refused.
@@ -2567,7 +2593,21 @@ impl Inner {
             }
         }
         st.providers[i].waiters.push(caller.clone());
-        Ok(Some(st.providers[i].holder()))
+        Ok(Some(Self::connected_holder(st, i, caller, stable)))
+    }
+
+    /// The holder of provider `i` with the connection of `caller`'s process (none for a caller that is no attached process).
+    fn connected_holder(
+        st: &mut State,
+        i: usize,
+        caller: &Strong<dyn IApplicationThread>,
+        stable: bool,
+    ) -> ContentProviderHolder {
+        let mut holder = st.providers[i].holder();
+        let key = st.providers[i].key();
+        holder.connection = Self::record_for_thread(st, caller)
+            .map(|pid| st.provider_connections.acquire(&key, pid, stable));
+        holder
     }
 
     /// ActivityManagerService.reportStartInstrumentationFailureLocked (:14804-14815): written to the log, and sent to the watcher as status -1 with the id and the error.
@@ -2699,6 +2739,7 @@ impl Inner {
         self.broadcasts_died_locked(st, rec);
         self.services_died(st, rec.pid, &rec.package, allow_restart);
         self.uid_gone_locked(st, rec.uid);
+        st.provider_connections.client_gone(rec.pid);
         self.touch_all_locked(st);
         let lost = Self::remove_providers_of_process(st, &rec.package, &rec.process_name, |_| true);
         (lost, last_app)
@@ -2815,7 +2856,7 @@ impl Inner {
 
     /// ContentProviderHelper.removeDyingProviderLocked (:1794-1806) for the providers of (package, process) that `dying` takes: their records go, and the callers still waiting
     /// are returned to be told publish status false after the lock (ContentProviderRecord.onProviderPublishStatusLocked :190-226).
-    /// Not modelled: killing the stable clients of a published provider (AOSP kills them, :1832-1871).
+    /// Their connections are marked dead. Not modelled: killing the stable clients of a published provider (AOSP kills them, :1832-1871).
     fn remove_providers_of_process(
         st: &mut State,
         package: &str,
@@ -2823,10 +2864,12 @@ impl Inner {
         dying: impl Fn(&ProviderRecord) -> bool,
     ) -> Vec<LostWaiter> {
         let mut lost = Vec::new();
+        let connections = &mut st.provider_connections;
         st.providers.retain_mut(|r| {
             if r.package != package || r.process != process || !dying(r) {
                 return true;
             }
+            connections.provider_gone(&r.key());
             let holder = r.holder();
             let authority = r.info.authority.clone().unwrap_or_default();
             for thread in std::mem::take(&mut r.waiters) {
@@ -3469,7 +3512,7 @@ impl IActivityManager for ActivityManager {
         calling_package: Option<&str>,
         name: Option<&str>,
         _user: i32,
-        _stable: bool,
+        stable: bool,
     ) -> binder::Result<Option<ContentProviderHolder>> {
         let Some(caller) = caller else {
             return Err(security(&format!(
@@ -3493,7 +3536,58 @@ impl IActivityManager for ActivityManager {
         };
         let mut st = self.inner.state();
         self.inner
-            .content_provider_locked(&mut st, caller, uid, name)
+            .content_provider_locked(&mut st, caller, uid, name, stable)
+    }
+
+    /// ContentProviderHelper.refContentProvider:898: false = the provider is dead.
+    fn r#refContentProvider(
+        &self,
+        connection: Option<&SpIBinder>,
+        stable: i32,
+        unstable: i32,
+    ) -> binder::Result<bool> {
+        let mut st = self.inner.state();
+        st.provider_connections.adjust(connection, stable, unstable)
+    }
+
+    /// ContentProviderHelper.removeContentProvider:825: one reference less, the last one after a delay.
+    fn r#removeContentProvider(
+        &self,
+        connection: Option<&SpIBinder>,
+        stable: bool,
+    ) -> binder::Result<()> {
+        let mut st = self.inner.state();
+        if let provider_connections::Release::Later(connection) =
+            st.provider_connections.release(connection, stable)?
+        {
+            st.provider_releases += 1;
+            let timer = Timer::ProviderRelease {
+                connection,
+                stable,
+                seq: st.provider_releases,
+            };
+            let at = self.inner.now_ms() + provider_connections::REMOVE_DELAY_MS;
+            self.inner.arm(timer, at);
+        }
+        Ok(())
+    }
+
+    /// ContentProviderHelper.unstableProviderDied:922: the client saw its provider die before the services did. Believed only when the provider no longer answers a ping; then its process has died.
+    fn r#unstableProviderDied(&self, connection: Option<&SpIBinder>) -> binder::Result<()> {
+        let published = {
+            let mut st = self.inner.state();
+            let key = st.provider_connections.provider_of(connection)?;
+            st.providers
+                .iter()
+                .find(|r| r.key() == key)
+                .and_then(|r| Some((r.provider.clone()?, r.pid?)))
+        };
+        if let Some((mut provider, pid)) = published
+            && provider.ping_binder().is_err()
+        {
+            self.inner.app_died(pid);
+        }
+        Ok(())
     }
 
     /// ContentProviderHelper.publishContentProviders:731: an unknown caller is a SecurityException (:742); each holder whose provider a caller asked for (mProviderMap's record of the
@@ -3545,9 +3639,14 @@ impl IActivityManager for ActivityManager {
             r.provider = Some(binder);
             r.pid = Some(pid);
             let holder = r.holder();
+            let key = r.key();
             let auth = r.info.authority.clone().unwrap_or_default();
             for w in std::mem::take(&mut r.waiters) {
-                sends.push((w, holder.clone(), auth.clone()));
+                // each waiter's own connection (onProviderPublishStatusLocked :196-205)
+                let mut holder = holder.clone();
+                holder.connection = Inner::record_for_thread(&st, &w)
+                    .and_then(|client| st.provider_connections.token_of(&key, client));
+                sends.push((w, holder, auth.clone()));
             }
         }
         drop(st);
@@ -5490,7 +5589,7 @@ mod tests {
     ) -> Option<ContentProviderHolder> {
         let mut st = am.inner.state();
         am.inner
-            .content_provider_locked(&mut st, caller, PROVIDER_UID, PROVIDER_AUTHORITY)
+            .content_provider_locked(&mut st, caller, PROVIDER_UID, PROVIDER_AUTHORITY, true)
             .expect("no binder error")
     }
 

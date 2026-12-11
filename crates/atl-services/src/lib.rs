@@ -137,6 +137,8 @@ pub mod power;
 #[cfg(feature = "converter")]
 pub mod process_info;
 #[cfg(feature = "converter")]
+mod provider_connections;
+#[cfg(feature = "converter")]
 pub mod registry_service;
 #[cfg(feature = "converter")]
 pub mod sensor_wire;
