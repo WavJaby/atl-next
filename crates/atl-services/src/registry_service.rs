@@ -379,6 +379,7 @@ impl ICompositorRegistry for Registry {
         composer: SpIBinder,
     ) -> Result<(), StatusCode> {
         self.agents.insert(caller, ui_agent, composer)?;
+        self.activities.ui_registered(caller);
         let _ = writeln!(
             std::io::stderr(),
             "services: registered the UI agent and compositor of {caller}"

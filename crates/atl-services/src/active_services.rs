@@ -261,7 +261,7 @@ fn running_host(
         .iter()
         .find(|r| r.process_name == process && r.uid == uid)
         .filter(|r| r.attach_finished)
-        .and_then(|r| r.attached.as_ref().map(|a| (r.pid, a.thread.clone())))
+        .and_then(|r| r.attach.bound().map(|a| (r.pid, a.thread.clone())))
 }
 
 impl Inner {
@@ -770,7 +770,7 @@ impl Inner {
         let Some(i) = st
             .processes
             .iter()
-            .position(|r| r.start_seq == start_seq && r.attached.is_none())
+            .position(|r| r.start_seq == start_seq && r.attach.is_none())
         else {
             return;
         };
@@ -861,7 +861,7 @@ impl Inner {
         let Some(r) = st.processes.iter().find(|r| r.pid == pid) else {
             return;
         };
-        let Some(thread) = r.attached.as_ref().map(|a| a.thread.clone()) else {
+        let Some(thread) = r.attach.bound().map(|a| a.thread.clone()) else {
             return;
         };
         let (process, uid) = (r.process_name.clone(), r.uid);

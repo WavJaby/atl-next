@@ -50,7 +50,8 @@ use atl_parcelables::parts::{
     ConfigurationChangeItem, LaunchActivityItem, ResumeActivityItem,
 };
 use atl_services_types::hw_timeouts::{
-    HwTimeouts, KILL_TASK_PROCESSES_TIMEOUT, PROC_START_TIMEOUT_BASE_MS,
+    BIND_APPLICATION_TIMEOUT_BASE_MS, HwTimeouts, KILL_TASK_PROCESSES_TIMEOUT,
+    PROC_START_TIMEOUT_BASE_MS,
 };
 use binder::{
     BinderFeatures, DeathRecipient, ExceptionCode, IBinder, Interface, SpIBinder, Status, Strong,
@@ -510,7 +511,7 @@ struct ProcessRecord {
     start_seq: i64,
     /// the binderd tag [`ProcessControl::start`] returned: the calling pid of this process's transactions
     pid: i32,
-    attached: Option<Attached>,
+    attach: Attach,
     /// the activity ActivityTaskManager launches once the process has attached (ActivityTaskSupervisor.realStartActivityLocked)
     launch_activity: bool,
     /// the Task of the launch, made at the process start (start_process_locked); None for a process with no launch
@@ -556,6 +557,8 @@ enum Timer {
     Restart((String, String)),
     /// a process's start timeout (PROC_START_TIMEOUT_BASE_MS x the multiplier), by ProcessRecord.start_seq: a process still unattached when it fires failed to attach; the one place an unattached process ends
     ProcessStart(i64),
+    /// the bind deadline (BIND_APPLICATION_TIMEOUT_BASE_MS x the multiplier) from attach, by ProcessRecord.start_seq; a still-pending process binds on the current display
+    BindDeadline(i64),
     /// a broadcast delivery's timeout (BROADCAST_FG / BG_TIMEOUT): the delivery (pid, broadcast, receiver index); broadcasts_am.rs ignores a delivery that ended
     Broadcast { pid: i32, id: u64, index: usize },
     /// a cold start's backstop (hw_timeouts: PENDING_COLD_START_ABANDON_BASE_MS x the multiplier): the start of process `key` named by its token; releases the broadcast queue's slot, ends no process
@@ -577,7 +580,55 @@ struct Attached {
     thread: Strong<dyn IApplicationThread>,
     /// the process's pid in its own sandbox ([`ProcessControl::program_pid`], read at attach); None when the lookup failed (logged)
     program_pid: Option<i32>,
+    attached_at_ms: u64,
     _death: DeathRecipient,
+}
+
+/// Attach state: Pending has a thread and death link; only Bound receives app traffic.
+enum Attach {
+    None,
+    Pending(Attached),
+    Bound(Attached),
+}
+
+impl Attach {
+    fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    fn is_pending(&self) -> bool {
+        matches!(self, Self::Pending(_))
+    }
+
+    fn is_bound(&self) -> bool {
+        matches!(self, Self::Bound(_))
+    }
+
+    fn is_attached(&self) -> bool {
+        !self.is_none()
+    }
+
+    fn attached(&self) -> Option<&Attached> {
+        match self {
+            Self::None => None,
+            Self::Pending(attached) | Self::Bound(attached) => Some(attached),
+        }
+    }
+
+    fn bound(&self) -> Option<&Attached> {
+        match self {
+            Self::Bound(attached) => Some(attached),
+            Self::None | Self::Pending(_) => None,
+        }
+    }
+
+    fn mark_bound(&mut self) {
+        let state = std::mem::replace(self, Self::None);
+        *self = match state {
+            Self::Pending(attached) => Self::Bound(attached),
+            other => other,
+        };
+    }
 }
 
 #[derive(Default)]
@@ -1207,7 +1258,7 @@ impl ActivityManager {
             .iter()
             .filter(|r| r.pid == calling_tag)
             .filter_map(|r| {
-                let a = r.attached.as_ref()?;
+                let a = r.attach.bound()?;
                 let state = uid_state::process_state(&self.inner.holdings_locked(&st, r));
                 Some((r.pid, a.program_pid, state))
             })
@@ -1223,7 +1274,7 @@ impl ActivityManager {
         let state = st
             .processes
             .iter()
-            .filter(|r| r.uid == uid && r.attached.is_some())
+            .filter(|r| r.uid == uid && r.attach.is_bound())
             .map(|r| uid_state::process_state(&self.inner.holdings_locked(&st, r)))
             .min();
         UidView {
@@ -1238,6 +1289,11 @@ impl ActivityManager {
     /// its Task's on the new display ([`process_configuration`]): a Task's override leaves density to the global configuration (task_override).
     pub(crate) fn display_changed(&self, change: DisplayChange) {
         self.inner.display_changed(change);
+    }
+
+    /// A process registered its UI agent in the compositor registry.
+    pub(crate) fn ui_registered(&self, process: AppProcess) {
+        self.inner.ui_registered(process);
     }
 
     /// forceStopPackageLocked for a reason outside a binder call of this service (PMS's PACKAGE_CHANGED without DONT_KILL_APP): the package's processes leave the table and are killed.
@@ -1351,8 +1407,8 @@ impl Inner {
                 .iter()
                 .filter(|r| r.uid == uid && r.package == package)
                 .any(|r| {
-                    r.attached
-                        .as_ref()
+                    r.attach
+                        .bound()
                         .is_some_and(|a| self.atm.holds_other_task(task, &a.thread.as_binder()))
                 });
             if held {
@@ -1387,7 +1443,7 @@ impl Inner {
             pids.iter()
                 .filter_map(|pid| {
                     let p = st.processes.iter().find(|p| p.pid == *pid)?;
-                    Some((*pid, p.attached.as_ref()?.thread.clone()))
+                    Some((*pid, p.attach.bound()?.thread.clone()))
                 })
                 .collect()
         };
@@ -1592,7 +1648,7 @@ impl Inner {
             .state()
             .processes
             .iter()
-            .filter(|p| p.attached.is_some())
+            .filter(|p| p.attach.is_bound())
             .map(|p| p.pid)
             .collect();
         self.dispatch_process_configuration(&pids)
@@ -1716,7 +1772,7 @@ impl Inner {
         if !st
             .processes
             .iter()
-            .any(|r| r.uid == uid && r.attached.is_some())
+            .any(|r| r.uid == uid && r.attach.is_bound())
         {
             st.uids.on_uid_gone(uid);
         }
@@ -1735,6 +1791,9 @@ impl Inner {
             Timer::EmptyProcess(seq) => self.end_headless(|r| r.start_seq == seq),
             Timer::Restart(component) => self.restart_service(component),
             Timer::ProcessStart(start_seq) => self.process_start_timed_out(start_seq),
+            Timer::BindDeadline(start_seq) => {
+                self.bind_deadline_timed_out(start_seq);
+            }
             Timer::Broadcast { pid, id, index } => self.broadcast_timeout(pid, id, index),
             Timer::ColdStart { key, token } => self.cold_start_timeout(&key, token),
             Timer::TempExpiry(uid) => self.temp_expired(uid),
@@ -1743,6 +1802,225 @@ impl Inner {
             Timer::HeldLaunch(seq) => self.launch_attached(seq),
             Timer::LaunchTurn(change) => self.display_turned(change, "launch"),
         }
+    }
+
+    /// A registered UI agent releases a pending process to bind.
+    fn ui_registered(&self, process: AppProcess) {
+        let mut st = self.state();
+        if let Err(e) = self.bind_locked(&mut st, process, "register") {
+            log(format_args!("bind {} by=register: {e}", process));
+        }
+    }
+
+    /// A still-pending process binds on the current display at its attach-relative deadline.
+    fn bind_deadline_timed_out(&self, start_seq: i64) -> Option<String> {
+        let mut st = self.state();
+        let process = st
+            .processes
+            .iter()
+            .find(|r| r.start_seq == start_seq && r.attach.is_pending())
+            .map(|r| AppProcess {
+                uid: r.uid,
+                pid: r.pid,
+            })?;
+        match self.bind_locked(&mut st, process, "deadline") {
+            Ok(line) => line,
+            Err(e) => {
+                log(format_args!("bind {process} by=deadline: {e}"));
+                None
+            }
+        }
+    }
+
+    /// Link the app thread, publish Pending, and bind immediately if REGISTER already won the race.
+    fn attach_application(
+        inner: &Arc<Self>,
+        pid: i32,
+        uid: u32,
+        thread: &Strong<dyn IApplicationThread>,
+        start_seq: i64,
+    ) -> binder::Result<()> {
+        let program_pid = inner
+            .control
+            .program_pid(pid)
+            .inspect_err(|e| log(format_args!("program pid of {pid}: {e}")))
+            .ok();
+        let process = AppProcess { uid, pid };
+        let mut st = inner.state();
+        let Some(i) = st.processes.iter().position(|r| {
+            r.attach.is_none()
+                && start_seq > 0
+                && r.start_seq == start_seq
+                && r.uid == uid
+                && r.pid == pid
+        }) else {
+            log(format_args!(
+                "No pending application record for pid {pid} (uid {uid}, startSeq {start_seq}); dropping process"
+            ));
+            drop(st);
+            inner.kill(&[pid]);
+            return Ok(());
+        };
+        log(format_args!(
+            "{}",
+            attached_line(&st.processes[i], inner.now_ms())
+        ));
+        let packages = inner.packages.snapshot();
+        if packages.by_name(&st.processes[i].package).is_none() {
+            log(format_args!(
+                "pending start {start_seq}: no package {}",
+                st.processes[i].package
+            ));
+            return Ok(());
+        }
+
+        let weak = Arc::downgrade(inner);
+        let mut death = DeathRecipient::new(move || {
+            if let Some(inner) = weak.upgrade() {
+                inner.app_died(pid);
+            }
+        });
+        thread
+            .as_binder()
+            .link_to_death(&mut death)
+            .map_err(|e| illegal_state(&format!("linkToDeath: {e:?}")))?;
+
+        let attached_at_ms = inner.now_ms();
+        st.processes[i].attach = Attach::Pending(Attached {
+            thread: thread.clone(),
+            program_pid,
+            attached_at_ms,
+            _death: death,
+        });
+        inner.arm(
+            Timer::BindDeadline(start_seq),
+            attached_at_ms.saturating_add(inner.hw.scale(BIND_APPLICATION_TIMEOUT_BASE_MS)),
+        );
+        if inner.agents.contains(process) {
+            inner.bind_locked(&mut st, process, "attach")?;
+        }
+        Ok(())
+    }
+
+    /// The sole bindApplication path for attach, REGISTER and the deadline.
+    fn bind_locked(
+        &self,
+        st: &mut State,
+        process: AppProcess,
+        reason: &str,
+    ) -> binder::Result<Option<String>> {
+        let Some(i) = st
+            .processes
+            .iter()
+            .position(|r| r.uid == process.uid && r.pid == process.pid && r.attach.is_pending())
+        else {
+            return Ok(None);
+        };
+        let record = &st.processes[i];
+        let attached = record
+            .attach
+            .attached()
+            .expect("pending attach has a thread");
+        let thread = attached.thread.clone();
+        let attached_at_ms = attached.attached_at_ms;
+        let start_seq = record.start_seq;
+        let process_name = record.process_name.clone();
+        let package_name = record.package.clone();
+        let launch_task = record.launch_activity.then_some(record.task).flatten();
+        let instr = record.instr.as_ref().map(|instr| {
+            (
+                instr.class.clone(),
+                instr.target_package.clone(),
+                instr.arguments.clone(),
+                instr.watcher.clone(),
+                instr.ui_connection.clone(),
+            )
+        });
+
+        let packages = self.packages.snapshot();
+        let Some(p) = packages.by_name(&package_name) else {
+            return Err(illegal_state("attached package vanished before bind"));
+        };
+        let memory_error = |e: &dyn std::fmt::Display| {
+            Status::new_exception_str(
+                ExceptionCode::ILLEGAL_STATE,
+                Some(format!("ApplicationSharedMemory: {e}")),
+            )
+        };
+        if st.shared_memory.is_none() {
+            st.shared_memory =
+                Some(ApplicationSharedMemory::create().map_err(|e| memory_error(&e))?);
+        }
+        let app_memory = st
+            .shared_memory
+            .as_ref()
+            .map(|m| m.read_only.try_clone())
+            .transpose()
+            .map_err(|e| memory_error(&e))?
+            .map(FileDescriptor::new);
+        let info = match instr.as_ref() {
+            Some((_, target, _, _, _)) => packages
+                .by_name(target)
+                .map(|t| package::application_info(t, &packages, package::STOCK_PM_FLAGS))
+                .ok_or_else(|| illegal_state("instrumentation target vanished"))?,
+            None => package::application_info(p, &packages, package::STOCK_PM_FLAGS),
+        };
+        let bind_config = self.atm.bind_configuration(process.pid, launch_task);
+        let (test_name, test_arguments, test_watcher, test_ui) = match instr.as_ref() {
+            Some((class, _, arguments, watcher, ui)) => (
+                Some(class),
+                arguments.as_ref(),
+                watcher.as_ref(),
+                ui.as_ref(),
+            ),
+            None => (None, None, None, None),
+        };
+        let providers = ProviderInfoList {
+            list: package::process_providers(p, &packages, &process_name, package::STOCK_PM_FLAGS)
+                .into_iter()
+                .map(Some)
+                .collect(),
+        };
+        thread.r#bindApplication(
+            Some(&process_name),
+            Some(&info),
+            None,
+            None,
+            false,
+            Some(&providers),
+            test_name,
+            None,
+            test_arguments,
+            test_watcher,
+            test_ui,
+            0,
+            false,
+            false,
+            false,
+            false,
+            Some(&bind_config),
+            Some(&CompatibilityInfo::default()),
+            Some(self.common_services.get_or_init(common_services)),
+            Some(&Bundle::default()),
+            Some(BUILD_UNKNOWN),
+            None,
+            None,
+            Some(&DISABLED_COMPAT_CHANGES),
+            Some(&[]),
+            None,
+            app_memory.as_ref(),
+            0,
+            0,
+        )?;
+
+        st.processes[i].attach.mark_bound();
+        self.handler.remove(&Timer::BindDeadline(start_seq));
+        let line = format!(
+            "process {process_name} bound waited={} by={reason}",
+            self.now_ms().saturating_sub(attached_at_ms)
+        );
+        log(format_args!("{line}"));
+        Ok(Some(line))
     }
 
     /// The launch ActivityTaskManager makes for an attached process started with one (realStartActivityLocked): its Task's launcher record pushed and sent (activity_task.rs). No lock held; a
@@ -1757,8 +2035,7 @@ impl Inner {
         else {
             return;
         };
-        let (Some(thread), Some(task)) =
-            (rec.attached.as_ref().map(|a| a.thread.clone()), rec.task)
+        let (Some(thread), Some(task)) = (rec.attach.bound().map(|a| a.thread.clone()), rec.task)
         else {
             return;
         };
@@ -1821,8 +2098,8 @@ impl Inner {
         };
         uid_state::Holdings {
             task: r
-                .attached
-                .as_ref()
+                .attach
+                .bound()
                 .is_some_and(|a| self.atm.hosts_activity(&a.thread.as_binder())),
             fgs: !st.services.foreground_of_pid(r.pid).is_empty(),
             started_service: held.started,
@@ -2041,7 +2318,7 @@ impl Inner {
                 let r = &mut st.processes[i];
                 r.launch_activity = true;
                 r.task = task;
-                if r.attached.is_some() {
+                if r.attach.is_bound() {
                     self.arm(Timer::HeldLaunch(r.start_seq), now);
                 }
             }
@@ -2075,7 +2352,7 @@ impl Inner {
             uid: p.uid,
             start_seq,
             pid,
-            attached: None,
+            attach: Attach::None,
             launch_activity,
             task,
             instr,
@@ -2239,7 +2516,7 @@ impl Inner {
             fx.pids.push(rec.pid);
             // forceStopPackageInternalLocked: killPackageProcessesLSP(allowRestart false) (AMS :4360-4361) -> cleanUpApplicationRecordLocked -> killServicesLocked(app, false):
             // every hosted service is brought down, STICKY ones included (ActiveServices :7343-7345); none is restarted. No LastAppEnded: the user did not close the app
-            if rec.attached.is_some() {
+            if rec.attach.is_attached() {
                 let (lost, _) = self.process_out_locked(st, &rec, false);
                 fx.lost.extend(lost);
             } else {
@@ -2325,8 +2602,8 @@ impl Inner {
         rec.killed.store(true, Ordering::Release);
         // Some(finished): this death left no activity anywhere and the process had a Task (a launched app; SettingsProvider, WebView and other no-Task processes never count)
         let last_app = rec
-            .attached
-            .as_ref()
+            .attach
+            .attached()
             .and_then(|a| self.atm.process_died(&a.thread.as_binder()))
             .filter(|_| rec.task.is_some());
         if let Some(task) = rec.task {
@@ -2349,7 +2626,7 @@ impl Inner {
         let Some(i) = st
             .processes
             .iter()
-            .position(|r| r.pid == pid && r.attached.is_some())
+            .position(|r| r.pid == pid && r.attach.is_bound())
         else {
             return;
         };
@@ -2380,7 +2657,7 @@ impl Inner {
             let Some(i) = st
                 .processes
                 .iter()
-                .position(|r| r.pid == pid && r.attached.is_some())
+                .position(|r| r.pid == pid && r.attach.is_attached())
             else {
                 return;
             };
@@ -2487,8 +2764,8 @@ impl Inner {
         st.processes
             .iter()
             .find(|r| {
-                r.attached
-                    .as_ref()
+                r.attach
+                    .bound()
                     .is_some_and(|a| a.thread.as_binder() == binder)
             })
             .map(|r| r.pid)
@@ -2582,8 +2859,8 @@ impl IActivityManager for ActivityManager {
             st.processes
                 .iter()
                 .find(|r| {
-                    r.attached
-                        .as_ref()
+                    r.attach
+                        .bound()
                         .is_some_and(|a| app.is_some_and(|b| a.thread.as_binder() == *b))
                 })
                 .map(|r| (r.pid, r.process_name.clone()))
@@ -2672,7 +2949,7 @@ impl IActivityManager for ActivityManager {
             ..Default::default()
         };
         if let Some(record) = st.processes.iter().find(|r| r.pid == pid) {
-            let program_pid = record.attached.as_ref().and_then(|a| a.program_pid);
+            let program_pid = record.attach.bound().and_then(|a| a.program_pid);
             let holdings = self.inner.holdings_locked(&st, record);
             let state = uid_state::process_state(&holdings);
             info.pid = running_processes::pid_seen_by(record.pid, program_pid, pid);
@@ -2743,7 +3020,7 @@ impl IActivityManager for ActivityManager {
         let calling_pid = ThreadState::get_calling_pid();
         let st = self.inner.state();
         let procs = st.processes.iter().filter_map(|r| {
-            let a = r.attached.as_ref()?;
+            let a = r.attach.bound()?;
             Some(running_processes::RunningProcess {
                 process_name: &r.process_name,
                 package: &r.package,
@@ -2780,145 +3057,13 @@ impl IActivityManager for ActivityManager {
         let Some(thread) = thread else {
             return Err(security("Invalid application interface"));
         };
-        let inner = &self.inner;
-        let pid = ThreadState::get_calling_pid();
-        let uid = ThreadState::get_calling_uid();
-        // asked before the state lock (a round trip to atld, as kills are); a pid that is no started process fails here and is dropped below
-        let program_pid = inner
-            .control
-            .program_pid(pid)
-            .inspect_err(|e| log(format_args!("program pid of {pid}: {e}")))
-            .ok();
-        let mut st = inner.state();
-        let Some(i) = st.processes.iter().position(|r| {
-            r.attached.is_none()
-                && start_seq > 0
-                && r.start_seq == start_seq
-                && r.uid == uid
-                && r.pid == pid
-        }) else {
-            log(format_args!(
-                "No pending application record for pid {pid} (uid {uid}, startSeq {start_seq}); dropping process"
-            ));
-            drop(st);
-            // AOSP kills it quietly (killProcessQuiet): the control refuses a pid it did not start
-            inner.kill(&[pid]);
-            return Ok(());
-        };
-        log(format_args!(
-            "{}",
-            attached_line(&st.processes[i], inner.now_ms())
-        ));
-        let packages = inner.packages.snapshot();
-        let Some(p) = packages.by_name(&st.processes[i].package) else {
-            log(format_args!(
-                "pending start {start_seq}: no package {}",
-                st.processes[i].package
-            ));
-            return Ok(());
-        };
-        // ActivityManagerService's mApplicationSharedMemoryReadOnlyFd: one region for every app, made when the first one attaches
-        let memory_error = |e: &dyn std::fmt::Display| {
-            Status::new_exception_str(
-                ExceptionCode::ILLEGAL_STATE,
-                Some(format!("ApplicationSharedMemory: {e}")),
-            )
-        };
-        if st.shared_memory.is_none() {
-            st.shared_memory =
-                Some(ApplicationSharedMemory::create().map_err(|e| memory_error(&e))?);
-        }
-        let app_memory = st
-            .shared_memory
-            .as_ref()
-            .map(|m| m.read_only.try_clone())
-            .transpose()
-            .map_err(|e| memory_error(&e))?
-            .map(FileDescriptor::new);
-        let process_name = st.processes[i].process_name.clone();
-        // :4690 `appInfo = instr != null ? instr.mTargetInfo : app.info`
-        let instr = st.processes[i].instr.as_ref();
-        let info = match instr {
-            Some(instr) => packages
-                .by_name(&instr.target_package)
-                .map(|t| package::application_info(t, &packages, package::STOCK_PM_FLAGS))
-                .ok_or_else(|| illegal_state("instrumentation target vanished"))?,
-            None => package::application_info(p, &packages, package::STOCK_PM_FLAGS),
-        };
-        // AppDeathRecipient (:4600): the record leaves the table when the process's binder dies
-        let weak = Arc::downgrade(inner);
-        let mut death = DeathRecipient::new(move || {
-            if let Some(inner) = weak.upgrade() {
-                inner.app_died(pid);
-            }
-        });
-        thread
-            .as_binder()
-            .link_to_death(&mut death)
-            .map_err(|e| illegal_state(&format!("linkToDeath: {e:?}")))?;
-        // preBindApplication:6792-6809: a process started for its launch binds with its Task's configuration, any other with the global one
-        let launch_task = st.processes[i]
-            .launch_activity
-            .then_some(st.processes[i].task)
-            .flatten();
-        let bind_config = inner.atm.bind_configuration(pid, launch_task);
-        // what attachApplicationLocked passes for a plain app start (no profiler, backup or sdk sandbox): nulls, the process configuration (above), the default compat info,
-        // the process's providers (generateApplicationProvidersLocked; ActivityThread installs them before Application.onCreate), no disabled compat changes; coreSettings never null (empty: ATL writes no keys, gl-honesty D5) (attachApplicationLocked passes
-        // mCoreSettingsObserver.getCoreSettingsLocked(), and ActivityThread.updateDebugViewAttributeState reads it unconditionally); its keys are AOSP's own; ATL writes none (gl-honesty D5).
-        // An instrumentation passes its class, arguments, watcher and UiAutomation connection (:4723-4737).
-        let (test_name, test_arguments, test_watcher, test_ui) = match instr {
-            Some(i) => (
-                Some(&i.class),
-                i.arguments.as_ref(),
-                i.watcher.as_ref(),
-                i.ui_connection.as_ref(),
-            ),
-            None => (None, None, None, None),
-        };
-        let providers = ProviderInfoList {
-            list: package::process_providers(p, &packages, &process_name, package::STOCK_PM_FLAGS)
-                .into_iter()
-                .map(Some)
-                .collect(),
-        };
-        thread.r#bindApplication(
-            Some(&process_name),
-            Some(&info),
-            None,
-            None,
-            false,
-            Some(&providers),
-            test_name,
-            None,
-            test_arguments,
-            test_watcher,
-            test_ui,
-            0,
-            false,
-            false,
-            false,
-            false,
-            Some(&bind_config),
-            Some(&CompatibilityInfo::default()),
-            // :4773 getCommonServicesLocked
-            Some(inner.common_services.get_or_init(common_services)),
-            Some(&Bundle::default()),
-            Some(BUILD_UNKNOWN),
-            None,
-            None,
-            Some(&DISABLED_COMPAT_CHANGES),
-            Some(&[]),
-            None,
-            app_memory.as_ref(),
-            0,
-            0,
-        )?;
-        st.processes[i].attached = Some(Attached {
-            thread: thread.clone(),
-            program_pid,
-            _death: death,
-        });
-        Ok(())
+        Inner::attach_application(
+            &self.inner,
+            ThreadState::get_calling_pid(),
+            ThreadState::get_calling_uid(),
+            thread,
+            start_seq,
+        )
     }
 
     /// ActivityManagerService.finishAttachApplication:4995 -> finishAttachApplicationInner:4865: the attached app of the caller's pid with the same uid and startSeq (:4874), else
@@ -2929,7 +3074,7 @@ impl IActivityManager for ActivityManager {
         let uid = ThreadState::get_calling_uid();
         let st = inner.state();
         let Some(rec) = st.processes.iter().find(|r| {
-            r.pid == pid && r.uid == uid && r.start_seq == start_seq && r.attached.is_some()
+            r.pid == pid && r.uid == uid && r.start_seq == start_seq && r.attach.is_bound()
         }) else {
             log(format_args!(
                 "Mismatched or missing ProcessRecord: pid {pid}, uid {uid}, startSeq {start_seq}"
@@ -4378,7 +4523,7 @@ mod tests {
             uid: 10_001,
             start_seq,
             pid,
-            attached: None,
+            attach: Attach::None,
             launch_activity: false,
             task: None,
             instr: None,
@@ -4415,7 +4560,7 @@ mod tests {
             uid: 10_001,
             start_seq: 1,
             pid,
-            attached: None,
+            attach: Attach::None,
             launch_activity: false,
             task,
             instr: None,
@@ -4774,6 +4919,297 @@ mod tests {
         (thread, told)
     }
 
+    #[derive(Clone, Default)]
+    struct BindEvents {
+        configurations: Arc<Mutex<Vec<Configuration>>>,
+        transactions: Arc<Mutex<usize>>,
+    }
+
+    struct BindingThread(BindEvents);
+
+    impl Interface for BindingThread {}
+
+    impl IApplicationThread for BindingThread {
+        #[allow(clippy::too_many_arguments)]
+        fn r#bindApplication(
+            &self,
+            _: Option<&str>,
+            _: Option<&atl_parcelables::android::content::pm::ApplicationInfo>,
+            _: Option<&str>,
+            _: Option<&str>,
+            _: bool,
+            _: Option<&ProviderInfoList>,
+            _: Option<&ComponentName>,
+            _: Option<&atl_parcelables::android::app::ProfilerInfo>,
+            _: Option<&Bundle>,
+            _: Option<&Strong<dyn IInstrumentationWatcher>>,
+            _: Option<&Strong<dyn IUiAutomationConnection>>,
+            _: i32,
+            _: bool,
+            _: bool,
+            _: bool,
+            _: bool,
+            configuration: Option<&Configuration>,
+            _: Option<&CompatibilityInfo>,
+            _: Option<&Map>,
+            _: Option<&Bundle>,
+            _: Option<&str>,
+            _: Option<&atl_parcelables::android::content::AutofillOptions>,
+            _: Option<&atl_parcelables::android::content::ContentCaptureOptions>,
+            _: Option<&[i64]>,
+            _: Option<&[i64]>,
+            _: Option<&atl_parcelables::android::os::SharedMemory>,
+            _: Option<&FileDescriptor>,
+            _: i64,
+            _: i64,
+        ) -> binder::Result<()> {
+            if let Some(configuration) = configuration {
+                self.0
+                    .configurations
+                    .lock()
+                    .expect("configurations")
+                    .push(configuration.clone());
+            }
+            Ok(())
+        }
+
+        fn r#scheduleTransaction(&self, _: Option<&ClientTransaction>) -> binder::Result<()> {
+            *self.0.transactions.lock().expect("transactions") += 1;
+            Ok(())
+        }
+    }
+
+    fn binding_caller() -> (Strong<dyn IApplicationThread>, BindEvents) {
+        let events = BindEvents::default();
+        let thread = BnApplicationThread::new_binder(
+            BindingThread(events.clone()),
+            BinderFeatures::default(),
+        );
+        (thread, events)
+    }
+
+    const BIND_PACKAGE: &str = "com.example.bind";
+    const BIND_UID: u32 = 10_444;
+    const BIND_PID: i32 = 404;
+    const BIND_START_SEQ: i64 = 1;
+
+    fn bind_gate_manager() -> (ActivityManager, AppProcess) {
+        let mut package = fixture::record(BIND_PACKAGE);
+        package.uid = BIND_UID;
+        let am = manager_over(Arc::new(NoProcesses), vec![package]);
+        am.inner.common_services.get_or_init(Map::default);
+        let now = am.inner.now_ms();
+        am.inner.state().processes.push(ProcessRecord {
+            package: BIND_PACKAGE.into(),
+            process_name: BIND_PACKAGE.into(),
+            uid: BIND_UID,
+            start_seq: BIND_START_SEQ,
+            pid: BIND_PID,
+            attach: Attach::None,
+            launch_activity: false,
+            task: None,
+            instr: None,
+            attach_finished: false,
+            touched: now,
+            started: now,
+            kill_reason: None,
+            killed: Arc::new(AtomicBool::new(false)),
+        });
+        (
+            am,
+            AppProcess {
+                uid: BIND_UID,
+                pid: BIND_PID,
+            },
+        )
+    }
+
+    fn register_bind_process(am: &ActivityManager, process: AppProcess) {
+        am.inner
+            .agents
+            .insert(
+                process,
+                crate::ui_agents::tests_support::local_binder(),
+                crate::ui_agents::tests_support::local_binder(),
+            )
+            .expect("register UI agent");
+        am.inner.ui_registered(process);
+    }
+
+    fn report_bind_monitor(am: &ActivityManager, monitor: &str) {
+        let model = DisplayModel::parse_arg(monitor).expect("valid monitor");
+        let (change, _) = am.inner.tasks.set_monitor(model).expect("valid display");
+        am.inner.display_changed(change);
+    }
+
+    /// Build a pending attach like the existing attach fixtures; local binders cannot be death-linked.
+    fn mark_pending_bind_process(
+        am: &ActivityManager,
+        process: AppProcess,
+        thread: &Strong<dyn IApplicationThread>,
+    ) {
+        let attached_at_ms = am.inner.now_ms();
+        let start_seq = {
+            let mut st = am.inner.state();
+            let record = st
+                .processes
+                .iter_mut()
+                .find(|r| r.uid == process.uid && r.pid == process.pid)
+                .expect("pending process");
+            record.attach = Attach::Pending(Attached {
+                thread: thread.clone(),
+                program_pid: None,
+                attached_at_ms,
+                _death: DeathRecipient::new(|| {}),
+            });
+            record.start_seq
+        };
+        am.inner.arm(
+            Timer::BindDeadline(start_seq),
+            attached_at_ms.saturating_add(am.inner.hw.scale(BIND_APPLICATION_TIMEOUT_BASE_MS)),
+        );
+    }
+
+    #[test]
+    fn attach_without_register_waits_and_start_timeout_keeps_pending_process() {
+        let (am, process) = bind_gate_manager();
+        let (thread, events) = binding_caller();
+        mark_pending_bind_process(&am, process, &thread);
+        assert!(am.inner.state().processes[0].attach.is_pending());
+        assert!(
+            events
+                .configurations
+                .lock()
+                .expect("configurations")
+                .is_empty()
+        );
+
+        am.inner.process_start_timed_out(BIND_START_SEQ);
+
+        let st = am.inner.state();
+        assert_eq!(st.processes.len(), 1);
+        assert!(st.processes[0].attach.is_pending());
+        assert!(
+            events
+                .configurations
+                .lock()
+                .expect("configurations")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn register_after_attach_binds_once() {
+        let (am, process) = bind_gate_manager();
+        let (thread, events) = binding_caller();
+        mark_pending_bind_process(&am, process, &thread);
+        register_bind_process(&am, process);
+
+        assert!(am.inner.state().processes[0].attach.is_bound());
+        assert_eq!(
+            events.configurations.lock().expect("configurations").len(),
+            1
+        );
+        am.inner.ui_registered(process);
+        assert_eq!(
+            events.configurations.lock().expect("configurations").len(),
+            1
+        );
+    }
+
+    #[test]
+    fn register_before_attach_binds_at_attach() {
+        let (am, process) = bind_gate_manager();
+        let (thread, events) = binding_caller();
+        register_bind_process(&am, process);
+        assert!(
+            events
+                .configurations
+                .lock()
+                .expect("configurations")
+                .is_empty()
+        );
+
+        mark_pending_bind_process(&am, process, &thread);
+        let mut st = am.inner.state();
+        assert!(
+            am.inner
+                .bind_locked(&mut st, process, "attach")
+                .expect("bind after attach")
+                .is_some()
+        );
+        drop(st);
+
+        assert!(am.inner.state().processes[0].attach.is_bound());
+        assert_eq!(
+            events.configurations.lock().expect("configurations").len(),
+            1
+        );
+    }
+
+    #[test]
+    fn display_report_while_pending_skips_configuration_then_bind_uses_new_display() {
+        let (am, process) = bind_gate_manager();
+        let (thread, events) = binding_caller();
+        mark_pending_bind_process(&am, process, &thread);
+        report_bind_monitor(&am, "1920x1080@60,160,0");
+
+        assert!(am.inner.state().processes[0].attach.is_pending());
+        assert_eq!(*events.transactions.lock().expect("transactions"), 0);
+        assert!(
+            events
+                .configurations
+                .lock()
+                .expect("configurations")
+                .is_empty()
+        );
+
+        register_bind_process(&am, process);
+
+        let configurations = events.configurations.lock().expect("configurations");
+        assert_eq!(configurations.len(), 1);
+        assert_eq!(configurations[0].screen_width_dp, 1920);
+        assert_eq!(configurations[0].screen_height_dp, 1080);
+    }
+
+    #[test]
+    fn bind_deadline_uses_current_display_and_logs_its_reason() {
+        let (am, process) = bind_gate_manager();
+        let (thread, events) = binding_caller();
+        mark_pending_bind_process(&am, process, &thread);
+        report_bind_monitor(&am, "1920x1080@60,160,0");
+
+        let line = am
+            .inner
+            .bind_deadline_timed_out(BIND_START_SEQ)
+            .expect("pending process binds at deadline");
+
+        assert!(line.contains("by=deadline"), "{line}");
+        assert!(am.inner.state().processes[0].attach.is_bound());
+        let configurations = events.configurations.lock().expect("configurations");
+        assert_eq!(configurations.len(), 1);
+        assert_eq!(configurations[0].screen_width_dp, 1920);
+        assert_eq!(configurations[0].screen_height_dp, 1080);
+    }
+
+    #[test]
+    fn death_while_pending_removes_process_and_later_register_does_not_bind() {
+        let (am, process) = bind_gate_manager();
+        let (thread, events) = binding_caller();
+        mark_pending_bind_process(&am, process, &thread);
+
+        am.inner.app_died(process.pid);
+        assert!(am.inner.state().processes.is_empty());
+        register_bind_process(&am, process);
+        assert!(
+            events
+                .configurations
+                .lock()
+                .expect("configurations")
+                .is_empty()
+        );
+    }
+
     const PROVIDER_PACKAGE: &str = "com.example.provider";
     const PROVIDER_CLASS: &str = "com.example.provider.Data";
     const PROVIDER_AUTHORITY: &str = "com.example.provider.data";
@@ -4893,9 +5329,10 @@ mod tests {
             let mut st = am.inner.state();
             st.uids.on_task_added(PROVIDER_UID, now);
             st.open_tasks.insert(task, PROVIDER_UID);
-            st.processes[0].attached = Some(Attached {
+            st.processes[0].attach = Attach::Bound(Attached {
                 thread: app.clone(),
                 program_pid: None,
+                attached_at_ms: 0,
                 _death: DeathRecipient::new(|| {}),
             });
             st.processes[0].task = Some(task);
@@ -5008,9 +5445,10 @@ mod tests {
             am.inner.perform(&mut st, actions);
             assert_eq!(*control.starts.lock().expect("starts"), ["com.example.p1"]);
             // attachApplication completed, finishAttachApplication has not run yet
-            st.processes[0].attached = Some(Attached {
+            st.processes[0].attach = Attach::Bound(Attached {
                 thread: app,
                 program_pid: None,
+                attached_at_ms: 0,
                 _death: DeathRecipient::new(|| {}),
             });
             st.processes[0].pid
@@ -5042,9 +5480,10 @@ mod tests {
             .iter_mut()
             .find(|r| r.pid == pid)
             .expect("a process with that pid");
-        r.attached = Some(Attached {
+        r.attach = Attach::Bound(Attached {
             thread,
             program_pid: None,
+            attached_at_ms: 0,
             _death: DeathRecipient::new(|| {}),
         });
     }
@@ -5206,9 +5645,10 @@ mod tests {
             let mut st = am.inner.state();
             st.uids.on_task_added(PROVIDER_UID, now);
             st.open_tasks.insert(task, PROVIDER_UID);
-            st.processes[0].attached = Some(Attached {
+            st.processes[0].attach = Attach::Bound(Attached {
                 thread: app.clone(),
                 program_pid: None,
+                attached_at_ms: 0,
                 _death: DeathRecipient::new(|| {}),
             });
             st.processes[0].task = Some(task);
@@ -5454,7 +5894,7 @@ mod tests {
             uid: PROVIDER_UID,
             start_seq: 1,
             pid: 77,
-            attached: None,
+            attach: Attach::None,
             launch_activity: false,
             task: None,
             instr: None,
@@ -5673,9 +6113,10 @@ mod tests {
             uid,
             start_seq: i64::from(pid),
             pid,
-            attached: Some(Attached {
+            attach: Attach::Bound(Attached {
                 thread,
                 program_pid: Some(pid),
+                attached_at_ms: 0,
                 _death: DeathRecipient::new(|| {}),
             }),
             launch_activity: task.is_some(),

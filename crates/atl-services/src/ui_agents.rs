@@ -99,6 +99,11 @@ impl UiAgents {
         Ok(())
     }
 
+    /// Whether process has a UI agent registration.
+    pub fn contains(&self, process: AppProcess) -> bool {
+        self.lock().entries.contains_key(&process)
+    }
+
     /// The agent `process` registered.
     pub fn agent(&self, process: AppProcess) -> Option<SpIBinder> {
         self.lock().entries.get(&process).map(|e| e.agent.clone())

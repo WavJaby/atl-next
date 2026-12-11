@@ -342,7 +342,7 @@ impl Inner {
         st.processes
             .iter()
             .find(|r| r.pid == pid)
-            .and_then(|r| r.attached.as_ref().map(|a| a.thread.clone()))
+            .and_then(|r| r.attach.bound().map(|a| a.thread.clone()))
     }
 
     /// The dispatcher's queue key of process `pid`: its process name and uid.
@@ -840,8 +840,8 @@ impl Inner {
             st.processes
                 .iter()
                 .find(|r| {
-                    r.attached
-                        .as_ref()
+                    r.attach
+                        .bound()
                         .is_some_and(|a| a.thread.as_binder() == *who)
                 })
                 .map(|r| r.pid)
