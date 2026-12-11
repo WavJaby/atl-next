@@ -109,6 +109,14 @@ fn system_user() -> UserInfo {
     }
 }
 
+/// getProfileIdsLU (:1655-1687): the system user's group is itself; an unknown user has none.
+fn profile_ids(user_id: i32) -> Vec<i32> {
+    (user_id == USER_SYSTEM)
+        .then_some(USER_SYSTEM)
+        .into_iter()
+        .collect()
+}
+
 /// UserInfo.NO_PROFILE_GROUP_ID = UserHandle.USER_NULL (-10000).
 const NO_PROFILE_GROUP_ID: i32 = -10_000;
 
@@ -158,6 +166,25 @@ impl IUserManager for UserService {
             "query user",
         )?;
         Ok((user_id == USER_SYSTEM).then(system_user))
+    }
+
+    /// UserManagerService.getProfileIds:1599: another user than the caller's needs the query permission; then the ids of the user's profile group, itself included: the system user alone, empty for an
+    /// unknown id, never null. The system user is enabled, so `enabledOnly` drops nothing.
+    fn r#getProfileIds(
+        &self,
+        user_id: i32,
+        _enabled_only: bool,
+    ) -> binder::Result<Option<Vec<i32>>> {
+        let uid = ThreadState::get_calling_uid();
+        if !own_user(uid, user_id) {
+            check_query_or_create_users(
+                uid,
+                |u, p| self.holds(u, p),
+                &format!("getting profiles related to user {user_id}"),
+            )?;
+        }
+        atl_diag::answered(USER_MANAGER, "getProfileIds");
+        Ok(Some(profile_ids(user_id)))
     }
 
     /// UserManagerService.getProfileType:2590: the profile-group check, then "" for an existing non-profile user (the full system user is not a profile) and null for an unknown id.
@@ -212,6 +239,13 @@ mod tests {
     use super::*;
 
     const APP: u32 = 10_005;
+
+    /// getProfileIdsLU: user 0 -> [0] (isSameProfileGroup of a user with itself); a user not in mUsers -> an empty array.
+    #[test]
+    fn profile_ids_are_the_user_itself_or_empty() {
+        assert_eq!(profile_ids(0), [0]);
+        assert!(profile_ids(10).is_empty());
+    }
 
     /// `holds` as permission::holds answers it for an app granted exactly `granted`.
     fn granting(granted: &'static [&'static str]) -> impl Fn(u32, &[&str]) -> bool {

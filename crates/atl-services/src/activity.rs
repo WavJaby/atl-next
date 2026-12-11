@@ -2701,6 +2701,25 @@ impl IActivityManager for ActivityManager {
         Ok(None)
     }
 
+    /// UserController.getCurrentUserIdChecked:3168: INTERACT_ACROSS_USERS or _FULL (checkGetCurrentUserPermissions :3138), then the current user: the system user, the only one.
+    fn r#getCurrentUserId(&self) -> binder::Result<i32> {
+        let uid = ThreadState::get_calling_uid();
+        if !self
+            .inner
+            .holds(uid, "android.permission.INTERACT_ACROSS_USERS")
+            && !self
+                .inner
+                .holds(uid, "android.permission.INTERACT_ACROSS_USERS_FULL")
+        {
+            return Err(security(&format!(
+                "Permission Denial: getCurrentUser() from pid={}, uid={uid} requires android.permission.INTERACT_ACROSS_USERS",
+                ThreadState::get_calling_pid()
+            )));
+        }
+        atl_diag::answered(AM, "getCurrentUserId");
+        Ok(0)
+    }
+
     /// ActivityManagerService.frozenBinderTransactionDetected:19262: an app's report that a binder call failed (ActivityThread's Binder.transactionCallback, for every non-OK transact).
     /// AOSP logs it and acts only with the freezer on (CachedAppOptimizer.binderError); there is no freezer here, so it is only counted (power-of-two log points, not AOSP's line per call:
     /// apps repeat it for every unanswered call).
