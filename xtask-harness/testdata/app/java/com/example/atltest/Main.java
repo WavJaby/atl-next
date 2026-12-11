@@ -1300,6 +1300,7 @@ public class Main extends Activity {
         Log.i("AtlTest", "keyguard: " + keyguard());
         Log.i("AtlTest", "credential: " + credential());
         Log.i("AtlTest", "crossprofileapps: " + crossProfile());
+        Log.i("AtlTest", "safetycenter: " + safetyCenter());
         Log.i("AtlTest", "netdeath: " + netDeath());
         Log.i("AtlTest", "sharedlibs: " + sharedLibraries());
         Log.i("AtlTest", "bigquery: " + bigQuery());
@@ -2808,6 +2809,35 @@ public class Main extends Activity {
             return "targets=" + apps.getTargetUserProfiles().size() + " interact=" + apps.canInteractAcrossProfiles() + " request=" + apps.canRequestInteractAcrossProfiles() + " start=" + start;
         } catch (Throwable t) {
             return "threw " + t;
+        }
+    }
+
+    /** SafetyCenterManager as an ordinary app meets it (a system API, so by reflection): neither call is one the app may make (SEND_SAFETY_CENTER_UPDATE and READ_SAFETY_CENTER_STATUS are privileged), so each ends in the service's own permission check, after the SafetyEvent argument was read; "absent" without the manager; else what it threw. */
+    private String safetyCenter() {
+        try {
+            Object manager = getSystemService("safety_center");
+            if (manager == null) {
+                return "absent";
+            }
+            Class<?> data = Class.forName("android.safetycenter.SafetySourceData");
+            Class<?> event = Class.forName("android.safetycenter.SafetyEvent");
+            Object changed = Class.forName("android.safetycenter.SafetyEvent$Builder").getConstructor(int.class).newInstance(event.getField("SAFETY_EVENT_TYPE_SOURCE_STATE_CHANGED").getInt(null));
+            changed = changed.getClass().getMethod("build").invoke(changed);
+            String enabled = outcome(manager, manager.getClass().getMethod("isSafetyCenterEnabled"));
+            String set = outcome(manager, manager.getClass().getMethod("setSafetySourceData", String.class, data, event), "atl.test", null, changed);
+            return "enabled=" + enabled + " set=" + set;
+        } catch (Throwable t) {
+            return "threw " + t;
+        }
+    }
+
+    /** What invoking `method` on `target` does: "returned", or the simple name of the exception it threw. */
+    private static String outcome(Object target, java.lang.reflect.Method method, Object... args) throws IllegalAccessException {
+        try {
+            method.invoke(target, args);
+            return "returned";
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            return e.getCause().getClass().getSimpleName();
         }
     }
 

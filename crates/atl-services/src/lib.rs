@@ -145,6 +145,8 @@ mod provider_connections;
 #[cfg(feature = "converter")]
 pub mod registry_service;
 #[cfg(feature = "converter")]
+pub mod safety_center;
+#[cfg(feature = "converter")]
 pub mod sensor_wire;
 #[cfg(feature = "converter")]
 pub mod shell_command;

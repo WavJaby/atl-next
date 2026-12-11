@@ -50,6 +50,9 @@ use atl_parcelables::android::media::{
 use atl_parcelables::android::os::LocaleList;
 use atl_parcelables::android::os::storage::StorageVolume;
 use atl_parcelables::android::os::{BatteryProperty, Bundle, UserHandle, WorkSource};
+use atl_parcelables::android::safetycenter::{
+    SafetyCenterData, SafetyEvent, SafetySourceErrorDetails,
+};
 use atl_parcelables::android::util::MergedConfiguration;
 use atl_parcelables::android::view::inputmethod::{
     EditorInfo, ImeTracker_Token, InputBinding, SurroundingText,
@@ -449,6 +452,11 @@ fn round_trip(class: &str, input: &[u8], mode: i32) -> Result<Vec<u8>, String> {
         "android.media.VolumeInfo" => round_trip_as::<VolumeInfo>(input, mode),
         "android.os.BatteryProperty" => round_trip_as::<BatteryProperty>(input, mode),
         "android.os.UserHandle" => round_trip_as::<UserHandle>(input, mode),
+        "android.safetycenter.SafetyEvent" => round_trip_as::<SafetyEvent>(input, mode),
+        "android.safetycenter.SafetySourceErrorDetails" => {
+            round_trip_as::<SafetySourceErrorDetails>(input, mode)
+        }
+        "android.safetycenter.SafetyCenterData" => round_trip_as::<SafetyCenterData>(input, mode),
         "android.media.PlayerBase$PlayerIdCard" => {
             round_trip_as::<PlayerBase_PlayerIdCard>(input, mode)
         }

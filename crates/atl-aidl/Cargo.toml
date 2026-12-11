@@ -63,6 +63,8 @@ include_dirs = [
     "frameworks/av/media/libaudioclient/aidl",
     # framework-statsd's AIDL (packages/modules/StatsD/aidl): IStatsManagerService and its callbacks
     "packages/modules/StatsD/aidl",
+    # framework-permission-s: ISafetyCenterManager and its parcelables
+    "packages/modules/Permission/framework-s/java",
 ]
 types = [
     "android.hardware.display.IDisplayManager",
@@ -153,6 +155,7 @@ types = [
     "android.os.IStatsQueryCallback",
     "android.credentials.ICredentialManager", # the credential service (credential.rs)
     "android.content.pm.ICrossProfileApps", # the crossprofileapps service (cross_profile_apps.rs)
+    "android.safetycenter.ISafetyCenterManager", # the safety_center service (safety_center.rs)
     # the sec_key_att_app_id_provider service (key_attestation.rs): keystore2's attestation application id
     "android.security.keystore.IKeyAttestationApplicationIdProvider",
     # test only (atl-aidl-probe --enforce): the smallest framework interface with @EnforcePermission methods

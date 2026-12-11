@@ -114,6 +114,11 @@ pub mod android {
             pub mod StorageVolume;
         }
     }
+    pub mod safetycenter {
+        pub mod SafetyCenterData;
+        pub mod SafetyEvent;
+        pub mod SafetySourceErrorDetails;
+    }
     pub mod util {
         pub mod MergedConfiguration;
     }

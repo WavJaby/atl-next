@@ -775,6 +775,37 @@ mirrors = [
     "frameworks/base/services/core/java/com/android/server/pm/UserManagerService.java#getProfileIds",
 ]
 
+[safety_center]
+src = ["crates/atl-services/src/safety_center.rs"]
+mirrors = [
+    "packages/modules/Permission/service/java/com/android/safetycenter/SafetyCenterService.java#onStart",
+    "packages/modules/Permission/service/java/com/android/safetycenter/SafetyCenterService.java#isSafetyCenterEnabled",
+    "packages/modules/Permission/service/java/com/android/safetycenter/SafetyCenterService.java#setSafetySourceData",
+    "packages/modules/Permission/service/java/com/android/safetycenter/SafetyCenterService.java#getSafetySourceData",
+    "packages/modules/Permission/service/java/com/android/safetycenter/SafetyCenterService.java#reportSafetySourceError",
+    "packages/modules/Permission/service/java/com/android/safetycenter/SafetyCenterService.java#refreshSafetySources",
+    "packages/modules/Permission/service/java/com/android/safetycenter/SafetyCenterService.java#refreshSpecificSafetySources",
+    "packages/modules/Permission/service/java/com/android/safetycenter/SafetyCenterService.java#getSafetyCenterConfig",
+    "packages/modules/Permission/service/java/com/android/safetycenter/SafetyCenterService.java#getSafetyCenterData",
+    "packages/modules/Permission/service/java/com/android/safetycenter/SafetyCenterService.java#addOnSafetyCenterDataChangedListener",
+    "packages/modules/Permission/service/java/com/android/safetycenter/SafetyCenterService.java#removeOnSafetyCenterDataChangedListener",
+    "packages/modules/Permission/service/java/com/android/safetycenter/SafetyCenterService.java#dismissSafetyCenterIssue",
+    "packages/modules/Permission/service/java/com/android/safetycenter/SafetyCenterService.java#executeSafetyCenterIssueAction",
+    "packages/modules/Permission/service/java/com/android/safetycenter/SafetyCenterService.java#clearAllSafetySourceDataForTests",
+    "packages/modules/Permission/service/java/com/android/safetycenter/SafetyCenterService.java#setSafetyCenterConfigForTests",
+    "packages/modules/Permission/service/java/com/android/safetycenter/SafetyCenterService.java#clearSafetyCenterConfigForTests",
+    "packages/modules/Permission/service/java/com/android/safetycenter/SafetyCenterService.java#isApiEnabled",
+    "packages/modules/Permission/service/java/com/android/safetycenter/SafetyCenterService.java#canUseSafetyCenter",
+    "packages/modules/Permission/service/java/com/android/safetycenter/SafetyCenterService.java#enforceAnyCallingOrSelfPermissions",
+    "packages/modules/Permission/service/java/com/android/safetycenter/SafetyCenterService.java#enforceCrossUserPermission",
+    "packages/modules/Permission/service/java/com/android/safetycenter/SafetyCenterService.java#enforcePackage",
+    "packages/modules/Permission/service/java/com/android/safetycenter/SafetyCenterService.java#checkApiEnabled",
+    "packages/modules/Permission/service/java/com/android/safetycenter/SafetyCenterDataFactory.java#getDefaultSafetyCenterData",
+    "packages/modules/Permission/service/java/com/android/safetycenter/RefreshReasons.java#validate",
+    "packages/modules/Permission/service/java/com/android/permission/util/UserUtils.java#enforceCrossUserPermission",
+    "packages/modules/Permission/SafetyCenter/ResourcesLib/java/com/android/safetycenter/resources/SafetyCenterResourcesApk.java#init",
+]
+
 [credential]
 src = ["crates/atl-services/src/credential.rs"]
 mirrors = [

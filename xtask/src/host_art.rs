@@ -13,13 +13,15 @@ use crate::{arches, packages, tree};
 
 /// The boot classpath: the dex jars the Java pipeline's goal `platform-bootclasspath` built, one per line in BOOTCLASSPATH order (bp2ninja bootclasspath.go derives it as Soong's product config and derive_classpath do).
 const BOOTCLASSPATH: &str = "bootclasspath.txt";
-/// The class jars a test compiles against (javac's bootclasspath, d8's --lib): ART's core, framework and framework-location (android.location, its own boot jar), the API the tests use.
+/// The class jars a test compiles against (javac's bootclasspath, d8's --lib): ART's core, framework, framework-location (android.location) and framework-permission-s (android.safetycenter), each its own boot jar, the API the tests use.
 /// The framework ones are header jars as dependents see them: turbine output after the module's jarjar rules (bp2ninja java.go javaHeaders, Soong compileJavaHeader).
-const JAVAC_BOOT: [&str; 4] = [
+const JAVAC_BOOT: [&str; 5] = [
     "device/core-oj/javac/core-oj.jar",
     "device/core-libart/javac/core-libart.jar",
     "device/framework-minus-apex/jarjar/turbine/framework.jar",
     "device/framework-location.impl/repackaged-jarjar/turbine/framework-location.jar",
+    // no dependent module compiles against it, so no header jar exists: the class jar the dex is made from
+    "device/framework-permission-s.impl/jarjar/framework-permission-s.jar",
 ];
 /// The property service binary, built by cargo into <out>/cargo (the launcher: packages.rs).
 const PROPERTY_SERVICE: &str = "atl-property-service";

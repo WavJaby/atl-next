@@ -213,6 +213,8 @@ const STATS_MANAGER: &str = "statsmanager";
 const CREDENTIAL: &str = "credential";
 /// Context.CROSS_PROFILE_APPS_SERVICE.
 const CROSS_PROFILE_APPS: &str = "crossprofileapps";
+/// Context.SAFETY_CENTER_SERVICE: SafetyCenterService publishes its binder unconditionally (onStart), enabled or not.
+const SAFETY_CENTER: &str = "safety_center";
 /// Context.PERMISSION_CHECKER_SERVICE.
 const PERMISSION_CHECKER: &str = "permission_checker";
 /// WebViewFactory.WEBVIEW_UPDATE_SERVICE_NAME.
@@ -786,6 +788,13 @@ fn main() -> Result<()> {
             ),
         )
         .context("addService crossprofileapps")?;
+    }
+    if !a.omit_service.iter().any(|s| s == SAFETY_CENTER) {
+        binder::add_service(
+            SAFETY_CENTER,
+            atl_services::safety_center::new_binder(Arc::clone(&table), Arc::clone(&permissions)),
+        )
+        .context("addService safety_center")?;
     }
     if !a.omit_service.iter().any(|s| s == BATTERY_STATS) {
         // BatteryService's constructor waits for the declared health HAL (HealthServiceWrapperAidl); undeclared = atld ran without `--health`: no battery services, said so

@@ -500,6 +500,15 @@ public class ParcelTruth {
         check("BatteryProperty", batteryProperty(42L, "x"), android.os.BatteryProperty.CREATOR);
         check("BatteryProperty:null-string", batteryProperty(-7L, null), android.os.BatteryProperty.CREATOR);
         check("UserHandle", android.os.UserHandle.of(10), android.os.UserHandle.CREATOR);
+        // atl-services safety_center.rs: the event an app sends, and what a disabled Safety Center answers (SafetyCenterDataFactory.getDefaultSafetyCenterData)
+        android.safetycenter.SafetyEvent resolved = new android.safetycenter.SafetyEvent.Builder(android.safetycenter.SafetyEvent.SAFETY_EVENT_TYPE_RESOLVING_ACTION_FAILED).setSafetySourceIssueId("issue").setSafetySourceIssueActionId("action").build();
+        check("SafetyEvent", resolved, android.safetycenter.SafetyEvent.CREATOR);
+        check("SafetyEvent:refresh", new android.safetycenter.SafetyEvent.Builder(android.safetycenter.SafetyEvent.SAFETY_EVENT_TYPE_REFRESH_REQUESTED).setRefreshBroadcastId("broadcast").build(), android.safetycenter.SafetyEvent.CREATOR);
+        check("SafetySourceErrorDetails", new android.safetycenter.SafetySourceErrorDetails(resolved), android.safetycenter.SafetySourceErrorDetails.CREATOR);
+        android.safetycenter.SafetyCenterStatus unknown = new android.safetycenter.SafetyCenterStatus.Builder("", "").setSeverityLevel(android.safetycenter.SafetyCenterStatus.OVERALL_SEVERITY_LEVEL_UNKNOWN).build();
+        check("SafetyCenterData:default", new android.safetycenter.SafetyCenterData.Builder(unknown).build(), android.safetycenter.SafetyCenterData.CREATOR);
+        android.safetycenter.SafetyCenterStatus scanning = new android.safetycenter.SafetyCenterStatus.Builder("Scanning", "summary").setSeverityLevel(android.safetycenter.SafetyCenterStatus.OVERALL_SEVERITY_LEVEL_OK).setRefreshStatus(android.safetycenter.SafetyCenterStatus.REFRESH_STATUS_DATA_FETCH_IN_PROGRESS).build();
+        check("SafetyCenterData:status", new android.safetycenter.SafetyCenterData.Builder(scanning).build(), android.safetycenter.SafetyCenterData.CREATOR);
 
         selfTests(config, intent, entries);
         System.out.println("pt summary " + failures + " failed");
