@@ -23,12 +23,8 @@ use atl_property_service::LinearTier;
 use atl_services_types::compositor_registry::{SPLASH_PROPERTY, Splash, UI_PROPERTY};
 use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
 
-use atl_host_load::{Samples, Span};
-use xtask::harness::Ruling;
-
 use crate::host_art::{HostArt, JavaFixture};
 use crate::nested_wayland::NestedCompositor;
-use crate::starvation::{self, Budget, Fakes, Run, Timed};
 use crate::{atld_run, binder, packages, window};
 
 const APP: &str = "com.example.atltest";
@@ -42,10 +38,6 @@ const ACCEPTING: &str = "Accepting command socket connections";
 /// How long a wait lasts before the stage fails: ActivityManagerService.PROC_START_TIMEOUT (10 s) three times over, for a loaded machine; the measured steps are under a second.
 const LIMIT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(10);
-/// How long after spawn_app's call the starting window may be painted: the launcher's SPLASH_PAINT_WAIT, the delay it lets the window add to the app's start.
-const WINDOW_BOUND_MS: u64 = 500;
-/// The record name of the spawn->window span ([`window_bound`]).
-const WINDOW_WAIT: &str = "zygote-spawn-window";
 /// The composer's line at the starting window's first paint (atl-composer ui_window.rs).
 const SHOWN: &str = "splash: shown after=";
 
@@ -346,11 +338,12 @@ fn uptime_ms(line: &str) -> Option<u64> {
 }
 
 /// Stage `startup-order` on the zygote route. ART is booted before the fork, so the window's order is against the app's start: the display thread owns the toolkit, and the starting window is painted before bindApplication.
-/// `app`: the app log; `spawn`, `bind` (handleBindApplication's start, Process.getStartUptimeMillis) and what `uptime` makes of a line's stamp are CLOCK_MONOTONIC ms.
-/// Ok: the window's paint stamp (ms); the time bound on it is [`window_bound`]'s.
+/// `app`: the app log; `bind` (handleBindApplication's start, Process.getStartUptimeMillis) and what `uptime` makes of a line's stamp are CLOCK_MONOTONIC ms.
+/// Ok: the window's paint stamp (ms).
+/// No absolute spawn->window bound on top: on this route the fork's main thread never waits for the window (the display thread paints it on its own; the 500 ms SPLASH_PAINT_WAIT is the exec launcher's), so a late window can only cost the app's start by being painted after bind, which is this order.
+/// The order is load-relative, as a bound must be: both stamps come from one process and slow together (27 passing runs, spawn->window 79-478 ms: window/bind 0.65-0.88 across a 6x range), while a delayed window with an unaffected bind crosses it.
 fn startup_order(
     app: &str,
-    spawn: u64,
     bind: u64,
     uptime: impl Fn(&str) -> Option<u64>,
 ) -> Result<u64, String> {
@@ -366,61 +359,7 @@ fn startup_order(
             shown - bind
         ));
     }
-    Ok(shown.max(spawn))
-}
-
-/// The spawn->window bound as a declared span: recorded as wait [`WINDOW_WAIT`] (need ledger input) and, when over [`WINDOW_BOUND_MS`], judged by the starvation rule over `[spawn, shown]`
-/// (CLOCK_MONOTONIC ms) with the ledger's `need` (None: judged). A slow window is all starvation can fake (`Fakes::Fail`).
-fn window_bound(
-    spawn: u64,
-    shown: u64,
-    bind: u64,
-    need: Option<Duration>,
-    samples: Option<&Samples>,
-) -> Bound {
-    let took = shown - spawn;
-    let bound = Duration::from_millis(WINDOW_BOUND_MS);
-    crate::wait::record(WINDOW_WAIT, Duration::from_millis(took), bound, need);
-    let said = format!(
-        "spawn->window {took} ms, spawn->bindApplication {} ms",
-        bind.saturating_sub(spawn)
-    );
-    if took <= WINDOW_BOUND_MS {
-        return Bound::Pass(said);
-    }
-    let miss = format!("spawn->window {took} ms, over {WINDOW_BOUND_MS} ms");
-    let ms = |t: u64| {
-        i64::try_from(t)
-            .unwrap_or(i64::MAX)
-            .saturating_mul(1_000_000)
-    };
-    let timed = Timed {
-        sub: ("spawn->window", Err(miss.clone())),
-        gpu: None,
-        cpu: Some(Budget {
-            wait: WINDOW_WAIT.to_owned(),
-            bound,
-            need,
-            span: Span {
-                from_ns: ms(spawn),
-                to_ns: ms(shown),
-            },
-        }),
-        fakes: Fakes::Fail,
-    };
-    let (_, undecided) = starvation::apply(&Run::cpu("startup-order", samples), vec![timed]);
-    match undecided.into_iter().next() {
-        Some((_, ruling, _)) => Bound::Undecided(ruling),
-        None => Bound::Red(miss),
-    }
-}
-
-/// [`window_bound`]'s verdict: a pass (its text), a red, or a miss the host's starvation leaves undecided.
-#[derive(Debug, PartialEq)]
-enum Bound {
-    Pass(String),
-    Red(String),
-    Undecided(Ruling),
+    Ok(shown)
 }
 
 /// The UI run's property area: the defaults, the UI mode and the starting window.
@@ -439,12 +378,6 @@ fn ui_area(host: &HostArt, file: &Path, broken: bool) -> Result<()> {
         .with_context(|| format!("writing {}", file.display()))
 }
 
-/// What a stage ended with: its failures, and the starved ruling of a time bound the starvation rule left undecided (counts only when `fails` is empty).
-pub struct Outcome {
-    pub fails: Vec<String>,
-    pub starved: Option<Ruling>,
-}
-
 /// Runs the stage; prints its verdict line, returns its failures and an undecided bound.
 pub fn run(
     root: &Path,
@@ -454,7 +387,7 @@ pub fn run(
     fixture: &JavaFixture,
     abi: &str,
     mode: Mode,
-) -> Result<Outcome> {
+) -> Result<Vec<String>> {
     let name = mode.name();
     let work = fixture.work.join(mode.dir());
     binder::fresh_layout(&work)?;
@@ -481,7 +414,7 @@ pub fn run(
             // the gates' pinned fonts: the host's would be scanned whole, uncached in the sandbox
             ("FONTCONFIG_FILE".into(), fonts.conf.into_os_string()),
             // the stage measures the spawn route: GSK's first GL paint is the host driver's shader compile, not the route's
-            // (dev host: spawn->window 79-123 ms here, 962-1280 ms GL on llvmpipe, 1600-1751 ms on d3d12, so the bound holds for no GL renderer there)
+            // (dev host: spawn->window 79-123 ms here, 962-1280 ms GL on llvmpipe, 1600-1751 ms on d3d12, so the stage runs cairo)
             ("GSK_RENDERER".into(), "cairo".into()),
         ]);
         nested = Some(n);
@@ -605,13 +538,10 @@ pub fn run(
     // booted first: the measured spawn is a warm one, as every app's after the run's first
     if wait_line(&zygote_log, ACCEPTING).is_none() {
         let _ = zygote.process.kill();
-        return Ok(Outcome {
-            fails: vec![format!(
-                "{name}: the zygote did not reach its socket in {LIMIT:?}: {}",
-                zygote_log.display()
-            )],
-            starved: None,
-        });
+        return Ok(vec![format!(
+            "{name}: the zygote did not reach its socket in {LIMIT:?}: {}",
+            zygote_log.display()
+        )]);
     }
     let under_sandbox = zygote_runs_under_atl_sandbox(&zygote);
 
@@ -660,7 +590,6 @@ pub fn run(
         env,
     };
     let (tx, rx) = channel();
-    let mut starved = None;
     let fails = std::thread::scope(|scope| -> Result<Vec<String>> {
         scope.spawn(|| serve(&stage, ours, &frames, tx));
         let mut services = broker
@@ -686,18 +615,13 @@ pub fn run(
                             let app = std::fs::read_to_string(&app_log)?;
                             let bind = field(&line, "bind_ms").parse().unwrap_or(0);
                             let spawn = t0 / 1_000_000;
-                            match startup_order(&app, spawn, bind, uptime_ms) {
+                            match startup_order(&app, bind, uptime_ms) {
                                 Ok(shown) => {
-                                    let need = crate::wait::derived_need(WINDOW_WAIT);
-                                    let samples = starvation::live();
-                                    match window_bound(spawn, shown, bind, need, samples.as_ref()) {
-                                        Bound::Pass(said) => order = format!(", {said}"),
-                                        Bound::Red(why) => fails.push(why),
-                                        Bound::Undecided(ruling) => {
-                                            order = format!(", {ruling}");
-                                            starved = Some(ruling);
-                                        }
-                                    }
+                                    order = format!(
+                                        ", spawn->window {} ms, spawn->bindApplication {} ms",
+                                        shown.saturating_sub(spawn),
+                                        bind.saturating_sub(spawn)
+                                    );
                                 }
                                 Err(why) => fails.push(why),
                             }
@@ -705,11 +629,7 @@ pub fn run(
                         let created = field(&line, "nanos").parse::<u64>().unwrap_or(0);
                         println!(
                             "{name}: {} spawn_app {:.1} ms, spawn->bind (Application.onCreate) {:.1} ms{order} (host pid {}, pid {})",
-                            match (fails.is_empty(), &starved) {
-                                (false, _) => "FAIL",
-                                (true, Some(_)) => crate::verdict::UNDECIDED_WORD.trim(),
-                                (true, None) => "PASS",
-                            },
+                            if fails.is_empty() { "PASS" } else { "FAIL" },
                             took.as_secs_f64() * 1e3,
                             created.saturating_sub(t0) as f64 / 1e6,
                             process.host_pid,
@@ -736,7 +656,7 @@ pub fn run(
     sm.child.wait()?;
     drop(broker);
     binderd.child.wait()?;
-    Ok(Outcome { fails, starved })
+    Ok(fails)
 }
 
 #[cfg(test)]
@@ -762,57 +682,14 @@ mod tests {
         let app = "1.000 atl-platform-ui: module attached: GTK 4.18.0 on thread atl-display\n1.050 splash: shown after=40 background=#FF206090\n";
         let at = |ms: u64| move |_: &str| Some(ms);
         // spawned at 1000
-        assert_eq!(startup_order(app, 1000, 1200, at(1100)), Ok(1100));
+        assert_eq!(startup_order(app, 1200, at(1100)), Ok(1100));
         assert!(
-            startup_order(app, 1000, 1200, at(1201))
+            startup_order(app, 1200, at(1201))
                 .is_err_and(|e| e.contains("1 ms after bindApplication"))
         );
         let unpainted = app.lines().next().unwrap();
-        assert!(startup_order(unpainted, 1000, 1200, at(1100)).is_err());
+        assert!(startup_order(unpainted, 1200, at(1100)).is_err());
         let elsewhere = app.replace("atl-display", "main");
-        assert!(startup_order(&elsewhere, 1000, 1200, at(1100)).is_err());
-    }
-
-    const S: i64 = 1_000_000_000;
-
-    /// Samples every 0.5 s over 0..2 s (CLOCK_MONOTONIC); each interval the gate stalls `stall_ms` and runs `own_ms`, with `busy_ms` busy CPU on its set.
-    fn load(stall_ms: u64, own_ms: u64, busy_ms: u64) -> Samples {
-        Samples(
-            (0..=4_u64)
-                .map(|i| atl_host_load::Sample {
-                    at_ns: i as i64 * S / 2,
-                    wall_ns: 1000 * S + i as i64 * S / 2,
-                    gate: Some(atl_host_load::GateReading {
-                        stall_us: i * stall_ms * 1000,
-                        usage_us: i * own_ms * 1000,
-                    }),
-                    busy_us: Some(i * busy_ms * 1000),
-                    ..Default::default()
-                })
-                .collect(),
-        )
-    }
-
-    /// Spawn at 500 ms, window at 1100 ms: 600 ms, over the 500 ms bound. Host took 490 of each 500 ms -> ~780 ms stalled in the span, 500 - 780 < need 100: undecided.
-    /// Within the bound: a pass whatever the load. Quiet host, need unset or no samples: the late window stays red.
-    #[test]
-    fn a_late_window_on_a_starved_host_is_undecided() {
-        let need = Some(Duration::from_millis(100));
-        let starved = load(490, 5, 500);
-        assert!(matches!(
-            window_bound(500, 1100, 1200, need, Some(&starved)),
-            Bound::Undecided(r) if r.supply().is_some()
-        ));
-        assert!(matches!(
-            window_bound(500, 1000, 1200, need, Some(&starved)),
-            Bound::Pass(_)
-        ));
-        let late = Bound::Red("spawn->window 600 ms, over 500 ms".to_owned());
-        assert_eq!(
-            window_bound(500, 1100, 1200, need, Some(&load(10, 5, 10))),
-            late
-        );
-        assert_eq!(window_bound(500, 1100, 1200, None, Some(&starved)), late);
-        assert_eq!(window_bound(500, 1100, 1200, need, None), late);
+        assert!(startup_order(&elsewhere, 1200, at(1100)).is_err());
     }
 }

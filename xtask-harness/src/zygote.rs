@@ -526,8 +526,6 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     }
 
     let mut fails = Vec::new();
-    // a stage's time bound the starvation rule left undecided: the run's outcome only when nothing failed
-    let mut starved = None;
     if args.r#break.as_deref() == Some("thread") {
         let z = start(
             &sandbox,
@@ -662,13 +660,10 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             });
         }
         for mode in modes {
-            let stage = app::run(root, &out, &args.host, &host, &fixture, &abi, mode)?;
-            fails.extend(stage.fails);
-            starved = starved.or(stage.starved.map(|r| (mode.name(), r)));
+            fails.extend(app::run(
+                root, &out, &args.host, &host, &fixture, &abi, mode,
+            )?);
         }
-    }
-    if let (true, Some((stage, ruling))) = (fails.is_empty(), &starved) {
-        return Ok(crate::starvation::undecided(CMD, stage, ruling));
     }
     if !fails.is_empty() && args.r#break.as_deref() != Some("thread") {
         for f in &fails {
