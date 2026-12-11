@@ -28,6 +28,8 @@ break-no-serve = []
 break-ignore-vsync-flag = []
 break-outbox = []
 break-handle-hold = []
+# every root layer is in the oldest root's layer stack, whatever Task it was made for (start.rs CompositorConfig::layer_stacks): one scene shows every Task's layers, the other Tasks' none
+break-one-stack = []
 # the composer keeps the monitor it reported, not the services' answer (task_reports.rs send): the declared display's SurfaceFlinger row must fail
 break-declared-adopt = []
 # the composer starts on a fixed display (DisplayModel::default, the gate output's density), not the services' current one (start.rs display): the move stage's second-process row must fail

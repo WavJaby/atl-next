@@ -22,7 +22,7 @@ use atl_services_types::display_model::DisplayModel;
 
 use crate::frame_rate::{FrameRate, largest_buffer};
 use crate::host::Composer;
-use crate::input::{InputSender, Message};
+use crate::input::{InputSender, Message, ONLY_TASK};
 use crate::mailbox::Mailbox;
 use crate::task_reports::TaskReports;
 
@@ -378,7 +378,7 @@ fn wire(window: Rc<PlatformWindow>, splash_started: Option<Instant>) {
         let input = session.input.clone();
         window.on_events(move |event| {
             // an error means the input thread is gone: the process is ending
-            let _ = input.send(Message::Event(event));
+            let _ = input.send(Message::Event(ONLY_TASK, event));
         });
         let shown = Rc::clone(&window);
         // the scripted pointer (run-apk --pointer) starts at the first present, as the headless one at its first frame
@@ -420,7 +420,7 @@ fn wire(window: Rc<PlatformWindow>, splash_started: Option<Instant>) {
                     if let Some(started) = splash_started {
                         tracing::info!("splash: replaced after={}", after_ms(started));
                     }
-                    let _ = first_frame.send(Message::FirstFrame);
+                    let _ = first_frame.send(Message::FirstFrame(ONLY_TASK));
                 }
             }
             if tick_count == 0 {

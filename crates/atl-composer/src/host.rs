@@ -133,6 +133,9 @@ pub struct ComposerConfig {
 /// frame-done wait grows with surface area), and short enough that a stalled window costs the app 6 vsyncs, not a blocked dequeueBuffer.
 pub const BACKPRESSURE_BOUND_NS: i64 = 100_000_000;
 
+/// The layer stack every root layer is made in and the presenter shows, while a process has one window.
+const ONLY_STACK: u32 = 0;
+
 /// What a UI-mode tick does with the core.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Latching {
@@ -725,6 +728,7 @@ impl Composer {
             id,
             name: name.to_owned(),
             parent,
+            layer_stack: ONLY_STACK,
             fills_color,
             flags,
         });
@@ -1044,7 +1048,7 @@ impl Composer {
             }
             _ => Latching::Latch,
         };
-        let FrameOutput { scene, calls } = match latching {
+        let FrameOutput { scenes, calls } = match latching {
             Latching::Hold => {
                 st.stats.backpressure_holds += 1;
                 FrameOutput::default()
@@ -1056,7 +1060,8 @@ impl Composer {
                     Latching::LatchSameThread => st.stats.backpressure_same_thread += 1,
                     _ => {}
                 }
-                let out = st.compositor.on_frame(at_ns);
+                // the one stack holds or not as a whole: holding, the core is not run at all (above)
+                let out = st.compositor.on_frame(at_ns, &BTreeSet::new());
                 let State {
                     compositor,
                     taker_queued,
@@ -1066,6 +1071,8 @@ impl Composer {
                 out
             }
         };
+        // an app may move a root to another stack (eLayerStackChanged): no display shows that one
+        let scene = scenes.into_iter().find(|s| s.layer_stack == ONLY_STACK);
         st.next_vsync_id += 1;
         let tick = FrameTick {
             vsync_id: st.next_vsync_id,

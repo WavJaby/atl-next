@@ -28,6 +28,21 @@ fn taken(c: &mut Compositor, scene: &Scene) {
     c.set_held(&ids);
 }
 
+/// What a tick gave with every layer in one stack.
+#[derive(Debug)]
+struct Tick {
+    scene: Option<Scene>,
+    calls: Vec<ClientCall>,
+}
+
+/// One tick, nothing holding, every layer in one stack.
+fn tick(c: &mut Compositor, now_ns: i64) -> Tick {
+    let FrameOutput { mut scenes, calls } = c.on_frame(now_ns, &BTreeSet::new());
+    let scene = scenes.pop();
+    assert!(scenes.is_empty(), "one stack, one scene");
+    Tick { scene, calls }
+}
+
 fn key(b: &StrongBinder) -> BinderKey {
     b.key().expect("non-null")
 }
@@ -53,6 +68,7 @@ fn spec(handle: StrongBinder, id: i32, parent: Option<BinderKey>) -> LayerSpec {
         id,
         name: format!("layer{id}"),
         parent,
+        layer_stack: 0,
         fills_color: false,
         flags: 0,
     }
@@ -179,7 +195,7 @@ fn every_acquired_buffer_is_released_and_the_producer_never_stalls() {
         ),
         channel_state(&layer, 90),
     ]));
-    c.on_frame(1);
+    tick(&mut c, 1);
 
     let mut acquired = 0u64;
     let mut released = 0u64;
@@ -203,7 +219,7 @@ fn every_acquired_buffer_is_released_and_the_producer_never_stalls() {
             frame as i64,
         )]));
         acquired += 1;
-        let out = c.on_frame(frame as i64 * 16);
+        let out = tick(&mut c, frame as i64 * 16);
         released += releases(&out.calls).len() as u64;
         assert!(out.scene.is_some());
         assert_eq!(out.scene.as_ref().unwrap().quads.len(), 1);
@@ -218,7 +234,7 @@ fn every_acquired_buffer_is_released_and_the_producer_never_stalls() {
     assert_eq!(c.counters().buffers_released, 24);
     assert_eq!(c.counters().cache_misses, 0);
     c.handle_destroyed(key(&layer));
-    let end = c.on_frame(26 * 16).calls;
+    let end = tick(&mut c, 26 * 16).calls;
     assert_eq!(
         releases(&end).len(),
         1,
@@ -239,11 +255,11 @@ fn dropped_release_goes_to_the_listener_then_the_channel_before_the_completion()
     c.queue_transaction(tx(vec![buffer_state(
         &layer, &listener, 201, 1, 8, 8, false, 1,
     )]));
-    c.on_frame(10);
+    tick(&mut c, 10);
     c.queue_transaction(tx(vec![buffer_state(
         &layer, &listener, 202, 2, 8, 8, false, 2,
     )]));
-    let out = c.on_frame(20);
+    let out = tick(&mut c, 20);
     let listener_at = out
         .calls
         .iter()
@@ -297,12 +313,12 @@ fn release_without_a_channel_rides_the_completion() {
     c.queue_transaction(tx(vec![buffer_state(
         &layer, &listener, 201, 1, 8, 8, false, 1,
     )]));
-    let first = c.on_frame(10);
+    let first = tick(&mut c, 10);
     taken(&mut c, first.scene.as_ref().expect("a scene"));
     c.queue_transaction(tx(vec![buffer_state(
         &layer, &listener, 202, 2, 8, 8, false, 2,
     )]));
-    let out = c.on_frame(20);
+    let out = tick(&mut c, 20);
     assert!(
         out.calls.is_empty(),
         "nothing goes before the paint: {:?}",
@@ -340,12 +356,12 @@ fn retired_buffer_still_held_waits_for_the_report_that_drops_it() {
     c.queue_transaction(tx(vec![buffer_state(
         &layer, &listener, 201, 1, 8, 8, false, 1,
     )]));
-    let first = c.on_frame(10);
+    let first = tick(&mut c, 10);
     taken(&mut c, first.scene.as_ref().expect("a scene"));
     c.queue_transaction(tx(vec![buffer_state(
         &layer, &listener, 202, 2, 8, 8, false, 2,
     )]));
-    let out = c.on_frame(20);
+    let out = tick(&mut c, 20);
     assert!(out.calls.is_empty(), "201 is held: {:?}", out.calls);
     // a report for another buffer while 201 is still on screen
     let early = c.painted(&BTreeSet::from([201]));
@@ -373,7 +389,7 @@ fn replaced_buffer_is_released_with_its_completion_after_its_channel_write() {
     c.queue_transaction(tx(vec![buffer_state(
         &layer, &listener, 201, 1, 8, 8, false, 1,
     )]));
-    let first = c.on_frame(10);
+    let first = tick(&mut c, 10);
     let [ClientCall::TransactionCompleted { stats, .. }] = first.calls.as_slice() else {
         panic!("expected one completion, got {:?}", first.calls)
     };
@@ -386,7 +402,7 @@ fn replaced_buffer_is_released_with_its_completion_after_its_channel_write() {
     c.queue_transaction(tx(vec![buffer_state(
         &layer, &listener, 202, 2, 8, 8, false, 2,
     )]));
-    let out = c.on_frame(20);
+    let out = tick(&mut c, 20);
     assert!(
         out.calls.is_empty(),
         "held until the paint: {:?}",
@@ -429,7 +445,7 @@ fn bbq_accounting_never_fakes_a_release() {
         ),
         channel_state(&layer, 90),
     ]));
-    c.on_frame(1);
+    tick(&mut c, 1);
 
     let max_acquired = u64::from(c.config().max_acquired_buffer_count);
     let limit = max_acquired + 2; // mNumAcquired >= mMaxAcquiredBuffers + 2 stalls (BLASTBufferQueue.cpp:564)
@@ -460,7 +476,7 @@ fn bbq_accounting_never_fakes_a_release() {
             !first_use,
             frame as i64,
         )]));
-        let out = c.on_frame(frame as i64 * 16);
+        let out = tick(&mut c, frame as i64 * 16);
         bbq_consume(
             &out.calls,
             &mut submitted,
@@ -553,7 +569,7 @@ fn buffer_replaced_in_the_tick_it_was_latched_is_released_standalone() {
     c.queue_transaction(tx(vec![buffer_state(
         &layer, &listener, 202, 2, 8, 8, false, 2,
     )]));
-    let out = c.on_frame(10);
+    let out = tick(&mut c, 10);
     assert!(out.calls.iter().any(|c| matches!(
         c,
         ClientCall::ReleaseOnChannel { release, .. } if release.callback_id.buffer_id == 201
@@ -665,7 +681,7 @@ fn backpressure_latches_one_buffer_per_tick() {
     c.queue_transaction(tx(vec![buffer_state(
         &layer, &listener, 302, 2, 8, 8, false, 2,
     )]));
-    let out = c.on_frame(10);
+    let out = tick(&mut c, 10);
     assert_eq!(
         c.pending_transactions(),
         1,
@@ -676,7 +692,7 @@ fn backpressure_latches_one_buffer_per_tick() {
         out.scene.unwrap().quads[0].buffer().unwrap().frame_number,
         1
     );
-    let out = c.on_frame(20);
+    let out = tick(&mut c, 20);
     assert_eq!(c.pending_transactions(), 0);
     assert_eq!(
         releases(&out.calls),
@@ -733,7 +749,7 @@ fn is_queued_names_one_transaction_while_another_layer_keeps_the_queue_busy() {
         local(4),
     ));
     assert!(c.is_queued(21) && c.is_queued(12));
-    c.on_frame(10);
+    tick(&mut c, 10);
     assert_eq!(
         c.pending_transactions(),
         1,
@@ -757,7 +773,7 @@ fn without_backpressure_the_replaced_buffer_is_released_in_the_same_tick() {
     c.queue_transaction(tx(vec![buffer_state(
         &layer, &listener, 302, 2, 8, 8, false, 2,
     )]));
-    let out = c.on_frame(10);
+    let out = tick(&mut c, 10);
     assert_eq!(
         releases(&out.calls),
         [ReleaseCallbackId {
@@ -781,12 +797,12 @@ fn buffer_cache_hit_miss_and_uncache() {
     c.queue_transaction(tx(vec![buffer_state(
         &layer, &listener, 401, 1, 8, 8, false, 1,
     )]));
-    c.on_frame(10);
+    tick(&mut c, 10);
     // cache hit: same id, no buffer
     c.queue_transaction(tx(vec![buffer_state(
         &layer, &listener, 401, 2, 8, 8, true, 2,
     )]));
-    let out = c.on_frame(20);
+    let out = tick(&mut c, 20);
     assert_eq!(out.scene.unwrap().quads[0].buffer().unwrap().buffer.id, 401);
     assert_eq!(c.counters().cache_misses, 0);
     // uncache then reuse the id: a miss
@@ -796,11 +812,11 @@ fn buffer_cache_hit_miss_and_uncache() {
         id: 401,
     }];
     c.queue_transaction(t);
-    c.on_frame(30);
+    tick(&mut c, 30);
     c.queue_transaction(tx(vec![buffer_state(
         &layer, &listener, 401, 3, 8, 8, true, 3,
     )]));
-    let out = c.on_frame(40);
+    let out = tick(&mut c, 40);
     assert_eq!(c.counters().cache_misses, 1);
     let rel = releases(&out.calls);
     assert!(
@@ -822,7 +838,7 @@ fn transaction_completed_carries_callback_ids_and_frame_numbers() {
     c.queue_transaction(tx(vec![buffer_state(
         &layer, &listener, 501, 11, 8, 8, false, 77,
     )]));
-    let out = c.on_frame(1234);
+    let out = tick(&mut c, 1234);
     let [ClientCall::TransactionCompleted { listener: l, stats }] = out.calls.as_slice() else {
         panic!("expected one completion, got {:?}", out.calls)
     };
@@ -841,7 +857,7 @@ fn transaction_completed_carries_callback_ids_and_frame_numbers() {
     assert_eq!(ts.surface_stats[0].event_stats.frame_number, 11);
     assert_eq!(ts.surface_stats[0].current_max_acquired_buffer_count, 2);
     // the next frame has nothing to answer
-    assert!(c.on_frame(2000).calls.is_empty());
+    assert!(tick(&mut c, 2000).calls.is_empty());
 }
 
 /// A transaction-level callback (no layer) completes with no surface stats; two transactions of one listener share one call.
@@ -871,7 +887,7 @@ fn transaction_level_callbacks_and_grouping() {
     }];
     c.queue_transaction(t1);
     c.queue_transaction(t2);
-    let out = c.on_frame(5);
+    let out = tick(&mut c, 5);
     let [ClientCall::TransactionCompleted { stats, .. }] = out.calls.as_slice() else {
         panic!("{:?}", out.calls)
     };
@@ -896,7 +912,7 @@ fn ignored_state_is_counted_by_name() {
     s.what =
         what::E_SHADOW_RADIUS_CHANGED | what::E_CORNER_RADIUS_CHANGED | what::E_POSITION_CHANGED;
     c.queue_transaction(tx(vec![s.clone(), s]));
-    c.on_frame(1);
+    tick(&mut c, 1);
     assert_eq!(
         c.counters().ignored.get("E_SHADOW_RADIUS_CHANGED"),
         Some(&2)
@@ -945,7 +961,7 @@ fn unknown_layer_and_null_handle_are_refused() {
     c.queue_transaction(tx(vec![buffer_state(
         &ghost, &listener, 601, 1, 8, 8, false, 1,
     )]));
-    let out = c.on_frame(1);
+    let out = tick(&mut c, 1);
     assert_eq!(c.counters().unknown_layer, 1);
     assert_eq!(
         releases(&out.calls),
@@ -1013,7 +1029,7 @@ fn scene_orders_children_around_their_parent_and_places_them() {
     show(&mut c, &root, 11, 100, 80);
     show(&mut c, &below, 12, 40, 40);
     show(&mut c, &above, 13, 90, 90);
-    let scene = c.on_frame(1).scene.unwrap();
+    let scene = tick(&mut c, 1).scene.unwrap();
     let ids: Vec<i32> = scene.quads.iter().map(|q| q.layer_id).collect();
     assert_eq!(ids, [2, 1, 3], "child below, parent, child above");
     let by = |id: i32| scene.quads.iter().find(|q| q.layer_id == id).unwrap();
@@ -1073,17 +1089,17 @@ fn hidden_and_destroyed_layers_leave_the_scene() {
     c.create_layer(spec(child, 2, Some(key(&root)))).unwrap();
     show(&mut c, &root, 11, 10, 10);
     show(&mut c, &child, 12, 10, 10);
-    assert_eq!(c.on_frame(1).scene.unwrap().quads.len(), 2);
+    assert_eq!(tick(&mut c, 1).scene.unwrap().quads.len(), 2);
     c.queue_transaction(tx(vec![flags_state(
         &root,
         layer_flags::HIDDEN,
         layer_flags::HIDDEN,
     )]));
-    assert_eq!(c.on_frame(2).scene.unwrap().quads.len(), 0);
+    assert_eq!(tick(&mut c, 2).scene.unwrap().quads.len(), 0);
     c.queue_transaction(tx(vec![flags_state(&root, 0, layer_flags::HIDDEN)]));
-    assert_eq!(c.on_frame(3).scene.unwrap().quads.len(), 2);
+    assert_eq!(tick(&mut c, 3).scene.unwrap().quads.len(), 2);
     c.handle_destroyed(key(&root));
-    let out = c.on_frame(4);
+    let out = tick(&mut c, 4);
     assert_eq!(
         releases(&out.calls).len(),
         1,
@@ -1108,14 +1124,14 @@ fn a_queued_transaction_keeps_its_layer_until_it_is_applied() {
     let mut c = Compositor::new(CompositorConfig::default());
     c.create_layer(spec(layer, 1, None)).unwrap();
     show(&mut c, &layer, 11, 10, 10);
-    c.on_frame(1);
+    tick(&mut c, 1);
     c.queue_transaction(tx(vec![flags_state(
         &layer,
         layer_flags::HIDDEN,
         layer_flags::HIDDEN,
     )]));
     c.handle_destroyed(key(&layer));
-    let applied = c.on_frame(2);
+    let applied = tick(&mut c, 2);
     assert_eq!(c.counters().unknown_layer, 0);
     assert_eq!(
         c.layer_count(),
@@ -1127,7 +1143,7 @@ fn a_queued_transaction_keeps_its_layer_until_it_is_applied() {
         "nothing released yet: {applied:?}"
     );
     assert_eq!(c.counters().handle_deaths_deferred, 1);
-    let gone = c.on_frame(3);
+    let gone = tick(&mut c, 3);
     assert_eq!(c.layer_count(), 0);
     assert_eq!(
         releases(&gone.calls).len(),
@@ -1151,7 +1167,7 @@ fn without_the_hold_a_queued_transaction_meets_an_unknown_layer() {
         layer_flags::HIDDEN,
     )]));
     c.handle_destroyed(key(&layer));
-    c.on_frame(1);
+    tick(&mut c, 1);
     assert_eq!(c.counters().unknown_layer, 1);
     assert_eq!(c.layer_count(), 0);
 }
@@ -1168,14 +1184,14 @@ fn a_parent_keeps_a_child_whose_handle_died() {
     show(&mut c, &root, 11, 10, 10);
     show(&mut c, &dead, 12, 10, 10);
     show(&mut c, &live, 13, 10, 10);
-    assert_eq!(c.on_frame(1).scene.unwrap().quads.len(), 3);
+    assert_eq!(tick(&mut c, 1).scene.unwrap().quads.len(), 3);
     c.handle_destroyed(key(&dead));
-    let kept = c.on_frame(2);
+    let kept = tick(&mut c, 2);
     assert_eq!(c.layer_count(), 3, "the parent keeps the dead-handle child");
     assert!(releases(&kept.calls).is_empty());
     assert_eq!(c.counters().layers_kept_by_parent, 1);
     c.handle_destroyed(key(&root));
-    let out = c.on_frame(3);
+    let out = tick(&mut c, 3);
     assert_eq!(
         c.layer_count(),
         1,
@@ -1187,7 +1203,7 @@ fn a_parent_keeps_a_child_whose_handle_died() {
         "the live child is offscreen"
     );
     c.handle_destroyed(key(&live));
-    c.on_frame(4);
+    tick(&mut c, 4);
     assert_eq!(
         c.layer_count(),
         0,
@@ -1206,9 +1222,9 @@ fn layer_created_hidden_stays_out_until_shown() {
     })
     .unwrap();
     show(&mut c, &layer, 11, 10, 10);
-    assert_eq!(c.on_frame(1).scene.unwrap().quads.len(), 0);
+    assert_eq!(tick(&mut c, 1).scene.unwrap().quads.len(), 0);
     c.queue_transaction(tx(vec![flags_state(&layer, 0, layer_flags::HIDDEN)]));
-    assert_eq!(c.on_frame(2).scene.unwrap().quads.len(), 1);
+    assert_eq!(tick(&mut c, 2).scene.unwrap().quads.len(), 1);
 }
 
 /// A relative layer sorts among the children of the layer it is relative to, whatever its parent.
@@ -1237,16 +1253,8 @@ fn relative_layer_orders_against_its_anchor() {
     for (l, id) in [(&root, 11), (&a, 12), (&b, 13)] {
         show(&mut c, l, id, 4, 4);
     }
-    let ids: Vec<i32> = c
-        .on_frame(1)
-        .scene
-        .unwrap()
-        .quads
-        .iter()
-        .map(|q| q.layer_id)
-        .collect();
     // b is drawn below a (z -5 under its anchor), and a is above root (z 1)
-    assert_eq!(ids, [1, 3, 2]);
+    assert_eq!(drawn(&tick(&mut c, 1)), [1, 3, 2]);
 }
 
 fn control(handle: &StrongBinder) -> atl_libgui_parcel::state::SurfaceControlParcel {
@@ -1271,14 +1279,165 @@ fn reparent_state(layer: &StrongBinder, parent: Option<&StrongBinder>) -> LayerS
     s
 }
 
-fn drawn(out: &FrameOutput) -> Vec<i32> {
-    out.scene
-        .as_ref()
-        .expect("a scene")
-        .quads
+fn drawn(out: &Tick) -> Vec<i32> {
+    quad_ids(out.scene.as_ref().expect("a scene"))
+}
+
+fn quad_ids(scene: &Scene) -> Vec<i32> {
+    scene.quads.iter().map(|q| q.layer_id).collect()
+}
+
+/// Each scene of a tick: its stack and the layers it draws, bottom first.
+fn stacks(out: &FrameOutput) -> Vec<(u32, Vec<i32>)> {
+    out.scenes
         .iter()
-        .map(|q| q.layer_id)
+        .map(|s| (s.layer_stack, quad_ids(s)))
         .collect()
+}
+
+/// Stack 1 with root 1 and its child 2, stack 2 with root 3 and its child 4, every layer with a buffer (11..=14) queued.
+fn two_stacks(config: CompositorConfig) -> (Compositor, [StrongBinder; 4]) {
+    let layers = [local(1), local(2), local(3), local(4)];
+    let mut c = Compositor::new(config);
+    for (i, stack) in [(0, 1), (2, 2)] {
+        let (root, child) = (layers[i], layers[i + 1]);
+        c.create_layer(LayerSpec {
+            layer_stack: stack,
+            ..spec(root, i as i32 + 1, None)
+        })
+        .unwrap();
+        // a child's own stack is not read: 0 here
+        c.create_layer(spec(child, i as i32 + 2, Some(key(&root))))
+            .unwrap();
+    }
+    for (l, id) in layers.iter().zip(11..) {
+        show(&mut c, l, id, 4, 4);
+    }
+    (c, layers)
+}
+
+/// A buffer for `layer` in a transaction of apply token `token`: queues of different tokens are independent.
+fn show_on(c: &mut Compositor, token: u64, layer: &StrongBinder, id: u64, frame: u64) {
+    let mut t = tx(vec![buffer_state(
+        layer,
+        &local(99),
+        id,
+        frame,
+        4,
+        4,
+        false,
+        id as i64,
+    )]);
+    t.apply_token = local(token);
+    c.queue_transaction(t);
+}
+
+/// Two roots in two stacks: one scene each, a child in its root's. Only the stack that changed gives the next scene. A colour layer goes to its anchor's stack.
+#[test]
+fn each_stack_has_its_own_scene() {
+    let (mut c, layers) = two_stacks(CompositorConfig::default());
+    let none = BTreeSet::new();
+    assert_eq!(
+        stacks(&c.on_frame(1, &none)),
+        [(1, vec![1, 2]), (2, vec![3, 4])]
+    );
+    show(&mut c, &layers[3], 15, 4, 4);
+    assert_eq!(stacks(&c.on_frame(2, &none)), [(2, vec![3, 4])]);
+    assert!(!c.wants_frame());
+    // the dim layer is made before its window is known, in stack 0: it leaves that one for its window's
+    c.create_layer(spec(local(5), 5, None)).unwrap();
+    assert!(c.set_color_layer(
+        5,
+        ColorLayer {
+            relative_to: 3,
+            z: -1,
+            color: [0.0; 3],
+            alpha: 0.5,
+            size: (4.0, 4.0),
+        }
+    ));
+    assert_eq!(
+        stacks(&c.on_frame(3, &none)),
+        [(0, vec![]), (2, vec![5, 3, 4])]
+    );
+}
+
+/// The break `break-one-stack`: every root is in the oldest root's stack, so stack 2 shows nothing.
+#[test]
+fn without_layer_stacks_one_scene_shows_every_root() {
+    let (mut c, _) = two_stacks(CompositorConfig {
+        layer_stacks: false,
+        ..Default::default()
+    });
+    assert_eq!(
+        stacks(&c.on_frame(1, &BTreeSet::new())),
+        [(1, vec![1, 2, 3, 4])]
+    );
+}
+
+/// Stack 1's scene is untaken (its presenter holds none of its buffers): while it holds, its transactions and its handles' deaths wait, so no buffer of that scene is released, and it gives no scene. Stack 2 latches on.
+#[test]
+fn a_holding_stack_keeps_its_layers_and_the_other_latches() {
+    let (mut c, layers) = two_stacks(CompositorConfig::default());
+    let (none, one) = (BTreeSet::new(), BTreeSet::from([1]));
+    c.on_frame(1, &none);
+    show_on(&mut c, 70, &layers[0], 21, 2);
+    show_on(&mut c, 71, &layers[2], 23, 2);
+    c.handle_destroyed(key(&layers[0]));
+    let held = c.on_frame(2, &one);
+    assert_eq!(stacks(&held), [(2, vec![3, 4])]);
+    let ids = |calls: &[ClientCall]| -> Vec<u64> {
+        releases(calls).iter().map(|r| r.buffer_id).collect()
+    };
+    assert_eq!(ids(&held.calls), [13], "only stack 2's replaced buffer");
+    assert_eq!(c.layer_count(), 4);
+    assert!(c.holds_buffer(11));
+    show_on(&mut c, 71, &layers[2], 24, 3);
+    assert_eq!(stacks(&c.on_frame(3, &one)), [(2, vec![3, 4])]);
+    assert_eq!(c.pending_transactions(), 1);
+    assert!(c.wants_frame());
+    // taken: the transaction, then at the next tick the death it held
+    assert_eq!(ids(&c.on_frame(4, &none).calls), [11]);
+    assert_eq!(ids(&c.on_frame(5, &none).calls), [21]);
+    assert_eq!(
+        c.layer_count(),
+        3,
+        "the root went; its child stays, offscreen"
+    );
+}
+
+/// A dead handle no transaction names waits for its stack's scene to be taken, and a change made outside a tick stays owed.
+#[test]
+fn a_holding_stack_defers_a_handle_death_and_its_scene() {
+    let (mut c, layers) = two_stacks(CompositorConfig::default());
+    let (none, one) = (BTreeSet::new(), BTreeSet::from([1]));
+    c.on_frame(1, &none);
+    c.handle_destroyed(key(&layers[0]));
+    assert!(c.set_position(2, 1.0, 1.0));
+    let held = c.on_frame(2, &one);
+    assert!(held.scenes.is_empty() && held.calls.is_empty());
+    assert_eq!(c.layer_count(), 4);
+    let taken = c.on_frame(3, &none);
+    assert_eq!(stacks(&taken), [(1, vec![])]);
+    assert_eq!(releases(&taken.calls).len(), 1);
+}
+
+/// A child moved to a root of another stack leaves one scene and enters the other: both are new. While either holds, the move waits.
+#[test]
+fn a_reparent_across_stacks_changes_both_scenes() {
+    let (mut c, layers) = two_stacks(CompositorConfig::default());
+    let none = BTreeSet::new();
+    c.on_frame(1, &none);
+    c.queue_transaction(tx(vec![reparent_state(&layers[1], Some(&layers[2]))]));
+    for holding in [1, 2] {
+        let held = c.on_frame(2, &BTreeSet::from([holding]));
+        assert!(held.scenes.is_empty(), "stack {holding} holds the move");
+    }
+    // equal z: creation order, so 2 comes before 4
+    assert_eq!(
+        stacks(&c.on_frame(3, &none)),
+        [(1, vec![1]), (2, vec![3, 2, 4])]
+    );
 }
 
 /// RequestedLayerState::isRoot (`canBeRoot && no parent`; every eReparent clears canBeRoot) and LayerHierarchyBuilder::attachToParent: reparented to null, a layer goes under the offscreen root with its
@@ -1293,9 +1452,9 @@ fn reparent_to_null_takes_a_layer_and_its_children_offscreen_until_reattached() 
     for (l, id) in [(&root, 11), (&child, 12), (&grand, 13)] {
         show(&mut c, l, id, 4, 4);
     }
-    assert_eq!(drawn(&c.on_frame(1)), [1, 2, 3]);
+    assert_eq!(drawn(&tick(&mut c, 1)), [1, 2, 3]);
     c.queue_transaction(tx(vec![reparent_state(&child, None)]));
-    let off = c.on_frame(2);
+    let off = tick(&mut c, 2);
     assert_eq!(drawn(&off), [1], "child and grandchild are offscreen");
     assert_eq!(
         c.layer_count(),
@@ -1309,7 +1468,7 @@ fn reparent_to_null_takes_a_layer_and_its_children_offscreen_until_reattached() 
     assert_eq!(c.counters().layers_offscreen, 1);
     c.queue_transaction(tx(vec![reparent_state(&child, Some(&root))]));
     assert_eq!(
-        drawn(&c.on_frame(3)),
+        drawn(&tick(&mut c, 3)),
         [1, 2, 3],
         "re-attached under a drawn parent"
     );
@@ -1325,7 +1484,7 @@ fn reparent_to_a_gone_layer_is_offscreen() {
     show(&mut c, &root, 11, 4, 4);
     show(&mut c, &layer, 12, 4, 4);
     c.queue_transaction(tx(vec![reparent_state(&layer, Some(&gone))]));
-    assert_eq!(drawn(&c.on_frame(1)), [1]);
+    assert_eq!(drawn(&tick(&mut c, 1)), [1]);
     assert_eq!(c.counters().layers_offscreen, 1);
 }
 
@@ -1339,16 +1498,16 @@ fn an_offscreen_layer_goes_with_its_handle() {
     c.create_layer(spec(dead, 3, Some(key(&off)))).unwrap();
     c.create_layer(spec(live, 4, Some(key(&off)))).unwrap();
     c.queue_transaction(tx(vec![reparent_state(&off, None)]));
-    c.on_frame(1);
+    tick(&mut c, 1);
     c.handle_destroyed(key(&dead));
-    c.on_frame(2);
+    tick(&mut c, 2);
     assert_eq!(
         c.layer_count(),
         4,
         "a parented layer waits for its parent, offscreen or not"
     );
     c.handle_destroyed(key(&off));
-    c.on_frame(3);
+    tick(&mut c, 3);
     assert_eq!(
         c.layer_count(),
         2,
@@ -1357,7 +1516,7 @@ fn an_offscreen_layer_goes_with_its_handle() {
     // the live child is offscreen now: reattaching it shows it
     show(&mut c, &live, 14, 4, 4);
     c.queue_transaction(tx(vec![reparent_state(&live, Some(&root))]));
-    assert_eq!(drawn(&c.on_frame(4)), [4]);
+    assert_eq!(drawn(&tick(&mut c, 4)), [4]);
 }
 
 /// A layer relative to a destroyed layer stays relative but unreachable (RequestedLayerState::hasValidRelativeParent with relativeParentId UNASSIGNED): not drawn, though its parent is.
@@ -1383,10 +1542,10 @@ fn relative_parent_decides_reachability() {
     for (l, id) in [(&root, 11), (&anchor, 12), (&rel, 13), (&off, 14)] {
         show(&mut c, l, id, 4, 4);
     }
-    assert_eq!(drawn(&c.on_frame(1)), [1, 4, 2, 3]);
+    assert_eq!(drawn(&tick(&mut c, 1)), [1, 4, 2, 3]);
     c.handle_destroyed(key(&anchor));
     assert_eq!(
-        drawn(&c.on_frame(2)),
+        drawn(&tick(&mut c, 2)),
         [1, 4],
         "rel's relative parent went: unreachable"
     );
@@ -1417,7 +1576,7 @@ fn quad_geometry_from_crop_destination_and_transform() {
     show(&mut c, &l1, 21, 64, 64);
     show(&mut c, &l2, 22, 64, 32);
     show(&mut c, &l3, 23, 64, 32);
-    let scene = c.on_frame(1).scene.unwrap();
+    let scene = tick(&mut c, 1).scene.unwrap();
     let by = |id: i32| scene.quads.iter().find(|q| q.layer_id == id).unwrap();
     assert_eq!(
         by(1).dst,
@@ -1510,7 +1669,7 @@ fn colour_layer_fills_its_parent_crop_below_the_window() {
     });
     c.queue_transaction(tx(vec![crop, colour]));
     show(&mut c, &window, 11, 64, 64);
-    let scene = c.on_frame(1).scene.unwrap();
+    let scene = tick(&mut c, 1).scene.unwrap();
     let names: Vec<i32> = scene.quads.iter().map(|q| q.layer_id).collect();
     assert_eq!(
         names,
@@ -1538,7 +1697,7 @@ fn colour_layer_fills_its_parent_crop_below_the_window() {
     lit.what = what::E_COLOR_CHANGED;
     lit.color = [1.0, 0.0, 0.0, 0.0];
     c.queue_transaction(tx(vec![lit]));
-    let scene = c.on_frame(2).scene.unwrap();
+    let scene = tick(&mut c, 2).scene.unwrap();
     assert!(
         scene
             .quads
@@ -1582,7 +1741,7 @@ fn sideband_layer_shows_its_stream_over_its_own_crop() {
     });
     c.queue_transaction(tx(vec![parent, own]));
     show(&mut c, &window, 11, 64, 64);
-    let scene = c.on_frame(1).scene.unwrap();
+    let scene = tick(&mut c, 1).scene.unwrap();
     let q = scene
         .quads
         .iter()
@@ -1593,7 +1752,7 @@ fn sideband_layer_shows_its_stream_over_its_own_crop() {
     assert_eq!(q.dst, rect(10.0, 20.0, 40.0, 60.0));
     assert_eq!(q.clip, Some(rect(10.0, 20.0, 40.0, 40.0)));
     show(&mut c, &carrier, 12, 30, 40);
-    let scene = c.on_frame(2).scene.unwrap();
+    let scene = tick(&mut c, 2).scene.unwrap();
     let q = scene.quads.iter().find(|q| q.layer_id == 3).unwrap();
     assert_eq!(
         q.content,
@@ -1604,7 +1763,7 @@ fn sideband_layer_shows_its_stream_over_its_own_crop() {
     cleared.surface = carrier;
     cleared.what = what::E_SIDEBAND_STREAM_CHANGED;
     c.queue_transaction(tx(vec![cleared]));
-    let scene = c.on_frame(3).scene.unwrap();
+    let scene = tick(&mut c, 3).scene.unwrap();
     let q = scene.quads.iter().find(|q| q.layer_id == 3).unwrap();
     assert!(
         q.buffer().is_some(),
@@ -1619,7 +1778,7 @@ fn wants_frame_tracks_pending_work() {
     assert!(!c.wants_frame());
     c.create_layer(spec(layer, 1, None)).unwrap();
     assert!(c.wants_frame());
-    c.on_frame(1);
+    tick(&mut c, 1);
     assert!(!c.wants_frame());
     c.queue_transaction(tx(vec![]));
     assert!(c.wants_frame());
@@ -1633,7 +1792,7 @@ fn shutdown_releases_what_is_held() {
     c.queue_transaction(tx(vec![buffer_state(
         &layer, &listener, 701, 1, 8, 8, false, 1,
     )]));
-    c.on_frame(1);
+    tick(&mut c, 1);
     let calls = c.shutdown();
     assert_eq!(
         releases(&calls),
@@ -1659,14 +1818,14 @@ fn referenced_fds_follow_queue_layer_and_cache() {
     )]));
     // queued, not applied: the transactions name both
     assert_eq!(c.referenced_fds(), BTreeSet::from([90, 241]));
-    c.on_frame(10);
+    tick(&mut c, 10);
     assert_eq!(c.referenced_fds(), BTreeSet::from([90, 241]));
     c.queue_transaction(tx(vec![buffer_state(
         &layer, &listener, 202, 2, 8, 8, false, 2,
     )]));
     assert_eq!(c.referenced_fds(), BTreeSet::from([90, 241, 242]));
     // 201 is replaced and released, but the client's cache still holds it until it is uncached
-    c.on_frame(20);
+    tick(&mut c, 20);
     assert_eq!(c.referenced_fds(), BTreeSet::from([90, 241, 242]));
     let mut uncache = TransactionState::new();
     uncache.uncache_buffers.push(UncacheBuffer {
@@ -1674,11 +1833,11 @@ fn referenced_fds_follow_queue_layer_and_cache() {
         id: 201,
     });
     c.queue_transaction(uncache);
-    c.on_frame(30);
+    tick(&mut c, 30);
     assert_eq!(c.referenced_fds(), BTreeSet::from([90, 242]));
     // the layer goes: its channel and shown buffer with it, the cache entry of 202 stays
     c.handle_destroyed(key(&layer));
-    c.on_frame(25);
+    tick(&mut c, 25);
     assert_eq!(c.referenced_fds(), BTreeSet::from([242]));
     let mut uncache = TransactionState::new();
     uncache.uncache_buffers.push(UncacheBuffer {
@@ -1686,7 +1845,7 @@ fn referenced_fds_follow_queue_layer_and_cache() {
         id: 202,
     });
     c.queue_transaction(uncache);
-    c.on_frame(40);
+    tick(&mut c, 40);
     assert!(c.referenced_fds().is_empty());
 }
 
@@ -1699,11 +1858,11 @@ fn window_manager_places_a_root_layer() {
     c.create_layer(spec(toast, 2, None)).unwrap();
     show(&mut c, &window, 11, 960, 600);
     show(&mut c, &toast, 12, 200, 48);
-    c.on_frame(1);
+    tick(&mut c, 1);
     assert!(c.set_position(2, 380.0, 488.0));
     assert!(!c.set_position(99, 0.0, 0.0));
     assert!(c.wants_frame());
-    let scene = c.on_frame(2).scene.unwrap();
+    let scene = tick(&mut c, 2).scene.unwrap();
     let toast_quad = scene.quads.iter().find(|q| q.layer_id == 2).unwrap();
     assert_eq!(
         toast_quad.dst,
@@ -1735,7 +1894,7 @@ fn unsignalled_acquire_fence_waits_and_keeps_the_shown_buffer() {
     c.queue_transaction(tx(vec![buffer_state(
         &layer, &listener, 401, 1, 8, 8, false, 1,
     )]));
-    let first = c.on_frame(10);
+    let first = tick(&mut c, 10);
     taken(&mut c, first.scene.as_ref().expect("a scene"));
     let mut fenced = buffer_state(&layer, &listener, 402, 2, 8, 8, false, 2);
     if let Some(bd) = fenced.buffer_data.as_mut() {
@@ -1747,7 +1906,7 @@ fn unsignalled_acquire_fence_waits_and_keeps_the_shown_buffer() {
     }
     c.queue_transaction(tx(vec![fenced]));
     for now in [20, 30] {
-        let out = c.on_frame(now);
+        let out = tick(&mut c, now);
         assert!(out.scene.is_none(), "the shown buffer stays: no new scene");
         assert!(releases(&out.calls).is_empty());
         assert_eq!(c.pending_transactions(), 1);
@@ -1755,7 +1914,7 @@ fn unsignalled_acquire_fence_waits_and_keeps_the_shown_buffer() {
     }
     assert_eq!(c.counters().fence_waits, 2);
     FENCE_OPEN.store(true, std::sync::atomic::Ordering::SeqCst);
-    let out = c.on_frame(40);
+    let out = tick(&mut c, 40);
     let scene = out.scene.as_ref().expect("a scene");
     assert_eq!(scene.quads[0].buffer().unwrap().frame_number, 2);
     // 401 is still drawn until the paint of the scene that shows 402: the completion waits for it
@@ -1815,11 +1974,11 @@ fn untaken_buffer_is_released_at_the_next_latch_with_its_acquire_fence() {
         buffer_state(&layer, &listener, 201, 1, 8, 8, false, 1),
         55,
     )]));
-    c.on_frame(10); // no scene taken: the presenter never shows 201
+    tick(&mut c, 10); // no scene taken: the presenter never shows 201
     c.queue_transaction(tx(vec![buffer_state(
         &layer, &listener, 202, 2, 8, 8, false, 2,
     )]));
-    let out = c.on_frame(20);
+    let out = tick(&mut c, 20);
     let [
         ClientCall::ReleaseBuffer {
             release: on_listener,
@@ -1864,12 +2023,12 @@ fn presented_buffer_is_released_at_the_paint_with_its_read_fence() {
     c.queue_transaction(tx(vec![buffer_state(
         &layer, &listener, 201, 1, 8, 8, false, 1,
     )]));
-    let first = c.on_frame(10);
+    let first = tick(&mut c, 10);
     taken(&mut c, first.scene.as_ref().expect("a scene"));
     c.queue_transaction(tx(vec![buffer_state(
         &layer, &listener, 202, 2, 8, 8, false, 2,
     )]));
-    let out = c.on_frame(20);
+    let out = tick(&mut c, 20);
     assert!(
         out.calls.is_empty(),
         "nothing goes before the paint: {:?}",
@@ -1915,7 +2074,7 @@ fn no_completion_passes_an_older_buffer_the_presenter_still_holds() {
         ),
         channel_state(&layer, 90),
     ]));
-    c.on_frame(1);
+    tick(&mut c, 1);
     let mut held: BTreeMap<u64, u64> = BTreeMap::new();
     let mut completed = 0u64;
     for frame in 1..=6u64 {
@@ -1930,7 +2089,7 @@ fn no_completion_passes_an_older_buffer_the_presenter_still_holds() {
             false,
             frame as i64,
         )]));
-        let out = c.on_frame(frame as i64 * 16);
+        let out = tick(&mut c, frame as i64 * 16);
         check_held(&out.calls, &held, &mut completed);
         if let Some(scene) = &out.scene {
             taken(&mut c, scene);
@@ -1967,7 +2126,7 @@ fn a_release_is_not_held_behind_a_waiting_completion() {
         false,
         1,
     )]));
-    let first = c.on_frame(10);
+    let first = tick(&mut c, 10);
     taken(&mut c, first.scene.as_ref().expect("a scene"));
     // the shown layer replaces 301 (held until the paint); the other layer latches 401 and replaces it in the same tick, so no scene shows it
     c.queue_transaction(tx(vec![buffer_state(
@@ -2000,7 +2159,7 @@ fn a_release_is_not_held_behind_a_waiting_completion() {
         false,
         2,
     )]));
-    let out = c.on_frame(20);
+    let out = tick(&mut c, 20);
     assert!(
         out.calls.iter().any(|c| matches!(
             c,
@@ -2039,10 +2198,10 @@ fn destroyed_presented_buffer_is_released_at_the_paint() {
     c.queue_transaction(tx(vec![buffer_state(
         &layer, &listener, 201, 1, 8, 8, false, 1,
     )]));
-    let first = c.on_frame(10);
+    let first = tick(&mut c, 10);
     taken(&mut c, first.scene.as_ref().expect("a scene"));
     c.handle_destroyed(key(&layer));
-    let end = c.on_frame(20).calls;
+    let end = tick(&mut c, 20).calls;
     assert_eq!(c.layer_count(), 0);
     assert!(releases(&end).is_empty(), "held: {end:?}");
     let paint = c.painted(&BTreeSet::new());
@@ -2067,19 +2226,19 @@ fn buffer_the_scene_hides_is_released_at_once() {
     c.queue_transaction(tx(vec![buffer_state(
         &layer, &listener, 201, 1, 8, 8, false, 1,
     )]));
-    let first = c.on_frame(10);
+    let first = tick(&mut c, 10);
     taken(&mut c, first.scene.as_ref().expect("a scene"));
     c.queue_transaction(tx(vec![flags_state(
         &layer,
         layer_flags::HIDDEN,
         layer_flags::HIDDEN,
     )]));
-    let hidden = c.on_frame(20);
+    let hidden = tick(&mut c, 20);
     taken(&mut c, hidden.scene.as_ref().expect("a scene"));
     c.queue_transaction(tx(vec![buffer_state(
         &layer, &listener, 202, 2, 8, 8, false, 2,
     )]));
-    let out = c.on_frame(30);
+    let out = tick(&mut c, 30);
     assert!(
         out.calls.iter().any(|c| matches!(
             c,

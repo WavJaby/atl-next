@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: MIT
 //! The headless pointer (M3 slice 5, sub-gate c): a script (atld `--headless-pointer`, delivered as `ro.atl.headless.pointer`) injected once the first frame reached the compositor.
-//! Items are `kind:x,y` separated by spaces, kind `down`, `move` or `up`, positions in physical pixels, or `wait:MS` (the rest goes in that much later). UI mode runs the script from its first present (run-apk `--pointer`). [`HeadlessInput`] is the headless [`InputSource`] of the platform layer: the script's events go through it,
-//! and the publisher on the window's input channel (the server end the UI agent's INPUT_SERVER hands over) turns them into MotionEvents (converter-only [`spawn`]).
+//! Items are `kind:x,y` separated by spaces, kind `down`, `move` or `up`, positions in physical pixels, or `wait:MS` (the rest goes in that much later). UI mode runs the script from its first present (run-apk `--pointer`).
+//! The script's events and a desktop window's both reach the input thread with their Task; the publisher on the app window's input channel (the server end the UI agent's INPUT_SERVER hands over) turns them into MotionEvents (converter-only [`spawn`]).
 //! The publisher is not Send: the input thread owns it and takes the channels and the first-frame signal in order.
 
-use std::cell::RefCell;
+use std::collections::BTreeMap;
 #[cfg(feature = "converter")]
 use std::os::fd::OwnedFd;
 use std::os::fd::{AsFd, BorrowedFd};
 
-use atl_platform_ui::{InputEvent, InputSource, PhysPoint, PointerButton, PointerPhase};
+#[cfg(feature = "converter")]
+use atl_platform_ui::InputEvent;
+use atl_platform_ui::{PhysPoint, PointerButton, PointerPhase};
 #[cfg(feature = "converter")]
 use binder::SpIBinder;
 use rustix::event::PollFlags;
@@ -30,6 +32,8 @@ pub enum Step {
 #[cfg(feature = "converter")]
 pub enum Message {
     Window {
+        /// The Task the window is in.
+        task: i32,
         token: SpIBinder,
         fd: OwnedFd,
         /// the window's LayoutParams flags (Windows::add)
@@ -38,14 +42,16 @@ pub enum Message {
     /// The window of this channel token was removed (WMS removeWindow): its channel is dropped.
     WindowRemoved(SpIBinder),
     /// The frame of this channel token's window, in its Task (WindowInfo.frame + transform).
-    WindowFrame {
-        token: SpIBinder,
-        frame: Frame,
-    },
-    FirstFrame,
-    /// A pointer event of the UI-mode window (its `on_events`), published like a scripted one.
-    Event(InputEvent),
+    WindowFrame { token: SpIBinder, frame: Frame },
+    /// This Task's first frame: the script runs on it.
+    FirstFrame(i32),
+    /// An event of this Task's desktop window (its `on_events`), or a scripted one.
+    Event(i32, InputEvent),
 }
+
+/// The Task every sender names while a process has one window: the app side does not know the services' number for it.
+#[cfg(feature = "converter")]
+pub const ONLY_TASK: i32 = 0;
 
 /// WindowManager.LayoutParams flags InputDispatcher acts on (WMS hands them over as WindowInfo inputConfig NOT_FOCUSABLE / NOT_TOUCHABLE).
 pub const FLAG_NOT_FOCUSABLE: i32 = 0x8;
@@ -69,7 +75,7 @@ impl Frame {
     }
 }
 
-/// The app's input windows, bottom to top, each by its channel key `K` with its channel `C`, its LayoutParams flags and its frame (None until the first relayout), and the open pointer gesture's window:
+/// One Task's input windows, bottom to top, each by its channel key `K` with its channel `C`, its LayoutParams flags and its frame (None until the first relayout), and the open pointer gesture's window:
 /// the part of AOSP's InputDispatcher that picks a window. Z-order = add order: windows of the one Task stack as they are added (a new activity's or a dialog's window comes on top).
 /// Touched window = topmost without FLAG_NOT_TOUCHABLE that is touch-modal or holds the point: a modal window's touchable region is the Task, any other's its frame (WindowState.getEffectiveTouchableRegion,
 /// InputDispatcher windowAcceptsTouchAt). A window with no frame yet counts as covering.
@@ -78,8 +84,6 @@ impl Frame {
 pub struct Windows<K, C> {
     list: Vec<(K, C, i32, Option<Frame>)>,
     gesture: Option<K>,
-    /// The desktop toplevel is active (InputEvent::Focus); false until told.
-    active: bool,
     /// The window last told it has focus.
     focused: Option<K>,
 }
@@ -89,7 +93,6 @@ impl<K, C> Default for Windows<K, C> {
         Self {
             list: Vec::new(),
             gesture: None,
-            active: false,
             focused: None,
         }
     }
@@ -116,15 +119,10 @@ impl<K: PartialEq + Clone, C> Windows<K, C> {
         before != self.list.len()
     }
 
-    /// The desktop toplevel became active (`true`) or not.
-    pub fn set_active(&mut self, active: bool) {
-        self.active = active;
-    }
-
-    /// The focus events owed since the last call, in order: the old window loses focus, then the new one gains it. Called after every add, frame, remove and [`Windows::set_active`], so a window added later gets the current state replayed.
+    /// The focus events owed since the last call, in order: the old window loses focus, then the new one gains it. `active`: the Task's desktop toplevel is the active one.
     /// An event for a window whose channel is gone is still listed; [`Windows::channel`] then finds none.
-    pub fn focus_changes(&mut self) -> Vec<(K, bool)> {
-        let want = if self.active {
+    pub fn focus_changes(&mut self, active: bool) -> Vec<(K, bool)> {
+        let want = if active {
             self.list
                 .iter()
                 .rev()
@@ -204,10 +202,110 @@ impl<K, C: AsFd> Windows<K, C> {
     }
 }
 
+/// The app's input windows by Task, each Task in a desktop toplevel of its own, and the Task whose toplevel is active. A Task's entry is made at its first window. A channel key names one window whatever its Task,
+/// so the calls that have only a key look in every Task.
+pub struct TaskWindows<K, C> {
+    tasks: BTreeMap<i32, Windows<K, C>>,
+    active: Option<i32>,
+}
+
+impl<K, C> Default for TaskWindows<K, C> {
+    fn default() -> Self {
+        Self {
+            tasks: BTreeMap::new(),
+            active: None,
+        }
+    }
+}
+
+impl<K: PartialEq + Clone, C> TaskWindows<K, C> {
+    /// [`Windows::add`] in `task`; a key another Task holds leaves it.
+    pub fn add(&mut self, task: i32, key: K, channel: C, flags: i32) {
+        self.remove(&key);
+        self.tasks.entry(task).or_default().add(key, channel, flags);
+    }
+
+    /// [`Windows::set_frame`].
+    pub fn set_frame(&mut self, key: &K, frame: Frame) {
+        for windows in self.tasks.values_mut() {
+            windows.set_frame(key, frame);
+        }
+    }
+
+    /// [`Windows::remove`].
+    pub fn remove(&mut self, key: &K) -> bool {
+        self.tasks.values_mut().any(|w| w.remove(key))
+    }
+
+    /// [`Windows::holds`].
+    pub fn holds(&self, key: &K) -> bool {
+        self.tasks.values().any(|w| w.holds(key))
+    }
+
+    /// [`Windows::channel`].
+    pub fn channel(&mut self, key: &K) -> Option<&mut C> {
+        self.tasks.values_mut().find_map(|w| w.channel(key))
+    }
+
+    /// The Task that stops being the active one when `task`'s toplevel reports `active`: `task` itself going inactive, or another Task when this one becomes active.
+    /// None when no Task does. Two toplevels report on their own, so the old one's inactive may come after the new one's active: it then changes nothing.
+    pub fn deactivated_by(&self, task: i32, active: bool) -> Option<i32> {
+        self.active.filter(|&a| (a == task) != active)
+    }
+
+    /// `task`'s desktop toplevel became active (`true`) or not.
+    pub fn set_active(&mut self, task: i32, active: bool) {
+        if active {
+            self.active = Some(task);
+        } else if self.active == Some(task) {
+            self.active = None;
+        }
+    }
+
+    /// The focus events owed since the last call, over every Task: the windows losing focus first, then the one gaining it. Called after every add, frame, remove and [`TaskWindows::set_active`], so a window added later gets the current state replayed.
+    pub fn focus_changes(&mut self) -> Vec<(K, bool)> {
+        let active = self.active;
+        let mut changes: Vec<(K, bool)> = self
+            .tasks
+            .iter_mut()
+            .flat_map(|(&task, w)| w.focus_changes(active == Some(task)))
+            .collect();
+        changes.sort_by_key(|&(_, gains)| gains);
+        changes
+    }
+
+    /// A window has focus.
+    pub fn has_focus(&self) -> bool {
+        self.tasks.values().any(Windows::has_focus)
+    }
+
+    /// [`Windows::focused_channel`] of `task`: none while another Task's toplevel is the active one.
+    pub fn focused_channel(&mut self, task: i32) -> Option<(K, &mut C)> {
+        self.tasks.get_mut(&task)?.focused_channel()
+    }
+
+    /// [`Windows::pointer_target`] in `task`; `in_gesture` is that Task's.
+    pub fn pointer_target(
+        &mut self,
+        task: i32,
+        in_gesture: bool,
+        at: (f32, f32),
+    ) -> Option<(&K, &mut C, (i32, i32))> {
+        self.tasks.get_mut(&task)?.pointer_target(in_gesture, at)
+    }
+}
+
+impl<K: PartialEq + Clone, C: AsFd> TaskWindows<K, C> {
+    /// [`Windows::channel_fds`] of every Task.
+    pub fn channel_fds(&self) -> impl Iterator<Item = (&K, BorrowedFd<'_>)> {
+        self.tasks.values().flat_map(Windows::channel_fds)
+    }
+}
+
 /// The channels of one poll round: a readable one is drained by `finished` with its key (false: the channel is broken), and one that hung up, failed or broke is removed.
 /// A key the windows no longer hold is skipped. True when a window was removed, so the focus may have moved.
 pub fn settle<K: PartialEq + Clone, C>(
-    windows: &mut Windows<K, C>,
+    windows: &mut TaskWindows<K, C>,
     channels: &[(K, PollFlags)],
     mut finished: impl FnMut(&K, &mut C) -> bool,
 ) -> bool {
@@ -285,30 +383,6 @@ pub fn parse_script(script: &str) -> Result<Vec<Step>, String> {
         .collect()
 }
 
-/// The callback `on_events` sets.
-type Callback = Box<dyn FnMut(InputEvent)>;
-
-/// The headless source: `on_events` sets the callback, [`HeadlessInput::inject`] runs it per event, as a window's source does.
-#[derive(Default)]
-pub struct HeadlessInput {
-    on_event: RefCell<Option<Callback>>,
-}
-
-impl HeadlessInput {
-    /// Runs the callback on `event`; with none set the event is dropped.
-    pub fn inject(&self, event: InputEvent) {
-        if let Some(on_event) = self.on_event.borrow_mut().as_mut() {
-            on_event(event);
-        }
-    }
-}
-
-impl InputSource for HeadlessInput {
-    fn on_events<F: FnMut(InputEvent) + 'static>(&self, on_event: F) {
-        *self.on_event.borrow_mut() = Some(Box::new(on_event));
-    }
-}
-
 pub mod fallback;
 pub mod key;
 pub mod pointer;
@@ -324,14 +398,13 @@ pub use publish::spawn;
 #[cfg(feature = "converter")]
 mod publish {
     use std::cell::{Cell, RefCell};
-    use std::collections::HashMap;
-    use std::rc::Rc;
+    use std::collections::{BTreeMap, HashMap};
     use std::sync::{Arc, Mutex};
     use std::thread;
 
     use crate::tilt::Tilt;
     use atl_libinput::{KeyCharacterMap, KeyEvent, KeyLayoutMap, MotionEvent, Pointer, Publisher};
-    use atl_platform_ui::{InputEvent, InputSource, PointerEvent};
+    use atl_platform_ui::{InputEvent, PointerEvent};
     use binder::SpIBinder;
 
     use super::fallback::Fallbacks;
@@ -339,7 +412,7 @@ mod publish {
     use super::pointer::{self, Motion};
     use super::touch;
     use super::wake::{self, InputReceiver, InputSender};
-    use super::{HeadlessInput, Message, Step, Windows, settle};
+    use super::{Message, Step, TaskWindows, settle};
 
     /// The default display.
     const DISPLAY_ID: i32 = 0;
@@ -414,19 +487,27 @@ mod publish {
     /// AOSP's `DEAD_OBJECT` (= `-EPIPE`, utils/Errors.h): InputPublisher's status when the window's end of the channel is closed.
     const DEAD_OBJECT: i32 = -32;
 
-    /// The dispatch state: the windows' publishers by channel token, the pointer, the keyboard and its layout (None: Generic.kl not loadable, keys dropped), the last seq.
+    /// One Task's pointing devices: each toplevel has its own pointer position, fingers and open gesture.
+    #[derive(Default)]
+    struct Pointing {
+        pointer: pointer::Pointer,
+        touch: touch::Touch,
+        /// Used while [`State::mouse_touch`] is on.
+        mouse_finger: touch::MouseFinger,
+    }
+
+    /// The dispatch state: the windows' publishers by Task and channel token, each Task's pointing devices, the one keyboard and its layout (None: Generic.kl not loadable, keys dropped), the last seq.
     #[derive(Default)]
     struct State {
-        windows: RefCell<Windows<SpIBinder, Publisher>>,
-        pointer: RefCell<pointer::Pointer>,
-        touch: RefCell<touch::Touch>,
+        windows: RefCell<TaskWindows<SpIBinder, Publisher>>,
+        pointing: RefCell<BTreeMap<i32, Pointing>>,
         keys: RefCell<key::Keys>,
         layout: Option<KeyLayoutMap>,
         seq: Cell<u32>,
         /// The key tilt (`ro.atl.tilt`), shared with its injector thread; None: off.
         tilt: Option<Arc<Mutex<Tilt>>>,
-        /// The mouse finger (`ro.atl.desktop-input` mouse-touch); None: off, the mouse is only a mouse.
-        mouse_finger: Option<RefCell<touch::MouseFinger>>,
+        /// The left button is one finger (`ro.atl.desktop-input` mouse-touch); false: the mouse is only a mouse.
+        mouse_touch: bool,
         /// The dispatcher's fallback keys for keys a window finished unhandled.
         fallbacks: RefCell<Fallbacks<SpIBinder>>,
         /// Each device's key map, as the input service serves it (None: not served; that device's keys get no fallback), fetched at its first unhandled key.
@@ -494,13 +575,13 @@ mod publish {
         }
     }
 
-    /// Publishes `keys` to the focused window (InputDispatcher sends keys to the focused window, none while the desktop window is inactive).
-    fn publish_keys(state: &State, keys: &[Key]) {
+    /// Publishes `keys` to `task`'s focused window (InputDispatcher sends keys to the focused window, none while the Task's desktop window is inactive).
+    fn publish_keys(state: &State, task: i32, keys: &[Key]) {
         if keys.is_empty() {
             return;
         }
         let mut windows = state.windows.borrow_mut();
-        let Some((token, publisher)) = windows.focused_channel() else {
+        let Some((token, publisher)) = windows.focused_channel(task) else {
             atl_diag::count(atl_diag::REFUSED, KEY_API, Some("no focused window"));
             tracing::warn!(
                 "input: no focused window takes {} key(s), dropped",
@@ -515,19 +596,20 @@ mod publish {
         }
     }
 
-    /// Publishes the events of one platform event: keys to the focused window, MotionEvents to the pointer's window ([`Windows::pointer_target`]).
+    /// Publishes the events of one platform event of `task`'s desktop window: keys to the Task's focused window, MotionEvents to its pointer's window ([`TaskWindows::pointer_target`]).
     /// A channel whose window end is closed is dropped (InputDispatcher::handleReceiveCallback: "unrecoverably broken" -> removeInputChannelLocked).
-    fn publish(state: &State, event: InputEvent) {
+    fn publish(state: &State, task: i32, event: InputEvent) {
         if let InputEvent::Focus(active) = event {
-            if !active {
+            let loses = state.windows.borrow().deactivated_by(task, active);
+            if let Some(old) = loses {
                 // the window keeps its focus until its held keys are cancelled
                 let cancels = state
                     .keys
                     .borrow_mut()
                     .cancel(atl_libinput::update_meta_state);
-                publish_keys(state, &cancels);
+                publish_keys(state, old, &cancels);
             }
-            state.windows.borrow_mut().set_active(active);
+            state.windows.borrow_mut().set_active(task, active);
             publish_focus(state);
             return;
         }
@@ -546,51 +628,58 @@ mod publish {
                 .borrow_mut()
                 .translate(e, map, atl_libinput::update_meta_state);
             // keys go both ways: the app gets them, and the tilt follows those its focused window got
-            if state.windows.borrow().has_focus() {
+            let focused = state.windows.borrow_mut().focused_channel(task).is_some();
+            if focused {
                 with_tilt(state, |t| {
                     if let Some(k) = &k {
                         t.key(k.key_code, k.action == key::ACTION_DOWN);
                     }
                 });
             }
-            publish_keys(state, k.as_slice());
+            publish_keys(state, task, k.as_slice());
             return;
         }
-        let events = match &state.mouse_finger {
-            Some(f) => {
-                let touch_down = state.touch.borrow().in_gesture();
-                f.borrow_mut().adapt(event, touch_down)
-            }
-            None => vec![event],
+        let events = if state.mouse_touch {
+            let mut pointing = state.pointing.borrow_mut();
+            let p = pointing.entry(task).or_default();
+            p.mouse_finger.adapt(event, p.touch.in_gesture())
+        } else {
+            vec![event]
         };
         for event in events {
-            publish_motion_event(state, event);
+            publish_motion_event(state, task, event);
         }
     }
 
     /// Publishes one pointer or touch event's MotionEvents (and a mouse button's keys).
-    fn publish_motion_event(state: &State, event: InputEvent) {
+    fn publish_motion_event(state: &State, task: i32, event: InputEvent) {
         let meta_state = state.keys.borrow().meta_state();
         let (in_gesture, motions) = {
-            let mut pointer_state = state.pointer.borrow_mut();
-            let mut touch = state.touch.borrow_mut();
-            // one window holds every open gesture: InputDispatcher keeps a touched window per device, and all devices here start on the same top window
-            let in_gesture = pointer_state.in_gesture() || touch.in_gesture();
+            let mut pointing = state.pointing.borrow_mut();
+            let p = pointing.entry(task).or_default();
+            // one window holds every open gesture of a Task: InputDispatcher keeps a touched window per device, and all devices here start on the same top window
+            let in_gesture = p.pointer.in_gesture() || p.touch.in_gesture();
             let motions = match event {
-                InputEvent::Touch(e) => touch.translate(e),
-                other => pointer_state.translate(other),
+                InputEvent::Touch(e) => p.touch.translate(e),
+                other => p.pointer.translate(other),
             };
             (in_gesture, motions)
         };
         // AOSP synthesizeButtonKeys: a back or forward button's DOWN goes before the event's motions, its UP after them
         let (downs, ups) = pointer::button_keys(&motions, meta_state);
-        publish_keys(state, &downs);
-        publish_motions(state, &motions, in_gesture, meta_state);
-        publish_keys(state, &ups);
+        publish_keys(state, task, &downs);
+        publish_motions(state, task, &motions, in_gesture, meta_state);
+        publish_keys(state, task, &ups);
     }
 
-    /// Publishes `motions` to the pointer's window. Finished signals are read by the loop, when the channel is readable.
-    fn publish_motions(state: &State, motions: &[Motion], in_gesture: bool, meta_state: i32) {
+    /// Publishes `motions` to the window of `task`'s pointer. Finished signals are read by the loop, when the channel is readable.
+    fn publish_motions(
+        state: &State,
+        task: i32,
+        motions: &[Motion],
+        in_gesture: bool,
+        meta_state: i32,
+    ) {
         if motions.is_empty() {
             return;
         }
@@ -599,7 +688,7 @@ mod publish {
             .pointers
             .first()
             .map_or((0.0, 0.0), |p| (p.at.x as f32, p.at.y as f32));
-        let Some((token, publisher, origin)) = windows.pointer_target(in_gesture, at) else {
+        let Some((token, publisher, origin)) = windows.pointer_target(task, in_gesture, at) else {
             tracing::warn!("input: no window takes {} event(s), dropped", motions.len());
             return;
         };
@@ -709,7 +798,7 @@ mod publish {
         }
     }
 
-    /// Publishes the focus events owed ([`Windows::focus_changes`]) to the windows still held; a window losing focus first gets the cancel of its held fallback keys. Drops the fallback state of windows no longer held (every removal path calls this).
+    /// Publishes the focus events owed ([`TaskWindows::focus_changes`]) to the windows still held; a window losing focus first gets the cancel of its held fallback keys. Drops the fallback state of windows no longer held (every removal path calls this).
     fn publish_focus(state: &State) {
         let mut windows = state.windows.borrow_mut();
         state
@@ -743,7 +832,7 @@ mod publish {
         }
     }
 
-    /// The input thread: takes each window's channel, and at the first frame injects the script through the headless source. The publisher stays on this thread (it is not Send).
+    /// The input thread: takes each window's channel, and at the first frame starts the script. The publisher stays on this thread (it is not Send).
     /// A turn waits on the wake end and every window's channel, with no timeout. It settles the channels first: the round polled them as they were, and a Window message handled before them could replace a hung-up channel under its key.
     fn dispatch(
         rx: InputReceiver<Message>,
@@ -757,15 +846,12 @@ mod publish {
                 tracing::warn!("input: key layout {KEY_LAYOUT}: {err:?}; keys dropped")
             })
             .ok();
-        let state = Rc::new(State {
+        let state = State {
             layout,
             tilt,
-            mouse_finger: mouse_touch.then(RefCell::default),
+            mouse_touch,
             ..State::default()
-        });
-        let source = HeadlessInput::default();
-        let publish_state = Rc::clone(&state);
-        source.on_events(move |event| publish(&publish_state, event));
+        };
         loop {
             let round = {
                 let windows = state.windows.borrow();
@@ -795,9 +881,16 @@ mod publish {
             rx.ack();
             for message in rx.try_iter() {
                 match message {
-                    Message::Window { token, fd, flags } => match Publisher::new(fd, CHANNEL) {
+                    Message::Window {
+                        task,
+                        token,
+                        fd,
+                        flags,
+                    } => match Publisher::new(fd, CHANNEL) {
                         Ok(publisher) => {
-                            state.windows.borrow_mut().add(token, publisher, flags);
+                            let mut windows = state.windows.borrow_mut();
+                            windows.add(task, token, publisher, flags);
+                            drop(windows);
                             publish_focus(&state);
                         }
                         // the app's window gets no input: counted under the call that sent the channel (atl-services-wire ui_agent INPUT_SERVER)
@@ -817,9 +910,9 @@ mod publish {
                         state.windows.borrow_mut().set_frame(&token, frame);
                         publish_focus(&state);
                     }
-                    Message::Event(event) => source.inject(event),
+                    Message::Event(task, event) => publish(&state, task, event),
                     // once: the script's events come back as Message::Event from its own thread, so a wait never holds up the channels a later window brings
-                    Message::FirstFrame if !script.is_empty() => {
+                    Message::FirstFrame(task) if !script.is_empty() => {
                         let steps = std::mem::take(&mut script);
                         let tx = tx.clone();
                         let run = move || {
@@ -850,7 +943,7 @@ mod publish {
                                         })
                                     }
                                 };
-                                if tx.send(Message::Event(event)).is_err() {
+                                if tx.send(Message::Event(task, event)).is_err() {
                                     return;
                                 }
                             }
@@ -862,7 +955,7 @@ mod publish {
                             tracing::warn!("input: script thread: {err}");
                         }
                     }
-                    Message::FirstFrame => {}
+                    Message::FirstFrame(_) => {}
                 }
             }
         }
@@ -956,13 +1049,10 @@ mod publish {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
     use std::os::fd::OwnedFd;
-    use std::rc::Rc;
     use std::thread;
     use std::time::Duration;
 
-    use atl_platform_ui::PointerEvent;
     use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
     use rustix::time::Timespec;
 
@@ -1074,18 +1164,17 @@ mod tests {
     #[test]
     fn focus_waits_for_the_first_frame() {
         let mut w = Windows::<u32, &str>::default();
-        w.set_active(true);
         w.add(1, "main", 0);
-        assert!(w.focus_changes().is_empty());
+        assert!(w.focus_changes(true).is_empty());
         w.set_frame(&1, LAID_OUT);
-        assert_eq!(w.focus_changes(), [(1, true)]);
+        assert_eq!(w.focus_changes(true), [(1, true)]);
         w.add(2, "second", 0);
-        assert!(w.focus_changes().is_empty());
+        assert!(w.focus_changes(true).is_empty());
         w.set_frame(&2, LAID_OUT);
-        assert_eq!(w.focus_changes(), [(1, false), (2, true)]);
+        assert_eq!(w.focus_changes(true), [(1, false), (2, true)]);
         // a later relayout changes nothing
         w.set_frame(&2, LAID_OUT);
-        assert!(w.focus_changes().is_empty());
+        assert!(w.focus_changes(true).is_empty());
     }
 
     /// Focus goes to the top laid-out window only while the desktop window is active: replayed to a window added later, moved when the top changes, taken (false) on deactivation.
@@ -1094,61 +1183,100 @@ mod tests {
         let mut w = Windows::<u32, &str>::default();
         w.add(1, "main", 0);
         w.set_frame(&1, LAID_OUT);
-        assert!(w.focus_changes().is_empty());
-        w.set_active(true);
-        assert_eq!(w.focus_changes(), [(1, true)]);
-        assert!(w.focus_changes().is_empty());
+        assert!(w.focus_changes(false).is_empty());
+        assert_eq!(w.focus_changes(true), [(1, true)]);
+        assert!(w.focus_changes(true).is_empty());
         w.add(2, "second", 0);
         w.set_frame(&2, LAID_OUT);
-        assert_eq!(w.focus_changes(), [(1, false), (2, true)]);
+        assert_eq!(w.focus_changes(true), [(1, false), (2, true)]);
         w.remove(&2);
-        assert_eq!(w.focus_changes(), [(2, false), (1, true)]);
-        w.set_active(false);
-        assert_eq!(w.focus_changes(), [(1, false)]);
+        assert_eq!(w.focus_changes(true), [(2, false), (1, true)]);
+        assert_eq!(w.focus_changes(false), [(1, false)]);
         w.remove(&1);
-        w.set_active(true);
-        assert!(w.focus_changes().is_empty());
+        assert!(w.focus_changes(true).is_empty());
         w.add(3, "late", 0);
         w.set_frame(&3, LAID_OUT);
-        assert_eq!(w.focus_changes(), [(3, true)]);
+        assert_eq!(w.focus_changes(true), [(3, true)]);
     }
 
     /// A toast (FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE, as Toast's TN lays it out) on top of the activity window takes neither the pointer nor the focus; they stay with the window below.
     #[test]
     fn a_toast_takes_neither_touch_nor_focus() {
         let mut w = Windows::<u32, &str>::default();
-        w.set_active(true);
         w.add(1, "main", 0);
         w.set_frame(&1, LAID_OUT);
-        assert_eq!(w.focus_changes(), [(1, true)]);
+        assert_eq!(w.focus_changes(true), [(1, true)]);
         w.add(2, "toast", FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE);
         w.set_frame(&2, LAID_OUT);
-        assert!(w.focus_changes().is_empty());
+        assert!(w.focus_changes(true).is_empty());
         assert_eq!(
             w.pointer_target(false, (0.0, 0.0)).map(|(k, ..)| *k),
             Some(1)
         );
         w.remove(&1);
-        assert_eq!(w.focus_changes(), [(1, false)]);
+        assert_eq!(w.focus_changes(true), [(1, false)]);
         assert!(w.pointer_target(false, (0.0, 0.0)).is_none());
     }
 
-    /// The headless source runs the callback set by `on_events` once per injected event; with none set an event is dropped.
+    /// Task 1 with window 10, Task 2 with window 20, both laid out; Task 1's toplevel is active and 10 was told it has focus.
+    fn two_tasks() -> TaskWindows<u32, &'static str> {
+        let mut w = TaskWindows::default();
+        w.add(1, 10, "first", 0);
+        w.add(2, 20, "second", 0);
+        w.set_frame(&10, LAID_OUT);
+        w.set_frame(&20, LAID_OUT);
+        w.set_active(1, true);
+        assert_eq!(w.focus_changes(), [(10, true)]);
+        w
+    }
+
+    /// An event goes to a window of its own Task: a pointer to that Task's top window, a key to its focused one, and to no window when the Task has none.
     #[test]
-    fn headless_input_runs_its_callback_per_event() {
-        let event = InputEvent::Pointer(PointerEvent {
-            phase: PointerPhase::Move,
-            position: PhysPoint { x: 1.0, y: 2.0 },
-            time_ns: 0,
-        });
-        let source = HeadlessInput::default();
-        source.inject(event);
-        let seen = Rc::new(Cell::new(0_u32));
-        let counter = Rc::clone(&seen);
-        source.on_events(move |_| counter.set(counter.get() + 1));
-        source.inject(event);
-        source.inject(event);
-        assert_eq!(seen.get(), 2);
+    fn an_event_stays_in_its_task() {
+        let mut w = two_tasks();
+        let hit = |w: &mut TaskWindows<u32, &str>, task, in_gesture| {
+            w.pointer_target(task, in_gesture, (5.0, 5.0))
+                .map(|(k, ..)| *k)
+        };
+        assert_eq!(hit(&mut w, 1, false), Some(10));
+        assert_eq!(hit(&mut w, 2, false), Some(20));
+        // each Task keeps its own gesture
+        assert_eq!(hit(&mut w, 1, true), Some(10));
+        assert_eq!(w.focused_channel(1).map(|(k, _)| k), Some(10));
+        assert!(
+            w.focused_channel(2).is_none(),
+            "Task 2 is not active: its key goes nowhere"
+        );
+        assert!(w.remove(&20));
+        assert!(hit(&mut w, 2, false).is_none());
+        assert!(hit(&mut w, 3, false).is_none());
+    }
+
+    /// Task 1's toplevel is active and Task 2's becomes so: Task 1's window loses focus first, then Task 2's gains it, whichever number is lower.
+    #[test]
+    fn focus_leaves_one_task_before_it_enters_the_other() {
+        let mut w = two_tasks();
+        assert_eq!(w.deactivated_by(2, true), Some(1));
+        w.set_active(2, true);
+        assert_eq!(w.focus_changes(), [(10, false), (20, true)]);
+        assert_eq!(w.deactivated_by(1, true), Some(2));
+        w.set_active(1, true);
+        assert_eq!(w.focus_changes(), [(20, false), (10, true)]);
+    }
+
+    /// Task 1's inactive report comes after Task 2's active one: Task 2 stays active and no held key is cancelled. Task 2's own report ends it.
+    #[test]
+    fn a_late_focus_out_leaves_the_other_task_active() {
+        let mut w = two_tasks();
+        w.set_active(2, true);
+        w.focus_changes();
+        assert_eq!(w.deactivated_by(1, false), None);
+        w.set_active(1, false);
+        assert!(w.focus_changes().is_empty());
+        assert_eq!(w.focused_channel(2).map(|(k, _)| k), Some(20));
+        assert_eq!(w.deactivated_by(2, false), Some(2));
+        w.set_active(2, false);
+        assert_eq!(w.focus_changes(), [(20, false)]);
     }
 
     /// A channel hangs up while the loop waits: the round reports only that channel, settle removes its window and keeps the other, and a message sent afterwards still wakes the loop.
@@ -1165,9 +1293,10 @@ mod tests {
         };
         let (kept, _kept_peer) = pair();
         let (gone, gone_peer) = pair();
-        let mut windows = Windows::<u32, OwnedFd>::default();
-        windows.add(1, kept, 0);
-        windows.add(2, gone, 0);
+        // in two Tasks: the loop waits on every Task's channels
+        let mut windows = TaskWindows::<u32, OwnedFd>::default();
+        windows.add(1, 1, kept, 0);
+        windows.add(2, 2, gone, 0);
         let (tx, rx) = wake::channel::<u32>(true).expect("wake pair");
         let closer = thread::spawn(move || {
             thread::sleep(Duration::from_millis(20));

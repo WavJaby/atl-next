@@ -40,8 +40,8 @@ pub struct CompositorConfig {
     /// What `getMaxAcquiredBufferCount` answers and every release / `SurfaceStats` reports: how many buffers a BBQ producer may hold acquired.
     /// SurfaceFlinger derives it from its pipeline depth (`sf.max_acquired_buffers`, 2 by default); one tick latches one buffer and releases the previous, so 2 keeps a producer one buffer ahead of the screen.
     pub max_acquired_buffer_count: u32,
-    /// The layer stack the scene shows.
-    pub layer_stack: u32,
+    /// Each root layer keeps the layer stack it was given. false = a gate's deliberate break only (composer feature `break-one-stack`): every root is in the oldest root's stack, so one window shows every Task and the others nothing.
+    pub layer_stacks: bool,
     /// Siblings are ordered by their z. false = a gate's deliberate break only (`xtask test window --stage surface-view --break-z-order`): creation order alone, so SurfaceViews leave their z side of the window and the readback check must fail.
     pub z_order: bool,
     /// Queued buffers are latched. false = a gate's deliberate break only (`xtask test window --stage hwui --break-queue`): every buffer a transaction carries is dropped unlatched, as if the producer never queued it, so no frame reaches the scene and the readback check must fail.
@@ -56,7 +56,7 @@ impl Default for CompositorConfig {
     fn default() -> Self {
         Self {
             max_acquired_buffer_count: 2,
-            layer_stack: 0,
+            layer_stacks: true,
             z_order: true,
             latch_buffers: true,
             hold_handles: true,
@@ -75,6 +75,8 @@ pub struct LayerSpec {
     pub name: String,
     /// The parent layer's handle; `None` for a root.
     pub parent: Option<BinderKey>,
+    /// The layer stack of a root; a child is in its root ancestor's, whatever is given here.
+    pub layer_stack: u32,
     /// The layer fills its bounds with its colour while it has no buffer: created as an effect (colour) layer, `createSurface` flags `eFXSurfaceEffect` without `eNoColorFill`
     /// (SurfaceFlinger::createLayer gives every other kind `eNoColorFill`, RequestedLayerState then sets colour -1 = no fill). Its colour starts black.
     pub fills_color: bool,
@@ -201,8 +203,8 @@ impl Counters {
 /// What one frame tick produced.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FrameOutput {
-    /// The new scene when anything visible changed since the last tick.
-    pub scene: Option<Scene>,
+    /// One new scene per layer stack that changed since its last one and is not holding, by ascending stack.
+    pub scenes: Vec<Scene>,
     /// Calls to make into clients, in order.
     pub calls: Vec<ClientCall>,
 }
@@ -283,7 +285,8 @@ struct Layer {
     y: f32,
     scale_x: f32,
     scale_y: f32,
-    layer_stack: Option<u32>,
+    /// Read only on a root ([`Compositor::stack_of`]).
+    layer_stack: u32,
     flags: u32,
     alpha: f32,
     crop: Option<FloatRect>,
@@ -338,6 +341,19 @@ fn carries_release(listeners: &[ListenerCallbacks], endpoint: &StrongBinder) -> 
                     .iter()
                     .any(|id| id.ty == CallbackId::ON_COMPLETE)
         })
+}
+
+/// The layers `t` names: each one it changes, a new parent, a relative layer.
+fn named_layers(t: &TransactionState) -> impl Iterator<Item = BinderKey> + '_ {
+    t.composer_states.iter().flat_map(|s| {
+        [
+            s.surface.key(),
+            s.parent.as_ref().and_then(|p| p.handle.key()),
+            s.relative_layer.as_ref().and_then(|r| r.handle.key()),
+        ]
+        .into_iter()
+        .flatten()
+    })
 }
 
 fn fence_of(fd: i32) -> Fence {
@@ -444,12 +460,11 @@ struct Geometry {
     ty: f32,
     alpha: f32,
     hidden: bool,
-    layer_stack: u32,
     clip: Option<FloatRect>,
 }
 
 impl Geometry {
-    fn root(layer_stack: u32) -> Self {
+    fn root() -> Self {
         Self {
             sx: 1.0,
             sy: 1.0,
@@ -457,7 +472,6 @@ impl Geometry {
             ty: 0.0,
             alpha: 1.0,
             hidden: false,
-            layer_stack,
             clip: None,
         }
     }
@@ -483,7 +497,8 @@ pub struct Compositor {
     /// Transactions waiting for a tick, per apply token (`None`: the null token), each queue in arrival order.
     queues: BTreeMap<Option<BinderKey>, VecDeque<TransactionState>>,
     frame: u64,
-    dirty: bool,
+    /// The layer stacks that changed since their last scene; one that holds stays here.
+    dirty: BTreeSet<u32>,
     counters: Counters,
     /// Whether the acquire fence with this descriptor number has signalled (never waits); see [`Compositor::with_fence_probe`].
     fence_signalled: fn(i32) -> bool,
@@ -510,7 +525,7 @@ impl Compositor {
             cache: HashMap::new(),
             queues: BTreeMap::new(),
             frame: 0,
-            dirty: false,
+            dirty: BTreeSet::new(),
             counters: Counters::default(),
             fence_signalled: every_fence_signalled,
             retired: Vec::new(),
@@ -585,7 +600,51 @@ impl Compositor {
 
     /// Whether the next tick has anything to do: the platform's frame clock may stay stopped otherwise.
     pub fn wants_frame(&self) -> bool {
-        self.dirty || self.pending_transactions() > 0 || !self.dead_handles.is_empty()
+        !self.dirty.is_empty() || self.pending_transactions() > 0 || !self.dead_handles.is_empty()
+    }
+
+    /// The layer stack `key` is drawn in: its root ancestor's (LayerSnapshotBuilder::updateSnapshot: a child takes its parent's layerStack, never its own). None: offscreen.
+    /// A layer under no root but ordered relative to one that is (itself or an ancestor) is drawn through that one, so in its stack.
+    fn stack_of(&self, mut key: BinderKey) -> Option<u32> {
+        // both loops bounded by the layer count: a parent or relative cycle has no stack
+        for _ in 0..=self.layers.len() {
+            let mut anchor = None;
+            for _ in 0..=self.layers.len() {
+                let l = self.layers.get(&key)?;
+                if let (None, Some(Relative::Layer(r))) = (anchor, l.relative_to) {
+                    anchor = Some(r);
+                }
+                match l.parent {
+                    Parent::Root => return Some(self.root_stack(l)),
+                    Parent::Layer(p) => key = p,
+                    Parent::Offscreen => break,
+                }
+            }
+            key = anchor?;
+        }
+        None
+    }
+
+    /// Root `l`'s stack: its own, or the oldest root's under the break ([`CompositorConfig::layer_stacks`]).
+    fn root_stack(&self, l: &Layer) -> u32 {
+        if self.config.layer_stacks {
+            return l.layer_stack;
+        }
+        self.layers
+            .values()
+            .filter(|r| r.parent == Parent::Root)
+            .min_by_key(|r| r.seq)
+            .map_or(l.layer_stack, |r| r.layer_stack)
+    }
+
+    /// `key` changed: its stack owes a scene. Called before and after a change that may move the layer to another stack.
+    fn mark_dirty(&mut self, key: BinderKey) {
+        self.dirty.extend(self.stack_of(key));
+    }
+
+    /// `key` is in a stack of `holding`.
+    fn held_back(&self, key: BinderKey, holding: &BTreeSet<u32>) -> bool {
+        self.stack_of(key).is_some_and(|s| holding.contains(&s))
     }
 
     /// A layer was created.
@@ -617,7 +676,7 @@ impl Compositor {
                 y: 0.0,
                 scale_x: 1.0,
                 scale_y: 1.0,
-                layer_stack: None,
+                layer_stack: spec.layer_stack,
                 flags: spec.flags,
                 alpha: 1.0,
                 crop: None,
@@ -637,38 +696,42 @@ impl Compositor {
                 handle_alive: true,
             },
         );
-        self.dirty = true;
+        self.mark_dirty(key);
         Ok(())
     }
 
     /// The window manager placed layer `id` in its parent (WindowState.updateSurfacePosition -> Transaction.setPosition on the window's surface, applied at once as SurfaceFlinger applies a
     /// transaction with no barrier). False: no layer has that id.
     pub fn set_position(&mut self, id: i32, x: f32, y: f32) -> bool {
-        let Some(l) = self.layers.values_mut().find(|l| l.id == id) else {
+        let Some((&key, l)) = self.layers.iter_mut().find(|(_, l)| l.id == id) else {
             return false;
         };
         if (l.x, l.y) != (x, y) {
             (l.x, l.y) = (x, y);
-            self.dirty = true;
+            self.mark_dirty(key);
         }
         true
     }
 
     /// The window manager's colour layer `id` (Dimmer's dim layer, Dimmer.java makeDimLayer: a colour layer): filled with `c.color` at `c.alpha`, cropped to `c.size` from its origin,
-    /// ordered `c.z` relative to layer `c.relative_to` (DimmerAnimationHelper.java:257 setRelativeLayer(dim, window, -1): just below the dimming window). Applied at once, as set_position.
+    /// ordered `c.z` relative to layer `c.relative_to` (DimmerAnimationHelper.java:257 setRelativeLayer(dim, window, -1): just below the dimming window), in that layer's stack. Applied at once, as set_position.
     /// False: no layer has id `id` or `c.relative_to`.
     pub fn set_color_layer(&mut self, id: i32, c: ColorLayer) -> bool {
-        let Some(anchor) = self
-            .layers
-            .iter()
-            .find(|(_, l)| l.id == c.relative_to)
-            .map(|(k, _)| *k)
-        else {
+        let of_id = |id: i32| {
+            self.layers
+                .iter()
+                .find(|(_, l)| l.id == id)
+                .map(|(k, _)| *k)
+        };
+        let (Some(anchor), Some(key)) = (of_id(c.relative_to), of_id(id)) else {
             return false;
         };
-        let Some(l) = self.layers.values_mut().find(|l| l.id == id) else {
-            return false;
-        };
+        self.mark_dirty(key);
+        let stack = self.stack_of(anchor);
+        let l = self.layers.get_mut(&key).expect("found above");
+        if let Some(stack) = stack {
+            l.layer_stack = stack;
+        }
         l.relative_to = Some(Relative::Layer(anchor));
         l.z = c.z;
         l.color = c.color;
@@ -679,7 +742,7 @@ impl Compositor {
             right: c.size.0,
             bottom: c.size.1,
         });
-        self.dirty = true;
+        self.mark_dirty(key);
         true
     }
 
@@ -693,15 +756,12 @@ impl Compositor {
         }
     }
 
-    /// Whether a queued transaction holds `key`: as a layer it changes, a new parent or a relative layer.
+    /// Whether a queued transaction holds `key` ([`named_layers`]).
     fn queued_hold(&self, key: BinderKey) -> bool {
-        self.queues.values().flatten().any(|t| {
-            t.composer_states.iter().any(|s| {
-                s.surface.key() == Some(key)
-                    || s.parent.as_ref().and_then(|p| p.handle.key()) == Some(key)
-                    || s.relative_layer.as_ref().and_then(|r| r.handle.key()) == Some(key)
-            })
-        })
+        self.queues
+            .values()
+            .flatten()
+            .any(|t| named_layers(t).any(|k| k == key))
     }
 
     /// Whether `l` has a parent: SurfaceFlinger's `parentId != UNASSIGNED`, which keeps a dead-handle layer alive (canBeDestroyed). A root and an offscreen layer have none.
@@ -744,8 +804,8 @@ impl Compositor {
     fn destroy(&mut self, handle: BinderKey) -> Vec<ClientCall> {
         let mut calls = Vec::new();
         self.dead_handles.remove(&handle);
+        self.mark_dirty(handle);
         if let Some(mut layer) = self.layers.remove(&handle) {
-            self.dirty = true;
             for l in self.layers.values_mut() {
                 if l.parent == Parent::Layer(handle) {
                     l.parent = Parent::Offscreen;
@@ -887,8 +947,10 @@ impl Compositor {
         })
     }
 
-    /// One frame tick at `now_ns`: apply what is due, answer callbacks, and build the scene if anything visible changed.
-    pub fn on_frame(&mut self, now_ns: i64) -> FrameOutput {
+    /// One frame tick at `now_ns`: apply what is due, answer callbacks, and build the scene of each stack that changed.
+    /// `holding`: the stacks whose last scene their presenter has not taken. Nothing of such a stack changes: a transaction naming one of its layers waits, with those behind it in its queue, and so does a handle's death. The untaken
+    /// scene names the layers' buffers and the presenter does not hold them yet, so a replaced or destroyed one would be released at once and its producer could overwrite what is about to be shown.
+    pub fn on_frame(&mut self, now_ns: i64, holding: &BTreeSet<u32>) -> FrameOutput {
         self.frame += 1;
         for l in self.layers.values_mut() {
             l.latched_this_frame = false;
@@ -899,6 +961,7 @@ impl Compositor {
         let (mut due, held): (Vec<BinderKey>, Vec<BinderKey>) = self
             .dead_handles
             .iter()
+            .filter(|k| !self.held_back(**k, holding))
             .partition(|k| !self.config.hold_handles || !self.queued_hold(**k));
         self.counters.handle_deaths_deferred += held.len() as u64;
         // the break: every death before the tick's transactions, which then meet unknown layers
@@ -908,7 +971,7 @@ impl Compositor {
         let tokens: Vec<_> = self.queues.keys().copied().collect();
         for token in tokens {
             while let Some(front) = self.queues.get(&token).and_then(VecDeque::front) {
-                if self.blocked(front) {
+                if self.blocked(front) || named_layers(front).any(|k| self.held_back(k, holding)) {
                     break;
                 }
                 if self.fence_pending(front) {
@@ -924,14 +987,20 @@ impl Compositor {
         self.queues.retain(|_, q| !q.is_empty());
         self.process_dead_handles(due, &mut calls);
         self.complete(applied, now_ns, &mut calls);
-        let scene = if std::mem::take(&mut self.dirty) {
-            let (scene, unbounded) = self.build_scene();
-            self.counters.unbounded_skipped += unbounded;
-            Some(scene)
-        } else {
-            None
-        };
-        FrameOutput { scene, calls }
+        let (waiting, due): (BTreeSet<u32>, BTreeSet<u32>) = std::mem::take(&mut self.dirty)
+            .into_iter()
+            .partition(|s| holding.contains(s));
+        self.dirty = waiting;
+        let mut scenes = Vec::new();
+        if !due.is_empty() {
+            let order = self.z_order();
+            for stack in due {
+                let (scene, unbounded) = self.build_scene(stack, &order);
+                self.counters.unbounded_skipped += unbounded;
+                scenes.push(scene);
+            }
+        }
+        FrameOutput { scenes, calls }
     }
 
     fn apply(&mut self, t: TransactionState, calls: &mut Vec<ClientCall>) -> Applied {
@@ -988,6 +1057,7 @@ impl Compositor {
             return None;
         }
         self.counters.layer_states_applied += 1;
+        self.mark_dirty(key);
         let w = s.what;
         let mut handled = 0u64;
         let mut frame_number = 0u64;
@@ -1038,7 +1108,7 @@ impl Compositor {
                 handled |= what::E_FLAGS_CHANGED;
             }
             if w & what::E_LAYER_STACK_CHANGED != 0 {
-                l.layer_stack = Some(s.layer_stack);
+                l.layer_stack = s.layer_stack;
                 handled |= what::E_LAYER_STACK_CHANGED;
             }
             if w & what::E_CROP_CHANGED != 0 {
@@ -1084,7 +1154,7 @@ impl Compositor {
             frame_number = change.frame;
             previous_release = change.carried;
         }
-        self.dirty = true;
+        self.mark_dirty(key);
         for &(bit, name) in what::ALL {
             if w & bit != 0 && handled & bit == 0 {
                 self.counters.ignore(name);
@@ -1357,7 +1427,7 @@ impl Compositor {
         // an offscreen layer drawn through its relative parent transforms from the offscreen root, which has no transform
         let parent = match l.parent {
             Parent::Layer(p) => self.geometry(p, depth + 1)?,
-            Parent::Root | Parent::Offscreen => Geometry::root(self.config.layer_stack),
+            Parent::Root | Parent::Offscreen => Geometry::root(),
         };
         let own = Geometry {
             sx: parent.sx * l.scale_x,
@@ -1366,7 +1436,6 @@ impl Compositor {
             ty: parent.ty + parent.sy * l.y,
             alpha: parent.alpha * l.alpha,
             hidden: parent.hidden || l.flags & layer_flags::HIDDEN != 0,
-            layer_stack: l.layer_stack.unwrap_or(parent.layer_stack),
             clip: parent.clip,
         };
         let clip = match l.crop {
@@ -1436,16 +1505,19 @@ impl Compositor {
         }
     }
 
-    /// The scene, and how many colour or sideband layers it skipped for having no bounds ([`Counters::unbounded_skipped`]).
-    fn build_scene(&self) -> (Scene, u64) {
+    /// The scene of layer stack `stack` from the draw list `order` ([`Compositor::z_order`]), and how many colour or sideband layers it skipped for having no bounds ([`Counters::unbounded_skipped`]).
+    fn build_scene(&self, stack: u32, order: &[BinderKey]) -> (Scene, u64) {
         let mut quads = Vec::new();
         let mut unbounded = 0;
-        for key in self.z_order() {
+        for &key in order {
+            if self.stack_of(key) != Some(stack) {
+                continue;
+            }
             let l = &self.layers[&key];
             let Some(g) = self.geometry(key, 0) else {
                 continue;
             };
-            if g.hidden || g.alpha <= 0.0 || g.layer_stack != self.config.layer_stack {
+            if g.hidden || g.alpha <= 0.0 {
                 continue;
             }
             // a layer with a sideband stream shows the stream, whatever buffer it holds (SurfaceFlinger composes it as Composition::SIDEBAND); bounds as a colour layer's
@@ -1538,7 +1610,7 @@ impl Compositor {
         (
             Scene {
                 frame: self.frame,
-                layer_stack: self.config.layer_stack,
+                layer_stack: stack,
                 quads,
             },
             unbounded,

@@ -18,7 +18,7 @@ use atl_compositor::model::CompositorConfig;
 use atl_platform_ui::{LooperPoster, PhysSize, PlatformUi, Scale, WindowAttributes};
 
 use crate::host::{Composer, ComposerConfig, Presenter, VmHost};
-use crate::input::{self, Message};
+use crate::input::{self, Message, ONLY_TASK};
 use crate::mailbox::Mailbox;
 use crate::outbox::Outbox;
 use crate::sink::{FirstFrame, ReportSink};
@@ -221,7 +221,8 @@ pub fn start(host: Arc<dyn VmHost>, window: Option<OpenWindow>) -> Result<Arc<Co
     let composer = Composer::new(ComposerConfig {
         display,
         compositor: CompositorConfig {
-            // break `z-order`: siblings ignore their z; break `queue`: no queued buffer is latched; break `handle-hold`: queued transactions do not keep their layers
+            // break `one-stack`: every root layer is in the oldest root's stack; break `z-order`: siblings ignore their z; break `queue`: no queued buffer is latched; break `handle-hold`: queued transactions do not keep their layers
+            layer_stacks: !cfg!(feature = "break-one-stack"),
             z_order: !cfg!(feature = "break-z-order"),
             latch_buffers: !cfg!(feature = "break-queue"),
             hold_handles: !cfg!(feature = "break-handle-hold"),
@@ -278,7 +279,7 @@ pub fn start(host: Arc<dyn VmHost>, window: Option<OpenWindow>) -> Result<Arc<Co
                     ReportSink(std::io::stderr()),
                     move || {
                         // the script goes in at the first frame; the input thread owns the publisher
-                        let _ = first_frame.send(Message::FirstFrame);
+                        let _ = first_frame.send(Message::FirstFrame(ONLY_TASK));
                     },
                 ))),
             )

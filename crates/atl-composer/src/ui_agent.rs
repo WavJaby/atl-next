@@ -15,7 +15,7 @@ use atl_services_wire::ui_agent::{BnUiAgent, IUiAgent};
 use binder::{BinderFeatures, Interface, SpIBinder, StatusCode};
 
 use crate::host::{Composer, VmHost};
-use crate::input::{InputSender, Message};
+use crate::input::{InputSender, Message, ONLY_TASK};
 use crate::service;
 use crate::task_reports::TaskReports;
 
@@ -86,7 +86,12 @@ impl IUiAgent for UiAgent {
 
     fn input_server(&self, token: SpIBinder, fd: OwnedFd, flags: i32) -> Result<(), StatusCode> {
         self.input
-            .send(Message::Window { token, fd, flags })
+            .send(Message::Window {
+                task: ONLY_TASK,
+                token,
+                fd,
+                flags,
+            })
             .map_err(|_| StatusCode::DEAD_OBJECT)
     }
 
