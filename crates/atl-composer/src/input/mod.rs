@@ -49,9 +49,10 @@ pub enum Message {
     Event(i32, InputEvent),
 }
 
-/// The Task every sender names while a process has one window: the app side does not know the services' number for it.
+/// The Task every sender names, and the layer stack of the window's root, while a process has one window: the app side does not know the services' number for it. Not 0: stack 0
+/// is host.rs `NO_TASK_STACK`, which no window shows.
 #[cfg(feature = "converter")]
-pub const ONLY_TASK: i32 = 0;
+pub const ONLY_TASK: i32 = 1;
 
 /// WindowManager.LayoutParams flags InputDispatcher acts on (WMS hands them over as WindowInfo inputConfig NOT_FOCUSABLE / NOT_TOUCHABLE).
 pub const FLAG_NOT_FOCUSABLE: i32 = 0x8;

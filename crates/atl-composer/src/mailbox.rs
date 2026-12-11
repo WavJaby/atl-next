@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! UI mode's hand-off between the composer's clock thread and the toolkit thread (design: composer threading S2). Toolkit-neutral: no GTK here.
+//! UI mode's hand-off between the composer's clock thread and the toolkit thread (design: composer threading S2), one per Task's window (its layer stack). Toolkit-neutral: no GTK here.
 //! - One slot: the clock publishes a scene, the toolkit takes it. The slot's untaken scene is the composer's pending present (its "present fence not signalled"): the clock does not latch over it
 //!   ([`Latch::pending_since`], host.rs `BACKPRESSURE_BOUND_NS`). Past that bound the window is not presenting, and the clock publishes over it, latest wins: the replaced scene is dropped, and the core released
 //!   its buffers at the latch that replaced them (a replaced, never-shown buffer goes back with its acquire fence, Layer.cpp:852-870).
@@ -30,6 +30,20 @@ pub struct MailboxStats {
     pub reports: u64,
     /// Most buffers held on one layer right after a report (between frame cycles): 1 = only the one on screen.
     pub max_held_per_layer: u64,
+}
+
+impl MailboxStats {
+    /// Two windows' counts as one line: sums, the per-layer maximum the larger.
+    pub fn merged(self, o: Self) -> Self {
+        Self {
+            published: self.published + o.published,
+            taken: self.taken + o.taken,
+            dropped: self.dropped + o.dropped,
+            refused: self.refused + o.refused,
+            reports: self.reports + o.reports,
+            max_held_per_layer: self.max_held_per_layer.max(o.max_held_per_layer),
+        }
+    }
 }
 
 #[derive(Debug, Default)]

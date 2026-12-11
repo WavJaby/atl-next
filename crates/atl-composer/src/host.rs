@@ -6,11 +6,11 @@
 //! not while the last present is pending (bounded: [`BACKPRESSURE_BOUND_NS`]; never for a producer on the window's own thread: [`Latching::LatchSameThread`]); the clock still ticks and sends vsync.
 //! Calls into libgui are never made with the lock held, and the end of a layer handle only queues its destruction for the next tick: libgui may release a handle from inside its own locks.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use atl_compositor::callbacks::{ON_RELEASE_BUFFER, ON_TRANSACTION_COMPLETED};
@@ -34,7 +34,7 @@ use binder::{
 };
 use rustix::time::{ClockId, clock_gettime};
 
-use crate::mailbox::{Latch, Mailbox};
+use crate::mailbox::{Latch, Mailbox, MailboxStats};
 use crate::objects::ObjectMap;
 use crate::sink::SceneSink;
 use crate::{bridge, clock, listener, vsync};
@@ -66,7 +66,8 @@ fn acquire_signalled(fd: i32) -> bool {
 
 /// What one tick hands the present thread.
 struct Frame {
-    scene: Option<Scene>,
+    /// Headless: the tick's scenes, one per layer stack that changed, ascending; UI mode publishes into the mailboxes instead.
+    scenes: Vec<Scene>,
     calls: Vec<ClientCall>,
     /// Release fences the window exported for this frame's releases, by descriptor number (the number the call's `release_fence` names); closed once the calls are delivered.
     fences: HashMap<i32, OwnedFd>,
@@ -75,13 +76,13 @@ struct Frame {
 impl Frame {
     /// The descriptors the present thread will use: every quad's buffer, and the calls' release channels and release fences.
     fn fds(&self) -> Vec<i32> {
-        fds_of(self.scene.as_ref(), &self.calls)
+        fds_of(&self.scenes, &self.calls)
     }
 }
 
-/// The descriptors a tick's output names that must stay open until it is delivered: the scene's buffers, and each call's release channel and release fence (an acquire fence the core released a buffer with).
-fn fds_of(scene: Option<&Scene>, calls: &[ClientCall]) -> Vec<i32> {
-    let mut fds: Vec<i32> = scene
+/// The descriptors a tick's output names that must stay open until it is delivered: the scenes' buffers, and each call's release channel and release fence (an acquire fence the core released a buffer with).
+fn fds_of(scenes: &[Scene], calls: &[ClientCall]) -> Vec<i32> {
+    let mut fds: Vec<i32> = scenes
         .iter()
         .flat_map(|s| &s.quads)
         .filter_map(Quad::buffer)
@@ -106,8 +107,9 @@ fn fds_of(scene: Option<&Scene>, calls: &[ClientCall]) -> Vec<i32> {
 pub enum Presenter {
     /// Headless: the present thread hands each scene to the sink, then delivers that tick's calls.
     Sink(Box<dyn SceneSink>),
-    /// UI mode: the clock publishes each scene into the window's mailbox (the window takes the latest on its own thread) and asks the window for a frame ([`Composer::set_frame_requester`]).
-    Window(Arc<Mailbox>),
+    /// UI mode: the clock publishes each layer stack's scene into that stack's mailbox ([`Composer::mailbox`]; the Task's window takes the latest on its own thread) and asks that window for a frame
+    /// ([`Composer::set_frame_requester`]). Stack [`NO_TASK_STACK`] has no window: its scenes are counted (`scenes_unshown`) and dropped.
+    Window,
 }
 
 /// What a compositor is built with.
@@ -133,10 +135,11 @@ pub struct ComposerConfig {
 /// frame-done wait grows with surface area), and short enough that a stalled window costs the app 6 vsyncs, not a blocked dequeueBuffer.
 pub const BACKPRESSURE_BOUND_NS: i64 = 100_000_000;
 
-/// The layer stack every root layer is made in and the presenter shows, while a process has one window.
-const ONLY_STACK: u32 = 0;
+/// The layer stack of a root layer an app makes without a parent (`createSurface`): no Task's, so no window shows it (SurfaceFlinger keeps such a layer of an unprivileged caller offscreen).
+/// A Task's window root is in the stack numbered by its Task (positive, tasks.rs in the services), so no Task's stack is this one. Headless, the sink shows every stack.
+pub const NO_TASK_STACK: u32 = 0;
 
-/// What a UI-mode tick does with the core.
+/// What a UI-mode tick does with the core, for one layer stack's mailbox.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Latching {
     /// The slot is empty: the tick latches (SurfaceFlinger: no present fence pending, or none yet at the first frame).
@@ -168,6 +171,35 @@ fn latch_rule(pending_since: Option<i64>, at_ns: i64, same_thread: bool) -> Latc
     }
 }
 
+/// One UI-mode tick over every stack that has a mailbox, from each stack's [`latch_rule`]. A window that takes no frames (hidden, minimised) holds only its own stack: the others latch.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TickRule {
+    /// Every stack with a mailbox holds (and there is one): the core is not run at all, as with one window.
+    hold_all: bool,
+    /// The stacks whose transactions wait and which give no scene ([`Compositor::on_frame`]'s `holding`).
+    holding: BTreeSet<u32>,
+    /// Some stack latches over its untaken scene: past the bound, or for a producer on the take thread.
+    unpainted: bool,
+    same_thread: bool,
+}
+
+fn tick_rule(stacks: impl IntoIterator<Item = (u32, Latching)>) -> TickRule {
+    let mut rule = TickRule::default();
+    let mut latches = false;
+    for (stack, latching) in stacks {
+        match latching {
+            Latching::Hold => {
+                rule.holding.insert(stack);
+            }
+            Latching::Latch => latches = true,
+            Latching::LatchUnpainted => (rule.unpainted, latches) = (true, true),
+            Latching::LatchSameThread => (rule.same_thread, latches) = (true, true),
+        }
+    }
+    rule.hold_all = !latches && !rule.holding.is_empty();
+    rule
+}
+
 /// What happened, for the log line and the tests: the visible record that the compositor ran.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
@@ -185,8 +217,10 @@ pub struct Stats {
     pub transactions: u64,
     /// Layers created.
     pub layers_created: u64,
-    /// Scenes handed to the sink.
+    /// Scenes handed to the sink (headless) or published into a window's mailbox (UI mode).
     pub scenes: u64,
+    /// UI mode: scenes of [`NO_TASK_STACK`], which no window shows (dropped).
+    pub scenes_unshown: u64,
     /// Vsync events written to a client.
     pub vsync_sent: u64,
     /// Vsync events dropped because the client's channel was full or gone.
@@ -250,8 +284,8 @@ struct State {
     counters_logged_ns: Option<i64>,
     counters_pending: bool,
     stats: Stats,
-    /// UI mode's window mailbox (lock order: this state, then the mailbox); None headless.
-    mailbox: Option<Arc<Mailbox>>,
+    /// UI mode's mailboxes by layer stack (= Task), each made at the first mention of its stack (lock order: this state, then the mailboxes by ascending stack); None headless.
+    mailboxes: Option<BTreeMap<u32, Arc<Mailbox>>>,
     /// Ids of the buffer-setting transactions the window's take thread queued that the core has not applied yet ([`Latching::LatchSameThread`]); each latch drops the applied ones. Not "queue empty":
     /// another layer's producer (a SurfaceView thread) can keep the queue non-empty for good -> the mark would never clear and every later tick would latch (backpressure off for every layer).
     taker_queued: Vec<u64>,
@@ -270,6 +304,22 @@ struct VsyncCounters {
 }
 
 impl State {
+    /// The mailboxes, ascending by stack (their lock order); empty headless.
+    fn mailboxes(&self) -> Vec<(u32, Arc<Mailbox>)> {
+        self.mailboxes
+            .iter()
+            .flatten()
+            .map(|(stack, m)| (*stack, Arc::clone(m)))
+            .collect()
+    }
+
+    /// Stack `stack`'s mailbox, made at its first mention; None headless.
+    fn mailbox(&mut self, stack: u32) -> Option<Arc<Mailbox>> {
+        Some(Arc::clone(
+            self.mailboxes.as_mut()?.entry(stack).or_default(),
+        ))
+    }
+
     fn wants_frame(&self) -> bool {
         self.compositor.wants_frame() || self.events.wants_frame() || !self.pending_calls.is_empty()
     }
@@ -322,9 +372,14 @@ impl State {
         let c = self.compositor.counters();
         let s = &self.stats;
         let ignored: Vec<String> = c.ignored.iter().map(|(k, n)| format!("{k}:{n}")).collect();
-        let m = self.mailbox.as_ref().map(|m| m.stats()).unwrap_or_default();
+        let m = self
+            .mailboxes
+            .iter()
+            .flatten()
+            .map(|(_, m)| m.stats())
+            .fold(MailboxStats::default(), MailboxStats::merged);
         format!(
-            "composer: counters ticks={} latches={} backpressure_holds={} latches_unpainted={} backpressure_same_thread={} transactions={} layers_created={} layers_alive={} transactions_applied={} layer_states={} unknown_layer={} handle_deaths_deferred={} layers_kept_by_parent={} layers_offscreen={} buffers_acquired={} buffers_released={} completions={} scenes={} scenes_taken={} scenes_dropped={} presents_refused={} release_reports={} max_held_per_layer={} vsync_sent={} vsync_dropped={} callbacks_sent={} callbacks_failed={} releases_on_channel={} releases_peer_gone={} releases_fenced={} releases_fenced_unmatched={} releases_carried={} releases_held={} completions_held={} fence_waits={} fds_held={} fds_taken={} fds_closed={} post_draw_received={} post_draw_applied={} ticks_short={} tick_late_max_us={} tick_intervals={} vsync_source={} vsync_samples={} vsync_samples_other={} vsync_source_changes={} ignored={}",
+            "composer: counters ticks={} latches={} backpressure_holds={} latches_unpainted={} backpressure_same_thread={} transactions={} layers_created={} layers_alive={} transactions_applied={} layer_states={} unknown_layer={} handle_deaths_deferred={} layers_kept_by_parent={} layers_offscreen={} buffers_acquired={} buffers_released={} completions={} scenes={} scenes_unshown={} scenes_taken={} scenes_dropped={} presents_refused={} release_reports={} max_held_per_layer={} vsync_sent={} vsync_dropped={} callbacks_sent={} callbacks_failed={} releases_on_channel={} releases_peer_gone={} releases_fenced={} releases_fenced_unmatched={} releases_carried={} releases_held={} completions_held={} fence_waits={} fds_held={} fds_taken={} fds_closed={} post_draw_received={} post_draw_applied={} ticks_short={} tick_late_max_us={} tick_intervals={} vsync_source={} vsync_samples={} vsync_samples_other={} vsync_source_changes={} ignored={}",
             s.ticks,
             s.latches,
             s.backpressure_holds,
@@ -343,6 +398,7 @@ impl State {
             c.buffers_released,
             c.completions_sent,
             s.scenes,
+            s.scenes_unshown,
             m.taken,
             m.dropped,
             m.refused,
@@ -386,8 +442,8 @@ pub struct Composer {
     state: Mutex<State>,
     /// The clock thread parks on this while nothing wants a frame and no release report waits.
     wake: clock::Wake,
-    /// UI mode: asks the window for a frame after a publish ([`Composer::set_frame_requester`]).
-    frame_request: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// UI mode: asks a stack's window for a frame after a publish into its mailbox ([`Composer::set_frame_requester`]). A leaf lock: the requester is cloned out and called with no lock held.
+    frame_request: Mutex<BTreeMap<u32, FrameRequest>>,
     /// The vsync source tier and the grid it gives ([`Composer::on_presented`], [`Composer::grid`]). A leaf lock: taken alone, never with the core's.
     vsync: Mutex<clock::VsyncSource>,
     /// Its counters, shared with the state's counters line.
@@ -404,6 +460,9 @@ pub struct Composer {
     /// ComposerConfig::backpressure.
     backpressure: bool,
 }
+
+/// Asks one window for a frame, from any thread.
+type FrameRequest = Arc<dyn Fn() + Send + Sync>;
 
 pub trait ILayerHandle: Interface {}
 
@@ -486,12 +545,12 @@ impl Composer {
                 counters_logged_ns: None,
                 counters_pending: false,
                 stats: Stats::default(),
-                mailbox: None,
+                mailboxes: None,
                 taker_queued: Vec::new(),
                 vsync: Arc::clone(&vsync_counters),
             }),
             wake: clock::Wake::default(),
-            frame_request: OnceLock::new(),
+            frame_request: Mutex::default(),
             vsync: Mutex::new(clock::VsyncSource::default()),
             vsync_counters,
             stop: AtomicBool::new(false),
@@ -513,11 +572,32 @@ impl Composer {
         self.wake.kick();
     }
 
-    /// UI mode: `request` asks the window for one frame, from any thread; the clock calls it after each publish. Set once, when the window exists.
-    pub fn set_frame_requester(&self, request: Box<dyn Fn() + Send + Sync>) {
-        if self.frame_request.set(request).is_err() {
-            tracing::warn!("atl-composer: ui: a second frame requester refused");
+    /// UI mode: `request` asks stack `stack`'s window for one frame, from any thread; the clock calls it after each publish into that stack's mailbox. Set once per stack, when its window exists.
+    pub fn set_frame_requester(&self, stack: u32, request: FrameRequest) {
+        let mut requests = self.frame_request.lock().unwrap_or_else(|e| e.into_inner());
+        if requests.contains_key(&stack) {
+            tracing::warn!("atl-composer: ui: a second frame requester of stack {stack} refused");
+            return;
         }
+        requests.insert(stack, request);
+    }
+
+    /// Asks stack `stack`'s window for a frame; nothing before it has a requester (its scene waits in the mailbox).
+    fn request_frame(&self, stack: u32) {
+        let request = self
+            .frame_request
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&stack)
+            .cloned();
+        if let Some(request) = request {
+            request();
+        }
+    }
+
+    /// UI mode: Task `stack`'s mailbox, the one its window takes from; made at the first mention of the stack, so a scene published before the window exists waits there. None headless.
+    pub fn mailbox(&self, stack: u32) -> Option<Arc<Mailbox>> {
+        self.lock().mailbox(stack)
     }
 
     /// UI mode: the window showed a frame (its presentation feedback, in order). It feeds the vsync source tier: a vsync sample is the hardware tier's phase from the next tick; any sample's
@@ -626,11 +706,14 @@ impl Composer {
         match decoded {
             Ok(t) => {
                 st.stats.transactions += 1;
-                let taker = st.mailbox.as_deref().and_then(|m| m.latch().taker());
+                let tid = rustix::thread::gettid().as_raw_nonzero().get();
+                let from_taker = st
+                    .mailboxes
+                    .iter()
+                    .flatten()
+                    .any(|(_, m)| m.latch().taker() == Some(tid));
                 // only a buffer can leave this thread waiting in dequeueBuffer; its geometry-only transactions (ViewRootImpl) block nothing
-                if taker == Some(rustix::thread::gettid().as_raw_nonzero().get())
-                    && t.composer_states.iter().any(|s| s.sets_buffer())
-                {
+                if from_taker && t.composer_states.iter().any(|s| s.sets_buffer()) {
                     st.taker_queued.push(t.id);
                 }
                 st.compositor.queue_transaction(t);
@@ -702,12 +785,13 @@ impl Composer {
         }
     }
 
-    /// `createSurface`: a layer with a new handle. `parent` is the handle of the parent layer (null: a root); `fills_color`, `flags` as [`LayerSpec::fills_color`], [`LayerSpec::flags`].
-    /// Returns the handle and the layer id.
+    /// `createSurface`: a layer with a new handle. `parent` is the handle of the parent layer (null: a root, in `layer_stack`: a Task's window root in its Task's, an app's own root in
+    /// [`NO_TASK_STACK`]; a child takes its parent's); `fills_color`, `flags` as [`LayerSpec::fills_color`], [`LayerSpec::flags`]. Returns the handle and the layer id.
     pub fn create_layer(
         self: &Arc<Self>,
         name: &str,
         parent: Option<&mut SpIBinder>,
+        layer_stack: u32,
         fills_color: bool,
         flags: u32,
     ) -> Result<(SpIBinder, i32), StatusCode> {
@@ -728,7 +812,7 @@ impl Composer {
             id,
             name: name.to_owned(),
             parent,
-            layer_stack: ONLY_STACK,
+            layer_stack,
             fills_color,
             flags,
         });
@@ -761,27 +845,29 @@ impl Composer {
         Ok(())
     }
 
-    /// The hold set the core honours: the mailbox's, or empty under the gate's break (`hold_shown` false).
-    fn held(&self, latch: &Latch<'_>) -> BTreeSet<u64> {
-        if self.hold_shown {
-            latch.held()
-        } else {
-            BTreeSet::new()
-        }
-    }
-
-    /// Under the core lock and the mailbox latch: the core learns what the window holds now, and when the window reported, the replaced buffers it no longer holds are released, with the read fences it
-    /// exported (moved into `fences`, open until the calls are delivered), followed by the completions they held back.
+    /// Under the core lock and every mailbox's latch: the core learns what the windows hold now, and when a window reported, the replaced buffers no window holds are released, with the read fences
+    /// they exported (moved into `fences`, open until the calls are delivered), followed by the completions they held back. The hold set is the union of all windows' (or empty under the gate's
+    /// break, `hold_shown` false): the core keeps one hold set, so one window's alone would release the buffers another window shows.
     fn presenter_releases(
         &self,
         st: &mut State,
-        latch: &mut Latch<'_>,
+        latches: &mut [(u32, Latch<'_>)],
         fences: &mut HashMap<i32, OwnedFd>,
     ) -> Vec<ClientCall> {
-        let held = self.held(latch);
+        let held: BTreeSet<u64> = if self.hold_shown {
+            latches.iter().flat_map(|(_, l)| l.held()).collect()
+        } else {
+            BTreeSet::new()
+        };
         st.compositor.set_held(&held);
         st.read_fences.retain(|id, _| !held.contains(id));
-        let Some(mut report) = latch.take_report() else {
+        let mut reported: Option<HashMap<u64, OwnedFd>> = None;
+        for (_, latch) in latches.iter_mut() {
+            if let Some(report) = latch.take_report() {
+                reported.get_or_insert_default().extend(report);
+            }
+        }
+        let Some(mut report) = reported else {
             return Vec::new();
         };
         let mut calls = st.compositor.painted(&held);
@@ -914,14 +1000,14 @@ impl Composer {
             clock::Tier::FreeRunning.name(),
             match presenter {
                 Presenter::Sink(_) => "headless: no display presents",
-                Presenter::Window(_) => "no vsync presentation sample yet",
+                Presenter::Window => "no vsync presentation sample yet",
             },
             atl_services_types::display_model::period_ns(self.display().refresh_hz)
         );
         let sink = match presenter {
             Presenter::Sink(sink) => Some(sink),
-            Presenter::Window(mailbox) => {
-                self.lock().mailbox = Some(mailbox);
+            Presenter::Window => {
+                self.lock().mailboxes = Some(BTreeMap::new());
                 // the gate's no-deadlock row reads the bound from here
                 tracing::info!(
                     "atl-composer: ui: backpressure={} bound_ms={}",
@@ -958,11 +1044,11 @@ impl Composer {
             if self.stop.load(Ordering::Acquire) {
                 return;
             }
-            let (wants, mailbox) = {
+            let (wants, mailboxes) = {
                 let st = self.lock();
-                (st.wants_frame(), st.mailbox.clone())
+                (st.wants_frame(), st.mailboxes())
             };
-            let reported = mailbox.as_deref().is_some_and(Mailbox::has_report);
+            let reported = mailboxes.iter().any(|(_, m)| m.has_report());
             if !wants {
                 if reported {
                     // an error means the present thread is gone: the process is ending
@@ -990,24 +1076,23 @@ impl Composer {
             std::thread::sleep(Duration::from_nanos(u64::try_from(at - now).unwrap_or(0)));
             let (frame, published) = self.tick(at, interval);
             let _ = frames.send(frame);
-            if published && let Some(request) = self.frame_request.get() {
-                request();
+            for stack in published {
+                self.request_frame(stack);
             }
         }
     }
 
-    /// The window's release report between ticks, as a frame of its own for the present thread.
+    /// The windows' release reports between ticks, as a frame of its own for the present thread.
     fn release_frame(&self) -> Frame {
         let mut st = self.lock();
         let mut fences = HashMap::new();
-        let mailbox = st.mailbox.clone();
-        let mut calls = Vec::new();
-        if let Some(m) = mailbox.as_deref() {
-            let mut latch = m.latch();
-            calls = self.presenter_releases(&mut st, &mut latch, &mut fences);
-        }
+        let mailboxes = st.mailboxes();
+        let mut latches: Vec<(u32, Latch<'_>)> =
+            mailboxes.iter().map(|(s, m)| (*s, m.latch())).collect();
+        let calls = self.presenter_releases(&mut st, &mut latches, &mut fences);
+        drop(latches);
         let frame = Frame {
-            scene: None,
+            scenes: Vec::new(),
             calls,
             fences,
         };
@@ -1015,10 +1100,10 @@ impl Composer {
         frame
     }
 
-    /// One frame clock tick at `at_ns`: the core applies what is due, vsync goes out, and the frame is returned for the present thread to show (headless) and deliver; UI mode publishes the scene
-    /// into the mailbox under the same hold of both locks, so the window never takes a scene whose buffers this latch released. While the window has not taken the last one the tick holds instead ([`latch_rule`]).
-    /// True when a scene was published. Nothing here waits on pixels or on the window: a tick that did would miss the next grid point, and every client's vsync with it.
-    fn tick(&self, at_ns: i64, interval_ns: i64) -> (Frame, bool) {
+    /// One frame clock tick at `at_ns`: the core applies what is due, vsync goes out, and the frame is returned for the present thread to show (headless) and deliver; UI mode publishes each stack's scene
+    /// into its mailbox under the same hold of the core lock and every mailbox's, so no window takes a scene whose buffers this latch released. A stack whose window has not taken its last scene holds
+    /// instead ([`latch_rule`], [`tick_rule`]). Returns the stacks published into. Nothing here waits on pixels or on a window: a tick that did would miss the next grid point, and every client's vsync with it.
+    fn tick(&self, at_ns: i64, interval_ns: i64) -> (Frame, Vec<u32>) {
         let mut st = self.lock();
         st.stats.ticks += 1;
         if let Some(last) = st.last_tick_ns {
@@ -1035,44 +1120,41 @@ impl Composer {
         st.last_tick_ns = Some(at_ns);
         let late_us = u64::try_from((monotonic_ns() - at_ns) / 1000).unwrap_or(0);
         st.stats.tick_late_max_us = st.stats.tick_late_max_us.max(late_us);
-        let mailbox = st.mailbox.clone();
-        let mut latch = mailbox.as_deref().map(Mailbox::latch);
+        let ui = st.mailboxes.is_some();
+        let mailboxes = st.mailboxes();
+        let mut latches: Vec<(u32, Latch<'_>)> =
+            mailboxes.iter().map(|(s, m)| (*s, m.latch())).collect();
         let mut all = std::mem::take(&mut st.pending_calls);
         let mut fences = HashMap::new();
-        if let Some(l) = latch.as_mut() {
-            all.extend(self.presenter_releases(&mut st, l, &mut fences));
+        if ui {
+            all.extend(self.presenter_releases(&mut st, &mut latches, &mut fences));
         }
-        let latching = match latch.as_ref() {
-            Some(l) if self.backpressure => {
-                latch_rule(l.pending_since(), at_ns, !st.taker_queued.is_empty())
-            }
-            _ => Latching::Latch,
+        let rule = if self.backpressure {
+            let same_thread = !st.taker_queued.is_empty();
+            tick_rule(
+                latches
+                    .iter()
+                    .map(|(s, l)| (*s, latch_rule(l.pending_since(), at_ns, same_thread))),
+            )
+        } else {
+            TickRule::default()
         };
-        let FrameOutput { scenes, calls } = match latching {
-            Latching::Hold => {
-                st.stats.backpressure_holds += 1;
-                FrameOutput::default()
-            }
-            Latching::Latch | Latching::LatchUnpainted | Latching::LatchSameThread => {
-                st.stats.latches += 1;
-                match latching {
-                    Latching::LatchUnpainted => st.stats.latches_unpainted += 1,
-                    Latching::LatchSameThread => st.stats.backpressure_same_thread += 1,
-                    _ => {}
-                }
-                // the one stack holds or not as a whole: holding, the core is not run at all (above)
-                let out = st.compositor.on_frame(at_ns, &BTreeSet::new());
-                let State {
-                    compositor,
-                    taker_queued,
-                    ..
-                } = &mut *st;
-                taker_queued.retain(|&id| compositor.is_queued(id));
-                out
-            }
+        let FrameOutput { scenes, calls } = if rule.hold_all {
+            st.stats.backpressure_holds += 1;
+            FrameOutput::default()
+        } else {
+            st.stats.latches += 1;
+            st.stats.latches_unpainted += u64::from(rule.unpainted);
+            st.stats.backpressure_same_thread += u64::from(rule.same_thread);
+            let out = st.compositor.on_frame(at_ns, &rule.holding);
+            let State {
+                compositor,
+                taker_queued,
+                ..
+            } = &mut *st;
+            taker_queued.retain(|&id| compositor.is_queued(id));
+            out
         };
-        // an app may move a root to another stack (eLayerStackChanged): no display shows that one
-        let scene = scenes.into_iter().find(|s| s.layer_stack == ONLY_STACK);
         st.next_vsync_id += 1;
         let tick = FrameTick {
             vsync_id: st.next_vsync_id,
@@ -1090,21 +1172,34 @@ impl Composer {
                 st.stats.vsync_dropped += 1;
             }
         }
-        if scene.is_some() {
-            st.stats.scenes += 1;
-        }
         all.extend(calls);
         Self::kept_read_fences(&mut st, &mut all, &mut fences);
-        let (scene, published) = match (latch.as_mut(), scene) {
-            (Some(l), Some(scene)) => {
-                l.publish(scene, at_ns);
-                (None, true)
+        let mut shown = Vec::new();
+        let mut published = Vec::new();
+        for scene in scenes {
+            let stack = scene.layer_stack;
+            if !ui {
+                st.stats.scenes += 1;
+                shown.push(scene);
+            } else if stack == NO_TASK_STACK {
+                st.stats.scenes_unshown += 1;
+            } else {
+                st.stats.scenes += 1;
+                match latches.iter_mut().find(|(s, _)| *s == stack) {
+                    Some((_, latch)) => latch.publish(scene, at_ns),
+                    // the stack's first mention: its mailbox is made here, under the core lock, so no other thread holds its latch yet (the lock order is not at stake)
+                    None => {
+                        if let Some(m) = st.mailbox(stack) {
+                            m.latch().publish(scene, at_ns);
+                        }
+                    }
+                }
+                published.push(stack);
             }
-            (_, scene) => (scene, false),
-        };
-        drop(latch);
+        }
+        drop(latches);
         let frame = Frame {
-            scene,
+            scenes: shown,
             calls: all,
             fences,
         };
@@ -1117,8 +1212,10 @@ impl Composer {
     /// The present thread: each frame in order, the scene to the sink (headless) and then the calls to the clients. The order is what lets a sink read a buffer here: the release of a buffer comes in a later tick's calls than the scene that shows it, so the producer cannot rewrite it during the read.
     fn present_frames(&self, mut sink: Option<Box<dyn SceneSink>>, frames: Receiver<Frame>) {
         for frame in frames {
-            if let (Some(sink), Some(scene)) = (sink.as_mut(), &frame.scene) {
-                sink.present(scene);
+            if let Some(sink) = sink.as_mut() {
+                for scene in &frame.scenes {
+                    sink.present(scene);
+                }
             }
             self.lock().stats.releases_fenced += frame.fences.len() as u64;
             self.deliver_frame(frame.calls, &frame.fences);
@@ -1261,5 +1358,25 @@ mod latch_tests {
             latch_rule(Some(since), since + BACKPRESSURE_BOUND_NS, true),
             Latching::LatchUnpainted
         );
+    }
+
+    /// One window: its hold stops the core as a whole, as before Tasks had stacks. No window yet: the core runs.
+    #[test]
+    fn one_holding_window_stops_the_core() {
+        let rule = tick_rule([(3, Latching::Hold)]);
+        assert!(rule.hold_all);
+        assert_eq!(tick_rule([]), TickRule::default());
+        assert!(!tick_rule([(3, Latching::Latch)]).hold_all);
+    }
+
+    /// A window that never takes (hidden, minimised) holds only its own stack: the other stack latches, and the core gets the holding stack to keep.
+    #[test]
+    fn a_mailbox_never_taken_does_not_stop_the_other_stack() {
+        let rule = tick_rule([(3, Latching::Hold), (5, Latching::Latch)]);
+        assert!(!rule.hold_all);
+        assert_eq!(rule.holding, BTreeSet::from([3]));
+        let rule = tick_rule([(3, Latching::Hold), (5, Latching::LatchUnpainted)]);
+        assert!(!rule.hold_all && rule.unpainted && !rule.same_thread);
+        assert_eq!(rule.holding, BTreeSet::from([3]));
     }
 }

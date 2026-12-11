@@ -388,9 +388,10 @@ fn wire(window: Rc<PlatformWindow>, splash_started: Option<Instant>) {
         let mut tick_count = 0u32;
         let mut rate = FrameRate::default();
         let requester = window.frame_requester();
-        session
-            .composer
-            .set_frame_requester(Box::new(move || requester.request_frame()));
+        session.composer.set_frame_requester(
+            ONLY_TASK as u32,
+            Arc::new(move || requester.request_frame()),
+        );
         window.on_tick(move |tick| {
             let time_ns = tick.time_ns;
             if let Some(taken) = mailbox.take() {

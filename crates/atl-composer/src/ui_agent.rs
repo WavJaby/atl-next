@@ -65,7 +65,9 @@ impl IUiAgent for UiAgent {
 
     fn window_surface(&self, layer_name: &str) -> Result<SurfaceControl, StatusCode> {
         // shown at creation: the window service shows and hides a window through its own state, not this layer's flags
-        let (handle, layer_id) = self.composer.create_layer(layer_name, None, false, 0)?;
+        let (handle, layer_id) =
+            self.composer
+                .create_layer(layer_name, None, ONLY_TASK as u32, false, 0)?;
         let display = self.composer.display();
         Ok(SurfaceControl {
             name: Some(layer_name.to_owned()),
@@ -215,6 +217,8 @@ impl IUiAgent for UiAgent {
                 let (handle, id) = self.composer.create_layer(
                     &format!("Dim Layer for {layer_id}"),
                     None,
+                    // set_color_layer moves it into its anchor's stack
+                    crate::host::NO_TASK_STACK,
                     true,
                     0,
                 )?;

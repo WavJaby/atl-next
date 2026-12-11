@@ -19,7 +19,6 @@ use atl_platform_ui::{LooperPoster, PhysSize, PlatformUi, Scale, WindowAttribute
 
 use crate::host::{Composer, ComposerConfig, Presenter, VmHost};
 use crate::input::{self, Message, ONLY_TASK};
-use crate::mailbox::Mailbox;
 use crate::outbox::Outbox;
 use crate::sink::{FirstFrame, ReportSink};
 use crate::task_reports::TaskReports;
@@ -248,10 +247,12 @@ pub fn start(host: Arc<dyn VmHost>, window: Option<OpenWindow>) -> Result<Arc<Co
         // the outbox first: the input method's connection calls are sent there (display-thread rule B1)
         let outbox: Arc<dyn LooperPoster> = Arc::new(Outbox::spawn(threads)?);
         input_method = Some(atl_ime::new_binder(Arc::new(invoker), Arc::clone(&outbox)));
-        let mailbox = Arc::new(Mailbox::default());
         composer
-            .start(threads, Presenter::Window(Arc::clone(&mailbox)))
+            .start(threads, Presenter::Window)
             .map_err(|e| format!("frame clock thread: {e}"))?;
+        let mailbox = composer
+            .mailbox(ONLY_TASK as u32)
+            .ok_or_else(|| "ui window: the composer has no mailboxes".to_owned())?;
         let reports = TaskReports::new(Arc::clone(&outbox), Arc::clone(&composer));
         ui_window::install(
             window,
@@ -277,9 +278,9 @@ pub fn start(host: Arc<dyn VmHost>, window: Option<OpenWindow>) -> Result<Arc<Co
                 threads,
                 Presenter::Sink(Box::new(FirstFrame::new(
                     ReportSink(std::io::stderr()),
-                    move || {
+                    move |task| {
                         // the script goes in at the first frame; the input thread owns the publisher
-                        let _ = first_frame.send(Message::FirstFrame(ONLY_TASK));
+                        let _ = first_frame.send(Message::FirstFrame(task));
                     },
                 ))),
             )

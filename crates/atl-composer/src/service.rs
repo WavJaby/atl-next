@@ -302,7 +302,14 @@ impl ISurfaceComposerClient for Client {
         .fold(0, |acc, (_, state)| acc | state);
         let (handle, id) = self
             .composer
-            .create_layer(name, parent.as_mut(), fills_color, initial)
+            // a root made without a parent is no Task's: SurfaceFlinger keeps an unprivileged caller's offscreen (createLayer's addToRoot)
+            .create_layer(
+                name,
+                parent.as_mut(),
+                crate::host::NO_TASK_STACK,
+                fills_color,
+                initial,
+            )
             .map_err(Status::from)?;
         Ok(Some(CreateSurfaceResult {
             handle: Some(handle),

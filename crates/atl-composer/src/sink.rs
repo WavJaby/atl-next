@@ -13,14 +13,15 @@ pub trait SceneSink: Send {
     fn present(&mut self, scene: &Scene);
 }
 
-/// Runs `on_first` once, at the first scene with quads (the app's first frame reaching the compositor), and passes every scene on to `inner`.
+/// Runs `on_first` once, with the Task, at the first scene with quads of a Task's layer stack (the app's first window frame reaching the compositor; an app's unparented layers are no
+/// Task's, host.rs `NO_TASK_STACK`), and passes every scene on to `inner`.
 pub struct FirstFrame<S: SceneSink> {
     inner: S,
-    on_first: Option<Box<dyn FnOnce() + Send>>,
+    on_first: Option<Box<dyn FnOnce(i32) + Send>>,
 }
 
 impl<S: SceneSink> FirstFrame<S> {
-    pub fn new(inner: S, on_first: impl FnOnce() + Send + 'static) -> Self {
+    pub fn new(inner: S, on_first: impl FnOnce(i32) + Send + 'static) -> Self {
         Self {
             inner,
             on_first: Some(Box::new(on_first)),
@@ -30,8 +31,11 @@ impl<S: SceneSink> FirstFrame<S> {
 
 impl<S: SceneSink> SceneSink for FirstFrame<S> {
     fn present(&mut self, scene: &Scene) {
-        if let Some(on_first) = self.on_first.take_if(|_| !scene.quads.is_empty()) {
-            on_first();
+        let task = i32::try_from(scene.layer_stack).ok();
+        if let Some(task) = task.filter(|t| *t > 0 && !scene.quads.is_empty())
+            && let Some(on_first) = self.on_first.take()
+        {
+            on_first(task);
         }
         self.inner.present(scene);
     }
