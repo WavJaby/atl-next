@@ -61,6 +61,13 @@ pub mod android {
     pub mod graphics {
         pub mod Rect;
     }
+    pub mod location {
+        pub mod GnssCapabilities;
+        pub mod LastLocationRequest;
+        pub mod provider {
+            pub mod ProviderProperties;
+        }
+    }
     pub mod hardware {
         pub mod OverlayProperties;
         pub mod display {

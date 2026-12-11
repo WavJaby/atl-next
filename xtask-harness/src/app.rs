@@ -265,7 +265,7 @@ const MEDIAPLAYER_START: &str = "MediaPlayerNative: start called in state 1";
 /// thermalservice: Main.thermal on a device with no thermal HAL (ThermalManagerService.onActivityManagerReady leaves mHalReady false, mStatus THROTTLING_NONE): status 0; the status listener is
 /// called once with 0 on register (postStatusListenerLocked); getThermalHeadroom NaN (HAL not ready); getThermalHeadroomThresholds IllegalStateException; registerThermalHeadroomListener false ->
 /// PowerManager's RuntimeException; the status listener's remove finds it. Without the methods the status-listener add throws RuntimeException (WeChat's death).
-const SERVICE_LINES: [(&str, &str, Option<&str>); 23] = [
+const SERVICE_LINES: [(&str, &str, Option<&str>); 24] = [
     (
         "account",
         "AtlTest: account: ",
@@ -284,6 +284,7 @@ const SERVICE_LINES: [(&str, &str, Option<&str>); 23] = [
         "AtlTest: deviceidle: ",
         Some("ignoring=false"),
     ),
+    ("location", "AtlTest: location: ", Some("enabled=false")),
     (
         "thermalservice",
         "AtlTest: thermal: ",

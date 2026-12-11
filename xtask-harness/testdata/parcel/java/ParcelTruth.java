@@ -72,6 +72,9 @@ import android.view.inputmethod.InputBinding;
 import android.view.inputmethod.SurroundingText;
 import android.webkit.WebViewFactory;
 import android.webkit.WebViewProviderResponse;
+import android.location.GnssCapabilities;
+import android.location.LastLocationRequest;
+import android.location.provider.ProviderProperties;
 import android.window.IOnBackInvokedCallback;
 import android.window.ImeOnBackInvokedDispatcher;
 import android.window.OnBackInvokedCallbackInfo;
@@ -250,6 +253,24 @@ public class ParcelTruth {
         // IWebViewUpdateService.waitForAndGetProvider's reply: no valid provider (null package, LIBLOAD_FAILED_LISTING_WEBVIEW_PACKAGES), and a provider found
         check("WebViewProviderResponse:none", new WebViewProviderResponse(null, WebViewFactory.LIBLOAD_FAILED_LISTING_WEBVIEW_PACKAGES), WebViewProviderResponse.CREATOR);
         check("WebViewProviderResponse", new WebViewProviderResponse(packageInfo(ai), WebViewFactory.LIBLOAD_SUCCESS), WebViewProviderResponse.CREATOR);
+        check("LastLocationRequest", new LastLocationRequest.Builder()
+                .setHiddenFromAppOps(true)
+                .setAdasGnssBypass(false)
+                .setLocationSettingsIgnored(true)
+                .build(), LastLocationRequest.CREATOR);
+        check("GnssCapabilities", new GnssCapabilities.Builder().build(), GnssCapabilities.CREATOR);
+        check("ProviderProperties",
+                new ProviderProperties.Builder()
+                        .setHasNetworkRequirement(true)
+                        .setHasSatelliteRequirement(true)
+                        .setHasCellRequirement(false)
+                        .setHasMonetaryCost(true)
+                        .setHasAltitudeSupport(true)
+                        .setHasSpeedSupport(false)
+                        .setHasBearingSupport(true)
+                        .setPowerUsage(ProviderProperties.POWER_USAGE_MEDIUM)
+                        .setAccuracy(ProviderProperties.ACCURACY_COARSE)
+                        .build(),
         // getPackageInfo with GET_SIGNATURES | GET_SIGNING_CERTIFICATES (PackageInfoCommonUtils.generate:196-219): the signer array and the SigningInfo, whose public keys go as Serializable values
         check("PackageInfo:signatures", signedPackageInfo(ai, false), PackageInfo.CREATOR);
         // a signer with a rotation history (v3 lineage): signingInfo also carries the past certificates

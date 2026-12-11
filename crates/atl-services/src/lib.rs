@@ -102,6 +102,8 @@ pub mod key_attestation;
 #[cfg(feature = "converter")]
 pub mod locale;
 #[cfg(feature = "converter")]
+pub mod location;
+#[cfg(feature = "converter")]
 pub mod netstats;
 #[cfg(feature = "converter")]
 pub mod notification;

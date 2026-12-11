@@ -30,6 +30,7 @@ include_dirs = [
     "frameworks/base/graphics/java",
     "frameworks/base/identity/java",
     "frameworks/base/keystore/java",
+    "frameworks/base/location/java",
     "frameworks/base/media/java",
     "frameworks/base/media/mca/effect/java",
     "frameworks/base/media/mca/filterfw/java",
@@ -96,6 +97,7 @@ types = [
     # the uimode service (uimode.rs)
     "android.app.IUiModeManager",
     "android.app.ILocaleManager", # the locale service (locale.rs)
+    "android.location.ILocationManager", # the location service (location.rs)
     # the trust service (trust.rs): KeyguardManager's and TrustManager's constructors look ITrustManager up by Context.TRUST_SERVICE
     "android.app.trust.ITrustManager",
     # the telephony.registry service (telephony_registry.rs): TelephonyManager.registerTelephonyCallback and SubscriptionManager's listeners reach it through TelephonyRegistryManager

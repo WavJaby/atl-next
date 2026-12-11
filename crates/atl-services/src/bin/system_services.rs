@@ -125,7 +125,9 @@ struct Args {
     /// Test only: `sensorservice` is not registered, the deliberate break of the sensors gate's empty stage (SensorManager then waits for it, SensorManager.cpp `waitForSensorService`).
     #[arg(long)]
     no_sensor_service: bool,
-    /// Test only: this service (`account`, `appops`, `batterystats` (with `batteryproperties`), `connectivity`, `deviceidle`, `jobscheduler`, `locale`, `netstats`, `permissionmgr`, `power`, `shortcut`, `telephony.registry`, `thermalservice`, `uimode`, `webviewupdate`) is not registered (repeat), the deliberate break of the app gate's line for it (its manager is then null).
+    /// Test only: these services (`account`, `appops`, `batterystats` (with `batteryproperties`), `connectivity`, `deviceidle`, `jobscheduler`, `locale`, `location`,
+    /// `netstats`, `permissionmgr`, `power`, `shortcut`, `telephony.registry`, `thermalservice`, `uimode`, `webviewupdate`) are not registered (repeat).
+    /// This deliberately breaks the app gate's line for a service (its manager is then null).
     #[arg(long)]
     omit_service: Vec<String>,
     /// Start `sensorservice` in HAL bypass data injection mode with this package allow-listed (AOSP `dumpsys sensorservice hal_bypass_replay_data_injection <package>`); a real accelerometer is then replaced by the injected one for every app of this instance. atld `--tilt-keys` sets it.
@@ -192,6 +194,8 @@ const TELEPHONY_REGISTRY: &str = "telephony.registry";
 const NETSTATS: &str = "netstats";
 const ACCOUNT: &str = "account";
 const DEVICE_IDLE: &str = "deviceidle";
+/// Context.LOCATION_SERVICE (LocationManager looks ILocationManager up by it).
+const LOCATION: &str = "location";
 /// Context.SHORTCUT_SERVICE (ShortcutManager's constructor looks IShortcutService up by it).
 const SHORTCUT: &str = "shortcut";
 /// Context.SLICE_SERVICE (SliceManager's constructor looks ISliceManager up by it).
@@ -484,6 +488,7 @@ fn main() -> Result<()> {
     )
     .context("addService activity_task")?;
     let features = system.features;
+    let automotive = features.has("android.hardware.type.automotive", 0);
     writeln!(
         std::io::stderr(),
         "services: system features {}: {}",
@@ -702,6 +707,17 @@ fn main() -> Result<()> {
             ),
         )
         .context("addService deviceidle")?;
+    }
+    if !a.omit_service.iter().any(|s| s == LOCATION) {
+        binder::add_service(
+            LOCATION,
+            atl_services::location::new_binder(
+                Arc::clone(&table),
+                Arc::clone(&permissions),
+                automotive,
+            ),
+        )
+        .context("addService location")?;
     }
     if !a.omit_service.iter().any(|s| s == NETSTATS) {
         binder::add_service(NETSTATS, atl_services::netstats::new_binder())

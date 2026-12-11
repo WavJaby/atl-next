@@ -439,6 +439,35 @@ mirrors = [
     "frameworks/base/core/java/android/os/LocaleList.java#writeToParcel",
 ]
 
+[location]
+src = [
+    "crates/atl-services/src/location.rs",
+    "crates/atl-parcelables/src/codecs/android/location/LastLocationRequest.rs",
+    "crates/atl-parcelables/src/codecs/android/location/GnssCapabilities.rs",
+    "crates/atl-parcelables/src/codecs/android/location/provider/ProviderProperties.rs",
+]
+mirrors = [
+    "frameworks/base/services/java/com/android/server/SystemServer.java#startOtherServices",
+    "frameworks/base/services/core/java/com/android/server/location/LocationManagerService.java#onStart",
+    "frameworks/base/services/core/java/com/android/server/location/LocationManagerService.java#getLastLocation",
+    "frameworks/base/services/core/java/com/android/server/location/LocationManagerService.java#hasProvider",
+    "frameworks/base/services/core/java/com/android/server/location/LocationManagerService.java#getAllProviders",
+    "frameworks/base/services/core/java/com/android/server/location/LocationManagerService.java#getProviderProperties",
+    "frameworks/base/services/core/java/com/android/server/location/LocationManagerService.java#getGnssCapabilities",
+    "frameworks/base/services/core/java/com/android/server/location/LocationManagerService.java#getGnssYearOfHardware",
+    "frameworks/base/services/core/java/com/android/server/location/LocationManagerService.java#getGnssHardwareModelName",
+    "frameworks/base/services/core/java/com/android/server/location/LocationManagerService.java#getGnssBatchSize",
+    "frameworks/base/services/core/java/com/android/server/location/LocationManagerService.java#isGeocodeAvailable",
+    "frameworks/base/services/core/java/com/android/server/location/injector/SystemSettingsHelper.java#isLocationEnabled",
+    "frameworks/base/services/core/java/com/android/server/location/LocationPermissions.java#enforceLocationPermission",
+    "frameworks/base/services/core/java/com/android/server/location/provider/PassiveLocationProvider.java#PassiveLocationProvider",
+    "frameworks/base/services/core/java/com/android/server/location/provider/PassiveLocationProvider.java#onSetRequest",
+    "frameworks/base/location/java/android/location/LastLocationRequest.java#writeToParcel",
+    "frameworks/base/location/java/android/location/provider/ProviderProperties.java#writeToParcel",
+    "frameworks/base/location/java/android/location/GnssCapabilities.java#writeToParcel",
+    "frameworks/base/packages/SettingsProvider/res/values/defaults.xml",
+]
+
 [trust]
 src = ["crates/atl-services/src/trust.rs"]
 mirrors = [

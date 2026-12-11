@@ -42,6 +42,8 @@ use atl_parcelables::android::content::{ComponentName, Intent, IntentFilter};
 use atl_parcelables::android::graphics::Rect;
 use atl_parcelables::android::hardware::OverlayProperties;
 use atl_parcelables::android::hardware::display::WifiDisplayStatus;
+use atl_parcelables::android::location::provider::ProviderProperties;
+use atl_parcelables::android::location::{GnssCapabilities, LastLocationRequest};
 use atl_parcelables::android::media::{
     AudioAttributes, AudioDeviceAttributes, PlayerBase_PlayerIdCard, VolumeInfo,
 };
@@ -377,6 +379,11 @@ fn round_trip(class: &str, input: &[u8], mode: i32) -> Result<Vec<u8>, String> {
         "android.content.pm.UserInfo" => round_trip_as::<UserInfo>(input, mode),
         "android.webkit.WebViewProviderResponse" => {
             round_trip_as::<WebViewProviderResponse>(input, mode)
+        }
+        "android.location.LastLocationRequest" => round_trip_as::<LastLocationRequest>(input, mode),
+        "android.location.GnssCapabilities" => round_trip_as::<GnssCapabilities>(input, mode),
+        "android.location.provider.ProviderProperties" => {
+            round_trip_as::<ProviderProperties>(input, mode)
         }
         "android.os.Bundle" => round_trip_as::<Bundle>(input, mode),
         "android.app.servertransaction.ClientTransaction" => {

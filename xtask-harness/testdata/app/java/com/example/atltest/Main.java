@@ -1292,6 +1292,7 @@ public class Main extends Activity {
         Log.i("AtlTest", "account: " + accounts());
         Log.i("AtlTest", "authtypes: " + authTypes());
         Log.i("AtlTest", "deviceidle: " + deviceIdle());
+        Log.i("AtlTest", "location: " + location());
         Log.i("AtlTest", "uimode: " + uiMode());
         Log.i("AtlTest", "locale: " + locales());
         Log.i("AtlTest", "shortcut: " + shortcuts());
@@ -2008,6 +2009,16 @@ public class Main extends Activity {
             return out.toString();
         } catch (Throwable t) {
             return "threw " + t;
+        }
+    }
+
+    private String location() {
+        try {
+            android.location.LocationManager manager = (android.location.LocationManager)
+                    getSystemService(android.content.Context.LOCATION_SERVICE);
+            return "enabled=" + manager.isLocationEnabled();
+        } catch (Throwable t) {
+            return "threw=" + t.getClass().getSimpleName();
         }
     }
 
