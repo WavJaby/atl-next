@@ -277,13 +277,16 @@ struct SeappRule {
     is_sdk_sandbox_next: bool,
 }
 
-/// The facts ATL's installer has about an app process: zygote's `selinux_android_setcontext(uid, isSystemServer=false, seinfo, pkgname)` inputs. seinfo is always `default` (ATL holds no platform
-/// key, so no app is platform-signed) with no privileged / ephemeral / isolated-compute / sdk-sandbox / fromRunAs flag: a rule needing one of them never matches.
+/// zygote's `selinux_android_setcontext(uid, isSystemServer=false, seinfo, pkgname)` inputs for an app process. seinfo is `default` (ATL holds no platform key, so no app is platform-signed), with
+/// SELinuxMMAC.getSeInfo's `:privapp` as `privileged`; no ephemeral / isolated-compute / sdk-sandbox / fromRunAs flag: a rule needing one of them never matches.
 #[derive(Debug, Clone, Copy)]
 pub struct AppFacts<'a> {
     pub uid: u32,
-    pub package: &'a str,
+    /// the process's nice name, what zygote passes as `pkgname` (com_android_internal_os_Zygote.cpp SpecializeCommon), not its package
+    pub name: &'a str,
     pub target_sdk: i32,
+    /// the package, or a member of its shared user, is a privileged app
+    pub privileged: bool,
 }
 
 /// android_filesystem_config.h: AID_USER_OFFSET, AID_APP_START, AID_SDK_SANDBOX_PROCESS_START, AID_ISOLATED_START; android_seapp.c CAT_MAPPING_MAX_ID.
@@ -389,8 +392,8 @@ impl Seapp {
                 && r.seinfo
                     .as_ref()
                     .is_none_or(|s| s.eq_ignore_ascii_case("default"))
-                && r.name.as_ref().is_none_or(|n| n.matches(app.package))
-                && r.is_priv_app != Some(true)
+                && r.name.as_ref().is_none_or(|n| n.matches(app.name))
+                && r.is_priv_app.is_none_or(|p| p == app.privileged)
                 && r.min_target_sdk <= app.target_sdk
                 && !r.from_run_as
                 && !r.is_isolated_compute_app
@@ -592,8 +595,9 @@ user=_app fromRunAs=true domain=runas_app levelFrom=user
         let ctx = |uid, target_sdk| {
             s.app_context(AppFacts {
                 uid,
-                package: "org.example",
+                name: "org.example",
                 target_sdk,
+                privileged: false,
             })
         };
         let c = |s: &str| Some(s.to_owned());
@@ -624,11 +628,12 @@ user=_app fromRunAs=true domain=runas_app levelFrom=user
         assert_eq!(ctx(90_005, 34), c("u:r:isolated_app:s0:c512,c768"));
         // no app uid: getpwuid's names, never an app process
         assert_eq!(ctx(1000, 34), None);
-        // name= rules need seinfo=platform or isPrivApp: never an ATL app
+        // a seinfo=platform rule: never an ATL app
         let traceur = s.app_context(AppFacts {
             uid: 10_123,
-            package: "com.android.traceur",
+            name: "com.android.traceur",
             target_sdk: 34,
+            privileged: false,
         });
         assert_eq!(traceur, c("u:r:untrusted_app:s0:c123,c256,c512,c768"));
         // a file without a rule for plain apps: no domain (libselinux fails the spawn)
@@ -637,11 +642,37 @@ user=_app fromRunAs=true domain=runas_app levelFrom=user
         assert_eq!(
             only_priv.app_context(AppFacts {
                 uid: 10_123,
-                package: "p",
-                target_sdk: 34
+                name: "p",
+                target_sdk: 34,
+                privileged: false,
             }),
             None
         );
+    }
+
+    /// android_seapp.c :898: an isPrivApp= rule matches only an app whose flag equals it. Rows: private/seapp_contexts at the pin. A `name=` rule ranks before the plain isPrivApp one, and is
+    /// matched with the process name; the same names without the flag stay untrusted_app.
+    #[test]
+    fn a_privileged_app_gets_its_privileged_domain() {
+        const GMS: &str = "user=_app isPrivApp=true name=com.google.android.gms domain=gmscore_app type=privapp_data_file levelFrom=user\nuser=_app isPrivApp=true name=com.google.android.gms.* domain=gmscore_app type=privapp_data_file levelFrom=user\n";
+        let s = Seapp::parse(&reversed(&format!("{SEAPP}{GMS}"))).expect("parses");
+        let ctx = |name, privileged| {
+            s.app_context(AppFacts {
+                uid: 10_123,
+                name,
+                target_sdk: 36,
+                privileged,
+            })
+        };
+        let c = |s: &str| Some(s.to_owned());
+        let gms = c("u:r:gmscore_app:s0:c512,c768");
+        assert_eq!(ctx("com.google.android.gms", true), gms);
+        assert_eq!(ctx("com.google.android.gms.persistent", true), gms);
+        assert_eq!(
+            ctx("com.google.android.gms.persistent", false),
+            c("u:r:untrusted_app:s0:c123,c256,c512,c768")
+        );
+        assert_eq!(ctx("org.example", true), c("u:r:priv_app:s0:c512,c768"));
     }
 
     #[test]

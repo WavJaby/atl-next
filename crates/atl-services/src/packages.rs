@@ -505,6 +505,12 @@ impl Packages {
         (!names.is_empty()).then_some(names)
     }
 
+    /// SELinuxMMAC.getSeInfo's isPrivileged (:413-415) for a process of `uid`: its package, or any member of its shared user (SharedUserSetting ORs its packages' private flags), is privileged.
+    pub fn uid_privileged(&self, uid: u32) -> bool {
+        self.by_app_id(permission::app_id(uid))
+            .any(|p| p.app().private_flags & PRIVATE_FLAG_PRIVILEGED != 0)
+    }
+
     /// ComputerEngine.getNameForUid (:4387-4420) as `caller` sees it: a shared user's app id -> `<sharedUserId>:<appId>`, a package's -> its name; None when the app id has none or the caller
     /// may see none of them (shouldFilterApplicationIncludingUninstalled; a shared user is filtered only when every member is). No instant apps, sdk sandboxes or isolated compute apps exist here.
     pub fn name_for_uid(&self, caller: u32, uid: u32) -> Option<String> {

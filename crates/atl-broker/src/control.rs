@@ -50,6 +50,8 @@ pub struct StartRequest {
     pub package: String,
     /// The app's target SDK (zygote's `--target-sdk-version`).
     pub target_sdk: i32,
+    /// A privileged app, its shared user's other members included (SELinuxMMAC.getSeInfo's `:privapp`): selects its SELinux domain.
+    pub privileged: bool,
     /// The class run as `main` (zygote's `entryPoint`: android.app.ActivityThread).
     pub entry_point: String,
     /// Its arguments (`seq=<startSeq>`).
@@ -517,6 +519,7 @@ mod tests {
             process_name: "com.example".into(),
             package: "com.example".into(),
             target_sdk: 36,
+            privileged: false,
             entry_point: "android.app.ActivityThread".into(),
             args: vec!["seq=1".into()],
             instruction_set: "x86_64".into(),

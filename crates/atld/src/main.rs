@@ -1941,8 +1941,8 @@ impl Host {
         &self,
         uid: u32,
         name: &str,
-        package: Option<&str>,
         target_sdk: i32,
+        privileged: bool,
     ) -> Result<String> {
         match atl_services_types::permission::app_id(uid) {
             AID_SYSTEM if name == SYSTEM_PROCESS => {
@@ -1954,8 +1954,9 @@ impl Host {
                 .seapp
                 .app_context(atl_sepolicy::AppFacts {
                     uid,
-                    package: package.unwrap_or(""),
+                    name,
                     target_sdk,
+                    privileged,
                 })
                 .with_context(|| format!("uid {uid}: no plat_seapp_contexts rule gives a domain")),
         }
@@ -2092,7 +2093,7 @@ impl Host {
                 uid,
                 context_manager: false,
                 binder_pids: BinderPids::Sandbox,
-                context: self.app_context(uid, name, None, PLATFORM_SDK)?,
+                context: self.app_context(uid, name, PLATFORM_SDK, false)?,
                 mounts: self.app_view.iter().cloned().chain(sockets).collect(),
                 links: vec![],
                 devices: self.app_devices.clone(),
@@ -2250,7 +2251,7 @@ impl Host {
         let app = AppSpawn {
             uid: req.uid,
             nice_name: name.clone(),
-            context: self.app_context(req.uid, name, Some(&req.package), req.target_sdk)?,
+            context: self.app_context(req.uid, name, req.target_sdk, req.privileged)?,
             mounts,
             links: vec![sdcard],
             devices: self.app_devices.clone(),

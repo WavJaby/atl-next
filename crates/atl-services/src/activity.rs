@@ -2065,6 +2065,7 @@ impl Inner {
             process_name: process_name.to_owned(),
             package: p.name().to_owned(),
             target_sdk: p.app().target_sdk_version,
+            privileged: packages.uid_privileged(p.uid),
             entry_point: ACTIVITY_THREAD.to_owned(),
             args: vec![format!("{PROC_START_SEQ_IDENT}{start_seq}")],
             instruction_set: p.instruction_set.clone(),
