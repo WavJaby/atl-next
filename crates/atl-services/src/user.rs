@@ -117,6 +117,15 @@ fn profile_ids(user_id: i32) -> Vec<i32> {
         .collect()
 }
 
+/// getUserHandle's search over the one user; -1 = not found.
+fn user_of_serial(serial_number: i32) -> i32 {
+    if serial_number == system_user().serial_number {
+        USER_SYSTEM
+    } else {
+        -1
+    }
+}
+
 /// UserInfo.NO_PROFILE_GROUP_ID = UserHandle.USER_NULL (-10000).
 const NO_PROFILE_GROUP_ID: i32 = -10_000;
 
@@ -166,6 +175,33 @@ impl IUserManager for UserService {
             "query user",
         )?;
         Ok((user_id == USER_SYSTEM).then(system_user))
+    }
+
+    /// UserManagerService.isHeadlessSystemUserMode:4396: the system user is not full. Here it is (a phone's), so false.
+    fn r#isHeadlessSystemUserMode(&self) -> binder::Result<bool> {
+        atl_diag::answered(USER_MANAGER, "isHeadlessSystemUserMode (full system user)");
+        Ok(false)
+    }
+
+    /// UserManagerService.getUserHandle:7140: the id of the user with this serial number, else -1; no permission check. The system user's serial number is 0 (UserInfo's default, [`system_user`]).
+    fn r#getUserHandle(&self, user_serial_number: i32) -> binder::Result<i32> {
+        atl_diag::answered(USER_MANAGER, "getUserHandle");
+        Ok(user_of_serial(user_serial_number))
+    }
+
+    /// UserManagerService.getProfileParent:1766: MANAGE_USERS or INTERACT_ACROSS_USERS; then null for an unknown user and for one that is no profile (getProfileParentLU): always null here.
+    fn r#getProfileParent(&self, _user_id: i32) -> binder::Result<Option<UserInfo>> {
+        if !self.holds(
+            ThreadState::get_calling_uid(),
+            &[MANAGE_USERS, INTERACT_ACROSS_USERS],
+        ) {
+            return Err(security(
+                "You need MANAGE_USERS or INTERACT_ACROSS_USERS permission to get the profile parent"
+                    .to_owned(),
+            ));
+        }
+        atl_diag::answered(USER_MANAGER, "getProfileParent (no profiles)");
+        Ok(None)
     }
 
     /// UserManagerService.getProfileIds:1599: another user than the caller's needs the query permission; then the ids of the user's profile group, itself included: the system user alone, empty for an

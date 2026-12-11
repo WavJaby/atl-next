@@ -1035,6 +1035,14 @@ pub(crate) fn log(msg: std::fmt::Arguments<'_>) {
     let _ = writeln!(std::io::stderr(), "services: {msg}");
 }
 
+/// UserController.isUserRunning:3074 with one started user, the system user in STATE_RUNNING_UNLOCKED: any other id has no state; the only flag it fails is FLAG_AND_LOCKED, and FLAG_OR_STOPPED is checked first.
+fn system_user_running(user_id: i32, flags: i32) -> bool {
+    /// ActivityManager.FLAG_OR_STOPPED / FLAG_AND_LOCKED.
+    const FLAG_OR_STOPPED: i32 = 1;
+    const FLAG_AND_LOCKED: i32 = 2;
+    user_id == 0 && (flags & FLAG_OR_STOPPED != 0 || flags & FLAG_AND_LOCKED == 0)
+}
+
 pub(crate) fn security(msg: &str) -> Status {
     Status::new_exception_str(ExceptionCode::SECURITY, Some(msg))
 }
@@ -3136,6 +3144,23 @@ impl IActivityManager for ActivityManager {
         }
         atl_diag::answered(AM, "getCurrentUserId");
         Ok(0)
+    }
+
+    /// ActivityManagerService.isUserRunning:16298: another user than the caller's (no profiles here) needs INTERACT_ACROSS_USERS; then UserController.isUserRunning ([`system_user_running`]).
+    fn r#isUserRunning(&self, user_id: i32, flags: i32) -> binder::Result<bool> {
+        let uid = ThreadState::get_calling_uid();
+        if i32::try_from(permission::user_id(uid)) != Ok(user_id)
+            && !self
+                .inner
+                .holds(uid, "android.permission.INTERACT_ACROSS_USERS")
+        {
+            return Err(security(&format!(
+                "Permission Denial: isUserRunning() from pid={}, uid={uid} requires android.permission.INTERACT_ACROSS_USERS",
+                ThreadState::get_calling_pid()
+            )));
+        }
+        atl_diag::answered(AM, "isUserRunning");
+        Ok(system_user_running(user_id, flags))
     }
 
     /// ActivityManagerService.frozenBinderTransactionDetected:19262: an app's report that a binder call failed (ActivityThread's Binder.transactionCallback, for every non-OK transact).
