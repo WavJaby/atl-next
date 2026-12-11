@@ -62,12 +62,61 @@ const PROTECTION_MASK_BASE: u32 = 0xf;
 const PROTECTION_NORMAL: u32 = 0;
 const PROTECTION_DANGEROUS: u32 = 1;
 const PROTECTION_SIGNATURE: u32 = 2;
+/// PermissionInfo.PROTECTION_INTERNAL (4): no signature route; granted only by the protection flags (privileged on the allowlist, ...), `internal|privileged` being SEND_SAFETY_CENTER_UPDATE's level.
+const PROTECTION_INTERNAL: u32 = 4;
 
 /// PackageManager.FLAG_PERMISSION_REVOKED_COMPAT (= FLAG_PERMISSION_REVOKE_ON_UPGRADE, 1 << 3) and FLAG_PERMISSION_REVIEW_REQUIRED (1 << 6).
 pub const FLAG_PERMISSION_REVOKED_COMPAT: u32 = 1 << 3;
 pub const FLAG_PERMISSION_REVIEW_REQUIRED: u32 = 1 << 6;
 /// PackageManager.FLAG_PERMISSION_GRANTED_BY_DEFAULT (1 << 5), PackageManager.java:5320: granted by the platform (DefaultPermissionGrantPolicy), not by the user.
 pub const FLAG_PERMISSION_GRANTED_BY_DEFAULT: u32 = 1 << 5;
+/// PackageManager.FLAG_PERMISSION_USER_SET (1 << 0), USER_FIXED (1 << 1), POLICY_FIXED (1 << 2), SYSTEM_FIXED (1 << 4), ONE_TIME (1 << 16).
+pub const FLAG_PERMISSION_USER_SET: u32 = 1 << 0;
+pub const FLAG_PERMISSION_USER_FIXED: u32 = 1 << 1;
+pub const FLAG_PERMISSION_POLICY_FIXED: u32 = 1 << 2;
+pub const FLAG_PERMISSION_SYSTEM_FIXED: u32 = 1 << 4;
+pub const FLAG_PERMISSION_ONE_TIME: u32 = 1 << 16;
+
+/// DefaultPermissionGrantPolicy.grantRuntimePermissions' step for one requested runtime permission `state` (:1387-1430; the caller checked that the package requests it, supports runtime permissions,
+/// and that the definition is dangerous). `system_fixed`: grant as SYSTEM_FIXED; `ignore_system_package`: override user choices (the exception's `whitelisted`). A user-set or fixed state is left
+/// alone unless overridden or a system-fixed state being re-granted system-fixed; POLICY_FIXED never changes. The grant carries GRANTED_BY_DEFAULT (+ SYSTEM_FIXED), clears REVIEW_REQUIRED, and a
+/// weaker (not system-fixed) grant of a state that already was granted-by-default and system-fixed drops SYSTEM_FIXED. Not modelled: restricted-permission exemption flags (no restricted permissions here).
+pub fn grant_by_default(
+    state: &mut PermissionState,
+    system_fixed: bool,
+    ignore_system_package: bool,
+) {
+    let flags = state.flags;
+    let changing_system_fixed = system_fixed && flags & FLAG_PERMISSION_SYSTEM_FIXED != 0;
+    let fixed_or_user_set = flags
+        & (FLAG_PERMISSION_USER_SET
+            | FLAG_PERMISSION_ONE_TIME
+            | FLAG_PERMISSION_USER_FIXED
+            | FLAG_PERMISSION_POLICY_FIXED
+            | FLAG_PERMISSION_SYSTEM_FIXED)
+        != 0;
+    if !fixed_or_user_set || ignore_system_package || changing_system_fixed {
+        if flags & FLAG_PERMISSION_POLICY_FIXED != 0 {
+            return;
+        }
+        let new = FLAG_PERMISSION_GRANTED_BY_DEFAULT
+            | if system_fixed {
+                FLAG_PERMISSION_SYSTEM_FIXED
+            } else {
+                0
+            };
+        state.granted = true;
+        state.flags = (flags & !(new | FLAG_PERMISSION_REVIEW_REQUIRED)) | new;
+        // the SYSTEM_FIXED drop of a changing grant is the line above: `new` has it again when system_fixed
+    }
+    if flags & FLAG_PERMISSION_GRANTED_BY_DEFAULT != 0
+        && flags & FLAG_PERMISSION_SYSTEM_FIXED != 0
+        && !system_fixed
+    {
+        state.flags &= !FLAG_PERMISSION_SYSTEM_FIXED;
+    }
+}
+
 /// Manifest.permission.POST_NOTIFICATIONS: dangerous (framework-res 0x1). Runtime from targetSdk 33; for targetSdk 23-32 an implicit request (ParsingPackageUtils.convertCompatPermissions :3132-3142).
 pub const POST_NOTIFICATIONS: &str = "android.permission.POST_NOTIFICATIONS";
 /// Build.VERSION_CODES.M: the first targetSdk that supports runtime permissions.
@@ -223,7 +272,7 @@ pub struct InstallDefaults {
 
 /// The first permission state of `package` after its install (PermissionManagerServiceImpl.restorePermissionState with no previous state; install-time half: maintainer decision 2026-11-05, interim rule A).
 /// - Install permission: granted when NORMAL; a SIGNATURE one when (not privileged, or `requester.allowlisted`) and (`requester.signed_like(definer)` or (privileged and `requester.privileged`))
-///   (restorePermissionState :2562-2567, :2767-2772); any other signature permission gets no state. Other protection flags (pre23, installer, verifier, preinstalled, knownSigner) are not modelled.
+///   (restorePermissionState :2562-2567, :2767-2772); an INTERNAL permission only when privileged, allowlisted and `requester.privileged` (:2577-2584, :2781-2784); any other signature / internal permission gets no state. Other protection flags (pre23, installer, verifier, preinstalled, knownSigner) are not modelled.
 /// - Runtime (DANGEROUS) permission: targetSdk >= M -> not granted, flags 0 (the user grants it through PermissionController); legacy targetSdk < M -> granted, and a platform-defined one carries
 ///   REVIEW_REQUIRED | REVOKED_COMPAT (the review the user confirms once).
 /// - `defaults` (OD5, atld `--grant-notifications`): on -> a runtime POST_NOTIFICATIONS starts granted, GRANTED_BY_DEFAULT (0x20, PackageManager.java:5320); `InstallDefaults::default()` = AOSP.
@@ -252,6 +301,14 @@ pub fn initial_states<'a>(
                     if (!d.is_privileged() || requester.allowlisted(p, d))
                         && (requester.signed_like(&d.owner)
                             || (d.is_privileged() && requester.privileged(p))) =>
+                {
+                    Some(state(false, true, 0))
+                }
+                // restorePermissionState's isInternal arm (:2781-2784): the same allowlist gate, then shouldGrantPermissionByProtectionFlags only (no signer rule)
+                PROTECTION_INTERNAL
+                    if d.is_privileged()
+                        && requester.allowlisted(p, d)
+                        && requester.privileged(p) =>
                 {
                     Some(state(false, true, 0))
                 }
@@ -490,6 +547,59 @@ mod tests {
         assert_eq!(granted("org.other", &[GRANT, SIG]), Vec::<String>::new());
         assert_eq!(granted("org.plat", &[PRIV_SIG]), [PRIV_SIG]);
         assert_eq!(granted("org.other", &[PRIV_SIG]), Vec::<String>::new());
+    }
+
+    /// grantRuntimePermissions' per-permission rules (DefaultPermissionGrantPolicy :1387-1430), flag values from PackageManager.java (USER_SET 1, USER_FIXED 2, POLICY_FIXED 4, SYSTEM_FIXED 0x10,
+    /// GRANTED_BY_DEFAULT 0x20, REVIEW_REQUIRED 0x40): a fresh state is granted 0x20 (0x30 fixed); REVIEW_REQUIRED clears; user-set / fixed states stay unless `whitelisted` overrides;
+    /// POLICY_FIXED never changes; a not-fixed re-grant of a default system-fixed state drops the fixed bit.
+    #[test]
+    fn default_grant_follows_the_flag_rules() {
+        let run = |flags: u32, granted: bool, fixed: bool, ignore: bool| {
+            let mut s = PermissionState {
+                name: "p".into(),
+                runtime: true,
+                granted,
+                flags,
+            };
+            grant_by_default(&mut s, fixed, ignore);
+            (s.granted, s.flags)
+        };
+        assert_eq!(run(0, false, false, false), (true, 0x20));
+        assert_eq!(run(0, false, true, false), (true, 0x30));
+        assert_eq!(run(0x40, true, false, false), (true, 0x20));
+        assert_eq!(run(0x1, false, false, false), (false, 0x1));
+        assert_eq!(run(0x2, false, false, true), (true, 0x22));
+        assert_eq!(run(0x4, false, false, true), (false, 0x4));
+        assert_eq!(run(0x30, true, true, false), (true, 0x30));
+        assert_eq!(run(0x30, true, false, true), (true, 0x20));
+    }
+
+    /// INTERNAL base (core/res AndroidManifest.xml SEND_SAFETY_CENTER_UPDATE `internal|privileged` = 0x14; a plain `internal` = 0x4): no signer route, so a signed-like requester gets nothing;
+    /// a privileged requester on the allowlist gets the privileged one, off the allowlist or not privileged it does not, and a plain internal one is never granted here.
+    #[test]
+    fn internal_privileged_permission_needs_privileged_and_allowlist() {
+        const PRIV: &str = "android.permission.SEND_SAFETY_CENTER_UPDATE";
+        const PLAIN: &str = "android.permission.MANAGE_SAFETY_CENTER";
+        let reg = registry([("android", PRIV, 0x14), ("android", PLAIN, 0x4)]);
+        let granted = |privileged: bool, allowed: bool| -> Vec<String> {
+            initial_states(
+                36,
+                [PRIV, PLAIN],
+                &reg,
+                InstallDefaults::default(),
+                &R {
+                    signed: |_: &str| true,
+                    privileged,
+                    allow: move |_: &str| allowed,
+                },
+            )
+            .into_iter()
+            .map(|s| s.name)
+            .collect()
+        };
+        assert_eq!(granted(true, true), [PRIV]);
+        assert_eq!(granted(true, false), Vec::<String>::new());
+        assert_eq!(granted(false, true), Vec::<String>::new());
     }
 
     /// checkPrivilegedPermissionAllowlist (:3262-3317), enforce, literal branches: `android` itself, a non-privileged package, a permission defined by another package than android -> Pass;

@@ -2162,6 +2162,7 @@ mod tests {
                 grant_notifications: true,
             },
             Default::default(),
+            &Default::default(),
         ));
         let pm = PackageManager::new(
             Arc::clone(&table),

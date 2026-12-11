@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use atl_parcelables::parts::{ComponentInfo, ParsedIntentInfo};
+use atl_services_types::default_permissions::{Cert, DefaultGrants};
 use atl_services_types::installer_output::Kind;
 use atl_services_types::packages::{Library, LibraryNode, used_libraries};
 use atl_services_types::permission::{self, PermissionState};
@@ -22,7 +23,7 @@ use crate::activity_start::Declared;
 use crate::broadcast;
 use crate::desktop_bounds::{ActivityInput, ActivityOrientation};
 use crate::installed::{ComponentIntents, Queries, UsesLibrary};
-use crate::package::same_signers;
+use crate::package::{same_signers, signer_digests};
 use crate::package_state::{PackageUserStates, is_enabled};
 
 /// PackageManager.GET_META_DATA (PackageManager.java).
@@ -775,15 +776,21 @@ impl Permissions {
             packages,
             permission::InstallDefaults::default(),
             PrivappAllowlist::default(),
+            &DefaultGrants::default(),
         )
     }
 
     /// The registry: every package's `<permission>`s in scan order, so framework-res (package `android`, scanned first) defines the platform's. `defaults`: the desktop adaptations of the states
     /// created here and by install batches. `allowlist`: SystemConfig's privapp-permissions lists; a start violation is kept in [`Permissions::privapp_violations`], the caller fails on it.
+    /// `grants`: the default-permissions files, applied once to the boot's states as DefaultPermissionGrantPolicy.grantDefaultPermissionExceptions does at the first boot (the states are rebuilt at
+    /// every start, so every start is one); an install batch applies none, as AOSP grants no defaults on a later install.
+    /// Not modelled of the policy's other grants (grantPermissionsToSysComponentsAndPrivApps, grantDefaultSystemHandlerPermissions: default dialer / sms / browser / location ... packages,
+    /// role-based grants), split-permission expansion, restricted-permission exemptions.
     pub fn with_defaults(
         packages: &Packages,
         defaults: permission::InstallDefaults,
         allowlist: PrivappAllowlist,
+        grants: &DefaultGrants,
     ) -> Self {
         let violations = RefCell::new(Vec::new());
         let registry = permission::registry(packages.all().iter().flat_map(|o| {
@@ -810,6 +817,7 @@ impl Permissions {
                 uid_states.entry(s.name.clone()).or_insert(s);
             }
         }
+        grant_exceptions(packages, grants, &registry, &mut states);
         Permissions {
             defaults,
             allowlist,
@@ -1069,6 +1077,52 @@ impl Permissions {
     /// `permission::holds` of one permission against `uid`'s grants; a null permission is not held.
     pub fn check(&self, uid: u32, p: Option<&str>) -> bool {
         p.is_some_and(|p| self.holds(uid, &[p], false))
+    }
+}
+
+/// DefaultPermissionGrantPolicy.grantDefaultPermissionExceptions (:1456-1492) over the boot's `states`: for each exception whose package is installed, matches its `cert` (isSystemOrCertificateMatchingPackage:
+/// no cert = a system app, `platform` = signed like `android`, else a signer certificate with that SHA-256) and supports runtime permissions (targetSdk > LOLLIPOP_MR1), each row naming a dangerous
+/// permission the package requests is granted as `permission::grant_by_default` says. A row for a permission that is not dangerous, undefined or not requested changes nothing.
+fn grant_exceptions(
+    packages: &Packages,
+    grants: &DefaultGrants,
+    registry: &permission::Registry,
+    states: &mut BTreeMap<u32, BTreeMap<String, PermissionState>>,
+) {
+    for e in grants.exceptions() {
+        let Some(p) = packages.by_name(&e.package) else {
+            continue;
+        };
+        let matches = match &e.cert {
+            Cert::System => p.app().flags & FLAG_SYSTEM != 0,
+            Cert::Platform => packages
+                .by_name(permission::PLATFORM_PACKAGE)
+                .is_some_and(|d| {
+                    same_signers(d.info.signing_info.as_ref(), p.info.signing_info.as_ref())
+                }),
+            Cert::Digest(digest) => {
+                let want: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+                !digest.is_empty() && signer_digests(p.info.signing_info.as_ref()).contains(&want)
+            }
+        };
+        if !matches || p.app().target_sdk_version < permission::TARGET_SDK_RUNTIME_PERMISSIONS {
+            continue;
+        }
+        for g in &e.grants {
+            if !registry
+                .get(&g.name)
+                .is_some_and(permission::Definition::is_runtime)
+                || !p.requested_permissions().any(|r| r == g.name)
+            {
+                continue;
+            }
+            if let Some(s) = states
+                .get_mut(&permission::app_id(p.uid))
+                .and_then(|m| m.get_mut(&g.name))
+            {
+                permission::grant_by_default(s, g.fixed, g.whitelisted);
+            }
+        }
     }
 }
 
@@ -2006,6 +2060,7 @@ mod tests {
                 grant_notifications: true,
             },
             PrivappAllowlist::default(),
+            &DefaultGrants::default(),
         );
         let mut r = record("org.x");
         r.info.requested_permissions =
@@ -2020,6 +2075,97 @@ mod tests {
         assert!(p.granted(r.uid, POST_NOTIFICATIONS));
         assert_eq!(p.flags(r.uid, POST_NOTIFICATIONS), 0x20);
         assert_eq!(p.granted_names(r.uid), [INTERNET, POST_NOTIFICATIONS]);
+    }
+
+    /// A privileged permission of base INTERNAL (SEND_SAFETY_CENTER_UPDATE, `internal|privileged` = 0x14) at boot: a system priv-app on the privapp allowlist holds it; one off the list does not and
+    /// is a start violation (AOSP's systemReady failure); a system app that is not privileged does not, listed or not. Expected from AOSP's restorePermissionState isInternal arm, not from the code.
+    #[test]
+    fn internal_privileged_permission_follows_privileged_and_allowlist() {
+        const SEND: &str = "android.permission.SEND_SAFETY_CENTER_UPDATE";
+        let text = format!(
+            r#"<permissions><privapp-permissions package="org.listed"><permission name="{SEND}"/></privapp-permissions><privapp-permissions package="org.plain"><permission name="{SEND}"/></privapp-permissions></permissions>"#
+        );
+        let allowlist =
+            atl_services_types::system_config::SystemConfig::from_texts([text.as_str()])
+                .expect("allowlist")
+                .privapp;
+        let app = |name: &str, uid: u32, privileged: bool| {
+            let mut r = pkg(name, uid, 36, true, &[], &[SEND]);
+            if let (true, Some(a)) = (privileged, r.info.application_info.as_mut()) {
+                a.private_flags |= PRIVATE_FLAG_PRIVILEGED;
+            }
+            r
+        };
+        let packages = Packages::new(
+            vec![
+                framework(&[(SEND, 0x14)]),
+                app("org.listed", 10_001, true),
+                app("org.unlisted", 10_002, true),
+                app("org.plain", 10_003, false),
+            ],
+            BTreeMap::new(),
+        );
+        let p = Permissions::with_defaults(
+            &packages,
+            permission::InstallDefaults::default(),
+            allowlist,
+            &DefaultGrants::default(),
+        );
+        assert!(p.granted(10_001, SEND));
+        assert!(!p.granted(10_002, SEND));
+        assert!(!p.granted(10_003, SEND));
+        assert_eq!(p.privapp_violations(), [format!("org.unlisted (): {SEND}")]);
+    }
+
+    /// default-permissions exceptions at boot (DefaultPermissionGrantPolicy.grantDefaultPermissionExceptions): a system package's requested dangerous permission is granted as GRANTED_BY_DEFAULT
+    /// (0x20; `fixed` adds SYSTEM_FIXED 0x10); rows naming a normal, an unrequested or an undefined permission change nothing; a non-system package (no cert), a targetSdk 22 package and a package
+    /// whose signer is not the platform's under `cert="platform"` get nothing; a non-system package signed like `android` gets its `cert="platform"` row. Expected from AOSP's rules, not the code.
+    #[test]
+    fn default_permission_exceptions_grant_requested_dangerous_permissions() {
+        const PHONE: &str = "android.permission.READ_PHONE_STATE";
+        const CAM: &str = "android.permission.CAMERA";
+        const MIC: &str = "android.permission.RECORD_AUDIO";
+        const NET: &str = "android.permission.INTERNET";
+        let text = format!(
+            r#"<exceptions>
+<exception package="org.sys"><permission name="{PHONE}"/><permission name="{CAM}" fixed="true"/><permission name="{NET}"/><permission name="{MIC}"/><permission name="org.undefined.X"/></exception>
+<exception package="org.user"><permission name="{PHONE}"/></exception>
+<exception package="org.old"><permission name="{PHONE}"/></exception>
+<exception package="org.plat" cert="platform"><permission name="{PHONE}"/></exception>
+<exception package="org.other" cert="platform"><permission name="{PHONE}"/></exception>
+<exception package="org.absent"><permission name="{PHONE}"/></exception>
+</exceptions>"#
+        );
+        let grants = DefaultGrants::from_texts([text.as_str()]).expect("grants");
+        let requests = [PHONE, CAM, NET];
+        let packages = Packages::new(
+            vec![
+                signed(
+                    framework(&[(PHONE, 0x1), (CAM, 0x1), (MIC, 0x1), (NET, 0x0)]),
+                    1,
+                ),
+                pkg("org.sys", 10_001, 36, true, &[], &requests),
+                pkg("org.user", 10_002, 36, false, &[], &requests),
+                pkg("org.old", 10_003, 22, true, &[], &requests),
+                signed(pkg("org.plat", 10_004, 36, false, &[], &requests), 1),
+                signed(pkg("org.other", 10_005, 36, false, &[], &requests), 2),
+            ],
+            BTreeMap::new(),
+        );
+        let p = Permissions::with_defaults(
+            &packages,
+            permission::InstallDefaults::default(),
+            PrivappAllowlist::default(),
+            &grants,
+        );
+        let held = |uid: u32, name: &str| (p.granted(uid, name), p.flags(uid, name));
+        assert_eq!(held(10_001, PHONE), (true, 0x20));
+        assert_eq!(held(10_001, CAM), (true, 0x30));
+        assert_eq!(held(10_001, MIC), (false, 0));
+        assert_eq!(held(10_002, PHONE), (false, 0));
+        assert_eq!(held(10_003, PHONE), (true, 0x48));
+        assert_eq!(held(10_004, PHONE), (true, 0x20));
+        assert_eq!(held(10_005, PHONE), (false, 0));
     }
 
     const MAIN: &[&str] = &[ACTION_MAIN];

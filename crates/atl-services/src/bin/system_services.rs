@@ -30,6 +30,7 @@ use atl_services::packages::{PackageRecord, PackageTable, Packages, Permissions}
 use atl_services::process_control::ControlSocket;
 use atl_services::ui_agents::UiAgents;
 use atl_services_types::compositor_registry;
+use atl_services_types::default_permissions::DefaultGrants;
 use atl_services_types::display_model::{Declaration, DisplayModel};
 use atl_services_types::hw_timeouts::HwTimeouts;
 use atl_services_types::native_libs::SupportedAbi;
@@ -327,6 +328,11 @@ fn main() -> Result<()> {
         Some(root) => SystemConfig::read(root)?,
         None => SystemConfig::default(),
     };
+    // the partitions' default-permissions files (DefaultPermissionGrantPolicy's exceptions), applied to the boot's permission states
+    let default_grants = match &a.partitions {
+        Some(root) => DefaultGrants::read(root)?,
+        None => DefaultGrants::default(),
+    };
     // Resolve both power-save lists once against the boot package table; ActivityManager and deviceidle share the result.
     let implicit_broadcasts = system.implicit_broadcasts;
     let power_save = system.power_save;
@@ -385,6 +391,7 @@ fn main() -> Result<()> {
             grant_notifications: a.grant_notifications,
         },
         privapp,
+        &default_grants,
     ));
     // PermissionManagerServiceImpl.onSystemReady (:4394-4397): a start violation of the enforced allowlist fails the start, naming each package and permission
     let violations = permissions.privapp_violations();
