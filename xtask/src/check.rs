@@ -518,11 +518,14 @@ fn tables(root: &Path) -> Result<()> {
         }),
         Box::new(|| {
             let mirrors = service_mirrors::load(root)?;
-            let entries = service_mirrors::check(root, &mirrors, &sources.aosp, &aosp_dir)?;
+            let checked = service_mirrors::check(root, &mirrors, &sources.aosp, &aosp_dir)?;
             Ok(vec![format!(
-                "{} ok ({} services, {entries} mirrored entries at the pin)",
+                "{} ok ({} services, {} mirrored entries, {} scalar-int check/note methods, {} exceptions)",
                 service_mirrors::FILE,
-                mirrors.len()
+                mirrors.len(),
+                checked.mirrored_entries,
+                checked.decision_methods,
+                checked.exceptions
             )])
         }),
         Box::new(|| {

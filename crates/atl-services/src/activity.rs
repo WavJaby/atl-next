@@ -2822,6 +2822,22 @@ impl IActivityManager for ActivityManager {
         Err(security(&format!("{method}: caller lacks {permission:?}")))
     }
 
+    /// ActivityManagerService.checkPermission (:6177-6179) delegates to the default-device path.
+    fn r#checkPermission(
+        &self,
+        permission: Option<&str>,
+        pid: i32,
+        uid: i32,
+    ) -> binder::Result<i32> {
+        <Self as IActivityManager>::r#checkPermissionForDevice(
+            self,
+            permission,
+            pid,
+            uid,
+            DEVICE_ID_DEFAULT,
+        )
+    }
+
     /// ActivityManagerService.checkPermissionForDevice (:6193-6200) -> checkComponentPermission: the granted permission states of `uid` (Permissions::check); one device.
     /// Was unimplemented, whose empty reply reads 0 = PERMISSION_GRANTED: every check passed.
     fn r#checkPermissionForDevice(
@@ -6250,6 +6266,25 @@ mod tests {
         assert_eq!(
             appops::eval_mode(OP_TAKE_AUDIO_FOCUS, app_ops::FOREGROUND, &view),
             app_ops::IGNORED
+        );
+    }
+
+    #[test]
+    fn check_permission_refuses_ungranted_uid_and_allows_system() {
+        let am = manager_over(Arc::new(NoProcesses), Vec::new());
+        assert_eq!(
+            am.r#checkPermission(Some("android.permission.CAMERA"), 0, 10_000)
+                .expect("check"),
+            -1
+        );
+        assert_eq!(
+            am.r#checkPermission(
+                Some("android.permission.CAMERA"),
+                0,
+                permission::SYSTEM_UID as i32,
+            )
+            .expect("check"),
+            0
         );
     }
 }

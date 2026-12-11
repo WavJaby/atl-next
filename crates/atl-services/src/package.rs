@@ -33,6 +33,7 @@ use crate::broadcast::{
 use crate::package_monitor::PackageMonitors;
 use crate::packages::FLAG_SYSTEM;
 use atl_parcelables::parts::{ComponentInfo, SharedLibraryInfo};
+use atl_services_types::permission;
 use atl_services_types::system_config::Features;
 use binder::{ExceptionCode, Interface, Status, ThreadState};
 
@@ -43,7 +44,6 @@ use crate::package_state::{
 use crate::packages::{GET_META_DATA, PackageRecord, PackageTable, Packages, Permissions};
 use crate::shell_command::run_package;
 use atl_services_types::packages::LibraryNode;
-use atl_services_types::permission;
 
 /// The only user (UserHandle.USER_SYSTEM).
 pub(crate) const USER_SYSTEM: i32 = 0;
@@ -1044,6 +1044,47 @@ impl IPackageManager for PackageManager {
         Ok(Some(ParceledListSlice::new(instrumentation)))
     }
 
+    /// PackageManagerService.checkPermission (:2965-2967) delegates to the active PermissionService check.
+    fn r#checkPermission(
+        &self,
+        permission: Option<&str>,
+        package: Option<&str>,
+        user: i32,
+    ) -> binder::Result<i32> {
+        let packages = self.packages.snapshot();
+        Ok(crate::permission_manager::check(
+            &packages,
+            &self.permissions,
+            ThreadState::get_calling_uid(),
+            package,
+            permission,
+            user,
+        ))
+    }
+
+    /// PermissionService.checkUidPermission (:541-580) through the shared permission check.
+    fn r#checkUidPermission(&self, permission: Option<&str>, uid: i32) -> binder::Result<i32> {
+        let packages = self.packages.snapshot();
+        Ok(crate::permission_manager::check_uid_permission(
+            &packages,
+            &self.permissions,
+            ThreadState::get_calling_uid(),
+            uid,
+            permission,
+        ))
+    }
+
+    /// ComputerEngine.checkUidSignatures (:4221-4232): filter both UIDs for the caller, then reuse the checkSignatures comparison.
+    fn r#checkUidSignatures(&self, uid1: i32, uid2: i32) -> binder::Result<i32> {
+        let packages = self.packages.snapshot();
+        Ok(check_uid_signatures(
+            &packages,
+            ThreadState::get_calling_uid(),
+            uid1,
+            uid2,
+        ))
+    }
+
     /// ComputerEngine.checkSignatures:4199-4217: SIGNATURE_UNKNOWN_PACKAGE when either package is not installed or the caller may not see it; otherwise checkSignaturesInternal compares the
     /// signing details the installer verified.
     fn r#checkSignatures(
@@ -1681,6 +1722,27 @@ fn oldest_signer(d: &SigningDetails) -> Option<&Signature> {
     }
 }
 
+/// ComputerEngine.getSigningDetailsAndFilterAccess (:4253-4274) for a uid: appId lookup, caller visibility, then the installed signing details.
+fn uid_package(packages: &Packages, caller: u32, uid: i32) -> Option<&PackageRecord> {
+    let uid = u32::try_from(uid).ok()?;
+    packages
+        .by_app_id(permission::app_id(uid))
+        .find(|package| packages.visible(caller, package.name()).is_some())
+}
+
+fn check_uid_signatures(packages: &Packages, caller: u32, uid1: i32, uid2: i32) -> i32 {
+    let (Some(first), Some(second)) = (
+        uid_package(packages, caller, uid1),
+        uid_package(packages, caller, uid2),
+    ) else {
+        return SIGNATURE_UNKNOWN_PACKAGE;
+    };
+    check_signatures(
+        first.info.signing_info.as_ref(),
+        second.info.signing_info.as_ref(),
+    )
+}
+
 /// ComputerEngine.checkSignaturesInternal:4276-4303: a null details is not signed; compareSignatures on the current signers, and when that does not match and either has a lineage, the oldest
 /// signer of each lineage instead (pre-rotation clients).
 fn check_signatures(d1: Option<&SigningDetails>, d2: Option<&SigningDetails>) -> i32 {
@@ -2177,7 +2239,119 @@ mod tests {
         assert!(signer_digests(Some(&SigningDetails::Unknown)).is_empty());
     }
 
-    /// Expected values: PackageManagerServiceUtils.compareSignatureArrays (set equality) and ComputerEngine.checkSignaturesInternal (the oldest lineage signer on a mismatch).
+    const PERMISSION_GRANTED: i32 = 0;
+    const PERMISSION_DENIED: i32 = -1;
+
+    fn manager_with(records: Vec<PackageRecord>) -> (PackageManager, Arc<Permissions>) {
+        let table = Arc::new(PackageTable::new(Packages::new(records, BTreeMap::new())));
+        let permissions = Arc::new(Permissions::new(&table.snapshot()));
+        (
+            PackageManager::new(table, Arc::clone(&permissions), Features::default(), 0),
+            permissions,
+        )
+    }
+
+    #[test]
+    fn check_permission_refuses_ungranted_then_allows_grant() {
+        const POST_NOTIFICATIONS: &str = "android.permission.POST_NOTIFICATIONS";
+        let mut app = record("org.permission");
+        app.info.requested_permissions = Some(vec![Some(POST_NOTIFICATIONS.into())]);
+        let (manager, permissions) =
+            manager_with(vec![framework(&[(POST_NOTIFICATIONS, 0x1)]), app.clone()]);
+        let packages = manager.packages.snapshot();
+        assert_eq!(
+            crate::permission_manager::check(
+                &packages,
+                &permissions,
+                app.uid,
+                Some("org.permission"),
+                Some(POST_NOTIFICATIONS),
+                USER_SYSTEM,
+            ),
+            PERMISSION_DENIED
+        );
+        permissions
+            .grant_runtime(&app, POST_NOTIFICATIONS)
+            .expect("grant");
+        assert_eq!(
+            crate::permission_manager::check(
+                &packages,
+                &permissions,
+                app.uid,
+                Some("org.permission"),
+                Some(POST_NOTIFICATIONS),
+                USER_SYSTEM,
+            ),
+            PERMISSION_GRANTED
+        );
+    }
+
+    #[test]
+    fn check_uid_permission_refuses_ungranted_then_allows_grant() {
+        const POST_NOTIFICATIONS: &str = "android.permission.POST_NOTIFICATIONS";
+        let mut app = record("org.uid_permission");
+        app.info.requested_permissions = Some(vec![Some(POST_NOTIFICATIONS.into())]);
+        let uid = app.uid as i32;
+        let (manager, permissions) =
+            manager_with(vec![framework(&[(POST_NOTIFICATIONS, 0x1)]), app.clone()]);
+        let packages = manager.packages.snapshot();
+        assert_eq!(
+            crate::permission_manager::check_uid_permission(
+                &packages,
+                &permissions,
+                app.uid,
+                uid,
+                Some(POST_NOTIFICATIONS),
+            ),
+            PERMISSION_DENIED
+        );
+        permissions
+            .grant_runtime(&app, POST_NOTIFICATIONS)
+            .expect("grant");
+        assert_eq!(
+            crate::permission_manager::check_uid_permission(
+                &packages,
+                &permissions,
+                app.uid,
+                uid,
+                Some(POST_NOTIFICATIONS),
+            ),
+            PERMISSION_GRANTED
+        );
+    }
+
+    #[test]
+    fn check_uid_signatures_refuses_foreign_signer_then_matches() {
+        let mut first = record("org.signer.a");
+        first.info.signing_info = Some(signed(&[1], &[]));
+        let mut second = record("org.signer.b");
+        second.uid = first.uid + 1;
+        second.info.signing_info = Some(signed(&[2], &[]));
+        let (manager, _) = manager_with(vec![first.clone(), second.clone()]);
+        let packages = manager.packages.snapshot();
+        assert_eq!(
+            check_uid_signatures(
+                &packages,
+                permission::SYSTEM_UID,
+                first.uid as i32,
+                second.uid as i32,
+            ),
+            SIGNATURE_NO_MATCH
+        );
+        second.info.signing_info = Some(signed(&[1], &[]));
+        let (manager, _) = manager_with(vec![first.clone(), second.clone()]);
+        let packages = manager.packages.snapshot();
+        assert_eq!(
+            check_uid_signatures(
+                &packages,
+                permission::SYSTEM_UID,
+                first.uid as i32,
+                second.uid as i32,
+            ),
+            SIGNATURE_MATCH
+        );
+    }
+
     #[test]
     fn check_signatures_follows_aosp() {
         let a = signed(&[1], &[]);

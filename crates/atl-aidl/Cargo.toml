@@ -45,6 +45,7 @@ include_dirs = [
     "frameworks/native/aidl/gui",
     "frameworks/native/libs/gui/aidl",
     "frameworks/native/libs/gui",
+    "hardware/interfaces/health/aidl", # Battery IHealthInfoCallback is served by the external health-V4 Rust crate; tables checks its AIDL methods.
     "hardware/interfaces/graphics/common/aidl",
     "frameworks/av/aidl",
     "packages/modules/Bluetooth/framework/aidl-export",

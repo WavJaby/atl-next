@@ -110,6 +110,11 @@ mirrors = [
     "frameworks/base/core/java/android/app/servertransaction/ConfigurationChangeItem.java",
     "frameworks/base/services/core/java/com/android/server/pm/PackageFreezer.java",
 ]
+exceptions = [
+    { interface = "IActivityManager", method = "checkUriPermission", reason = "The URI-grants slice owns this decision body." },
+    { interface = "IActivityManager", method = "checkContentUriPermissionFull", reason = "The URI-grants slice owns this decision body." },
+    { interface = "IActivityClientController", method = "checkActivityCallerContentUriPermission", reason = "The URI-grants slice owns this decision body." },
+]
 
 [activity_task]
 src = [
@@ -611,6 +616,9 @@ mirrors = [
     "frameworks/base/services/core/java/com/android/server/am/ActivityManagerService.java#PermissionController",
     "frameworks/base/services/core/java/com/android/server/am/ActivityManagerService.java#checkPermission",
     "frameworks/base/core/java/android/app/ActivityManager.java#checkComponentPermission",
+]
+exceptions = [
+    { interface = "IPermissionController", method = "noteOp", reason = "Only native libbinder callers exist in pinned AOSP; UNKNOWN_TRANSACTION is an error to native proxies, while only Java proxies decode an empty int reply as 0. A Java implementation needs AppOpsManager.strOpToOp, which no served call needs." },
 ]
 
 [input]

@@ -352,6 +352,24 @@ impl IAppOpsService for AppOps {
         ))
     }
 
+    /// AppOpsService.checkAudioOperationImpl (:3145-3152): no audio restriction state exists here, so reuse the same checkOperation decision.
+    fn r#checkAudioOperation(
+        &self,
+        code: i32,
+        _usage: i32,
+        uid: i32,
+        package: Option<&str>,
+    ) -> binder::Result<i32> {
+        self.check(
+            "checkAudioOperation",
+            code,
+            uid,
+            package,
+            DEVICE_ID_DEFAULT,
+            false,
+        )
+    }
+
     fn r#checkOperation(&self, code: i32, uid: i32, package: Option<&str>) -> binder::Result<i32> {
         self.check(
             "checkOperation",
@@ -555,7 +573,47 @@ mod tests {
         assert_eq!(eval(None, 2_000), app_ops::IGNORED);
     }
 
-    /// The AudioService path (HardeningEnforcer.noteOp): an installed package of the caller (uid 10_001) reads its uid's state, MODE_FOREGROUND evaluated; a package the caller cannot see is MODE_ERRORED.
+    /// AppOpsService.checkAudioOperationImpl returns checkOperation's ignored/allowed mode when no audio restriction is stored.
+    /// AppOpsService.checkAudioOperationImpl returns checkOperation's ignored/allowed mode when no audio restriction is stored.
+    #[test]
+    fn check_audio_operation_uses_the_shared_op_decision() {
+        let app = crate::packages::fixture::record("org.app");
+        let uid = app.uid as i32;
+        let table = Arc::new(PackageTable::new(crate::packages::Packages::new(
+            vec![app],
+            std::collections::BTreeMap::new(),
+        )));
+        let permissions = Arc::new(Permissions::new(&table.snapshot()));
+        let top: UidViews = Arc::new(|_| view(Some(ProcessState::Top), None, 0));
+        let cached: UidViews = Arc::new(|_| view(Some(ProcessState::CachedEmpty), None, 0));
+        let allowed = AppOps::new(Arc::clone(&permissions), Arc::clone(&table), top);
+        let ignored = AppOps::new(permissions, table, cached);
+        assert_eq!(
+            ignored
+                .check_mode(
+                    atl_services_types::permission::SYSTEM_UID,
+                    OP_TAKE_AUDIO_FOCUS,
+                    uid,
+                    "org.app",
+                    false,
+                )
+                .expect("known op"),
+            app_ops::IGNORED
+        );
+        assert_eq!(
+            allowed
+                .check_mode(
+                    atl_services_types::permission::SYSTEM_UID,
+                    OP_TAKE_AUDIO_FOCUS,
+                    uid,
+                    "org.app",
+                    false,
+                )
+                .expect("known op"),
+            app_ops::ALLOWED
+        );
+    }
+
     #[test]
     fn note_mode_reads_the_uid_state_of_an_installed_package() {
         let table = Arc::new(PackageTable::new(crate::packages::Packages::new(

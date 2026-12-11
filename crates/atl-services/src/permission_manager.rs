@@ -11,7 +11,9 @@ use binder::{BinderFeatures, ExceptionCode, Interface, SpIBinder, Status, Thread
 use std::sync::Arc;
 
 use crate::activity::log;
-use crate::packages::{GrantError, PackageTable, Packages, Permissions};
+use atl_services_types::permission;
+
+use crate::packages::{GrantError, PackageTable, Packages, PermissionKind, Permissions};
 
 /// PackageManager.PERMISSION_GRANTED / PERMISSION_DENIED.
 const GRANTED: i32 = 0;
@@ -83,9 +85,50 @@ impl IPermissionManager for PermissionManagerService {
         Ok(check(
             &packages,
             &self.permissions,
+            ThreadState::get_calling_uid(),
             package,
             permission,
             user_id,
+        ))
+    }
+
+    /// PermissionService.checkUidPermission (:541-580): caller-filtered target package state; system/root permissions come from Permissions::check; device ids are not modelled.
+    fn r#checkUidPermission(
+        &self,
+        uid: i32,
+        permission: Option<&str>,
+        _device_id: i32,
+    ) -> binder::Result<i32> {
+        let packages = self.packages.snapshot();
+        Ok(check_uid_permission(
+            &packages,
+            &self.permissions,
+            ThreadState::get_calling_uid(),
+            uid,
+            permission,
+        ))
+    }
+
+    /// PermissionService.getPermissionRequestState (:467-539): granted permission first; then same-visible app, runtime permission and requested manifest entry. ATL stores no USER_FIXED / POLICY_FIXED flags, so the unrequestable-mask branch has no state to read.
+    fn r#getPermissionRequestState(
+        &self,
+        package: Option<&str>,
+        permission: Option<&str>,
+        _device_id: i32,
+    ) -> binder::Result<i32> {
+        let (Some(package), Some(permission)) = (package, permission) else {
+            return Err(Status::new_exception_str(
+                ExceptionCode::NULL_POINTER,
+                Some("packageName and permissionName are required"),
+            ));
+        };
+        let packages = self.packages.snapshot();
+        Ok(get_permission_request_state(
+            &packages,
+            &self.permissions,
+            ThreadState::get_calling_uid(),
+            package,
+            permission,
         ))
     }
 
@@ -159,11 +202,12 @@ impl IPermissionManager for PermissionManagerService {
     }
 }
 
-/// PermissionManagerServiceImpl.checkPermission: unknown user or package -> denied; else the package's uid state, then the fuller permission.
+/// PermissionService.checkPermission (:597-619): filter the package for the caller, then check its permission state.
 /// A null package or permission name is denied: no such package, or no such permission in its state (AIDL String arguments arrive as Option).
-fn check(
+pub(crate) fn check(
     packages: &Packages,
     permissions: &Permissions,
+    caller: u32,
     package: Option<&str>,
     permission: Option<&str>,
     user_id: i32,
@@ -174,19 +218,81 @@ fn check(
     if user_id != USER_SYSTEM {
         return DENIED;
     }
-    let Some(p) = packages.by_name(package) else {
+    let Some(package) = packages.visible(caller, package) else {
         return DENIED;
     };
-    let holds = |name: &str| permissions.granted(p.uid, name);
-    let fuller = FULLER
-        .iter()
-        .find(|(k, _)| *k == permission)
-        .is_some_and(|(_, v)| holds(v));
-    if holds(permission) || fuller {
+    if permission_granted(permissions, package.uid, permission) {
         GRANTED
     } else {
         DENIED
     }
+}
+
+/// PermissionService.isPermissionGranted + FULLER_PERMISSION_MAP over the existing permission state.
+fn permission_granted(permissions: &Permissions, uid: u32, permission: &str) -> bool {
+    permissions.check(uid, Some(permission))
+        || FULLER
+            .iter()
+            .find(|(key, _)| *key == permission)
+            .is_some_and(|(_, fuller)| permissions.check(uid, Some(fuller)))
+}
+
+/// PermissionService.checkUidPermission (:541-580): caller-visible installed uid package state, then the system/root permission state.
+pub(crate) fn check_uid_permission(
+    packages: &Packages,
+    permissions: &Permissions,
+    caller: u32,
+    uid: i32,
+    permission: Option<&str>,
+) -> i32 {
+    let (Ok(uid), Some(permission)) = (u32::try_from(uid), permission) else {
+        return DENIED;
+    };
+    if permission::user_id(uid) != USER_SYSTEM as u32 {
+        return DENIED;
+    }
+    let visible_package = packages.packages_for_uid(caller, uid).is_some();
+    if !visible_package && !permission::is_system_or_root(uid) {
+        return DENIED;
+    }
+    if permission_granted(permissions, uid, permission) {
+        GRANTED
+    } else {
+        DENIED
+    }
+}
+
+const REQUEST_STATE_GRANTED: i32 = 0;
+const REQUEST_STATE_REQUESTABLE: i32 = 1;
+const REQUEST_STATE_UNREQUESTABLE: i32 = 2;
+
+/// PermissionService.getPermissionRequestState (:467-539); flags are absent from ATL's permission state.
+fn get_permission_request_state(
+    packages: &Packages,
+    permissions: &Permissions,
+    caller: u32,
+    package_name: &str,
+    permission_name: &str,
+) -> i32 {
+    if permissions.check(caller, Some(permission_name)) {
+        return REQUEST_STATE_GRANTED;
+    }
+    if permission::user_id(caller) != USER_SYSTEM as u32 {
+        return REQUEST_STATE_UNREQUESTABLE;
+    }
+    let Some(package) = packages.visible(caller, package_name) else {
+        return REQUEST_STATE_UNREQUESTABLE;
+    };
+    if permission::app_id(caller) != permission::app_id(package.uid)
+        || permissions.kind(permission_name) != Some(PermissionKind::Runtime)
+        || !package
+            .requested_permissions()
+            .any(|requested| requested == permission_name)
+    {
+        return REQUEST_STATE_UNREQUESTABLE;
+    }
+    // PermissionState.flags stays zero; ATL has no denied-twice, USER_FIXED or POLICY_FIXED state.
+    REQUEST_STATE_REQUESTABLE
 }
 
 /// The service's binder, for `addService`.
@@ -228,7 +334,14 @@ mod tests {
         let packages = Arc::new(Packages::new(vec![android, r.clone()], BTreeMap::new()));
         let permissions = Permissions::new(&packages);
         let c = |perm: Option<&str>, pkg: Option<&str>, user| {
-            check(&packages, &permissions, pkg, perm, user)
+            check(
+                &packages,
+                &permissions,
+                permission::SYSTEM_UID,
+                pkg,
+                perm,
+                user,
+            )
         };
         let x = Some("org.x");
         assert_eq!(c(Some(POST_NOTIFICATIONS), x, 0), -1);
@@ -244,5 +357,155 @@ mod tests {
         assert_eq!(c(Some(POST_NOTIFICATIONS), x, 10), -1);
         assert_eq!(c(Some(POST_NOTIFICATIONS), Some("org.y"), 0), -1);
         assert_eq!(c(None, x, 0), -1);
+    }
+
+    #[test]
+    fn check_permission_uses_shared_check_refuses_ungranted_then_allows_grant() {
+        let mut app = record("org.x");
+        app.info.requested_permissions = Some(vec![Some(POST_NOTIFICATIONS.into())]);
+        let packages = Arc::new(PackageTable::new(Packages::new(
+            vec![framework(&[(POST_NOTIFICATIONS, 0x1)]), app.clone()],
+            BTreeMap::new(),
+        )));
+        let permissions = Arc::new(Permissions::new(&packages.snapshot()));
+        let snapshot = packages.snapshot();
+        assert_eq!(
+            check(
+                &snapshot,
+                &permissions,
+                app.uid,
+                Some("org.x"),
+                Some(POST_NOTIFICATIONS),
+                USER_SYSTEM,
+            ),
+            DENIED
+        );
+        permissions
+            .grant_runtime(&app, POST_NOTIFICATIONS)
+            .expect("grant");
+        assert_eq!(
+            check(
+                &snapshot,
+                &permissions,
+                app.uid,
+                Some("org.x"),
+                Some(POST_NOTIFICATIONS),
+                USER_SYSTEM,
+            ),
+            GRANTED
+        );
+    }
+
+    #[test]
+    fn check_uid_permission_uses_shared_check_refuses_ungranted_then_allows_grant() {
+        let mut app = record("org.x");
+        app.info.requested_permissions = Some(vec![Some(POST_NOTIFICATIONS.into())]);
+        let packages = Arc::new(PackageTable::new(Packages::new(
+            vec![framework(&[(POST_NOTIFICATIONS, 0x1)]), app.clone()],
+            BTreeMap::new(),
+        )));
+        let permissions = Arc::new(Permissions::new(&packages.snapshot()));
+        let snapshot = packages.snapshot();
+        assert_eq!(
+            check_uid_permission(
+                &snapshot,
+                &permissions,
+                app.uid,
+                app.uid as i32,
+                Some(POST_NOTIFICATIONS),
+            ),
+            DENIED
+        );
+        permissions
+            .grant_runtime(&app, POST_NOTIFICATIONS)
+            .expect("grant");
+        assert_eq!(
+            check_uid_permission(
+                &snapshot,
+                &permissions,
+                app.uid,
+                app.uid as i32,
+                Some(POST_NOTIFICATIONS),
+            ),
+            GRANTED
+        );
+    }
+
+    #[test]
+    fn check_uid_permission_uses_visible_uid_state() {
+        let mut app = record("org.x");
+        app.info.requested_permissions = Some(vec![Some(POST_NOTIFICATIONS.into())]);
+        let packages = Packages::new(
+            vec![framework(&[(POST_NOTIFICATIONS, 0x1)]), app.clone()],
+            BTreeMap::new(),
+        );
+        let permissions = Permissions::new(&packages);
+        assert_eq!(
+            check_uid_permission(
+                &packages,
+                &permissions,
+                permission::SYSTEM_UID,
+                app.uid as i32,
+                Some(POST_NOTIFICATIONS),
+            ),
+            DENIED
+        );
+        permissions
+            .grant_runtime(&app, POST_NOTIFICATIONS)
+            .expect("grant");
+        assert_eq!(
+            check_uid_permission(
+                &packages,
+                &permissions,
+                permission::SYSTEM_UID,
+                app.uid as i32,
+                Some(POST_NOTIFICATIONS),
+            ),
+            GRANTED
+        );
+    }
+
+    #[test]
+    fn request_state_requires_requested_runtime_permission() {
+        let mut app = record("org.x");
+        app.info.requested_permissions = Some(vec![Some(POST_NOTIFICATIONS.into())]);
+        let packages = Packages::new(
+            vec![framework(&[(POST_NOTIFICATIONS, 0x1)]), app.clone()],
+            BTreeMap::new(),
+        );
+        let permissions = Permissions::new(&packages);
+        assert_eq!(
+            get_permission_request_state(
+                &packages,
+                &permissions,
+                app.uid,
+                "org.x",
+                POST_NOTIFICATIONS,
+            ),
+            REQUEST_STATE_REQUESTABLE
+        );
+        assert_eq!(
+            get_permission_request_state(
+                &packages,
+                &permissions,
+                app.uid,
+                "org.missing",
+                POST_NOTIFICATIONS,
+            ),
+            REQUEST_STATE_UNREQUESTABLE
+        );
+        permissions
+            .grant_runtime(&app, POST_NOTIFICATIONS)
+            .expect("grant");
+        assert_eq!(
+            get_permission_request_state(
+                &packages,
+                &permissions,
+                app.uid,
+                "org.x",
+                POST_NOTIFICATIONS,
+            ),
+            REQUEST_STATE_GRANTED
+        );
     }
 }

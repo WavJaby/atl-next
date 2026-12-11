@@ -2,7 +2,7 @@
 //! The `device_policy` service (DevicePolicyManagerService, frameworks/base services/devicepolicy): SystemServer starts it on every device ("Always start the Device Policy Manager", SystemServer.java
 //! :2014-2018), and DevicePolicyManager comes from getServiceOrThrow (SystemServiceRegistry), so without it getSystemService(DevicePolicyManager) is null.
 //! State = a device without FEATURE_DEVICE_ADMIN (`android.software.device_admin`; no ATL permission file declares it), as DPMS's `mHasFeature` = Injector.hasFeature (:1723-1725): no device or profile
-//! owner, no active admin, no policy. Each answer here is its method's `if (!mHasFeature) return ...;` first statement, which precedes every argument and caller check, so no caller is refused.
+//! owner, no active admin, no policy. Most answers are their method's first no-feature return; checkProvisioningPrecondition checks packageName and MANAGE_PROFILE_AND_DEVICE_OWNERS first, then returns status 13.
 //! Every other method is not implemented (counted, UNKNOWN_TRANSACTION): its answer either has no such early return or nobody asked for it yet.
 
 use atl_aidl::aidl::android::app::admin::IDevicePolicyManager::{
@@ -11,7 +11,10 @@ use atl_aidl::aidl::android::app::admin::IDevicePolicyManager::{
 use atl_parcelables::android::content::ComponentName;
 use atl_parcelables::android::os::{Bundle, UserHandle};
 use atl_parcelables::java::lang::CharSequence;
-use binder::{BinderFeatures, Interface, SpIBinder};
+use binder::{BinderFeatures, ExceptionCode, Interface, SpIBinder, Status, ThreadState};
+use std::sync::Arc;
+
+use crate::packages::Permissions;
 
 /// The name the answers are counted under (`atl_diag::answered`).
 const DEVICE_POLICY_MANAGER: &str = "IDevicePolicyManager";
@@ -19,6 +22,10 @@ const DEVICE_POLICY_MANAGER: &str = "IDevicePolicyManager";
 const USER_NULL: i32 = -10_000;
 /// DevicePolicyManager.PASSWORD_QUALITY_UNSPECIFIED.
 const PASSWORD_QUALITY_UNSPECIFIED: i32 = 0;
+/// DevicePolicyManager.STATUS_DEVICE_ADMIN_NOT_SUPPORTED (:2919).
+const STATUS_DEVICE_ADMIN_NOT_SUPPORTED: i32 = 13;
+const MANAGE_PROFILE_AND_DEVICE_OWNERS: &str =
+    "android.permission.MANAGE_PROFILE_AND_DEVICE_OWNERS";
 
 /// Counts the answer and returns it: every method here answers DPMS's no-feature value.
 fn no_feature<T>(method: &'static str, value: T) -> binder::Result<T> {
@@ -26,12 +33,53 @@ fn no_feature<T>(method: &'static str, value: T) -> binder::Result<T> {
     Ok(value)
 }
 
-struct DevicePolicyService;
+struct DevicePolicyService {
+    permissions: Arc<Permissions>,
+}
+
+impl DevicePolicyService {
+    fn check_provisioning_precondition(
+        &self,
+        caller: u32,
+        package: Option<&str>,
+    ) -> binder::Result<i32> {
+        if package.is_none() {
+            return Err(Status::new_exception_str(
+                ExceptionCode::NULL_POINTER,
+                Some("packageName is null"),
+            ));
+        }
+        if !self
+            .permissions
+            .check(caller, Some(MANAGE_PROFILE_AND_DEVICE_OWNERS))
+        {
+            return Err(Status::new_exception_str(
+                ExceptionCode::SECURITY,
+                Some(
+                    "checkProvisioningPrecondition: caller lacks MANAGE_PROFILE_AND_DEVICE_OWNERS",
+                ),
+            ));
+        }
+        no_feature(
+            "checkProvisioningPrecondition",
+            STATUS_DEVICE_ADMIN_NOT_SUPPORTED,
+        )
+    }
+}
 
 impl Interface for DevicePolicyService {}
 
 /// DevicePolicyManagerService line of each method's `!mHasFeature` return in the comment above it.
 impl IDevicePolicyManager for DevicePolicyService {
+    /// DevicePolicyManagerService.checkProvisioningPrecondition (:17108-17120): non-null package, permission check, then the no-feature status (:17136-17141).
+    fn r#checkProvisioningPrecondition(
+        &self,
+        _action: Option<&str>,
+        package: Option<&str>,
+    ) -> binder::Result<i32> {
+        self.check_provisioning_precondition(ThreadState::get_calling_uid(), package)
+    }
+
     /// :4686-4689
     fn r#getPasswordQuality(
         &self,
@@ -193,6 +241,50 @@ impl IDevicePolicyManager for DevicePolicyService {
 }
 
 /// The `device_policy` binder, for `addService`.
-pub fn new_binder() -> SpIBinder {
-    BnDevicePolicyManager::new_binder(DevicePolicyService, BinderFeatures::default()).as_binder()
+pub fn new_binder(permissions: Arc<Permissions>) -> SpIBinder {
+    BnDevicePolicyManager::new_binder(
+        DevicePolicyService { permissions },
+        BinderFeatures::default(),
+    )
+    .as_binder()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::packages::Packages;
+    use atl_services_types::permission::SYSTEM_UID;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn provisioning_precondition_refuses_ungranted_caller_then_returns_no_feature() {
+        let packages = Packages::new(Vec::new(), BTreeMap::new());
+        let service = DevicePolicyService {
+            permissions: Arc::new(Permissions::new(&packages)),
+        };
+        let ungranted_uid = crate::packages::fixture::record("org.ungranted").uid;
+        assert_eq!(
+            service
+                .check_provisioning_precondition(ungranted_uid, Some("org.app"))
+                .unwrap_err()
+                .exception_code(),
+            ExceptionCode::SECURITY
+        );
+        assert_eq!(
+            service
+                .check_provisioning_precondition(
+                    atl_services_types::permission::SYSTEM_UID,
+                    Some("org.app"),
+                )
+                .expect("authorized caller"),
+            STATUS_DEVICE_ADMIN_NOT_SUPPORTED
+        );
+        assert_eq!(
+            service
+                .check_provisioning_precondition(atl_services_types::permission::SYSTEM_UID, None,)
+                .unwrap_err()
+                .exception_code(),
+            ExceptionCode::NULL_POINTER
+        );
+    }
 }

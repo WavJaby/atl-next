@@ -741,8 +741,11 @@ fn main() -> Result<()> {
         atl_services::slice::new_binder(Arc::clone(&table), Arc::clone(&permissions)),
     )
     .context("addService slice")?;
-    binder::add_service(DEVICE_POLICY, atl_services::device_policy::new_binder())
-        .context("addService device_policy")?;
+    binder::add_service(
+        DEVICE_POLICY,
+        atl_services::device_policy::new_binder(Arc::clone(&permissions)),
+    )
+    .context("addService device_policy")?;
     binder::add_service(
         USAGE_STATS,
         atl_services::usagestats::new_binder(
