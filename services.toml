@@ -405,6 +405,7 @@ mirrors = [
     "frameworks/base/services/core/java/com/android/server/power/PowerManagerService.java#isWakeLockLevelSupportedInternal",
     "frameworks/base/services/core/java/com/android/server/power/PowerManagerService.java#isInteractive",
     "frameworks/base/services/core/java/com/android/server/power/PowerManagerService.java#isPowerSaveMode",
+    "frameworks/base/services/core/java/com/android/server/power/PowerManagerService.java#isLowPowerStandbyEnabled",
     "frameworks/base/core/java/android/os/PowerManager.java#validateWakeLockParameters",
     "frameworks/base/core/java/android/os/WorkSource.java#writeToParcel",
     "frameworks/base/core/java/android/os/WorkSource.java#isEmpty",

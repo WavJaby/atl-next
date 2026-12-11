@@ -208,6 +208,11 @@ impl IPowerManager for PowerService {
         Ok(false)
     }
 
+    /// BinderService.isLowPowerStandbyEnabled:6605 -> LowPowerStandbyController.isEnabled = mSupportedConfig && mIsEnabled; config_lowPowerStandbySupported is false here (no such feature on a desktop), so never enabled.
+    fn r#isLowPowerStandbyEnabled(&self) -> binder::Result<bool> {
+        Ok(false)
+    }
+
     fn r#isDeviceIdleMode(&self) -> binder::Result<bool> {
         Ok(false)
     }
