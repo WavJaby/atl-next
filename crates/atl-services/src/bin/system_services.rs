@@ -216,6 +216,8 @@ const CREDENTIAL: &str = "credential";
 const CROSS_PROFILE_APPS: &str = "crossprofileapps";
 /// Context.SAFETY_CENTER_SERVICE: SafetyCenterService publishes its binder unconditionally (onStart), enabled or not.
 const SAFETY_CENTER: &str = "safety_center";
+/// Context.DEVICE_IDENTIFIERS_SERVICE: SystemServer always starts DeviceIdentifiersPolicyService.
+const DEVICE_IDENTIFIERS: &str = "device_identifiers";
 /// Context.PERMISSION_CHECKER_SERVICE.
 const PERMISSION_CHECKER: &str = "permission_checker";
 /// WebViewFactory.WEBVIEW_UPDATE_SERVICE_NAME.
@@ -802,6 +804,19 @@ fn main() -> Result<()> {
             atl_services::safety_center::new_binder(Arc::clone(&table), Arc::clone(&permissions)),
         )
         .context("addService safety_center")?;
+    }
+    if !a.omit_service.iter().any(|s| s == DEVICE_IDENTIFIERS) {
+        // init copies ro.boot.serialno to ro.serialno; this build sets neither, so the service answers Build.UNKNOWN
+        binder::add_service(
+            DEVICE_IDENTIFIERS,
+            atl_services::device_identifiers::new_binder(
+                Arc::clone(&table),
+                Arc::clone(&permissions),
+                Arc::clone(&uid_views),
+                system_property("ro.serialno")?,
+            ),
+        )
+        .context("addService device_identifiers")?;
     }
     if !a.omit_service.iter().any(|s| s == BATTERY_STATS) {
         // BatteryService's constructor waits for the declared health HAL (HealthServiceWrapperAidl); undeclared = atld ran without `--health`: no battery services, said so

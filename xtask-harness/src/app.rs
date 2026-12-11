@@ -272,12 +272,18 @@ const NULL_SERVICES: &str = "adb advanced_protection ambient_context app_functio
 /// the group read back with that one channel, a channel naming an unknown group refused (PreferencesHelper.createNotificationChannel :1093), and deleting the group deleting the channel.
 /// netdeath: Main.netDeath: two processes of the app in turn register 60 network callbacks and are killed holding them; a uid may hold 99, so the second gets all of its 60 only if the death released the first's.
 /// crossprofileapps: Main.crossProfile on the one user without profiles: no target user, nothing allowed across profiles; startMainActivity even into the own user is "cannot access unrelated user".
+/// device_identifiers: Main.serial, Build.getSerial() of an app that holds no device-identifier access: TelephonyPermissions refuses it with SecurityException (the answer to a permitted caller is `ro.serialno`, else "unknown").
 /// safety_center: Main.safetyCenter with no Safety Center resources APK (AOSP's disabled path): an app without the privileged permissions fails each call's permission check, after the SafetyEvent was read.
 /// credential: Main.credential on a device with no enabled provider: CredentialManagerService.isEnabledCredentialProviderService false; executeGetCredential reports TYPE_NO_CREDENTIAL.
 /// thermalservice: Main.thermal on a device with no thermal HAL (ThermalManagerService.onActivityManagerReady leaves mHalReady false, mStatus THROTTLING_NONE): status 0; the status listener is
 /// called once with 0 on register (postStatusListenerLocked); getThermalHeadroom NaN (HAL not ready); getThermalHeadroomThresholds IllegalStateException; registerThermalHeadroomListener false ->
 /// PowerManager's RuntimeException; the status listener's remove finds it. Without the methods the status-listener add throws RuntimeException (WeChat's death).
-const SERVICE_LINES: [(&str, &str, Option<&str>); 32] = [
+const SERVICE_LINES: [(&str, &str, Option<&str>); 33] = [
+    (
+        "device_identifiers",
+        "AtlTest: serial: ",
+        Some("SecurityException"),
+    ),
     (
         "safety_center",
         "AtlTest: safetycenter: ",

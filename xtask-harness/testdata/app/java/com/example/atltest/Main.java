@@ -1301,6 +1301,7 @@ public class Main extends Activity {
         Log.i("AtlTest", "credential: " + credential());
         Log.i("AtlTest", "crossprofileapps: " + crossProfile());
         Log.i("AtlTest", "safetycenter: " + safetyCenter());
+        Log.i("AtlTest", "serial: " + serial());
         Log.i("AtlTest", "netdeath: " + netDeath());
         Log.i("AtlTest", "sharedlibs: " + sharedLibraries());
         Log.i("AtlTest", "bigquery: " + bigQuery());
@@ -2828,6 +2829,16 @@ public class Main extends Activity {
             return "enabled=" + enabled + " set=" + set;
         } catch (Throwable t) {
             return "threw " + t;
+        }
+    }
+
+    /** Build.getSerial() as an ordinary app (targetSdk 36, no READ_PRIVILEGED_PHONE_STATE, no app-op, no device owner): the service refuses with SecurityException (TelephonyPermissions); a null binder makes it NullPointerException; else what it returned or threw. */
+    private String serial() {
+        try {
+            android.os.Build.getSerial();
+            return "returned";
+        } catch (Throwable t) {
+            return t.getClass().getSimpleName();
         }
     }
 

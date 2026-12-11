@@ -815,3 +815,21 @@ mirrors = [
     "frameworks/base/services/credentials/java/com/android/server/credentials/CredentialManagerService.java#enforceCallingPackage",
     "frameworks/base/services/credentials/java/com/android/server/credentials/CredentialManagerService.java#isEnabledCredentialProviderService",
 ]
+
+[device_identifiers]
+src = [
+    "crates/atl-services/src/device_identifiers.rs",
+    "crates/atl-services/src/legacy_permission.rs",
+]
+mirrors = [
+    "frameworks/base/services/core/java/com/android/server/os/DeviceIdentifiersPolicyService.java#DeviceIdentifiersPolicy",
+    "frameworks/base/services/core/java/com/android/server/os/DeviceIdentifiersPolicyService.java#getSerial",
+    "frameworks/base/services/core/java/com/android/server/os/DeviceIdentifiersPolicyService.java#getSerialForPackage",
+    "frameworks/base/services/core/java/com/android/server/os/DeviceIdentifiersPolicyService.java#checkPackageBelongsToCaller",
+    "frameworks/base/telephony/common/com/android/internal/telephony/TelephonyPermissions.java#checkCallingOrSelfReadDeviceIdentifiers",
+    "frameworks/base/telephony/common/com/android/internal/telephony/TelephonyPermissions.java#checkPrivilegedReadPermissionOrCarrierPrivilegePermission",
+    "frameworks/base/telephony/common/com/android/internal/telephony/TelephonyPermissions.java#reportAccessDeniedToReadIdentifiers",
+    "frameworks/base/telephony/common/com/android/internal/telephony/TelephonyPermissions.java#checkCallingOrSelfUseIccAuthWithDeviceIdentifier",
+    "frameworks/base/services/core/java/com/android/server/pm/permission/LegacyPermissionManagerService.java#checkDeviceIdentifierAccess",
+    "frameworks/base/services/core/java/com/android/server/pm/permission/LegacyPermissionManagerService.java#verifyCallerCanCheckAccess",
+]

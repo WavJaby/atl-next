@@ -87,6 +87,8 @@ pub mod credential;
 #[cfg(feature = "converter")]
 pub mod cross_profile_apps;
 #[cfg(feature = "converter")]
+pub mod device_identifiers;
+#[cfg(feature = "converter")]
 pub mod device_idle;
 #[cfg(feature = "converter")]
 pub mod device_policy;
@@ -106,6 +108,8 @@ pub mod job_scheduler;
 mod job_timing;
 #[cfg(feature = "converter")]
 pub mod key_attestation;
+#[cfg(feature = "converter")]
+pub mod legacy_permission;
 #[cfg(feature = "converter")]
 pub mod locale;
 #[cfg(feature = "converter")]
