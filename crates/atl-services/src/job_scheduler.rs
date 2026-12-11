@@ -4,15 +4,15 @@
 //! Jobs and their work items are kept per (uid, namespace, jobId), as JobStore keys them; schedule / enqueue / cancel / the pending-job queries follow JobSchedulerService.
 //! Running follows JobServiceContext: the activity service binds the app's JobService as the system (BIND_AUTO_CREATE), onServiceConnected sends IJobService.startJob(JobParameters) carrying this run's
 //! IJobCallback; acknowledgeStartMessage(false), jobFinished, or dequeueWork finding no work left ends the run (unbind). dequeueWork / completeWork move work items as JobStatus does.
-//! Desktop policy (maintainer behaviour decisions 2/3): a job runs once scheduled while its constraints hold. Network (the default network's capabilities satisfy the job's NetworkRequest:
-//! ConnectivityController.isSatisfied) and charging (stable: charging and not battery-low, BatteryController) are judged from inputs the connectivity and battery services push ([`Scheduler`]).
-//! A run that loses one is stopped with STOP_REASON_CONSTRAINT_*; it stays armed and runs again when the constraint holds, unless the app's onStopJob answer drops it. Every other constraint
-//! (battery not low, idle, storage not low, minimum latency, content triggers), and network or charging while its input is undeclared, is counted `constraint ignored (runs at once): <name>`.
-//! Periodic and rescheduled jobs stay stored after their run and do not run again (interval and backoff not modelled; counted). A running job that is cancelled gets stopJob and ends at
-//! acknowledgeStopMessage; one replaced by a different JobInfo keeps running on the new job's work (AOSP stops it; counted at its end as cancelled or replaced).
+//! A job runs once its time window is open (`job_timing`: minimum latency, override deadline, periodic window, back-off after a reschedule; one timer thread) and its constraints hold.
+//! Network (the default network's capabilities satisfy the job's NetworkRequest: ConnectivityController.isSatisfied) and charging (stable: charging and not battery-low, BatteryController) are
+//! judged from inputs the connectivity and battery services push ([`Scheduler`]). A passed override deadline overrides them (JobStatus.isReady). A run that loses one is stopped with
+//! STOP_REASON_CONSTRAINT_*; it runs again when the constraint holds, unless the app's onStopJob answer drops it. Every other constraint
+//! (battery not low, idle, storage not low, content triggers), and network or charging while its input is undeclared, is counted `constraint ignored (runs at once): <name>`.
+//! A running job that is cancelled or replaced gets stopJob and ends at acknowledgeStopMessage; the replacement runs after it.
 //! Persisted jobs (`is_persisted`, which needs RECEIVE_BOOT_COMPLETED: JobSchedulerService.java:4834-4836) are kept in `jobs.json` in the services state dir ([`StoredJobs`], written when they change).
 //! A restart restores each one only to its owner (package name, app id, signer digests), while the service still requires BIND_JOB_SERVICE and the owner still holds RECEIVE_BOOT_COMPLETED;
-//! a refused one is dropped and counted. A restored job keeps its armed state; the live inputs judge its constraints (`reevaluate`).
+//! a refused one is dropped and counted. A restored job keeps its time window (stored as wall-clock times, as JobStore does), not its failure counts.
 //! Not modelled: quotas and the concurrency limit, the per-app 150-job limit (JobSchedulerService MAX_JOBS_PER_APP), user-initiated jobs, timeouts, the network-permission checks.
 //! Counted UNKNOWN (the stub default): getAllPendingJobs (its java.util.Map reply has no codec; JobScheduler.getAllPendingJobs uses getAllPendingJobsInNamespace), scheduleAsPackage, getPendingJobReason(s), getPendingJobReasonsHistory, canRunUserInitiatedJobs, hasRunUserInitiatedJobsPermission, getStartedJobs, getAllJobSnapshots,
 //! and the @EnforcePermission observer methods after their permission check.
@@ -34,6 +34,7 @@ use atl_parcelables::codecs::android::net::NetworkCapabilities::{
     NET_CAPABILITY_NOT_SUSPENDED, bits,
 };
 use atl_parcelables::parts::Part;
+use atl_platform_host::{AlarmTimers, PlatformAlarmTimers};
 use binder::binder_impl::Parcel;
 use binder::{BinderFeatures, ExceptionCode, Interface, SpIBinder, Status, Strong, ThreadState};
 use serde::{Deserialize, Serialize};
@@ -42,6 +43,7 @@ use crate::activity::ActivityManager;
 use crate::activity::log;
 use crate::battery::StableCharging;
 use crate::connectivity::NetworkListener;
+use crate::job_timing::Timing;
 use crate::package::signer_digests;
 use crate::packages::{PackageTable, Packages, Permissions};
 use crate::service_records::BIND_AUTO_CREATE;
@@ -61,8 +63,10 @@ pub struct Job {
     pub namespace: Option<String>,
     pub info: JobInfo,
     pub work: Vec<JobWorkItem>,
-    /// Eligible to run once its constraints hold: set by schedule, cleared when a run ends rescheduled or periodic (not run again: the desktop policy).
-    pub armed: bool,
+    /// When it may run.
+    pub timing: Timing,
+    /// This instance of the key: a replacement gets a new one, so the run of the old job does not end the new one (AOSP's JobStatus identity).
+    pub serial: u64,
     /// Whom the job belongs to, as validated when it was scheduled; the store restores it only to that identity.
     pub owner: Owner,
 }
@@ -73,6 +77,7 @@ pub struct JobTable {
     jobs: Vec<Job>,
     /// JobStatus.nextPendingWorkId; one counter for the table is enough: ids only need to be unique per job
     next_work_id: i32,
+    next_serial: u64,
 }
 
 impl JobTable {
@@ -90,6 +95,7 @@ impl JobTable {
         namespace: Option<&str>,
         info: JobInfo,
         work: Option<JobWorkItem>,
+        now: i64,
         same: impl Fn(&JobInfo, &JobInfo) -> bool,
     ) {
         let uid = owner.app_id;
@@ -104,20 +110,29 @@ impl JobTable {
             && same(&self.jobs[i].info, &info)
         {
             self.jobs[i].work.push(w.clone());
-            self.jobs[i].armed = true;
             return;
         }
         if let Some(i) = at {
             self.jobs.remove(i);
         }
+        self.next_serial += 1;
         self.jobs.push(Job {
             uid,
             namespace: namespace.map(str::to_owned),
+            timing: Timing::scheduled(&info, now),
+            serial: self.next_serial,
             info,
             work: work.into_iter().collect(),
-            armed: true,
             owner,
         });
+    }
+
+    /// The next time after `now` at which some job's window opens or deadline passes: what the timer waits for.
+    pub fn next_wake(&self, now: i64) -> Option<i64> {
+        self.jobs
+            .iter()
+            .filter_map(|j| j.timing.next_wake(&j.info, now))
+            .min()
     }
 
     /// cancelJob (:5246): the caller's job of that namespace and id, if any.
@@ -168,26 +183,31 @@ impl JobTable {
         Some(w)
     }
 
-    /// The end of a run (JobSchedulerService.onJobCompletedLocked, reduced): items still executing go back to the front of the pending work; the job stays when rescheduled, periodic or holding
-    /// work, else it is done and leaves the table. Returns whether it should run again now (work left; rescheduled and periodic jobs do not: backoff and intervals are not modelled).
-    /// `constrained`: the system stopped the run for a constraint. Its reschedule keeps the job armed (it runs again when the constraint holds); the app's own reschedule does not.
+    /// The end of a run of the job instance `serial` (JobSchedulerService.onJobCompletedLocked, reduced): items still executing go back to the front of the pending work; a rescheduled job
+    /// backs off (getRescheduleJobForFailureLocked), a periodic one moves to its next window (getRescheduleJobForPeriodic), one holding work runs again, else it is done and leaves the table.
+    /// `by_system`: the system ended the run (a stop, a dead service), which backs off more slowly than the app's own reschedule.
     pub fn finished(
         &mut self,
         key: (u32, Option<&str>, i32),
+        serial: u64,
         executing: Vec<JobWorkItem>,
         reschedule: bool,
-        constrained: bool,
+        by_system: bool,
+        now: i64,
     ) -> Finished {
-        let Some(i) = self.position(key.0, key.1, key.2) else {
+        let Some(i) = self
+            .position(key.0, key.1, key.2)
+            .filter(|&i| self.jobs[i].serial == serial)
+        else {
             return Finished::Gone;
         };
         let job = &mut self.jobs[i];
         job.work.splice(0..0, executing);
         if reschedule {
-            job.armed = constrained && !job.info.is_periodic;
+            job.timing = job.timing.failed(&job.info, by_system, now);
             Finished::KeptRescheduled
         } else if job.info.is_periodic {
-            job.armed = false;
+            job.timing = job.timing.next_period(&job.info, now);
             Finished::KeptPeriodic
         } else if !job.work.is_empty() {
             Finished::RunAgain
@@ -209,14 +229,14 @@ pub struct Owner {
 
 /// The job store's file in the services state dir (atld `--system-dir`), its envelope version (state_file.rs) and the counter label of its refusals.
 const STORE_FILE: &str = "jobs.json";
-const STORE_VERSION: u32 = 1;
+const STORE_VERSION: u32 = 2;
 const STORE_DIAG: &str = "jobscheduler";
 /// JobSchedulerService.canPersistJobs (:4866-4870): the permission a persisted job needs, checked at schedule and at restore.
 const PERMISSION_RECEIVE_BOOT_COMPLETED: &str = "android.permission.RECEIVE_BOOT_COMPLETED";
 /// The refusal of a persisted job from an owner without that permission: an IllegalArgumentException (JobSchedulerService.java:4835-4836).
 const NOT_PERSISTABLE: &str = "Requested job cannot be persisted without holding android.permission.RECEIVE_BOOT_COMPLETED permission";
 
-/// One stored job, the store's explicit schema (a change bumps STORE_VERSION): the owner's identity, the key's namespace, whether it is armed, the JobInfo's wire form (every
+/// One stored job, the store's explicit schema (a change bumps STORE_VERSION): the owner's identity, the key's namespace, its time window in wall-clock ms, the JobInfo's wire form (every
 /// field, its PersistableBundle included: the JobInfo codec) and the work items' wire forms, pending first. A running job's executing items come first, as
 /// [`JobTable::finished`] puts them back, so a restart re-runs what the run had not completed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,7 +245,8 @@ struct StoredJob {
     app_id: u32,
     signers: Vec<String>,
     namespace: Option<String>,
-    armed: bool,
+    earliest: Option<i64>,
+    latest: Option<i64>,
     info: Vec<u8>,
     work: Vec<Vec<u8>>,
 }
@@ -249,7 +270,12 @@ fn from_wire<T: Part>(bytes: &[u8]) -> Result<T, binder::StatusCode> {
     T::read(parcel.borrowed_ref())
 }
 
-fn stored(job: &Job, executing: &[JobWorkItem]) -> Result<StoredJob, binder::StatusCode> {
+/// `rtc_offset`: wall clock minus boot clock, in ms.
+fn stored(
+    job: &Job,
+    executing: &[JobWorkItem],
+    rtc_offset: i64,
+) -> Result<StoredJob, binder::StatusCode> {
     let mut work = Vec::with_capacity(executing.len() + job.work.len());
     for w in executing.iter().chain(&job.work) {
         work.push(to_wire(w)?);
@@ -259,7 +285,8 @@ fn stored(job: &Job, executing: &[JobWorkItem]) -> Result<StoredJob, binder::Sta
         app_id: job.owner.app_id,
         signers: job.owner.signers.clone(),
         namespace: job.namespace.clone(),
-        armed: job.armed,
+        earliest: job.timing.earliest.map(|t| t.saturating_add(rtc_offset)),
+        latest: job.timing.latest.map(|t| t.saturating_add(rtc_offset)),
         info: job.info.wire_bytes()?,
         work,
     })
@@ -277,7 +304,7 @@ impl StoredJobs {
                     r.uid == job.uid && r.namespace == job.namespace && r.job_id == job.info.job_id
                 })
                 .map_or(&[][..], |r| r.executing.as_slice());
-            match stored(job, executing) {
+            match stored(job, executing, st.rtc_offset) {
                 Ok(s) => jobs.push(s),
                 Err(_) => {
                     atl_diag::refused(STORE_DIAG, "save: job not stored (its wire form refuses)");
@@ -353,6 +380,7 @@ fn restore_one(
     packages: &Packages,
     permissions: &Permissions,
     s: &StoredJob,
+    rtc_offset: i64,
 ) -> Result<Job, String> {
     let info: JobInfo =
         from_wire(&s.info).map_err(|e| format!("JobInfo does not decode: {e:?}"))?;
@@ -375,16 +403,21 @@ fn restore_one(
     Ok(Job {
         uid: s.app_id,
         namespace: s.namespace.clone(),
+        timing: Timing::restored(
+            s.earliest.map(|t| t.saturating_sub(rtc_offset)),
+            s.latest.map(|t| t.saturating_sub(rtc_offset)),
+        ),
+        // given by the table
+        serial: 0,
         info,
         work,
-        armed: s.armed,
         owner: recorded,
     })
 }
 
 impl JobTable {
     /// The restore of one stored job (Inner::restore_store): false when its key is taken. Work ids continue past the restored ones.
-    fn restore(&mut self, job: Job) -> bool {
+    fn restore(&mut self, mut job: Job) -> bool {
         if self
             .position(job.uid, job.namespace.as_deref(), job.info.job_id)
             .is_some()
@@ -394,6 +427,8 @@ impl JobTable {
         for w in &job.work {
             self.next_work_id = self.next_work_id.max(w.work_id);
         }
+        self.next_serial += 1;
+        job.serial = self.next_serial;
         self.jobs.push(job);
         true
     }
@@ -427,6 +462,8 @@ struct Run {
     uid: u32,
     namespace: Option<String>,
     job_id: i32,
+    /// [`Job::serial`] of the job it runs
+    serial: u64,
     verb: Verb,
     conn: Strong<dyn IServiceConnection>,
     /// the app's IJobService once connected
@@ -434,7 +471,7 @@ struct Run {
     params: JobParameters,
     /// JobStatus.executingWork
     executing: Vec<JobWorkItem>,
-    /// Stopped by the system for a constraint: its end keeps the job armed (see [`JobTable::finished`]).
+    /// Stopped by the system for a constraint (see [`JobTable::finished`] `by_system`).
     constrained: bool,
 }
 
@@ -448,6 +485,13 @@ struct State {
     store: Option<PathBuf>,
     /// The store's content as last read or written: [`persist`] writes only when the persisted jobs differ from it.
     saved: Option<StoredJobs>,
+    /// Wall clock minus boot clock in ms, read once: the stored times do not move between writes.
+    rtc_offset: i64,
+}
+
+/// The boot clock in ms (SystemClock.elapsedRealtime): the clock the job windows are in.
+fn elapsed_ms() -> i64 {
+    atl_platform_host::now().boottime_ns / 1_000_000
 }
 
 impl State {
@@ -516,13 +560,29 @@ fn ignored_constraints(info: &JobInfo, c: &Conditions) -> Vec<&'static str> {
     if info.network_request.is_some() && c.network.is_none() {
         v.push("network");
     }
-    if info.min_latency_millis > 0 {
-        v.push("minimum latency");
-    }
     if info.trigger_content_uris.is_some() {
         v.push("content trigger");
     }
     v
+}
+
+/// JobStatus.isReady's time and constraint part: why the job may not run at `now`; None = ready. A passed override deadline overrides every constraint.
+fn held(job: &Job, c: &Conditions, now: i64) -> Option<Hold> {
+    if job.timing.deadline_passed(&job.info, now) {
+        None
+    } else if !job.timing.delay_over(now) {
+        Some(Hold::Delay)
+    } else {
+        unmet(&job.info, c).map(|(name, reason)| Hold::Constraint(name, reason))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Hold {
+    /// the time window is not open yet
+    Delay,
+    /// the constraint's name and stop reason
+    Constraint(&'static str, i32),
 }
 
 struct Inner {
@@ -531,6 +591,8 @@ struct Inner {
     state: Mutex<State>,
     /// the activity service that binds job services; None is the test-only break `--no-job-runner`: jobs are stored, never run
     runner: Option<ActivityManager>,
+    /// wakes the timer thread when a job's window opens ([`JobTable::next_wake`])
+    timers: PlatformAlarmTimers,
     me: Weak<Inner>,
 }
 
@@ -544,7 +606,16 @@ impl Inner {
         let mut st = self.lock();
         let r = f(&mut st);
         persist(&mut st);
+        self.rearm(&st);
         r
+    }
+
+    /// Arms the timer to the table's next wake. Called with the state lock held, so the arms follow the table's order.
+    fn rearm(&self, st: &State) {
+        if let Err(e) = self.timers.arm(st.table.next_wake(elapsed_ms()), None) {
+            atl_diag::refused(INTERFACE, "timer arm failed");
+            log(format_args!("jobscheduler: timer arm: {e}"));
+        }
     }
 
     /// JobStore's boot read, after the packages are published and the inputs are wired: a stored job is restored when [`owner_of`] still gives its stored owner, else refused
@@ -559,13 +630,14 @@ impl Inner {
         let packages = self.packages.snapshot();
         let (mut restored, mut refused) = (0usize, 0usize);
         for s in &on_disk.jobs {
-            let outcome = restore_one(&packages, &self.permissions, s).and_then(|job| {
-                if st.table.restore(job) {
-                    Ok(())
-                } else {
-                    Err("its key is taken".to_owned())
-                }
-            });
+            let outcome =
+                restore_one(&packages, &self.permissions, s, st.rtc_offset).and_then(|job| {
+                    if st.table.restore(job) {
+                        Ok(())
+                    } else {
+                        Err("its key is taken".to_owned())
+                    }
+                });
             match outcome {
                 Ok(()) => restored += 1,
                 Err(why) => {
@@ -583,6 +655,7 @@ impl Inner {
         ));
         st.saved = Some(on_disk);
         persist(&mut st);
+        self.rearm(&st);
         drop(st);
         self.reevaluate();
     }
@@ -602,16 +675,24 @@ impl Inner {
             {
                 return;
             }
-            let Some(info) = st.table.get(uid, namespace, job_id).map(|j| j.info.clone()) else {
+            let Some(job) = st.table.get(uid, namespace, job_id) else {
                 return;
             };
+            match held(job, &st.conditions, elapsed_ms()) {
+                None => {}
+                Some(Hold::Delay) => {
+                    atl_diag::answered(INTERFACE, "job held: its time window is not open");
+                    return;
+                }
+                Some(Hold::Constraint(name, _)) => {
+                    atl_diag::answered(INTERFACE, &format!("job held: constraint not met: {name}"));
+                    return;
+                }
+            }
+            let (info, serial) = (job.info.clone(), job.serial);
             let Some(service) = info.service.clone() else {
                 return;
             };
-            if let Some((name, _)) = unmet(&info, &st.conditions) {
-                atl_diag::answered(INTERFACE, &format!("job held: constraint not met: {name}"));
-                return;
-            }
             for c in ignored_constraints(&info, &st.conditions) {
                 atl_diag::answered(
                     INTERFACE,
@@ -647,6 +728,7 @@ impl Inner {
                 uid,
                 namespace: namespace.map(str::to_owned),
                 job_id,
+                serial,
                 verb: Verb::Binding,
                 conn: conn.clone(),
                 service: None,
@@ -700,7 +782,7 @@ impl Inner {
                         Err(e) => {
                             log(format_args!("jobscheduler: not an IJobService: {e:?}"));
                             drop(st);
-                            self.finish(generation, false);
+                            self.finish(generation, false, true);
                             return;
                         }
                     }
@@ -708,7 +790,7 @@ impl Inner {
                 (Some(_), false) => None,
                 _ => {
                     drop(st);
-                    self.finish(generation, true);
+                    self.finish(generation, true, true);
                     return;
                 }
             }
@@ -717,13 +799,13 @@ impl Inner {
             atl_diag::answered(INTERFACE, "startJob");
             if let Err(e) = svc.r#startJob(Some(&params)) {
                 log(format_args!("jobscheduler: startJob: {e:?}"));
-                self.finish(generation, true);
+                self.finish(generation, true, true);
             }
         }
     }
 
-    /// cancelJobImplLocked for running jobs (JobServiceContext.cancelExecutingJobLocked -> doCancelLocked), and the readiness stop: a run whose job left the table stops (cancelled); one whose
-    /// constraint is no longer met stops with that constraint's reason and is marked `constrained` (its job stays armed). Still binding: the run ends at once; started: stopJob,
+    /// cancelJobImplLocked for running jobs (JobServiceContext.cancelExecutingJobLocked -> doCancelLocked), and the readiness stop: a run whose job left the table or was replaced stops (cancelled); one whose
+    /// constraint is no longer met stops with that constraint's reason and is marked `constrained`. Still binding: the run ends at once; started: stopJob,
     /// and the run ends when the app acknowledges (handleCancelLocked -> sendStopMessageLocked).
     fn stop_unrunnable(&self) {
         let (unbound, stops) = {
@@ -732,15 +814,20 @@ impl Inner {
             let mut stops = Vec::new();
             let st = &mut *st;
             let (table, conditions) = (&st.table, &st.conditions);
+            let now = elapsed_ms();
             st.runs.retain_mut(|r| {
                 if r.verb == Verb::Stopping {
                     return true;
                 }
-                let stop = match table.get(r.uid, r.namespace.as_deref(), r.job_id) {
+                let stop = match table
+                    .get(r.uid, r.namespace.as_deref(), r.job_id)
+                    .filter(|job| job.serial == r.serial)
+                {
                     None => None,
-                    Some(job) => match unmet(&job.info, conditions) {
-                        None => return true,
-                        Some(hold) => Some(hold),
+                    // a run has started, so only a lost constraint stops it
+                    Some(job) => match held(job, conditions, now) {
+                        Some(Hold::Constraint(name, reason)) => Some((name, reason)),
+                        None | Some(Hold::Delay) => return true,
                     },
                 };
                 if r.verb == Verb::Binding {
@@ -786,20 +873,21 @@ impl Inner {
                 Some(Ok(())) => {}
                 other => {
                     log(format_args!("jobscheduler: stopJob: {other:?}"));
-                    self.finish(generation, constrained);
+                    self.finish(generation, constrained, true);
                 }
             }
         }
     }
 
-    /// A readiness input moved: stop the runs that may no longer run, then start every armed job whose constraints now hold (outside the lock; start checks again).
+    /// A readiness input moved or a window opened: stop the runs that may no longer run, then start every ready job (outside the lock; start checks again).
     fn reevaluate(&self) {
         self.stop_unrunnable();
         let ready: Vec<(u32, Option<String>, i32)> = {
             let st = self.lock();
+            let now = elapsed_ms();
             st.table
                 .all()
-                .filter(|j| j.armed && unmet(&j.info, &st.conditions).is_none())
+                .filter(|j| held(j, &st.conditions, now).is_none())
                 .map(|j| (j.uid, j.namespace.clone(), j.info.job_id))
                 .collect()
         };
@@ -820,29 +908,28 @@ impl Inner {
         self.reevaluate();
     }
 
-    /// closeAndCleanupJobLocked: the run ends, the table decides the job's fate, the service is unbound; work left runs again.
-    fn finish(&self, generation: u64, reschedule: bool) {
+    /// closeAndCleanupJobLocked: the run ends, the table decides the job's fate, the service is unbound; work left, or the job that replaced this one, runs.
+    fn finish(&self, generation: u64, reschedule: bool, by_system: bool) {
         let (conn, key, again) = {
             let mut st = self.lock();
             let Some(i) = st.run(generation) else { return };
             let run = st.runs.remove(i);
             let outcome = st.table.finished(
                 (run.uid, run.namespace.as_deref(), run.job_id),
+                run.serial,
                 run.executing,
                 reschedule,
-                run.constrained,
+                by_system || run.verb == Verb::Stopping,
+                elapsed_ms(),
             );
             persist(&mut st);
+            self.rearm(&st);
             let what = match outcome {
                 Finished::KeptRescheduled if run.constrained => {
                     "job stopped for a constraint: rescheduled, runs again when it holds"
                 }
-                Finished::KeptRescheduled => {
-                    "job rescheduled: kept, not run again (backoff not modelled)"
-                }
-                Finished::KeptPeriodic => {
-                    "periodic job: kept, not run again (interval not modelled)"
-                }
+                Finished::KeptRescheduled => "job rescheduled after its back-off",
+                Finished::KeptPeriodic => "periodic job: next window",
                 Finished::Gone => "run ended after its job was cancelled or replaced",
                 Finished::Done | Finished::RunAgain => "job finished",
             };
@@ -850,7 +937,11 @@ impl Inner {
             (
                 run.conn,
                 (run.uid, run.namespace, run.job_id),
-                outcome == Finished::RunAgain,
+                // a stopped-for-a-constraint job with no back-off is ready again at once; start() holds it until the constraint does
+                matches!(
+                    outcome,
+                    Finished::RunAgain | Finished::Gone | Finished::KeptRescheduled
+                ),
             )
         };
         if let Some(am) = &self.runner {
@@ -882,6 +973,7 @@ impl Inner {
                 namespace,
                 job.clone(),
                 work.cloned(),
+                elapsed_ms(),
                 |a, b| matches!((a.wire_bytes(), b.wire_bytes()), (Ok(x), Ok(y)) if x == y),
             )
         });
@@ -1070,7 +1162,7 @@ impl IJobCallback for JobCallback {
         };
         atl_diag::answered(INTERFACE, "acknowledgeStartMessage");
         if done {
-            inner.finish(self.generation, false);
+            inner.finish(self.generation, false, false);
         }
         Ok(())
     }
@@ -1078,7 +1170,7 @@ impl IJobCallback for JobCallback {
     /// doAcknowledgeStopMessage: the run ends (no stopJob is ever sent, so this only follows an app's own call).
     fn r#acknowledgeStopMessage(&self, _job_id: i32, reschedule: bool) -> binder::Result<()> {
         if let Some(inner) = self.inner() {
-            inner.finish(self.generation, reschedule);
+            inner.finish(self.generation, reschedule, true);
         }
         Ok(())
     }
@@ -1114,7 +1206,7 @@ impl IJobCallback for JobCallback {
         };
         atl_diag::answered(INTERFACE, "dequeueWork");
         if finish {
-            inner.finish(self.generation, false);
+            inner.finish(self.generation, false, false);
         }
         Ok(work)
     }
@@ -1145,9 +1237,22 @@ impl IJobCallback for JobCallback {
     fn r#jobFinished(&self, _job_id: i32, reschedule: bool) -> binder::Result<()> {
         if let Some(inner) = self.inner() {
             atl_diag::answered(INTERFACE, "jobFinished");
-            inner.finish(self.generation, reschedule);
+            inner.finish(self.generation, reschedule, false);
         }
         Ok(())
+    }
+}
+
+/// The timer thread: at each wake the ready jobs start and the timer moves to the next window.
+fn run_timer(inner: &Inner) {
+    loop {
+        if let Err(e) = inner.timers.wait() {
+            atl_diag::refused(INTERFACE, "timer wait failed: delayed jobs stop");
+            log(format_args!("jobscheduler: timer wait: {e}"));
+            return;
+        }
+        inner.rearm(&inner.lock());
+        inner.reevaluate();
     }
 }
 
@@ -1163,16 +1268,25 @@ impl Scheduler {
         runner: Option<ActivityManager>,
         store_dir: Option<PathBuf>,
     ) -> Scheduler {
-        Scheduler(Arc::new_cyclic(|me| Inner {
+        let clocks = atl_platform_host::now();
+        let inner = Arc::new_cyclic(|me| Inner {
             packages,
             permissions,
             state: Mutex::new(State {
                 store: store_dir.map(|dir| dir.join(STORE_FILE)),
+                rtc_offset: (clocks.realtime_ns - clocks.boottime_ns) / 1_000_000,
                 ..State::default()
             }),
             runner,
+            timers: PlatformAlarmTimers::create().expect("job timers"),
             me: me.clone(),
-        }))
+        });
+        let timer_inner = Arc::clone(&inner);
+        std::thread::Builder::new()
+            .name("job-timer".to_owned())
+            .spawn(move || run_timer(&timer_inner))
+            .expect("job timer thread");
+        Scheduler(inner)
     }
 
     /// The boot restore of the persisted jobs (see [`Inner::restore_store`]): after the packages and the connectivity and battery inputs are wired, before the binder is registered.
@@ -1215,6 +1329,17 @@ mod tests {
     fn same(a: &JobInfo, b: &JobInfo) -> bool {
         a.job_id == b.job_id && a.flags == b.flags
     }
+    /// Ends a run of the job now stored under `id`, at time 0.
+    fn end(
+        t: &mut JobTable,
+        id: i32,
+        executing: Vec<JobWorkItem>,
+        reschedule: bool,
+        by_system: bool,
+    ) -> Finished {
+        let serial = t.get(10, None, id).map_or(0, |j| j.serial);
+        t.finished((10, None, id), serial, executing, reschedule, by_system, 0)
+    }
     fn item() -> JobWorkItem {
         JobWorkItem::default()
     }
@@ -1237,8 +1362,8 @@ mod tests {
     #[test]
     fn enqueue_same_job_appends_work() {
         let mut t = JobTable::default();
-        t.schedule(owner(10), None, info(7, 0), Some(item()), same);
-        t.schedule(owner(10), None, info(7, 0), Some(item()), same);
+        t.schedule(owner(10), None, info(7, 0), Some(item()), 0, same);
+        t.schedule(owner(10), None, info(7, 0), Some(item()), 0, same);
         let j = t.get(10, None, 7).expect("job");
         assert_eq!(j.work.len(), 2);
         assert_ne!(j.work[0].work_id, j.work[1].work_id);
@@ -1248,8 +1373,8 @@ mod tests {
     #[test]
     fn different_job_replaces() {
         let mut t = JobTable::default();
-        t.schedule(owner(10), None, info(7, 0), Some(item()), same);
-        t.schedule(owner(10), None, info(7, 1), None, same);
+        t.schedule(owner(10), None, info(7, 0), Some(item()), 0, same);
+        t.schedule(owner(10), None, info(7, 1), None, 0, same);
         let j = t.get(10, None, 7).expect("job");
         assert!(j.work.is_empty());
         assert_eq!(j.info.flags, 1);
@@ -1260,45 +1385,39 @@ mod tests {
     #[test]
     fn dequeue_then_finish() {
         let mut t = JobTable::default();
-        t.schedule(owner(10), None, info(7, 0), Some(item()), same);
-        t.schedule(owner(10), None, info(7, 0), Some(item()), same);
+        t.schedule(owner(10), None, info(7, 0), Some(item()), 0, same);
+        t.schedule(owner(10), None, info(7, 0), Some(item()), 0, same);
         let a = t.dequeue(10, None, 7).expect("first");
         let b = t.dequeue(10, None, 7).expect("second");
         assert!(a.work_id < b.work_id);
         assert_eq!((a.delivery_count, b.delivery_count), (1, 1));
         assert!(t.dequeue(10, None, 7).is_none());
-        assert_eq!(
-            t.finished((10, None, 7), Vec::new(), false, false),
-            Finished::Done
-        );
+        assert_eq!(end(&mut t, 7, Vec::new(), false, false), Finished::Done);
         assert!(t.get(10, None, 7).is_none());
-        assert_eq!(
-            t.finished((10, None, 7), Vec::new(), false, false),
-            Finished::Gone
-        );
+        assert_eq!(end(&mut t, 7, Vec::new(), false, false), Finished::Gone);
     }
 
-    /// Uncompleted items go back to the front and the job runs again; rescheduled and periodic jobs stay without running.
+    /// Uncompleted items go back to the front and the job runs again; rescheduled and periodic jobs stay.
     #[test]
     fn finish_keeps_unfinished_work() {
         let mut t = JobTable::default();
-        t.schedule(owner(10), None, info(7, 0), Some(item()), same);
-        t.schedule(owner(10), None, info(7, 0), Some(item()), same);
+        t.schedule(owner(10), None, info(7, 0), Some(item()), 0, same);
+        t.schedule(owner(10), None, info(7, 0), Some(item()), 0, same);
         let a = t.dequeue(10, None, 7).expect("first");
         assert_eq!(
-            t.finished((10, None, 7), vec![a.clone()], false, false),
+            end(&mut t, 7, vec![a.clone()], false, false),
             Finished::RunAgain
         );
         assert_eq!(t.get(10, None, 7).expect("job").work[0].work_id, a.work_id);
         assert_eq!(
-            t.finished((10, None, 7), Vec::new(), true, false),
+            end(&mut t, 7, Vec::new(), true, false),
             Finished::KeptRescheduled
         );
         let mut periodic = info(8, 0);
         periodic.is_periodic = true;
-        t.schedule(owner(10), None, periodic, None, same);
+        t.schedule(owner(10), None, periodic, None, 0, same);
         assert_eq!(
-            t.finished((10, None, 8), Vec::new(), false, false),
+            end(&mut t, 8, Vec::new(), false, false),
             Finished::KeptPeriodic
         );
     }
@@ -1307,9 +1426,9 @@ mod tests {
     #[test]
     fn keys_and_cancel() {
         let mut t = JobTable::default();
-        t.schedule(owner(10), None, info(1, 0), None, same);
-        t.schedule(owner(10), Some("ns"), info(1, 0), None, same);
-        t.schedule(owner(11), None, info(1, 0), None, same);
+        t.schedule(owner(10), None, info(1, 0), None, 0, same);
+        t.schedule(owner(10), Some("ns"), info(1, 0), None, 0, same);
+        t.schedule(owner(11), None, info(1, 0), None, 0, same);
         assert_eq!(t.of(10).count(), 2);
         assert!(!t.cancel(10, None, 2));
         t.cancel_all(10, Some(Some("ns")));
@@ -1461,44 +1580,93 @@ mod tests {
         assert_eq!(unmet(&job, &c), Some(("charging", 6)), "noncharging: stop");
     }
 
-    /// A constraint stop keeps the job armed (it runs again when the constraint holds); the app's own reschedule disarms; a periodic job is never armed by a constraint stop.
+    fn delayed(id: i32, latency: i64) -> JobInfo {
+        JobInfo {
+            job_id: id,
+            has_early_constraint: true,
+            min_latency_millis: latency,
+            ..Default::default()
+        }
+    }
+
+    fn ready(t: &JobTable, id: i32, now: i64) -> bool {
+        t.get(10, None, id)
+            .is_some_and(|j| held(j, &Conditions::default(), now).is_none())
+    }
+
+    /// Latency 5 s from 0: not ready at 4999. Scheduled again at 3 s, the window moves to 8 s. A cancelled job leaves nothing to wake for.
     #[test]
-    fn armed_follows_the_end_of_a_run() {
+    fn latency_holds_replaces_and_cancels() {
         let mut t = JobTable::default();
-        t.schedule(owner(10), None, info(7, 0), None, same);
-        assert!(t.get(10, None, 7).expect("job").armed, "scheduled: armed");
+        t.schedule(owner(10), None, delayed(7, 5_000), None, 0, same);
+        assert!(!ready(&t, 7, 4_999));
+        assert!(ready(&t, 7, 5_000));
+        t.schedule(owner(10), None, delayed(7, 5_000), None, 3_000, same);
+        assert!(!ready(&t, 7, 7_999));
+        assert!(ready(&t, 7, 8_000));
+        assert_eq!(t.next_wake(3_000), Some(8_000));
+        t.cancel(10, None, 7);
+        assert_eq!(t.next_wake(3_000), None);
+        t.schedule(owner(10), None, delayed(7, 5_000), None, 0, same);
+        t.cancel_all(10, None);
+        assert_eq!(t.next_wake(0), None);
+    }
+
+    /// A job that schedules itself from its run: the old run's end leaves the new instance, which runs once per latency.
+    #[test]
+    fn self_rescheduling_job_runs_once_per_latency() {
+        let mut t = JobTable::default();
+        t.schedule(owner(10), None, delayed(7, 5_000), None, 0, same);
+        for start in [5_000, 10_000, 15_000] {
+            assert!(!ready(&t, 7, start - 1));
+            assert!(ready(&t, 7, start));
+            let running = t.get(10, None, 7).expect("job").serial;
+            t.schedule(owner(10), None, delayed(7, 5_000), None, start, same);
+            assert_eq!(
+                t.finished((10, None, 7), running, Vec::new(), false, false, start),
+                Finished::Gone
+            );
+        }
+        assert_eq!(t.next_wake(15_000), Some(20_000));
+    }
+
+    /// A passed override deadline runs a job whose constraint is unmet.
+    #[test]
+    fn deadline_overrides_constraints() {
+        let mut job = delayed(7, 5_000);
+        job.constraint_flags = CONSTRAINT_CHARGING;
+        job.has_late_constraint = true;
+        job.max_execution_delay_millis = 20_000;
+        let mut t = JobTable::default();
+        t.schedule(owner(10), None, job, None, 0, same);
+        let c = Conditions {
+            network: None,
+            charging: Some(false),
+        };
+        let j = t.get(10, None, 7).expect("job");
+        assert_eq!(held(j, &c, 4_999), Some(Hold::Delay));
+        assert_eq!(held(j, &c, 19_999), Some(Hold::Constraint("charging", 6)));
+        assert_eq!(held(j, &c, 20_000), None);
+    }
+
+    /// The app's reschedule waits the default 30 s back-off (JobInfo's initial 30 s, linear policy 0); one system stop does not delay.
+    #[test]
+    fn reschedule_waits_its_back_off() {
+        let mut job = info(7, 0);
+        job.initial_backoff_millis = 30_000;
+        let mut t = JobTable::default();
+        t.schedule(owner(10), None, job, None, 0, same);
         assert_eq!(
-            t.finished((10, None, 7), Vec::new(), true, true),
+            end(&mut t, 7, Vec::new(), true, true),
             Finished::KeptRescheduled
         );
-        assert!(
-            t.get(10, None, 7).expect("job").armed,
-            "constraint stop: stays armed"
-        );
+        assert!(ready(&t, 7, 0));
         assert_eq!(
-            t.finished((10, None, 7), Vec::new(), true, false),
+            end(&mut t, 7, Vec::new(), true, false),
             Finished::KeptRescheduled
         );
-        assert!(
-            !t.get(10, None, 7).expect("job").armed,
-            "app reschedule: not run again"
-        );
-        t.schedule(owner(10), None, info(7, 0), None, same);
-        assert!(
-            t.get(10, None, 7).expect("job").armed,
-            "scheduled again: armed"
-        );
-        let mut periodic = info(8, 0);
-        periodic.is_periodic = true;
-        t.schedule(owner(10), None, periodic, None, same);
-        assert_eq!(
-            t.finished((10, None, 8), Vec::new(), true, true),
-            Finished::KeptRescheduled
-        );
-        assert!(
-            !t.get(10, None, 8).expect("job").armed,
-            "periodic: never armed by a constraint stop"
-        );
+        assert!(!ready(&t, 7, 29_999));
+        assert!(ready(&t, 7, 30_000));
     }
 
     /// The store holds the persisted jobs only, with their owner and pending work; its JSON reads back equal.
@@ -1506,8 +1674,9 @@ mod tests {
     fn snapshot_holds_persisted_jobs_and_round_trips() {
         let mut st = State::default();
         st.table
-            .schedule(owner(10), None, persisted(1), Some(item()), same);
-        st.table.schedule(owner(10), None, info(2, 0), None, same);
+            .schedule(owner(10), None, persisted(1), Some(item()), 0, same);
+        st.table
+            .schedule(owner(10), None, info(2, 0), None, 0, same);
         let snap = StoredJobs::of(&st);
         assert_eq!(snap.jobs.len(), 1, "the unpersisted job is not stored");
         assert_eq!((snap.jobs[0].app_id, snap.jobs[0].work.len()), (10, 1));
@@ -1529,12 +1698,13 @@ mod tests {
             namespace: None,
             info: info(7, 0),
             work: vec![w],
-            armed: true,
+            timing: Timing::default(),
+            serial: 0,
             owner: owner(10),
         };
         assert!(t.restore(job.clone()));
         assert!(!t.restore(job), "the key is taken");
-        t.schedule(owner(10), None, info(8, 0), Some(item()), same);
+        t.schedule(owner(10), None, info(8, 0), Some(item()), 0, same);
         assert_eq!(t.get(10, None, 8).expect("job").work[0].work_id, 42);
     }
 

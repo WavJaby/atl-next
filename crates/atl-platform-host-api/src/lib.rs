@@ -211,7 +211,7 @@ pub struct HostClocks {
 /// The host's alarm timers: one absolute deadline per clock, and a wait that ends when a deadline has passed or the wall clock was set. Shaped by its one implementation (atl-platform-host-linux).
 /// No suspend wake: a boot-clock deadline does not wake a suspended host, a desktop program does not wake the machine.
 pub trait AlarmTimers: Send + Sync + Sized {
-    /// Creates both timers; the alarm service calls it once.
+    /// Creates both timers; each service that waits on deadlines (alarm, job scheduler) holds its own pair.
     fn create() -> Result<Self, TimerError>;
 
     /// Arms the boot-clock timer to `boottime` ms and the wall-clock timer to `realtime` ms, each absolute on its clock; `None` disarms that one. A deadline at or before now fires at once.
