@@ -3945,6 +3945,39 @@ impl IActivityManager for ActivityManager {
         Ok(sender)
     }
 
+    /// PendingIntent.send of an app ([`PendingIntents::send_with_result`]).
+    fn r#sendIntentSender(
+        &self,
+        _caller: Option<&Strong<dyn IApplicationThread>>,
+        target: Option<&Strong<dyn IIntentSender>>,
+        allowlist_token: Option<&SpIBinder>,
+        code: i32,
+        intent: Option<&Intent>,
+        resolved_type: Option<&str>,
+        finished: Option<&Strong<dyn IIntentReceiver>>,
+        required_permission: Option<&str>,
+        options: Option<&Bundle>,
+    ) -> binder::Result<i32> {
+        let Some(target) = target else {
+            return Err(Status::new_exception_str(
+                ExceptionCode::NULL_POINTER,
+                Some("sendIntentSender: null IIntentSender"),
+            ));
+        };
+        self.inner.pending.send_with_result(
+            target,
+            pending_intent::SendRequest {
+                code,
+                intent,
+                resolved_type,
+                allowlist_token,
+                finished,
+                required_permission,
+                options,
+            },
+        )
+    }
+
     /// getInfoForIntentSender (ActivityManagerService.java:5685-5701): a record this service holds reports its key's package and FLAG_IMMUTABLE, its creator uid and its type; any other sender
     /// (null, or not a record here) null / INVALID_UID / false / INTENT_SENDER_UNKNOWN. Not modelled: package visibility (filterAppAccess), so the package and uid are never filtered.
     fn r#getInfoForIntentSender(

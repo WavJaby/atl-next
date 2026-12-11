@@ -5,8 +5,9 @@
 //! The send's BroadcastOptions are read here ([`SendOptions`]): the temp allowlist and the alarm flag, under the caller's permission rules (BroadcastController :965-988, :2158-2168; PendingIntentRecord :579-580, :604-613).
 //! The alarm service makes the same send in-process when an alarm is due ([`send_in_process`]): its caller is SYSTEM_UID.
 //! The activity kind and the activity result kind are not modelled: the call is answered UNKNOWN_TRANSACTION and counted.
-//! Not modelled: the send-time intent (AOSP fills it over the request intent; here the request intent is sent, counted as `fill-in`), the other BroadcastOptions (BAL, delivery groups, ...),
-//! the finishedReceiver's onSendFinished, requiredPermission, cancel listeners, the sender's pid (this process), the start's result (AOSP ignores it too: PendingIntentRecord :696-700 logs and swallows the exceptions),
+//! The send-time intent fills in a mutable record's request intent ([`fill_in`]). IActivityManager.sendIntentSender ([`PendingIntents::send_with_result`]) is the same send with a result code, and
+//! is where a cancelled record is refused and a FLAG_ONE_SHOT record cancelled: a direct IIntentSender.send (the alarm service's) does neither.
+//! Not modelled: ClipData fill-in, the send's `code` as an ordered broadcast's initial result, the other BroadcastOptions (BAL, delivery groups, ...), requiredPermission, cancel listeners, the sender's pid (this process), the start's result (AOSP ignores it too: PendingIntentRecord :696-700 logs and swallows the exceptions),
 //! the allowlist manager process flag (tempAllowlistForPendingIntentLocked :15716-15733: a caller process holding no permission is refused silently).
 //! Records last until cancelled. AOSP lets a record go with its last remote reference (WeakReference, PendingIntentController.java:163-164); here it is held, so a FLAG_NO_CREATE lookup can find a record AOSP would have dropped.
 //! userId is part of the key, and a broadcast goes to that user.
@@ -35,6 +36,20 @@ const FLAG_UPDATE_CURRENT: i32 = 1 << 27;
 /// Read by getIntentSender and cleared from the key (PendingIntentController.java:155-156).
 const LOOKUP_FLAGS: i32 = FLAG_NO_CREATE | FLAG_CANCEL_CURRENT | FLAG_UPDATE_CURRENT;
 
+/// PendingIntent.FLAG_ONE_SHOT (PendingIntent.java:218).
+const FLAG_ONE_SHOT: i32 = 1 << 30;
+/// ActivityManager.START_SUCCESS and START_CANCELED (FIRST_START_FATAL_ERROR_CODE -100, + 4).
+const START_SUCCESS: i32 = 0;
+const START_CANCELED: i32 = -96;
+/// Intent.FILL_IN_*: which parts the filling intent may overwrite.
+const FILL_IN_ACTION: i32 = 1 << 0;
+const FILL_IN_DATA: i32 = 1 << 1;
+const FILL_IN_CATEGORIES: i32 = 1 << 2;
+const FILL_IN_COMPONENT: i32 = 1 << 3;
+const FILL_IN_PACKAGE: i32 = 1 << 4;
+const FILL_IN_SOURCE_BOUNDS: i32 = 1 << 5;
+const FILL_IN_SELECTOR: i32 = 1 << 6;
+const FILL_IN_IDENTIFIER: i32 = 1 << 8;
 /// ActivityManager.INTENT_SENDER_BROADCAST, _ACTIVITY_RESULT, _SERVICE, _FOREGROUND_SERVICE (ActivityManager.java:666, 681, 688, 695).
 pub const INTENT_SENDER_BROADCAST: i32 = 1;
 pub const INTENT_SENDER_ACTIVITY_RESULT: i32 = 3;
@@ -192,6 +207,7 @@ impl PendingIntents {
         };
         let sent = Sent {
             r#type: key.r#type,
+            flags: key.flags,
             uid,
             user_id: key.user_id,
             intent,
@@ -215,9 +231,144 @@ impl PendingIntents {
         })
     }
 
+    /// ActivityManagerService.sendIntentSender (:5585-5665). A record: PendingIntentRecord.sendWithResult, START_CANCELED once it is cancelled. An IIntentSender of an app's own: it is sent the
+    /// intent (ACTION_MAIN for none) without the finishedReceiver, which is told at once.
+    pub fn send_with_result(
+        &self,
+        target: &Strong<dyn IIntentSender>,
+        request: SendRequest<'_>,
+    ) -> binder::Result<i32> {
+        let binder = target.as_binder();
+        let SendRequest {
+            code,
+            intent,
+            resolved_type,
+            allowlist_token,
+            finished,
+            required_permission,
+            options,
+        } = request;
+        if binder.is_remote() {
+            let main = Intent {
+                action: Some("android.intent.action.MAIN".to_owned()),
+                ..Intent::default()
+            };
+            let intent = intent.unwrap_or(&main);
+            // AOSP swallows the RemoteException of a dead target
+            if target
+                .r#send(
+                    code,
+                    Some(intent),
+                    resolved_type,
+                    None,
+                    None,
+                    required_permission,
+                    options,
+                )
+                .is_err()
+            {
+                atl_diag::answered(INTERFACE, "send to an app's own sender failed");
+            }
+            if let Some(finished) = finished
+                && finished
+                    .r#performReceive(Some(intent), 0, None, None, false, false, 0)
+                    .is_err()
+            {
+                atl_diag::answered(INTERFACE, "finishedReceiver gone");
+            }
+            return Ok(START_SUCCESS);
+        }
+        {
+            let mut table = self.lock();
+            let Some(flags) = table.find(&binder).map(|r| r.key.flags) else {
+                return Ok(START_CANCELED);
+            };
+            if flags & FLAG_ONE_SHOT != 0 {
+                table.remove(&binder);
+            }
+        }
+        target.r#send(
+            code,
+            intent,
+            resolved_type,
+            allowlist_token,
+            finished,
+            required_permission,
+            options,
+        )?;
+        Ok(START_SUCCESS)
+    }
+
     /// Cancels the record whose binder is `binder`; no such record, nothing.
     pub fn cancel(&self, binder: &SpIBinder) {
         self.lock().remove(binder);
+    }
+}
+
+/// The arguments of one send, as IIntentSender.send takes them.
+pub struct SendRequest<'a> {
+    pub code: i32,
+    pub intent: Option<&'a Intent>,
+    pub resolved_type: Option<&'a str>,
+    pub allowlist_token: Option<&'a SpIBinder>,
+    pub finished: Option<&'a Strong<dyn IIntentReceiver>>,
+    pub required_permission: Option<&'a str>,
+    pub options: Option<&'a Bundle>,
+}
+
+/// Intent.fillIn: `other`'s parts go where `into` has none, or where `flags` lets them overwrite; the component and selector only with their flag. Flags are added up, and `into`'s extras win over `other`'s.
+fn fill_in(into: &mut Intent, other: &Intent, flags: i32) {
+    let may = |absent: bool, flag: i32| absent || flags & flag != 0;
+    if other.action.is_some() && may(into.action.is_none(), FILL_IN_ACTION) {
+        into.action.clone_from(&other.action);
+    }
+    let mut copied_uris = false;
+    if (other.data.is_some() || other.r#type.is_some())
+        && may(into.data.is_none() && into.r#type.is_none(), FILL_IN_DATA)
+    {
+        into.data.clone_from(&other.data);
+        into.r#type.clone_from(&other.r#type);
+        copied_uris = true;
+    }
+    if other.identifier.is_some() && may(into.identifier.is_none(), FILL_IN_IDENTIFIER) {
+        into.identifier.clone_from(&other.identifier);
+    }
+    if !other.categories.is_empty() && may(into.categories.is_empty(), FILL_IN_CATEGORIES) {
+        into.categories.clone_from(&other.categories);
+    }
+    if other.package.is_some()
+        && may(into.package.is_none(), FILL_IN_PACKAGE)
+        && into.selector.is_none()
+    {
+        into.package.clone_from(&other.package);
+    }
+    if other.selector.is_some() && flags & FILL_IN_SELECTOR != 0 && into.package.is_none() {
+        into.selector.clone_from(&other.selector);
+    }
+    if other.component.is_some() && flags & FILL_IN_COMPONENT != 0 {
+        into.component.clone_from(&other.component);
+    }
+    into.flags |= other.flags;
+    into.extended_flags |= other.extended_flags;
+    if other.source_bounds.is_some() && may(into.source_bounds.is_none(), FILL_IN_SOURCE_BOUNDS) {
+        into.source_bounds.clone_from(&other.source_bounds);
+    }
+    if let Some(theirs) = &other.extras {
+        let mut merged = theirs.clone();
+        match into.extras.as_ref().map(|mine| merged.put_all(mine)) {
+            // AOSP logs a Bundle it cannot unparcel and keeps its own extras
+            Some(Err(_)) => {
+                atl_diag::answered(INTERFACE, "fill-in extras unreadable");
+            }
+            _ => {
+                into.extras = Some(merged);
+                copied_uris = true;
+            }
+        }
+    }
+    // UserHandle.USER_CURRENT: no hint
+    if copied_uris && into.content_user_hint == -2 && other.content_user_hint != -2 {
+        into.content_user_hint = other.content_user_hint;
     }
 }
 
@@ -247,6 +398,7 @@ impl Drop for OwnCall {
 /// What a record sends: its kind, creator uid, user, request intent and the broadcast path.
 struct Sent {
     r#type: i32,
+    flags: i32,
     uid: u32,
     user_id: i32,
     intent: Option<Intent>,
@@ -278,17 +430,19 @@ impl IIntentSender for Sender {
             atl_diag::refused(INTERFACE, "send (kind not modelled)");
             return Err(binder::StatusCode::UNKNOWN_TRANSACTION.into());
         }
-        if intent.is_some() {
-            atl_diag::answered(INTERFACE, "send (sent intent not filled in)");
-        }
         let caller = if OWN_CALL.get() {
             SYSTEM_UID
         } else {
             ThreadState::get_calling_uid()
         };
         let options = SendOptions::read(options);
-        let empty = Intent::default();
-        let request = sent.intent.as_ref().or(intent).unwrap_or(&empty);
+        let mut request = sent.intent.clone().unwrap_or_default();
+        if sent.flags & FLAG_IMMUTABLE == 0
+            && let Some(intent) = intent
+        {
+            fill_in(&mut request, intent, sent.flags);
+        }
+        let request = &request;
         if kind == INTENT_SENDER_BROADCAST {
             // BroadcastController :2158-2168, via PendingIntentRecord :579-580
             if options.alarm && caller != SYSTEM_UID {
@@ -315,7 +469,16 @@ impl IIntentSender for Sender {
                 foreground,
                 &options,
                 caller,
-            )
+            )?;
+            // a service start reports no result of its own: the finishedReceiver is told at once (sendInner's sendFinish)
+            if let Some(finished) = finished_receiver
+                && finished
+                    .r#performReceive(Some(request), 0, None, None, false, false, sent.user_id)
+                    .is_err()
+            {
+                atl_diag::answered(INTERFACE, "finishedReceiver gone");
+            }
+            Ok(())
         }
     }
 }
@@ -323,4 +486,44 @@ impl IIntentSender for Sender {
 /// A new record's binder.
 fn new_binder(sent: Sent) -> SpIBinder {
     BnIntentSender::new_binder(Sender(sent), BinderFeatures::default()).as_binder()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn intent(
+        action: Option<&str>,
+        data: Option<&str>,
+        package: Option<&str>,
+        flags: i32,
+    ) -> Intent {
+        Intent {
+            action: action.map(str::to_owned),
+            data: data.map(str::to_owned),
+            package: package.map(str::to_owned),
+            flags,
+            ..Intent::default()
+        }
+    }
+
+    #[test]
+    fn fill_in_takes_only_what_is_missing() {
+        let mut base = intent(Some("a.BASE"), None, None, 0x10);
+        let other = intent(Some("a.SENT"), Some("content://x"), Some("p.sent"), 0x20);
+        fill_in(&mut base, &other, 0);
+        assert_eq!(base.action.as_deref(), Some("a.BASE"));
+        assert_eq!(base.data.as_deref(), Some("content://x"));
+        assert_eq!(base.package.as_deref(), Some("p.sent"));
+        assert_eq!(base.flags, 0x30);
+    }
+
+    #[test]
+    fn fill_in_overwrites_what_its_flags_name() {
+        let mut base = intent(Some("a.BASE"), Some("content://base"), None, 0);
+        let other = intent(Some("a.SENT"), Some("content://x"), None, 0);
+        fill_in(&mut base, &other, FILL_IN_ACTION);
+        assert_eq!(base.action.as_deref(), Some("a.SENT"));
+        assert_eq!(base.data.as_deref(), Some("content://base"));
+    }
 }

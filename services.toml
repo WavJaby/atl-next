@@ -25,6 +25,8 @@ src = [
 ]
 mirrors = [
     "frameworks/base/services/core/java/com/android/server/am/ContentProviderHelper.java#refContentProvider",
+    "frameworks/base/services/core/java/com/android/server/am/ActivityManagerService.java#sendIntentSender",
+    "frameworks/base/services/core/java/com/android/server/am/PendingIntentRecord.java#sendInner",
     "frameworks/base/services/core/java/com/android/server/am/ContentProviderHelper.java#removeContentProvider",
     "frameworks/base/services/core/java/com/android/server/am/ContentProviderHelper.java#unstableProviderDied",
     "frameworks/base/services/core/java/com/android/server/am/ContentProviderHelper.java#decProviderCountLocked",
