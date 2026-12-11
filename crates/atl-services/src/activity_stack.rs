@@ -348,6 +348,15 @@ impl<K: Clone + PartialEq, O: Clone, L, I, R: Cancelled<K>> Machine<K, O, L, I, 
         self.find(token).map(|(task, _)| task)
     }
 
+    /// TaskView identity follows the base intent; this root is the first live record from bottom.
+    pub fn root_of(&self, task: TaskId) -> Option<&K> {
+        self.tasks
+            .get(&task)?
+            .iter()
+            .find(|record| !record.finishing)
+            .map(|record| &record.token)
+    }
+
     /// Active task identities in creation order.
     pub fn task_ids(&self) -> impl DoubleEndedIterator<Item = TaskId> + '_ {
         self.tasks.keys().copied()
@@ -416,15 +425,6 @@ impl<K: Clone + PartialEq, O: Clone, L, I, R: Cancelled<K>> Machine<K, O, L, I, 
         self.tasks
             .iter()
             .any(|(t, records)| *t != task && records.iter().any(|r| of(&r.owner)))
-    }
-
-    /// The newest Task whose root (bottom) record `matches` (RootWindowContainer.findTask matches Task.rootAffinity, its root's affinity): where a start with no source record goes.
-    pub fn task_by_root(&self, matches: impl Fn(&O) -> bool) -> Option<TaskId> {
-        self.tasks
-            .iter()
-            .rev()
-            .find(|(_, records)| records.first().is_some_and(|r| matches(&r.owner)))
-            .map(|(t, _)| *t)
     }
 
     /// An owner `of` matches holds a record that is not finishing: an activity the app did not end (a destroying record has finished).
@@ -651,6 +651,22 @@ mod tests {
 
     fn task(raw: i32) -> TaskId {
         TaskId::from_raw(raw).expect("a positive task id")
+    }
+
+    /// The root is the first non-finishing record from the bottom.
+    #[test]
+    fn root_of_is_first_non_finishing_record_from_bottom() {
+        let mut m = Machine::new();
+        let t = task(1);
+        m.push(t, SPLASH, APP, "splash");
+        m.push(t, MAIN, APP, "main");
+
+        assert_eq!(m.root_of(t), Some(&SPLASH));
+        m.tasks.get_mut(&t).expect("Task")[0].finishing = true;
+        assert_eq!(m.root_of(t), Some(&MAIN));
+        m.tasks.get_mut(&t).expect("Task")[1].finishing = true;
+        assert_eq!(m.root_of(t), None);
+        assert_eq!(m.root_of(task(2)), None);
     }
 
     /// The services' cancel, as these tests name it.

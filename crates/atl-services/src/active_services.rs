@@ -782,9 +782,7 @@ impl Inner {
             atl_diag::wall_stamp()
         ));
         let lost = self.unattached_ended_locked(&mut st, &rec);
-        if let Some(task) = rec.task {
-            self.task_gone_locked(&mut st, task);
-        }
+        self.hosted_gone_locked(&mut st, rec.pid);
         self.touch_all_locked(&mut st);
         drop(st);
         self.deliver(Effects {
@@ -921,7 +919,7 @@ impl Inner {
             .processes
             .iter()
             .find(|r| r.pid == pid)
-            .map(|r| r.task.is_none());
+            .map(|r| self.tasks.hosted_by(r.pid).is_empty());
         let Some(headless) = headless else {
             atl_diag::answered(AM, "fgs start timeout: process ended before the ANR");
             return;

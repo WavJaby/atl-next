@@ -1294,9 +1294,11 @@ pub mod fixture {
         a
     }
 
+    /// An activity with no attribute beyond its name, as the parse fills it: taskAffinity the package's (ComponentParseUtils.buildTaskAffinityName with no attribute).
     pub fn activity(package: &str, class: &str) -> ActivityInfo {
         ActivityInfo {
             component: component(package, class),
+            task_affinity: Some(package.to_owned()),
             ..Default::default()
         }
     }

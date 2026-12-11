@@ -806,7 +806,7 @@ impl Inner {
                 .processes
                 .iter()
                 .find(|r| r.pid == pid)
-                .is_some_and(|r| r.task.is_none());
+                .is_some_and(|r| self.tasks.hosted_by(r.pid).is_empty());
             let actions = self.dispatch(&mut st, |d, p| d.timeout(pid, id, index, p));
             self.perform(&mut st, actions);
             headless

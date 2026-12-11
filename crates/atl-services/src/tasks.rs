@@ -39,6 +39,8 @@ pub struct TaskSize {
 struct TaskRecord<C> {
     owner: u32,
     package: String,
+    /// the pid of the process whose window shows the Task (its root activity's process when the Task is made)
+    host: i32,
     container_token: Option<C>,
     size: TaskSize,
     /// The seq of the override this size makes (config_seq).
@@ -246,8 +248,8 @@ impl<C: Clone + PartialEq> Tasks<C> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// A new Task of the app `owner` (its uid) made by the launch of `package`, at `size`. The process start that makes the Task calls it once.
-    pub fn new_task(&self, owner: u32, package: &str, size: TaskSize) -> TaskId {
+    /// A new Task of the app `owner` (its uid) made by a start of `package`, at `size`, shown by the process `host` (pid): a process start's launch Task or a start into a new Task.
+    pub fn new_task(&self, owner: u32, package: &str, host: i32, size: TaskSize) -> TaskId {
         let mut st = self.lock();
         st.last_id = st.last_id.checked_add(1).expect("TaskId space exhausted");
         let id = TaskId(st.last_id);
@@ -256,6 +258,7 @@ impl<C: Clone + PartialEq> Tasks<C> {
             TaskRecord {
                 owner,
                 package: package.to_owned(),
+                host,
                 container_token: None,
                 size,
                 config_seq: 0,
@@ -263,6 +266,31 @@ impl<C: Clone + PartialEq> Tasks<C> {
             },
         );
         id
+    }
+
+    /// The pid of the process whose window shows `task`; None for no Task.
+    pub fn host(&self, task: TaskId) -> Option<i32> {
+        self.lock().tasks.get(&task).map(|t| t.host)
+    }
+
+    /// The Tasks the process `pid` shows, oldest first: the first is its launch Task while that lives.
+    pub fn hosted_by(&self, pid: i32) -> Vec<TaskId> {
+        self.lock()
+            .tasks
+            .iter()
+            .filter(|(_, t)| t.host == pid)
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// Forgets `task` (its last activity is gone, or its process died): its record, the tokens bound to it and the processes that follow it (they carry the global configuration until
+    /// their next top). True when it was there. Windows leave by their own removeWindow.
+    pub fn remove(&self, task: TaskId) -> bool {
+        let mut st = self.lock();
+        let had = st.tasks.remove(&task).is_some();
+        st.tokens.retain(|(_, t)| *t != task);
+        st.process_tasks.retain(|(_, t)| *t != task);
+        had
     }
 
     /// The uid of the app `task` belongs to; None for no Task.
@@ -562,6 +590,28 @@ mod tests {
 
     /// A stand-in handle: the table only compares and clones them.
     type Handle = u32;
+    /// The pid of the process showing the tests' Tasks.
+    const HOST: i32 = 4321;
+
+    /// A process shows its Tasks oldest first; a removed Task leaves the lookups, its tokens and its followers, and the others stay.
+    #[test]
+    fn a_removed_task_leaves_its_host_tokens_and_followers() {
+        let t = tasks();
+        let launch = t.new_task(7, "com.example.app", HOST, three_quarters());
+        let other = t.new_task(7, "com.example.app", HOST + 1, three_quarters());
+        let second = t.new_task(7, "com.example.app", HOST, three_quarters());
+        assert_eq!(t.hosted_by(HOST), vec![launch, second]);
+        assert_eq!(t.host(other), Some(HOST + 1));
+        t.bind_token(1, launch);
+        t.set_process_task(HOST, Some(launch));
+        assert!(t.remove(launch));
+        assert!(!t.remove(launch));
+        assert_eq!(t.hosted_by(HOST), vec![second]);
+        assert_eq!(t.host(launch), None);
+        assert_eq!(t.task_of_token(Some(&1)), None);
+        assert_eq!(t.process_task(HOST), None);
+        assert_eq!(t.newest_task_of(7), Some(second));
+    }
 
     /// The display the tests use: DisplayModel's default, 1280x800, no declaration.
     fn tasks() -> Tasks<Handle> {
@@ -608,8 +658,8 @@ mod tests {
     fn tasks_of_one_uid_hold_their_own_bounds() {
         let t = tasks();
         let (main, second) = (
-            t.new_task(10_123, "com.example.app", three_quarters()),
-            t.new_task(10_123, "com.example.app", three_quarters()),
+            t.new_task(10_123, "com.example.app", HOST, three_quarters()),
+            t.new_task(10_123, "com.example.app", HOST, three_quarters()),
         );
         assert_ne!(main, second);
         assert_eq!(t.owner(main), Some(10_123));
@@ -628,8 +678,8 @@ mod tests {
     fn a_task_keeps_its_launch_package() {
         let t = tasks();
         let (main, other) = (
-            t.new_task(10_123, "com.example.app", three_quarters()),
-            t.new_task(10_124, "com.example.other", three_quarters()),
+            t.new_task(10_123, "com.example.app", HOST, three_quarters()),
+            t.new_task(10_124, "com.example.other", HOST, three_quarters()),
         );
         assert_eq!(t.package(main).as_deref(), Some("com.example.app"));
         assert_eq!(t.package(other).as_deref(), Some("com.example.other"));
@@ -640,7 +690,7 @@ mod tests {
     #[test]
     fn set_size_reports_changes_and_keeps_the_last() {
         let t = tasks();
-        let task = t.new_task(7, "com.example.app", three_quarters());
+        let task = t.new_task(7, "com.example.app", HOST, three_quarters());
         assert!(t.set_size(task, size(1000, 700)));
         assert!(t.set_size(task, size(900, 650)));
         assert!(t.set_size(task, size(800, 600)));
@@ -655,7 +705,7 @@ mod tests {
     #[test]
     fn config_seq_follows_the_size_changes() {
         let t = tasks();
-        let task = t.new_task(7, "com.example.app", three_quarters());
+        let task = t.new_task(7, "com.example.app", HOST, three_quarters());
         assert_eq!(t.config_seq(task), 0);
         t.set_size(task, size(1000, 700));
         assert_eq!(t.config_seq(task), 1);
@@ -670,8 +720,8 @@ mod tests {
     #[test]
     fn set_monitor_renumbers_every_task_on_a_configuration_change_only() {
         let t = tasks();
-        let sized = t.new_task(7, "com.example.app", three_quarters());
-        let fresh = t.new_task(8, "com.example.other", three_quarters());
+        let sized = t.new_task(7, "com.example.app", HOST, three_quarters());
+        let fresh = t.new_task(8, "com.example.other", HOST, three_quarters());
         t.set_size(sized, size(1000, 700));
         let monitor = DisplayModel::from_monitor(1920, 1080, Some(60.0), 2.0, 0, None);
         assert_eq!(
@@ -726,8 +776,8 @@ mod tests {
         let at = |scale| DisplayModel::from_monitor(1920, 1200, Some(60.0), scale, 0, None);
         let t: Tasks<Handle> = Tasks::new(at(1.0), Some(declared), None).expect("in range");
         assert_eq!(t.opening_size(&landscape), size(411, 914));
-        let full = t.new_task(7, "com.example.app", t.opening_size(&landscape));
-        let resized = t.new_task(7, "com.example.app", size(300, 500));
+        let full = t.new_task(7, "com.example.app", HOST, t.opening_size(&landscape));
+        let resized = t.new_task(7, "com.example.app", HOST, size(300, 500));
         t.set_monitor(at(1.6)).expect("in range");
         assert_eq!(t.size(full), Some(size(658, 1462)));
         assert_eq!(t.full_display(), Some(size(658, 1462)));
@@ -749,7 +799,7 @@ mod tests {
         };
         let at = |scale| DisplayModel::from_monitor(1920, 1200, Some(60.0), scale, 0, None);
         let t: Tasks<Handle> = Tasks::new(at(1.0), Some(declared), None).expect("in range");
-        let task = t.new_task(7, "com.example.app", size(411, 914));
+        let task = t.new_task(7, "com.example.app", HOST, size(411, 914));
         assert_eq!(
             t.request_orientation(SCREEN_ORIENTATION_LANDSCAPE, "launch"),
             DisplayChange::Config(vec![task])
@@ -782,7 +832,7 @@ mod tests {
         };
         let at = |scale| DisplayModel::from_monitor(2560, 1600, Some(120.0), scale, 0, None);
         let t: Tasks<Handle> = Tasks::new(at(1.0), Some(declared), None).expect("in range");
-        let task = t.new_task(7, "com.example.app", size(411, 914));
+        let task = t.new_task(7, "com.example.app", HOST, size(411, 914));
         t.request_orientation(SCREEN_ORIENTATION_LANDSCAPE, "launch");
         let monitor = at(1.6);
         let (change, display) = t.set_monitor(monitor).expect("in range");
@@ -862,7 +912,7 @@ mod tests {
     #[test]
     fn task_numbers_round_trip_and_refuse_non_positive() {
         let t = tasks();
-        let task = t.new_task(7, "com.example.app", three_quarters());
+        let task = t.new_task(7, "com.example.app", HOST, three_quarters());
         assert_eq!(TaskId::from_raw(0), None);
         assert_eq!(TaskId::from_raw(-1), None);
         assert_eq!(TaskId::from_raw(task.raw()), Some(task));
@@ -873,8 +923,8 @@ mod tests {
     fn activity_tokens_name_their_task() {
         let t = tasks();
         let (first, second) = (
-            t.new_task(7, "com.example.app", three_quarters()),
-            t.new_task(7, "com.example.app", three_quarters()),
+            t.new_task(7, "com.example.app", HOST, three_quarters()),
+            t.new_task(7, "com.example.app", HOST, three_quarters()),
         );
         t.bind_token(1, first);
         assert_eq!(t.task_of_token(Some(&1)), Some(first));
@@ -889,8 +939,8 @@ mod tests {
     fn windows_belong_to_their_task() {
         let t = tasks();
         let (main, second) = (
-            t.new_task(7, "com.example.app", three_quarters()),
-            t.new_task(7, "com.example.app", three_quarters()),
+            t.new_task(7, "com.example.app", HOST, three_quarters()),
+            t.new_task(7, "com.example.app", HOST, three_quarters()),
         );
         let p = Placement::default();
         t.add_window(main, 100, Some(101), 40, p);
@@ -914,8 +964,8 @@ mod tests {
     fn a_process_follows_one_task() {
         let t = tasks();
         let (main, second) = (
-            t.new_task(7, "com.example.app", three_quarters()),
-            t.new_task(7, "com.example.app", three_quarters()),
+            t.new_task(7, "com.example.app", HOST, three_quarters()),
+            t.new_task(7, "com.example.app", HOST, three_quarters()),
         );
         assert_eq!(t.process_task(40), None);
         assert!(t.set_process_task(40, Some(main)));
@@ -934,7 +984,7 @@ mod tests {
     #[test]
     fn placement_follows_relayout() {
         let t = tasks();
-        let main = t.new_task(7, "com.example.app", three_quarters());
+        let main = t.new_task(7, "com.example.app", HOST, three_quarters());
         t.add_window(main, 100, None, 40, Placement::default());
         let popup = Placement {
             r#type: 1000,

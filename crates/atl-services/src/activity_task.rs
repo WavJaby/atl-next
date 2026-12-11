@@ -37,7 +37,9 @@ use crate::activity::{
 };
 use crate::activity_stack::{Cancelled, Push};
 use crate::activity_stack::{Command, Machine, ResultTo, Step};
-use crate::activity_start::{self, Call, NEW_TASK, Rec, Refusal, Source, Target, Then};
+use crate::activity_start::{
+    self, Call, NEW_TASK, Rec, Refusal, Source, Target, TaskView, Then, Where,
+};
 use crate::config_diff::Config;
 use crate::desktop_bounds::{ActivityInput, ActivityOrientation};
 use crate::package::USER_SYSTEM;
@@ -52,6 +54,8 @@ use atl_services_types::packages::SCREEN_ORIENTATION_UNSPECIFIED;
 use atl_services_types::permission::{ROOT_UID, SYSTEM_UID};
 
 const ATM: &str = "IActivityTaskManager";
+/// AOSP ActivityTaskManager.INVALID_TASK_ID (ActivityTaskManager.java:63 at the pin).
+pub(crate) const INVALID_TASK_ID: i32 = -1;
 
 /// Configuration.KEYBOARD_UNDEFINED / KEYBOARD_NOKEYS, NAVIGATION_DPAD / NAVIGATION_TRACKBALL (Configuration.java) and ConfigurationInfo.INPUT_FEATURE_HARD_KEYBOARD / FIVE_WAY_NAV (ConfigurationInfo.java).
 const KEYBOARD_UNDEFINED: i32 = 0;
@@ -92,8 +96,10 @@ pub(crate) struct Owner {
     pub package: String,
     /// Original launch intent for the task snapshot when this is its base activity.
     pub intent: Intent,
-    /// the affinity of the activity's task: its taskAffinity, else the package name (see [`affinity_of`])
-    pub affinity: String,
+    /// the activity's taskAffinity as parsed (the package's when the manifest names none; None for `""`): a Task's rootAffinity is its root's
+    pub affinity: Option<String>,
+    /// ActivityInfo.launchMode: findTask skips a Task whose top is singleInstance, and a singleInstance source makes a new Task
+    pub launch_mode: i32,
     /// the activity's class name (ActivityInfo.name); the services' log names the activity by it
     pub component: String,
     /// the merged configuration the app last got (ActivityRecord.mLastReportedConfiguration); a configuration change is diffed against it (activity.rs task_resized)
@@ -162,6 +168,36 @@ type Cmd = Command<SpIBinder, Owner, Launch, ReferrerIntent, ResultInfo>;
 /// Activity.RESULT_CANCELED: the result of a start that does not happen.
 const RESULT_CANCELED: i32 = 0;
 
+/// What a startActivity did: the START code, and the Task whose window the host process must open or bring to front (the caller sends it once the machine lock is released).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Started {
+    pub code: i32,
+    pub open: Option<TaskOpen>,
+}
+
+impl Started {
+    fn code(code: i32) -> Self {
+        Started { code, open: None }
+    }
+}
+
+/// A Task whose window a start wants shown: `new` -> made by this start (its window does not exist yet), else a reused Task brought to front. `opener`: the source's Task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TaskOpen {
+    pub task: TaskId,
+    pub opener: Option<TaskId>,
+    pub new: bool,
+}
+
+/// One record of a caller's Task as `start` reads it for the decision, with its token.
+struct TaskRecordView {
+    token: SpIBinder,
+    class: String,
+    affinity: Option<String>,
+    finishing: bool,
+    launch_mode: i32,
+}
+
 /// The parts of a startActivity call the lifecycle needs besides the caller's identity.
 pub(crate) struct StartArgs<'a> {
     pub intent: Option<&'a Intent>,
@@ -175,13 +211,6 @@ pub(crate) struct StartArgs<'a> {
     pub result_who: Option<&'a str>,
     /// resolvedType: the intent's MIME type as the caller resolved it (Intent.resolveTypeIfNeeded), matched against the filters' data types
     pub resolved_type: Option<&'a str>,
-}
-
-/// ActivityRecord's task affinity: the manifest's taskAffinity, else the package name.
-pub(crate) fn affinity_of(decl: &ActivityInfo, package: &str) -> String {
-    decl.task_affinity
-        .clone()
-        .unwrap_or_else(|| package.to_owned())
 }
 
 /// Answers the result `owed` as cancelled (RESULT_CANCELED, no data), as every cancelled start does (ActivityStarter.java:1222, 2470, 2846); nothing when none is owed.
@@ -505,7 +534,8 @@ impl ActivityTasks {
             uid,
             package: package.to_owned(),
             intent: intent.clone(),
-            affinity: affinity_of(decl, package),
+            affinity: decl.task_affinity.clone(),
+            launch_mode: decl.launch_mode,
             component: decl.component.item.name.clone().unwrap_or_default(),
             reported: self.launch_config(task),
             declared: packages
@@ -536,9 +566,9 @@ impl ActivityTasks {
         Some(token)
     }
 
-    /// startActivity: validate, then the new record goes on top of the caller's activity's Task and is sent its launch. Ok: the START code (0 started, else refused).
-    /// A foreign resultTo (not one of this caller's records) is a SecurityException; with no resultTo record the start goes into the caller's Task of the activity's affinity (activity_start::check).
-    /// The new record runs in the caller's process (`calling_pid`).
+    /// startActivity: validate, choose the Task (activity_start::decide over every Task of the caller's uid), then reuse a record or push a new one and send its launch. Ok: the START code
+    /// (>= 0 started, else refused) and the Task whose window must open or come to front. A foreign resultTo (not one of this caller's records) is a SecurityException.
+    /// The new record runs in the caller's process (`calling_pid`); a new Task is minted here, under the machine lock, shown by that process (plan S2 Ordering).
     pub(crate) fn start(
         &self,
         caller: &Strong<dyn IApplicationThread>,
@@ -546,7 +576,7 @@ impl ActivityTasks {
         calling_uid: u32,
         calling_package: &str,
         args: StartArgs<'_>,
-    ) -> Result<i32, Status> {
+    ) -> Result<Started, Status> {
         let packages = self.packages.snapshot();
         let StartArgs {
             intent,
@@ -578,7 +608,6 @@ impl ActivityTasks {
         let source_view = source.as_ref().map(|(t, o)| Source {
             uid: o.uid,
             package: &o.package,
-            affinity: &o.affinity,
             finishing: m.is_finishing(t) == Some(true),
             owes: m.owed(t).is_some(),
         });
@@ -635,35 +664,49 @@ impl ActivityTasks {
             );
             self.note_settle(&m);
             self.send(&m, commands);
-            return Ok(activity_start::START_SUCCESS);
+            return Ok(Started::code(activity_start::START_SUCCESS));
         }
-        // the Task the start goes into: the source's; with no source record, the caller's Task whose root has the activity's affinity (ActivityStarter.getReusableIntentActivity -> findTask)
-        let source_task = match &source {
-            Some((t, _)) => m.task_of(t),
-            None => info.map(|d| affinity_of(d, calling_package)).and_then(|a| {
-                m.task_by_root(|o| o.thread.as_binder() == caller.as_binder() && o.affinity == a)
-            }),
-        };
-        // the Task's records as the decision reads them, bottom -> top (tokens kept beside, in the same order)
-        let records: Vec<(SpIBinder, String, bool)> = source_task
+        // every Task of the caller's uid, newest first (the search order until a focused Task is known, plan W4), each with its records bottom -> top as the decision reads them
+        let tasks: Vec<(TaskId, Vec<TaskRecordView>)> = m
+            .task_ids()
+            .rev()
+            .filter(|&task| m.records(task).any(|(_, o)| o.uid == calling_uid))
             .map(|task| {
-                m.records(task)
-                    .map(|(k, o)| {
-                        (
-                            k.clone(),
-                            o.component.clone(),
-                            m.is_finishing(k) == Some(true),
-                        )
+                let records = m
+                    .records(task)
+                    .map(|(k, o)| TaskRecordView {
+                        token: k.clone(),
+                        class: o.component.clone(),
+                        affinity: o.affinity.clone(),
+                        finishing: m.is_finishing(k) == Some(true),
+                        launch_mode: o.launch_mode,
+                    })
+                    .collect();
+                (task, records)
+            })
+            .collect();
+        let recs: Vec<Vec<Rec<'_>>> = tasks
+            .iter()
+            .map(|(_, records)| {
+                records
+                    .iter()
+                    .map(|r| Rec {
+                        class: &r.class,
+                        finishing: r.finishing,
+                        source: source.as_ref().is_some_and(|(t, _)| *t == r.token),
+                        launch_mode: r.launch_mode,
                     })
                     .collect()
             })
-            .unwrap_or_default();
-        let view: Vec<Rec<'_>> = records
+            .collect();
+        let views: Vec<TaskView<'_>> = tasks
             .iter()
-            .map(|(k, class, finishing)| Rec {
-                class,
-                finishing: *finishing,
-                source: source.as_ref().is_some_and(|(t, _)| t == k),
+            .zip(&recs)
+            .map(|((_, records), recs)| TaskView {
+                // Task.realActivity / rootAffinity: its first root's, kept here as its bottom record's
+                real_activity: records.first().map_or("", |r| r.class.as_str()),
+                root_affinity: records.first().and_then(|r| r.affinity.as_deref()),
+                recs,
             })
             .collect();
         let target = Target {
@@ -673,7 +716,8 @@ impl ActivityTasks {
                 .as_ref()
                 .and_then(|d| d.permission.as_deref())
                 .is_none_or(|p| self.permissions.check(calling_uid, Some(p))),
-            task: source_task.map(|_| view.as_slice()),
+            tasks: &views,
+            has_ui: !self.tasks.hosted_by(calling_pid).is_empty(),
         };
         let (decl, plan) = match activity_start::decide(&call, target) {
             Ok((_, plan)) => (
@@ -703,35 +747,91 @@ impl ActivityTasks {
                 let cancelled = cancel_owed(&mut m, owed.as_ref());
                 self.note_settle(&m);
                 self.send(&m, cancelled);
-                return Ok(code);
+                return Ok(Started::code(code));
             }
             Err(Refusal::Security(msg)) => return Err(security(msg)),
         };
         let mut commands: Vec<Cmd> = Vec::new();
-        // an explicit NEW_TASK cancels the owed result before the start is decided (sendNewTaskResultRequestIfNeeded, ActivityStarter.java:2718, 2846-2849)
-        if call.new_task_cancels_result() {
+        // the launch flags' NEW_TASK cancels the owed result before the Task is chosen (sendNewTaskResultRequestIfNeeded, ActivityStarter.java:2718, 2846-2849)
+        if plan.cancel_result {
             commands.extend(cancel_owed(&mut m, owed.take().as_ref()));
         }
-        let (Some(task), Some(intent)) = (source_task, intent) else {
+        let Some(intent) = intent else {
             commands.extend(cancel_owed(&mut m, owed.take().as_ref()));
             self.note_settle(&m);
             self.send(&m, commands);
-            return Ok(activity_start::START_CANCELED);
+            return Ok(Started::code(activity_start::START_CANCELED));
         };
         if let (Then::Deliver { .. }, false) = (plan.then, reuse) {
             atl_diag::refused(ATM, "startActivity (reuse refused: --no-new-intent)");
             commands.extend(cancel_owed(&mut m, owed.take().as_ref()));
             self.note_settle(&m);
             self.send(&m, commands);
-            return Ok(activity_start::START_CANCELED);
+            return Ok(Started::code(activity_start::START_CANCELED));
         }
-        let token_at = |i: usize| records[i].0.clone();
+        let opener = source.as_ref().and_then(|(t, _)| m.task_of(t));
+        // :1964-1973: the singleInstance's instance in another Task is destroyed (destroyIfPossible: it finishes, its owed result answered RESULT_CANCELED)
+        if let Some((t, r)) = plan.destroy_elsewhere {
+            let other = tasks[t].1[r].token.clone();
+            log(format_args!(
+                "activity start removes the singleInstance {} of task {} at={}",
+                tasks[t].1[r].class,
+                tasks[t].0.raw(),
+                atl_diag::wall_stamp()
+            ));
+            commands.extend(m.finish_for_start(&[other]));
+        }
+        let (task, records): (TaskId, &[TaskRecordView]) = match plan.task {
+            Where::Existing(t) => (tasks[t].0, &tasks[t].1),
+            Where::New => {
+                // a declared display keeps its full size; else AOSP's trampoline rule (the front Task's bounds), else the initial bounds
+                let inherited = plan
+                    .inherit_from
+                    .filter(|_| self.tasks.full_display().is_none())
+                    .and_then(|t| self.tasks.size(tasks[t].0));
+                let size = inherited.unwrap_or_else(|| {
+                    self.tasks
+                        .opening_size(&crate::packages::bounds_input(decl))
+                });
+                let task = self
+                    .tasks
+                    .new_task(calling_uid, calling_package, calling_pid, size);
+                log(format_args!(
+                    "activity start makes task {} {}x{}{} for {component:?} opener={} at={}",
+                    task.raw(),
+                    size.width,
+                    size.height,
+                    if inherited.is_some() {
+                        " (inherited)"
+                    } else {
+                        ""
+                    },
+                    opener.map_or(0, TaskId::raw),
+                    atl_diag::wall_stamp()
+                ));
+                (task, &[])
+            }
+        };
+        let open = match plan.task {
+            Where::New => Some(TaskOpen {
+                task,
+                opener,
+                new: true,
+            }),
+            Where::Existing(_) if plan.to_front => Some(TaskOpen {
+                task,
+                opener,
+                new: false,
+            }),
+            Where::Existing(_) => None,
+        };
+        let token_at = |i: usize| records[i].token.clone();
         if !plan.finish.is_empty() {
             log(format_args!(
                 "activity start finishes {} for {component:?} flags=0x{flags:x} at={}",
                 plan.finish
                     .iter()
-                    .map(|&i| records[i].1.as_str())
+                    .map(|&i| records[i].class.as_str())
                     .collect::<Vec<_>>()
                     .join(","),
                 atl_diag::wall_stamp()
@@ -765,7 +865,10 @@ impl ActivityTasks {
             );
             self.note_settle(&m);
             self.send(&m, commands);
-            return Ok(plan.code());
+            return Ok(Started {
+                code: plan.code(),
+                open,
+            });
         }
         let token = token::new();
         self.tasks.bind_token(token.clone(), task);
@@ -775,7 +878,8 @@ impl ActivityTasks {
             uid: calling_uid,
             package: calling_package.to_owned(),
             intent: intent.clone(),
-            affinity: affinity_of(decl, calling_package),
+            affinity: decl.task_affinity.clone(),
+            launch_mode: decl.launch_mode,
             component: decl.component.item.name.clone().unwrap_or_default(),
             reported: self.launch_config(task),
             declared: package.map_or(0, |_| real_config_changes(decl)),
@@ -799,7 +903,10 @@ impl ActivityTasks {
         commands.extend(m.push_with(task, token, owner, launch, push));
         self.note_settle(&m);
         self.send(&m, commands);
-        Ok(plan.code())
+        Ok(Started {
+            code: plan.code(),
+            open,
+        })
     }
 
     /// ActivityClientController.onBackPressed's choice for the record with `token`; None when no record has it (isInRootTaskLocked null: nothing happens). A lookup only.
@@ -855,6 +962,21 @@ impl ActivityTasks {
     /// ActivityClientController.getCallingRecord:707-710: the (package, class) of the record `token` owes its result to; None when it was not started for a result, already finished, or unknown.
     pub(crate) fn calling(&self, token: &SpIBinder) -> Option<(String, String)> {
         self.machine().owed(token).map(|o| o.caller.clone())
+    }
+
+    /// ActivityClientController.getTaskForActivity: no record or a non-root with onlyRoot -> INVALID_TASK_ID.
+    pub(crate) fn task_id_for_activity(&self, token: Option<&SpIBinder>, only_root: bool) -> i32 {
+        let Some(token) = token else {
+            return INVALID_TASK_ID;
+        };
+        let machine = self.machine();
+        let Some(task) = machine.task_of(token) else {
+            return INVALID_TASK_ID;
+        };
+        if only_root && machine.root_of(task) != Some(token) {
+            return INVALID_TASK_ID;
+        }
+        task.raw()
     }
 
     /// ActivityClientController.activityResumed: the resume ack, logged as `activity resumed <class> at=<stamp>` before the settled change it may cause. False when no record has the token (nothing logged).
@@ -1397,13 +1519,18 @@ impl IActivityTaskManager for ActivityTaskService {
             result_who,
             resolved_type,
         };
-        self.atm.start(
+        let started = self.atm.start(
             caller,
             ThreadState::get_calling_pid(),
             calling_uid,
             calling_package,
             args,
-        )
+        )?;
+        // after the machine lock: the activity service takes its state lock for the new Task's uid bookkeeping, then asks the host for the window
+        if let Some(open) = started.open {
+            self.am.task_opened(calling_uid, open);
+        }
+        Ok(started.code)
     }
 
     fn r#getActivityClientController(
@@ -1539,24 +1666,34 @@ mod tests {
 
     /// The launcher record, pushed and launched as finishAttachApplication does it; returns its token.
     fn attach_launcher(atm: &ActivityTasks, thread: &Strong<dyn IApplicationThread>) -> SpIBinder {
+        attach_launcher_with_task(atm, thread).1
+    }
+
+    fn attach_launcher_with_task(
+        atm: &ActivityTasks,
+        thread: &Strong<dyn IApplicationThread>,
+    ) -> (TaskId, SpIBinder) {
         let task = atm.tasks.new_task(
             UID,
             PACKAGE,
+            PID,
             TaskSize {
                 width: 480,
                 height: 800,
             },
         );
-        atm.launch_launcher(
-            thread.clone(),
-            PID,
-            UID,
-            PACKAGE,
-            &decl(LAUNCHER),
-            task,
-            &AtomicBool::new(false),
-        )
-        .expect("a live process's launch registers")
+        let root = atm
+            .launch_launcher(
+                thread.clone(),
+                PID,
+                UID,
+                PACKAGE,
+                &decl(LAUNCHER),
+                task,
+                &AtomicBool::new(false),
+            )
+            .expect("a live process's launch registers");
+        (task, root)
     }
 
     /// The intent of the LaunchActivityItem scheduled for `class`, as the app thread received it.
@@ -1601,6 +1738,7 @@ mod tests {
         let task = atm.tasks.new_task(
             UID,
             PACKAGE,
+            PID,
             TaskSize {
                 width: 562,
                 height: 900,
@@ -1664,6 +1802,7 @@ mod tests {
         let task = atm.tasks.new_task(
             UID,
             PACKAGE,
+            PID,
             TaskSize {
                 width: 562,
                 height: 900,
@@ -1737,7 +1876,8 @@ mod tests {
                     resolved_type: None,
                 },
             )
-            .expect("start");
+            .expect("start")
+            .code;
         assert_eq!(status, activity_start::START_SUCCESS);
 
         let launched = intent_of(&scheduled, VIDEO);
@@ -1820,7 +1960,8 @@ mod tests {
                     resolved_type: None,
                 },
             )
-            .expect("start");
+            .expect("start")
+            .code;
         let results = scheduled
             .lock()
             .expect("transactions lock")
@@ -2027,6 +2168,7 @@ mod tests {
             },
         )
         .expect("start")
+        .code
     }
 
     fn view() -> Intent {
@@ -2135,6 +2277,37 @@ mod tests {
     /// Build.VERSION_CODES.UPSIDE_DOWN_CAKE (34, the fixture's) and Q (29, below R = 30 where package visibility filtering starts).
     const SDK_U: i32 = 34;
     const SDK_Q: i32 = 29;
+
+    /// ActivityClientController.getTaskForActivity: AOSP returns INVALID_TASK_ID for a missing record or a non-root with onlyRoot.
+    #[test]
+    fn task_id_for_activity_matches_aosp_root_filter() {
+        let atm = fixture_atm();
+        let missing = token::new();
+        assert_eq!(atm.task_id_for_activity(None, false), INVALID_TASK_ID);
+        assert_eq!(
+            atm.task_id_for_activity(Some(&missing), false),
+            INVALID_TASK_ID
+        );
+
+        let (thread, scheduled) = app_thread();
+        let (task, root) = attach_launcher_with_task(&atm, &thread);
+        let intent = Intent {
+            component: Some(ComponentName {
+                package: PACKAGE.to_owned(),
+                class: VIDEO.to_owned(),
+            }),
+            ..Default::default()
+        };
+        start_of(&atm, &thread, &root, &intent, REQUEST_CODE);
+        let child = token_of(&scheduled, VIDEO);
+        assert_eq!(atm.task_id_for_activity(Some(&root), false), task.raw());
+        assert_eq!(atm.task_id_for_activity(Some(&root), true), task.raw());
+        assert_eq!(atm.task_id_for_activity(Some(&child), false), task.raw());
+        assert_eq!(
+            atm.task_id_for_activity(Some(&child), true),
+            INVALID_TASK_ID
+        );
+    }
 
     /// getCallingActivity / getCallingPackage (ActivityClientController.getCallingRecord): the caller's component for a start for result, null for a plain start, null once the child finished.
     #[test]

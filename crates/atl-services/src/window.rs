@@ -951,6 +951,9 @@ pub fn notify_resized(tasks: &Tasks<SpIBinder>, task: TaskId) -> usize {
 mod tests {
     use super::*;
     use crate::ui_agents::tests_support::recording_agent;
+
+    /// The pid of the process showing the test's Task (any: nothing here reads it).
+    const HOST: i32 = 4321;
     use atl_services_types::display_model::DisplayModel;
 
     /// Two processes of one uid (WeChat's main and `:push`) register in either order: a window of a session opened by process A asks A's agent for its layer, never B's.
@@ -1041,7 +1044,7 @@ mod tests {
             width: 750,
             height: 900,
         };
-        let task = tasks.new_task(1, "com.example.app", size);
+        let task = tasks.new_task(1, "com.example.app", HOST, size);
         assert_eq!(size_of(&tasks, task, "size-of-test").ok(), Some(size));
     }
 }

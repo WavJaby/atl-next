@@ -59,7 +59,7 @@ use binder::{
 };
 
 use crate::activity_start::{self, Refusal};
-use crate::activity_task::{ActivityTasks, Back};
+use crate::activity_task::{ActivityTasks, Back, INVALID_TASK_ID, TaskOpen};
 use crate::am_handler::AmHandler;
 use crate::app_errors::StartOrigin;
 use crate::broadcast::{
@@ -512,10 +512,9 @@ struct ProcessRecord {
     /// the binderd tag [`ProcessControl::start`] returned: the calling pid of this process's transactions
     pid: i32,
     attach: Attach,
-    /// the activity ActivityTaskManager launches once the process has attached (ActivityTaskSupervisor.realStartActivityLocked)
+    /// the activity ActivityTaskManager launches once the process has attached (ActivityTaskSupervisor.realStartActivityLocked), into the oldest Task it hosts (Tasks::hosted_by: the launch
+    /// Task, made at the process start)
     launch_activity: bool,
-    /// the Task of the launch, made at the process start (start_process_locked); None for a process with no launch
-    task: Option<TaskId>,
     /// ProcessRecord.getActiveInstrumentation
     instr: Option<ActiveInstrumentation>,
     /// finishAttachApplication ran: the process takes its deliveries and service calls (the attach is complete; its thread alone is not enough)
@@ -1310,14 +1309,27 @@ impl ActivityManager {
         self.inner.task_changed(task);
     }
 
-    /// The Task of the process `pid` (its launch's, made at the process start); None for a process with no launch.
+    /// The oldest Task the process `pid` shows (its launch Task while that lives); None for a process that shows none. TASK_INFO answers it to the window the process opens at its start;
+    /// every other hosted Task reaches the process by OPEN_TASK.
     pub(crate) fn task_of_process(&self, pid: i32) -> Option<TaskId> {
-        self.inner
-            .state()
-            .processes
-            .iter()
-            .find(|r| r.pid == pid)
-            .and_then(|r| r.task)
+        self.inner.tasks.hosted_by(pid).first().copied()
+    }
+
+    /// A start chose a Task to show (activity_task::Started.open), after the machine lock: a new Task counts for its uid as a launch Task does (open_tasks, uid state). The window: OPEN_TASK
+    /// to the host process with no lock held (the app side lands with it).
+    pub(crate) fn task_opened(&self, uid: u32, open: TaskOpen) {
+        if open.new {
+            let now = self.inner.now_ms();
+            let mut st = self.inner.state();
+            self.inner.task_added_locked(&mut st, open.task, uid, now);
+        }
+        log(format_args!(
+            "task {} {} (opener {}) at={}",
+            open.task.raw(),
+            if open.new { "opened" } else { "to front" },
+            open.opener.map_or(0, TaskId::raw),
+            atl_diag::wall_stamp()
+        ));
     }
 
     /// The process `task` was launched in ([`Self::task_of_process`]'s inverse): the process whose window shows the Task. None when none lives.
@@ -1416,6 +1428,8 @@ impl Inner {
                     "task {} removed: a process of {package} holds another Task, kept",
                     task.raw()
                 ));
+                // the Task is gone and its process lives on (AOSP: the Task leaves when its last activity does, only removeTask kills); its window closes by CLOSE_TASK (app side)
+                self.tasks.remove(task);
                 return;
             }
             let mut pids = Vec::new();
@@ -1701,12 +1715,13 @@ impl Inner {
             .and_then(|b| b.into_interface::<dyn IUiAgent>().ok())
     }
 
-    /// The process `task` was launched in (the oldest live record whose launch made it): the process whose window shows the Task. None when none lives.
+    /// The process whose window shows `task` (Tasks::host). None when none lives.
     fn process_of_task(&self, task: TaskId) -> Option<AppProcess> {
+        let host = self.tasks.host(task)?;
         self.state()
             .processes
             .iter()
-            .find(|r| r.task == Some(task))
+            .find(|r| r.pid == host)
             .map(|r| AppProcess {
                 uid: r.uid,
                 pid: r.pid,
@@ -1758,12 +1773,20 @@ impl Inner {
         self.touch_all_locked(&mut st);
     }
 
-    /// A launch Task left: its uid loses its active reason, once (kill_task_processes and a death can both see the same Task).
+    /// A Task left: its uid loses its active reason, once (kill_task_processes and a death can both see the same Task).
     fn task_gone_locked(&self, st: &mut State, task: TaskId) {
         if let Some(uid) = st.open_tasks.remove(&task) {
             let at = st.uids.on_task_removed(uid, self.now_ms());
             self.arm_settle(uid, at);
             self.uid_gone_locked(st, uid);
+        }
+    }
+
+    /// The process `pid` ended: every Task it showed goes with its window ([`Self::task_gone_locked`], then out of `Tasks`, so toasts and captures never pick a dead one).
+    fn hosted_gone_locked(&self, st: &mut State, pid: i32) {
+        for task in self.tasks.hosted_by(pid) {
+            self.task_gone_locked(st, task);
+            self.tasks.remove(task);
         }
     }
 
@@ -1926,7 +1949,11 @@ impl Inner {
         let start_seq = record.start_seq;
         let process_name = record.process_name.clone();
         let package_name = record.package.clone();
-        let launch_task = record.launch_activity.then_some(record.task).flatten();
+        // the launch goes into the launch Task: the oldest the process shows
+        let launch_task = record
+            .launch_activity
+            .then(|| self.tasks.hosted_by(record.pid).first().copied())
+            .flatten();
         let instr = record.instr.as_ref().map(|instr| {
             (
                 instr.class.clone(),
@@ -2035,7 +2062,9 @@ impl Inner {
         else {
             return;
         };
-        let (Some(thread), Some(task)) = (rec.attach.bound().map(|a| a.thread.clone()), rec.task)
+        let launch_task = self.tasks.hosted_by(rec.pid).first().copied();
+        let (Some(thread), Some(task)) =
+            (rec.attach.bound().map(|a| a.thread.clone()), launch_task)
         else {
             return;
         };
@@ -2175,21 +2204,28 @@ impl Inner {
         }
     }
 
-    /// The launch's Task, made at the process start (before its attach) at the turned size: the composer asks for its bounds and package at its window's install (TASK_INFO).
-    fn open_launch_task(
+    /// A process start's launch Task, made before its attach at the turned size and shown by the process `host`: the composer asks for its bounds and package at its window's install
+    /// (TASK_INFO). None without a launcher.
+    fn open_task(
         &self,
         st: &mut State,
         p: &PackageRecord,
         launcher: Option<&ActivityInfo>,
+        host: i32,
         now: u64,
     ) -> Option<TaskId> {
         let task = launcher.map(|a| {
             let size = self.tasks.opening_size(&crate::packages::bounds_input(a));
-            self.tasks.new_task(p.uid, p.name(), size)
+            self.tasks.new_task(p.uid, p.name(), host, size)
         })?;
-        st.open_tasks.insert(task, p.uid);
-        st.uids.on_task_added(p.uid, now);
+        self.task_added_locked(st, task, p.uid, now);
         Some(task)
+    }
+
+    /// A Task of `uid` was made (a launch Task or a start's new Task): its uid gains an active reason until the Task goes (task_gone_locked).
+    fn task_added_locked(&self, st: &mut State, task: TaskId, uid: u32, now: u64) {
+        st.open_tasks.insert(task, uid);
+        st.uids.on_task_added(uid, now);
     }
 
     /// The empty-headless end rule (uid_state::ends) over the processes `only` selects: nothing holds the process, its uid is idle, and its grace has run since its last touch.
@@ -2314,10 +2350,10 @@ impl Inner {
         {
             if !st.processes[i].launch_activity {
                 self.launch_turn(launcher, now);
-                let task = self.open_launch_task(st, p, launcher, now);
+                let host = st.processes[i].pid;
+                self.open_task(st, p, launcher, host, now);
                 let r = &mut st.processes[i];
                 r.launch_activity = true;
-                r.task = task;
                 if r.attach.is_bound() {
                     self.arm(Timer::HeldLaunch(r.start_seq), now);
                 }
@@ -2344,7 +2380,7 @@ impl Inner {
         });
         let pid = started?;
         // the launch's Task exists before the process attaches: the composer asks for its bounds and package at its window's install (registry TASK_INFO); it is made at the turned size
-        let task = self.open_launch_task(st, p, launcher, now);
+        self.open_task(st, p, launcher, pid, now);
         let settle = st.uids.on_process_started(p.uid, now);
         st.processes.push(ProcessRecord {
             package: p.name().to_owned(),
@@ -2354,7 +2390,6 @@ impl Inner {
             pid,
             attach: Attach::None,
             launch_activity,
-            task,
             instr,
             attach_finished: false,
             touched: now,
@@ -2523,9 +2558,7 @@ impl Inner {
                 // no binder death comes for an unattached process: its end is the one shared with the start timeout (unattached_ended_locked), whose providers are the unpublished ones only
                 fx.lost.extend(self.unattached_ended_locked(st, &rec));
                 self.services_died(st, rec.pid, &rec.package, false);
-                if let Some(task) = rec.task {
-                    self.task_gone_locked(st, task);
-                }
+                self.hosted_gone_locked(st, rec.pid);
                 self.uid_gone_locked(st, rec.uid);
                 self.touch_all_locked(st);
             }
@@ -2600,15 +2633,14 @@ impl Inner {
         self.tasks.set_process_task(rec.pid, None);
         // before process_died: a launch copy taken earlier is refused under the machine lock; a registered one is dropped by process_died (activity_task.rs launch_launcher)
         rec.killed.store(true, Ordering::Release);
-        // Some(finished): this death left no activity anywhere and the process had a Task (a launched app; SettingsProvider, WebView and other no-Task processes never count)
+        // Some(finished): this death left no activity anywhere and the process showed a Task (a launched app; SettingsProvider, WebView and other no-Task processes never count)
+        let showed_task = !self.tasks.hosted_by(rec.pid).is_empty();
         let last_app = rec
             .attach
             .attached()
             .and_then(|a| self.atm.process_died(&a.thread.as_binder()))
-            .filter(|_| rec.task.is_some());
-        if let Some(task) = rec.task {
-            self.task_gone_locked(st, task);
-        }
+            .filter(|_| showed_task);
+        self.hosted_gone_locked(st, rec.pid);
         self.broadcasts_died_locked(st, rec);
         self.services_died(st, rec.pid, &rec.package, allow_restart);
         self.uid_gone_locked(st, rec.uid);
@@ -4345,6 +4377,19 @@ impl IActivityClientController for ActivityClientController {
         Ok(self.calling(token).map(|(package, _)| package))
     }
 
+    /// ActivityClientController.getTaskForActivity:638-650; no record or non-root with onlyRoot -> INVALID_TASK_ID.
+    fn r#getTaskForActivity(
+        &self,
+        token: Option<&SpIBinder>,
+        only_root: bool,
+    ) -> binder::Result<i32> {
+        let task = self.inner.upgrade().map_or(INVALID_TASK_ID, |inner| {
+            inner.atm.task_id_for_activity(token, only_root)
+        });
+        atl_diag::answered(ACC, "getTaskForActivity");
+        Ok(task)
+    }
+
     /// ActivityClientController.activityRelaunched (ActivityThread.reportRelaunch): the relaunch ended. Oneway, so a token-less call is only counted.
     fn r#activityRelaunched(&self, token: Option<&SpIBinder>) -> binder::Result<()> {
         let (Some(token), Some(inner)) = (token, self.inner.upgrade()) else {
@@ -4546,7 +4591,6 @@ mod tests {
             pid,
             attach: Attach::None,
             launch_activity: false,
-            task: None,
             instr: None,
             attach_finished: false,
             touched: 0,
@@ -4575,7 +4619,7 @@ mod tests {
     fn fgs_timeout_anr_by_process_state() {
         let control = Arc::new(RecordingProcesses::default());
         let am = manager_with(control.clone());
-        let record = |pid: i32, task: Option<TaskId>| ProcessRecord {
+        let record = |pid: i32| ProcessRecord {
             package: "p".into(),
             process_name: "p:fgs".into(),
             uid: 10_001,
@@ -4583,7 +4627,6 @@ mod tests {
             pid,
             attach: Attach::None,
             launch_activity: false,
-            task,
             instr: None,
             attach_finished: false,
             touched: 0,
@@ -4591,11 +4634,10 @@ mod tests {
             kill_reason: None,
             killed: Arc::new(AtomicBool::new(false)),
         };
-        am.inner
-            .state()
-            .processes
-            .push(record(41, TaskId::from_raw(7)));
-        am.inner.state().processes.push(record(43, None));
+        // 41 shows a Task (windowed), 43 none (headless)
+        hosted_task(&am, 10_001, 41);
+        am.inner.state().processes.push(record(41));
+        am.inner.state().processes.push(record(43));
         let counted = |api: &str| {
             atl_diag::counts()
                 .into_iter()
@@ -5028,7 +5070,6 @@ mod tests {
             pid: BIND_PID,
             attach: Attach::None,
             launch_activity: false,
-            task: None,
             instr: None,
             attach_finished: false,
             touched: now,
@@ -5337,9 +5378,11 @@ mod tests {
         let (caller, _) = waiting_caller();
         ask_for_provider(&am, &caller).expect("a holder for the caller");
         let (app, _) = waiting_caller();
+        let host = am.inner.state().processes[0].pid;
         let task = am.inner.tasks.new_task(
             PROVIDER_UID,
             PROVIDER_PACKAGE,
+            host,
             TaskSize {
                 width: 1080,
                 height: 1920,
@@ -5356,7 +5399,6 @@ mod tests {
                 attached_at_ms: 0,
                 _death: DeathRecipient::new(|| {}),
             });
-            st.processes[0].task = Some(task);
             let pid = st.processes[0].pid;
             // published: the provider's binder stands in for the app's IContentProvider; its waiters were told at publication
             st.providers[0].provider = Some(app.as_binder());
@@ -5652,9 +5694,11 @@ mod tests {
         let am = provider_manager(Arc::clone(&control));
         start_provider_process(&am).expect("the provider process starts");
         let (app, _) = waiting_caller();
+        let host = am.inner.state().processes[0].pid;
         let task = am.inner.tasks.new_task(
             PROVIDER_UID,
             PROVIDER_PACKAGE,
+            host,
             TaskSize {
                 width: 1080,
                 height: 1920,
@@ -5672,7 +5716,6 @@ mod tests {
                 attached_at_ms: 0,
                 _death: DeathRecipient::new(|| {}),
             });
-            st.processes[0].task = Some(task);
             (st.processes[0].pid, Arc::clone(&st.processes[0].killed))
         };
         am.force_stop_package(PROVIDER_PACKAGE);
@@ -5917,7 +5960,6 @@ mod tests {
             pid: 77,
             attach: Attach::None,
             launch_activity: false,
-            task: None,
             instr: None,
             attach_finished: false,
             touched: 0,
@@ -6109,6 +6151,23 @@ mod tests {
         assert!(!back_pressed(true, None));
     }
 
+    #[test]
+    fn get_task_for_activity_without_inner_answers_invalid_task_id() {
+        let controller = ActivityClientController {
+            buckets: Arc::new(ReportedBuckets::default()),
+            inner: Weak::new(),
+            back_finish: true,
+            root_back: RootBack::default(),
+            orientation_reshape: OrientationReshape::default(),
+        };
+        assert_eq!(
+            controller
+                .r#getTaskForActivity(None, false)
+                .expect("getTaskForActivity"),
+            INVALID_TASK_ID
+        );
+    }
+
     /// Minimize keeps the move to the back; Close turns it into the pre-Android-12 finish; a plain finish stays a finish under both.
     #[test]
     fn root_back_policy() {
@@ -6125,8 +6184,21 @@ mod tests {
     /// AppOpsManager.OP_TAKE_AUDIO_FOCUS: MODE_FOREGROUND by default, no capability.
     const OP_TAKE_AUDIO_FOCUS: i32 = 32;
 
+    /// A Task of `uid` shown by the process `pid` (its launch Task: the process's death drops it).
+    fn hosted_task(am: &ActivityManager, uid: u32, pid: i32) -> TaskId {
+        am.inner.tasks.new_task(
+            uid,
+            "com.example.app",
+            pid,
+            TaskSize {
+                width: 480,
+                height: 800,
+            },
+        )
+    }
+
     /// An attached ProcessRecord for foreground-settle tests; tests call `app_died` / `force_stop_package` directly so no binder death link is registered.
-    fn attached_process(uid: u32, pid: i32, task: Option<TaskId>) -> ProcessRecord {
+    fn attached_process(uid: u32, pid: i32, launch_activity: bool) -> ProcessRecord {
         let (thread, _) = waiting_caller();
         ProcessRecord {
             package: "com.example.app".into(),
@@ -6140,8 +6212,7 @@ mod tests {
                 attached_at_ms: 0,
                 _death: DeathRecipient::new(|| {}),
             }),
-            launch_activity: task.is_some(),
-            task,
+            launch_activity,
             instr: None,
             attach_finished: true,
             touched: 0,
@@ -6156,20 +6227,20 @@ mod tests {
     fn last_process_death_ends_foreground_settle() {
         const UID: u32 = 10_401;
         let am = no_app_manager();
-        let task = TaskId::from_raw(1).expect("task id");
+        let task = hosted_task(&am, UID, 41);
         let t = am.inner.now_ms();
         {
             let mut st = am.inner.state();
             st.open_tasks.insert(task, UID);
             st.uids.on_task_added(UID, t);
-            st.processes.push(attached_process(UID, 41, Some(task)));
+            st.processes.push(attached_process(UID, 41, true));
         }
         am.inner.task_gone(task);
         am.inner.app_died(41);
         am.inner
             .state()
             .processes
-            .push(attached_process(UID, 42, None));
+            .push(attached_process(UID, 42, false));
         let mut view = am.uid_view(UID);
         view.now = view.restricted_since.unwrap_or(t) + 1_000;
         assert_eq!(view.state, Some(ProcessState::CachedEmpty));
@@ -6190,7 +6261,7 @@ mod tests {
         am.inner
             .state()
             .processes
-            .push(attached_process(UID, 43, None));
+            .push(attached_process(UID, 43, false));
         let mut view = am.uid_view(UID);
         view.now = view.restricted_since.unwrap_or(t2) + 1_000;
         assert_eq!(view.restricted_since, None);
@@ -6205,13 +6276,13 @@ mod tests {
     fn surviving_process_keeps_foreground_settle() {
         const UID: u32 = 10_402;
         let am = no_app_manager();
-        let task = TaskId::from_raw(1).expect("task id");
+        let task = hosted_task(&am, UID, 51);
         let t = am.inner.now_ms();
         {
             let mut st = am.inner.state();
             st.open_tasks.insert(task, UID);
             st.uids.on_task_added(UID, t);
-            st.processes.push(attached_process(UID, 51, Some(task)));
+            st.processes.push(attached_process(UID, 51, true));
         }
         am.inner.task_gone(task);
         let view = am.uid_view(UID);
@@ -6233,14 +6304,14 @@ mod tests {
     fn one_of_two_processes_dying_keeps_foreground_settle() {
         const UID: u32 = 10_403;
         let am = no_app_manager();
-        let task = TaskId::from_raw(1).expect("task id");
+        let task = hosted_task(&am, UID, 61);
         let t = am.inner.now_ms();
         {
             let mut st = am.inner.state();
             st.open_tasks.insert(task, UID);
             st.uids.on_task_added(UID, t);
-            st.processes.push(attached_process(UID, 61, Some(task)));
-            st.processes.push(attached_process(UID, 62, None));
+            st.processes.push(attached_process(UID, 61, true));
+            st.processes.push(attached_process(UID, 62, false));
         }
         am.inner.app_died(61);
         let view = am.uid_view(UID);
@@ -6259,7 +6330,7 @@ mod tests {
         am.inner
             .state()
             .processes
-            .push(attached_process(UID, 63, None));
+            .push(attached_process(UID, 63, false));
         let mut view = am.uid_view(UID);
         assert_eq!(view.restricted_since, None);
         view.now = since + 1_000;
