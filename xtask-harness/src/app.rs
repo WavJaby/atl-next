@@ -2476,22 +2476,23 @@ fn round_failures(
 
 /// A name the fixture looks up that nobody serves: Main.permission()'s PackageManager.checkPermission fetches PermissionManager, whose fetcher asks `getServiceOrThrow("legacy_permission")`
 /// (SystemServiceRegistry). The day the services serve it, this row goes red by design (the plan's break): move it to another unserved name.
-const MISSING_JAVA: &str = "legacy_permission";
+const UNSERVED_NAME: &str = "legacy_permission";
 
-/// The missing-service row (plan diagnostics-f4 D5): the app log counts `missing-service legacy_permission` (SystemServiceRegistry's "No service published for:" line, atl-diag
-/// MISSING_SERVICE_LINES). At least once: a fetcher that found nothing may ask again. A native miss (libbinder's 5 s give-up) has no bounded trigger an app can make by name (libbinder's
-/// getService is not NDK API; Java's waitForService never returns for an unserved name, window.rs UNSERVED_WAIT): atl-diag's unit test and the pin test cover its line.
-fn missing_service_failures(app: &str) -> Vec<String> {
-    let count = counters(app)
-        .iter()
-        .find(|c| c.outcome == atl_diag::MISSING_SERVICE && c.api == MISSING_JAVA)
-        .map_or(0, |c| c.count);
-    if count == 0 {
-        vec![format!(
-            "missing-services: the app log holds no `missing-service {MISSING_JAVA}`"
-        )]
-    } else {
+/// The service-miss row: servicemanager's log counts the app's (uid from FIRST_APPLICATION_UID) null lookup of [`UNSERVED_NAME`], which only the patched servicemanager reports and atld counts.
+fn service_miss_failures(servicemanager: &str) -> Vec<String> {
+    let want = format!("{UNSERVED_NAME} uid=1");
+    let counted = counters(servicemanager).iter().any(|c| {
+        c.outcome == atl_diag::SERVICE_MISS
+            && c.api.starts_with(&want)
+            && c.api.ends_with(" (not published)")
+    });
+    if counted {
         vec![]
+    } else {
+        vec![format!(
+            "service-miss: servicemanager's log holds no `{} {UNSERVED_NAME} uid=<app> (not published)`",
+            atl_diag::SERVICE_MISS
+        )]
     }
 }
 
@@ -2506,48 +2507,6 @@ fn web_spawn_failure(app: &str) -> Option<String> {
         "web-process starts: {} failed, first {first:?}",
         1 + failed.count()
     ))
-}
-
-/// Each line atl-diag reads a missing service from is in the pinned source that writes it, in MISSING_SERVICE_LINES order, as (file, literal with the name's place).
-#[cfg(test)]
-const MISSING_SERVICE_SOURCES: [(&str, &str); 3] = [
-    (
-        "aosp/frameworks/base/core/java/android/os/ServiceManager.java",
-        "\"No service published for: \" + name",
-    ),
-    (
-        "aosp/frameworks/native/libs/binder/IServiceManager.cpp",
-        "\"Service %s didn't start. Returning NULL\"",
-    ),
-    (
-        "aosp/frameworks/native/cmds/servicemanager/ServiceManager.cpp",
-        // C string concatenation splits the format at the source line break: checked up to it
-        "Since '%s' could not be found trying to start it as a lazy AIDL service. (if it's ",
-    ),
-];
-
-/// Needs the fetched tree; without it the run cannot build either.
-#[cfg(test)]
-fn missing_service_lines_exist_at_the_pin(layout: &Layout) -> Result<()> {
-    for ((before, after), (file, literal)) in atl_diag::summary::MISSING_SERVICE_LINES
-        .iter()
-        .zip(MISSING_SERVICE_SOURCES)
-    {
-        let path = layout.locate(Path::new(file)).dir;
-        let text = std::fs::read_to_string(&path)
-            .with_context(|| format!("reading {}", path.display()))?;
-        anyhow::ensure!(
-            text.contains(literal),
-            "{} lacks {literal:?}",
-            path.display()
-        );
-        // the parser's halves are the literal's text around the name
-        anyhow::ensure!(
-            literal.contains(before.trim_start()) && literal.contains(after.trim_end()),
-            "atl-diag MISSING_SERVICE_LINES ({before:?}, {after:?}) is not {literal:?}"
-        );
-    }
-    Ok(())
 }
 
 /// Main.java resultToSecurity's line, and what it must read: the services' SecurityException reached the app.
@@ -4728,11 +4687,11 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
     {
         println!("app: prop-summary {l}");
     }
-    // rows about what the app did need an app that got past onCreate's marker: without it they would fail first and hide the no-marker verdict and its log tails (an ART abort at start showed only as missing-services)
+    // rows about what the app did need an app that got past onCreate's marker: without it they would fail first and hide the no-marker verdict and its log tails (an ART abort at start showed only as missing services)
     if passed {
         whys.extend(prop_block_failures(&atld_log));
         whys.extend(device_set_failures(&app));
-        whys.extend(missing_service_failures(&app));
+        whys.extend(service_miss_failures(&read(&run.log("servicemanager"))));
     }
     // the STICKY case runs only in the local watch; a remote run has no watch and judges nothing here
     if passed && !remote {
@@ -6405,17 +6364,16 @@ mod tests {
         assert_eq!(dex_load_failures("").len(), 1);
     }
 
-    /// SystemServiceRegistry's line in the app log's shape counts; another name's does not.
+    /// An app uid's unpublished lookup of the name counts; another name's, and a system process's, do not.
     #[test]
-    fn missing_service_needs_the_key() {
-        let line = |n: &str| {
-            format!(
-                "1700000000.100 5.000 2 2 W liblog/SystemServiceRegistry: No service published for: {n}\n"
-            )
+    fn service_miss_needs_the_key() {
+        let line = |n: &str, uid: u32| {
+            format!("diag: first service:miss {n} uid={uid} (not published) 1 at=100.000\n")
         };
-        assert!(missing_service_failures(&line(MISSING_JAVA)).is_empty());
-        assert_eq!(missing_service_failures(&line("netstats")).len(), 1);
-        assert_eq!(missing_service_failures("").len(), 1);
+        assert!(service_miss_failures(&line(UNSERVED_NAME, 10_000)).is_empty());
+        assert_eq!(service_miss_failures(&line("netstats", 10_000)).len(), 1);
+        assert_eq!(service_miss_failures(&line(UNSERVED_NAME, 0)).len(), 1);
+        assert_eq!(service_miss_failures("").len(), 1);
     }
 
     /// The shim's failure line fails the row wherever stderr interleaving puts it on the line (seen mid-line in a run log); a log without one passes.
@@ -6433,12 +6391,6 @@ mod tests {
                 "web-process starts: 2 failed, first \"flatpak-spawn: failed: pidfd of sandbox 147: No such process (os error 3)\""
             )
         );
-    }
-
-    #[test]
-    fn missing_service_lines_match_the_pinned_sources() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        missing_service_lines_exist_at_the_pin(&Layout::of(root).unwrap()).unwrap();
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! Log policy (maintainer 2026-11-14, M60 R2): a line at the first hit and at each power-of-two count, so a SIGKILLed process still leaves first-seen and a lower bound within 2x without flooding
 //! (50,708 hits of one key -> 16 lines); [`flush_totals`] writes the exact total per key on an orderly exit. Line shapes ([`summary`] parses them; outcome before api: an api may hold spaces, an
 //! outcome never does): `diag: first <outcome> <api> 1 at=<stamp>[ cause=<what>]`, `diag: count <outcome> <api> <n> at=<stamp>[ cause=<what>]`, `diag: total <outcome> <api> <n> first=<stamp>`.
-//! Outcomes: `unimplemented` (UNKNOWN_TRANSACTION), `exception:<NAME>`, `status:<NAME>`, `refused`, `refused-parcel`, `answered`, `sent`; the parser adds `missing-service` and `denied` from upstream lines.
+//! Outcomes: `unimplemented` (UNKNOWN_TRANSACTION), `exception:<NAME>`, `status:<NAME>`, `refused`, `refused-parcel`, `answered`, `sent`; `service:miss` (atld, for servicemanager); the parser adds `denied` from upstream's lines.
 //! No dependencies (feature `serde` only for xtask's report): every converter-built AIDL crate, atl-parcelables and the services link the converter's one `libatl_diag` (bp2ninja aidlcrates.go
 //! `reply_hook`), so a process holds one map and one cause; a second copy linked by cargo would split them.
 
@@ -38,8 +38,9 @@ pub const REFUSED_PARCEL: &str = "refused-parcel";
 pub const SENT: &str = "sent";
 /// Outcome of an app-observable departure from AOSP behaviour the design accepts and counts instead of patching (webview plan S2.2 `webview.input.intercept-no-cancel`).
 pub const DIVERGENCE: &str = "divergence";
-/// Outcome of a service lookup nobody serves; the api field is the name. Read from upstream's own log lines ([`summary::MISSING_SERVICE_LINES`]), not counted in process.
-pub const MISSING_SERVICE: &str = "missing-service";
+/// Outcome of a service lookup servicemanager answered null; the api field is `<name> uid=<uid> (<why>)`, why = `not published` | `denied` (published, refused) | `not published, denied`,
+/// `, waiting` appended for waitForService. Counted by atld from the patched servicemanager's line, into servicemanager's log ([`count_line`]).
+pub const SERVICE_MISS: &str = "service:miss";
 /// Outcome of an access the SELinux policy denies; the api field is `<perm> <tcontext type>` (`find hal_keymint_service`), one per denied permission. Read from libselinux's avc line
 /// ([`summary::avc_denial`]), which servicemanager logs once per denial; not counted in process.
 pub const DENIED: &str = "denied";
@@ -198,9 +199,23 @@ pub fn count(outcome: &str, api: &str, cause: Option<&str>) -> u64 {
 /// [`count`] with at most `max_keys` distinct keys in `outcome`'s [`family`] (all its outcomes together; an outcome of no family is capped on its own): a new key past the cap is not created,
 /// its hit counts `<family>:overflow keys` instead (dropped hits of unknown keys: counting distinct dropped keys would need the memory the cap bounds); known keys keep counting.
 pub fn count_capped(outcome: &str, api: &str, cause: Option<&str>, max_keys: usize) -> u64 {
+    let (n, line) = tally(outcome, api, cause, max_keys);
+    if let Some(line) = line {
+        let _ = writeln!(std::io::stderr(), "{line}");
+    }
+    n
+}
+
+/// [`count_capped`], the line (when one is due) returned instead of written to stderr: for a process that counts another's events into that one's log.
+pub fn count_line(outcome: &str, api: &str, max_keys: usize) -> Option<String> {
+    tally(outcome, api, None, max_keys).1
+}
+
+/// One hit: the new count (0: dropped as nested) and the line it is due.
+fn tally(outcome: &str, api: &str, cause: Option<&str>, max_keys: usize) -> (u64, Option<String>) {
     let Some(_inside) = Inside::enter() else {
         drop_nested();
-        return 0;
+        return (0, None);
     };
     // a poisoned map still counts: it holds plain numbers
     let mut map = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -231,15 +246,11 @@ pub fn count_capped(outcome: &str, api: &str, cause: Option<&str>, max_keys: usi
         }
     };
     drop(map);
-    if logs(n) {
+    let due = logs(n).then(|| {
         let stamp = stamp.unwrap_or_else(wall_stamp);
-        let _ = writeln!(
-            std::io::stderr(),
-            "{}",
-            line(outcome, api, n, &stamp, cause)
-        );
-    }
-    n
+        line(outcome, api, n, &stamp, cause)
+    });
+    (n, due)
 }
 
 /// Distinct keys of `outcome`'s family in `map`, its overflow key not counted (run only for a new key).
@@ -327,7 +338,7 @@ pub fn flush_totals() {
     let mut err = std::io::stderr().lock();
     for (o, apis) in map.iter() {
         for (a, r) in apis {
-            let _ = writeln!(err, "diag: total {o} {a} {} first={}", r.n, r.first);
+            let _ = writeln!(err, "{}", total_line(o, a, r));
         }
     }
     let dropped = reentrant();
@@ -338,6 +349,20 @@ pub fn flush_totals() {
             "diag: total {REENTRANT} {REENTRANT_API} {dropped} first={first}"
         );
     }
+}
+
+/// The exact total lines of `outcome` and its overflow key: [`count_line`]'s counterpart of [`flush_totals`].
+pub fn total_lines(outcome: &str) -> Vec<String> {
+    let map = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    let overflow = format!("{outcome}:{OVERFLOW}");
+    map.iter()
+        .filter(|(o, _)| *o == outcome || **o == overflow)
+        .flat_map(|(o, apis)| apis.iter().map(|(a, r)| total_line(o, a, r)))
+        .collect()
+}
+
+fn total_line(outcome: &str, api: &str, r: &Record) -> String {
+    format!("diag: total {outcome} {api} {} first={}", r.n, r.first)
 }
 
 fn line(outcome: &str, api: &str, n: u64, stamp: &str, cause: Option<&str>) -> String {

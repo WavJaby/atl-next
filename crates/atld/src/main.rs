@@ -495,11 +495,10 @@ fn valid_ext_filename(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['\0', '/'])
 }
 
-/// The kernel log of a daemon whose libbase logs there (servicemanager: main.cpp `InitLogging(argv, KernelLogger)`, so every ALOG and LOG of it goes to the kernel log, among them the lookup
-/// of a name nobody serves, ServiceManager.cpp `tryStartService`, which atl-diag counts as `missing-service`). init's `file /dev/kmsg w` hands the daemon an fd in
-/// `ANDROID_FILE__dev_kmsg` (libbase logging.cpp `OpenKmsg`, any O_WRONLY fd); here that fd is the process's stderr, a pipe atld reads into `log` as logcat lines ([`kernel_line`]), stamped when
-/// read. Environment only, as init's is on Android: no servicemanager change.
-fn kernel_log_to_log(spawn: &mut Spawn, log: &Path) -> Result<()> {
+/// The kernel log of a daemon whose libbase logs there (servicemanager: main.cpp `InitLogging(argv, KernelLogger)`, so every ALOG and LOG of it goes to the kernel log). init's
+/// `file /dev/kmsg w` hands the daemon an fd in `ANDROID_FILE__dev_kmsg` (libbase logging.cpp `OpenKmsg`, any O_WRONLY fd); here that fd is the process's stderr, a pipe atld reads into `log`
+/// as logcat lines ([`kernel_line`]), stamped when read; servicemanager's null lookups become counted `diag:` lines instead ([`LookupMisses`]).
+fn kernel_log_to_log(spawn: &mut Spawn, log: &Path) -> Result<std::thread::JoinHandle<()>> {
     let (reader, writer) = std::io::pipe().context("kernel log pipe")?;
     let out = std::fs::OpenOptions::new().append(true).open(log)?;
     spawn.stdout = writer.try_clone()?.into();
@@ -511,13 +510,67 @@ fn kernel_log_to_log(spawn: &mut Spawn, log: &Path) -> Result<()> {
         .name("kmsg".into())
         .spawn(move || {
             let mut out = out;
+            let mut misses = LookupMisses::default();
             for line in BufReader::new(reader).lines() {
                 let Ok(line) = line else { break };
-                let _ = out.write_all(kernel_line(&line).as_bytes());
+                let text = match lookup_miss(&line) {
+                    Some(miss) => misses.count(&miss),
+                    None => Some(kernel_line(&line)),
+                };
+                if let Some(text) = text {
+                    let _ = out.write_all(text.as_bytes());
+                }
+            }
+            // the daemon ended: its lookups' exact totals, as a process that counts its own writes them on an orderly exit
+            for total in atl_diag::total_lines(atl_diag::SERVICE_MISS) {
+                let _ = writeln!(out, "{total}");
             }
         })
-        .context("kernel log thread")?;
-    Ok(())
+        .context("kernel log thread")
+}
+
+/// Distinct `service:miss` keys counted before further ones count `service:miss:overflow keys`: any app can look up names of its own making [est: AOSP's SystemServiceRegistry names under 200].
+const LOOKUP_MISS_MAX_KEYS: usize = 1024;
+
+/// A null lookup as the patched servicemanager logs it (patches/aosp/frameworks/native 0013 `logLookupMiss`): `ATL lookup miss uid=<uid> (<why>) name=<name>`.
+#[derive(Debug, PartialEq, Eq)]
+struct LookupMiss {
+    /// the counter's api field: `<name> uid=<uid> (<why>)`
+    key: String,
+    /// waitForService's lookup, which asks again every second until the name is registered
+    waiting: bool,
+}
+
+/// `line` of the kernel log pipe as a [`LookupMiss`], if it is one.
+fn lookup_miss(line: &str) -> Option<LookupMiss> {
+    let (_, message) = line.split_once(": ")?;
+    let rest = message.strip_prefix("ATL lookup miss uid=")?;
+    let (uid, rest) = rest.split_once(" (")?;
+    let (why, name) = rest.split_once(") name=")?;
+    Some(LookupMiss {
+        key: format!("{name} uid={uid} ({why})"),
+        waiting: why.ends_with(", waiting"),
+    })
+}
+
+/// Counts null lookups; a waiting one once per key.
+#[derive(Default)]
+struct LookupMisses {
+    waited: BTreeSet<String>,
+}
+
+impl LookupMisses {
+    /// The log line `miss` is due, if any.
+    fn count(&mut self, miss: &LookupMiss) -> Option<String> {
+        if miss.waiting {
+            if self.waited.contains(&miss.key) || self.waited.len() >= LOOKUP_MISS_MAX_KEYS {
+                return None;
+            }
+            self.waited.insert(miss.key.clone());
+        }
+        atl_diag::count_line(atl_diag::SERVICE_MISS, &miss.key, LOOKUP_MISS_MAX_KEYS)
+            .map(|l| format!("{l}\n"))
+    }
 }
 
 /// The logd write socket of a daemon that logs through liblog (keystore2, the KeyMint HAL: android_logger): on Android logd listens at /dev/socket/logdw; here atld binds one per daemon at `sock`
@@ -2904,7 +2957,7 @@ fn run(a: &Args) -> Result<ExitCode> {
     };
     let mut sm_spawn = system_spawn("servicemanager", &a.servicemanager, vec![], true, None)?;
     sm_spawn.context = atl_sepolicy::domains::SERVICEMANAGER.to_owned();
-    kernel_log_to_log(&mut sm_spawn, &r.log("servicemanager"))?;
+    let sm_log = kernel_log_to_log(&mut sm_spawn, &r.log("servicemanager"))?;
     let mut sm = broker.spawn(sm_spawn).context("starting servicemanager")?;
     log(format_args!("servicemanager: host pid {}", sm.host_pid));
     // the daemons servicemanager's clients reach, in init's order: the HALs (hal / early_hal classes), then keystore2 (class main); each logs through its own logdw socket
@@ -3925,8 +3978,9 @@ fn run(a: &Args) -> Result<ExitCode> {
         std::thread::sleep(STOP_POLL);
     }
     let since = host.first_app_ms.get().copied().unwrap_or(started_ms);
-    // the app logs' copiers end at their pipes' EOF (every app process was killed above); the summary reads what they wrote
-    let copiers = std::mem::take(&mut *host.app_logs.lock().unwrap_or_else(|e| e.into_inner()));
+    // the copiers of the app logs and of servicemanager's end at their pipes' EOF (those processes ended above); the summary reads what they wrote
+    let mut copiers = std::mem::take(&mut *host.app_logs.lock().unwrap_or_else(|e| e.into_inner()));
+    copiers.push(sm_log);
     let deadline = Instant::now() + grace;
     for c in copiers {
         while !c.is_finished() && Instant::now() < deadline {
@@ -3936,7 +3990,7 @@ fn run(a: &Args) -> Result<ExitCode> {
             let _ = c.join();
         } else {
             log(format_args!(
-                "an app log copier still runs {grace:?} after the end: its log may be cut"
+                "a log copier still runs {grace:?} after the end: its log may be cut"
             ));
         }
     }
@@ -4254,6 +4308,38 @@ mod tests {
         assert_eq!(
             kernel_line("atl-sandbox: landlock abi=3"),
             "atl-sandbox: landlock abi=3\n"
+        );
+    }
+
+    /// The patched servicemanager's line, as libbase writes it to the kernel log, becomes one counted `diag:` line; a waiting lookup repeats every second and counts once; other lines are no miss.
+    #[test]
+    fn lookup_misses_count_by_name_and_uid() {
+        let miss = lookup_miss(
+            "<6>servicemanager: ATL lookup miss uid=10000 (not published) name=atl.none",
+        )
+        .expect("a miss line");
+        let mut misses = LookupMisses::default();
+        let first = misses.count(&miss).expect("the first hit logs");
+        assert!(
+            first.starts_with("diag: first service:miss atl.none uid=10000 (not published) 1 at="),
+            "{first}"
+        );
+        let waiting = lookup_miss(
+            "<6>servicemanager: ATL lookup miss uid=10000 (not published, waiting) name=atl.none",
+        )
+        .expect("a miss line");
+        assert!(waiting.waiting && !miss.waiting);
+        assert!(misses.count(&waiting).is_some());
+        assert_eq!(misses.count(&waiting), None);
+        assert_eq!(misses.count(&waiting), None);
+        let totals = atl_diag::total_lines(atl_diag::SERVICE_MISS);
+        for why in ["(not published)", "(not published, waiting)"] {
+            let want = format!("diag: total service:miss atl.none uid=10000 {why} 1 first=");
+            assert!(totals.iter().any(|l| l.starts_with(&want)), "{totals:?}");
+        }
+        assert_eq!(
+            lookup_miss("<6>servicemanager: Since 'x' could not be found"),
+            None
         );
     }
 

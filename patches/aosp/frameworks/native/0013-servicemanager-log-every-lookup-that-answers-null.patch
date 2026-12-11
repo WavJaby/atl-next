@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Sat, 12 Dec 2026 00:19:50 +0800
+Subject: [PATCH] servicemanager: log every lookup that answers null
+
+An app whose manager is null crashes with no trace of which name it asked
+for: Java getService is checkService2, which says nothing. One line per
+null answer names it with the caller uid and why.
+
+Upstream-Status: Inappropriate [diagnostics for ATL own log]
+Patch-Reason: only servicemanager sees every lookup and its answer; binderd relays opaque parcels, and Java reads the context object directly, past any in-process view
+---
+SPDX-License-Identifier: Apache-2.0
+ cmds/servicemanager/ServiceManager.cpp | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/cmds/servicemanager/ServiceManager.cpp b/cmds/servicemanager/ServiceManager.cpp
+index 59c4d53bc04725e9667c5df6ef674e13b3057be3..ddc257520c359028605f38e7b94f1ac3aaa20f95 100644
+--- a/cmds/servicemanager/ServiceManager.cpp
++++ b/cmds/servicemanager/ServiceManager.cpp
+@@ -446,6 +446,16 @@ os::Service ServiceManager::tryGetService(const std::string& name, bool startIfN
+     }
+ }
+ 
++bool isValidServiceName(const std::string& name);
++
++// ATL: one line per lookup that answers null, which the host counts. startIfNotFound is
++// waitForService's getService. The name is the caller's: only a valid one is printed.
++static void logLookupMiss(uid_t uid, const std::string& name, const char* why,
++                          bool startIfNotFound) {
++    ALOGI("ATL lookup miss uid=%u (%s%s) name=%s", uid, why, startIfNotFound ? ", waiting" : "",
++          isValidServiceName(name) ? name.c_str() : "<invalid>");
++}
++
+ os::ServiceWithMetadata ServiceManager::tryGetBinder(const std::string& name,
+                                                      bool startIfNotFound) {
+     SM_PERFETTO_TRACE_FUNC(PERFETTO_TE_PROTO_FIELDS(
+@@ -461,15 +471,19 @@ os::ServiceWithMetadata ServiceManager::tryGetBinder(const std::string& name,
+         if (!service->allowIsolated && is_multiuser_uid_isolated(ctx.uid)) {
+             LOG(WARNING) << "Isolated app with UID " << ctx.uid << " requested '" << name
+                          << "', but the service is not allowed for isolated apps.";
++            logLookupMiss(ctx.uid, name, "denied", startIfNotFound);
+             return os::ServiceWithMetadata();
+         }
+         out = service->binder;
+     }
+ 
+     if (!mAccess->canFind(ctx, name)) {
++        logLookupMiss(ctx.uid, name, service ? "denied" : "not published, denied", startIfNotFound);
+         return os::ServiceWithMetadata();
+     }
+ 
++    if (!out) logLookupMiss(ctx.uid, name, "not published", startIfNotFound);
++
+     if (!out && startIfNotFound) {
+         tryStartService(ctx, name);
+     }
