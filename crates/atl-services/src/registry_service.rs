@@ -25,8 +25,9 @@ use atl_services_types::permission::{SHELL_UID, SYSTEM_UID};
 /// The interface name counters use.
 const INTERFACE: &str = "ICompositorRegistry";
 
-/// TASK_INFO's reply for a process with a Task: the window's opening size, the dpi it is expressed in and the Task's package.
+/// TASK_INFO's reply for a process with a Task: the Task, the window's opening size, the dpi it is expressed in and the Task's package.
 pub struct TaskInfo {
+    pub task: TaskId,
     pub size: TaskSize,
     pub dpi: i32,
     pub package: String,
@@ -157,16 +158,23 @@ fn dispatch(
         return reply.write(&display.to_arg());
     }
     if code == TASK_INFO {
-        // no Task: 0 x 0, dpi 0 and an empty package (compositor_registry.rs TASK_INFO)
-        let (width, height, dpi, package) =
+        // no Task: 0 x 0, dpi 0, an empty package and Task 0 (compositor_registry.rs TASK_INFO)
+        let (width, height, dpi, package, task) =
             match service.task_info(ThreadState::get_calling_pid())? {
-                Some(info) => (info.size.width, info.size.height, info.dpi, info.package),
-                None => (0, 0, 0, String::new()),
+                Some(info) => (
+                    info.size.width,
+                    info.size.height,
+                    info.dpi,
+                    info.package,
+                    info.task.raw(),
+                ),
+                None => (0, 0, 0, String::new(), 0),
             };
         reply.write(&width)?;
         reply.write(&height)?;
         reply.write(&dpi)?;
-        return reply.write(&package);
+        reply.write(&package)?;
+        return reply.write(&task);
     }
     if code == GET_DISPLAY {
         return reply.write(&service.display()?.to_arg());
@@ -313,6 +321,7 @@ impl ICompositorRegistry for Registry {
         };
         let (size, dpi) = self.tasks.size_and_dpi(task).ok_or(StatusCode::BAD_VALUE)?;
         Ok(Some(TaskInfo {
+            task,
             size,
             dpi,
             package: self.tasks.package(task).ok_or(StatusCode::BAD_VALUE)?,

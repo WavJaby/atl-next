@@ -84,6 +84,8 @@ impl Placement {
 struct WindowEntry<C> {
     task: TaskId,
     client: C,
+    /// its input channel's token, None without a channel: setPointerIcon names the window by it
+    input: Option<C>,
     /// the pid of the session that added it (Session.mPid): whose process configuration its MergedConfiguration carries as global
     pid: i32,
     placement: Placement,
@@ -439,17 +441,34 @@ impl<C: Clone + PartialEq> Tasks<C> {
             .map(|(_, task)| *task)
     }
 
-    /// Records a window of `task` added by the process `pid`; a client already recorded is not recorded twice.
-    pub fn add_window(&self, task: TaskId, client: C, pid: i32, placement: Placement) {
+    /// Records a window of `task` added by the process `pid`, with its input channel's token `input`; a client already recorded is not recorded twice.
+    pub fn add_window(
+        &self,
+        task: TaskId,
+        client: C,
+        input: Option<C>,
+        pid: i32,
+        placement: Placement,
+    ) {
         let mut st = self.lock();
         if !st.windows.iter().any(|w| w.client == client) {
             st.windows.push(WindowEntry {
                 task,
                 client,
+                input,
                 pid,
                 placement,
             });
         }
+    }
+
+    /// The Task of the window whose input channel token is `input`; None for no recorded window.
+    pub fn task_of_input(&self, input: &C) -> Option<TaskId> {
+        self.lock()
+            .windows
+            .iter()
+            .find(|w| w.input.as_ref() == Some(input))
+            .map(|w| w.task)
     }
 
     /// The pid of the process that added the window `client`, if recorded.
@@ -874,15 +893,19 @@ mod tests {
             t.new_task(7, "com.example.app", three_quarters()),
         );
         let p = Placement::default();
-        t.add_window(main, 100, 40, p);
-        t.add_window(second, 200, 41, p);
-        t.add_window(main, 100, 42, p);
+        t.add_window(main, 100, Some(101), 40, p);
+        t.add_window(second, 200, Some(201), 41, p);
+        t.add_window(main, 100, None, 42, p);
         assert_eq!(t.windows_of(main), vec![(100, p)]);
         assert_eq!(t.windows_of(second), vec![(200, p)]);
         assert_eq!(t.window_pid(&100), Some(40), "the first add is kept");
+        assert_eq!(t.task_of_input(&101), Some(main));
+        assert_eq!(t.task_of_input(&201), Some(second));
+        assert_eq!(t.task_of_input(&100), None, "a client is no input token");
         t.remove_window(&100);
         assert!(t.windows_of(main).is_empty());
         assert_eq!(t.window_pid(&100), None);
+        assert_eq!(t.task_of_input(&101), None);
         assert_eq!(t.windows_of(second), vec![(200, p)]);
     }
 
@@ -912,7 +935,7 @@ mod tests {
     fn placement_follows_relayout() {
         let t = tasks();
         let main = t.new_task(7, "com.example.app", three_quarters());
-        t.add_window(main, 100, 40, Placement::default());
+        t.add_window(main, 100, None, 40, Placement::default());
         let popup = Placement {
             r#type: 1000,
             requested: (196, 160),

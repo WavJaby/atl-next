@@ -1688,7 +1688,7 @@ impl Inner {
             return;
         };
         atl_diag::answered(AM, "turn window (window resize asked)");
-        if let Err(e) = agent.resize(size.width, size.height) {
+        if let Err(e) = agent.resize(task.raw(), size.width, size.height) {
             log(format_args!("turn window: resize: {e:?}"));
         }
     }
@@ -4110,7 +4110,7 @@ impl ActivityClientController {
             return;
         };
         atl_diag::answered(ACC, "orientation reshape (window resize asked)");
-        if let Err(e) = agent.resize(width, height) {
+        if let Err(e) = agent.resize(task.raw(), width, height) {
             log(format_args!("orientation reshape: resize: {e:?}"));
         }
     }
@@ -4124,7 +4124,7 @@ impl ActivityClientController {
             return;
         };
         atl_diag::answered(ACC, "onBackPressed: moveTaskToBack");
-        if let Err(e) = agent.minimize() {
+        if let Err(e) = agent.minimize(task.raw()) {
             log(format_args!("onBackPressed: minimize: {e:?}"));
         }
     }
@@ -4377,7 +4377,12 @@ impl IActivityClientController for ActivityClientController {
             return Ok(());
         };
         atl_diag::answered(ACC, "setTaskDescription (window titled)");
-        if let Err(e) = agent.task_title(title.label.as_deref(), &title.package, &title.class) {
+        if let Err(e) = agent.task_title(
+            title.task.raw(),
+            title.label.as_deref(),
+            &title.package,
+            &title.class,
+        ) {
             log(format_args!("setTaskDescription: task title: {e:?}"));
         }
         Ok(())

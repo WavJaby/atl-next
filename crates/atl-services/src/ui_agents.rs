@@ -256,14 +256,14 @@ pub(crate) mod tests_support {
     impl Interface for RecordingAgent {}
 
     impl IUiAgent for RecordingAgent {
-        fn window_surface(&self, layer_name: &str) -> Result<SurfaceControl, StatusCode> {
+        fn window_surface(&self, _: i32, layer_name: &str) -> Result<SurfaceControl, StatusCode> {
             self.surfaces
                 .lock()
                 .expect("surfaces")
                 .push(layer_name.to_owned());
             Err(StatusCode::INVALID_OPERATION)
         }
-        fn input_server(&self, _: SpIBinder, _: OwnedFd, _: i32) -> Result<(), StatusCode> {
+        fn input_server(&self, _: i32, _: SpIBinder, _: OwnedFd, _: i32) -> Result<(), StatusCode> {
             Ok(())
         }
         fn remove_input(&self, _: SpIBinder) -> Result<(), StatusCode> {
@@ -272,16 +272,13 @@ pub(crate) mod tests_support {
         fn input_frame(&self, _: SpIBinder, _: [i32; 4]) -> Result<(), StatusCode> {
             Ok(())
         }
-        fn task(&self, _: i32) -> Result<(), StatusCode> {
+        fn pointer_icon(&self, _: i32, _: i32) -> Result<(), StatusCode> {
             Ok(())
         }
-        fn pointer_icon(&self, _: i32) -> Result<(), StatusCode> {
+        fn minimize(&self, _: i32) -> Result<(), StatusCode> {
             Ok(())
         }
-        fn minimize(&self) -> Result<(), StatusCode> {
-            Ok(())
-        }
-        fn resize(&self, _: i32, _: i32) -> Result<(), StatusCode> {
+        fn resize(&self, _: i32, _: i32, _: i32) -> Result<(), StatusCode> {
             Ok(())
         }
         fn set_display(&self, display: &str) -> Result<(), StatusCode> {
@@ -291,7 +288,7 @@ pub(crate) mod tests_support {
                 .push(display.to_owned());
             Ok(())
         }
-        fn task_title(&self, _: Option<&str>, _: &str, _: &str) -> Result<(), StatusCode> {
+        fn task_title(&self, _: i32, _: Option<&str>, _: &str, _: &str) -> Result<(), StatusCode> {
             Ok(())
         }
         fn window_position(&self, _: i32, _: i32, _: i32) -> Result<(), StatusCode> {

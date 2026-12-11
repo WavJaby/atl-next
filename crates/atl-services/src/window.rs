@@ -97,10 +97,10 @@ impl RegisteredAgent {
         }
     }
 
-    /// The agent's layer for a window named `title`; None, counted, when the app registered no agent or the call failed.
-    fn window_surface(&self, title: &str) -> Option<SurfaceControl> {
+    /// The agent's layer for a window of Task `task` named `title`; None, counted, when the app registered no agent or the call failed.
+    fn window_surface(&self, task: TaskId, title: &str) -> Option<SurfaceControl> {
         let agent = self.agent("relayout")?;
-        match agent.window_surface(title) {
+        match agent.window_surface(task.raw(), title) {
             Ok(surface) => Some(surface),
             Err(e) => {
                 atl_diag::answered(
@@ -149,25 +149,12 @@ impl RegisteredAgent {
         }
     }
 
-    /// Names the window's Task to the agent: the composer sends that Task's bounds with it (SET_BOUNDS). Counted when the agent refuses it.
-    fn name_task(&self, task: TaskId) {
-        let Some(agent) = self.agent("addToDisplayAsUser") else {
-            return;
-        };
-        if let Err(e) = agent.task(task.raw()) {
-            atl_diag::answered(
-                WINDOW_SESSION,
-                &format!("addToDisplayAsUser: UI agent refused the task: {e:?}"),
-            );
-        }
-    }
-
-    /// Hands a window's input channel server end to the agent, which publishes the window's input on it; false, counted, when no agent takes it (the fd then closes and the client reads EOF).
-    fn give_input_server(&self, token: SpIBinder, fd: OwnedFd, flags: i32) -> bool {
+    /// Hands the input channel server end of a window of Task `task` to the agent, which publishes the window's input on it; false, counted, when no agent takes it (the fd then closes and the client reads EOF).
+    fn give_input_server(&self, task: TaskId, token: SpIBinder, fd: OwnedFd, flags: i32) -> bool {
         let Some(agent) = self.agent("addToDisplayAsUser") else {
             return false;
         };
-        match agent.input_server(token, fd, flags) {
+        match agent.input_server(task.raw(), token, fd, flags) {
             Ok(()) => true,
             Err(e) => {
                 atl_diag::answered(
@@ -567,7 +554,6 @@ impl IWindowSession for Session {
             );
             return Ok(ADD_BAD_APP_TOKEN);
         };
-        self.agent.name_task(task);
         // every window but an INPUT_FEATURE_NO_INPUT_CHANNEL one gets a channel (WindowManagerService.addWindow -> openInputChannel), a NOT_TOUCHABLE toast too: ViewRootImpl.setView
         // builds its input receiver on whatever channel it passed in. The flags go to the agent, whose dispatcher skips NOT_TOUCHABLE / NOT_FOCUSABLE windows as InputDispatcher does.
         let (channel, input) = if attrs.input_features & INPUT_FEATURE_NO_INPUT_CHANNEL == 0 {
@@ -577,7 +563,7 @@ impl IWindowSession for Session {
             // the server end is the app's: its UI agent publishes the window's input on it (no system InputDispatcher), keyed by the token as AOSP's dispatcher keys a connection
             let given = self
                 .agent
-                .give_input_server(token.clone(), server, attrs.flags);
+                .give_input_server(task, token.clone(), server, attrs.flags);
             let channel = InputChannel {
                 core: Some(InputChannelCore {
                     name: attrs.title.clone(),
@@ -592,6 +578,7 @@ impl IWindowSession for Session {
         self.tasks.add_window(
             task,
             window.as_binder(),
+            input.clone(),
             self.agent.process.pid,
             Placement::of(attrs),
         );
@@ -678,7 +665,7 @@ impl IWindowSession for Session {
         };
         self.tasks.set_placement(&client, placement);
         // The agent is another process, asked without the windows lock. A window gets its surface once; a failed call is asked again at the next relayout.
-        let created = pending.and_then(|title| self.agent.window_surface(&title));
+        let created = pending.and_then(|title| self.agent.window_surface(task, &title));
         if let Some(surface) = &created
             && let Some(record) = self.lock().iter_mut().find(|w| w.client == client)
         {
@@ -988,7 +975,11 @@ mod tests {
                 process: a,
             };
             // the recording agent refuses the layer (no compositor behind it): what is judged is who was asked
-            assert!(session_a.window_surface("main").is_none());
+            assert!(
+                session_a
+                    .window_surface(TaskId::from_raw(1).expect("a positive TaskId"), "main")
+                    .is_none()
+            );
             assert_eq!(*asked_a.lock().expect("a"), ["main"], "a_first={a_first}");
             assert!(asked_b.lock().expect("b").is_empty(), "a_first={a_first}");
         }

@@ -30,8 +30,8 @@ pub(crate) fn adopt(composer: &Composer, model: DisplayModel) {
 /// PixelFormat.RGBA_8888 (`HAL_PIXEL_FORMAT_RGBA_8888` = 1), the format of every window layer.
 const RGBA_8888: u32 = 1;
 
-/// The agent of this process: its windows are layers of its compositor, and their input channels go to the input thread. `reports` takes the window's Task (TASK); None in headless
-/// mode, which has no toplevel to size.
+/// The agent of this process: its windows are layers of its compositor, and their input channels go to the input thread. `reports` takes the window's Task, named by its first window's
+/// WINDOW_SURFACE or INPUT_SERVER; None in headless mode, which has no toplevel to size.
 struct UiAgent {
     composer: Arc<Composer>,
     input: InputSender<Message>,
@@ -46,14 +46,16 @@ struct UiAgent {
 
 impl Interface for UiAgent {}
 
-impl IUiAgent for UiAgent {
-    fn task(&self, task: i32) -> Result<(), StatusCode> {
+impl UiAgent {
+    /// A window of Task `task` is added: the reports send under its number.
+    fn name_task(&self, task: i32) {
         if let Some(reports) = &self.reports {
             reports.set_task(task);
         }
-        Ok(())
     }
+}
 
+impl IUiAgent for UiAgent {
     fn window_position(&self, layer_id: i32, x: i32, y: i32) -> Result<(), StatusCode> {
         self.composer
             .set_layer_position(layer_id, x as f32, y as f32)
@@ -63,7 +65,8 @@ impl IUiAgent for UiAgent {
         self.composer.apply_post_draw(t.clone())
     }
 
-    fn window_surface(&self, layer_name: &str) -> Result<SurfaceControl, StatusCode> {
+    fn window_surface(&self, task: i32, layer_name: &str) -> Result<SurfaceControl, StatusCode> {
+        self.name_task(task);
         // shown at creation: the window service shows and hides a window through its own state, not this layer's flags
         let (handle, layer_id) =
             self.composer
@@ -86,7 +89,14 @@ impl IUiAgent for UiAgent {
         })
     }
 
-    fn input_server(&self, token: SpIBinder, fd: OwnedFd, flags: i32) -> Result<(), StatusCode> {
+    fn input_server(
+        &self,
+        task: i32,
+        token: SpIBinder,
+        fd: OwnedFd,
+        flags: i32,
+    ) -> Result<(), StatusCode> {
+        self.name_task(task);
         self.input
             .send(Message::Window {
                 task: ONLY_TASK,
@@ -134,18 +144,18 @@ impl IUiAgent for UiAgent {
         Ok(self.input_method.clone())
     }
 
-    fn pointer_icon(&self, kind: i32) -> Result<(), StatusCode> {
+    fn pointer_icon(&self, _task: i32, kind: i32) -> Result<(), StatusCode> {
         crate::ui_window::set_pointer_icon(kind);
         Ok(())
     }
 
-    fn minimize(&self) -> Result<(), StatusCode> {
+    fn minimize(&self, _task: i32) -> Result<(), StatusCode> {
         crate::ui_window::minimize();
         Ok(())
     }
 
     /// A non-positive size is the caller's bug: refused, nothing asked of the window.
-    fn resize(&self, width: i32, height: i32) -> Result<(), StatusCode> {
+    fn resize(&self, _task: i32, width: i32, height: i32) -> Result<(), StatusCode> {
         match (u32::try_from(width), u32::try_from(height)) {
             (Ok(width @ 1..), Ok(height @ 1..)) => {
                 crate::ui_window::resize(width, height);
@@ -179,6 +189,7 @@ impl IUiAgent for UiAgent {
     /// ActivityInfo.loadLabel). The one place the window's title is decided after it opens. A failed lookup keeps the current title.
     fn task_title(
         &self,
+        _task: i32,
         label: Option<&str>,
         package: &str,
         class: &str,

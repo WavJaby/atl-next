@@ -9,6 +9,7 @@ use atl_parcelables::codecs::android::view::InputDevice::set_key_character_map;
 use binder::{BinderFeatures, ExceptionCode, Interface, SpIBinder, Status, ThreadState};
 
 use crate::packages::Permissions;
+use crate::tasks::Tasks;
 use crate::ui_agents::{AppProcess, UiAgents};
 use atl_services_types::input_devices::{
     KEYBOARD, POINTER, SOURCE_KEYBOARD, SOURCE_MOUSE, SOURCE_TOUCHPAD, SOURCE_TOUCHSCREEN,
@@ -31,6 +32,8 @@ struct InputManager {
     devices: Vec<InputDevice>,
     /// The app processes' UI agents: setPointerIcon goes to the calling process's.
     agents: Arc<UiAgents>,
+    /// The windows' Tasks: setPointerIcon's input token names the window, so the Task whose window shows the icon.
+    tasks: Arc<Tasks<SpIBinder>>,
 }
 
 impl Interface for InputManager {}
@@ -171,14 +174,15 @@ impl IInputManager for InputManager {
     }
 
     /// ViewRootImpl.updatePointerIcon calls this when the icon resolved for a mouse event changed. Relayed (oneway) to the calling process's UI agent, which shows it on its window; true once relayed (InputManager.setPointerIcon: whether the icon was set).
-    /// The token is unused: one window per app (multi-window resolves `inputToken` to its window). A caller with no agent (headless) or no icon -> false, counted.
+    /// `input_token` (ViewRootImpl.getInputToken: the window's input channel token) names the window, so its Task. A caller with no agent (headless), no icon or a token of no window -> false, counted
+    /// (PointerChoreographer refuses an icon for a window it does not know).
     fn r#setPointerIcon(
         &self,
         icon: Option<&PointerIcon>,
         _display_id: i32,
         _device_id: i32,
         _pointer_id: i32,
-        _input_token: Option<&SpIBinder>,
+        input_token: Option<&SpIBinder>,
     ) -> binder::Result<bool> {
         let agent = self
             .agents
@@ -188,6 +192,10 @@ impl IInputManager for InputManager {
             atl_diag::answered(INTERFACE, "setPointerIcon (no icon or no UI agent)");
             return Ok(false);
         };
+        let Some(task) = input_token.and_then(|t| self.tasks.task_of_input(t)) else {
+            atl_diag::answered(INTERFACE, "setPointerIcon (input token of no window)");
+            return Ok(false);
+        };
         // A custom icon's image is not shown yet, so the default arrow stands in rather than the previous view's cursor.
         let kind = if icon.custom.is_some() {
             atl_diag::answered(INTERFACE, "setPointerIcon (custom icon shown as default)");
@@ -195,7 +203,7 @@ impl IInputManager for InputManager {
         } else {
             icon.kind
         };
-        Ok(agent.pointer_icon(kind).is_ok())
+        Ok(agent.pointer_icon(task.raw(), kind).is_ok())
     }
 }
 
@@ -221,10 +229,11 @@ pub fn keyboard_map(
     Ok(map.parcel_bytes())
 }
 
-/// A new input service binder serving `maps` in its devices, relaying pointer icons to `agents` and checking @EnforcePermission against `permissions`. Fails when the virtual map is not a Parcel-form blob.
+/// A new input service binder serving `maps` in its devices, relaying pointer icons to `agents` for the Task of the window in `tasks` and checking @EnforcePermission against `permissions`. Fails when the virtual map is not a Parcel-form blob.
 pub fn new_binder(
     maps: &KeyMaps,
     agents: Arc<UiAgents>,
+    tasks: Arc<Tasks<SpIBinder>>,
     permissions: Arc<Permissions>,
 ) -> Result<SpIBinder, String> {
     // the codec reads InputDevices against the virtual map (InputDevice.rs); the keyboard's is written only
@@ -232,6 +241,7 @@ pub fn new_binder(
     let service = InputManager {
         devices: devices(maps),
         agents,
+        tasks,
         permissions,
     };
     Ok(BnInputManager::new_binder(service, BinderFeatures::default()).as_binder())

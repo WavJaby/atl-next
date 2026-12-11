@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 //! The app's UI agent (plan 8c, M3 slice 5): the binder an app process gives the compositor registry in REGISTER (compositor_registry.rs), and the call the window service makes on it.
-//! `IUiAgent` (descriptor `atl.IUiAgent`) has fourteen transactions. DISPLAY (synchronous, from every display change before any app hears of it): the display the services answer with now (String16, DisplayModel `to_arg`, as registry GET_DISPLAY) in, nothing out; the agent's composer answers SurfaceFlinger's queries with it from then on, as AOSP changes the SurfaceFlinger mode before DisplayManagerService's event. RESIZE (oneway, from an orientation request's reshape): the Task's wanted content size (width, height: i32, physical px) in; the agent asks the desktop for that window size, and the size the compositor grants comes back as the Task's bounds (SET_BOUNDS). TASK_TITLE (oneway, from setTaskDescription): the Task's TaskDescription label (nullable String16), then its root activity's package and class (String16) in; the agent titles its window with the label, else with that activity's label as the app's PackageManager loads it. MINIMIZE (oneway, from onBackPressed's moveTaskToBack): nothing in; the agent minimizes its window. DIM_LAYER: a dimming window's layer id, dim amount (f32), dim width and height (i32) in, nothing out; the agent keeps a black colour layer
+//! `IUiAgent` (descriptor `atl.IUiAgent`) has thirteen transactions. Every call about one window names its Task first (i32, tasks.rs TaskId::raw): WINDOW_SURFACE, INPUT_SERVER, MINIMIZE, RESIZE, TASK_TITLE, POINTER_ICON. DISPLAY (synchronous, from every display change before any app hears of it): the display the services answer with now (String16, DisplayModel `to_arg`, as registry GET_DISPLAY) in, nothing out; the agent's composer answers SurfaceFlinger's queries with it from then on, as AOSP changes the SurfaceFlinger mode before DisplayManagerService's event. RESIZE (oneway, from an orientation request's reshape): the Task's wanted content size (width, height: i32, physical px) in; the agent asks the desktop for that window size, and the size the compositor grants comes back as the Task's bounds (SET_BOUNDS). TASK_TITLE (oneway, from setTaskDescription): the Task's TaskDescription label (nullable String16), then its root activity's package and class (String16) in; the agent titles its window with the label, else with that activity's label as the app's PackageManager loads it. MINIMIZE (oneway, from onBackPressed's moveTaskToBack): nothing in; the agent minimizes its window. DIM_LAYER: a dimming window's layer id, dim amount (f32), dim width and height (i32) in, nothing out; the agent keeps a black colour layer
 //! just below that layer (WMS Dimmer), amount <= 0 drops it. POST_DRAW_TRANSACTION: a window's post-draw Transaction (finishDrawing), its bytes and objects, in; the composer applies it. INPUT_METHOD: nothing in, the app's in-app input method (an IInputMethod binder, atl-ime) out, or null; IMMS-lite binds it where AOSP binds an IME service (ime_bind.rs). POINTER_ICON (oneway, from the input service's setPointerIcon): the icon type (i32, PointerIconType) in; the agent sets its window's cursor. WINDOW_SURFACE: the layer's name (String16) in, the window's SurfaceControl (codecs/android/view/SurfaceControl.rs, Part form) out.
 //! WINDOW_POSITION: a window's layer id (i32) and its frame's origin in its Task (x, y: i32) in, nothing out; the agent sets the layer's position, as WMS does on the window's SurfaceControl (WindowState.updateSurfacePosition -> Transaction.setPosition).
 //! INPUT_SERVER: a window's input channel token (strong binder, the token both channel ends carry: AOSP keys a dispatcher connection by it) and server end (an fd, ParcelFileDescriptor) and the window's LayoutParams flags (i32) in, nothing out.
-//! REMOVE_INPUT: a removed window's input channel token in, nothing out: the agent drops that channel (WindowState.disposeInputChannel -> InputDispatcher::removeInputChannel). TASK: the window's Task number (i32, tasks.rs) in, nothing out; the agent names it in its SET_BOUNDS.
+//! REMOVE_INPUT: a removed window's input channel token in, nothing out: the agent drops that channel (WindowState.disposeInputChannel -> InputDispatcher::removeInputChannel).
 //! The app serves it (atl-composer `ui_agent`: the layer in its in-process compositor, the input server end to its input thread). This module holds the protocol on both sides; the table the registry fills per uid is atl-services `ui_agents`.
 //! The window service calls it through the proxy; `Binder<BnUiAgent>` delegates to the native object like any AIDL interface.
 
@@ -23,8 +23,6 @@ pub const DESCRIPTOR: &str = "atl.IUiAgent";
 pub const WINDOW_SURFACE: TransactionCode = 1;
 /// A window's input channel token and server end in; the agent publishes the window's input on it. Nothing out.
 pub const INPUT_SERVER: TransactionCode = 2;
-/// A window's Task number in (TaskId::raw); nothing out. Sent when the window is added: the agent holds the number for its SET_BOUNDS.
-pub const TASK: TransactionCode = 3;
 /// A removed window's input channel token in; the agent drops that channel. Nothing out.
 pub const REMOVE_INPUT: TransactionCode = 4;
 /// A pointer icon type in (oneway: the app's own setPointerIcon call is waiting on the input service meanwhile).
@@ -52,26 +50,35 @@ const INTERFACE: &str = "IUiAgent";
 
 pub trait IUiAgent: Interface {
     /// A window's SurfaceControl: a new layer named `layer_name` in the app's compositor (the layer's handle and client come with it).
-    fn window_surface(&self, layer_name: &str) -> Result<SurfaceControl, StatusCode>;
+    fn window_surface(&self, task: i32, layer_name: &str) -> Result<SurfaceControl, StatusCode>;
     /// A window's input channel, by its token, and its server end: the app publishes the window's input on it from now on. The agent owns the fd. `flags` = the window's LayoutParams flags: the agent's dispatcher skips a NOT_TOUCHABLE window for touches and a NOT_FOCUSABLE one for focus.
-    fn input_server(&self, token: SpIBinder, fd: OwnedFd, flags: i32) -> Result<(), StatusCode>;
+    fn input_server(
+        &self,
+        task: i32,
+        token: SpIBinder,
+        fd: OwnedFd,
+        flags: i32,
+    ) -> Result<(), StatusCode>;
     /// The window of input channel `token` is removed: the agent drops the channel, and input goes to the windows left.
     fn remove_input(&self, token: SpIBinder) -> Result<(), StatusCode>;
     /// The frame (left, top, right, bottom, in its Task) of the window of input channel `token` (WindowInfo.frame and transform).
     fn input_frame(&self, token: SpIBinder, frame: [i32; 4]) -> Result<(), StatusCode>;
-    /// The Task the app's window belongs to, by its number (tasks.rs TaskId::raw): the app's bounds go to it.
-    fn task(&self, task: i32) -> Result<(), StatusCode>;
     /// The pointer icon the app's view hierarchy resolved (PointerIconType value): the app's window shows it as its cursor.
-    fn pointer_icon(&self, kind: i32) -> Result<(), StatusCode>;
+    fn pointer_icon(&self, task: i32, kind: i32) -> Result<(), StatusCode>;
     /// The app's Task went to the back (ActivityClientController.moveActivityTaskToBack): its window is minimized and the app keeps running.
-    fn minimize(&self) -> Result<(), StatusCode>;
+    fn minimize(&self, task: i32) -> Result<(), StatusCode>;
     /// The services want the app's Task at `width` x `height` physical px (an orientation request's reshape, DesktopActivityOrientationChangeHandler's setBounds): the window asks the desktop for that size.
-    fn resize(&self, width: i32, height: i32) -> Result<(), StatusCode>;
+    fn resize(&self, task: i32, width: i32, height: i32) -> Result<(), StatusCode>;
     /// The display changed: `display` (DisplayModel `to_arg`) is the one the app's composer answers with from now on (SurfaceFlinger's mode, the vsync interval, tilt's rotation).
     fn set_display(&self, display: &str) -> Result<(), StatusCode>;
     /// The app's Task description changed: its window's title is `label` (Task.updateTaskDescription's merged label), else the label of the root activity `package`/`class` (what recents shows).
-    fn task_title(&self, label: Option<&str>, package: &str, class: &str)
-    -> Result<(), StatusCode>;
+    fn task_title(
+        &self,
+        task: i32,
+        label: Option<&str>,
+        package: &str,
+        class: &str,
+    ) -> Result<(), StatusCode>;
     /// The window of layer `layer_id` has its frame at (`x`, `y`) in its Task: its layer is placed there.
     fn window_position(&self, layer_id: i32, x: i32, y: i32) -> Result<(), StatusCode>;
     /// The app's in-app input method (IInputMethod), None when it serves none.
@@ -102,7 +109,6 @@ fn method_name(code: TransactionCode) -> Option<&'static str> {
         (INPUT_SERVER, "INPUT_SERVER"),
         (REMOVE_INPUT, "REMOVE_INPUT"),
         (INPUT_FRAME, "INPUT_FRAME"),
-        (TASK, "TASK"),
         (POINTER_ICON, "POINTER_ICON"),
         (MINIMIZE, "MINIMIZE"),
         (RESIZE, "RESIZE"),
@@ -143,15 +149,17 @@ fn dispatch(
 ) -> Result<(), StatusCode> {
     match code {
         WINDOW_SURFACE => {
+            let task: i32 = data.read()?;
             let layer_name: String = data.read()?;
-            let surface = service.window_surface(&layer_name)?;
+            let surface = service.window_surface(task, &layer_name)?;
             Part::write(&surface, reply)
         }
         INPUT_SERVER => {
+            let task: i32 = data.read()?;
             let token: SpIBinder = data.read()?;
             let fd: ParcelFileDescriptor = data.read()?;
             let flags: i32 = data.read()?;
-            service.input_server(token, fd.into(), flags)
+            service.input_server(task, token, fd.into(), flags)
         }
         REMOVE_INPUT => {
             let token: SpIBinder = data.read()?;
@@ -162,29 +170,31 @@ fn dispatch(
             let frame = [data.read()?, data.read()?, data.read()?, data.read()?];
             service.input_frame(token, frame)
         }
-        TASK => {
-            let task: i32 = data.read()?;
-            service.task(task)
-        }
         POINTER_ICON => {
+            let task: i32 = data.read()?;
             let kind: i32 = data.read()?;
-            service.pointer_icon(kind)
+            service.pointer_icon(task, kind)
         }
-        MINIMIZE => service.minimize(),
+        MINIMIZE => {
+            let task: i32 = data.read()?;
+            service.minimize(task)
+        }
         RESIZE => {
+            let task: i32 = data.read()?;
             let width: i32 = data.read()?;
             let height: i32 = data.read()?;
-            service.resize(width, height)
+            service.resize(task, width, height)
         }
         DISPLAY => {
             let display: String = data.read()?;
             service.set_display(&display)
         }
         TASK_TITLE => {
+            let task: i32 = data.read()?;
             let label: Option<String> = data.read()?;
             let package: String = data.read()?;
             let class: String = data.read()?;
-            service.task_title(label.as_deref(), &package, &class)
+            service.task_title(task, label.as_deref(), &package, &class)
         }
         WINDOW_POSITION => {
             let layer_id: i32 = data.read()?;
@@ -212,17 +222,25 @@ fn dispatch(
 }
 
 impl IUiAgent for BpUiAgent {
-    fn window_surface(&self, layer_name: &str) -> Result<SurfaceControl, StatusCode> {
+    fn window_surface(&self, task: i32, layer_name: &str) -> Result<SurfaceControl, StatusCode> {
         let binder = self.as_binder();
         let mut data = binder.prepare_transact()?;
+        data.write(&task)?;
         data.write(layer_name)?;
         let reply = binder.submit_transact(WINDOW_SURFACE, data, 0)?;
         <SurfaceControl as Part>::read(reply.borrowed_ref())
     }
 
-    fn input_server(&self, token: SpIBinder, fd: OwnedFd, flags: i32) -> Result<(), StatusCode> {
+    fn input_server(
+        &self,
+        task: i32,
+        token: SpIBinder,
+        fd: OwnedFd,
+        flags: i32,
+    ) -> Result<(), StatusCode> {
         let binder = self.as_binder();
         let mut data = binder.prepare_transact()?;
+        data.write(&task)?;
         data.write(&token)?;
         data.write(&ParcelFileDescriptor::new(fd))?;
         data.write(&flags)?;
@@ -249,32 +267,27 @@ impl IUiAgent for BpUiAgent {
         Ok(())
     }
 
-    fn task(&self, task: i32) -> Result<(), StatusCode> {
+    fn pointer_icon(&self, task: i32, kind: i32) -> Result<(), StatusCode> {
         let binder = self.as_binder();
         let mut data = binder.prepare_transact()?;
         data.write(&task)?;
-        binder.submit_transact(TASK, data, 0)?;
-        Ok(())
-    }
-
-    fn pointer_icon(&self, kind: i32) -> Result<(), StatusCode> {
-        let binder = self.as_binder();
-        let mut data = binder.prepare_transact()?;
         data.write(&kind)?;
         binder.submit_transact(POINTER_ICON, data, binder::binder_impl::FLAG_ONEWAY)?;
         Ok(())
     }
 
-    fn minimize(&self) -> Result<(), StatusCode> {
+    fn minimize(&self, task: i32) -> Result<(), StatusCode> {
         let binder = self.as_binder();
-        let data = binder.prepare_transact()?;
+        let mut data = binder.prepare_transact()?;
+        data.write(&task)?;
         binder.submit_transact(MINIMIZE, data, binder::binder_impl::FLAG_ONEWAY)?;
         Ok(())
     }
 
-    fn resize(&self, width: i32, height: i32) -> Result<(), StatusCode> {
+    fn resize(&self, task: i32, width: i32, height: i32) -> Result<(), StatusCode> {
         let binder = self.as_binder();
         let mut data = binder.prepare_transact()?;
+        data.write(&task)?;
         data.write(&width)?;
         data.write(&height)?;
         binder.submit_transact(RESIZE, data, binder::binder_impl::FLAG_ONEWAY)?;
@@ -291,12 +304,14 @@ impl IUiAgent for BpUiAgent {
 
     fn task_title(
         &self,
+        task: i32,
         label: Option<&str>,
         package: &str,
         class: &str,
     ) -> Result<(), StatusCode> {
         let binder = self.as_binder();
         let mut data = binder.prepare_transact()?;
+        data.write(&task)?;
         data.write(&label)?;
         data.write(package)?;
         data.write(class)?;
@@ -400,12 +415,18 @@ fn read_transaction(p: &BorrowedParcel<'_>) -> Result<SurfaceControl_Transaction
 }
 
 impl IUiAgent for Binder<BnUiAgent> {
-    fn window_surface(&self, layer_name: &str) -> Result<SurfaceControl, StatusCode> {
-        self.0.window_surface(layer_name)
+    fn window_surface(&self, task: i32, layer_name: &str) -> Result<SurfaceControl, StatusCode> {
+        self.0.window_surface(task, layer_name)
     }
 
-    fn input_server(&self, token: SpIBinder, fd: OwnedFd, flags: i32) -> Result<(), StatusCode> {
-        self.0.input_server(token, fd, flags)
+    fn input_server(
+        &self,
+        task: i32,
+        token: SpIBinder,
+        fd: OwnedFd,
+        flags: i32,
+    ) -> Result<(), StatusCode> {
+        self.0.input_server(task, token, fd, flags)
     }
 
     fn remove_input(&self, token: SpIBinder) -> Result<(), StatusCode> {
@@ -416,20 +437,16 @@ impl IUiAgent for Binder<BnUiAgent> {
         self.0.input_frame(token, frame)
     }
 
-    fn task(&self, task: i32) -> Result<(), StatusCode> {
-        self.0.task(task)
+    fn pointer_icon(&self, task: i32, kind: i32) -> Result<(), StatusCode> {
+        self.0.pointer_icon(task, kind)
     }
 
-    fn pointer_icon(&self, kind: i32) -> Result<(), StatusCode> {
-        self.0.pointer_icon(kind)
+    fn minimize(&self, task: i32) -> Result<(), StatusCode> {
+        self.0.minimize(task)
     }
 
-    fn minimize(&self) -> Result<(), StatusCode> {
-        self.0.minimize()
-    }
-
-    fn resize(&self, width: i32, height: i32) -> Result<(), StatusCode> {
-        self.0.resize(width, height)
+    fn resize(&self, task: i32, width: i32, height: i32) -> Result<(), StatusCode> {
+        self.0.resize(task, width, height)
     }
 
     fn set_display(&self, display: &str) -> Result<(), StatusCode> {
@@ -438,11 +455,12 @@ impl IUiAgent for Binder<BnUiAgent> {
 
     fn task_title(
         &self,
+        task: i32,
         label: Option<&str>,
         package: &str,
         class: &str,
     ) -> Result<(), StatusCode> {
-        self.0.task_title(label, package, class)
+        self.0.task_title(task, label, package, class)
     }
 
     fn window_position(&self, layer_id: i32, x: i32, y: i32) -> Result<(), StatusCode> {

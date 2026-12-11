@@ -868,9 +868,13 @@ fn main() -> Result<()> {
         )
         .map_err(anyhow::Error::msg)?,
     );
-    let input =
-        atl_services::input::new_binder(&key_maps, Arc::clone(&agents), Arc::clone(&permissions))
-            .map_err(anyhow::Error::msg)?;
+    let input = atl_services::input::new_binder(
+        &key_maps,
+        Arc::clone(&agents),
+        Arc::clone(&tasks),
+        Arc::clone(&permissions),
+    )
+    .map_err(anyhow::Error::msg)?;
     binder::add_service(INPUT, input).context("addService input")?;
     binder::add_service(
         compositor_registry::SERVICE,

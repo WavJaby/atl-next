@@ -11,13 +11,13 @@ pub const SERVICE: &str = "atl.compositor_registry";
 pub const DESCRIPTOR: &str = "atl.ICompositorRegistry";
 /// `IBinder.FIRST_CALL_TRANSACTION`: the app's UI agent binder, then its compositor (`android.gui.ISurfaceComposer`); reply: a status only.
 pub const REGISTER: u32 = 1;
-/// The transaction a UI-mode app process sends when its window's content size changes: the Task's number (the one its UI agent was named, ui_agent.rs TASK), then width and height (i32, physical pixels). The caller's uid must own that Task (tasks.rs). Reply: a status only.
+/// The transaction a UI-mode app process sends when its window's content size changes: the Task's number (the one TASK_INFO answered), then width and height (i32, physical pixels). The caller's uid must own that Task (tasks.rs). Reply: a status only.
 pub const SET_BOUNDS: u32 = 2;
 /// The transaction a UI-mode app process sends with the monitor its window is on: at its first entry and at each change (another monitor, or its scale or mode). The monitor is a String16 in the
 /// `WxH@hz,dpi,rotation` form (display_model.rs `DisplayModel::to_arg`). The caller's uid must own a Task (an app with a window). Reply: the display the services answer with, in the same form.
 pub const REPORT_MONITOR: u32 = 3;
-/// The transaction a UI-mode app process sends at its compositor's start, before any Java runs: no arguments. Reply: the size its window opens at, width then height (i32, physical pixels), the dpi that size is expressed in (i32, the display's, read with the size), then the package of its Task (String). The Task is its launch's (tasks.rs); the size is that activity's initial bounds (desktop_bounds.rs). The package is the window's app id (atl-composer ui_window). The caller's pid names the process.
-/// A process with no Task (started for a provider, service or receiver) gets 0 x 0, dpi 0 and an empty package and opens no window: AOSP shows none for it, and a second toplevel takes the desktop's focus from the app's.
+/// The transaction a UI-mode app process sends at its compositor's start, before any Java runs: no arguments. Reply: the size its window opens at, width then height (i32, physical pixels), the dpi that size is expressed in (i32, the display's, read with the size), then the package of its Task (String), then the Task's number (i32, tasks.rs TaskId::raw: the window's Task from its birth, named in its SET_BOUNDS and in the UI agent's per-window calls). The Task is its launch's (tasks.rs); the size is that activity's initial bounds (desktop_bounds.rs). The package is the window's app id (atl-composer ui_window). The caller's pid names the process.
+/// A process with no Task (started for a provider, service or receiver) gets 0 x 0, dpi 0, an empty package and Task 0 and opens no window: AOSP shows none for it, and a second toplevel takes the desktop's focus from the app's.
 pub const TASK_INFO: u32 = 4;
 /// The transaction the shell (AID_SHELL 2000) or system (AID_SYSTEM 1000) uid sends to read an app's display: the app's package (String). Reply: the AOSP exception header (ok, or SECURITY for any other caller: AOSP's SecurityException, as captureDisplay needs READ_FRAME_BUFFER, which only those uids hold here), then the compositor binder of the newest UI-mode launch of that package, or null when there is none.
 pub const GET_COMPOSER: u32 = 5;
