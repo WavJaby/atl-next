@@ -817,10 +817,7 @@ mirrors = [
 ]
 
 [device_identifiers]
-src = [
-    "crates/atl-services/src/device_identifiers.rs",
-    "crates/atl-services/src/legacy_permission.rs",
-]
+src = ["crates/atl-services/src/device_identifiers.rs"]
 mirrors = [
     "frameworks/base/services/core/java/com/android/server/os/DeviceIdentifiersPolicyService.java#DeviceIdentifiersPolicy",
     "frameworks/base/services/core/java/com/android/server/os/DeviceIdentifiersPolicyService.java#getSerial",
@@ -830,6 +827,27 @@ mirrors = [
     "frameworks/base/telephony/common/com/android/internal/telephony/TelephonyPermissions.java#checkPrivilegedReadPermissionOrCarrierPrivilegePermission",
     "frameworks/base/telephony/common/com/android/internal/telephony/TelephonyPermissions.java#reportAccessDeniedToReadIdentifiers",
     "frameworks/base/telephony/common/com/android/internal/telephony/TelephonyPermissions.java#checkCallingOrSelfUseIccAuthWithDeviceIdentifier",
+]
+
+[legacy_permission]
+src = ["crates/atl-services/src/legacy_permission.rs"]
+mirrors = [
     "frameworks/base/services/core/java/com/android/server/pm/permission/LegacyPermissionManagerService.java#checkDeviceIdentifierAccess",
+    "frameworks/base/services/core/java/com/android/server/pm/permission/LegacyPermissionManagerService.java#checkPhoneNumberAccess",
     "frameworks/base/services/core/java/com/android/server/pm/permission/LegacyPermissionManagerService.java#verifyCallerCanCheckAccess",
+    "frameworks/base/services/core/java/com/android/server/pm/permission/LegacyPermissionManagerService.java#checkPermissionAndAppop",
+    "frameworks/base/services/core/java/com/android/server/pm/permission/LegacyPermissionManagerService.java#grantDefaultPermissionsToCarrierServiceApp",
+    "frameworks/base/services/core/java/com/android/server/pm/permission/LegacyPermissionManagerService.java#grantDefaultPermissionsToEnabledCarrierApps",
+    "frameworks/base/services/core/java/com/android/server/pm/PackageManagerServiceUtils.java#enforceSystemOrPhoneCaller",
+]
+
+[dropbox]
+src = ["crates/atl-services/src/dropbox.rs"]
+mirrors = [
+    "frameworks/base/services/core/java/com/android/server/DropBoxManagerService.java#addData",
+    "frameworks/base/services/core/java/com/android/server/DropBoxManagerService.java#addFile",
+    "frameworks/base/services/core/java/com/android/server/DropBoxManagerService.java#addEntry",
+    "frameworks/base/services/core/java/com/android/server/DropBoxManagerService.java#isTagEnabled",
+    "frameworks/base/services/core/java/com/android/server/DropBoxManagerService.java#checkPermission",
+    "frameworks/base/services/core/java/com/android/server/DropBoxManagerService.java#getNextEntry",
 ]

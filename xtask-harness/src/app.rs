@@ -219,7 +219,7 @@ const MEDIAPLAYER: &str = "AtlTest: mediaplayer: ";
 const MEDIAPLAYER_START: &str = "MediaPlayerNative: start called in state 1";
 /// The names for which an ordinary app's getSystemService answers null today (`!`: throws): services ATL does not publish, or that a phone also hides from an app without the hardware or the permission.
 /// The literal is what the run shows, not what a phone answers: publishing a service takes its name out.
-const NULL_SERVICES: &str = "adb advanced_protection ambient_context app_function app_hibernation app_prediction appwidget attestation_verification authentication_policy biometric blocked_numbers broadcastradio bugreport color_display! consumer_ir content_capture contexthub contextual_search dataloader_manager device_lock device_state! domain_verification dream dropbox dynamic_system ecm_enhanced_confirmation ethernet face file_integrity fingerprint font game grammatical_inflection hardware_properties hdmi_control healthconnect incremental intrusion_detection ipsec iris legacy_permission lights media_metrics media_quality media_router! midi nearby netd netpolicy network_score network_watchlist oem_lock on_device_intelligence pac_proxy people permission_controller! persistent_data_block ranging reboot_readiness recovery restrictions role rttmanager search! search_ui security_state sensor_privacy serial servicediscovery shared_connectivity smartspace soundtrigger storagestats supervision system_update test_network! textservices time_detector time_manager time_zone_detector translation transparency tv_ad tv_input tv_interactive_app tv_tuner_resource_mgr ui_translation usb uwb virtualdevice virtualization vpn_management! vrmanager wallpaper_effects_generation wearable_sensing webviewupdate wifi wifi_usd wifiaware wifip2p wifirtt wifiscanner";
+const NULL_SERVICES: &str = "adb advanced_protection ambient_context app_function app_hibernation app_prediction appwidget attestation_verification authentication_policy biometric blocked_numbers broadcastradio bugreport color_display! consumer_ir content_capture contexthub contextual_search dataloader_manager device_lock device_state! domain_verification dream dynamic_system ecm_enhanced_confirmation ethernet face file_integrity fingerprint font game grammatical_inflection hardware_properties hdmi_control healthconnect incremental intrusion_detection ipsec iris lights media_metrics media_quality media_router! midi nearby netd netpolicy network_score network_watchlist oem_lock on_device_intelligence pac_proxy people permission_controller! persistent_data_block ranging reboot_readiness recovery restrictions role rttmanager search! search_ui security_state sensor_privacy serial servicediscovery shared_connectivity smartspace soundtrigger storagestats supervision system_update test_network! textservices time_detector time_manager time_zone_detector translation transparency tv_ad tv_input tv_interactive_app tv_tuner_resource_mgr ui_translation usb uwb virtualdevice virtualization vpn_management! vrmanager wallpaper_effects_generation wearable_sensing webviewupdate wifi wifi_usd wifiaware wifip2p wifirtt wifiscanner";
 
 /// Main.onCreate's lines for services an app reaches through a manager that is null without them: (servicemanager name, line prefix, expected value; None = derived from the host, [`service_want`]). A missing service logs `absent`.
 /// connectivity: [`connectivity_want`].
@@ -272,13 +272,25 @@ const NULL_SERVICES: &str = "adb advanced_protection ambient_context app_functio
 /// the group read back with that one channel, a channel naming an unknown group refused (PreferencesHelper.createNotificationChannel :1093), and deleting the group deleting the channel.
 /// netdeath: Main.netDeath: two processes of the app in turn register 60 network callbacks and are killed holding them; a uid may hold 99, so the second gets all of its 60 only if the death released the first's.
 /// crossprofileapps: Main.crossProfile on the one user without profiles: no target user, nothing allowed across profiles; startMainActivity even into the own user is "cannot access unrelated user".
+/// dropbox: Main.dropBox, every tag disabled and no store: isTagEnabled false, addText dropped, getNextEntry refused for want of READ_DROPBOX_DATA (targetSdk past U).
+/// legacy_permission: Main.legacyPermission, an app asks about its own uid with its sandbox pid, and about uid 0: both SecurityException (the pid check sees the host pid). The allowed and denied answers are unit tests (legacy_permission.rs).
 /// device_identifiers: Main.serial, Build.getSerial() of an app that holds no device-identifier access: TelephonyPermissions refuses it with SecurityException (the answer to a permitted caller is `ro.serialno`, else "unknown").
 /// safety_center: Main.safetyCenter with no Safety Center resources APK (AOSP's disabled path): an app without the privileged permissions fails each call's permission check, after the SafetyEvent was read.
 /// credential: Main.credential on a device with no enabled provider: CredentialManagerService.isEnabledCredentialProviderService false; executeGetCredential reports TYPE_NO_CREDENTIAL.
 /// thermalservice: Main.thermal on a device with no thermal HAL (ThermalManagerService.onActivityManagerReady leaves mHalReady false, mStatus THROTTLING_NONE): status 0; the status listener is
 /// called once with 0 on register (postStatusListenerLocked); getThermalHeadroom NaN (HAL not ready); getThermalHeadroomThresholds IllegalStateException; registerThermalHeadroomListener false ->
 /// PowerManager's RuntimeException; the status listener's remove finds it. Without the methods the status-listener add throws RuntimeException (WeChat's death).
-const SERVICE_LINES: [(&str, &str, Option<&str>); 33] = [
+const SERVICE_LINES: [(&str, &str, Option<&str>); 35] = [
+    (
+        "dropbox",
+        "AtlTest: dropbox: ",
+        Some("enabled=false add=returned next=SecurityException"),
+    ),
+    (
+        "legacy_permission",
+        "AtlTest: legacypermission: ",
+        Some("guest-pid=SecurityException other-uid=SecurityException"),
+    ),
     (
         "device_identifiers",
         "AtlTest: serial: ",
@@ -2507,9 +2519,9 @@ fn round_failures(
     rows
 }
 
-/// A name the fixture looks up that nobody serves: Main.permission()'s PackageManager.checkPermission fetches PermissionManager, whose fetcher asks `getServiceOrThrow("legacy_permission")`
-/// (SystemServiceRegistry). The day the services serve it, this row goes red by design (the plan's break): move it to another unserved name.
-const UNSERVED_NAME: &str = "legacy_permission";
+/// A name the fixture looks up that nobody serves: Main.nullServices asks getSystemService("vrmanager") (a VR device service, never served on a desktop) among every SystemServiceRegistry name, and its fetcher
+/// gets null from servicemanager. The day the services serve it, this row goes red by design (the plan break): move it to another unserved name of NULL_SERVICES.
+const UNSERVED_NAME: &str = "vrmanager";
 
 /// The service-miss row: servicemanager's log counts the app's (uid from FIRST_APPLICATION_UID) null lookup of [`UNSERVED_NAME`], which only the patched servicemanager reports and atld counts.
 fn service_miss_failures(servicemanager: &str) -> Vec<String> {

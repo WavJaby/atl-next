@@ -1302,6 +1302,8 @@ public class Main extends Activity {
         Log.i("AtlTest", "crossprofileapps: " + crossProfile());
         Log.i("AtlTest", "safetycenter: " + safetyCenter());
         Log.i("AtlTest", "serial: " + serial());
+        Log.i("AtlTest", "dropbox: " + dropBox());
+        Log.i("AtlTest", "legacypermission: " + legacyPermission());
         Log.i("AtlTest", "netdeath: " + netDeath());
         Log.i("AtlTest", "sharedlibs: " + sharedLibraries());
         Log.i("AtlTest", "bigquery: " + bigQuery());
@@ -2827,6 +2829,44 @@ public class Main extends Activity {
             String enabled = outcome(manager, manager.getClass().getMethod("isSafetyCenterEnabled"));
             String set = outcome(manager, manager.getClass().getMethod("setSafetySourceData", String.class, data, event), "atl.test", null, changed);
             return "enabled=" + enabled + " set=" + set;
+        } catch (Throwable t) {
+            return "threw " + t;
+        }
+    }
+
+    /** DropBoxManager as an ordinary app meets it (every tag disabled, no log store): isTagEnabled false, addText returns, and getNextEntry needs READ_DROPBOX_DATA (targetSdk 36), which the app lacks: SecurityException; "absent" without the manager. */
+    private String dropBox() {
+        try {
+            android.os.DropBoxManager dbm = getSystemService(android.os.DropBoxManager.class);
+            if (dbm == null) {
+                return "absent";
+            }
+            boolean enabled = dbm.isTagEnabled("data_app_crash");
+            dbm.addText("atl_test", "text");
+            String next;
+            try {
+                dbm.getNextEntry("atl_test", 0);
+                next = "returned";
+            } catch (SecurityException e) {
+                next = "SecurityException";
+            }
+            return "enabled=" + enabled + " add=returned next=" + next;
+        } catch (Throwable t) {
+            return "threw " + t;
+        }
+    }
+
+    /** LegacyPermissionManager (hidden API, by reflection) as an ordinary app: asking about itself with its own Process.myPid() is SecurityException too (the binder reports the host pid, the app sees its sandbox pid; verifyCallerCanCheckAccess compares them), as is asking about uid 0; "absent" without the manager. */
+    private String legacyPermission() {
+        try {
+            Object manager = getSystemService("legacy_permission");
+            if (manager == null) {
+                return "absent";
+            }
+            java.lang.reflect.Method check = manager.getClass().getMethod("checkDeviceIdentifierAccess", String.class, String.class, String.class, int.class, int.class);
+            String guestPid = outcome(manager, check, getPackageName(), "atl", null, android.os.Process.myPid(), android.os.Process.myUid());
+            String other = outcome(manager, check, getPackageName(), "atl", null, android.os.Process.myPid(), 0);
+            return "guest-pid=" + guestPid + " other-uid=" + other;
         } catch (Throwable t) {
             return "threw " + t;
         }

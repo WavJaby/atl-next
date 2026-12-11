@@ -218,6 +218,10 @@ const CROSS_PROFILE_APPS: &str = "crossprofileapps";
 const SAFETY_CENTER: &str = "safety_center";
 /// Context.DEVICE_IDENTIFIERS_SERVICE: SystemServer always starts DeviceIdentifiersPolicyService.
 const DEVICE_IDENTIFIERS: &str = "device_identifiers";
+/// Context.LEGACY_PERMISSION_SERVICE: SystemServer always starts LegacyPermissionManagerService (with the permission manager).
+const LEGACY_PERMISSION: &str = "legacy_permission";
+/// Context.DROPBOX_SERVICE: SystemServer always starts DropBoxManagerService.
+const DROPBOX: &str = "dropbox";
 /// Context.PERMISSION_CHECKER_SERVICE.
 const PERMISSION_CHECKER: &str = "permission_checker";
 /// WebViewFactory.WEBVIEW_UPDATE_SERVICE_NAME.
@@ -817,6 +821,38 @@ fn main() -> Result<()> {
             ),
         )
         .context("addService device_identifiers")?;
+    }
+    if !a.omit_service.iter().any(|s| s == LEGACY_PERMISSION) {
+        binder::add_service(
+            LEGACY_PERMISSION,
+            atl_services::legacy_permission::new_binder(
+                atl_services::legacy_permission::LegacyPermission::new(
+                    Arc::clone(&table),
+                    Arc::clone(&permissions),
+                    atl_services::appops::AppOps::new(
+                        Arc::clone(&permissions),
+                        Arc::clone(&table),
+                        Arc::clone(&uid_views),
+                    ),
+                ),
+            ),
+        )
+        .context("addService legacy_permission")?;
+    }
+    if !a.omit_service.iter().any(|s| s == DROPBOX) {
+        binder::add_service(
+            DROPBOX,
+            atl_services::dropbox::new_binder(
+                Arc::clone(&table),
+                Arc::clone(&permissions),
+                atl_services::appops::AppOps::new(
+                    Arc::clone(&permissions),
+                    Arc::clone(&table),
+                    Arc::clone(&uid_views),
+                ),
+            ),
+        )
+        .context("addService dropbox")?;
     }
     if !a.omit_service.iter().any(|s| s == BATTERY_STATS) {
         // BatteryService's constructor waits for the declared health HAL (HealthServiceWrapperAidl); undeclared = atld ran without `--health`: no battery services, said so
