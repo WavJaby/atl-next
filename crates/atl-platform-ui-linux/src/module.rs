@@ -6,8 +6,8 @@
 use std::path::Path;
 
 use atl_platform_ui_api::abi::{
-    self, AudioHandle, BytesOut, Callback, FillCallback, InvokerHandle, MonitorView, PaintedView,
-    PcmHandle, PosterAbi, RequesterHandle, SceneView, SendCallback, Status, Str,
+    self, AudioHandle, BytesOut, Callback, FillCallback, HandleView, InvokerHandle, MonitorView,
+    PaintedView, PcmHandle, PosterAbi, RequesterHandle, SceneView, SendCallback, Status, Str,
     StreamIdentityView, Task, TextInputEventView, TextInputHandle, UiHandle, UiVtable,
     WindowAttributesView, WindowHandle,
 };
@@ -39,6 +39,8 @@ static VTABLE: UiVtable = UiVtable {
     window_set_title,
     window_set_cursor,
     window_minimize,
+    window_export_handle,
+    window_parent_applied,
     window_raise,
     window_destroy,
     window_size,
@@ -350,6 +352,16 @@ unsafe extern "C" fn window_on_close_requested(w: *mut WindowHandle, mut f: Call
 unsafe extern "C" fn window_on_placed(w: *mut WindowHandle, mut f: Callback<()>) {
     // SAFETY: a live window.
     unsafe { win(w) }.on_placed(move || f.call(&()))
+}
+
+unsafe extern "C" fn window_export_handle(w: *mut WindowHandle, mut f: Callback<HandleView>) {
+    // SAFETY: a live window.
+    unsafe { win(w) }.export_handle(move |h| f.call(&HandleView::of(h.as_deref())))
+}
+
+unsafe extern "C" fn window_parent_applied(w: *mut WindowHandle) -> bool {
+    // SAFETY: a live window.
+    unsafe { win(w) }.parent_applied()
 }
 
 unsafe extern "C" fn window_request_frame(w: *mut WindowHandle) {

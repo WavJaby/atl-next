@@ -563,6 +563,7 @@ fn main() -> Result<()> {
                 height: args.height,
             },
             scale: Scale::new(args.scale).context("--scale")?,
+            parent: None,
         };
         atl_platform_ui::call(&*invoker, move || -> Result<()> {
             let window = Rc::new(PlatformWindow::create(&session, &attributes)?);

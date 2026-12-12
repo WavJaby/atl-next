@@ -506,6 +506,8 @@ pub struct WindowAttributesView {
     has_app_id: bool,
     size: PhysSize,
     scale: Scale,
+    parent: Str,
+    has_parent: bool,
 }
 
 impl WindowAttributesView {
@@ -517,6 +519,8 @@ impl WindowAttributesView {
             has_app_id: a.app_id.is_some(),
             size: a.size,
             scale: a.scale,
+            parent: Str::of(a.parent.as_deref().unwrap_or("")),
+            has_parent: a.parent.is_some(),
         }
     }
 
@@ -534,7 +538,38 @@ impl WindowAttributesView {
                 .then(|| unsafe { self.app_id.get() }.into_owned()),
             size: self.size,
             scale: self.scale,
+            // SAFETY: the caller's contract.
+            parent: self
+                .has_parent
+                .then(|| unsafe { self.parent.get() }.into_owned()),
         }
+    }
+}
+
+/// [`Window::export_handle`]'s answer: the handle, or none (`has_handle` false).
+#[repr(C)]
+pub struct HandleView {
+    handle: Str,
+    has_handle: bool,
+}
+
+impl HandleView {
+    /// Borrows `h`.
+    pub fn of(h: Option<&str>) -> Self {
+        Self {
+            handle: Str::of(h.unwrap_or("")),
+            has_handle: h.is_some(),
+        }
+    }
+
+    /// The handle.
+    ///
+    /// # Safety
+    /// The string this view was made from is still alive.
+    pub unsafe fn get(&self) -> Option<String> {
+        // SAFETY: the caller's contract.
+        self.has_handle
+            .then(|| unsafe { self.handle.get() }.into_owned())
     }
 }
 
@@ -994,6 +1029,11 @@ pub struct UiVtable {
         unsafe extern "C" fn(window: *mut WindowHandle, shape: crate::CursorShape),
     /// `Window::minimize`.
     pub window_minimize: unsafe extern "C" fn(window: *mut WindowHandle),
+    /// `Window::export_handle`; the callback runs once.
+    pub window_export_handle:
+        unsafe extern "C" fn(window: *mut WindowHandle, f: Callback<HandleView>),
+    /// `Window::parent_applied`.
+    pub window_parent_applied: unsafe extern "C" fn(window: *mut WindowHandle) -> bool,
     /// `Window::raise`.
     pub window_raise: unsafe extern "C" fn(window: *mut WindowHandle),
     /// `Window::destroy`.

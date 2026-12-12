@@ -6,8 +6,8 @@ use std::cell::RefCell;
 use std::path::Path;
 
 use atl_platform_ui_api::abi::{
-    self, AudioHandle, BytesOut, Callback, FillCallback, InvokerHandle, MonitorView, PaintedView,
-    PcmHandle, PosterAbi, QuadView, RequesterHandle, SceneView, SendCallback, Str,
+    self, AudioHandle, BytesOut, Callback, FillCallback, HandleView, InvokerHandle, MonitorView,
+    PaintedView, PcmHandle, PosterAbi, QuadView, RequesterHandle, SceneView, SendCallback, Str,
     StreamIdentityView, Task, TextInputEventView, TextInputHandle, UiHandle, UiVtable,
     WindowAttributesView, WindowHandle,
 };
@@ -282,6 +282,21 @@ impl Window for PlatformWindow {
 
     fn on_placed<F: FnMut() + 'static>(&self, mut on_placed: F) {
         self.set(self.vt.window_on_placed, move |_: &()| on_placed())
+    }
+
+    fn export_handle<F: FnOnce(Option<String>) + 'static>(&self, on_handle: F) {
+        let mut on_handle = Some(on_handle);
+        self.set(self.vt.window_export_handle, move |h: &HandleView| {
+            if let Some(f) = on_handle.take() {
+                // SAFETY: the module's view of the handle, valid for this call and copied here.
+                f(unsafe { h.get() })
+            }
+        })
+    }
+
+    fn parent_applied(&self) -> bool {
+        // SAFETY: a live window.
+        unsafe { (self.vt.window_parent_applied)(self.h) }
     }
 }
 

@@ -214,6 +214,7 @@ impl IUiAgent for UiAgent {
             scale,
             package: package.to_owned(),
             splash: None,
+            parent: None,
             showing: crate::ui_window::Showing::AtFirstContent,
         };
         if opener > 0 {

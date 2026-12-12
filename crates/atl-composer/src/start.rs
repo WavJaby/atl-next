@@ -104,6 +104,8 @@ pub struct TaskSpec {
     /// the Task's package: the window's app id and first title
     pub package: String,
     pub splash: Option<Splash>,
+    /// the exported handle of the toplevel this window is a child of (another process shows the Task: OPEN_TASK of a callee); None: a window of its own
+    pub parent: Option<String>,
     /// shown at its open (the launch window), or at its Task's first content (OPEN_TASK)
     pub showing: ui_window::Showing,
 }
@@ -192,6 +194,7 @@ fn task_info() -> Result<Option<TaskSpec>, String> {
             scale,
             package,
             splash: None,
+            parent: None,
             showing: ui_window::Showing::AtOpen,
         })),
         _ => Err(format!(
@@ -290,6 +293,7 @@ pub(crate) fn open(
         app_id: Some(atl_launch::app_id(&spec.package).map_err(|e| e.to_string())?),
         size: spec.size,
         scale: spec.scale,
+        parent: spec.parent.clone(),
     };
     ui_window::open(
         Arc::clone(ui),

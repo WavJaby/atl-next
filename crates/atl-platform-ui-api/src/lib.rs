@@ -187,6 +187,9 @@ pub struct WindowAttributes {
     pub size: PhysSize,
     /// The scale `size` is expressed in: the window opens at `size` / `scale` logical pixels whatever scale its output turns out to have.
     pub scale: Scale,
+    /// The handle another process's window gave [`Window::export_handle`]: the new window is that window's child (the desktop stacks it over the parent and closes it with it), set when the toplevel is
+    /// made (Wayland xdg-foreign `import_toplevel` + `set_parent_of`). A desktop that cannot (no xdg-foreign, a stale handle) leaves a standalone window: [`Window::parent_applied`] says which.
+    pub parent: Option<String>,
 }
 
 /// A toplevel window whose content is the compositor's [`Scene`]. The window chrome is the toolkit's; `size` always means the content area inside it.
@@ -258,6 +261,13 @@ pub trait Window: FrameClock + InputSource + Sized {
     /// Calls `on_placed` once the desktop has answered the window's first commit (Wayland: a `wl_display.sync` after it returned): every monitor entry that commit brought was reported to
     /// [`Window::on_monitor`] before it. No entry by then: the window is on no monitor now (a hidden workspace) and reports one when it enters. Called at once if that already happened.
     fn on_placed<F: FnMut() + 'static>(&self, on_placed: F);
+
+    /// Asks the desktop for a handle other processes name this toplevel by (a [`WindowAttributes::parent`] of their windows); `on_handle` gets it once, or None when the desktop cannot export (Wayland: no
+    /// xdg-foreign exporter, or the toplevel is not made yet: before the first [`raise`](Window::raise)). The handle lives until the window is destroyed.
+    fn export_handle<F: FnOnce(Option<String>) + 'static>(&self, on_handle: F);
+
+    /// This window's [`WindowAttributes::parent`] was applied by the desktop. False: no parent was asked, the toplevel is not made yet, or the desktop could not (the window is standalone).
+    fn parent_applied(&self) -> bool;
 }
 
 /// Window content pixels, as [`Window::capture`] returns them.

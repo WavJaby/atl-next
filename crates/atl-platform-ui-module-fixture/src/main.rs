@@ -173,6 +173,7 @@ fn paint_window(ui: &Arc<PlatformUi>, timeout: Duration) -> Result<u64> {
                 app_id: None,
                 size: PhysSize { width, height },
                 scale: Scale::ONE,
+                parent: None,
             },
         )?);
         window.raise();

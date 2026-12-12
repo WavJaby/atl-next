@@ -74,6 +74,8 @@ struct Shared {
     on_placed: Slot<dyn FnMut()>,
     /// Where the first commit's answer stands ([`Shared::place`]).
     placed: Cell<Placement>,
+    /// `WindowAttributes::parent` was applied at the toplevel's making (`Window::parent_applied`)
+    parent_applied: Cell<bool>,
     /// The monitor entered last, with the handlers of its change notifications (disconnected when another is entered).
     monitor: RefCell<Option<(gdk::Monitor, Vec<glib::SignalHandlerId>)>>,
     /// The window surface's scale (GdkSurface `scale`: wp_fractional_scale_v1's preferred scale once it arrived), None before realise: the monitor report's density scale ([`reported_monitor`]).
@@ -716,6 +718,7 @@ impl Window for GtkWindow {
             on_close_requested: Slot::new(),
             on_placed: Slot::new(),
             placed: Cell::new(Placement::Unpainted),
+            parent_applied: Cell::new(false),
             monitor: RefCell::new(None),
             surface_scale: Cell::new(None),
             on_painted: Slot::new(),
@@ -751,8 +754,20 @@ impl Window for GtkWindow {
         let entered = Rc::clone(&shared);
         let opening_view = view.downgrade();
         let scaled = view.downgrade();
+        let parent = attributes.parent.clone();
         window.connect_realize(move |w| {
             if let Some(surface) = w.surface() {
+                // a child of another process's toplevel (xdg-foreign): the capability is the desktop's answer, never a guess from its name; a refusal leaves a standalone window
+                if let Some(handle) = &parent {
+                    let applied = surface
+                        .downcast_ref::<gdk4_wayland::WaylandToplevel>()
+                        .is_some_and(|t| t.set_transient_for_exported(handle));
+                    entered.parent_applied.set(applied);
+                    tracing::info!(
+                        "atl-platform-ui: parent {}",
+                        if applied { "applied" } else { "unsupported" }
+                    );
+                }
                 entered.surface_scale.set(Some(surface.scale()));
                 let rescaled = Rc::downgrade(&entered);
                 let entered = Rc::clone(&entered);
@@ -1033,6 +1048,39 @@ impl Window for GtkWindow {
         if let Some(m) = current {
             report_monitor(&self.shared, &m);
         }
+    }
+
+    /// GDK's `gdk_wayland_toplevel_export_handle` (xdg-foreign exporter): answered by the desktop, so None means it cannot (no exporter) or the toplevel is not made yet.
+    fn export_handle<F: FnOnce(Option<String>) + 'static>(&self, on_handle: F) {
+        let toplevel = self
+            .window
+            .surface()
+            .and_then(|s| s.downcast::<gdk4_wayland::WaylandToplevel>().ok());
+        let Some(toplevel) = toplevel else {
+            tracing::info!("atl-platform-ui: export handle: no wayland toplevel yet");
+            on_handle(None);
+            return;
+        };
+        let pending = Rc::new(RefCell::new(Some(on_handle)));
+        let answered = Rc::clone(&pending);
+        let started = toplevel.export_handle(move |_, handle| {
+            let handle = handle.ok().map(str::to_owned);
+            tracing::info!(
+                "atl-platform-ui: export handle {}",
+                if handle.is_some() { "ok" } else { "refused" }
+            );
+            if let Some(f) = answered.borrow_mut().take() {
+                f(handle);
+            }
+        });
+        if !started && let Some(f) = pending.borrow_mut().take() {
+            tracing::info!("atl-platform-ui: export handle: not started");
+            f(None);
+        }
+    }
+
+    fn parent_applied(&self) -> bool {
+        self.shared.parent_applied.get()
     }
 }
 
