@@ -321,6 +321,8 @@ pub struct ActivityTasks {
     idents: AtomicI32,
     /// the machine's settled state as last logged; written only under the machine lock (note_settle)
     settled: AtomicBool,
+    /// The test-only `--hold-attach-launch`: the process name whose waiting records are never launched at its attach (the deliberate break of the app gate's cross-package sub-gate)
+    held: Mutex<Option<String>>,
 }
 
 impl ActivityTasks {
@@ -339,7 +341,21 @@ impl ActivityTasks {
             procs: Mutex::new(Vec::new()),
             idents: AtomicI32::new(0),
             settled: AtomicBool::new(true),
+            held: Mutex::new(None),
         }
+    }
+
+    /// Test only (`--hold-attach-launch`): records waiting for a process named `process` stay waiting when it attaches, so a start into it never launches.
+    pub fn hold_attach_launch(&self, process: &str) {
+        *self.held.lock().unwrap_or_else(|e| e.into_inner()) = Some(process.to_owned());
+    }
+
+    fn is_held(&self, process: &str) -> bool {
+        self.held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_deref()
+            == Some(process)
     }
 
     /// The controller binder the services hand out (getActivityClientController and each LaunchActivityItem).
@@ -550,12 +566,15 @@ impl ActivityTasks {
     pub(crate) fn attached(&self, proc: AttachedProc) {
         let mut m = self.machine();
         let (pid, thread) = (proc.pid, proc.thread.clone());
+        let held = self.is_held(&proc.process);
         {
             let mut procs = self.procs();
             procs.retain(|p| p.pid != pid);
             procs.push(proc);
         }
-        self.attach_waiting(&mut m, pid, &thread);
+        if !held {
+            self.attach_waiting(&mut m, pid, &thread);
+        }
     }
 
     fn attach_waiting(&self, m: &mut Lifecycle, pid: i32, thread: &Strong<dyn IApplicationThread>) {
@@ -580,7 +599,7 @@ impl ActivityTasks {
         let thread = self
             .procs()
             .iter()
-            .find(|p| p.pid == pid)
+            .find(|p| p.pid == pid && !self.is_held(&p.process))
             .map(|p| p.thread.clone());
         if let Some(thread) = thread {
             self.attach_waiting(&mut m, pid, &thread);

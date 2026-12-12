@@ -260,5 +260,9 @@ public final class Tasks {
             line("per-task", "other=" + (getTaskId() != mainTask) + " root=" + isTaskRoot() + " instances=1");
             finish();
         }
+        @Override protected void onDestroy() {
+            super.onDestroy();
+            Xpkg.start(main);
+        }
     }
 }

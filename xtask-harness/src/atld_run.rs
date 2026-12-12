@@ -629,6 +629,8 @@ pub struct Runtime {
     autostart: Vec<String>,
     /// Starts owe their callers a result unless this is cleared (`--no-activity-result`, the app gate's deliberate break).
     activity_result: bool,
+    /// The process whose waiting records are never launched at its attach (atld `--hold-attach-launch`, the app gate's cross-package break).
+    hold_attach_launch: Option<String>,
     /// bindService works unless this is cleared (`--no-bind-service`, the app gate's bound-service break).
     bind_service: bool,
     /// The jobscheduler runs jobs unless this is cleared (`--no-job-runner`, the app gate's job-runner break).
@@ -1257,6 +1259,7 @@ impl Runtime {
             empty_process_grace_ms: None,
             autostart: Vec::new(),
             activity_result: true,
+            hold_attach_launch: None,
             bind_service: true,
             job_runner: true,
             grant_notifications: true,
@@ -1784,6 +1787,12 @@ impl Runtime {
     /// Starts owe their callers no result (atld `--no-activity-result`): the app gate's result sub-gate must then fail.
     pub fn without_activity_result(mut self) -> Self {
         self.activity_result = false;
+        self
+    }
+
+    /// Records waiting for the process `process` are never launched at its attach (atld `--hold-attach-launch`): a start into it never runs, so the app gate's cross-package rows must fail.
+    pub fn holding_attach_launch(mut self, process: &str) -> Self {
+        self.hold_attach_launch = Some(process.to_owned());
         self
     }
 
@@ -2636,6 +2645,9 @@ impl Runtime {
         }
         if !self.activity_result {
             cmd.arg("--no-activity-result");
+        }
+        if let Some(process) = &self.hold_attach_launch {
+            cmd.arg("--hold-attach-launch").arg(process);
         }
         if !self.bind_service {
             cmd.arg("--no-bind-service");

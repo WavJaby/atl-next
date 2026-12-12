@@ -246,6 +246,9 @@ struct Args {
     /// Test only: passed to the services (`--no-activity-result`), the deliberate break of the app gate's result sub-gate: starts owe no result.
     #[arg(long)]
     no_activity_result: bool,
+    /// Test only: passed to the services (`--hold-attach-launch`), the deliberate break of the app gate's cross-package sub-gate: records waiting for a process of this name are never launched.
+    #[arg(long, value_name = "PROCESS")]
+    hold_attach_launch: Option<String>,
     /// Test only: passed to the services (`--no-back-finish`), the deliberate break of the dialog gate's back sub-gate.
     #[arg(long)]
     no_back_finish: bool,
@@ -3754,6 +3757,9 @@ fn run(a: &Args) -> Result<ExitCode> {
     }
     if a.no_activity_result {
         services_args.push("--no-activity-result".into());
+    }
+    if let Some(process) = &a.hold_attach_launch {
+        services_args.extend(["--hold-attach-launch".into(), process.into()]);
     }
     if a.no_back_finish {
         services_args.push("--no-back-finish".into());

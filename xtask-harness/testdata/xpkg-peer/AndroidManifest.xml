@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: MIT -->
+<!-- `xtask test app`: the cross-package start's callee (app.rs XPKG rows), a second package the fixture app starts activities of. No launcher: it only starts as a callee, in a process of its own
+     without a Task. Software rendering: the visible activity's window is refused before any frame. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.example.atlpeer"
+    android:versionCode="1"
+    android:versionName="1.0">
+
+    <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="36" />
+
+    <application android:name="com.example.atlpeer.PeerApp" android:label="ATL xpkg peer" android:hardwareAccelerated="false">
+        <!-- no window (Theme.NoDisplay: windowIsTranslucent + windowNoDisplay, core/res themes.xml:703-710): sets RESULT_OK with data and finishes in onCreate -->
+        <activity android:name="com.example.atlpeer.PeerResult" android:exported="true" android:theme="@android:style/Theme.NoDisplay" />
+        <!-- a window: refused until a window of another process can join the caller's Task -->
+        <activity android:name="com.example.atlpeer.PeerVisible" android:exported="true" />
+    </application>
+</manifest>

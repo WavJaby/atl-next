@@ -505,7 +505,7 @@ fn open_input_pair() -> Result<(OwnedFd, OwnedFd), StatusCode> {
 impl IWindowSession for Session {
     /// WindowManagerService.addWindow for a window of the one display: the window is recorded by its client binder and its Task (the activity its `attrs.token` names); a window that takes
     /// input gets an input channel (the client end returned, the server end handed to the app's UI agent). Refused: a call without the window or its attributes (counted, BAD_VALUE); a token
-    /// no activity was bound to (counted, ADD_BAD_APP_TOKEN).
+    /// no activity was bound to, or one of a Task another process shows (each counted, ADD_BAD_APP_TOKEN).
     fn r#addToDisplayAsUser(
         &self,
         window: Option<&Strong<dyn atl_aidl::mangled::_7_android_4_view_7_IWindow>>,
@@ -554,6 +554,21 @@ impl IWindowSession for Session {
             );
             return Ok(ADD_BAD_APP_TOKEN);
         };
+        // the Task's toplevel is its host process's (the in-app compositor, one toplevel per process): another process's window cannot join it until W1. AOSP would show it (SurfaceFlinger
+        // composites every process's layers of a Task), so the add fails here as with a token the process may not use: ViewRootImpl throws BadTokenException, a callee activity of another
+        // package that shows a window dies, and its caller gets RESULT_CANCELED (the start's owed result is answered at the callee's death).
+        if self.tasks.host(task) != Some(self.agent.process.pid) {
+            atl_diag::refused(
+                WINDOW_SESSION,
+                "addToDisplayAsUser: window of another process's activity (not modelled)",
+            );
+            activity::log(format_args!(
+                "window refused {}: task {} is shown by another process",
+                attrs.title.as_deref().unwrap_or(""),
+                task.raw()
+            ));
+            return Ok(ADD_BAD_APP_TOKEN);
+        }
         // every window but an INPUT_FEATURE_NO_INPUT_CHANNEL one gets a channel (WindowManagerService.addWindow -> openInputChannel), a NOT_TOUCHABLE toast too: ViewRootImpl.setView
         // builds its input receiver on whatever channel it passed in. The flags go to the agent, whose dispatcher skips NOT_TOUCHABLE / NOT_FOCUSABLE windows as InputDispatcher does.
         let (channel, input) = if attrs.input_features & INPUT_FEATURE_NO_INPUT_CHANNEL == 0 {

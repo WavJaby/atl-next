@@ -70,6 +70,9 @@ pub struct Args {
     /// The result break: the services owe no start its result (atld `--no-activity-result`), so Main's startActivityForResult answers never arrive and the result lines must go red.
     #[arg(long)]
     result_break: bool,
+    /// The cross-package break: the services never launch the record waiting for the peer package's process at its attach (atld `--hold-attach-launch`), so Caller waits paused for a result that never comes and the xpkg rows must go red.
+    #[arg(long)]
+    xpkg_break: bool,
     /// The bound-service break: every bindService answers 0 (atld `--no-bind-service`), so no ServiceConnection connects and no job service is bound: the bound-service and jobrun lines must go red.
     #[arg(long)]
     bind_break: bool,
@@ -175,6 +178,7 @@ pub fn remote(root: &Path, a: &crate::remote::TestArgs) -> Result<ExitCode> {
         omit_service: Vec::new(),
         media_player_break: false,
         result_break: false,
+        xpkg_break: false,
         bind_break: false,
         job_runner_break: false,
         grant_notifications: true,
@@ -1067,12 +1071,132 @@ const fn flag_line(row: &'static str, prefix: &'static str, want: &'static str) 
     }
 }
 
-/// Every judged prefix line: LOG_LINES, FLAG_LINES and TASK_LINES.
+/// The cross-package callee fixture (testdata/xpkg-peer): another package and signer, placed in every run here, started only by Xpkg.Caller; no launcher, so its process has no Task.
+const XPKG_FIXTURE: &str = "xtask-harness/testdata/xpkg-peer";
+const XPKG_PACKAGE: &str = "com.example.atlpeer";
+
+/// Xpkg.Caller's rows (cross-package-activity-start.md S-min), the caller's events c create, r onResume, p onPause, t onStop, s<request>:<code>:<extra> onActivityResult. Expected from AOSP:
+/// xpkg-result: startActivityForResult of another package's exported NoDisplay activity (resolveForStart ignores visibility, ActivityTaskSupervisor.checkStartAnyActivityPermission :1167-1210 passes
+/// an exported component): the resumed caller is paused first (TaskFragment.resumeTopActivity :1500-1529: p), the callee's process starts and the activity finishes in onCreate with RESULT_OK (-1) and
+/// its data (s31: "peer" + "/" + "calling", getCallingPackage = the caller's package), the result goes out before the caller's resume (TaskFragment.java:1665-1693: s before r), and a translucent
+/// callee does not stop the caller (ActivityRecord.java:1901 mOccludesParent = !(isTranslucent || isFloating), Theme.NoDisplay = windowIsTranslucent: no t).
+/// xpkg-visible: the same for the exported visible activity, where ATL diverges from AOSP (which shows it): its window is another process's, refused (ADD_BAD_APP_TOKEN, counted `window of another
+/// process's activity (not modelled)`), the callee dies of BadTokenException and the caller gets its owed result RESULT_CANCELED (0) without data, then resumes: p, s32:0:none, r. Deleted by W1.
+const XPKG_LINES: [Line; 2] = [
+    Line {
+        row: "xpkg-result",
+        prefix: "AtlTest: xpkg-result: ",
+        want: Want::Exact("Caller[c,r,p,s31:-1:atl-peer-ok/com.example.atltest,r]"),
+        timing: Timing::Async,
+    },
+    Line {
+        row: "xpkg-visible",
+        prefix: "AtlTest: xpkg-visible: ",
+        want: Want::Exact("Caller[p,s32:0:none,r]"),
+        timing: Timing::Async,
+    },
+];
+
+/// Every judged prefix line: LOG_LINES, FLAG_LINES, TASK_LINES and XPKG_LINES.
 fn judged_lines() -> impl Iterator<Item = &'static Line> {
     LOG_LINES
         .iter()
         .chain(FLAG_LINES.iter())
         .chain(TASK_LINES.iter())
+        .chain(XPKG_LINES.iter())
+}
+
+/// The callee side of the cross-package rows, from the peer's own log and the services' log: the NoDisplay start made exactly one process start and one activity (a line `process created` right
+/// before `result created`, the caller's package as calling); the visible start's activity was created once and died of the BadTokenException the refused window raised; the services refused
+/// exactly the visible activity's window (`window refused <package>/<class>`, and the counter), none of the NoDisplay one, and added none of the peer's (`window add`).
+fn xpkg_failures(peer: &str, services: &str) -> Vec<String> {
+    let mut whys = Vec::new();
+    let peer_lines: Vec<&str> = peer
+        .lines()
+        .filter_map(|l| l.split_once("AtlPeer: ").map(|(_, r)| r.trim_end()))
+        .collect();
+    let created: Vec<usize> = peer_lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.starts_with("result created "))
+        .map(|(i, _)| i)
+        .collect();
+    match created.as_slice() {
+        [i] => {
+            if !(*i > 0 && peer_lines[i - 1].starts_with("process created ")) {
+                whys.push(format!(
+                    "xpkg: the NoDisplay activity was not created by its own process start (before it: {:?})",
+                    i.checked_sub(1).map(|p| peer_lines[p])
+                ));
+            }
+            if peer_lines[..*i]
+                .iter()
+                .filter(|l| l.starts_with("process created "))
+                .count()
+                != 1
+            {
+                whys.push("xpkg: the NoDisplay start made other than one process start".to_owned());
+            }
+            let want = format!("calling={FIXTURE_PACKAGE}");
+            if !peer_lines[*i].ends_with(&want) {
+                whys.push(format!(
+                    "xpkg: peer {:?}, want it to end {want:?}",
+                    peer_lines[*i]
+                ));
+            }
+        }
+        other => whys.push(format!(
+            "xpkg: {} `result created` lines in the peer's log, want one",
+            other.len()
+        )),
+    }
+    for (prefix, want) in [
+        ("visible created ", 1),
+        (
+            "visible uncaught android.view.WindowManager$BadTokenException",
+            1,
+        ),
+    ] {
+        let n = peer_lines.iter().filter(|l| l.starts_with(prefix)).count();
+        if n != want {
+            whys.push(format!("xpkg: {n} peer lines {prefix:?}, want {want}"));
+        }
+    }
+    let refused = |class: &str| {
+        services
+            .lines()
+            .filter(|l| {
+                l.contains(&format!(
+                    "window refused {XPKG_PACKAGE}/{XPKG_PACKAGE}.{class}:"
+                ))
+            })
+            .count()
+    };
+    if refused("PeerVisible") != 1 {
+        whys.push(format!(
+            "xpkg: {} `window refused` lines for the visible activity, want one",
+            refused("PeerVisible")
+        ));
+    }
+    if refused("PeerResult") != 0 {
+        whys.push("xpkg: the NoDisplay activity added a window".to_owned());
+    }
+    if services
+        .lines()
+        .any(|l| l.contains(&format!("window add {XPKG_PACKAGE}/")))
+    {
+        whys.push("xpkg: the services added a window of the peer package".to_owned());
+    }
+    let counted = counters(services).iter().any(|c| {
+        c.outcome == atl_diag::REFUSED
+            && c.api
+                .ends_with("window of another process's activity (not modelled)")
+            && c.count > 0
+    });
+    if !counted {
+        whys.push("xpkg: no `window of another process's activity (not modelled)` refusal count in the services log".to_owned());
+    }
+    whys
 }
 
 /// When the fixture logs a judged line. `Async`: from a binder or WebView callback after onCreate; the watch waits for it while awaited lines keep arriving ([`watch_on`]).
@@ -2830,6 +2954,11 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     } else {
         rt
     };
+    let rt = if args.xpkg_break {
+        rt.holding_attach_launch(XPKG_PACKAGE)
+    } else {
+        rt
+    };
     let rt = if args.cpuinfo_break {
         rt.without_cpuinfo()
     } else {
@@ -2996,7 +3125,17 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         None,
         &[],
     )?;
-    let account_apks = vec![apk.clone(), client_apk, hidden_apk];
+    // the cross-package callee (XPKG rows): another package and signer than the app, started only by the app's Xpkg.Caller
+    let peer_apk = rt.apk.build_signed(
+        &account_signer,
+        &root.join(XPKG_FIXTURE),
+        &work.join("xpkg-peer"),
+        &[],
+        None,
+        None,
+        &[],
+    )?;
+    let account_apks = vec![apk.clone(), client_apk, hidden_apk, peer_apk];
     let run = Run {
         root: work.join("root"),
         scratch: work.join("scratch"),
@@ -5054,6 +5193,10 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
     if passed {
         whys.extend(dex_load_failures(&services_log));
     }
+    // the cross-package starts' callee side (Xpkg.Caller's rows are XPKG_LINES): the peer's own log and the services' refusals
+    if passed {
+        whys.extend(xpkg_failures(&read(&run.log(XPKG_PACKAGE)), &services_log));
+    }
     // the application context's software-layer limit (Main.drawingCache): 0 hides every software-layer view
     if passed {
         whys.extend(drawing_cache_failures(&app));
@@ -6438,6 +6581,44 @@ mod tests {
                        diag: first status:BAD_VALUE IPackageManager.notifyDexLoad 1 at=1.001\n";
         assert_eq!(dex_load_failures(refused).len(), 1);
         assert_eq!(dex_load_failures("").len(), 1);
+    }
+
+    /// The callee side of the cross-package rows: one process start before the NoDisplay activity, the visible one dead of BadTokenException, its window (only) refused. Each part missing gives its own reason.
+    #[test]
+    fn xpkg_needs_each_callee_fact() {
+        let peer = "I AtlPeer: process created pid=7\n\
+                    I AtlPeer: result created pid=7 calling=com.example.atltest\n\
+                    I AtlPeer: process created pid=9\n\
+                    I AtlPeer: visible created pid=9\n\
+                    I AtlPeer: visible resumed\n\
+                    I AtlPeer: visible uncaught android.view.WindowManager$BadTokenException\n";
+        let services = "services: window refused com.example.atlpeer/com.example.atlpeer.PeerVisible: task 3 is shown by another process\n\
+                        diag: first refused IWindowSession.addToDisplayAsUser: window of another process's activity (not modelled) 1 at=1.000\n";
+        assert_eq!(xpkg_failures(peer, services), Vec::<String>::new());
+        // no refused window, or the NoDisplay activity's one
+        assert_eq!(xpkg_failures(peer, "").len(), 2);
+        let both = format!(
+            "{services}services: window refused com.example.atlpeer/com.example.atlpeer.PeerResult: task 3 is shown by another process\n"
+        );
+        assert_eq!(xpkg_failures(peer, &both).len(), 1);
+        // a window of the peer that the services added
+        let added = format!(
+            "{services}services: window add com.example.atlpeer/com.example.atlpeer.PeerResult type 1\n"
+        );
+        assert_eq!(xpkg_failures(peer, &added).len(), 1);
+        // the NoDisplay activity without its own process start, and a second process start before it
+        let no_start = peer.replacen("I AtlPeer: process created pid=7\n", "", 1);
+        assert_eq!(xpkg_failures(&no_start, services).len(), 2);
+        let twice = format!("I AtlPeer: process created pid=6\n{peer}");
+        assert_eq!(xpkg_failures(&twice, services).len(), 1);
+        // the visible activity that never died of the exception
+        let alive = peer.replace(
+            "visible uncaught android.view.WindowManager$BadTokenException",
+            "visible drawn",
+        );
+        assert_eq!(xpkg_failures(&alive, services).len(), 1);
+        // no peer log at all
+        assert!(!xpkg_failures("", services).is_empty());
     }
 
     /// An app uid's unpublished lookup of the name counts; another name's, and a system process's, do not.
