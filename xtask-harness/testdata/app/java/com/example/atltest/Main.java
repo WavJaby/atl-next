@@ -1309,6 +1309,8 @@ public class Main extends Activity {
         Log.i("AtlTest", "crossprofileapps: " + crossProfile());
         Log.i("AtlTest", "restrictions: " + restrictions());
         Log.i("AtlTest", "grammatical: " + grammatical());
+        Log.i("AtlTest", "biometric: " + biometric());
+        Log.i("AtlTest", "recovery: " + recovery());
         Log.i("AtlTest", "safetycenter: " + safetyCenter());
         Log.i("AtlTest", "serial: " + serial());
         Log.i("AtlTest", "dropbox: " + dropBox());
@@ -2915,6 +2917,62 @@ public class Main extends Activity {
             return v == null ? "returned" : String.valueOf(v);
         } catch (java.lang.reflect.InvocationTargetException e) {
             return e.getCause().getClass().getSimpleName();
+        }
+    }
+
+    /**
+     * BiometricManager.canAuthenticate on a device with no biometric sensor and no lock-screen credential (SystemServiceRegistry fetches it with getServiceOrThrow("auth"), so a missing service is a null manager: gms's SetupServices NullPointerException).
+     * AOSP's codes: biometric alone BIOMETRIC_ERROR_NO_HARDWARE (12), anything asking DEVICE_CREDENTIAL BIOMETRIC_ERROR_NONE_ENROLLED (11), a malformed authenticator set a SecurityException. "absent" without the manager; else what it threw.
+     */
+    private String biometric() {
+        try {
+            android.hardware.biometrics.BiometricManager bm = getSystemService(android.hardware.biometrics.BiometricManager.class);
+            if (bm == null) {
+                return "absent";
+            }
+            int strong = bm.canAuthenticate(android.hardware.biometrics.BiometricManager.Authenticators.BIOMETRIC_STRONG);
+            int credential = bm.canAuthenticate(android.hardware.biometrics.BiometricManager.Authenticators.DEVICE_CREDENTIAL);
+            int both = bm.canAuthenticate(android.hardware.biometrics.BiometricManager.Authenticators.BIOMETRIC_WEAK
+                    | android.hardware.biometrics.BiometricManager.Authenticators.DEVICE_CREDENTIAL);
+            String invalid;
+            try {
+                bm.canAuthenticate(0x4001);
+                invalid = "returned";
+            } catch (SecurityException e) {
+                invalid = "SecurityException";
+            }
+            return "strong=" + strong + " credential=" + credential + " both=" + both + " invalid=" + invalid;
+        } catch (Throwable t) {
+            return "threw " + t;
+        }
+    }
+
+    /**
+     * RecoveryController (gms's KeySyncIntentOperation) and LockPatternUtils over the lock_settings binder, both looked up with ServiceManager.getService: without the service the binder is null and the first call is a NullPointerException.
+     * This app holds neither RECOVER_KEYSTORE (signature|privileged) nor ACCESS_KEYGUARD_SECURE_STORAGE, so AOSP answers each with a SecurityException; "absent" when the call reached no service.
+     */
+    private String recovery() {
+        try {
+            Class<?> rc = Class.forName("android.security.keystore.recovery.RecoveryController");
+            Object controller = rc.getMethod("getInstance", android.content.Context.class).invoke(null, this);
+            String server = thrownBy(rc.getMethod("setServerParams", byte[].class), controller, (Object) new byte[] {1});
+            String status = thrownBy(rc.getMethod("getRecoveryStatus", String.class), controller, "atl");
+            Class<?> lpu = Class.forName("com.android.internal.widget.LockPatternUtils");
+            Object utils = lpu.getConstructor(android.content.Context.class).newInstance(this);
+            String credential = thrownBy(lpu.getMethod("getCredentialTypeForUser", int.class), utils, 0);
+            return "serverParams=" + server + " status=" + status + " credential=" + credential;
+        } catch (Throwable t) {
+            return "threw " + t;
+        }
+    }
+
+    /** A reflective call's outcome: "returned", or the simple name of what it threw ("absent" for the NullPointerException of a missing service binder). */
+    private static String thrownBy(java.lang.reflect.Method m, Object target, Object... args) throws ReflectiveOperationException {
+        try {
+            m.invoke(target, args);
+            return "returned";
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            return e.getCause() instanceof NullPointerException ? "absent" : e.getCause().getClass().getSimpleName();
         }
     }
 

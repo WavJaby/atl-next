@@ -425,6 +425,47 @@ mirrors = [
     "frameworks/base/core/java/android/content/AttributionSource.java#checkCallingUid",
 ]
 
+[auth]
+src = ["crates/atl-services/src/auth.rs"]
+mirrors = [
+    "frameworks/base/services/core/java/com/android/server/biometrics/AuthService.java#checkPermission",
+    "frameworks/base/services/core/java/com/android/server/biometrics/AuthService.java#checkInternalPermission",
+    "frameworks/base/services/core/java/com/android/server/biometrics/AuthService.java#canAuthenticate",
+    "frameworks/base/services/core/java/com/android/server/biometrics/AuthService.java#getLastAuthenticationTime",
+    "frameworks/base/services/core/java/com/android/server/biometrics/AuthService.java#getAuthenticatorIds",
+    "frameworks/base/services/core/java/com/android/server/biometrics/AuthService.java#getButtonLabel",
+    "frameworks/base/services/core/java/com/android/server/biometrics/BiometricService.java#canAuthenticate",
+    "frameworks/base/services/core/java/com/android/server/biometrics/BiometricService.java#getSupportedModalities",
+    "frameworks/base/services/core/java/com/android/server/biometrics/PreAuthInfo.java#getInternalStatus",
+    "frameworks/base/services/core/java/com/android/server/biometrics/PreAuthInfo.java#getCanAuthenticateResult",
+    "frameworks/base/services/core/java/com/android/server/biometrics/Utils.java#isValidAuthenticatorConfig",
+    "frameworks/base/services/core/java/com/android/server/biometrics/Utils.java#authenticatorStatusToBiometricConstant",
+    "frameworks/base/services/core/java/com/android/server/biometrics/Utils.java#biometricConstantsToBiometricManager",
+]
+
+[lock_settings]
+src = ["crates/atl-services/src/lock_settings.rs"]
+mirrors = [
+    "frameworks/base/services/core/java/com/android/server/locksettings/LockSettingsService.java#checkDatabaseReadPermission",
+    "frameworks/base/services/core/java/com/android/server/locksettings/LockSettingsService.java#getCredentialType",
+    "frameworks/base/services/core/java/com/android/server/locksettings/LockSettingsService.java#getPinLength",
+    "frameworks/base/services/core/java/com/android/server/locksettings/LockSettingsService.java#refreshStoredPinLength",
+    "frameworks/base/services/core/java/com/android/server/locksettings/LockSettingsService.java#hasSecureLockScreen",
+    "frameworks/base/services/core/java/com/android/server/locksettings/LockSettingsStorage.java#setString",
+    "frameworks/base/services/core/java/com/android/server/locksettings/LockSettingsStorage.java#getBoolean",
+    "frameworks/base/services/core/java/com/android/server/locksettings/LockSettingsStorage.java#getLong",
+    "frameworks/base/services/core/java/com/android/server/locksettings/recoverablekeystore/RecoverableKeyStoreManager.java#checkRecoverKeyStorePermission",
+    "frameworks/base/services/core/java/com/android/server/locksettings/recoverablekeystore/RecoverableKeyStoreManager.java#getKeyChainSnapshot",
+    "frameworks/base/services/core/java/com/android/server/locksettings/recoverablekeystore/RecoverableKeyStoreManager.java#setServerParams",
+    "frameworks/base/services/core/java/com/android/server/locksettings/recoverablekeystore/RecoverableKeyStoreManager.java#setRecoveryStatus",
+    "frameworks/base/services/core/java/com/android/server/locksettings/recoverablekeystore/RecoverableKeyStoreManager.java#getRecoveryStatus",
+    "frameworks/base/services/core/java/com/android/server/locksettings/recoverablekeystore/RecoverableKeyStoreManager.java#setRecoverySecretTypes",
+    "frameworks/base/services/core/java/com/android/server/locksettings/recoverablekeystore/RecoverableKeyStoreManager.java#getRecoverySecretTypes",
+    "frameworks/base/services/core/java/com/android/server/locksettings/recoverablekeystore/RecoverableKeyStoreManager.java#closeSession",
+    "frameworks/base/services/core/java/com/android/server/locksettings/recoverablekeystore/RecoverableKeyStoreManager.java#removeKey",
+    "frameworks/base/services/core/java/com/android/server/locksettings/recoverablekeystore/RecoverableKeyStoreManager.java#getKey",
+]
+
 [restrictions]
 src = ["crates/atl-services/src/restrictions.rs"]
 mirrors = [

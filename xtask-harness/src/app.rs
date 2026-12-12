@@ -231,7 +231,7 @@ const MEDIAPLAYER: &str = "AtlTest: mediaplayer: ";
 const MEDIAPLAYER_START: &str = "MediaPlayerNative: start called in state 1";
 /// The names for which an ordinary app's getSystemService answers null today (`!`: throws): services ATL does not publish, or that a phone also hides from an app without the hardware or the permission.
 /// The literal is what the run shows, not what a phone answers: publishing a service takes its name out.
-const NULL_SERVICES: &str = "adb advanced_protection ambient_context app_function app_hibernation app_prediction appwidget attestation_verification authentication_policy biometric blocked_numbers broadcastradio bugreport color_display! consumer_ir content_capture contexthub contextual_search dataloader_manager device_lock device_state! dream dynamic_system ecm_enhanced_confirmation ethernet face file_integrity fingerprint font game hardware_properties hdmi_control healthconnect incremental intrusion_detection ipsec iris lights media_metrics media_quality media_router! midi nearby netd netpolicy network_score network_watchlist oem_lock on_device_intelligence pac_proxy people permission_controller! persistent_data_block ranging reboot_readiness recovery role rttmanager search! search_ui security_state sensor_privacy serial servicediscovery shared_connectivity smartspace soundtrigger storagestats supervision system_update test_network! textservices time_detector time_manager time_zone_detector translation transparency tv_ad tv_input tv_interactive_app tv_tuner_resource_mgr ui_translation usb uwb virtualdevice virtualization vpn_management! vrmanager wallpaper_effects_generation wearable_sensing webviewupdate wifi wifi_usd wifiaware wifip2p wifirtt wifiscanner";
+const NULL_SERVICES: &str = "adb advanced_protection ambient_context app_function app_hibernation app_prediction appwidget attestation_verification authentication_policy blocked_numbers broadcastradio bugreport color_display! consumer_ir content_capture contexthub contextual_search dataloader_manager device_lock device_state! dream dynamic_system ecm_enhanced_confirmation ethernet face file_integrity fingerprint font game hardware_properties hdmi_control healthconnect incremental intrusion_detection ipsec iris lights media_metrics media_quality media_router! midi nearby netd netpolicy network_score network_watchlist oem_lock on_device_intelligence pac_proxy people permission_controller! persistent_data_block ranging reboot_readiness recovery role rttmanager search! search_ui security_state sensor_privacy serial servicediscovery shared_connectivity smartspace soundtrigger storagestats supervision system_update test_network! textservices time_detector time_manager time_zone_detector translation transparency tv_ad tv_input tv_interactive_app tv_tuner_resource_mgr ui_translation usb uwb virtualdevice virtualization vpn_management! vrmanager wallpaper_effects_generation wearable_sensing webviewupdate wifi wifi_usd wifiaware wifip2p wifirtt wifiscanner";
 
 /// Main.onCreate's lines for services an app reaches through a manager that is null without them: (servicemanager name, line prefix, expected value; None = derived from the host, [`service_want`]). A missing service logs `absent`.
 /// connectivity: [`connectivity_want`].
@@ -298,7 +298,23 @@ const NULL_SERVICES: &str = "adb advanced_protection ambient_context app_functio
 /// grammatical_inflection: Main.grammatical, an app without READ_SYSTEM_GRAMMATICAL_GENDER or CHANGE_CONFIGURATION and no stored gender: Settings.System.getConfiguration (which asks the manager's peek; SystemServiceRegistry fetches it with getService,
 /// so a missing service was gms's MinuteMaidActivity NullPointerException) and the peek answer GRAMMATICAL_GENDER_NOT_SPECIFIED (0), the app's set of 0 returns, getSystemGrammaticalGender and the system-wide set are SecurityException.
 /// performance_hint: HintManagerService advertises -1 with no hint support and rejects session creation, which libandroid surfaces as a null Java session.
-const SERVICE_LINES: [(&str, &str, Option<&str>); 40] = [
+/// auth: Main.biometric, BiometricManager.canAuthenticate with no sensor and no credential: BIOMETRIC_ERROR_NO_HARDWARE (12) for biometric alone, BIOMETRIC_ERROR_NONE_ENROLLED (11) once DEVICE_CREDENTIAL is asked,
+/// a SecurityException for an invalid authenticator set (BiometricService.canAuthenticate); a missing service was gms's SetupServices NullPointerException.
+/// lock_settings: Main.recovery, RecoveryController.setServerParams / getRecoveryStatus and LockPatternUtils.getCredentialTypeForUser from an app without RECOVER_KEYSTORE or ACCESS_KEYGUARD_SECURE_STORAGE: SecurityException each
+/// (a missing service was gms's KeySyncIntentOperation NullPointerException, "absent" here).
+const SERVICE_LINES: [(&str, &str, Option<&str>); 42] = [
+    (
+        "auth",
+        "AtlTest: biometric: ",
+        Some("strong=12 credential=11 both=11 invalid=SecurityException"),
+    ),
+    (
+        "lock_settings",
+        "AtlTest: recovery: ",
+        Some(
+            "serverParams=SecurityException status=SecurityException credential=SecurityException",
+        ),
+    ),
     (
         "grammatical_inflection",
         "AtlTest: grammatical: ",
