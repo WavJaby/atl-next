@@ -35,14 +35,29 @@ pub struct TaskSize {
     pub height: i32,
 }
 
+/// A process that shows a Task of another process: `opened` once its OPEN_TASK went out.
+struct Viewer {
+    pid: i32,
+    opened: bool,
+}
+
+/// The exported handle of a Task's host window (xdg-foreign): `Asked` until the host answers (TASK_HANDLE), then what it answered; `Known(None)`: the desktop gave none, the viewers' windows are unparented.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Handle {
+    Asked,
+    Known(Option<String>),
+}
+
 /// What the services keep per Task: the uid of the app it belongs to (checked by the registry), the package of the launch that made it (the window's app id, TASK_INFO), and its size: the initial bounds at creation, then each SET_BOUNDS.
 struct TaskRecord<C> {
     owner: u32,
     package: String,
     /// the pid of the process whose window shows the Task (its root activity's process when the Task is made)
     host: i32,
-    /// the pids of the other processes that show the Task as child toplevels of the host's window (a record of another package or process in the Task, W1): each opens its own toplevel for the Task
-    viewers: Vec<i32>,
+    /// the other processes that show the Task as child toplevels of the host's window (a record of another package or process in the Task, W1): each opens its own toplevel for the Task
+    viewers: Vec<Viewer>,
+    /// the host window's xdg-foreign handle, asked of the host once the first viewer needs it
+    handle: Option<Handle>,
     container_token: Option<C>,
     size: TaskSize,
     /// The seq of the override this size makes (config_seq).
@@ -262,6 +277,7 @@ impl<C: Clone + PartialEq> Tasks<C> {
                 package: package.to_owned(),
                 host,
                 viewers: Vec::new(),
+                handle: None,
                 container_token: None,
                 size,
                 config_seq: 0,
@@ -290,8 +306,8 @@ impl<C: Clone + PartialEq> Tasks<C> {
     pub fn add_viewer(&self, task: TaskId, pid: i32) -> bool {
         let mut st = self.lock();
         match st.tasks.get_mut(&task) {
-            Some(t) if t.host != pid && !t.viewers.contains(&pid) => {
-                t.viewers.push(pid);
+            Some(t) if t.host != pid && !t.viewers.iter().any(|v| v.pid == pid) => {
+                t.viewers.push(Viewer { pid, opened: false });
                 true
             }
             _ => false,
@@ -303,7 +319,7 @@ impl<C: Clone + PartialEq> Tasks<C> {
         self.lock()
             .tasks
             .get(&task)
-            .map(|t| t.viewers.clone())
+            .map(|t| t.viewers.iter().map(|v| v.pid).collect())
             .unwrap_or_default()
     }
 
@@ -312,7 +328,7 @@ impl<C: Clone + PartialEq> Tasks<C> {
         self.lock()
             .tasks
             .get(&task)
-            .is_some_and(|t| t.host == pid || t.viewers.contains(&pid))
+            .is_some_and(|t| t.host == pid || t.viewers.iter().any(|v| v.pid == pid))
     }
 
     /// The Tasks `pid` shows as a child toplevel, oldest first; the Tasks it hosts are [`Tasks::hosted_by`].
@@ -320,9 +336,19 @@ impl<C: Clone + PartialEq> Tasks<C> {
         self.lock()
             .tasks
             .iter()
-            .filter(|(_, t)| t.viewers.contains(&pid))
+            .filter(|(_, t)| t.viewers.iter().any(|v| v.pid == pid))
             .map(|(id, _)| *id)
             .collect()
+    }
+
+    /// The process `pid` ended, or left the Task: it shows `task` no more. True when it was a viewer of it.
+    pub fn remove_viewer(&self, task: TaskId, pid: i32) -> bool {
+        let mut st = self.lock();
+        st.tasks.get_mut(&task).is_some_and(|t| {
+            let had = t.viewers.len();
+            t.viewers.retain(|v| v.pid != pid);
+            t.viewers.len() != had
+        })
     }
 
     /// The process `pid` ended: it shows no Task as a child any more. The Tasks it was a viewer of, oldest first.
@@ -332,10 +358,48 @@ impl<C: Clone + PartialEq> Tasks<C> {
             .iter_mut()
             .filter_map(|(id, t)| {
                 let had = t.viewers.len();
-                t.viewers.retain(|v| *v != pid);
+                t.viewers.retain(|v| v.pid != pid);
                 (t.viewers.len() != had).then_some(*id)
             })
             .collect()
+    }
+
+    /// `pid`'s OPEN_TASK of `task` goes out now: true once per viewer (false for a viewer already opened, the host or no viewer).
+    pub fn mark_opened(&self, task: TaskId, pid: i32) -> bool {
+        let mut st = self.lock();
+        st.tasks
+            .get_mut(&task)
+            .and_then(|t| t.viewers.iter_mut().find(|v| v.pid == pid))
+            .is_some_and(|v| !std::mem::replace(&mut v.opened, true))
+    }
+
+    /// The host window's handle as far as known; None: not asked yet.
+    pub fn handle(&self, task: TaskId) -> Option<Handle> {
+        self.lock().tasks.get(&task).and_then(|t| t.handle.clone())
+    }
+
+    /// The handle is wanted: true when this call is the one that asks the host (the state was unasked), so one EXPORT_TASK goes out per Task.
+    pub fn ask_handle(&self, task: TaskId) -> bool {
+        let mut st = self.lock();
+        match st.tasks.get_mut(&task) {
+            Some(t) if t.handle.is_none() => {
+                t.handle = Some(Handle::Asked);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The host answered with `handle` (None: the desktop gave none). True when the Task was waiting for it.
+    pub fn set_handle(&self, task: TaskId, handle: Option<String>) -> bool {
+        let mut st = self.lock();
+        match st.tasks.get_mut(&task) {
+            Some(t) if t.handle == Some(Handle::Asked) => {
+                t.handle = Some(Handle::Known(handle));
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Forgets `task` (its last activity is gone, or its process died): its record, the tokens bound to it and the processes that follow it (they carry the global configuration until
@@ -1061,6 +1125,28 @@ mod tests {
         assert!(t.remove(first));
         assert!(t.viewers(first).is_empty());
         assert!(!t.shows(first, 51));
+    }
+
+    /// The host's handle is asked once per Task, answered once, and a viewer's OPEN_TASK is marked once; a viewer that leaves is out of the Task.
+    #[test]
+    fn a_task_asks_its_host_for_the_handle_once() {
+        let t = tasks();
+        let task = t.new_task(7, "com.example.app", HOST, three_quarters());
+        assert_eq!(t.handle(task), None);
+        assert!(!t.set_handle(task, Some("h".into())), "not asked");
+        assert!(t.ask_handle(task));
+        assert!(!t.ask_handle(task), "once");
+        assert_eq!(t.handle(task), Some(Handle::Asked));
+        assert!(t.set_handle(task, Some("h".into())));
+        assert!(!t.set_handle(task, None), "answered once");
+        assert_eq!(t.handle(task), Some(Handle::Known(Some("h".into()))));
+        assert!(!t.mark_opened(task, 50), "no viewer yet");
+        assert!(t.add_viewer(task, 50));
+        assert!(t.mark_opened(task, 50));
+        assert!(!t.mark_opened(task, 50), "once");
+        assert!(t.remove_viewer(task, 50));
+        assert!(!t.remove_viewer(task, 50));
+        assert!(!t.shows(task, 50));
     }
 
     /// A relayout's placement replaces the add's, and `resized` reads it back per window.

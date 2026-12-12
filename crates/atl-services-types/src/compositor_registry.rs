@@ -29,6 +29,9 @@ pub const KEY_MAP: u32 = 7;
 /// The transaction every app process's compositor sends at its start, before the compositor is made (any process mode): no arguments. Reply: the display the services answer with now, a String16 in the
 /// `WxH@hz,dpi,rotation` form (display_model.rs `DisplayModel::to_arg`), as [`REPORT_MONITOR`]'s reply: one owner, so a process started after a monitor change starts on the changed display. Any caller.
 pub const GET_DISPLAY: u32 = 8;
+/// The transaction a UI-mode app process sends to answer the UI agent's EXPORT_TASK: the Task's number (i32), then the xdg-foreign handle of that Task's window (nullable String16; null: the desktop gave none, the window is not mapped, or it is gone).
+/// The caller's pid must be the Task's host process (tasks.rs). Reply: a status only. The services then open the Task in each process that shows it for the host (OPEN_TASK, the handle as its parent), or with none: an unparented window, counted.
+pub const TASK_HANDLE: u32 = 9;
 /// The system property holding the headless pointer script (atld `--headless-pointer`, parsed by atl-composer `input::parse_script`), delivered to the app with its other environment. Unset: no input thread; the window handoff still works.
 pub const POINTER_PROPERTY: &str = "ro.atl.headless.pointer";
 /// The system property selecting an app process's UI mode (atld `--ui`): `gtk` presents the compositor's scenes into a GTK window of the process, on its main thread (atl-app-launcher lib.rs `start_ui`, atl-composer). Unset: headless.

@@ -176,6 +176,8 @@ pub(crate) struct Started {
     pub code: i32,
     pub open: Option<TaskOpen>,
     pub waiting: Option<WaitingStart>,
+    /// the new record runs in an attached process that is not its Task's host: that process shows the Task as a child toplevel (Tasks::add_viewer, made under the machine lock before the launch is sent, so its first window is admitted); the caller asks for its window
+    pub viewer: Option<(TaskId, i32)>,
 }
 
 impl Started {
@@ -184,6 +186,7 @@ impl Started {
             code,
             open: None,
             waiting: None,
+            viewer: None,
         }
     }
 }
@@ -213,6 +216,8 @@ pub(crate) struct Destroyed {
     pub task_empty: bool,
     pub pid: i32,
     pub idle: bool,
+    /// the record's process holds no other record of `task`: if it shows the Task as a child toplevel, that window goes
+    pub pid_left: bool,
 }
 
 /// A Task whose window a start wants shown: `new` -> made by this start (its window does not exist yet), else a reused Task brought to front. `opener`: the source's Task.
@@ -991,6 +996,7 @@ impl ActivityTasks {
                 code: plan.code(),
                 open,
                 waiting: None,
+                viewer: None,
             });
         }
         let token = token::new();
@@ -1040,12 +1046,18 @@ impl ActivityTasks {
             user_leaving: plan.user_leaving,
             waiting,
         };
+        // an attached process that is not the Task's host shows the Task as a child toplevel: registered before the launch goes out (machine -> tasks), so its window is admitted
+        let viewer = proc
+            .as_ref()
+            .filter(|p| self.tasks.add_viewer(task, p.pid))
+            .map(|p| (task, p.pid));
         commands.extend(m.push_with(task, token.clone(), owner, launch, push));
         self.note_settle(&m);
         self.send(&m, commands);
         Ok(Started {
             code: plan.code(),
             open,
+            viewer,
             waiting: waiting.then(|| WaitingStart {
                 token,
                 uid: target_uid,
@@ -1374,7 +1386,30 @@ impl ActivityTasks {
             task_empty,
             pid,
             idle: !m.holds_any(|o| o.pid == pid),
+            pid_left: !m.records(task).any(|(_, o)| o.pid == pid),
         })
+    }
+
+    /// A record of the app `uid` is in `task`, in any process: the app may size and close the Task as its child window shows it (registry SET_BOUNDS, REMOVE_TASK).
+    pub(crate) fn has_record(&self, task: TaskId, uid: u32) -> bool {
+        self.machine().records(task).any(|(_, o)| o.uid == uid)
+    }
+
+    /// A record of the app `uid` is in some Task (an app with a window: registry REPORT_MONITOR).
+    pub(crate) fn has_record_any(&self, uid: u32) -> bool {
+        self.machine().holds_any(|o| o.uid == uid)
+    }
+
+    /// The pids of the processes with a record in `task` (its host and its viewers).
+    pub(crate) fn pids_of_task(&self, task: TaskId) -> Vec<i32> {
+        let m = self.machine();
+        let mut pids: Vec<i32> = Vec::new();
+        for (_, o) in m.records(task) {
+            if o.pid != 0 && !pids.contains(&o.pid) {
+                pids.push(o.pid);
+            }
+        }
+        pids
     }
 
     /// A record of the process `pid` is in a Task other than `task` (Machine::holds_other_task).

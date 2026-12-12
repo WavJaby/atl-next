@@ -17,7 +17,7 @@ use crate::tasks::{DisplayChange, TaskId, TaskSize, Tasks};
 use crate::ui_agents::{AppProcess, UiAgents};
 use atl_services_types::compositor_registry::{
     DESCRIPTOR, GET_COMPOSER, GET_DISPLAY, KEY_MAP, REGISTER, REMOVE_TASK, REPORT_MONITOR,
-    SET_BOUNDS, TASK_INFO,
+    SET_BOUNDS, TASK_HANDLE, TASK_INFO,
 };
 use atl_services_types::display_model::DisplayModel;
 use atl_services_types::permission::{SHELL_UID, SYSTEM_UID};
@@ -70,6 +70,14 @@ pub trait ICompositorRegistry: Interface {
 
     /// GET_DISPLAY: the display the services answer with now (compositor_registry.rs GET_DISPLAY).
     fn display(&self) -> Result<DisplayModel, StatusCode>;
+
+    /// TASK_HANDLE once its arguments are read: the process `caller_pid` (the Task's host) exported Task `task`'s window as `handle` (None: no handle). Others are refused.
+    fn task_handle(
+        &self,
+        caller_pid: i32,
+        task: i32,
+        handle: Option<&str>,
+    ) -> Result<(), StatusCode>;
 }
 
 declare_binder_interface! {
@@ -90,6 +98,7 @@ fn method_name(code: TransactionCode) -> Option<&'static str> {
         (REMOVE_TASK, "REMOVE_TASK"),
         (KEY_MAP, "KEY_MAP"),
         (GET_DISPLAY, "GET_DISPLAY"),
+        (TASK_HANDLE, "TASK_HANDLE"),
     ]
     .into_iter()
     .find_map(|(c, n)| (c == code).then_some(n))
@@ -179,6 +188,11 @@ fn dispatch(
     if code == GET_DISPLAY {
         return reply.write(&service.display()?.to_arg());
     }
+    if code == TASK_HANDLE {
+        let task: i32 = data.read()?;
+        let handle: Option<String> = data.read()?;
+        return service.task_handle(ThreadState::get_calling_pid(), task, handle.as_deref());
+    }
     if code == KEY_MAP {
         let device_id: i32 = data.read()?;
         return reply.write(&service.key_map(device_id)?);
@@ -217,6 +231,10 @@ impl ICompositorRegistry for BpCompositorRegistry {
     }
 
     fn display(&self) -> Result<DisplayModel, StatusCode> {
+        Err(StatusCode::INVALID_OPERATION)
+    }
+
+    fn task_handle(&self, _: i32, _: i32, _: Option<&str>) -> Result<(), StatusCode> {
         Err(StatusCode::INVALID_OPERATION)
     }
 
@@ -268,6 +286,15 @@ impl ICompositorRegistry for Binder<BnCompositorRegistry> {
     fn display(&self) -> Result<DisplayModel, StatusCode> {
         self.0.display()
     }
+
+    fn task_handle(
+        &self,
+        caller_pid: i32,
+        task: i32,
+        handle: Option<&str>,
+    ) -> Result<(), StatusCode> {
+        self.0.task_handle(caller_pid, task, handle)
+    }
 }
 
 struct Registry {
@@ -282,10 +309,13 @@ struct Registry {
 impl Interface for Registry {}
 
 impl Registry {
-    /// `task` (its wire number) when `caller_uid` owns it; otherwise PERMISSION_DENIED, its cause set for the reply hook's count.
+    /// `task` (its wire number) when `caller_uid` owns it or holds a record of it (the app of a callee activity shown in the Task's window, W1: its child window sizes and closes the Task as the root's would,
+    /// AOSP removeTask); otherwise PERMISSION_DENIED, its cause set for the reply hook's count.
     fn owned_task(&self, caller_uid: u32, task: i32) -> Result<TaskId, StatusCode> {
         TaskId::from_raw(task)
-            .filter(|t| self.tasks.owner(*t) == Some(caller_uid))
+            .filter(|t| {
+                self.tasks.owner(*t) == Some(caller_uid) || self.activities.has_record(*t, caller_uid)
+            })
             .ok_or_else(|| {
                 atl_diag::set_cause(&format!("uid {caller_uid} does not own task {task}"));
                 StatusCode::PERMISSION_DENIED
@@ -300,6 +330,28 @@ impl ICompositorRegistry for Registry {
 
     fn display(&self) -> Result<DisplayModel, StatusCode> {
         Ok(self.tasks.display())
+    }
+
+    fn task_handle(
+        &self,
+        caller_pid: i32,
+        task: i32,
+        handle: Option<&str>,
+    ) -> Result<(), StatusCode> {
+        let task = TaskId::from_raw(task)
+            .filter(|t| self.tasks.host(*t) == Some(caller_pid))
+            .ok_or_else(|| {
+                atl_diag::set_cause(&format!("pid {caller_pid} hosts no task {task}"));
+                StatusCode::PERMISSION_DENIED
+            })?;
+        let _ = writeln!(
+            std::io::stderr(),
+            "services: task {} handle {}",
+            task.raw(),
+            if handle.is_some() { "exported" } else { "none" }
+        );
+        self.activities.task_handle(task, handle);
+        Ok(())
     }
 
     fn remove_task(&self, caller_uid: u32, task: i32) -> Result<(), StatusCode> {
@@ -353,8 +405,8 @@ impl ICompositorRegistry for Registry {
     }
 
     fn report_monitor(&self, caller_uid: u32, monitor: &str) -> Result<DisplayModel, StatusCode> {
-        // only an app with a window reports its monitor
-        if !self.tasks.owns_any(caller_uid) {
+        // only an app with a window reports its monitor: it owns a Task, or shows one as a child window (a record of its own in another app's Task)
+        if !self.tasks.owns_any(caller_uid) && !self.activities.has_record_any(caller_uid) {
             atl_diag::set_cause(&format!("uid {caller_uid} owns no task"));
             return Err(StatusCode::PERMISSION_DENIED);
         }

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 //! The app's UI agent (plan 8c, M3 slice 5): the binder an app process gives the compositor registry in REGISTER (compositor_registry.rs), and the call the window service makes on it.
-//! `IUiAgent` (descriptor `atl.IUiAgent`) has fifteen transactions. Every call about one window names its Task first (i32, tasks.rs TaskId::raw): WINDOW_SURFACE, INPUT_SERVER, MINIMIZE, RESIZE, TASK_TITLE, POINTER_ICON. DISPLAY (synchronous, from every display change before any app hears of it): the display the services answer with now (String16, DisplayModel `to_arg`, as registry GET_DISPLAY) in, nothing out; the agent's composer answers SurfaceFlinger's queries with it from then on, as AOSP changes the SurfaceFlinger mode before DisplayManagerService's event. RESIZE (oneway, from an orientation request's reshape): the Task's wanted content size (width, height: i32, physical px) in; the agent asks the desktop for that window size, and the size the compositor grants comes back as the Task's bounds (SET_BOUNDS). TASK_TITLE (oneway, from setTaskDescription): the Task's TaskDescription label (nullable String16), then its root activity's package and class (String16) in; the agent titles its window with the label, else with that activity's label as the app's PackageManager loads it. MINIMIZE (oneway, from onBackPressed's moveTaskToBack): nothing in; the agent minimizes its window. DIM_LAYER: a dimming window's layer id, dim amount (f32), dim width and height (i32) in, nothing out; the agent keeps a black colour layer
+//! `IUiAgent` (descriptor `atl.IUiAgent`) has seventeen transactions. Every call about one window names its Task first (i32, tasks.rs TaskId::raw): WINDOW_SURFACE, INPUT_SERVER, MINIMIZE, RESIZE, TASK_TITLE, POINTER_ICON. DISPLAY (synchronous, from every display change before any app hears of it): the display the services answer with now (String16, DisplayModel `to_arg`, as registry GET_DISPLAY) in, nothing out; the agent's composer answers SurfaceFlinger's queries with it from then on, as AOSP changes the SurfaceFlinger mode before DisplayManagerService's event. RESIZE (oneway, from an orientation request's reshape): the Task's wanted content size (width, height: i32, physical px) in; the agent asks the desktop for that window size, and the size the compositor grants comes back as the Task's bounds (SET_BOUNDS). TASK_TITLE (oneway, from setTaskDescription): the Task's TaskDescription label (nullable String16), then its root activity's package and class (String16) in; the agent titles its window with the label, else with that activity's label as the app's PackageManager loads it. MINIMIZE (oneway, from onBackPressed's moveTaskToBack): nothing in; the agent minimizes its window. DIM_LAYER: a dimming window's layer id, dim amount (f32), dim width and height (i32) in, nothing out; the agent keeps a black colour layer
 //! just below that layer (WMS Dimmer), amount <= 0 drops it. POST_DRAW_TRANSACTION: a window's post-draw Transaction (finishDrawing), its bytes and objects, in; the composer applies it. INPUT_METHOD: nothing in, the app's in-app input method (an IInputMethod binder, atl-ime) out, or null; IMMS-lite binds it where AOSP binds an IME service (ime_bind.rs). POINTER_ICON (oneway, from the input service's setPointerIcon): the icon type (i32, PointerIconType) in; the agent sets its window's cursor. WINDOW_SURFACE: the layer's name (String16) in, the window's SurfaceControl (codecs/android/view/SurfaceControl.rs, Part form) out.
-//! OPEN_TASK (oneway, after a start chose a Task of the process: a new one, or one brought to front; and at REGISTER for each hosted Task beyond the one TASK_INFO answered): the Task, its opener (0: none), its size (width, height: i32, physical px), dpi (i32) and package (String16) in;
+//! OPEN_TASK (oneway, after a start chose a Task of the process: a new one, or one brought to front; and at REGISTER for each hosted Task beyond the one TASK_INFO answered): the Task, its opener (0: none), its size (width, height: i32, physical px), dpi (i32), package (String16) and parent (nullable String16: the xdg-foreign handle of the toplevel that shows the Task for its host, the window opens as a child of it; null: a window of its own) in;
 //! the agent opens that Task's window, or brings the open one to front (idempotent). CLOSE_TASK (oneway, when a Task leaves while its process lives on): the Task in; the agent closes its window, after the first present of a Task it opened that has not presented yet (multi-task-windows S3).
+//! EXPORT_TASK (oneway, when another process is to show a Task this process hosts): the Task in; the agent exports that Task's window (xdg-foreign) and answers on the registry, TASK_HANDLE (compositor_registry.rs), with the handle, or null when its desktop gives none.
 //! WINDOW_POSITION: a window's layer id (i32) and its frame's origin in its Task (x, y: i32) in, nothing out; the agent sets the layer's position, as WMS does on the window's SurfaceControl (WindowState.updateSurfacePosition -> Transaction.setPosition).
 //! INPUT_SERVER: a window's input channel token (strong binder, the token both channel ends carry: AOSP keys a dispatcher connection by it) and server end (an fd, ParcelFileDescriptor) and the window's LayoutParams flags (i32) in, nothing out.
 //! REMOVE_INPUT: a removed window's input channel token in, nothing out: the agent drops that channel (WindowState.disposeInputChannel -> InputDispatcher::removeInputChannel).
@@ -47,10 +48,12 @@ pub const TASK_TITLE: TransactionCode = 12;
 pub const RESIZE: TransactionCode = 13;
 /// The display the services answer with now (DisplayModel `to_arg`) in, nothing out. Synchronous: the services notify the apps only after every composer has it.
 pub const DISPLAY: TransactionCode = 14;
-/// A Task to show in (oneway): Task, opener (0: none), width, height (physical px), dpi (i32), package (String16). Nothing out.
+/// A Task to show in (oneway): Task, opener (0: none), width, height (physical px), dpi (i32), package (String16), parent (nullable String16, an exported toplevel handle). Nothing out.
 pub const OPEN_TASK: TransactionCode = 15;
 /// A Task that left while its process lives on, in (oneway). Nothing out.
 pub const CLOSE_TASK: TransactionCode = 16;
+/// A Task of this process whose window another process shows as a child, in (oneway). Nothing out: the handle comes back as the registry's TASK_HANDLE.
+pub const EXPORT_TASK: TransactionCode = 17;
 /// The interface name counters use.
 const INTERFACE: &str = "IUiAgent";
 
@@ -77,7 +80,8 @@ pub trait IUiAgent: Interface {
     fn resize(&self, task: i32, width: i32, height: i32) -> Result<(), StatusCode>;
     /// The display changed: `display` (DisplayModel `to_arg`) is the one the app's composer answers with from now on (SurfaceFlinger's mode, the vsync interval, tilt's rotation).
     fn set_display(&self, display: &str) -> Result<(), StatusCode>;
-    /// Task `task` of the process is shown: its window opens at `width` x `height` physical px and `dpi`, titled and app-id'd by `package`; `opener` (0: none) is the Task whose start made it. A Task whose window is open: that window, to front.
+    /// Task `task` of the process is shown: its window opens at `width` x `height` physical px and `dpi`, titled and app-id'd by `package`; `opener` (0: none) is the Task whose start made it; `parent` (the exported handle of the process that hosts the Task) makes the window its child, None a window of its own. A Task whose window is open: that window, to front.
+    #[allow(clippy::too_many_arguments)]
     fn open_task(
         &self,
         task: i32,
@@ -86,7 +90,10 @@ pub trait IUiAgent: Interface {
         height: i32,
         dpi: i32,
         package: &str,
+        parent: Option<&str>,
     ) -> Result<(), StatusCode>;
+    /// Task `task` of the process is wanted as a parent by another process: the agent exports its window and tells the registry (TASK_HANDLE).
+    fn export_task(&self, task: i32) -> Result<(), StatusCode>;
     /// Task `task` left and its process lives on: its window closes (held while a Task it opened has not presented yet).
     fn close_task(&self, task: i32) -> Result<(), StatusCode>;
     /// The app's Task description changed: its window's title is `label` (Task.updateTaskDescription's merged label), else the label of the root activity `package`/`class` (what recents shows).
@@ -133,6 +140,7 @@ fn method_name(code: TransactionCode) -> Option<&'static str> {
         (DISPLAY, "DISPLAY"),
         (OPEN_TASK, "OPEN_TASK"),
         (CLOSE_TASK, "CLOSE_TASK"),
+        (EXPORT_TASK, "EXPORT_TASK"),
         (TASK_TITLE, "TASK_TITLE"),
         (WINDOW_POSITION, "WINDOW_POSITION"),
         (INPUT_METHOD, "INPUT_METHOD"),
@@ -216,7 +224,20 @@ fn dispatch(
             let height: i32 = data.read()?;
             let dpi: i32 = data.read()?;
             let package: String = data.read()?;
-            service.open_task(task, opener, width, height, dpi, &package)
+            let parent: Option<String> = data.read()?;
+            service.open_task(
+                task,
+                opener,
+                width,
+                height,
+                dpi,
+                &package,
+                parent.as_deref(),
+            )
+        }
+        EXPORT_TASK => {
+            let task: i32 = data.read()?;
+            service.export_task(task)
         }
         CLOSE_TASK => {
             let task: i32 = data.read()?;
@@ -343,6 +364,7 @@ impl IUiAgent for BpUiAgent {
         height: i32,
         dpi: i32,
         package: &str,
+        parent: Option<&str>,
     ) -> Result<(), StatusCode> {
         let binder = self.as_binder();
         let mut data = binder.prepare_transact()?;
@@ -352,7 +374,16 @@ impl IUiAgent for BpUiAgent {
         data.write(&height)?;
         data.write(&dpi)?;
         data.write(package)?;
+        data.write(&parent)?;
         binder.submit_transact(OPEN_TASK, data, binder::binder_impl::FLAG_ONEWAY)?;
+        Ok(())
+    }
+
+    fn export_task(&self, task: i32) -> Result<(), StatusCode> {
+        let binder = self.as_binder();
+        let mut data = binder.prepare_transact()?;
+        data.write(&task)?;
+        binder.submit_transact(EXPORT_TASK, data, binder::binder_impl::FLAG_ONEWAY)?;
         Ok(())
     }
 
@@ -523,8 +554,14 @@ impl IUiAgent for Binder<BnUiAgent> {
         height: i32,
         dpi: i32,
         package: &str,
+        parent: Option<&str>,
     ) -> Result<(), StatusCode> {
-        self.0.open_task(task, opener, width, height, dpi, package)
+        self.0
+            .open_task(task, opener, width, height, dpi, package, parent)
+    }
+
+    fn export_task(&self, task: i32) -> Result<(), StatusCode> {
+        self.0.export_task(task)
     }
 
     fn close_task(&self, task: i32) -> Result<(), StatusCode> {
