@@ -1241,10 +1241,13 @@ impl Plan {
         s.push_str(&stale_sh(&self.tag, &self.manifest_sha256));
         // the root and its data root (atld_run `fresh_data_root`, the only one a remote run takes): every run starts from a clean install, nothing left from the previous run on the target
         let data = crate::atld_run::fresh_data_root(Path::new(&self.root));
-        s.push_str(&format!(
-            "rm -rf {} {}\n",
+        // chmod first: the data root keeps AOSP modes (misc_ce 0551), which stop `rm -rf` (out_run::remove does the same on this host)
+        let (root, data) = (
             word(&out_path(&self.root)),
-            word(&out_path(&data.to_string_lossy()))
+            word(&out_path(&data.to_string_lossy())),
+        );
+        s.push_str(&format!(
+            "chmod -R u+rwX -- {root} {data} 2>/dev/null\nrm -rf {root} {data}\n"
         ));
         // the scratch dir and the dirs of the run files (a nested labwc's config dir is one of them), made before any file is written
         let mut dirs = vec![out_path(&self.scratch)];
@@ -2942,7 +2945,7 @@ fn remove_script(base: &str, names: &[String]) -> Result<String> {
         );
         let (q, lock) = (sh_quote(name), sh_quote(&format!("{name}/{RUN_LOCK}")));
         s.push_str(&format!(
-            "if flock -n -E 75 {lock} rm -rf -- {q}; then printf 'removed\\t%s\\n' {q}; else rc=$?; if [ \"$rc\" -eq 75 ]; then printf 'busy\\t%s\\n' {q}; else printf 'failed\\t%s\\t%s\\n' {q} \"$rc\"; fi; fi\n"
+            "if flock -n -E 75 {lock} sh -c 'chmod -R u+rwX -- \"$1\" 2>/dev/null; rm -rf -- \"$1\"' sh {q}; then printf 'removed\\t%s\\n' {q}; else rc=$?; if [ \"$rc\" -eq 75 ]; then printf 'busy\\t%s\\n' {q}; else printf 'failed\\t%s\\t%s\\n' {q} \"$rc\"; fi; fi\n"
         ));
     }
     s.push_str("exit 0\n");
@@ -3796,6 +3799,7 @@ mod tests {
             "exec 9>>.run.lock\n",
             "flock -n 9 || { echo \"remote run gl/run: busy, another run, check or prune holds $(pwd)\" >&2; exit 6; }\n",
             "test -f '.bundle-abc123' || { echo \"remote run gl/run: stale: another push replaced the bundle\" >&2; exit 7; }\n",
+            "chmod -R u+rwX -- \"$BASE/out/gl/run/root\" \"$BASE/out/gl/run/root.data\" 2>/dev/null\n",
             "rm -rf \"$BASE/out/gl/run/root\" \"$BASE/out/gl/run/root.data\"\n",
             "mkdir -p \"$BASE/out/gl/run/scratch\"\n",
             "sed \"s|@BASE@|$BASE|g\" > \"$BASE/out/gl/run/scratch/package-0.json\" <<'ATL_EOF'\n",
@@ -5492,7 +5496,9 @@ esac
         let s = remove_script("atl-next-run", &["slot-2".to_owned()]).expect("script");
         assert!(s.starts_with("cd 'atl-next-run' || exit 2\n"), "{s}");
         assert!(
-            s.contains("if flock -n -E 75 'slot-2/.run.lock' rm -rf -- 'slot-2'; then"),
+            s.contains(
+                "if flock -n -E 75 'slot-2/.run.lock' sh -c 'chmod -R u+rwX -- \"$1\" 2>/dev/null; rm -rf -- \"$1\"' sh 'slot-2'; then"
+            ),
             "{s}"
         );
     }

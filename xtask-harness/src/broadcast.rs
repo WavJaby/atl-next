@@ -284,7 +284,9 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let (sender_uri, recv_uri) = (format!("package:{sender}"), format!("package:{receiver}"));
     // the device's data root, kept across the boot run and the reinstall run (atld's install record, the package list and the opt-in); the connectivity run below stays fresh
     let data = work.join("data");
-    let _ = std::fs::remove_dir_all(&data);
+    if data.exists() {
+        xtask::out_run::remove(&data)?;
+    }
     let kept_runtime = |autostart: &[&str]| -> Result<Runtime> {
         Ok(Runtime::new(
             root,

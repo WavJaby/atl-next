@@ -1906,6 +1906,16 @@ impl Runtime {
     }
 }
 
+/// Removes the previous run's root and data root. A data root keeps AOSP modes (`atl_data_root::prepare_checkin`: misc_ce 0551), so a plain `remove_dir_all` fails EACCES on the next start: `out_run::remove` restores owner write first.
+fn clear_previous_roots<'a>(dirs: impl IntoIterator<Item = &'a PathBuf>) -> Result<()> {
+    for dir in dirs {
+        if dir.exists() {
+            xtask::out_run::remove(dir)?;
+        }
+    }
+    Ok(())
+}
+
 /// A gate's throwaway data root: `<root>.data` beside the run's root (atld refuses a data root inside the root), removed with the root at each start. Keeps gates hermetic: atld's default is the user's own.
 pub fn fresh_data_root(root: &Path) -> PathBuf {
     let mut name = root.file_name().unwrap_or_default().to_os_string();
@@ -1942,7 +1952,7 @@ pub fn clear_package_data(data_root: &Path, package: &str) -> Result<()> {
     }
     for dir in dirs {
         if dir.exists() {
-            std::fs::remove_dir_all(&dir).with_context(|| format!("clearing {}", dir.display()))?;
+            xtask::out_run::remove(&dir)?;
         }
     }
     // ShortcutService.handlePackageDataCleared drops the package's shortcuts: its file in the services' state dir (atl_data_root::system_dir, atl_services::shortcut::package_file)
@@ -2319,12 +2329,7 @@ impl Runtime {
         std::fs::create_dir_all(&run.scratch)?;
         // atld makes the root again itself, but only once it runs: a poll must not see the previous run's logs
         let fresh = self.data_root.is_none().then(|| fresh_data_root(&run.root));
-        for dir in std::iter::once(&run.root).chain(fresh.as_ref()) {
-            if dir.exists() {
-                std::fs::remove_dir_all(dir)
-                    .with_context(|| format!("removing {}", dir.display()))?;
-            }
-        }
+        clear_previous_roots(std::iter::once(&run.root).chain(fresh.as_ref()))?;
         let (mut cmd, mut written) = self.atld_command(run)?;
         if let remote::Site::Remote(target) = &self.site {
             // a UI window needs the target's display (remote.rs Display: its session's socket or a nested labwc); this host's socket has no target
@@ -3044,6 +3049,20 @@ mod tests {
         assert_eq!(of(PulseServer::Named(named.clone())), Some(Some(named)));
         assert_eq!(of(PulseServer::Absent), Some(Some(NO_PULSE_SERVER.into())));
         assert_eq!(of(PulseServer::Session), None);
+    }
+
+    /// The previous run's data root holds `misc_ce` at 0551 (`prepare_checkin`): the next start must still remove root and data root.
+    #[test]
+    fn clear_previous_roots_removes_a_prepared_data_root() {
+        let base = std::env::temp_dir().join(format!("atl-clear-roots-{}", std::process::id()));
+        let _ = xtask::out_run::remove(&base);
+        let root = base.join("root");
+        let data = fresh_data_root(&root);
+        std::fs::create_dir_all(root.join("logs")).unwrap();
+        atl_data_root::prepare_checkin(&data).unwrap();
+        clear_previous_roots([&root, &data]).unwrap();
+        assert!(!root.exists() && !data.exists());
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     /// `pm clear` removes the package's three dirs and leaves its code, another package's dirs and the component enabled state (`system/package-state.json`: package-manager state, not app data).
