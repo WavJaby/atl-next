@@ -1361,6 +1361,11 @@ impl ActivityManager {
         self.inner.send_open_task(open.task, open.opener);
     }
 
+    /// A start's record waits for a process that is not attached (activity_task::Started::waiting): see [`Inner::bind_waiting_start`].
+    pub(crate) fn bind_waiting_start(&self, waiting: WaitingStart) {
+        self.inner.bind_waiting_start(waiting);
+    }
+
     /// The process `task` was launched in ([`Self::task_of_process`]'s inverse): the process whose window shows the Task. None when none lives.
     pub(crate) fn process_of_task(&self, task: TaskId) -> Option<AppProcess> {
         self.inner.process_of_task(task)
@@ -1649,7 +1654,10 @@ impl Inner {
                     o.reported = new.clone();
                     o.relaunching = relaunching;
                 });
-                sends.push((entry.thread.clone(), ClientTransaction { items }));
+                // a record still waiting for its process has no thread: its launch carries the configuration then
+                if let Some(thread) = entry.thread.clone() {
+                    sends.push((thread, ClientTransaction { items }));
+                }
             }
         }
         for (thread, transaction) in sends {

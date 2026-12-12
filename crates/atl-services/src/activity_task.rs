@@ -2008,6 +2008,8 @@ mod tests {
             .expect("start")
             .code;
         assert_eq!(status, activity_start::START_SUCCESS);
+        // the app acks the pause of the source: the new record is launched after it
+        atm.paused(&source);
 
         let launched = intent_of(&scheduled, VIDEO);
         // expected: the caller's own fields, read from the input (AOSP ActivityRecord keeps r.intent as the start's intent)
@@ -2281,23 +2283,26 @@ mod tests {
         intent: &Intent,
         request_code: i32,
     ) -> i32 {
-        atm.start(
-            thread,
-            PID,
-            UID,
-            PACKAGE,
-            StartArgs {
-                intent: Some(intent),
-                reuse: true,
-                results: true,
-                request_code,
-                result_to: Some(source),
-                result_who: None,
-                resolved_type: None,
-            },
-        )
-        .expect("start")
-        .code
+        let started = atm
+            .start(
+                thread,
+                PID,
+                UID,
+                PACKAGE,
+                StartArgs {
+                    intent: Some(intent),
+                    reuse: true,
+                    results: true,
+                    request_code,
+                    result_to: Some(source),
+                    result_who: None,
+                    resolved_type: None,
+                },
+            )
+            .expect("start");
+        // the app acks the pause the start caused (activityPaused): the new record is launched after it (TaskFragment.resumeTopActivity :1500-1529)
+        atm.paused(source);
+        started.code
     }
 
     fn view() -> Intent {
@@ -2368,9 +2373,9 @@ mod tests {
 
     /// Another package filtering the same action. Caller targetSdk >= R without `<queries>`: the other package is invisible (AppsFilter, M76), so the own activity is the only match and
     /// starts; pinned to the other package, nothing matches. Caller targetSdk < R: both are visible and tie -> null (M76: no ResolverActivity) -> not resolved; pinned to the other
-    /// package, it resolves and the existing cross-package rule refuses it (START_CANCELED, "another package's activity").
+    /// package, it resolves and starts (the activity is exported: another package's activity is started, waiting for its process).
     #[test]
-    fn an_implicit_intent_of_another_package_keeps_the_cross_package_refusal() {
+    fn an_implicit_intent_of_another_package_starts_it_when_pinned() {
         let to_other = Intent {
             package: Some(OTHER.into()),
             ..view()
@@ -2384,7 +2389,7 @@ mod tests {
             (
                 SDK_Q,
                 activity_start::START_INTENT_NOT_RESOLVED,
-                activity_start::START_CANCELED,
+                activity_start::START_SUCCESS,
             ),
         ] {
             let atm = filtered_atm(true, sdk);
@@ -2401,6 +2406,148 @@ mod tests {
                 "sdk {sdk}"
             );
         }
+    }
+
+    /// The Play Store -> gms shape (ActivityStarter, ActivityTaskSupervisor.startSpecificActivity :1131-1162): an explicit startActivityForResult of another package's exported activity
+    /// is accepted; the caller pauses, the new record is the target's (package, uid, `Launch.package`) and waits for its process; bound to the started process and attached, it is
+    /// launched in that process's thread, not the caller's.
+    #[test]
+    fn another_packages_activity_waits_for_its_process_then_launches_there() {
+        let atm = filtered_atm(true, SDK_U);
+        let (thread, scheduled) = app_thread();
+        let source = attach_launcher(&atm, &thread);
+        let class = format!("{OTHER}.View");
+        let intent = Intent {
+            component: Some(ComponentName {
+                package: OTHER.to_owned(),
+                class: class.clone(),
+            }),
+            ..Default::default()
+        };
+        let started = atm
+            .start(
+                &thread,
+                PID,
+                UID,
+                PACKAGE,
+                StartArgs {
+                    intent: Some(&intent),
+                    reuse: true,
+                    results: true,
+                    request_code: 1,
+                    result_to: Some(&source),
+                    result_who: None,
+                    resolved_type: None,
+                },
+            )
+            .expect("start");
+        assert_eq!(started.code, activity_start::START_SUCCESS);
+        let waiting = started
+            .waiting
+            .expect("the target's process is not attached");
+        assert_eq!(
+            (waiting.uid, waiting.package.as_str()),
+            (UID + 1, OTHER),
+            "the record is the target's"
+        );
+        assert!(atm.waits(0), "unbound: waits for a process to be started");
+        // the caller paused; the callee is not launched in it
+        assert!(atm.paused(&source));
+        assert!(
+            !scheduled
+                .lock()
+                .expect("transactions lock")
+                .iter()
+                .flat_map(|t| t.items.iter().flatten())
+                .any(|i| matches!(i, ClientTransactionItem::LaunchActivity(l)
+                    if l.intent.as_ref().and_then(|i| i.component.as_ref()).is_some_and(|c| c.class == class))),
+            "not launched in the caller's process"
+        );
+        assert_eq!(
+            atm.calling(&waiting.token),
+            Some((PACKAGE.to_owned(), LAUNCHER.to_owned()))
+        );
+        // the process was started (pid 4321) and attaches: the launch goes to its thread
+        let (other_thread, other_scheduled) = app_thread();
+        atm.bind_waiting(&waiting.token, 4321);
+        assert!(atm.waits(4321));
+        atm.attached(AttachedProc {
+            pid: 4321,
+            uid: UID + 1,
+            process: OTHER.to_owned(),
+            thread: other_thread,
+        });
+        assert!(!atm.waits(4321));
+        assert_eq!(token_of(&other_scheduled, &class), waiting.token);
+    }
+
+    /// The process of a waiting record dies before it attaches: the record leaves, its owed result is answered RESULT_CANCELED and the caller resumes with it.
+    #[test]
+    fn a_waiting_records_process_dying_cancels_the_result() {
+        let atm = filtered_atm(true, SDK_U);
+        let (thread, scheduled) = app_thread();
+        let source = attach_launcher(&atm, &thread);
+        let class = format!("{OTHER}.View");
+        let intent = Intent {
+            component: Some(ComponentName {
+                package: OTHER.to_owned(),
+                class,
+            }),
+            ..Default::default()
+        };
+        let waiting = atm
+            .start(
+                &thread,
+                PID,
+                UID,
+                PACKAGE,
+                StartArgs {
+                    intent: Some(&intent),
+                    reuse: true,
+                    results: true,
+                    request_code: 1,
+                    result_to: Some(&source),
+                    result_who: None,
+                    resolved_type: None,
+                },
+            )
+            .expect("start")
+            .waiting
+            .expect("waiting");
+        atm.paused(&source);
+        atm.bind_waiting(&waiting.token, 4321);
+        scheduled.lock().expect("transactions lock").clear();
+        atm.process_died(4321);
+        let results: Vec<_> = scheduled
+            .lock()
+            .expect("transactions lock")
+            .iter()
+            .flat_map(|t| t.items.iter().flatten())
+            .filter_map(|i| match i {
+                ClientTransactionItem::ActivityResult(r) => Some(r.result_infos.clone()),
+                _ => None,
+            })
+            .collect();
+        let code = results
+            .first()
+            .and_then(|r| r.as_ref())
+            .and_then(|r| r.first())
+            .and_then(|r| r.as_ref())
+            .map(|r| (r.request_code, r.result_code));
+        assert_eq!(
+            code,
+            Some((1, RESULT_CANCELED)),
+            "the caller got RESULT_CANCELED"
+        );
+        assert!(
+            scheduled
+                .lock()
+                .expect("transactions lock")
+                .iter()
+                .flat_map(|t| t.items.iter().flatten())
+                .any(|i| matches!(i, ClientTransactionItem::ResumeActivity(_))),
+            "and resumes"
+        );
     }
 
     /// Build.VERSION_CODES.UPSIDE_DOWN_CAKE (34, the fixture's) and Q (29, below R = 30 where package visibility filtering starts).
@@ -2489,6 +2636,8 @@ mod tests {
             start_of(&atm, &thread, &stale, &video, REQUEST_CODE),
             activity_start::START_SUCCESS
         );
+        // the launcher (the Task's top) acks its pause: the new record launches after it
+        atm.paused(&launcher);
         let child = token_of(&scheduled, VIDEO);
         assert_eq!(atm.calling(&child), None, "no result is owed");
         let m = atm.machine();
