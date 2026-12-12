@@ -226,6 +226,8 @@ const LEGACY_PERMISSION: &str = "legacy_permission";
 const DROPBOX: &str = "dropbox";
 /// Context.DOMAIN_VERIFICATION_SERVICE: PackageManagerService always creates its DomainVerificationService; ATL has no verification agent.
 const DOMAIN_VERIFICATION: &str = "domain_verification";
+/// Context.PERFORMANCE_HINT_SERVICE: SystemServer starts HintManagerService even without hint session support.
+const PERFORMANCE_HINT: &str = "performance_hint";
 /// Context.STATUS_BAR_SERVICE: SystemServer always starts StatusBarManagerService; the desktop has no IStatusBar, so every method answers its mBar-null path.
 const STATUS_BAR: &str = "statusbar";
 /// Context.PERMISSION_CHECKER_SERVICE.
@@ -876,6 +878,10 @@ fn main() -> Result<()> {
             ),
         )
         .context("addService domain_verification")?;
+    }
+    if !a.omit_service.iter().any(|s| s == PERFORMANCE_HINT) {
+        binder::add_service(PERFORMANCE_HINT, atl_services::hint_manager::new_binder())
+            .context("addService performance_hint")?;
     }
     if !a.omit_service.iter().any(|s| s == STATUS_BAR) {
         binder::add_service(

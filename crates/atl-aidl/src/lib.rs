@@ -11,6 +11,8 @@ pub extern crate android_hardware_graphics_allocator as graphics_allocator;
 #[cfg(feature = "converter")]
 pub extern crate android_hardware_health as health;
 #[cfg(feature = "converter")]
+pub extern crate android_hardware_power as power;
+#[cfg(feature = "converter")]
 extern crate atl_aidl_stubs;
 
 #[cfg(feature = "converter")]

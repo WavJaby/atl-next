@@ -11,6 +11,7 @@
 #include <android/looper.h>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
+#include <android/performance_hint.h>
 #include <media/NdkMediaFormat.h>
 #include <aaudio/AAudio.h>
 #include <EGL/egl.h>
@@ -19,6 +20,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -37,6 +39,38 @@
 
 #define JNI_CLS "atl/bridge1/testlib/AtlJniTest"
 #define JNI_FN(ret, name) JNIEXPORT ret JNICALL Java_atl_bridge1_testlib_AtlJniTest_##name
+
+JNI_FN(jstring, performanceHint)(JNIEnv *env, jclass cls, jlong target_nanos)
+{
+    // Resolve at runtime so the fixture can still build for its pre-ADPF minSdk variants.
+    void *lib = dlopen("libandroid.so", RTLD_NOW);
+    if (lib == NULL)
+        return (*env)->NewStringUTF(env, "dlopen failed");
+    APerformanceHintManager *(*get_manager)(void) = dlsym(lib, "APerformanceHint_getManager");
+    int64_t (*get_rate)(APerformanceHintManager *) =
+        dlsym(lib, "APerformanceHint_getPreferredUpdateRateNanos");
+    APerformanceHintSession *(*create_session)(APerformanceHintManager *, const int32_t *, size_t, int64_t) =
+        dlsym(lib, "APerformanceHint_createSession");
+    void (*close_session)(APerformanceHintSession *) = dlsym(lib, "APerformanceHint_closeSession");
+    char result[64];
+    if (get_manager == NULL || get_rate == NULL || create_session == NULL || close_session == NULL) {
+        snprintf(result, sizeof(result), "symbol missing");
+    } else {
+        APerformanceHintManager *manager = get_manager();
+        if (manager == NULL) {
+            snprintf(result, sizeof(result), "absent");
+        } else {
+            int32_t tid = gettid();
+            APerformanceHintSession *session = create_session(manager, &tid, 1, target_nanos);
+            snprintf(result, sizeof(result), "rate=%" PRId64 " session=%s",
+                     get_rate(manager), session == NULL ? "null" : "created");
+            if (session != NULL)
+                close_session(session);
+        }
+    }
+    dlclose(lib);
+    return (*env)->NewStringUTF(env, result);
+}
 
 static __thread int tls_counter;
 

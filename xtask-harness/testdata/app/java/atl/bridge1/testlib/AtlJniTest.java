@@ -53,6 +53,9 @@ public final class AtlJniTest {
     /** __android_log_print(WARN, "AtlJniGuest", "guest liblog 42") through the guest's liblog; 1 = liblog's return. */
     public static native int guestLog();
 
+    /** APerformanceHint_getManager, preferred update rate, and session creation through the app's NDK library. */
+    public static native String performanceHint(long targetNanos);
+
     /** Guest callbacks of __system_property_read_callback / __system_property_foreach run on the caller's guest thread: 11 (atl_jni_test.c). */
     public static native int propCallbacks();
 

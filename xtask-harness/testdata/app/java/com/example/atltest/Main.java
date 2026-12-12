@@ -1404,6 +1404,7 @@ public class Main extends Activity {
             bridge1 = jni;
         }
         linkerNamespaces(jni, new java.io.File(getApplicationInfo().nativeLibraryDir).getName());
+        Log.i("AtlTest", "performance_hint: " + performanceHint(jni));
         bridge1Legacy();
         resultToSecurity();
         Log.i("AtlTest", "onCreate reached");
@@ -2681,7 +2682,7 @@ public class Main extends Activity {
         }
     }
 
-    /** Every name SystemServiceRegistry registers at the pinned release, but performance_hint: nothing serves it, and its fetcher waits for the service without end. */
+    /** SystemServiceRegistry names, except performance_hint: its dedicated probe bounds the blocking lookup. */
     private static final String SERVICE_NAMES = "accessibility account activity activity_task adb advanced_protection alarm ambient_context app_function app_hibernation app_prediction appops appwidget attestation_verification "
             + "audio audio_device_volume authentication_policy autofill background_install_control batterymanager batterystats biometric blocked_numbers bluetooth broadcastradio bugreport camera "
             + "captioning carrier_config clipboard color_display companiondevice connectivity connectivity_diagnostics consumer_ir contact_keys content_capture content_suggestions contexthub "
@@ -2882,6 +2883,39 @@ public class Main extends Activity {
             return "enabled=" + enabled + " add=returned next=" + next;
         } catch (Throwable t) {
             return "threw " + t;
+        }
+    }
+
+    /** The framework and NDK share a blocking service lookup, so keep it off the activity thread. */
+    private String performanceHint(Class<?> jni) {
+        java.util.concurrent.FutureTask<String> probe = new java.util.concurrent.FutureTask<>(() -> {
+            android.os.PerformanceHintManager manager = getSystemService(android.os.PerformanceHintManager.class);
+            if (manager == null) {
+                return "absent";
+            }
+            long targetNanos = 16_000_000L; // A positive target duration is required by the Java API.
+            long javaRate = manager.getPreferredUpdateRateNanos();
+            android.os.PerformanceHintManager.Session session =
+                    manager.createHintSession(new int[] { android.os.Process.myTid() }, targetNanos);
+            String javaSession = session == null ? "null" : "created";
+            if (session != null) {
+                session.close();
+            }
+            Object nativeResult = jni == null ? "JNI unavailable" : jni.getMethod("performanceHint", long.class).invoke(null, targetNanos);
+            return "javaRate=" + javaRate + " javaSession=" + javaSession + " native=" + nativeResult;
+        });
+        Thread worker = new Thread(probe, "performance-hint-probe");
+        worker.setDaemon(true);
+        worker.start();
+        try {
+            return probe.get(PROBE_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (java.util.concurrent.TimeoutException e) {
+            return "no answer within " + PROBE_MS + " ms";
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return "interrupted";
+        } catch (java.util.concurrent.ExecutionException e) {
+            return thrown(e.getCause());
         }
     }
 

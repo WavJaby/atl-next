@@ -283,7 +283,13 @@ const NULL_SERVICES: &str = "adb advanced_protection ambient_context app_functio
 /// thermalservice: Main.thermal on a device with no thermal HAL (ThermalManagerService.onActivityManagerReady leaves mHalReady false, mStatus THROTTLING_NONE): status 0; the status listener is
 /// called once with 0 on register (postStatusListenerLocked); getThermalHeadroom NaN (HAL not ready); getThermalHeadroomThresholds IllegalStateException; registerThermalHeadroomListener false ->
 /// PowerManager's RuntimeException; the status listener's remove finds it. Without the methods the status-listener add throws RuntimeException (WeChat's death).
-const SERVICE_LINES: [(&str, &str, Option<&str>); 38] = [
+/// performance_hint: HintManagerService advertises -1 with no hint support and rejects session creation, which libandroid surfaces as a null Java session.
+const SERVICE_LINES: [(&str, &str, Option<&str>); 39] = [
+    (
+        "performance_hint",
+        "AtlTest: performance_hint: ",
+        Some("javaRate=-1 javaSession=null native=rate=-1 session=null"),
+    ),
     (
         "restrictions",
         "AtlTest: restrictions: ",
@@ -571,7 +577,12 @@ const GRANTED_ONLY_CALLS: [&str; 2] = [
 /// locale: Main.locales' own getApplicationLocales: the empty list is also what a reply without a LocaleList would make of an app that sets none, so the count shows the service answered.
 /// netstats: a missing getUidStats / getTotalStats reads back as null stats = UNSUPPORTED -1 too; only the count tells them apart.
 /// account / deviceidle: a missing getAccountsAsUser / isPowerSaveWhitelistApp reads back as an empty array / false too; only the count tells them apart.
-const SERVICE_CALLS: [(&str, &str); 18] = [
+/// performance_hint: libandroid surfaces any Binder failure as a null legacy session. Confirm HintManagerService deliberately refused creation.
+const SERVICE_CALLS: [(&str, &str); 19] = [
+    (
+        "performance_hint",
+        "IHintManager.createHintSessionWithConfig (no ADPF)",
+    ),
     ("account", "IAccountManager.getAccountsAsUser"),
     ("account", "IAccountManager.getAuthenticatorTypes (cached)"),
     (

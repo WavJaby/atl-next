@@ -888,6 +888,18 @@ mirrors = [
     "frameworks/base/services/core/java/com/android/server/statusbar/StatusBarManagerService.java#setNavBarMode",
 ]
 
+[performance_hint]
+src = ["crates/atl-services/src/hint_manager.rs"]
+mirrors = [
+    "frameworks/base/services/core/java/com/android/server/power/hint/HintManagerService.java#onStart",
+    "frameworks/base/services/core/java/com/android/server/power/hint/HintManagerService.java#getSupportInfo",
+    "frameworks/base/services/core/java/com/android/server/power/hint/HintManagerService.java#getClientData",
+    "frameworks/base/services/core/java/com/android/server/power/hint/HintManagerService.java#createHintSessionWithConfig",
+    "frameworks/base/services/core/java/com/android/server/power/hint/HintManagerService.java#getSessionChannel",
+    "frameworks/base/services/core/java/com/android/server/power/hint/HintManagerService.java#closeSessionChannel",
+    "frameworks/base/services/core/jni/com_android_server_hint_HintManagerService.cpp#getHintSessionPreferredRate",
+]
+
 [domain_verification]
 src = ["crates/atl-services/src/domain_verification.rs"]
 mirrors = [

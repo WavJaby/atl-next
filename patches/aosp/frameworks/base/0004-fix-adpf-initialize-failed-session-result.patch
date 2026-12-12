@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Sat, 12 Dec 2026 17:47:59 +0800
+Subject: [PATCH] fix(adpf): initialize failed session result
+
+Upstream-Status: Pending
+Patch-Reason: A refused Binder request leaves sessionOut unwritten in the legacy JNI and NDK path. The launcher and HAL cannot initialize the client stack result.
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: Apache-2.0
+ native/android/performance_hint.cpp | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/native/android/performance_hint.cpp b/native/android/performance_hint.cpp
+index 45b746d254e18f82236466781d3acd07ff03dce1..9a405073e0bf4fb3bc03c675f06415b55feb1723 100644
+--- a/native/android/performance_hint.cpp
++++ b/native/android/performance_hint.cpp
+@@ -386,8 +386,8 @@ APerformanceHintSession* APerformanceHintManager::createSession(
+             .tids = std::vector<int32_t>(threadIds, threadIds + size),
+             .targetWorkDurationNanos = initialTargetWorkDurationNanos,
+     }};
+-
+-    APerformanceHintSession* sessionOut;
++    // Refused requests leave the output pointer unwritten.
++    APerformanceHintSession* sessionOut = nullptr;
+     APerformanceHintManager::createSessionUsingConfig(&creationConfig, &sessionOut, tag, isJava);
+     return sessionOut;
+ }
