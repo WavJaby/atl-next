@@ -446,6 +446,23 @@ public class ParcelTruth {
         check("Point", new android.graphics.Point(2880, 1800), android.graphics.Point.CREATOR);
         // IDisplayManager.getOverlaySupport's reply (atl-services display.rs overlay_support): AOSP's no-HWC default, built by its own native nCreateDefault
         check("OverlayProperties", OverlayProperties.getDefault(), OverlayProperties.CREATOR);
+        // GrammaticalInflectionManager's AIDL argument (atl-services grammatical_inflection.rs): AttributionSource goes over the wire as its AttributionSourceState (the Java reading constructor needs a binder transaction), alone and with a chain
+        android.content.AttributionSourceState source = new android.content.AttributionSourceState();
+        source.pid = 4321;
+        source.uid = 10123;
+        source.packageName = "com.google.android.gms";
+        source.next = new android.content.AttributionSourceState[0]; // AttributionSource always sets it: the generated field is null by default, which the non-nullable array refuses
+        check("AttributionSource", source, android.content.AttributionSourceState.CREATOR);
+        android.content.AttributionSourceState proxied = new android.content.AttributionSourceState();
+        proxied.pid = 99;
+        proxied.uid = 10456;
+        proxied.deviceId = 2;
+        proxied.packageName = "com.example.app";
+        proxied.attributionTag = "tag";
+        proxied.renouncedPermissions = new String[] {"android.permission.CAMERA", null};
+        proxied.next = new android.content.AttributionSourceState[0];
+        source.next = new android.content.AttributionSourceState[] {proxied};
+        check("AttributionSource:chain", source, android.content.AttributionSourceState.CREATOR);
         // IDisplayManager.getWifiDisplayStatus's reply (atl-services display.rs): DisplayManagerService's status without a WifiDisplayAdapter
         check("WifiDisplayStatus", new WifiDisplayStatus(), WifiDisplayStatus.CREATOR);
         // the mount service's volume as StorageService builds it (StorageVolume.Builder: internal path = path; owner = user 0)

@@ -25,6 +25,7 @@ use atl_aidl::aidl::android::content::AttributionSourceState::AttributionSourceS
 use atl_aidl::aidl::android::permission::IPermissionChecker::{
     BnPermissionChecker, IPermissionChecker,
 };
+use atl_parcelables::android::content::AttributionSource;
 use atl_services_types::app_ops;
 use binder::{BinderFeatures, ExceptionCode, Interface, SpIBinder, Status, ThreadState};
 
@@ -409,6 +410,49 @@ impl Env for SystemEnv<'_> {
             skip_proxy,
         )
     }
+}
+
+/// PermissionManager.checkPermissionForDataDelivery(permission, source, null) as a service in system_server asks it: PermissionCheckerManager.checkPermission with forDataDelivery, no start, not from a datasource, no attributed op,
+/// answered in-process (no binder hop, so the identity is the service's caller `caller`). `chain` is [`chain_of_source`].
+pub fn check_data_delivery(
+    permissions: &Permissions,
+    packages: &PackageTable,
+    app_ops: &AppOps,
+    caller: u32,
+    permission: &str,
+    chain: &[Node],
+) -> binder::Result<i32> {
+    let env = SystemEnv {
+        permissions,
+        packages,
+        app_ops,
+        caller,
+    };
+    check_permission(&env, permission, chain, true, false, OP_NONE)
+}
+
+/// [`chain_of`] over the Java-side AttributionSource a service receives (`next[0]` and on).
+pub fn chain_of_source(source: &AttributionSource) -> Vec<Node> {
+    let mut out = Vec::new();
+    let mut cur = Some(&source.state);
+    while let Some(s) = cur {
+        if s.device_id != DEVICE_ID_DEFAULT {
+            atl_diag::answered(INTERFACE, "virtual deviceId read as the default device");
+        }
+        out.push(Node {
+            uid: s.uid,
+            package: s.package_name.clone(),
+            renounced: s
+                .renounced_permissions
+                .iter()
+                .flatten()
+                .flatten()
+                .cloned()
+                .collect(),
+        });
+        cur = s.next.first();
+    }
+    out
 }
 
 struct PermissionChecker {

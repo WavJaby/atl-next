@@ -33,6 +33,7 @@ pub mod android {
         }
     }
     pub mod content {
+        pub mod AttributionSource;
         pub mod ComponentName;
         pub mod Intent;
         pub mod IntentFilter;

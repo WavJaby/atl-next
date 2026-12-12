@@ -1301,6 +1301,7 @@ public class Main extends Activity {
         Log.i("AtlTest", "credential: " + credential());
         Log.i("AtlTest", "crossprofileapps: " + crossProfile());
         Log.i("AtlTest", "restrictions: " + restrictions());
+        Log.i("AtlTest", "grammatical: " + grammatical());
         Log.i("AtlTest", "safetycenter: " + safetyCenter());
         Log.i("AtlTest", "serial: " + serial());
         Log.i("AtlTest", "dropbox: " + dropBox());
@@ -2823,6 +2824,41 @@ public class Main extends Activity {
             return b == null ? -1 : b.size();
         } catch (Throwable t) {
             return -2;
+        }
+    }
+
+    /**
+     * The system grammatical gender an app reads. Settings.System.getConfiguration asks GrammaticalInflectionManager.peekSystemGrammaticalGenderByUserId, and SystemServiceRegistry fetches the manager with getService, so a missing service is the
+     * NullPointerException that killed gms's MinuteMaidActivity. Nothing is stored: the configuration and the peek read GRAMMATICAL_GENDER_NOT_SPECIFIED (0), also for this app without READ_SYSTEM_GRAMMATICAL_GENDER; the app's own set of
+     * NOT_SPECIFIED returns; the permission-guarded getSystemGrammaticalGender and the system-wide set (CHANGE_CONFIGURATION) are SecurityException. "absent" without the manager; else what it threw.
+     */
+    private String grammatical() {
+        try {
+            android.app.GrammaticalInflectionManager gim = getSystemService(android.app.GrammaticalInflectionManager.class);
+            if (gim == null) {
+                return "absent";
+            }
+            android.content.res.Configuration config = new android.content.res.Configuration();
+            android.provider.Settings.System.getConfiguration(getContentResolver(), config);
+            Object peek = callHidden(gim, "peekSystemGrammaticalGenderByUserId", 0);
+            gim.setRequestedApplicationGrammaticalGender(android.content.res.Configuration.GRAMMATICAL_GENDER_NOT_SPECIFIED);
+            return "config=" + config.getGrammaticalGender() + " peek=" + peek + " app=" + gim.getApplicationGrammaticalGender()
+                    + " set=returned get=" + callHidden(gim, "getSystemGrammaticalGender")
+                    + " setSystem=" + callHidden(gim, "setSystemWideGrammaticalGender", 0);
+        } catch (Throwable t) {
+            return "threw " + t;
+        }
+    }
+
+    /** A hidden GrammaticalInflectionManager method by name: its value, or the simple name of what it threw. */
+    private static String callHidden(Object gim, String name, int... arg) throws ReflectiveOperationException {
+        Class<?>[] types = arg.length == 0 ? new Class<?>[0] : new Class<?>[] {int.class};
+        java.lang.reflect.Method m = gim.getClass().getMethod(name, types);
+        try {
+            Object v = arg.length == 0 ? m.invoke(gim) : m.invoke(gim, arg[0]);
+            return v == null ? "returned" : String.valueOf(v);
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            return e.getCause().getClass().getSimpleName();
         }
     }
 

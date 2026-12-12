@@ -169,6 +169,8 @@ const AUDIO: &str = "audio";
 const USER: &str = "user";
 /// Context.RESTRICTIONS_SERVICE (RestrictionsManager's constructor looks IRestrictionsManager up by it).
 const RESTRICTIONS: &str = "restrictions";
+/// Context.GRAMMATICAL_INFLECTION_SERVICE (GrammaticalInflectionManager's SystemServiceRegistry fetcher uses getService, so an absent one is a null manager).
+const GRAMMATICAL_INFLECTION: &str = "grammatical_inflection";
 /// The name StorageManager looks IStorageManager up by (StorageManager.java:326).
 const MOUNT: &str = "mount";
 /// Context.CLIPBOARD_SERVICE.
@@ -636,6 +638,21 @@ fn main() -> Result<()> {
             atl_services::restrictions::new_binder(Arc::clone(&table)),
         )
         .context("addService restrictions")?;
+    }
+    if !a.omit_service.iter().any(|s| s == GRAMMATICAL_INFLECTION) {
+        binder::add_service(
+            GRAMMATICAL_INFLECTION,
+            atl_services::grammatical_inflection::new_binder(
+                Arc::clone(&permissions),
+                Arc::clone(&table),
+                atl_services::appops::AppOps::new(
+                    Arc::clone(&permissions),
+                    Arc::clone(&table),
+                    Arc::clone(&uid_views),
+                ),
+            ),
+        )
+        .context("addService grammatical_inflection")?;
     }
     binder::add_service(
         PROCESS_INFO,

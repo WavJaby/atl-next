@@ -408,6 +408,23 @@ mirrors = [
     "frameworks/base/services/core/java/com/android/server/pm/UserTypeFactory.java#getDefaultGuestUserRestrictions",
 ]
 
+[grammatical_inflection]
+src = [
+    "crates/atl-services/src/grammatical_inflection.rs",
+    "crates/atl-parcelables/src/codecs/android/content/AttributionSource.rs",
+]
+mirrors = [
+    "frameworks/base/services/core/java/com/android/server/grammaticalinflection/GrammaticalInflectionService.java#GrammaticalInflectionBinderService",
+    "frameworks/base/services/core/java/com/android/server/grammaticalinflection/GrammaticalInflectionService.java#setRequestedApplicationGrammaticalGender",
+    "frameworks/base/services/core/java/com/android/server/grammaticalinflection/GrammaticalInflectionService.java#setSystemWideGrammaticalGender",
+    "frameworks/base/services/core/java/com/android/server/grammaticalinflection/GrammaticalInflectionService.java#getSystemGrammaticalGender",
+    "frameworks/base/services/core/java/com/android/server/grammaticalinflection/GrammaticalInflectionService.java#peekSystemGrammaticalGenderByUserId",
+    "frameworks/base/services/core/java/com/android/server/grammaticalinflection/GrammaticalInflectionService.java#enforceCallerPermissions",
+    "frameworks/base/services/core/java/com/android/server/grammaticalinflection/GrammaticalInflectionUtils.java#checkSystemGrammaticalGenderPermission",
+    "frameworks/base/core/java/android/content/AttributionSource.java#enforceCallingUid",
+    "frameworks/base/core/java/android/content/AttributionSource.java#checkCallingUid",
+]
+
 [restrictions]
 src = ["crates/atl-services/src/restrictions.rs"]
 mirrors = [

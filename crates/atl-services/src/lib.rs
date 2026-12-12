@@ -99,6 +99,8 @@ pub mod domain_verification;
 #[cfg(feature = "converter")]
 pub mod dropbox;
 #[cfg(feature = "converter")]
+pub mod grammatical_inflection;
+#[cfg(feature = "converter")]
 pub mod hint_manager;
 #[cfg(feature = "converter")]
 pub mod input;
