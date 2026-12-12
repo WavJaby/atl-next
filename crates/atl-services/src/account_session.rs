@@ -21,7 +21,7 @@ use atl_parcelables::codecs::android::os::Bundle::Value;
 use atl_services_types::permission;
 use binder::{BinderFeatures, Interface, SpIBinder, Strong, ThreadState};
 
-use crate::activity::ActivityManager;
+use crate::activity::{ActivityManager, log};
 use crate::package::{resolve_activity, same_signers};
 use crate::packages::{PackageTable, Packages};
 
@@ -61,6 +61,18 @@ pub(crate) enum Call {
         account: Account,
         features: Vec<Option<String>>,
     },
+}
+
+impl Call {
+    /// The IAccountAuthenticator method, for the counters and the log.
+    fn name(&self) -> &'static str {
+        match self {
+            Call::GetAuthToken { .. } => "getAuthToken",
+            Call::GetAuthTokenLabel { .. } => "getAuthTokenLabel",
+            Call::AddAccount { .. } => "addAccount",
+            Call::HasFeatures { .. } => "hasFeatures",
+        }
+    }
 }
 
 /// A session's end: the authenticator's Bundle (checked), or the error to relay to the caller.
@@ -161,18 +173,32 @@ impl Session {
             return;
         }
         let Some(binder) = service.filter(|_| !dead) else {
+            log(format_args!(
+                "account session {} on {}/{}: no authenticator (dead {dead})",
+                self.call.name(),
+                self.target.package,
+                self.target.class
+            ));
             return self.finish(Reply::Error(
                 ERROR_REMOTE_EXCEPTION,
                 // onServiceDisconnected's message (:5266-5267)
                 "disconnected".to_owned(),
             ));
         };
-        let Ok(auth) = binder.clone().into_interface::<dyn IAccountAuthenticator>() else {
-            return self.finish(Reply::Error(
-                ERROR_REMOTE_EXCEPTION,
-                "service is not an IAccountAuthenticator".to_owned(),
-            ));
+        let auth = match binder.clone().into_interface::<dyn IAccountAuthenticator>() {
+            Ok(auth) => auth,
+            Err(e) => {
+                log(format_args!(
+                    "account session {}: not an IAccountAuthenticator: {e:?}",
+                    self.call.name()
+                ));
+                return self.finish(Reply::Error(
+                    ERROR_REMOTE_EXCEPTION,
+                    "service is not an IAccountAuthenticator".to_owned(),
+                ));
+            }
         };
+        atl_diag::sent("IAccountAuthenticator", self.call.name());
         let response = BnAccountAuthenticatorResponse::new_binder(
             Response {
                 session: self.me.clone(),
@@ -209,7 +235,11 @@ impl Session {
                 auth.r#hasFeatures(Some(&response), Some(account), Some(features.as_slice()))
             }
         };
-        if sent.is_err() {
+        if let Err(e) = sent {
+            log(format_args!(
+                "account session {}: the authenticator call failed: {e:?}",
+                self.call.name()
+            ));
             self.finish(Reply::Error(
                 ERROR_REMOTE_EXCEPTION,
                 "authenticator call failed".to_owned(),
@@ -241,6 +271,20 @@ impl Session {
         let Some(done) = done else {
             return;
         };
+        match &reply {
+            Reply::Result(_) => log(format_args!(
+                "account session {} on {}/{} ended: result",
+                self.call.name(),
+                self.target.package,
+                self.target.class
+            )),
+            Reply::Error(code, message) => log(format_args!(
+                "account session {} on {}/{} ended: error {code} {message:?}",
+                self.call.name(),
+                self.target.package,
+                self.target.class
+            )),
+        }
         if let Some(sessions) = self.sessions.upgrade() {
             locked(&sessions.live).retain(|s| !std::ptr::eq(Arc::as_ptr(s), self));
             if let Some(conn) = conn {
@@ -267,31 +311,50 @@ fn check_key_intent(packages: &Packages, auth_uid: u32, mut bundle: Bundle) -> O
     if matches!(value, Value::Null) {
         return Some(bundle);
     }
-    let mut intent: Intent = value.as_parcelable(INTENT_CLASS).ok().flatten()?;
+    let mut intent: Intent = match value.as_parcelable(INTENT_CLASS) {
+        Ok(Some(intent)) => intent,
+        Ok(None) => return key_intent_refused("KEY_INTENT is not an Intent"),
+        Err(e) => {
+            log(format_args!(
+                "checkKeyIntent: KEY_INTENT does not decode: {e:?}"
+            ));
+            return key_intent_refused("KEY_INTENT does not decode");
+        }
+    };
     if intent.flags & PROHIBITED_FLAGS != 0 {
-        return None;
+        return key_intent_refused("KEY_INTENT carries a grant-URI flag");
     }
-    let found = resolve_activity(
+    let Some(found) = resolve_activity(
         packages,
         permission::SYSTEM_UID,
         &intent,
         intent.r#type.as_deref(),
         0,
         permission::user_id(auth_uid) as i32,
-    )?;
+    ) else {
+        log(format_args!(
+            "checkKeyIntent: KEY_INTENT resolves to no activity: action {:?} component {:?} package {:?}",
+            intent.action, intent.component, intent.package
+        ));
+        return key_intent_refused("KEY_INTENT resolves to no activity");
+    };
     let Resolved::Activity(activity) = found.info else {
-        return None;
+        return key_intent_refused("KEY_INTENT does not resolve to an activity");
     };
     if intent
         .data
         .as_deref()
         .is_some_and(|d| d.starts_with("content:"))
     {
-        return None;
+        return key_intent_refused("KEY_INTENT has a content scheme");
     }
     let item = activity.component.item;
-    let (package, class) = (item.package_name?, item.name?);
-    let target = packages.by_name(&package)?;
+    let (Some(package), Some(class)) = (item.package_name, item.name) else {
+        return key_intent_refused("KEY_INTENT's activity has no name");
+    };
+    let Some(target) = packages.by_name(&package) else {
+        return key_intent_refused("KEY_INTENT's package is not installed");
+    };
     let signed_like = packages
         .by_app_id(permission::app_id(auth_uid))
         .any(|auth| {
@@ -301,18 +364,26 @@ fn check_key_intent(packages: &Packages, auth_uid: u32, mut bundle: Bundle) -> O
             )
         });
     if !signed_like {
-        // AOSP logs it (:5119-5124); counted here
-        atl_diag::refused(
-            INTERFACE,
-            "onResult (KEY_INTENT outside the authenticator's signer)",
-        );
-        return None;
+        // AOSP logs it (:5119-5124)
+        log(format_args!(
+            "checkKeyIntent: KEY_INTENT resolved to {package}/{class}, not signed like the authenticator (uid {auth_uid})"
+        ));
+        return key_intent_refused("KEY_INTENT outside the authenticator's signer");
     }
     intent.component = Some(ComponentName { package, class });
-    bundle
-        .put(KEY_INTENT, Value::parcelable(INTENT_CLASS, &intent).ok()?)
-        .ok()?;
+    let Ok(value) = Value::parcelable(INTENT_CLASS, &intent) else {
+        return key_intent_refused("KEY_INTENT does not encode");
+    };
+    if bundle.put(KEY_INTENT, value).is_err() {
+        return key_intent_refused("KEY_INTENT does not encode");
+    }
     Some(bundle)
+}
+
+/// checkKeyIntent's refusal: counted under the cause, so a refused KEY_INTENT is never silent.
+fn key_intent_refused(cause: &str) -> Option<Bundle> {
+    atl_diag::refused(INTERFACE, &format!("onResult ({cause})"));
+    None
 }
 
 /// The ServiceConnection of one session (JobServiceContext's style: a weak reference to the session).

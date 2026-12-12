@@ -4677,6 +4677,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use atl_aidl::aidl::android::app::IApplicationThread::BnApplicationThread;
+    use atl_aidl::aidl::android::app::IServiceConnection::BnServiceConnection;
     use atl_services_types::app_ops;
     use atl_services_types::display_model::Declaration;
     use binder::{BinderFeatures, Interface, StatusCode};
@@ -5887,6 +5888,82 @@ mod tests {
             attached_at_ms: 0,
             _death: DeathRecipient::new(|| {}),
         });
+    }
+
+    /// A ServiceConnection that ignores everything: the system's own bind (account sessions, jobs) needs only the binder.
+    struct IgnoredConnection;
+    impl Interface for IgnoredConnection {}
+    impl IServiceConnection for IgnoredConnection {
+        fn r#connected(
+            &self,
+            _: Option<&ComponentName>,
+            _: Option<&SpIBinder>,
+            _: bool,
+        ) -> binder::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// An exported service `class` in the package's main process.
+    fn with_service(mut p: PackageRecord, class: &str) -> PackageRecord {
+        let mut c = fixture::component(p.name(), class);
+        c.exported = true;
+        p.info.services = Some(vec![Some(
+            atl_parcelables::android::content::pm::ServiceInfo {
+                component: c,
+                ..Default::default()
+            },
+        )]);
+        p
+    }
+
+    /// bringUpServiceLocked: a system bind (bindServiceAsUser, BIND_AUTO_CREATE) of a service whose process is not running starts it, also after the process was attached and ended
+    /// (the empty-headless end, a death): AOSP keeps no record of an ended process, the next call cold-starts it.
+    #[test]
+    fn a_system_bind_cold_starts_the_service_process_again_after_its_attached_end() {
+        let control = Arc::new(RecordingProcesses::default());
+        let am = manager_over(
+            control.clone(),
+            vec![with_service(
+                fixture::record("com.example.auth"),
+                "com.example.auth.Svc",
+            )],
+        );
+        let intent = Intent {
+            component: Some(ComponentName {
+                package: "com.example.auth".to_owned(),
+                class: "com.example.auth.Svc".to_owned(),
+            }),
+            ..Default::default()
+        };
+        let bind = |am: &ActivityManager| {
+            let conn =
+                BnServiceConnection::new_binder(IgnoredConnection, BinderFeatures::default());
+            am.bind_service_as_system(&intent, conn.clone(), 1);
+            conn
+        };
+        let first = bind(&am);
+        assert_eq!(
+            control.starts.lock().expect("starts").len(),
+            1,
+            "cold start"
+        );
+        let pid = am.inner.state().processes[0].pid;
+        attach_process(&am, pid);
+        am.inner.state().processes[0].attach_finished = true;
+        am.unbind_service_as_system(first);
+        // the process ends (empty headless, or a death): its record leaves
+        am.inner.app_died(pid);
+        assert!(
+            am.inner.state().processes.is_empty(),
+            "no record of the ended process"
+        );
+        bind(&am);
+        assert_eq!(
+            control.starts.lock().expect("starts").len(),
+            2,
+            "the bind starts the ended process again"
+        );
     }
 
     /// startPersistentApps starts the main process with no launch; the attached death of that process starts it again (cleanUpApplicationRecordLocked).

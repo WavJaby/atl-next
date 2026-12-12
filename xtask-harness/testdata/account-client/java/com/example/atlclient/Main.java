@@ -11,6 +11,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.os.Bundle;
+import android.os.Process;
 import android.util.Log;
 
 import java.util.concurrent.TimeUnit;
@@ -90,15 +91,27 @@ public class Main extends Activity {
     /**
      * G6c's session rows (app.rs ACCOUNT_TOKENS), run off the main thread (AccountManagerFuture refuses it): `grant=` the KEY_INTENT component class of getAuthToken on the app's
      * non-custom account (no grant: AOSP's grant intent), `add=` the KEY_INTENT component of addAccount (the authenticator's own activity), `evil=` addAccount whose authenticator
-     * names this package's activity (checkKeyIntent refuses it), `features=` the account names getAccountsByTypeAndFeatures returns for the feature, `none=` for another feature.
+     * names this package's activity (checkKeyIntent refuses it), `features=` the account names getAccountsByTypeAndFeatures returns for the feature, `none=` for another feature, `caller=` the identity the authenticator saw in addAccount's options.
      */
     private static String sessions(AccountManager am) {
         Account tok = new Account("tok", TOKENS_TYPE);
         String grant = intentOf(am.getAuthToken(tok, "fixture", null, false, null, null), true);
         String add = intentOf(am.addAccount(AUTH_TYPE, null, null, null, null, null, null), false);
         String evil = intentOf(am.addAccount(AUTH_TYPE, "atl.evil", null, null, null, null, null), false);
-        return "grant=" + grant + " add=" + add + " evil=" + evil
+        String caller = callerOf(am.addAccount(AUTH_TYPE, null, null, null, null, null, null));
+        return "grant=" + grant + " add=" + add + " evil=" + evil + " caller=" + caller
                 + " features=" + names(am, "feature.a") + " none=" + names(am, "feature.b");
+    }
+
+    /** The identity the authenticator saw in addAccount's options (callerUid, callerPid) (uid against this process's own, pid present): `uid:true,pid:true`, or the exception's class and message. */
+    private static String callerOf(AccountManagerFuture<Bundle> future) {
+        try {
+            Bundle result = future.getResult(WAIT_S, TimeUnit.SECONDS);
+            return "uid:" + (result.getInt("seenCallerUid", -1) == Process.myUid()) + ",pid:"
+                    + (result.getInt("seenCallerPid", -1) > 0);
+        } catch (Exception e) {
+            return e.getClass().getSimpleName() + ":" + e.getMessage();
+        }
     }
 
     /** The result's KEY_INTENT component (its class only, or package/class), or the exception's class and message. */

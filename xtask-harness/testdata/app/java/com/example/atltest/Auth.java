@@ -56,6 +56,9 @@ public class Auth extends Service {
                 }
                 Bundle result = new Bundle();
                 result.putParcelable(AccountManager.KEY_INTENT, intent);
+                // the identity the service put into the options (addAccountAndLogMetrics :3522-3523), handed back for the client to compare
+                result.putInt("seenCallerUid", options.getInt(AccountManager.KEY_CALLER_UID, -1));
+                result.putInt("seenCallerPid", options.getInt(AccountManager.KEY_CALLER_PID, -1));
                 return result;
             }
 

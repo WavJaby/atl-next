@@ -53,6 +53,9 @@ const KEY_AUTHTOKEN: &str = "authtoken";
 const KEY_ACCOUNTS: &str = "accounts";
 const KEY_BOOLEAN_RESULT: &str = "booleanResult";
 const KEY_INTENT: &str = "intent";
+/// AccountManager.KEY_CALLER_UID and KEY_CALLER_PID (AccountManager.java:245, :250): the identity of the client, which the service puts into the options the authenticator gets.
+const KEY_CALLER_UID: &str = "callerUid";
+const KEY_CALLER_PID: &str = "callerPid";
 /// AccountManager.KEY_AUTH_TOKEN_LABEL (AccountManager.java:238).
 const KEY_AUTH_TOKEN_LABEL: &str = "authTokenLabelKey";
 /// Intent.FLAG_ACTIVITY_NEW_TASK.
@@ -641,6 +644,7 @@ impl IAccountManager for AccountService {
             .ok_or_else(|| illegal_argument("authTokenType is null"))?
             .to_owned();
         let uid = ThreadState::get_calling_uid();
+        let pid = ThreadState::get_calling_pid();
         atl_diag::answered(ACCOUNT_MANAGER, "getAuthToken");
         let Some((target, description)) = self.authenticator(&account.r#type) else {
             relay(
@@ -664,7 +668,7 @@ impl IAccountManager for AccountService {
             Call::GetAuthToken {
                 account: account.clone(),
                 token_type: token_type.clone(),
-                options: options.cloned().unwrap_or_else(empty_bundle),
+                options: options_with_caller(options, uid, pid)?,
             }
         } else {
             Call::GetAuthTokenLabel {
@@ -712,6 +716,11 @@ impl IAccountManager for AccountService {
             .ok_or_else(|| illegal_argument("accountType is null"))?
             .to_owned();
         atl_diag::answered(ACCOUNT_MANAGER, "addAccount");
+        let options = options_with_caller(
+            options,
+            ThreadState::get_calling_uid(),
+            ThreadState::get_calling_pid(),
+        )?;
         let Some((target, _)) = self.authenticator(&account_type) else {
             relay(
                 &response,
@@ -723,7 +732,7 @@ impl IAccountManager for AccountService {
             account_type,
             token_type: auth_token_type.map(str::to_owned),
             features: required_features.map(<[_]>::to_vec),
-            options: options.cloned().unwrap_or_else(empty_bundle),
+            options,
         };
         account_session::start(&self.sessions, target, call, relay_done(response));
         Ok(())
@@ -940,6 +949,15 @@ fn relay_done(response: Strong<dyn IAccountManagerResponse>) -> Done {
     Box::new(move |reply| relay(&response, reply))
 }
 
+/// The options an authenticator is called with: the client's (or a new Bundle) plus its identity, as addAccountAndLogMetrics (:3520-3523) and getAuthToken (:3120-3121) put it.
+/// Authenticators read it to know who asks (`callerUid`, `callerPid`); Err when the client's options hold binder or descriptor objects the codec cannot extend (counted).
+fn options_with_caller(options: Option<&Bundle>, uid: u32, pid: i32) -> binder::Result<Bundle> {
+    let mut options = options.cloned().unwrap_or_else(empty_bundle);
+    options.put(KEY_CALLER_UID, Value::Int(uid as i32))?;
+    options.put(KEY_CALLER_PID, Value::Int(pid))?;
+    Ok(options)
+}
+
 fn empty_bundle() -> Bundle {
     Bundle::from_entries(std::iter::empty())
 }
@@ -1051,4 +1069,28 @@ pub fn new_binder(
         BinderFeatures::default(),
     )
     .as_binder()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// addAccountAndLogMetrics (:3520-3523): the options an authenticator gets carry the client's own entries plus its uid and pid (ints). Values are the call's own arguments.
+    #[test]
+    fn authenticator_options_carry_the_callers_identity() {
+        let client = Bundle::from_strings(&[("androidPackageName", "com.example.client")]);
+        let got = options_with_caller(Some(&client), 10_003, 4242).expect("extended");
+        let entries: std::collections::BTreeMap<_, _> =
+            got.entries().expect("entries").into_iter().collect();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries["callerUid"], Value::Int(10_003));
+        assert_eq!(entries["callerPid"], Value::Int(4242));
+        assert_eq!(
+            entries["androidPackageName"],
+            Value::String(Some("com.example.client".to_owned()))
+        );
+        // no options at all (a null Bundle): a new one holding the identity
+        let bare = options_with_caller(None, 1000, 7).expect("extended");
+        assert_eq!(bare.entries().expect("entries").len(), 2);
+    }
 }
