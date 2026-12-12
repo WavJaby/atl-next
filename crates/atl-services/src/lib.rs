@@ -73,6 +73,8 @@ pub mod appops;
 #[cfg(feature = "converter")]
 pub mod audio;
 #[cfg(feature = "converter")]
+pub mod auth;
+#[cfg(feature = "converter")]
 pub mod battery;
 #[cfg(feature = "converter")]
 mod broadcast_queue;
@@ -122,6 +124,8 @@ pub mod legacy_permission;
 pub mod locale;
 #[cfg(feature = "converter")]
 pub mod location;
+#[cfg(feature = "converter")]
+pub mod lock_settings;
 #[cfg(feature = "converter")]
 pub mod netstats;
 #[cfg(feature = "converter")]

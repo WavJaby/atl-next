@@ -174,6 +174,8 @@ const USER: &str = "user";
 const RESTRICTIONS: &str = "restrictions";
 /// Context.GRAMMATICAL_INFLECTION_SERVICE (GrammaticalInflectionManager's SystemServiceRegistry fetcher uses getService, so an absent one is a null manager).
 const GRAMMATICAL_INFLECTION: &str = "grammatical_inflection";
+/// Context.AUTH_SERVICE (BiometricManager's SystemServiceRegistry fetcher uses getServiceOrThrow, so an absent one is a null manager).
+const AUTH: &str = "auth";
 /// The name StorageManager looks IStorageManager up by (StorageManager.java:326).
 const MOUNT: &str = "mount";
 /// Context.CLIPBOARD_SERVICE.
@@ -656,6 +658,13 @@ fn main() -> Result<()> {
             ),
         )
         .context("addService grammatical_inflection")?;
+    }
+    if !a.omit_service.iter().any(|s| s == AUTH) {
+        binder::add_service(
+            AUTH,
+            atl_services::auth::new_binder(Arc::clone(&permissions)),
+        )
+        .context("addService auth")?;
     }
     binder::add_service(
         PROCESS_INFO,

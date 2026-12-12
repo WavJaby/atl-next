@@ -137,9 +137,9 @@ impl ITrustManager for TrustService {
         Ok(false)
     }
     /// TrustManagerService.isDeviceSecure: LockPatternUtils.isSecure, false without a credential.
-    fn r#isDeviceSecure(&self, _user_id: i32, _device_id: i32) -> binder::Result<bool> {
+    fn r#isDeviceSecure(&self, user_id: i32, _device_id: i32) -> binder::Result<bool> {
         atl_diag::answered(TRUST_MANAGER, "isDeviceSecure (no credential: false)");
-        Ok(false)
+        Ok(crate::lock_settings::is_secure(user_id))
     }
     /// The persisted per-user flag, set only by trust agents: none here, so false.
     fn r#isTrustUsuallyManaged(&self, _user_id: i32) -> binder::Result<bool> {

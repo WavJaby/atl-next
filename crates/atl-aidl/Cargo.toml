@@ -105,6 +105,8 @@ types = [
     "android.app.IUiModeManager",
     "android.app.ILocaleManager", # the locale service (locale.rs)
     "android.app.IGrammaticalInflectionManager", # the grammatical_inflection service (grammatical_inflection.rs)
+    "android.hardware.biometrics.IAuthService", # the auth service (auth.rs): BiometricManager's binder
+    "com.android.internal.widget.ILockSettings", # the lock_settings service (lock_settings.rs): RecoveryController's and LockPatternUtils' binder
     "android.location.ILocationManager", # the location service (location.rs)
     # the trust service (trust.rs): KeyguardManager's and TrustManager's constructors look ITrustManager up by Context.TRUST_SERVICE
     "android.app.trust.ITrustManager",
