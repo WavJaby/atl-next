@@ -14,5 +14,7 @@
         <activity android:name="com.example.atlpeer.PeerResult" android:exported="true" android:theme="@android:style/Theme.NoDisplay" />
         <!-- a window: refused until a window of another process can join the caller's Task -->
         <activity android:name="com.example.atlpeer.PeerVisible" android:exported="true" />
+        <!-- a window, and starts an IntentSender (a PendingIntent of the caller's package) for a result -->
+        <activity android:name="com.example.atlpeer.PeerSender" android:exported="true" />
     </application>
 </manifest>

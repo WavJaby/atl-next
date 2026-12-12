@@ -32,9 +32,15 @@ use binder::{
 };
 
 use crate::activity::{
-    ActivityManager, configuration_change_item, global_configuration, launch_item, log,
-    process_configuration, resume_item, security, sent_task_override, task_configuration,
+    ActivityManager, configuration_change_item, global_configuration, illegal_argument,
+    launch_item, log, process_configuration, resume_item, security, sent_task_override,
+    task_configuration,
 };
+use crate::pending_intent::{self, ActivityFill, ActivityTake};
+use atl_aidl::aidl::android::content::IIntentSender::IIntentSender;
+
+/// Intent.EXTENDED_FLAG_FILTER_MISMATCH (Intent.java:7748): set by the system, cleared from an intent an app sends (startActivityIntentSender :1326).
+const EXTENDED_FLAG_FILTER_MISMATCH: i32 = 1 << 0;
 use crate::activity_stack::{Cancelled, Push};
 use crate::activity_stack::{Command, Machine, ResultTo, Step};
 use crate::activity_start::{
@@ -252,6 +258,37 @@ pub(crate) struct StartArgs<'a> {
     pub resolved_type: Option<&'a str>,
 }
 
+/// Who makes a start and as whom. A startActivity is made as its own caller ([`StartAs::own`]); a PendingIntent's start by the sender as the record's creator (PendingIntentRecord.sendInner ->
+/// startActivityInPackage: callingUid / callingPackage = the creator's, realCallingPid / realCallingUid = the sender's).
+pub(crate) struct StartAs<'a> {
+    /// the sender's app thread: only matches resultTo's record to its process (a record of another process is no source). None: no source.
+    pub thread: Option<&'a Strong<dyn IApplicationThread>>,
+    /// realCallingPid / realCallingUid: the process that made the call, whose window shows a new Task
+    pub pid: i32,
+    pub uid: u32,
+    /// callingUid / callingPackage: what the permission, export and resolution checks run as, and the new Task's owner
+    pub calling_uid: u32,
+    pub calling_package: &'a str,
+}
+
+impl<'a> StartAs<'a> {
+    /// A start made as its own caller.
+    pub fn own(
+        thread: &'a Strong<dyn IApplicationThread>,
+        pid: i32,
+        uid: u32,
+        package: &'a str,
+    ) -> Self {
+        StartAs {
+            thread: Some(thread),
+            pid,
+            uid,
+            calling_uid: uid,
+            calling_package: package,
+        }
+    }
+}
+
 /// Answers the result `owed` as cancelled (RESULT_CANCELED, no data), as every cancelled start does (ActivityStarter.java:1222, 2470, 2846); nothing when none is owed.
 fn cancel_owed(m: &mut Lifecycle, owed: Option<&ResultTo<SpIBinder>>) -> Vec<Cmd> {
     answer_owed(m, owed, RESULT_CANCELED, None)
@@ -328,6 +365,8 @@ pub struct ActivityTasks {
     settled: AtomicBool,
     /// The test-only `--hold-attach-launch`: the process name whose waiting records are never launched at its attach (the deliberate break of the app gate's cross-package sub-gate)
     held: Mutex<Option<String>>,
+    /// The test-only `--no-intent-sender-start`: startActivityIntentSender answers START_SUCCESS and starts nothing (the deliberate break of the app gate's intent-sender row)
+    drop_intent_sender: AtomicBool,
 }
 
 impl ActivityTasks {
@@ -347,7 +386,13 @@ impl ActivityTasks {
             idents: AtomicI32::new(0),
             settled: AtomicBool::new(true),
             held: Mutex::new(None),
+            drop_intent_sender: AtomicBool::new(false),
         }
+    }
+
+    /// Test only (`--no-intent-sender-start`): every startActivityIntentSender is dropped, answered as started.
+    pub fn drop_intent_sender_starts(&self) {
+        self.drop_intent_sender.store(true, Ordering::Relaxed);
     }
 
     /// Test only (`--hold-attach-launch`): records waiting for a process named `process` stay waiting when it attaches, so a start into it never launches.
@@ -690,17 +735,22 @@ impl ActivityTasks {
         token
     }
 
-    /// startActivity: validate, choose the Task (activity_start::decide over every Task of the caller's uid), then reuse a record or push a new one and send its launch. Ok: the START code
-    /// (>= 0 started, else refused) and the Task whose window must open or come to front. A foreign resultTo (not one of this caller's records) is a SecurityException.
+    /// startActivity as `who`, the one start path of startActivity and of a PendingIntent's start (ActivityTaskService::startActivityIntentSender): validate, choose the Task
+    /// (activity_start::decide over every Task with a record of the calling uid or of the sender's: the source's Task is in the sender's), then reuse a record or push a new one and send its launch.
+    /// Ok: the START code (>= 0 started, else refused) and the Task whose window must open or come to front. A foreign resultTo (not one of this caller's records) is no source.
     /// The new record runs in the process of its declaration (the caller's, an attached one, or a [`Started::waiting`] one the caller starts); a new Task is minted here, under the machine lock, shown by the caller's process (plan S2 Ordering).
-    pub(crate) fn start(
+    pub(crate) fn start_as(
         &self,
-        caller: &Strong<dyn IApplicationThread>,
-        calling_pid: i32,
-        calling_uid: u32,
-        calling_package: &str,
+        who: StartAs<'_>,
         args: StartArgs<'_>,
     ) -> Result<Started, Status> {
+        let StartAs {
+            thread: caller,
+            pid: calling_pid,
+            uid: real_calling_uid,
+            calling_uid,
+            calling_package,
+        } = who;
         let packages = self.packages.snapshot();
         let StartArgs {
             intent,
@@ -727,9 +777,11 @@ impl ActivityTasks {
         let source = result_to.and_then(|t| {
             m.owner(t)
                 .filter(|o| {
-                    o.thread
-                        .as_ref()
-                        .is_some_and(|t| t.as_binder() == caller.as_binder())
+                    caller.is_some_and(|c| {
+                        o.thread
+                            .as_ref()
+                            .is_some_and(|t| t.as_binder() == c.as_binder())
+                    })
                 })
                 .map(|o| (t.clone(), o.clone()))
         });
@@ -747,6 +799,7 @@ impl ActivityTasks {
         let call = Call {
             calling_uid,
             calling_package,
+            real_calling_uid,
             request_code,
             flags,
             component,
@@ -798,7 +851,10 @@ impl ActivityTasks {
         let tasks: Vec<(TaskId, Vec<TaskRecordView>)> = m
             .task_ids()
             .rev()
-            .filter(|&task| m.records(task).any(|(_, o)| o.uid == calling_uid))
+            .filter(|&task| {
+                m.records(task)
+                    .any(|(_, o)| o.uid == calling_uid || o.uid == real_calling_uid)
+            })
             .map(|task| {
                 let records = m
                     .records(task)
@@ -1541,6 +1597,25 @@ impl ActivityTaskService {
         }
     }
 
+    /// One start as `who`, then the host-side work its outcome asks for (the one path of startActivity and startActivityIntentSender). Ok: the START code.
+    fn start_and_open(&self, who: StartAs<'_>, args: StartArgs<'_>) -> binder::Result<i32> {
+        let calling_uid = who.calling_uid;
+        let started = self.atm.start_as(who, args)?;
+        // after the machine lock: the activity service takes its state lock for the new Task's uid bookkeeping, then asks the host for the window
+        if let Some(open) = started.open {
+            self.am.task_opened(calling_uid, open);
+        }
+        // the new record runs in an attached process that is not its Task's host: that process opens a child toplevel for the Task
+        if let Some((task, pid)) = started.viewer {
+            self.am.viewer_started(task, pid);
+        }
+        // the new record waits for a process that is not attached: it is found or started and the record bound to it, off the machine lock
+        if let Some(waiting) = started.waiting {
+            self.am.bind_waiting_start(waiting);
+        }
+        Ok(started.code)
+    }
+
     /// `reuse` false: the test-only `--no-new-intent` (StartArgs::reuse); `results` false: the test-only `--no-activity-result` (StartArgs::results).
     pub fn new_binder(
         am: ActivityManager,
@@ -1697,26 +1772,137 @@ impl IActivityTaskManager for ActivityTaskService {
             result_who,
             resolved_type,
         };
-        let started = self.atm.start(
-            caller,
-            ThreadState::get_calling_pid(),
-            calling_uid,
-            calling_package,
+        self.start_and_open(
+            StartAs::own(
+                caller,
+                ThreadState::get_calling_pid(),
+                calling_uid,
+                calling_package,
+            ),
             args,
-        )?;
-        // after the machine lock: the activity service takes its state lock for the new Task's uid bookkeeping, then asks the host for the window
-        if let Some(open) = started.open {
-            self.am.task_opened(calling_uid, open);
+        )
+    }
+
+    /// ActivityTaskManagerService.startActivityIntentSender (:1319-1355) -> PendingIntentRecord.sendInner (PendingIntentRecord.java:465-720) for an activity record: the start runs as the record's
+    /// creator (uid, package: permission, export and resolution checks, the Task's owner), made by the sender (the caller: resultTo's process and the realCallingUid), through the one start path.
+    /// A RuntimeException of the start (the SecurityException of the export check) is swallowed and the call answers START_SUCCESS (:696-700). A record of another kind is sent as that kind
+    /// ([`pending_intent::PendingIntents::send_with_result`]: its flagsMask / flagsValues are not applied, counted). Not modelled: addCreatorToken, the app-switch state, ActivityOptions
+    /// (the launch flags and background-start modes), getActivities (an array of intents: refused START_CANCELED).
+    fn r#startActivityIntentSender(
+        &self,
+        caller: Option<&Strong<dyn IApplicationThread>>,
+        target: Option<&Strong<dyn IIntentSender>>,
+        allowlist_token: Option<&SpIBinder>,
+        fill_in_intent: Option<&Intent>,
+        resolved_type: Option<&str>,
+        result_to: Option<&SpIBinder>,
+        result_who: Option<&str>,
+        request_code: i32,
+        flags_mask: i32,
+        flags_values: i32,
+        options: Option<&Bundle>,
+    ) -> binder::Result<i32> {
+        let mut fill_in = fill_in_intent.cloned();
+        if let Some(intent) = &mut fill_in {
+            if intent.has_file_descriptors() {
+                return Err(illegal_argument("File descriptors passed in Intent"));
+            }
+            intent.extended_flags &= !EXTENDED_FLAG_FILTER_MISMATCH;
         }
-        // the new record runs in an attached process that is not its Task's host: that process opens a child toplevel for the Task
-        if let Some((task, pid)) = started.viewer {
-            self.am.viewer_started(task, pid);
+        // `target instanceof PendingIntentRecord`: a record is a local binder of this service, an app's own IIntentSender is remote
+        let Some(target) = target.filter(|t| !t.as_binder().is_remote()) else {
+            return Err(illegal_argument("Bad PendingIntent object"));
+        };
+        let binder = target.as_binder();
+        let pending = self.am.pending_intents();
+        let fill = ActivityFill {
+            fill_in: fill_in.as_ref(),
+            resolved_type,
+            flags_mask,
+            flags_values,
+        };
+        let send = match pending.take_activity(&binder, fill) {
+            ActivityTake::Cancelled => return Ok(activity_start::START_CANCELED),
+            ActivityTake::OtherKind => {
+                if flags_mask != 0 {
+                    atl_diag::answered(
+                        ATM,
+                        "startActivityIntentSender of a record that is no activity send (flagsMask not applied)",
+                    );
+                }
+                return pending.send_with_result(
+                    target,
+                    pending_intent::SendRequest {
+                        code: 0,
+                        intent: fill_in.as_ref(),
+                        resolved_type,
+                        allowlist_token,
+                        finished: None,
+                        required_permission: None,
+                        options,
+                    },
+                );
+            }
+            ActivityTake::Activity(send) => send,
+        };
+        let sender_uid = ThreadState::get_calling_uid();
+        let sender_pid = ThreadState::get_calling_pid();
+        if self.atm.drop_intent_sender.load(Ordering::Relaxed) {
+            atl_diag::refused(
+                ATM,
+                "startActivityIntentSender (dropped: --no-intent-sender-start)",
+            );
+            return Ok(activity_start::START_SUCCESS);
         }
-        // the new record waits for a process that is not attached: it is found or started and the record bound to it, off the machine lock
-        if let Some(waiting) = started.waiting {
-            self.am.bind_waiting_start(waiting);
+        if send.intents > 1 {
+            atl_diag::refused(
+                ATM,
+                "startActivityIntentSender (getActivities: several intents)",
+            );
+            return Ok(activity_start::START_CANCELED);
         }
-        Ok(started.code)
+        log(format_args!(
+            "intent sender start {} uid={} by uid={sender_uid} pid={sender_pid} for {:?} at={}",
+            send.package,
+            send.uid,
+            send.intent
+                .component
+                .as_ref()
+                .map(|c| format!("{}/{}", c.package, c.class)),
+            atl_diag::wall_stamp()
+        ));
+        let args = StartArgs {
+            intent: Some(&send.intent),
+            reuse: self.reuse,
+            results: self.results,
+            request_code,
+            result_to,
+            result_who,
+            resolved_type: send.resolved_type.as_deref(),
+        };
+        let who = StartAs {
+            thread: caller,
+            pid: sender_pid,
+            uid: sender_uid,
+            calling_uid: send.uid,
+            calling_package: &send.package,
+        };
+        match self.start_and_open(who, args) {
+            Ok(code) => Ok(code),
+            // PendingIntentRecord.sendInner :696-700 logs the RuntimeException and answers START_SUCCESS
+            Err(e) => {
+                atl_diag::answered(
+                    ATM,
+                    "startActivityIntentSender (the start threw: swallowed as AOSP does)",
+                );
+                log(format_args!(
+                    "intent sender start of {} threw {e:?} at={}",
+                    send.package,
+                    atl_diag::wall_stamp()
+                ));
+                Ok(activity_start::START_SUCCESS)
+            }
+        }
     }
 
     fn r#getActivityClientController(
@@ -2036,11 +2222,8 @@ mod tests {
             ..Default::default()
         };
         let status = atm
-            .start(
-                &thread,
-                PID,
-                UID,
-                PACKAGE,
+            .start_as(
+                StartAs::own(&thread, PID, UID, PACKAGE),
                 StartArgs {
                     intent: Some(&caller_intent),
                     reuse: true,
@@ -2122,11 +2305,8 @@ mod tests {
             ..Default::default()
         };
         let status = atm
-            .start(
-                &thread,
-                PID,
-                UID,
-                PACKAGE,
+            .start_as(
+                StartAs::own(&thread, PID, UID, PACKAGE),
                 StartArgs {
                     intent: Some(&request),
                     reuse: true,
@@ -2330,11 +2510,8 @@ mod tests {
         request_code: i32,
     ) -> i32 {
         let started = atm
-            .start(
-                thread,
-                PID,
-                UID,
-                PACKAGE,
+            .start_as(
+                StartAs::own(thread, PID, UID, PACKAGE),
                 StartArgs {
                     intent: Some(intent),
                     reuse: true,
@@ -2471,11 +2648,8 @@ mod tests {
             ..Default::default()
         };
         let started = atm
-            .start(
-                &thread,
-                PID,
-                UID,
-                PACKAGE,
+            .start_as(
+                StartAs::own(&thread, PID, UID, PACKAGE),
                 StartArgs {
                     intent: Some(&intent),
                     reuse: true,
@@ -2542,11 +2716,8 @@ mod tests {
             ..Default::default()
         };
         let waiting = atm
-            .start(
-                &thread,
-                PID,
-                UID,
-                PACKAGE,
+            .start_as(
+                StartAs::own(&thread, PID, UID, PACKAGE),
                 StartArgs {
                     intent: Some(&intent),
                     reuse: true,

@@ -52,6 +52,10 @@ const FILL_IN_SELECTOR: i32 = 1 << 6;
 const FILL_IN_IDENTIFIER: i32 = 1 << 8;
 /// ActivityManager.INTENT_SENDER_BROADCAST, _ACTIVITY_RESULT, _SERVICE, _FOREGROUND_SERVICE (ActivityManager.java:666, 681, 688, 695).
 pub const INTENT_SENDER_BROADCAST: i32 = 1;
+/// ActivityManager.INTENT_SENDER_ACTIVITY (ActivityManager.java:674).
+pub const INTENT_SENDER_ACTIVITY: i32 = 2;
+/// Intent.IMMUTABLE_FLAGS (Intent.java:7686): FLAG_GRANT_READ / WRITE / PERSISTABLE / PREFIX_URI_PERMISSION, which a send cannot change through flagsMask.
+const IMMUTABLE_FLAGS: i32 = 0x1 | 0x2 | 0x40 | 0x80;
 pub const INTENT_SENDER_ACTIVITY_RESULT: i32 = 3;
 pub const INTENT_SENDER_SERVICE: i32 = 4;
 pub const INTENT_SENDER_FOREGROUND_SERVICE: i32 = 5;
@@ -194,6 +198,36 @@ pub fn may_request_temp_allowlist(holds: impl Fn(&str) -> bool) -> bool {
     TEMP_ALLOWLIST_PERMISSIONS.iter().any(|p| holds(p))
 }
 
+/// What startActivityIntentSender hands PendingIntentRecord.sendInner besides the record (ATMS :1319-1355).
+pub struct ActivityFill<'a> {
+    /// the sender's fill-in intent
+    pub fill_in: Option<&'a Intent>,
+    /// its resolved type
+    pub resolved_type: Option<&'a str>,
+    pub flags_mask: i32,
+    pub flags_values: i32,
+}
+
+/// An ACTIVITY record's send, ready to start: the creator (`uid`, `package`: the identity the start runs as) and the intent filled in.
+pub struct ActivitySend {
+    pub package: String,
+    pub uid: u32,
+    pub user_id: i32,
+    pub intent: Intent,
+    pub resolved_type: Option<String>,
+    /// the sent intents array's length (getActivities when above 1)
+    pub intents: usize,
+}
+
+/// [`PendingIntents::take_activity`]'s answer.
+pub enum ActivityTake {
+    /// no such record: START_CANCELED
+    Cancelled,
+    /// a record of another kind: sent as that kind
+    OtherKind,
+    Activity(Box<ActivitySend>),
+}
+
 /// A record as [`PendingIntents::info`] reports it.
 pub struct RecordInfo {
     pub package: String,
@@ -204,7 +238,7 @@ pub struct RecordInfo {
 
 /// The records, under one lock, and the broadcast path a sent record goes through.
 pub struct PendingIntents {
-    table: Mutex<PendingIntentTable<SpIBinder>>,
+    table: Mutex<PendingIntentTable<SpIBinder, Intent>>,
     sink: Arc<dyn IntentSink>,
 }
 
@@ -216,7 +250,7 @@ impl PendingIntents {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, PendingIntentTable<SpIBinder>> {
+    fn lock(&self) -> MutexGuard<'_, PendingIntentTable<SpIBinder, Intent>> {
         self.table.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -227,8 +261,10 @@ impl PendingIntents {
         uid: u32,
         flags: i32,
         intent: Option<Intent>,
+        intents: usize,
     ) -> binder::Result<Option<Strong<dyn IIntentSender>>> {
         key.flags = flags & !LOOKUP_FLAGS;
+        let request = intent.clone();
         let lookup = Lookup {
             no_create: flags & FLAG_NO_CREATE != 0,
             cancel_current: flags & FLAG_CANCEL_CURRENT != 0,
@@ -241,9 +277,18 @@ impl PendingIntents {
             intent,
             sink: Arc::clone(&self.sink),
         };
-        let binder = self
-            .lock()
-            .get_or_create(key, uid, lookup, || new_binder(sent));
+        let binder = {
+            let mut table = self.lock();
+            let mut made = false;
+            let binder = table.get_or_create(key, uid, lookup, || {
+                made = true;
+                new_binder(sent)
+            });
+            if let (true, Some(b)) = (made, &binder) {
+                table.set_request(b, request, intents);
+            }
+            binder
+        };
         Ok(binder
             .map(|b| b.into_interface::<dyn IIntentSender>())
             .transpose()?)
@@ -257,6 +302,48 @@ impl PendingIntents {
             flags: r.key.flags,
             r#type: r.key.r#type,
         })
+    }
+
+    /// PendingIntentRecord.sendInner (:465-560) for an ACTIVITY record, up to the start: START_CANCELED once cancelled, a ONE_SHOT record cancelled by this send, the request intent filled in
+    /// (a mutable record only: Intent.fillIn with the record's flags, the resolved type kept unless the data changed, flagsMask less IMMUTABLE_FLAGS applied to the flags). A local binder
+    /// that is no record is a cancelled one; the caller refused a remote binder (not a PendingIntentRecord) before. Another kind: [`ActivityTake::OtherKind`], nothing claimed (the caller sends it as that kind, [`Self::send_with_result`]).
+    pub fn take_activity(&self, binder: &SpIBinder, fill: ActivityFill<'_>) -> ActivityTake {
+        let mut table = self.lock();
+        let Some(record) = table.find(binder) else {
+            return ActivityTake::Cancelled;
+        };
+        if record.key.r#type != INTENT_SENDER_ACTIVITY {
+            return ActivityTake::OtherKind;
+        }
+        let flags = record.key.flags;
+        let mut intent = record.request.clone().unwrap_or_default();
+        let mut resolved_type = record.key.resolved_type.clone();
+        let (package, uid, user_id, intents) = (
+            record.key.package.clone(),
+            record.uid,
+            record.key.user_id,
+            record.intents,
+        );
+        if flags & FLAG_IMMUTABLE == 0 {
+            if let Some(filling) = fill.fill_in
+                && fill_in(&mut intent, filling, flags) & FILL_IN_DATA != 0
+            {
+                resolved_type = fill.resolved_type.map(str::to_owned);
+            }
+            let mask = fill.flags_mask & !IMMUTABLE_FLAGS;
+            intent.flags = (intent.flags & !mask) | (fill.flags_values & mask);
+        }
+        if flags & FLAG_ONE_SHOT != 0 {
+            table.remove(binder);
+        }
+        ActivityTake::Activity(Box::new(ActivitySend {
+            package,
+            uid,
+            user_id,
+            intent,
+            resolved_type,
+            intents,
+        }))
     }
 
     /// ActivityManagerService.sendIntentSender (:5585-5665). A record: PendingIntentRecord.sendWithResult, START_CANCELED once it is cancelled. An IIntentSender of an app's own: it is sent the
@@ -345,10 +432,13 @@ pub struct SendRequest<'a> {
 }
 
 /// Intent.fillIn: `other`'s parts go where `into` has none, or where `flags` lets them overwrite; the component and selector only with their flag. Flags are added up, and `into`'s extras win over `other`'s.
-fn fill_in(into: &mut Intent, other: &Intent, flags: i32) {
+/// Returns the FILL_IN_* bits of what changed (ClipData is not modelled).
+fn fill_in(into: &mut Intent, other: &Intent, flags: i32) -> i32 {
     let may = |absent: bool, flag: i32| absent || flags & flag != 0;
+    let mut changes = 0;
     if other.action.is_some() && may(into.action.is_none(), FILL_IN_ACTION) {
         into.action.clone_from(&other.action);
+        changes |= FILL_IN_ACTION;
     }
     let mut copied_uris = false;
     if (other.data.is_some() || other.r#type.is_some())
@@ -357,29 +447,36 @@ fn fill_in(into: &mut Intent, other: &Intent, flags: i32) {
         into.data.clone_from(&other.data);
         into.r#type.clone_from(&other.r#type);
         copied_uris = true;
+        changes |= FILL_IN_DATA;
     }
     if other.identifier.is_some() && may(into.identifier.is_none(), FILL_IN_IDENTIFIER) {
         into.identifier.clone_from(&other.identifier);
+        changes |= FILL_IN_IDENTIFIER;
     }
     if !other.categories.is_empty() && may(into.categories.is_empty(), FILL_IN_CATEGORIES) {
         into.categories.clone_from(&other.categories);
+        changes |= FILL_IN_CATEGORIES;
     }
     if other.package.is_some()
         && may(into.package.is_none(), FILL_IN_PACKAGE)
         && into.selector.is_none()
     {
         into.package.clone_from(&other.package);
+        changes |= FILL_IN_PACKAGE;
     }
     if other.selector.is_some() && flags & FILL_IN_SELECTOR != 0 && into.package.is_none() {
         into.selector.clone_from(&other.selector);
+        changes |= FILL_IN_SELECTOR;
     }
     if other.component.is_some() && flags & FILL_IN_COMPONENT != 0 {
         into.component.clone_from(&other.component);
+        changes |= FILL_IN_COMPONENT;
     }
     into.flags |= other.flags;
     into.extended_flags |= other.extended_flags;
     if other.source_bounds.is_some() && may(into.source_bounds.is_none(), FILL_IN_SOURCE_BOUNDS) {
         into.source_bounds.clone_from(&other.source_bounds);
+        changes |= FILL_IN_SOURCE_BOUNDS;
     }
     if let Some(theirs) = &other.extras {
         let mut merged = theirs.clone();
@@ -398,6 +495,7 @@ fn fill_in(into: &mut Intent, other: &Intent, flags: i32) {
     if copied_uris && into.content_user_hint == -2 && other.content_user_hint != -2 {
         into.content_user_hint = other.content_user_hint;
     }
+    changes
 }
 
 /// PendingIntent.send from the services themselves (AlarmManagerService's mPendingIntent.send) on the record's `operation` binder, with `options` as the Bundle.

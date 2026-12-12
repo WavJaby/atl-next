@@ -73,6 +73,9 @@ pub struct Args {
     /// The cross-package break: the services never launch the record waiting for the peer package's process at its attach (atld `--hold-attach-launch`), so Caller waits paused for a result that never comes and the xpkg rows must go red.
     #[arg(long)]
     xpkg_break: bool,
+    /// The intent-sender break: startActivityIntentSender starts nothing (atld `--no-intent-sender-start`), so the peer's IntentSender start never returns its result and the xpkg-sender row must go red.
+    #[arg(long)]
+    intent_sender_break: bool,
     /// The bound-service break: every bindService answers 0 (atld `--no-bind-service`), so no ServiceConnection connects and no job service is bound: the bound-service and jobrun lines must go red.
     #[arg(long)]
     bind_break: bool,
@@ -179,6 +182,7 @@ pub fn remote(root: &Path, a: &crate::remote::TestArgs) -> Result<ExitCode> {
         media_player_break: false,
         result_break: false,
         xpkg_break: false,
+        intent_sender_break: false,
         bind_break: false,
         job_runner_break: false,
         grant_notifications: true,
@@ -1082,7 +1086,11 @@ const XPKG_PACKAGE: &str = "com.example.atlpeer";
 /// callee does not stop the caller (ActivityRecord.java:1901 mOccludesParent = !(isTranslucent || isFloating), Theme.NoDisplay = windowIsTranslucent: no t).
 /// xpkg-visible: the exported visible (opaque) activity is shown on top of the caller's Task, as AOSP does (W1: a child toplevel of the caller's window, xdg-foreign): the caller is paused, then stopped
 /// (the callee is opaque: ActivityRecord.java:1901) while the callee shows for a moment, the callee finishes with RESULT_OK and data, and the result reaches the caller before its resume: p, t, s32:-1:..., r.
-const XPKG_LINES: [Line; 2] = [
+/// xpkg-sender: the exported visible PeerSender starts, as gms's redirect activity does, the IntentSender of a PendingIntent of the caller's package (extra of its start) for a result
+/// (IActivityTaskManager.startActivityIntentSender -> PendingIntentRecord.sendInner, ATMS :1319-1355): the target is the caller's non-exported NoDisplay Third, which only a start made as the
+/// PendingIntent's creator may start (ActivityTaskSupervisor.checkStartAnyActivityPermission, callingUid = the creator's uid). Third's result (getCallingPackage = the peer: the result record is the
+/// sender's, resultTo) reaches PeerSender, which forwards "third" = Third's extra + "/" + its calling package; the caller sees, as for xpkg-visible, p, t (opaque PeerSender), the result, r.
+const XPKG_LINES: [Line; 3] = [
     Line {
         row: "xpkg-result",
         prefix: "AtlTest: xpkg-result: ",
@@ -1093,6 +1101,14 @@ const XPKG_LINES: [Line; 2] = [
         row: "xpkg-visible",
         prefix: "AtlTest: xpkg-visible: ",
         want: Want::Exact("Caller[p,t,s32:-1:atl-peer-visible/com.example.atltest,r]"),
+        timing: Timing::Async,
+    },
+    Line {
+        row: "xpkg-sender",
+        prefix: "AtlTest: xpkg-sender: ",
+        want: Want::Exact(
+            "Caller[p,t,s33:-1:atl-peer-sender/com.example.atltest/atl-third-ok/com.example.atlpeer,r]",
+        ),
         timing: Timing::Async,
     },
 ];
@@ -1155,6 +1171,13 @@ fn xpkg_failures(peer: &str, services: &str) -> Vec<String> {
         ("visible resumed", 1),
         ("visible finishing", 1),
         ("visible uncaught ", 0),
+        ("sender created", 1),
+        ("sender starting", 1),
+        (
+            "sender result code=-1 third=atl-third-ok/com.example.atlpeer",
+            1,
+        ),
+        ("sender uncaught ", 0),
     ] {
         let n = peer_lines.iter().filter(|l| l.starts_with(prefix)).count();
         if n != want {
@@ -1178,30 +1201,45 @@ fn xpkg_failures(peer: &str, services: &str) -> Vec<String> {
             added("PeerVisible")
         ));
     }
+    if added("PeerSender") != 1 {
+        whys.push(format!(
+            "xpkg: {} `window add` lines for the IntentSender starter, want one",
+            added("PeerSender")
+        ));
+    }
     if added("PeerResult") != 0 {
         whys.push("xpkg: the NoDisplay activity added a window".to_owned());
     }
-    // one handle request per Task shown by another process, one child window opened for it
+    // one handle request per child window the Task's other process opens: the visible and the sender activity are started one after the other, and whether the first's destroy closes the child
+    // window before the second starts is the machine's timing, so one window serves both or two open in turn (1 or 2), each with its own answer
     let exported = count(services, " handle exported");
     let none = count(services, " handle none");
-    if exported + none != 1 {
+    let children = count(services, "child window in pid");
+    if exported + none != children || !(1..=2).contains(&children) {
         whys.push(format!(
-            "xpkg: {} handle answers in the services log, want one",
+            "xpkg: {} handle answers and {children} `child window in pid` lines in the services log, want equal, 1 or 2",
             exported + none
         ));
     }
-    if count(services, "child window in pid") != 1 {
-        whys.push("xpkg: not one `child window in pid` line in the services log".to_owned());
-    }
     // the desktop's answer decides the parent (capability, never an environment name): a handle the host exported must be applied to the child, none leaves it unparented and counted
-    if exported == 1 && count(peer, "window parent applied") != 1 {
+    if count(peer, "window parent applied") != exported {
+        whys.push(format!(
+            "xpkg: the host exported {exported} handles but the child windows logged {} `window parent applied`",
+            count(peer, "window parent applied")
+        ));
+    }
+    if count(services, "parent none (unparented)") != none {
         whys.push(
-            "xpkg: the host exported a handle but the child window did not log `window parent applied`"
+            "xpkg: handles answered none, but the child windows are not all counted unparented"
                 .to_owned(),
         );
     }
-    if none == 1 && count(services, "parent none (unparented)") != 1 {
-        whys.push("xpkg: no handle, but the child window is not counted unparented".to_owned());
+    // the IntentSender start reached the services once, as the PendingIntent's creator
+    let starts = count(services, &format!("intent sender start {FIXTURE_PACKAGE} "));
+    if starts != 1 {
+        whys.push(format!(
+            "xpkg: {starts} `intent sender start` lines of the app's PendingIntent in the services log, want one"
+        ));
     }
     whys
 }
@@ -2963,6 +3001,11 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     };
     let rt = if args.xpkg_break {
         rt.holding_attach_launch(XPKG_PACKAGE)
+    } else {
+        rt
+    };
+    let rt = if args.intent_sender_break {
+        rt.without_intent_sender_start()
     } else {
         rt
     };
@@ -6600,13 +6643,30 @@ mod tests {
                     I AtlPeer: visible created pid=9\n\
                     I AtlPeer: visible resumed\n\
                     I AtlPeer: visible finishing\n\
+                    I AtlPeer: sender created\n\
+                    I AtlPeer: sender starting\n\
+                    I AtlPeer: sender result code=-1 third=atl-third-ok/com.example.atlpeer\n\
                     atl-composer: ui: window parent applied task 3\n";
         let services = "services: task 3 handle exported\n\
                         services: task 3: child window in pid 9, parent exported\n\
-                        services: window add com.example.atlpeer/com.example.atlpeer.PeerVisible type 1 attrs 1x1\n";
+                        services: window add com.example.atlpeer/com.example.atlpeer.PeerVisible type 1 attrs 1x1\n\
+                        services: window add com.example.atlpeer/com.example.atlpeer.PeerSender type 1 attrs 1x1\n\
+                        services: intent sender start com.example.atltest uid=10123 by uid=10124 pid=9 for Some(\"com.example.atltest/com.example.atltest.Xpkg$Third\") at=1.0\n";
         assert_eq!(xpkg_failures(peer, services), Vec::<String>::new());
-        // no window of the visible activity, or the NoDisplay activity's one, or a refused one
-        assert_eq!(xpkg_failures(peer, "").len(), 3);
+        // no window of the visible or sender activity, no handle, no IntentSender start
+        assert_eq!(xpkg_failures(peer, "").len(), 5);
+        // the sender never got its result, or the start reached the services twice, or three child windows opened
+        let no_result = peer.replace("sender result code=-1", "sender result code=0");
+        assert_eq!(xpkg_failures(&no_result, services).len(), 1);
+        let twice_sent = format!("{services}{services}");
+        assert!(!xpkg_failures(peer, &twice_sent).is_empty());
+        // the visible and the sender activity each open a child window when the first's destroy closed the window before the second started
+        let two_windows = format!(
+            "{services}services: task 3 handle exported\nservices: task 3: child window in pid 9, parent exported\n"
+        );
+        let two_applied = format!("{peer}atl-composer: ui: window parent applied task 3\n");
+        assert_eq!(xpkg_failures(&two_applied, &two_windows).len(), 0);
+        assert_eq!(xpkg_failures(peer, &two_windows).len(), 1);
         let result_window = format!(
             "{services}services: window add com.example.atlpeer/com.example.atlpeer.PeerResult type 1\n"
         );

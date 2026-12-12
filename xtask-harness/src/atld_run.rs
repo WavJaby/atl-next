@@ -631,6 +631,8 @@ pub struct Runtime {
     activity_result: bool,
     /// The process whose waiting records are never launched at its attach (atld `--hold-attach-launch`, the app gate's cross-package break).
     hold_attach_launch: Option<String>,
+    /// startActivityIntentSender starts what its record names unless this is cleared (`--no-intent-sender-start`, the app gate's intent-sender break).
+    intent_sender_start: bool,
     /// bindService works unless this is cleared (`--no-bind-service`, the app gate's bound-service break).
     bind_service: bool,
     /// The jobscheduler runs jobs unless this is cleared (`--no-job-runner`, the app gate's job-runner break).
@@ -1260,6 +1262,7 @@ impl Runtime {
             autostart: Vec::new(),
             activity_result: true,
             hold_attach_launch: None,
+            intent_sender_start: true,
             bind_service: true,
             job_runner: true,
             grant_notifications: true,
@@ -1793,6 +1796,12 @@ impl Runtime {
     /// Records waiting for the process `process` are never launched at its attach (atld `--hold-attach-launch`): a start into it never runs, so the app gate's cross-package rows must fail.
     pub fn holding_attach_launch(mut self, process: &str) -> Self {
         self.hold_attach_launch = Some(process.to_owned());
+        self
+    }
+
+    /// startActivityIntentSender starts nothing (atld `--no-intent-sender-start`): the app gate's intent-sender row must then fail.
+    pub fn without_intent_sender_start(mut self) -> Self {
+        self.intent_sender_start = false;
         self
     }
 
@@ -2648,6 +2657,9 @@ impl Runtime {
         }
         if let Some(process) = &self.hold_attach_launch {
             cmd.arg("--hold-attach-launch").arg(process);
+        }
+        if !self.intent_sender_start {
+            cmd.arg("--no-intent-sender-start");
         }
         if !self.bind_service {
             cmd.arg("--no-bind-service");

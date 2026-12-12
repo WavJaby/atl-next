@@ -161,8 +161,11 @@ pub struct Source<'a> {
 /// One startActivity call, as the binder interface delivers it.
 #[derive(Debug, Clone, Copy)]
 pub struct Call<'a> {
+    /// ActivityStarter's callingUid / callingPackage: what the permission, export and resolution checks run as. The caller's own, or the creator's of the PendingIntent a start is sent through.
     pub calling_uid: u32,
     pub calling_package: &'a str,
+    /// realCallingUid: the uid of the process that made the call, whose activity `source` is and whose window shows a new Task. Equals `calling_uid` except for a PendingIntent's start (PendingIntentRecord.sendInner).
+    pub real_calling_uid: u32,
     pub request_code: i32,
     pub flags: i32,
     /// The intent's explicit component: (package, class name). None for an implicit intent.
@@ -342,8 +345,9 @@ fn refused(code: i32, reason: &'static str, flags: i32) -> Refusal {
 
 /// Decides one start (ActivityStarter.executeRequest's checks, then startActivityInner's order). Ok: the declaration of the activity to start and what to do in the Task.
 pub fn decide<'a>(call: &Call<'_>, target: Target<'a>) -> Result<(&'a Declared, Plan), Refusal> {
+    // resultTo must be an activity of the process that made the call (a PendingIntent's start is made as its creator, so not the calling uid)
     if let Some(source) = call.source
-        && (source.uid != call.calling_uid || source.package != call.calling_package)
+        && source.uid != call.real_calling_uid
     {
         return Err(Refusal::Security("resultTo is not the caller's activity"));
     }
@@ -361,7 +365,8 @@ pub fn decide<'a>(call: &Call<'_>, target: Target<'a>) -> Result<(&'a Declared, 
             0,
         ));
     };
-    let cross = package != call.calling_package;
+    // another package, or a start made as another uid than the process the Task is shown by (a PendingIntent's, as its creator): the callee is not the caller's own process's concern
+    let cross = package != call.calling_package || call.real_calling_uid != call.calling_uid;
     if cross {
         // checkStartAnyActivityPermission -> checkComponentPermission (ActivityTaskSupervisor.java:1167-1212, ActivityManager.checkComponentPermission): root / system and the owner's
         // uid pass; else !exported -> denied; else a named permission the caller lacks -> denied. A denial throws SecurityException (Instrumentation: START_PERMISSION_DENIED)
@@ -694,6 +699,7 @@ mod tests {
         Call {
             calling_uid: UID,
             calling_package: PACKAGE,
+            real_calling_uid: UID,
             request_code: -1,
             flags: 0,
             component: Some((PACKAGE, MAIN)),
@@ -895,27 +901,64 @@ mod tests {
     }
 
     #[test]
-    fn a_source_of_another_uid_or_package_is_a_security_error() {
+    fn a_source_of_another_uid_is_a_security_error() {
         let main = decl(MAIN);
-        for s in [
-            Source {
+        let c = Call {
+            source: Some(Source {
                 uid: UID + 1,
                 ..source()
-            },
-            Source {
-                package: OTHER_PACKAGE,
-                ..source()
-            },
-        ] {
-            let c = Call {
-                source: Some(s),
-                ..call()
-            };
-            assert!(matches!(
-                code_of(decide(&c, target(&main, SPLASH_TASK))),
-                Refusal::Security(_)
-            ));
-        }
+            }),
+            ..call()
+        };
+        assert!(matches!(
+            code_of(decide(&c, target(&main, SPLASH_TASK))),
+            Refusal::Security(_)
+        ));
+    }
+
+    /// A PendingIntent's start (PendingIntentRecord.sendInner): made by the sender (UID, the source's), as the creator (CREATOR_UID, calling): the export check runs as the creator, so the creator's own
+    /// non-exported activity starts in the sender's Task; the sender's own start of it is refused. A new Task of it is refused (the Task's host is another uid's process).
+    #[test]
+    fn a_pending_intent_start_runs_as_its_creator() {
+        const CREATOR_UID: u32 = UID + 2;
+        let hidden = Declared {
+            exported: false,
+            uid: CREATOR_UID,
+            ..decl(MAIN)
+        };
+        let component = Some((OTHER_PACKAGE, MAIN));
+        let as_creator = Call {
+            calling_uid: CREATOR_UID,
+            calling_package: OTHER_PACKAGE,
+            component,
+            ..call()
+        };
+        assert_eq!(
+            plan_of(decide(&as_creator, target(&hidden, SPLASH_TASK))),
+            push()
+        );
+        let as_sender = Call {
+            calling_uid: UID,
+            calling_package: PACKAGE,
+            component,
+            ..call()
+        };
+        assert!(matches!(
+            code_of(decide(&as_sender, target(&hidden, SPLASH_TASK))),
+            Refusal::Security(m) if m.contains("not exported")
+        ));
+        let new_task = Call {
+            flags: NEW_TASK,
+            ..as_creator
+        };
+        let own_affinity = Declared {
+            task_affinity: Some(OTHER_PACKAGE.to_owned()),
+            ..hidden
+        };
+        assert_eq!(
+            code_of(decide(&new_task, target(&own_affinity, SPLASH_TASK))),
+            canceled("another package's activity in a new task (not modelled)", 0)
+        );
     }
 
     /// No result is owed to a plain start (request code -1), nor to a source that is finishing (ActivityStarter.java:1112-1119); one is for a request code.

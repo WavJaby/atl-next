@@ -2,6 +2,7 @@
 package com.example.atltest;
 
 import android.app.Activity;
+import android.app.PendingIntent;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.os.Bundle;
@@ -10,7 +11,9 @@ import android.util.Log;
 /**
  * Cross-package start scenarios (app.rs XPKG_LINES), run after Tasks' last case. Caller starts, at its first resume, the exported NoDisplay activity of another package for a result, and at the
  * next resume (after that result) its exported visible activity. Events per stage: c create, r onResume, p onPause, t onStop, s<request>:<code>:<extra> onActivityResult (extra = the callee's
- * "peer" + "/" + "calling" extras, "none" without data). The callee side (process starts, its own lines) is judged from the peer's log (app.rs xpkg_failures).
+ * "peer" + "/" + "calling" extras, "none" without data; "/" + "third" when the callee forwards a third activity's result). The callee side (process starts, its own lines) is judged from the peer's
+ * log (app.rs xpkg_failures). After the visible activity, the exported visible PeerSender is given a PendingIntent of this package's non-exported Third and starts its IntentSender for a result
+ * (startActivityIntentSender, row xpkg-sender); Third's result goes to PeerSender, which forwards it here.
  */
 public final class Xpkg {
     private Xpkg() {}
@@ -18,6 +21,7 @@ public final class Xpkg {
     private static final String PEER = "com.example.atlpeer";
     private static final int REQUEST_RESULT = 31;
     private static final int REQUEST_VISIBLE = 32;
+    private static final int REQUEST_SENDER = 33;
 
     static void start(Activity main) {
         main.startActivity(new Intent(main, Caller.class));
@@ -65,6 +69,17 @@ public final class Xpkg {
             } else if (stage == 2) {
                 stage = 3;
                 report("xpkg-visible");
+                try {
+                    PendingIntent third = PendingIntent.getActivity(this, 0, new Intent(this, Third.class), PendingIntent.FLAG_IMMUTABLE);
+                    startActivityForResult(peer("PeerSender").putExtra("sender", third), REQUEST_SENDER);
+                } catch (RuntimeException e) {
+                    event("x:" + e.getClass().getName());
+                    report("xpkg-sender");
+                    finish();
+                }
+            } else if (stage == 3) {
+                stage = 4;
+                report("xpkg-sender");
                 finish();
             }
         }
@@ -82,7 +97,22 @@ public final class Xpkg {
         @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
             super.onActivityResult(requestCode, resultCode, data);
             String extra = data == null ? "none" : data.getStringExtra("peer") + "/" + data.getStringExtra("calling");
+            if (data != null && data.hasExtra("third")) extra += "/" + data.getStringExtra("third");
             event("s" + requestCode + ":" + resultCode + ":" + extra);
+        }
+    }
+
+    /**
+     * The activity of the PendingIntent Caller hands the peer: NoDisplay, not exported (the manifest), so only a start made as this package may start it. Returns RESULT_OK with "third" and "calling"
+     * (getCallingPackage = the package of the activity that asked for the result: the peer's PeerSender, not the PendingIntent's creator) and finishes in onCreate.
+     */
+    public static class Third extends Activity {
+        @Override protected void onCreate(Bundle state) {
+            super.onCreate(state);
+            String calling = getCallingPackage();
+            Log.i("AtlTest", "xpkg-third created calling=" + calling);
+            setResult(RESULT_OK, new Intent().putExtra("third", "atl-third-ok").putExtra("calling", calling));
+            finish();
         }
     }
 }

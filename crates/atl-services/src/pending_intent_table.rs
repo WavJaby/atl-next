@@ -25,10 +25,14 @@ pub struct Key<B> {
 }
 
 /// A record: its key, the creator's uid (PendingIntentRecord.uid) and the binder it is handed out as.
-pub struct Record<B> {
+pub struct Record<B, R = ()> {
     pub key: Key<B>,
     pub uid: u32,
     pub binder: B,
+    /// the request intent as sent (the last of the array, PendingIntentRecord.java:160; `R` is the Intent type, kept out of this table so it builds without it): what an activity send fills in and starts ([`PendingIntentTable::set_request`])
+    pub request: Option<R>,
+    /// the length of the sent intents array: more than one is getActivities (startActivitiesInPackage)
+    pub intents: usize,
 }
 
 /// What getIntentSender does with an equal record (PendingIntentController.java:165-188).
@@ -41,11 +45,11 @@ pub struct Lookup {
 }
 
 /// The records in creation order. An equal key never holds two.
-pub struct PendingIntentTable<B> {
-    records: Vec<Record<B>>,
+pub struct PendingIntentTable<B, R = ()> {
+    records: Vec<Record<B, R>>,
 }
 
-impl<B> Default for PendingIntentTable<B> {
+impl<B, R> Default for PendingIntentTable<B, R> {
     fn default() -> Self {
         PendingIntentTable {
             records: Vec::new(),
@@ -53,7 +57,7 @@ impl<B> Default for PendingIntentTable<B> {
     }
 }
 
-impl<B: Clone + PartialEq> PendingIntentTable<B> {
+impl<B: Clone + PartialEq, R> PendingIntentTable<B, R> {
     /// Records held.
     pub fn len(&self) -> usize {
         self.records.len()
@@ -87,17 +91,27 @@ impl<B: Clone + PartialEq> PendingIntentTable<B> {
             key,
             uid,
             binder: binder.clone(),
+            request: None,
+            intents: 1,
         });
         Some(binder)
     }
 
+    /// Sets the request intent and array length of the record `binder` (a record `get_or_create` just made).
+    pub fn set_request(&mut self, binder: &B, request: Option<R>, intents: usize) {
+        if let Some(r) = self.records.iter_mut().find(|r| &r.binder == binder) {
+            r.request = request;
+            r.intents = intents;
+        }
+    }
+
     /// The record whose binder is `binder`.
-    pub fn find(&self, binder: &B) -> Option<&Record<B>> {
+    pub fn find(&self, binder: &B) -> Option<&Record<B, R>> {
         self.records.iter().find(|r| &r.binder == binder)
     }
 
     /// Drops the record whose binder is `binder` (cancelIntentSender, PendingIntentController.java:285-289), and returns it.
-    pub fn remove(&mut self, binder: &B) -> Option<Record<B>> {
+    pub fn remove(&mut self, binder: &B) -> Option<Record<B, R>> {
         let i = self.records.iter().position(|r| &r.binder == binder)?;
         Some(self.records.remove(i))
     }
@@ -156,7 +170,7 @@ mod tests {
     /// The same key twice: one record, the second call returns its binder and makes none (PendingIntentController.java:165-181).
     #[test]
     fn same_key_gives_the_same_binder() {
-        let mut t = PendingIntentTable::default();
+        let mut t = PendingIntentTable::<_, ()>::default();
         let made = Cell::new(0);
         assert_eq!(
             t.get_or_create(key(1, "A"), 10123, Lookup::default(), || next(&made)),
@@ -172,7 +186,7 @@ mod tests {
     /// The request code is part of the key (Key.equals :216-218): another code is another record.
     #[test]
     fn request_code_is_part_of_the_key() {
-        let mut t = PendingIntentTable::default();
+        let mut t = PendingIntentTable::<_, ()>::default();
         assert_eq!(
             t.get_or_create(key(1, "A"), 10123, Lookup::default(), || 1),
             Some(1)
@@ -187,7 +201,7 @@ mod tests {
     /// The request intent compares by filterEquals (:219-227): another action, or no intent, is another record.
     #[test]
     fn intent_is_part_of_the_key() {
-        let mut t = PendingIntentTable::default();
+        let mut t = PendingIntentTable::<_, ()>::default();
         t.get_or_create(key(1, "A"), 10123, Lookup::default(), || 1);
         assert_eq!(
             t.get_or_create(key(1, "B"), 10123, Lookup::default(), || 2),
@@ -205,7 +219,7 @@ mod tests {
     /// FLAG_NO_CREATE gives nothing until a record exists, then that record's binder (:187-188 before creation, :181 after).
     #[test]
     fn no_create_is_none_until_a_record_exists() {
-        let mut t = PendingIntentTable::default();
+        let mut t = PendingIntentTable::<_, ()>::default();
         let no_create = Lookup {
             no_create: true,
             cancel_current: false,
@@ -226,7 +240,7 @@ mod tests {
     /// FLAG_CANCEL_CURRENT: the old record goes and the key gets a new binder; the old binder is no longer held (:183-186).
     #[test]
     fn cancel_current_replaces_the_binder() {
-        let mut t = PendingIntentTable::default();
+        let mut t = PendingIntentTable::<_, ()>::default();
         t.get_or_create(key(1, "A"), 10123, Lookup::default(), || 1);
         let cancel = Lookup {
             no_create: false,
@@ -241,7 +255,7 @@ mod tests {
     /// FLAG_NO_CREATE with FLAG_CANCEL_CURRENT cancels the record and still returns its binder (:183-188).
     #[test]
     fn cancel_current_with_no_create_returns_the_cancelled_binder() {
-        let mut t = PendingIntentTable::default();
+        let mut t = PendingIntentTable::<_, ()>::default();
         t.get_or_create(key(1, "A"), 10123, Lookup::default(), || 1);
         let both = Lookup {
             no_create: true,
@@ -254,7 +268,7 @@ mod tests {
     /// cancelIntentSender removes the record by its binder, once: the second removal finds none (:285-289).
     #[test]
     fn remove_drops_the_record_once() {
-        let mut t = PendingIntentTable::default();
+        let mut t = PendingIntentTable::<_, ()>::default();
         t.get_or_create(key(1, "A"), 10123, Lookup::default(), || 1);
         assert_eq!(t.remove(&1).map(|r| r.uid), Some(10123));
         assert!(t.remove(&1).is_none());
@@ -264,7 +278,7 @@ mod tests {
     /// The activity token (binder identity), the kind, the resolved type, the flags left after masking, and the user are each part of the key (Key.equals :198-233).
     #[test]
     fn token_kind_type_flags_and_user_are_part_of_the_key() {
-        let mut t = PendingIntentTable::default();
+        let mut t = PendingIntentTable::<_, ()>::default();
         t.get_or_create(key(1, "A"), 10123, Lookup::default(), || 1);
         let mut token = key(1, "A");
         token.activity = Some(7);

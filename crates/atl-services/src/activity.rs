@@ -1051,7 +1051,7 @@ fn illegal_state(msg: &str) -> Status {
     Status::new_exception_str(ExceptionCode::ILLEGAL_STATE, Some(msg))
 }
 
-fn illegal_argument(msg: &str) -> Status {
+pub(crate) fn illegal_argument(msg: &str) -> Status {
     Status::new_exception_str(ExceptionCode::ILLEGAL_ARGUMENT, Some(msg))
 }
 
@@ -1274,6 +1274,11 @@ impl ActivityManager {
 
     pub fn activity_tasks(&self) -> Arc<ActivityTasks> {
         Arc::clone(&self.inner.atm)
+    }
+
+    /// The PendingIntent records (pending_intent.rs): ActivityTaskService::startActivityIntentSender sends an activity record through them.
+    pub(crate) fn pending_intents(&self) -> &PendingIntents {
+        &self.inner.pending
     }
 
     /// processinfo's view (process_info.rs): each pid's process as the caller (binderd tag `calling_tag`) numbers it, read at one instant; None where no attached process of its sandbox is.
@@ -4217,7 +4222,13 @@ impl IActivityManager for ActivityManager {
         let request = intents
             .and_then(|list| list.last())
             .and_then(|last| last.clone());
-        let sender = self.inner.pending.get_or_create(key, uid, flags, request)?;
+        let sender = self.inner.pending.get_or_create(
+            key,
+            uid,
+            flags,
+            request,
+            intents.map_or(1, <[_]>::len),
+        )?;
         atl_diag::answered(AM, "getIntentSenderWithFeature");
         Ok(sender)
     }

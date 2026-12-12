@@ -91,6 +91,9 @@ struct Args {
     /// Test only: the records waiting for a process of this name are never launched at its attach, the deliberate break of the app gate's cross-package sub-gate (the caller never gets its result).
     #[arg(long, value_name = "PROCESS")]
     hold_attach_launch: Option<String>,
+    /// Test only: startActivityIntentSender answers started and starts nothing, the deliberate break of the app gate's intent-sender row (the sender never gets its result).
+    #[arg(long)]
+    no_intent_sender_start: bool,
     /// Test only: onBackPressed sends no requestFinish, the deliberate break of the dialog gate's back sub-gate (no activity finishes on an unhandled Back).
     #[arg(long)]
     no_back_finish: bool,
@@ -503,6 +506,9 @@ fn main() -> Result<()> {
     let gl_es = gl_es_version()?;
     if let Some(process) = &a.hold_attach_launch {
         activity.activity_tasks().hold_attach_launch(process);
+    }
+    if a.no_intent_sender_start {
+        activity.activity_tasks().drop_intent_sender_starts();
     }
     let am = BnActivityManager::new_binder(activity.clone(), BinderFeatures::default());
     binder::add_service(ACTIVITY, am.as_binder()).context("addService activity")?;
