@@ -89,8 +89,9 @@ pub(crate) fn device_configuration_info(
 /// What the machine keeps per activity (ActivityRecord, reduced): its app thread, the identity its starts are checked against, and the configuration state a change is delivered by.
 #[derive(Clone)]
 pub(crate) struct Owner {
-    pub thread: Strong<dyn IApplicationThread>,
-    /// the pid of the process the activity runs in (ActivityRecord.app): the process whose configuration follows it ([`Machine::process_top`])
+    /// the app thread of the process the activity runs in; None while the record waits for its process to attach (Phase::Waiting: no transaction is sent to it)
+    pub thread: Option<Strong<dyn IApplicationThread>>,
+    /// the pid of the process the activity runs in (ActivityRecord.app): the process whose configuration follows it ([`Machine::process_top`]); 0 while a waiting record's process is not started
     pub pid: i32,
     pub uid: u32,
     pub package: String,
@@ -169,16 +170,49 @@ type Cmd = Command<SpIBinder, Owner, Launch, ReferrerIntent, ResultInfo>;
 const RESULT_CANCELED: i32 = 0;
 
 /// What a startActivity did: the START code, and the Task whose window the host process must open or bring to front (the caller sends it once the machine lock is released).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `waiting`: the new record waits for a process that is not attached; the caller starts (or finds) that process and binds the record to it ([`ActivityTasks::bind_waiting`]).
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Started {
     pub code: i32,
     pub open: Option<TaskOpen>,
+    pub waiting: Option<WaitingStart>,
 }
 
 impl Started {
     fn code(code: i32) -> Self {
-        Started { code, open: None }
+        Started {
+            code,
+            open: None,
+            waiting: None,
+        }
     }
+}
+
+/// The record a start pushed for a process that is not attached: its token, and the process (uid, package, process name) to start for it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct WaitingStart {
+    pub token: SpIBinder,
+    pub uid: u32,
+    pub package: String,
+    pub process: String,
+}
+
+/// A process that finished its attach (finishAttachApplication): what a start reads to run an activity in it.
+#[derive(Clone)]
+pub(crate) struct AttachedProc {
+    pub pid: i32,
+    pub uid: u32,
+    pub process: String,
+    pub thread: Strong<dyn IApplicationThread>,
+}
+
+/// What a destroy ack ended: the record's Task and whether the Task has nothing left (its window goes), the record's process and whether it has no activity record left anywhere (it ends, M29).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Destroyed {
+    pub task: TaskId,
+    pub task_empty: bool,
+    pub pid: i32,
+    pub idle: bool,
 }
 
 /// A Task whose window a start wants shown: `new` -> made by this start (its window does not exist yet), else a reused Task brought to front. `opener`: the source's Task.
@@ -281,6 +315,8 @@ pub struct ActivityTasks {
     /// the ActivityClientController every LaunchActivityItem names: ActivityClient routes its calls through it
     controller: SpIBinder,
     machine: Mutex<Lifecycle>,
+    /// the processes that finished their attach, with the thread an activity of theirs is sent to; locked after the machine
+    procs: Mutex<Vec<AttachedProc>>,
     /// LaunchActivityItem.ident: a stand-in for System.identityHashCode(r), unique per launch
     idents: AtomicI32,
     /// the machine's settled state as last logged; written only under the machine lock (note_settle)
@@ -300,6 +336,7 @@ impl ActivityTasks {
             tasks,
             controller,
             machine: Mutex::new(Machine::new()),
+            procs: Mutex::new(Vec::new()),
             idents: AtomicI32::new(0),
             settled: AtomicBool::new(true),
         }
@@ -312,6 +349,10 @@ impl ActivityTasks {
 
     fn machine(&self) -> MutexGuard<'_, Lifecycle> {
         self.machine.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn procs(&self) -> MutexGuard<'_, Vec<AttachedProc>> {
+        self.procs.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn next_ident(&self) -> i32 {
@@ -445,6 +486,15 @@ impl ActivityTasks {
                 ));
             }
             let pid = command.owner.pid;
+            // a record that waits for its process has no thread and is never commanded (Machine::advance launches only a Created record)
+            let Some(thread) = command.owner.thread.as_ref() else {
+                log(format_args!(
+                    "activity send {} dropped: no app thread (broken invariant)",
+                    command.owner.component
+                ));
+                atl_diag::refused(ATM, "transaction for a record without a process");
+                continue;
+            };
             let items = command
                 .steps
                 .into_iter()
@@ -452,11 +502,7 @@ impl ActivityTasks {
                 .map(Some)
                 .collect();
             let transaction = ClientTransaction { items };
-            if let Err(e) = command
-                .owner
-                .thread
-                .r#scheduleTransaction(Some(&transaction))
-            {
+            if let Err(e) = thread.r#scheduleTransaction(Some(&transaction)) {
                 log(format_args!("scheduleTransaction (lifecycle): {e}"));
             }
         }
@@ -470,6 +516,9 @@ impl ActivityTasks {
         let mut seen: Vec<i32> = Vec::new();
         let mut changed = Vec::new();
         for owner in m.owners() {
+            let Some(thread) = &owner.thread else {
+                continue;
+            };
             if seen.contains(&owner.pid) {
                 continue;
             }
@@ -483,7 +532,7 @@ impl ActivityTasks {
                     owner.pid,
                     top.raw()
                 ));
-                changed.push((owner.pid, owner.thread.clone()));
+                changed.push((owner.pid, thread.clone()));
             }
         }
         changed
@@ -496,26 +545,76 @@ impl ActivityTasks {
         process_configuration(&*self.tasks, pid)
     }
 
-    /// finishAttachApplication's launcher: the process's Task (made at its start, `task`), its record pushed, its launch sent. None when the process was killed: `killed` is set
-    /// by process_out_locked before process_died. The check and the push share the machine lock process_died takes: launch first, the record is pushed and process_died drops
-    /// it; death first, `killed` is already set and nothing is pushed or bound.
+    /// A process finished its attach (finishAttachApplication -> realStartActivityLocked, ActivityTaskSupervisor.java:1131-1162): later starts run activities in it, and the records waiting
+    /// for its pid are launched (their Task advances, the launch still waits for a Pausing record of the Task).
+    pub(crate) fn attached(&self, proc: AttachedProc) {
+        let mut m = self.machine();
+        let (pid, thread) = (proc.pid, proc.thread.clone());
+        {
+            let mut procs = self.procs();
+            procs.retain(|p| p.pid != pid);
+            procs.push(proc);
+        }
+        self.attach_waiting(&mut m, pid, &thread);
+    }
+
+    fn attach_waiting(&self, m: &mut Lifecycle, pid: i32, thread: &Strong<dyn IApplicationThread>) {
+        let commands = m.attach(
+            |o| o.pid == pid,
+            |o| {
+                if o.thread.is_none() {
+                    o.thread = Some(thread.clone());
+                }
+            },
+        );
+        self.note_settle(m);
+        self.send(m, commands);
+    }
+
+    /// The record `token` (a start's [`Started::waiting`]) runs in the process `pid`, which was found or started for it: launched at once when `pid` has attached, else at its attach.
+    pub(crate) fn bind_waiting(&self, token: &SpIBinder, pid: i32) {
+        let mut m = self.machine();
+        if let Some(o) = m.owner_mut(token).filter(|o| o.thread.is_none()) {
+            o.pid = pid;
+        }
+        let thread = self
+            .procs()
+            .iter()
+            .find(|p| p.pid == pid)
+            .map(|p| p.thread.clone());
+        if let Some(thread) = thread {
+            self.attach_waiting(&mut m, pid, &thread);
+        }
+    }
+
+    /// A record waits for the process `pid` to attach.
+    pub(crate) fn waits(&self, pid: i32) -> bool {
+        self.machine().waits(|o| o.pid == pid)
+    }
+
+    /// The process of the record `token` could not be started: the record is dropped, its owed result answered RESULT_CANCELED, its caller resumes.
+    pub(crate) fn start_failed(&self, token: &SpIBinder) {
+        let mut m = self.machine();
+        let commands = m.drop_record(token);
+        self.note_settle(&m);
+        self.send(&m, commands);
+    }
+
+    /// The launcher of a package whose process `pid` was just started (or is running) with its Task `task` (made at the start): the launcher record is pushed waiting for the process,
+    /// and launched at its attach ([`Self::attached`]), as any activity of a process that is not attached.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn launch_launcher(
+    pub(crate) fn push_launcher(
         &self,
-        thread: Strong<dyn IApplicationThread>,
         pid: i32,
         uid: u32,
         package: &str,
         decl: &ActivityInfo,
         task: TaskId,
-        killed: &AtomicBool,
-    ) -> Option<SpIBinder> {
+    ) -> SpIBinder {
         let packages = self.packages.snapshot();
-        // machine -> tasks: the order send takes too; the token is bound only once the launch is known to register
+        // machine -> tasks: the order send takes too
         let mut m = self.machine();
-        if killed.load(Ordering::Acquire) {
-            return None;
-        }
+        let thread = None;
         let token = token::new();
         self.tasks.bind_token(token.clone(), task);
         let intent = Intent {
@@ -558,17 +657,18 @@ impl ActivityTasks {
         };
         let push = Push {
             no_history: crate::packages::declared(decl, uid).no_history,
+            waiting: true,
             ..Push::default()
         };
         let commands = m.push_with(task, token.clone(), owner, launch, push);
         self.note_settle(&m);
         self.send(&m, commands);
-        Some(token)
+        token
     }
 
     /// startActivity: validate, choose the Task (activity_start::decide over every Task of the caller's uid), then reuse a record or push a new one and send its launch. Ok: the START code
     /// (>= 0 started, else refused) and the Task whose window must open or come to front. A foreign resultTo (not one of this caller's records) is a SecurityException.
-    /// The new record runs in the caller's process (`calling_pid`); a new Task is minted here, under the machine lock, shown by that process (plan S2 Ordering).
+    /// The new record runs in the process of its declaration (the caller's, an attached one, or a [`Started::waiting`] one the caller starts); a new Task is minted here, under the machine lock, shown by the caller's process (plan S2 Ordering).
     pub(crate) fn start(
         &self,
         caller: &Strong<dyn IApplicationThread>,
@@ -602,7 +702,11 @@ impl ActivityTasks {
         let mut m = self.machine();
         let source = result_to.and_then(|t| {
             m.owner(t)
-                .filter(|o| o.thread.as_binder() == caller.as_binder())
+                .filter(|o| {
+                    o.thread
+                        .as_ref()
+                        .is_some_and(|t| t.as_binder() == caller.as_binder())
+                })
                 .map(|o| (t.clone(), o.clone()))
         });
         let source_view = source.as_ref().map(|(t, o)| Source {
@@ -867,15 +971,32 @@ impl ActivityTasks {
             return Ok(Started {
                 code: plan.code(),
                 open,
+                waiting: None,
             });
         }
         let token = token::new();
         self.tasks.bind_token(token.clone(), task);
+        // the record is the target's: its package, uid and process (ActivityRecord: info.applicationInfo, processName). An attached process of that (uid, process name) runs it at once,
+        // else it waits for the process the caller starts (Started::waiting); the caller's own process is attached, so a same-process start never waits
+        let target_package = component.map_or(calling_package, |(p, _)| p);
+        let target_uid = package.map_or(calling_uid, |p| p.uid);
+        let process = decl
+            .component
+            .process_name
+            .clone()
+            .or_else(|| package.map(|p| p.process_name().to_owned()))
+            .unwrap_or_default();
+        let proc = self
+            .procs()
+            .iter()
+            .find(|p| p.uid == target_uid && p.process == process)
+            .cloned();
+        let waiting = proc.is_none();
         let owner = Owner {
-            thread: caller.clone(),
-            pid: calling_pid,
-            uid: calling_uid,
-            package: calling_package.to_owned(),
+            thread: proc.as_ref().map(|p| p.thread.clone()),
+            pid: proc.as_ref().map_or(0, |p| p.pid),
+            uid: target_uid,
+            package: target_package.to_owned(),
             intent: intent.clone(),
             affinity: decl.task_affinity.clone(),
             launch_mode: decl.launch_mode,
@@ -889,7 +1010,7 @@ impl ActivityTasks {
             bounds: crate::packages::bounds_input(decl),
         };
         let launch = Launch {
-            package: calling_package.to_owned(),
+            package: target_package.to_owned(),
             decl: decl.clone(),
             ident: self.next_ident(),
             intent: intent.clone(),
@@ -898,14 +1019,20 @@ impl ActivityTasks {
             owed,
             no_history: plan.no_history,
             user_leaving: plan.user_leaving,
-            waiting: false,
+            waiting,
         };
-        commands.extend(m.push_with(task, token, owner, launch, push));
+        commands.extend(m.push_with(task, token.clone(), owner, launch, push));
         self.note_settle(&m);
         self.send(&m, commands);
         Ok(Started {
             code: plan.code(),
             open,
+            waiting: waiting.then(|| WaitingStart {
+                token,
+                uid: target_uid,
+                package: target_package.to_owned(),
+                process,
+            }),
         })
     }
 
@@ -1217,31 +1344,40 @@ impl ActivityTasks {
         wait
     }
 
-    /// activityDestroyed (Machine::destroyed): the record's Task and whether it has nothing left, so its processes may end; None for no destroying record.
-    pub(crate) fn destroyed(&self, token: &SpIBinder) -> Option<(TaskId, bool)> {
-        self.machine().destroyed(token)
-    }
-
-    /// A record of the process of `thread` is in a Task other than `task` (Machine::holds_other_task).
-    pub(crate) fn holds_other_task(&self, task: TaskId, thread: &SpIBinder) -> bool {
-        self.machine()
-            .holds_other_task(task, |o| o.thread.as_binder() == *thread)
-    }
-
-    /// A record of the process of `thread` is live in some Task, not finishing (Machine::holds_live): a window or an activity the user may see (uid_state::Holdings.task).
-    pub(crate) fn hosts_activity(&self, thread: &SpIBinder) -> bool {
-        self.machine()
-            .holds_live(|o| o.thread.as_binder() == *thread)
-    }
-
-    /// The process of `thread` died: its records leave the stack (Machine::drop_owned). Some when that left no record anywhere: true when it held none that was not finishing
-    /// (Machine::holds_live), the app ended itself or its Task was removed; false when it died with a live activity.
-    pub(crate) fn process_died(&self, thread: &SpIBinder) -> Option<bool> {
+    /// activityDestroyed (Machine::destroyed): the record's Task and whether it has nothing left (its window goes), the record's process and whether it has no activity record left anywhere
+    /// (it ends, M29); None for no destroying record.
+    pub(crate) fn destroyed(&self, token: &SpIBinder) -> Option<Destroyed> {
         let mut m = self.machine();
-        let of = |o: &Owner| o.thread.as_binder() == *thread;
+        let (task, task_empty, owner) = m.destroyed(token)?;
+        let pid = owner.pid;
+        Some(Destroyed {
+            task,
+            task_empty,
+            pid,
+            idle: !m.holds_any(|o| o.pid == pid),
+        })
+    }
+
+    /// A record of the process `pid` is in a Task other than `task` (Machine::holds_other_task).
+    pub(crate) fn holds_other_task(&self, task: TaskId, pid: i32) -> bool {
+        self.machine().holds_other_task(task, |o| o.pid == pid)
+    }
+
+    /// A record of the process `pid` is live in some Task, not finishing (Machine::holds_live): a window or an activity the user may see (uid_state::Holdings.task).
+    pub(crate) fn hosts_activity(&self, pid: i32) -> bool {
+        self.machine().holds_live(|o| o.pid == pid)
+    }
+
+    /// The process `pid` died, attached or not: its records leave the stack (Machine::drop_owned), the results they owed are answered RESULT_CANCELED and the callers resume. Some when that
+    /// left no record anywhere: true when it held none that was not finishing (Machine::holds_live), the app ended itself or its Task was removed; false when it died with a live activity.
+    pub(crate) fn process_died(&self, pid: i32) -> Option<bool> {
+        let mut m = self.machine();
+        self.procs().retain(|p| p.pid != pid);
+        let of = |o: &Owner| o.pid == pid;
         let finished = !m.holds_live(of);
-        m.drop_owned(of);
+        let commands = m.drop_owned(of);
         self.note_settle(&m);
+        self.send(&m, commands);
         m.is_empty().then_some(finished)
     }
 
@@ -1530,6 +1666,10 @@ impl IActivityTaskManager for ActivityTaskService {
         if let Some(open) = started.open {
             self.am.task_opened(calling_uid, open);
         }
+        // the new record waits for a process that is not attached: it is found or started and the record bound to it, off the machine lock
+        if let Some(waiting) = started.waiting {
+            self.am.bind_waiting_start(waiting);
+        }
         Ok(started.code)
     }
 
@@ -1682,18 +1822,23 @@ mod tests {
                 height: 800,
             },
         );
-        let root = atm
-            .launch_launcher(
-                thread.clone(),
-                PID,
-                UID,
-                PACKAGE,
-                &decl(LAUNCHER),
-                task,
-                &AtomicBool::new(false),
-            )
-            .expect("a live process's launch registers");
-        (task, root)
+        (task, launch_launcher(atm, thread, task))
+    }
+
+    /// The launcher's record pushed waiting for the process at its start, then launched at the process's attach (the order of Inner::open_task and attach_activities).
+    fn launch_launcher(
+        atm: &ActivityTasks,
+        thread: &Strong<dyn IApplicationThread>,
+        task: TaskId,
+    ) -> SpIBinder {
+        let root = atm.push_launcher(PID, UID, PACKAGE, &decl(LAUNCHER), task);
+        atm.attached(AttachedProc {
+            pid: PID,
+            uid: UID,
+            process: PACKAGE.to_owned(),
+            thread: thread.clone(),
+        });
+        root
     }
 
     /// The intent of the LaunchActivityItem scheduled for `class`, as the app thread received it.
@@ -1744,15 +1889,7 @@ mod tests {
                 height: 900,
             },
         );
-        atm.launch_launcher(
-            thread,
-            PID,
-            UID,
-            PACKAGE,
-            &decl(LAUNCHER),
-            task,
-            &AtomicBool::new(false),
-        );
+        launch_launcher(&atm, &thread, task);
         let over = scheduled
             .lock()
             .expect("transactions lock")
@@ -1813,15 +1950,7 @@ mod tests {
         let bound = atm.bind_configuration(PID, Some(task));
         assert_eq!(dp(&bound), (281, 450, 1));
         let (thread, scheduled) = app_thread();
-        atm.launch_launcher(
-            thread,
-            PID,
-            UID,
-            PACKAGE,
-            &decl(LAUNCHER),
-            task,
-            &AtomicBool::new(false),
-        );
+        launch_launcher(&atm, &thread, task);
         let cur = scheduled
             .lock()
             .expect("transactions lock")

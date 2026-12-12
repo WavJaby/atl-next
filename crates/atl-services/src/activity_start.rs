@@ -1081,10 +1081,7 @@ mod tests {
                 "{want}"
             );
         }
-        assert_eq!(
-            plan_of(decide(&c, target(&shutdown, SPLASH_TASK))),
-            push()
-        );
+        assert_eq!(plan_of(decide(&c, target(&shutdown, SPLASH_TASK))), push());
     }
 
     #[test]

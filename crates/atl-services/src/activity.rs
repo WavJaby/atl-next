@@ -59,7 +59,9 @@ use binder::{
 };
 
 use crate::activity_start::{self, Refusal};
-use crate::activity_task::{ActivityTasks, Back, INVALID_TASK_ID, TaskOpen};
+use crate::activity_task::{
+    ActivityTasks, AttachedProc, Back, INVALID_TASK_ID, TaskOpen, WaitingStart,
+};
 use crate::am_handler::AmHandler;
 use crate::app_errors::StartOrigin;
 use crate::broadcast::{
@@ -517,8 +519,8 @@ struct ProcessRecord {
     /// the binderd tag [`ProcessControl::start`] returned: the calling pid of this process's transactions
     pid: i32,
     attach: Attach,
-    /// the activity ActivityTaskManager launches once the process has attached (ActivityTaskSupervisor.realStartActivityLocked), into the oldest Task it hosts (Tasks::hosted_by: the launch
-    /// Task, made at the process start)
+    /// started for the package's launcher: its record waits in the launch Task, made at the process start (Tasks::hosted_by), and is launched at the attach
+    /// (ActivityTaskSupervisor.realStartActivityLocked, activity_task.rs)
     launch_activity: bool,
     /// ProcessRecord.getActiveInstrumentation
     instr: Option<ActiveInstrumentation>,
@@ -530,8 +532,6 @@ struct ProcessRecord {
     started: u64,
     /// why the activity service ended this process; None while it lives. Read by its death (services_died: restart or not)
     kill_reason: Option<KillReason>,
-    /// AOSP ProcessRecord.killed: set by process_out_locked before process_died; shared with the launch copies taken before the death (launch_attached -> launch_launcher checks it)
-    killed: Arc<AtomicBool>,
 }
 
 /// Why the activity service ended a process it started: a window's close (removeTask, M29), the empty-headless end rule (uid_state::ends), or a crash that made it bad
@@ -1401,15 +1401,64 @@ fn is_persistent(p: &PackageRecord) -> bool {
 }
 
 impl Inner {
-    /// activityDestroyed of `token`: false when no destroying record has it. The last record of a Task gone ends its processes: after a removeTask (the wait ends early, as
-    /// killTaskProcessesOnDestroyedIfNeeded), and after the app finished its last activity itself (M29: ATL's stand-in for the low-memory killer ending a cached process).
+    /// activityDestroyed of `token`: false when no destroying record has it. The last record of a Task gone closes the Task's window; after a removeTask it also ends the Task's processes (the
+    /// wait ends early, as killTaskProcessesOnDestroyedIfNeeded). A process left with no activity record anywhere ends, whichever Task it was in: M29, ATL's stand-in for the low-memory killer
+    /// ending a cached process, keyed per process (a callee process of another package shows no Task and is ended by this alone).
     fn activity_destroyed(&self, token: &SpIBinder) -> bool {
-        match self.atm.destroyed(token) {
-            Some((task, true)) => self.kill_task_processes(task),
-            Some((_, false)) => self.touch_all(),
-            None => return false,
+        let Some(d) = self.atm.destroyed(token) else {
+            return false;
+        };
+        if d.task_empty {
+            let armed = self
+                .kill_armed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&d.task);
+            if armed {
+                self.kill_task_processes(d.task);
+            } else {
+                self.close_empty_task(d.task, d.idle.then_some(d.pid));
+            }
+        }
+        if d.idle {
+            self.end_idle_process(d.pid);
+        } else if !d.task_empty {
+            self.touch_all();
         }
         true
+    }
+
+    /// The Task whose last record was destroyed goes with its window: out of `Tasks` and closed by CLOSE_TASK, unless the process that shows it is the one `ending` (its death closes the window).
+    fn close_empty_task(&self, task: TaskId, ending: Option<i32>) {
+        self.task_gone(task);
+        let host = self.process_of_task(task).map(|p| p.pid);
+        if host.is_some() && host == ending {
+            return;
+        }
+        let agent = self.task_agent(task);
+        self.tasks.remove(task);
+        self.send_close_task(task, agent);
+    }
+
+    /// M29 for the process `pid`: its last activity is destroyed, so it ends (a process already ending for another reason is left to it).
+    fn end_idle_process(&self, pid: i32) {
+        let ending = {
+            let mut st = self.state();
+            st.processes
+                .iter_mut()
+                .find(|r| r.pid == pid && r.kill_reason.is_none())
+                .map(|r| {
+                    r.kill_reason = Some(KillReason::WindowClosed);
+                    r.process_name.clone()
+                })
+        };
+        if let Some(name) = ending {
+            log(format_args!(
+                "process {name} (pid {pid}) has no activity left: ending it at={}",
+                atl_diag::wall_stamp()
+            ));
+            self.kill(&[pid]);
+        }
     }
 
     /// The timer of a removeTask: the processes end now unless the destroy came first (KILL_TASK_PROCESSES_TIMEOUT_MSG).
@@ -1449,11 +1498,7 @@ impl Inner {
                 .processes
                 .iter()
                 .filter(|r| r.uid == uid && r.package == package)
-                .any(|r| {
-                    r.attach
-                        .bound()
-                        .is_some_and(|a| self.atm.holds_other_task(task, &a.thread.as_binder()))
-                });
+                .any(|r| r.attach.bound().is_some() && self.atm.holds_other_task(task, r.pid));
             if held {
                 log(format_args!(
                     "task {} removed: a process of {package} holds another Task, kept",
@@ -1901,7 +1946,7 @@ impl Inner {
             Timer::TempExpiry(uid) => self.temp_expired(uid),
             Timer::FgsStart(component) => self.foreground_timeout(component),
             Timer::FgsAnr(pid) => self.foreground_anr(pid),
-            Timer::HeldLaunch(seq) => self.launch_attached(seq),
+            Timer::HeldLaunch(seq) => self.attach_activities(seq),
             Timer::LaunchTurn(change) => self.display_turned(change, "launch"),
         }
     }
@@ -2136,33 +2181,60 @@ impl Inner {
         Ok(Some(line))
     }
 
-    /// The launch ActivityTaskManager makes for an attached process started with one (realStartActivityLocked): its Task's launcher record pushed and sent (activity_task.rs). No lock held; a
-    /// process killed meanwhile is refused by launch_launcher: its `killed` flag is copied here, under the lock, with the thread and task.
-    fn launch_attached(&self, start_seq: i64) {
-        let packages = self.packages.snapshot();
+    /// The attach ActivityTaskManager makes for a bound process (realStartActivityLocked's precondition): later starts run activities in it, and the records waiting for it (the launcher's, pushed
+    /// at its start, or a start's) are launched (activity_task.rs). Under the state lock: a death takes it to remove the record, so a process that died is never registered. The app was bound
+    /// with its Task's configuration (bind_configuration).
+    fn attach_activities(&self, start_seq: i64) {
         let st = self.state();
-        let Some(rec) = st
-            .processes
-            .iter()
-            .find(|r| r.start_seq == start_seq && r.launch_activity)
-        else {
+        let Some(rec) = st.processes.iter().find(|r| r.start_seq == start_seq) else {
             return;
         };
-        let launch_task = self.tasks.hosted_by(rec.pid).first().copied();
-        let (Some(thread), Some(task)) =
-            (rec.attach.bound().map(|a| a.thread.clone()), launch_task)
-        else {
+        let Some(thread) = rec.attach.bound().map(|a| a.thread.clone()) else {
             return;
         };
-        let (pid, uid, package) = (rec.pid, rec.uid, rec.package.clone());
-        let killed = Arc::clone(&rec.killed);
-        drop(st);
-        if let Some(p) = packages.by_name(&package)
-            && let Some(activity) = packages.launcher(p)
-        {
-            // the launch is the lifecycle's: the process's Task (made at its start), the record pushed, its Launch + Resume sent (activity_task.rs). The app was bound with its Task's configuration (bind_configuration).
-            self.atm
-                .launch_launcher(thread, pid, uid, &package, activity, task, &killed);
+        self.atm.attached(AttachedProc {
+            pid: rec.pid,
+            uid: rec.uid,
+            process: rec.process_name.clone(),
+            thread,
+        });
+    }
+
+    /// A start pushed a record for a process that is not attached (activity_task::Started::waiting): the process of (uid, name) is found or started for it, without a Task (it shows none: a
+    /// visible callee is W1), and the record is bound to it; launched once it has attached. A start that fails drops the record: its owed result is answered RESULT_CANCELED.
+    pub(crate) fn bind_waiting_start(&self, w: WaitingStart) {
+        let packages = self.packages.snapshot();
+        let mut st = self.state();
+        let find = |st: &State| {
+            st.processes
+                .iter()
+                .find(|r| r.uid == w.uid && r.process_name == w.process)
+                .map(|r| r.pid)
+        };
+        let pid = match find(&st) {
+            Some(pid) => Some(pid),
+            None => match packages.by_name(&w.package) {
+                Some(p) => {
+                    match self.start_process_locked(&mut st, p, Some(&w.process), false, None) {
+                        Ok(()) => find(&st),
+                        Err(e) => {
+                            log(format_args!(
+                                "start of process {} for {} failed: {e}",
+                                w.process, w.package
+                            ));
+                            None
+                        }
+                    }
+                }
+                None => None,
+            },
+        };
+        match pid {
+            Some(pid) => self.atm.bind_waiting(&w.token, pid),
+            None => {
+                atl_diag::refused(AM, "activity process start failed (result cancelled)");
+                self.atm.start_failed(&w.token);
+            }
         }
     }
 
@@ -2212,10 +2284,7 @@ impl Inner {
             uid: r.uid,
         };
         uid_state::Holdings {
-            task: r
-                .attach
-                .bound()
-                .is_some_and(|a| self.atm.hosts_activity(&a.thread.as_binder())),
+            task: r.attach.bound().is_some() && self.atm.hosts_activity(r.pid),
             fgs: !st.services.foreground_of_pid(r.pid).is_empty(),
             started_service: held.started,
             auto_create_binding: held.bound,
@@ -2293,7 +2362,7 @@ impl Inner {
     }
 
     /// A process start's launch Task, made before its attach at the turned size and shown by the process `host`: the composer asks for its bounds and package at its window's install
-    /// (TASK_INFO). None without a launcher.
+    /// (TASK_INFO). The launcher's record is pushed in it, waiting for `host`. None without a launcher.
     fn open_task(
         &self,
         st: &mut State,
@@ -2307,6 +2376,10 @@ impl Inner {
             self.tasks.new_task(p.uid, p.name(), host, size)
         })?;
         self.task_added_locked(st, task, p.uid, now);
+        // the launcher's record waits in the Task for the process `host` and is launched at its attach (attach_activities), as any activity of a process that is not attached
+        if let Some(a) = launcher {
+            self.atm.push_launcher(host, p.uid, p.name(), a, task);
+        }
         Some(task)
     }
 
@@ -2483,7 +2556,6 @@ impl Inner {
             touched: now,
             started: now,
             kill_reason: None,
-            killed: Arc::new(AtomicBool::new(false)),
         });
         self.arm_settle(p.uid, settle);
         self.touch_all_locked(st);
@@ -2734,15 +2806,9 @@ impl Inner {
     ) -> (Vec<LostWaiter>, Option<bool>) {
         // WindowProcessController.destroy: its configuration listener goes
         self.tasks.set_process_task(rec.pid, None);
-        // before process_died: a launch copy taken earlier is refused under the machine lock; a registered one is dropped by process_died (activity_task.rs launch_launcher)
-        rec.killed.store(true, Ordering::Release);
         // Some(finished): this death left no activity anywhere and the process showed a Task (a launched app; SettingsProvider, WebView and other no-Task processes never count)
         let showed_task = !self.tasks.hosted_by(rec.pid).is_empty();
-        let last_app = rec
-            .attach
-            .attached()
-            .and_then(|a| self.atm.process_died(&a.thread.as_binder()))
-            .filter(|_| showed_task);
+        let last_app = self.atm.process_died(rec.pid).filter(|_| showed_task);
         self.hosted_gone_locked(st, rec.pid);
         self.broadcasts_died_locked(st, rec);
         self.services_died(st, rec.pid, &rec.package, allow_restart);
@@ -3258,10 +3324,12 @@ impl IActivityManager for ActivityManager {
         let (package, launch, seq) = (rec.package.clone(), rec.launch_activity, rec.start_seq);
         let mut st = st;
         // D2 clause 2: a package's first process start of the run gets its boot broadcasts ahead of its first activity: the launch waits for BOOT's final result (Timer::HeldLaunch)
-        let boot = inner.first_start_boot_locked(&mut st, &package, launch.then_some(seq));
+        // the activities that wait for this process (the launcher's, a start's) are held behind the boot broadcasts; a process none waits for is registered at once
+        let waits = launch || inner.atm.waits(pid);
+        let boot = inner.first_start_boot_locked(&mut st, &package, waits.then_some(seq));
         drop(st);
-        if launch && !boot {
-            inner.launch_attached(seq);
+        if !(boot && waits) {
+            inner.attach_activities(seq);
         }
         let mut st = inner.state();
         if let Some(r) = st.processes.iter_mut().find(|r| r.pid == pid) {
@@ -3419,13 +3487,13 @@ impl IActivityManager for ActivityManager {
         let caller_fg = match caller {
             None => true,
             Some(c) => {
-                if Inner::record_for_thread(&st, c).is_none() {
+                let Some(pid) = Inner::record_for_thread(&st, c) else {
                     return Err(security(&format!(
                         "Unable to find app for caller (pid={}) when starting service",
                         ThreadState::get_calling_pid()
                     )));
-                }
-                inner.atm.hosts_activity(&c.as_binder())
+                };
+                inner.atm.hosts_activity(pid)
             }
         };
         Ok(inner.start_service_locked(&mut st, uid, caller_fg, service, require_foreground))
@@ -4820,7 +4888,6 @@ mod tests {
             touched: 0,
             started: 0,
             kill_reason: None,
-            killed: Arc::new(AtomicBool::new(false)),
         };
         am.inner
             .state()
@@ -4856,7 +4923,6 @@ mod tests {
             touched: 0,
             started: 0,
             kill_reason: None,
-            killed: Arc::new(AtomicBool::new(false)),
         };
         // 41 shows a Task (windowed), 43 none (headless)
         hosted_task(&am, 10_001, 41);
@@ -5299,7 +5365,6 @@ mod tests {
             touched: now,
             started: now,
             kill_reason: None,
-            killed: Arc::new(AtomicBool::new(false)),
         });
         (
             am,
@@ -5745,21 +5810,20 @@ mod tests {
             pid
         };
         let decl = fixture::activity(PROVIDER_PACKAGE, PROVIDER_CLASS);
-        am.activity_tasks().launch_launcher(
-            app.clone(),
+        am.activity_tasks()
+            .push_launcher(pid, PROVIDER_UID, PROVIDER_PACKAGE, &decl, task);
+        am.activity_tasks().attached(AttachedProc {
             pid,
-            PROVIDER_UID,
-            PROVIDER_PACKAGE,
-            &decl,
-            task,
-            &Arc::new(AtomicBool::new(false)),
-        );
+            uid: PROVIDER_UID,
+            process: PROVIDER_PACKAGE.to_owned(),
+            thread: app.clone(),
+        });
         assert!(
-            am.activity_tasks().hosts_activity(&app.as_binder()),
+            am.activity_tasks().hosts_activity(pid),
             "the activity is in the stack before the stop"
         );
         am.force_stop_package(PROVIDER_PACKAGE);
-        let activity = am.activity_tasks().hosts_activity(&app.as_binder());
+        let activity = am.activity_tasks().hosts_activity(pid);
         let left = {
             let st = am.inner.state();
             (st.processes.len(), st.providers.len(), st.open_tasks.len())
@@ -6101,10 +6165,10 @@ mod tests {
         assert_eq!(control.starts.lock().expect("starts").len(), 1);
     }
 
-    /// A launch copied before its process was force stopped (launch_attached copies the thread, task and `killed` under the state lock, then launches off it) registers no
-    /// activity. The force stop sets `killed` before process_died; launch_launcher checks it under the machine lock process_died takes. Red: the activity is in the stack.
+    /// A launcher record waiting for its process leaves with the process's force stop (process_died drops it), and the attach announced afterwards launches nothing: attach_activities
+    /// finds no process record. Red: the activity is in the stack.
     #[test]
-    fn a_launch_copied_before_a_force_stop_registers_no_activity() {
+    fn a_waiting_launcher_dies_with_a_force_stopped_process() {
         let control = Arc::new(RecordingProcesses::default());
         let am = provider_manager(Arc::clone(&control));
         start_provider_process(&am).expect("the provider process starts");
@@ -6120,8 +6184,7 @@ mod tests {
             },
         );
         let now = am.inner.now_ms();
-        // the copy: pid, task and the flag, taken under the state lock; the launch below runs after the lock is released
-        let (pid, killed) = {
+        let (pid, start_seq) = {
             let mut st = am.inner.state();
             st.uids.on_task_added(PROVIDER_UID, now);
             st.open_tasks.insert(task, PROVIDER_UID);
@@ -6131,25 +6194,16 @@ mod tests {
                 attached_at_ms: 0,
                 _death: DeathRecipient::new(|| {}),
             });
-            (st.processes[0].pid, Arc::clone(&st.processes[0].killed))
+            (st.processes[0].pid, st.processes[0].start_seq)
         };
-        am.force_stop_package(PROVIDER_PACKAGE);
         let decl = fixture::activity(PROVIDER_PACKAGE, PROVIDER_CLASS);
-        let launched = am.activity_tasks().launch_launcher(
-            app.clone(),
-            pid,
-            PROVIDER_UID,
-            PROVIDER_PACKAGE,
-            &decl,
-            task,
-            &killed,
-        );
+        am.activity_tasks()
+            .push_launcher(pid, PROVIDER_UID, PROVIDER_PACKAGE, &decl, task);
+        am.force_stop_package(PROVIDER_PACKAGE);
+        // the death dropped the waiting record; the attach announced after it finds no process record and registers nothing
+        am.inner.attach_activities(start_seq);
         assert!(
-            launched.is_none(),
-            "a launch of a killed process is refused"
-        );
-        assert!(
-            !am.activity_tasks().hosts_activity(&app.as_binder()),
+            !am.activity_tasks().waits(pid) && !am.activity_tasks().hosts_activity(pid),
             "no activity is registered after the death"
         );
     }
@@ -6380,7 +6434,6 @@ mod tests {
             touched: 0,
             started: 0,
             kill_reason: None,
-            killed: Arc::new(AtomicBool::new(false)),
         });
         let (caller, told) = waiting_caller();
         assert!(ask_for_provider(&am, &caller).is_none());
@@ -6633,7 +6686,6 @@ mod tests {
             touched: 0,
             started: 0,
             kill_reason: None,
-            killed: Arc::new(AtomicBool::new(false)),
         }
     }
 

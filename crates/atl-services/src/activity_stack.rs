@@ -421,12 +421,21 @@ impl<K: Clone + PartialEq, O: Clone, L, I, R: Cancelled<K>> Machine<K, O, L, I, 
     /// RESULT_CANCELED (handleAppDied -> finishIfPossible -> finishActivityResults; a never attached record owes it the same), and the Tasks it left advance: a caller waiting for the dead
     /// record resumes. A Task left empty is dropped.
     pub fn drop_owned(&mut self, dead: impl Fn(&O) -> bool) -> Vec<Command<K, O, L, I, R>> {
+        self.drop_where(|_, o| dead(o))
+    }
+
+    /// The record `token` leaves the stack the same way (its process could not be started for it).
+    pub fn drop_record(&mut self, token: &K) -> Vec<Command<K, O, L, I, R>> {
+        self.drop_where(|k, _| k == token)
+    }
+
+    fn drop_where(&mut self, dead: impl Fn(&K, &O) -> bool) -> Vec<Command<K, O, L, I, R>> {
         let mut owed = Vec::new();
         let mut touched = Vec::new();
         for (task, records) in &mut self.tasks {
             let before = records.len();
             records.retain_mut(|r| {
-                let gone = dead(&r.owner);
+                let gone = dead(&r.token, &r.owner);
                 if gone {
                     owed.extend(r.owed.take());
                 }
@@ -436,7 +445,7 @@ impl<K: Clone + PartialEq, O: Clone, L, I, R: Cancelled<K>> Machine<K, O, L, I, 
                 touched.push(*task);
             }
         }
-        self.destroying.retain(|(_, _, o)| !dead(o));
+        self.destroying.retain(|(_, k, o)| !dead(k, o));
         let mut out: Vec<_> = owed
             .iter()
             .flat_map(|to| self.deliver(to, R::cancelled(to)))
@@ -476,13 +485,19 @@ impl<K: Clone + PartialEq, O: Clone, L, I, R: Cancelled<K>> Machine<K, O, L, I, 
     }
 
     /// activityDestroyed of `token`: the destroying record goes. Its Task, and true when the Task has nothing left, in the stack or destroying: the Task's processes may end
-    /// (ActivityTaskSupervisor.killTaskProcessesOnDestroyedIfNeeded, which counts the destroying records the same way). None when no destroying record has the token.
-    pub fn destroyed(&mut self, token: &K) -> Option<(TaskId, bool)> {
+    /// (ActivityTaskSupervisor.killTaskProcessesOnDestroyedIfNeeded, which counts the destroying records the same way), and the record's owner. None when no destroying record has the token.
+    pub fn destroyed(&mut self, token: &K) -> Option<(TaskId, bool, O)> {
         let i = self.destroying.iter().position(|(_, k, _)| k == token)?;
-        let (task, _, _) = self.destroying.remove(i);
+        let (task, _, owner) = self.destroying.remove(i);
         let empty =
             !self.tasks.contains_key(&task) && !self.destroying.iter().any(|(t, _, _)| *t == task);
-        Some((task, empty))
+        Some((task, empty, owner))
+    }
+
+    /// An owner `of` matches holds a record anywhere, in a Task (any phase) or destroying: the process of such an owner still has an activity.
+    pub fn holds_any(&self, of: impl Fn(&O) -> bool) -> bool {
+        self.tasks.values().flatten().any(|r| of(&r.owner))
+            || self.destroying.iter().any(|(_, _, o)| of(o))
     }
 
     /// The Tasks other than `task` holding a record of an owner `of` matches (WindowProcessController.shouldKillProcessForRemovedTask: an activity in another Task keeps the process).
@@ -792,20 +807,19 @@ mod tests {
             "MAIN is stopped: the cancel waits"
         );
         let cmds = m.new_intent(&MAIN, "again", true).expect("known token");
+        // TaskFragment.resumeTopActivity :1500-1529: the record below is restarted after the finishing top's pause ack, not beside its pause
+        assert_eq!(sent(&cmds), vec![(OTHER, vec![pause(true, false)])]);
         assert_eq!(
-            sent(&cmds),
-            vec![
-                (OTHER, vec![pause(true, false)]),
-                (
-                    MAIN,
-                    vec![
-                        Step::Start,
-                        Step::Result(vec!["cancelled"]),
-                        new_intent(false),
-                        Step::Resume
-                    ]
-                ),
-            ]
+            sent(&m.paused(&OTHER)),
+            vec![(
+                MAIN,
+                vec![
+                    Step::Start,
+                    Step::Result(vec!["cancelled"]),
+                    new_intent(false),
+                    Step::Resume
+                ]
+            )]
         );
     }
 
@@ -820,6 +834,7 @@ mod tests {
             owed: Some(owed(MAIN, 3)),
             no_history: true,
             user_leaving: true,
+            waiting: false,
         };
         m.push_with(t, SPLASH, APP, "splash", no_history);
         m.paused(&MAIN);
@@ -836,15 +851,13 @@ mod tests {
         );
         // OTHER finishes: MAIN comes back with the no-history record's cancel, not SPLASH
         let cmds = m.finish(&OTHER, |_| "unused").expect("known token");
+        assert_eq!(sent(&cmds), vec![(OTHER, vec![pause(true, false)])]);
         assert_eq!(
-            sent(&cmds),
-            vec![
-                (OTHER, vec![pause(true, false)]),
-                (
-                    MAIN,
-                    vec![Step::Start, Step::Result(vec!["cancelled"]), Step::Resume]
-                )
-            ]
+            sent(&m.paused(&OTHER)),
+            vec![(
+                MAIN,
+                vec![Step::Start, Step::Result(vec!["cancelled"]), Step::Resume]
+            )]
         );
     }
 
@@ -864,12 +877,10 @@ mod tests {
             let cmds = m
                 .new_intent(&MAIN, "again", user_leaving)
                 .expect("known token");
+            assert_eq!(sent(&cmds), vec![(OTHER, vec![pause(false, user_leaving)])]);
             assert_eq!(
-                sent(&cmds),
-                vec![
-                    (OTHER, vec![pause(false, user_leaving)]),
-                    (MAIN, vec![Step::Start, new_intent(false), Step::Resume]),
-                ]
+                sent(&m.paused(&OTHER)),
+                vec![(MAIN, vec![Step::Start, new_intent(false), Step::Resume])]
             );
             assert_eq!(
                 m.records(t).map(|(k, _)| *k).collect::<Vec<_>>(),
@@ -929,15 +940,13 @@ mod tests {
             "OTHER owes nothing"
         );
         let cmds = m.new_intent(&MAIN, "again", true).expect("known token");
-        assert_eq!(
-            sent(&cmds),
-            vec![
-                (OTHER, vec![pause(true, false)]),
-                (MAIN, vec![Step::Start, new_intent(false), Step::Resume]),
-            ]
-        );
+        assert_eq!(sent(&cmds), vec![(OTHER, vec![pause(true, false)])]);
         assert_eq!(m.is_finishing(&OTHER), Some(true));
-        m.paused(&OTHER);
+        // the restart waits for the pause ack (TaskFragment.resumeTopActivity :1500-1529)
+        assert_eq!(
+            sent(&m.paused(&OTHER)),
+            vec![(MAIN, vec![Step::Start, new_intent(false), Step::Resume])]
+        );
         assert_eq!(sent(&m.resumed(&MAIN)), vec![(OTHER, vec![Step::Stop])]);
         assert_eq!(
             sent(&m.stopped(&OTHER)),
@@ -955,8 +964,9 @@ mod tests {
         m.push(t, OTHER, APP, "other");
         assert_eq!(m.phase(&MAIN), Some(Phase::Pausing));
         m.finish_for_start(&[OTHER]);
+        // OTHER was never launched (the launch waits for MAIN's pause ack): finishing it sends it nothing
         let cmds = m.new_intent(&MAIN, "again", true).expect("known token");
-        assert_eq!(sent(&cmds), vec![(OTHER, vec![pause(true, false)])]);
+        assert!(sent(&cmds).is_empty());
         assert_eq!(
             sent(&m.paused(&MAIN)),
             vec![(MAIN, vec![new_intent(false), Step::Resume])]
@@ -986,18 +996,17 @@ mod tests {
         m.push(t, SPLASH, APP, "splash");
         // onCreate: startActivity(Main) -> pause Splash, launch Main
         let cmds = m.push(t, MAIN, APP, "main");
-        assert_eq!(
-            sent(&cmds),
-            vec![
-                (SPLASH, vec![pause(false, true)]),
-                (MAIN, vec![Step::Launch("main"), Step::Resume]),
-            ]
-        );
-        // onCreate: finish() -> nothing to send, Main is still resuming
+        // Main is launched after Splash's pause ack (TaskFragment.resumeTopActivity :1500-1529), not beside the pause
+        assert_eq!(sent(&cmds), vec![(SPLASH, vec![pause(false, true)])]);
+        assert_eq!(m.phase(&MAIN), Some(Phase::Created));
+        // onCreate: finish() -> nothing to send, Main waits for the pause
         assert!(sent(&m.finish(&SPLASH, |_| "ok").expect("known token")).is_empty());
         assert!(m.resumed(&SPLASH).is_empty());
         assert_eq!(m.phase(&SPLASH), Some(Phase::Pausing));
-        assert!(m.paused(&SPLASH).is_empty());
+        assert_eq!(
+            sent(&m.paused(&SPLASH)),
+            vec![(MAIN, vec![Step::Launch("main"), Step::Resume])]
+        );
         assert_eq!(m.phase(&SPLASH), Some(Phase::Paused));
         // Main resumed: Splash stops, then is destroyed and gone
         assert_eq!(sent(&m.resumed(&MAIN)), vec![(SPLASH, vec![Step::Stop])]);
@@ -1017,10 +1026,11 @@ mod tests {
         m.resumed(&SPLASH);
         assert_eq!(
             sent(&m.push(t, MAIN, APP, "main")),
-            vec![
-                (SPLASH, vec![pause(false, true)]),
-                (MAIN, vec![Step::Launch("main"), Step::Resume]),
-            ]
+            vec![(SPLASH, vec![pause(false, true)])]
+        );
+        assert_eq!(
+            sent(&m.paused(&SPLASH)),
+            vec![(MAIN, vec![Step::Launch("main"), Step::Resume])]
         );
     }
 
@@ -1032,7 +1042,10 @@ mod tests {
         m.push(t, SPLASH, APP, "splash");
         m.resumed(&SPLASH);
         m.push(t, MAIN, APP, "main");
-        assert!(m.paused(&SPLASH).is_empty());
+        assert_eq!(
+            sent(&m.paused(&SPLASH)),
+            vec![(MAIN, vec![Step::Launch("main"), Step::Resume])]
+        );
         assert_eq!(m.phase(&MAIN), Some(Phase::Resuming));
         assert_eq!(sent(&m.resumed(&MAIN)), vec![(SPLASH, vec![Step::Stop])]);
         assert_eq!(m.phase(&SPLASH), Some(Phase::Stopping));
@@ -1052,14 +1065,11 @@ mod tests {
         assert_eq!(m.phase(&SPLASH), Some(Phase::Stopped));
 
         let cmds = m.finish(&MAIN, |_| "ok").expect("known token");
+        assert_eq!(sent(&cmds), vec![(MAIN, vec![pause(true, false)])]);
         assert_eq!(
-            sent(&cmds),
-            vec![
-                (MAIN, vec![pause(true, false)]),
-                (SPLASH, vec![Step::Start, Step::Resume]),
-            ]
+            sent(&m.paused(&MAIN)),
+            vec![(SPLASH, vec![Step::Start, Step::Resume])]
         );
-        assert!(m.paused(&MAIN).is_empty());
         assert_eq!(sent(&m.resumed(&SPLASH)), vec![(MAIN, vec![Step::Stop])]);
         assert_eq!(
             sent(&m.stopped(&MAIN)),
@@ -1112,10 +1122,13 @@ mod tests {
         let t = task(1);
         m.push(t, SPLASH, APP, "splash");
         let cmds = m.push(t, MAIN, APP, "main");
-        assert_eq!(sent(&cmds)[0], (SPLASH, vec![pause(false, true)]));
+        assert_eq!(sent(&cmds), vec![(SPLASH, vec![pause(false, true)])]);
         assert!(m.resumed(&SPLASH).is_empty());
         assert_eq!(m.phase(&SPLASH), Some(Phase::Pausing));
-        assert!(m.paused(&SPLASH).is_empty());
+        assert_eq!(
+            sent(&m.paused(&SPLASH)),
+            vec![(MAIN, vec![Step::Launch("main"), Step::Resume])]
+        );
         assert_eq!(m.phase(&SPLASH), Some(Phase::Paused));
         assert_eq!(sent(&m.resumed(&MAIN)), vec![(SPLASH, vec![Step::Stop])]);
     }
@@ -1221,10 +1234,10 @@ mod tests {
         );
         assert_eq!(
             m.destroyed(&OTHER),
-            Some((t, false)),
+            Some((t, false, APP)),
             "MAIN is still destroying"
         );
-        assert_eq!(m.destroyed(&MAIN), Some((t, true)));
+        assert_eq!(m.destroyed(&MAIN), Some((t, true, APP)));
         assert_eq!(m.destroyed(&MAIN), None, "a second ack names no record");
     }
 
@@ -1486,15 +1499,13 @@ mod tests {
         m.stopped(&SPLASH);
         assert_eq!(m.phase(&SPLASH), Some(Phase::Stopped));
         let cmds = m.finish(&MAIN, |_| "ok").expect("known token");
+        assert_eq!(sent(&cmds), vec![(MAIN, vec![pause(true, false)])]);
         assert_eq!(
-            sent(&cmds),
-            vec![
-                (MAIN, vec![pause(true, false)]),
-                (
-                    SPLASH,
-                    vec![Step::Start, Step::Result(vec!["ok"]), Step::Resume]
-                ),
-            ]
+            sent(&m.paused(&MAIN)),
+            vec![(
+                SPLASH,
+                vec![Step::Start, Step::Result(vec!["ok"]), Step::Resume]
+            )]
         );
         assert_eq!(m.phase(&SPLASH), Some(Phase::Resuming));
     }
@@ -1516,21 +1527,112 @@ mod tests {
                 .is_empty()
         );
         let cmds = m.finish(&OTHER, |_| "ok").expect("known token");
+        assert_eq!(sent(&cmds), vec![(OTHER, vec![pause(true, false)])]);
+        assert_eq!(
+            sent(&m.paused(&OTHER)),
+            vec![(
+                MAIN,
+                vec![
+                    Step::Start,
+                    Step::Result(vec!["ok"]),
+                    new_intent(false),
+                    Step::Resume,
+                ]
+            )]
+        );
+    }
+
+    const GMS: &str = "gms";
+
+    /// The command's owner of `token` in `cmds`.
+    fn owner_of(cmds: &[Command], token: u32) -> &'static str {
+        cmds.iter()
+            .find(|c| c.token == token)
+            .expect("a command for the token")
+            .owner
+    }
+
+    /// startSpecificActivity -> startProcessAsync (ActivityTaskSupervisor.java:1131-1162): a record of a process that has not attached is not launched; the resumed caller still pauses
+    /// (TaskFragment.java:1500-1529) and stays paused, not stopped, until the callee resumes. The attach launches it.
+    #[test]
+    fn a_waiting_record_is_launched_by_its_process_attach() {
+        let mut m = Machine::new();
+        let t = task(1);
+        m.push(t, SPLASH, APP, "splash");
+        m.resumed(&SPLASH);
+        let waiting = Push {
+            waiting: true,
+            ..owing(owed(SPLASH, 1))
+        };
+        let cmds = m.push_with(t, MAIN, GMS, "main", waiting);
+        assert_eq!(sent(&cmds), vec![(SPLASH, vec![pause(false, true)])]);
+        assert_eq!(m.phase(&MAIN), Some(Phase::Waiting));
+        assert!(m.waits(|o| *o == GMS));
+        assert!(!m.settled(), "an unlaunched record is unsettled");
+        assert!(m.paused(&SPLASH).is_empty(), "no launch before the attach");
+        assert_eq!(m.phase(&SPLASH), Some(Phase::Paused), "not stopped either");
+        let cmds = m.attach(|o| *o == GMS, |_| {});
         assert_eq!(
             sent(&cmds),
-            vec![
-                (OTHER, vec![pause(true, false)]),
-                (
-                    MAIN,
-                    vec![
-                        Step::Start,
-                        Step::Result(vec!["ok"]),
-                        new_intent(false),
-                        Step::Resume,
-                    ]
-                ),
-            ]
+            vec![(MAIN, vec![Step::Launch("main"), Step::Resume])]
         );
+        assert_eq!(owner_of(&cmds, MAIN), GMS, "sent to the callee's process");
+        assert!(!m.waits(|o| *o == GMS));
+    }
+
+    /// Caller paused -> the callee's result (RESULT_OK + data) is delivered to the caller's process with its resume (ActivityRecord.finishActivityResults, TaskFragment.java:1665-1668):
+    /// the callee finishes in onCreate, so the resume waits for the callee's pause ack.
+    #[test]
+    fn a_result_crosses_processes_and_resumes_the_caller() {
+        let mut m = Machine::new();
+        let t = task(1);
+        m.push(t, SPLASH, APP, "splash");
+        m.resumed(&SPLASH);
+        let waiting = Push {
+            waiting: true,
+            ..owing(owed(SPLASH, 1))
+        };
+        m.push_with(t, MAIN, GMS, "main", waiting);
+        m.paused(&SPLASH);
+        m.attach(|o| *o == GMS, |_| {});
+        let finished = m.finish(&MAIN, |_| "ok-with-data").expect("known token");
+        assert_eq!(sent(&finished), vec![(MAIN, vec![pause(true, false)])]);
+        assert!(
+            m.resumed(&MAIN).is_empty(),
+            "the resume ack keeps the pause"
+        );
+        let cmds = m.paused(&MAIN);
+        assert_eq!(
+            sent(&cmds),
+            vec![(
+                SPLASH,
+                vec![Step::Result(vec!["ok-with-data"]), Step::Resume]
+            )]
+        );
+        assert_eq!(owner_of(&cmds, SPLASH), APP, "sent to the caller's process");
+    }
+
+    /// The callee's process dies before it attaches: the record leaves, the result it owed is answered cancelled to the caller's process, and the caller resumes with it
+    /// (ActivityRecord.finishIfPossible -> finishActivityResults).
+    #[test]
+    fn death_before_attach_cancels_the_result() {
+        let mut m = Machine::new();
+        let t = task(1);
+        m.push(t, SPLASH, APP, "splash");
+        m.resumed(&SPLASH);
+        let waiting = Push {
+            waiting: true,
+            ..owing(owed(SPLASH, 1))
+        };
+        m.push_with(t, MAIN, GMS, "main", waiting);
+        m.paused(&SPLASH);
+        let cmds = m.drop_owned(|o| *o == GMS);
+        assert_eq!(
+            sent(&cmds),
+            vec![(SPLASH, vec![Step::Result(vec!["cancelled"]), Step::Resume])]
+        );
+        assert_eq!(m.phase(&MAIN), None);
+        assert_eq!(m.phase(&SPLASH), Some(Phase::Resuming));
     }
 
     /// A caller whose process died is gone: nothing is sent for the result, and the child's own finish still pauses the child.
@@ -1578,15 +1680,13 @@ mod tests {
         assert_eq!(sent(&m.resumed(&MAIN)), vec![(SPLASH, vec![Step::Stop])]);
         m.stopped(&SPLASH);
         let cmds = m.finish(&MAIN, |_| "unused").expect("known token");
+        assert_eq!(sent(&cmds), vec![(MAIN, vec![pause(true, false)])]);
         assert_eq!(
-            sent(&cmds),
-            vec![
-                (MAIN, vec![pause(true, false)]),
-                (
-                    SPLASH,
-                    vec![Step::Start, Step::Result(vec!["cancel"]), Step::Resume]
-                ),
-            ]
+            sent(&m.paused(&MAIN)),
+            vec![(
+                SPLASH,
+                vec![Step::Start, Step::Result(vec!["cancel"]), Step::Resume]
+            )]
         );
     }
 

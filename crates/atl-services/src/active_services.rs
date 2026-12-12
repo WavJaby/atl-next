@@ -800,6 +800,8 @@ impl Inner {
         st: &mut State,
         rec: &ProcessRecord,
     ) -> Vec<LostWaiter> {
+        // the records waiting for the process drop, their owed results are answered RESULT_CANCELED and their callers resume
+        self.atm.process_died(rec.pid);
         let mut calls = Vec::new();
         st.services
             .start_failed(&rec.process_name, rec.uid, &mut calls);
