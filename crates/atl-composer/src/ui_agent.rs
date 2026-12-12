@@ -17,7 +17,7 @@ use binder::{BinderFeatures, Interface, SpIBinder, StatusCode};
 use crate::host::{Composer, VmHost};
 use crate::input::{InputSender, Message};
 use crate::service;
-use crate::start::Process;
+use crate::start::UiMode;
 
 /// `model` becomes the composer's display; a change is logged (`atl-composer: ui: display <d>`), whichever route brought it (the services' push or a report's reply, task_reports.rs).
 pub(crate) fn adopt(composer: &Composer, model: DisplayModel) {
@@ -35,7 +35,8 @@ const RGBA_8888: u32 = 1;
 struct UiAgent {
     composer: Arc<Composer>,
     input: InputSender<Message>,
-    process: Option<Arc<Process>>,
+    /// UI mode: made with the launch window, waiting for the first OPEN_TASK (a process with no Task at its start), or none
+    ui: Arc<Mutex<UiMode>>,
     /// dim layers (DIM_LAYER) by the dimming window's layer id: the handle that keeps the layer alive, and its id
     dims: Mutex<HashMap<i32, (SpIBinder, i32)>>,
     /// the launcher's VM: the task title's label lookup (TASK_TITLE)
@@ -47,7 +48,7 @@ impl Interface for UiAgent {}
 impl UiAgent {
     /// A window of Task `task` is added (TaskReports::window_added).
     fn window_added(&self, task: i32) {
-        if let Some(process) = &self.process {
+        if let Some(process) = UiMode::ready(&self.ui) {
             process.window_added(task);
         }
     }
@@ -140,7 +141,7 @@ impl IUiAgent for UiAgent {
 
     /// To the display thread's window (ui_window); headless mode has none and ignores it.
     fn input_method(&self) -> Result<Option<SpIBinder>, StatusCode> {
-        Ok(self.process.as_ref().map(|p| p.input_method.clone()))
+        Ok(UiMode::ready(&self.ui).map(|p| p.input_method.clone()))
     }
 
     fn pointer_icon(&self, task: i32, kind: i32) -> Result<(), StatusCode> {
@@ -194,12 +195,14 @@ impl IUiAgent for UiAgent {
         height: i32,
         dpi: i32,
         package: &str,
+        parent: Option<&str>,
     ) -> Result<(), StatusCode> {
-        let Some(process) = self.process.clone() else {
+        // a process that started with no Task switches to UI mode here, on the binder thread: the frames its activity draws from now on wait for the window (mailboxes), none go to the headless sink
+        if !UiMode::enter(&self.ui, &self.composer) {
             atl_diag::count("ui-agent", "open-task", Some("headless"));
             tracing::info!("atl-composer: ui: task {task} has no window: headless");
             return Ok(());
-        };
+        }
         let (Ok(width @ 1..), Ok(height @ 1..), Some(scale), 1..) = (
             u32::try_from(width),
             u32::try_from(height),
@@ -214,16 +217,33 @@ impl IUiAgent for UiAgent {
             scale,
             package: package.to_owned(),
             splash: None,
-            parent: None,
+            parent: parent.map(str::to_owned),
             showing: crate::ui_window::Showing::AtFirstContent,
         };
-        if opener > 0 {
+        // on the binder thread, before the bring-up (a trampoline's CLOSE_TASK follows within ms): only a process with its UI parts has an opener (a viewer's first window has none)
+        if opener > 0
+            && let Some(process) = UiMode::ready(&self.ui)
+        {
             crate::ui_window::expect(process.toolkit(), task, opener);
         }
         let painted = Arc::new(crate::ui_window::PaintedFlag::new());
+        let (ui, host, composer, input) = (
+            Arc::clone(&self.ui),
+            Arc::clone(&self.host),
+            Arc::clone(&self.composer),
+            self.input.clone(),
+        );
         std::thread::Builder::new()
             .name("atl-ui-open".to_owned())
             .spawn(move || {
+                // the shared parts are made by the first window's thread (the toolkit attaches), the others wait for them
+                let process = match UiMode::process(&ui, &*host, &composer, &input) {
+                    Ok(process) => process,
+                    Err(e) => {
+                        tracing::warn!("atl-composer: ui: task {task} window: {e}");
+                        return;
+                    }
+                };
                 let opened =
                     crate::start::open(process.toolkit(), spec, std::time::Instant::now(), painted);
                 let result = match opened {
@@ -238,6 +258,28 @@ impl IUiAgent for UiAgent {
             })
             .map(drop)
             .map_err(|_| StatusCode::NO_MEMORY)
+    }
+
+    /// Another process shows Task `task` as a child of this process's window: the window is exported (xdg-foreign) and the handle goes back to the services as TASK_HANDLE, from a short-lived thread
+    /// (the display thread must not wait on binder). A headless process, a Task with no window and a desktop that gives no handle answer none.
+    fn export_task(&self, task: i32) -> Result<(), StatusCode> {
+        crate::ui_window::export_handle(task, move |handle| {
+            let sent = std::thread::Builder::new()
+                .name("atl-ui-handle".to_owned())
+                .spawn(move || {
+                    tracing::info!(
+                        "atl-composer: ui: task {task} export handle {}",
+                        if handle.is_some() { "ok" } else { "none" }
+                    );
+                    if let Err(e) = crate::start::task_handle(task, handle.as_deref()) {
+                        tracing::warn!("atl-composer: ui: task {task} handle not sent: {e}");
+                    }
+                });
+            if let Err(e) = sent {
+                tracing::warn!("atl-composer: ui: task {task} handle thread: {e}");
+            }
+        });
+        Ok(())
     }
 
     /// The Task left while this process lives on: its window closes, held for a successor it opened (ui_window::close_task).
@@ -315,14 +357,14 @@ impl IUiAgent for UiAgent {
 pub fn new_binder(
     composer: Arc<Composer>,
     input: InputSender<Message>,
-    process: Option<Arc<Process>>,
+    ui: UiMode,
     host: Arc<dyn VmHost>,
 ) -> SpIBinder {
     BnUiAgent::new_binder(
         UiAgent {
             composer,
             input,
-            process,
+            ui: Arc::new(Mutex::new(ui)),
             dims: Mutex::default(),
             host,
         },

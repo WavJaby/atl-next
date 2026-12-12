@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use atl_services_types::compositor_registry::{
     DESCRIPTOR, DESKTOP_INPUT_PROPERTY, DesktopInput, GET_DISPLAY, KEY_MAP, POINTER_PROPERTY,
-    REGISTER, SERVICE, SPLASH_PROPERTY, SURFACE_FLINGER, SURFACE_FLINGER_AIDL, Splash, TASK_INFO,
+    REGISTER, SERVICE, SPLASH_PROPERTY, SURFACE_FLINGER, SURFACE_FLINGER_AIDL, Splash, TASK_HANDLE,
+    TASK_INFO,
 };
 use atl_services_types::display_model::{DENSITY_DEFAULT, DisplayModel};
 use binder::binder_impl::{Binder, BorrowedParcel, IBinderInternal, TransactionCode};
@@ -112,8 +113,107 @@ pub struct TaskSpec {
 
 /// The launch Task's background bring-up, with an app-mode splash wait shared with the launcher.
 pub struct UiStart {
-    parts: mpsc::Sender<StartParts>,
+    kind: StartKind,
     painted: Arc<crate::ui_window::PaintedFlag>,
+}
+
+/// UI mode at the process's start: a launch window's bring-up thread takes the parts, or the process has no Task and UI mode waits for its first OPEN_TASK ([`Dormant`]).
+enum StartKind {
+    Window(mpsc::Sender<StartParts>),
+    Dormant(Dormant),
+}
+
+/// What UI mode needs of the main thread's start, kept until the process shows its first window: the toolkit attaches then (UI agent OPEN_TASK), on the thread that opens it.
+pub(crate) struct Dormant {
+    liveness: Box<dyn LooperPoster>,
+    buffer_device: Option<atl_platform_ui::DeviceNumber>,
+}
+
+/// The process's UI mode, served by its UI agent: headless (no UI mode, or the toolkit failed), waiting for its first window, or UI with the shared parts made.
+pub(crate) enum UiMode {
+    Headless,
+    Dormant(Dormant),
+    Ready(Arc<Process>),
+}
+
+impl UiMode {
+    /// The process's shared UI parts when they exist.
+    pub(crate) fn ready(ui: &Mutex<UiMode>) -> Option<Arc<Process>> {
+        match &*ui.lock().unwrap_or_else(|e| e.into_inner()) {
+            UiMode::Ready(p) => Some(Arc::clone(p)),
+            _ => None,
+        }
+    }
+
+    /// A first window is coming: a dormant compositor switches to UI mode now (its ticks publish into mailboxes, [`Composer::enter_ui_mode`]), on the caller's thread. False: headless.
+    pub(crate) fn enter(ui: &Mutex<UiMode>, composer: &Composer) -> bool {
+        match &*ui.lock().unwrap_or_else(|e| e.into_inner()) {
+            UiMode::Headless => false,
+            UiMode::Dormant(_) => {
+                composer.enter_ui_mode();
+                true
+            }
+            UiMode::Ready(_) => true,
+        }
+    }
+
+    /// The shared UI parts, made on first use (the toolkit attaches, the outbox and input method start); the calls of several windows wait on the one that makes them. A failed attach leaves the process headless.
+    pub(crate) fn process(
+        ui: &Mutex<UiMode>,
+        host: &dyn VmHost,
+        composer: &Arc<Composer>,
+        input: &InputSender<Message>,
+    ) -> Result<Arc<Process>, String> {
+        let mut mode = ui.lock().unwrap_or_else(|e| e.into_inner());
+        match std::mem::replace(&mut *mode, UiMode::Headless) {
+            UiMode::Ready(p) => {
+                *mode = UiMode::Ready(Arc::clone(&p));
+                Ok(p)
+            }
+            UiMode::Dormant(d) => {
+                let toolkit = Arc::new(
+                    PlatformUi::attach(d.liveness, d.buffer_device)
+                        .map_err(|e| format!("ui toolkit attach: {e}"))?,
+                );
+                let process = shared_parts(host, composer, input, toolkit)?;
+                *mode = UiMode::Ready(Arc::clone(&process));
+                Ok(process)
+            }
+            UiMode::Headless => Err("headless: no UI mode".to_owned()),
+        }
+    }
+}
+
+/// The parts every Task window of a UI-mode process shares, around the attached `toolkit`.
+fn shared_parts(
+    host: &dyn VmHost,
+    composer: &Arc<Composer>,
+    input: &InputSender<Message>,
+    toolkit: Arc<PlatformUi>,
+) -> Result<Arc<Process>, String> {
+    let outbox: Arc<dyn LooperPoster> = Arc::new(Outbox::spawn(host)?);
+    let input_method = atl_ime::new_binder(Arc::new(toolkit.invoker()), Arc::clone(&outbox));
+    Ok(Arc::new(Process {
+        composer: Arc::clone(composer),
+        input: input.clone(),
+        outbox,
+        input_method,
+        toolkit,
+        reports: Mutex::default(),
+    }))
+}
+
+/// TASK_HANDLE: the xdg-foreign handle of Task `task`'s window (None: none), the answer to the UI agent's EXPORT_TASK (compositor_registry.rs).
+pub(crate) fn task_handle(task: i32, handle: Option<&str>) -> Result<(), String> {
+    let proxy = registry()?;
+    let binder = proxy.as_binder();
+    let mut data = binder.prepare_transact().map_err(|e| e.to_string())?;
+    data.write(&task).map_err(|e| e.to_string())?;
+    data.write(&handle).map_err(|e| e.to_string())?;
+    binder
+        .submit_transact(TASK_HANDLE, data, 0)
+        .map_err(|e| format!("task handle: {e}"))?;
+    Ok(())
 }
 
 impl UiStart {
@@ -238,14 +338,23 @@ pub fn open_window(
         String,
     >,
 ) -> Result<Option<UiStart>, String> {
-    let Some(mut spec) = task_info()? else {
-        return Ok(None);
+    let spec = task_info()?;
+    let (liveness, buffer_device) = prepare_ui()?;
+    let painted = Arc::new(crate::ui_window::PaintedFlag::new());
+    let Some(mut spec) = spec else {
+        // no Task at the start (a callee of another package, a provider's process): UI mode waits for its first OPEN_TASK, the toolkit attaches then. The Looper and liveness poster are ready now, before Java
+        painted.set();
+        return Ok(Some(UiStart {
+            kind: StartKind::Dormant(Dormant {
+                liveness,
+                buffer_device,
+            }),
+            painted,
+        }));
     };
     spec.splash = optional_property(SPLASH_PROPERTY)?
         .map(|arg| Splash::parse_arg(&arg))
         .transpose()?;
-    let (liveness, buffer_device) = prepare_ui()?;
-    let painted = Arc::new(crate::ui_window::PaintedFlag::new());
     let thread_painted = Arc::clone(&painted);
     let (parts, receive_parts) = mpsc::channel();
     std::thread::Builder::new()
@@ -267,7 +376,7 @@ pub fn open_window(
             let Ok(parts) = receive_parts.recv() else {
                 return;
             };
-            if let Err(error) = finish(parts, opened) {
+            if let Err(error) = finish(parts, opened.map_or(Start::Headless, Start::Window)) {
                 use std::io::Write;
                 let _ = writeln!(
                     std::io::stderr(),
@@ -276,7 +385,10 @@ pub fn open_window(
             }
         })
         .map_err(|error| format!("spawning atl-ui-start: {error}"))?;
-    Ok(Some(UiStart { parts, painted }))
+    Ok(Some(UiStart {
+        kind: StartKind::Window(parts),
+        painted,
+    }))
 }
 
 /// Opens the toplevel of Task `spec.task` on `ui`'s display thread (by `call`, from any app thread but that one), at its size, so its first bounds report changes nothing, with the app id named before
@@ -340,17 +452,26 @@ pub fn bring_up(process: &Arc<Process>, opened: OpenWindow) -> Result<Arc<TaskRe
 pub fn start(host: Arc<dyn VmHost>, window: Option<UiStart>) -> Result<Arc<Composer>, String> {
     let parts = prepare_start(host)?;
     let composer = Arc::clone(&parts.composer);
-    if let Some(window) = window {
-        if let Err(error) = window.parts.send(parts) {
-            tracing::warn!(
-                "atl-composer: ui: bring-up thread ended before handoff; finishing without a window"
-            );
-            finish(error.0, None)?;
+    match window.map(|w| w.kind) {
+        Some(StartKind::Window(to_start)) => {
+            if let Err(error) = to_start.send(parts) {
+                tracing::warn!(
+                    "atl-composer: ui: bring-up thread ended before handoff; finishing without a window"
+                );
+                finish(error.0, Start::Headless)?;
+            }
         }
-    } else {
-        finish(parts, None)?;
+        Some(StartKind::Dormant(dormant)) => finish(parts, Start::Dormant(dormant))?,
+        None => finish(parts, Start::Headless)?,
     }
     Ok(composer)
+}
+
+/// How [`finish`] starts the process's UI mode: with the launch window opened, waiting for the first window, or none.
+enum Start {
+    Window(OpenWindow),
+    Dormant(Dormant),
+    Headless,
 }
 
 struct StartParts {
@@ -431,7 +552,7 @@ fn prepare_start(host: Arc<dyn VmHost>) -> Result<StartParts, String> {
 }
 
 /// Starts the presenter, wires the launch window, waits for its settled display, and registers the UI agent.
-fn finish(parts: StartParts, window: Option<OpenWindow>) -> Result<(), String> {
+fn finish(parts: StartParts, start: Start) -> Result<(), String> {
     let StartParts {
         host,
         composer,
@@ -439,23 +560,14 @@ fn finish(parts: StartParts, window: Option<OpenWindow>) -> Result<(), String> {
         registered_composer,
     } = parts;
     let threads: &dyn VmHost = &*host;
-    let process = if let Some(window) = window {
+    let ui = if let Start::Window(window) = start {
         let toolkit = window
             .toolkit()
             .ok_or_else(|| "ui window: already installed".to_owned())?;
-        let outbox: Arc<dyn LooperPoster> = Arc::new(Outbox::spawn(threads)?);
-        let input_method = atl_ime::new_binder(Arc::new(toolkit.invoker()), Arc::clone(&outbox));
         composer
             .start(threads, Presenter::Window)
             .map_err(|e| format!("frame clock thread: {e}"))?;
-        let process = Arc::new(Process {
-            composer: Arc::clone(&composer),
-            input: input_tx.clone(),
-            outbox,
-            input_method,
-            toolkit,
-            reports: Mutex::default(),
-        });
+        let process = shared_parts(threads, &composer, &input_tx, toolkit)?;
         let reports = bring_up(&process, window)?;
         let waited = Instant::now();
         reports.wait_settled();
@@ -464,7 +576,7 @@ fn finish(parts: StartParts, window: Option<OpenWindow>) -> Result<(), String> {
             waited.elapsed().as_micros(),
             composer.display().to_arg()
         );
-        Some(process)
+        UiMode::Ready(process)
     } else {
         let first_frame = input_tx.clone();
         composer
@@ -478,10 +590,12 @@ fn finish(parts: StartParts, window: Option<OpenWindow>) -> Result<(), String> {
                 ))),
             )
             .map_err(|e| format!("frame clock thread: {e}"))?;
-        None
+        match start {
+            Start::Dormant(dormant) => UiMode::Dormant(dormant),
+            _ => UiMode::Headless,
+        }
     };
-    let ui_agent =
-        ui_agent::new_binder(Arc::clone(&composer), input_tx, process, Arc::clone(&host));
+    let ui_agent = ui_agent::new_binder(Arc::clone(&composer), input_tx, ui, Arc::clone(&host));
     register(&ui_agent, &registered_composer)?;
     Ok(())
 }

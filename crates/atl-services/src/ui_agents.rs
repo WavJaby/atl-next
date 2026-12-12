@@ -251,7 +251,7 @@ pub(crate) mod tests_support {
         pub(crate) surfaces: Arc<Mutex<Vec<String>>>,
         /// the displays pushed to it (DISPLAY), in order
         pub(crate) displays: Arc<Mutex<Vec<String>>>,
-        /// OPEN_TASK and CLOSE_TASK, in order: `open <task> opener <task> <w>x<h> <dpi> <package>`, `close <task>`
+        /// OPEN_TASK, EXPORT_TASK and CLOSE_TASK, in order: `open <task> opener <task> <w>x<h> <dpi> <package>[ parent <handle>]`, `export <task>`, `close <task>`
         pub(crate) tasks: Arc<Mutex<Vec<String>>>,
     }
 
@@ -298,10 +298,19 @@ pub(crate) mod tests_support {
             height: i32,
             dpi: i32,
             package: &str,
+            parent: Option<&str>,
         ) -> Result<(), StatusCode> {
+            let parent = parent.map_or_else(String::new, |h| format!(" parent {h}"));
             self.tasks.lock().expect("tasks").push(format!(
-                "open {task} opener {opener} {width}x{height} {dpi} {package}"
+                "open {task} opener {opener} {width}x{height} {dpi} {package}{parent}"
             ));
+            Ok(())
+        }
+        fn export_task(&self, task: i32) -> Result<(), StatusCode> {
+            self.tasks
+                .lock()
+                .expect("tasks")
+                .push(format!("export {task}"));
             Ok(())
         }
         fn close_task(&self, task: i32) -> Result<(), StatusCode> {

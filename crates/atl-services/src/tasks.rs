@@ -43,7 +43,7 @@ struct Viewer {
 
 /// The exported handle of a Task's host window (xdg-foreign): `Asked` until the host answers (TASK_HANDLE), then what it answered; `Known(None)`: the desktop gave none, the viewers' windows are unparented.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Handle {
+pub enum WindowHandle {
     Asked,
     Known(Option<String>),
 }
@@ -57,7 +57,7 @@ struct TaskRecord<C> {
     /// the other processes that show the Task as child toplevels of the host's window (a record of another package or process in the Task, W1): each opens its own toplevel for the Task
     viewers: Vec<Viewer>,
     /// the host window's xdg-foreign handle, asked of the host once the first viewer needs it
-    handle: Option<Handle>,
+    handle: Option<WindowHandle>,
     container_token: Option<C>,
     size: TaskSize,
     /// The seq of the override this size makes (config_seq).
@@ -374,7 +374,7 @@ impl<C: Clone + PartialEq> Tasks<C> {
     }
 
     /// The host window's handle as far as known; None: not asked yet.
-    pub fn handle(&self, task: TaskId) -> Option<Handle> {
+    pub fn handle(&self, task: TaskId) -> Option<WindowHandle> {
         self.lock().tasks.get(&task).and_then(|t| t.handle.clone())
     }
 
@@ -383,7 +383,7 @@ impl<C: Clone + PartialEq> Tasks<C> {
         let mut st = self.lock();
         match st.tasks.get_mut(&task) {
             Some(t) if t.handle.is_none() => {
-                t.handle = Some(Handle::Asked);
+                t.handle = Some(WindowHandle::Asked);
                 true
             }
             _ => false,
@@ -394,8 +394,8 @@ impl<C: Clone + PartialEq> Tasks<C> {
     pub fn set_handle(&self, task: TaskId, handle: Option<String>) -> bool {
         let mut st = self.lock();
         match st.tasks.get_mut(&task) {
-            Some(t) if t.handle == Some(Handle::Asked) => {
-                t.handle = Some(Handle::Known(handle));
+            Some(t) if t.handle == Some(WindowHandle::Asked) => {
+                t.handle = Some(WindowHandle::Known(handle));
                 true
             }
             _ => false,
@@ -1136,10 +1136,10 @@ mod tests {
         assert!(!t.set_handle(task, Some("h".into())), "not asked");
         assert!(t.ask_handle(task));
         assert!(!t.ask_handle(task), "once");
-        assert_eq!(t.handle(task), Some(Handle::Asked));
+        assert_eq!(t.handle(task), Some(WindowHandle::Asked));
         assert!(t.set_handle(task, Some("h".into())));
         assert!(!t.set_handle(task, None), "answered once");
-        assert_eq!(t.handle(task), Some(Handle::Known(Some("h".into()))));
+        assert_eq!(t.handle(task), Some(WindowHandle::Known(Some("h".into()))));
         assert!(!t.mark_opened(task, 50), "no viewer yet");
         assert!(t.add_viewer(task, 50));
         assert!(t.mark_opened(task, 50));

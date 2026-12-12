@@ -83,7 +83,7 @@ use crate::process_control::ProcessControl;
 use crate::provider_connections;
 use crate::running_processes;
 use crate::shared_memory::ApplicationSharedMemory;
-use crate::tasks::{DisplayChange, TaskId, TaskSize, Tasks};
+use crate::tasks::{DisplayChange, TaskId, TaskSize, Tasks, WindowHandle};
 use crate::ui_agents::{AppProcess, UiAgents};
 use crate::uid_state::{self, ProcessState, Settle, UidView};
 use atl_services_types::display_model::DisplayModel;
@@ -1361,6 +1361,26 @@ impl ActivityManager {
         self.inner.send_open_task(open.task, open.opener);
     }
 
+    /// A start's record runs in the attached process `pid`, which is not its Task's host (activity_task::Started::viewer): its toplevel for the Task, see [`Inner::show_viewer`].
+    pub(crate) fn viewer_started(&self, task: TaskId, pid: i32) {
+        self.inner.show_viewer(task, pid);
+    }
+
+    /// The host of `task` answered the handle request (registry TASK_HANDLE): see [`Inner::task_handle`].
+    pub(crate) fn task_handle(&self, task: TaskId, handle: Option<&str>) {
+        self.inner.task_handle(task, handle);
+    }
+
+    /// A record of the app `uid` is in `task` (any process).
+    pub(crate) fn has_record(&self, task: TaskId, uid: u32) -> bool {
+        self.inner.atm.has_record(task, uid)
+    }
+
+    /// A record of the app `uid` is in some Task.
+    pub(crate) fn has_record_any(&self, uid: u32) -> bool {
+        self.inner.atm.has_record_any(uid)
+    }
+
     /// A start's record waits for a process that is not attached (activity_task::Started::waiting): see [`Inner::bind_waiting_start`].
     pub(crate) fn bind_waiting_start(&self, waiting: WaitingStart) {
         self.inner.bind_waiting_start(waiting);
@@ -1425,6 +1445,10 @@ impl Inner {
                 self.close_empty_task(d.task, d.idle.then_some(d.pid));
             }
         }
+        if !d.task_empty && d.pid_left && !d.idle && self.tasks.remove_viewer(d.task, d.pid) {
+            // the callee's last record of the Task is gone and its process lives on: its child window closes
+            self.send_close_task(d.task, self.agent_of(d.pid));
+        }
         if d.idle {
             self.end_idle_process(d.pid);
         } else if !d.task_empty {
@@ -1433,9 +1457,20 @@ impl Inner {
         true
     }
 
+    /// CLOSE_TASK to every process that shows `task` as a child toplevel, except `ending` (its death closes its window); they show it no more. Call with no lock held, before the Task leaves `Tasks`.
+    fn close_viewers(&self, task: TaskId, ending: Option<i32>) {
+        for pid in self.tasks.viewers(task) {
+            self.tasks.remove_viewer(task, pid);
+            if Some(pid) != ending {
+                self.send_close_task(task, self.agent_of(pid));
+            }
+        }
+    }
+
     /// The Task whose last record was destroyed goes with its window: out of `Tasks` and closed by CLOSE_TASK, unless the process that shows it is the one `ending` (its death closes the window).
     fn close_empty_task(&self, task: TaskId, ending: Option<i32>) {
         self.task_gone(task);
+        self.close_viewers(task, ending);
         let host = self.process_of_task(task).map(|p| p.pid);
         if host.is_some() && host == ending {
             return;
@@ -1497,12 +1532,16 @@ impl Inner {
         };
         // before the state lock (task_agent takes it) and before `Tasks::remove` (it reads the host); called only in the kept branch, after the lock
         let agent = self.task_agent(task);
+        // the processes that show the Task for another process (W1) end with it, as the Task's own package's do
+        let viewers = self.tasks.viewers(task);
+        let in_task =
+            |r: &ProcessRecord| (r.uid == uid && r.package == package) || viewers.contains(&r.pid);
         let pids: Vec<i32> = {
             let mut st = self.state();
             let held = st
                 .processes
                 .iter()
-                .filter(|r| r.uid == uid && r.package == package)
+                .filter(|r| in_task(r))
                 .any(|r| r.attach.bound().is_some() && self.atm.holds_other_task(task, r.pid));
             if held {
                 log(format_args!(
@@ -1510,17 +1549,14 @@ impl Inner {
                     task.raw()
                 ));
                 // the Task is gone and its process lives on (AOSP: the Task leaves when its last activity does, only removeTask kills); its window closes by CLOSE_TASK
-                self.tasks.remove(task);
                 drop(st);
+                self.close_viewers(task, None);
+                self.tasks.remove(task);
                 self.send_close_task(task, agent);
                 return;
             }
             let mut pids = Vec::new();
-            for r in st
-                .processes
-                .iter_mut()
-                .filter(|r| r.uid == uid && r.package == package)
-            {
+            for r in st.processes.iter_mut().filter(|r| in_task(r)) {
                 r.kill_reason = Some(KillReason::WindowClosed);
                 pids.push(r.pid);
             }
@@ -1808,9 +1844,123 @@ impl Inner {
             return;
         };
         let opener = opener.map_or(0, TaskId::raw);
-        if let Err(e) = agent.open_task(task.raw(), opener, size.width, size.height, dpi, &package)
-        {
+        if let Err(e) = agent.open_task(
+            task.raw(),
+            opener,
+            size.width,
+            size.height,
+            dpi,
+            &package,
+            None,
+        ) {
             log(format_args!("task {}: open task: {e:?}", task.raw()));
+        }
+    }
+
+    /// The UI agent of the process `pid`; None when it has none (not registered yet, or gone).
+    fn agent_of(&self, pid: i32) -> Option<Strong<dyn IUiAgent>> {
+        let process = self
+            .state()
+            .processes
+            .iter()
+            .find(|r| r.pid == pid)
+            .map(|r| AppProcess {
+                uid: r.uid,
+                pid: r.pid,
+            })?;
+        self.agents
+            .agent(process)
+            .and_then(|b| b.into_interface::<dyn IUiAgent>().ok())
+    }
+
+    /// The process `pid` runs a record of `task`, which another process hosts: it shows the Task as a child toplevel of the host's window (W1). Its OPEN_TASK needs the host window's handle:
+    /// asked of the host once per Task (EXPORT_TASK, answered by TASK_HANDLE), sent when known. A viewer with no UI agent yet is opened at its REGISTER ([`Inner::ui_registered`]).
+    /// Call with no lock held.
+    fn show_viewer(&self, task: TaskId, pid: i32) {
+        let Some(agent) = self.agent_of(pid) else {
+            log(format_args!(
+                "task {}: viewer {pid} has no UI agent yet, opened at register",
+                task.raw()
+            ));
+            return;
+        };
+        match self.tasks.handle(task) {
+            Some(WindowHandle::Known(parent)) => {
+                self.open_for_viewer(task, pid, &agent, parent.as_deref())
+            }
+            Some(WindowHandle::Asked) => {}
+            None => {
+                if !self.tasks.ask_handle(task) {
+                    return;
+                }
+                let asked = self
+                    .task_agent(task)
+                    .is_some_and(|host| host.export_task(task.raw()).is_ok());
+                if !asked {
+                    // the host has no window (not UI mode, not registered) or is gone: the viewer's window is its own
+                    log(format_args!(
+                        "task {}: host cannot export its window",
+                        task.raw()
+                    ));
+                    self.task_handle(task, None);
+                }
+            }
+        }
+    }
+
+    /// OPEN_TASK of `task` to the viewer `pid`'s `agent` with `parent` (None: an unparented window, counted); once per viewer.
+    fn open_for_viewer(
+        &self,
+        task: TaskId,
+        pid: i32,
+        agent: &Strong<dyn IUiAgent>,
+        parent: Option<&str>,
+    ) {
+        if !self.tasks.mark_opened(task, pid) {
+            return;
+        }
+        let (Some((size, dpi)), Some(package)) =
+            (self.tasks.size_and_dpi(task), self.tasks.package(task))
+        else {
+            return;
+        };
+        if parent.is_none() {
+            atl_diag::count("xpkg-window", "open-task", Some("unparented"));
+        }
+        log(format_args!(
+            "task {}: child window in pid {pid}, parent {}",
+            task.raw(),
+            if parent.is_some() {
+                "exported"
+            } else {
+                "none (unparented)"
+            }
+        ));
+        if let Err(e) = agent.open_task(
+            task.raw(),
+            0,
+            size.width,
+            size.height,
+            dpi,
+            &package,
+            parent,
+        ) {
+            log(format_args!(
+                "task {}: open task (viewer): {e:?}",
+                task.raw()
+            ));
+        }
+    }
+
+    /// The host answered (TASK_HANDLE): every viewer waiting for the handle opens now.
+    fn task_handle(&self, task: TaskId, handle: Option<&str>) {
+        if !self.tasks.set_handle(task, handle.map(str::to_owned)) {
+            return;
+        }
+        for pid in self.tasks.viewers(task) {
+            if let Some(agent) = self.agent_of(pid) {
+                self.open_for_viewer(task, pid, &agent, handle);
+            }
         }
     }
 
@@ -1908,6 +2058,8 @@ impl Inner {
 
     /// The process `pid` ended: every Task it showed goes with its window ([`Self::task_gone_locked`], then out of `Tasks`, so toasts and captures never pick a dead one).
     fn hosted_gone_locked(&self, st: &mut State, pid: i32) {
+        // a viewer's death closes its child windows; a host's death leaves its viewers' windows to the desktop (xdg-foreign unparents them)
+        self.tasks.drop_viewer(pid);
         for task in self.tasks.hosted_by(pid) {
             self.task_gone_locked(st, task);
             self.tasks.remove(task);
@@ -1971,6 +2123,10 @@ impl Inner {
         }
         for task in self.tasks.hosted_by(process.pid).into_iter().skip(1) {
             self.send_open_task(task, None);
+        }
+        // the Tasks it shows for another process's window (W1): a viewer started before its agent registered
+        for task in self.tasks.viewed_by(process.pid) {
+            self.show_viewer(task, process.pid);
         }
     }
 
@@ -2238,7 +2394,18 @@ impl Inner {
             },
         };
         match pid {
-            Some(pid) => self.atm.bind_waiting(&w.token, pid),
+            Some(pid) => {
+                // a process that is not the Task's host shows the Task as a child toplevel: registered before the record can launch (state -> machine -> tasks), so its first window is admitted
+                let viewer = self
+                    .tasks
+                    .task_of_token(Some(&w.token))
+                    .filter(|task| self.tasks.add_viewer(*task, pid));
+                self.atm.bind_waiting(&w.token, pid);
+                drop(st);
+                if let Some(task) = viewer {
+                    self.show_viewer(task, pid);
+                }
+            }
             None => {
                 atl_diag::refused(AM, "activity process start failed (result cancelled)");
                 self.atm.start_failed(&w.token);

@@ -1034,6 +1034,26 @@ impl Composer {
         threads.spawn("atl-frame-clock", Box::new(move || me.run(frames)))
     }
 
+    /// A compositor started headless (a Sink presenter, [`Presenter::Sink`]) is shown by windows from now on (a process that opens its first window late, OPEN_TASK of another package's Task): each tick
+    /// publishes into per-Task mailboxes ([`Composer::mailbox`]) instead of the frame's scenes, so the Sink sees none. Idempotent; a compositor that started with a window is in UI mode already.
+    pub fn enter_ui_mode(&self) {
+        let entered = {
+            let mut st = self.lock();
+            let was_headless = st.mailboxes.is_none();
+            if was_headless {
+                st.mailboxes = Some(BTreeMap::new());
+            }
+            was_headless
+        };
+        if entered {
+            tracing::info!(
+                "atl-composer: ui: backpressure={} bound_ms={}",
+                self.backpressure,
+                BACKPRESSURE_BOUND_NS / 1_000_000
+            );
+        }
+    }
+
     /// Ends the clock thread and closes the descriptors held.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Release);

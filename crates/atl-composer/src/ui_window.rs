@@ -59,6 +59,8 @@ thread_local! {
     static CLOSED: RefCell<BTreeSet<i32>> = const { RefCell::new(BTreeSet::new()) };
     /// Each Task OPEN_TASK announced whose window has not presented yet -> the Task whose start made it: that one's CLOSE_TASK waits ([`expect`]).
     static AWAITED: RefCell<BTreeMap<i32, i32>> = const { RefCell::new(BTreeMap::new()) };
+    /// The Tasks whose window was opened as a child of another process's window and has not presented yet: its first present reports whether the desktop applied the parent.
+    static CHILDREN: RefCell<BTreeSet<i32>> = const { RefCell::new(BTreeSet::new()) };
 }
 
 /// Runs `f` on the display thread with Task `task`'s wired window, from any thread; nothing when the toolkit is not attached or the Task has no window (headless mode has none).
@@ -222,8 +224,31 @@ fn first_present(task: i32) {
                 "atl-composer: ui: task {task} first present after_open_ms={}",
                 session.opened_at.elapsed().as_millis()
             );
+            // a child window (it was given a host window's handle): the desktop's answer, read once the window is mapped: capability, never an environment name
+            if CHILDREN.with_borrow_mut(|c| c.remove(&task)) {
+                let applied = session.window.as_ref().is_some_and(|w| w.parent_applied());
+                let outcome = if applied { "applied" } else { "unsupported" };
+                atl_diag::count("xpkg-window", "window-parent", Some(outcome));
+                tracing::info!("atl-composer: ui: window parent {outcome} task {task}");
+            }
         }
     });
+}
+
+/// Exports Task `task`'s window for another process to be a child of (UI agent EXPORT_TASK): `answer` gets the xdg-foreign handle on the display thread, None when the window does not exist (yet) or the
+/// desktop gives none. The Task's host window has content by the time a callee starts, but an unmapped one has no toplevel to export: None, counted by the services as an unparented child.
+pub(crate) fn export_handle(task: i32, answer: impl FnOnce(Option<String>) + Send + 'static) {
+    let Some(invoker) = INVOKER.get() else {
+        answer(None);
+        return;
+    };
+    invoker.invoke(Box::new(move || {
+        let window = SESSIONS.with_borrow(|s| s.get(&task).and_then(|s| s.window.clone()));
+        match window {
+            Some(window) => window.export_handle(answer),
+            None => answer(None),
+        }
+    }));
 }
 
 /// The desktop asked to close Task `task`'s window: a held window's Task no longer exists in the services, so the window goes here (true); else the services remove the Task (false).
@@ -472,7 +497,17 @@ fn open_on_display(
         painted.set();
         return Ok(None);
     }
-    tracing::info!("atl-composer: ui: opening the window of task {task}");
+    tracing::info!(
+        "atl-composer: ui: opening the window of task {task}{}",
+        if attributes.parent.is_some() {
+            " as a child window"
+        } else {
+            ""
+        }
+    );
+    if attributes.parent.is_some() {
+        CHILDREN.with_borrow_mut(|c| c.insert(task));
+    }
     let window =
         Rc::new(PlatformWindow::create(&ui, attributes).map_err(|e| format!("ui window: {e}"))?);
     let shown = showing == Showing::AtOpen;

@@ -554,16 +554,15 @@ impl IWindowSession for Session {
             );
             return Ok(ADD_BAD_APP_TOKEN);
         };
-        // the Task's toplevel is its host process's (the in-app compositor, one toplevel per process): another process's window cannot join it until W1. AOSP would show it (SurfaceFlinger
-        // composites every process's layers of a Task), so the add fails here as with a token the process may not use: ViewRootImpl throws BadTokenException, a callee activity of another
-        // package that shows a window dies, and its caller gets RESULT_CANCELED (the start's owed result is answered at the callee's death).
-        if self.tasks.host(task) != Some(self.agent.process.pid) {
+        // a Task's windows are its host process's and its viewers' (a callee of another package or process shows the Task as a child toplevel of the host's window, W1: the in-app compositor
+        // keeps one toplevel per process and Task); a process that shows no part of the Task has no window in it, as with a token the process may not use (BadTokenException)
+        if !self.tasks.shows(task, self.agent.process.pid) {
             atl_diag::refused(
                 WINDOW_SESSION,
-                "addToDisplayAsUser: window of another process's activity (not modelled)",
+                "addToDisplayAsUser: window of a process that does not show the Task",
             );
             activity::log(format_args!(
-                "window refused {}: task {} is shown by another process",
+                "window refused {}: task {} is not shown by this process",
                 attrs.title.as_deref().unwrap_or(""),
                 task.raw()
             ));

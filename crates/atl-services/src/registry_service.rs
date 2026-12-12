@@ -314,7 +314,8 @@ impl Registry {
     fn owned_task(&self, caller_uid: u32, task: i32) -> Result<TaskId, StatusCode> {
         TaskId::from_raw(task)
             .filter(|t| {
-                self.tasks.owner(*t) == Some(caller_uid) || self.activities.has_record(*t, caller_uid)
+                self.tasks.owner(*t) == Some(caller_uid)
+                    || self.activities.has_record(*t, caller_uid)
             })
             .ok_or_else(|| {
                 atl_diag::set_cause(&format!("uid {caller_uid} does not own task {task}"));

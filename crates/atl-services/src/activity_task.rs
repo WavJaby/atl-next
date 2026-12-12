@@ -1720,6 +1720,10 @@ impl IActivityTaskManager for ActivityTaskService {
         if let Some(open) = started.open {
             self.am.task_opened(calling_uid, open);
         }
+        // the new record runs in an attached process that is not its Task's host: that process opens a child toplevel for the Task
+        if let Some((task, pid)) = started.viewer {
+            self.am.viewer_started(task, pid);
+        }
         // the new record waits for a process that is not attached: it is found or started and the record bound to it, off the machine lock
         if let Some(waiting) = started.waiting {
             self.am.bind_waiting_start(waiting);
