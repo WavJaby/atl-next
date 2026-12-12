@@ -400,6 +400,25 @@ mirrors = [
     "frameworks/base/services/core/java/com/android/server/pm/UserManagerService.java#getUsers",
     "frameworks/base/services/core/java/com/android/server/pm/UserManagerService.java#getUserInfo",
     "frameworks/base/services/core/java/com/android/server/pm/UserManagerService.java#getProfileType",
+    "frameworks/base/services/core/java/com/android/server/pm/UserManagerService.java#getUserRestrictions",
+    "frameworks/base/services/core/java/com/android/server/pm/UserManagerService.java#getDefaultGuestRestrictions",
+    "frameworks/base/services/core/java/com/android/server/pm/UserManagerService.java#getApplicationRestrictions",
+    "frameworks/base/services/core/java/com/android/server/pm/UserManagerService.java#getApplicationRestrictionsForUser",
+    "frameworks/base/services/core/java/com/android/server/pm/UserManagerService.java#checkSystemOrRoot",
+    "frameworks/base/services/core/java/com/android/server/pm/UserTypeFactory.java#getDefaultGuestUserRestrictions",
+]
+
+[restrictions]
+src = ["crates/atl-services/src/restrictions.rs"]
+mirrors = [
+    "frameworks/base/services/restrictions/java/com/android/server/restrictions/RestrictionsManagerService.java#RestrictionsManagerImpl",
+    "frameworks/base/services/restrictions/java/com/android/server/restrictions/RestrictionsManagerService.java#getApplicationRestrictions",
+    "frameworks/base/services/restrictions/java/com/android/server/restrictions/RestrictionsManagerService.java#getApplicationRestrictionsPerAdminForUser",
+    "frameworks/base/services/restrictions/java/com/android/server/restrictions/RestrictionsManagerService.java#hasRestrictionsProvider",
+    "frameworks/base/services/restrictions/java/com/android/server/restrictions/RestrictionsManagerService.java#requestPermission",
+    "frameworks/base/services/restrictions/java/com/android/server/restrictions/RestrictionsManagerService.java#notifyPermissionResponse",
+    "frameworks/base/services/restrictions/java/com/android/server/restrictions/RestrictionsManagerService.java#createLocalApprovalIntent",
+    "frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/DevicePolicyManagerService.java#getApplicationRestrictionsPerAdminForUser",
 ]
 
 [mount]

@@ -155,6 +155,7 @@ types = [
     "android.os.IStatsQueryCallback",
     "android.credentials.ICredentialManager", # the credential service (credential.rs)
     "android.content.pm.ICrossProfileApps", # the crossprofileapps service (cross_profile_apps.rs)
+    "android.content.IRestrictionsManager", # the restrictions service (restrictions.rs)
     "android.os.IDeviceIdentifiersPolicyService", # the device_identifiers service (device_identifiers.rs)
     "android.permission.ILegacyPermissionManager", # the legacy_permission service (legacy_permission.rs)
     "com.android.internal.os.IDropBoxManagerService", # the dropbox service (dropbox.rs)

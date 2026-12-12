@@ -5,16 +5,20 @@
 //! (SettingsProvider builds its per-user settings from them); every other method stays counted.
 //! User restrictions: none. The system user's base set is config_defaultFirstUserRestrictions (fallbackToSingleUserLP), empty in framework-res and not set by ATL's overlay; no device policy
 //! adds any (device_policy.rs: no admin); setUserRestriction is not implemented, so the set never changes and a restrictions listener is never called.
+//! The restriction Bundles are therefore empty and never null (the UserManager wrappers hand a null on to the app, which gms's account code dereferences): getUserRestrictions = the effective set (empty), getApplicationRestrictions(ForUser) = readApplicationRestrictionsLAr's empty Bundle for a package without a restrictions file.
+//! No file is ever written: setApplicationRestrictions is system or root only (checkSystemOrRoot) and nothing in ATL calls it, so it stays unimplemented (counted) rather than dropping a set silently. A store arrives with its first writer.
 
 use std::sync::Arc;
 
 use atl_aidl::aidl::android::os::IUserManager::{BnUserManager, IUserManager};
 use atl_aidl::aidl::android::os::IUserRestrictionsListener::IUserRestrictionsListener;
 use atl_parcelables::android::content::pm::UserInfo;
+use atl_parcelables::android::os::Bundle;
+use atl_parcelables::codecs::android::os::Bundle::Value;
 use atl_services_types::permission;
 use binder::{BinderFeatures, ExceptionCode, Interface, SpIBinder, Status, Strong, ThreadState};
 
-use crate::packages::Permissions;
+use crate::packages::{PackageTable, Packages, Permissions};
 
 /// UserHandle.USER_SYSTEM (UserHandle.java): the only user this runtime has.
 const USER_SYSTEM: i32 = 0;
@@ -37,6 +41,7 @@ const SYSTEM_UID: u32 = 1000;
 
 struct UserService {
     permissions: Arc<Permissions>,
+    packages: Arc<PackageTable>,
 }
 
 impl Interface for UserService {}
@@ -61,7 +66,7 @@ pub(crate) fn incoming_user(
     uid: u32,
     user_id: i32,
 ) -> binder::Result<i32> {
-    let own = i32::try_from(permission::user_id(uid)).unwrap_or(i32::MAX);
+    let own = own_user_id(uid);
     if user_id == own {
         return Ok(own);
     }
@@ -109,7 +114,7 @@ fn check_query_or_create_users(
 
 /// A caller of the user `user_id` names, or of its profile group: one user and no profiles here, so only the caller's own user.
 fn own_user(uid: u32, user_id: i32) -> bool {
-    i32::try_from(permission::user_id(uid)).is_ok_and(|u| u == user_id)
+    own_user_id(uid) == user_id
 }
 
 /// checkQueryOrInteractPermissionIfCallerInOtherProfileGroup (:2866): own profile group, else hasQueryUsersPermission (system / root, MANAGE_USERS, QUERY_USERS), else INTERACT_ACROSS_USERS.
@@ -140,6 +145,64 @@ fn check_manage_or_interact(
     Err(security(format!(
         "You need INTERACT_ACROSS_USERS or MANAGE_USERS permission to: check {name}"
     )))
+}
+
+/// UserManagerService.checkSystemOrRoot (:4292): the system and root uids; `is_system_or_root` takes them in any user (one user here).
+fn check_system_or_root(uid: u32, message: &str) -> binder::Result<()> {
+    if permission::is_system_or_root(uid) {
+        return Ok(());
+    }
+    Err(security(format!("Only system may: {message}")))
+}
+
+/// getApplicationRestrictionsForUser's caller check (:6890-6893), which DevicePolicyManagerService's getApplicationRestrictionsPerAdminForUser repeats (:16105-16113): a caller reads only its own package's
+/// set in its own user, else it must be system or root. getUidForPackage's -1 for an unknown package never matches the caller's app id (`is_same_app` is false for it).
+pub(crate) fn check_application_restrictions_caller(
+    packages: &Packages,
+    uid: u32,
+    package: Option<&str>,
+    user_id: i32,
+) -> binder::Result<()> {
+    if own_user(uid, user_id) && packages.is_same_app(package.unwrap_or_default(), uid) {
+        return Ok(());
+    }
+    check_system_or_root(
+        uid,
+        &format!(
+            "get application restrictions for other user/app {}",
+            package.unwrap_or("null")
+        ),
+    )
+}
+
+/// UserManagerService.getApplicationRestrictionsForUser (:6889): the caller check, then the stored set of `package` for `user_id`. Nothing is ever stored (module doc), so the empty Bundle
+/// readApplicationRestrictionsLAr returns for a package without a restrictions file.
+pub(crate) fn application_restrictions(
+    packages: &Packages,
+    uid: u32,
+    package: Option<&str>,
+    user_id: i32,
+) -> binder::Result<Bundle> {
+    check_application_restrictions_caller(packages, uid, package, user_id)?;
+    Ok(Bundle::default())
+}
+
+/// UserTypeFactory.getDefaultGuestUserRestrictions (:455-462) = getDefaultSecondaryUserRestrictions (:448-453: DISALLOW_OUTGOING_CALLS, DISALLOW_SMS) plus three: what initDefaultGuestRestrictions
+/// (:3466-3476, from `UserManagerService`'s constructor :1092) merges into mGuestRestrictions, the set getDefaultGuestRestrictions answers until setDefaultGuestRestrictions changes it (not implemented).
+const DEFAULT_GUEST_RESTRICTIONS: [&str; 5] = [
+    "no_outgoing_calls",
+    "no_sms",
+    "no_config_wifi",
+    "no_install_unknown_sources",
+    "no_config_credentials",
+];
+
+fn default_guest_restrictions() -> Bundle {
+    Bundle::from_entries(
+        DEFAULT_GUEST_RESTRICTIONS
+            .iter()
+            .map(|key| ((*key).to_owned(), Value::Bool(true))),
+    )
 }
 
 /// The system user as fallbackToSingleUserLP creates it and userWithName answers it: id 0, the owner name, no icon, its flags and type; serial number, times and the profile fields at
@@ -180,6 +243,17 @@ impl UserService {
     /// `permission::holds` with any of `permissions` (root / system hold all).
     fn holds(&self, uid: u32, permissions: &[&str]) -> bool {
         self.permissions.holds(uid, permissions, true)
+    }
+
+    fn application_restrictions(
+        &self,
+        uid: u32,
+        package: Option<&str>,
+        user_id: i32,
+    ) -> binder::Result<Option<Bundle>> {
+        let bundle = application_restrictions(&self.packages.snapshot(), uid, package, user_id)?;
+        atl_diag::answered(USER_MANAGER, "getApplicationRestrictions (none stored)");
+        Ok(Some(bundle))
     }
 }
 
@@ -310,16 +384,71 @@ impl IUserManager for UserService {
         atl_diag::answered(USER_MANAGER, "addUserRestrictionsListener (never changes)");
         Ok(())
     }
+
+    /// UserManagerService.getUserRestrictions:3707: the profile-group check, then a clone of the effective set (a new Bundle even for an unknown user), which holds none.
+    fn r#getUserRestrictions(&self, user_id: i32) -> binder::Result<Option<Bundle>> {
+        check_manage_or_interact(
+            ThreadState::get_calling_uid(),
+            user_id,
+            |u, p| self.holds(u, p),
+            "getUserRestrictions",
+        )?;
+        atl_diag::answered(USER_MANAGER, "getUserRestrictions (none set)");
+        Ok(Some(Bundle::default()))
+    }
+
+    /// UserManagerService.getDefaultGuestRestrictions:3480: MANAGE_USERS (hasManageUsersPermission: system, root or the permission), then a copy of the default guest set.
+    fn r#getDefaultGuestRestrictions(&self) -> binder::Result<Option<Bundle>> {
+        let uid = ThreadState::get_calling_uid();
+        if !permission::is_system_or_root(uid) && !self.holds(uid, &[MANAGE_USERS]) {
+            return Err(security(
+                "You need MANAGE_USERS permission to: getDefaultGuestRestrictions".to_owned(),
+            ));
+        }
+        atl_diag::answered(USER_MANAGER, "getDefaultGuestRestrictions");
+        Ok(Some(default_guest_restrictions()))
+    }
+
+    /// UserManagerService.getApplicationRestrictions:6877: the calling user's set of `package_name`.
+    fn r#getApplicationRestrictions(
+        &self,
+        package_name: Option<&str>,
+    ) -> binder::Result<Option<Bundle>> {
+        let uid = ThreadState::get_calling_uid();
+        self.application_restrictions(uid, package_name, own_user_id(uid))
+    }
+
+    /// UserManagerService.getApplicationRestrictionsForUser:6889: what UserManager.getApplicationRestrictions calls.
+    fn r#getApplicationRestrictionsForUser(
+        &self,
+        package_name: Option<&str>,
+        user_id: i32,
+    ) -> binder::Result<Option<Bundle>> {
+        self.application_restrictions(ThreadState::get_calling_uid(), package_name, user_id)
+    }
+}
+
+/// UserHandle.getUserId(uid) as an i32 user id.
+pub(crate) fn own_user_id(uid: u32) -> i32 {
+    i32::try_from(permission::user_id(uid)).unwrap_or(i32::MAX)
 }
 
 /// The service's binder, for `addService`.
-pub fn new_binder(permissions: Arc<Permissions>) -> SpIBinder {
-    BnUserManager::new_binder(UserService { permissions }, BinderFeatures::default()).as_binder()
+pub fn new_binder(permissions: Arc<Permissions>, packages: Arc<PackageTable>) -> SpIBinder {
+    BnUserManager::new_binder(
+        UserService {
+            permissions,
+            packages,
+        },
+        BinderFeatures::default(),
+    )
+    .as_binder()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     const APP: u32 = 10_005;
 
@@ -333,6 +462,73 @@ mod tests {
     /// `holds` as permission::holds answers it for an app granted exactly `granted`.
     fn granting(granted: &'static [&'static str]) -> impl Fn(u32, &[&str]) -> bool {
         move |uid, any| permission::holds(uid, any, true, |p| granted.contains(&p))
+    }
+
+    /// getApplicationRestrictionsForUser:6890-6893: the own package in the own user passes; another package, another user or an unknown package needs system or root.
+    #[test]
+    fn application_restrictions_are_the_callers_own_unless_system_or_root() {
+        let mine = crate::packages::fixture::record("org.mine");
+        let mut other = crate::packages::fixture::record("org.other");
+        other.uid = mine.uid + 1;
+        let (mine_uid, other_uid) = (mine.uid, other.uid);
+        let packages = Packages::new(vec![mine, other], BTreeMap::new());
+        let check = |uid, package, user| {
+            check_application_restrictions_caller(&packages, uid, Some(package), user)
+        };
+        assert!(check(mine_uid, "org.mine", 0).is_ok());
+        for denied in [
+            check(mine_uid, "org.other", 0),
+            check(mine_uid, "org.unknown", 0),
+            check(mine_uid, "org.mine", 10),
+            check(other_uid, "org.mine", 0),
+        ] {
+            assert_eq!(
+                denied.unwrap_err().exception_code(),
+                ExceptionCode::SECURITY
+            );
+        }
+        for uid in [0, 1000] {
+            assert!(check(uid, "org.other", 10).is_ok());
+            assert!(check(uid, "org.unknown", 0).is_ok());
+        }
+        let denied = check_application_restrictions_caller(&packages, mine_uid, None, 0);
+        assert_eq!(
+            denied.unwrap_err().exception_code(),
+            ExceptionCode::SECURITY
+        );
+    }
+
+    /// An empty set is a real Bundle (the wire form of `new Bundle()`), never absent.
+    #[test]
+    fn application_restrictions_answer_an_empty_bundle() {
+        let mine = crate::packages::fixture::record("org.mine");
+        let uid = mine.uid;
+        let packages = Packages::new(vec![mine], BTreeMap::new());
+        let bundle = application_restrictions(&packages, uid, Some("org.mine"), 0).expect("own");
+        assert!(bundle.entries().expect("entries").is_empty());
+    }
+
+    /// UserTypeFactory:448-461: secondary (no_outgoing_calls, no_sms) + no_config_wifi, no_install_unknown_sources, no_config_credentials, each true.
+    #[test]
+    fn default_guest_restrictions_are_the_five_true_keys() {
+        let mut got: Vec<(String, bool)> = default_guest_restrictions()
+            .entries()
+            .expect("entries")
+            .into_iter()
+            .map(|(k, v)| (k, matches!(v, Value::Bool(true))))
+            .collect();
+        got.sort();
+        let mut want: Vec<(String, bool)> = [
+            "no_config_credentials",
+            "no_config_wifi",
+            "no_install_unknown_sources",
+            "no_outgoing_calls",
+            "no_sms",
+        ]
+        .map(|k| (k.to_owned(), true))
+        .into();
+        want.sort();
+        assert_eq!(got, want);
     }
 
     #[test]

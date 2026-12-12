@@ -161,6 +161,8 @@ const CONTENT: &str = "content";
 const AUDIO: &str = "audio";
 /// Context.USER_SERVICE.
 const USER: &str = "user";
+/// Context.RESTRICTIONS_SERVICE (RestrictionsManager's constructor looks IRestrictionsManager up by it).
+const RESTRICTIONS: &str = "restrictions";
 /// The name StorageManager looks IStorageManager up by (StorageManager.java:326).
 const MOUNT: &str = "mount";
 /// Context.CLIPBOARD_SERVICE.
@@ -611,9 +613,16 @@ fn main() -> Result<()> {
     .context("addService audio volume registry")?;
     binder::add_service(
         USER,
-        atl_services::user::new_binder(Arc::clone(&permissions)),
+        atl_services::user::new_binder(Arc::clone(&permissions), Arc::clone(&table)),
     )
     .context("addService user")?;
+    if !a.omit_service.iter().any(|s| s == RESTRICTIONS) {
+        binder::add_service(
+            RESTRICTIONS,
+            atl_services::restrictions::new_binder(Arc::clone(&table)),
+        )
+        .context("addService restrictions")?;
+    }
     binder::add_service(
         PROCESS_INFO,
         atl_services::process_info::new_binder(activity.clone()),

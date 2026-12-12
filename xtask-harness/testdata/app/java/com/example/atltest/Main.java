@@ -1300,6 +1300,7 @@ public class Main extends Activity {
         Log.i("AtlTest", "keyguard: " + keyguard());
         Log.i("AtlTest", "credential: " + credential());
         Log.i("AtlTest", "crossprofileapps: " + crossProfile());
+        Log.i("AtlTest", "restrictions: " + restrictions());
         Log.i("AtlTest", "safetycenter: " + safetyCenter());
         Log.i("AtlTest", "serial: " + serial());
         Log.i("AtlTest", "dropbox: " + dropBox());
@@ -2797,6 +2798,32 @@ public class Main extends Activity {
     }
 
     private static final int NET_HELD = 60;
+
+    /** The Bundles an app asks the user and restrictions services for, none stored: the size of each (0 = empty; -1 = null, which AOSP never answers; -2 = threw), so gms-style callers never meet a null. */
+    private String restrictions() {
+        try {
+            android.os.UserManager um = getSystemService(android.os.UserManager.class);
+            android.content.RestrictionsManager rm = getSystemService(android.content.RestrictionsManager.class);
+            if (um == null || rm == null) {
+                return "absent";
+            }
+            return "um=" + size(() -> um.getApplicationRestrictions(getPackageName()))
+                    + " rm=" + size(() -> rm.getApplicationRestrictions())
+                    + " provider=" + rm.hasRestrictionsProvider()
+                    + " userRestrictions=" + size(() -> um.getUserRestrictions());
+        } catch (Throwable t) {
+            return "threw " + t;
+        }
+    }
+
+    private static int size(java.util.concurrent.Callable<android.os.Bundle> bundle) {
+        try {
+            android.os.Bundle b = bundle.call();
+            return b == null ? -1 : b.size();
+        } catch (Throwable t) {
+            return -2;
+        }
+    }
 
     /** CrossProfileApps on a user without profiles: targets, what is allowed across profiles, and a start into the own user; "absent" without the manager; else what it threw. */
     private String crossProfile() {
