@@ -13,7 +13,9 @@ use crate::tasks::TaskId;
 /// Where an activity is in its lifecycle, as the app has acknowledged it. `Resuming`, `Pausing` and `Stopping` are sent and not yet acknowledged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
-    /// Pushed, not yet advanced: only visible inside `push`, which advances at once.
+    /// Pushed for a process that has not attached ([`Push::waiting`]): never launched until [`Machine::attach`] (ActivityRecord INITIALIZING with no app: ActivityTaskSupervisor.startSpecificActivity starts the process, realStartActivityLocked runs at its attach).
+    Waiting,
+    /// Pushed or attached, not launched yet: the launch waits while a record of its Task is Pausing (TaskFragment.resumeTopActivity :1506, [`Machine::advance`]).
     Created,
     Resuming,
     Resumed,
@@ -98,6 +100,8 @@ pub struct Push<K> {
     pub no_history: bool,
     /// false: FLAG_ACTIVITY_NO_USER_ACTION (ActivityStarter.java:2735 mUserLeaving): the record it covers pauses without onUserLeaveHint.
     pub user_leaving: bool,
+    /// The record's process has not attached: it is pushed [`Phase::Waiting`] (the Task's resumed top still pauses, the record is launched by [`Machine::attach`]).
+    pub waiting: bool,
 }
 
 impl<K> Default for Push<K> {
@@ -106,6 +110,7 @@ impl<K> Default for Push<K> {
             owed: None,
             no_history: false,
             user_leaving: true,
+            waiting: false,
         }
     }
 }
@@ -177,7 +182,11 @@ impl<K: Clone + PartialEq, O: Clone, L, I, R: Cancelled<K>> Machine<K, O, L, I, 
         self.tasks.entry(task).or_default().push(Record {
             token,
             owner,
-            phase: Phase::Created,
+            phase: if push.waiting {
+                Phase::Waiting
+            } else {
+                Phase::Created
+            },
             finishing: false,
             launch: Some(launch),
             started: 0,
@@ -375,13 +384,66 @@ impl<K: Clone + PartialEq, O: Clone, L, I, R: Cancelled<K>> Machine<K, O, L, I, 
             .map(|r| (&r.token, &r.owner))
     }
 
-    /// The owner process died (ActivityManagerService.handleAppDiedLocked): its records leave the stack at once, nothing is sent; a Task left empty is dropped.
-    pub fn drop_owned(&mut self, dead: impl Fn(&O) -> bool) {
-        for records in self.tasks.values_mut() {
-            records.retain(|r| !dead(&r.owner));
+    /// The process of the owners `of` matches attached (realStartActivityLocked at its attach, ActivityTaskSupervisor.java:1131-1162): each of its [`Phase::Waiting`] records takes `bind`'s
+    /// owner update and is launchable; its Task advances (the launch still waits for a Pausing record of the Task).
+    pub fn attach(
+        &mut self,
+        of: impl Fn(&O) -> bool,
+        bind: impl Fn(&mut O),
+    ) -> Vec<Command<K, O, L, I, R>> {
+        let mut touched = Vec::new();
+        for (task, records) in &mut self.tasks {
+            let mut any = false;
+            for r in records
+                .iter_mut()
+                .filter(|r| r.phase == Phase::Waiting && of(&r.owner))
+            {
+                bind(&mut r.owner);
+                r.phase = Phase::Created;
+                any = true;
+            }
+            if any {
+                touched.push(*task);
+            }
+        }
+        touched.into_iter().flat_map(|t| self.advance(t)).collect()
+    }
+
+    /// A [`Phase::Waiting`] record of an owner `of` matches is bound to a process.
+    pub fn waits(&self, of: impl Fn(&O) -> bool) -> bool {
+        self.tasks
+            .values()
+            .flatten()
+            .any(|r| r.phase == Phase::Waiting && of(&r.owner))
+    }
+
+    /// The owner process died (ActivityManagerService.handleAppDiedLocked): its records leave the stack at once, nothing is sent to them. The result each owed to a caller that lives is answered
+    /// RESULT_CANCELED (handleAppDied -> finishIfPossible -> finishActivityResults; a never attached record owes it the same), and the Tasks it left advance: a caller waiting for the dead
+    /// record resumes. A Task left empty is dropped.
+    pub fn drop_owned(&mut self, dead: impl Fn(&O) -> bool) -> Vec<Command<K, O, L, I, R>> {
+        let mut owed = Vec::new();
+        let mut touched = Vec::new();
+        for (task, records) in &mut self.tasks {
+            let before = records.len();
+            records.retain_mut(|r| {
+                let gone = dead(&r.owner);
+                if gone {
+                    owed.extend(r.owed.take());
+                }
+                !gone
+            });
+            if records.len() != before {
+                touched.push(*task);
+            }
         }
         self.destroying.retain(|(_, _, o)| !dead(o));
+        let mut out: Vec<_> = owed
+            .iter()
+            .flat_map(|to| self.deliver(to, R::cancelled(to)))
+            .collect();
+        out.extend(touched.into_iter().flat_map(|t| self.advance(t)));
         self.tasks.retain(|_, records| !records.is_empty());
+        out
     }
 
     /// Task.removeActivities for ActivityTaskSupervisor.removeTask: every record of `task` finishes, the top through pause and stop, a stopped one straight to its Destroy.
@@ -406,7 +468,10 @@ impl<K: Clone + PartialEq, O: Clone, L, I, R: Cancelled<K>> Machine<K, O, L, I, 
                 .get(&task)
                 .and_then(|r| r.last())
                 .is_some_and(|r| {
-                    !matches!(r.phase, Phase::Created | Phase::Stopping | Phase::Stopped)
+                    !matches!(
+                        r.phase,
+                        Phase::Waiting | Phase::Created | Phase::Stopping | Phase::Stopped
+                    )
                 })
     }
 
@@ -437,12 +502,12 @@ impl<K: Clone + PartialEq, O: Clone, L, I, R: Cancelled<K>> Machine<K, O, L, I, 
 
     /// The Task of the record whose configuration the process of the owners `of` matches carries (WindowProcessController.updateActivityConfigurationListener): its non-finishing record
     /// launched last. None: no such record, the process carries the global configuration. AOSP drops a record from the process at its destroy; here a finishing one is skipped at once
-    /// (its Destroy follows its stop). Every record in a Task is launched (push launches its top at once, hidden or shown), so the launch order covers them all.
+    /// (its Destroy follows its stop). A record not launched yet (Waiting, Created) is not in the process's list (`started` 0), as in AOSP (WindowProcessController.addActivityIfNeeded at the launch).
     pub fn process_top(&self, of: impl Fn(&O) -> bool) -> Option<TaskId> {
         self.tasks
             .iter()
             .flat_map(|(task, records)| records.iter().map(move |r| (*task, r)))
-            .filter(|(_, r)| !r.finishing && of(&r.owner))
+            .filter(|(_, r)| !r.finishing && r.started > 0 && of(&r.owner))
             .max_by_key(|(_, r)| r.started)
             .map(|(task, _)| task)
     }
@@ -481,7 +546,11 @@ impl<K: Clone + PartialEq, O: Clone, L, I, R: Cancelled<K>> Machine<K, O, L, I, 
         self.tasks.values().flatten().all(|r| {
             !matches!(
                 r.phase,
-                Phase::Created | Phase::Resuming | Phase::Pausing | Phase::Stopping
+                Phase::Waiting
+                    | Phase::Created
+                    | Phase::Resuming
+                    | Phase::Pausing
+                    | Phase::Stopping
             )
         })
     }
@@ -539,6 +608,9 @@ impl<K: Clone + PartialEq, O: Clone, L, I, R: Cancelled<K>> Machine<K, O, L, I, 
                 out.push(r.command(steps));
             }
         }
+        // a record of the Task is Pausing (just paused above, or its ack is still to come): D is not launched, restarted or resumed before its ack (TaskFragment.resumeTopActivity :1500-1529
+        // returns once startPausing started a pause, completePause :2008 resumes next); a Waiting D waits for its process as well
+        let pausing = records.iter().any(|r| r.phase == Phase::Pausing);
         // (2) a hidden Task's created D is launched stopped: Launch, then Stop, so it never resumes unseen (its stop ack comes back as any other).
         if let Some(i) = top.filter(|&i| hidden && records[i].phase == Phase::Created) {
             let r = &mut records[i];
@@ -552,7 +624,7 @@ impl<K: Clone + PartialEq, O: Clone, L, I, R: Cancelled<K>> Machine<K, O, L, I, 
             out.push(r.command(vec![Step::Launch(launch), Step::Stop]));
         }
         // (2') D comes back when its Task is shown: launched, restarted from Stopped, or resumed from Paused. Pausing/Resuming/Stopping wait for their ack.
-        if let Some(i) = top.filter(|_| !hidden) {
+        if let Some(i) = top.filter(|_| !hidden && !pausing) {
             let r = &mut records[i];
             let steps = match r.phase {
                 Phase::Created => {
@@ -613,10 +685,12 @@ impl<K: Clone + PartialEq, O: Clone, L, I, R: Cancelled<K>> Machine<K, O, L, I, 
                 }
             }
         }
-        // (4) finishing and stopped: destroyed, and gone from the table
+        // (4) finishing and stopped: destroyed, and gone from the table; finishing and never launched (Waiting, Created): gone with nothing to destroy
         let mut i = 0;
         while i < records.len() {
-            if records[i].finishing && records[i].phase == Phase::Stopped {
+            if records[i].finishing && matches!(records[i].phase, Phase::Waiting | Phase::Created) {
+                records.remove(i);
+            } else if records[i].finishing && records[i].phase == Phase::Stopped {
                 let r = records.remove(i);
                 out.push(r.command(vec![Step::Destroy { finished: true }]));
                 self.destroying.push((task, r.token, r.owner));

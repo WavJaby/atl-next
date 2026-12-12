@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MIT
 //! What the services do for a startActivity call: ActivityStarter's decision as a pure function ([`decide`], no binder), so the tests build without the converter feature.
 //! An implicit intent arrives here already resolved by the package manager (activity_task: ActivityTaskSupervisor.resolveIntent), so `component` is None only when nothing matched.
-//! Accepted: an explicit component of the caller's own package, in the caller's process. The decision follows ActivityStarter.startActivityInner's order: FORWARD_RESULT, the launch flags
+//! Accepted: an explicit component of any installed package the caller may start (exported, its permission held; the owner's uid always), in the activity's own process: where it runs is the lifecycle's (activity_task: the process of the declaration, started and waited for when it is not attached). The decision follows ActivityStarter.startActivityInner's order: FORWARD_RESULT, the launch flags
 //! (setInitialState, computeLaunchingTaskFlags), the explicit NEW_TASK's result cancel, the Task (resolveReusableTask: findTask / findActivity over the caller's Tasks, else computeTargetTask:
 //! the source's Task or a new one, [`Where`]), then in an existing Task complyActivityFlags (NEW_TASK|CLEAR_TASK, CLEAR_TOP / singleTask / singleInstance(PerTask), REORDER_TO_FRONT, the root's
 //! class), deliverToCurrentTopIfNeeded, else a push ([`Plan`]).
 //! A shell / home start (no caller app) of a package's launcher whose process is not running is [`check_shell`].
 //! Every other call is refused: a SecurityException when the caller does not own the activity it names (fail-closed; counted `exception:SECURITY` by the reply hook, not here), otherwise the START code
 //! AOSP returns for the case (ActivityManager.java:162 FIRST_START_FATAL = -100), counted by `atl_diag::refused` under its reason. Refusals are never silent: the app sees the code, the log sees the count.
-//! Refused, not modelled: implicit intents of the shell path, a chooser tie (no ResolverActivity), other packages, other processes, NEW_DOCUMENT, LAUNCH_ADJACENT with NEW_TASK, task reset,
+//! Refused, not modelled: implicit intents of the shell path, a chooser tie (no ResolverActivity), another package's activity in a new Task (a visible callee: windowing W1), NEW_DOCUMENT, LAUNCH_ADJACENT with NEW_TASK, task reset,
 //! a new Task from a process without a UI, bringing a running app's task to front from the shell.
 
 use atl_services_types::permission::{SHELL_UID, SYSTEM_UID};
@@ -61,6 +61,8 @@ const NO_USER_ACTION: i32 = 0x0004_0000;
 const REORDER_TO_FRONT: i32 = 0x0002_0000;
 const CLEAR_TASK: i32 = 0x0000_8000;
 const LAUNCH_ADJACENT: i32 = 0x0000_1000;
+/// FLAG_GRANT_READ_URI_PERMISSION 0x1, WRITE 0x2, PERSISTABLE 0x40, PREFIX 0x80: counted on a start of another package, which they are about.
+const GRANT_URI_BITS: i32 = 0x1 | 0x2 | 0x40 | 0x80;
 /// Bits the decision models (some only in their single-Task cases, checked in `decide`).
 const MODELLED: i32 = NEW_TASK
     | SINGLE_TOP
@@ -221,11 +223,9 @@ impl TaskView<'_> {
     }
 }
 
-/// The package the component's class is looked up in, and the caller's Tasks.
+/// The component's package's declaration of the class, and the caller's Tasks.
 #[derive(Debug, Clone, Copy)]
 pub struct Target<'a> {
-    /// The calling package's process (`<application android:process>`, else the package name).
-    pub process: &'a str,
     pub decl: Option<&'a Declared>,
     /// The caller holds `decl`'s permission (true when it names none). START_ANY_ACTIVITY is not read: signature|installer, no app holds it.
     pub holds_permission: bool,
@@ -361,7 +361,8 @@ pub fn decide<'a>(call: &Call<'_>, target: Target<'a>) -> Result<(&'a Declared, 
             0,
         ));
     };
-    if package != call.calling_package {
+    let cross = package != call.calling_package;
+    if cross {
         // checkStartAnyActivityPermission -> checkComponentPermission (ActivityTaskSupervisor.java:1167-1212, ActivityManager.checkComponentPermission): root / system and the owner's
         // uid pass; else !exported -> denied; else a named permission the caller lacks -> denied. A denial throws SecurityException (Instrumentation: START_PERMISSION_DENIED)
         if let Some(d) = target.decl.filter(|d| d.name == class)
@@ -380,7 +381,13 @@ pub fn decide<'a>(call: &Call<'_>, target: Target<'a>) -> Result<(&'a Declared, 
                 ));
             }
         }
-        return Err(refused(START_CANCELED, "another package's activity", 0));
+        // URI grants (FLAG_GRANT_READ / WRITE / PERSISTABLE / PREFIX) are not recorded yet: the start is not refused, the bits are counted (uri-grants S6)
+        if call.flags & GRANT_URI_BITS != 0 {
+            atl_diag::answered(
+                INTERFACE,
+                "startActivity of another package with FLAG_GRANT_* (URI grants not recorded)",
+            );
+        }
     }
     let Some(decl) = target.decl.filter(|d| d.name == class) else {
         return Err(refused(
@@ -414,9 +421,6 @@ pub fn decide<'a>(call: &Call<'_>, target: Target<'a>) -> Result<(&'a Declared, 
         .is_some_and(|(t, r)| target.tasks[t].recs[r].launch_mode == LAUNCH_SINGLE_INSTANCE);
     if call.source.is_none() || source_single_instance || single_instance || single_task {
         flags |= NEW_TASK;
-    }
-    if decl.process.as_deref().is_some_and(|p| p != target.process) {
-        return Err(refused(START_CANCELED, "activity in another process", 0));
     }
     let unmodelled = flags & !(MODELLED | IGNORED);
     if unmodelled != 0 {
@@ -462,6 +466,14 @@ pub fn decide<'a>(call: &Call<'_>, target: Target<'a>) -> Result<(&'a Declared, 
         (None, Some((t, _))) => Where::Existing(t),
         (None, None) => return Err(refused(START_CANCELED, "no task to start into", 0)),
     };
+    // a Task of another package's activity needs a window of that package's process over the caller's (a visible callee: slice W1, with its window refusal X2)
+    if cross && task == Where::New {
+        return Err(refused(
+            START_CANCELED,
+            "another package's activity in a new task (not modelled)",
+            0,
+        ));
+    }
     if task == Where::New && !target.has_ui {
         return Err(refused(
             START_CANCELED,
@@ -713,7 +725,6 @@ mod tests {
 
     fn targets<'a>(main: &'a Declared, tasks: &'a [TaskView<'a>]) -> Target<'a> {
         Target {
-            process: PACKAGE,
             decl: Some(main),
             holds_permission: true,
             tasks,
@@ -1010,21 +1021,35 @@ mod tests {
         );
     }
 
+    /// ActivityStarter.startActivityInner for another package's activity (same uid: no export check) in the source's Task: a push, its process the declaration's (activity_task).
     #[test]
-    fn refuses_another_packages_activity() {
+    fn another_packages_activity_of_the_callers_uid_is_pushed_on_the_source_task() {
         let main = decl(MAIN);
         let c = Call {
             component: Some((OTHER_PACKAGE, MAIN)),
             ..call()
         };
+        assert_eq!(plan_of(decide(&c, target(&main, SPLASH_TASK))), push());
+    }
+
+    /// NEW_TASK of another package's activity (no source Task to join) is refused until windowing (W1).
+    #[test]
+    fn another_packages_activity_in_a_new_task_is_refused() {
+        let mut main = decl(MAIN);
+        main.task_affinity = Some(OTHER_PACKAGE.to_owned());
+        let c = Call {
+            flags: NEW_TASK,
+            component: Some((OTHER_PACKAGE, MAIN)),
+            ..call()
+        };
         assert_eq!(
             code_of(decide(&c, target(&main, SPLASH_TASK))),
-            canceled("another package's activity", 0)
+            canceled("another package's activity in a new task (not modelled)", 0)
         );
     }
 
     /// checkStartAnyActivityPermission (ActivityTaskSupervisor.java:1167-1212) for another uid's activity: REBOOT-shaped (exported, permission not held) and not exported -> SecurityException;
-    /// exported + held passes the check and reaches the cross-package refusal.
+    /// exported + held passes the check and is started.
     #[test]
     fn another_uids_activity_checks_export_and_permission_first() {
         // any uid but the caller's, root's and system's
@@ -1057,8 +1082,8 @@ mod tests {
             );
         }
         assert_eq!(
-            code_of(decide(&c, target(&shutdown, SPLASH_TASK))),
-            canceled("another package's activity", 0)
+            plan_of(decide(&c, target(&shutdown, SPLASH_TASK))),
+            push()
         );
     }
 
@@ -1081,13 +1106,14 @@ mod tests {
         assert_eq!(code_of(decide(&call(), none)), not_found);
     }
 
+    /// An activity of another declared process is started (its process is the lifecycle's concern, not a refusal).
     #[test]
-    fn refuses_another_process() {
+    fn an_activity_of_another_process_is_pushed() {
         let mut remote = decl(MAIN);
         remote.process = Some(format!("{PACKAGE}:remote"));
         assert_eq!(
-            code_of(decide(&call(), target(&remote, SPLASH_TASK))),
-            canceled("activity in another process", 0)
+            plan_of(decide(&call(), target(&remote, SPLASH_TASK))),
+            push()
         );
     }
 

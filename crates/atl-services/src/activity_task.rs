@@ -710,7 +710,6 @@ impl ActivityTasks {
             })
             .collect();
         let target = Target {
-            process: package.map_or("", |p| p.process_name()),
             decl: declared.as_ref(),
             holds_permission: declared
                 .as_ref()
@@ -899,6 +898,7 @@ impl ActivityTasks {
             owed,
             no_history: plan.no_history,
             user_leaving: plan.user_leaving,
+            waiting: false,
         };
         commands.extend(m.push_with(task, token, owner, launch, push));
         self.note_settle(&m);
