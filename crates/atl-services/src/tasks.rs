@@ -41,6 +41,8 @@ struct TaskRecord<C> {
     package: String,
     /// the pid of the process whose window shows the Task (its root activity's process when the Task is made)
     host: i32,
+    /// the pids of the other processes that show the Task as child toplevels of the host's window (a record of another package or process in the Task, W1): each opens its own toplevel for the Task
+    viewers: Vec<i32>,
     container_token: Option<C>,
     size: TaskSize,
     /// The seq of the override this size makes (config_seq).
@@ -259,6 +261,7 @@ impl<C: Clone + PartialEq> Tasks<C> {
                 owner,
                 package: package.to_owned(),
                 host,
+                viewers: Vec::new(),
                 container_token: None,
                 size,
                 config_seq: 0,
@@ -280,6 +283,58 @@ impl<C: Clone + PartialEq> Tasks<C> {
             .iter()
             .filter(|(_, t)| t.host == pid)
             .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// `pid` shows `task` as a child toplevel of the host's window (it holds a record of the Task and is not its host). True when it was not a viewer before; false for the host, a known viewer or no Task.
+    pub fn add_viewer(&self, task: TaskId, pid: i32) -> bool {
+        let mut st = self.lock();
+        match st.tasks.get_mut(&task) {
+            Some(t) if t.host != pid && !t.viewers.contains(&pid) => {
+                t.viewers.push(pid);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The processes that show `task` as child toplevels, in the order they came; empty for no Task.
+    pub fn viewers(&self, task: TaskId) -> Vec<i32> {
+        self.lock()
+            .tasks
+            .get(&task)
+            .map(|t| t.viewers.clone())
+            .unwrap_or_default()
+    }
+
+    /// `pid` has a toplevel of `task`: it is the Task's host or one of its viewers. The window service admits a window of the Task only from such a process.
+    pub fn shows(&self, task: TaskId, pid: i32) -> bool {
+        self.lock()
+            .tasks
+            .get(&task)
+            .is_some_and(|t| t.host == pid || t.viewers.contains(&pid))
+    }
+
+    /// The Tasks `pid` shows as a child toplevel, oldest first; the Tasks it hosts are [`Tasks::hosted_by`].
+    pub fn viewed_by(&self, pid: i32) -> Vec<TaskId> {
+        self.lock()
+            .tasks
+            .iter()
+            .filter(|(_, t)| t.viewers.contains(&pid))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// The process `pid` ended: it shows no Task as a child any more. The Tasks it was a viewer of, oldest first.
+    pub fn drop_viewer(&self, pid: i32) -> Vec<TaskId> {
+        let mut st = self.lock();
+        st.tasks
+            .iter_mut()
+            .filter_map(|(id, t)| {
+                let had = t.viewers.len();
+                t.viewers.retain(|v| *v != pid);
+                (t.viewers.len() != had).then_some(*id)
+            })
             .collect()
     }
 
@@ -978,6 +1033,34 @@ mod tests {
         assert!(t.set_process_task(41, None));
         assert!(!t.set_process_task(41, None), "unchanged");
         assert!(t.processes_following(main).is_empty());
+    }
+
+    /// A Task is shown by its host and by each viewer (a callee process of another package, W1): the host is never its own viewer, a viewer counts once, a process shows only the Tasks it hosts or views,
+    /// a dead process leaves every Task it viewed, and a removed Task keeps no viewer.
+    #[test]
+    fn a_task_is_shown_by_its_host_and_its_viewers() {
+        let t = tasks();
+        let (first, second) = (
+            t.new_task(7, "com.example.app", HOST, three_quarters()),
+            t.new_task(7, "com.example.app", HOST, three_quarters()),
+        );
+        assert!(!t.add_viewer(first, HOST), "the host is no viewer");
+        assert!(t.add_viewer(first, 50));
+        assert!(!t.add_viewer(first, 50), "once");
+        assert!(t.add_viewer(second, 50));
+        assert!(t.add_viewer(first, 51));
+        assert!(!t.add_viewer(TaskId::from_raw(99).unwrap(), 50), "no Task");
+        assert_eq!(t.viewers(first), vec![50, 51]);
+        assert!(t.shows(first, HOST) && t.shows(first, 50) && t.shows(first, 51));
+        assert!(!t.shows(first, 52));
+        assert_eq!(t.viewed_by(50), vec![first, second]);
+        assert_eq!(t.hosted_by(50), vec![], "a viewer hosts nothing");
+        assert_eq!(t.drop_viewer(50), vec![first, second]);
+        assert!(!t.shows(first, 50));
+        assert_eq!(t.viewers(first), vec![51]);
+        assert!(t.remove(first));
+        assert!(t.viewers(first).is_empty());
+        assert!(!t.shows(first, 51));
     }
 
     /// A relayout's placement replaces the add's, and `resized` reads it back per window.
