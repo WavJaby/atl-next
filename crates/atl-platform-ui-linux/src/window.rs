@@ -1067,7 +1067,7 @@ impl Window for GtkWindow {
             let handle = handle.ok().map(str::to_owned);
             tracing::info!(
                 "atl-platform-ui: export handle {}",
-                if handle.is_some() { "ok" } else { "refused" }
+                if handle.is_some() { "ok" } else { "none" }
             );
             if let Some(f) = answered.borrow_mut().take() {
                 f(handle);
