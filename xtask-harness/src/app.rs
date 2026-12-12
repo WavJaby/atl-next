@@ -1080,8 +1080,8 @@ const XPKG_PACKAGE: &str = "com.example.atlpeer";
 /// an exported component): the resumed caller is paused first (TaskFragment.resumeTopActivity :1500-1529: p), the callee's process starts and the activity finishes in onCreate with RESULT_OK (-1) and
 /// its data (s31: "peer" + "/" + "calling", getCallingPackage = the caller's package), the result goes out before the caller's resume (TaskFragment.java:1665-1693: s before r), and a translucent
 /// callee does not stop the caller (ActivityRecord.java:1901 mOccludesParent = !(isTranslucent || isFloating), Theme.NoDisplay = windowIsTranslucent: no t).
-/// xpkg-visible: the same for the exported visible activity, where ATL diverges from AOSP (which shows it): its window is another process's, refused (ADD_BAD_APP_TOKEN, counted `window of another
-/// process's activity (not modelled)`), the callee dies of BadTokenException and the caller gets its owed result RESULT_CANCELED (0) without data, then resumes: p, s32:0:none, r. Deleted by W1.
+/// xpkg-visible: the exported visible (opaque) activity is shown on top of the caller's Task, as AOSP does (W1: a child toplevel of the caller's window, xdg-foreign): the caller is paused, then stopped
+/// (the callee is opaque: ActivityRecord.java:1901) while the callee shows for a moment, the callee finishes with RESULT_OK and data, and the result reaches the caller before its resume: p, t, s32:-1:..., r.
 const XPKG_LINES: [Line; 2] = [
     Line {
         row: "xpkg-result",
@@ -1092,7 +1092,7 @@ const XPKG_LINES: [Line; 2] = [
     Line {
         row: "xpkg-visible",
         prefix: "AtlTest: xpkg-visible: ",
-        want: Want::Exact("Caller[p,s32:0:none,r]"),
+        want: Want::Exact("Caller[p,t,s32:-1:atl-peer-visible/com.example.atltest,r]"),
         timing: Timing::Async,
     },
 ];
@@ -1152,49 +1152,56 @@ fn xpkg_failures(peer: &str, services: &str) -> Vec<String> {
     }
     for (prefix, want) in [
         ("visible created ", 1),
-        (
-            "visible uncaught android.view.WindowManager$BadTokenException",
-            1,
-        ),
+        ("visible resumed", 1),
+        ("visible finishing", 1),
+        ("visible uncaught ", 0),
     ] {
         let n = peer_lines.iter().filter(|l| l.starts_with(prefix)).count();
         if n != want {
             whys.push(format!("xpkg: {n} peer lines {prefix:?}, want {want}"));
         }
     }
-    let refused = |class: &str| {
-        services
-            .lines()
-            .filter(|l| {
-                l.contains(&format!(
-                    "window refused {XPKG_PACKAGE}/{XPKG_PACKAGE}.{class}:"
-                ))
-            })
-            .count()
+    let count = |log: &str, needle: &str| log.lines().filter(|l| l.contains(needle)).count();
+    // the visible activity's window is admitted (a process that shows the Task), the NoDisplay one adds none
+    if count(services, "window refused ") != 0 {
+        whys.push("xpkg: the services refused a window of the peer".to_owned());
+    }
+    let added = |class: &str| {
+        count(
+            services,
+            &format!("window add {XPKG_PACKAGE}/{XPKG_PACKAGE}.{class} "),
+        )
     };
-    if refused("PeerVisible") != 1 {
+    if added("PeerVisible") != 1 {
         whys.push(format!(
-            "xpkg: {} `window refused` lines for the visible activity, want one",
-            refused("PeerVisible")
+            "xpkg: {} `window add` lines for the visible activity, want one",
+            added("PeerVisible")
         ));
     }
-    if refused("PeerResult") != 0 {
+    if added("PeerResult") != 0 {
         whys.push("xpkg: the NoDisplay activity added a window".to_owned());
     }
-    if services
-        .lines()
-        .any(|l| l.contains(&format!("window add {XPKG_PACKAGE}/")))
-    {
-        whys.push("xpkg: the services added a window of the peer package".to_owned());
+    // one handle request per Task shown by another process, one child window opened for it
+    let exported = count(services, " handle exported");
+    let none = count(services, " handle none");
+    if exported + none != 1 {
+        whys.push(format!(
+            "xpkg: {} handle answers in the services log, want one",
+            exported + none
+        ));
     }
-    let counted = counters(services).iter().any(|c| {
-        c.outcome == atl_diag::REFUSED
-            && c.api
-                .ends_with("window of another process's activity (not modelled)")
-            && c.count > 0
-    });
-    if !counted {
-        whys.push("xpkg: no `window of another process's activity (not modelled)` refusal count in the services log".to_owned());
+    if count(services, "child window in pid") != 1 {
+        whys.push("xpkg: not one `child window in pid` line in the services log".to_owned());
+    }
+    // the desktop's answer decides the parent (capability, never an environment name): a handle the host exported must be applied to the child, none leaves it unparented and counted
+    if exported == 1 && count(peer, "window parent applied") != 1 {
+        whys.push(
+            "xpkg: the host exported a handle but the child window did not log `window parent applied`"
+                .to_owned(),
+        );
+    }
+    if none == 1 && count(services, "parent none (unparented)") != 1 {
+        whys.push("xpkg: no handle, but the child window is not counted unparented".to_owned());
     }
     whys
 }
@@ -6583,7 +6590,8 @@ mod tests {
         assert_eq!(dex_load_failures("").len(), 1);
     }
 
-    /// The callee side of the cross-package rows: one process start before the NoDisplay activity, the visible one dead of BadTokenException, its window (only) refused. Each part missing gives its own reason.
+    /// The callee side of the cross-package rows: one process start before the NoDisplay activity, the visible one shown (its window added, one handle request, one child window, the parent applied
+    /// when the host exported a handle, counted unparented when it did not). Each part missing gives its own reason.
     #[test]
     fn xpkg_needs_each_callee_fact() {
         let peer = "I AtlPeer: process created pid=7\n\
@@ -6591,32 +6599,44 @@ mod tests {
                     I AtlPeer: process created pid=9\n\
                     I AtlPeer: visible created pid=9\n\
                     I AtlPeer: visible resumed\n\
-                    I AtlPeer: visible uncaught android.view.WindowManager$BadTokenException\n";
-        let services = "services: window refused com.example.atlpeer/com.example.atlpeer.PeerVisible: task 3 is shown by another process\n\
-                        diag: first refused IWindowSession.addToDisplayAsUser: window of another process's activity (not modelled) 1 at=1.000\n";
+                    I AtlPeer: visible finishing\n\
+                    atl-composer: ui: window parent applied task 3\n";
+        let services = "services: task 3 handle exported\n\
+                        services: task 3: child window in pid 9, parent exported\n\
+                        services: window add com.example.atlpeer/com.example.atlpeer.PeerVisible type 1 attrs 1x1\n";
         assert_eq!(xpkg_failures(peer, services), Vec::<String>::new());
-        // no refused window, or the NoDisplay activity's one
-        assert_eq!(xpkg_failures(peer, "").len(), 2);
-        let both = format!(
-            "{services}services: window refused com.example.atlpeer/com.example.atlpeer.PeerResult: task 3 is shown by another process\n"
-        );
-        assert_eq!(xpkg_failures(peer, &both).len(), 1);
-        // a window of the peer that the services added
-        let added = format!(
+        // no window of the visible activity, or the NoDisplay activity's one, or a refused one
+        assert_eq!(xpkg_failures(peer, "").len(), 3);
+        let result_window = format!(
             "{services}services: window add com.example.atlpeer/com.example.atlpeer.PeerResult type 1\n"
         );
-        assert_eq!(xpkg_failures(peer, &added).len(), 1);
+        assert_eq!(xpkg_failures(peer, &result_window).len(), 1);
+        let refused = format!("{services}services: window refused com.example.atlpeer/x: task 3\n");
+        assert_eq!(xpkg_failures(peer, &refused).len(), 1);
+        // a handle the host exported but the child never applied
+        let unapplied = peer.replace("window parent applied", "window parent unsupported");
+        assert_eq!(xpkg_failures(&unapplied, services).len(), 1);
+        // no handle: the child is counted unparented, and without that count the row fails
+        let none = services
+            .replace("handle exported", "handle none")
+            .replace("parent exported", "parent none (unparented)");
+        assert_eq!(xpkg_failures(&unapplied, &none), Vec::<String>::new());
+        assert_eq!(
+            xpkg_failures(
+                &unapplied,
+                &none.replace("parent none (unparented)", "parent ?")
+            )
+            .len(),
+            1
+        );
         // the NoDisplay activity without its own process start, and a second process start before it
         let no_start = peer.replacen("I AtlPeer: process created pid=7\n", "", 1);
         assert_eq!(xpkg_failures(&no_start, services).len(), 2);
         let twice = format!("I AtlPeer: process created pid=6\n{peer}");
         assert_eq!(xpkg_failures(&twice, services).len(), 1);
-        // the visible activity that never died of the exception
-        let alive = peer.replace(
-            "visible uncaught android.view.WindowManager$BadTokenException",
-            "visible drawn",
-        );
-        assert_eq!(xpkg_failures(&alive, services).len(), 1);
+        // the visible activity that died
+        let died = format!("{peer}I AtlPeer: visible uncaught java.lang.Error\n");
+        assert_eq!(xpkg_failures(&died, services).len(), 1);
         // no peer log at all
         assert!(!xpkg_failures("", services).is_empty());
     }

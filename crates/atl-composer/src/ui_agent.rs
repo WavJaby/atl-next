@@ -354,7 +354,7 @@ impl IUiAgent for UiAgent {
 }
 
 /// A new UI agent binder of `composer`; `input` takes the windows' input channels, `process` holds UI mode's Task windows (None headless), `host` answers the title's label lookup.
-pub fn new_binder(
+pub(crate) fn new_binder(
     composer: Arc<Composer>,
     input: InputSender<Message>,
     ui: UiMode,

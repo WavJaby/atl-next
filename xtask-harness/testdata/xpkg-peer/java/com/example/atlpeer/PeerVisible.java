@@ -2,26 +2,25 @@
 package com.example.atlpeer;
 
 import android.app.Activity;
+import android.content.Intent;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.Process;
 import android.util.Log;
 import android.widget.TextView;
 
 /**
- * The visible callee: its window is another process's, which the services refuse (ADD_BAD_APP_TOKEN) until W1, so ViewRootImpl throws BadTokenException out of handleResumeActivity and the
- * process dies. The handler logs the exception class before the runtime's own handler ends the process: "visible uncaught <class>".
+ * The visible callee: an opaque activity of another package, shown on top of the caller's Task (a child toplevel of the caller's window). It finishes itself a moment after its first resume, as the
+ * user's Back does, with RESULT_OK and data: "visible created", "visible resumed", "visible finishing" are the lines the gate reads (app.rs xpkg_failures).
  */
 public class PeerVisible extends Activity {
+    /** Long enough for AOSP to stop the opaque caller (the stop follows the callee's idle). */
+    private static final long SHOWN_MS = 2000;
+
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
-        final Thread.UncaughtExceptionHandler runtime = Thread.getDefaultUncaughtExceptionHandler();
-        Thread.setDefaultUncaughtExceptionHandler((thread, e) -> {
-            Log.i(PeerApp.TAG, "visible uncaught " + e.getClass().getName());
-            if (runtime != null) {
-                runtime.uncaughtException(thread, e);
-            }
-        });
         Log.i(PeerApp.TAG, "visible created pid=" + Process.myPid());
         TextView view = new TextView(this);
         view.setText("peer");
@@ -32,5 +31,10 @@ public class PeerVisible extends Activity {
     protected void onResume() {
         super.onResume();
         Log.i(PeerApp.TAG, "visible resumed");
+        new Handler(Looper.getMainLooper()).postDelayed(() -> {
+            Log.i(PeerApp.TAG, "visible finishing");
+            setResult(RESULT_OK, new Intent().putExtra("peer", "atl-peer-visible").putExtra("calling", getCallingPackage()));
+            finish();
+        }, SHOWN_MS);
     }
 }

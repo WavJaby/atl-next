@@ -1400,18 +1400,6 @@ impl ActivityTasks {
         self.machine().holds_any(|o| o.uid == uid)
     }
 
-    /// The pids of the processes with a record in `task` (its host and its viewers).
-    pub(crate) fn pids_of_task(&self, task: TaskId) -> Vec<i32> {
-        let m = self.machine();
-        let mut pids: Vec<i32> = Vec::new();
-        for (_, o) in m.records(task) {
-            if o.pid != 0 && !pids.contains(&o.pid) {
-                pids.push(o.pid);
-            }
-        }
-        pids
-    }
-
     /// A record of the process `pid` is in a Task other than `task` (Machine::holds_other_task).
     pub(crate) fn holds_other_task(&self, task: TaskId, pid: i32) -> bool {
         self.machine().holds_other_task(task, |o| o.pid == pid)
