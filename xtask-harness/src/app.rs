@@ -82,6 +82,9 @@ pub struct Args {
     /// The job-runner break: the jobscheduler stores jobs and never runs them (atld `--no-job-runner`), so AtlJob.onStartJob never runs and the jobrun line must go red.
     #[arg(long)]
     job_runner_break: bool,
+    /// The account break: the account service adds nothing (atld `--no-account-add`), so the account rows (add, visibility, restart restore) must go red.
+    #[arg(long)]
+    account_break: bool,
     /// The switch-off run (atld `--grant-notifications false`, OD5's off = AOSP): POST_NOTIFICATIONS starts denied, so the app's request is dismissed (PERMISSION_DISMISSED).
     /// On (default): the grant is the state (PERMISSION_GRANTED_BY_DEFAULT), and the notification rows judge the on mode.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -185,6 +188,7 @@ pub fn remote(root: &Path, a: &crate::remote::TestArgs) -> Result<ExitCode> {
         intent_sender_break: false,
         bind_break: false,
         job_runner_break: false,
+        account_break: false,
         grant_notifications: true,
         legacy_no_libc: false,
         priority_break: false,
@@ -382,7 +386,9 @@ const SERVICE_LINES: [(&str, &str, Option<&str>); 40] = [
     (
         "account",
         "AtlTest: account: ",
-        Some("byType=0 all=0 types=2 add=true pw=true data=true visible=true after=1 tok=true"),
+        Some(
+            "byType=0 all=0 types=2 add=true pw=true data=true visible=true after=2 tok=true mapped=true pv=true av=true tokdrop=true",
+        ),
     ),
     (
         "authtypes",
@@ -2998,6 +3004,11 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     } else {
         rt
     };
+    let rt = if args.account_break {
+        rt.without_account_add()
+    } else {
+        rt
+    };
     let rt = if args.grant_notifications {
         rt
     } else {
@@ -3468,11 +3479,12 @@ const ACCOUNT_CLIENT_LINE: &str =
     "AtlAccountClient: client byType=1 secured=SecurityException,SecurityException";
 const ACCOUNT_LISTENER_LINE: &str = "AtlAccountClient: client listener=ok";
 const ACCOUNT_VISIBLE_LINE: &str = "AtlAccountClient: visible changed 1 byType=0";
-const ACCOUNT_HIDDEN_LINE: &str = "AtlAccountClient: hidden byType=0";
+const ACCOUNT_HIDDEN_LINE: &str = "AtlAccountClient: hidden byType=1";
 const ACCOUNT_CHANGE_LINE: &str = "AtlTest: account: change visibility=true";
-const ACCOUNT_RESTORED_LINE: &str =
-    "AtlTest: account: byType=1 all=2 types=2 pw=true data=true removed=true after=0 tok=true";
-const ACCOUNT_GONE_LINE: &str = "AtlTest: account: byType=0 all=0 types=2 add=true pw=true data=true visible=true after=1 tok=true";
+const ACCOUNT_RESTORED_LINE: &str = "AtlTest: account: byType=2 all=3 types=2 pw=true data=true removed=true after=1 tok=true mapkept=true";
+const ACCOUNT_GONE_LINE: &str = "AtlTest: account: byType=0 all=0 types=2 add=true pw=true data=true visible=true after=2 tok=true mapped=true pv=true av=true tokdrop=true";
+/// Run C also removes the map-added account through its authenticator (removeAccountAsUser, getAccountRemovalAllowed): the worker thread logs it once the answer came, the store holding none of the type then.
+const ACCOUNT_ASYNC_LINE: &str = "AtlTest: account: async removed=true after=0";
 /// G6c's session rows in run B (AccountManagerService.Session :5003-5450). Client (another signer, no grant): getAuthToken on the app's non-custom account -> the grant intent
 /// (getAuthTokenLabel :3197-3221); addAccount -> the authenticator's KEY_INTENT naming its own activity, made explicit by checkKeyIntent (:5090-5132); an authenticator KEY_INTENT naming the
 /// client's activity (another signer) -> ERROR_CODE_INVALID_RESPONSE "invalid intent in bundle returned" (:5336-5342; AccountManager maps it to AuthenticatorException);
@@ -3519,7 +3531,14 @@ fn account_restarts(
     ];
     let mut ok = account_run(rt, &client_run, &client_rows)?;
     let restored = run("acc-restored", app);
-    ok &= account_run(rt, &restored, &[(restored.log(app), ACCOUNT_RESTORED_LINE)])?;
+    ok &= account_run(
+        rt,
+        &restored,
+        &[
+            (restored.log(app), ACCOUNT_RESTORED_LINE),
+            (restored.log(app), ACCOUNT_ASYNC_LINE),
+        ],
+    )?;
     let gone = run("acc-gone", app);
     ok &= account_run(rt, &gone, &[(gone.log(app), ACCOUNT_GONE_LINE)])?;
     rt.set_data_root(None);

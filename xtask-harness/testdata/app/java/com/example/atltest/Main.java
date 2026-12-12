@@ -59,6 +59,13 @@ public class Main extends Activity {
     private static final String USER_DATA_VALUE = "atl-v1";
     /** The package that is made visible to the account (the client fixture, testdata/account-client). */
     private static final String CLIENT_PACKAGE = "com.example.atlclient";
+    /** The hidden copy of the client (app.rs HIDDEN_PACKAGE) and the account added with a visibility map: visible to the hidden copy, not to the client. */
+    private static final String HIDDEN_PACKAGE = "com.example.atlhidden";
+    private static final String MAPPED_NAME = "atl-map";
+    /** AccountManager.VISIBILITY_VISIBLE / _NOT_VISIBLE / _USER_MANAGED_NOT_VISIBLE as the Integers a visibility Map holds. */
+    private static final Integer VISIBLE = android.accounts.AccountManager.VISIBILITY_VISIBLE;
+    private static final Integer NOT_VISIBLE = android.accounts.AccountManager.VISIBILITY_NOT_VISIBLE;
+    private static final Integer USER_MANAGED_NOT_VISIBLE = android.accounts.AccountManager.VISIBILITY_USER_MANAGED_NOT_VISIBLE;
     /** The result round trip's request codes (app.rs RESULT): the child's, and the singleTop self-start's, which is cancelled. */
     private static final int REQUEST_CHILD = 7;
     private static final int REQUEST_SELF = 9;
@@ -2070,19 +2077,58 @@ public class Main extends Activity {
                 boolean visible = am.setAccountVisibility(a, CLIENT_PACKAGE, android.accounts.AccountManager.VISIBILITY_VISIBLE);
                 boolean tokAdded = am.addAccountExplicitly(tok, null, null)
                         && am.setAccountVisibility(tok, CLIENT_PACKAGE, android.accounts.AccountManager.VISIBILITY_VISIBLE);
+                // the add with a visibility map (addAccountExplicitlyWithVisibility): the hidden copy sees it, the client does not
+                android.accounts.Account mapped = new android.accounts.Account(MAPPED_NAME, AUTH_TYPE);
+                java.util.Map<String, Integer> map = new java.util.HashMap<>();
+                map.put(HIDDEN_PACKAGE, android.accounts.AccountManager.VISIBILITY_VISIBLE);
+                map.put(CLIENT_PACKAGE, android.accounts.AccountManager.VISIBILITY_NOT_VISIBLE);
+                boolean mappedAdded = am.addAccountExplicitly(mapped, null, null, map);
+                // getPackagesAndVisibilityForAccount: the stored map; getAccountsAndVisibilityForPackage: what the hidden copy resolves for each account of the type
+                java.util.Map<String, Integer> stored = am.getPackagesAndVisibilityForAccount(mapped);
+                boolean pv = stored.size() == 2 && VISIBLE.equals(stored.get(HIDDEN_PACKAGE)) && NOT_VISIBLE.equals(stored.get(CLIENT_PACKAGE));
+                java.util.Map<android.accounts.Account, Integer> seen = am.getAccountsAndVisibilityForPackage(HIDDEN_PACKAGE, AUTH_TYPE);
+                boolean av = seen.size() == 2 && VISIBLE.equals(seen.get(mapped)) && USER_MANAGED_NOT_VISIBLE.equals(seen.get(a));
+                // setPassword drops the account's tokens (setPasswordInternal :2824)
+                am.setAuthToken(a, "atl.tt", "atl-tv");
+                boolean had = "atl-tv".equals(am.peekAuthToken(a, "atl.tt"));
+                am.setPassword(a, "atl-pw2");
+                boolean tokDropped = had && am.peekAuthToken(a, "atl.tt") == null && "atl-pw2".equals(am.getPassword(a));
+                am.setPassword(a, ACCOUNT_PASSWORD);
                 return head + " add=" + added + " pw=" + ACCOUNT_PASSWORD.equals(am.getPassword(a))
                         + " data=" + USER_DATA_VALUE.equals(am.getUserData(a, USER_DATA_KEY))
-                        + " visible=" + visible + " after=" + am.getAccountsByType(AUTH_TYPE).length + " tok=" + tokAdded;
+                        + " visible=" + visible + " after=" + am.getAccountsByType(AUTH_TYPE).length + " tok=" + tokAdded
+                        + " mapped=" + mappedAdded + " pv=" + pv + " av=" + av + " tokdrop=" + tokDropped;
             }
             boolean pw = ACCOUNT_PASSWORD.equals(am.getPassword(a));
             boolean data = USER_DATA_VALUE.equals(am.getUserData(a, USER_DATA_KEY));
+            java.util.Map<String, Integer> kept = am.getPackagesAndVisibilityForAccount(new android.accounts.Account(MAPPED_NAME, AUTH_TYPE));
+            boolean mapKept = kept.size() == 2 && VISIBLE.equals(kept.get(HIDDEN_PACKAGE)) && NOT_VISIBLE.equals(kept.get(CLIENT_PACKAGE));
             boolean removed = am.removeAccountExplicitly(a);
             boolean tokRemoved = am.removeAccountExplicitly(tok);
+            int left = am.getAccountsByType(AUTH_TYPE).length;
+            removeThroughAuthenticator(am, new android.accounts.Account(MAPPED_NAME, AUTH_TYPE));
             return head + " pw=" + pw + " data=" + data + " removed=" + removed
-                    + " after=" + am.getAccountsByType(AUTH_TYPE).length + " tok=" + tokRemoved;
+                    + " after=" + left + " tok=" + tokRemoved + " mapkept=" + mapKept;
         } catch (Throwable t) {
             return "threw " + t;
         }
+    }
+
+    /**
+     * AccountManager.removeAccount (removeAccountAsUser :2334): the service asks this app's authenticator getAccountRemovalAllowed (AbstractAccountAuthenticator's default: true), then removes the account.
+     * The bind of the authenticator runs on this app's main thread, so the call waits on a worker and the answer is logged from it (`account: async removed=<result> after=<accounts of the type left>`).
+     */
+    private void removeThroughAuthenticator(android.accounts.AccountManager am, android.accounts.Account account) {
+        new Thread(() -> {
+            String result;
+            try {
+                boolean removed = am.removeAccount(account, null, null).getResult();
+                result = "removed=" + removed + " after=" + am.getAccountsByType(AUTH_TYPE).length;
+            } catch (Throwable t) {
+                result = "threw " + t;
+            }
+            Log.i("AtlTest", "account: async " + result);
+        }, "atl-remove-account").start();
     }
 
     /** AccountManager.getAuthenticatorTypes (AccountAuthenticatorCache): each description as the installer read it, its package and whether its label, icon and preferences ids are this app's R ids; then the count. */

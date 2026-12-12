@@ -637,6 +637,8 @@ pub struct Runtime {
     bind_service: bool,
     /// The jobscheduler runs jobs unless this is cleared (`--no-job-runner`, the app gate's job-runner break).
     job_runner: bool,
+    /// The account service stores adds unless this is cleared (`--no-account-add`, the app gate's account break).
+    account_add: bool,
     /// POST_NOTIFICATIONS starts granted (atld `--grant-notifications`, the desktop default on) unless this is cleared: the app gate's switch-off run, AOSP's denied state.
     grant_notifications: bool,
     /// An unhandled Back finishes an activity unless this is cleared (`--no-back-finish`, the dialog gate's back sub-gate's deliberate break).
@@ -1265,6 +1267,7 @@ impl Runtime {
             intent_sender_start: true,
             bind_service: true,
             job_runner: true,
+            account_add: true,
             grant_notifications: true,
             back_finish: true,
             close_task: true,
@@ -1814,6 +1817,12 @@ impl Runtime {
     /// The jobscheduler never runs a job (atld `--no-job-runner`): the app gate's jobscheduler line must then fail.
     pub fn without_job_runner(mut self) -> Self {
         self.job_runner = false;
+        self
+    }
+
+    /// The account service adds no account (atld `--no-account-add`): the app gate's account rows must then fail.
+    pub fn without_account_add(mut self) -> Self {
+        self.account_add = false;
         self
     }
 
@@ -2666,6 +2675,9 @@ impl Runtime {
         }
         if !self.job_runner {
             cmd.arg("--no-job-runner");
+        }
+        if !self.account_add {
+            cmd.arg("--no-account-add");
         }
         cmd.args([
             "--grant-notifications",

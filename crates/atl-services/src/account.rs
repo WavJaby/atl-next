@@ -104,6 +104,8 @@ struct Core {
     /// shared with the sessions' done callbacks (a token cached when an authenticator answers)
     store: Arc<Mutex<Store>>,
     sessions: Arc<Sessions>,
+    /// false: the test-only break `--no-account-add`, every add answers false and stores nothing
+    adds: bool,
 }
 
 /// The binder object; its state is [`Core`], which the sessions' callbacks hold too.
@@ -848,6 +850,10 @@ impl IAccountManager for AccountService {
             )));
         }
         atl_diag::answered(ACCOUNT_MANAGER, "addAccountExplicitlyWithVisibility");
+        if !self.adds {
+            log(format_args!("account: add dropped (--no-account-add)"));
+            return Ok(false);
+        }
         let visibility = visibility_entries(visibility);
         Ok(self.add_account_internal(account, password, extras, uid, &visibility))
     }
@@ -1622,6 +1628,7 @@ pub fn new_binder(
     permissions: Arc<Permissions>,
     activity: ActivityManager,
     system_dir: Option<PathBuf>,
+    adds: bool,
 ) -> SpIBinder {
     let sessions = Sessions::new(activity.clone(), packages.clone());
     BnAccountManager::new_binder(
@@ -1632,6 +1639,7 @@ pub fn new_binder(
             listeners: Mutex::new(HashMap::new()),
             store: Arc::new(Mutex::new(Store::open(system_dir.as_deref(), USER))),
             sessions,
+            adds,
         })),
         BinderFeatures::default(),
     )
