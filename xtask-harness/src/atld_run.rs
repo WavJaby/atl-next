@@ -250,6 +250,8 @@ const FEATURE_FILES: [&str; 4] = [
 
 /// Where every run places the WebView provider ([`webview_provider_row`]), as AOSP's product image does (media_product.mk `webview`): `<partition>/app/<module>/<module>.apk` (build/soong/java/app.go installPath).
 const WEBVIEW_PROVIDER: &str = "app/webview/webview.apk";
+/// Soong's DefaultAppCertificate role; AOSP puts it in otacerts.zip.
+const OTA_CERT_ROLE: &str = "testkey";
 
 /// The /system files of the media stack an app process reads: the extractor plugins (MediaExtractorFactory loads `lib64/extractors`) and AOSP's codec lists (`media_codecs.xml` is the software list; the Codec2 list is `media_codecs_c2.xml`, read from the parser's default search dirs, which include /system/etc).
 /// And the system features' permission files ([`FEATURE_FILES`]) and AOSP's framework-sysconfig.xml (the implicit-broadcast allow list).
@@ -311,6 +313,32 @@ pub(crate) fn platform_rows(out: &Path, aosp: &Path) -> Result<Vec<(PathBuf, Str
         );
     }
     Ok(rows)
+}
+
+/// AOSP build/soong/etc/otacerts_zip.go: archive the default app cert under its basename.
+fn otacerts_row(
+    out: &Path,
+    key: &str,
+    soong_zip: &Path,
+    default_cert: &Path,
+) -> Result<(PathBuf, String)> {
+    ensure!(
+        default_cert.is_file(),
+        "missing input {}",
+        default_cert.display()
+    );
+    let archive = out.join(format!("{key}-otacerts.zip"));
+    host_art::exec(
+        Command::new(soong_zip)
+            .arg("-o")
+            .arg(&archive)
+            .arg("-j")
+            .arg("-symlinks=false")
+            .arg("-f")
+            .arg(default_cert),
+        "soong_zip otacerts",
+    )?;
+    Ok((archive, atl_android_paths::SYSTEM_OTACERTS.to_owned()))
 }
 
 /// The compiled policy's files (converter goal atl-sepolicy, `<out>/gen/sepolicy`) where a device installs them (atl_android_paths): atld picks every app process's context from plat_seapp_contexts.
@@ -1138,6 +1166,9 @@ impl Runtime {
         let fonts = crate::test_fonts::stage(&layout, &fonts_dir, crate::test_fonts::ROBOTO.2)?;
         let keychars = tree::keyboards(&layout);
         let mut platform_files = platform_rows(&out, &layout.src().join("aosp"))?;
+        let soong_zip = host_art::build_tool(root, "soong_zip")?;
+        let default_cert = xtask::keys::role_files(&xtask::keys::dev_dir(&layout), OTA_CERT_ROLE).0;
+        platform_files.push(otacerts_row(&out, key, &soong_zip, &default_cert)?);
         platform_files.push(settings_provider_row(&out)?);
         platform_files.push(webview_provider_row(&out)?);
         platform_files.extend(sepolicy_rows(&out)?);
@@ -2841,6 +2872,45 @@ mod tests {
         assert_eq!(stop_steps(Some(1)), ["stop"]);
         assert_eq!(stop_steps(None), ["stop", "stop_apps", "kill"]);
         assert!(stop_steps(Some(0)).is_empty());
+    }
+
+    #[test]
+    fn otacerts_row_archives_the_default_app_certificate() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("xtask-harness has a workspace root");
+        let soong_zip = host_art::build_tool(root, "soong_zip")?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("atl-otacerts-{}-{nanos}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let result = (|| -> Result<()> {
+            let cert = dir.join("testkey.x509.pem");
+            std::fs::write(&cert, b"public test certificate")?;
+            let (archive, android_path) = otacerts_row(&dir, "gate", &soong_zip, &cert)?;
+            ensure!(
+                android_path == atl_android_paths::SYSTEM_OTACERTS,
+                "wrong otacerts install path: {android_path}"
+            );
+            let mut zip = zip::ZipArchive::new(std::fs::File::open(archive)?)?;
+            ensure!(zip.len() == 1, "expected one certificate in otacerts.zip");
+            let mut entry = zip.by_index(0)?;
+            let entry_name = entry.name()?.into_owned();
+            ensure!(
+                entry_name == "testkey.x509.pem",
+                "unexpected otacerts entry: {entry_name}"
+            );
+            let mut contents = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut contents)?;
+            ensure!(
+                contents == b"public test certificate",
+                "otacerts.zip changed the certificate"
+            );
+            Ok(())
+        })();
+        std::fs::remove_dir_all(&dir)?;
+        result
     }
 
     /// LN7-1 (D1 (a)): every preloadable name of the staged list loads on the host, as the Android-branch zygote preloads each and aborts on the first miss (public_libraries.cpp

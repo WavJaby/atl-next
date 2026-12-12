@@ -123,8 +123,7 @@ fn boot_jars(java_out: &Path) -> Result<Vec<PathBuf>> {
     Ok(jars)
 }
 
-/// The Java pipeline's d8 in `java_out` and the prebuilt JDK of the build machine (its arches.toml `soong_prebuilt_os`): both run here, whichever host the runtime is for; not checked to exist.
-pub fn java_tools(root: &Path, java_out: &Path) -> Result<(PathBuf, PathBuf)> {
+fn prebuilt_host_tools(root: &Path) -> Result<(PathBuf, PathBuf)> {
     let arches = arches::load(root)?;
     let (build, row) = arches::build_machine(root, &arches)?;
     let os = row
@@ -132,14 +131,26 @@ pub fn java_tools(root: &Path, java_out: &Path) -> Result<(PathBuf, PathBuf)> {
         .as_ref()
         .and_then(|h| h.soong_prebuilt_os.as_deref())
         .with_context(|| {
-            format!("build machine {build}: no soong_prebuilt_os (no prebuilt JDK or host ART)")
+            format!("build machine {build}: no prebuilt host tools (no prebuilt JDK or host ART)")
         })?;
     let layout = Layout::of(root)?;
     let jdk = crate::deps::aosp_project(root, "jdk")?;
-    Ok((
-        java_out.join("host/bin/d8"),
-        arches::java_tools(&tree::shared_tree(&layout), os, &jdk).0,
-    ))
+    let (jdk, build_tools) = arches::java_tools(&tree::shared_tree(&layout), os, &jdk);
+    Ok((jdk, build_tools))
+}
+
+/// The named prebuilt build tool for the build machine, from AOSP's pinned `prebuilts/build-tools/<PrebuiltOS>/bin`.
+pub fn build_tool(root: &Path, name: &str) -> Result<PathBuf> {
+    let (_, build_tools) = prebuilt_host_tools(root)?;
+    let tool = build_tools.join(name);
+    ensure!(tool.is_file(), "missing input {}", tool.display());
+    Ok(tool)
+}
+
+/// The Java pipeline's d8 in `java_out` and the prebuilt JDK of the build machine (its arches.toml `soong_prebuilt_os`): both run here, whichever host the runtime is for; not checked to exist.
+pub fn java_tools(root: &Path, java_out: &Path) -> Result<(PathBuf, PathBuf)> {
+    let (jdk, _) = prebuilt_host_tools(root)?;
+    Ok((java_out.join("host/bin/d8"), jdk))
 }
 
 impl HostArt {

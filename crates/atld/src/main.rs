@@ -2778,6 +2778,7 @@ fn run(a: &Args) -> Result<ExitCode> {
     let _data_root_lock = atl_data_root::lock(&data_root)?;
     // before anything installs or creates package dirs: the old tree's package dirs move into apps/<package>/
     let migration = atl_data_root::migrate(&data_root)?;
+    let _checkin_dir = atl_data_root::prepare_checkin(&data_root)?;
     for (package, items) in &migration.moved {
         log(format_args!(
             "migrate {package}: {items:?} -> apps/{package}"

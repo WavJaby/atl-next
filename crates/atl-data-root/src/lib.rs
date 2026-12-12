@@ -3,7 +3,7 @@
 //! The data root's layout (`--data-root`, default `$XDG_DATA_HOME/atl`, kept across runs) and the one-time move of the old single device tree into it.
 //! - `apps/<package>/`: one host root per package (maintainer layout 2026-10-29): `apk` (code, ro at `/data/app/<package>`), `data` (`/data/user/0/<package>`, its `cache`/`code_cache` inside as on AOSP),
 //!   `data_de` (device-protected `/data/user_de/0/<package>`), `external/{data,obb}` (`/storage/emulated/0/Android/{data,obb}/<package>`). System packages' data lives here like any package's.
-//! - `device/data/`: what is not yet per package: `system/` (SettingsProvider's /data/system), `dalvik-cache/`, `app/vmdl<session>.tmp` install staging (same filesystem as `apps/`, so commit is a rename).
+//! - `device/data/`: what is not yet per package: `system/` (SettingsProvider's /data/system), `dalvik-cache/`, `app/vmdl<session>.tmp` install staging (same filesystem as `apps/`, so commit is a rename), and `misc_ce/0/checkin` for GMS check-in metadata.
 //!   Later slices move them (system state -> `system/`, regenerable state -> the XDG cache root).
 //! - `system/`: the services' own state, no Android path (atl-services `--system-dir`): `shortcut_service/`, user 0's shortcuts (atl_services::shortcut); `package-state.json`, user 0's component enabled settings (atl_services::package_state);
 //!   `packages.json`, every package's appId, code path, version and flags and the shared users' appIds (atl_services::package_settings, packages.xml's role).
@@ -20,6 +20,10 @@ use atl_android_paths::valid_package_name;
 /// The Android partitions a per-user partition source may hold, as their paths in the runtime root (`/product`, `/system_ext`); the source dir names are these without `/`.
 pub const PARTITION_SOURCES: [&str; 2] =
     [atl_android_paths::PRODUCT, atl_android_paths::SYSTEM_EXT];
+
+const MISC_CE_ROOT_MODE: u32 = 0o551;
+const MISC_CE_USER_MODE: u32 = 0o1771;
+const CHECKIN_DIR_MODE: u32 = 0o770;
 
 /// One per-package dir: its name under `apps/<package>/` and where the old device tree (`device/`, before 2026-11-17's per-package layout) kept it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +65,27 @@ pub fn package_dir(data_root: &Path, package: &str, item: Item) -> PathBuf {
 /// The tree not yet split per package: `device/data`, Android's /data minus the packages' dirs.
 pub fn device_data(data_root: &Path) -> PathBuf {
     data_root.join("device").join("data")
+}
+
+/// Creates AOSP's user-0 check-in storage path before app processes start; ATL keeps host ownership and mirrors AOSP's permission bits.
+pub fn prepare_checkin(data_root: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    // init.rc: misc_ce 0551 system:misc; FsCrypt.cpp: user dir 01771 system:misc; vold_prepare_subdirs.cpp: checkin 0770 system:cache.
+    let misc_ce = device_data(data_root).join("misc_ce");
+    let user = misc_ce.join("0");
+    let checkin = user.join("checkin");
+    // Create every child before 0551 removes write access to misc_ce.
+    std::fs::create_dir_all(&checkin).with_context(|| format!("creating {}", checkin.display()))?;
+    for (path, mode) in [
+        (&misc_ce, MISC_CE_ROOT_MODE),
+        (&user, MISC_CE_USER_MODE),
+        (&checkin, CHECKIN_DIR_MODE),
+    ] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+            .with_context(|| format!("setting mode on {}", path.display()))?;
+    }
+    Ok(checkin)
 }
 
 /// The data root's lock (shared-atld T3): `flock(LOCK_EX | LOCK_NB)` on `<data_root>/.lock`, held while the returned file lives (the kernel drops it with the process: a crash leaves no stale lock).
@@ -320,6 +345,37 @@ mod tests {
         let r = scratch("none");
         assert_eq!(migrate(&r).unwrap(), Migration::default());
         assert_eq!(std::fs::read_dir(&r).unwrap().count(), 0);
+        std::fs::remove_dir_all(&r).unwrap();
+    }
+
+    /// AOSP init.rc, FsCrypt.cpp and vold_prepare_subdirs.cpp set these modes, in order; ATL keeps host ownership.
+    #[test]
+    fn fresh_checkin_storage_matches_aosp_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let r = scratch("checkin");
+        let checkin = prepare_checkin(&r).unwrap();
+        assert_eq!(checkin, r.join("device/data/misc_ce/0/checkin"));
+        for (path, expected) in [
+            (r.join("device/data/misc_ce"), 0o551),
+            (r.join("device/data/misc_ce/0"), 0o1771),
+            (checkin, 0o770),
+        ] {
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+                expected,
+                "{}",
+                path.display()
+            );
+        }
+        // Restore owner write bits before scratch cleanup.
+        for path in [
+            r.join("device/data/misc_ce/0/checkin"),
+            r.join("device/data/misc_ce/0"),
+            r.join("device/data/misc_ce"),
+        ] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         std::fs::remove_dir_all(&r).unwrap();
     }
 
