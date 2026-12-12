@@ -17,7 +17,7 @@ use atl_parcelables::android::content::ComponentName;
 use atl_parcelables::android::os::Bundle;
 use atl_parcelables::codecs::android::content::Intent::Intent;
 use atl_parcelables::codecs::android::content::pm::ResolveInfo::Resolved;
-use atl_parcelables::codecs::android::os::Bundle::Value;
+use atl_parcelables::codecs::android::os::Bundle::Lookup;
 use atl_services_types::permission;
 use binder::{BinderFeatures, Interface, SpIBinder, Strong, ThreadState};
 
@@ -298,22 +298,13 @@ impl Session {
 /// Session.checkKeyIntent (:5090-5132) with checkKeyIntentParceledCorrectly (:5142-5171): the Bundle to relay, or None to refuse it. No KEY_INTENT (or a null one) passes as it is.
 /// A KEY_INTENT must decode as an Intent, carry no FLAG_GRANT_*_URI_PERMISSION flag, resolve to an activity (resolveActivityAsUser as the system, flags 0, the authenticator's user), have no
 /// `content` scheme, and that activity's package must be signed like the authenticator (hasSignatureCapability: same signers, no lineage, see `same_signers`). The intent is then made
-/// explicit to the resolved activity and put back. A Bundle the codec cannot list is refused (counted): its KEY_INTENT cannot be checked.
+/// explicit to the resolved activity and put back. The Bundle's other entries, and the Intent's extras with their binders (an authenticator hands its own response in), pass through as they are.
 /// Not modelled: isExportedSystemActivity (:5173-5182, the framework's own account activities); the empty ClipData AOSP sets (the Intent codec has no clipData).
 fn check_key_intent(packages: &Packages, auth_uid: u32, mut bundle: Bundle) -> Option<Bundle> {
-    let Ok(entries) = bundle.entries() else {
-        atl_diag::refused(INTERFACE, "onResult (a Bundle checkKeyIntent cannot read)");
-        return None;
-    };
-    let Some((_, value)) = entries.iter().find(|(key, _)| key == KEY_INTENT) else {
-        return Some(bundle);
-    };
-    if matches!(value, Value::Null) {
-        return Some(bundle);
-    }
-    let mut intent: Intent = match value.as_parcelable(INTENT_CLASS) {
-        Ok(Some(intent)) => intent,
-        Ok(None) => return key_intent_refused("KEY_INTENT is not an Intent"),
+    let mut intent: Intent = match bundle.parcelable(KEY_INTENT, INTENT_CLASS) {
+        Ok(Lookup::Absent) => return Some(bundle),
+        Ok(Lookup::Found(intent)) => intent,
+        Ok(Lookup::Other) => return key_intent_refused("KEY_INTENT is not an Intent"),
         Err(e) => {
             log(format_args!(
                 "checkKeyIntent: KEY_INTENT does not decode: {e:?}"
@@ -371,10 +362,10 @@ fn check_key_intent(packages: &Packages, auth_uid: u32, mut bundle: Bundle) -> O
         return key_intent_refused("KEY_INTENT outside the authenticator's signer");
     }
     intent.component = Some(ComponentName { package, class });
-    let Ok(value) = Value::parcelable(INTENT_CLASS, &intent) else {
-        return key_intent_refused("KEY_INTENT does not encode");
-    };
-    if bundle.put(KEY_INTENT, value).is_err() {
+    if bundle
+        .put_parcelable(KEY_INTENT, INTENT_CLASS, &intent)
+        .is_err()
+    {
         return key_intent_refused("KEY_INTENT does not encode");
     }
     Some(bundle)

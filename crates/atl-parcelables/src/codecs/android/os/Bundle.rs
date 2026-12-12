@@ -5,6 +5,8 @@
 //! as AOSP's Bundles do (androidx puts a binder in broadcast extras). The codec copies the range with `append_from` (Parcel::appendFrom: bytes and object table entries, descriptors dup'd) and writes it back the same way: byte- and object-exact, never parsed.
 //! Descriptors are not refused here. AOSP refuses them where it takes a Bundle from an app (`hasFileDescriptors()` in ActivityManagerService / BroadcastController: [`Bundle::has_file_descriptors`]); the services do the same at those call sites.
 //! `entries` / `put_all` need the body as bytes and refuse (counted) a body with objects (Parcel::marshal, patches/aosp/frameworks/native/0003); `Bundle` has no `PartialEq`: a body with objects has no bytes to compare.
+//! `put`, `parcelable` and `put_parcelable` work on the entries' byte ranges instead ([`entry_spans`]): a new body is the old body's ranges and the new entry, each copied with `append_from`, which carries the objects inside a range to the new object table.
+//! A range is never cut through an object because entries start and end at value boundaries; a binder value's width is libbinder's own (read it back at its position), every other kind's is its wire form.
 
 use std::sync::{Mutex, MutexGuard};
 
@@ -180,6 +182,7 @@ const VAL_LIST: i32 = 11;
 const VAL_SPARSEARRAY: i32 = 12;
 const VAL_BYTEARRAY: i32 = 13;
 const VAL_STRINGARRAY: i32 = 14;
+const VAL_IBINDER: i32 = 15;
 const VAL_PARCELABLEARRAY: i32 = 16;
 const VAL_OBJECTARRAY: i32 = 17;
 const VAL_INTARRAY: i32 = 18;
@@ -274,6 +277,84 @@ fn put_string(out: &mut Vec<u8>, s: &Option<String>) {
     }
     out.extend_from_slice(&[0, 0]);
     out.resize(out.len().next_multiple_of(4), 0);
+}
+
+/// A Parcelable value after its key: VAL_PARCELABLE, the int32 length of what follows (the class name String16 and `object_len` bytes of writeToParcel), the class name (Parcel.writeValue, length-prefixed: isLengthPrefixed).
+fn put_parcelable_head(out: &mut Vec<u8>, class: &str, object_len: usize) {
+    let mut named = Vec::new();
+    put_string(&mut named, &Some(class.to_owned()));
+    out.extend_from_slice(&VAL_PARCELABLE.to_ne_bytes());
+    let length = i32::try_from(named.len() + object_len).unwrap_or(i32::MAX);
+    out.extend_from_slice(&length.to_ne_bytes());
+    out.extend_from_slice(&named);
+}
+
+/// One map entry of a body by position: `start..end` is the key through the value's last byte, `value` the offset after the value's kind word.
+struct Span {
+    key: String,
+    kind: i32,
+    value: usize,
+    start: usize,
+    end: usize,
+}
+
+/// Where each entry of `body` (a map body: int32 count, then per entry a String16 key and a Parcel.writeValue value) lies, and the data they lie in. Values are walked past by wire form, never decoded:
+/// a length-prefixed kind by its prefix, a binder (VAL_IBINDER, a flat object and a stability word whose width is libbinder's) by reading it back at its position. A kind outside the walk, or
+/// bytes left over after the last entry, are refused (counted): the ranges would not be trustworthy.
+fn entry_spans(body: &Parcel) -> Result<(Vec<u8>, Vec<Span>)> {
+    let (bytes, _) = body.data_with_objects();
+    let mut w = Words(&bytes);
+    let offset = |w: &Words| bytes.len() - w.0.len();
+    let count =
+        usize::try_from(w.i32()?).map_err(|_| crate::refuse("android.os.Bundle (count)"))?;
+    let mut spans = Vec::new();
+    for _ in 0..count {
+        let start = offset(&w);
+        let key = w
+            .string()?
+            .ok_or_else(|| crate::refuse("android.os.Bundle (null key)"))?;
+        let kind = w.i32()?;
+        let value = offset(&w);
+        if kind == VAL_IBINDER {
+            let p = body.borrowed_ref();
+            p.set_data_position_checked(len_i32(value)?)?;
+            r_binder(p)?;
+            let next = usize::try_from(p.get_data_position()).map_err(|_| StatusCode::BAD_VALUE)?;
+            w = Words(bytes.get(next..).ok_or(StatusCode::NOT_ENOUGH_DATA)?);
+        } else {
+            w.skip_value(kind)?;
+        }
+        spans.push(Span {
+            key,
+            kind,
+            value,
+            start,
+            end: offset(&w),
+        });
+    }
+    if !w.0.is_empty() {
+        return Err(crate::refuse("android.os.Bundle (body length)"));
+    }
+    Ok((bytes, spans))
+}
+
+/// `from`'s bytes `start..end` with their objects appended to `to`; nothing for an empty range.
+fn append_range(to: &mut Parcel, from: &Parcel, start: usize, end: usize) -> Result<()> {
+    if end > start {
+        to.append_from(from, len_i32(start)?, len_i32(end - start)?)?;
+    }
+    Ok(())
+}
+
+/// What [`Bundle::parcelable`] found under a key.
+#[derive(Debug)]
+pub enum Lookup<T> {
+    /// No such key, or a null value (Bundle.getParcelable returns null for both).
+    Absent,
+    /// A Parcelable of the asked class.
+    Found(T),
+    /// Another kind of value, or a Parcelable of another class.
+    Other,
 }
 
 impl Bundle {
@@ -402,81 +483,80 @@ impl Bundle {
         let mut body = Vec::new();
         body.extend_from_slice(&i32::try_from(map.len()).unwrap_or(i32::MAX).to_ne_bytes());
         for (k, v) in &map {
-            put_string(&mut body, &Some(k.clone()));
-            let tag = |t: i32| t.to_ne_bytes();
-            match v {
-                Value::Null => body.extend_from_slice(&tag(VAL_NULL)),
-                Value::String(s) => {
-                    body.extend_from_slice(&tag(VAL_STRING));
-                    put_string(&mut body, s);
-                }
-                Value::Int(i) => {
-                    body.extend_from_slice(&tag(VAL_INTEGER));
-                    body.extend_from_slice(&i.to_ne_bytes());
-                }
-                Value::Long(l) => {
-                    body.extend_from_slice(&tag(VAL_LONG));
-                    body.extend_from_slice(&l.to_ne_bytes());
-                }
-                Value::Float(f) => {
-                    body.extend_from_slice(&tag(VAL_FLOAT));
-                    body.extend_from_slice(&f.to_ne_bytes());
-                }
-                Value::Bool(b) => {
-                    body.extend_from_slice(&tag(VAL_BOOLEAN));
-                    body.extend_from_slice(&i32::from(*b).to_ne_bytes());
-                }
-                Value::Parcelable {
-                    class,
-                    body: object,
-                } => {
-                    body.extend_from_slice(&tag(VAL_PARCELABLE));
-                    let mut prefixed = Vec::new();
-                    put_string(&mut prefixed, &Some(class.clone()));
-                    prefixed.extend_from_slice(object);
-                    body.extend_from_slice(
-                        &i32::try_from(prefixed.len())
-                            .unwrap_or(i32::MAX)
-                            .to_ne_bytes(),
-                    );
-                    body.extend_from_slice(&prefixed);
-                }
-                Value::StringArray(a) => {
-                    body.extend_from_slice(&tag(VAL_STRINGARRAY));
-                    put_count(&mut body, a.as_ref().map(Vec::len));
-                    for s in a.iter().flatten() {
-                        put_string(&mut body, s);
-                    }
-                }
-                Value::IntArray(a) => {
-                    body.extend_from_slice(&tag(VAL_INTARRAY));
-                    put_count(&mut body, a.as_ref().map(Vec::len));
-                    for i in a.iter().flatten() {
-                        body.extend_from_slice(&i.to_ne_bytes());
-                    }
-                }
-                Value::ParcelableArray { class, bodies } => {
-                    body.extend_from_slice(&tag(VAL_PARCELABLEARRAY));
-                    let mut prefixed = Vec::new();
-                    put_count(&mut prefixed, Some(bodies.len()));
-                    for object in bodies {
-                        put_string(&mut prefixed, &Some(class.clone()));
-                        prefixed.extend_from_slice(object);
-                    }
-                    body.extend_from_slice(
-                        &i32::try_from(prefixed.len())
-                            .unwrap_or(i32::MAX)
-                            .to_ne_bytes(),
-                    );
-                    body.extend_from_slice(&prefixed);
-                }
-            }
+            body.extend_from_slice(&Bundle::encode_entry(k, v));
         }
         Bundle {
             magic: BUNDLE_MAGIC,
             body: Body::new(Bundle::parcel_of(&body)),
             has_intent: false,
         }
+    }
+
+    /// One map entry as Parcel.writeArrayMapInternal writes it: the key (String16), then the value (Parcel.writeValue).
+    fn encode_entry(k: &str, v: &Value) -> Vec<u8> {
+        let mut body = Vec::new();
+        put_string(&mut body, &Some(k.to_owned()));
+        let tag = |t: i32| t.to_ne_bytes();
+        match v {
+            Value::Null => body.extend_from_slice(&tag(VAL_NULL)),
+            Value::String(s) => {
+                body.extend_from_slice(&tag(VAL_STRING));
+                put_string(&mut body, s);
+            }
+            Value::Int(i) => {
+                body.extend_from_slice(&tag(VAL_INTEGER));
+                body.extend_from_slice(&i.to_ne_bytes());
+            }
+            Value::Long(l) => {
+                body.extend_from_slice(&tag(VAL_LONG));
+                body.extend_from_slice(&l.to_ne_bytes());
+            }
+            Value::Float(f) => {
+                body.extend_from_slice(&tag(VAL_FLOAT));
+                body.extend_from_slice(&f.to_ne_bytes());
+            }
+            Value::Bool(b) => {
+                body.extend_from_slice(&tag(VAL_BOOLEAN));
+                body.extend_from_slice(&i32::from(*b).to_ne_bytes());
+            }
+            Value::Parcelable {
+                class,
+                body: object,
+            } => {
+                put_parcelable_head(&mut body, class, object.len());
+                body.extend_from_slice(object);
+            }
+            Value::StringArray(a) => {
+                body.extend_from_slice(&tag(VAL_STRINGARRAY));
+                put_count(&mut body, a.as_ref().map(Vec::len));
+                for s in a.iter().flatten() {
+                    put_string(&mut body, s);
+                }
+            }
+            Value::IntArray(a) => {
+                body.extend_from_slice(&tag(VAL_INTARRAY));
+                put_count(&mut body, a.as_ref().map(Vec::len));
+                for i in a.iter().flatten() {
+                    body.extend_from_slice(&i.to_ne_bytes());
+                }
+            }
+            Value::ParcelableArray { class, bodies } => {
+                body.extend_from_slice(&tag(VAL_PARCELABLEARRAY));
+                let mut prefixed = Vec::new();
+                put_count(&mut prefixed, Some(bodies.len()));
+                for object in bodies {
+                    put_string(&mut prefixed, &Some(class.clone()));
+                    prefixed.extend_from_slice(object);
+                }
+                body.extend_from_slice(
+                    &i32::try_from(prefixed.len())
+                        .unwrap_or(i32::MAX)
+                        .to_ne_bytes(),
+                );
+                body.extend_from_slice(&prefixed);
+            }
+        }
+        body
     }
 
     /// A Bundle of string entries (Bundle.putString per pair).
@@ -500,15 +580,92 @@ impl Bundle {
         Ok(())
     }
 
-    /// Bundle.put*: `value` under `key`, replacing an entry of that key; mHasIntent kept. Refused as [`Bundle::put_all`].
+    /// Bundle.put*: `value` under `key`, replacing an entry of that key; mHasIntent kept. The other entries stay byte- and object-exact, binder and file descriptor objects included
+    /// (AOSP puts callerUid / callerPid into options an app handed in with binders in them). Refused (counted) only when a value's wire form is outside [`entry_spans`]'s walk.
     pub fn put(&mut self, key: &str, value: Value) -> Result<()> {
-        let has_intent = self.has_intent;
-        let merged =
-            Bundle::from_entries(self.entries()?.into_iter().chain([(key.to_owned(), value)]));
-        *self = Bundle {
-            has_intent,
-            ..merged
+        self.splice(key, Bundle::parcel_of(&Bundle::encode_entry(key, &value)))
+    }
+
+    /// Bundle.put* of a Parcelable (`class`, `v`'s writeToParcel, which may hold binder and file descriptor objects) under `key`; as [`Bundle::put`].
+    pub fn put_parcelable<T: Part>(&mut self, key: &str, class: &str, v: &T) -> Result<()> {
+        let mut object = Parcel::new();
+        v.write(&mut object.borrowed())?;
+        let size = object.get_data_size();
+        let mut head = Vec::new();
+        put_string(&mut head, &Some(key.to_owned()));
+        put_parcelable_head(&mut head, class, usize::try_from(size).unwrap_or(0));
+        let mut entry = Bundle::parcel_of(&head);
+        entry.append_from(&object, 0, size)?;
+        self.splice(key, entry)
+    }
+
+    /// Bundle.getParcelable(key, class): the value under `key` as a `T` read from the body in place (its binder and file descriptor objects stay valid), see [`Lookup`]. Refused as [`Bundle::put`].
+    pub fn parcelable<T: Part>(&self, key: &str, class: &str) -> Result<Lookup<T>> {
+        let body = self.body.lock();
+        if body.get_data_size() == 0 {
+            return Ok(Lookup::Absent);
+        }
+        let (bytes, spans) = entry_spans(&body)?;
+        let Some(span) = spans.into_iter().find(|s| s.key == key) else {
+            return Ok(Lookup::Absent);
         };
+        match span.kind {
+            VAL_NULL => Ok(Lookup::Absent),
+            VAL_PARCELABLE => {
+                let value = bytes.get(span.value..span.end);
+                let mut w = Words(value.ok_or(StatusCode::NOT_ENOUGH_DATA)?);
+                // the length word, then the class name, then writeToParcel's bytes
+                w.i32()?;
+                if w.string()?.as_deref() != Some(class) {
+                    return Ok(Lookup::Other);
+                }
+                let object = span.end - w.0.len();
+                let p = body.borrowed_ref();
+                p.set_data_position_checked(len_i32(object)?)?;
+                T::read(p).map(Lookup::Found)
+            }
+            _ => Ok(Lookup::Other),
+        }
+    }
+
+    /// The Bundle with `entry` (one whole map entry, key through value, as a Parcel) in place of the entry of `key`, or in hash order when there is none; mHasIntent kept.
+    /// ArrayMap order is by key hash, a new key after the keys of an equal hash (ArrayMap.put); a reader appends in the order written and fails on a key twice (Parcel.readArrayMap `sorted`, ArrayMap.validate).
+    /// Every other entry is copied as a byte range with its objects (`append_from`), so the new body's object table is the old one's less the replaced entry's.
+    fn splice(&mut self, key: &str, entry: Parcel) -> Result<()> {
+        let new = {
+            let old = self.body.lock();
+            let size = usize::try_from(old.get_data_size()).unwrap_or(0);
+            let spans = if size == 0 {
+                Vec::new()
+            } else {
+                entry_spans(&old)?.1
+            };
+            // past the count word; an empty body has only the count word to be
+            let end = size.max(4);
+            let hash = java_hash(key);
+            let replaced = spans.iter().find(|s| s.key == key);
+            let before = replaced
+                .map(|s| s.start)
+                .or_else(|| {
+                    spans
+                        .iter()
+                        .find(|s| java_hash(&s.key) > hash)
+                        .map(|s| s.start)
+                })
+                .unwrap_or(end);
+            let after = replaced.map_or(before, |s| s.end);
+            let count = spans.len() + usize::from(replaced.is_none());
+            let mut new = Parcel::new();
+            new.write(&len_i32(count)?)?;
+            append_range(&mut new, &old, 4, before)?;
+            new.append_from(&entry, 0, entry.get_data_size())?;
+            append_range(&mut new, &old, after, end)?;
+            new
+        };
+        if self.magic == 0 {
+            self.magic = BUNDLE_MAGIC;
+        }
+        self.body = Body::new(new);
         Ok(())
     }
 
@@ -586,6 +743,8 @@ impl Words<'_> {
             VAL_NULL => Ok(()),
             VAL_INTEGER | VAL_FLOAT | VAL_BOOLEAN | VAL_SHORT | VAL_BYTE | VAL_CHAR => self.skip(4),
             VAL_LONG | VAL_DOUBLE => self.skip(8),
+            VAL_STRING => self.string().map(drop),
+            VAL_CHARSEQUENCE => self.char_sequence().map(drop),
             // isLengthPrefixed (Parcel.java:5107-5120): an int32 byte length, then the value
             VAL_MAP | VAL_PARCELABLE | VAL_LIST | VAL_SPARSEARRAY | VAL_PARCELABLEARRAY
             | VAL_OBJECTARRAY | VAL_SERIALIZABLE => {

@@ -2,7 +2,7 @@
 //! JNI library of `xtask test parcel` (ParcelTruth.java, xtask-harness/testdata/parcel): `roundTrip(class, bytes, mode)` decodes a Java Parcel's marshalled bytes with atl-parcelables' codec of
 //! that class, requires every byte consumed, re-encodes, and returns the bytes; `lastError()` says why it returned null; `refused()` lists atl-parcelables' refusal counters.
 //! Bytes enter and leave AOSP's C++ Parcel through libbinder_ndk's AParcel_unmarshal / AParcel_marshal, the libbinder_rs parcel the codecs work on. Test-only, never shipped.
-//! `roundTripParcel(class, in, out)` and `rustHasFileDescriptors(class, in)` work on Java `Parcel` objects themselves (AParcel_fromJavaParcel: a view of the Parcel's android::Parcel), since marshalled bytes carry no binder or descriptor objects.
+//! `roundTripParcel(class, in, out)`, `rustHasFileDescriptors(class, in)`, `putCaller(in, out, uid, pid)` and `reputIntent(in, out, key)` work on Java `Parcel` objects themselves (AParcel_fromJavaParcel: a view of the Parcel's android::Parcel), since marshalled bytes carry no binder or descriptor objects.
 //! JNI is reached through the JNIEnv function table by index (libnativehelper/include_jni/jni.h struct JNINativeInterface, stable since JNI 1.1).
 #![cfg(feature = "converter")]
 #![allow(non_snake_case)]
@@ -67,7 +67,7 @@ use atl_parcelables::android::window::{
     ClientWindowFrames, ImeOnBackInvokedDispatcher, OnBackInvokedCallbackInfo,
     SizeConfigurationBuckets,
 };
-use atl_parcelables::codecs::android::os::Bundle::Value;
+use atl_parcelables::codecs::android::os::Bundle::{Lookup, Value};
 use atl_parcelables::com::android::internal::app::MessageSamplingConfig;
 use atl_parcelables::com::android::internal::infra::AndroidFuture;
 use atl_parcelables::com::android::internal::inputmethod::{
@@ -180,11 +180,8 @@ where
     finish(&out, mode)
 }
 
-/// Decode with T's codec from the Java parcel `src` (every byte consumed), then encode into `dst`: binder and descriptor objects travel with the bytes.
-fn copy_as<T: UnstructuredParcelable>(
-    src: &BorrowedParcel<'_>,
-    dst: &mut BorrowedParcel<'_>,
-) -> Result<(), String> {
+/// The value at the Java parcel `src`'s position as T's codec reads it, every byte consumed.
+fn decode_all<T: UnstructuredParcelable>(src: &BorrowedParcel<'_>) -> Result<T, String> {
     let v = T::from_parcel(src).map_err(|e| format!("decode refused: {e:?}"))?;
     if src.get_data_position() != src.get_data_size() {
         return Err(format!(
@@ -193,7 +190,51 @@ fn copy_as<T: UnstructuredParcelable>(
             src.get_data_size()
         ));
     }
-    v.write_to_parcel(dst)
+    Ok(v)
+}
+
+/// Decode with T's codec from the Java parcel `src` (every byte consumed), then encode into `dst`: binder and descriptor objects travel with the bytes.
+fn copy_as<T: UnstructuredParcelable>(
+    src: &BorrowedParcel<'_>,
+    dst: &mut BorrowedParcel<'_>,
+) -> Result<(), String> {
+    decode_all::<T>(src)?
+        .write_to_parcel(dst)
+        .map_err(|e| format!("encode refused: {e:?}"))
+}
+
+/// The Bundle at `src` with callerUid and callerPid put (what AccountManagerService does to the options an authenticator is called with, atl-services account.rs `options_with_caller`), encoded into `dst`.
+fn put_caller(
+    src: &BorrowedParcel<'_>,
+    dst: &mut BorrowedParcel<'_>,
+    uid: i32,
+    pid: i32,
+) -> Result<(), String> {
+    let mut b = decode_all::<Bundle>(src)?;
+    for (key, value) in [("callerUid", uid), ("callerPid", pid)] {
+        b.put(key, Value::Int(value))
+            .map_err(|e| format!("put {key} refused: {e:?}"))?;
+    }
+    b.write_to_parcel(dst)
+        .map_err(|e| format!("encode refused: {e:?}"))
+}
+
+/// The Bundle at `src` with its Intent under `key` read in place and put back (atl-services account_session.rs `check_key_intent`'s read and write of KEY_INTENT), encoded into `dst`.
+fn reput_intent(
+    src: &BorrowedParcel<'_>,
+    dst: &mut BorrowedParcel<'_>,
+    key: &str,
+) -> Result<(), String> {
+    const CLASS: &str = "android.content.Intent";
+    let mut b = decode_all::<Bundle>(src)?;
+    let intent: Intent = match b.parcelable(key, CLASS) {
+        Ok(Lookup::Found(intent)) => intent,
+        Ok(_) => return Err(format!("{key} is not an Intent")),
+        Err(e) => return Err(format!("read {key} refused: {e:?}")),
+    };
+    b.put_parcelable(key, CLASS, &intent)
+        .map_err(|e| format!("put {key} refused: {e:?}"))?;
+    b.write_to_parcel(dst)
         .map_err(|e| format!("encode refused: {e:?}"))
 }
 
@@ -727,6 +768,67 @@ pub unsafe extern "C" fn Java_ParcelTruth_roundTripParcel(
     let result = unsafe {
         with_java_parcel(env, input, |src| {
             with_java_parcel(env, output, |dst| copy_class(&class, src, dst))
+        })
+    };
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            set_error(e);
+            -1
+        }
+    }
+}
+
+/// `static native int putCaller(Parcel in, Parcel out, int uid, int pid)`: [`put_caller`] over Java's own Parcels (binder and descriptor objects included); 0 = done, -1 = failed (`lastError`).
+///
+/// # Safety
+/// Called by ART as that native method.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_ParcelTruth_putCaller(
+    env: JniEnv,
+    _class: JObject,
+    input: JObject,
+    output: JObject,
+    uid: i32,
+    pid: i32,
+) -> i32 {
+    // SAFETY: ART's arguments to this native method; `input` and `output` are two different Parcels
+    let result = unsafe {
+        with_java_parcel(env, input, |src| {
+            with_java_parcel(env, output, |dst| put_caller(src, dst, uid, pid))
+        })
+    };
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            set_error(e);
+            -1
+        }
+    }
+}
+
+/// `static native int reputIntent(Parcel in, Parcel out, String key)`: [`reput_intent`] over Java's own Parcels; 0 = done, -1 = failed (`lastError`).
+///
+/// # Safety
+/// Called by ART as that native method.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_ParcelTruth_reputIntent(
+    env: JniEnv,
+    _class: JObject,
+    input: JObject,
+    output: JObject,
+    key: JObject,
+) -> i32 {
+    // SAFETY: ART's arguments to this native method
+    let key = unsafe { string(env, key) };
+    let Some(key) = key else {
+        set_error("null key".to_owned());
+        return -1;
+    };
+    // SAFETY: as above; `input` and `output` are two different Parcels
+    let result = unsafe {
+        with_java_parcel(env, input, |src| {
+            with_java_parcel(env, output, |dst| reput_intent(src, dst, &key))
         })
     };
     match result {

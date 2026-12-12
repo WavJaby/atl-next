@@ -950,7 +950,7 @@ fn relay_done(response: Strong<dyn IAccountManagerResponse>) -> Done {
 }
 
 /// The options an authenticator is called with: the client's (or a new Bundle) plus its identity, as addAccountAndLogMetrics (:3520-3523) and getAuthToken (:3120-3121) put it.
-/// Authenticators read it to know who asks (`callerUid`, `callerPid`); Err when the client's options hold binder or descriptor objects the codec cannot extend (counted).
+/// Authenticators read it to know who asks (`callerUid`, `callerPid`). The client's own entries go on unchanged, binder and descriptor objects included.
 fn options_with_caller(options: Option<&Bundle>, uid: u32, pid: i32) -> binder::Result<Bundle> {
     let mut options = options.cloned().unwrap_or_else(empty_bundle);
     options.put(KEY_CALLER_UID, Value::Int(uid as i32))?;

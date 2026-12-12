@@ -138,6 +138,10 @@ public class ParcelTruth {
     static native int roundTripParcel(String className, Parcel in, Parcel out);
     /// The codec's has_file_descriptors of the value at `in`'s position: 1 or 0, -1 = failed (lastError).
     static native int rustHasFileDescriptors(String className, Parcel in);
+    /// The Bundle at `in`'s position with callerUid `uid` and callerPid `pid` put by the codec, encoded into `out` (both Java Parcels with their objects): 0 = done, -1 = failed (lastError).
+    static native int putCaller(Parcel in, Parcel out, int uid, int pid);
+    /// The Bundle at `in`'s position with its Intent under `key` read by the codec and put back, encoded into `out`: 0 = done, -1 = failed (lastError).
+    static native int reputIntent(Parcel in, Parcel out, String key);
     /// The custom PointerIcon at `in`'s position read with the codec (every byte consumed): the text it read; null = failed (lastError).
     static native String parseCustomIcon(Parcel in);
 
@@ -407,7 +411,9 @@ public class ParcelTruth {
         Binder echo = new Echo();
         checkBinder("Bundle:binder", echo);
         checkDescriptors("Bundle:fd", echo);
+        checkPutCaller("Bundle:put-caller", echo);
         checkIntentBinder("Intent:binder-extras", echo);
+        checkKeyIntent("Bundle:key-intent", echo);
         // the alarm path (atl-services alarm.rs): the operation a set alarm is matched by, its IIntentSender's binder
         checkPendingIntent("PendingIntent", echo);
         // INotificationManager.enqueueNotificationWithTag (atl-services notification.rs): a notification without binders byte-equal, and one with a contentIntent and an Action through Java Parcels
@@ -855,6 +861,87 @@ public class ParcelTruth {
         boolean ok = consumed && sent.equals(back.contentIntent) && back.actions != null && back.actions.length == 1 && sent.equals(back.actions[0].actionIntent)
                 && "atl.test".equals(back.getChannelId()) && usable(back.contentIntent.getTarget().asBinder());
         result(ok, name, ok ? "contentIntent and Action intent survived java -> rust -> java: equal PendingIntents, channel kept, binder answers" : "consumed " + consumed + ", back " + back);
+        in.recycle();
+        out.recycle();
+    }
+
+    /// AccountManagerService does options.putInt(KEY_CALLER_UID / KEY_CALLER_PID) on whatever Bundle the client passed (addAccountAndLogMetrics :3520-3523, getAuthToken :3120-3121), binders and descriptors
+    /// included: the codec's put on an empty Bundle, one with a binder, one with a descriptor and one that already has callerUid, against Java's own Bundle.putInt on a copy. Parcels with objects have no bytes
+    /// to compare, so: the keys in ArrayMap order (the reader appends them as written and fails on a repeated key), the values, the parcel's size, the same binder object answering, the descriptor still there.
+    static void checkPutCaller(String name, Binder echo) {
+        final int uid = 10003;
+        final int pid = 4242;
+        try {
+            Bundle fd = new Bundle();
+            fd.putString("key", "value");
+            fd.putParcelable("pfd", ParcelFileDescriptor.open(new File("/dev/null"), ParcelFileDescriptor.MODE_READ_ONLY));
+            Bundle stale = bundleWith(echo);
+            stale.putInt("callerUid", 1);
+            Bundle[] inputs = {new Bundle(), bundleWith(echo), fd, stale};
+            StringBuilder said = new StringBuilder();
+            boolean ok = true;
+            for (Bundle b : inputs) {
+                Bundle expected = new Bundle(b);
+                expected.putInt("callerUid", uid);
+                expected.putInt("callerPid", pid);
+                Parcel in = written(b);
+                Parcel want = written(expected);
+                Parcel out = Parcel.obtain();
+                if (putCaller(in, out, uid, pid) != 0) {
+                    result(false, name, "rust: " + lastError());
+                    return;
+                }
+                boolean sameSize = out.dataSize() == want.dataSize();
+                out.setDataPosition(0);
+                Bundle back = Bundle.CREATOR.createFromParcel(out);
+                boolean descriptor = back.hasFileDescriptors() == b.hasFileDescriptors();
+                boolean good = sameSize && descriptor;
+                try {
+                    good &= new ArrayList<>(back.keySet()).equals(new ArrayList<>(expected.keySet()));
+                    good &= back.getInt("callerUid", -1) == uid && back.getInt("callerPid", -1) == pid;
+                    good &= Objects.equals(back.getString("key"), b.getString("key"));
+                    if (b.containsKey("binder")) {
+                        IBinder got = back.getBinder("binder");
+                        good &= got == echo && usable(got);
+                    }
+                } catch (RuntimeException e) {
+                    good = false;
+                    said.append(e).append(' ');
+                }
+                said.append(b.size()).append(good ? "+2ok " : "+2BAD(size " + sameSize + ", fd " + descriptor + ", keys " + back.keySet() + ") ");
+                ok &= good;
+                in.recycle();
+                want.recycle();
+                out.recycle();
+            }
+            result(ok, name, ok ? "callerUid/callerPid put like Bundle.putInt on empty, binder, descriptor and callerUid-already-there Bundles: " + said : said.toString());
+        } catch (java.io.FileNotFoundException e) {
+            result(false, name, "cannot open /dev/null: " + e);
+        }
+    }
+
+    /// Session.checkKeyIntent reads KEY_INTENT as an Intent and puts it back (:5090-5132) in the Bundle an authenticator returns; the Intent's extras hold the authenticator's own binder (the response it was
+    /// handed), and the Bundle holds more entries. The codec's read in place and put back, against Java: the Intent equal to the sent one, the extras' binder the same object and answering, the other entries intact.
+    static void checkKeyIntent(String name, Binder echo) {
+        Intent sent = new Intent("org.atl.fixture.SIGN_IN").setComponent(new ComponentName("org.atl.fixture", "org.atl.fixture.SignIn")).putExtras(bundleWith(echo));
+        Bundle reply = new Bundle();
+        reply.putString("authAccount", "someone");
+        reply.putParcelable("intent", sent);
+        reply.putBoolean("booleanResult", true);
+        Parcel in = written(reply);
+        Parcel out = Parcel.obtain();
+        if (reputIntent(in, out, "intent") != 0) {
+            result(false, name, "rust: " + lastError());
+            return;
+        }
+        boolean consumed = out.dataSize() == in.dataSize();
+        out.setDataPosition(0);
+        Bundle back = Bundle.CREATOR.createFromParcel(out);
+        Intent got = back.getParcelable("intent", Intent.class);
+        IBinder binder = got == null ? null : got.getExtras().getBinder("binder");
+        boolean ok = consumed && got != null && got.filterEquals(sent) && binder == echo && usable(binder)
+            && "value".equals(got.getStringExtra("key")) && "someone".equals(back.getString("authAccount")) && back.getBoolean("booleanResult");
+        result(ok, name, ok ? "KEY_INTENT with a binder in its extras read in place and put back: same Intent, same binder, other entries intact" : "consumed " + consumed + ", intent " + got + ", binder " + binder);
         in.recycle();
         out.recycle();
     }
