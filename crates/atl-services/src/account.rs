@@ -1,22 +1,22 @@
 // SPDX-License-Identifier: MIT
 //! The `account` service (Context.ACCOUNT_SERVICE, services/core/java/com/android/server/accounts/AccountManagerService.java): AccountManager's fetcher is getServiceOrThrow
 //! (SystemServiceRegistry.java:349-356), so without it getSystemService(AccountManager.class) is null (LINE's SplashActivity getAccountsByType NPE). SystemServer starts it on every device (:1619).
-//! The store is [`crate::account_store`] (accounts, passwords, user data, auth tokens, visibility), one file in the services state dir, written on every change.
-//! - getAccountsAsUser (:4584) / getAccountsByTypeForPackage (:4782): the accounts the caller may see ([`AccountService::visible`]: system uid, a stored visibility, the authenticator's
-//!   own signer, GET_ACCOUNTS_PRIVILEGED). getAccountsForPackage (:4769): system uid only.
-//! - getAuthenticatorTypes (:1685-1727): the authenticators the caller may see (`Packages::visible`); descriptions are the installer's reads (installed.rs `Authenticator`).
-//! - Managed types (getTypesForCaller :5975-5995): an authenticator of the type in a package signed like the caller (`managed`; signer match, rotation not modelled). Writes and secret
+//! The store is [`crate::account_store`]: AccountsDb's schema in the CE / DE databases of user 0 at the AOSP paths below the services' state dir; every method here reads and writes it directly (AOSP's caches are speed only).
+//! - Caller rule (isAccountManagedByCaller :5958-5964, getTypesForCaller :5975-5995): the caller's app is signed like a package that declares an authenticator of the type (`managed`; signer match, rotation not modelled). Writes and secret
 //!   reads of an unmanaged type throw AOSP's SecurityException; of a managed one they act on the store.
-//! - addAccountExplicitly (:495-524), removeAccountExplicitly, setPassword/clearPassword, setUserData, set/peekAuthToken, invalidateAuthToken, setAccountVisibility (:798) and
-//!   getAccountVisibility (:627) follow that rule. Broadcasts: LOGIN_ACCOUNTS_CHANGED to registered receivers when the store changed (:233-235, registered-only flags not modelled:
-//!   every registered receiver), ACTION_VISIBLE_ACCOUNTS_CHANGED to the packages registered for the type (:1028-1035, REGISTERED_ONLY).
+//! - Visibility (resolveAccountVisibility :701-760, `resolve_visibility`): a VISIBILITY_* value, never undefined. getAccountsAsUser (:4584) / getAccountsByTypeForPackage (:4782) / getAccountsForPackage (:4769) keep the accounts it
+//!   makes visible (filterAccounts :6300; the managed-not-visible ones too for the two `ForPackage` calls); getAccountsAndVisibilityForPackage (:527) and getPackagesAndVisibilityForAccount (:583) answer the Maps.
+//! - addAccountExplicitly / addAccountExplicitlyWithVisibility (:495-524, addAccountInternal :1904), removeAccountExplicitly, removeAccountAsUser (:2334, a RemoveAccountSession), setPassword/clearPassword (:2824, drops the tokens),
+//!   setUserData, set/peekAuthToken, invalidateAuthToken, set/getAccountVisibility (:798, :631), updateAppPermission (:6168, system only). Broadcasts as AOSP sends them: ACTION_VISIBLE_ACCOUNTS_CHANGED to each listener package that can
+//!   see the account (notifyPackage :1010-1030, REGISTERED_ONLY), LOGIN_ACCOUNTS_CHANGED when the store changed (:1103; registered-only flags not modelled: every registered receiver).
 //! - register/unregisterAccountListener (:940-1010): checkPackage, then per (type, package) counts; unregistering one never registered -> IllegalArgumentException.
 //!
-//! Sessions ([`crate::account_session`]): getAuthToken, addAccount, hasFeatures, getAccountsByFeatures (per-account hasFeatures); updateAppPermission writes the grants the
-//! getAuthToken grant check reads. Not modelled: removeAccount, confirmCredentials, updateCredentials, startAddAccountSession and the rest (UNKNOWN_TRANSACTION, counted); the Map codec (addAccountExplicitlyWithVisibility,
-//! getAccountsAndVisibilityForPackage: UNKNOWN_TRANSACTION); pre-O GET_ACCOUNTS visibility (no target SDK read here).
+//! Sessions ([`crate::account_session`]): getAuthToken, addAccount, hasFeatures, getAccountsByFeatures (per-account hasFeatures), removeAccountAsUser (getAccountRemovalAllowed).
+//! Not modelled: confirmCredentials, updateCredentials, startAddAccountSession and the rest (UNKNOWN_TRANSACTION, counted); ACTION_ACCOUNT_REMOVED (no manifest-receiver query), profile / device owner, user restrictions and device policy on
+//! add / remove (user 0 has none here), restricted-user shared accounts, notifications, token caches, Account.accessId, the purge of grants and visibility on a package removal, validateAccounts when an authenticator goes,
+//! app-op revocation in the permission checks.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -27,25 +27,33 @@ use atl_parcelables::android::content::ComponentName;
 use atl_parcelables::android::os::Bundle;
 use atl_parcelables::codecs::android::content::Intent::Intent;
 use atl_parcelables::codecs::android::os::Bundle::Value;
+use atl_parcelables::codecs::java::util::Map::Value as MapValue;
+use atl_parcelables::java::util::Map;
 use atl_services_types::permission;
 use binder::{BinderFeatures, ExceptionCode, Interface, SpIBinder, Status, Strong, ThreadState};
 
 use crate::account_session::{self, Call, Done, ERROR_INVALID_RESPONSE, Reply, Sessions, Target};
 use crate::account_store::{
-    Entry, Store, VISIBILITY_NOT_VISIBLE, VISIBILITY_UNDEFINED,
-    VISIBILITY_USER_MANAGED_NOT_VISIBLE, VISIBILITY_USER_MANAGED_VISIBLE, VISIBILITY_VISIBLE,
+    Store, VISIBILITY_NOT_VISIBLE, VISIBILITY_UNDEFINED, VISIBILITY_USER_MANAGED_NOT_VISIBLE,
+    VISIBILITY_USER_MANAGED_VISIBLE, VISIBILITY_VISIBLE,
 };
-use crate::activity::ActivityManager;
+use crate::activity::{ActivityManager, log};
 use crate::package::same_signers;
 use crate::packages::{PackageTable, Permissions};
 
 /// The name the answers are counted under (`atl_diag::answered`, the app gate's SERVICE_CALLS).
 const ACCOUNT_MANAGER: &str = "IAccountManager";
 const INTERACT_ACROSS_USERS_FULL: &str = "android.permission.INTERACT_ACROSS_USERS_FULL";
+const GET_ACCOUNTS: &str = "android.permission.GET_ACCOUNTS";
 const GET_ACCOUNTS_PRIVILEGED: &str = "android.permission.GET_ACCOUNTS_PRIVILEGED";
+const READ_CONTACTS: &str = "android.permission.READ_CONTACTS";
+const WRITE_CONTACTS: &str = "android.permission.WRITE_CONTACTS";
 /// AccountManager.LOGIN_ACCOUNTS_CHANGED_ACTION (AccountManager.java:462) and ACTION_VISIBLE_ACCOUNTS_CHANGED (:487).
 const LOGIN_ACCOUNTS_CHANGED: &str = "android.accounts.LOGIN_ACCOUNTS_CHANGED";
 const ACTION_VISIBLE_ACCOUNTS_CHANGED: &str = "android.accounts.action.VISIBLE_ACCOUNTS_CHANGED";
+/// AccountManager.PACKAGE_NAME_KEY_LEGACY_VISIBLE and _NOT_VISIBLE (AccountManager.java:506-509): the stored values that stand for every app the account type does not name.
+const PACKAGE_NAME_KEY_LEGACY_VISIBLE: &str = "android:accounts:key_legacy_visible";
+const PACKAGE_NAME_KEY_LEGACY_NOT_VISIBLE: &str = "android:accounts:key_legacy_not_visible";
 /// AccountManager's KEY_* names (AccountManager.java:216-232) and the framework's grant activity (AccountManagerService :3364).
 const KEY_ACCOUNT_NAME: &str = "authAccount";
 const KEY_ACCOUNT_TYPE: &str = "accountType";
@@ -64,15 +72,30 @@ const ACCOUNT_CLASS: &str = "android.accounts.Account";
 const GRANT_ACTIVITY: &str = "android.accounts.GrantCredentialsPermissionActivity";
 /// AccountManager.ERROR_CODE_BAD_ARGUMENTS (AccountManager.java:183).
 const ERROR_BAD_ARGUMENTS: i32 = 7;
+/// addAccountInternal's limits (:1911-1917, :1936): a name or type longer than 200 chars, more than 100 accounts on the device.
+const MAX_NAME_LENGTH: usize = 200;
+const MAX_ACCOUNTS: usize = 100;
+/// Build.VERSION_CODES.O and TIRAMISU: isPreOApplication (:809-830) and ENFORCE_PACKAGE_VISIBILITY_FILTERING's EnabledAfter (:229).
+const SDK_O: i32 = 26;
+const SDK_TIRAMISU: i32 = 33;
+/// The one user: the store's databases are user 0's.
+const USER: u32 = 0;
 
-/// One package's registration for an account type (UserAccounts.mReceiversForType): its uid (the broadcast's target) and how many times it registered.
+/// One package's registration for an account type (UserAccounts.mReceiversForType): how many times it registered.
 #[derive(Debug, Clone, Copy)]
 struct Listener {
-    uid: u32,
     count: u32,
 }
 
-struct AccountService {
+/// checkPackageSignature's answer (:5927-5956): the authenticator's own uid, a signature match, or neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Signature {
+    UidMatch,
+    Match,
+    Mismatch,
+}
+
+struct Core {
     packages: Arc<PackageTable>,
     permissions: Arc<Permissions>,
     activity: ActivityManager,
@@ -81,6 +104,16 @@ struct AccountService {
     /// shared with the sessions' done callbacks (a token cached when an authenticator answers)
     store: Arc<Mutex<Store>>,
     sessions: Arc<Sessions>,
+}
+
+/// The binder object; its state is [`Core`], which the sessions' callbacks hold too.
+struct AccountService(Arc<Core>);
+
+impl std::ops::Deref for AccountService {
+    type Target = Core;
+    fn deref(&self) -> &Core {
+        &self.0
+    }
 }
 
 impl Interface for AccountService {}
@@ -101,21 +134,47 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The string entries of an extras Bundle: AccountManagerService.addAccountInternal keeps each String extra as user data.
-fn string_extras(extras: Option<&Bundle>) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    for (key, value) in extras
-        .map(|b| b.entries().unwrap_or_default())
-        .unwrap_or_default()
-    {
-        if let Value::String(Some(text)) = value {
-            out.insert(key, text);
-        }
-    }
-    out
+/// An account name for the log: the first character and the length, never the name (it is an address).
+fn masked(name: &str) -> String {
+    let first = name.chars().next().map(String::from).unwrap_or_default();
+    format!("{first}*({})", name.chars().count())
 }
 
-impl AccountService {
+/// Java's String.length() (UTF-16 units).
+fn java_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+/// AccountManagerService.isVisible (:834).
+fn is_visible(visibility: i32) -> bool {
+    visibility == VISIBILITY_VISIBLE || visibility == VISIBILITY_USER_MANAGED_VISIBLE
+}
+
+fn plain(account: &Account) -> Account {
+    Account {
+        name: account.name.clone(),
+        r#type: account.r#type.clone(),
+        access_id: None,
+    }
+}
+
+/// saveAuthTokenToDatabase (:2705-2740): replaces the account's token of the type; false for an account the store does not hold.
+pub(crate) fn save_auth_token(
+    store: &Mutex<Store>,
+    account: &Account,
+    token_type: &str,
+    token: Option<&str>,
+) -> bool {
+    locked(store)
+        .atomically(|s| {
+            let id = s.find_de_account_id(&account.name, &account.r#type)?;
+            s.delete_authtokens_by_account_id_and_type(id, token_type);
+            s.insert_auth_token(id, token_type, token).then_some(())
+        })
+        .is_some()
+}
+
+impl Core {
     /// mAppOpsManager.checkPackage(uid, package).
     fn check_package(&self, uid: u32, package: Option<&str>) -> binder::Result<()> {
         self.packages.snapshot().check_package(uid, package)
@@ -130,84 +189,500 @@ impl AccountService {
                 .holds(uid, &[INTERACT_ACROSS_USERS_FULL], false)
     }
 
+    fn is_system(uid: u32) -> bool {
+        permission::app_id(uid) == permission::SYSTEM_UID
+    }
+
+    /// checkPackageSignature (:5927-5956) for the app of `uid` against the authenticators of `account_type`.
+    fn signature(&self, uid: u32, account_type: &str) -> Signature {
+        let packages = self.packages.snapshot();
+        let callers: Vec<_> = packages.by_app_id(permission::app_id(uid)).collect();
+        let mut found = Signature::Mismatch;
+        for p in packages.all().iter().filter(|p| {
+            p.authenticators
+                .iter()
+                .any(|a| a.description.r#type.as_deref() == Some(account_type))
+        }) {
+            if p.uid == uid {
+                return Signature::UidMatch;
+            }
+            if callers
+                .iter()
+                .any(|c| same_signers(c.info.signing_info.as_ref(), p.info.signing_info.as_ref()))
+            {
+                found = Signature::Match;
+            }
+        }
+        found
+    }
+
     /// isAccountManagedByCaller (:5958-5964): an authenticator of this type is in a package signed like the caller's app (getTypesForCaller, isOtherwisePermitted false).
     fn managed(&self, uid: u32, account_type: &str) -> bool {
+        self.signature(uid, account_type) != Signature::Mismatch
+    }
+
+    /// `isAccountManagedByCaller || system uid` (the guard of setAccountVisibility :798-810 and getAccountVisibility :631-641).
+    fn managed_or_system(&self, uid: u32, account_type: &str) -> bool {
+        Core::is_system(uid) || self.managed(uid, account_type)
+    }
+
+    /// The account types of every installed authenticator (getTypesForCaller with isOtherwisePermitted), once each, in install order.
+    fn authenticator_types(&self) -> Vec<String> {
         let packages = self.packages.snapshot();
-        packages.by_app_id(permission::app_id(uid)).any(|caller| {
-            packages.all().iter().any(|p| {
-                same_signers(
-                    caller.info.signing_info.as_ref(),
-                    p.info.signing_info.as_ref(),
-                ) && p
-                    .authenticators
+        let mut seen = HashSet::new();
+        packages
+            .all()
+            .iter()
+            .flat_map(|p| p.authenticators.iter())
+            .filter_map(|a| a.description.r#type.clone())
+            .filter(|t| seen.insert(t.clone()))
+            .collect()
+    }
+
+    /// The types the caller manages (getTypesManagedByCaller :5971), or every type for the system (getTypesForCaller's isOtherwisePermitted).
+    fn types_for_caller(&self, uid: u32, otherwise_permitted: bool) -> Vec<String> {
+        self.authenticator_types()
+            .into_iter()
+            .filter(|t| otherwise_permitted || self.managed(uid, t))
+            .collect()
+    }
+
+    fn package_uid(&self, package: &str) -> Option<u32> {
+        self.packages.snapshot().by_name(package).map(|p| p.uid)
+    }
+
+    /// canCallerAccessPackage (:6152-6166): a caller targeting above TIRAMISU sees the packages the package filter lets it see, any other caller every installed package.
+    fn can_caller_access_package(&self, target: &str, caller: u32) -> bool {
+        let packages = self.packages.snapshot();
+        let sdk = packages
+            .by_app_id(permission::app_id(caller))
+            .next()
+            .map_or(0, |p| p.app().target_sdk_version);
+        if sdk > SDK_TIRAMISU {
+            packages.visible(caller, target).is_some()
+        } else {
+            packages.by_name(target).is_some()
+        }
+    }
+
+    /// isPermittedForPackage (:5755-5775) for one permission, by the package's uid (the app-op check is not modelled).
+    fn permitted_for_package(&self, uid: u32, permission: &str) -> bool {
+        self.permissions.holds(uid, &[permission], false)
+    }
+
+    /// accountTypeManagesContacts (:5900-5921): the type's authenticator package may write contacts.
+    fn type_manages_contacts(&self, account_type: &str) -> bool {
+        let packages = self.packages.snapshot();
+        packages
+            .all()
+            .iter()
+            .find(|p| {
+                p.authenticators
                     .iter()
                     .any(|a| a.description.r#type.as_deref() == Some(account_type))
             })
-        })
+            .is_some_and(|p| self.permitted_for_package(p.uid, WRITE_CONTACTS))
     }
 
-    /// `isAccountManagedByCaller || system uid` (the guard of setAccountVisibility :798-810 and getAccountVisibility :630-641).
-    fn managed_or_system(&self, uid: u32, account_type: &str) -> bool {
-        permission::app_id(uid) == permission::SYSTEM_UID || self.managed(uid, account_type)
-    }
-
-    /// resolveAccountVisibility (:701-760) for an account and the package the call comes from: system uid sees everything; a stored visibility decides; an authenticator of the
-    /// type's signer sees it; GET_ACCOUNTS_PRIVILEGED sees it; otherwise not (no pre-O GET_ACCOUNTS rule: see the module doc).
-    fn visible(&self, uid: u32, package: &str, entry: &Entry) -> bool {
-        if permission::app_id(uid) == permission::SYSTEM_UID {
-            return true;
-        }
-        match entry
-            .visibility
-            .get(package)
-            .copied()
+    /// getAccountVisibilityFromCache: the stored value of (account, package), VISIBILITY_UNDEFINED when none is stored.
+    fn stored_visibility(store: &Store, account: &Account, package: &str) -> i32 {
+        store
+            .find_de_account_id(&account.name, &account.r#type)
+            .and_then(|id| store.find_account_visibility(id, package))
             .unwrap_or(VISIBILITY_UNDEFINED)
-        {
-            VISIBILITY_VISIBLE | VISIBILITY_USER_MANAGED_VISIBLE => return true,
-            VISIBILITY_NOT_VISIBLE | VISIBILITY_USER_MANAGED_NOT_VISIBLE => return false,
-            _ => {}
-        }
-        self.managed(uid, &entry.account_type)
-            || self
-                .permissions
-                .holds(uid, &[GET_ACCOUNTS_PRIVILEGED], false)
     }
 
-    /// The accounts of `account_type` (None: any) the caller in `uid`, as `package`, may see, in store order.
-    fn visible_accounts(
+    /// resolveAccountVisibility (:701-760): never VISIBILITY_UNDEFINED. A package that is not installed is not visible; the system and the account's own authenticator see it; a stored value decides; otherwise a signature match,
+    /// a pre-O app holding GET_ACCOUNTS, READ_CONTACTS for a contacts authenticator or GET_ACCOUNTS_PRIVILEGED fall back to the legacy visible value (user managed visible by default), everything else to the legacy not-visible value.
+    /// Not modelled: a profile or device owner (visible by default).
+    fn resolve_visibility(&self, store: &Store, account: &Account, package: &str) -> i32 {
+        let packages = self.packages.snapshot();
+        let Some(target) = packages.by_name(package) else {
+            return VISIBILITY_NOT_VISIBLE;
+        };
+        let uid = target.uid;
+        let sdk = target.app().target_sdk_version;
+        drop(packages);
+        if Core::is_system(uid) {
+            return VISIBILITY_VISIBLE;
+        }
+        let signature = self.signature(uid, &account.r#type);
+        if signature == Signature::UidMatch {
+            return VISIBILITY_VISIBLE;
+        }
+        let stored = Core::stored_visibility(store, account, package);
+        if stored != VISIBILITY_UNDEFINED {
+            return stored;
+        }
+        let privileged = self.permitted_for_package(uid, GET_ACCOUNTS_PRIVILEGED);
+        let pre_o = sdk < SDK_O;
+        let (key, default) = if signature != Signature::Mismatch
+            || (pre_o && self.permitted_for_package(uid, GET_ACCOUNTS))
+            || (self.permitted_for_package(uid, READ_CONTACTS)
+                && self.type_manages_contacts(&account.r#type))
+            || privileged
+        {
+            (
+                PACKAGE_NAME_KEY_LEGACY_VISIBLE,
+                VISIBILITY_USER_MANAGED_VISIBLE,
+            )
+        } else {
+            (
+                PACKAGE_NAME_KEY_LEGACY_NOT_VISIBLE,
+                VISIBILITY_USER_MANAGED_NOT_VISIBLE,
+            )
+        };
+        match Core::stored_visibility(store, account, key) {
+            VISIBILITY_UNDEFINED => default,
+            value => value,
+        }
+    }
+
+    /// The accounts of one type (None: every authenticator type), by id, with the visibility `resolve_visibility` gives them for `package`.
+    fn accounts_with_visibility(
         &self,
-        uid: u32,
+        store: &Store,
         package: &str,
-        account_type: Option<&str>,
-    ) -> Vec<Option<Account>> {
-        locked(&self.store)
-            .accounts()
+        types: &[String],
+    ) -> Vec<(Account, i32)> {
+        let rows = store.find_all_de_accounts();
+        types
             .iter()
-            .filter(|e| account_type.is_none_or(|t| e.account_type == t))
-            .filter(|e| self.visible(uid, package, e))
-            .map(|e| {
-                Some(Account {
-                    name: e.name.clone(),
-                    r#type: e.account_type.clone(),
+            .flat_map(|t| rows.iter().filter(move |r| &r.account_type == t))
+            .map(|r| {
+                let account = Account {
+                    name: r.name.clone(),
+                    r#type: r.account_type.clone(),
                     access_id: None,
-                })
+                };
+                let visibility = self.resolve_visibility(store, &account, package);
+                (account, visibility)
             })
             .collect()
     }
 
-    /// Runs `f` on the account (type, name) under the store lock and writes the store when `f` says it changed. None when the account does not exist.
-    fn with_account<T>(
+    /// filterAccounts (:6300-6325): the visible ones, and the user-managed-not-visible ones when `include_managed_not_visible`.
+    fn visible_accounts(
+        &self,
+        package: &str,
+        types: &[String],
+        include_managed_not_visible: bool,
+    ) -> Vec<Account> {
+        let store = locked(&self.store);
+        self.accounts_with_visibility(&store, package, types)
+            .into_iter()
+            .filter(|(_, v)| {
+                is_visible(*v)
+                    || (include_managed_not_visible && *v == VISIBILITY_USER_MANAGED_NOT_VISIBLE)
+            })
+            .map(|(a, _)| a)
+            .collect()
+    }
+
+    /// getAccountsAsUserForPackage (:4616-4668): `package_uid` is the package a framework activity asks for; when the caller is the system or manages the type, the accounts are those of that package.
+    fn accounts_as_user_for_package(
+        &self,
+        account_type: Option<&str>,
+        user_id: i32,
+        calling_package: &str,
+        package_uid: Option<u32>,
+        op_package: &str,
+        include_managed_not_visible: bool,
+    ) -> binder::Result<Vec<Account>> {
+        let uid = ThreadState::get_calling_uid();
+        if self.cross_user(uid, user_id) {
+            return Err(security(format!(
+                "User {} trying to get account for {user_id}",
+                permission::user_id(uid)
+            )));
+        }
+        let for_package = package_uid.is_some()
+            && (Core::is_system(uid) || account_type.is_some_and(|t| self.managed(uid, t)));
+        let package = if for_package {
+            calling_package
+        } else {
+            op_package
+        };
+        let visible_types = self.authenticator_types();
+        if visible_types.is_empty()
+            || account_type.is_some_and(|t| !visible_types.iter().any(|v| v == t))
+        {
+            return Ok(Vec::new());
+        }
+        let types = match account_type {
+            Some(t) => vec![t.to_owned()],
+            None => visible_types,
+        };
+        Ok(self.visible_accounts(package, &types, include_managed_not_visible))
+    }
+
+    /// The packages listening for `account` (its type or any type) with the visibility they have (getRequestingPackages :1043-1055).
+    fn requesting_packages(&self, store: &Store, account: &Account) -> Vec<(String, i32)> {
+        let mut packages: Vec<String> = {
+            let listeners = locked(&self.listeners);
+            [Some(account.r#type.clone()), None]
+                .iter()
+                .filter_map(|t| listeners.get(t))
+                .flat_map(|receivers| receivers.keys().cloned())
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect()
+        };
+        packages.sort();
+        packages
+            .into_iter()
+            .map(|p| {
+                let visibility = self.resolve_visibility(store, account, &p);
+                (p, visibility)
+            })
+            .collect()
+    }
+
+    /// notifyPackage (:1020-1030): ACTION_VISIBLE_ACCOUNTS_CHANGED to the package's registered receivers.
+    fn notify_package(&self, package: &str) {
+        let Some(uid) = self.package_uid(package) else {
+            return;
+        };
+        log(format_args!(
+            "account: notifying package {package} of a visibility change"
+        ));
+        let intent = Intent {
+            action: Some(ACTION_VISIBLE_ACCOUNTS_CHANGED.to_owned()),
+            package: Some(package.to_owned()),
+            ..Intent::default()
+        };
+        self.activity.broadcast_registered(&intent, Some(uid));
+    }
+
+    /// sendAccountsChangedBroadcast (:1103-1110).
+    fn send_accounts_changed(&self, account_type: &str, use_case: &str) {
+        log(format_args!(
+            "account: type {account_type} changed ({use_case}), sending {LOGIN_ACCOUNTS_CHANGED}"
+        ));
+        let login = Intent {
+            action: Some(LOGIN_ACCOUNTS_CHANGED.to_owned()),
+            ..Intent::default()
+        };
+        self.activity.broadcast_registered(&login, None);
+    }
+
+    /// sendNotificationAccountUpdated (:1010-1019): every listening package that does not see the account as not visible.
+    fn send_notification_account_updated(&self, account: &Account) {
+        let packages = {
+            let store = locked(&self.store);
+            self.requesting_packages(&store, account)
+        };
+        for (package, visibility) in packages {
+            if visibility != VISIBILITY_NOT_VISIBLE
+                && visibility != VISIBILITY_USER_MANAGED_NOT_VISIBLE
+            {
+                self.notify_package(&package);
+            }
+        }
+    }
+
+    /// updateAccountVisibilityLocked (:900-921): the stored value of (account, package); false for an account the store does not hold.
+    fn update_account_visibility(
+        store: &Store,
+        account: &Account,
+        package: &str,
+        visibility: i32,
+    ) -> bool {
+        store
+            .find_de_account_id(&account.name, &account.r#type)
+            .is_some_and(|id| store.set_account_visibility(id, package, visibility))
+    }
+
+    /// setAccountVisibility without notification (:853-868, notify false: only addAccountInternal): the special keys pass, a package the caller cannot see does not.
+    fn set_account_visibility_silent(
+        &self,
+        store: &Store,
+        account: &Account,
+        package: &str,
+        visibility: i32,
+        caller: u32,
+    ) -> bool {
+        let special = package == PACKAGE_NAME_KEY_LEGACY_VISIBLE
+            || package == PACKAGE_NAME_KEY_LEGACY_NOT_VISIBLE;
+        if !special && !self.can_caller_access_package(package, caller) {
+            return false;
+        }
+        Core::update_account_visibility(store, account, package, visibility)
+    }
+
+    /// setAccountVisibility (:838-898) with notification: who saw the account before is read first, the packages whose sight changed are told after the store is written.
+    fn set_account_visibility_notify(
         &self,
         account: &Account,
-        f: impl FnOnce(&mut Entry) -> (T, bool),
-    ) -> Option<T> {
-        let mut store = locked(&self.store);
-        let entry = store.get_mut(&account.r#type, &account.name)?;
-        let (out, changed) = f(entry);
-        if changed {
-            store.changed();
+        package: &str,
+        visibility: i32,
+        caller: u32,
+    ) -> bool {
+        let special = package == PACKAGE_NAME_KEY_LEGACY_VISIBLE
+            || package == PACKAGE_NAME_KEY_LEGACY_NOT_VISIBLE;
+        let (changed_for, notify) = {
+            let store = locked(&self.store);
+            let before = if special {
+                self.requesting_packages(&store, account)
+            } else {
+                if !self.can_caller_access_package(package, caller) {
+                    return false;
+                }
+                vec![(
+                    package.to_owned(),
+                    self.resolve_visibility(&store, account, package),
+                )]
+            };
+            let unchanged = store
+                .find_de_account_id(&account.name, &account.r#type)
+                .and_then(|id| store.find_account_visibility(id, package))
+                == Some(visibility);
+            if !Core::update_account_visibility(&store, account, package, visibility) {
+                return false;
+            }
+            // AOSP asks the visibility of `package` (not of each listed package) in the loop (:889-891)
+            let current = self.resolve_visibility(&store, account, package);
+            let changed_for: Vec<String> = before
+                .into_iter()
+                .filter(|(_, old)| is_visible(*old) != is_visible(current))
+                .map(|(p, _)| p)
+                .collect();
+            (changed_for, !unchanged)
+        };
+        if notify {
+            for p in &changed_for {
+                self.notify_package(p);
+            }
+            self.send_accounts_changed(&account.r#type, "setAccountVisibility");
         }
-        Some(out)
+        true
+    }
+
+    /// addAccountInternal (:1904-1998): one transaction for the account, its extras (every key of the Bundle: a value that is no String is stored NULL, Bundle.getString) and its visibility map.
+    fn add_account_internal(
+        &self,
+        account: &Account,
+        password: Option<&str>,
+        extras: Option<&Bundle>,
+        caller: u32,
+        visibility: &[(String, i32)],
+    ) -> bool {
+        if java_len(&account.name) > MAX_NAME_LENGTH || java_len(&account.r#type) > MAX_NAME_LENGTH
+        {
+            log(format_args!(
+                "account: not added, name or type longer than {MAX_NAME_LENGTH}"
+            ));
+            return false;
+        }
+        let extras: Vec<(String, Option<String>)> =
+            extras.map_or_else(Vec::new, |b| b.texts().unwrap_or_default());
+        let added = locked(&self.store)
+            .atomically(|s| {
+                if s.find_ce_account_id(&account.name, &account.r#type)
+                    .is_some()
+                {
+                    log(format_args!(
+                        "account: {} {} not added, it exists",
+                        account.r#type,
+                        masked(&account.name)
+                    ));
+                    return None;
+                }
+                if s.find_all_de_accounts().len() > MAX_ACCOUNTS {
+                    log(format_args!(
+                        "account: not added, more than {MAX_ACCOUNTS} accounts exist"
+                    ));
+                    return None;
+                }
+                let id = s.insert_ce_account(&account.name, &account.r#type, password)?;
+                s.insert_de_account(id, &account.name, &account.r#type)
+                    .then_some(())?;
+                for (key, value) in &extras {
+                    s.insert_extra(id, key, value.as_deref()).then_some(())?;
+                }
+                for (package, v) in visibility {
+                    self.set_account_visibility_silent(s, account, package, *v, caller);
+                }
+                Some(())
+            })
+            .is_some();
+        if added {
+            log(format_args!(
+                "account: added {} {} with {} extras keys {:?} and {} visibility entries",
+                account.r#type,
+                masked(&account.name),
+                extras.len(),
+                extras.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+                visibility.len()
+            ));
+            self.send_notification_account_updated(account);
+            self.send_accounts_changed(&account.r#type, "addAccount");
+        }
+        added
+    }
+
+    /// removeAccountInternal (:2527-2640): the DE row (its grants and visibility go with it) and the CE row (tokens, extras) in one transaction; the packages that saw it are told after.
+    fn remove_account_internal(&self, account: &Account) -> bool {
+        let (changed, seen_by) = {
+            let store = locked(&self.store);
+            let packages = self.requesting_packages(&store, account);
+            let changed = store
+                .atomically(|s| {
+                    let mut changed = false;
+                    if let Some(id) = s.find_de_account_id(&account.name, &account.r#type) {
+                        changed = s.delete_de_account(id);
+                    }
+                    if let Some(id) = s.find_ce_account_id(&account.name, &account.r#type) {
+                        s.delete_ce_account(id);
+                    }
+                    Some(changed)
+                })
+                .unwrap_or(false);
+            (changed, packages)
+        };
+        if changed {
+            log(format_args!(
+                "account: removed {} {}",
+                account.r#type,
+                masked(&account.name)
+            ));
+            for (package, visibility) in seen_by {
+                if is_visible(visibility) {
+                    self.notify_package(&package);
+                }
+            }
+            self.send_accounts_changed(&account.r#type, "removeAccount");
+        }
+        changed
+    }
+
+    /// setPasswordInternal (:2824-2870): the password and every token of the account are replaced in one transaction; a change that happened is told.
+    fn set_password_internal(&self, account: &Account, password: Option<&str>) {
+        let changed = locked(&self.store)
+            .atomically(|s| {
+                let id = s.find_de_account_id(&account.name, &account.r#type)?;
+                s.update_ce_account_password(id, password);
+                s.delete_auth_tokens_by_account_id(id);
+                Some(())
+            })
+            .is_some();
+        if changed {
+            self.send_notification_account_updated(account);
+            self.send_accounts_changed(&account.r#type, "setPassword");
+        }
+    }
+
+    /// permissionIsGranted (:5838-5875): the system, an authenticator signed like the caller, or a grant the user gave the caller's uid for the token type. Not modelled: the privileged-app check.
+    fn permission_granted(&self, uid: u32, account: &Account, token_type: &str) -> bool {
+        if Core::is_system(uid) || self.managed(uid, &account.r#type) {
+            return true;
+        }
+        locked(&self.store).matching_grants_count(
+            uid,
+            Some(token_type),
+            &account.name,
+            &account.r#type,
+        ) > 0
     }
 
     /// The authenticator of `account_type` a session binds: its package and service class, with its description (installed.rs `Authenticator`).
@@ -228,55 +703,20 @@ impl AccountService {
                 })
         })
     }
+}
 
-    /// The package the caller's app is (a grant is keyed by package name: uids are reassigned across installs).
-    fn package_of(&self, uid: u32) -> Option<String> {
-        self.packages
-            .snapshot()
-            .by_app_id(permission::app_id(uid))
-            .next()
-            .and_then(|p| p.info.package_name.clone())
-    }
-
-    /// permissionIsGranted (:5838-5875): the system, an authenticator signed like the caller, or a grant the user gave the caller's package for the token type.
-    /// Not modelled: the privileged-app check (no platform flag read here).
-    fn permission_granted(&self, uid: u32, account: &Account, token_type: &str) -> bool {
-        if permission::app_id(uid) == permission::SYSTEM_UID || self.managed(uid, &account.r#type) {
-            return true;
-        }
-        let Some(package) = self.package_of(uid) else {
-            return false;
-        };
-        locked(&self.store)
-            .get(&account.r#type, &account.name)
-            .is_some_and(|e| {
-                e.grants
-                    .get(token_type)
-                    .is_some_and(|packages| packages.contains(&package))
-            })
-    }
-
-    /// The broadcasts of a store change for `account_type`: LOGIN_ACCOUNTS_CHANGED to the registered receivers, ACTION_VISIBLE_ACCOUNTS_CHANGED to each package registered for
-    /// the type (or any type), which then queries its accounts again. Sent after the lock is released.
-    fn notify_changed(&self, account_type: &str) {
-        let login = Intent {
-            action: Some(LOGIN_ACCOUNTS_CHANGED.to_owned()),
-            ..Intent::default()
-        };
-        self.activity.broadcast_registered(&login, None);
-        let uids: BTreeSet<u32> = locked(&self.listeners)
+/// The (package, visibility) pairs of a raw `Map` argument: String keys, Integer values (`Map<String, Integer>`); an entry of another shape is skipped.
+fn visibility_entries(map: Option<&Map>) -> Vec<(String, i32)> {
+    map.map(|m| {
+        m.entries
             .iter()
-            .filter(|(t, _)| t.as_deref().is_none_or(|t| t == account_type))
-            .flat_map(|(_, packages)| packages.values().map(|l| l.uid))
-            .collect();
-        for uid in uids {
-            let visible = Intent {
-                action: Some(ACTION_VISIBLE_ACCOUNTS_CHANGED.to_owned()),
-                ..Intent::default()
-            };
-            self.activity.broadcast_registered(&visible, Some(uid));
-        }
-    }
+            .filter_map(|(k, v)| match (k, v) {
+                (MapValue::String(Some(k)), MapValue::Integer(v)) => Some((k.clone(), *v)),
+                _ => None,
+            })
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 impl IAccountManager for AccountService {
@@ -288,16 +728,17 @@ impl IAccountManager for AccountService {
     ) -> binder::Result<Option<Vec<Option<Account>>>> {
         let uid = ThreadState::get_calling_uid();
         self.check_package(uid, op_package_name)?;
-        if self.cross_user(uid, user_id) {
-            return Err(security(format!(
-                "User {} trying to get account for {user_id}",
-                permission::user_id(uid)
-            )));
-        }
         let package = op_package_name.unwrap_or_default();
-        let accounts = self.visible_accounts(uid, package, account_type);
+        let accounts = self.accounts_as_user_for_package(
+            account_type,
+            user_id,
+            package,
+            None,
+            package,
+            false,
+        )?;
         atl_diag::answered(ACCOUNT_MANAGER, "getAccountsAsUser");
-        Ok(Some(accounts))
+        Ok(Some(accounts.into_iter().map(Some).collect()))
     }
 
     fn r#getAccountsByTypeForPackage(
@@ -308,40 +749,52 @@ impl IAccountManager for AccountService {
     ) -> binder::Result<Option<Vec<Option<Account>>>> {
         let uid = ThreadState::get_calling_uid();
         self.check_package(uid, op_package_name)?;
-        let packages = self.packages.snapshot();
-        let Some(target) = package_name.and_then(|p| packages.by_name(p)) else {
+        let package = package_name.unwrap_or_default();
+        let Some(package_uid) = self.package_uid(package) else {
             atl_diag::answered(ACCOUNT_MANAGER, "getAccountsByTypeForPackage (no package)");
             return Ok(Some(Vec::new()));
         };
+        let system = Core::is_system(uid);
         // an unmanaged type shows nothing to a non-system caller (:4782-4795)
-        if permission::app_id(uid) != permission::SYSTEM_UID
-            && account_type.is_some_and(|t| !self.managed(uid, t))
-        {
+        if !system && account_type.is_some_and(|t| !self.managed(uid, t)) {
             atl_diag::answered(ACCOUNT_MANAGER, "getAccountsByTypeForPackage (not managed)");
             return Ok(Some(Vec::new()));
         }
-        let name = target.name().to_owned();
-        let accounts = self.visible_accounts(target.uid, &name, account_type);
+        let include_managed_not_visible = system || account_type.is_some();
+        let accounts = self.accounts_as_user_for_package(
+            account_type,
+            i32::try_from(permission::user_id(uid)).unwrap_or(0),
+            package,
+            Some(package_uid),
+            op_package_name.unwrap_or_default(),
+            include_managed_not_visible,
+        )?;
         atl_diag::answered(ACCOUNT_MANAGER, "getAccountsByTypeForPackage");
-        Ok(Some(accounts))
+        Ok(Some(accounts.into_iter().map(Some).collect()))
     }
 
     fn r#getAccountsForPackage(
         &self,
         package_name: Option<&str>,
         uid: i32,
-        _op_package_name: Option<&str>,
+        op_package_name: Option<&str>,
     ) -> binder::Result<Option<Vec<Option<Account>>>> {
         let caller = ThreadState::get_calling_uid();
-        if permission::app_id(caller) != permission::SYSTEM_UID {
+        if !Core::is_system(caller) {
             return Err(security(format!(
                 "getAccountsForPackage() called from unauthorized uid {caller} with uid={uid}"
             )));
         }
-        let uid = u32::try_from(uid).unwrap_or(0);
-        let accounts = self.visible_accounts(uid, package_name.unwrap_or_default(), None);
+        let accounts = self.accounts_as_user_for_package(
+            None,
+            i32::try_from(permission::user_id(caller)).unwrap_or(0),
+            package_name.unwrap_or_default(),
+            u32::try_from(uid).ok(),
+            op_package_name.unwrap_or_default(),
+            true,
+        )?;
         atl_diag::answered(ACCOUNT_MANAGER, "getAccountsForPackage");
-        Ok(Some(accounts))
+        Ok(Some(accounts.into_iter().map(Some).collect()))
     }
 
     fn r#getAuthenticatorTypes(
@@ -374,6 +827,17 @@ impl IAccountManager for AccountService {
         extras: Option<&Bundle>,
         op_package_name: Option<&str>,
     ) -> binder::Result<bool> {
+        self.r#addAccountExplicitlyWithVisibility(account, password, extras, None, op_package_name)
+    }
+
+    fn r#addAccountExplicitlyWithVisibility(
+        &self,
+        account: Option<&Account>,
+        password: Option<&str>,
+        extras: Option<&Bundle>,
+        visibility: Option<&Map>,
+        op_package_name: Option<&str>,
+    ) -> binder::Result<bool> {
         let account = account.ok_or_else(|| null_pointer("account cannot be null"))?;
         let uid = ThreadState::get_calling_uid();
         if !self.managed(uid, &account.r#type) {
@@ -383,18 +847,9 @@ impl IAccountManager for AccountService {
                 account.r#type
             )));
         }
-        let entry = Entry {
-            name: account.name.clone(),
-            account_type: account.r#type.clone(),
-            password: password.map(str::to_owned),
-            user_data: string_extras(extras),
-            ..Entry::default()
-        };
-        let added = locked(&self.store).add(entry);
-        if added {
-            self.notify_changed(&account.r#type);
-        }
-        Ok(added)
+        atl_diag::answered(ACCOUNT_MANAGER, "addAccountExplicitlyWithVisibility");
+        let visibility = visibility_entries(visibility);
+        Ok(self.add_account_internal(account, password, extras, uid, &visibility))
     }
 
     fn r#removeAccountExplicitly(&self, account: Option<&Account>) -> binder::Result<bool> {
@@ -408,11 +863,64 @@ impl IAccountManager for AccountService {
                 account.r#type
             )));
         }
-        let removed = locked(&self.store).remove(&account.r#type, &account.name);
-        if removed {
-            self.notify_changed(&account.r#type);
+        atl_diag::answered(ACCOUNT_MANAGER, "removeAccountExplicitly");
+        Ok(self.remove_account_internal(account))
+    }
+
+    /// removeAccountAsUser (:2334-2430): the caller must manage the type or be the system (a profile owner and the REMOVE_ACCOUNTS split are not modelled); the authenticator is asked getAccountRemovalAllowed and
+    /// the account goes when it answers booleanResult true without a KEY_INTENT (RemoveAccountSession.onResult :2493-2515); its answer is the caller's.
+    fn r#removeAccountAsUser(
+        &self,
+        response: Option<&Strong<dyn IAccountManagerResponse>>,
+        account: Option<&Account>,
+        _expect_activity_launch: bool,
+        user_id: i32,
+    ) -> binder::Result<()> {
+        let account = account.ok_or_else(|| illegal_argument("account cannot be null"))?;
+        let response = response
+            .ok_or_else(|| illegal_argument("response cannot be null"))?
+            .clone();
+        let uid = ThreadState::get_calling_uid();
+        if self.cross_user(uid, user_id) {
+            return Err(security(format!(
+                "User {} tying remove account for {user_id}",
+                permission::user_id(uid)
+            )));
         }
-        Ok(removed)
+        if !self.managed_or_system(uid, &account.r#type) {
+            return Err(security(format!(
+                "uid {uid} cannot remove accounts of type: {}",
+                account.r#type
+            )));
+        }
+        atl_diag::answered(ACCOUNT_MANAGER, "removeAccountAsUser");
+        let Some((target, _)) = self.authenticator(&account.r#type) else {
+            relay(
+                &response,
+                Reply::Error(ERROR_BAD_ARGUMENTS, "account type not found".to_owned()),
+            );
+            return Ok(());
+        };
+        let account = plain(account);
+        let core = self.0.clone();
+        let asked = account.clone();
+        let done: Done = Box::new(move |reply| {
+            if let Reply::Result(bundle) = &reply
+                && has_key(bundle, KEY_BOOLEAN_RESULT)
+                && !has_key(bundle, KEY_INTENT)
+                && bundle_flag(bundle, KEY_BOOLEAN_RESULT)
+            {
+                core.remove_account_internal(&asked);
+            }
+            relay(&response, reply);
+        });
+        account_session::start(
+            &self.sessions,
+            target,
+            Call::RemoveAccount { account },
+            done,
+        );
+        Ok(())
     }
 
     fn r#getPassword(&self, account: Option<&Account>) -> binder::Result<Option<String>> {
@@ -424,9 +932,7 @@ impl IAccountManager for AccountService {
                 account.r#type
             )));
         }
-        Ok(self
-            .with_account(account, |e| (e.password.clone(), false))
-            .flatten())
+        Ok(locked(&self.store).password(&account.name, &account.r#type))
     }
 
     fn r#getUserData(
@@ -443,9 +949,7 @@ impl IAccountManager for AccountService {
                 account.r#type
             )));
         }
-        Ok(self
-            .with_account(account, |e| (e.user_data.get(key).cloned(), false))
-            .flatten())
+        Ok(locked(&self.store).user_data(&account.name, &account.r#type, key))
     }
 
     fn r#setPassword(
@@ -453,7 +957,7 @@ impl IAccountManager for AccountService {
         account: Option<&Account>,
         password: Option<&str>,
     ) -> binder::Result<()> {
-        let account = account.ok_or_else(|| illegal_argument("account is null"))?;
+        let account = account.ok_or_else(|| null_pointer("account cannot be null"))?;
         let uid = ThreadState::get_calling_uid();
         if !self.managed(uid, &account.r#type) {
             return Err(security(format!(
@@ -461,15 +965,21 @@ impl IAccountManager for AccountService {
                 account.r#type
             )));
         }
-        self.with_account(account, |e| {
-            e.password = password.map(str::to_owned);
-            ((), true)
-        });
+        self.set_password_internal(account, password);
         Ok(())
     }
 
     fn r#clearPassword(&self, account: Option<&Account>) -> binder::Result<()> {
-        self.r#setPassword(account, None)
+        let account = account.ok_or_else(|| null_pointer("account cannot be null"))?;
+        let uid = ThreadState::get_calling_uid();
+        if !self.managed(uid, &account.r#type) {
+            return Err(security(format!(
+                "uid {uid} cannot clear passwords for accounts of type: {}",
+                account.r#type
+            )));
+        }
+        self.set_password_internal(account, None);
+        Ok(())
     }
 
     fn r#setUserData(
@@ -478,8 +988,8 @@ impl IAccountManager for AccountService {
         key: Option<&str>,
         value: Option<&str>,
     ) -> binder::Result<()> {
-        let account = account.ok_or_else(|| null_pointer("account cannot be null"))?;
-        let key = key.ok_or_else(|| null_pointer("key cannot be null"))?;
+        let key = key.ok_or_else(|| illegal_argument("key is null"))?;
+        let account = account.ok_or_else(|| illegal_argument("account is null"))?;
         let uid = ThreadState::get_calling_uid();
         if !self.managed(uid, &account.r#type) {
             return Err(security(format!(
@@ -487,12 +997,17 @@ impl IAccountManager for AccountService {
                 account.r#type
             )));
         }
-        self.with_account(account, |e| {
-            match value {
-                Some(v) => e.user_data.insert(key.to_owned(), v.to_owned()),
-                None => e.user_data.remove(key),
-            };
-            ((), true)
+        // setUserdataInternal (:2944-2975): an unknown account changes nothing; the extra is inserted, or updated when the key exists
+        log(format_args!(
+            "account: setUserData key {key} on {}",
+            masked(&account.name)
+        ));
+        locked(&self.store).atomically(|s| {
+            let id = s.find_de_account_id(&account.name, &account.r#type)?;
+            match s.find_extras_id_by_account_id(id, key) {
+                Some(extras) => s.update_extra(extras, value).then_some(()),
+                None => s.insert_extra(id, key, value).then_some(()),
+            }
         });
         Ok(())
     }
@@ -502,19 +1017,17 @@ impl IAccountManager for AccountService {
         account: Option<&Account>,
         auth_token_type: Option<&str>,
     ) -> binder::Result<Option<String>> {
-        let account = account.ok_or_else(|| illegal_argument("account is null"))?;
+        let account = account.ok_or_else(|| null_pointer("account cannot be null"))?;
         let token_type =
-            auth_token_type.ok_or_else(|| illegal_argument("authTokenType is null"))?;
+            auth_token_type.ok_or_else(|| null_pointer("authTokenType cannot be null"))?;
         let uid = ThreadState::get_calling_uid();
         if !self.managed(uid, &account.r#type) {
             return Err(security(format!(
-                "uid {uid} cannot peek the authtokens associated with the account type: {}",
+                "uid {uid} cannot peek the authtokens associated with accounts of type: {}",
                 account.r#type
             )));
         }
-        Ok(self
-            .with_account(account, |e| (e.auth_tokens.get(token_type).cloned(), false))
-            .flatten())
+        Ok(locked(&self.store).auth_token(&account.name, &account.r#type, token_type))
     }
 
     fn r#setAuthToken(
@@ -523,23 +1036,17 @@ impl IAccountManager for AccountService {
         auth_token_type: Option<&str>,
         auth_token: Option<&str>,
     ) -> binder::Result<()> {
-        let account = account.ok_or_else(|| illegal_argument("account is null"))?;
+        let account = account.ok_or_else(|| null_pointer("account cannot be null"))?;
         let token_type =
-            auth_token_type.ok_or_else(|| illegal_argument("authTokenType is null"))?;
+            auth_token_type.ok_or_else(|| null_pointer("authTokenType cannot be null"))?;
         let uid = ThreadState::get_calling_uid();
         if !self.managed(uid, &account.r#type) {
             return Err(security(format!(
-                "uid {uid} cannot set auth tokens for accounts of type: {}",
+                "uid {uid} cannot set auth tokens associated with accounts of type: {}",
                 account.r#type
             )));
         }
-        self.with_account(account, |e| {
-            match auth_token {
-                Some(t) => e.auth_tokens.insert(token_type.to_owned(), t.to_owned()),
-                None => e.auth_tokens.remove(token_type),
-            };
-            ((), true)
-        });
+        save_auth_token(&self.store, account, token_type, auth_token);
         Ok(())
     }
 
@@ -548,24 +1055,21 @@ impl IAccountManager for AccountService {
         account_type: Option<&str>,
         auth_token: Option<&str>,
     ) -> binder::Result<()> {
-        let account_type = account_type.ok_or_else(|| illegal_argument("accountType is null"))?;
-        let auth_token = auth_token.ok_or_else(|| illegal_argument("authToken is null"))?;
+        let account_type =
+            account_type.ok_or_else(|| null_pointer("accountType cannot be null"))?;
+        let auth_token = auth_token.ok_or_else(|| null_pointer("authToken cannot be null"))?;
         let uid = ThreadState::get_calling_uid();
         if !self.managed(uid, account_type) {
             return Err(security(format!(
                 "uid {uid} cannot invalidate authtokens of accounts of type: {account_type}"
             )));
         }
-        let mut store = locked(&self.store);
-        let mut changed = false;
-        for e in store.entries_of_type_mut(account_type) {
-            let before = e.auth_tokens.len();
-            e.auth_tokens.retain(|_, t| t != auth_token);
-            changed |= e.auth_tokens.len() != before;
-        }
-        if changed {
-            store.changed();
-        }
+        locked(&self.store).atomically(|s| {
+            for row in s.find_authtoken_for_all_accounts(account_type, auth_token) {
+                s.delete_auth_token(row.id);
+            }
+            Some(())
+        });
         Ok(())
     }
 
@@ -580,19 +1084,11 @@ impl IAccountManager for AccountService {
         let uid = ThreadState::get_calling_uid();
         if !self.managed_or_system(uid, &account.r#type) {
             return Err(security(format!(
-                "uid {uid} cannot set visibility for accounts of type: {}",
+                "uid {uid} cannot get secrets for accounts of type: {}",
                 account.r#type
             )));
         }
-        let updated = self.with_account(account, |e| {
-            let changed = e.visibility.get(package) != Some(&new_visibility);
-            e.visibility.insert(package.to_owned(), new_visibility);
-            (true, changed)
-        });
-        if updated == Some(true) {
-            self.notify_changed(&account.r#type);
-        }
-        Ok(updated.unwrap_or(false))
+        Ok(self.set_account_visibility_notify(account, package, new_visibility, uid))
     }
 
     fn r#getAccountVisibility(
@@ -605,21 +1101,94 @@ impl IAccountManager for AccountService {
         let uid = ThreadState::get_calling_uid();
         if !self.managed_or_system(uid, &account.r#type) {
             return Err(security(format!(
-                "uid {uid} cannot get visibility for accounts of type: {}",
+                "uid {uid} cannot get secrets for accounts of type: {}",
                 account.r#type
             )));
         }
-        Ok(self
-            .with_account(account, |e| {
-                (
-                    e.visibility
-                        .get(package)
-                        .copied()
-                        .unwrap_or(VISIBILITY_UNDEFINED),
-                    false,
-                )
-            })
-            .unwrap_or(VISIBILITY_UNDEFINED))
+        let store = locked(&self.store);
+        // the two legacy keys answer their stored value, else the user-managed default (:645-659)
+        for (key, default) in [
+            (
+                PACKAGE_NAME_KEY_LEGACY_VISIBLE,
+                VISIBILITY_USER_MANAGED_VISIBLE,
+            ),
+            (
+                PACKAGE_NAME_KEY_LEGACY_NOT_VISIBLE,
+                VISIBILITY_USER_MANAGED_NOT_VISIBLE,
+            ),
+        ] {
+            if package == key {
+                return Ok(match Core::stored_visibility(&store, account, key) {
+                    VISIBILITY_UNDEFINED => default,
+                    value => value,
+                });
+            }
+        }
+        if !self.can_caller_access_package(package, uid) {
+            return Ok(VISIBILITY_NOT_VISIBLE);
+        }
+        Ok(self.resolve_visibility(&store, account, package))
+    }
+
+    /// getAccountsAndVisibilityForPackage (:527-556): the system for every type, a caller for the types it manages; `account_type` None is the system's alone.
+    fn r#getAccountsAndVisibilityForPackage(
+        &self,
+        package_name: Option<&str>,
+        account_type: Option<&str>,
+    ) -> binder::Result<Option<Map>> {
+        let uid = ThreadState::get_calling_uid();
+        let package = package_name.unwrap_or_default();
+        let system = Core::is_system(uid);
+        let managed_types = self.types_for_caller(uid, system);
+        if account_type.is_some_and(|t| !managed_types.iter().any(|m| m == t))
+            || (account_type.is_none() && !system)
+        {
+            return Err(security(format!(
+                "getAccountsAndVisibilityForPackage() called from unauthorized uid {uid} with packageName={package}"
+            )));
+        }
+        let types = match account_type {
+            Some(t) => vec![t.to_owned()],
+            None => managed_types,
+        };
+        let mut map = Map::default();
+        if !self.can_caller_access_package(package, uid) {
+            log(format_args!(
+                "account: getAccountsAndVisibilityForPackage: package {package} not found"
+            ));
+        } else {
+            let store = locked(&self.store);
+            for (account, visibility) in self.accounts_with_visibility(&store, package, &types) {
+                map.entries
+                    .push((MapValue::Account(account), MapValue::Integer(visibility)));
+            }
+        }
+        atl_diag::answered(ACCOUNT_MANAGER, "getAccountsAndVisibilityForPackage");
+        Ok(Some(map))
+    }
+
+    /// getPackagesAndVisibilityForAccount (:583-607): the values stored for the account, package -> value.
+    fn r#getPackagesAndVisibilityForAccount(
+        &self,
+        account: Option<&Account>,
+    ) -> binder::Result<Option<Map>> {
+        let account = account.ok_or_else(|| null_pointer("account cannot be null"))?;
+        let uid = ThreadState::get_calling_uid();
+        if !self.managed_or_system(uid, &account.r#type) {
+            return Err(security(format!(
+                "uid {uid} cannot get secrets for account {}",
+                masked(&account.name)
+            )));
+        }
+        let values = locked(&self.store)
+            .find_all_visibility_values_for_account(&account.name, &account.r#type);
+        atl_diag::answered(ACCOUNT_MANAGER, "getPackagesAndVisibilityForAccount");
+        Ok(Some(Map {
+            entries: values
+                .into_iter()
+                .map(|(p, v)| (MapValue::String(Some(p)), MapValue::Integer(v)))
+                .collect(),
+        }))
     }
 
     /// getAuthToken (:3048-3270). customTokens (:3093-3099) skips the grant check and the token store. Otherwise: a granted caller gets the stored token (:3134-3145) if any; one
@@ -656,9 +1225,8 @@ impl IAccountManager for AccountService {
         let custom = description.custom_tokens;
         let granted = custom || self.permission_granted(uid, &account, &token_type);
         if !custom && granted {
-            let cached = locked(&self.store)
-                .get(&account.r#type, &account.name)
-                .and_then(|e| e.auth_tokens.get(&token_type).cloned());
+            let cached =
+                locked(&self.store).auth_token(&account.name, &account.r#type, &token_type);
             if let Some(token) = cached {
                 relay(&response, Reply::Result(token_bundle(&account, &token)));
                 return Ok(());
@@ -782,14 +1350,17 @@ impl IAccountManager for AccountService {
         let response = response
             .ok_or_else(|| null_pointer("response is null"))?
             .clone();
-        let uid = ThreadState::get_calling_uid();
         atl_diag::answered(ACCOUNT_MANAGER, "getAccountsByFeatures");
         let account_type = account_type.ok_or_else(|| illegal_argument("accountType is null"))?;
-        let accounts: Vec<Account> = self
-            .visible_accounts(uid, op_package_name.unwrap_or_default(), Some(account_type))
-            .into_iter()
-            .flatten()
-            .collect();
+        let accounts = if self.authenticator_types().iter().any(|t| t == account_type) {
+            self.visible_accounts(
+                op_package_name.unwrap_or_default(),
+                &[account_type.to_owned()],
+                false,
+            )
+        } else {
+            Vec::new()
+        };
         let Some((target, _)) = self.authenticator(account_type) else {
             relay(&response, Reply::Result(accounts_bundle(&[])?));
             return Ok(());
@@ -808,7 +1379,7 @@ impl IAccountManager for AccountService {
         Ok(())
     }
 
-    /// updateAppPermission: the grant a user gave the uid's package for a token type (a grant record in the store, read by permission_granted).
+    /// updateAppPermission (:6168-6182): the system alone; a grant is a row for (account, token type, uid), read by `permission_granted`.
     fn r#updateAppPermission(
         &self,
         account: Option<&Account>,
@@ -816,34 +1387,27 @@ impl IAccountManager for AccountService {
         uid: i32,
         value: bool,
     ) -> binder::Result<()> {
-        let account = account.ok_or_else(|| null_pointer("account is null"))?;
-        let token_type =
-            auth_token_type.ok_or_else(|| illegal_argument("authTokenType is null"))?;
         let caller = ThreadState::get_calling_uid();
-        if !self.managed_or_system(caller, &account.r#type) {
-            return Err(security(format!(
-                "uid {caller} cannot update app permissions of account type: {}",
-                account.r#type
-            )));
+        if !Core::is_system(caller) {
+            return Err(security(String::new()));
         }
-        let package = u32::try_from(uid)
-            .ok()
-            .and_then(|uid| self.package_of(uid))
-            .ok_or_else(|| illegal_argument("no package for uid"))?;
+        let (Some(account), Some(token_type), Ok(uid)) =
+            (account, auth_token_type, u32::try_from(uid))
+        else {
+            log(format_args!(
+                "account: updateAppPermission called with invalid arguments"
+            ));
+            return Ok(());
+        };
         atl_diag::answered(ACCOUNT_MANAGER, "updateAppPermission");
-        self.with_account(account, |e| {
-            let changed = if value {
-                e.grants
-                    .entry(token_type.to_owned())
-                    .or_default()
-                    .insert(package)
+        let store = locked(&self.store);
+        if let Some(id) = store.find_de_account_id(&account.name, &account.r#type) {
+            if value {
+                store.insert_grant(id, token_type, uid);
             } else {
-                e.grants
-                    .get_mut(token_type)
-                    .is_some_and(|packages| packages.remove(&package))
-            };
-            ((), changed)
-        });
+                store.delete_grants_by_account_id_auth_token_type_and_uid(id, token_type, uid);
+            }
+        }
         Ok(())
     }
 
@@ -863,7 +1427,7 @@ impl IAccountManager for AccountService {
                 .or_default()
                 .entry(package.clone())
                 .and_modify(|l| l.count += 1)
-                .or_insert(Listener { uid, count: 1 });
+                .or_insert(Listener { count: 1 });
         }
         atl_diag::answered(ACCOUNT_MANAGER, "registerAccountListener");
         Ok(())
@@ -1033,11 +1597,12 @@ fn token_reply(
         return Reply::Error(ERROR_INVALID_RESPONSE, "incorrect account type".to_owned());
     }
     if !custom {
-        let mut store = locked(store);
-        if let Some(entry) = store.get_mut(&kind, &name) {
-            entry.auth_tokens.insert(token_type.to_owned(), token);
-            store.changed();
-        }
+        let account = Account {
+            name,
+            r#type: kind,
+            access_id: None,
+        };
+        save_auth_token(store, &account, token_type, Some(&token));
     }
     Reply::Result(bundle)
 }
@@ -1051,7 +1616,7 @@ fn bundle_flag(bundle: &Bundle, key: &str) -> bool {
     })
 }
 
-/// The `account` binder, for `addService`. `system_dir` is the services state dir (None: the accounts stand in memory only); `activity` sends the change broadcasts.
+/// The `account` binder, for `addService`. `system_dir` is the services state dir the databases lie below (None: the accounts stand in memory only); `activity` sends the change broadcasts.
 pub fn new_binder(
     packages: Arc<PackageTable>,
     permissions: Arc<Permissions>,
@@ -1060,14 +1625,14 @@ pub fn new_binder(
 ) -> SpIBinder {
     let sessions = Sessions::new(activity.clone(), packages.clone());
     BnAccountManager::new_binder(
-        AccountService {
+        AccountService(Arc::new(Core {
             packages,
             permissions,
             activity,
             listeners: Mutex::new(HashMap::new()),
-            store: Arc::new(Mutex::new(Store::load(system_dir.as_deref()))),
+            store: Arc::new(Mutex::new(Store::open(system_dir.as_deref(), USER))),
             sessions,
-        },
+        })),
         BinderFeatures::default(),
     )
     .as_binder()
@@ -1094,5 +1659,41 @@ mod tests {
         // no options at all (a null Bundle): a new one holding the identity
         let bare = options_with_caller(None, 1000, 7).expect("extended");
         assert_eq!(bare.entries().expect("entries").len(), 2);
+    }
+
+    /// The visibility Map an app hands addAccountExplicitlyWithVisibility: String -> Integer entries are read, any other shape is skipped (expected values are the entries written here).
+    #[test]
+    fn visibility_map_entries_read_string_to_integer_only() {
+        let map = Map {
+            entries: vec![
+                (
+                    MapValue::String(Some("org.a".to_owned())),
+                    MapValue::Integer(1),
+                ),
+                (
+                    MapValue::String(Some("org.b".to_owned())),
+                    MapValue::Integer(3),
+                ),
+                (MapValue::String(Some("org.c".to_owned())), MapValue::Null),
+                (MapValue::Null, MapValue::Integer(2)),
+            ],
+        };
+        assert_eq!(
+            visibility_entries(Some(&map)),
+            [("org.a".to_owned(), 1), ("org.b".to_owned(), 3)]
+        );
+        assert!(visibility_entries(None).is_empty());
+    }
+
+    #[test]
+    fn masked_names_show_no_name() {
+        assert_eq!(masked("someone@example.test"), "s*(20)");
+        assert_eq!(masked(""), "*(0)");
+    }
+
+    #[test]
+    fn java_length_counts_utf16_units() {
+        assert_eq!(java_len("abc"), 3);
+        assert_eq!(java_len("\u{1F600}"), 2);
     }
 }

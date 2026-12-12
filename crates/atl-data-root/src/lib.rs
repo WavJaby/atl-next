@@ -6,6 +6,7 @@
 //! - `device/data/`: what is not yet per package: `system/` (SettingsProvider's /data/system), `dalvik-cache/`, `app/vmdl<session>.tmp` install staging (same filesystem as `apps/`, so commit is a rename), and `misc_ce/0/checkin` for GMS check-in metadata.
 //!   Later slices move them (system state -> `system/`, regenerable state -> the XDG cache root).
 //! - `system/`: the services' own state, no Android path (atl-services `--system-dir`): `shortcut_service/`, user 0's shortcuts (atl_services::shortcut); `package-state.json`, user 0's component enabled settings (atl_services::package_state);
+//!   `system_ce/0/accounts_ce.db` and `system_de/0/accounts_de.db`, the account service's AccountsDb databases at AOSP's relative paths (atl_services::account_store);
 //!   `packages.json`, every package's appId, code path, version and flags and the shared users' appIds (atl_services::package_settings, packages.xml's role).
 //! - `partitions/{product,system_ext}/`: the per-user partition sources (plan U1a, D-G3 a): every file below them is placed at the same path in the runtime root's /product or /system_ext at start ([`partitions`]).
 //!   Nothing else is a source: a file under another name, a link or a special file refuses the start. Read-only in every process that sees a partition.

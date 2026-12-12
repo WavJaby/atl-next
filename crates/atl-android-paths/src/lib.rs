@@ -126,6 +126,27 @@ pub const KEYSTORE_DB: &str = "/data/misc/keystore";
 pub fn keystore_db_host(data_root: &std::path::Path) -> std::path::PathBuf {
     data_root.join("system").join("keystore")
 }
+/// AccountManagerService's credential-encrypted database dir (`Environment.getDataSystemCeDirectory(user)`, AccountsDb.CE_DATABASE_NAME): `<DATA_SYSTEM_CE>/<user>/accounts_ce.db`.
+pub const DATA_SYSTEM_CE: &str = "/data/system_ce";
+/// Its device-encrypted database dir (`Environment.getDataSystemDeDirectory(user)`, AccountsDb.DE_DATABASE_NAME): `<DATA_SYSTEM_DE>/<user>/accounts_de.db`.
+pub const DATA_SYSTEM_DE: &str = "/data/system_de";
+/// Host path of the account service's CE database for `user` under the services' state dir (`--system-dir`, no app sandbox sees it): the AOSP path below the state dir.
+pub fn accounts_ce_db_host(system_dir: &std::path::Path, user: u32) -> std::path::PathBuf {
+    host_below(system_dir, DATA_SYSTEM_CE, user, "accounts_ce.db")
+}
+/// Host path of the account service's DE database for `user`, see [`accounts_ce_db_host`].
+pub fn accounts_de_db_host(system_dir: &std::path::Path, user: u32) -> std::path::PathBuf {
+    host_below(system_dir, DATA_SYSTEM_DE, user, "accounts_de.db")
+}
+fn host_below(
+    system_dir: &std::path::Path,
+    android_dir: &str,
+    user: u32,
+    file: &str,
+) -> std::path::PathBuf {
+    let rel = android_dir.trim_start_matches("/data/");
+    system_dir.join(rel).join(user.to_string()).join(file)
+}
 /// bionic's default property area path (`__system_properties_init` without `$ATL_PROP_AREA`): the sandbox's `/dev` is the broker's own, so the area is mounted there and no variable is needed.
 pub const PROPERTY_AREA: &str = "/dev/__properties__";
 /// The variable naming the property area file a process maps instead of `PROPERTY_AREA` (`ATL_PROP_AREA`): whoever starts the process sets it until the sandbox mounts the area there. The one definition: atl-bionic reads it, the launcher names it, atl-property-service prints it.

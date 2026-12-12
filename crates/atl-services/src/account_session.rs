@@ -61,6 +61,10 @@ pub(crate) enum Call {
         account: Account,
         features: Vec<Option<String>>,
     },
+    /// RemoveAccountSession (:2477-2518): getAccountRemovalAllowed.
+    RemoveAccount {
+        account: Account,
+    },
 }
 
 impl Call {
@@ -71,6 +75,7 @@ impl Call {
             Call::GetAuthTokenLabel { .. } => "getAuthTokenLabel",
             Call::AddAccount { .. } => "addAccount",
             Call::HasFeatures { .. } => "hasFeatures",
+            Call::RemoveAccount { .. } => "getAccountRemovalAllowed",
         }
     }
 }
@@ -255,6 +260,9 @@ impl Session {
             ),
             Call::HasFeatures { account, features } => {
                 auth.r#hasFeatures(Some(&response), Some(account), Some(features.as_slice()))
+            }
+            Call::RemoveAccount { account } => {
+                auth.r#getAccountRemovalAllowed(Some(&response), Some(account))
             }
         };
         if let Err(e) = sent {
