@@ -2084,10 +2084,20 @@ public class Main extends Activity {
                 map.put(CLIENT_PACKAGE, android.accounts.AccountManager.VISIBILITY_NOT_VISIBLE);
                 boolean mappedAdded = am.addAccountExplicitly(mapped, null, null, map);
                 // getPackagesAndVisibilityForAccount: the stored map; getAccountsAndVisibilityForPackage: what the hidden copy resolves for each account of the type
-                java.util.Map<String, Integer> stored = am.getPackagesAndVisibilityForAccount(mapped);
-                boolean pv = stored.size() == 2 && VISIBLE.equals(stored.get(HIDDEN_PACKAGE)) && NOT_VISIBLE.equals(stored.get(CLIENT_PACKAGE));
-                java.util.Map<android.accounts.Account, Integer> seen = am.getAccountsAndVisibilityForPackage(HIDDEN_PACKAGE, AUTH_TYPE);
-                boolean av = seen.size() == 2 && VISIBLE.equals(seen.get(mapped)) && USER_MANAGED_NOT_VISIBLE.equals(seen.get(a));
+                String pv;
+                try {
+                    java.util.Map<String, Integer> stored = am.getPackagesAndVisibilityForAccount(mapped);
+                    pv = String.valueOf(stored.size() == 2 && VISIBLE.equals(stored.get(HIDDEN_PACKAGE)) && NOT_VISIBLE.equals(stored.get(CLIENT_PACKAGE)));
+                } catch (Throwable t) {
+                    pv = "threw " + t;
+                }
+                String av;
+                try {
+                    java.util.Map<android.accounts.Account, Integer> seen = am.getAccountsAndVisibilityForPackage(HIDDEN_PACKAGE, AUTH_TYPE);
+                    av = String.valueOf(seen.size() == 2 && VISIBLE.equals(seen.get(mapped)) && USER_MANAGED_NOT_VISIBLE.equals(seen.get(a)));
+                } catch (Throwable t) {
+                    av = "threw " + t;
+                }
                 // setPassword drops the account's tokens (setPasswordInternal :2824)
                 am.setAuthToken(a, "atl.tt", "atl-tv");
                 boolean had = "atl-tv".equals(am.peekAuthToken(a, "atl.tt"));

@@ -62,9 +62,17 @@ fn w_value(p: &mut BorrowedParcel<'_>, v: &Value) -> Result<()> {
             w_i32(p, *i)
         }
         Value::Account(a) => {
+            // VAL_PARCELABLE is length-prefixed (Parcel.writeValue, isLengthPrefixed): the byte length of the class name and the body, back-patched
             w_i32(p, VAL_PARCELABLE)?;
+            let size_at = p.get_data_position();
+            w_i32(p, 0)?;
+            let start = p.get_data_position();
             w_str16(p, &Some(ACCOUNT_CLASS.to_owned()))?;
-            a.write(p)
+            a.write(p)?;
+            let end = p.get_data_position();
+            p.set_data_position_checked(size_at)?;
+            w_i32(p, end - start)?;
+            p.set_data_position_checked(end)
         }
     }
 }
@@ -74,7 +82,14 @@ fn r_value(p: &BorrowedParcel<'_>) -> Result<Value> {
         VAL_NULL => Value::Null,
         VAL_STRING => Value::String(r_str16(p)?),
         VAL_INTEGER => Value::Integer(r_i32(p)?),
-        VAL_PARCELABLE if r_str16(p)?.as_deref() == Some(ACCOUNT_CLASS) => {
+        VAL_PARCELABLE => {
+            // length-prefixed (Parcel.readValue): the length, then the class name and the body
+            r_i32(p)?;
+            if r_str16(p)?.as_deref() != Some(ACCOUNT_CLASS) {
+                return Err(crate::refuse(
+                    "java.util.Map (a Parcelable other than android.accounts.Account)",
+                ));
+            }
             Value::Account(Account::read(p)?)
         }
         VAL_IBINDER => Value::Binder(r_binder(p)?),
