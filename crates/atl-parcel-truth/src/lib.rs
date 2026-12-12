@@ -2,7 +2,7 @@
 //! JNI library of `xtask test parcel` (ParcelTruth.java, xtask-harness/testdata/parcel): `roundTrip(class, bytes, mode)` decodes a Java Parcel's marshalled bytes with atl-parcelables' codec of
 //! that class, requires every byte consumed, re-encodes, and returns the bytes; `lastError()` says why it returned null; `refused()` lists atl-parcelables' refusal counters.
 //! Bytes enter and leave AOSP's C++ Parcel through libbinder_ndk's AParcel_unmarshal / AParcel_marshal, the libbinder_rs parcel the codecs work on. Test-only, never shipped.
-//! `roundTripParcel(class, in, out)`, `rustHasFileDescriptors(class, in)`, `putCaller(in, out, uid, pid)` and `reputIntent(in, out, key)` work on Java `Parcel` objects themselves (AParcel_fromJavaParcel: a view of the Parcel's android::Parcel), since marshalled bytes carry no binder or descriptor objects.
+//! `roundTripParcel(class, in, out)`, `rustHasFileDescriptors(class, in)`, `putCaller(in, out, uid, pid)`, `reputIntent(in, out, key)` and `bundleKeyTypes(in)` work on Java `Parcel` objects themselves (AParcel_fromJavaParcel: a view of the Parcel's android::Parcel), since marshalled bytes carry no binder or descriptor objects.
 //! JNI is reached through the JNIEnv function table by index (libnativehelper/include_jni/jni.h struct JNINativeInterface, stable since JNI 1.1).
 #![cfg(feature = "converter")]
 #![allow(non_snake_case)]
@@ -217,6 +217,11 @@ fn put_caller(
     }
     b.write_to_parcel(dst)
         .map_err(|e| format!("encode refused: {e:?}"))
+}
+
+/// The key list the services log for the Bundle at `src` (account_session.rs `log_options`): `Bundle::key_types`.
+fn key_types(src: &BorrowedParcel<'_>) -> Result<String, String> {
+    Ok(decode_all::<Bundle>(src)?.key_types())
 }
 
 /// The Bundle at `src` with its Intent under `key` read in place and put back (atl-services account_session.rs `check_key_intent`'s read and write of KEY_INTENT), encoded into `dst`.
@@ -803,6 +808,28 @@ pub unsafe extern "C" fn Java_ParcelTruth_putCaller(
         Err(e) => {
             set_error(e);
             -1
+        }
+    }
+}
+
+/// `static native String bundleKeyTypes(Parcel in)`: [`key_types`] of the Bundle at `in`'s position (binder and descriptor objects included); null on failure (`lastError`).
+///
+/// # Safety
+/// Called by ART as that native method.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_ParcelTruth_bundleKeyTypes(
+    env: JniEnv,
+    _class: JObject,
+    input: JObject,
+) -> JObject {
+    // SAFETY: ART's arguments to this native method; `input` is a Parcel for the call
+    let text = unsafe { with_java_parcel(env, input, |src| key_types(src)) };
+    match text {
+        // SAFETY: ART's JNIEnv
+        Ok(text) => unsafe { java_string(env, &text) },
+        Err(e) => {
+            set_error(e);
+            std::ptr::null_mut()
         }
     }
 }

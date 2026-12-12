@@ -665,6 +665,7 @@ impl IAccountManager for AccountService {
             }
         }
         let call = if granted {
+            account_session::log_options("getAuthToken", "from client", options);
             Call::GetAuthToken {
                 account: account.clone(),
                 token_type: token_type.clone(),
@@ -716,6 +717,7 @@ impl IAccountManager for AccountService {
             .ok_or_else(|| illegal_argument("accountType is null"))?
             .to_owned();
         atl_diag::answered(ACCOUNT_MANAGER, "addAccount");
+        account_session::log_options("addAccount", "from client", options);
         let options = options_with_caller(
             options,
             ThreadState::get_calling_uid(),

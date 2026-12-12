@@ -3262,12 +3262,13 @@ const ACCOUNT_GONE_LINE: &str = "AtlTest: account: byType=0 all=0 types=2 add=tr
 /// (getAuthTokenLabel :3197-3221); addAccount -> the authenticator's KEY_INTENT naming its own activity, made explicit by checkKeyIntent (:5090-5132); an authenticator KEY_INTENT naming the
 /// client's activity (another signer) -> ERROR_CODE_INVALID_RESPONSE "invalid intent in bundle returned" (:5336-5342; AccountManager maps it to AuthenticatorException);
 /// getAccountsByTypeAndFeatures -> the account whose hasFeatures answers true, none for another feature (:4914-4948); addAccount's options reach the authenticator with the client's
-/// own uid and a pid (the host's, not the guest's myPid; KEY_CALLER_UID, KEY_CALLER_PID: addAccountAndLogMetrics :3520-3523; the fixture hands back what it saw, the client compares).
+/// own uid and a pid (the host's, not the guest's myPid; KEY_CALLER_UID, KEY_CALLER_PID: addAccountAndLogMetrics :3520-3523; the fixture hands back what it saw, the client compares); a client's
+/// options with a nested Bundle, a String[] and a binder reach it entry for entry, plus the package name AccountManager.addAccount adds (`options=ok`).
 /// App (managing, granted): getAuthToken of the non-custom type -> t1, stored (saveAuthTokenToDatabase :2705), so the second call and peekAuthToken read t1 without the authenticator
 /// (:3134-3145); the customTokens type asks the authenticator each time (c1, c2) and stores nothing (:3093-3099, peek null); an authenticator process killed mid-session -> onError
 /// REMOTE_EXCEPTION "disconnected" (onServiceDisconnected :5262-5267), not a hang (the fixture's wait is bounded at 20 s; a hang prints OperationCanceledException).
 const ACCOUNT_SESSIONS_LINE: &str = "AtlAccountClient: tokens grant=android.accounts.GrantCredentialsPermissionActivity \
-     add=com.example.atltest/com.example.atltest.Main evil=AuthenticatorException:invalid intent in bundle returned caller=uid:true,pid:true features=tok none=";
+     add=com.example.atltest/com.example.atltest.Main evil=AuthenticatorException:invalid intent in bundle returned caller=uid:true,pid:true options=ok features=tok none=";
 const ACCOUNT_TOKENS_LINE: &str = "AtlTest: account: tokens own=t1 again=t1 peek=t1 custom=c1,c2 customPeek=null \
      killed=AuthenticatorException:disconnected";
 

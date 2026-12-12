@@ -142,6 +142,8 @@ public class ParcelTruth {
     static native int putCaller(Parcel in, Parcel out, int uid, int pid);
     /// The Bundle at `in`'s position with its Intent under `key` read by the codec and put back, encoded into `out`: 0 = done, -1 = failed (lastError).
     static native int reputIntent(Parcel in, Parcel out, String key);
+    /// The key list the services log for the Bundle at `in`'s position, from the codec (Bundle::key_types); null = failed (lastError).
+    static native String bundleKeyTypes(Parcel in);
     /// The custom PointerIcon at `in`'s position read with the codec (every byte consumed): the text it read; null = failed (lastError).
     static native String parseCustomIcon(Parcel in);
 
@@ -412,8 +414,10 @@ public class ParcelTruth {
         checkBinder("Bundle:binder", echo);
         checkDescriptors("Bundle:fd", echo);
         checkPutCaller("Bundle:put-caller", echo);
+        checkPutCallerKinds("Bundle:put-caller-kinds", echo);
         checkIntentBinder("Intent:binder-extras", echo);
         checkKeyIntent("Bundle:key-intent", echo);
+        checkKeyTypes("Bundle:key-types", echo);
         // the alarm path (atl-services alarm.rs): the operation a set alarm is matched by, its IIntentSender's binder
         checkPendingIntent("PendingIntent", echo);
         // INotificationManager.enqueueNotificationWithTag (atl-services notification.rs): a notification without binders byte-equal, and one with a contentIntent and an Action through Java Parcels
@@ -920,6 +924,85 @@ public class ParcelTruth {
         }
     }
 
+    /// The same put over a client's options of every Parcel.writeValue kind a client may hand in (the entry walk must find each entry's end): the codec's output byte-equal to Java's Bundle.putInt on a copy
+    /// when the body has no objects, and with a binder inside a nested Bundle next to the same kinds, equal in size and entry by entry. A kind the walk gets wrong refuses the put or shifts the entries after it.
+    static void checkPutCallerKinds(String name, Binder echo) {
+        final int uid = 10003;
+        final int pid = 4242;
+        android.accounts.Account account = new android.accounts.Account("n", "t");
+        Bundle plain = new Bundle();
+        plain.putString("a", "b");
+        plain.putParcelable("acct", account);
+        android.util.SparseArray<android.accounts.Account> sparse = new android.util.SparseArray<>();
+        sparse.put(3, account);
+        Bundle kinds = new Bundle();
+        kinds.putString("str", "x");
+        kinds.putString("nullstr", null);
+        kinds.putInt("i", 1);
+        kinds.putLong("l", 2L);
+        kinds.putBoolean("z", true);
+        kinds.putDouble("d", 1.5);
+        kinds.putFloat("f", 2.5f);
+        kinds.putShort("sh", (short) 3);
+        kinds.putByte("by", (byte) 4);
+        kinds.putChar("c", 'c');
+        kinds.putCharSequence("cs", "seq");
+        kinds.putCharSequenceArray("csa", new CharSequence[] {"one", "two"});
+        kinds.putStringArray("sa", new String[] {"p", null, "q"});
+        kinds.putIntArray("ia", new int[] {1, 2, 3});
+        kinds.putLongArray("la", new long[] {1L});
+        kinds.putBooleanArray("za", new boolean[] {true, false, true});
+        kinds.putByteArray("ba", new byte[] {1, 2, 3});
+        kinds.putDoubleArray("da", new double[] {0.5});
+        kinds.putFloatArray("fa", new float[] {0.25f, 0.5f});
+        kinds.putParcelable("acct", account);
+        kinds.putParcelableArray("accts", new android.accounts.Account[] {account, account});
+        kinds.putParcelableArrayList("acctl", new ArrayList<>(java.util.List.of(account)));
+        kinds.putStringArrayList("list", new ArrayList<>(java.util.List.of("m", "n")));
+        kinds.putSparseParcelableArray("sparse", sparse);
+        kinds.putSerializable("ser", java.math.BigInteger.TEN);
+        kinds.putBundle("nested", plain);
+        kinds.putBundle("empty", new Bundle());
+        Bundle withBinder = new Bundle(kinds);
+        Bundle inner = new Bundle(plain);
+        inner.putBinder("binder", echo);
+        withBinder.putBundle("nestedBinder", inner);
+        StringBuilder said = new StringBuilder();
+        boolean ok = true;
+        for (Bundle b : new Bundle[] {kinds, withBinder}) {
+            Bundle expected = new Bundle(b);
+            expected.putInt("callerUid", uid);
+            expected.putInt("callerPid", pid);
+            Parcel in = written(b);
+            Parcel want = written(expected);
+            Parcel out = Parcel.obtain();
+            if (putCaller(in, out, uid, pid) != 0) {
+                result(false, name, "rust: " + lastError());
+                return;
+            }
+            boolean good = out.dataSize() == want.dataSize();
+            if (b == kinds) {
+                good &= java.util.Arrays.equals(out.marshall(), want.marshall());
+            }
+            out.setDataPosition(0);
+            Bundle back = Bundle.CREATOR.createFromParcel(out);
+            good &= new ArrayList<>(back.keySet()).equals(new ArrayList<>(expected.keySet()));
+            good &= back.getInt("callerUid", -1) == uid && back.getInt("callerPid", -1) == pid && account.equals(back.getParcelable("acct", android.accounts.Account.class));
+            Bundle nestedBack = back.getBundle("nested");
+            good &= nestedBack != null && "b".equals(nestedBack.getString("a")) && java.math.BigInteger.TEN.equals(back.getSerializable("ser", java.math.BigInteger.class));
+            if (b.containsKey("nestedBinder")) {
+                Bundle held = back.getBundle("nestedBinder");
+                good &= held != null && held.getBinder("binder") == echo && usable(held.getBinder("binder"));
+            }
+            said.append(b.size()).append(good ? "+2ok " : "+2BAD ");
+            ok &= good;
+            in.recycle();
+            want.recycle();
+            out.recycle();
+        }
+        result(ok, name, ok ? "callerUid/callerPid put over every common value kind, nested Bundles included: " + said : said.toString());
+    }
+
     /// Session.checkKeyIntent reads KEY_INTENT as an Intent and puts it back (:5090-5132) in the Bundle an authenticator returns; the Intent's extras hold the authenticator's own binder (the response it was
     /// handed), and the Bundle holds more entries. The codec's read in place and put back, against Java: the Intent equal to the sent one, the extras' binder the same object and answering, the other entries intact.
     static void checkKeyIntent(String name, Binder echo) {
@@ -944,6 +1027,69 @@ public class ParcelTruth {
         result(ok, name, ok ? "KEY_INTENT with a binder in its extras read in place and put back: same Intent, same binder, other entries intact" : "consumed " + consumed + ", intent " + got + ", binder " + binder);
         in.recycle();
         out.recycle();
+    }
+
+    /// The diagnostic key list of the options an authenticator is called with (atl-services account_session.rs `log_options`): entry count, each key with its value's kind, nested Bundles' entries in braces,
+    /// never a value. Against the list built from the Java Bundle's own entries and their classes (ArrayMap order = the order written), on a Play-like Bundle: a nested Bundle holding a binder, a String[] and a
+    /// deeper Bundle, an empty Bundle, a Parcelable (its class named), and plain values; the binder entry makes the body object-carrying.
+    static void checkKeyTypes(String name, Binder echo) {
+        Bundle deep = new Bundle();
+        deep.putLong("when", 5L);
+        Bundle nested = new Bundle();
+        nested.putBinder("binder", echo);
+        nested.putStringArray("allowedDomains", new String[] {"a.example"});
+        nested.putBundle("deep", deep);
+        nested.putBoolean("flag", true);
+        Bundle options = new Bundle();
+        options.putString("androidPackageName", "com.android.vending");
+        options.putInt("callerUid", 10003);
+        options.putBundle("nested", nested);
+        options.putBundle("empty", new Bundle());
+        options.putParcelable("intent", new Intent("org.atl.fixture.SIGN_IN"));
+        options.putIntArray("ints", new int[] {1, 2});
+        Parcel in = written(options);
+        String got = bundleKeyTypes(in);
+        String want = keyTypesOf(options);
+        result(want.equals(got), name, want.equals(got) ? want : "rust " + (got == null ? lastError() : got) + " java " + want);
+        in.recycle();
+    }
+
+    /// The expected key list, from the Bundle API: `<n> keys: ` and `key=Kind` per entry, a Bundle's entries in braces.
+    static String keyTypesOf(Bundle b) {
+        return b.size() == 0 ? "0 keys" : b.size() + " keys: " + entriesOf(b);
+    }
+
+    static String entriesOf(Bundle b) {
+        StringBuilder sb = new StringBuilder();
+        for (String key : b.keySet()) {
+            Object v = b.get(key);
+            if (sb.length() > 0) {
+                sb.append(' ');
+            }
+            sb.append(key).append('=');
+            if (v instanceof String) {
+                sb.append("String");
+            } else if (v instanceof Integer) {
+                sb.append("Int");
+            } else if (v instanceof Long) {
+                sb.append("Long");
+            } else if (v instanceof Boolean) {
+                sb.append("Boolean");
+            } else if (v instanceof IBinder) {
+                sb.append("IBinder");
+            } else if (v instanceof String[]) {
+                sb.append("String[]");
+            } else if (v instanceof int[]) {
+                sb.append("int[]");
+            } else if (v instanceof Bundle) {
+                sb.append("Bundle{").append(entriesOf((Bundle) v)).append('}');
+            } else if (v instanceof Parcelable) {
+                sb.append("Parcelable<").append(v.getClass().getName()).append('>');
+            } else {
+                sb.append("?").append(v == null ? "null" : v.getClass().getName());
+            }
+        }
+        return sb.toString();
     }
 
     /// An Intent whose extras hold a binder, the same way.

@@ -59,6 +59,7 @@ public class Auth extends Service {
                 // the identity the service put into the options (addAccountAndLogMetrics :3522-3523), handed back for the client to compare
                 result.putInt("seenCallerUid", options.getInt(AccountManager.KEY_CALLER_UID, -1));
                 result.putInt("seenCallerPid", options.getInt(AccountManager.KEY_CALLER_PID, -1));
+                result.putString("seenOptions", describe(options));
                 return result;
             }
 
@@ -104,6 +105,21 @@ public class Auth extends Service {
                 return result;
             }
         };
+    }
+
+    /**
+     * What the authenticator sees of addAccount's options, by the Bundle API only: the sorted key set, the nested Bundle's own entries (a Bundle and a String[] inside it), whether the binder
+     * entry is an IBinder, the client's package and two plain entries. `nested=null` when the nested Bundle did not arrive (a null Bundle is what a reader of it would trip on).
+     */
+    private static String describe(Bundle options) {
+        Bundle nested = options.getBundle("nested");
+        String[] domains = nested == null ? null : nested.getStringArray("allowedDomains");
+        return "keys=" + String.join(",", new java.util.TreeSet<>(options.keySet()))
+                + ";nested=" + (nested == null ? "null" : String.join("|", domains == null ? new String[] { "null" } : domains) + "/" + nested.getInt("n", -1))
+                + ";binder=" + (options.get("binder") instanceof IBinder)
+                + ";pkg=" + options.getString(AccountManager.KEY_ANDROID_PACKAGE_NAME)
+                + ";sa=" + String.join("|", options.getStringArray("sa") == null ? new String[] { "null" } : options.getStringArray("sa"))
+                + ";s=" + options.getString("s");
     }
 
     @Override

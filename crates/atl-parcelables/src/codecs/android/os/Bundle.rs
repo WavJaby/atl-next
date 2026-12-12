@@ -303,8 +303,15 @@ struct Span {
 /// bytes left over after the last entry, are refused (counted): the ranges would not be trustworthy.
 fn entry_spans(body: &Parcel) -> Result<(Vec<u8>, Vec<Span>)> {
     let (bytes, _) = body.data_with_objects();
-    let mut w = Words(&bytes);
-    let offset = |w: &Words| bytes.len() - w.0.len();
+    let spans = spans_in(body, &bytes, 0, bytes.len())?;
+    Ok((bytes, spans))
+}
+
+/// The entries of the map body at `bytes[from..to]` (`bytes` = `body`'s data; a nested Bundle's body lies inside its parent's): [`entry_spans`] of one level, with offsets into `bytes`.
+fn spans_in(body: &Parcel, bytes: &[u8], from: usize, to: usize) -> Result<Vec<Span>> {
+    let region = bytes.get(from..to).ok_or(StatusCode::NOT_ENOUGH_DATA)?;
+    let mut w = Words(region);
+    let offset = |w: &Words| to - w.0.len();
     let count =
         usize::try_from(w.i32()?).map_err(|_| crate::refuse("android.os.Bundle (count)"))?;
     let mut spans = Vec::new();
@@ -320,7 +327,7 @@ fn entry_spans(body: &Parcel) -> Result<(Vec<u8>, Vec<Span>)> {
             p.set_data_position_checked(len_i32(value)?)?;
             r_binder(p)?;
             let next = usize::try_from(p.get_data_position()).map_err(|_| StatusCode::BAD_VALUE)?;
-            w = Words(bytes.get(next..).ok_or(StatusCode::NOT_ENOUGH_DATA)?);
+            w = Words(bytes.get(next..to).ok_or(StatusCode::NOT_ENOUGH_DATA)?);
         } else {
             w.skip_value(kind)?;
         }
@@ -335,7 +342,86 @@ fn entry_spans(body: &Parcel) -> Result<(Vec<u8>, Vec<Span>)> {
     if !w.0.is_empty() {
         return Err(crate::refuse("android.os.Bundle (body length)"));
     }
-    Ok((bytes, spans))
+    Ok(spans)
+}
+
+/// The Parcel.writeValue kind's name for a diagnostic line; a Parcelable carries its class name (a type, not data).
+fn kind_name(kind: i32, class: Option<String>) -> String {
+    let name = match kind {
+        VAL_NULL => "Null",
+        VAL_STRING => "String",
+        VAL_INTEGER => "Int",
+        VAL_MAP => "Map",
+        VAL_BUNDLE => "Bundle",
+        VAL_PARCELABLE => return format!("Parcelable<{}>", class.as_deref().unwrap_or("?")),
+        VAL_SHORT => "Short",
+        VAL_LONG => "Long",
+        VAL_FLOAT => "Float",
+        VAL_DOUBLE => "Double",
+        VAL_BOOLEAN => "Boolean",
+        VAL_CHARSEQUENCE => "CharSequence",
+        VAL_LIST => "List",
+        VAL_SPARSEARRAY => "SparseArray",
+        VAL_BYTEARRAY => "byte[]",
+        VAL_STRINGARRAY => "String[]",
+        VAL_IBINDER => "IBinder",
+        VAL_PARCELABLEARRAY => "Parcelable[]",
+        VAL_OBJECTARRAY => "Object[]",
+        VAL_INTARRAY => "int[]",
+        VAL_LONGARRAY => "long[]",
+        VAL_BYTE => "Byte",
+        VAL_SERIALIZABLE => "Serializable",
+        VAL_BOOLEANARRAY => "boolean[]",
+        VAL_CHARSEQUENCEARRAY => "CharSequence[]",
+        VAL_DOUBLEARRAY => "double[]",
+        VAL_CHAR => "Char",
+        VAL_FLOATARRAY => "float[]",
+        other => return format!("kind{other}"),
+    };
+    name.to_owned()
+}
+
+/// Nested Bundles deeper than this are shown as `Bundle{...}` by [`Bundle::key_types`].
+const KEY_TYPES_DEPTH: usize = 4;
+
+/// `key=Type` per entry of `spans`, space-joined; a Bundle value is followed by its own entries in braces.
+fn render_spans(body: &Parcel, bytes: &[u8], spans: &[Span], depth: usize) -> String {
+    let word = |at: usize| {
+        let chunk = bytes.get(at..at + 4)?;
+        Some(i32::from_ne_bytes(chunk.try_into().ok()?))
+    };
+    let mut out = Vec::new();
+    for s in spans {
+        let class = (s.kind == VAL_PARCELABLE)
+            .then(|| {
+                // the length word, then the class name String16
+                let mut w = Words(bytes.get(s.value + 4..s.end)?);
+                w.string().ok().flatten()
+            })
+            .flatten();
+        let mut text = format!("{}={}", s.key, kind_name(s.kind, class));
+        if s.kind == VAL_BUNDLE {
+            let nested = match word(s.value) {
+                Some(n) if n < 0 => "(null)".to_owned(),
+                Some(0) => "{}".to_owned(),
+                Some(n) if depth == 0 => format!("{{...{n} bytes}}"),
+                Some(n) => {
+                    // the length word, the magic, then the body
+                    let from = s.value + 8;
+                    match spans_in(body, bytes, from, from + n as usize) {
+                        Ok(inner) => {
+                            format!("{{{}}}", render_spans(body, bytes, &inner, depth - 1))
+                        }
+                        Err(e) => format!("{{unwalkable {e:?}}}"),
+                    }
+                }
+                None => "{?}".to_owned(),
+            };
+            text.push_str(&nested);
+        }
+        out.push(text);
+    }
+    out.join(" ")
 }
 
 /// `from`'s bytes `start..end` with their objects appended to `to`; nothing for an empty range.
@@ -390,6 +476,23 @@ impl Bundle {
     /// Bundle.hasFileDescriptors (Bundle.java:431-440): the parcelled data holds a file descriptor object. AOSP checks it before it takes a Bundle from an app, see the module doc.
     pub fn has_file_descriptors(&self) -> bool {
         self.body.lock().has_file_descriptors()
+    }
+
+    /// The entry count and each key with its value's kind, nested Bundles' entries in braces (`3 keys: a=String b=Bundle{c=IBinder} d=Parcelable<android.content.Intent>`), never a value: for
+    /// a diagnostic line. Works on a body with binder or file descriptor objects; a body the walk cannot read gives its cause (counted as every refused walk is).
+    pub fn key_types(&self) -> String {
+        let body = self.body.lock();
+        if body.get_data_size() == 0 {
+            return "0 keys".to_owned();
+        }
+        match entry_spans(&body) {
+            Ok((bytes, spans)) => format!(
+                "{} keys: {}",
+                spans.len(),
+                render_spans(&body, &bytes, &spans, KEY_TYPES_DEPTH)
+            ),
+            Err(e) => format!("unwalkable {e:?}"),
+        }
     }
 
     /// The body's bytes. A body with binder or file descriptor objects has none (Parcel::marshal refuses it): refused and counted.

@@ -10,6 +10,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.os.Binder;
 import android.os.Bundle;
 import android.os.Process;
 import android.util.Log;
@@ -25,6 +26,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 public class Main extends Activity {
     private static final String TAG = "AtlAccountClient";
+    private static final String PACKAGE = "com.example.atlclient";
     private static final String APP = "com.example.atltest";
     private static final String HIDDEN = "com.example.atlhidden";
     private static final String AUTH_TYPE = "org.atl.fixture.account";
@@ -91,7 +93,7 @@ public class Main extends Activity {
     /**
      * G6c's session rows (app.rs ACCOUNT_TOKENS), run off the main thread (AccountManagerFuture refuses it): `grant=` the KEY_INTENT component class of getAuthToken on the app's
      * non-custom account (no grant: AOSP's grant intent), `add=` the KEY_INTENT component of addAccount (the authenticator's own activity), `evil=` addAccount whose authenticator
-     * names this package's activity (checkKeyIntent refuses it), `features=` the account names getAccountsByTypeAndFeatures returns for the feature, `none=` for another feature, `caller=` the identity the authenticator saw in addAccount's options.
+     * names this package's activity (checkKeyIntent refuses it), `features=` the account names getAccountsByTypeAndFeatures returns for the feature, `none=` for another feature, `caller=` the identity the authenticator saw in addAccount's options, `options=` a Play-like options Bundle (nested Bundle, String[], binder) as the authenticator saw it.
      */
     private static String sessions(AccountManager am) {
         Account tok = new Account("tok", TOKENS_TYPE);
@@ -99,8 +101,36 @@ public class Main extends Activity {
         String add = intentOf(am.addAccount(AUTH_TYPE, null, null, null, null, null, null), false);
         String evil = intentOf(am.addAccount(AUTH_TYPE, "atl.evil", null, null, null, null, null), false);
         String caller = callerOf(am.addAccount(AUTH_TYPE, null, null, null, null, null, null));
-        return "grant=" + grant + " add=" + add + " evil=" + evil + " caller=" + caller
+        String options = optionsOf(am.addAccount(AUTH_TYPE, null, null, playLikeOptions(), null, null, null));
+        return "grant=" + grant + " add=" + add + " evil=" + evil + " caller=" + caller + " options=" + options
                 + " features=" + names(am, "feature.a") + " none=" + names(am, "feature.b");
+    }
+
+    /** What a client like Play hands addAccount: plain entries, a nested Bundle holding a String[] and an int, a String[], and a binder. */
+    private static Bundle playLikeOptions() {
+        Bundle nested = new Bundle();
+        nested.putStringArray("allowedDomains", new String[] { "a.example", "b.example" });
+        nested.putInt("n", 7);
+        Bundle options = new Bundle();
+        options.putString("s", "v");
+        options.putStringArray("sa", new String[] { "x", "y" });
+        options.putBundle("nested", nested);
+        options.putBinder("binder", new Binder());
+        return options;
+    }
+
+    /**
+     * What the authenticator saw of {@link #playLikeOptions}, against what AOSP hands it: the client's entries unchanged plus KEY_ANDROID_PACKAGE_NAME (AccountManager.addAccount :1957) and
+     * KEY_CALLER_UID / KEY_CALLER_PID (addAccountAndLogMetrics :3522-3523). `ok`, or `got:<the authenticator's report>`, or the exception's class and message.
+     */
+    private static String optionsOf(AccountManagerFuture<Bundle> future) {
+        final String expected = "keys=androidPackageName,binder,callerPid,callerUid,nested,s,sa;nested=a.example|b.example/7;binder=true;pkg=" + PACKAGE + ";sa=x|y;s=v";
+        try {
+            String seen = future.getResult(WAIT_S, TimeUnit.SECONDS).getString("seenOptions");
+            return expected.equals(seen) ? "ok" : "got:" + seen;
+        } catch (Exception e) {
+            return e.getClass().getSimpleName() + ":" + e.getMessage();
+        }
     }
 
     /** The identity the authenticator saw in addAccount's options (callerUid, callerPid) (uid against this process's own, pid present): `uid:true,pid:true`, or the exception's class and message. */

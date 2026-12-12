@@ -148,6 +148,13 @@ pub(crate) fn start(sessions: &Arc<Sessions>, target: Target, call: Call, done: 
     }
 }
 
+/// One diagnostic line of the options Bundle of `call` as seen at `stage` ("from client", "to authenticator"): entry count, each key with its value's kind, never a value. Keys and kinds are
+/// not account data; the pair of lines shows what the client handed in and what the authenticator was handed (which entries the service added, which survived the splice).
+pub(crate) fn log_options(call: &str, stage: &str, options: Option<&Bundle>) {
+    let seen = options.map_or_else(|| "null".to_owned(), Bundle::key_types);
+    log(format_args!("account {call} options {stage}: {seen}"));
+}
+
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -198,6 +205,21 @@ impl Session {
                 ));
             }
         };
+        if let Call::AddAccount {
+            account_type,
+            token_type,
+            features,
+            ..
+        } = &self.call
+        {
+            // scope and feature names, not account data
+            log(format_args!(
+                "account session addAccount: type {account_type} authTokenType {token_type:?} requiredFeatures {features:?}"
+            ));
+        }
+        if let Call::GetAuthToken { options, .. } | Call::AddAccount { options, .. } = &self.call {
+            log_options(self.call.name(), "to authenticator", Some(options));
+        }
         atl_diag::sent("IAccountAuthenticator", self.call.name());
         let response = BnAccountAuthenticatorResponse::new_binder(
             Response {
