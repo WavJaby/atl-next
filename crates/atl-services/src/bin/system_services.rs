@@ -176,6 +176,8 @@ const RESTRICTIONS: &str = "restrictions";
 const GRAMMATICAL_INFLECTION: &str = "grammatical_inflection";
 /// Context.AUTH_SERVICE (BiometricManager's SystemServiceRegistry fetcher uses getServiceOrThrow, so an absent one is a null manager).
 const AUTH: &str = "auth";
+/// The name RecoveryController and LockPatternUtils look ILockSettings up by (ServiceManager.getService, so an absent one is a null binder).
+const LOCK_SETTINGS: &str = "lock_settings";
 /// The name StorageManager looks IStorageManager up by (StorageManager.java:326).
 const MOUNT: &str = "mount";
 /// Context.CLIPBOARD_SERVICE.
@@ -665,6 +667,13 @@ fn main() -> Result<()> {
             atl_services::auth::new_binder(Arc::clone(&permissions)),
         )
         .context("addService auth")?;
+    }
+    if !a.omit_service.iter().any(|s| s == LOCK_SETTINGS) {
+        binder::add_service(
+            LOCK_SETTINGS,
+            atl_services::lock_settings::new_binder(Arc::clone(&permissions), a.system_dir.clone()),
+        )
+        .context("addService lock_settings")?;
     }
     binder::add_service(
         PROCESS_INFO,
