@@ -752,7 +752,7 @@ pub const FIRST_APP_UID: u32 = 10_001;
 const OWN_APP_ID_ROWS: [&str; 2] = [WEBVIEW_PROVIDER, VENDING];
 
 /// Platform rows that are packages: the boot scan (atl-services install.rs `scan`) finds each one placed. [`OWN_APP_ID_ROWS`] plus the settings provider (shared uid 1000, so no app id of its own).
-const PACKAGE_ROWS: [&str; 3] = [SETTINGS_PROVIDER, WEBVIEW_PROVIDER, VENDING];
+const PACKAGE_ROWS: [&str; 4] = [SETTINGS_PROVIDER, PROVISION, WEBVIEW_PROVIDER, VENDING];
 
 /// One atld run.
 pub struct Run {
@@ -1768,7 +1768,7 @@ impl Runtime {
     }
 
     /// The platform packages of the boot scan (PackageManagerService scanSystemDirs) this runtime places: framework-res (package `android`, every run) + [`PACKAGE_ROWS`] (by default the settings
-    /// provider and the WebView provider) = 3. A gate's own placed fixture APKs come on top.
+    /// provider, Provision and the WebView provider) = 4. A gate's own placed fixture APKs come on top.
     pub fn platform_packages(&self) -> usize {
         1 + self.placed(&PACKAGE_ROWS)
     }

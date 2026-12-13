@@ -3223,6 +3223,12 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     } else {
         rt
     };
+    // the ime stage's client-death rows count the services' InputMethodManager clients, so the fixture is the only one: no Provision, which would be another
+    let rt = if matches!(args.stage, Stage::Ime) {
+        rt.without_provision()
+    } else {
+        rt
+    };
     // the move stage's second output, as Android's display
     let moved = nested
         .as_ref()
