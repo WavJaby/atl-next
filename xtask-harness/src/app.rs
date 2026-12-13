@@ -88,9 +88,6 @@ pub struct Args {
     /// The invalidate break: invalidateAuthToken refuses a caller that does not manage the type (atld `--invalidate-owner-check`), so the client's invalidate row must go red.
     #[arg(long)]
     invalidate_break: bool,
-    /// The net-sync break: the activity listener answers BAD_TYPE and the sync requests BAD_VALUE (atld `--net-sync-errors`), so the netactive and sync rows must go red.
-    #[arg(long)]
-    net_sync_break: bool,
     /// The switch-off run (atld `--grant-notifications false`, OD5's off = AOSP): POST_NOTIFICATIONS starts denied, so the app's request is dismissed (PERMISSION_DISMISSED).
     /// On (default): the grant is the state (PERMISSION_GRANTED_BY_DEFAULT), and the notification rows judge the on mode.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -196,7 +193,6 @@ pub fn remote(root: &Path, a: &crate::remote::TestArgs) -> Result<ExitCode> {
         job_runner_break: false,
         account_break: false,
         invalidate_break: false,
-        net_sync_break: false,
         grant_notifications: true,
         legacy_no_libc: false,
         priority_break: false,
@@ -478,9 +474,15 @@ const SERVICE_LINES: [(&str, &str, Option<&str>); 44] = [
     (
         "connectivity",
         "AtlTest: netactive: ",
-        Some("listener=ok active=true removed=ok"),
+        Some(
+            "addDefaultNetworkActiveListener=ok isDefaultNetworkActive=true removeDefaultNetworkActiveListener=ok",
+        ),
     ),
-    ("content", "AtlTest: sync: ", Some("legacy=ok request=ok")),
+    (
+        "content",
+        "AtlTest: sync: ",
+        Some("requestSync(account,authority,extras)=ok requestSync(SyncRequest)=ok"),
+    ),
     (
         "permissionmgr",
         "AtlTest: permission: ",
@@ -3048,11 +3050,6 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     };
     let rt = if args.invalidate_break {
         rt.with_invalidate_owner_check()
-    } else {
-        rt
-    };
-    let rt = if args.net_sync_break {
-        rt.with_net_sync_errors()
     } else {
         rt
     };

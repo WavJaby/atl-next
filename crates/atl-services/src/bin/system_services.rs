@@ -112,9 +112,6 @@ struct Args {
     /// Test only: invalidateAuthToken refuses a caller that does not manage the type, the deliberate break of the app gate's invalidate row (AOSP checks no caller).
     #[arg(long)]
     invalidate_owner_check: bool,
-    /// Test only: the activity-listener methods answer BAD_TYPE and the sync requests BAD_VALUE, the deliberate break of the app gate's netactive and sync rows (what a descriptor mismatch and an undecodable SyncRequest answered).
-    #[arg(long)]
-    net_sync_errors: bool,
     /// What an unhandled Back on a Task's launcher root does: `minimize` (Android 12+ moveTaskToBack; the app keeps running) or `close` (the root finishes; pre-Android-12).
     #[arg(long, value_parser = parse_root_back, default_value = "minimize")]
     root_back: RootBack,
@@ -608,11 +605,13 @@ fn main() -> Result<()> {
         ),
     )
     .context("addService input_method")?;
-    binder::add_service(
-        CONTENT,
-        atl_services::content::new_binder(Arc::clone(&permissions), a.net_sync_errors),
-    )
-    .context("addService content")?;
+    if !a.omit_service.iter().any(|s| s == CONTENT) {
+        binder::add_service(
+            CONTENT,
+            atl_services::content::new_binder(Arc::clone(&permissions)),
+        )
+        .context("addService content")?;
+    }
     // the uid state shortcut, appops and audio read (AMInternal.getUidProcessState + uid observer history): the activity manager's, one source
     let uid_views: atl_services::uid_state::UidViews = {
         let activity = activity.clone();
@@ -715,7 +714,6 @@ fn main() -> Result<()> {
                 sticky_activity.broadcast_as_system_max_api(intent, true, max);
             }),
             jobs.network_listener(),
-            a.net_sync_errors,
         )
         .context("connectivity watch")?;
         binder::add_service(CONNECTIVITY, connectivity).context("addService connectivity")?;

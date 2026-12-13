@@ -1648,7 +1648,7 @@ public class Main extends Activity {
     private static final String SYNC_AUTHORITY = "org.atl.fixture.sync";
 
     /**
-     * "legacy=<ok|threw ...> request=<ok|threw ...>": ContentResolver.requestSync(account, authority, extras) and requestSync(SyncRequest) of a one-off request for the fixture's account type and sync adapter
+     * "requestSync(account,authority,extras)=<ok|threw ...> requestSync(SyncRequest)=<ok|threw ...>": ContentResolver.requestSync(account, authority, extras) and requestSync(SyncRequest) of a one-off request for the fixture's account type and sync adapter
      * (IContentService.syncAsUser: the SyncRequest is parsed by the services). Neither may throw; the services count the hand-over to their absent SyncManager (app.rs SYNC_HANDOVER).
      */
     private String sync() {
@@ -1672,14 +1672,14 @@ public class Main extends Activity {
             } catch (Throwable t) {
                 request = "threw " + t;
             }
-            return "legacy=" + legacy + " request=" + request;
+            return "requestSync(account,authority,extras)=" + legacy + " requestSync(SyncRequest)=" + request;
         } catch (Throwable t) {
             return "threw " + t;
         }
     }
 
     /**
-     * "listener=<ok|threw ...> active=<bool> removed=<ok|threw ...>": ConnectivityManager.addDefaultNetworkActiveListener (registerNetworkActivityListener), isDefaultNetworkActive and removeDefaultNetworkActiveListener.
+     * "addDefaultNetworkActiveListener=<ok|threw ...> isDefaultNetworkActive=<bool> removeDefaultNetworkActiveListener=<ok|threw ...>": ConnectivityManager.addDefaultNetworkActiveListener (registerNetworkActivityListener), isDefaultNetworkActive and removeDefaultNetworkActiveListener.
      * The services read the listener's binder as a typed interface, so they query its descriptor back in this process; that query must be answered. "absent" when getSystemService returns null.
      */
     private String netActive() {
@@ -1705,7 +1705,7 @@ public class Main extends Activity {
             } catch (Throwable t) {
                 removed = "threw " + t;
             }
-            return "listener=" + added + " active=" + active + " removed=" + removed;
+            return "addDefaultNetworkActiveListener=" + added + " isDefaultNetworkActive=" + active + " removeDefaultNetworkActiveListener=" + removed;
         } catch (Throwable t) {
             return "threw " + t;
         }
