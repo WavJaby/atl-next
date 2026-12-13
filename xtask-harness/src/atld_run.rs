@@ -641,6 +641,8 @@ pub struct Runtime {
     account_add: bool,
     /// invalidateAuthToken accepts any caller (AOSP) unless this is set (`--invalidate-owner-check`, the app gate's invalidate break).
     invalidate_owner_check: bool,
+    /// The activity listener and the sync requests answer transport errors (`--net-sync-errors`, the app gate's net-sync break).
+    net_sync_errors: bool,
     /// POST_NOTIFICATIONS starts granted (atld `--grant-notifications`, the desktop default on) unless this is cleared: the app gate's switch-off run, AOSP's denied state.
     grant_notifications: bool,
     /// An unhandled Back finishes an activity unless this is cleared (`--no-back-finish`, the dialog gate's back sub-gate's deliberate break).
@@ -1271,6 +1273,7 @@ impl Runtime {
             job_runner: true,
             account_add: true,
             invalidate_owner_check: false,
+            net_sync_errors: false,
             grant_notifications: true,
             back_finish: true,
             close_task: true,
@@ -1832,6 +1835,12 @@ impl Runtime {
     /// invalidateAuthToken refuses a caller that does not manage the type (atld `--invalidate-owner-check`): the app gate's invalidate row must then fail.
     pub fn with_invalidate_owner_check(mut self) -> Self {
         self.invalidate_owner_check = true;
+        self
+    }
+
+    /// The activity listener answers BAD_TYPE and the sync requests BAD_VALUE (atld `--net-sync-errors`): the app gate's netactive and sync rows must then fail.
+    pub fn with_net_sync_errors(mut self) -> Self {
+        self.net_sync_errors = true;
         self
     }
 
@@ -2690,6 +2699,9 @@ impl Runtime {
         }
         if self.invalidate_owner_check {
             cmd.arg("--invalidate-owner-check");
+        }
+        if self.net_sync_errors {
+            cmd.arg("--net-sync-errors");
         }
         cmd.args([
             "--grant-notifications",

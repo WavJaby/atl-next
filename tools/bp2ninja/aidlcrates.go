@@ -676,4 +676,3 @@ func (g *Graph) resolveAidlJar(m *Module) *aidlJar {
 	}
 	return info
 }
-

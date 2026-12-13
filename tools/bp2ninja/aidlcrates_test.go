@@ -278,3 +278,36 @@ func TestAidlCrates(t *testing.T) {
 		t.Errorf("stray codec: %v", err)
 	}
 }
+
+// A served aidl source takes the jarjar rules of the Java modules that compile it (srcs through defaults, less exclude_srcs), so its Rust stub answers the descriptor the shipped Java stub does.
+func TestAidlJarjarRules(t *testing.T) {
+	g := graphFor(t, map[string]string{
+		"jj/Android.bp": `java_defaults { name: "jjdef", srcs: ["a/**/*.aidl", "c/*.aidl"], exclude_srcs: ["c/Skipped.aidl"] }
+java_library { name: "libjj", defaults: ["jjdef"], jarjar_rules: "rules.txt" }
+java_library { name: "libplain", srcs: ["d/*.aidl"] }`,
+		"jj/rules.txt":      "rule a.IJ android.net.connectivity.@0\n",
+		"jj/a/IJ.aidl":      "package a; interface IJ {}",
+		"jj/c/Skipped.aidl": "package c; interface Skipped {}",
+		"jj/c/Kept.aidl":    "package c; interface Kept {}",
+		"jj/d/IPlain.aidl":  "package d; interface IPlain {}",
+		"jj/e/IFree.aidl":   "package e; interface IFree {}",
+	})
+	rules := func(path string) []string {
+		var out []string
+		for _, r := range g.aidlJarjarRules(srcFile{path: path, root: "jj"}) {
+			out = append(out, strings.TrimPrefix(r.path, g.tree+"/"))
+		}
+		return out
+	}
+	for path, want := range map[string][]string{
+		"jj/a/IJ.aidl":      {"jj/rules.txt"},
+		"jj/c/Kept.aidl":    {"jj/rules.txt"},
+		"jj/c/Skipped.aidl": nil,
+		"jj/d/IPlain.aidl":  nil,
+		"jj/e/IFree.aidl":   nil,
+	} {
+		if got := rules(path); !slices.Equal(got, want) {
+			t.Errorf("%s: rules %v, want %v (problems %v)", path, got, want, g.problems)
+		}
+	}
+}

@@ -54,6 +54,8 @@ fn alive(entry: &Entry) -> bool {
 struct ContentService {
     permissions: Arc<Permissions>,
     observers: Mutex<Vec<Entry>>,
+    /// The test-only break `--net-sync-errors`: the sync requests answer BAD_VALUE, the status an undecodable SyncRequest answered.
+    net_sync_errors: bool,
 }
 
 impl Interface for ContentService {}
@@ -300,6 +302,9 @@ impl ContentService {
         extras: Option<&Bundle>,
         periodic: bool,
     ) -> binder::Result<()> {
+        if self.net_sync_errors {
+            return Err(StatusCode::BAD_VALUE.into());
+        }
         let uid = ThreadState::get_calling_uid();
         let exempt = extras.is_some_and(|b| {
             b.texts()
@@ -324,11 +329,12 @@ impl ContentService {
 }
 
 /// A new content service binder.
-pub fn new_binder(permissions: Arc<Permissions>) -> SpIBinder {
+pub fn new_binder(permissions: Arc<Permissions>, net_sync_errors: bool) -> SpIBinder {
     BnContentService::new_binder(
         ContentService {
             permissions,
             observers: Mutex::new(Vec::new()),
+            net_sync_errors,
         },
         BinderFeatures::default(),
     )

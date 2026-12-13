@@ -517,6 +517,8 @@ fn send_agent_callback(request: &NetworkRequest, messenger: &SpIBinder, code: i3
 
 struct ConnectivityService {
     shared: Arc<Shared>,
+    /// The test-only break `--net-sync-errors`: the activity-listener methods answer BAD_TYPE, the status they answered while their listener's descriptor did not match the Java one.
+    net_sync_errors: bool,
 }
 
 impl ConnectivityService {
@@ -612,11 +614,15 @@ impl ConnectivityService {
 
 impl Interface for ConnectivityService {}
 
-/// RemoteCallbackList.register / unregister (a null callback: `callback.asBinder()` throws NullPointerException).
+/// RemoteCallbackList.register / unregister (a null callback: `callback.asBinder()` throws NullPointerException); `net_sync_errors` is the break's BAD_TYPE.
 fn listener_present(
     l: Option<&Strong<dyn INetworkActivityListener>>,
     method: &str,
+    net_sync_errors: bool,
 ) -> binder::Result<()> {
+    if net_sync_errors {
+        return Err(binder::StatusCode::BAD_TYPE.into());
+    }
     match l {
         Some(_) => Ok(()),
         None => Err(Status::new_exception_str(
@@ -820,7 +826,7 @@ impl IConnectivityManager for ConnectivityService {
         &self,
         l: Option<&Strong<dyn INetworkActivityListener>>,
     ) -> binder::Result<()> {
-        listener_present(l, "registerNetworkActivityListener")
+        listener_present(l, "registerNetworkActivityListener", self.net_sync_errors)
     }
 
     /// unregisterNetworkActivityListener (:4205): RemoteCallbackList.unregister, which also takes a null listener as a NullPointerException.
@@ -828,7 +834,7 @@ impl IConnectivityManager for ConnectivityService {
         &self,
         l: Option<&Strong<dyn INetworkActivityListener>>,
     ) -> binder::Result<()> {
-        listener_present(l, "unregisterNetworkActivityListener")
+        listener_present(l, "unregisterNetworkActivityListener", self.net_sync_errors)
     }
 
     /// isDefaultNetworkActive (:4213): mIsDefaultNetworkActive, true at start and whenever the default network changes without an idle timer; no timer is ever set here (module doc).
@@ -856,6 +862,7 @@ pub fn start(
     host: HostNetwork,
     sticky: StickyBroadcast,
     listener: NetworkListener,
+    net_sync_errors: bool,
 ) -> io::Result<SpIBinder> {
     let shared = Arc::new(Shared {
         permissions,
@@ -891,7 +898,10 @@ pub fn start(
     shared.publish();
     Ok(
         BnConnectivityManager::new_binder(
-            ConnectivityService { shared },
+            ConnectivityService {
+                shared,
+                net_sync_errors,
+            },
             BinderFeatures::default(),
         )
         .as_binder(),
