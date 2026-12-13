@@ -1342,10 +1342,9 @@ impl ActivityManager {
         self.inner.task_changed(task);
     }
 
-    /// The oldest Task the process `pid` shows (its launch Task while that lives); None for a process that shows none. TASK_INFO answers it to the window the process opens at its start;
-    /// every other hosted Task reaches the process by OPEN_TASK.
+    /// The Task TASK_INFO answers to the window the process `pid` opens at its start ([`Tasks::starting_window_task`]); every other hosted Task reaches the process by OPEN_TASK.
     pub(crate) fn task_of_process(&self, pid: i32) -> Option<TaskId> {
-        self.inner.tasks.hosted_by(pid).first().copied()
+        self.inner.tasks.starting_window_task(pid)
     }
 
     /// A start chose a Task to show (activity_task::Started.open), after the machine lock: a new Task counts for its uid as a launch Task does (open_tasks, uid state). The window: OPEN_TASK
@@ -1391,7 +1390,7 @@ impl ActivityManager {
         self.inner.bind_waiting_start(waiting);
     }
 
-    /// The process `task` was launched in ([`Self::task_of_process`]'s inverse): the process whose window shows the Task. None when none lives.
+    /// The host process of `task`: the one whose window shows it. None when none lives.
     pub(crate) fn process_of_task(&self, task: TaskId) -> Option<AppProcess> {
         self.inner.process_of_task(task)
     }
@@ -2116,9 +2115,9 @@ impl Inner {
         }
     }
 
-    /// A registered UI agent releases a pending process to bind. Every Task the process hosts beyond the one TASK_INFO answered (the oldest, [`ActivityManager::task_of_process`]) gets its
-    /// OPEN_TASK now: a start whose OPEN_TASK found no agent yet (a bind at the deadline, before REGISTER). If the oldest left before REGISTER, the window TASK_INFO opened is the next one's and
-    /// that one is skipped: kept, since TASK_INFO answers the oldest hosted Task too.
+    /// A registered UI agent releases a pending process to bind. Every Task the process hosts but the one TASK_INFO answered ([`Tasks::starting_window_task`]) gets its
+    /// OPEN_TASK now: a start whose OPEN_TASK found no agent yet (a bind at the deadline, before REGISTER), and a Task with no starting window. If the oldest left before REGISTER, the
+    /// window TASK_INFO opened is the next one's and that one is skipped: kept, since TASK_INFO answers the oldest hosted Task too.
     fn ui_registered(&self, process: AppProcess) {
         {
             let mut st = self.state();
@@ -2126,8 +2125,11 @@ impl Inner {
                 log(format_args!("bind {} by=register: {e}", process));
             }
         }
-        for task in self.tasks.hosted_by(process.pid).into_iter().skip(1) {
-            self.send_open_task(task, None);
+        let at_start = self.tasks.starting_window_task(process.pid);
+        for task in self.tasks.hosted_by(process.pid) {
+            if Some(task) != at_start {
+                self.send_open_task(task, None);
+            }
         }
         // the Tasks it shows for another process's window (W1): a viewer started before its agent registered
         for task in self.tasks.viewed_by(process.pid) {
@@ -5658,6 +5660,8 @@ mod tests {
     #[test]
     fn open_task_reaches_the_host_at_register_and_at_a_start() {
         let (am, process) = bind_gate_manager();
+        // post-boot starts: the launch Task has a starting window
+        am.inner.tasks.enable_display();
         let size = crate::tasks::TaskSize {
             width: 700,
             height: 900,
@@ -5728,6 +5732,8 @@ mod tests {
     #[test]
     fn open_task_reaches_host_when_attach_precedes_register() {
         let (am, process) = bind_gate_manager();
+        // post-boot starts: the launch Task has a starting window
+        am.inner.tasks.enable_display();
         let size = crate::tasks::TaskSize {
             width: 700,
             height: 900,

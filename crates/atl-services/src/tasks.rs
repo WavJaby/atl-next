@@ -65,6 +65,8 @@ struct TaskRecord<C> {
     config_seq: i32,
     /// The requested orientation of the top activity at the last orientation check (replace_top_orientation); None before the first.
     top_orientation: Option<i32>,
+    /// the host's window opens at its process's start, as the starting window; fixed when the Task is made (ActivityRecord.addStartingWindow:2280 adds none while `!okToDisplay()`)
+    starting_window: bool,
 }
 
 /// What a window's frame and surface position are computed from (WindowState.mAttrs + mRequestedWidth/Height): set at addToDisplay, replaced by each relayout, read again by `resized`.
@@ -146,6 +148,8 @@ struct State<C> {
     declared: Option<Declaration>,
     /// `DisplayModel::of(monitor, declared)` turned by `rotation`, of the last monitor (atld's at start, then each window's report: set_monitor); the monitor itself is not kept, nothing reads it
     display: DisplayModel,
+    /// WindowManagerService.mDisplayEnabled: false while the boot starts run, true from [`Tasks::enable_display`] on
+    display_enabled: bool,
     /// the display's rotation under fixed-orientation requests (request_orientation): 0 at start, and only a declared display that obeys requests leaves it
     rotation: i32,
     tasks: BTreeMap<TaskId, TaskRecord<C>>,
@@ -170,6 +174,7 @@ impl<C> State<C> {
         State {
             declared,
             display,
+            display_enabled: false,
             rotation: ROTATION_0,
             tasks: BTreeMap::new(),
             last_id: 0,
@@ -299,11 +304,27 @@ impl<C: Clone + PartialEq> Tasks<C> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// WindowManagerService.enableScreenAfterBoot: Tasks made from now on get a starting window, earlier ones keep none.
+    pub fn enable_display(&self) {
+        self.lock().display_enabled = true;
+    }
+
+    /// The Task whose window the process `pid` opens at its start: the oldest it hosts, when that Task has a starting window. None: the process opens nothing before OPEN_TASK.
+    pub fn starting_window_task(&self, pid: i32) -> Option<TaskId> {
+        self.lock()
+            .tasks
+            .iter()
+            .find(|(_, t)| t.host == pid)
+            .filter(|(_, t)| t.starting_window)
+            .map(|(id, _)| *id)
+    }
+
     /// A new Task of the app `owner` (its uid) made by a start of `package`, at `size`, shown by the process `host` (pid): a process start's launch Task or a start into a new Task.
     pub fn new_task(&self, owner: u32, package: &str, host: i32, size: TaskSize) -> TaskId {
         let mut st = self.lock();
         st.last_id = st.last_id.checked_add(1).expect("TaskId space exhausted");
         let id = TaskId(st.last_id);
+        let starting_window = st.display_enabled;
         st.tasks.insert(
             id,
             TaskRecord {
@@ -316,6 +337,7 @@ impl<C: Clone + PartialEq> Tasks<C> {
                 size,
                 config_seq: 0,
                 top_orientation: None,
+                starting_window,
             },
         );
         id
@@ -840,6 +862,22 @@ mod tests {
     type Handle = u32;
     /// The pid of the process showing the tests' Tasks.
     const HOST: i32 = 4321;
+
+    /// A Task made before the display is enabled has no starting window, at its host's start or later; one made after it does.
+    #[test]
+    fn a_boot_task_has_no_starting_window() {
+        let t = tasks();
+        let boot = t.new_task(7, "com.example.app", HOST, three_quarters());
+        assert_eq!(t.starting_window_task(HOST), None);
+        t.enable_display();
+        assert_eq!(t.starting_window_task(HOST), None);
+        // the oldest hosted Task decides: a later one of the same host is not opened at the start
+        t.new_task(7, "com.example.app", HOST, three_quarters());
+        assert_eq!(t.starting_window_task(HOST), None);
+        let launched = t.new_task(7, "com.example.app", HOST + 1, three_quarters());
+        assert_eq!(t.starting_window_task(HOST + 1), Some(launched));
+        assert_eq!(t.host(boot), Some(HOST));
+    }
 
     /// A process shows its Tasks oldest first; a removed Task leaves the lookups, its tokens and its followers, and the others stay.
     #[test]

@@ -1105,6 +1105,8 @@ fn main() -> Result<()> {
     writeln!(std::io::stderr(), "services: ready")?;
     // the persistent apps start first (ActivityManagerService.systemReady), then the start-time broadcasts
     activity.start_persistent_apps();
+    // the boot starts are made: Tasks from here on get a starting window (AOSP enableScreenAfterBoot follows the systemReady starts)
+    tasks.enable_display();
     // the start-time broadcasts: the install's package broadcasts, then the boot ones (UserController's order); processes are ready here, so no before-boot flag
     activity.package_broadcasts(&installed.reports, &installed.audience, &package_monitors);
     activity.boot_completed();
