@@ -54,10 +54,11 @@ impl Part for SyncRequest {
         let is_authority = r_bool(p)?;
         let is_expedited = r_bool(p)?;
         let is_scheduled_as_expedited_job = r_bool(p)?;
-        let account_to_sync = match r_class(p, ACCOUNT, "android.content.SyncRequest.mAccountToSync")? {
-            None => None,
-            Some(()) => Some(Account::read(p)?),
-        };
+        let account_to_sync =
+            match r_class(p, ACCOUNT, "android.content.SyncRequest.mAccountToSync")? {
+                None => None,
+                Some(()) => Some(Account::read(p)?),
+            };
         Ok(Self {
             extras,
             sync_flex_time_secs,

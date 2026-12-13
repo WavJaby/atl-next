@@ -896,16 +896,14 @@ pub fn start(
     }
     shared.refresh(&host);
     shared.publish();
-    Ok(
-        BnConnectivityManager::new_binder(
-            ConnectivityService {
-                shared,
-                net_sync_errors,
-            },
-            BinderFeatures::default(),
-        )
-        .as_binder(),
+    Ok(BnConnectivityManager::new_binder(
+        ConnectivityService {
+            shared,
+            net_sync_errors,
+        },
+        BinderFeatures::default(),
     )
+    .as_binder())
 }
 
 #[cfg(test)]

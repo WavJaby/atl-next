@@ -279,11 +279,7 @@ impl ContentService {
                 Some("syncAsUser: null SyncRequest"),
             ));
         };
-        if request.is_periodic
-            && !self
-                .permissions
-                .holds(uid, &[WRITE_SYNC_SETTINGS], false)
-        {
+        if request.is_periodic && !self.permissions.holds(uid, &[WRITE_SYNC_SETTINGS], false) {
             return Err(Status::new_exception_str(
                 ExceptionCode::SECURITY,
                 Some(format!(
@@ -307,8 +303,10 @@ impl ContentService {
         }
         let uid = ThreadState::get_calling_uid();
         let exempt = extras.is_some_and(|b| {
-            b.texts()
-                .is_ok_and(|keys| keys.iter().any(|(k, _)| k == SYNC_VIRTUAL_EXTRAS_EXEMPTION_FLAG))
+            b.texts().is_ok_and(|keys| {
+                keys.iter()
+                    .any(|(k, _)| k == SYNC_VIRTUAL_EXTRAS_EXEMPTION_FLAG)
+            })
         });
         if exempt && uid != ROOT_UID && uid != SHELL_UID && uid != SYSTEM_UID {
             return Err(Status::new_exception_str(
