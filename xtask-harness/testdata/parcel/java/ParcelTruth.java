@@ -445,6 +445,11 @@ public class ParcelTruth {
         check("InputDevice", inputDevice(-1, "Virtual", "atl:virtual-keyboard", InputDevice.SOURCE_KEYBOARD, InputDevice.KEYBOARD_TYPE_ALPHABETIC, keymap), InputDevice.CREATOR);
         check("InputDevice:pointer", inputDevice(1, "ATL pointer", "atl:pointer", InputDevice.SOURCE_MOUSE, 0, keymap), InputDevice.CREATOR);
         check("Rect", new Rect(1, 2, 3, 4), Rect.CREATOR);
+        // IWindowSession.setInsets' touchable region: an L shape (two rects) and the empty one
+        android.graphics.Region region = new android.graphics.Region(0, 0, 10, 10);
+        region.union(new Rect(0, 10, 4, 20));
+        check("Region", region, android.graphics.Region.CREATOR);
+        check("Region:empty", new android.graphics.Region(), android.graphics.Region.CREATOR);
         // IStatusBarService.requestAddTile's icon (atl-services status_bar.rs): a resource, a tinted one with a blend mode, a URI one
         check("Icon:resource", android.graphics.drawable.Icon.createWithResource("com.example.app", 0x7f080001), android.graphics.drawable.Icon.CREATOR);
         check("Icon:tinted", android.graphics.drawable.Icon.createWithResource("com.example.app", 0x7f080002).setTintList(android.content.res.ColorStateList.valueOf(0xff112233)).setTintBlendMode(android.graphics.BlendMode.SRC_OVER), android.graphics.drawable.Icon.CREATOR);

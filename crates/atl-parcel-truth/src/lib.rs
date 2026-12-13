@@ -42,7 +42,7 @@ use atl_parcelables::android::content::{
     AttributionSource, ComponentName, Intent, IntentFilter, SyncRequest,
 };
 use atl_parcelables::android::graphics::drawable::Icon;
-use atl_parcelables::android::graphics::{Point, Rect};
+use atl_parcelables::android::graphics::{Point, Rect, Region};
 use atl_parcelables::android::hardware::OverlayProperties;
 use atl_parcelables::android::hardware::display::WifiDisplayStatus;
 use atl_parcelables::android::location::provider::ProviderProperties;
@@ -492,6 +492,7 @@ fn round_trip(class: &str, input: &[u8], mode: i32) -> Result<Vec<u8>, String> {
         "android.view.DisplayInfo" => round_trip_as::<DisplayInfo>(input, mode),
         "android.graphics.Rect" => round_trip_as::<Rect>(input, mode),
         "android.graphics.Point" => round_trip_as::<Point>(input, mode),
+        "android.graphics.Region" => round_trip_as::<Region>(input, mode),
         "android.graphics.drawable.Icon" => round_trip_as::<Icon>(input, mode),
         "android.hardware.OverlayProperties" => round_trip_as::<OverlayProperties>(input, mode),
         // AttributionSource.writeToParcel is AttributionSourceState.writeToParcel; the Java reading constructor needs a binder transaction, so the structured state is the ground truth

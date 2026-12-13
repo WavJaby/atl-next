@@ -80,6 +80,7 @@ pub mod android {
     pub mod graphics {
         pub mod Point;
         pub mod Rect;
+        pub mod Region;
         pub mod drawable {
             pub mod Icon;
         }
