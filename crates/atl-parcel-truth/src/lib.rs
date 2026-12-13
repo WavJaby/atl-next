@@ -38,7 +38,9 @@ use atl_parcelables::android::content::pm::{
     ProviderInfoList, ServiceInfo, UserInfo,
 };
 use atl_parcelables::android::content::res::{CompatibilityInfo, Configuration};
-use atl_parcelables::android::content::{AttributionSource, ComponentName, Intent, IntentFilter};
+use atl_parcelables::android::content::{
+    AttributionSource, ComponentName, Intent, IntentFilter, SyncRequest,
+};
 use atl_parcelables::android::graphics::drawable::Icon;
 use atl_parcelables::android::graphics::{Point, Rect};
 use atl_parcelables::android::hardware::OverlayProperties;
@@ -451,6 +453,7 @@ fn round_trip(class: &str, input: &[u8], mode: i32) -> Result<Vec<u8>, String> {
         >(input, mode),
         "android.content.pm.ConfigurationInfo" => round_trip_as::<ConfigurationInfo>(input, mode),
         "android.content.pm.InstallSourceInfo" => round_trip_as::<InstallSourceInfo>(input, mode),
+        "android.content.SyncRequest" => round_trip_as::<SyncRequest>(input, mode),
         "android.content.pm.PackageManager$Property" => {
             round_trip_as::<PackageManager_Property>(input, mode)
         }

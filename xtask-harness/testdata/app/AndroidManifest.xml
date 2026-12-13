@@ -116,6 +116,13 @@
             </intent-filter>
             <meta-data android:name="android.accounts.AccountAuthenticator" android:resource="@xml/authenticator_tokens" />
         </service>
+        <!-- Main.sync's sync adapter (res/xml/syncadapter.xml) for the authenticator's account type -->
+        <service android:name=".AtlSync" android:exported="false">
+            <intent-filter>
+                <action android:name="android.content.SyncAdapter" />
+            </intent-filter>
+            <meta-data android:name="android.content.SyncAdapter" android:resource="@xml/syncadapter" />
+        </service>
         <service android:name=".Auth$Malformed" android:exported="false">
             <intent-filter>
                 <action android:name="android.accounts.AccountAuthenticator" />

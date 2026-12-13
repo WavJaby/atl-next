@@ -311,6 +311,14 @@ public class ParcelTruth {
         check("InstallSourceInfo", new android.content.pm.InstallSourceInfo("com.example.init", null, "com.example.orig", "com.example.inst", "com.example.owner", 3),
                 android.content.pm.InstallSourceInfo.CREATOR);
         check("InstallSourceInfo:none", new android.content.pm.InstallSourceInfo(null, null, null, null, null, 0), android.content.pm.InstallSourceInfo.CREATOR);
+        // IContentService.sync / syncAsUser's SyncRequest (ContentResolver.requestSync): a one-off for an account and authority with custom extras and the config flags, and a periodic one (flex and run times)
+        Bundle syncExtras = new Bundle();
+        syncExtras.putString("atl.sync", "fixture");
+        syncExtras.putBoolean(android.content.ContentResolver.SYNC_EXTRAS_MANUAL, true);
+        check("SyncRequest", new android.content.SyncRequest.Builder().setSyncAdapter(new android.accounts.Account("atl", "org.atl.fixture.account"), "org.atl.fixture.sync")
+                .setExtras(syncExtras).setExpedited(true).setNoRetry(true).syncOnce().build(), android.content.SyncRequest.CREATOR);
+        check("SyncRequest:periodic", new android.content.SyncRequest.Builder().setSyncAdapter(new android.accounts.Account("atl", "org.atl.fixture.account"), "org.atl.fixture.sync")
+                .syncPeriodic(3600, 600).setDisallowMetered(true).build(), android.content.SyncRequest.CREATOR);
         // IPackageManager.queryProperty's elements: each value type once (application ones have no class), then the reply list
         check("Property:string", new android.content.pm.PackageManager.Property("p.s", "v", "com.example.app", "com.example.app.Main"), android.content.pm.PackageManager.Property.CREATOR);
         check("Property:boolean", new android.content.pm.PackageManager.Property("p.b", true, "com.example.app", null), android.content.pm.PackageManager.Property.CREATOR);

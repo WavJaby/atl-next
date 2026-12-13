@@ -11,6 +11,9 @@
 //! agent only while the agent satisfies the request's capabilities, and is dropped on release or the death of the caller's binder. Messages as ConnectivityService.callCallbackForRequest builds them.
 //! Not modelled (counted or silent): other request types, the PendingIntent forms, onLosing (linger) on a default-network switch, blocked reasons (always none),
 //! FLAG_RECEIVER_REGISTERED_ONLY_BEFORE_BOOT (S9), EXTRA_INET_CONDITION, delivery groups.
+//! Data activity (LegacyNetworkActivityTracker): ConnectivityService marks the default network idle only through netd idle timers on a cellular or Wi-Fi interface, and reports it active again to the listeners.
+//! A Linux host has no radio idle state to track (behaviour decision, rule 3), so the default network is always active (mIsDefaultNetworkActive's initial value, which every default-network change without a timer restores), a registered listener is
+//! never called, and registering or removing one keeps nothing; the sticky ACTION_DATA_ACTIVITY_CHANGE is never sent. The listener's binder is still typed-read by the stub, whose descriptor is the shipped (jarjar'd) Java one.
 //! Known divergence: getNetworkInfo(type) for a type without an agent answers null where AOSP makes a fake DISCONNECTED NetworkInfo (getFilteredNetworkInfoForType -> makeFakeNetworkInfo).
 
 use std::io::{self, Write};
@@ -20,6 +23,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use atl_aidl::aidl::android::net::IConnectivityManager::{
     BnConnectivityManager, IConnectivityManager,
 };
+use atl_aidl::aidl::android::net::INetworkActivityListener::INetworkActivityListener;
 use atl_aidl::aidl::android::os::IMessenger::IMessenger;
 use atl_parcelables::android::net::{
     LinkProperties, Network, NetworkCapabilities, NetworkInfo, NetworkRequest, ProxyInfo,
@@ -32,7 +36,7 @@ use atl_parcelables::codecs::android::os::Bundle::Value;
 use atl_platform_host::{Connectivity, DefaultNetwork, LinkKind, NetworkSource, PlatformNetwork};
 use binder::{
     BinderFeatures, DeathRecipient, ExceptionCode, FromIBinder, IBinder, Interface, SpIBinder,
-    Status, ThreadState,
+    Status, Strong, ThreadState,
 };
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -608,6 +612,20 @@ impl ConnectivityService {
 
 impl Interface for ConnectivityService {}
 
+/// RemoteCallbackList.register / unregister (a null callback: `callback.asBinder()` throws NullPointerException).
+fn listener_present(
+    l: Option<&Strong<dyn INetworkActivityListener>>,
+    method: &str,
+) -> binder::Result<()> {
+    match l {
+        Some(_) => Ok(()),
+        None => Err(Status::new_exception_str(
+            ExceptionCode::NULL_POINTER,
+            Some(format!("{method}: null INetworkActivityListener")),
+        )),
+    }
+}
+
 impl IConnectivityManager for ConnectivityService {
     /// getActiveNetworkInfo -> getFilteredNetworkInfo of the default network: its NetworkInfo (nothing blocks it), null without one.
     fn r#getActiveNetworkInfo(&self) -> binder::Result<Option<NetworkInfo>> {
@@ -794,6 +812,28 @@ impl IConnectivityManager for ConnectivityService {
         self.shared
             .register(uid as u32, request, &messenger.target, binder)
             .map(Some)
+    }
+
+    /// registerNetworkActivityListener (ConnectivityService.java:4197): RemoteCallbackList.register, no permission check; a null listener is the NullPointerException `register` throws.
+    /// Nothing is kept: the default network never goes idle here (module doc), so the listener would never be called.
+    fn r#registerNetworkActivityListener(
+        &self,
+        l: Option<&Strong<dyn INetworkActivityListener>>,
+    ) -> binder::Result<()> {
+        listener_present(l, "registerNetworkActivityListener")
+    }
+
+    /// unregisterNetworkActivityListener (:4205): RemoteCallbackList.unregister, which also takes a null listener as a NullPointerException.
+    fn r#unregisterNetworkActivityListener(
+        &self,
+        l: Option<&Strong<dyn INetworkActivityListener>>,
+    ) -> binder::Result<()> {
+        listener_present(l, "unregisterNetworkActivityListener")
+    }
+
+    /// isDefaultNetworkActive (:4213): mIsDefaultNetworkActive, true at start and whenever the default network changes without an idle timer; no timer is ever set here (module doc).
+    fn r#isDefaultNetworkActive(&self) -> binder::Result<bool> {
+        Ok(true)
     }
 
     /// releaseNetworkRequest: forgets the caller's own request, or any for the system uid (getNriForAppRequest). No UNAVAIL callback: AOSP sends none on release.

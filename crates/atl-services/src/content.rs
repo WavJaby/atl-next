@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! The `content` service (ContentResolver.CONTENT_SERVICE_NAME, ContentResolver.java:3925): the converter's IContentService stub over ContentService.java's observer registry. Which observers
 //! hear a notification is observer_rules.rs; this keeps the registrations and dispatches. Dispatch is one onChangeEtc per observer, as ContentService.ObserverCollector.dispatch does, but at once:
-//! AOSP delays it for background processes, and ATL has no process states. Sync is not kept (the SyncManager does not run): NOTIFY_SYNC_TO_NETWORK is counted, and every sync method stays
-//! counted as unimplemented. Provider access (ActivityManagerInternal.checkContentProviderAccess) is not checked: the M2 services keep no provider table, so any authority is accepted.
+//! AOSP delays it for background processes, and ATL has no process states. Sync is not kept (the SyncManager does not run): NOTIFY_SYNC_TO_NETWORK is counted, the three requests (requestSync, sync,
+//! syncAsUser) are validated as ContentService validates them and then counted `unimplemented` at the hand-over to the SyncManager, and every other sync method answers UNKNOWN_TRANSACTION. Provider access (ActivityManagerInternal.checkContentProviderAccess) is not checked: the M2 services keep no provider table, so any authority is accepted.
 //! A dead observer's death recipient only sets a flag, and its entry leaves on the next read of the list. A recipient must not be dropped inside its own callback: dropping it gives up the
 //! callback's cookie.
 
@@ -13,7 +13,10 @@ use atl_aidl::aidl::android::content::IContentService::{
     BnContentService, EnforcePermission, IContentService,
 };
 use atl_aidl::aidl::android::database::IContentObserver::IContentObserver;
+use atl_parcelables::android::accounts::Account;
+use atl_parcelables::android::content::SyncRequest;
 use atl_parcelables::android::net::Uri;
+use atl_parcelables::android::os::Bundle;
 use binder::{
     BinderFeatures, DeathRecipient, ExceptionCode, FromIBinder, IBinder, Interface, SpIBinder,
     Status, StatusCode, Strong, ThreadState,
@@ -21,7 +24,7 @@ use binder::{
 
 use crate::observer_rules::{Watch, segments};
 use crate::packages::Permissions;
-use atl_services_types::permission;
+use atl_services_types::permission::{self, ROOT_UID, SHELL_UID, SYSTEM_UID};
 
 /// The interface name counters use.
 const INTERFACE: &str = "IContentService";
@@ -29,6 +32,11 @@ const INTERFACE: &str = "IContentService";
 const NOTIFY_SYNC_TO_NETWORK: i32 = 1 << 0;
 /// UserHandle.USER_CURRENT (UserHandle.java:61): the caller's user.
 const USER_CURRENT: i32 = -2;
+/// ContentService.enforceCrossUserPermission's permission for another user, and syncAsUser's for a periodic request.
+const INTERACT_ACROSS_USERS_FULL: &str = "android.permission.INTERACT_ACROSS_USERS_FULL";
+const WRITE_SYNC_SETTINGS: &str = "android.permission.WRITE_SYNC_SETTINGS";
+/// ContentResolver.SYNC_VIRTUAL_EXTRAS_EXEMPTION_FLAG (ContentResolver.java:247).
+const SYNC_VIRTUAL_EXTRAS_EXEMPTION_FLAG: &str = "v_exemption";
 
 /// One registration: the observer's binder, what it watches, and the death link that sets `dead`. The recipient is held here so the link lasts as long as the entry.
 struct Entry {
@@ -210,6 +218,107 @@ impl IContentService for ContentService {
             // oneway: only a dead observer fails here, and its entry leaves on the next read of the list
             let _ = proxy.r#onChangeEtc(self_change, Some(got.as_slice()), flags, target);
         }
+        Ok(())
+    }
+
+    /// ContentService.requestSync (:610-): the extras must hold only the kinds ContentResolver.validateSyncExtrasBundle allows (an app's Bundle came through ContentResolver.requestSync, which validated it
+    /// already), then the shared checks and the (unmodelled) SyncManager.
+    fn r#requestSync(
+        &self,
+        _account: Option<&Account>,
+        _authority: Option<&str>,
+        extras: Option<&Bundle>,
+        _calling_package: Option<&str>,
+    ) -> binder::Result<()> {
+        let user = permission::user_id(ThreadState::get_calling_uid()) as i32;
+        self.schedule_sync(user, extras, false)
+    }
+
+    /// ContentService.sync (:650): syncAsUser for the caller's own user.
+    fn r#sync(
+        &self,
+        request: Option<&SyncRequest>,
+        _calling_package: Option<&str>,
+    ) -> binder::Result<()> {
+        let user = permission::user_id(ThreadState::get_calling_uid()) as i32;
+        self.sync_request(request, user)
+    }
+
+    /// ContentService.syncAsUser (:669).
+    fn r#syncAsUser(
+        &self,
+        request: Option<&SyncRequest>,
+        user_id: i32,
+        _calling_package: Option<&str>,
+    ) -> binder::Result<()> {
+        self.sync_request(request, user_id)
+    }
+}
+
+impl ContentService {
+    /// A SyncRequest as syncAsUser takes it: the cross-user check, then the extras and the request kind (a periodic one needs WRITE_SYNC_SETTINGS).
+    fn sync_request(&self, request: Option<&SyncRequest>, user_id: i32) -> binder::Result<()> {
+        let uid = ThreadState::get_calling_uid();
+        if permission::user_id(uid) as i32 != user_id
+            && !self
+                .permissions
+                .holds(uid, &[INTERACT_ACROSS_USERS_FULL], false)
+        {
+            return Err(Status::new_exception_str(
+                ExceptionCode::SECURITY,
+                Some(format!(
+                    "no permission to request sync as user: {user_id}: uid {uid} lacks {INTERACT_ACROSS_USERS_FULL}"
+                )),
+            ));
+        }
+        let Some(request) = request else {
+            return Err(Status::new_exception_str(
+                ExceptionCode::NULL_POINTER,
+                Some("syncAsUser: null SyncRequest"),
+            ));
+        };
+        if request.is_periodic
+            && !self
+                .permissions
+                .holds(uid, &[WRITE_SYNC_SETTINGS], false)
+        {
+            return Err(Status::new_exception_str(
+                ExceptionCode::SECURITY,
+                Some(format!(
+                    "no permission to write the sync settings: uid {uid} lacks {WRITE_SYNC_SETTINGS}"
+                )),
+            ));
+        }
+        self.schedule_sync(user_id, request.extras.as_ref(), request.is_periodic)
+    }
+
+    /// What follows hasAccountAccess / hasAuthorityAccess in ContentService: validateExtras (the exemption flag is for root, shell and system) and the hand-over to the SyncManager, which does not run: counted, nothing is
+    /// scheduled. The two access checks only decide whether the SyncManager sees the request (a refusal returns quietly), so an engine-less service leaves them out. An extras body the codec cannot walk skips the flag check.
+    fn schedule_sync(
+        &self,
+        _user_id: i32,
+        extras: Option<&Bundle>,
+        periodic: bool,
+    ) -> binder::Result<()> {
+        let uid = ThreadState::get_calling_uid();
+        let exempt = extras.is_some_and(|b| {
+            b.texts()
+                .is_ok_and(|keys| keys.iter().any(|(k, _)| k == SYNC_VIRTUAL_EXTRAS_EXEMPTION_FLAG))
+        });
+        if exempt && uid != ROOT_UID && uid != SHELL_UID && uid != SYSTEM_UID {
+            return Err(Status::new_exception_str(
+                ExceptionCode::SECURITY,
+                Some("Invalid extras specified."),
+            ));
+        }
+        atl_diag::unimplemented_api!(&format!(
+            "{INTERFACE}.{} (no SyncManager)",
+            if periodic {
+                "updateOrAddPeriodicSync"
+            } else {
+                "scheduleSync"
+            }
+        ));
         Ok(())
     }
 }

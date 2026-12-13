@@ -1294,6 +1294,7 @@ public class Main extends Activity {
         mediaPlayer();
         Log.i("AtlTest", "connectivity: " + connectivity());
         Log.i("AtlTest", "netactive: " + netActive());
+        Log.i("AtlTest", "sync: " + sync());
         Log.i("AtlTest", "permission: " + permission());
         Log.i("AtlTest", "notification: " + channels());
         Log.i("AtlTest", "channelgroups: " + channelGroups());
@@ -1638,6 +1639,40 @@ public class Main extends Activity {
             done.await(CALLBACK_WAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
             cm.unregisterNetworkCallback(cb);
             return line + " callback=" + got.get() + listen(cm);
+        } catch (Throwable t) {
+            return "threw " + t;
+        }
+    }
+
+    /** The authority of the fixture's sync adapter (res/xml/syncadapter.xml, AtlSync) for {@link #AUTH_TYPE} accounts. */
+    private static final String SYNC_AUTHORITY = "org.atl.fixture.sync";
+
+    /**
+     * "legacy=<ok|threw ...> request=<ok|threw ...>": ContentResolver.requestSync(account, authority, extras) and requestSync(SyncRequest) of a one-off request for the fixture's account type and sync adapter
+     * (IContentService.syncAsUser: the SyncRequest is parsed by the services). Neither may throw; the services count the hand-over to their absent SyncManager (app.rs SYNC_HANDOVER).
+     */
+    private String sync() {
+        try {
+            final android.accounts.Account account = new android.accounts.Account(ACCOUNT_NAME, AUTH_TYPE);
+            final Bundle extras = new Bundle();
+            extras.putBoolean(android.content.ContentResolver.SYNC_EXTRAS_MANUAL, true);
+            extras.putString("atl.sync", "fixture");
+            String legacy;
+            try {
+                android.content.ContentResolver.requestSync(account, SYNC_AUTHORITY, extras);
+                legacy = "ok";
+            } catch (Throwable t) {
+                legacy = "threw " + t;
+            }
+            String request;
+            try {
+                android.content.ContentResolver.requestSync(new android.content.SyncRequest.Builder()
+                        .setSyncAdapter(account, SYNC_AUTHORITY).setExtras(extras).syncOnce().build());
+                request = "ok";
+            } catch (Throwable t) {
+                request = "threw " + t;
+            }
+            return "legacy=" + legacy + " request=" + request;
         } catch (Throwable t) {
             return "threw " + t;
         }

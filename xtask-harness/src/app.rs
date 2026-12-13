@@ -306,7 +306,11 @@ const NULL_SERVICES: &str = "adb advanced_protection ambient_context app_functio
 /// a SecurityException for an invalid authenticator set (BiometricService.canAuthenticate); a missing service was gms's SetupServices NullPointerException.
 /// lock_settings: Main.recovery, RecoveryController.setServerParams / getRecoveryStatus and LockPatternUtils.getCredentialTypeForUser from an app without RECOVER_KEYSTORE or ACCESS_KEYGUARD_SECURE_STORAGE: SecurityException each
 /// (a missing service was gms's KeySyncIntentOperation NullPointerException, "absent" here).
-const SERVICE_LINES: [(&str, &str, Option<&str>); 43] = [
+/// netactive: Main.netActive, ConnectivityManager.addDefaultNetworkActiveListener / isDefaultNetworkActive / removeDefaultNetworkActiveListener: the services typed-read the listener's binder, whose descriptor
+/// the shipped Java jar renamed (jarjar, `android.net.connectivity.` prefix; atl-aidl's `--rust_jarjar_rules`), so a stub with the source descriptor answers BAD_TYPE and the call throws IllegalArgumentException (gms.persistent's crash loop);
+/// a desktop has no radio idle state, so the default network is active (rule 3).
+/// sync: Main.sync, ContentResolver.requestSync(account, authority, extras) and requestSync(SyncRequest): the services parse the SyncRequest (BAD_VALUE without its codec) and hand both to the SyncManager they lack ([`SYNC_HANDOVER`]).
+const SERVICE_LINES: [(&str, &str, Option<&str>); 44] = [
     (
         "auth",
         "AtlTest: biometric: ",
@@ -472,6 +476,7 @@ const SERVICE_LINES: [(&str, &str, Option<&str>); 43] = [
         "AtlTest: netactive: ",
         Some("listener=ok active=true removed=ok"),
     ),
+    ("content", "AtlTest: sync: ", Some("legacy=ok request=ok")),
     (
         "permissionmgr",
         "AtlTest: permission: ",
@@ -617,6 +622,9 @@ const GRANTED_ONLY_CALLS: [&str; 2] = [
     "INotificationManager.notification.posted",
     "INotificationManager.cancelNotificationWithTag (cancelled)",
 ];
+/// The `unimplemented` counter of ContentService's hand-over of a validated sync request to the SyncManager (content.rs): Main.sync makes two, so a count of at least two shows both reached it
+/// (an undecodable SyncRequest counts BAD_VALUE and a method the service lacks counts UNKNOWN_TRANSACTION, and both read back as no error).
+const SYNC_HANDOVER: &str = "IContentService.scheduleSync (no SyncManager)";
 /// Calls a [`SERVICE_LINES`] row makes that the app cannot see refused (a method a service lacks reads back as no error and zeros), so the services' own `answered` count must show each:
 /// (service, counter key). notification: Main.channels' NotificationManager.cancel of a never-posted id, then notify of id 8 (recorded) and its cancel, which finds the record.
 /// appops: Main.appOps' first noted COARSE_LOCATION (runtime permission -> notes collected) reports its stack trace, AppOpsManager's sConfig starting expired.
@@ -5111,6 +5119,14 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
             {
                 whys.push(format!("{service}: the services did not answer {key}"));
             }
+        }
+        if !served
+            .iter()
+            .any(|c| c.outcome == "unimplemented" && c.api == SYNC_HANDOVER && c.count >= 2)
+        {
+            whys.push(format!(
+                "content: the services did not take two sync requests to the SyncManager hand-over ({SYNC_HANDOVER})"
+            ));
         }
         if let Some(calls) = desktop {
             let want = notify_calls(grant_notifications);
