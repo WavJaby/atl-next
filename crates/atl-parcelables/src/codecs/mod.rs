@@ -67,6 +67,7 @@ pub mod android {
             pub mod CompatibilityInfo;
             pub mod Configuration;
         }
+        pub mod SyncRequest;
     }
     pub mod credentials {
         pub mod ClearCredentialStateRequest;
