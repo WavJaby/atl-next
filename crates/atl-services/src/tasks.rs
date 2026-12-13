@@ -10,6 +10,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use crate::desktop_bounds::{ActivityInput, Rect, initial_bounds};
 use crate::display_rotation;
+use crate::window_order::{self, Touchable};
 use atl_services_types::display_model::{DENSITY_DEFAULT, Declaration, DisplayModel, ROTATION_0};
 
 /// A Task's identity, assigned by the services (positive). The wire carries it as an i32: compositor_registry SET_BOUNDS and the IUiAgent TASK transaction.
@@ -108,7 +109,37 @@ struct WindowEntry<C> {
     /// the pid of the session that added it (Session.mPid): whose process configuration its MergedConfiguration carries as global
     pid: i32,
     placement: Placement,
+    /// its WindowToken: an activity's or a toast's; a sub-window's is its parent window's client
+    token: C,
+    shown: WindowState,
 }
+
+/// What a window's last relayout and setInsets left: what its place in the order and its input targeting need beyond its Placement.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WindowState {
+    /// laid out with viewVisibility VISIBLE
+    pub visible: bool,
+    /// left, top, right, bottom in the Task
+    pub frame: [i32; 4],
+    /// its surface's layer id
+    pub layer: Option<i32>,
+    pub touchable: Touchable,
+}
+
+/// One window as published to its process's UI agent, in the Task's order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shown<C> {
+    pub input: Option<C>,
+    pub layer: Option<i32>,
+    pub flags: i32,
+    pub frame: [i32; 4],
+    pub visible: bool,
+    /// [`Touchable::rects`]
+    pub touchable: Option<Vec<[i32; 4]>>,
+}
+
+/// Where a process's window list of a Task goes (its UI agent).
+pub type WindowSink<C> = Box<dyn Fn(TaskId, Vec<Shown<C>>) + Send + Sync>;
 
 struct State<C> {
     /// the declared display (atld `--declare-display`); None: the display is the monitor
@@ -175,6 +206,8 @@ pub struct Tasks<C> {
     state: Mutex<State<C>>,
     /// The host's UI language tag (BCP-47), fixed at start; every service's global configuration reads it here, none keeps a copy.
     locale: Option<String>,
+    /// by pid, each app process's window list receiver (lock order: this, then `state`)
+    sinks: Mutex<Vec<(i32, WindowSink<C>)>>,
 }
 
 /// A new Task's size on an undeclared `display`: AOSP's initial bounds of `activity` (desktop_bounds.rs), centred on the display. The origin is dropped: the compositor places the window.
@@ -223,6 +256,7 @@ impl<C: Clone + PartialEq> Tasks<C> {
         Ok(Tasks {
             state: Mutex::new(State::new(declared, display)),
             locale,
+            sinks: Mutex::default(),
         })
     }
 
@@ -596,10 +630,13 @@ impl<C: Clone + PartialEq> Tasks<C> {
         input: Option<C>,
         pid: i32,
         placement: Placement,
+        token: C,
     ) {
         let mut st = self.lock();
         if !st.windows.iter().any(|w| w.client == client) {
             st.windows.push(WindowEntry {
+                token,
+                shown: WindowState::default(),
                 task,
                 client,
                 input,
@@ -682,7 +719,99 @@ impl<C: Clone + PartialEq> Tasks<C> {
 
     /// Forgets the window whose client is `client` (removeWindow).
     pub fn remove_window(&self, client: &C) {
-        self.lock().windows.retain(|w| w.client != *client);
+        let task = {
+            let mut st = self.lock();
+            let task = st
+                .windows
+                .iter()
+                .find(|w| w.client == *client)
+                .map(|w| w.task);
+            st.windows.retain(|w| w.client != *client);
+            task
+        };
+        if let Some(task) = task {
+            self.publish(task);
+        }
+    }
+
+    /// The process `pid`'s window lists go to `sink` from now on, at every change of a window or of the activities' order.
+    pub fn set_window_sink(&self, pid: i32, sink: WindowSink<C>) {
+        let mut sinks = self.sinks();
+        sinks.retain(|(p, _)| *p != pid);
+        sinks.push((pid, sink));
+    }
+
+    /// Changes the window of `client` and publishes its Task's windows. No window: nothing.
+    pub fn update_window(&self, client: &C, change: impl FnOnce(&mut WindowState)) {
+        let task = {
+            let mut st = self.lock();
+            st.windows
+                .iter_mut()
+                .find(|w| w.client == *client)
+                .map(|w| {
+                    change(&mut w.shown);
+                    w.task
+                })
+        };
+        if let Some(task) = task {
+            self.publish(task);
+        }
+    }
+
+    /// The activity of `token` moved to the top of its Task: its windows go above the other activities'.
+    pub fn raise_token(&self, token: &C) {
+        let task = {
+            let mut st = self.lock();
+            let at = st.tokens.iter().position(|(t, _)| t == token);
+            at.map(|at| {
+                let entry = st.tokens.remove(at);
+                let task = entry.1;
+                st.tokens.push(entry);
+                task
+            })
+        };
+        if let Some(task) = task {
+            self.publish(task);
+        }
+    }
+
+    fn sinks(&self) -> MutexGuard<'_, Vec<(i32, WindowSink<C>)>> {
+        self.sinks.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Each process's windows of `task`, bottom to top (window_order.rs), to its sink. The sinks lock is held across read and send, so a later change is never overtaken by an earlier list.
+    fn publish(&self, task: TaskId) {
+        let sinks = self.sinks();
+        for (pid, sink) in sinks.iter() {
+            let list = self.shown(task, *pid);
+            if !list.is_empty() {
+                sink(task, list);
+            }
+        }
+    }
+
+    /// The windows of `task` the process `pid` added, bottom to top. Ordered over all of the Task's windows: a parent may be another process's.
+    pub fn shown(&self, task: TaskId, pid: i32) -> Vec<Shown<C>> {
+        let st = self.lock();
+        let tokens: Vec<C> = st.tokens.iter().map(|(t, _)| t.clone()).collect();
+        let windows: Vec<&WindowEntry<C>> = st.windows.iter().filter(|w| w.task == task).collect();
+        let keys: Vec<(&C, &C, i32)> = windows
+            .iter()
+            .map(|w| (&w.client, &w.token, w.placement.r#type))
+            .collect();
+        window_order::bottom_to_top(&tokens, &keys)
+            .into_iter()
+            .map(|i| windows[i])
+            .filter(|w| w.pid == pid)
+            .map(|w| Shown {
+                input: w.input.clone(),
+                layer: w.shown.layer,
+                flags: w.placement.flags,
+                frame: w.shown.frame,
+                visible: w.shown.visible,
+                touchable: w.shown.touchable.rects(w.shown.frame, w.placement.flags),
+            })
+            .collect()
     }
 
     /// The clients of `task`'s windows with their placements, in the order they were added.
@@ -1062,9 +1191,9 @@ mod tests {
             t.new_task(7, "com.example.app", HOST, three_quarters()),
         );
         let p = Placement::default();
-        t.add_window(main, 100, Some(101), 40, p);
-        t.add_window(second, 200, Some(201), 41, p);
-        t.add_window(main, 100, None, 42, p);
+        t.add_window(main, 100, Some(101), 40, p, 1);
+        t.add_window(second, 200, Some(201), 41, p, 1);
+        t.add_window(main, 100, None, 42, p, 1);
         assert_eq!(t.windows_of(main), vec![(100, p)]);
         assert_eq!(t.windows_of(second), vec![(200, p)]);
         assert_eq!(t.window_pid(&100), Some(40), "the first add is kept");
@@ -1151,10 +1280,42 @@ mod tests {
 
     /// A relayout's placement replaces the add's, and `resized` reads it back per window.
     #[test]
+    fn a_processs_windows_are_published_in_order_at_each_change() {
+        let t = tasks();
+        let task = t.new_task(1000, "p", 40, three_quarters());
+        t.bind_token(1, task);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&seen);
+        t.set_window_sink(
+            40,
+            Box::new(move |_, list| {
+                let inputs: Vec<_> = list.iter().map(|w| (w.input, w.visible)).collect();
+                sink.lock().expect("sink lock").push(inputs);
+            }),
+        );
+        let kind = |r#type| Placement {
+            r#type,
+            ..Placement::default()
+        };
+        // a dialog, then the activity's base window, which goes below it
+        t.add_window(task, 10, Some(11), 40, kind(2), 1);
+        t.add_window(task, 20, Some(21), 40, kind(1), 1);
+        t.update_window(&20, |w| w.visible = true);
+        t.remove_window(&10);
+        assert_eq!(
+            *seen.lock().expect("sink lock"),
+            [
+                vec![(Some(21), true), (Some(11), false)],
+                vec![(Some(21), true)],
+            ]
+        );
+    }
+
+    #[test]
     fn placement_follows_relayout() {
         let t = tasks();
         let main = t.new_task(7, "com.example.app", HOST, three_quarters());
-        t.add_window(main, 100, None, 40, Placement::default());
+        t.add_window(main, 100, None, 40, Placement::default(), 1);
         let popup = Placement {
             r#type: 1000,
             requested: (196, 160),

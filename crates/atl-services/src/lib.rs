@@ -55,6 +55,7 @@ pub mod uid_state;
 pub mod uri_grants;
 pub mod volume;
 pub mod window_layout;
+pub mod window_order;
 
 #[cfg(feature = "converter")]
 pub mod account;

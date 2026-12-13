@@ -18,6 +18,7 @@ use super::key::{self, Key};
 pub const ACTION_DOWN: i32 = 0;
 pub const ACTION_UP: i32 = 1;
 pub const ACTION_MOVE: i32 = 2;
+pub const ACTION_OUTSIDE: i32 = 4;
 pub const ACTION_HOVER_MOVE: i32 = 7;
 pub const ACTION_SCROLL: i32 = 8;
 pub const ACTION_HOVER_ENTER: i32 = 9;

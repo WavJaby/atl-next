@@ -1041,6 +1041,7 @@ impl ActivityTasks {
             }
             if to_front {
                 m.move_to_top(&instance);
+                self.tasks.raise_token(&instance);
             }
             commands.extend(
                 m.new_intent(&instance, referrer, plan.user_leaving)

@@ -36,13 +36,14 @@ pub enum Message {
         task: i32,
         token: SpIBinder,
         fd: OwnedFd,
-        /// the window's LayoutParams flags (Windows::add)
-        flags: i32,
     },
     /// The window of this channel token was removed (WMS removeWindow): its channel is dropped.
     WindowRemoved(SpIBinder),
-    /// The frame of this channel token's window, in its Task (WindowInfo.frame + transform).
-    WindowFrame { token: SpIBinder, frame: Frame },
+    /// The window manager's list of this process's windows of a Task, bottom to top, by channel token ([`Windows::set_windows`]).
+    Windows {
+        task: i32,
+        windows: Vec<(SpIBinder, WindowInfo)>,
+    },
     /// This Task's first frame: the script runs on it.
     FirstFrame(i32),
     /// An event of this Task's desktop window (its `on_events`), or a scripted one.
@@ -53,6 +54,7 @@ pub enum Message {
 pub const FLAG_NOT_FOCUSABLE: i32 = 0x8;
 pub const FLAG_NOT_TOUCHABLE: i32 = 0x10;
 pub const FLAG_NOT_TOUCH_MODAL: i32 = 0x20;
+pub const FLAG_WATCH_OUTSIDE_TOUCH: i32 = 0x40000;
 
 /// A window's frame in its Task, `[left, right)` x `[top, bottom)` (WindowInfo.frame).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,14 +73,47 @@ impl Frame {
     }
 }
 
-/// One Task's input windows, bottom to top, each by its channel key `K` with its channel `C`, its LayoutParams flags and its frame (None until the first relayout), and the open pointer gesture's window:
-/// the part of AOSP's InputDispatcher that picks a window. Z-order = add order: windows of the one Task stack as they are added (a new activity's or a dialog's window comes on top).
-/// Touched window = topmost without FLAG_NOT_TOUCHABLE that is touch-modal or holds the point: a modal window's touchable region is the Task, any other's its frame (WindowState.getEffectiveTouchableRegion,
-/// InputDispatcher windowAcceptsTouchAt). A window with no frame yet counts as covering.
-/// Focus (InputDispatcher's focused window, delivered as InputChannel focus events -> ViewRootImpl windowFocusChanged): while the desktop toplevel is active, the topmost window without FLAG_NOT_FOCUSABLE that has its frame; none otherwise.
-/// No focus before the first relayout (WindowState.canReceiveKeys wants mViewVisibility VISIBLE, which relayout sets): told earlier, ViewRootImpl may handle it before its first traversal attaches the decor, and InputMethodManager then serves no view and starts no input.
+/// What the window manager says of one window (AOSP's WindowInfo): its LayoutParams flags, frame in the Task, whether it shows, and the rects (from the frame's origin) that replace the frame as its
+/// touchable region (setInsets).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowInfo {
+    pub flags: i32,
+    pub frame: Frame,
+    pub visible: bool,
+    pub touchable: Option<Vec<Frame>>,
+}
+
+impl WindowInfo {
+    /// InputDispatcher windowAcceptsTouchAt over WindowState.getSurfaceTouchableRegion: an invisible or NOT_TOUCHABLE window takes nothing; a touch modal one (neither NOT_FOCUSABLE nor
+    /// NOT_TOUCH_MODAL) takes every point of the Task but what a given region cuts out of its frame; any other its frame, or the region.
+    fn accepts(&self, at: (f32, f32)) -> bool {
+        if !self.visible || self.flags & FLAG_NOT_TOUCHABLE != 0 {
+            return false;
+        }
+        let modal = self.flags & (FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCH_MODAL) == 0;
+        let in_frame = self.frame.contains(at);
+        match &self.touchable {
+            None => modal || in_frame,
+            Some(rects) => {
+                let local = (at.0 - self.frame.left as f32, at.1 - self.frame.top as f32);
+                let in_region = rects.iter().any(|r| r.contains(local));
+                if modal {
+                    !in_frame || in_region
+                } else {
+                    in_region
+                }
+            }
+        }
+    }
+}
+
+/// One Task's input windows, bottom to top, each by its channel key `K` with its channel `C` and its [`WindowInfo`] (None until a window list names it), and the open pointer gesture's window:
+/// the part of AOSP's InputDispatcher that picks a window. The order is the window manager's ([`Windows::set_windows`]). Touched window = topmost that [`WindowInfo::accepts`] the point.
+/// Focus (InputDispatcher's focused window, delivered as InputChannel focus events -> ViewRootImpl windowFocusChanged): while the desktop toplevel is active, the topmost visible window without
+/// FLAG_NOT_FOCUSABLE; none otherwise. A window is not visible before its first relayout (WindowState.canReceiveKeys): told earlier, ViewRootImpl may handle it before its first traversal attaches the
+/// decor, and InputMethodManager then serves no view and starts no input.
 pub struct Windows<K, C> {
-    list: Vec<(K, C, i32, Option<Frame>)>,
+    list: Vec<(K, C, Option<WindowInfo>)>,
     gesture: Option<K>,
     /// The window last told it has focus.
     focused: Option<K>,
@@ -95,17 +130,45 @@ impl<K, C> Default for Windows<K, C> {
 }
 
 impl<K: PartialEq + Clone, C> Windows<K, C> {
-    /// `key`'s channel goes on top (a key added again replaces its old channel); `flags` = its window's LayoutParams flags.
-    pub fn add(&mut self, key: K, channel: C, flags: i32) {
+    /// `key`'s channel is held from now on (a key added again replaces its old channel); no list names it yet.
+    pub fn add(&mut self, key: K, channel: C) {
         self.remove(&key);
-        self.list.push((key, channel, flags, None));
+        self.list.push((key, channel, None));
     }
 
-    /// `key`'s window frame, from its relayout.
-    pub fn set_frame(&mut self, key: &K, frame: Frame) {
-        if let Some(window) = self.list.iter_mut().find(|(k, ..)| k == key) {
-            window.3 = Some(frame);
+    /// The window manager's list, bottom to top: the held channels take its order and info; one it does not name loses its info.
+    pub fn set_windows(&mut self, windows: &[(K, WindowInfo)]) {
+        let mut ordered = Vec::with_capacity(self.list.len());
+        for (key, info) in windows {
+            if let Some(at) = self.list.iter().position(|(k, ..)| k == key) {
+                let (k, c, _) = self.list.remove(at);
+                ordered.push((k, c, Some(info.clone())));
+            }
         }
+        for (_, _, info) in &mut self.list {
+            *info = None;
+        }
+        self.list.append(&mut ordered);
+    }
+
+    /// The watching windows above the gesture's window, each with its origin: they get ACTION_OUTSIDE for a new gesture's DOWN (InputDispatcher findOutsideTargets; those below the touched window
+    /// get nothing). Empty without a gesture window.
+    pub fn outside_targets(&self) -> Vec<(K, (i32, i32))> {
+        let Some(touched) = self
+            .gesture
+            .as_ref()
+            .and_then(|key| self.list.iter().position(|(k, ..)| k == key))
+        else {
+            return Vec::new();
+        };
+        self.list[touched + 1..]
+            .iter()
+            .filter_map(|(k, _, info)| {
+                let info = info.as_ref()?;
+                (info.visible && info.flags & FLAG_WATCH_OUTSIDE_TOUCH != 0)
+                    .then(|| (k.clone(), (info.frame.left, info.frame.top)))
+            })
+            .collect()
     }
 
     /// Drops `key`'s channel; true when it was held. A gesture on it stays open with no window: its remaining events are dropped (InputDispatcher drops a stream whose touched window is gone).
@@ -122,7 +185,10 @@ impl<K: PartialEq + Clone, C> Windows<K, C> {
             self.list
                 .iter()
                 .rev()
-                .find(|(_, _, f, frame)| f & FLAG_NOT_FOCUSABLE == 0 && frame.is_some())
+                .find(|(_, _, info)| {
+                    info.as_ref()
+                        .is_some_and(|i| i.visible && i.flags & FLAG_NOT_FOCUSABLE == 0)
+                })
                 .map(|(k, ..)| k.clone())
         } else {
             None
@@ -177,17 +243,19 @@ impl<K: PartialEq + Clone, C> Windows<K, C> {
                 .list
                 .iter()
                 .rev()
-                .find(|(_, _, f, frame)| {
-                    f & FLAG_NOT_TOUCHABLE == 0
-                        && (f & FLAG_NOT_TOUCH_MODAL == 0 || frame.is_none_or(|r| r.contains(at)))
-                })
+                .find(|(_, _, info)| info.as_ref().is_some_and(|i| i.accepts(at)))
                 .map(|(k, ..)| k.clone());
         }
         let key = self.gesture.as_ref()?;
         self.list
             .iter_mut()
             .find(|(k, ..)| k == key)
-            .map(|(k, c, _, frame)| (&*k, c, frame.map_or((0, 0), |r| (r.left, r.top))))
+            .map(|(k, c, info)| {
+                let origin = info
+                    .as_ref()
+                    .map_or((0, 0), |i| (i.frame.left, i.frame.top));
+                (&*k, c, origin)
+            })
     }
 }
 
@@ -216,16 +284,23 @@ impl<K, C> Default for TaskWindows<K, C> {
 
 impl<K: PartialEq + Clone, C> TaskWindows<K, C> {
     /// [`Windows::add`] in `task`; a key another Task holds leaves it.
-    pub fn add(&mut self, task: i32, key: K, channel: C, flags: i32) {
+    pub fn add(&mut self, task: i32, key: K, channel: C) {
         self.remove(&key);
-        self.tasks.entry(task).or_default().add(key, channel, flags);
+        self.tasks.entry(task).or_default().add(key, channel);
     }
 
-    /// [`Windows::set_frame`].
-    pub fn set_frame(&mut self, key: &K, frame: Frame) {
-        for windows in self.tasks.values_mut() {
-            windows.set_frame(key, frame);
+    /// [`Windows::set_windows`] of `task`.
+    pub fn set_windows(&mut self, task: i32, windows: &[(K, WindowInfo)]) {
+        if let Some(t) = self.tasks.get_mut(&task) {
+            t.set_windows(windows);
         }
+    }
+
+    /// [`Windows::outside_targets`] of `task`.
+    pub fn outside_targets(&self, task: i32) -> Vec<(K, (i32, i32))> {
+        self.tasks
+            .get(&task)
+            .map_or_else(Vec::new, Windows::outside_targets)
     }
 
     /// [`Windows::remove`].
@@ -684,8 +759,33 @@ mod publish {
             .pointers
             .first()
             .map_or((0.0, 0.0), |p| (p.at.x as f32, p.at.y as f32));
-        let Some((token, publisher, origin)) = windows.pointer_target(task, in_gesture, at) else {
+        if windows.pointer_target(task, in_gesture, at).is_none() {
             tracing::warn!("input: no window takes {} event(s), dropped", motions.len());
+            return;
+        }
+        // a new gesture's DOWN: the watching windows above the touched one hear of it first (InputDispatcher adds the outside targets ahead of the foreground one; the app is one uid, so real coordinates)
+        let down = motions
+            .iter()
+            .find(|m| !in_gesture && m.action == pointer::ACTION_DOWN);
+        if let Some(down) = down {
+            let outside = Motion {
+                action: pointer::ACTION_OUTSIDE,
+                ..down.clone()
+            };
+            for (token, origin) in windows.outside_targets(task) {
+                let Some(publisher) = windows.channel(&token) else {
+                    continue;
+                };
+                let seq = next_seq(state.seq.get());
+                state.seq.set(seq);
+                let event = motion(&outside, seq, meta_state, origin);
+                log_motion(&event);
+                if let Err(err) = publisher.publish_motion(&event) {
+                    tracing::warn!("input: publishing event {seq}: {err:?}");
+                }
+            }
+        }
+        let Some((token, publisher, origin)) = windows.pointer_target(task, true, at) else {
             return;
         };
         for m in motions {
@@ -877,15 +977,10 @@ mod publish {
             rx.ack();
             for message in rx.try_iter() {
                 match message {
-                    Message::Window {
-                        task,
-                        token,
-                        fd,
-                        flags,
-                    } => match Publisher::new(fd, CHANNEL) {
+                    Message::Window { task, token, fd } => match Publisher::new(fd, CHANNEL) {
                         Ok(publisher) => {
                             let mut windows = state.windows.borrow_mut();
-                            windows.add(task, token, publisher, flags);
+                            windows.add(task, token, publisher);
                             drop(windows);
                             publish_focus(&state);
                         }
@@ -902,8 +997,8 @@ mod publish {
                         state.windows.borrow_mut().remove(&token);
                         publish_focus(&state);
                     }
-                    Message::WindowFrame { token, frame } => {
-                        state.windows.borrow_mut().set_frame(&token, frame);
+                    Message::Windows { task, windows } => {
+                        state.windows.borrow_mut().set_windows(task, &windows);
                         publish_focus(&state);
                     }
                     Message::Event(task, event) => publish(&state, task, event),
@@ -1045,6 +1140,54 @@ mod publish {
 
 #[cfg(test)]
 mod tests {
+    impl<K: PartialEq + Clone, C> Windows<K, C> {
+        /// A channel on top with `flags`, not yet laid out.
+        fn add_flags(&mut self, key: K, channel: C, flags: i32) {
+            self.add(key, channel);
+            if let Some(window) = self.list.last_mut() {
+                window.2 = Some(WindowInfo {
+                    flags,
+                    frame: Frame {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    },
+                    visible: false,
+                    touchable: None,
+                });
+            }
+        }
+
+        /// `key`'s window laid out at `frame`.
+        fn set_frame(&mut self, key: &K, frame: Frame) {
+            for (k, _, info) in &mut self.list {
+                if k == key
+                    && let Some(info) = info
+                {
+                    info.frame = frame;
+                    info.visible = true;
+                }
+            }
+        }
+    }
+
+    impl<K: PartialEq + Clone, C> TaskWindows<K, C> {
+        fn add_flags(&mut self, task: i32, key: K, channel: C, flags: i32) {
+            self.remove(&key);
+            self.tasks
+                .entry(task)
+                .or_default()
+                .add_flags(key, channel, flags);
+        }
+
+        fn set_frame(&mut self, key: &K, frame: Frame) {
+            for windows in self.tasks.values_mut() {
+                windows.set_frame(key, frame);
+            }
+        }
+    }
+
     use std::os::fd::OwnedFd;
     use std::thread;
     use std::time::Duration;
@@ -1064,9 +1207,9 @@ mod tests {
             bottom,
         };
         let mut w: Windows<u32, ()> = Windows::default();
-        w.add(1, (), 0);
+        w.add_flags(1, (), 0);
         w.set_frame(&1, frame(0, 0, 400, 300));
-        w.add(2, (), FLAG_NOT_TOUCH_MODAL);
+        w.add_flags(2, (), FLAG_NOT_TOUCH_MODAL);
         w.set_frame(&2, frame(100, 50, 200, 150));
         let hit =
             |w: &mut Windows<u32, ()>, at| w.pointer_target(false, at).map(|(k, _, o)| (*k, o));
@@ -1074,7 +1217,7 @@ mod tests {
         assert_eq!(hit(&mut w, (199.9, 149.9)), Some((2, (100, 50))));
         assert_eq!(hit(&mut w, (200.0, 100.0)), Some((1, (0, 0))));
         assert_eq!(hit(&mut w, (150.0, 150.0)), Some((1, (0, 0))));
-        w.add(3, (), 0);
+        w.add_flags(3, (), 0);
         w.set_frame(&3, frame(100, 50, 200, 150));
         assert_eq!(hit(&mut w, (10.0, 10.0)), Some((3, (100, 50))));
     }
@@ -1117,8 +1260,10 @@ mod tests {
     fn windows_route_to_the_top_and_keep_a_gesture() {
         let mut w = Windows::<u32, &str>::default();
         assert!(w.pointer_target(false, (0.0, 0.0)).is_none());
-        w.add(1, "main", 0);
-        w.add(2, "history", 0);
+        w.add_flags(1, "main", 0);
+        w.set_frame(&1, LAID_OUT);
+        w.add_flags(2, "history", 0);
+        w.set_frame(&2, LAID_OUT);
         assert_eq!(
             w.pointer_target(false, (0.0, 0.0)).map(|(k, ..)| *k),
             Some(2)
@@ -1134,7 +1279,8 @@ mod tests {
             w.pointer_target(false, (0.0, 0.0)).map(|(k, ..)| *k),
             Some(1)
         );
-        w.add(3, "dialog", 0);
+        w.add_flags(3, "dialog", 0);
+        w.set_frame(&3, LAID_OUT);
         assert_eq!(
             w.pointer_target(true, (0.0, 0.0)).map(|(k, ..)| *k),
             Some(1)
@@ -1160,11 +1306,11 @@ mod tests {
     #[test]
     fn focus_waits_for_the_first_frame() {
         let mut w = Windows::<u32, &str>::default();
-        w.add(1, "main", 0);
+        w.add_flags(1, "main", 0);
         assert!(w.focus_changes(true).is_empty());
         w.set_frame(&1, LAID_OUT);
         assert_eq!(w.focus_changes(true), [(1, true)]);
-        w.add(2, "second", 0);
+        w.add_flags(2, "second", 0);
         assert!(w.focus_changes(true).is_empty());
         w.set_frame(&2, LAID_OUT);
         assert_eq!(w.focus_changes(true), [(1, false), (2, true)]);
@@ -1177,12 +1323,12 @@ mod tests {
     #[test]
     fn focus_follows_the_top_window_while_active() {
         let mut w = Windows::<u32, &str>::default();
-        w.add(1, "main", 0);
+        w.add_flags(1, "main", 0);
         w.set_frame(&1, LAID_OUT);
         assert!(w.focus_changes(false).is_empty());
         assert_eq!(w.focus_changes(true), [(1, true)]);
         assert!(w.focus_changes(true).is_empty());
-        w.add(2, "second", 0);
+        w.add_flags(2, "second", 0);
         w.set_frame(&2, LAID_OUT);
         assert_eq!(w.focus_changes(true), [(1, false), (2, true)]);
         w.remove(&2);
@@ -1190,19 +1336,77 @@ mod tests {
         assert_eq!(w.focus_changes(false), [(1, false)]);
         w.remove(&1);
         assert!(w.focus_changes(true).is_empty());
-        w.add(3, "late", 0);
+        w.add_flags(3, "late", 0);
         w.set_frame(&3, LAID_OUT);
         assert_eq!(w.focus_changes(true), [(3, true)]);
+    }
+
+    /// The window list's order, not the order of channels, decides; a window it does not name takes nothing. Outside a 100x50 frame at (100, 50): a NOT_FOCUSABLE window is not modal, an invisible one
+    /// takes nothing, a region cuts into a modal frame and replaces a non-modal one, and only watching windows above the touched one hear ACTION_OUTSIDE.
+    #[test]
+    fn the_window_list_orders_and_shapes_the_targets() {
+        let at = |left, top, right, bottom| Frame {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let info = |flags, frame| WindowInfo {
+            flags,
+            frame,
+            visible: true,
+            touchable: None,
+        };
+        let main = info(0, at(0, 0, 480, 300));
+        let small = at(100, 50, 200, 100);
+        let mut w = Windows::<u32, ()>::default();
+        for key in [1, 2, 3] {
+            w.add(key, ());
+        }
+        let target = |w: &mut Windows<u32, ()>, point| {
+            let key = w.pointer_target(false, point).map(|(k, ..)| *k);
+            (key, w.outside_targets())
+        };
+        let popup = info(FLAG_NOT_FOCUSABLE | FLAG_WATCH_OUTSIDE_TOUCH, small);
+        // channel 2 on top of 1; 3 is not listed
+        w.set_windows(&[(1, main.clone()), (2, popup.clone())]);
+        assert_eq!(
+            target(&mut w, (10.0, 10.0)),
+            (Some(1), vec![(2, (100, 50))])
+        );
+        assert_eq!(target(&mut w, (150.0, 60.0)), (Some(2), vec![]));
+        assert_eq!(w.focus_changes(true), [(1, true)]);
+        // a watching window below the touched one hears nothing
+        w.set_windows(&[(2, popup.clone()), (1, main.clone())]);
+        assert_eq!(target(&mut w, (10.0, 10.0)), (Some(1), vec![]));
+        let hidden = WindowInfo {
+            visible: false,
+            ..info(0, small)
+        };
+        w.set_windows(&[(1, main.clone()), (2, hidden)]);
+        assert_eq!(target(&mut w, (150.0, 60.0)), (Some(1), vec![]));
+        // the region is from the frame's origin: (0, 0)-(1, 1) is the point (100, 50)
+        let corner = |flags| WindowInfo {
+            touchable: Some(vec![at(0, 0, 1, 1)]),
+            ..info(flags, small)
+        };
+        w.set_windows(&[(1, main.clone()), (2, corner(0))]);
+        assert_eq!(target(&mut w, (150.0, 60.0)).0, Some(1));
+        assert_eq!(target(&mut w, (100.0, 50.0)).0, Some(2));
+        assert_eq!(target(&mut w, (10.0, 10.0)).0, Some(2));
+        w.set_windows(&[(1, main), (2, corner(FLAG_NOT_TOUCH_MODAL))]);
+        assert_eq!(target(&mut w, (100.0, 50.0)).0, Some(2));
+        assert_eq!(target(&mut w, (10.0, 10.0)).0, Some(1));
     }
 
     /// A toast (FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE, as Toast's TN lays it out) on top of the activity window takes neither the pointer nor the focus; they stay with the window below.
     #[test]
     fn a_toast_takes_neither_touch_nor_focus() {
         let mut w = Windows::<u32, &str>::default();
-        w.add(1, "main", 0);
+        w.add_flags(1, "main", 0);
         w.set_frame(&1, LAID_OUT);
         assert_eq!(w.focus_changes(true), [(1, true)]);
-        w.add(2, "toast", FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE);
+        w.add_flags(2, "toast", FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE);
         w.set_frame(&2, LAID_OUT);
         assert!(w.focus_changes(true).is_empty());
         assert_eq!(
@@ -1217,8 +1421,8 @@ mod tests {
     /// Task 1 with window 10, Task 2 with window 20, both laid out; Task 1's toplevel is active and 10 was told it has focus.
     fn two_tasks() -> TaskWindows<u32, &'static str> {
         let mut w = TaskWindows::default();
-        w.add(1, 10, "first", 0);
-        w.add(2, 20, "second", 0);
+        w.add_flags(1, 10, "first", 0);
+        w.add_flags(2, 20, "second", 0);
         w.set_frame(&10, LAID_OUT);
         w.set_frame(&20, LAID_OUT);
         w.set_active(1, true);
@@ -1291,8 +1495,8 @@ mod tests {
         let (gone, gone_peer) = pair();
         // in two Tasks: the loop waits on every Task's channels
         let mut windows = TaskWindows::<u32, OwnedFd>::default();
-        windows.add(1, 1, kept, 0);
-        windows.add(2, 2, gone, 0);
+        windows.add(1, 1, kept);
+        windows.add(2, 2, gone);
         let (tx, rx) = wake::channel::<u32>(true).expect("wake pair");
         let closer = thread::spawn(move || {
             thread::sleep(Duration::from_millis(20));

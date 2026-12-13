@@ -6,7 +6,7 @@
 //! the agent opens that Task's window, or brings the open one to front (idempotent). CLOSE_TASK (oneway, when a Task leaves while its process lives on): the Task in; the agent closes its window, after the first present of a Task it opened that has not presented yet (multi-task-windows S3).
 //! EXPORT_TASK (oneway, when another process is to show a Task this process hosts): the Task in; the agent exports that Task's window (xdg-foreign) and answers on the registry, TASK_HANDLE (compositor_registry.rs), with the handle, or null when its desktop gives none.
 //! WINDOW_POSITION: a window's layer id (i32) and its frame's origin in its Task (x, y: i32) in, nothing out; the agent sets the layer's position, as WMS does on the window's SurfaceControl (WindowState.updateSurfacePosition -> Transaction.setPosition).
-//! INPUT_SERVER: a window's input channel token (strong binder, the token both channel ends carry: AOSP keys a dispatcher connection by it) and server end (an fd, ParcelFileDescriptor) and the window's LayoutParams flags (i32) in, nothing out.
+//! INPUT_SERVER: a window's input channel token (strong binder, the token both channel ends carry: AOSP keys a dispatcher connection by it) and server end (an fd, ParcelFileDescriptor) in, nothing out.
 //! REMOVE_INPUT: a removed window's input channel token in, nothing out: the agent drops that channel (WindowState.disposeInputChannel -> InputDispatcher::removeInputChannel).
 //! The app serves it (atl-composer `ui_agent`: the layer in its in-process compositor, the input server end to its input thread). This module holds the protocol on both sides; the table the registry fills per uid is atl-services `ui_agents`.
 //! The window service calls it through the proxy; `Binder<BnUiAgent>` delegates to the native object like any AIDL interface.
@@ -38,8 +38,8 @@ pub const INPUT_METHOD: TransactionCode = 7;
 pub const POST_DRAW_TRANSACTION: TransactionCode = 8;
 /// A dimming window's layer id, the dim amount (f32) and the dim bounds' width and height (i32, from the Task's origin) in; nothing out. Amount <= 0 drops the window's dim layer.
 pub const DIM_LAYER: TransactionCode = 9;
-/// A window's input channel token and its frame in its Task (left, top, right, bottom: i32) in; nothing out. The agent's dispatcher hit-tests and translates that window's pointer events with it.
-pub const INPUT_FRAME: TransactionCode = 10;
+/// The window manager's list of this process's windows in a Task, bottom to top (oneway): Task, count (i32), each [`UiWindow`] field for field. Nothing out. Replaces the Task's list whole.
+pub const WINDOWS: TransactionCode = 10;
 /// Nothing in (oneway): the app's Task went to the back (moveTaskToBack), so the agent minimizes its window.
 pub const MINIMIZE: TransactionCode = 11;
 /// The Task's title inputs in (oneway: the app's setTaskDescription is oneway too): its TaskDescription label, null when none, and its root activity (package, class). Nothing out.
@@ -54,24 +54,65 @@ pub const OPEN_TASK: TransactionCode = 15;
 pub const CLOSE_TASK: TransactionCode = 16;
 /// A Task of this process whose window another process shows as a child, in (oneway). Nothing out: the handle comes back as the registry's TASK_HANDLE.
 pub const EXPORT_TASK: TransactionCode = 17;
+/// One window of a Task as the window manager orders it: what InputDispatcher gets as its WindowInfoHandle and SurfaceFlinger as the layer's z and visibility.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UiWindow {
+    /// its input channel's token; None without a channel
+    pub input: Option<SpIBinder>,
+    /// its surface's layer id; None before it has one
+    pub layer: Option<i32>,
+    /// LayoutParams flags, as of the last add or relayout
+    pub flags: i32,
+    /// left, top, right, bottom in the Task
+    pub frame: [i32; 4],
+    pub visible: bool,
+    /// the rects (from the frame's origin) that replace the frame as its touchable region (setInsets); None: the frame
+    pub touchable: Option<Vec<[i32; 4]>>,
+}
+
 /// The interface name counters use.
 const INTERFACE: &str = "IUiAgent";
+
+/// A count as the parcel's i32.
+fn count(n: usize) -> Result<i32, StatusCode> {
+    i32::try_from(n).map_err(|_| StatusCode::BAD_VALUE)
+}
+
+/// One [`UiWindow`] of a WINDOWS transaction.
+fn read_window(data: &BorrowedParcel<'_>) -> Result<UiWindow, StatusCode> {
+    let input: Option<SpIBinder> = data.read()?;
+    let layer: i32 = data.read()?;
+    let flags = data.read()?;
+    let rect = || -> Result<[i32; 4], StatusCode> {
+        Ok([data.read()?, data.read()?, data.read()?, data.read()?])
+    };
+    let frame = rect()?;
+    let visible = data.read()?;
+    let n: i32 = data.read()?;
+    let touchable = if n < 0 {
+        None
+    } else {
+        Some((0..n).map(|_| rect()).collect::<Result<_, _>>()?)
+    };
+    Ok(UiWindow {
+        input,
+        layer: (layer >= 0).then_some(layer),
+        flags,
+        frame,
+        visible,
+        touchable,
+    })
+}
 
 pub trait IUiAgent: Interface {
     /// A window's SurfaceControl: a new layer named `layer_name` in the app's compositor (the layer's handle and client come with it).
     fn window_surface(&self, task: i32, layer_name: &str) -> Result<SurfaceControl, StatusCode>;
-    /// A window's input channel, by its token, and its server end: the app publishes the window's input on it from now on. The agent owns the fd. `flags` = the window's LayoutParams flags: the agent's dispatcher skips a NOT_TOUCHABLE window for touches and a NOT_FOCUSABLE one for focus.
-    fn input_server(
-        &self,
-        task: i32,
-        token: SpIBinder,
-        fd: OwnedFd,
-        flags: i32,
-    ) -> Result<(), StatusCode>;
+    /// A window's input channel, by its token, and its server end: the app publishes the window's input on it from now on. The agent owns the fd. The window takes input once a [`Self::windows`] list names its token.
+    fn input_server(&self, task: i32, token: SpIBinder, fd: OwnedFd) -> Result<(), StatusCode>;
     /// The window of input channel `token` is removed: the agent drops the channel, and input goes to the windows left.
     fn remove_input(&self, token: SpIBinder) -> Result<(), StatusCode>;
-    /// The frame (left, top, right, bottom, in its Task) of the window of input channel `token` (WindowInfo.frame and transform).
-    fn input_frame(&self, token: SpIBinder, frame: [i32; 4]) -> Result<(), StatusCode>;
+    /// The process's windows of Task `task`, bottom to top (InputMonitor.updateInputWindows + WMS assignLayers): layer z and visibility, and input targeting, follow it.
+    fn windows(&self, task: i32, windows: Vec<UiWindow>) -> Result<(), StatusCode>;
     /// The pointer icon the app's view hierarchy resolved (PointerIconType value): the app's window shows it as its cursor.
     fn pointer_icon(&self, task: i32, kind: i32) -> Result<(), StatusCode>;
     /// The app's Task went to the back (ActivityClientController.moveActivityTaskToBack): its window is minimized and the app keeps running.
@@ -133,7 +174,7 @@ fn method_name(code: TransactionCode) -> Option<&'static str> {
         (WINDOW_SURFACE, "WINDOW_SURFACE"),
         (INPUT_SERVER, "INPUT_SERVER"),
         (REMOVE_INPUT, "REMOVE_INPUT"),
-        (INPUT_FRAME, "INPUT_FRAME"),
+        (WINDOWS, "WINDOWS"),
         (POINTER_ICON, "POINTER_ICON"),
         (MINIMIZE, "MINIMIZE"),
         (RESIZE, "RESIZE"),
@@ -186,17 +227,20 @@ fn dispatch(
             let task: i32 = data.read()?;
             let token: SpIBinder = data.read()?;
             let fd: ParcelFileDescriptor = data.read()?;
-            let flags: i32 = data.read()?;
-            service.input_server(task, token, fd.into(), flags)
+            service.input_server(task, token, fd.into())
         }
         REMOVE_INPUT => {
             let token: SpIBinder = data.read()?;
             service.remove_input(token)
         }
-        INPUT_FRAME => {
-            let token: SpIBinder = data.read()?;
-            let frame = [data.read()?, data.read()?, data.read()?, data.read()?];
-            service.input_frame(token, frame)
+        WINDOWS => {
+            let task: i32 = data.read()?;
+            let count: i32 = data.read()?;
+            let mut windows = Vec::new();
+            for _ in 0..count {
+                windows.push(read_window(data)?);
+            }
+            service.windows(task, windows)
         }
         POINTER_ICON => {
             let task: i32 = data.read()?;
@@ -285,19 +329,12 @@ impl IUiAgent for BpUiAgent {
         <SurfaceControl as Part>::read(reply.borrowed_ref())
     }
 
-    fn input_server(
-        &self,
-        task: i32,
-        token: SpIBinder,
-        fd: OwnedFd,
-        flags: i32,
-    ) -> Result<(), StatusCode> {
+    fn input_server(&self, task: i32, token: SpIBinder, fd: OwnedFd) -> Result<(), StatusCode> {
         let binder = self.as_binder();
         let mut data = binder.prepare_transact()?;
         data.write(&task)?;
         data.write(&token)?;
         data.write(&ParcelFileDescriptor::new(fd))?;
-        data.write(&flags)?;
         binder.submit_transact(INPUT_SERVER, data, 0)?;
         Ok(())
     }
@@ -310,14 +347,30 @@ impl IUiAgent for BpUiAgent {
         Ok(())
     }
 
-    fn input_frame(&self, token: SpIBinder, frame: [i32; 4]) -> Result<(), StatusCode> {
+    fn windows(&self, task: i32, windows: Vec<UiWindow>) -> Result<(), StatusCode> {
         let binder = self.as_binder();
         let mut data = binder.prepare_transact()?;
-        data.write(&token)?;
-        for side in frame {
-            data.write(&side)?;
+        data.write(&task)?;
+        data.write(&count(windows.len())?)?;
+        for w in windows {
+            data.write(&w.input)?;
+            data.write(&w.layer.unwrap_or(-1))?;
+            data.write(&w.flags)?;
+            for side in w.frame {
+                data.write(&side)?;
+            }
+            data.write(&w.visible)?;
+            match w.touchable {
+                None => data.write(&-1i32)?,
+                Some(rects) => {
+                    data.write(&count(rects.len())?)?;
+                    for side in rects.iter().flatten() {
+                        data.write(side)?;
+                    }
+                }
+            }
         }
-        binder.submit_transact(INPUT_FRAME, data, 0)?;
+        binder.submit_transact(WINDOWS, data, 0)?;
         Ok(())
     }
 
@@ -512,22 +565,16 @@ impl IUiAgent for Binder<BnUiAgent> {
         self.0.window_surface(task, layer_name)
     }
 
-    fn input_server(
-        &self,
-        task: i32,
-        token: SpIBinder,
-        fd: OwnedFd,
-        flags: i32,
-    ) -> Result<(), StatusCode> {
-        self.0.input_server(task, token, fd, flags)
+    fn input_server(&self, task: i32, token: SpIBinder, fd: OwnedFd) -> Result<(), StatusCode> {
+        self.0.input_server(task, token, fd)
     }
 
     fn remove_input(&self, token: SpIBinder) -> Result<(), StatusCode> {
         self.0.remove_input(token)
     }
 
-    fn input_frame(&self, token: SpIBinder, frame: [i32; 4]) -> Result<(), StatusCode> {
-        self.0.input_frame(token, frame)
+    fn windows(&self, task: i32, windows: Vec<UiWindow>) -> Result<(), StatusCode> {
+        self.0.windows(task, windows)
     }
 
     fn pointer_icon(&self, task: i32, kind: i32) -> Result<(), StatusCode> {

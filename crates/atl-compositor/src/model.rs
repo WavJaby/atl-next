@@ -713,6 +713,24 @@ impl Compositor {
         true
     }
 
+    /// The window manager's order and visibility of window layer `id` (WMS assignLayers' setLayer, and hide / show of a window surface): z among its siblings, [`layer_flags::HIDDEN`] when `hidden`.
+    /// Applied at once, as set_position. False: no layer has that id.
+    pub fn set_window_layer(&mut self, id: i32, z: i32, hidden: bool) -> bool {
+        let Some((&key, l)) = self.layers.iter_mut().find(|(_, l)| l.id == id) else {
+            return false;
+        };
+        let flags = if hidden {
+            l.flags | layer_flags::HIDDEN
+        } else {
+            l.flags & !layer_flags::HIDDEN
+        };
+        if (l.z, l.flags) != (z, flags) {
+            (l.z, l.flags) = (z, flags);
+            self.mark_dirty(key);
+        }
+        true
+    }
+
     /// The window manager's colour layer `id` (Dimmer's dim layer, Dimmer.java makeDimLayer: a colour layer): filled with `c.color` at `c.alpha`, cropped to `c.size` from its origin,
     /// ordered `c.z` relative to layer `c.relative_to` (DimmerAnimationHelper.java:257 setRelativeLayer(dim, window, -1): just below the dimming window), in that layer's stack. Applied at once, as set_position.
     /// False: no layer has id `id` or `c.relative_to`.

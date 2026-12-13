@@ -843,6 +843,15 @@ impl Composer {
         Ok(())
     }
 
+    /// Orders window layer `id` at `z` and hides or shows it ([`Compositor::set_window_layer`]; ui_agent WINDOWS). BAD_VALUE for an unknown layer.
+    pub fn set_window_layer(&self, id: i32, z: i32, hidden: bool) -> Result<(), StatusCode> {
+        if !self.lock().compositor.set_window_layer(id, z, hidden) {
+            return Err(StatusCode::BAD_VALUE);
+        }
+        self.notify();
+        Ok(())
+    }
+
     /// Sets colour layer `id` (the window service's dim layer, ui_agent DIM_LAYER; Compositor::set_color_layer). BAD_VALUE for an unknown layer or anchor.
     pub fn set_color_layer(&self, id: i32, c: ColorLayer) -> Result<(), StatusCode> {
         if !self.lock().compositor.set_color_layer(id, c) {

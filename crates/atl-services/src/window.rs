@@ -35,9 +35,12 @@ use binder::{
 
 use crate::activity;
 use crate::packages::Permissions;
-use crate::tasks::{DEFAULT_IN_TOUCH_MODE, Placement, TaskId, TaskSize, Tasks};
+use crate::tasks::{DEFAULT_IN_TOUCH_MODE, Placement, Shown, TaskId, TaskSize, Tasks};
 use crate::ui_agents::{AppProcess, UiAgents};
-use atl_services_wire::ui_agent::IUiAgent;
+use atl_parcelables::android::graphics::Region;
+use atl_services_wire::ui_agent::{IUiAgent, UiWindow};
+
+use crate::window_order::Touchable;
 
 /// The interface names counters use.
 const WINDOW_MANAGER: &str = "IWindowManager";
@@ -54,6 +57,13 @@ const RELAYOUT_RES_FIRST_TIME: i32 = 1;
 const RELAYOUT_RES_SURFACE_CHANGED: i32 = 1 << 1;
 /// WindowManager.LayoutParams.INPUT_FEATURE_NO_INPUT_CHANNEL (WindowManager.java:4505): such a window gets no input channel.
 const INPUT_FEATURE_NO_INPUT_CHANNEL: i32 = 1 << 0;
+/// android.view.View.VISIBLE, relayout's viewVisibility of a window that shows.
+const VIEW_VISIBLE: i32 = 0;
+/// InternalInsetsInfo.TOUCHABLE_INSETS_*.
+const TOUCHABLE_INSETS_FRAME: i32 = 0;
+const TOUCHABLE_INSETS_CONTENT: i32 = 1;
+const TOUCHABLE_INSETS_VISIBLE: i32 = 2;
+const TOUCHABLE_INSETS_REGION: i32 = 3;
 /// WindowManager.LayoutParams sub-window type range (WindowManager.java FIRST_SUB_WINDOW / LAST_SUB_WINDOW): a sub-window's token is its parent window's IWindow.
 const FIRST_SUB_WINDOW: i32 = 1000;
 const LAST_SUB_WINDOW: i32 = 1999;
@@ -70,6 +80,7 @@ const NO_DISPLAY_DENSITY: i32 = -1;
 
 /// The UI agent of the process that opened a session (ui_agent.rs): the registry holds one per app process (ui_agents.rs), and a session's windows are its process's (Session.java:130-141), so
 /// a session asks the agent of the process that opened it, whatever other processes of its uid registered.
+#[derive(Clone)]
 struct RegisteredAgent {
     agents: Arc<UiAgents>,
     process: AppProcess,
@@ -150,11 +161,11 @@ impl RegisteredAgent {
     }
 
     /// Hands the input channel server end of a window of Task `task` to the agent, which publishes the window's input on it; false, counted, when no agent takes it (the fd then closes and the client reads EOF).
-    fn give_input_server(&self, task: TaskId, token: SpIBinder, fd: OwnedFd, flags: i32) -> bool {
+    fn give_input_server(&self, task: TaskId, token: SpIBinder, fd: OwnedFd) -> bool {
         let Some(agent) = self.agent("addToDisplayAsUser") else {
             return false;
         };
-        match agent.input_server(task.raw(), token, fd, flags) {
+        match agent.input_server(task.raw(), token, fd) {
             Ok(()) => true,
             Err(e) => {
                 atl_diag::answered(
@@ -179,20 +190,27 @@ impl RegisteredAgent {
         }
     }
 
-    /// Tells the agent the frame of the window of input channel `token`; false, counted, when no agent takes it.
-    fn input_frame(&self, token: SpIBinder, frame: &Rect) -> bool {
-        let Some(agent) = self.agent("relayout") else {
-            return false;
+    /// The process's windows of `task`, bottom to top ([`Tasks::set_window_sink`]); counted when no agent takes them.
+    fn windows(&self, task: TaskId, windows: Vec<Shown<SpIBinder>>) {
+        let Some(agent) = self.agent("windows") else {
+            return;
         };
-        match agent.input_frame(token, [frame.left, frame.top, frame.right, frame.bottom]) {
-            Ok(()) => true,
-            Err(e) => {
-                atl_diag::answered(
-                    WINDOW_SESSION,
-                    &format!("relayout: UI agent refused the input frame: {e:?}"),
-                );
-                false
-            }
+        let windows = windows
+            .into_iter()
+            .map(|w| UiWindow {
+                input: w.input,
+                layer: w.layer,
+                flags: w.flags,
+                frame: w.frame,
+                visible: w.visible,
+                touchable: w.touchable,
+            })
+            .collect();
+        if let Err(e) = agent.windows(task.raw(), windows) {
+            atl_diag::answered(
+                WINDOW_SESSION,
+                &format!("windows: UI agent refused the window list: {e:?}"),
+            );
         }
     }
 }
@@ -341,12 +359,18 @@ impl IWindowManager for WindowManager {
             &Strong<dyn atl_aidl::mangled::_7_android_4_view_22_IWindowSessionCallback>,
         >,
     ) -> binder::Result<Option<Strong<dyn IWindowSession>>> {
+        let agent = RegisteredAgent {
+            agents: Arc::clone(&self.agents),
+            process: AppProcess::calling(),
+        };
+        let sink = agent.clone();
+        self.tasks.set_window_sink(
+            agent.process.pid,
+            Box::new(move |task, windows| sink.windows(task, windows)),
+        );
         Ok(Some(BnWindowSession::new_binder(
             Session {
-                agent: RegisteredAgent {
-                    agents: Arc::clone(&self.agents),
-                    process: AppProcess::calling(),
-                },
+                agent,
                 tasks: Arc::clone(&self.tasks),
                 windows: Mutex::new(Vec::new()),
             },
@@ -540,7 +564,7 @@ impl IWindowSession for Session {
         } else {
             self.tasks.task_of_token(attrs.token.as_ref())
         };
-        let Some(task) = task else {
+        let Some((task, window_token)) = task.zip(attrs.token.clone()) else {
             if sub_window {
                 atl_diag::refused(
                     WINDOW_SESSION,
@@ -569,15 +593,13 @@ impl IWindowSession for Session {
             return Ok(ADD_BAD_APP_TOKEN);
         }
         // every window but an INPUT_FEATURE_NO_INPUT_CHANNEL one gets a channel (WindowManagerService.addWindow -> openInputChannel), a NOT_TOUCHABLE toast too: ViewRootImpl.setView
-        // builds its input receiver on whatever channel it passed in. The flags go to the agent, whose dispatcher skips NOT_TOUCHABLE / NOT_FOCUSABLE windows as InputDispatcher does.
+        // builds its input receiver on whatever channel it passed in. The window takes input once a relayout puts it in the published list.
         let (channel, input) = if attrs.input_features & INPUT_FEATURE_NO_INPUT_CHANNEL == 0 {
             let (server, client) = open_input_pair()?;
             // InputChannel.openInputChannelPair gives both ends a token; InputChannelCore reads it non-null (libinput readStrongBinder)
             let token = crate::token::new();
             // the server end is the app's: its UI agent publishes the window's input on it (no system InputDispatcher), keyed by the token as AOSP's dispatcher keys a connection
-            let given = self
-                .agent
-                .give_input_server(task, token.clone(), server, attrs.flags);
+            let given = self.agent.give_input_server(task, token.clone(), server);
             let channel = InputChannel {
                 core: Some(InputChannelCore {
                     name: attrs.title.clone(),
@@ -595,6 +617,7 @@ impl IWindowSession for Session {
             input.clone(),
             self.agent.process.pid,
             Placement::of(attrs),
+            window_token,
         );
         self.lock().push(Window {
             client: window.as_binder(),
@@ -644,7 +667,7 @@ impl IWindowSession for Session {
         attrs: Option<&WindowManager_LayoutParams>,
         requested_width: i32,
         requested_height: i32,
-        _view_visibility: i32,
+        view_visibility: i32,
         _flags: i32,
         seq: i32,
         _last_sync_seq_id: i32,
@@ -687,19 +710,14 @@ impl IWindowSession for Session {
         }
         // every relayout returns the window's surface once it has one (the client keeps its copy only while the reply carries it); RELAYOUT_RES_SURFACE_CHANGED marks the creation
         let frames = client_frames(placement, task_rect(&self.tasks, task, "relayout")?, seq);
-        let (surface, placed, input) = {
+        let (surface, placed) = {
             let windows = self.lock();
             let record = windows.iter().find(|w| w.client == client);
             (
                 record.and_then(|w| w.surface.clone()),
                 record.map(|w| w.position),
-                record.and_then(|w| w.input.clone()),
             )
         };
-        // every relayout: a Task resize reaches the frame only through the client's relayout after `resized`
-        if let Some(input) = input {
-            self.agent.input_frame(input, &frames.frame);
-        }
         // the window's layer goes to its surface origin (WindowState.updateSurfacePosition), asked without the windows lock; a refused call is asked again at the next relayout
         let frame = &frames.frame;
         let origin = crate::window_layout::surface_origin(&placement, (frame.left, frame.top));
@@ -724,15 +742,26 @@ impl IWindowSession for Session {
                 origin.1
             ));
         }
-        // the dim follows every relayout (a resize relayouts too, with new Task bounds); a window that stopped dimming drops its dim layer
+        // every relayout: a Task resize reaches the frame only through the client's relayout after `resized`. The layer's z and visibility and the input targeting follow the published list.
+        let visible = view_visibility == VIEW_VISIBLE;
+        let layer = surface
+            .as_ref()
+            .and_then(|s| s.native.as_ref())
+            .map(|n| n.layer_id);
+        self.tasks.update_window(&client, |w| {
+            w.visible = visible;
+            w.frame = [frame.left, frame.top, frame.right, frame.bottom];
+            w.layer = layer;
+        });
+        // the dim follows every relayout (a resize relayouts too, with new Task bounds); a window that stopped dimming or showing drops its dim layer
         if let Some(layer_id) = surface
             .as_ref()
             .and_then(|s| s.native.as_ref())
             .map(|n| n.layer_id)
             && (placement.dim() > 0.0 || previous.dim() > 0.0)
         {
-            self.agent
-                .dim(layer_id, placement.dim(), &frames.parent_frame);
+            let amount = if visible { placement.dim() } else { 0.0 };
+            self.agent.dim(layer_id, amount, &frames.parent_frame);
         }
         let display = self.tasks.display();
         let size = size_of(&self.tasks, task, "relayout")?;
@@ -801,6 +830,58 @@ impl IWindowSession for Session {
             &mut None,
         )
         .map(|_| ())
+    }
+
+    /// Session.setInsets -> WindowManagerService.setInsetsWindow: of the given insets only the touchable region has a consumer (no window's content or visible insets lay anything out here).
+    fn r#setInsets(
+        &self,
+        window: Option<&Strong<dyn atl_aidl::mangled::_7_android_4_view_7_IWindow>>,
+        touchable_insets: i32,
+        content_insets: Option<&Rect>,
+        visible_insets: Option<&Rect>,
+        touchable_region: Option<&Region>,
+    ) -> binder::Result<()> {
+        let insets =
+            |r: Option<&Rect>| r.map(|r| Touchable::Insets([r.left, r.top, r.right, r.bottom]));
+        let touchable = match touchable_insets {
+            TOUCHABLE_INSETS_FRAME => Some(Touchable::Frame),
+            TOUCHABLE_INSETS_CONTENT => insets(content_insets),
+            TOUCHABLE_INSETS_VISIBLE => insets(visible_insets),
+            TOUCHABLE_INSETS_REGION => touchable_region.map(|region| {
+                Touchable::Region(
+                    region
+                        .rects
+                        .iter()
+                        .map(|r| [r.left, r.top, r.right, r.bottom])
+                        .collect(),
+                )
+            }),
+            _ => None,
+        };
+        let (Some(window), Some(touchable)) = (window, touchable) else {
+            atl_diag::refused(
+                WINDOW_SESSION,
+                "setInsets: no window or insets for the mode",
+            );
+            return Err(StatusCode::BAD_VALUE.into());
+        };
+        self.tasks
+            .update_window(&window.as_binder(), |w| w.touchable = touchable);
+        Ok(())
+    }
+
+    /// Session.clearTouchableRegion: the frame again.
+    fn r#clearTouchableRegion(
+        &self,
+        window: Option<&Strong<dyn atl_aidl::mangled::_7_android_4_view_7_IWindow>>,
+    ) -> binder::Result<()> {
+        let Some(window) = window else {
+            atl_diag::refused(WINDOW_SESSION, "clearTouchableRegion: no window");
+            return Err(StatusCode::BAD_VALUE.into());
+        };
+        self.tasks
+            .update_window(&window.as_binder(), |w| w.touchable = Touchable::Frame);
+        Ok(())
     }
 
     /// Session.setOnBackInvokedCallbackInfo -> WindowState.setOnBackInvokedCallbackInfo: the system's copy of the window's top back callback, which serves the system's back gesture and

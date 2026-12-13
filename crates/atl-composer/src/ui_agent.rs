@@ -11,10 +11,11 @@ use atl_compositor::model::ColorLayer;
 use atl_parcelables::android::view::{SurfaceControl, SurfaceControl_Transaction};
 use atl_parcelables::codecs::android::view::SurfaceControl::NativeSurfaceControl;
 use atl_services_types::display_model::DisplayModel;
-use atl_services_wire::ui_agent::{BnUiAgent, IUiAgent};
+use atl_services_wire::ui_agent::{BnUiAgent, IUiAgent, UiWindow};
 use binder::{BinderFeatures, Interface, SpIBinder, StatusCode};
 
 use crate::host::{Composer, VmHost};
+use crate::input::WindowInfo;
 use crate::input::{InputSender, Message};
 use crate::service;
 use crate::start::UiMode;
@@ -89,21 +90,10 @@ impl IUiAgent for UiAgent {
         })
     }
 
-    fn input_server(
-        &self,
-        task: i32,
-        token: SpIBinder,
-        fd: OwnedFd,
-        flags: i32,
-    ) -> Result<(), StatusCode> {
+    fn input_server(&self, task: i32, token: SpIBinder, fd: OwnedFd) -> Result<(), StatusCode> {
         self.window_added(task);
         self.input
-            .send(Message::Window {
-                task,
-                token,
-                fd,
-                flags,
-            })
+            .send(Message::Window { task, token, fd })
             .map_err(|_| StatusCode::DEAD_OBJECT)
     }
 
@@ -113,29 +103,47 @@ impl IUiAgent for UiAgent {
             .map_err(|_| StatusCode::DEAD_OBJECT)
     }
 
-    fn input_frame(
-        &self,
-        token: SpIBinder,
-        [left, top, right, bottom]: [i32; 4],
-    ) -> Result<(), StatusCode> {
-        // break `input-frames` (Cargo.toml): every window's frame is an endless one at the Task's origin, so pointer events stay in Task coordinates (the frame still comes: it is what lets the window take focus)
-        let frame = if cfg!(feature = "break-input-frames") {
-            crate::input::Frame {
-                left: 0,
-                top: 0,
-                right: i32::MAX,
-                bottom: i32::MAX,
+    /// The layers take the list's order and visibility (WMS assignLayers, show / hide of a window surface), the input thread its targeting info.
+    fn windows(&self, task: i32, windows: Vec<UiWindow>) -> Result<(), StatusCode> {
+        let mut targets = Vec::with_capacity(windows.len());
+        for (z, w) in (0..).zip(windows) {
+            if let Some(layer) = w.layer
+                && self
+                    .composer
+                    .set_window_layer(layer, z, !w.visible)
+                    .is_err()
+            {
+                // the app released the surface meanwhile
+                tracing::debug!("atl-composer: ui: window list names no layer {layer}");
             }
-        } else {
-            crate::input::Frame {
+            let Some(token) = w.input else {
+                continue;
+            };
+            let rect = |[left, top, right, bottom]: [i32; 4]| crate::input::Frame {
                 left,
                 top,
                 right,
                 bottom,
-            }
-        };
+            };
+            // break `input-frames` (Cargo.toml): every window's frame is an endless one at the Task's origin, so every window holds every point and pointer events stay in Task coordinates
+            let frame = if cfg!(feature = "break-input-frames") {
+                [0, 0, i32::MAX, i32::MAX]
+            } else {
+                w.frame
+            };
+            let info = WindowInfo {
+                flags: w.flags,
+                frame: rect(frame),
+                visible: w.visible,
+                touchable: w.touchable.map(|r| r.into_iter().map(rect).collect()),
+            };
+            targets.push((token, info));
+        }
         self.input
-            .send(Message::WindowFrame { token, frame })
+            .send(Message::Windows {
+                task,
+                windows: targets,
+            })
             .map_err(|_| StatusCode::DEAD_OBJECT)
     }
 

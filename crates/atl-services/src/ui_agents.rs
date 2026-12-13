@@ -238,7 +238,7 @@ mod tests {
 /// Local binders for the services' unit tests: objects with their own identity, in this process.
 #[cfg(test)]
 pub(crate) mod tests_support {
-    use atl_services_wire::ui_agent::{BnUiAgent, IUiAgent};
+    use atl_services_wire::ui_agent::{BnUiAgent, IUiAgent, UiWindow};
     use binder::{BinderFeatures, Interface, SpIBinder, StatusCode};
     use std::os::fd::OwnedFd;
     use std::sync::{Arc, Mutex};
@@ -265,13 +265,13 @@ pub(crate) mod tests_support {
                 .push(layer_name.to_owned());
             Err(StatusCode::INVALID_OPERATION)
         }
-        fn input_server(&self, _: i32, _: SpIBinder, _: OwnedFd, _: i32) -> Result<(), StatusCode> {
+        fn input_server(&self, _: i32, _: SpIBinder, _: OwnedFd) -> Result<(), StatusCode> {
             Ok(())
         }
         fn remove_input(&self, _: SpIBinder) -> Result<(), StatusCode> {
             Ok(())
         }
-        fn input_frame(&self, _: SpIBinder, _: [i32; 4]) -> Result<(), StatusCode> {
+        fn windows(&self, _: i32, _: Vec<UiWindow>) -> Result<(), StatusCode> {
             Ok(())
         }
         fn pointer_icon(&self, _: i32, _: i32) -> Result<(), StatusCode> {
