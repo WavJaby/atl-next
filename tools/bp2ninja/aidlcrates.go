@@ -606,3 +606,74 @@ func (m *parcelMod) emit(b *strings.Builder, indent string) {
 		fmt.Fprintf(b, "%s}\n", indent)
 	}
 }
+
+// aidlRules is a jarjar rule file, with the generator node when it is a build output.
+type aidlRules struct {
+	path string // absolute
+	gen  *Node
+}
+
+// aidlJar: what a Java module with jarjar_rules compiles from aidl, resolved once (aidlJarjarRules).
+type aidlJar struct {
+	rules aidlRules
+	aidl  map[string]bool // tree-relative paths of its aidl srcs
+}
+
+// aidlJarjarRules: the jarjar rules of the Java modules that compile aidl source `f` (a `--rust_jarjar_rules` of its Rust stubs). jarjar rewrites a hidden interface's DESCRIPTOR in the shipped
+// Java jar, and a Rust service typed-reading a binder of it compares the descriptor the Java side answers with its own (AIBinder_associateClass; mismatch = BAD_TYPE), so the stub carries the
+// renamed one, as AOSP's server inside the same jarjar'd module would. A module owns the file when its srcs (less exclude_srcs) hold it; only modules whose directory contains the file are
+// resolved, since resolving srcs instantiates their generators. The rule files resolve as the Java side's do (a path, or a generator's output).
+func (g *Graph) aidlJarjarRules(f srcFile) []aidlRules {
+	var out []aidlRules
+	seen := map[string]bool{}
+	for _, name := range sortedKeys(g.mods[Device]) {
+		for _, m := range g.mods[Device][name] {
+			if !g.isJava(m.Type) || (m.Dir != "." && !strings.HasPrefix(f.path, m.Dir+"/")) {
+				continue
+			}
+			info, done := g.aidlJars[m]
+			if !done {
+				info = g.resolveAidlJar(m)
+				if g.aidlJars == nil {
+					g.aidlJars = map[*Module]*aidlJar{}
+				}
+				g.aidlJars[m] = info
+			}
+			if info != nil && info.aidl[f.path] && !seen[info.rules.path] {
+				seen[info.rules.path] = true
+				out = append(out, info.rules)
+			}
+		}
+	}
+	return out
+}
+
+// resolveAidlJar: module m's rules and aidl srcs; nil without jarjar_rules or a single rules file.
+func (g *Graph) resolveAidlJar(m *Module) *aidlJar {
+	props := g.resolveDefaults(m, Device, map[string]bool{})
+	ref := props.str("jarjar_rules")
+	if ref == "" {
+		return nil
+	}
+	rules, _ := g.resolveSrc(m.Dir, Device, ref, m.Name)
+	if len(rules) != 1 {
+		g.problem("%s: jarjar_rules %s is not one file", m.Name, ref)
+		return nil
+	}
+	info := &aidlJar{rules: aidlRules{path: g.abs(rules[0].path), gen: rules[0].gen}, aidl: map[string]bool{}}
+	exclude := g.excludeSet(m.Dir, Device, props.strs("exclude_srcs"), m.Name)
+	for _, e := range props.strs("srcs") {
+		// a tagged reference (`:m{.srcjars}`) is a jar or a srcjar, never an aidl file
+		if (!isRef(e) && !strings.HasSuffix(e, ".aidl")) || strings.Contains(e, "{") {
+			continue
+		}
+		files, _ := g.resolveSrc(m.Dir, Device, e, m.Name)
+		for _, s := range files {
+			if filepath.Ext(s.path) == ".aidl" && !exclude[s.path] {
+				info.aidl[s.path] = true
+			}
+		}
+	}
+	return info
+}
+

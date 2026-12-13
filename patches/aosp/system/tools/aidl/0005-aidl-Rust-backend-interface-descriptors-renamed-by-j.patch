@@ -1,0 +1,244 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Sun, 13 Dec 2026 21:35:13 +0800
+Subject: [PATCH] aidl: Rust backend: interface descriptors renamed by jarjar
+ rule files
+
+--rust_jarjar_rules=FILE (repeatable) applies the first matching jarjar rule
+to an interface descriptor, as Wildcard.java does for a class name, so the
+Rust interface carries the descriptor the shipped Java stub answers.
+
+Upstream-Status: Inappropriate [ATL host tool: Rust services serve framework AIDL to Java callers]
+Patch-Reason: jarjar rewrites the DESCRIPTOR constant of a hidden mainline interface in the shipped Java jar (android.net.INetworkActivityListener -> android.net.connectivity.android.net.INetworkActivityListener); a Rust service typed-reading a binder of it fails AIBinder_associateClass with BAD_TYPE, and aidl has no way to derive the renamed descriptor from build inputs
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: Apache-2.0
+ generate_rust.cpp | 86 ++++++++++++++++++++++++++++++++++++++++++-----
+ options.cpp       |  6 ++++
+ options.h         |  6 ++++
+ 3 files changed, 90 insertions(+), 8 deletions(-)
+
+diff --git a/generate_rust.cpp b/generate_rust.cpp
+index 06089c6de9a8d4a4242c90427297b3e84a235add..e2626b7ae0fcc2a895fd8c309af490d8c8ab6ae5 100644
+--- a/generate_rust.cpp
++++ b/generate_rust.cpp
+@@ -22,8 +22,11 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
++#include <algorithm>
++#include <fstream>
+ #include <map>
+ #include <memory>
++#include <regex>
+ #include <sstream>
+ 
+ #include "aidl_to_common.h"
+@@ -454,6 +457,71 @@ void GenerateClientMethod(CodeWriter& out, const AidlInterface& iface, const Aid
+ const char* kEnforceHook =
+     "fn r#enforce_permission(&self, method: &str, permission: EnforcePermission<'_>) -> "
+     "binder::Result<()>";
++// --rust_jarjar_rules=FILE: the descriptor the shipped Java stub carries. jarjar rewrites the string
++// constant of a renamed class, so the Java side of a binder answers the renamed descriptor, and a
++// typed read of that binder in Rust (AIBinder_associateClass) compares it with this one.
++// Rules as jarjar's Wildcard.java: a `rule PATTERN RESULT` line, the first one matching the class
++// name (dots as slashes; `**` is `(.+?)`, `*` is `([^/]+)`, either one at the end of the pattern
++// turning `+` into `*`) gives RESULT with `@N` replaced by group N. Other lines are ignored.
++std::string RustDescriptor(const Options& options, const AidlInterface& iface) {
++  const std::string descriptor = iface.GetDescriptor();
++  std::string name = descriptor;
++  std::replace(name.begin(), name.end(), '.', '/');
++  for (const auto& file : options.RustJarjarRules()) {
++    std::ifstream in(file);
++    std::string line;
++    while (std::getline(in, line)) {
++      std::istringstream fields(line);
++      std::string keyword, pattern, result, extra;
++      if (!(fields >> keyword >> pattern >> result) || keyword != "rule" || (fields >> extra)) {
++        continue;
++      }
++      std::replace(pattern.begin(), pattern.end(), '.', '/');
++      std::replace(result.begin(), result.end(), '.', '/');
++      const auto plain = pattern.find_first_of("*$");
++      if (plain == std::string::npos) {
++        if (name != pattern) continue;
++      } else if (name.compare(0, plain, pattern, 0, plain) != 0) {
++        continue;
++      }
++      std::string expr;
++      for (size_t i = 0; i < pattern.size(); i++) {
++        if (pattern[i] == '*') {
++          const bool two = i + 1 < pattern.size() && pattern[i + 1] == '*';
++          const bool last = i + (two ? 2 : 1) == pattern.size();
++          expr += two ? (last ? "(.*)" : "(.+?)") : (last ? "([^/]*)" : "([^/]+)");
++          if (two) i++;
++        } else if (pattern[i] == '$') {
++          expr += "\\$";
++        } else {
++          expr += pattern[i];
++        }
++      }
++      std::smatch m;
++      if (!std::regex_match(name, m, std::regex(expr))) continue;
++      std::string renamed;
++      for (size_t i = 0; i < result.size(); i++) {
++        if (result[i] != '@') {
++          renamed += result[i];
++          continue;
++        }
++        size_t digits = 0;
++        while (i + 1 + digits < result.size() && isdigit(result[i + 1 + digits])) digits++;
++        if (digits == 0) {
++          renamed += '@';
++          continue;
++        }
++        const size_t group = std::stoul(result.substr(i + 1, digits));
++        if (group < m.size()) renamed += m[group].str();
++        i += digits;
++      }
++      std::replace(renamed.begin(), renamed.end(), '/', '.');
++      return renamed;
++    }
++  }
++  return descriptor;
++}
++
+ // --rust_reply_hook=PATH: every user-defined IFoo method defaults to UNKNOWN_TRANSACTION (what
+ // Java's Binder.onTransact answers a code it does not know), and on_transact calls
+ // PATH(descriptor, method, code, exception, status) once per non-OK outcome it sends back: an
+@@ -583,7 +651,8 @@ void GenerateServerTransaction(CodeWriter& out, const AidlInterface& interface,
+ }
+ 
+ void GenerateServerItems(CodeWriter& out, const AidlInterface* iface,
+-                         const AidlTypenames& typenames, const string& reply_hook) {
++                         const AidlTypenames& typenames, const string& reply_hook,
++                         const string& descriptor) {
+   auto trait_name = ClassName(*iface, cpp::ClassNames::INTERFACE);
+   auto server_name = ClassName(*iface, cpp::ClassNames::SERVER);
+ 
+@@ -617,7 +686,7 @@ void GenerateServerItems(CodeWriter& out, const AidlInterface* iface,
+     out << "    _ => None,\n  }\n}\n";
+     out << "fn _aidl_reported(_aidl_code: binder::binder_impl::TransactionCode, _aidl_status: "
+            "&binder::Status) {\n"
+-        << "  " << reply_hook << "(\"" << iface->GetDescriptor()
++        << "  " << reply_hook << "(\"" << descriptor
+         << "\", _aidl_method_name(_aidl_code), _aidl_code, _aidl_status.exception_code() as i32, "
+            "_aidl_status.transaction_error() as i32);\n}\n";
+   }
+@@ -643,7 +712,7 @@ void GenerateServerItems(CodeWriter& out, const AidlInterface* iface,
+   if (hook) {
+     out << "})();\n"
+         << "if let Err(_aidl_e) = _aidl_result { " << reply_hook << "(\""
+-        << iface->GetDescriptor()
++        << descriptor
+         << "\", _aidl_method_name(_aidl_code), _aidl_code, "
+            "binder::ExceptionCode::TRANSACTION_FAILED as i32, _aidl_e as i32); }\n"
+         << "_aidl_result\n";
+@@ -689,6 +758,7 @@ void GenerateConstantDeclarations(CodeWriter& out, const TypeWithConstants& type
+ 
+ void GenerateRustInterface(CodeWriter* code_writer, const AidlInterface* iface,
+                            const AidlTypenames& typenames, const Options& options) {
++  const std::string descriptor = RustDescriptor(options, *iface);
+   *code_writer << "#![allow(non_upper_case_globals)]\n";
+   *code_writer << "#![allow(non_snake_case)]\n";
+   // Import IBinderInternal for transact()
+@@ -707,7 +777,7 @@ void GenerateRustInterface(CodeWriter* code_writer, const AidlInterface* iface,
+   *code_writer << "use binder::declare_binder_interface;\n";
+   *code_writer << "declare_binder_interface! {\n";
+   code_writer->Indent();
+-  *code_writer << trait_name << "[\"" << iface->GetDescriptor() << "\"] {\n";
++  *code_writer << trait_name << "[\"" << descriptor << "\"] {\n";
+   code_writer->Indent();
+   *code_writer << "native: " << server_name << "(on_transact),\n";
+   *code_writer << "proxy: " << client_name << " {\n";
+@@ -751,7 +821,7 @@ void GenerateRustInterface(CodeWriter* code_writer, const AidlInterface* iface,
+   const string& reply_hook = options.RustReplyHook();
+   const bool unimplemented = !reply_hook.empty();
+   *code_writer << "fn get_descriptor() -> &'static str where Self: Sized { \""
+-               << iface->GetDescriptor() << "\" }\n";
++               << descriptor << "\" }\n";
+ 
+   for (const auto& method : iface->GetMethods()) {
+     // Generate the method
+@@ -805,7 +875,7 @@ void GenerateRustInterface(CodeWriter* code_writer, const AidlInterface* iface,
+   *code_writer << "pub trait " << trait_name_async << "<P>: binder::Interface + Send {\n";
+   code_writer->Indent();
+   *code_writer << "fn get_descriptor() -> &'static str where Self: Sized { \""
+-               << iface->GetDescriptor() << "\" }\n";
++               << descriptor << "\" }\n";
+ 
+   for (const auto& method : iface->GetMethods()) {
+     // Generate the method
+@@ -840,7 +910,7 @@ void GenerateRustInterface(CodeWriter* code_writer, const AidlInterface* iface,
+   code_writer->Indent();
+   if (enforce) *code_writer << kEnforceHook << ";\n";
+   *code_writer << "fn get_descriptor() -> &'static str where Self: Sized { \""
+-               << iface->GetDescriptor() << "\" }\n";
++               << descriptor << "\" }\n";
+ 
+   for (const auto& method : iface->GetMethods()) {
+     // Generate the method
+@@ -1082,7 +1152,7 @@ void GenerateRustInterface(CodeWriter* code_writer, const AidlInterface* iface,
+   *code_writer << "}\n";
+ 
+   // Generate the server-side methods
+-  GenerateServerItems(*code_writer, iface, typenames, reply_hook);
++  GenerateServerItems(*code_writer, iface, typenames, reply_hook, descriptor);
+ }
+ 
+ void RemoveUsed(std::set<std::string>* params, const AidlTypeSpecifier& type) {
+diff --git a/options.cpp b/options.cpp
+index dd419330d8d825ea6d68d10947c13edc8a0203d0..409e8277febb0c29083d1702a727cd54a5ee6707 100644
+--- a/options.cpp
++++ b/options.cpp
+@@ -148,6 +148,8 @@ string Options::GetUsage() const {
+        << "          Rust: accept Java-only builtin NAME (NAME<>: its generic form), spelled RUST_TYPE." << endl
+        << "  --rust_reply_hook=PATH" << endl
+        << "          Rust: methods default to UNKNOWN_TRANSACTION; PATH sees each non-OK reply." << endl
++       << "  --rust_jarjar_rules=FILE" << endl
++       << "          Rust: interface descriptors are renamed by the rules of jarjar rule file FILE." << endl
+        << "  --rust_java_nullability" << endl
+        << "          Rust: every object type is nullable, as in Java." << endl
+        << "  --log" << endl
+@@ -344,6 +346,7 @@ Options::Options(int argc, const char* const raw_argv[], Options::Language defau
+         {"preprocessed", required_argument, 0, 'p'},
+         {"rust_java_type", required_argument, 0, 'R'},
+         {"rust_reply_hook", required_argument, 0, 'U'},
++        {"rust_jarjar_rules", required_argument, 0, 'K'},
+         {"rust_java_nullability", no_argument, 0, 'J'},
+         {"dep", required_argument, 0, 'd'},
+         {"out", required_argument, 0, 'o'},
+@@ -496,6 +499,9 @@ Options::Options(int argc, const char* const raw_argv[], Options::Language defau
+       case 'U':
+         rust_reply_hook_ = Trim(optarg);
+         break;
++      case 'K':
++        rust_jarjar_rules_.emplace_back(Trim(optarg));
++        break;
+       case 'J':
+         RustJavaNullability() = true;
+         break;
+diff --git a/options.h b/options.h
+index 34c8df00ab3da3fb8181515a9a4e0eb2a3f4c674..98e77fd0cfa423a70b432ab8936a8f72d42d07e7 100644
+--- a/options.h
++++ b/options.h
+@@ -198,6 +198,11 @@ class Options final {
+   // PATH once per non-OK outcome it sends back. Empty: off.
+   const string& RustReplyHook() const { return rust_reply_hook_; }
+ 
++  // --rust_jarjar_rules=FILE (repeatable): jarjar rule files that rename the Java classes this
++  // AIDL is compiled into. An interface descriptor is a class-name string, which jarjar rewrites in
++  // the shipped Java stubs, so the Rust interface carries the renamed descriptor. Empty: off.
++  const vector<string>& RustJarjarRules() const { return rust_jarjar_rules_; }
++
+   bool DependencyFileNinja() const { return dependency_file_ninja_; }
+ 
+   const string& PreviousApiDir() const { return previous_api_dir_; }
+@@ -270,6 +275,7 @@ class Options final {
+   bool gen_transaction_names_ = false;
+   bool gen_mockall_ = false;
+   string rust_reply_hook_;
++  vector<string> rust_jarjar_rules_;
+   bool dependency_file_ninja_ = false;
+   string previous_api_dir_;
+   bool structured_ = false;

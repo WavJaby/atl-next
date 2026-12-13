@@ -257,6 +257,7 @@ type Graph struct {
 	// soong_config_module_type definitions by name (soongconfig.go)
 	soongConfigTypes map[string]*soongConfigType
 	mods             map[Side]map[string][]*Module
+	aidlJars         map[*Module]*aidlJar // aidlJarjarRules' per-module cache
 	nodes            map[key]*Node
 	order            []*Node
 	problems         []string

@@ -261,6 +261,16 @@ func (rustAidl) gen(g *Graph, n *Node, fail func(string, ...any)) rustSource {
 		rel := strings.TrimSuffix(strings.TrimPrefix(f.path, f.root+"/"), ".aidl")
 		out := filepath.Join(dir, rel+".rs")
 		flags, implicit := s.flags(g, f, g.abs)
+		if s.rustServed {
+			// the descriptor the shipped (jarjar'd) Java stub answers, as aidlJarjarRules explains
+			for _, r := range g.aidlJarjarRules(f) {
+				flags = append(flags, "--rust_jarjar_rules="+r.path)
+				implicit = append(implicit, r.path)
+				if r.gen != nil {
+					g.useGen(n, r.gen)
+				}
+			}
+		}
 		n.edges = append(n.edges, genEdge{rule: "aidl_rust", outs: []string{out}, in: g.abs(f.path), implicit: implicit, tools: tools, vars: [][2]string{
 			{"flags", shellQuote(flags)}, {"outdir", esc(dir)}, {"dep", esc(out + ".d")},
 		}})
