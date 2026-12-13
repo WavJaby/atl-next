@@ -1155,14 +1155,26 @@ impl ActivityTasks {
         intent: &Intent,
         resolved_type: Option<&str>,
     ) -> Option<Intent> {
+        self.resolve_among(caller, intent, resolved_type, |_| true)
+    }
+
+    /// [`Self::resolve`] over the candidates whose package `keep` admits.
+    pub(crate) fn resolve_among(
+        &self,
+        caller: u32,
+        intent: &Intent,
+        resolved_type: Option<&str>,
+        keep: impl Fn(&str) -> bool,
+    ) -> Option<Intent> {
         let packages = self.packages.snapshot();
-        let found = crate::package::resolve_activity(
+        let found = crate::package::resolve_activity_among(
             &packages,
             caller,
             intent,
             resolved_type,
             crate::package::MATCH_DEFAULT_ONLY,
             USER_SYSTEM,
+            keep,
         )?;
         let Resolved::Activity(a) = found.info else {
             return None;

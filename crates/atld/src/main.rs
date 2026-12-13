@@ -311,6 +311,10 @@ struct Args {
     /// Passed to the services; a switch flipped later does not change states already made.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     grant_notifications: bool,
+    /// Desktop adaptation: first-boot setup is AOSP's Provision's, which sets DEVICE_PROVISIONED and USER_SETUP_COMPLETE with no question asked; a vendor setup wizard (a phone's out-of-box
+    /// screens, e.g. from an imported GApps set) is not started as the boot's HOME. `false` = AOSP: the HOME activity of the highest priority, the wizard included. Passed to the services.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    skip_setup_wizard: bool,
     /// Decision D2 (per-app "start at login", default off): a package named here gets LOCKED_BOOT_COMPLETED and BOOT_COMPLETED when the services start (repeat). A package not named is
     /// opted out for this run. Passed to the services.
     #[arg(long = "autostart", value_name = "PACKAGE")]
@@ -3806,6 +3810,10 @@ fn run(a: &Args) -> Result<ExitCode> {
     services_args.extend([
         "--grant-notifications".into(),
         a.grant_notifications.to_string().into(),
+    ]);
+    services_args.extend([
+        "--skip-setup-wizard".into(),
+        a.skip_setup_wizard.to_string().into(),
     ]);
     for package in &a.autostart {
         services_args.extend(["--autostart".into(), package.clone().into()]);

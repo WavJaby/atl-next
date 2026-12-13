@@ -1221,16 +1221,25 @@ impl ActivityManager {
     /// ActivityManagerService.systemReady's startHomeOnAllDisplays (RootWindowContainer.startHomeOnTaskDisplayArea): the MAIN + HOME activity the package manager resolves for the system
     /// (MATCH_DEFAULT_ONLY, highest priority) is launched as a process start's root. Nothing resolves (Provision disables itself once it has set the device provisioned, no other home app is
     /// installed, or a tie: there is no ResolverActivity) -> nothing starts.
-    pub fn start_home(&self) {
+    /// `skip_setup_wizard` (the first-boot adaptation): vendor setup wizards are no candidates ([`Packages::vendor_setup_wizard`]), so AOSP's Provision does the setup; off = AOSP's priority order.
+    pub fn start_home(&self, skip_setup_wizard: bool) {
         let intent = Intent {
             action: Some(activity_task::ACTION_MAIN.into()),
             categories: vec![Some(activity_task::CATEGORY_HOME.into())],
             ..Default::default()
         };
+        let installed = self.inner.packages.snapshot();
+        let keep = |package: &str| {
+            let skip = skip_setup_wizard && installed.vendor_setup_wizard(package);
+            if skip {
+                log(format_args!("home: setup wizard {package} skipped"));
+            }
+            !skip
+        };
         let Some(component) = self
             .inner
             .atm
-            .resolve(SYSTEM_UID, &intent, None)
+            .resolve_among(SYSTEM_UID, &intent, None, keep)
             .and_then(|i| i.component)
         else {
             log(format_args!("home: no activity"));

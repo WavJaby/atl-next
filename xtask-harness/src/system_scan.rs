@@ -9,6 +9,7 @@
 //! - row `privapp` (`privapp_arm`): the same fixture in /product/priv-app holds android's signature|privileged CHANGE_COMPONENT_ENABLED_STATE only by the product privapp allowlist; no row fails the start.
 //! - row `user-partition` (`user_partition_arm`, plan u1a): the privapp row's fixture and allowlist, as plain copies under a fresh data root's `partitions/product` (no `--file`), are scanned,
 //!   pass the privapp checks, and the sandbox write fails EROFS; a deny-permission run of the same package does not hold the privileged permission; a file under `partitions/vendor/`, and a path given by both `--file` and the source, each stop atld at start.
+//! - row `setup-wizard` (`setup_wizard_arm`): a vendor setup wizard fixture (privileged, HOME priority 5) beside AOSP's Provision (priority 1). Default: Provision is HOME-started and both its settings read 1; `--skip-setup-wizard false`: the wizard is.
 //!
 //! - row `foreign-abi` (same run): the placed APK's only native library is arm64-v8a, and the class loader finds it inside the APK, so the scan chose that ABI as PMS's does
 //!   (ScanPackageUtils -> derivePackageAbi; a system app's libraries are not extracted).
@@ -186,6 +187,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         launch_arm(root, args, &work, &foreign)?,
         signature_arm(root, args, &work)?,
         privapp_arm(root, args, &work)?,
+        setup_wizard_arm(root, args, &work)?,
         user_partition_arm(root, args, &work)?,
         import_arm(root, args, &work)?,
         persistent_system(root, args, &work, &apk)?,
@@ -1392,6 +1394,90 @@ fn privapp_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
         &work.join("privapp"),
         || None,
     ))
+}
+
+/// Row `setup-wizard`: fixture, its package and its lines.
+const WIZARD_FIXTURE: &str = "xtask-harness/testdata/setup-wizard";
+const WIZARD_MODULE: &str = "AtlSetupWizard";
+const WIZARD_PACKAGE: &str = "com.example.atlsetupwizard";
+const WIZARD_STARTED: &str = "AtlSetupWizard: wizard started";
+const WIZARD_PROVISIONED: &str = "AtlSetupWizard: provisioned: device=1 setup=1";
+
+/// Row `setup-wizard` (the first-boot adaptation, atld `--skip-setup-wizard`): two fresh roots with the same two HOME candidates, the fixture wizard (system_ext/priv-app, priority 5) and
+/// AOSP's Provision (priority 1). Default: the wizard is skipped, Provision is HOME-started and the launched fixture reads both settings 1. Off: AOSP's priority order starts the wizard.
+fn setup_wizard_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
+    let dir = work.join("setup-wizard");
+    let apk = fixture_runtime(root, args)?.apk.build(
+        &root.join(WIZARD_FIXTURE),
+        &dir.join("apk"),
+        &[],
+        None,
+        None,
+    )?;
+    let at = format!(
+        "{}/priv-app/{WIZARD_MODULE}/{WIZARD_MODULE}.apk",
+        atl_android_paths::SYSTEM_EXT
+    );
+    // (arm, the switch, the app launched, the line of its log that ends the run)
+    let run =
+        |arm: &str, skip: bool, launch: Option<&str>, done: &str| -> Result<(String, String)> {
+            // Provision's window renders: unlike the other rows' fixtures it needs the GL driver, or it aborts before it writes its settings
+            let mut rt = fixture_runtime(root, args)?
+                .with_gralloc(root)?
+                .with_gl_driver(root)?
+                .with_fixture_file(apk.clone(), &at);
+            if !skip {
+                rt = rt.without_skip_setup_wizard();
+            }
+            let mut run = launch_free(&dir, arm, vec![]);
+            run.launch = launch.map(str::to_owned);
+            let mut atld = rt.start_atld(&run)?;
+            let log = run.log(WIZARD_PACKAGE);
+            let done_line = |t: &str| t.contains(done);
+            let outcome = until_child(
+                &Wait::log(
+                    "system-scan-setup-wizard-done",
+                    format!("no {done:?} line within {LIMIT:?}"),
+                    LIMIT,
+                    &log,
+                    &done_line,
+                )
+                .every(LOOP_POLL),
+                &mut atld,
+            );
+            if !matches!(outcome, Err(Miss::Exited { .. })) {
+                let _ = atld.kill();
+                atld.wait()?;
+            }
+            let read = atl_diag::logfiles::read;
+            Ok((read(&log), read(&run.log("services"))))
+        };
+    let (app, services) = run("skip", true, Some(WIZARD_PACKAGE), WIZARD_PROVISIONED)?;
+    let (off_app, off_services) = run("off", false, None, WIZARD_STARTED)?;
+    let skipped = format!("home: setup wizard {WIZARD_PACKAGE} skipped");
+    let wizard_home = format!("home start {WIZARD_PACKAGE}");
+    let provision_home = "home start com.android.provision";
+    let checks = [
+        (
+            "row setup-wizard: default: both of Provision's settings read 1",
+            app.contains(WIZARD_PROVISIONED),
+        ),
+        (
+            "row setup-wizard: default: the wizard is skipped and Provision is HOME-started",
+            services.contains(&skipped) && services.contains(provision_home),
+        ),
+        (
+            "row setup-wizard: default: the wizard never starts",
+            !app.contains(WIZARD_STARTED),
+        ),
+        (
+            "row setup-wizard: off: the higher-priority wizard is HOME-started, not Provision",
+            off_services.contains(&wizard_home)
+                && off_app.contains(WIZARD_STARTED)
+                && !off_services.contains(provision_home),
+        ),
+    ];
+    Ok(judge_rows("setup-wizard", &checks, &dir, || None))
 }
 
 /// A fresh data root `dir/<name>/data` (emptied first) holding `files` (host file, path below `partitions/`) as plain copies: the per-user partition sources atld scans.

@@ -156,6 +156,9 @@ pub struct Args {
     /// BILLING_UNAVAILABLE instead of finding no service. On by default; `false` places no vending package = exact AOSP without Play.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     billing_unavailable: bool,
+    /// atld `--skip-setup-wizard`: a vendor setup wizard is not the boot HOME, so AOSP's Provision marks the device set up. atld's default, on; `false` is AOSP's HOME resolution.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    skip_setup_wizard: bool,
     /// A variable in every app process's environment (repeat), atld `--app-env`: test-environment setup such as `LD_DEBUG=bindings` (the launcher-closure measurement; glibc's lines land in the app log). The product reads none of these.
     #[arg(long = "app-env", value_name = "KEY=VALUE")]
     app_env: Vec<String>,
@@ -234,6 +237,9 @@ pub struct RemoteArgs {
     /// The billing-unavailable responder, as for `run-apk`.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     billing_unavailable: bool,
+    /// atld `--skip-setup-wizard`, as for `run-apk`.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    skip_setup_wizard: bool,
     /// A pointer script atld injects from the app's first present (`run-apk --pointer`).
     #[arg(long, value_name = "SCRIPT")]
     pointer: Option<String>,
@@ -334,6 +340,7 @@ impl Args {
             esc_back: false,
             exit_with_last_app: false,
             billing_unavailable: false,
+            skip_setup_wizard: true,
             app_env: Vec::new(),
             clear_data: false,
             reuse_data_root: None,
@@ -1349,6 +1356,7 @@ impl RemoteArgs {
             esc_back: self.esc_back,
             exit_with_last_app: self.exit_with_last_app,
             billing_unavailable: self.billing_unavailable,
+            skip_setup_wizard: self.skip_setup_wizard,
             app_env: self.app_env.clone(),
             clear_data: false,
             reuse_data_root: None,
@@ -2101,6 +2109,11 @@ pub(crate) fn configure(
         rt.with_esc_back()
     } else {
         rt
+    };
+    let rt = if args.skip_setup_wizard {
+        rt
+    } else {
+        rt.without_skip_setup_wizard()
     };
     let rt = if args.billing_unavailable {
         rt.with_billing_unavailable()?

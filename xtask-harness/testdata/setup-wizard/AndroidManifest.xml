@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: MIT -->
+<!-- `xtask test system-scan` row setup-wizard: a vendor setup wizard as a GApps set ships one: privileged, a HOME filter with SETUP_WIZARD at a priority above Provision's 1. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.example.atlsetupwizard"
+    android:versionCode="1"
+    android:versionName="1.0">
+
+    <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="36" />
+
+    <application android:label="ATL setup wizard">
+        <!-- no hardware rendering in the fixture's own windows -->
+        <activity android:name=".Wizard" android:exported="true"
+            android:hardwareAccelerated="false"
+            android:theme="@android:style/Theme.NoDisplay">
+            <intent-filter android:priority="5">
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.HOME" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.SETUP_WIZARD" />
+            </intent-filter>
+        </activity>
+        <!-- stays: it polls until the settings read 1, and a process with no activity left is ended -->
+        <activity android:name=".Main" android:exported="true"
+            android:hardwareAccelerated="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

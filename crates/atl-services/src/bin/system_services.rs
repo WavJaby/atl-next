@@ -130,6 +130,9 @@ struct Args {
     /// Off: AOSP, denied until the user grants it. A switch flipped later does not change states already made.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     grant_notifications: bool,
+    /// Desktop default (atld `--skip-setup-wizard`): a vendor setup wizard is not the boot HOME, so AOSP's Provision marks the device set up. Off: AOSP, the HOME activity of the highest priority.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    skip_setup_wizard: bool,
     /// A package that gets LOCKED_BOOT_COMPLETED and BOOT_COMPLETED at start (atld `--autostart`, repeat; decision D2, per-app "start at login", default off). The setting is per run: packages not listed are opted out.
     #[arg(long = "autostart", value_name = "PACKAGE")]
     autostart: Vec<String>,
@@ -1105,7 +1108,7 @@ fn main() -> Result<()> {
     writeln!(std::io::stderr(), "services: ready")?;
     // ActivityManagerService.systemReady's order: the persistent apps, then the home activity (Provision on a root that has not been set up); then the start-time broadcasts
     activity.start_persistent_apps();
-    activity.start_home();
+    activity.start_home(a.skip_setup_wizard);
     // the boot starts are made: Tasks from here on get a starting window (AOSP enableScreenAfterBoot follows the systemReady starts)
     tasks.enable_display();
     // the start-time broadcasts: the install's package broadcasts, then the boot ones (UserController's order); processes are ready here, so no before-boot flag

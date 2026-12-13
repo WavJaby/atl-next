@@ -668,6 +668,8 @@ pub struct Runtime {
     invalidate_owner_check: bool,
     /// POST_NOTIFICATIONS starts granted (atld `--grant-notifications`, the desktop default on) unless this is cleared: the app gate's switch-off run, AOSP's denied state.
     grant_notifications: bool,
+    /// A vendor setup wizard is not the boot HOME (atld `--skip-setup-wizard`, the desktop default on) unless this is cleared: AOSP's HOME resolution.
+    skip_setup_wizard: bool,
     /// An unhandled Back finishes an activity unless this is cleared (`--no-back-finish`, the dialog gate's back sub-gate's deliberate break).
     back_finish: bool,
     /// CLOSE_TASK is sent when a Task leaves while its process lives unless this is cleared (`--no-close-task`, the tasks stage's deliberate break).
@@ -1305,6 +1307,7 @@ impl Runtime {
             account_add: true,
             invalidate_owner_check: false,
             grant_notifications: true,
+            skip_setup_wizard: true,
             back_finish: true,
             close_task: true,
             root_back_close: false,
@@ -1878,6 +1881,12 @@ impl Runtime {
     /// atld `--grant-notifications false`: POST_NOTIFICATIONS starts denied (AOSP). The app gate's switch-off run expects the dismissed request (`[-1]`).
     pub fn without_grant_notifications(mut self) -> Self {
         self.grant_notifications = false;
+        self
+    }
+
+    /// atld `--skip-setup-wizard false`: the boot HOME is AOSP's resolution, a vendor setup wizard included.
+    pub fn without_skip_setup_wizard(mut self) -> Self {
+        self.skip_setup_wizard = false;
         self
     }
 
@@ -2731,6 +2740,14 @@ impl Runtime {
         if self.invalidate_owner_check {
             cmd.arg("--invalidate-owner-check");
         }
+        cmd.args([
+            "--skip-setup-wizard",
+            if self.skip_setup_wizard {
+                "true"
+            } else {
+                "false"
+            },
+        ]);
         cmd.args([
             "--grant-notifications",
             if self.grant_notifications {

@@ -327,9 +327,9 @@ pub const GATES: &[(&str, GoalsOf)] = &[
     ("binder", binder),
     ("broadcast", runtime),
     ("provider", runtime),
-    // row signature (system_scan.rs signature_arm): the platform-role fixture and the testkey control
+    // row signature (system_scan.rs signature_arm): the platform-role fixture and the testkey control; row setup-wizard: GL for Provision's window
     ("system-scan", || {
-        runtime().with(Goals::host(&["AtlPlatformFixture", "AtlSigningFixture"]))
+        runtime_gralloc().with(Goals::host(&["AtlPlatformFixture", "AtlSigningFixture"]))
     }),
     ("billing", runtime),
     ("composer", runtime_gralloc),

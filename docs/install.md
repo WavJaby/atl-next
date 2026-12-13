@@ -55,6 +55,7 @@ Desktop adaptations (`--mouse-touch false` and the like give exact Android behav
 | `--mouse-touch` | on | The left mouse button acts as one finger. |
 | `--esc-back` | on | Esc that the app does not handle acts as Back. |
 | `--billing-unavailable` | on | Apps that use Play Billing get "billing unavailable" instead of finding no service. |
+| `--skip-setup-wizard` | on | A phone's setup wizard (from an imported GApps set) is not shown; the device counts as set up. |
 | `--tilt-keys` | off | Held Left / Right (or A / D) tilt the device, for accelerometer games. |
 
 Network: an app that declares the `INTERNET` permission uses the host's network; an app without it cannot open internet sockets.

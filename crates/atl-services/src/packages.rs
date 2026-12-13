@@ -34,6 +34,8 @@ const CATEGORY_LAUNCHER: &str = "android.intent.category.LAUNCHER";
 const ACTION_MANAGE_PERMISSIONS: &str = "android.intent.action.MANAGE_PERMISSIONS";
 const ACTION_DOMAINS_NEED_VERIFICATION: &str = "android.intent.action.DOMAINS_NEED_VERIFICATION";
 const CATEGORY_DEFAULT: &str = "android.intent.category.DEFAULT";
+/// AOSP's Provision (packages/apps/Provision), the setup wizard of a device without a vendor's.
+pub(crate) const PROVISION_PACKAGE: &str = "com.android.provision";
 /// Build.VERSION_CODES.R: FILTER_APPLICATION_QUERY is enabled from R on (PackageManager.java:5684-5686), so an app below it sees every package.
 const VERSION_CODES_R: i32 = 30;
 pub(crate) use atl_services_types::system_packages::{
@@ -329,11 +331,17 @@ impl Packages {
 
     /// getSetupWizardPackageNameImpl (PackageManagerService.java:3663-3677): the one system activity, disabled ones included, for ACTION_MAIN + CATEGORY_SETUP_WIZARD; none or several -> None.
     pub fn setup_wizard(&self) -> Option<&str> {
-        const CATEGORY_SETUP_WIZARD: &str = "android.intent.category.SETUP_WIZARD";
-        self.sole_system_match(Kind::ActivityIntents, true, |i| {
-            has(i, ACTION_MAIN, CATEGORY_SETUP_WIZARD)
-        })
-        .map(PackageRecord::name)
+        self.sole_system_match(Kind::ActivityIntents, true, setup_wizard_filter)
+            .map(PackageRecord::name)
+    }
+
+    /// The first-boot adaptation's rule (atld `--skip-setup-wizard`): `package` is a setup wizard by [`Self::setup_wizard`]'s query and not AOSP's Provision. A device has one (a product's own
+    /// replaces Provision at build); ATL places Provision beside an import's, so the switch says which one does first-boot setup.
+    pub fn vendor_setup_wizard(&self, package: &str) -> bool {
+        package != PROVISION_PACKAGE
+            && self
+                .system_matches(Kind::ActivityIntents, true, setup_wizard_filter)
+                .any(|(p, _)| p.name() == package)
     }
 
     /// getRequiredSdkSandboxPackageName (PackageManagerService.java:3697-3714): the one enabled system service for SdkSandboxManagerLocal.SERVICE_INTERFACE. AOSP throws at boot for none or several;
@@ -1228,6 +1236,11 @@ fn launches(i: &ParsedIntentInfo) -> bool {
 }
 
 /// The filter lists `action` and `category`.
+/// getSetupWizardPackageNameImpl's intent.
+fn setup_wizard_filter(i: &ParsedIntentInfo) -> bool {
+    has(i, ACTION_MAIN, "android.intent.category.SETUP_WIZARD")
+}
+
 fn has(i: &ParsedIntentInfo, action: &str, category: &str) -> bool {
     i.intent_filter.as_ref().is_some_and(|f| {
         f.actions.iter().flatten().any(|a| a == action)
@@ -2354,6 +2367,46 @@ mod tests {
         );
         let equal = home("sys.other", FLAG_SYSTEM, 0, 0);
         assert_eq!(of(vec![plain, equal]).as_deref(), Some("sys.other"));
+    }
+
+    /// Provision and a vendor wizard side by side, as ATL places them: only the vendor's is skipped, and no other package.
+    #[test]
+    fn a_vendor_setup_wizard_is_any_system_setup_wizard_but_provision() {
+        let app = |pkg: &str, flags: i32, category: &str| {
+            let mut r = record(pkg);
+            r.info.activities = Some(vec![Some(activity(pkg, ".Home"))]);
+            r.intents.push(ComponentIntents {
+                kind: Kind::ActivityIntents,
+                name: ".Home".to_owned(),
+                intents: vec![filter(&[ACTION_MAIN], &[category, CATEGORY_DEFAULT])],
+            });
+            if let Some(a) = r.info.application_info.as_mut() {
+                a.flags = flags;
+            }
+            r
+        };
+        let wizard = "android.intent.category.SETUP_WIZARD";
+        let packages = Packages::new(
+            vec![
+                app(PROVISION_PACKAGE, FLAG_SYSTEM, wizard),
+                app("vendor.wizard", FLAG_SYSTEM, wizard),
+                app(
+                    "vendor.launcher",
+                    FLAG_SYSTEM,
+                    "android.intent.category.HOME",
+                ),
+                app("org.user", 0, wizard),
+            ],
+            BTreeMap::new(),
+        );
+        let skipped = [
+            PROVISION_PACKAGE,
+            "vendor.wizard",
+            "vendor.launcher",
+            "org.user",
+        ]
+        .map(|p| packages.vendor_setup_wizard(p));
+        assert_eq!(skipped, [false, true, false, false]);
     }
 
     /// Temple Run's base (aapt2 xmltree, row `temple-run`): `com.google.firebase.components.ComponentDiscoveryService` exported=false directBootAware=true, whose meta-data lists the Firebase

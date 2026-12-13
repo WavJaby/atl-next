@@ -406,6 +406,21 @@ pub(crate) fn resolve_activity(
     flags: i64,
     user: i32,
 ) -> Option<ResolveInfo> {
+    resolve_activity_among(packages, caller, intent, resolved_type, flags, user, |_| {
+        true
+    })
+}
+
+/// [`resolve_activity`] over the candidates whose package `keep` admits.
+pub(crate) fn resolve_activity_among(
+    packages: &Packages,
+    caller: u32,
+    intent: &Intent,
+    resolved_type: Option<&str>,
+    flags: i64,
+    user: i32,
+    keep: impl Fn(&str) -> bool,
+) -> Option<ResolveInfo> {
     let mut query = query_intent(
         packages,
         caller,
@@ -415,6 +430,10 @@ pub(crate) fn resolve_activity(
         user,
         Component::Activity,
     );
+    query.retain(|(_, r)| match &r.info {
+        Resolved::Activity(a) => a.component.item.package_name.as_deref().is_none_or(&keep),
+        _ => true,
+    });
     if query.len() > 1 {
         let ((d0, r0), (d1, r1)) = (&query[0], &query[1]);
         if (r0.priority, r0.preferred_order, d0) == (r1.priority, r1.preferred_order, d1) {
