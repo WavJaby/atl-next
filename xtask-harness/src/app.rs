@@ -306,7 +306,7 @@ const NULL_SERVICES: &str = "adb advanced_protection ambient_context app_functio
 /// a SecurityException for an invalid authenticator set (BiometricService.canAuthenticate); a missing service was gms's SetupServices NullPointerException.
 /// lock_settings: Main.recovery, RecoveryController.setServerParams / getRecoveryStatus and LockPatternUtils.getCredentialTypeForUser from an app without RECOVER_KEYSTORE or ACCESS_KEYGUARD_SECURE_STORAGE: SecurityException each
 /// (a missing service was gms's KeySyncIntentOperation NullPointerException, "absent" here).
-const SERVICE_LINES: [(&str, &str, Option<&str>); 42] = [
+const SERVICE_LINES: [(&str, &str, Option<&str>); 43] = [
     (
         "auth",
         "AtlTest: biometric: ",
@@ -467,6 +467,11 @@ const SERVICE_LINES: [(&str, &str, Option<&str>); 42] = [
         ),
     ),
     ("connectivity", "AtlTest: connectivity: ", None),
+    (
+        "connectivity",
+        "AtlTest: netactive: ",
+        Some("listener=ok active=true removed=ok"),
+    ),
     (
         "permissionmgr",
         "AtlTest: permission: ",

@@ -1293,6 +1293,7 @@ public class Main extends Activity {
         Log.i("AtlTest", "soundpool: " + soundPool());
         mediaPlayer();
         Log.i("AtlTest", "connectivity: " + connectivity());
+        Log.i("AtlTest", "netactive: " + netActive());
         Log.i("AtlTest", "permission: " + permission());
         Log.i("AtlTest", "notification: " + channels());
         Log.i("AtlTest", "channelgroups: " + channelGroups());
@@ -1637,6 +1638,39 @@ public class Main extends Activity {
             done.await(CALLBACK_WAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
             cm.unregisterNetworkCallback(cb);
             return line + " callback=" + got.get() + listen(cm);
+        } catch (Throwable t) {
+            return "threw " + t;
+        }
+    }
+
+    /**
+     * "listener=<ok|threw ...> active=<bool> removed=<ok|threw ...>": ConnectivityManager.addDefaultNetworkActiveListener (registerNetworkActivityListener), isDefaultNetworkActive and removeDefaultNetworkActiveListener.
+     * The services read the listener's binder as a typed interface, so they query its descriptor back in this process; that query must be answered. "absent" when getSystemService returns null.
+     */
+    private String netActive() {
+        try {
+            final android.net.ConnectivityManager cm =
+                    (android.net.ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            if (cm == null) {
+                return "absent";
+            }
+            final android.net.ConnectivityManager.OnNetworkActiveListener l = () -> { };
+            String added;
+            try {
+                cm.addDefaultNetworkActiveListener(l);
+                added = "ok";
+            } catch (Throwable t) {
+                added = "threw " + t;
+            }
+            final boolean active = cm.isDefaultNetworkActive();
+            String removed;
+            try {
+                cm.removeDefaultNetworkActiveListener(l);
+                removed = "ok";
+            } catch (Throwable t) {
+                removed = "threw " + t;
+            }
+            return "listener=" + added + " active=" + active + " removed=" + removed;
         } catch (Throwable t) {
             return "threw " + t;
         }
