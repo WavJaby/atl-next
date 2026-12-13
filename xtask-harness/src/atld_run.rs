@@ -639,6 +639,8 @@ pub struct Runtime {
     job_runner: bool,
     /// The account service stores adds unless this is cleared (`--no-account-add`, the app gate's account break).
     account_add: bool,
+    /// invalidateAuthToken accepts any caller (AOSP) unless this is set (`--invalidate-owner-check`, the app gate's invalidate break).
+    invalidate_owner_check: bool,
     /// POST_NOTIFICATIONS starts granted (atld `--grant-notifications`, the desktop default on) unless this is cleared: the app gate's switch-off run, AOSP's denied state.
     grant_notifications: bool,
     /// An unhandled Back finishes an activity unless this is cleared (`--no-back-finish`, the dialog gate's back sub-gate's deliberate break).
@@ -1268,6 +1270,7 @@ impl Runtime {
             bind_service: true,
             job_runner: true,
             account_add: true,
+            invalidate_owner_check: false,
             grant_notifications: true,
             back_finish: true,
             close_task: true,
@@ -1823,6 +1826,12 @@ impl Runtime {
     /// The account service adds no account (atld `--no-account-add`): the app gate's account rows must then fail.
     pub fn without_account_add(mut self) -> Self {
         self.account_add = false;
+        self
+    }
+
+    /// invalidateAuthToken refuses a caller that does not manage the type (atld `--invalidate-owner-check`): the app gate's invalidate row must then fail.
+    pub fn with_invalidate_owner_check(mut self) -> Self {
+        self.invalidate_owner_check = true;
         self
     }
 
@@ -2678,6 +2687,9 @@ impl Runtime {
         }
         if !self.account_add {
             cmd.arg("--no-account-add");
+        }
+        if self.invalidate_owner_check {
+            cmd.arg("--invalidate-owner-check");
         }
         cmd.args([
             "--grant-notifications",

@@ -85,6 +85,9 @@ pub struct Args {
     /// The account break: the account service adds nothing (atld `--no-account-add`), so the account rows (add, visibility, restart restore) must go red.
     #[arg(long)]
     account_break: bool,
+    /// The invalidate break: invalidateAuthToken refuses a caller that does not manage the type (atld `--invalidate-owner-check`), so the client's invalidate row must go red.
+    #[arg(long)]
+    invalidate_break: bool,
     /// The switch-off run (atld `--grant-notifications false`, OD5's off = AOSP): POST_NOTIFICATIONS starts denied, so the app's request is dismissed (PERMISSION_DISMISSED).
     /// On (default): the grant is the state (PERMISSION_GRANTED_BY_DEFAULT), and the notification rows judge the on mode.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -189,6 +192,7 @@ pub fn remote(root: &Path, a: &crate::remote::TestArgs) -> Result<ExitCode> {
         bind_break: false,
         job_runner_break: false,
         account_break: false,
+        invalidate_break: false,
         grant_notifications: true,
         legacy_no_libc: false,
         priority_break: false,
@@ -3025,6 +3029,11 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     } else {
         rt
     };
+    let rt = if args.invalidate_break {
+        rt.with_invalidate_owner_check()
+    } else {
+        rt
+    };
     let rt = if args.grant_notifications {
         rt
     } else {
@@ -3494,10 +3503,12 @@ const HIDDEN_PACKAGE: &str = "com.example.atlhidden";
 const ACCOUNT_CLIENT_LINE: &str =
     "AtlAccountClient: client byType=1 secured=SecurityException,SecurityException";
 const ACCOUNT_LISTENER_LINE: &str = "AtlAccountClient: client listener=ok";
+/// The client (not the authenticator) invalidates the app's token of the account type: AOSP's invalidateAuthToken (:2629) checks no caller, so no SecurityException; the app's next run (`inv=true`) peeks it gone.
+const ACCOUNT_INVALIDATE_LINE: &str = "AtlAccountClient: invalidate=ok";
 const ACCOUNT_VISIBLE_LINE: &str = "AtlAccountClient: visible changed 1 byType=0";
 const ACCOUNT_HIDDEN_LINE: &str = "AtlAccountClient: hidden byType=1";
 const ACCOUNT_CHANGE_LINE: &str = "AtlTest: account: change visibility=true";
-const ACCOUNT_RESTORED_LINE: &str = "AtlTest: account: byType=2 all=3 types=2 pw=true data=true removed=true after=1 tok=true mapkept=true";
+const ACCOUNT_RESTORED_LINE: &str = "AtlTest: account: byType=2 all=3 types=2 pw=true data=true removed=true after=1 tok=true mapkept=true inv=true";
 const ACCOUNT_GONE_LINE: &str = "AtlTest: account: byType=0 all=0 types=2 add=true pw=true data=true visible=true after=2 tok=true mapped=true pv=true av=true tokdrop=true";
 /// Run C also removes the map-added account through its authenticator (removeAccountAsUser, getAccountRemovalAllowed): the worker thread logs it once the answer came, the store holding none of the type then.
 const ACCOUNT_ASYNC_LINE: &str = "AtlTest: account: async removed=true after=0";
@@ -3539,6 +3550,7 @@ fn account_restarts(
     let client_rows = [
         (client_run.log(CLIENT_PACKAGE), ACCOUNT_CLIENT_LINE),
         (client_run.log(CLIENT_PACKAGE), ACCOUNT_LISTENER_LINE),
+        (client_run.log(CLIENT_PACKAGE), ACCOUNT_INVALIDATE_LINE),
         (client_run.log(CLIENT_PACKAGE), ACCOUNT_VISIBLE_LINE),
         (client_run.log(HIDDEN_PACKAGE), ACCOUNT_HIDDEN_LINE),
         (client_run.log(app), ACCOUNT_CHANGE_LINE),

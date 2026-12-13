@@ -57,6 +57,9 @@ public class Main extends Activity {
     private static final String ACCOUNT_PASSWORD = "atl-pw";
     private static final String USER_DATA_KEY = "atl.key";
     private static final String USER_DATA_VALUE = "atl-v1";
+    /** The token type and token stored for ACCOUNT_NAME at the end of the first run; the account client invalidates it in run B (invalidateAuthToken has no caller check), the next run finds it gone. */
+    private static final String INVALIDATE_TOKEN_TYPE = "atl.inv";
+    private static final String INVALIDATE_TOKEN = "atl-inv-token";
     /** The package that is made visible to the account (the client fixture, testdata/account-client). */
     private static final String CLIENT_PACKAGE = "com.example.atlclient";
     /** The hidden copy of the client (app.rs HIDDEN_PACKAGE) and the account added with a visibility map: visible to the hidden copy, not to the client. */
@@ -2106,6 +2109,8 @@ public class Main extends Activity {
                 am.setPassword(a, "atl-pw2");
                 boolean tokDropped = had && am.peekAuthToken(a, "atl.tt") == null && "atl-pw2".equals(am.getPassword(a));
                 am.setPassword(a, ACCOUNT_PASSWORD);
+                // a token for the client's invalidateAuthToken (its row in run B; run C checks it is gone)
+                am.setAuthToken(a, INVALIDATE_TOKEN_TYPE, INVALIDATE_TOKEN);
                 return head + " add=" + added + " pw=" + ACCOUNT_PASSWORD.equals(am.getPassword(a))
                         + " data=" + USER_DATA_VALUE.equals(am.getUserData(a, USER_DATA_KEY))
                         + " visible=" + visible + " after=" + am.getAccountsByType(AUTH_TYPE).length + " tok=" + tokAdded
@@ -2115,12 +2120,13 @@ public class Main extends Activity {
             boolean data = USER_DATA_VALUE.equals(am.getUserData(a, USER_DATA_KEY));
             java.util.Map<String, Integer> kept = am.getPackagesAndVisibilityForAccount(new android.accounts.Account(MAPPED_NAME, AUTH_TYPE));
             boolean mapKept = kept.size() == 2 && VISIBLE.equals(kept.get(HIDDEN_PACKAGE)) && NOT_VISIBLE.equals(kept.get(CLIENT_PACKAGE));
+            boolean invalidated = am.peekAuthToken(a, INVALIDATE_TOKEN_TYPE) == null;
             boolean removed = am.removeAccountExplicitly(a);
             boolean tokRemoved = am.removeAccountExplicitly(tok);
             int left = am.getAccountsByType(AUTH_TYPE).length;
             removeThroughAuthenticator(am, new android.accounts.Account(MAPPED_NAME, AUTH_TYPE));
             return head + " pw=" + pw + " data=" + data + " removed=" + removed
-                    + " after=" + left + " tok=" + tokRemoved + " mapkept=" + mapKept;
+                    + " after=" + left + " tok=" + tokRemoved + " mapkept=" + mapKept + " inv=" + invalidated;
         } catch (Throwable t) {
             return "threw " + t;
         }

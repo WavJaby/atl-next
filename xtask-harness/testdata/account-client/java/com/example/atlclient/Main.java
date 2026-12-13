@@ -22,7 +22,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  * The account client (app.rs ACCOUNT_RESTART rows). Not the authenticator: launched, it sees the app's account only because the app made this package visible, is refused the managed
  * calls (SecurityException), registers for account changes and counts ACTION_VISIBLE_ACCOUNTS_CHANGED. Then it starts the app with `atl.phase=change` (the app makes this package
  * not visible: one change, so one broadcast) and the hidden copy (same APK, package com.example.atlhidden, never made visible), which only logs what it sees.
- * Lines (tag AtlAccountClient): `client byType=N secured=<getPassword>,<addAccountExplicitly> listener=ok`, `visible changed <n> byType=N`, `hidden byType=N`.
+ * Lines (tag AtlAccountClient): `client byType=N secured=<getPassword>,<addAccountExplicitly> listener=ok`, `invalidate=<ok|exception class>`, `visible changed <n> byType=N`, `hidden byType=N`.
  */
 public class Main extends Activity {
     private static final String TAG = "AtlAccountClient";
@@ -32,6 +32,8 @@ public class Main extends Activity {
     private static final String AUTH_TYPE = "org.atl.fixture.account";
     /** The app's non-custom authenticator type (G6c). */
     private static final String TOKENS_TYPE = "org.atl.fixture.tokens";
+    /** The token the app stores for ACCOUNT_NAME in its first run (Main.INVALIDATE_TOKEN). */
+    private static final String INVALIDATE_TOKEN = "atl-inv-token";
     private static final long WAIT_S = 20;
     private static final String ACCOUNT_NAME = "atl";
     /** @hide in AccountManager (AccountManager.java:487), so the literal. */
@@ -62,6 +64,15 @@ public class Main extends Activity {
             }
         }, null, false, new String[] { AUTH_TYPE });
         Log.i(TAG, "client listener=ok");
+        // invalidateAuthToken is open to any caller (AOSP :2629 checks none): the app's token is gone by the next run, which peeks it as the authenticator
+        String invalidate;
+        try {
+            am.invalidateAuthToken(AUTH_TYPE, INVALIDATE_TOKEN);
+            invalidate = "ok";
+        } catch (Exception e) {
+            invalidate = e.getClass().getSimpleName();
+        }
+        Log.i(TAG, "invalidate=" + invalidate);
         registerReceiver(new BroadcastReceiver() {
             @Override
             public void onReceive(Context context, Intent intent) {

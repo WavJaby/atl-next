@@ -267,6 +267,9 @@ struct Args {
     /// Test only: passed to the services (`--no-account-add`), the deliberate break of the app gate's account rows: no account is added.
     #[arg(long)]
     no_account_add: bool,
+    /// Test only: passed to the services (`--invalidate-owner-check`), the deliberate break of the app gate's invalidate row: invalidateAuthToken refuses a non-authenticator caller.
+    #[arg(long)]
+    invalidate_owner_check: bool,
     /// What an unhandled Back on an app's root activity does, passed to the services: `minimize` (the window is minimized, the app keeps running; Android 12+) or `close` (the app's window closes).
     #[arg(long, value_parser = ["minimize", "close"], default_value = "minimize")]
     root_back: String,
@@ -3784,6 +3787,9 @@ fn run(a: &Args) -> Result<ExitCode> {
     }
     if a.no_account_add {
         services_args.push("--no-account-add".into());
+    }
+    if a.invalidate_owner_check {
+        services_args.push("--invalidate-owner-check".into());
     }
     services_args.push("--root-back".into());
     services_args.push(a.root_back.clone().into());

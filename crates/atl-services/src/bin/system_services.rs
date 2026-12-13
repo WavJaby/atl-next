@@ -109,6 +109,9 @@ struct Args {
     /// Test only: the account service answers every add (addAccountExplicitly*) false and stores nothing, the deliberate break of the app gate's account rows.
     #[arg(long)]
     no_account_add: bool,
+    /// Test only: invalidateAuthToken refuses a caller that does not manage the type, the deliberate break of the app gate's invalidate row (AOSP checks no caller).
+    #[arg(long)]
+    invalidate_owner_check: bool,
     /// What an unhandled Back on a Task's launcher root does: `minimize` (Android 12+ moveTaskToBack; the app keeps running) or `close` (the root finishes; pre-Android-12).
     #[arg(long, value_parser = parse_root_back, default_value = "minimize")]
     root_back: RootBack,
@@ -775,6 +778,7 @@ fn main() -> Result<()> {
                 activity.clone(),
                 a.system_dir.clone(),
                 !a.no_account_add,
+                a.invalidate_owner_check,
             ),
         )
         .context("addService account")?;

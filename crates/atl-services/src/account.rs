@@ -3,7 +3,7 @@
 //! (SystemServiceRegistry.java:349-356), so without it getSystemService(AccountManager.class) is null (LINE's SplashActivity getAccountsByType NPE). SystemServer starts it on every device (:1619).
 //! The store is [`crate::account_store`]: AccountsDb's schema in the CE / DE databases of user 0 at the AOSP paths below the services' state dir; every method here reads and writes it directly (AOSP's caches are speed only).
 //! - Caller rule (isAccountManagedByCaller :5958-5964, getTypesForCaller :5975-5995): the caller's app is signed like a package that declares an authenticator of the type (`managed`; signer match, rotation not modelled). Writes and secret
-//!   reads of an unmanaged type throw AOSP's SecurityException; of a managed one they act on the store.
+//!   reads of an unmanaged type throw AOSP's SecurityException; of a managed one they act on the store. invalidateAuthToken (:2629) is the exception: AOSP checks no caller there (Play invalidates com.google tokens).
 //! - Visibility (resolveAccountVisibility :701-760, `resolve_visibility`): a VISIBILITY_* value, never undefined. getAccountsAsUser (:4584) / getAccountsByTypeForPackage (:4782) / getAccountsForPackage (:4769) keep the accounts it
 //!   makes visible (filterAccounts :6300; the managed-not-visible ones too for the two `ForPackage` calls); getAccountsAndVisibilityForPackage (:527) and getPackagesAndVisibilityForAccount (:583) answer the Maps.
 //! - addAccountExplicitly / addAccountExplicitlyWithVisibility (:495-524, addAccountInternal :1904), removeAccountExplicitly, removeAccountAsUser (:2334, a RemoveAccountSession), setPassword/clearPassword (:2824, drops the tokens),
@@ -106,6 +106,8 @@ struct Core {
     sessions: Arc<Sessions>,
     /// false: the test-only break `--no-account-add`, every add answers false and stores nothing
     adds: bool,
+    /// true: the test-only break `--invalidate-owner-check`, invalidateAuthToken refuses a caller that does not manage the type (the check AOSP does not have)
+    invalidate_owner_check: bool,
 }
 
 /// The binder object; its state is [`Core`], which the sessions' callbacks hold too.
@@ -1064,8 +1066,9 @@ impl IAccountManager for AccountService {
         let account_type =
             account_type.ok_or_else(|| null_pointer("accountType cannot be null"))?;
         let auth_token = auth_token.ok_or_else(|| null_pointer("authToken cannot be null"))?;
+        // AOSP (:2629-2660) checks no caller: any app invalidates a token it holds, for accounts of any type
         let uid = ThreadState::get_calling_uid();
-        if !self.managed(uid, account_type) {
+        if self.invalidate_owner_check && !self.managed(uid, account_type) {
             return Err(security(format!(
                 "uid {uid} cannot invalidate authtokens of accounts of type: {account_type}"
             )));
@@ -1629,6 +1632,7 @@ pub fn new_binder(
     activity: ActivityManager,
     system_dir: Option<PathBuf>,
     adds: bool,
+    invalidate_owner_check: bool,
 ) -> SpIBinder {
     let sessions = Sessions::new(activity.clone(), packages.clone());
     BnAccountManager::new_binder(
@@ -1640,6 +1644,7 @@ pub fn new_binder(
             store: Arc::new(Mutex::new(Store::open(system_dir.as_deref(), USER))),
             sessions,
             adds,
+            invalidate_owner_check,
         })),
         BinderFeatures::default(),
     )
