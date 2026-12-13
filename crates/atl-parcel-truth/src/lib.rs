@@ -39,7 +39,7 @@ use atl_parcelables::android::content::pm::{
 };
 use atl_parcelables::android::content::res::{CompatibilityInfo, Configuration};
 use atl_parcelables::android::content::{
-    AttributionSource, ComponentName, Intent, IntentFilter, SyncRequest,
+    AttributionSource, ComponentName, Intent, IntentFilter, IntentSender, SyncRequest,
 };
 use atl_parcelables::android::graphics::drawable::Icon;
 use atl_parcelables::android::graphics::{Point, Rect, Region};
@@ -271,6 +271,7 @@ fn copy_class(
         "android.os.Bundle" => copy_as::<Bundle>(src, dst),
         "android.content.Intent" => copy_as::<Intent>(src, dst),
         "android.app.PendingIntent" => copy_as::<PendingIntent>(src, dst),
+        "android.content.IntentSender" => copy_as::<IntentSender>(src, dst),
         "android.app.Notification" => copy_as::<Notification>(src, dst),
         "android.view.InputChannel" => copy_as::<InputChannel>(src, dst),
         "android.view.PointerIcon" => copy_as::<PointerIcon>(src, dst),

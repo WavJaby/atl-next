@@ -37,6 +37,7 @@ pub mod android {
         pub mod ComponentName;
         pub mod Intent;
         pub mod IntentFilter;
+        pub mod IntentSender;
         pub mod pm {
             pub mod ActivityInfo;
             pub mod ApplicationInfo;

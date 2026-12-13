@@ -2,6 +2,12 @@
 package org.atl.platformfixture;
 
 import android.app.Activity;
+import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.IntentSender;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.os.Bundle;
@@ -10,6 +16,9 @@ import android.system.Os;
 import android.system.OsConstants;
 import android.util.Log;
 import java.io.FileDescriptor;
+import java.lang.reflect.InvocationTargetException;
+import java.util.Collections;
+import java.util.List;
 
 /**
  * `xtask test system-scan` row `signature` (xtask-harness/src/system_scan.rs reads the AtlPlatformFixture lines). This package is signed with the platform role and requests
@@ -23,6 +32,7 @@ public class Main extends Activity {
     private static final String PERMISSION = "android.permission.GRANT_RUNTIME_PERMISSIONS";
     private static final String PRIVILEGED = "android.permission.CHANGE_COMPONENT_ENABLED_STATE";
     private static final String CONTROL = "org.atl.signingfixture";
+    private static final String ROLLBACK_STATUS = "org.atl.platformfixture.ROLLBACK_STATUS";
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -50,8 +60,54 @@ public class Main extends Activity {
             Log.i(TAG, "control missing " + CONTROL);
         }
         Log.i(TAG, "control " + PERMISSION + " " + verdict(getPackageManager().checkPermission(PERMISSION, CONTROL)));
-        Log.i(TAG, "done");
+        rollback();
         finish(); // Theme.NoDisplay requires it before onResume
+    }
+
+    /**
+     * RollbackManager (a system API the debug-key build has no stub of, so by reflection) on a device with no rollbacks, as this package meets it: with MANAGE_ROLLBACKS both lists are empty, reloadPersistedData (TEST_MANAGE_ROLLBACKS, not requested) is refused and a commit
+     * reports STATUS_FAILURE_ROLLBACK_UNAVAILABLE to the status receiver; without it every list is a SecurityException. Logs "done" once all of it is logged, the status included.
+     */
+    private void rollback() {
+        Object manager = getSystemService("rollback");
+        try {
+            Object available = call(manager, "getAvailableRollbacks");
+            Object committed = call(manager, "getRecentlyCommittedRollbacks");
+            if (available == null) {
+                Log.i(TAG, "rollback SecurityException");
+                Log.i(TAG, "done");
+                return;
+            }
+            Log.i(TAG, "rollback available=" + ((List<?>) available).size() + " committed=" + ((List<?>) committed).size());
+            Log.i(TAG, "rollback reload " + (call(manager, "reloadPersistedData") == null ? "SecurityException" : "returned"));
+            Context app = getApplicationContext();
+            app.registerReceiver(new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    Log.i(TAG, "rollback status " + intent.getIntExtra("android.content.rollback.extra.STATUS", -1) + " " + intent.getStringExtra("android.content.rollback.extra.STATUS_MESSAGE"));
+                    Log.i(TAG, "done");
+                    app.unregisterReceiver(this);
+                }
+            }, new IntentFilter(ROLLBACK_STATUS), Context.RECEIVER_NOT_EXPORTED);
+            PendingIntent status = PendingIntent.getBroadcast(app, 0, new Intent(ROLLBACK_STATUS).setPackage(getPackageName()), PendingIntent.FLAG_MUTABLE);
+            manager.getClass().getMethod("commitRollback", int.class, List.class, IntentSender.class).invoke(manager, 1, Collections.emptyList(), status.getIntentSender());
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            Log.i(TAG, "rollback failed " + e);
+            Log.i(TAG, "done");
+        }
+    }
+
+    /** The no-argument method's result, "returned" for a void one; null when the service refused the caller. */
+    private static Object call(Object manager, String name) throws ReflectiveOperationException {
+        try {
+            Object result = manager.getClass().getMethod(name).invoke(manager);
+            return result == null ? "returned" : result;
+        } catch (InvocationTargetException e) {
+            if (e.getCause() instanceof SecurityException) {
+                return null;
+            }
+            throw e;
+        }
     }
 
     private static String verdict(int result) {

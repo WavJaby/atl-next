@@ -167,6 +167,7 @@ types = [
     "com.android.internal.statusbar.IStatusBarService", # the statusbar service (status_bar.rs)
     "android.content.pm.verify.domain.IDomainVerificationManager", # the domain_verification service (domain_verification.rs)
     "android.safetycenter.ISafetyCenterManager", # the safety_center service (safety_center.rs)
+    "android.content.rollback.IRollbackManager", # the rollback service (rollback.rs)
     # the sec_key_att_app_id_provider service (key_attestation.rs): keystore2's attestation application id
     "android.security.keystore.IKeyAttestationApplicationIdProvider",
     # test only (atl-aidl-probe --enforce): the smallest framework interface with @EnforcePermission methods

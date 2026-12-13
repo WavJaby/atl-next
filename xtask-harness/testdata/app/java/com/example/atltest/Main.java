@@ -1317,6 +1317,7 @@ public class Main extends Activity {
         Log.i("AtlTest", "biometric: " + biometric());
         Log.i("AtlTest", "recovery: " + recovery());
         Log.i("AtlTest", "safetycenter: " + safetyCenter());
+        Log.i("AtlTest", "rollback: " + rollback());
         Log.i("AtlTest", "serial: " + serial());
         Log.i("AtlTest", "dropbox: " + dropBox());
         Log.i("AtlTest", "statusbar: " + statusBar());
@@ -2847,7 +2848,7 @@ public class Main extends Activity {
             + "incident incremental input input_method intrusion_detection ipsec iris jobscheduler keyguard keystore launcherapps layout_inflater legacy_permission lights locale location "
             + "media_communication media_metrics media_projection media_quality media_router media_session media_transcoding midi mms music_recognition nearby netd netpolicy netstats "
             + "network_score network_watchlist nfc notification oem_lock on_device_intelligence overlay pac_proxy people permission permission_checker permission_controller "
-            + "permission_enforcer persistent_data_block phone power power_exemption print profiling ranging reboot_readiness recovery restrictions role rttmanager safety_center satellite search "
+            + "permission_enforcer persistent_data_block phone power power_exemption print profiling ranging reboot_readiness recovery restrictions role rollback rttmanager safety_center satellite search "
             + "search_ui security_state sensor sensor_privacy serial servicediscovery shared_connectivity shortcut slice smartspace sms soundtrigger statusbar storage storagestats supervision "
             + "system_config system_update systemhealth telecom telephony_ims telephony_registry telephony_subscription_service test_network tethering textclassification textservices "
             + "time_detector time_manager time_zone_detector translation transparency trust tv_ad tv_input tv_interactive_app tv_tuner_resource_mgr ui_translation uimode uri_grants usagestats usb "
@@ -3106,6 +3107,21 @@ public class Main extends Activity {
             String enabled = outcome(manager, manager.getClass().getMethod("isSafetyCenterEnabled"));
             String set = outcome(manager, manager.getClass().getMethod("setSafetySourceData", String.class, data, event), "atl.test", null, changed);
             return "enabled=" + enabled + " set=" + set;
+        } catch (Throwable t) {
+            return "threw " + t;
+        }
+    }
+
+    /** RollbackManager as an ordinary app meets it (a system API, so by reflection): it holds neither MANAGE_ROLLBACKS nor TEST_MANAGE_ROLLBACKS, so both lists are the service's SecurityException; "absent" without the manager. The answers of a holder are the system-scan gate's row privapp. */
+    private String rollback() {
+        try {
+            Object manager = getSystemService("rollback");
+            if (manager == null) {
+                return "absent";
+            }
+            String available = outcome(manager, manager.getClass().getMethod("getAvailableRollbacks"));
+            String committed = outcome(manager, manager.getClass().getMethod("getRecentlyCommittedRollbacks"));
+            return "available=" + available + " committed=" + committed;
         } catch (Throwable t) {
             return "threw " + t;
         }

@@ -418,6 +418,29 @@ impl PendingIntents {
     pub fn cancel(&self, binder: &SpIBinder) {
         self.lock().remove(binder);
     }
+
+    /// IntentSender.sendIntent from the services themselves (RollbackManagerService's sendFailure): [`Self::send_with_result`] of `intent` with the services as the caller, as [`send_in_process`].
+    pub(crate) fn send_from_system(
+        &self,
+        target: &SpIBinder,
+        intent: &Intent,
+    ) -> binder::Result<()> {
+        let sender = target.clone().into_interface::<dyn IIntentSender>()?;
+        let _own = OwnCall::enter();
+        self.send_with_result(
+            &sender,
+            SendRequest {
+                code: 0,
+                intent: Some(intent),
+                resolved_type: None,
+                allowlist_token: None,
+                finished: None,
+                required_permission: None,
+                options: None,
+            },
+        )?;
+        Ok(())
+    }
 }
 
 /// The arguments of one send, as IIntentSender.send takes them.

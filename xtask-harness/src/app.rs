@@ -299,6 +299,7 @@ const NULL_SERVICES: &str = "adb advanced_protection ambient_context app_functio
 /// legacy_permission: Main.legacyPermission, an app asks about its own uid with its sandbox pid, and about uid 0: both SecurityException (the pid check sees the host pid). The allowed and denied answers are unit tests (legacy_permission.rs).
 /// device_identifiers: Main.serial, Build.getSerial() of an app that holds no device-identifier access: TelephonyPermissions refuses it with SecurityException (the answer to a permitted caller is `ro.serialno`, else "unknown").
 /// safety_center: Main.safetyCenter with no Safety Center resources APK (AOSP's disabled path): an app without the privileged permissions fails each call's permission check, after the SafetyEvent was read.
+/// rollback: Main.rollback, an app without MANAGE_ROLLBACKS / TEST_MANAGE_ROLLBACKS: RollbackManagerServiceImpl.enforceManageRollbacks -> SecurityException for both lists (a holder's answers: system-scan row privapp).
 /// credential: Main.credential on a device with no enabled provider: CredentialManagerService.isEnabledCredentialProviderService false; executeGetCredential reports TYPE_NO_CREDENTIAL.
 /// thermalservice: Main.thermal on a device with no thermal HAL (ThermalManagerService.onActivityManagerReady leaves mHalReady false, mStatus THROTTLING_NONE): status 0; the status listener is
 /// called once with 0 on register (postStatusListenerLocked); getThermalHeadroom NaN (HAL not ready); getThermalHeadroomThresholds IllegalStateException; registerThermalHeadroomListener false ->
@@ -314,7 +315,7 @@ const NULL_SERVICES: &str = "adb advanced_protection ambient_context app_functio
 /// the shipped Java jar renamed (jarjar, `android.net.connectivity.` prefix; atl-aidl's `--rust_jarjar_rules`), so a stub with the source descriptor answers BAD_TYPE and the call throws IllegalArgumentException (gms.persistent's crash loop);
 /// a desktop has no radio idle state, so the default network is active (rule 3).
 /// sync: Main.sync, ContentResolver.requestSync(account, authority, extras) and requestSync(SyncRequest): the services parse the SyncRequest (BAD_VALUE without its codec) and hand both to the SyncManager they lack ([`SYNC_HANDOVER`]).
-const SERVICE_LINES: [(&str, &str, Option<&str>); 44] = [
+const SERVICE_LINES: [(&str, &str, Option<&str>); 45] = [
     (
         "auth",
         "AtlTest: biometric: ",
@@ -373,6 +374,11 @@ const SERVICE_LINES: [(&str, &str, Option<&str>); 44] = [
         "safety_center",
         "AtlTest: safetycenter: ",
         Some("enabled=SecurityException set=SecurityException"),
+    ),
+    (
+        "rollback",
+        "AtlTest: rollback: ",
+        Some("available=SecurityException committed=SecurityException"),
     ),
     (
         "notification",

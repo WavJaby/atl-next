@@ -852,6 +852,23 @@ mirrors = [
     "frameworks/base/services/core/java/com/android/server/pm/UserManagerService.java#getProfileIds",
 ]
 
+[rollback]
+src = ["crates/atl-services/src/rollback.rs"]
+mirrors = [
+    "frameworks/base/services/core/java/com/android/server/rollback/RollbackManagerService.java#onStart",
+    "frameworks/base/services/core/java/com/android/server/rollback/RollbackManagerServiceImpl.java#getAvailableRollbacks",
+    "frameworks/base/services/core/java/com/android/server/rollback/RollbackManagerServiceImpl.java#getRecentlyCommittedRollbacks",
+    "frameworks/base/services/core/java/com/android/server/rollback/RollbackManagerServiceImpl.java#commitRollback",
+    "frameworks/base/services/core/java/com/android/server/rollback/RollbackManagerServiceImpl.java#commitRollbackInternal",
+    "frameworks/base/services/core/java/com/android/server/rollback/RollbackManagerServiceImpl.java#sendFailure",
+    "frameworks/base/services/core/java/com/android/server/rollback/RollbackManagerServiceImpl.java#reloadPersistedData",
+    "frameworks/base/services/core/java/com/android/server/rollback/RollbackManagerServiceImpl.java#expireRollbackForPackage",
+    "frameworks/base/services/core/java/com/android/server/rollback/RollbackManagerServiceImpl.java#blockRollbackManager",
+    "frameworks/base/services/core/java/com/android/server/rollback/RollbackManagerServiceImpl.java#snapshotAndRestoreUserData",
+    "frameworks/base/services/core/java/com/android/server/rollback/RollbackManagerServiceImpl.java#notifyStagedSession",
+    "frameworks/base/services/core/java/com/android/server/rollback/RollbackManagerServiceImpl.java#enforceManageRollbacks",
+]
+
 [safety_center]
 src = ["crates/atl-services/src/safety_center.rs"]
 mirrors = [

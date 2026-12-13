@@ -4,5 +4,6 @@
 <permissions>
     <privapp-permissions package="org.atl.platformfixture">
         <permission name="android.permission.CHANGE_COMPONENT_ENABLED_STATE" />
+        <permission name="android.permission.MANAGE_ROLLBACKS" />
     </privapp-permissions>
 </permissions>

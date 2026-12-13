@@ -6,7 +6,7 @@
 //! - its sandbox reads that file (the product partition is bound into every app) and a write there fails EROFS (bound read-only);
 //! - row `platform`: package `android` (framework-res, scanned from /system/framework) is uid 1000, FLAG_SYSTEM, at that path, signed by the platform role (`getPackageInfo("android", GET_SIGNING_CERTIFICATES)` in the fixture).
 //! - row `signature` (`signature_arm`): a platform-signed fixture (java/platform-fixture) holds package android's signature permission GRANT_RUNTIME_PERMISSIONS; a testkey-signed control does not.
-//! - row `privapp` (`privapp_arm`): the same fixture in /product/priv-app holds android's signature|privileged CHANGE_COMPONENT_ENABLED_STATE only by the product privapp allowlist; no row fails the start.
+//! - row `privapp` (`privapp_arm`): the same fixture in /product/priv-app holds android's signature|privileged CHANGE_COMPONENT_ENABLED_STATE only by the product privapp allowlist, and with it MANAGE_ROLLBACKS reads the rollback service (no rollbacks, a commit reported unavailable); no row fails the start.
 //! - row `user-partition` (`user_partition_arm`, plan u1a): the privapp row's fixture and allowlist, as plain copies under a fresh data root's `partitions/product` (no `--file`), are scanned,
 //!   pass the privapp checks, and the sandbox write fails EROFS; a deny-permission run of the same package does not hold the privileged permission; a file under `partitions/vendor/`, and a path given by both `--file` and the source, each stop atld at start.
 //! - row `setup-wizard` (`setup_wizard_arm`): a vendor setup wizard fixture (privileged, HOME priority 5) beside AOSP's Provision (priority 1). Default: Provision is HOME-started and both its settings read 1; `--skip-setup-wizard false`: the wizard is.
@@ -1363,6 +1363,18 @@ fn privapp_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
             format!("row privapp: allowlisted, {signer}-signed priv-app holds {PRIVILEGED}"),
             verdict(&left, "GRANTED"),
         ));
+        // RollbackManagerServiceImpl for a MANAGE_ROLLBACKS holder on a device with no rollbacks: empty lists, a test-only call refused, a commit reported unavailable (status 2)
+        checks.push((
+            format!("row privapp: {signer}-signed priv-app reads no rollbacks and a commit is reported unavailable"),
+            !left.exited
+                && [
+                    "rollback available=0 committed=0",
+                    "rollback reload SecurityException",
+                    "rollback status 2 Rollback unavailable",
+                ]
+                .iter()
+                .all(|l| left.app.contains(&format!("{PLATFORM_MODULE}: {l}"))),
+        ));
         let left = privapp_run(
             root,
             args,
@@ -1376,6 +1388,13 @@ fn privapp_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
                 "row privapp: deny-permission, {signer}-signed priv-app does not hold {PRIVILEGED}"
             ),
             verdict(&left, "DENIED"),
+        ));
+        checks.push((
+            format!("row privapp: deny-permission, {signer}-signed priv-app is refused the rollback lists"),
+            !left.exited
+                && left
+                    .app
+                    .contains(&format!("{PLATFORM_MODULE}: rollback SecurityException")),
         ));
     }
     let left = privapp_run(root, args, work, "none-platform", &platform, None)?;

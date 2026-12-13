@@ -428,6 +428,8 @@ public class ParcelTruth {
         checkKeyTypes("Bundle:key-types", echo);
         // the alarm path (atl-services alarm.rs): the operation a set alarm is matched by, its IIntentSender's binder
         checkPendingIntent("PendingIntent", echo);
+        // IRollbackManager.commitRollback's statusReceiver (atl-services rollback.rs)
+        checkIntentSender("IntentSender", echo);
         // INotificationManager.enqueueNotificationWithTag (atl-services notification.rs): a notification without binders byte-equal, and one with a contentIntent and an Action through Java Parcels
         check("Notification", notification(null), Notification.CREATOR);
         checkNotificationIntents("Notification:pending-intents", echo);
@@ -851,6 +853,24 @@ public class ParcelTruth {
         PendingIntent back = PendingIntent.CREATOR.createFromParcel(out);
         boolean ok = consumed && back != null && back.equals(sent) && usable(back.getTarget().asBinder());
         result(ok, name, ok ? "binder survived java -> rust -> java: equal to the sent PendingIntent, answers a transaction" : "consumed " + consumed + ", back " + back);
+        in.recycle();
+        out.recycle();
+    }
+
+    /// An IntentSender is its IIntentSender's binder, like a PendingIntent: the same binder object back.
+    static void checkIntentSender(String name, Binder echo) {
+        android.content.IntentSender sent = new android.content.IntentSender(IIntentSender.Stub.asInterface(echo));
+        Parcel in = written(sent);
+        Parcel out = Parcel.obtain();
+        if (roundTripParcel("android.content.IntentSender", in, out) != 0) {
+            result(false, name, "rust: " + lastError());
+            return;
+        }
+        boolean consumed = out.dataSize() == in.dataSize();
+        out.setDataPosition(0);
+        android.content.IntentSender back = android.content.IntentSender.CREATOR.createFromParcel(out);
+        boolean ok = consumed && back != null && back.equals(sent) && usable(back.getTarget().asBinder());
+        result(ok, name, ok ? "binder survived java -> rust -> java: equal to the sent IntentSender, answers a transaction" : "consumed " + consumed + ", back " + back);
         in.recycle();
         out.recycle();
     }

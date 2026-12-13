@@ -140,7 +140,7 @@ struct Args {
     #[arg(long)]
     no_sensor_service: bool,
     /// Test only: these services (`account`, `appops`, `batterystats` (with `batteryproperties`), `connectivity`, `deviceidle`, `jobscheduler`, `locale`, `location`,
-    /// `netstats`, `permissionmgr`, `power`, `shortcut`, `telephony.registry`, `thermalservice`, `uimode`, `webviewupdate`) are not registered (repeat).
+    /// `netstats`, `permissionmgr`, `power`, `rollback`, `shortcut`, `telephony.registry`, `thermalservice`, `uimode`, `webviewupdate`) are not registered (repeat).
     /// This deliberately breaks the app gate's line for a service (its manager is then null).
     #[arg(long)]
     omit_service: Vec<String>,
@@ -239,6 +239,8 @@ const CREDENTIAL: &str = "credential";
 const CROSS_PROFILE_APPS: &str = "crossprofileapps";
 /// Context.SAFETY_CENTER_SERVICE: SafetyCenterService publishes its binder unconditionally (onStart), enabled or not.
 const SAFETY_CENTER: &str = "safety_center";
+/// Context.ROLLBACK_SERVICE: SystemServer always starts RollbackManagerService.
+const ROLLBACK: &str = "rollback";
 /// Context.DEVICE_IDENTIFIERS_SERVICE: SystemServer always starts DeviceIdentifiersPolicyService.
 const DEVICE_IDENTIFIERS: &str = "device_identifiers";
 /// Context.LEGACY_PERMISSION_SERVICE: SystemServer always starts LegacyPermissionManagerService (with the permission manager).
@@ -883,6 +885,17 @@ fn main() -> Result<()> {
             atl_services::safety_center::new_binder(Arc::clone(&table), Arc::clone(&permissions)),
         )
         .context("addService safety_center")?;
+    }
+    if !a.omit_service.iter().any(|s| s == ROLLBACK) {
+        binder::add_service(
+            ROLLBACK,
+            atl_services::rollback::new_binder(
+                Arc::clone(&table),
+                Arc::clone(&permissions),
+                activity.clone(),
+            ),
+        )
+        .context("addService rollback")?;
     }
     if !a.omit_service.iter().any(|s| s == DEVICE_IDENTIFIERS) {
         // init copies ro.boot.serialno to ro.serialno; this build sets neither, so the service answers Build.UNKNOWN
