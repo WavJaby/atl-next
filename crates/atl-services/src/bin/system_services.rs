@@ -1103,8 +1103,9 @@ fn main() -> Result<()> {
     .context("addService compositor registry")?;
     exit_totals_on_terminate(activity.clone())?;
     writeln!(std::io::stderr(), "services: ready")?;
-    // the persistent apps start first (ActivityManagerService.systemReady), then the start-time broadcasts
+    // ActivityManagerService.systemReady's order: the persistent apps, then the home activity (Provision on a root that has not been set up); then the start-time broadcasts
     activity.start_persistent_apps();
+    activity.start_home();
     // the boot starts are made: Tasks from here on get a starting window (AOSP enableScreenAfterBoot follows the systemReady starts)
     tasks.enable_display();
     // the start-time broadcasts: the install's package broadcasts, then the boot ones (UserController's order); processes are ready here, so no before-boot flag

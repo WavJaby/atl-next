@@ -144,13 +144,14 @@ pub const NB_GUEST_LIBS: [&str; 25] = [
 /// (ParsingPackageUtils.getSigningDetails) and refuses an unsigned APK. Every gate that builds an APK through ApkTools (atld runs, binder's and the installer's fixtures, gles2-fixture) reads it.
 pub const APK_SIGNER: &str = "apksigner";
 
-/// What every atld run (atld_run `Runtime`) reads: ART and its boot jars' JNI libraries, servicemanager, the compiled sepolicy's files, framework-res, AOSP's SettingsProvider (placed in /system/priv-app by every run), the WebView
+/// What every atld run (atld_run `Runtime`) reads: ART and its boot jars' JNI libraries, servicemanager, the compiled sepolicy's files, framework-res, AOSP's SettingsProvider (placed in /system/priv-app by every run), AOSP's Provision (placed in /system_ext/priv-app by every run), the WebView
 /// provider `webview` (repo `java/webview-provider`, placed in /product by every run), the billing-unavailable responder `Vending` (repo `java/vending`, placed when a run asks: run-apk's default), the converter crates the service packages link (packages.rs), and the Codec2 store's libraries (codec2_store.rs: its constructor dlopens each one in every app process that decodes).
 pub fn runtime() -> Goals {
     Goals::host(&[
         "servicemanager",
         "framework-res",
         "SettingsProvider",
+        "Provision",
         "webview",
         "Vending",
         "platform-bootclasspath",

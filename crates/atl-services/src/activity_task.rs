@@ -155,8 +155,10 @@ pub(crate) enum Back {
 }
 
 /// Intent.ACTION_MAIN / CATEGORY_LAUNCHER: how the launcher starts an app.
-const ACTION_MAIN: &str = "android.intent.action.MAIN";
-const CATEGORY_LAUNCHER: &str = "android.intent.category.LAUNCHER";
+pub(crate) const ACTION_MAIN: &str = "android.intent.action.MAIN";
+pub(crate) const CATEGORY_LAUNCHER: &str = "android.intent.category.LAUNCHER";
+/// Intent.CATEGORY_HOME: the boot's start of the home activity (ActivityTaskManagerService.getHomeIntent).
+pub(crate) const CATEGORY_HOME: &str = "android.intent.category.HOME";
 
 /// What a Launch step is built from: the activity's package and declaration, the LaunchActivityItem's ident, and the intent it delivers.
 #[derive(Clone)]
@@ -669,14 +671,15 @@ impl ActivityTasks {
         self.send(&m, commands);
     }
 
-    /// The launcher of a package whose process `pid` was just started (or is running) with its Task `task` (made at the start): the launcher record is pushed waiting for the process,
-    /// and launched at its attach ([`Self::attached`]), as any activity of a process that is not attached.
+    /// The root activity (the launcher, or the boot's home: `category` names which start) of a package whose process `pid` was just started (or is running) with its Task `task` (made at the start):
+    /// the record is pushed waiting for the process, and launched at its attach ([`Self::attached`]), as any activity of a process that is not attached.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn push_launcher(
+    pub(crate) fn push_root(
         &self,
         pid: i32,
         uid: u32,
         package: &str,
+        category: &str,
         decl: &ActivityInfo,
         task: TaskId,
     ) -> SpIBinder {
@@ -688,7 +691,7 @@ impl ActivityTasks {
         self.tasks.bind_token(token.clone(), task);
         let intent = Intent {
             action: Some(ACTION_MAIN.into()),
-            categories: vec![Some(CATEGORY_LAUNCHER.into())],
+            categories: vec![Some(category.into())],
             flags: NEW_TASK,
             component: Some(ComponentName {
                 package: package.to_owned(),
@@ -1146,7 +1149,12 @@ impl ActivityTasks {
     }
 
     /// `intent` made explicit to the activity the package manager resolves it to for `caller` (visibility, MATCH_DEFAULT_ONLY, priority); None: no activity, or a chooser tie.
-    fn resolve(&self, caller: u32, intent: &Intent, resolved_type: Option<&str>) -> Option<Intent> {
+    pub(crate) fn resolve(
+        &self,
+        caller: u32,
+        intent: &Intent,
+        resolved_type: Option<&str>,
+    ) -> Option<Intent> {
         let packages = self.packages.snapshot();
         let found = crate::package::resolve_activity(
             &packages,
@@ -2064,7 +2072,7 @@ mod tests {
         thread: &Strong<dyn IApplicationThread>,
         task: TaskId,
     ) -> SpIBinder {
-        let root = atm.push_launcher(PID, UID, PACKAGE, &decl(LAUNCHER), task);
+        let root = atm.push_root(PID, UID, PACKAGE, CATEGORY_LAUNCHER, &decl(LAUNCHER), task);
         atm.attached(AttachedProc {
             pid: PID,
             uid: UID,

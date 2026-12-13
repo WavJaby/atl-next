@@ -1338,6 +1338,7 @@ public class Main extends Activity {
         Log.i("AtlTest", "queryservices: " + queryServices());
         jobRun();
         alarms();
+        provisioned();
         Log.i("AtlTest", "bindservice: " + bound());
         bindImplicit();
         bindMissing();
@@ -2275,6 +2276,27 @@ public class Main extends Activity {
             return "threw " + t;
         }
     }
+
+    /**
+     * "device=1 setup=1" once Settings.Global.DEVICE_PROVISIONED and Settings.Secure.USER_SETUP_COMPLETE both read 1. Polled: the boot's HOME start of Provision, which sets them, runs beside this
+     * app's own start. No bound of its own: the gate's watch gives up on a line that never comes.
+     */
+    private void provisioned() {
+        final android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
+        h.post(new Runnable() {
+            @Override public void run() {
+                int device = android.provider.Settings.Global.getInt(getContentResolver(), android.provider.Settings.Global.DEVICE_PROVISIONED, 0);
+                int setup = android.provider.Settings.Secure.getInt(getContentResolver(), "user_setup_complete", 0); // Settings.Secure.USER_SETUP_COMPLETE, hidden from the SDK
+                if (device == 1 && setup == 1) {
+                    Log.i("AtlTest", "provisioned: device=" + device + " setup=" + setup);
+                } else {
+                    h.postDelayed(this, PROVISIONED_POLL_MS);
+                }
+            }
+        });
+    }
+
+    private static final long PROVISIONED_POLL_MS = 100;
 
     /** JobIntentService's path: enqueue the same job twice (its work joins one job), read it back, cancel it; a job naming an activity as its service is refused. "absent" when getSystemService returns null. */
     /** JobIntentService's run: one work item for AtlJob.WORK_JOB, which AtlJob drains and logs (`jobrun:`). A failure to enqueue shows as the absent line. */

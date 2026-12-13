@@ -67,6 +67,8 @@ struct Keystore {
 const FRAMEWORK_RES: &str = "device/framework-res/framework-res.apk";
 /// SettingsProvider's install path below a partitions root (`certificate: "platform"`, `privileged: true` in its Android.bp).
 const SETTINGS_PROVIDER: &str = "system/priv-app/SettingsProvider/SettingsProvider.apk";
+/// Provision's install path below a partitions root (`system_ext_specific`, `privileged`, `certificate: "platform"` in its Android.bp).
+const PROVISION: &str = "system_ext/priv-app/Provision/Provision.apk";
 /// The device's ABI list (`ro.product.cpu.abilist`'s role), each with its instruction set (arches.toml row key), preferred first: the host row's `android_abis` (native), then the
 /// rows its `native_bridge` lists (the guests whose engine the host ships), 64-bit before 32-bit. The rule is atl-property-service `abilist::device_abis`, which builds the product's own
 /// `ro.product.cpu.abilist`. An app whose only native code is foreign thus installs with that ISA, which the broker passes the launcher; host-native libraries still win when an APK carries both.
@@ -408,6 +410,29 @@ fn settings_provider_row(out: &Path) -> Result<(PathBuf, String)> {
         built.display()
     );
     Ok((built, format!("/{SETTINGS_PROVIDER}")))
+}
+
+/// AOSP's Provision at its Soong install path and its privapp allowlist (frameworks/base/data/etc prebuilt_etc `privapp_whitelist_com.android.provision`, the file as-is), as a device's
+/// system_ext has them: the boot's HOME start (ActivityManagerService.systemReady) launches it, it sets DEVICE_PROVISIONED and USER_SETUP_COMPLETE and disables itself, so once per data root.
+fn provision_rows(out: &Path, aosp: &Path) -> Result<[(PathBuf, String); 2]> {
+    let built = out.join("partitions").join(PROVISION);
+    ensure!(
+        built.is_file(),
+        "missing input {} (xtask native builds goal Provision)",
+        built.display()
+    );
+    let allowlist = aosp.join("frameworks/base/data/etc/com.android.provision.xml");
+    ensure!(allowlist.is_file(), "missing input {}", allowlist.display());
+    Ok([
+        (built, format!("/{PROVISION}")),
+        (
+            allowlist,
+            format!(
+                "{}/etc/permissions/com.android.provision.xml",
+                atl_android_paths::SYSTEM_EXT
+            ),
+        ),
+    ])
 }
 
 /// The converter's WebView provider (repo `java/webview-provider`, system-packages R2) at its product install path, as AOSP's product image ships it: every [`Runtime`] places it (webview plan
@@ -783,10 +808,13 @@ impl Run {
         )
     }
 
-    /// Whether the first app process the services started has ended (atld's `started ... host pid <n>`, then `process <n> ended`): the run goes on without it, so a gate that ends with the
-    /// app reads it here.
+    /// Whether the first process of the app the run drives has ended (atld's `started ... (package <p>): ... host pid <n>`, then `process <n> ended`): the run goes on without it, so a gate that ends
+    /// with the app reads it here. That app is the `--launch` package; without one, the first package started that is not the boot's home ([`BOOT_HOME_PACKAGE`]).
     pub fn app_ended(&self) -> bool {
-        first_app_ended(&std::fs::read_to_string(self.atld_log()).unwrap_or_default())
+        first_app_ended(
+            &std::fs::read_to_string(self.atld_log()).unwrap_or_default(),
+            self.launch.as_deref(),
+        )
     }
 }
 
@@ -901,10 +929,14 @@ fn system_deaths(atld_log: &str) -> Vec<&str> {
 }
 
 /// [`Run::app_ended`] over atld's log text.
-fn first_app_ended(atld_log: &str) -> bool {
+fn first_app_ended(atld_log: &str, launch: Option<&str>) -> bool {
+    let of_app = |l: &str| match launch {
+        Some(p) => l.contains(&format!("(package {p})")),
+        None => !l.contains(&format!("(package {BOOT_HOME_PACKAGE})")),
+    };
     let first = atld_log
         .lines()
-        .filter(|l| l.contains("started ") && l.contains("(package "))
+        .filter(|l| l.contains("started ") && l.contains("(package ") && of_app(l))
         .find_map(|l| l.rsplit("host pid ").next()?.trim().parse::<i32>().ok());
     first.is_some_and(|pid| {
         let ended = format!("process {pid} ended");
@@ -1178,6 +1210,7 @@ impl Runtime {
         let default_cert = xtask::keys::role_files(&xtask::keys::dev_dir(&layout), OTA_CERT_ROLE).0;
         platform_files.push(otacerts_row(&out, key, &soong_zip, &default_cert)?);
         platform_files.push(settings_provider_row(&out)?);
+        platform_files.extend(provision_rows(&out, &layout.src().join("aosp"))?);
         platform_files.push(webview_provider_row(&out)?);
         platform_files.extend(sepolicy_rows(&out)?);
         platform_files.extend(aconfig_storage_rows(&out)?);
@@ -1490,6 +1523,13 @@ impl Runtime {
         let at = self.art.lib_path.join(file);
         std::fs::remove_file(&at).with_context(|| format!("unlinking {}", at.display()))?;
         Ok(self)
+    }
+
+    /// The provisioning break (`test app --provision-break`): the run places no Provision ([`provision_rows`]), so nothing sets DEVICE_PROVISIONED and USER_SETUP_COMPLETE.
+    pub fn without_provision(mut self) -> Self {
+        let at = format!("/{PROVISION}");
+        self.platform_files.retain(|(_, a)| *a != at);
+        self
     }
 
     /// The settings provider break (`test app --settings-provider-break`): the run places no SettingsProvider ([`settings_provider_row`]), so no package declares the `settings` authority.
@@ -2758,6 +2798,9 @@ pub fn without_stamp(line: &str) -> &str {
 
 /// The line activity_task.rs writes when an app reports its resume (`activityResumed`, sent after onResume returns): `services: activity resumed <class> at=<stamp>`.
 const RESUMED_PREFIX: &str = "services: activity resumed";
+/// What every run's boot starts beside the app (AOSP's Provision, [`provision_rows`]): neither its process nor its activity is the app a run judges.
+const BOOT_HOME_PACKAGE: &str = "com.android.provision";
+const BOOT_HOME_ACTIVITY: &str = "com.android.provision.DefaultActivity";
 /// The lines activity_task.rs writes on each change of the settled state (activity_stack::Machine::settled): nothing pending, or a start or lifecycle step still unacknowledged.
 const SETTLED_PREFIX: &str = "services: activity settled at=";
 const UNSETTLED_PREFIX: &str = "services: activity unsettled at=";
@@ -2768,12 +2811,11 @@ pub struct Resumed {
     pub ms: u64,
 }
 
-/// The last resume line of the services' log, i.e. the activity the app is on now. None: no resume line, or its stamp does not parse.
+/// The last resume line of the services' log but the boot home's, i.e. the activity the app is on now. None: no resume line, or its stamp does not parse.
 pub fn last_resumed(services_log: &str) -> Option<Resumed> {
-    let line = services_log
-        .lines()
-        .rev()
-        .find(|l| l.starts_with(RESUMED_PREFIX))?;
+    let line = services_log.lines().rev().find(|l| {
+        l.starts_with(RESUMED_PREFIX) && !l.contains(&format!(" {BOOT_HOME_ACTIVITY} at="))
+    })?;
     let (class, stamp) = line[RESUMED_PREFIX.len()..].rsplit_once(" at=")?;
     Some(Resumed {
         class: class.trim().to_owned(),
@@ -3240,20 +3282,31 @@ mod tests {
     /// Only the first started app's end counts (atld main.rs start_app / reap lines); another pid's end, or none, is not it.
     #[test]
     fn first_app_ended_follows_the_first_started_pid() {
-        let started = "atld: services ready\natld: started org.x (package org.x): uid 10123, host pid 41\natld: started org.x (package org.x): uid 10123, host pid 57\n";
-        assert!(!first_app_ended(started));
-        assert!(!first_app_ended(&format!(
-            "{started}atld: process 57 ended: signal: 9\n"
-        )));
-        assert!(first_app_ended(&format!(
-            "{started}atld: process 41 ended: exit status: 0\n"
-        )));
-        assert!(!first_app_ended("atld: process 41 ended: exit status: 0\n"));
+        let started = "atld: services ready\natld: started com.android.provision (package com.android.provision): uid 10003, host pid 7\natld: started org.x (package org.x): uid 10123, host pid 41\natld: started org.x (package org.x): uid 10123, host pid 57\n";
+        for launch in [Some("org.x"), None] {
+            assert!(!first_app_ended(started, launch));
+            for other in [7, 57] {
+                assert!(!first_app_ended(
+                    &format!("{started}atld: process {other} ended: signal: 9\n"),
+                    launch
+                ));
+            }
+            assert!(first_app_ended(
+                &format!("{started}atld: process 41 ended: exit status: 0\n"),
+                launch
+            ));
+            assert!(!first_app_ended(
+                "atld: process 41 ended: exit status: 0\n",
+                launch
+            ));
+        }
     }
 
     /// The last resume line gives the class and its stamp; a last line without a parsable stamp, a line of another kind, and no line at all give None.
     #[test]
     fn last_resumed_reads_the_last_resume_line() {
+        let boot = "services: activity resumed com.android.provision.DefaultActivity at=99.000\n";
+        assert!(last_resumed(boot).is_none());
         let log = "services: ready\nservices: activity resumed org.x.Splash at=100.250\nservices: activity unsettled at=100.300\nservices: activity resumed org.x.Main at=101.000\nservices: activity settled at=101.001\n";
         let last = last_resumed(log).expect("two resume lines");
         assert_eq!((last.class.as_str(), last.ms), ("org.x.Main", 101_000));

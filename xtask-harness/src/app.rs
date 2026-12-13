@@ -115,6 +115,9 @@ pub struct Args {
     /// The settings provider break: the run does not place AOSP SettingsProvider, so no package declares the `settings` authority, getContentProvider answers null and the settings line must go red.
     #[arg(long)]
     settings_provider_break: bool,
+    /// The provisioning break: the run does not place AOSP Provision, so the two settings stay 0 and the provisioned line never comes.
+    #[arg(long)]
+    provision_break: bool,
     /// The WebView engine break: the run's library dir lacks the engine module (libatl_webview_linux.so) = a host without WebKit, so atld's probe fails and declares no FEATURE_WEBVIEW:
     /// getProvider throws AOSP's no-WebView UnsupportedOperationException (:345) and the webview-ua, webview-package (null) and webview-page lines must go red.
     #[arg(long)]
@@ -201,6 +204,7 @@ pub fn remote(root: &Path, a: &crate::remote::TestArgs) -> Result<ExitCode> {
         aconfig_break: false,
         webview_provider_break: false,
         settings_provider_break: false,
+        provision_break: false,
         webview_engine_break: false,
         webview_sandbox_break: false,
         egl_break: Vec::new(),
@@ -1366,7 +1370,15 @@ struct Line {
 /// stopService's onDestroy; STOPSELF's stopSelf(1) then onDestroy. The STICKY restart and the NOT_STICKY process are judged by [`StickyCase`], from their own processes' logs.
 /// fgsnotype: Main.foregroundStarts' AtlFgsNoType (targetSdk 36, no foregroundServiceType, main process): startForeground without a type throws `Starting FGS without a type` (AS :2883-2886); the line carries the message's start.
 /// The `fgs` and `fgstimeout` rows are [`ForegroundCase`]'s, from their own processes' logs.
-const LOG_LINES: [Line; 41] = [
+/// provisioned: Main.provisioned polls Settings.Global.DEVICE_PROVISIONED and Settings.Secure.USER_SETUP_COMPLETE until both read 1, which AOSP's Provision writes once it has run (the boot's
+/// HOME start). `--provision-break` places no Provision: both stay 0 and the line never comes.
+const LOG_LINES: [Line; 42] = [
+    Line {
+        row: "provisioned",
+        prefix: "AtlTest: provisioned: ",
+        want: Want::Exact("device=1 setup=1"),
+        timing: Timing::Async,
+    },
     START_APP_CONTEXT,
     START_STALE_RESULT_TO,
     // the app process is a fork of atld's zygote (prefork plan P3a-4): its main thread's bottom frame is ZygoteInit.main, as on a device, not the launcher's own entry
@@ -3105,6 +3117,11 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     };
     let rt = if args.settings_provider_break {
         rt.without_settings_provider()
+    } else {
+        rt
+    };
+    let rt = if args.provision_break {
+        rt.without_provision()
     } else {
         rt
     };

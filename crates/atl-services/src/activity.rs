@@ -60,7 +60,7 @@ use binder::{
 
 use crate::activity_start::{self, Refusal};
 use crate::activity_task::{
-    ActivityTasks, AttachedProc, Back, INVALID_TASK_ID, TaskOpen, WaitingStart,
+    self, ActivityTasks, AttachedProc, Back, INVALID_TASK_ID, TaskOpen, WaitingStart,
 };
 use crate::am_handler::AmHandler;
 use crate::app_errors::StartOrigin;
@@ -507,6 +507,39 @@ struct ActiveInstrumentation {
     /// mCurResults: what addInstrumentationResults gathered.
     cur_results: Option<Bundle>,
     no_restart: bool,
+}
+
+/// The root activity a process start launches into a Task of its own.
+enum Root {
+    /// The package's launcher ([`ActivityManager::start_launcher`], a shell start)
+    Launcher,
+    /// The HOME activity [`ActivityManager::start_home`] resolved, by class
+    Home(String),
+}
+
+impl Root {
+    fn activity<'a>(&self, packages: &Packages, p: &'a PackageRecord) -> Option<&'a ActivityInfo> {
+        match self {
+            Root::Launcher => packages.launcher(p),
+            Root::Home(class) => p.activity(class),
+        }
+    }
+
+    /// The category of the start's intent filter.
+    fn category(&self) -> &'static str {
+        match self {
+            Root::Launcher => activity_task::CATEGORY_LAUNCHER,
+            Root::Home(_) => activity_task::CATEGORY_HOME,
+        }
+    }
+
+    /// The refusal when the record has no such activity.
+    fn missing(&self, p: &PackageRecord) -> std::io::Error {
+        std::io::Error::other(match self {
+            Root::Launcher => format!("{} has no launcher activity", p.name()),
+            Root::Home(class) => format!("{} has no activity {class}", p.name()),
+        })
+    }
 }
 
 /// A process the services started (ProcessRecord, reduced); its `thread` is set once it attached.
@@ -1185,6 +1218,39 @@ impl ActivityManager {
         self.inner.stopping.store(true, Ordering::SeqCst);
     }
 
+    /// ActivityManagerService.systemReady's startHomeOnAllDisplays (RootWindowContainer.startHomeOnTaskDisplayArea): the MAIN + HOME activity the package manager resolves for the system
+    /// (MATCH_DEFAULT_ONLY, highest priority) is launched as a process start's root. Nothing resolves (Provision disables itself once it has set the device provisioned, no other home app is
+    /// installed, or a tie: there is no ResolverActivity) -> nothing starts.
+    pub fn start_home(&self) {
+        let intent = Intent {
+            action: Some(activity_task::ACTION_MAIN.into()),
+            categories: vec![Some(activity_task::CATEGORY_HOME.into())],
+            ..Default::default()
+        };
+        let Some(component) = self
+            .inner
+            .atm
+            .resolve(SYSTEM_UID, &intent, None)
+            .and_then(|i| i.component)
+        else {
+            log(format_args!("home: no activity"));
+            return;
+        };
+        let mut st = self.inner.state();
+        let packages = self.inner.packages.snapshot();
+        let Some(p) = packages.by_name(&component.package) else {
+            return;
+        };
+        let root = Root::Home(component.class);
+        match self
+            .inner
+            .start_process_locked(&mut st, p, None, Some(&root), None)
+        {
+            Ok(()) => log(format_args!("home start {}", p.name())),
+            Err(e) => log(format_args!("home start {} failed: {e}", p.name())),
+        }
+    }
+
     /// Starts the process of `package`'s launcher activity, which launches once the process has attached: what ActivityTaskManager does for a MAIN / LAUNCHER start (startActivity is not
     /// implemented, so atl-system-services calls this for its `--launch` package, the stand-in for the home screen's tap).
     pub fn start_launcher(&self, package: &str) -> Result<(), String> {
@@ -1195,7 +1261,7 @@ impl ActivityManager {
             .by_name(package)
             .ok_or_else(|| format!("no package {package}"))?;
         self.inner
-            .start_process_locked(&mut st, p, None, true, None)
+            .start_process_locked(&mut st, p, None, Some(&Root::Launcher), None)
             .map_err(|e| format!("starting {package}: {e}"))
     }
 
@@ -1242,7 +1308,7 @@ impl ActivityManager {
             return Ok(activity_start::START_CLASS_NOT_FOUND);
         };
         self.inner
-            .start_process_locked(&mut st, p, None, true, None)
+            .start_process_locked(&mut st, p, None, Some(&Root::Launcher), None)
             .map_err(|e| {
                 Status::new_exception_str(
                     ExceptionCode::ILLEGAL_STATE,
@@ -2386,7 +2452,7 @@ impl Inner {
             Some(pid) => Some(pid),
             None => match packages.by_name(&w.package) {
                 Some(p) => {
-                    match self.start_process_locked(&mut st, p, Some(&w.process), false, None) {
+                    match self.start_process_locked(&mut st, p, Some(&w.process), None, None) {
                         Ok(()) => find(&st),
                         Err(e) => {
                             log(format_args!(
@@ -2523,7 +2589,7 @@ impl Inner {
             .iter()
             .filter(|p| p.name() != "android" && is_persistent(p))
         {
-            match self.start_process_locked(&mut st, p, None, false, None) {
+            match self.start_process_locked(&mut st, p, None, None, None) {
                 Ok(()) => log(format_args!("persistent start {}", p.name())),
                 Err(e) => log(format_args!("persistent start {} failed: {e}", p.name())),
             }
@@ -2549,19 +2615,17 @@ impl Inner {
         &self,
         st: &mut State,
         p: &PackageRecord,
-        launcher: Option<&ActivityInfo>,
+        root: Option<(&Root, &ActivityInfo)>,
         host: i32,
         now: u64,
     ) -> Option<TaskId> {
-        let task = launcher.map(|a| {
-            let size = self.tasks.opening_size(&crate::packages::bounds_input(a));
-            self.tasks.new_task(p.uid, p.name(), host, size)
-        })?;
+        let (root, a) = root?;
+        let size = self.tasks.opening_size(&crate::packages::bounds_input(a));
+        let task = self.tasks.new_task(p.uid, p.name(), host, size);
         self.task_added_locked(st, task, p.uid, now);
-        // the launcher's record waits in the Task for the process `host` and is launched at its attach (attach_activities), as any activity of a process that is not attached
-        if let Some(a) = launcher {
-            self.atm.push_launcher(host, p.uid, p.name(), a, task);
-        }
+        // the root's record waits in the Task for the process `host` and is launched at its attach (attach_activities), as any activity of a process that is not attached
+        self.atm
+            .push_root(host, p.uid, p.name(), root.category(), a, task);
         Some(task)
     }
 
@@ -2644,7 +2708,7 @@ impl Inner {
         st: &mut State,
         p: &PackageRecord,
         process_name: Option<&str>,
-        launch_activity: bool,
+        root: Option<&Root>,
         instr: Option<ActiveInstrumentation>,
     ) -> std::io::Result<()> {
         // a frozen package starts nothing (ComputerEngine.getPackageStartability :3643; the text is PackageManagerService :4642); the refusal is counted
@@ -2673,16 +2737,15 @@ impl Inner {
         };
         // None: the fresh record's process name (the caller's record may predate a publish that renamed the process)
         let process_name = process_name.unwrap_or(p.process_name());
-        // a launch needs the launcher in the record it starts from: an update that removed it refuses the launch before the control start
-        if launch_activity && packages.launcher(p).is_none() {
-            return Err(std::io::Error::other(format!(
-                "{} has no launcher activity",
-                p.name()
-            )));
-        }
+        // a launch needs its root activity in the record it starts from: an update that removed it refuses the launch before the control start
+        let launch_activity = root.is_some();
+        let root = match root {
+            Some(r) => Some((r, r.activity(&packages, p).ok_or_else(|| r.missing(p))?)),
+            None => None,
+        };
         st.proc_start_seq_counter += 1;
         let start_seq = st.proc_start_seq_counter;
-        let launcher = packages.launcher(p).filter(|_| launch_activity);
+        let declared = root.map(|(_, a)| a);
         let now = self.now_ms();
         // a launch of a package whose main process runs (an autostarted persistent app) joins it: one process per name (ProcessList mProcessNames). Its Task is made here; the launch
         // runs off the state lock (Timer::HeldLaunch) once attached, else at its attach (attach: launch_attached)
@@ -2692,9 +2755,9 @@ impl Inner {
             })
         {
             if !st.processes[i].launch_activity {
-                self.launch_turn(launcher, now);
+                self.launch_turn(declared, now);
                 let host = st.processes[i].pid;
-                self.open_task(st, p, launcher, host, now);
+                self.open_task(st, p, root, host, now);
                 let r = &mut st.processes[i];
                 r.launch_activity = true;
                 if r.attach.is_bound() {
@@ -2708,8 +2771,8 @@ impl Inner {
             st.app_errors
                 .may_start(process_name, p.uid, StartOrigin::User);
         }
-        // the launcher's fixed orientation turns the display before the process starts (AOSP fixed-rotation launch), so the process binds in the turned configuration
-        self.launch_turn(launcher, now);
+        // the root's fixed orientation turns the display before the process starts (AOSP fixed-rotation launch), so the process binds in the turned configuration
+        self.launch_turn(declared, now);
         let started = self.control.start(&StartRequest {
             uid: p.uid,
             process_name: process_name.to_owned(),
@@ -2723,7 +2786,7 @@ impl Inner {
         });
         let pid = started?;
         // the launch's Task exists before the process attaches: the composer asks for its bounds and package at its window's install (registry TASK_INFO); it is made at the turned size
-        self.open_task(st, p, launcher, pid, now);
+        self.open_task(st, p, root, pid, now);
         let settle = st.uids.on_process_started(p.uid, now);
         st.processes.push(ProcessRecord {
             package: p.name().to_owned(),
@@ -3063,7 +3126,7 @@ impl Inner {
             {
                 let packages = self.packages.snapshot();
                 if let Some(p) = packages.by_name(&rec.package) {
-                    match self.start_process_locked(&mut st, p, None, false, None) {
+                    match self.start_process_locked(&mut st, p, None, None, None) {
                         Ok(()) => log(format_args!("persistent restart {}", rec.package)),
                         Err(e) => log(format_args!(
                             "persistent restart {} failed: {e}",
@@ -4077,7 +4140,7 @@ impl IActivityManager for ActivityManager {
         // :14613-14622 forceStopPackageLocked of the target, addAppLocked -> startProcessLocked
         let fx = inner.force_stop_package_locked(&mut st, target.name());
         let started =
-            inner.start_process_locked(&mut st, target, Some(&default_process), false, Some(instr));
+            inner.start_process_locked(&mut st, target, Some(&default_process), None, Some(instr));
         drop(st);
         inner.deliver(fx);
         started.map_err(|e| illegal_state(&format!("starting {}: {e}", target.name())))?;
@@ -6002,8 +6065,14 @@ mod tests {
             pid
         };
         let decl = fixture::activity(PROVIDER_PACKAGE, PROVIDER_CLASS);
-        am.activity_tasks()
-            .push_launcher(pid, PROVIDER_UID, PROVIDER_PACKAGE, &decl, task);
+        am.activity_tasks().push_root(
+            pid,
+            PROVIDER_UID,
+            PROVIDER_PACKAGE,
+            activity_task::CATEGORY_LAUNCHER,
+            &decl,
+            task,
+        );
         am.activity_tasks().attached(AttachedProc {
             pid,
             uid: PROVIDER_UID,
@@ -6389,8 +6458,14 @@ mod tests {
             (st.processes[0].pid, st.processes[0].start_seq)
         };
         let decl = fixture::activity(PROVIDER_PACKAGE, PROVIDER_CLASS);
-        am.activity_tasks()
-            .push_launcher(pid, PROVIDER_UID, PROVIDER_PACKAGE, &decl, task);
+        am.activity_tasks().push_root(
+            pid,
+            PROVIDER_UID,
+            PROVIDER_PACKAGE,
+            activity_task::CATEGORY_LAUNCHER,
+            &decl,
+            task,
+        );
         am.force_stop_package(PROVIDER_PACKAGE);
         // the death dropped the waiting record; the attach announced after it finds no process record and registers nothing
         am.inner.attach_activities(start_seq);
@@ -6408,7 +6483,7 @@ mod tests {
             .by_name(PROVIDER_PACKAGE)
             .expect("the provider package is installed");
         am.inner
-            .start_process_locked(&mut st, p, Some(PROVIDER_PACKAGE), false, None)
+            .start_process_locked(&mut st, p, Some(PROVIDER_PACKAGE), None, None)
     }
 
     /// Starts process `process_name` of the provider package; its host pid when accepted (the record the start leaves is found by its name).
@@ -6419,7 +6494,7 @@ mod tests {
             .by_name(PROVIDER_PACKAGE)
             .expect("the provider package is installed");
         am.inner
-            .start_process_locked(&mut st, p, Some(process_name), false, None)?;
+            .start_process_locked(&mut st, p, Some(process_name), None, None)?;
         Ok(st
             .processes
             .iter()
@@ -6469,7 +6544,7 @@ mod tests {
                 .by_name(PROVIDER_PACKAGE)
                 .expect("the provider package is installed");
             let mut st = inner.state();
-            inner.start_process_locked(&mut st, p, Some(PROVIDER_PACKAGE), false, None)
+            inner.start_process_locked(&mut st, p, Some(PROVIDER_PACKAGE), None, None)
         });
         taken_rx.recv().expect("the start took its snapshot");
         // the update publishes the package with another target SDK while the start waits for the lock
@@ -6517,7 +6592,7 @@ mod tests {
             .expect("the provider package is installed");
         let mut st = am.inner.state();
         am.inner
-            .start_process_locked(&mut st, stale_record, None, false, None)
+            .start_process_locked(&mut st, stale_record, None, None, None)
             .expect("the start is not refused");
         assert_eq!(*control.starts.lock().expect("starts"), [RENAMED]);
     }
@@ -6555,7 +6630,7 @@ mod tests {
         let mut st = am.inner.state();
         assert!(
             am.inner
-                .start_process_locked(&mut st, stale_record, None, true, None)
+                .start_process_locked(&mut st, stale_record, None, Some(&Root::Launcher), None)
                 .is_err(),
             "a launch whose published package has no launcher is refused"
         );
