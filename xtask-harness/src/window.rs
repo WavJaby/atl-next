@@ -443,7 +443,7 @@ impl Stage {
 /// sub-gates judge, so after it the watch only looks for a fault its last input caused, and the resume path's derivation of WINDOW_MS (a failure shows within ms) holds for that input too.
 /// The composer's counters line lags work by at most 1 s (atl-composer host.rs COUNTERS_PERIOD_NS), inside the grace. Per stage (check rows):
 /// surface-view: its last wait is the offscreen commit line, then the second settled picture; tiled: the tile rewrite and pictures come at the first draw, the probe's last wait the block's pong;
-/// ime: the relaunched window's rebind line; webview-overlay: the last Esc's back or decision line; webview: the popup script-open line. Not here: slow-display (warm-up / steady / block / tail phases are the assertion), ui-block (its timed commit-flow check spans the watch), and stages nobody audited for this. `--hold` keeps the fixed watch.
+/// ime: the relaunched window's rebind line; webview-overlay: the last Esc's back or decision line; webview: the popup script-open line; popups: the last scene's done line. Not here: slow-display (warm-up / steady / block / tail phases are the assertion), ui-block (its timed commit-flow check spans the watch), and stages nobody audited for this. `--hold` keeps the fixed watch.
 fn probe_bounds_watch(stage: Stage) -> bool {
     matches!(
         stage,
@@ -453,6 +453,7 @@ fn probe_bounds_watch(stage: Stage) -> bool {
             | Stage::WebViewOverlay
             | Stage::WebView
             | Stage::Tasks
+            | Stage::Popups
     )
 }
 
