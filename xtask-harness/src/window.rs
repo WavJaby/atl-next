@@ -46,6 +46,7 @@ mod idle_inhibit;
 mod ime;
 mod move_output;
 mod opening;
+mod popups;
 mod rotation;
 mod slow_display;
 mod splash;
@@ -326,6 +327,8 @@ enum Stage {
     Hwui,
     /// UI mode: a dimming dialog with surfaceInsets and a popup near the bottom over a software window; the readback against the picture worked out from the fixture's spec (xtask-harness/src/window/dialog.rs).
     Dialog,
+    /// UI mode: which window of one Task takes a click (dialogs, popups, sub-windows), one scene at a time (xtask-harness/src/window/popups.rs).
+    Popups,
     /// The GLES2 fixture in UI mode, its `.so` a guest library through the native bridge: the app's readback and the window's picture at its probes are the expectation (xtask-harness/src/window/gles2.rs; GS2.5).
     Gles2,
     /// UI mode, routing keys empty: a Java GLSurfaceView that never sets a client version (ES1 default) draws with GL10 on the driver's embedded ANGLE; the app's readback, its GL_VERSION and the window's picture at its probes (xtask-harness/src/window/gles1.rs; gl-honesty H2b).
@@ -380,6 +383,7 @@ impl Stage {
             Stage::SlowDisplay => "slow-display",
             Stage::Hwui => "hwui",
             Stage::Dialog => "dialog",
+            Stage::Popups => "popups",
             Stage::Gles2 => "gles2",
             Stage::Gles1 => "gles1",
             Stage::Suspended => "suspended",
@@ -417,6 +421,7 @@ impl Stage {
             | Stage::Splash
             | Stage::IdleInhibit => GTK_WINDOW_MS,
             Stage::Dialog => DIALOG_WINDOW_MS,
+            Stage::Popups => POPUPS_WINDOW_MS,
             Stage::SlowDisplay => slow_display::WINDOW_MS,
             Stage::Capture => capture::CAPTURE_WINDOW_MS,
             // the webview stage's picture, then four inputs each waiting for the page's answer
@@ -586,6 +591,8 @@ const FRAMES_WINDOW_MS: u64 = 5_000;
 const GTK_WINDOW_MS: u64 = 10_000;
 /// The dialog stage's watch after the marker: the probe's drags, the resize, and the back case (three Backs, each with its settle and waits), so longer than the gtk watch. The app stays up after the last Back (minimized), so the watch always runs to its end.
 const DIALOG_WINDOW_MS: u64 = 30_000;
+/// The popups stage's cap: ten scenes, each at most its settle, a click lost for LOST_MS (8 s) and its end; a green run ends [`WINDOW_MS`] after the last scene ([`probe_bounds_watch`]).
+const POPUPS_WINDOW_MS: u64 = 120_000;
 /// The widgets stage's watch after the marker: the first draw and the readback, then three injections, each waiting up to LINE_WAIT for its fixture line.
 const WIDGETS_WINDOW_MS: u64 = 12_000;
 /// The webview-overlay stage's watch after the marker: the WebView's late add and load (~5 s measured on a quiet host), paint settle 2 s, resize settle 2 s, then a click and three Escs, each up to its 5 s INPUT_WAIT (webview_overlay.rs; an AOSP-map Esc ends at its decision line): ~29 s at worst.
@@ -699,6 +706,7 @@ fn marker(stage: Stage) -> &'static str {
         Stage::WebView => webview::MARKER,
         Stage::WebViewOverlay => webview_overlay::MARKER,
         Stage::Dialog => dialog::MARKER,
+        Stage::Popups => popups::MARKER,
         Stage::Gles2 => gles2::MARKER,
         Stage::Gles1 => gles1::MARKER,
     }
@@ -2979,6 +2987,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         | Stage::UiBlock
         | Stage::SlowDisplay
         | Stage::Dialog
+        | Stage::Popups
         | Stage::Gles2
         | Stage::Gles1
         | Stage::Suspended
@@ -3575,6 +3584,7 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
                 slow_display::drive(p, &log, GATE_OUTPUT.refresh_mhz as f32 / 1000.0)
             }
             (Stage::MouseTouch, _, _) => widgets::drive_mouse_touch(p, &log),
+            (Stage::Popups, _, _) => popups::drive(p, &log),
             (Stage::Dialog, _, _) => match &capture_probe {
                 Some(capture_probe) => dialog::drive(p, &log, capture_probe),
                 None => Err(Miss::Wrong("no capture probe".to_owned())),
@@ -3922,6 +3932,7 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
             timed = c.timed;
             c.subs
         }
+        (Stage::Popups, Some(_)) => popups::checks(&app).subs,
         (Stage::Dialog, Some(_)) => {
             let c = dialog::checks(&app, &services, &liveness, &captured, ended.is_some());
             timed = c.timed;
@@ -4339,6 +4350,7 @@ fn fixture(stage: Stage, declared: bool, opener_stays: bool) -> &'static str {
         Stage::SlowDisplay => slow_display::FIXTURE,
         Stage::Hwui => HWUI_FIXTURE,
         Stage::Dialog => dialog::FIXTURE,
+        Stage::Popups => popups::FIXTURE,
         Stage::Gles2 => gles2_fixture::FIXTURE,
         Stage::Gles1 => gles1::FIXTURE,
         Stage::Portrait => PORTRAIT_FIXTURE,

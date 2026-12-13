@@ -183,6 +183,8 @@ pub const ROWS: &[Row] = &[
     Row::new(&["window", "--stage", "idle-inhibit"], true, true),
     // dialog: a dimming dialog and a popup over a window that resizes live (Main's configChanges: no relaunch, the stage names one)
     Row::new(&["window", "--stage", "dialog"], true, true),
+    // popups: which window of one Task takes a click (modality, sub-windows below dialogs, ACTION_OUTSIDE, invisible windows, the touchable region)
+    Row::new(&["window", "--stage", "popups"], true, true),
     // gtk: map, readback, touch, ping-hold, post-draw, dmabuf tier, pong on the GTK window
     Row::new(&["window", "--stage", "gtk"], true, true),
     // a GPU-starved host (window render over the hold bound) makes it `undecided`: neither pass nor fail, named on check's verdict line
