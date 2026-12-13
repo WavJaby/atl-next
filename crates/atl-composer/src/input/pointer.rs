@@ -18,6 +18,9 @@ use super::key::{self, Key};
 pub const ACTION_DOWN: i32 = 0;
 pub const ACTION_UP: i32 = 1;
 pub const ACTION_MOVE: i32 = 2;
+pub const ACTION_CANCEL: i32 = 3;
+/// MotionEvent.FLAG_CANCELED (IInputConstants INPUT_EVENT_FLAG_CANCELED).
+pub const FLAG_CANCELED: i32 = 0x20;
 pub const ACTION_OUTSIDE: i32 = 4;
 pub const ACTION_HOVER_MOVE: i32 = 7;
 pub const ACTION_SCROLL: i32 = 8;
@@ -271,6 +274,18 @@ impl Pointer {
                     PointerPhase::Leave => {
                         let at = self.at.unwrap_or(e.position);
                         self.exit_hover(&mut out, at, t);
+                    }
+                    PointerPhase::Cancel => {
+                        // AOSP InputState createCancelEntryForMemento: CANCEL with FLAG_CANCELED, no button state, the stream's down time; no BUTTON_RELEASE
+                        let held = self.buttons & PRESS_BUTTONS != 0;
+                        self.buttons = 0;
+                        if held {
+                            let at = self.at.unwrap_or(e.position);
+                            let mut m = self.mouse(ACTION_CANCEL, 0, at, Vec::new(), t);
+                            m.down_ns = self.down_ns;
+                            m.flags = FLAG_CANCELED;
+                            out.push(m);
+                        }
                     }
                     PointerPhase::Down(button) => {
                         let bit = button_bit(button);
@@ -593,6 +608,26 @@ mod tests {
         assert_eq!(up[0].first().axes, vec![(2, 0.0)]);
         assert!(!p.in_gesture());
         assert!(p.translate(scroll(ScrollKind::SwipeEnd, 5)).is_empty());
+    }
+
+    /// The desktop takes the pointer mid-press: CANCEL(3) with FLAG_CANCELED 0x20 and the press's down time, no BUTTON_RELEASE, no button left held; a later release is ignored.
+    #[test]
+    fn a_taken_pointer_cancels_the_press() {
+        let mut p = Pointer::default();
+        p.translate(pointer(PointerPhase::Down(PointerButton::Primary), 1));
+        let c = p.translate(pointer(PointerPhase::Cancel, 2));
+        assert_eq!(
+            c.iter()
+                .map(|m| (m.action, m.flags, m.button_state, m.down_ns))
+                .collect::<Vec<_>>(),
+            [(3, 0x20, 0, 1)]
+        );
+        assert!(!p.in_gesture());
+        assert!(
+            p.translate(pointer(PointerPhase::Up(PointerButton::Primary), 3))
+                .is_empty()
+        );
+        assert!(p.translate(pointer(PointerPhase::Cancel, 4)).is_empty());
     }
 
     /// A press during a swipe lifts the fake finger first.

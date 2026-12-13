@@ -6,6 +6,7 @@ import android.app.AlertDialog;
 import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
+import android.content.res.Configuration;
 import android.graphics.Rect;
 import android.graphics.Region;
 import android.os.Bundle;
@@ -30,7 +31,9 @@ import java.util.List;
 public class Main extends Activity {
     static final String TAG = "AtlWindow";
     /** The fixture's scenes, in order. */
-    static final String[] SCENES = {"opened", "outside", "popup", "popup-outside", "watch", "update", "early", "under", "hidden", "region"};
+    static final String[] SCENES = {"opened", "outside", "popup", "popup-outside", "watch", "update", "early", "under", "hidden", "region", "resized", "grabbed"};
+    /** The window size of the "resized" scene (the Task shrinks under a showing dialog). */
+    static final int RESIZED_WIDTH = 600, RESIZED_HEIGHT = 500;
     /** A scene's windows have relayouted and their frames reached the input dispatcher after this. */
     static final int SETTLE_MS = 700;
     /** A scene ends this long after its first event, so every window the click reaches has logged. */
@@ -148,7 +151,27 @@ public class Main extends Activity {
     @Override
     public boolean dispatchTouchEvent(MotionEvent e) {
         touched("activity", e);
+        if ("grabbed".equals(name())) {
+            grabbed(e);
+        }
         return super.dispatchTouchEvent(e);
+    }
+
+    /** The press the desktop takes over is cancelled at once: the dialog comes up only then, then the outside click. */
+    private void grabbed(MotionEvent e) {
+        if (e.getActionMasked() == MotionEvent.ACTION_CANCEL) {
+            event("activity cancel");
+            dialog(this);
+            ready(null, OUTSIDE, OUTSIDE);
+        }
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration config) {
+        super.onConfigurationChanged(config);
+        if ("resized".equals(name())) {
+            ready(null, OUTSIDE, OUTSIDE);
+        }
     }
 
     private Button button(String text, final String window) {
@@ -186,6 +209,10 @@ public class Main extends Activity {
             @Override
             public void onCancel(DialogInterface unused) {
                 event("dialog cancel");
+                // the dialog's dismiss must leave the activity clickable: click its button next
+                if ("resized".equals(name()) || "grabbed".equals(name())) {
+                    ready(main.open, 0, 0);
+                }
             }
         });
         d.show();
@@ -321,6 +348,17 @@ public class Main extends Activity {
                 }, SETTLE_MS);
                 break;
             }
+            case "resized":
+                // the harness shrinks the window under the dialog; onConfigurationChanged then asks for the outside click
+                dialog(this);
+                Log.i(TAG, "popups resize " + RESIZED_WIDTH + " " + RESIZED_HEIGHT);
+                HANDLER.postDelayed(END, LOST_MS);
+                break;
+            case "grabbed":
+                // the desktop takes the pointer mid-press (an interactive resize): no release follows. A point of the bare activity, outside its button
+                Log.i(TAG, "popups grab " + OUTSIDE + " " + OUTSIDE);
+                HANDLER.postDelayed(END, LOST_MS);
+                break;
             default:
                 throw new IllegalStateException(scene);
         }

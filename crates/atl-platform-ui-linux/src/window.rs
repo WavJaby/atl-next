@@ -362,6 +362,15 @@ impl GtkWindow {
             if sideband::replayed(Some(event)) {
                 return glib::Propagation::Proceed;
             }
+            // the compositor took the pointer mid-press (wl_pointer.leave): GDK breaks the implicit grab and the release goes elsewhere
+            if event
+                .downcast_ref::<gdk::GrabBrokenEvent>()
+                .is_some_and(|g| g.is_implicit())
+            {
+                let (x, y) = s.pointer_at.get();
+                emit(&s, c, PointerPhase::Cancel, x, y);
+                return glib::Propagation::Proceed;
+            }
             let Some(b) = event.downcast_ref::<gdk::ButtonEvent>() else {
                 return glib::Propagation::Proceed;
             };

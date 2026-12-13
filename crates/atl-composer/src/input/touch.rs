@@ -12,16 +12,14 @@ use atl_platform_ui::{
 use atl_services_types::input_devices::{SOURCE_TOUCHSCREEN, TOUCHSCREEN};
 
 use super::pointer::{
-    ACTION_DOWN, ACTION_MOVE, ACTION_UP, AXIS_PRESSURE, Motion, MotionPointer, TOOL_TYPE_FINGER,
+    ACTION_CANCEL, ACTION_DOWN, ACTION_MOVE, ACTION_UP, AXIS_PRESSURE, FLAG_CANCELED, Motion,
+    MotionPointer, TOOL_TYPE_FINGER,
 };
 
 /// MotionEvent actions (NDK input.h AMOTION_EVENT_ACTION_*) and the pointer index shift (MotionEvent.ACTION_POINTER_INDEX_SHIFT).
-pub const ACTION_CANCEL: i32 = 3;
 pub const ACTION_POINTER_DOWN: i32 = 5;
 pub const ACTION_POINTER_UP: i32 = 6;
 const ACTION_POINTER_INDEX_SHIFT: i32 = 8;
-/// MotionEvent.FLAG_CANCELED (IInputConstants INPUT_EVENT_FLAG_CANCELED).
-pub const FLAG_CANCELED: i32 = 0x20;
 /// AMOTION_EVENT_INVALID_CURSOR_POSITION.
 const NO_CURSOR: PhysPoint = PhysPoint {
     x: f64::NAN,
@@ -130,14 +128,28 @@ impl MouseFinger {
                 time_ns: p.time_ns,
             })
         };
+        let start = || {
+            let leave = PointerEvent {
+                phase: PointerPhase::Leave,
+                ..p
+            };
+            [InputEvent::Pointer(leave), contact(TouchPhase::Down)]
+        };
         match p.phase {
             PointerPhase::Down(PointerButton::Primary) if !self.held && !touch_down => {
                 self.held = true;
-                let leave = PointerEvent {
-                    phase: PointerPhase::Leave,
-                    ..p
-                };
-                vec![InputEvent::Pointer(leave), contact(TouchPhase::Down)]
+                start().to_vec()
+            }
+            // a held button cannot go down again: its release was lost, so the old gesture is cancelled before the new one (InputDispatcher cancelConflictingInputStream). Handed to the mouse instead, the press would never be released
+            PointerPhase::Down(PointerButton::Primary) if self.held => {
+                let mut out = vec![contact(TouchPhase::Cancel)];
+                out.extend(start());
+                out
+            }
+            // the desktop took the pointer: the finger lifts as cancelled, and the mouse's own buttons with it
+            PointerPhase::Cancel if self.held => {
+                self.held = false;
+                vec![contact(TouchPhase::Cancel), InputEvent::Pointer(p)]
             }
             PointerPhase::Move | PointerPhase::Enter if self.held => {
                 vec![contact(TouchPhase::Move)]
@@ -208,6 +220,34 @@ mod tests {
             f.adapt(mouse(PointerPhase::Down(PointerButton::Primary), 6), true)[..],
             [InputEvent::Pointer(_)]
         ));
+    }
+
+    /// A release the desktop swallowed: a Cancel (it took the pointer) and a repeated press both void the finger's gesture with CANCEL(3) FLAG_CANCELED 0x20 and leave no button held; before them the next press went to the mouse stream and was never released.
+    #[test]
+    fn a_taken_or_repeated_press_cancels_the_finger() {
+        let (mut f, mut t) = (MouseFinger::default(), Touch::default());
+        let primary = PointerPhase::Down(PointerButton::Primary);
+        let send = |f: &mut MouseFinger, t: &mut Touch, phase, at| -> Vec<i32> {
+            f.adapt(mouse(phase, at), t.in_gesture())
+                .into_iter()
+                .flat_map(|e| match e {
+                    InputEvent::Touch(c) => t.translate(c),
+                    _ => Vec::new(),
+                })
+                .map(|m| m.action)
+                .collect()
+        };
+        assert_eq!(send(&mut f, &mut t, primary, 1), [0]);
+        assert_eq!(send(&mut f, &mut t, PointerPhase::Cancel, 2), [3]);
+        assert!(!t.in_gesture());
+        assert_eq!(send(&mut f, &mut t, primary, 3), [0]);
+        // the release is lost: the next press cancels the old finger and starts its own
+        assert_eq!(send(&mut f, &mut t, primary, 4), [3, 0]);
+        assert_eq!(
+            send(&mut f, &mut t, PointerPhase::Up(PointerButton::Primary), 5),
+            [1]
+        );
+        assert!(!t.in_gesture());
     }
 
     fn ev(phase: TouchPhase, id: u32, x: f64, t: i64) -> TouchEvent {

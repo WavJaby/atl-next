@@ -592,7 +592,7 @@ const FRAMES_WINDOW_MS: u64 = 5_000;
 const GTK_WINDOW_MS: u64 = 10_000;
 /// The dialog stage's watch after the marker: the probe's drags, the resize, and the back case (three Backs, each with its settle and waits), so longer than the gtk watch. The app stays up after the last Back (minimized), so the watch always runs to its end.
 const DIALOG_WINDOW_MS: u64 = 30_000;
-/// The popups stage's cap: ten scenes, each at most its settle, a click lost for LOST_MS (8 s) and its end; a green run ends [`WINDOW_MS`] after the last scene ([`probe_bounds_watch`]).
+/// The popups stage's cap: twelve scenes, each at most its settle, a click lost for LOST_MS (8 s) and its end; a green run ends [`WINDOW_MS`] after the last scene ([`probe_bounds_watch`]).
 const POPUPS_WINDOW_MS: u64 = 120_000;
 /// The widgets stage's watch after the marker: the first draw and the readback, then three injections, each waiting up to LINE_WAIT for its fixture line.
 const WIDGETS_WINDOW_MS: u64 = 12_000;

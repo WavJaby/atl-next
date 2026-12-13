@@ -183,7 +183,7 @@ pub const ROWS: &[Row] = &[
     Row::new(&["window", "--stage", "idle-inhibit"], true, true),
     // dialog: a dimming dialog and a popup over a window that resizes live (Main's configChanges: no relaunch, the stage names one)
     Row::new(&["window", "--stage", "dialog"], true, true),
-    // popups: which window of one Task takes a click (modality, sub-windows below dialogs, ACTION_OUTSIDE, invisible windows, the touchable region)
+    // popups: which window of one Task takes a click (modality, sub-windows below dialogs, ACTION_OUTSIDE, invisible windows, the touchable region, a resize under a dialog, a press the desktop takes over)
     Row::new(&["window", "--stage", "popups"], true, true),
     // gtk: map, readback, touch, ping-hold, post-draw, dmabuf tier, pong on the GTK window
     Row::new(&["window", "--stage", "gtk"], true, true),

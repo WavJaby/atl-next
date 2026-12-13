@@ -364,6 +364,8 @@ pub enum PointerPhase {
     Enter,
     /// The pointer left the window content; the position is the last one it had there.
     Leave,
+    /// The desktop took the pointer while a button was held (an interactive move or resize, a popup's grab): no release will follow. The position is the last one over the content.
+    Cancel,
 }
 
 /// One pointer event.
