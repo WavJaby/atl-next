@@ -307,6 +307,10 @@ struct Args {
     /// Passed to the services.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     window_close_stops_services: bool,
+    /// Desktop adaptation: a package whose live activity its own update killed (a store updating itself, an app updated while on screen) has its launcher started again once the update is
+    /// published. `false` = AOSP: it stays stopped until the user starts it. Passed to the services.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    relaunch_after_update: bool,
     /// Desktop adaptation (OD5): POST_NOTIFICATIONS starts granted (GRANTED_BY_DEFAULT) for each runtime-model app whose permission state is created (boot, install). `false` = AOSP: denied until the user grants it.
     /// Passed to the services; a switch flipped later does not change states already made.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -3841,6 +3845,10 @@ fn run(a: &Args) -> Result<ExitCode> {
     services_args.extend([
         "--window-close-stops-services".into(),
         a.window_close_stops_services.to_string().into(),
+    ]);
+    services_args.extend([
+        "--relaunch-after-update".into(),
+        a.relaunch_after_update.to_string().into(),
     ]);
     services_args.extend([
         "--grant-notifications".into(),

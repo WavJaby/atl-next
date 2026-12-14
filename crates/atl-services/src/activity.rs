@@ -705,8 +705,8 @@ struct State {
     uids: uid_state::Uids,
     /// the launch Tasks counted in `uids`, with their uid: a Task leaves once (task_gone_locked)
     open_tasks: std::collections::BTreeMap<TaskId, u32>,
-    /// PackageFreezer's mFrozenPackages: a package's freeze count; a frozen package starts nothing (start_process_locked)
-    frozen: std::collections::BTreeMap<String, u32>,
+    /// PackageFreezer's mFrozenPackages: each frozen package's freezes; a frozen package starts nothing (start_process_locked)
+    frozen: std::collections::BTreeMap<String, Freeze>,
     /// the packages that got the boot broadcasts at a first process start this run (D2 clause 2, broadcast::first_start_boot)
     booted: std::collections::BTreeSet<String>,
     /// AppErrors' crash times, crash counts and bad processes (app_errors.rs)
@@ -978,6 +978,8 @@ struct Inner {
     empty_grace_ms: u64,
     /// `--window-close-stops-services`: a window's close ends its processes' services without a restart (AOSP restarts STICKY ones)
     window_close_stops_services: bool,
+    /// `--relaunch-after-update`: a package whose live activity its own update killed gets its launcher started again when the freeze ends (AOSP: it stays stopped)
+    relaunch_after_update: bool,
     /// `--no-close-task` withholds CLOSE_TASK after a Task leaves while its process lives.
     close_task: bool,
     /// the foreground service notifications (ServiceRecord.postNotification): posted and cancelled as the app's own (notification.rs)
@@ -1036,6 +1038,13 @@ pub struct ActivityManager {
     inner: Arc<Inner>,
 }
 
+/// One package's freezes: they nest; `relaunch`: one of them killed a live activity, with `--relaunch-after-update` on.
+#[derive(Default)]
+struct Freeze {
+    count: u32,
+    relaunch: bool,
+}
+
 /// A freeze of a package (PackageFreezer): while it lives the package starts nothing; its drop counts the freeze down (PackageFreezer.close :110-121).
 pub struct Frozen {
     inner: Arc<Inner>,
@@ -1044,12 +1053,29 @@ pub struct Frozen {
 
 impl Drop for Frozen {
     fn drop(&mut self) {
-        let mut st = self.inner.state();
-        if let Some(count) = st.frozen.get_mut(&self.package) {
-            *count -= 1;
-            if *count == 0 {
-                st.frozen.remove(&self.package);
+        let relaunch = {
+            let mut st = self.inner.state();
+            let Some(freeze) = st.frozen.get_mut(&self.package) else {
+                return;
+            };
+            freeze.count -= 1;
+            if freeze.count > 0 {
+                return;
             }
+            st.frozen.remove(&self.package).is_some_and(|f| f.relaunch)
+        };
+        if !relaunch {
+            return;
+        }
+        let package = &self.package;
+        log(format_args!(
+            "relaunching {package}: its update stopped a live activity"
+        ));
+        let am = ActivityManager {
+            inner: Arc::clone(&self.inner),
+        };
+        if let Err(e) = am.start_launcher(package) {
+            log(format_args!("relaunch of {package} failed: {e}"));
         }
     }
 }
@@ -1148,6 +1174,7 @@ impl ActivityManager {
         bind_services: bool,
         empty_grace_ms: u64,
         window_close_stops_services: bool,
+        relaunch_after_update: bool,
         close_task: bool,
         notices: Arc<dyn crate::notification::ForegroundNotices>,
         hw: HwTimeouts,
@@ -1208,6 +1235,7 @@ impl ActivityManager {
                     origin: std::time::Instant::now(),
                     empty_grace_ms,
                     window_close_stops_services,
+                    relaunch_after_update,
                     close_task,
                     notices,
                     common_services: std::sync::OnceLock::new(),
@@ -1345,7 +1373,15 @@ impl ActivityManager {
     pub fn freeze_package(&self, package: &str) -> Frozen {
         let fx = {
             let mut st = self.inner.state();
-            *st.frozen.entry(package.to_owned()).or_insert(0) += 1;
+            // read before the stop takes the activities out of the stack
+            let relaunch = self.inner.relaunch_after_update
+                && st
+                    .processes
+                    .iter()
+                    .any(|r| r.package == package && self.inner.atm.hosts_activity(r.pid));
+            let freeze = st.frozen.entry(package.to_owned()).or_default();
+            freeze.count += 1;
+            freeze.relaunch |= relaunch;
             // AOSP's kill line (ProcessRecord.killLocked, ProcessList.killPackageProcessesLSP "stop <pkg> due to <reason>"), ahead of the kills: run-apk reads it (a replaced process is not the app's end)
             for r in st.processes.iter().filter(|r| r.package == package) {
                 log(format_args!(
@@ -5217,6 +5253,7 @@ mod tests {
             uid_state::BACKGROUND_SETTLE_TIME_MS,
             true,
             true,
+            true,
             Arc::new(crate::notification::NoForegroundNotices),
             HwTimeouts::default(),
             std::collections::BTreeSet::new(),
@@ -6103,6 +6140,7 @@ mod tests {
             uid_state::BACKGROUND_SETTLE_TIME_MS,
             true,
             true,
+            true,
             Arc::new(crate::notification::NoForegroundNotices),
             HwTimeouts::default(),
             std::collections::BTreeSet::new(),
@@ -6262,6 +6300,7 @@ mod tests {
             OrientationReshape::default(),
             true,
             uid_state::BACKGROUND_SETTLE_TIME_MS,
+            true,
             true,
             true,
             Arc::new(crate::notification::NoForegroundNotices),
@@ -6534,6 +6573,38 @@ mod tests {
             "freeze: no restart, and no start while frozen"
         );
         drop(frozen);
+    }
+
+    /// The last drop of nested freezes starts the launcher again when the first stop killed a live activity; a package with no activity on the stack is left stopped.
+    #[test]
+    fn the_last_thaw_relaunches_a_package_whose_activity_the_freeze_killed() {
+        const MAIN: &str = "android.intent.action.MAIN";
+        const LAUNCHER: &str = "android.intent.category.LAUNCHER";
+        let control = Arc::new(RecordingProcesses::default());
+        let am = provider_manager(Arc::clone(&control));
+        let starts = || control.starts.lock().expect("starts").len();
+        start_provider_process(&am).expect("a start");
+        drop(am.freeze_package(PROVIDER_PACKAGE));
+        assert_eq!(starts(), 1, "no activity: nothing to bring back");
+
+        let mut record = fixture::record(PROVIDER_PACKAGE);
+        record.uid = PROVIDER_UID;
+        record.info.activities = Some(vec![Some(fixture::activity(PROVIDER_PACKAGE, ".Main"))]);
+        record.intents.push(ComponentIntents {
+            kind: Kind::ActivityIntents,
+            name: ".Main".to_owned(),
+            intents: vec![fixture::filter(&[MAIN], &[LAUNCHER])],
+        });
+        let next = am.inner.packages.snapshot().with_records(vec![record]);
+        am.inner.packages.publish(next);
+        // the launcher's start puts its activity on the stack
+        am.start_launcher(PROVIDER_PACKAGE).expect("a start");
+        let first = am.freeze_package(PROVIDER_PACKAGE);
+        let second = am.freeze_package(PROVIDER_PACKAGE);
+        drop(first);
+        assert_eq!(starts(), 2, "still frozen");
+        drop(second);
+        assert_eq!(starts(), 3, "thawed");
     }
 
     /// The daemon's stop (SIGTERM): the deaths its exit brings restart nothing.

@@ -129,6 +129,9 @@ struct Args {
     /// A window's close ends its processes' services with no restart (atld `--window-close-stops-services`); false: AOSP restarts STICKY services of a killed process.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     window_close_stops_services: bool,
+    /// Desktop default (atld `--relaunch-after-update`): a package whose live activity its own update killed is started again once published. Off: AOSP, it stays stopped.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    relaunch_after_update: bool,
     /// Desktop default (OD5, atld `--grant-notifications`): POST_NOTIFICATIONS starts granted with GRANTED_BY_DEFAULT for each runtime-model app whose state is created at boot or install.
     /// Off: AOSP, denied until the user grants it. A switch flipped later does not change states already made.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -472,6 +475,7 @@ fn main() -> Result<()> {
         !a.no_bind_service,
         a.empty_process_grace_ms,
         a.window_close_stops_services,
+        a.relaunch_after_update,
         !a.no_close_task,
         notices.clone(),
         a.hw_timeouts,

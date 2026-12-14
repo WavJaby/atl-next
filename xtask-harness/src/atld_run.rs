@@ -670,6 +670,8 @@ pub struct Runtime {
     grant_notifications: bool,
     /// A vendor setup wizard is not the boot HOME (atld `--skip-setup-wizard`, the desktop default on) unless this is cleared: AOSP's HOME resolution.
     skip_setup_wizard: bool,
+    /// A package whose live activity its own update killed is started again (atld `--relaunch-after-update`, the desktop default on) unless this is cleared: AOSP leaves it stopped.
+    relaunch_after_update: bool,
     /// An unhandled Back finishes an activity unless this is cleared (`--no-back-finish`, the dialog gate's back sub-gate's deliberate break).
     back_finish: bool,
     /// CLOSE_TASK is sent when a Task leaves while its process lives unless this is cleared (`--no-close-task`, the tasks stage's deliberate break).
@@ -1317,6 +1319,7 @@ impl Runtime {
             invalidate_owner_check: false,
             grant_notifications: true,
             skip_setup_wizard: true,
+            relaunch_after_update: true,
             back_finish: true,
             close_task: true,
             root_back_close: false,
@@ -1896,6 +1899,12 @@ impl Runtime {
     /// atld `--skip-setup-wizard false`: the boot HOME is AOSP's resolution, a vendor setup wizard included.
     pub fn without_skip_setup_wizard(mut self) -> Self {
         self.skip_setup_wizard = false;
+        self
+    }
+
+    /// atld `--relaunch-after-update false`: an app its own update killed stays stopped (AOSP).
+    pub fn without_relaunch_after_update(mut self) -> Self {
+        self.relaunch_after_update = false;
         self
     }
 
@@ -2752,6 +2761,14 @@ impl Runtime {
         cmd.args([
             "--skip-setup-wizard",
             if self.skip_setup_wizard {
+                "true"
+            } else {
+                "false"
+            },
+        ]);
+        cmd.args([
+            "--relaunch-after-update",
+            if self.relaunch_after_update {
                 "true"
             } else {
                 "false"

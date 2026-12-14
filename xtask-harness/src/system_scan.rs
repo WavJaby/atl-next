@@ -11,6 +11,7 @@
 //!   (testdata/usage-target), abandons one PackageInstaller session, installs a base + split APK through another, hears
 //!   PACKAGE_ADDED and STATUS_SUCCESS, and the installed app, started as the desktop's launcher does (atld control `start`), runs with its split. Then, with the store on screen, it updates the installed
 //!   app, is refused a downgrade, and updates itself (a system package): only its processes end, the run goes on, run-apk's app-ended rule stays false, and the new version runs from /data/app.
+//!   The store, on screen when its update stopped it, is relaunched; a second run with `--relaunch-after-update false` leaves it stopped until control `start`.
 //! - row `user-partition` (`user_partition_arm`, plan u1a): the privapp row's fixture and allowlist, as plain copies under a fresh data root's `partitions/product` (no `--file`), are scanned,
 //!   pass the privapp checks, and the sandbox write fails EROFS; a deny-permission run of the same package does not hold the privileged permission; a file under `partitions/vendor/`, and a path given by both `--file` and the source, each stop atld at start.
 //! - row `setup-wizard` (`setup_wizard_arm`): a vendor setup wizard fixture (privileged, HOME priority 5) beside AOSP's Provision (priority 1). Default: Provision is HOME-started and both its settings read 1; `--skip-setup-wizard false`: the wizard is.
@@ -1461,25 +1462,85 @@ fn install_session_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode
         &mut atld,
     )
     .is_ok();
+    // the store was on screen when its update stopped it: the desktop default starts it again, with no `control start`
     let updated = |t: &str| t.contains("AtlSession: updated version=2");
-    outcome &= run.control(&format!("start {STORE}/.Main")).is_ok()
+    outcome &= until_child(
+        &Wait::log(
+            "system-scan-install-session-relaunch",
+            format!("the updated store was not started again within {LIMIT:?}"),
+            LIMIT,
+            &store_log,
+            &updated,
+        )
+        .every(LOOP_POLL),
+        &mut atld,
+    )
+    .is_ok();
+    let alive = atld.try_wait()?.is_none();
+    let app_ended = run.app_ended();
+    run.stop(&mut atld)?;
+    let read = atl_diag::logfiles::read;
+    let relaunch = format!("relaunching {STORE}: its update stopped a live activity");
+    let relaunched = read(&services_log).contains(&relaunch);
+
+    // switch off (AOSP): the same self-update leaves the store stopped, and the desktop's launcher starts it
+    let rt = rt.without_relaunch_after_update();
+    let off = Run {
+        root: dir.join("root-off"),
+        scratch: dir.join("scratch-off"),
+        launch: Some(STORE.to_owned()),
+        packages: vec![],
+        shell: None,
+        log_tags: "*:i".into(),
+    };
+    let mut atld = rt.start_atld(&off)?;
+    let off_store_log = off.log(STORE);
+    let off_services_log = off.log("services");
+    let installed_target = until_child(
+        &Wait::log(
+            "system-scan-install-session-off-status",
+            "the store heard no status and PACKAGE_ADDED".to_owned(),
+            LIMIT,
+            &off_store_log,
+            &told,
+        )
+        .every(LOOP_POLL),
+        &mut atld,
+    )
+    .is_ok();
+    // the relaunch, were there one, is logged before the publish line
+    let left_stopped = installed_target
+        && off.control(&format!("start {TARGET}/.Main")).is_ok()
         && until_child(
             &Wait::log(
-                "system-scan-install-session-updated",
+                "system-scan-install-session-off-self-update",
+                format!("the store's own update was not published within {LIMIT:?}"),
+                LIMIT,
+                &off_services_log,
+                &published,
+            )
+            .every(LOOP_POLL),
+            &mut atld,
+        )
+        .is_ok()
+        && !read(&off_services_log).contains(&relaunch)
+        && atld.try_wait()?.is_none();
+    let started_by_hand = left_stopped
+        && off.control(&format!("start {STORE}/.Main")).is_ok()
+        && until_child(
+            &Wait::log(
+                "system-scan-install-session-off-updated",
                 format!("the updated store did not start within {LIMIT:?}"),
                 LIMIT,
-                &store_log,
+                &off_store_log,
                 &updated,
             )
             .every(LOOP_POLL),
             &mut atld,
         )
         .is_ok();
-    let alive = atld.try_wait()?.is_none();
-    let app_ended = run.app_ended();
-    run.stop(&mut atld)?;
+    off.stop(&mut atld)?;
     drop(nested);
-    let read = atl_diag::logfiles::read;
     let (store, target) = (read(&store_log), read(&log));
     let watched = read(&run.log(WATCHED));
     let checks = [
@@ -1563,6 +1624,12 @@ fn install_session_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode
     for (what, held) in [
         ("the run goes on after a self-update", alive),
         ("a self-update is not the app's end (run-apk)", !app_ended),
+        ("an app its own update stopped is relaunched", relaunched),
+        (
+            "--relaunch-after-update false leaves it stopped",
+            left_stopped,
+        ),
+        ("and the desktop's launcher starts it", started_by_hand),
     ] {
         ok &= held;
         println!(
