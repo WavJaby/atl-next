@@ -7,6 +7,8 @@
 //! - row `platform`: package `android` (framework-res, scanned from /system/framework) is uid 1000, FLAG_SYSTEM, at that path, signed by the platform role (`getPackageInfo("android", GET_SIGNING_CERTIFICATES)` in the fixture).
 //! - row `signature` (`signature_arm`): a platform-signed fixture (java/platform-fixture) holds package android's signature permission GRANT_RUNTIME_PERMISSIONS; a testkey-signed control does not.
 //! - row `privapp` (`privapp_arm`): the same fixture in /product/priv-app holds android's signature|privileged CHANGE_COMPONENT_ENABLED_STATE only by the product privapp allowlist, and with it MANAGE_ROLLBACKS reads the rollback service (no rollbacks, a commit reported unavailable); no row fails the start.
+//! - row `install-session` (`install_session_arm`): a store in /product/priv-app (testdata/session-installer) abandons one PackageInstaller session, installs a base + split APK through another, hears
+//!   PACKAGE_ADDED and STATUS_SUCCESS, and the installed app, started as the desktop's launcher does (atld control `start`), runs with its split.
 //! - row `user-partition` (`user_partition_arm`, plan u1a): the privapp row's fixture and allowlist, as plain copies under a fresh data root's `partitions/product` (no `--file`), are scanned,
 //!   pass the privapp checks, and the sandbox write fails EROFS; a deny-permission run of the same package does not hold the privileged permission; a file under `partitions/vendor/`, and a path given by both `--file` and the source, each stop atld at start.
 //! - row `setup-wizard` (`setup_wizard_arm`): a vendor setup wizard fixture (privileged, HOME priority 5) beside AOSP's Provision (priority 1). Default: Provision is HOME-started and both its settings read 1; `--skip-setup-wizard false`: the wizard is.
@@ -187,6 +189,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         launch_arm(root, args, &work, &foreign)?,
         signature_arm(root, args, &work)?,
         privapp_arm(root, args, &work)?,
+        install_session_arm(root, args, &work)?,
         setup_wizard_arm(root, args, &work)?,
         user_partition_arm(root, args, &work)?,
         import_arm(root, args, &work)?,
@@ -1311,6 +1314,133 @@ fn privapp_start(rt: Runtime, dir: &Path) -> Result<PrivappLeft> {
         exited,
         app: read(&log),
         logs: format!("{}\n{}", read(&run.log("services")), read(&run.atld_log())),
+    })
+}
+
+/// Row `install-session` (PackageInstallerSession, G9): the lines are AOSP's for a privileged installer -- no confirmation, STATUS_SUCCESS (0) with the installed package, a `.apk`-less file name accepted,
+/// an abandoned session gone.
+fn install_session_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
+    const STORE: &str = "com.example.atlsessioninstaller";
+    const TARGET: &str = "com.example.atlsessiontarget";
+    let rt = fixture_runtime(root, args)?;
+    let dir = work.join("install-session");
+    let fixtures = root.join("xtask-harness/testdata");
+    let build = |name: &str, assets: Option<&Path>| {
+        rt.apk
+            .build(&fixtures.join(name), &dir.join(name), &[], None, assets)
+    };
+    let assets = dir.join("assets");
+    std::fs::create_dir_all(&assets)?;
+    std::fs::copy(build("session-target", None)?, assets.join("base.apk"))?;
+    std::fs::copy(build("session-split", None)?, assets.join("split.apk"))?;
+    let store = build("session-installer", Some(&assets))?;
+    // the store is an activity, so its app needs a window (without one ActivityManager ends it) and hwui a GL driver
+    let nested = crate::nested_wayland::NestedCompositor::start(&dir.join("nested"))?;
+    let rt = fixture_runtime(root, args)?
+        .with_gralloc(root)?
+        .with_gl_driver(root)?
+        .with_ui("gtk")
+        .with_wayland(&nested.socket)
+        .with_fixture_file(
+            store,
+            &format!(
+                "{}/priv-app/AtlSessionStore/AtlSessionStore.apk",
+                atl_android_paths::PRODUCT
+            ),
+        )
+        .with_fixture_file(
+            fixtures.join("session-installer/privapp-permissions.xml"),
+            &format!(
+                "{}/etc/permissions/privapp-permissions-atl-session.xml",
+                atl_android_paths::PRODUCT
+            ),
+        );
+    let run = Run {
+        root: dir.join("root"),
+        scratch: dir.join("scratch"),
+        launch: Some(STORE.to_owned()),
+        packages: vec![],
+        shell: None,
+        log_tags: "*:i".into(),
+    };
+    let mut atld = rt.start_atld(&run)?;
+    // the status and the broadcast reach the store on their own queues
+    let store_log = run.log(STORE);
+    let told = |t: &str| t.contains("AtlSession: added ") && t.contains("AtlSession: status=");
+    let _ = until_child(
+        &Wait::log(
+            "system-scan-install-session-status",
+            "the store heard no status and PACKAGE_ADDED".to_owned(),
+            LIMIT,
+            &store_log,
+            &told,
+        )
+        .every(LOOP_POLL),
+        &mut atld,
+    );
+    // the desktop's launcher starts it: a store's own start of another package's activity in a new task is not modelled (activity_start.rs)
+    let log = run.log(TARGET);
+    let started = |t: &str| t.contains("AtlSessionTarget: started");
+    let done = Wait::log(
+        "system-scan-install-session",
+        format!("the installed app did not start within {LIMIT:?}"),
+        LIMIT,
+        &log,
+        &started,
+    )
+    .every(LOOP_POLL);
+    let outcome = run.control(&format!("start {TARGET}/.Main")).is_ok()
+        && until_child(&done, &mut atld).is_ok();
+    run.stop(&mut atld)?;
+    drop(nested);
+    let read = atl_diag::logfiles::read;
+    let (store, target) = (read(&store_log), read(&log));
+    let checks = [
+        (
+            "abandoned session is gone",
+            &store,
+            "AtlSession: abandoned info=null",
+        ),
+        (
+            "staged names",
+            &store,
+            "AtlSession: names [base, split_extra.apk]",
+        ),
+        (
+            "PACKAGE_ADDED",
+            &store,
+            "AtlSession: added com.example.atlsessiontarget",
+        ),
+        (
+            "commit status",
+            &store,
+            "AtlSession: status=0 package=com.example.atlsessiontarget message=INSTALL_SUCCEEDED",
+        ),
+        (
+            "installed app starts with its split",
+            &target,
+            "AtlSessionTarget: started splits=[extra]",
+        ),
+    ];
+    let mut ok = outcome;
+    for (what, text, line) in checks {
+        let held = text.contains(line);
+        ok &= held;
+        println!(
+            "system-scan: row install-session: {what}: {}",
+            if held { "ok" } else { "FAILED" }
+        );
+    }
+    if !ok {
+        println!(
+            "system-scan: row install-session: logs under {}",
+            run.root.join("log").display()
+        );
+    }
+    Ok(if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     })
 }
 
