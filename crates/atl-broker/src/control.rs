@@ -70,6 +70,11 @@ pub struct Envelope<T> {
     pub body: T,
 }
 
+/// Session `session`'s staging dir below /data/app (PackageInstallerService.buildTmpSessionDir): atld stages a `--package` session there, the services an app's.
+pub fn staging_name(session: u32) -> String {
+    format!("vmdl{session}.tmp")
+}
+
 /// `Install` / `Commit` are the installd half of an install (PackageInstallerSession staging + installd): the services own the package list and ask the host for file work only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -84,7 +89,8 @@ pub enum Request {
         pid: i32,
     },
     /// Stage session `session`'s files under their session names (the source file names, as `pm install-multiple` writes them: PackageManagerShellCommand.doWriteSplits) in `/data/app/vmdl<session>.tmp`
-    /// and run the installer over it (parse + native-library copy). Answered [`Response::Staged`]; a failed installer run removes the staging dir and answers its stderr.
+    /// and run the installer over it (parse + native-library copy). A session atld holds no files for is an app's: the services staged it there. Answered [`Response::Staged`]; a failed installer run
+    /// removes the staging dir and answers its stderr, or [`Response::Refused`] for the parser's verdict.
     Install {
         session: u32,
     },

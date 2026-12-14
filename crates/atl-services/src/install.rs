@@ -20,6 +20,7 @@ use atl_services_types::system_packages;
 
 use crate::activity::log;
 use crate::app_id::AppIds;
+use crate::install_status;
 use crate::installed::{Installed as Decoded, UsesLibrary, VERSION_CODES_R};
 use crate::package::same_signers;
 use crate::package_settings::{Entry, PackageSettings};
@@ -158,7 +159,7 @@ pub trait PackageStops: Send + Sync {
     fn freeze(&self, package: &str) -> Box<dyn Send>;
 }
 
-/// The one install path (PMS installPackagesTraced): boot's sessions now, a running install later.
+/// The one install path (PMS installPackagesTraced): boot's sessions and a running session's commit.
 pub struct Installer {
     control: Arc<ControlSocket>,
     config: Config,
@@ -217,6 +218,13 @@ impl Installer {
         Ok(self.publish(&mut identity, batch))
     }
 
+    /// One session of the running services (installPackagesTraced on PMS's install thread): installed and published, or nothing changed.
+    pub fn session(&self, session: u32) -> Result<Published, Failure> {
+        let mut identity = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+        let accepted = self.install_one(&mut identity, session, Origin::Session, &[])?;
+        Ok(self.publish(&mut identity, vec![accepted]))
+    }
+
     /// One session up to its commit: control `install`, then `check` (the refusals), the freeze, control `commit`. A refusal drops the staged session (control `abandon`); a failed
     /// commit is atld's to clean up (its staging dir and entry go) and releases a fresh uid. The caller holds the install lock; nothing is published.
     fn install_one(
@@ -226,11 +234,18 @@ impl Installer {
         origin: Origin,
         pending: &[Installed],
     ) -> Result<Installed, Failure> {
-        let frames = self
+        let frames = match self
             .control
             .install(session)
             .with_context(|| format!("installing session {session}"))
-            .map_err(|e| failure(INTERNAL, e))?;
+            .map_err(|e| failure(INTERNAL, e))?
+        {
+            ScanReply::Staged(frames) => frames,
+            ScanReply::Refused(message) => {
+                let code = install_status::of_parse_verdict(&message);
+                return Err(refusal_text(code, message));
+            }
+        };
         let Checked {
             parsed,
             version,

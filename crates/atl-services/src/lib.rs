@@ -101,6 +101,7 @@ pub mod display;
 pub mod domain_verification;
 #[cfg(feature = "converter")]
 pub mod dropbox;
+pub mod file_bridge;
 #[cfg(feature = "converter")]
 pub mod grammatical_inflection;
 #[cfg(feature = "converter")]
@@ -111,8 +112,11 @@ pub mod input;
 pub mod input_method;
 #[cfg(feature = "converter")]
 pub mod install;
+pub mod install_status;
 #[cfg(feature = "converter")]
 pub mod installed;
+#[cfg(feature = "converter")]
+mod installer_session;
 #[cfg(feature = "converter")]
 pub mod job_scheduler;
 #[cfg(feature = "converter")]

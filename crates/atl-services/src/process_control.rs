@@ -20,7 +20,7 @@ pub trait ProcessControl: Send + Sync {
     fn last_app_ended(&self, pid: i32, finished: bool) -> io::Result<()>;
 }
 
-/// A scan's answer: the frames file's host path, or the installer's parse verdict on the package (`Refused`: PMS skips it). Any other end is an error.
+/// An installer run's answer: the frames file's host path, or the installer's parse verdict on the package (`Refused`: PMS skips it). Any other end is an error.
 pub enum ScanReply {
     Staged(String),
     Refused(String),
@@ -28,10 +28,11 @@ pub enum ScanReply {
 
 /// The control socket's install half (installd's role): staging + the installer run, then the commit (the services' boot-time install, system_services.rs).
 impl ControlSocket {
-    /// Stages session `session` and runs the installer: the frames file's host path.
-    pub fn install(&self, session: u32) -> io::Result<String> {
+    /// Runs the installer over session `session` (atld stages a `--package` one first): the frames file's host path, or its parse verdict.
+    pub fn install(&self, session: u32) -> io::Result<ScanReply> {
         match self.call(&Request::Install { session })? {
-            Response::Staged { frames } => Ok(frames),
+            Response::Staged { frames } => Ok(ScanReply::Staged(frames)),
+            Response::Refused { message } => Ok(ScanReply::Refused(message)),
             Response::Error { message } => Err(io::Error::other(message)),
             other => Err(io::Error::other(format!("install answered {other:?}"))),
         }
@@ -371,7 +372,7 @@ mod tests {
         let installed = install_result
             .recv_timeout(Duration::from_secs(5))
             .expect("the Install returned");
-        assert_eq!(installed.expect("install"), "frames");
+        assert!(matches!(installed.expect("install"), ScanReply::Staged(f) if f == "frames"));
         drop(pc);
         atld.join().expect("atld");
     }

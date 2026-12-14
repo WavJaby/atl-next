@@ -502,6 +502,7 @@ pub struct PackageManager {
     gl_es_version: i32,
     /// PackageManagerService.mInstallerService: getPackageInstaller's one answer (package_installer.rs)
     installer: binder::Strong<dyn IPackageInstaller>,
+    sessions: Arc<crate::package_installer::Sessions>,
     /// where setComponentEnabledSetting's broadcasts go, and the ones waiting (DONT_KILL_APP)
     changes: ComponentChanges,
     /// isDeviceUpgrading's answer ([`PackageManager::with_upgrade`])
@@ -515,11 +516,11 @@ impl PackageManager {
         features: Features,
         gl_es_version: i32,
     ) -> Self {
+        let (sessions, installer) =
+            crate::package_installer::new(Arc::clone(&packages), Arc::clone(&permissions));
         PackageManager {
-            installer: crate::package_installer::new(
-                Arc::clone(&packages),
-                Arc::clone(&permissions),
-            ),
+            installer,
+            sessions,
             packages,
             permissions,
             features,
@@ -1488,6 +1489,29 @@ fn package_changed_intent(
 
 impl PackageManager {
     /// These events receive the component-state changes' broadcasts and force stops (system_services: the ActivityManager).
+    /// Where an app's PackageInstaller session goes: the install path, the activity manager for the broadcasts and the status, `stages` = /data/app's host dir, `reserved` = the highest
+    /// `--package` session id.
+    pub fn with_installer(
+        self,
+        installer: Arc<crate::install::Installer>,
+        activity: crate::activity::ActivityManager,
+        stages: std::path::PathBuf,
+        reserved: i32,
+    ) -> Self {
+        // set once: the first engine stands
+        let _ = self
+            .sessions
+            .engine
+            .set(crate::installer_session::SessionEngine {
+                installer,
+                activity,
+                monitors: self.monitors(),
+                stages,
+                reserved,
+            });
+        self
+    }
+
     pub fn with_events(mut self, events: Arc<dyn PackageEvents>) -> Self {
         self.changes.events = Some(events);
         self

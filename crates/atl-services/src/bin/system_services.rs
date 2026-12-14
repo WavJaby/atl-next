@@ -42,6 +42,9 @@ use signal_hook::iterator::Signals;
 
 #[derive(Parser)]
 struct Args {
+    /// /data/app's host dir, writable: where an app's PackageInstaller sessions are staged (installer_session.rs). Omitted: openSession answers that there is no install path.
+    #[arg(long)]
+    stage_dir: Option<std::path::PathBuf>,
     /// An install session the host holds files for (repeat, in install order), by its id. Installed at start through the control socket (atl_services::install): the installer's parse is the
     /// package, its uid the appId allocator's (atl_services::app_id).
     #[arg(long = "session")]
@@ -476,7 +479,7 @@ fn main() -> Result<()> {
         Arc::clone(&power_save),
     );
     // the boot's sessions: one batch, published once (Installer::publish); the permissions and the table are the ones the services already hold
-    let installed = install::Installer::new(
+    let installer = Arc::new(install::Installer::new(
         control,
         config,
         identity,
@@ -484,8 +487,8 @@ fn main() -> Result<()> {
         Arc::clone(&permissions),
         Arc::clone(&state),
         Arc::new(activity.clone()),
-    )
-    .boot(&a.sessions)?;
+    ));
+    let installed = installer.boot(&a.sessions)?;
     for r in &installed.reports {
         writeln!(
             std::io::stderr(),
@@ -564,6 +567,15 @@ fn main() -> Result<()> {
     )
     .with_events(Arc::new(activity.clone()))
     .with_upgrade(upgraded_from.is_some());
+    let manager = match &a.stage_dir {
+        Some(stages) => manager.with_installer(
+            Arc::clone(&installer),
+            activity.clone(),
+            stages.clone(),
+            i32::try_from(a.sessions.iter().max().map_or(0, |s| *s + 1))?,
+        ),
+        None => manager,
+    };
     // the publish's package broadcasts reach the package monitors too (registerPackageMonitorCallback)
     let package_monitors = manager.monitors();
     let webview_package =

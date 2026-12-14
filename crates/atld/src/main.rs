@@ -1139,11 +1139,6 @@ fn rename_staged(dir: &Path, names: &[StagedName]) -> Result<()> {
     Ok(())
 }
 
-/// A staging dir's name below /data/app (PackageInstallerService.buildTmpSessionDir: `vmdl<sessionId>.tmp`).
-fn staging_name(session: u32) -> String {
-    format!("vmdl{session}.tmp")
-}
-
 /// Removes the staging dirs a killed run left in `app` (device/data/app): `vmdl<sessionId>.tmp`, as PackageInstallerService.reconcileStagesLocked (:419). Returns how many went.
 fn remove_stale_stages(app: &Path) -> Result<usize> {
     let entries = match std::fs::read_dir(app) {
@@ -1171,15 +1166,13 @@ fn remove_stale_stages(app: &Path) -> Result<usize> {
 }
 
 impl Host {
-    /// Request `Install`: stages session `session` (copies, AOSP names) and runs the installer over it in its profile; the frames file. A failed run removes the staging dir; its error carries the installer's stderr.
+    /// Request `Install`: stages session `session` (copies, AOSP names) and runs the installer over it in its profile; the frames file. A session with no `--package` files is one the services staged
+    /// (an app's PackageInstaller session): the dir is run as it is. A failed run removes the staging dir; its error carries the installer's stderr, a parse verdict answers `Refused`.
     /// A session equal to an installed package's code (installed_code.rs) is not staged: the installer runs over that code dir where it lies, its native-library root the package's own, with
     /// `--installed` (PMS's boot scan: parse, the install's ABI, no library copied). Log `install skipped: unchanged`.
-    fn install(&self, session: u32) -> Result<String> {
+    fn install(&self, session: u32) -> Result<Response> {
         let i = &self.installd;
-        let files = i
-            .sessions
-            .get(usize::try_from(session)?)
-            .with_context(|| format!("session {session}: no such session"))?;
+        let files = i.sessions.get(usize::try_from(session)?);
         ensure!(
             !i.staged
                 .lock()
@@ -1187,8 +1180,14 @@ impl Host {
                 .contains_key(&session),
             "session {session}: already staged"
         );
-        let paths: Vec<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
-        let in_place = installed_code::unchanged(&self.root.data_root, &paths)?;
+        let in_place = match files {
+            Some(files) => {
+                let paths: Vec<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
+                installed_code::unchanged(&self.root.data_root, &paths)?
+            }
+            // an app's session is never parsed in place: a running replace must not parse the dir it replaces
+            None => None,
+        };
         let (host_dir, at) = match &in_place {
             Some(p) => {
                 log(format_args!(
@@ -1200,27 +1199,37 @@ impl Host {
                 )
             }
             None => {
-                let name = staging_name(session);
+                let name = atl_broker::control::staging_name(session);
                 let host_dir = self.root.data().join("app").join(&name);
-                std::fs::create_dir_all(&host_dir)?;
+                match files {
+                    Some(_) => std::fs::create_dir_all(&host_dir)?,
+                    None => ensure!(host_dir.is_dir(), "session {session}: no such session"),
+                }
                 (host_dir, Path::new(DATA_APP).join(name))
             }
         };
-        let staged = (|| -> Result<String> {
+        let staged = (|| -> Result<Response> {
             if in_place.is_none() {
-                for f in files {
+                for f in files.into_iter().flatten() {
                     stage_file(&f.path, &host_dir.join(f.session_name()?))?;
                 }
             }
             self.run_session_installer(session, &host_dir, &at, in_place.is_some())
         })();
         match staged {
-            Ok(frames) => {
+            Ok(answer @ Response::Staged { .. }) => {
                 i.staged
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(session, Staged { in_place });
-                Ok(frames)
+                Ok(answer)
+            }
+            // the installer's verdict: nothing is staged any more
+            Ok(refused) => {
+                if in_place.is_none() {
+                    let _ = std::fs::remove_dir_all(&host_dir);
+                }
+                Ok(refused)
             }
             Err(e) => {
                 // an installed package's code stays: only a staging dir is this session's own
@@ -1240,7 +1249,7 @@ impl Host {
         host_dir: &Path,
         at: &Path,
         installed: bool,
-    ) -> Result<String> {
+    ) -> Result<Response> {
         let i = &self.installd;
         let lib = LIB_DIR_NAME;
         {
@@ -1300,17 +1309,23 @@ impl Host {
             let stderr = std::fs::read_to_string(&log_path).unwrap_or_default();
             match InstallerEnd::of(&status, &stderr, &i.installer) {
                 InstallerEnd::Parsed => {}
-                InstallerEnd::Refused(verdict) => bail!(
-                    "session {session}: {}: {verdict}",
-                    installer_end::head(&status)
-                ),
+                InstallerEnd::Refused(verdict) => {
+                    let message = format!(
+                        "session {session}: {}: {verdict}",
+                        installer_end::head(&status)
+                    );
+                    log(format_args!("install session {session}: refused {message}"));
+                    return Ok(Response::Refused { message });
+                }
                 InstallerEnd::Failed(text) => bail!("session {session}: {text}"),
             }
             log(format_args!(
                 "install session {session}: installer {} ms",
                 start.elapsed().as_millis()
             ));
-            Ok(frames.to_string_lossy().into_owned())
+            Ok(Response::Staged {
+                frames: frames.to_string_lossy().into_owned(),
+            })
         }
     }
 
@@ -1328,7 +1343,11 @@ impl Host {
             .in_place
             .is_some();
         if !in_place {
-            let dir = self.root.data().join("app").join(staging_name(session));
+            let dir = self
+                .root
+                .data()
+                .join("app")
+                .join(atl_broker::control::staging_name(session));
             std::fs::remove_dir_all(&dir)
                 .with_context(|| format!("removing the staging dir {}", dir.display()))?;
         }
@@ -1355,7 +1374,11 @@ impl Host {
             Some(s) => s.in_place.clone(),
             None => bail!("session {session}: not staged"),
         };
-        let staged_dir = self.root.data().join("app").join(staging_name(session));
+        let staged_dir = self
+            .root
+            .data()
+            .join("app")
+            .join(atl_broker::control::staging_name(session));
         let swap = (|| -> Result<bool> {
             ensure!(
                 valid_package_name(package),
@@ -2680,9 +2703,7 @@ fn answerer(host: Arc<Host>) -> impl FnMut(Request) -> Response + Send + 'static
             Request::ProgramPid { pid } => host
                 .program_pid(pid)
                 .map(|pid| Response::ProgramPid { pid }),
-            Request::Install { session } => host
-                .install(session)
-                .map(|frames| Response::Staged { frames }),
+            Request::Install { session } => host.install(session),
             Request::Commit {
                 session,
                 package,
@@ -3846,6 +3867,10 @@ fn run(a: &Args) -> Result<ExitCode> {
     let system_dir = atl_data_root::system_dir(&r.data_root);
     std::fs::create_dir_all(&system_dir)?;
     services_args.extend(["--system-dir".into(), system_dir.clone().into_os_string()]);
+    // /data/app's host dir: an app's install sessions are staged there (made above, remove_stale_stages)
+    let stage_dir = r.data().join("app");
+    std::fs::create_dir_all(&stage_dir)?;
+    services_args.extend(["--stage-dir".into(), stage_dir.clone().into_os_string()]);
     // the installed /data packages, scanned in place by the services after the system packages (PMS's boot order)
     for p in &data_packages {
         services_args.extend(["--data-package".into(), p.into()]);
@@ -3872,6 +3897,11 @@ fn run(a: &Args) -> Result<ExitCode> {
     services_spawn.mounts.push(Mount {
         host: system_dir.clone(),
         at: system_dir,
+        writable: true,
+    });
+    services_spawn.mounts.push(Mount {
+        host: stage_dir.clone(),
+        at: stage_dir,
         writable: true,
     });
     // the system scan lists the package partitions' priv-app/ and app/ dirs (atl-services-types system_packages) where they lie in the root

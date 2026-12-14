@@ -124,6 +124,7 @@ types = [
     "android.app.IActivityManager",
     "android.app.IActivityTaskManager",
     "android.content.pm.IPackageManager",
+    "android.content.pm.IPackageInstallerSession", # the session binder PackageInstaller.openSession answers (installer_session.rs)
     "android.content.IContentService",
     "android.media.IAudioService",
     # the player handle the audio service ducks through (audio.rs, PlaybackActivityMonitor DuckedApp.addDuck)

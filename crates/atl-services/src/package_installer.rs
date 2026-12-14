@@ -1,24 +1,27 @@
 // SPDX-License-Identifier: MIT
 //! IPackageInstaller, the binder IPackageManager.getPackageInstaller answers (PackageInstallerService; ApplicationPackageManager.getPackageInstaller wraps it in a PackageInstaller and NPEs on null).
 //! A session is created, listed and abandoned as createSessionInternal does it, and lives in this process only (AOSP keeps install_sessions.xml across boots).
-//! openSession is not implemented (the stub's UNKNOWN_TRANSACTION default, counted): nothing is written, sealed or committed, so no session ever finishes installing; apps are installed by atld.
+//! openSession answers the session binder (installer_session.rs), which writes, commits and installs.
 //! Not carried: the app icon (getSessionInfo answers none), InstallSource's initiating / originating packages (no installer of record until a commit).
 
-use std::collections::BTreeMap;
 use std::hash::{BuildHasher, Hasher, RandomState};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use atl_aidl::aidl::android::content::pm::IPackageInstaller::{
     BnPackageInstaller, EnforcePermission, IPackageInstaller,
 };
+use atl_aidl::aidl::android::content::pm::IPackageInstallerSession::IPackageInstallerSession;
 use atl_aidl::mangled::_7_android_7_content_2_pm_25_IPackageInstallerCallback as IPackageInstallerCallback;
+use atl_parcelables::android::content::IntentSender;
 use atl_parcelables::android::content::pm::{
     PackageInstaller_SessionInfo, PackageInstaller_SessionParams, ParceledListSlice,
 };
 use atl_services_types::permission;
 use binder::{BinderFeatures, ExceptionCode, Interface, Status, Strong, ThreadState};
 
+use crate::file_bridge::FileBridge;
+use crate::installer_session::{SessionEngine, SessionTable, install_thread};
 use crate::packages::{PackageTable, Permissions};
 
 /// The interface name counters use.
@@ -48,7 +51,7 @@ const ADB_DEV_MODE: i32 = INSTALL_FROM_ADB | INSTALL_ALLOW_TEST;
 const INSTALL_REASON_ROLLBACK: i32 = 5;
 /// SessionParams.MODE_FULL_INSTALL / MODE_INHERIT_EXISTING.
 const MODE_FULL_INSTALL: i32 = 1;
-const MODE_INHERIT_EXISTING: i32 = 2;
+pub const MODE_INHERIT_EXISTING: i32 = 2;
 /// SessionParams.PERMISSION_STATE_GRANTED.
 const PERMISSION_STATE_GRANTED: i32 = 1;
 /// MAX_ACTIVE_SESSIONS_WITH_PERMISSION / _NO_PERMISSION (:175-177), per installer uid.
@@ -60,15 +63,24 @@ const MAX_SAFE_LABEL_LENGTH: usize = 1000;
 const MAX_PACKAGE_NAME_LENGTH: usize = 255;
 const SHELL_UID: u32 = 2000;
 
-/// PackageInstallerSession's state up to open: who made it, for whom, with what.
-struct Session {
-    installer_uid: u32,
+/// PackageInstallerSession's state: who made it, for whom, with what, and what its opens left.
+pub struct Session {
+    pub installer_uid: u32,
     user: i32,
     /// InstallSource.mInstallerPackageName: the requested installer, None when no such package
     installer: Option<String>,
     attribution: Option<String>,
-    params: PackageInstaller_SessionParams,
+    pub params: PackageInstaller_SessionParams,
     created_millis: i64,
+    /// the stage dir is made (the first open)
+    pub prepared: bool,
+    /// opens not yet closed
+    pub active: u32,
+    /// 0..=1, the client's share of the progress (computeProgressLocked: 0.8 x)
+    pub progress: f32,
+    pub bridges: Vec<FileBridge>,
+    /// the commit's status receiver: Some = sealed and committed
+    pub committed: Option<IntentSender>,
 }
 
 /// A registerCallback registration.
@@ -79,16 +91,23 @@ struct Callback {
 }
 
 #[derive(Default)]
-struct State {
-    sessions: BTreeMap<i32, Session>,
+pub struct State {
+    pub sessions: SessionTable,
     callbacks: Vec<Callback>,
 }
 
-struct PackageInstaller {
+/// The sessions, shared by the installer binder, the session binders and the install thread.
+pub struct Sessions {
     packages: Arc<PackageTable>,
     permissions: Arc<Permissions>,
     state: Mutex<State>,
+    /// set once the services hold the install path (before they serve)
+    pub engine: OnceLock<SessionEngine>,
+    /// committed session ids, to the install thread
+    pub queue: mpsc::Sender<i32>,
 }
+
+struct PackageInstaller(Arc<Sessions>);
 
 impl Interface for PackageInstaller {}
 
@@ -187,6 +206,10 @@ fn session_info(id: i32, s: &Session, caller: u32) -> PackageInstaller_SessionIn
         rollback_lifetime_millis: p.rollback_lifetime_millis,
         rollback_impact_level: p.rollback_impact_level,
         created_millis: s.created_millis,
+        active: s.active > 0,
+        sealed: s.committed.is_some(),
+        is_committed: s.committed.is_some(),
+        progress: s.progress * 0.8,
         require_user_action: p.require_user_action,
         installer_uid: i32::try_from(s.installer_uid).unwrap_or(-1),
         package_source: p.package_source,
@@ -196,24 +219,24 @@ fn session_info(id: i32, s: &Session, caller: u32) -> PackageInstaller_SessionIn
     }
 }
 
-/// allocateSessionIdLocked: a random positive id not in use.
-fn new_id(sessions: &BTreeMap<i32, Session>) -> i32 {
+/// allocateSessionIdLocked: a random positive id not in use, above `reserved`.
+fn new_id(sessions: &SessionTable, reserved: i32) -> i32 {
     loop {
         let random = RandomState::new().build_hasher().finish() % (i32::MAX as u64 - 1);
         let id = i32::try_from(random).map_or(1, |r| r + 1);
-        if !sessions.contains_key(&id) {
+        if id > reserved && !sessions.contains_key(&id) {
             return id;
         }
     }
 }
 
-impl PackageInstaller {
-    fn state(&self) -> MutexGuard<'_, State> {
+impl Sessions {
+    pub fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// checkCallingOrSelfPermission: system and root hold everything.
-    fn permitted(&self, uid: u32, permission: &str) -> bool {
+    pub fn permitted(&self, uid: u32, permission: &str) -> bool {
         permission::is_system_or_root(uid) || self.permissions.granted(uid, permission)
     }
 
@@ -456,8 +479,59 @@ impl PackageInstaller {
         Ok(())
     }
 
+    /// The client's progress, told to the callbacks as it grows.
+    pub fn progress(&self, id: i32, to: impl Fn(f32) -> f32) -> binder::Result<()> {
+        let uid = ThreadState::get_calling_uid();
+        let mut state = self.state();
+        let Some(mut session) = state.sessions.remove(&id) else {
+            return Err(security(format!("Caller has no access to session {id}")));
+        };
+        let owner = uid == 0 || uid == session.installer_uid;
+        if owner {
+            let now = to(session.progress).clamp(0.0, 1.0);
+            let grew = now - session.progress >= 0.01 || session.progress == 0.0;
+            session.progress = now;
+            if grew {
+                self.notify(&mut state, &session, |c| {
+                    c.r#onSessionProgressChanged(id, now * 0.8)
+                });
+            }
+        }
+        state.sessions.insert(id, session);
+        if owner {
+            return Ok(());
+        }
+        Err(security(format!("Caller has no access to session {id}")))
+    }
+
+    /// abandonSession / Session.abandon: the installer or root (the session binder: system too); gone, the callbacks hear it failed. A committed one installs on.
+    pub fn abandon(&self, id: i32, uid: u32, system_too: bool) -> binder::Result<()> {
+        let mut state = self.state();
+        match state.sessions.remove(&id) {
+            Some(session)
+                if uid == 0
+                    || uid == session.installer_uid
+                    || (system_too && uid == permission::SYSTEM_UID) =>
+            {
+                if session.committed.is_some() {
+                    atl_diag::answered(INTERFACE, "abandon of a committed session ignored");
+                    state.sessions.insert(id, session);
+                    return Ok(());
+                }
+                self.destroy(id, &session);
+                self.notify(&mut state, &session, |c| c.r#onSessionFinished(id, false));
+                atl_diag::answered(INTERFACE, "abandonSession");
+                Ok(())
+            }
+            other => {
+                state.sessions.extend(other.map(|s| (id, s)));
+                Err(security(format!("Caller has no access to session {id}")))
+            }
+        }
+    }
+
     /// Tells the callbacks of `session`'s user that may see it (PackageInstallerService.Callbacks); a dead one is dropped.
-    fn notify(
+    pub fn notify(
         &self,
         state: &mut State,
         session: &Session,
@@ -497,8 +571,8 @@ impl IPackageInstaller for PackageInstaller {
                 "params is null".to_owned(),
             ));
         };
-        let (params, installer) = self.admit(uid, params.clone(), installer, user)?;
-        let max = if self.permitted(uid, "android.permission.INSTALL_PACKAGES") {
+        let (params, installer) = self.0.admit(uid, params.clone(), installer, user)?;
+        let max = if self.0.permitted(uid, "android.permission.INSTALL_PACKAGES") {
             MAX_SESSIONS_WITH_PERMISSION
         } else {
             MAX_SESSIONS_NO_PERMISSION
@@ -512,8 +586,13 @@ impl IPackageInstaller for PackageInstaller {
             created_millis: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX)),
+            prepared: false,
+            active: 0,
+            progress: 0.0,
+            bridges: Vec::new(),
+            committed: None,
         };
-        let mut state = self.state();
+        let mut state = self.0.state();
         if state
             .sessions
             .values()
@@ -526,34 +605,31 @@ impl IPackageInstaller for PackageInstaller {
                 format!("Too many active sessions for UID {uid}"),
             ));
         }
-        let id = new_id(&state.sessions);
-        self.notify(&mut state, &session, |c| c.r#onSessionCreated(id));
+        let id = new_id(
+            &state.sessions,
+            self.0.engine.get().map_or(0, |e| e.reserved),
+        );
+        self.0
+            .notify(&mut state, &session, |c| c.r#onSessionCreated(id));
         state.sessions.insert(id, session);
         atl_diag::answered(INTERFACE, "createSession");
         Ok(id)
     }
 
-    /// abandonSession:1170: the installer (or root) only; the session is gone, its callbacks hear it failed.
+    /// abandonSession:1170.
     fn r#abandonSession(&self, session_id: i32) -> binder::Result<()> {
-        let uid = ThreadState::get_calling_uid();
-        let mut state = self.state();
-        match state.sessions.remove(&session_id) {
-            Some(session) if uid == 0 || uid == session.installer_uid => {
-                self.notify(&mut state, &session, |c| {
-                    c.r#onSessionFinished(session_id, false)
-                });
-                atl_diag::answered(INTERFACE, "abandonSession");
-                Ok(())
-            }
-            other => {
-                state.sessions.extend(other.map(|s| (session_id, s)));
-                Err(security(format!(
-                    "Caller has no access to session {session_id}"
-                )))
-            }
-        }
+        self.0
+            .abandon(session_id, ThreadState::get_calling_uid(), false)
     }
-
+    /// openSession: the session binder over a prepared stage dir.
+    fn r#openSession(
+        &self,
+        session_id: i32,
+    ) -> binder::Result<Option<Strong<dyn IPackageInstallerSession>>> {
+        let session = self.0.open(session_id)?;
+        atl_diag::answered(INTERFACE, "openSession");
+        Ok(Some(session))
+    }
     /// getSessionInfo:1324: null for an id with no session, or one the caller may not see.
     fn r#getSessionInfo(
         &self,
@@ -562,10 +638,11 @@ impl IPackageInstaller for PackageInstaller {
         let uid = ThreadState::get_calling_uid();
         atl_diag::answered(INTERFACE, "getSessionInfo");
         Ok(self
+            .0
             .state()
             .sessions
             .get(&session_id)
-            .filter(|s| self.sees(uid, s))
+            .filter(|s| self.0.sees(uid, s))
             .map(|s| session_info(session_id, s, uid)))
     }
 
@@ -573,7 +650,9 @@ impl IPackageInstaller for PackageInstaller {
     fn r#getStagedSessions(&self) -> binder::Result<Option<ParceledListSlice>> {
         let uid = ThreadState::get_calling_uid();
         atl_diag::answered(INTERFACE, "getStagedSessions");
-        Ok(self.list(uid, |s| s.params.is_staged && self.sees(uid, s)))
+        Ok(self
+            .0
+            .list(uid, |s| s.params.is_staged && self.0.sees(uid, s)))
     }
 
     /// getAllSessions:1354: the cross-user check, then the user's sessions the caller may see.
@@ -581,7 +660,7 @@ impl IPackageInstaller for PackageInstaller {
         let uid = ThreadState::get_calling_uid();
         enforce_same_user(uid, user, "getAllSessions")?;
         atl_diag::answered(INTERFACE, "getAllSessions");
-        Ok(self.list(uid, |s| s.user == user && self.sees(uid, s)))
+        Ok(self.0.list(uid, |s| s.user == user && self.0.sees(uid, s)))
     }
 
     /// getMySessions:1374: the cross-user check, AppOpsManager.checkPackage (system and root pass), then the caller's own sessions of that installer.
@@ -593,10 +672,10 @@ impl IPackageInstaller for PackageInstaller {
         let uid = ThreadState::get_calling_uid();
         enforce_same_user(uid, user, "getMySessions")?;
         if !permission::is_system_or_root(uid) {
-            self.check_package(uid, installer)?;
+            self.0.check_package(uid, installer)?;
         }
         atl_diag::answered(INTERFACE, "getMySessions");
-        Ok(self.list(uid, |s| {
+        Ok(self.0.list(uid, |s| {
             s.installer.as_deref() == installer
                 && s.user == user
                 && (uid == 0 || uid == s.installer_uid)
@@ -612,7 +691,7 @@ impl IPackageInstaller for PackageInstaller {
         let uid = ThreadState::get_calling_uid();
         enforce_same_user(uid, user, "registerCallback")?;
         if let Some(callback) = callback {
-            self.state().callbacks.push(Callback {
+            self.0.state().callbacks.push(Callback {
                 uid,
                 user,
                 binder: callback.clone(),
@@ -629,7 +708,8 @@ impl IPackageInstaller for PackageInstaller {
     ) -> binder::Result<()> {
         if let Some(callback) = callback {
             let gone = callback.as_binder();
-            self.state()
+            self.0
+                .state()
                 .callbacks
                 .retain(|c| c.binder.as_binder() != gone);
         }
@@ -639,18 +719,28 @@ impl IPackageInstaller for PackageInstaller {
 }
 
 /// The installer binder for `packages`; one per PackageManager, as AOSP's one mInstallerService.
+/// The sessions and the binder over them; the install thread starts here and waits for the first commit.
 pub(crate) fn new(
     packages: Arc<PackageTable>,
     permissions: Arc<Permissions>,
-) -> Strong<dyn IPackageInstaller> {
-    BnPackageInstaller::new_binder(
-        PackageInstaller {
-            packages,
-            permissions,
-            state: Mutex::default(),
-        },
+) -> (Arc<Sessions>, Strong<dyn IPackageInstaller>) {
+    let (queue, commits) = mpsc::channel();
+    let sessions = Arc::new(Sessions {
+        packages,
+        permissions,
+        state: Mutex::default(),
+        engine: OnceLock::new(),
+        queue,
+    });
+    // no thread: the commits are refused ("install thread gone"), the rest of the services run
+    if let Err(e) = install_thread(Arc::clone(&sessions), commits) {
+        crate::activity::log(format_args!("package install thread: {e}"));
+    }
+    let binder = BnPackageInstaller::new_binder(
+        PackageInstaller(Arc::clone(&sessions)),
         BinderFeatures::default(),
-    )
+    );
+    (sessions, binder)
 }
 
 #[cfg(test)]
