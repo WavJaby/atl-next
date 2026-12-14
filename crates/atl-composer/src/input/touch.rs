@@ -64,12 +64,19 @@ impl Touch {
         }
     }
 
-    /// The MotionEvents of `e` (none for a contact this gesture does not hold, or a second Down of a held one).
+    /// The MotionEvents of `e` (none for a contact this gesture does not hold).
     pub fn translate(&mut self, e: TouchEvent) -> Vec<Motion> {
         let t = e.time_ns;
         let index = self.contacts.iter().position(|c| c.0 == e.id);
         let shifted = |i: usize| (i as i32) << ACTION_POINTER_INDEX_SHIFT;
         match (e.phase, index) {
+            // a held id down again: its lift was lost, so the old gesture is cancelled and this one starts (a new DOWN resets)
+            (TouchPhase::Down, Some(_)) => {
+                let mut out = vec![self.motion(ACTION_CANCEL, FLAG_CANCELED, t)];
+                self.contacts.clear();
+                out.extend(self.translate(e));
+                out
+            }
             (TouchPhase::Down, None) => {
                 let i = self.contacts.partition_point(|c| c.0 < e.id);
                 self.contacts.insert(i, (e.id, e.position));
@@ -289,6 +296,21 @@ mod tests {
         assert!(!t.in_gesture());
         // a move of a lifted contact makes no event
         assert!(t.translate(ev(TouchPhase::Move, 1, 30.0, 6)).is_empty());
+    }
+
+    /// A held id down again (its lift was lost): CANCEL(3) of the old gesture, then a new DOWN(0) with its own down time.
+    #[test]
+    fn a_repeated_down_starts_over() {
+        let mut t = Touch::default();
+        t.translate(ev(TouchPhase::Down, 0, 10.0, 1));
+        let again = t.translate(ev(TouchPhase::Down, 0, 20.0, 2));
+        assert_eq!(
+            again
+                .iter()
+                .map(|m| (m.action, m.flags, m.down_ns))
+                .collect::<Vec<_>>(),
+            [(3, 0x20, 1), (0, 0, 2)]
+        );
     }
 
     /// A new contact with a lower id than one down goes first: POINTER_DOWN index 0 = 5 (input.h); a cancel is one CANCEL(3) of every pointer with FLAG_CANCELED 0x20, and ends the gesture.

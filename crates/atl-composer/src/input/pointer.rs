@@ -242,6 +242,56 @@ impl Pointer {
         }
     }
 
+    /// The swipe's finger voided: CANCEL with FLAG_CANCELED (the pointer left or was taken, so no lift will come).
+    fn cancel_swipe(&mut self, out: &mut Vec<Motion>, time_ns: i64) {
+        if let Some(swipe) = self.swipe.take() {
+            let cursor = self.at.unwrap_or(swipe.finger);
+            let mut m = self.finger(
+                ACTION_CANCEL,
+                swipe,
+                cursor,
+                vec![(AXIS_PRESSURE, 0.0)],
+                time_ns,
+            );
+            m.flags |= FLAG_CANCELED;
+            out.push(m);
+        }
+    }
+
+    /// The held press buttons voided: CANCEL with FLAG_CANCELED, the press's down time, no BUTTON_RELEASE (AOSP InputState createCancelEntryForMemento).
+    fn cancel_press(&mut self, out: &mut Vec<Motion>, at: PhysPoint, time_ns: i64) {
+        let held = self.buttons & PRESS_BUTTONS != 0;
+        self.buttons = 0;
+        if held {
+            let mut m = self.mouse(ACTION_CANCEL, 0, self.at.unwrap_or(at), Vec::new(), time_ns);
+            m.down_ns = self.down_ns;
+            m.flags = FLAG_CANCELED;
+            out.push(m);
+        }
+    }
+
+    /// Ends what is open because a gesture from another source starts (a touchscreen contact): a swipe lifts (GestureConverter ends it before a button), held mouse buttons are cancelled (InputDispatcher cancelConflictingInputStream).
+    pub fn end_for_touch(&mut self, time_ns: i64) -> Vec<Motion> {
+        let mut out = Vec::new();
+        self.end_swipe(&mut out, time_ns);
+        self.cancel_press(&mut out, PhysPoint { x: 0.0, y: 0.0 }, time_ns);
+        out
+    }
+
+    /// Ends what a new press of `button` supersedes, before it goes to its own window: an open swipe lifts, and a button already held (its release was lost) voids the old gesture. Empty for a press that joins the gesture.
+    pub fn end_for_press(&mut self, button: PointerButton, time_ns: i64) -> Vec<Motion> {
+        let mut out = Vec::new();
+        let bit = button_bit(button);
+        if bit == 0 {
+            return out;
+        }
+        self.end_swipe(&mut out, time_ns);
+        if bit & PRESS_BUTTONS != 0 && self.buttons & bit != 0 {
+            self.cancel_press(&mut out, PhysPoint { x: 0.0, y: 0.0 }, time_ns);
+        }
+        out
+    }
+
     /// The MotionEvents of `event`, in delivery order (none for an event Android has no answer to).
     pub fn translate(&mut self, event: InputEvent) -> Vec<Motion> {
         let mut out = Vec::new();
@@ -272,23 +322,18 @@ impl Pointer {
                         }
                     }
                     PointerPhase::Leave => {
+                        // a pointer gone mid-swipe brings no axis_stop
+                        self.cancel_swipe(&mut out, t);
                         let at = self.at.unwrap_or(e.position);
                         self.exit_hover(&mut out, at, t);
                     }
                     PointerPhase::Cancel => {
-                        // AOSP InputState createCancelEntryForMemento: CANCEL with FLAG_CANCELED, no button state, the stream's down time; no BUTTON_RELEASE
-                        let held = self.buttons & PRESS_BUTTONS != 0;
-                        self.buttons = 0;
-                        if held {
-                            let at = self.at.unwrap_or(e.position);
-                            let mut m = self.mouse(ACTION_CANCEL, 0, at, Vec::new(), t);
-                            m.down_ns = self.down_ns;
-                            m.flags = FLAG_CANCELED;
-                            out.push(m);
-                        }
+                        self.cancel_swipe(&mut out, t);
+                        self.cancel_press(&mut out, e.position, t);
                     }
                     PointerPhase::Down(button) => {
                         let bit = button_bit(button);
+                        // a press of a held button starts over (end_for_press); a repeated side button is nothing
                         if bit == 0 || self.buttons & bit != 0 {
                             return out;
                         }
@@ -628,6 +673,27 @@ mod tests {
                 .is_empty()
         );
         assert!(p.translate(pointer(PointerPhase::Cancel, 4)).is_empty());
+    }
+
+    /// No lift can come once the pointer leaves: CANCEL(3) FLAG_CANCELED 0x20, nothing left open. A touch or a repeated press ends what is open: swipe UP(1), held button CANCEL(3).
+    #[test]
+    fn a_stale_gesture_is_ended() {
+        let swipe =
+            |p: &mut Pointer| p.translate(scroll(ScrollKind::Swipe { dx: 0.0, dy: 1.0 }, 1));
+        let actions_of = |m: Vec<Motion>| m.iter().map(|m| m.action).collect::<Vec<_>>();
+        let mut p = Pointer::default();
+        swipe(&mut p);
+        let left = p.translate(pointer(PointerPhase::Leave, 2));
+        assert_eq!((left[0].action, left[0].flags & 0x20), (3, 0x20));
+        assert!(!p.in_gesture());
+        swipe(&mut p);
+        assert_eq!(actions_of(p.end_for_press(PointerButton::Primary, 3)), [1]);
+        p.translate(pointer(PointerPhase::Down(PointerButton::Primary), 4));
+        assert_eq!(actions_of(p.end_for_press(PointerButton::Primary, 5)), [3]);
+        assert!(!p.in_gesture());
+        p.translate(pointer(PointerPhase::Down(PointerButton::Secondary), 6));
+        assert_eq!(actions_of(p.end_for_touch(7)), [3]);
+        assert!(p.end_for_touch(8).is_empty());
     }
 
     /// A press during a swipe lifts the fake finger first.

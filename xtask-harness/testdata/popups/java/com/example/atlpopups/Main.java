@@ -31,7 +31,8 @@ import java.util.List;
 public class Main extends Activity {
     static final String TAG = "AtlWindow";
     /** The fixture's scenes, in order. */
-    static final String[] SCENES = {"opened", "outside", "popup", "popup-outside", "watch", "update", "early", "under", "hidden", "region", "resized", "grabbed"};
+    static final String[] SCENES = {"opened", "outside", "popup", "popup-outside", "watch", "update", "early", "under", "hidden", "region", "resized", "grabbed",
+            "scroll-wheel", "scroll-finger", "scroll-lost", "scroll-leave"};
     /** The window size of the "resized" scene (the Task shrinks under a showing dialog). */
     static final int RESIZED_WIDTH = 600, RESIZED_HEIGHT = 500;
     /** A scene's windows have relayouted and their frames reached the input dispatcher after this. */
@@ -80,20 +81,32 @@ public class Main extends Activity {
 
     /** `popups ready` for the centre of `target`, or for (x, y) when it is null, once the scene's windows settled. */
     static void ready(final View target, final int x, final int y) {
+        scrollThenReady(null, null, target, x, y);
+    }
+
+    /** {@link #ready}, asking first for a scroll of `kind` over the centre of `over`, when given. */
+    static void scrollThenReady(final String kind, final View over, final View target, final int x, final int y) {
         HANDLER.removeCallbacks(END);
         HANDLER.postDelayed(new Runnable() {
             @Override
             public void run() {
-                int[] at = {x, y};
-                if (target != null) {
-                    target.getLocationOnScreen(at);
-                    at[0] += target.getWidth() / 2;
-                    at[1] += target.getHeight() / 2;
+                if (over != null) {
+                    int[] center = center(over);
+                    Log.i(TAG, "popups scroll " + kind + " " + center[0] + " " + center[1]);
                 }
+                int[] at = target != null ? center(target) : new int[] {x, y};
                 Log.i(TAG, "popups ready " + name() + " " + at[0] + " " + at[1]);
                 HANDLER.postDelayed(END, LOST_MS);
             }
         }, SETTLE_MS);
+    }
+
+    static int[] center(View v) {
+        int[] at = new int[2];
+        v.getLocationOnScreen(at);
+        at[0] += v.getWidth() / 2;
+        at[1] += v.getHeight() / 2;
+        return at;
     }
 
     private static void end() {
@@ -246,6 +259,9 @@ public class Main extends Activity {
         p.setTouchInterceptor(new View.OnTouchListener() {
             @Override
             public boolean onTouch(View v, MotionEvent e) {
+                if (e.getActionMasked() == MotionEvent.ACTION_CANCEL && "scroll-leave".equals(name())) {
+                    event("popup cancel");
+                }
                 touched("popup", e);
                 return false;
             }
@@ -255,6 +271,10 @@ public class Main extends Activity {
             public void onDismiss() {
                 if (scene < SCENES.length && !closing) {
                     event("popup dismiss");
+                    // the scroll scenes: the outside click dismissed the popup, the activity is still clickable
+                    if (name().startsWith("scroll-")) {
+                        ready(main.open, 0, 0);
+                    }
                 }
             }
         });
@@ -359,6 +379,16 @@ public class Main extends Activity {
                 Log.i(TAG, "popups grab " + OUTSIDE + " " + OUTSIDE);
                 HANDLER.postDelayed(END, LOST_MS);
                 break;
+            case "scroll-wheel":
+            case "scroll-finger":
+            case "scroll-lost":
+            case "scroll-leave": {
+                // scroll over a popup, then the outside click that dismisses it
+                PopupWindow p = popup(true);
+                p.showAtLocation(root, Gravity.CENTER, 0, 0);
+                scrollThenReady(scene.substring("scroll-".length()), p.getContentView(), null, OUTSIDE, OUTSIDE);
+                break;
+            }
             default:
                 throw new IllegalStateException(scene);
         }

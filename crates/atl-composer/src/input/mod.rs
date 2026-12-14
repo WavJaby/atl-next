@@ -239,14 +239,28 @@ impl<K: PartialEq + Clone, C> Windows<K, C> {
         at: (f32, f32),
     ) -> Option<(&K, &mut C, (i32, i32))> {
         if !in_gesture {
-            self.gesture = self
-                .list
-                .iter()
-                .rev()
-                .find(|(_, _, info)| info.as_ref().is_some_and(|i| i.accepts(at)))
-                .map(|(k, ..)| k.clone());
+            self.gesture = self.top_at(at);
         }
-        let key = self.gesture.as_ref()?;
+        let key = self.gesture.clone()?;
+        self.window(&key)
+    }
+
+    /// The window of a wheel: the one under it, whatever gesture another device holds open (InputDispatcher: ACTION_SCROLL starts a new target).
+    pub fn scroll_target(&mut self, at: (f32, f32)) -> Option<(&K, &mut C, (i32, i32))> {
+        let key = self.top_at(at)?;
+        self.window(&key)
+    }
+
+    fn top_at(&self, at: (f32, f32)) -> Option<K> {
+        self.list
+            .iter()
+            .rev()
+            .find(|(_, _, info)| info.as_ref().is_some_and(|i| i.accepts(at)))
+            .map(|(k, ..)| k.clone())
+    }
+
+    /// `key`'s entry with the window's origin, what its events are translated by.
+    fn window(&mut self, key: &K) -> Option<(&K, &mut C, (i32, i32))> {
         self.list
             .iter_mut()
             .find(|(k, ..)| k == key)
@@ -364,6 +378,11 @@ impl<K: PartialEq + Clone, C> TaskWindows<K, C> {
     ) -> Option<(&K, &mut C, (i32, i32))> {
         self.tasks.get_mut(&task)?.pointer_target(in_gesture, at)
     }
+
+    /// [`Windows::scroll_target`] in `task`.
+    pub fn scroll_target(&mut self, task: i32, at: (f32, f32)) -> Option<(&K, &mut C, (i32, i32))> {
+        self.tasks.get_mut(&task)?.scroll_target(at)
+    }
 }
 
 impl<K: PartialEq + Clone, C: AsFd> TaskWindows<K, C> {
@@ -475,7 +494,7 @@ mod publish {
 
     use crate::tilt::Tilt;
     use atl_libinput::{KeyCharacterMap, KeyEvent, KeyLayoutMap, MotionEvent, Pointer, Publisher};
-    use atl_platform_ui::{InputEvent, PointerEvent};
+    use atl_platform_ui::{InputEvent, PointerEvent, PointerPhase, TouchPhase};
     use binder::SpIBinder;
 
     use super::fallback::Fallbacks;
@@ -710,6 +729,22 @@ mod publish {
             publish_keys(state, task, k.as_slice());
             return;
         }
+        // a new press resets what the last gesture left open, at its own window, before the press picks one
+        if let InputEvent::Pointer(PointerEvent {
+            phase: PointerPhase::Down(button),
+            time_ns,
+            ..
+        }) = event
+        {
+            let ended = state
+                .pointing
+                .borrow_mut()
+                .entry(task)
+                .or_default()
+                .pointer
+                .end_for_press(button, time_ns);
+            publish_ended(state, task, &ended);
+        }
         let events = if state.mouse_touch {
             let mut pointing = state.pointing.borrow_mut();
             let p = pointing.entry(task).or_default();
@@ -722,9 +757,32 @@ mod publish {
         }
     }
 
+    /// Publishes the events that close an unfinished gesture to its window.
+    fn publish_ended(state: &State, task: i32, motions: &[Motion]) {
+        if motions.is_empty() {
+            return;
+        }
+        tracing::info!("input: a new press or contact ends an unfinished gesture");
+        publish_motions(state, task, motions, true, state.keys.borrow().meta_state());
+    }
+
     /// Publishes one pointer or touch event's MotionEvents (and a mouse button's keys).
     fn publish_motion_event(state: &State, task: i32, event: InputEvent) {
         let meta_state = state.keys.borrow().meta_state();
+        if let InputEvent::Touch(e) = event
+            && e.phase == TouchPhase::Down
+        {
+            let ended = {
+                let mut pointing = state.pointing.borrow_mut();
+                let p = pointing.entry(task).or_default();
+                if p.touch.in_gesture() {
+                    Vec::new()
+                } else {
+                    p.pointer.end_for_touch(e.time_ns)
+                }
+            };
+            publish_ended(state, task, &ended);
+        }
         let (in_gesture, motions) = {
             let mut pointing = state.pointing.borrow_mut();
             let p = pointing.entry(task).or_default();
@@ -759,8 +817,21 @@ mod publish {
             .pointers
             .first()
             .map_or((0.0, 0.0), |p| (p.at.x as f32, p.at.y as f32));
-        if windows.pointer_target(task, in_gesture, at).is_none() {
-            tracing::warn!("input: no window takes {} event(s), dropped", motions.len());
+        let wheel = motions[0].action == pointer::ACTION_SCROLL;
+        let found = if wheel {
+            windows.scroll_target(task, at).is_some()
+        } else {
+            windows.pointer_target(task, in_gesture, at).is_some()
+        };
+        if !found {
+            drop_pointer_events(
+                motions.len(),
+                if in_gesture && !wheel {
+                    "gesture held by a window that is gone"
+                } else {
+                    "no window under the pointer"
+                },
+            );
             return;
         }
         // a new gesture's DOWN: the watching windows above the touched one hear of it first (InputDispatcher adds the outside targets ahead of the foreground one; the app is one uid, so real coordinates)
@@ -785,7 +856,12 @@ mod publish {
                 }
             }
         }
-        let Some((token, publisher, origin)) = windows.pointer_target(task, true, at) else {
+        let target = if wheel {
+            windows.scroll_target(task, at)
+        } else {
+            windows.pointer_target(task, true, at)
+        };
+        let Some((token, publisher, origin)) = target else {
             return;
         };
         for m in motions {
@@ -807,6 +883,19 @@ mod publish {
                 }
                 return;
             }
+        }
+    }
+
+    /// The diag api of pointer events that reach no window.
+    const MOTION_API: &str = "InputChannel.publishMotionEvent";
+
+    /// Counts and, at the first and each power-of-two count, logs dropped pointer events: the line a "clicks do nothing" report is read by.
+    fn drop_pointer_events(events: usize, why: &str) {
+        static DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        atl_diag::count(atl_diag::REFUSED, MOTION_API, Some(why));
+        let n = DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::warn!("input: {events} pointer event(s) dropped: {why} (drop {n})");
         }
     }
 
@@ -1281,6 +1370,12 @@ mod tests {
         );
         w.add_flags(3, "dialog", 0);
         w.set_frame(&3, LAID_OUT);
+        assert_eq!(
+            w.pointer_target(true, (0.0, 0.0)).map(|(k, ..)| *k),
+            Some(1)
+        );
+        // a wheel goes to the window under it and leaves the gesture where it is
+        assert_eq!(w.scroll_target((0.0, 0.0)).map(|(k, ..)| *k), Some(3));
         assert_eq!(
             w.pointer_target(true, (0.0, 0.0)).map(|(k, ..)| *k),
             Some(1)

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Stage `popups` of `xtask test window`: which window of one Task takes a click (xtask-harness/testdata/popups, Main.java), UI mode at scale 1.
 //! The fixture runs one scene at a time: it shows the scene's windows, logs `popups ready <scene> <x> <y>`, logs each window's events as `popups <scene>: <window> <event>` and ends the scene.
+//! `popups scroll <kind> <x> <y>` asks for a scroll there ([`scroll_actions`]).
 //! Two more lines ask the probe for a desktop action: `popups resize <w> <h>` configures the window, `popups grab <x> <y>` presses there and takes the pointer away (wl_pointer.leave and no release, a compositor's interactive move or resize grab).
 //! The probe clicks every ready point with real wl_pointer events; the expectation of each scene is AOSP's InputDispatcher over WindowManager's window order ([`EXPECTED`]), worked out here, never from the code under test.
 //! `--break-input-frames` (every window's frame endless) must fail `watch`: a window that is not touch modal then holds every point.
@@ -23,6 +24,8 @@ const READY: &str = "AtlWindow: popups ready ";
 const DONE: &str = "AtlWindow: popups done";
 /// The fixture's line asking for a press the desktop takes over.
 const GRAB: &str = "AtlWindow: popups grab ";
+/// The fixture's line asking for a scroll over a point.
+const SCROLL: &str = "AtlWindow: popups scroll ";
 /// The fixture's line asking for a window size.
 const RESIZE: &str = "AtlWindow: popups resize ";
 /// The serial of the probe's configure: the stage's one, above the compositor's (wayland_proxy).
@@ -83,6 +86,50 @@ const EXPECTED: &[(&str, &[&str])] = &[
             "dialog down",
         ],
     ),
+    // part of a wheel detent (WSLg's Weston: no axis_source, never an axis_stop) is ACTION_SCROLL, not a finger: the popup's outside click dismisses it and the activity takes the next
+    (
+        "scroll-wheel",
+        &[
+            "activity click",
+            "activity down",
+            "popup dismiss",
+            "popup down",
+        ],
+    ),
+    // a finger scroll that stops is a touch of the popup (its DOWN) and leaves nothing open
+    (
+        "scroll-finger",
+        &[
+            "activity click",
+            "activity down",
+            "popup dismiss",
+            "popup down",
+            "popup down",
+        ],
+    ),
+    // a finger scroll whose stop never comes: the next press ends it (a new DOWN resets)
+    (
+        "scroll-lost",
+        &[
+            "activity click",
+            "activity down",
+            "popup dismiss",
+            "popup down",
+            "popup down",
+        ],
+    ),
+    // the pointer leaves mid-scroll, so no stop comes: the finger is cancelled
+    (
+        "scroll-leave",
+        &[
+            "activity click",
+            "activity down",
+            "popup cancel",
+            "popup dismiss",
+            "popup down",
+            "popup down",
+        ],
+    ),
 ];
 
 /// The fixture's lines asking for a probe step, in log order.
@@ -92,6 +139,10 @@ fn step_of(line: &str) -> Option<Step> {
         point(line).ok().map(|(x, y)| Step::Click(x, y))
     } else if after(GRAB).is_some() {
         point(line).ok().map(|(x, y)| Step::Grab(x, y))
+    } else if let Some(rest) = after(SCROLL) {
+        let kind = rest.split_whitespace().next()?;
+        let kind = SCROLLS.iter().find(|k| **k == kind)?;
+        point(line).ok().map(|(x, y)| Step::Scroll(kind, x, y))
     } else {
         after(RESIZE)?;
         point(line)
@@ -100,11 +151,32 @@ fn step_of(line: &str) -> Option<Step> {
     }
 }
 
-/// One probe step: a click or a taken-over press at a screen point, or a window configure.
+/// The fixture's scroll kinds ([`scroll_actions`]).
+const SCROLLS: &[&str] = &["wheel", "finger", "lost", "leave"];
+
+/// A scroll of `kind` with the pointer over its point: `wheel` three parts of a detent, `finger` three touchpad steps and the lift, `lost` the steps with no lift, `leave` the steps then the pointer gone.
+fn scroll_actions(kind: &str) -> Vec<PointerAction> {
+    let mut out = vec![
+        match kind {
+            "wheel" => PointerAction::WheelPartial { value: 3.0 },
+            _ => PointerAction::Finger { dx: 0.0, dy: 30.0 },
+        };
+        3
+    ];
+    match kind {
+        "finger" => out.push(PointerAction::FingerStop),
+        "leave" => out.push(PointerAction::Leave),
+        _ => {}
+    }
+    out
+}
+
+/// One probe step: a click, a taken-over press or a scroll at a screen point, or a window configure.
 #[derive(Debug, PartialEq)]
 enum Step {
     Click(f64, f64),
     Grab(f64, f64),
+    Scroll(&'static str, f64, f64),
     Resize(i32, i32),
 }
 
@@ -151,6 +223,15 @@ pub fn drive(proxy: Proxy, app_log: &Path) -> Result<Liveness, Miss> {
                         }
                     },
                 ))?;
+            }
+            Step::Scroll(kind, x, y) => {
+                let (x, y) = at(x, y);
+                if !std::mem::replace(&mut entered, true) {
+                    inject(&proxy, vec![PointerAction::Enter { x, y }])?;
+                }
+                inject(&proxy, vec![PointerAction::Motion { x, y }])?;
+                inject(&proxy, scroll_actions(kind))?;
+                entered = kind != "leave";
             }
             Step::Click(x, y) | Step::Grab(x, y) => {
                 let (x, y) = at(x, y);
@@ -236,6 +317,10 @@ mod tests {
         assert_eq!(
             step_of("x AtlWindow: popups grab 24 24"),
             Some(Step::Grab(24.0, 24.0))
+        );
+        assert_eq!(
+            step_of("x AtlWindow: popups scroll leave 24 26"),
+            Some(Step::Scroll("leave", 24.0, 26.0))
         );
     }
 }

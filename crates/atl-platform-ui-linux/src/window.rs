@@ -425,7 +425,7 @@ impl GtkWindow {
     }
 
     /// Wheel and touchpad scrolling. Not KINETIC (Android flings itself from the swipe's own events, GestureConverter.cpp handleFling) and not DISCRETE (hi-res wheels report fractions).
-    /// The unit tells a wheel from fingers; GDK gives finger scrolling its own device, so `scroll-end` marks the fingers lifting (wl_pointer.axis_stop).
+    /// GDK gives finger scrolling its own device (source Touchpad), and only fingers promise the `scroll-end` of their lift (wl_pointer.axis_stop); the unit alone does not tell them from a wheel.
     fn wire_scroll(view: &SceneView, shared: &Rc<Shared>) {
         let scroll = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::BOTH_AXES);
         scroll.set_propagation_phase(gtk4::PropagationPhase::Capture);
@@ -438,9 +438,14 @@ impl GtkWindow {
                 gdk::ScrollUnit::Wheel => input::ScrollUnit::Wheel,
                 _ => input::ScrollUnit::Surface,
             };
-            s.swiping.set(unit == input::ScrollUnit::Surface);
+            let finger = c
+                .current_event_device()
+                .is_some_and(|d| d.source() == gdk::InputSource::Touchpad);
+            if finger && unit == input::ScrollUnit::Surface {
+                s.swiping.set(true);
+            }
             let at = s.stamp("scroll", c.current_event_time());
-            let event = input::scroll(unit, dx, dy, s.pointer_at.get(), scale_of(c), at);
+            let event = input::scroll(unit, finger, dx, dy, s.pointer_at.get(), scale_of(c), at);
             sideband::publish(c.current_event(), at, || s.on_event.call(|f| f(event)));
             // a scroll over a sideband widget goes on to its gate
             if sideband::routes_to_gate(picked(c, s.pointer_at.get())) {

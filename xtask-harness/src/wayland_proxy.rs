@@ -792,6 +792,7 @@ fn receive(from: BorrowedFd<'_>) -> Result<(Vec<u8>, Vec<OwnedFd>)> {
 
 /// A pointer action the proxy injects; each is followed by its `frame`. Coordinates are surface-local, logical; `button` is a linux input code (BTN_LEFT = 0x110).
 /// Scrolls: `Wheel` turns `notches` vertical detents (positive = down) from a wheel source; `Finger` is one touchpad step of (`dx`, `dy`) surface pixels, `FingerStop` lifts the fingers (`axis_stop`).
+/// `WheelPartial` is part of a detent as WSLg's Weston 9 RDP backend sends it: an `axis` of `value` with `axis_discrete` 0, no `axis_source` and never an `axis_stop`.
 /// Scroll actions need `wl_seat` v5 (axis_source); a client bound lower gets none (dropped, reported on stderr).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PointerAction {
@@ -802,6 +803,7 @@ pub enum PointerAction {
     Wheel { notches: i32 },
     Finger { dx: f64, dy: f64 },
     FingerStop,
+    WheelPartial { value: f64 },
 }
 
 /// A touch action the proxy injects on its `wl_touch`, each followed by `frame`. `id` is the wl_touch contact id; coordinates surface-local, logical.
@@ -2039,7 +2041,10 @@ fn pointer_bytes(
     let ev = |opcode: u16, args: &[[u8; 4]]| event(pointer, opcode, &args.concat());
     let scroll = matches!(
         action,
-        PointerAction::Wheel { .. } | PointerAction::Finger { .. } | PointerAction::FingerStop
+        PointerAction::Wheel { .. }
+            | PointerAction::Finger { .. }
+            | PointerAction::FingerStop
+            | PointerAction::WheelPartial { .. }
     );
     if scroll && version < POINTER_V_FRAME {
         return None;
@@ -2079,6 +2084,18 @@ fn pointer_bytes(
             let mut out = ev(WL_POINTER_AXIS_SOURCE, &[u(AXIS_SOURCE_FINGER)]);
             out.extend(ev(WL_POINTER_AXIS, &[t, u(AXIS_VERTICAL), fixed(dy)]));
             out.extend(ev(WL_POINTER_AXIS, &[t, u(AXIS_HORIZONTAL), fixed(dx)]));
+            out
+        }
+        PointerAction::WheelPartial { value } => {
+            let mut out = if version >= POINTER_V_VALUE120 {
+                Vec::new()
+            } else {
+                ev(
+                    WL_POINTER_AXIS_DISCRETE,
+                    &[u(AXIS_VERTICAL), 0i32.to_ne_bytes()],
+                )
+            };
+            out.extend(ev(WL_POINTER_AXIS, &[t, u(AXIS_VERTICAL), fixed(value)]));
             out
         }
         PointerAction::FingerStop => {

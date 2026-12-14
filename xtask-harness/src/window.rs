@@ -3203,15 +3203,17 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     } else {
         rt
     };
-    // the desktop's mouse-as-one-finger adaptation (atld `--mouse-touch`): this stage's drag is a touchscreen's; its break is the adaptation off, the AOSP mouse
+    // the desktop's mouse-as-one-finger adaptation (atld `--mouse-touch`): the mouse-touch stage's drag is a touchscreen's (its break is the adaptation off, the AOSP mouse); popups runs with it, as a desktop session does
     let overlay_finger = matches!(args.stage, Stage::WebViewOverlay)
         && args.tap_origin == webview_overlay::TapOrigin::MouseFinger;
-    let rt =
-        if (matches!(args.stage, Stage::MouseTouch) && !args.break_mouse_touch) || overlay_finger {
-            rt.with_mouse_touch()
-        } else {
-            rt
-        };
+    let rt = if (matches!(args.stage, Stage::MouseTouch) && !args.break_mouse_touch)
+        || matches!(args.stage, Stage::Popups)
+        || overlay_finger
+    {
+        rt.with_mouse_touch()
+    } else {
+        rt
+    };
     // the break runs atld with the adaptation off while the checks still expect it on
     let rt = if args.esc_back && !args.break_esc_back {
         rt.with_esc_back()

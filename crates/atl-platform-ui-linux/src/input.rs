@@ -118,9 +118,15 @@ pub enum ScrollUnit {
     Surface,
 }
 
-/// The event for a scroll of (`dx`, `dy`) in `unit` with the pointer at `at` (logical pixels): notches stay notches, surface pixels become physical pixels of a touchpad swipe.
+/// `wl_pointer.axis` units of one wheel notch from a source that is not fingers: GTK's SURFACE_UNIT_DISCRETE_MAPPING, and WSLg's Weston RDP backend sends 120 wheel units as 10 (rdp.c: value = units / 12).
+const AXIS_UNITS_PER_NOTCH: f64 = 10.0;
+
+/// The event for a scroll of (`dx`, `dy`) in `unit` with the pointer at `at` (logical pixels): notches stay notches, surface pixels of touchpad fingers (`finger`) become physical pixels of a swipe.
+/// A swipe is only fingers: wl_pointer guarantees its `axis_stop` for them alone, and a swipe whose end never comes holds its window for good.
+/// GDK gives the pixel unit to every smooth scroll, a wheel's too (WSLg's Weston sends parts of a detent as `axis` with `axis_discrete` 0 and no source), so those are fractions of a notch.
 pub fn scroll(
     unit: ScrollUnit,
+    finger: bool,
     dx: f64,
     dy: f64,
     at: (f64, f64),
@@ -129,9 +135,13 @@ pub fn scroll(
 ) -> InputEvent {
     let kind = match unit {
         ScrollUnit::Wheel => ScrollKind::Wheel { dx, dy },
-        ScrollUnit::Surface => ScrollKind::Swipe {
+        ScrollUnit::Surface if finger => ScrollKind::Swipe {
             dx: scale.to_physical(dx),
             dy: scale.to_physical(dy),
+        },
+        ScrollUnit::Surface => ScrollKind::Wheel {
+            dx: dx / AXIS_UNITS_PER_NOTCH,
+            dy: dy / AXIS_UNITS_PER_NOTCH,
         },
     };
     InputEvent::Scroll(ScrollEvent {
@@ -279,7 +289,7 @@ mod tests {
         );
     }
 
-    /// At 2x: wheel notches pass unscaled, a 3 x -4 logical-pixel swipe is 6 x -8 physical pixels, the pointer at (5, 6) is at (10, 12) (arithmetic).
+    /// At 2x: wheel notches pass unscaled, a 3 x -4 logical-pixel finger swipe is 6 x -8 physical pixels, the pointer at (5, 6) is at (10, 12) (arithmetic). Pixels not from fingers are notches: 3 axis units of 10 = 0.3.
     #[test]
     fn scroll_units_become_kinds() {
         let scale = Scale::new(2.0).expect("valid");
@@ -292,12 +302,16 @@ mod tests {
             })
         };
         assert_eq!(
-            scroll(ScrollUnit::Wheel, 0.0, 1.5, (5.0, 6.0), scale, 9),
+            scroll(ScrollUnit::Wheel, false, 0.0, 1.5, (5.0, 6.0), scale, 9),
             event(ScrollKind::Wheel { dx: 0.0, dy: 1.5 })
         );
         assert_eq!(
-            scroll(ScrollUnit::Surface, 3.0, -4.0, (5.0, 6.0), scale, 9),
+            scroll(ScrollUnit::Surface, true, 3.0, -4.0, (5.0, 6.0), scale, 9),
             event(ScrollKind::Swipe { dx: 6.0, dy: -8.0 })
+        );
+        assert_eq!(
+            scroll(ScrollUnit::Surface, false, 0.0, 3.0, (5.0, 6.0), scale, 9),
+            event(ScrollKind::Wheel { dx: 0.0, dy: 0.3 })
         );
         assert_eq!(swipe_end((5.0, 6.0), scale, 9), event(ScrollKind::SwipeEnd));
     }
