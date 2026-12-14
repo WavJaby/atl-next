@@ -1962,6 +1962,20 @@ enum End {
     Zygote,
 }
 
+impl End {
+    /// The reason of the `run ends:` line.
+    fn reason(&self) -> String {
+        match self {
+            Self::Command(s) => format!("the command exited ({s})"),
+            Self::Stop => "control `stop`".to_owned(),
+            Self::Services(s) => format!("the services exited ({s})"),
+            Self::LastApp => "the last app ended (--exit-with-last-app)".to_owned(),
+            Self::Signal(n) => format!("signal {n}"),
+            Self::Zygote => "the zygote exited".to_owned(),
+        }
+    }
+}
+
 /// How a `LastAppEnded` is judged ([`Host::last_app_ended`]); the first rule that holds decides.
 #[derive(Debug, PartialEq, Eq)]
 enum LastAppRule {
@@ -3970,6 +3984,8 @@ fn run(a: &Args) -> Result<ExitCode> {
     };
     // the run's end has begun: from here an app's death is the teardown's (kill_apps below), not a last-app judgement ([`last_app_rule`])
     host.ending.store(true, Ordering::Release);
+    // why the run ends, one line on every exit path (an error's is main's): run-apk forwards it
+    log(format_args!("{RUN_ENDS}{}", end.reason()));
     // a daemon that died after the last poll still gets its verdict, and is not stopped below
     reap_died(
         system_processes(&mut sm, gralloc.as_mut(), &mut daemons),
@@ -4074,6 +4090,9 @@ fn run(a: &Args) -> Result<ExitCode> {
     })
 }
 
+/// The line naming why atld ends (`atld: run ends: <reason>`).
+const RUN_ENDS: &str = "run ends: ";
+
 /// atld's diag outcome for a system daemon that exited before the run's end (api = its name, cause = its status).
 const SYSTEM_DIED: &str = "system:died";
 
@@ -4171,7 +4190,7 @@ fn main() -> ExitCode {
     match run(&a) {
         Ok(c) => c,
         Err(e) => {
-            log(format_args!("{e:#}"));
+            log(format_args!("{RUN_ENDS}error: {e:#}"));
             ExitCode::FAILURE
         }
     }

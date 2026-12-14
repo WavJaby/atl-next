@@ -812,11 +812,12 @@ impl Run {
 
     /// Whether the first process of the app the run drives has ended (atld's `started ... (package <p>): ... host pid <n>`, then `process <n> ended`): the run goes on without it, so a gate that ends
     /// with the app reads it here. That app is the `--launch` package; without one, the first package started that is not the boot's home ([`BOOT_HOME_PACKAGE`]).
+    /// A process the services killed to replace its package (an update, [`replaced`]) is not the app's end: AOSP kills it and everything else goes on.
     pub fn app_ended(&self) -> bool {
-        first_app_ended(
-            &std::fs::read_to_string(self.atld_log()).unwrap_or_default(),
-            self.launch.as_deref(),
-        )
+        // atld's log first: the services write their kill line before they ask atld for the kill
+        let atld_log = std::fs::read_to_string(self.atld_log()).unwrap_or_default();
+        let services = atl_diag::logfiles::read(&self.log("services"));
+        first_app_ended(&atld_log, &services, self.launch.as_deref())
     }
 }
 
@@ -931,7 +932,7 @@ fn system_deaths(atld_log: &str) -> Vec<&str> {
 }
 
 /// [`Run::app_ended`] over atld's log text.
-fn first_app_ended(atld_log: &str, launch: Option<&str>) -> bool {
+fn first_app_ended(atld_log: &str, services_log: &str, launch: Option<&str>) -> bool {
     let of_app = |l: &str| match launch {
         Some(p) => l.contains(&format!("(package {p})")),
         None => !l.contains(&format!("(package {BOOT_HOME_PACKAGE})")),
@@ -942,8 +943,16 @@ fn first_app_ended(atld_log: &str, launch: Option<&str>) -> bool {
         .find_map(|l| l.rsplit("host pid ").next()?.trim().parse::<i32>().ok());
     first.is_some_and(|pid| {
         let ended = format!("process {pid} ended");
-        atld_log.lines().any(|l| l.contains(&ended))
+        !replaced(services_log, pid) && atld_log.lines().any(|l| l.contains(&ended))
     })
+}
+
+/// Whether the services killed `pid` to replace its package (atl-services activity.rs `freeze_package`: `Killing <pid>:<process>/<uid>: stop <package> due to installPackageLI`).
+fn replaced(services_log: &str, pid: i32) -> bool {
+    let of_pid = format!("services: Killing {pid}:");
+    services_log
+        .lines()
+        .any(|l| l.starts_with(&of_pid) && l.ends_with(" due to installPackageLI"))
 }
 
 /// The gates' display: the model's default size and density (fixed, so pictures and sizes are the same on every host, and small enough that WSLg keeps the display rate) at the monitor's refresh rate
@@ -3301,22 +3310,49 @@ mod tests {
     fn first_app_ended_follows_the_first_started_pid() {
         let started = "atld: services ready\natld: started com.android.provision (package com.android.provision): uid 10003, host pid 7\natld: started org.x (package org.x): uid 10123, host pid 41\natld: started org.x (package org.x): uid 10123, host pid 57\n";
         for launch in [Some("org.x"), None] {
-            assert!(!first_app_ended(started, launch));
+            assert!(!first_app_ended(started, "", launch));
             for other in [7, 57] {
                 assert!(!first_app_ended(
                     &format!("{started}atld: process {other} ended: signal: 9\n"),
+                    "",
                     launch
                 ));
             }
             assert!(first_app_ended(
                 &format!("{started}atld: process 41 ended: exit status: 0\n"),
+                "",
                 launch
             ));
             assert!(!first_app_ended(
                 "atld: process 41 ended: exit status: 0\n",
+                "",
                 launch
             ));
         }
+    }
+
+    /// pc-run44: the store updated itself, the services killed its processes (pids 41, 57) for the replace; the run goes on. A kill of another pid, or for another reason, is still the app's end.
+    #[test]
+    fn a_replaced_process_is_not_the_apps_end() {
+        let atld = "atld: started org.x (package org.x): uid 10123, host pid 41\natld: process 41 ended: exit status: 137 (signal 9)\n";
+        let killed = |pid, reason| {
+            format!("services: Killing {pid}:org.x/10123: stop org.x due to {reason}\n")
+        };
+        assert!(!first_app_ended(
+            atld,
+            &killed(41, "installPackageLI"),
+            Some("org.x")
+        ));
+        assert!(first_app_ended(
+            atld,
+            &killed(4, "installPackageLI"),
+            Some("org.x")
+        ));
+        assert!(first_app_ended(
+            atld,
+            &killed(41, "forceStop"),
+            Some("org.x")
+        ));
     }
 
     /// The last resume line gives the class and its stamp; a last line without a parsable stamp, a line of another kind, and no line at all give None.

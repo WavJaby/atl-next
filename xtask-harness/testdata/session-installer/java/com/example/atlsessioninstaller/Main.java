@@ -7,8 +7,10 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.Checksum;
 import android.content.pm.PackageInstaller;
+import android.content.pm.PackageManager;
 import android.os.Bundle;
 import android.os.PersistableBundle;
 import android.util.Log;
@@ -18,15 +20,22 @@ import java.io.OutputStream;
 import java.util.Arrays;
 import java.util.List;
 
-/** A store: installs the APKs of its assets through a PackageInstaller session. */
+/** A store: installs the APKs of its assets through a PackageInstaller session. Version 2 (what {@link Update} installs over it) only says what it runs as. */
 public class Main extends Activity {
-    private static final String TAG = "AtlSession";
-    private static final String TARGET = "com.example.atlsessiontarget";
+    static final String TAG = "AtlSession";
+    static final String TARGET = "com.example.atlsessiontarget";
     private static final String STATUS = "com.example.atlsessioninstaller.STATUS";
 
     @Override
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
+        if (version() == 2) {
+            ApplicationInfo info = getApplicationInfo();
+            Log.i(TAG, "updated version=2 system=" + ((info.flags & ApplicationInfo.FLAG_SYSTEM) != 0)
+                    + " updatedSystem=" + ((info.flags & ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0)
+                    + " code=" + info.sourceDir);
+            return;
+        }
         IntentFilter added = new IntentFilter(Intent.ACTION_PACKAGE_ADDED);
         added.addDataScheme("package");
         getApplicationContext().registerReceiver(new BroadcastReceiver() {
@@ -49,19 +58,27 @@ public class Main extends Activity {
         }
     }
 
+    private long version() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).getLongVersionCode();
+        } catch (PackageManager.NameNotFoundException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
     private PackageInstaller installer() {
         return getPackageManager().getPackageInstaller();
     }
 
-    private int create() throws Exception {
+    static int create(Context context, String name) throws Exception {
         PackageInstaller.SessionParams params =
                 new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
-        params.setAppPackageName(TARGET);
-        return installer().createSession(params);
+        params.setAppPackageName(name);
+        return context.getPackageManager().getPackageInstaller().createSession(params);
     }
 
-    private void write(PackageInstaller.Session session, String name, String asset) throws Exception {
-        try (InputStream in = getAssets().open(asset);
+    static void write(Context context, PackageInstaller.Session session, String name, String asset) throws Exception {
+        try (InputStream in = context.getAssets().open(asset);
                 OutputStream out = session.openWrite(name, 0, -1)) {
             byte[] buffer = new byte[65536];
             for (int n = in.read(buffer); n > 0; n = in.read(buffer)) {
@@ -76,20 +93,20 @@ public class Main extends Activity {
     }
 
     private void abandoned() throws Exception {
-        int id = create();
+        int id = create(this, TARGET);
         try (PackageInstaller.Session session = installer().openSession(id)) {
-            write(session, "base", "base.apk");
+            write(this, session, "base", "base.apk");
             session.abandon();
         }
         Log.i(TAG, "abandoned info=" + installer().getSessionInfo(id));
     }
 
     private void install() throws Exception {
-        int id = create();
+        int id = create(this, TARGET);
         try (PackageInstaller.Session session = installer().openSession(id)) {
             // a name without .apk, as stores write them
-            write(session, "base", "base.apk");
-            write(session, "split_extra.apk", "split.apk");
+            write(this, session, "base", "base.apk");
+            write(this, session, "split_extra.apk", "split.apk");
             String[] names = session.getNames();
             Arrays.sort(names);
             Log.i(TAG, "names " + Arrays.toString(names));

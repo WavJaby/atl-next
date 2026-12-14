@@ -1344,6 +1344,13 @@ impl ActivityManager {
         let fx = {
             let mut st = self.inner.state();
             *st.frozen.entry(package.to_owned()).or_insert(0) += 1;
+            // AOSP's kill line (ProcessRecord.killLocked, ProcessList.killPackageProcessesLSP "stop <pkg> due to <reason>"), ahead of the kills: run-apk reads it (a replaced process is not the app's end)
+            for r in st.processes.iter().filter(|r| r.package == package) {
+                log(format_args!(
+                    "Killing {}:{}/{}: stop {package} due to installPackageLI",
+                    r.pid, r.process_name, r.uid
+                ));
+            }
             self.inner.force_stop_package_locked(&mut st, package)
         };
         self.inner.deliver(fx);

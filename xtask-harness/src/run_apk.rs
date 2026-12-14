@@ -941,12 +941,14 @@ pub(crate) fn run_on(
             break;
         }
         if let Some(s) = atld.try_wait()? {
+            println!("run-apk: atld ended on its own: {s}");
             atld_end = Some(s.to_string());
             ended = Some(s);
             break;
         }
         // the app's end is the run's end here, as when atld ended with it
         if run.app_ended() {
+            println!("run-apk: the app's first process ended: stopping atld");
             ended = Some(run.stop(&mut atld)?);
             break;
         }
@@ -2507,10 +2509,13 @@ fn finish(
         }
     }
     // the app's end as its parent saw it (a signal leaves no line of its own in the app's or the services' log), then every block of atld's ranked outcomes (atld main.rs print_summary)
-    for line in atld
-        .lines()
-        .filter(|l| l.contains(" ended: ") || l.starts_with("atld: log ") || is_summary_line(l))
-    {
+    for line in atld.lines().filter(|l| {
+        l.contains(" ended: ")
+            || l.starts_with("atld: log ")
+            || l.starts_with("atld: run ends: ")
+            || l.contains("panicked at ")
+            || is_summary_line(l)
+    }) {
         println!("run-apk: {line}");
     }
     // the GL driver of each app process and its rule (atl-services activity attach)
@@ -3662,7 +3667,7 @@ services: window add org.x/org.x.Consent type 2 attrs -2x-2 gravity 0x11 at 0,0 
         assert!(err(RESUME, "100.500 I tag: x\n", true, false).contains("no frame presented"));
         let crashed = format!("{PRESENT}100.700 E AndroidRuntime: FATAL EXCEPTION: main\n");
         assert!(err(RESUME, &crashed, true, false).contains("FATAL EXCEPTION"));
-        assert!(err(RESUME, PRESENT, true, true).contains("atld exited"));
+        assert!(err(RESUME, PRESENT, true, true).contains("the run ended inside"));
         assert!(err(RESUME, PRESENT, false, false).contains("ended before"));
         let pending = "services: activity resumed org.x.Main at=100.000\nservices: activity unsettled at=100.500\n";
         assert!(err(pending, PRESENT, true, false).contains("not settled"));
@@ -3766,7 +3771,7 @@ services: window add org.x/org.x.Consent type 2 attrs -2x-2 gravity 0x11 at 0,0 
                           services: activity settled at=1794924856.299\n";
     const AB2_PRESENT: &str = "1794924857.000 D atl-composer: ui: present n=1 time_ns=1\n";
 
-    /// AB2 (session 4, s4-ab2b): the maintainer closed the window, the services killed the app after the removal; FAILED `atld exited inside the window` before, now ok.
+    /// AB2 (session 4, s4-ab2b): the maintainer closed the window, the services killed the app after the removal; FAILED as an early end before, now ok.
     #[test]
     fn a_closed_window_is_a_normal_end() {
         let services = format!(
@@ -3865,7 +3870,7 @@ services: window add org.x/org.x.Consent type 2 attrs -2x-2 gravity 0x11 at 0,0 
             "atld: process 5150 ended: exit status: 1\n",
         )
         .unwrap_err();
-        assert!(err.contains("atld exited"), "{err}");
+        assert!(err.contains("the run ended inside"), "{err}");
     }
 
     /// Temple Run (session 4, s4-tr): a FATAL EXCEPTION then the runtime's self-kill, with the activity live: still FAILED, naming the FATAL.

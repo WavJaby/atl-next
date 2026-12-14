@@ -8,7 +8,8 @@
 //! - row `signature` (`signature_arm`): a platform-signed fixture (java/platform-fixture) holds package android's signature permission GRANT_RUNTIME_PERMISSIONS; a testkey-signed control does not.
 //! - row `privapp` (`privapp_arm`): the same fixture in /product/priv-app holds android's signature|privileged CHANGE_COMPONENT_ENABLED_STATE only by the product privapp allowlist, and with it MANAGE_ROLLBACKS reads the rollback service (no rollbacks, a commit reported unavailable); no row fails the start.
 //! - row `install-session` (`install_session_arm`): a store in /product/priv-app (testdata/session-installer) abandons one PackageInstaller session, installs a base + split APK through another, hears
-//!   PACKAGE_ADDED and STATUS_SUCCESS, and the installed app, started as the desktop's launcher does (atld control `start`), runs with its split.
+//!   PACKAGE_ADDED and STATUS_SUCCESS, and the installed app, started as the desktop's launcher does (atld control `start`), runs with its split. Then, with the store on screen, it updates the installed
+//!   app, is refused a downgrade, and updates itself (a system package): only its processes end, the run goes on, run-apk's app-ended rule stays false, and the new version runs from /data/app.
 //! - row `user-partition` (`user_partition_arm`, plan u1a): the privapp row's fixture and allowlist, as plain copies under a fresh data root's `partitions/product` (no `--file`), are scanned,
 //!   pass the privapp checks, and the sandbox write fails EROFS; a deny-permission run of the same package does not hold the privileged permission; a file under `partitions/vendor/`, and a path given by both `--file` and the source, each stop atld at start.
 //! - row `setup-wizard` (`setup_wizard_arm`): a vendor setup wizard fixture (privileged, HOME priority 5) beside AOSP's Provision (priority 1). Default: Provision is HOME-started and both its settings read 1; `--skip-setup-wizard false`: the wizard is.
@@ -1319,6 +1320,7 @@ fn privapp_start(rt: Runtime, dir: &Path) -> Result<PrivappLeft> {
 
 /// Row `install-session` (PackageInstallerSession, G9): the lines are AOSP's for a privileged installer -- no confirmation, STATUS_SUCCESS (0) with the installed package, a `.apk`-less file name accepted,
 /// an abandoned session gone; the calls a store makes between its writes and its commit (checksums, app metadata, the data loader query) answered, their files installed beside the APKs.
+/// Updates (AOSP InstallPackageHelper): a downgrade of a non-debuggable app is STATUS_FAILURE_INVALID (4); a system package's update lives in /data/app with FLAG_UPDATED_SYSTEM_APP beside FLAG_SYSTEM.
 fn install_session_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
     const STORE: &str = "com.example.atlsessioninstaller";
     const TARGET: &str = "com.example.atlsessiontarget";
@@ -1329,10 +1331,25 @@ fn install_session_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode
         rt.apk
             .build(&fixtures.join(name), &dir.join(name), &[], None, assets)
     };
+    // the fixture with its versionCode rewritten to 2, built apart from version 1
+    let build_v2 = |name: &str| -> Result<PathBuf> {
+        let source = dir.join(format!("{name}-v2-source"));
+        let _ = std::fs::remove_dir_all(&source);
+        crate::broadcast::copy_tree(&fixtures.join(name), &source)?;
+        let manifest = source.join("AndroidManifest.xml");
+        let text = std::fs::read_to_string(&manifest)?;
+        let v2 = text.replace("android:versionCode=\"1\"", "android:versionCode=\"2\"");
+        ensure!(v2 != text, "{}: no versionCode 1", manifest.display());
+        std::fs::write(&manifest, v2)?;
+        rt.apk
+            .build(&source, &dir.join(format!("{name}-v2")), &[], None, None)
+    };
     let assets = dir.join("assets");
     std::fs::create_dir_all(&assets)?;
     std::fs::copy(build("session-target", None)?, assets.join("base.apk"))?;
     std::fs::copy(build("session-split", None)?, assets.join("split.apk"))?;
+    std::fs::copy(build_v2("session-target")?, assets.join("target2.apk"))?;
+    std::fs::copy(build_v2("session-installer")?, assets.join("self2.apk"))?;
     let store = build("session-installer", Some(&assets))?;
     // the store is an activity, so its app needs a window (without one ActivityManager ends it) and hwui a GL driver
     let nested = crate::nested_wayland::NestedCompositor::start(&dir.join("nested"))?;
@@ -1389,8 +1406,39 @@ fn install_session_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode
         &started,
     )
     .every(LOOP_POLL);
-    let outcome = run.control(&format!("start {TARGET}/.Main")).is_ok()
+    let mut outcome = run.control(&format!("start {TARGET}/.Main")).is_ok()
         && until_child(&done, &mut atld).is_ok();
+    // the store's updates, on screen (the installed app starts them, testdata/session-target): the last one kills the store
+    let services_log = run.log("services");
+    let published = |t: &str| t.contains(&format!(": installed {STORE}"));
+    outcome &= until_child(
+        &Wait::log(
+            "system-scan-install-session-self-update",
+            format!("the store's own update was not published within {LIMIT:?}"),
+            LIMIT,
+            &services_log,
+            &published,
+        )
+        .every(LOOP_POLL),
+        &mut atld,
+    )
+    .is_ok();
+    let updated = |t: &str| t.contains("AtlSession: updated version=2");
+    outcome &= run.control(&format!("start {STORE}/.Main")).is_ok()
+        && until_child(
+            &Wait::log(
+                "system-scan-install-session-updated",
+                format!("the updated store did not start within {LIMIT:?}"),
+                LIMIT,
+                &store_log,
+                &updated,
+            )
+            .every(LOOP_POLL),
+            &mut atld,
+        )
+        .is_ok();
+    let alive = atld.try_wait()?.is_none();
+    let app_ended = run.app_ended();
     run.stop(&mut atld)?;
     drop(nested);
     let read = atl_diag::logfiles::read;
@@ -1431,8 +1479,33 @@ fn install_session_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode
             &target,
             "AtlSessionTarget: digests=40,40 metadata=true",
         ),
+        (
+            "update of an installed app",
+            &store,
+            "AtlSession: update target status=0",
+        ),
+        (
+            "a downgrade is refused with AOSP's status",
+            &store,
+            "AtlSession: update downgrade status=4 message=INSTALL_FAILED_VERSION_DOWNGRADE",
+        ),
+        (
+            "a system package's update runs from /data/app",
+            &store,
+            "AtlSession: updated version=2 system=true updatedSystem=true code=/data/app/com.example.atlsessioninstaller/",
+        ),
     ];
     let mut ok = outcome;
+    for (what, held) in [
+        ("the run goes on after a self-update", alive),
+        ("a self-update is not the app's end (run-apk)", !app_ended),
+    ] {
+        ok &= held;
+        println!(
+            "system-scan: row install-session: {what}: {}",
+            if held { "ok" } else { "FAILED" }
+        );
+    }
     for (what, text, line) in checks {
         let held = text.contains(line);
         ok &= held;

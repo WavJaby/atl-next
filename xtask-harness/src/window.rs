@@ -774,7 +774,7 @@ impl Fault {
             Self::Abort => "a fatal log line (an abort)",
             Self::Killed => "the process was killed",
             Self::Unserved => "the app waits on a service nothing serves",
-            Self::AtldExited => "atld exited inside the window",
+            Self::AtldExited => "the run ended inside the window",
         }
     }
 }
