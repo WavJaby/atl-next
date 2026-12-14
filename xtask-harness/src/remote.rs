@@ -1241,7 +1241,7 @@ impl Plan {
         s.push_str(&stale_sh(&self.tag, &self.manifest_sha256));
         // the root and its data root (atld_run `fresh_data_root`, the only one a remote run takes): every run starts from a clean install, nothing left from the previous run on the target
         let data = crate::atld_run::fresh_data_root(Path::new(&self.root));
-        // chmod first: the data root keeps AOSP modes (misc_ce 0551), which stop `rm -rf` (out_run::remove does the same on this host)
+        // chmod first: the data root keeps AOSP modes (misc_ce 0551), which stop `rm -rf` (xtask out::remove_tree does the same on this host)
         let (root, data) = (
             word(&out_path(&self.root)),
             word(&out_path(&data.to_string_lossy())),

@@ -303,7 +303,7 @@ fn upgrade(root: &Path, args: &Args, work: &Path, apk: &Path) -> Result<ExitCode
     let dir = work.join("upgrade");
     let data = dir.join("data");
     if data.exists() {
-        xtask::out_run::remove(&data)?;
+        xtask::out::remove_tree(&data)?;
     }
     std::fs::create_dir_all(&data)?;
     let rt = || -> Result<Runtime> { Ok(fixture_runtime(root, args)?.with_data_root(&data)) };
@@ -468,7 +468,7 @@ fn identity(root: &Path, args: &Args, work: &Path, apk: &Path) -> Result<ExitCod
     let dir = work.join("identity");
     let data = dir.join("data");
     if data.exists() {
-        xtask::out_run::remove(&data)?;
+        xtask::out::remove_tree(&data)?;
     }
     std::fs::create_dir_all(&data)?;
     let a = || Package::base(apk.to_path_buf());
@@ -706,7 +706,7 @@ struct Versions {
 fn fresh_data(work: &Path, name: &str) -> Result<PathBuf> {
     let data = work.join("updated").join(name);
     if data.exists() {
-        xtask::out_run::remove(&data)?;
+        xtask::out::remove_tree(&data)?;
     }
     std::fs::create_dir_all(&data)?;
     Ok(data)
@@ -1882,7 +1882,7 @@ fn setup_wizard_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
 fn partition_data(dir: &Path, name: &str, files: &[(&Path, &str)]) -> Result<PathBuf> {
     let data = dir.join(name).join("data");
     if data.exists() {
-        xtask::out_run::remove(&data)?;
+        xtask::out::remove_tree(&data)?;
     }
     for (host, rel) in files {
         let at = data.join("partitions").join(rel);
@@ -2290,7 +2290,7 @@ fn import_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
 fn fresh_data_dir(dir: &Path, name: &str) -> Result<PathBuf> {
     let data = dir.join(name).join("data");
     if data.exists() {
-        xtask::out_run::remove(&data)?;
+        xtask::out::remove_tree(&data)?;
     }
     std::fs::create_dir_all(&data)?;
     Ok(data)

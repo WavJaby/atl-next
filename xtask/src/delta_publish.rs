@@ -153,17 +153,6 @@ impl Applied {
     }
 }
 
-/// Removes whatever is at `path` (a dir recursively); nothing there is fine.
-fn remove_any(path: &Path) -> Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(m) if m.is_dir() => std::fs::remove_dir_all(path),
-        Ok(_) => std::fs::remove_file(path),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
-    .with_context(|| format!("removing {}", path.display()))
-}
-
 fn timestamps(meta: &std::fs::Metadata) -> rustix::fs::Timestamps {
     let ts = |s: i64, ns: i64| rustix::fs::Timespec {
         tv_sec: s,
@@ -222,7 +211,7 @@ pub fn publish(
         .context("publish target has no name")?
         .to_string_lossy();
     let tmp = parent.join(format!(".{name}.pub-{}", std::process::id()));
-    remove_any(&tmp)?;
+    crate::out::remove_tree(&tmp)?;
     let mut leave_out = skip.to_vec();
     leave_out.push(crate::out::BASE_FILE);
     let made = (|| {
@@ -246,7 +235,7 @@ pub fn publish(
         Ok((tier, done))
     })();
     if made.is_err() {
-        let _ = remove_any(&tmp);
+        let _ = crate::out::remove_tree(&tmp);
     }
     made
 }
@@ -273,26 +262,29 @@ fn apply_dir(
         match classify(&src, &r, &meta)? {
             Kind::Skip => {}
             Kind::Whiteout => {
-                remove_any(&to)?;
+                crate::out::remove_tree(&to)?;
                 done.whiteouts += 1;
             }
             kind @ (Kind::Dir | Kind::OpaqueDir) => {
                 let keep =
                     kind == Kind::Dir && std::fs::symlink_metadata(&to).is_ok_and(|m| m.is_dir());
-                if !keep {
-                    remove_any(&to)?;
+                if keep {
+                    // the lower copy may be read-only where the build made it writable to change it
+                    crate::out::make_writable(&to)?;
+                } else {
+                    crate::out::remove_tree(&to)?;
                     std::fs::create_dir(&to)
                         .with_context(|| format!("creating {}", to.display()))?;
                 }
                 apply_dir(upper, dst, &r, classify, done, linked)?;
-                // after the children: writing them moved the dir's mtime
+                // after the children: writing them moved the dir's mtime, and the upper's mode may be read-only
                 copy_meta(&src, &to, &meta)?;
                 done.dirs += 1;
                 done.opaque += u64::from(kind == Kind::OpaqueDir);
             }
             Kind::Copy => {
                 // unlink first, never write through: the lower copy's other hard links keep the old content, as in the merged view (copy-up breaks lower links)
-                remove_any(&to)?;
+                crate::out::remove_tree(&to)?;
                 if meta.file_type().is_symlink() {
                     let target = std::fs::read_link(&src)
                         .with_context(|| format!("reading {}", src.display()))?;
@@ -630,5 +622,52 @@ touch -d 2003-01-01 newdir
             );
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A lower holding a run's read-only dirs (a data root's `misc_ce` 0551, a read-only dir with a read-only file) under an upper that makes one tree opaque, whites one out and adds a file to a kept read-only dir: publishes, and the result and lower can be removed whole.
+    #[test]
+    fn publish_and_removal_handle_read_only_dirs() {
+        let root = std::env::temp_dir().join(format!("xtask-publish-ro-{}", std::process::id()));
+        crate::out::remove_tree(&root).unwrap();
+        let (lower, upper, dst) = (root.join("lower"), root.join("upper"), root.join("base"));
+        let put = |p: PathBuf, text: &str| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        let mode = |p: PathBuf, m: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        let mark = |p: PathBuf, name: &str| {
+            rustix::fs::lsetxattr(p, name, b"y", rustix::fs::XattrFlags::empty()).unwrap();
+        };
+        put(lower.join("app/root.data/misc_ce/0/old"), "old");
+        put(lower.join("gone/sub/f"), "g");
+        put(lower.join("kept/ro/first"), "first");
+        mode(lower.join("app/root.data/misc_ce"), 0o551);
+        mode(lower.join("gone/sub/f"), 0o400);
+        mode(lower.join("gone/sub"), 0o555);
+        mode(lower.join("kept/ro"), 0o551);
+        // the upper as the overlay writes it: an opaque dir, an xattr whiteout, a copied-up dir
+        put(upper.join("app/root.data/new"), "new");
+        mark(upper.join("app/root.data"), "user.overlay.opaque");
+        put(upper.join("gone"), "");
+        mark(upper.join("gone"), "user.overlay.whiteout");
+        put(upper.join("kept/ro/second"), "second");
+        mode(upper.join("kept/ro"), 0o551);
+
+        publish(Some(&lower), Some(&upper), &dst, &[], &|_| Ok(())).unwrap();
+
+        let read = |p: &str| std::fs::read_to_string(dst.join(p)).unwrap();
+        assert_eq!(read("app/root.data/new"), "new");
+        assert!(!dst.join("app/root.data/misc_ce").exists());
+        assert!(!dst.join("gone").exists());
+        assert_eq!(read("kept/ro/first"), "first");
+        assert_eq!(read("kept/ro/second"), "second");
+        let kept = std::fs::metadata(dst.join("kept/ro")).unwrap();
+        assert_eq!(kept.permissions().mode() & 0o777, 0o551);
+        assert!(lower.join("app/root.data/misc_ce/0/old").is_file());
+
+        crate::out::remove_tree(&root).unwrap();
+        assert!(!root.exists());
     }
 }

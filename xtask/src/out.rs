@@ -499,9 +499,7 @@ pub fn copy_tree(src: &Path, dst: &Path, base: Option<&str>, skip: &[&str]) -> R
         .context("copy target has no name")?
         .to_string_lossy();
     let tmp = parent.join(format!(".{name}.tmp-{}", std::process::id()));
-    if present(&tmp)? {
-        std::fs::remove_dir_all(&tmp).with_context(|| format!("removing {}", tmp.display()))?;
-    }
+    remove_tree(&tmp)?;
     let tier = probe(src, parent)?;
     let mut entries = Vec::new();
     for e in std::fs::read_dir(src).with_context(|| format!("reading {}", src.display()))? {
@@ -525,7 +523,7 @@ pub fn copy_tree(src: &Path, dst: &Path, base: Option<&str>, skip: &[&str]) -> R
             .status()
             .context("running cp")?;
         if !status.success() {
-            let _ = std::fs::remove_dir_all(&tmp);
+            let _ = remove_tree(&tmp);
             bail!(
                 "cp -a ({}) {} -> {} failed: {status}",
                 tier.name(),
@@ -839,9 +837,7 @@ fn same_filesystem(dir: &Path, want: &Path) -> Result<bool> {
 pub fn apply_steps(steps: &[Step]) -> Result<()> {
     for step in steps {
         match step {
-            Step::Remove(p) | Step::Discard(p) => {
-                std::fs::remove_dir_all(p).with_context(|| format!("removing {}", p.display()))?;
-            }
+            Step::Remove(p) | Step::Discard(p) => remove_tree(p)?,
             Step::Mkdir(p) => {
                 std::fs::create_dir_all(p).with_context(|| format!("creating {}", p.display()))?;
             }
@@ -1027,9 +1023,43 @@ fn describe_entry(e: &Entry, want: &Path) -> String {
     }
 }
 
-/// Deletes build dir `dir` with its contents.
-fn remove_build_dir(dir: &Path) -> Result<()> {
-    std::fs::remove_dir_all(dir).with_context(|| format!("removing {}", dir.display()))
+/// Removes whatever is at `path` (a dir with its content, a link itself); nothing there is fine. The one removal of build dirs, bases, parts, run dirs, data roots and their temps.
+/// Every dir gets owner rwx first ([`make_writable`]): a tree that a run wrote holds read-only dirs (a data root's `misc_ce` is 0551, overlay leaves `work/work` 000), whose entries `remove_dir_all` cannot unlink (EACCES). Files keep their modes: unlink needs only the dir.
+pub fn remove_tree(path: &Path) -> Result<()> {
+    let removing = || format!("removing {}", path.display());
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(removing),
+    };
+    if !meta.is_dir() {
+        return std::fs::remove_file(path).with_context(removing);
+    }
+    let mut dirs = vec![path.to_owned()];
+    while let Some(d) = dirs.pop() {
+        make_writable(&d)?;
+        for e in std::fs::read_dir(&d).with_context(|| format!("reading {}", d.display()))? {
+            let e = e.with_context(|| format!("reading {}", d.display()))?;
+            // the entry's own type: a link to a dir is not followed
+            if e.file_type().with_context(removing)?.is_dir() {
+                dirs.push(e.path());
+            }
+        }
+    }
+    std::fs::remove_dir_all(path).with_context(removing)
+}
+
+/// Adds owner rwx to dir `dir` where missing; its other mode bits stay.
+pub(crate) fn make_writable(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut perm = std::fs::symlink_metadata(dir)
+        .with_context(|| format!("reading {}", dir.display()))?
+        .permissions();
+    if perm.mode() & 0o700 != 0o700 {
+        perm.set_mode(perm.mode() | 0o700);
+        std::fs::set_permissions(dir, perm).with_context(|| format!("chmod {}", dir.display()))?;
+    }
+    Ok(())
 }
 
 /// Land: the checkout's `target/` and build dir leave with it. Refused while a process holds the dir. Returns land's summary line.
@@ -1043,8 +1073,7 @@ pub fn leave(root: &Path, ws: &Path) -> Result<String> {
             removed.push(link.display().to_string());
         }
         Entry::Dir => {
-            std::fs::remove_dir_all(&link)
-                .with_context(|| format!("removing {}", link.display()))?;
+            remove_tree(&link)?;
             removed.push(link.display().to_string());
         }
         Entry::Absent | Entry::Other => {}
@@ -1061,7 +1090,7 @@ pub fn leave(root: &Path, ws: &Path) -> Result<String> {
             );
         };
         if present(&run)? {
-            crate::out_run::remove(&run)?;
+            remove_tree(&run)?;
             removed.push(run.display().to_string());
         }
         if let Some(rec) = crate::delta::record(&dir)? {
@@ -1072,7 +1101,7 @@ pub fn leave(root: &Path, ws: &Path) -> Result<String> {
                 rec.dir(&id).display()
             ));
         } else if present(&dir)? {
-            remove_build_dir(&dir)?;
+            remove_tree(&dir)?;
             removed.push(dir.display().to_string());
         }
     }
@@ -1610,7 +1639,7 @@ pub fn relay_land(land: &Path, ws: &Path, keep_pool: bool) -> Result<String> {
                 let old = dir.with_file_name(format!(".{id}.old-{pid}"));
                 std::fs::rename(&dir, &old)
                     .with_context(|| format!("renaming {} -> {}", dir.display(), old.display()))?;
-                remove_build_dir(&old)?;
+                remove_tree(&old)?;
             }
         }
     }
@@ -1639,7 +1668,7 @@ pub fn relay_land(land: &Path, ws: &Path, keep_pool: bool) -> Result<String> {
         Ok(l) => l,
         Err(e) => {
             if kept {
-                let _ = std::fs::remove_dir_all(&aside);
+                let _ = remove_tree(&aside);
             }
             return Err(e);
         }
@@ -1685,7 +1714,7 @@ fn place(from: &Path, to: &Path) -> Result<()> {
         .context("running cp")?
         .success();
     ensure!(ok, "cp -a {} -> {} failed", from.display(), to.display());
-    std::fs::remove_dir_all(from).with_context(|| format!("removing {}", from.display()))
+    remove_tree(from)
 }
 
 /// Points the checkout's `target` at what its build dir `dir` needs now: a ram dir's boot target (cargo's bootstrap runs outside the namespace), a pool dir's own `target/` ([`settle_target`]'s rule, applied at once).
@@ -1782,15 +1811,12 @@ pub fn refresh(root: &Path) -> Result<Option<String>> {
         if !own.is_dir() {
             continue;
         }
-        if present(&fresh)? {
-            std::fs::remove_dir_all(&fresh)
-                .with_context(|| format!("removing {}", fresh.display()))?;
-        }
+        remove_tree(&fresh)?;
         std::fs::rename(&own, &fresh)
             .with_context(|| format!("moving {} -> {}", own.display(), fresh.display()))?;
         kept.push(root_name);
     }
-    remove_build_dir(&old)?;
+    remove_tree(&old)?;
     // the new base's outputs postdate an older own edit of the checkout's: its delta to base/pick must read newer
     let touched = crate::checkout_stamps::touch_changed_since(root, pick)?;
     Ok(Some(format!(
@@ -1953,13 +1979,7 @@ fn remove_boot(ws: &Path, id: &str, path: &Path) -> Result<bool> {
     let Some(_lock) = build_pool::try_lock_dir(ws, id)? else {
         return Ok(false);
     };
-    let meta = std::fs::symlink_metadata(path)?;
-    if meta.is_dir() {
-        std::fs::remove_dir_all(path)
-    } else {
-        std::fs::remove_file(path)
-    }
-    .with_context(|| format!("removing {}", path.display()))?;
+    remove_tree(path)?;
     Ok(true)
 }
 
@@ -2245,7 +2265,7 @@ pub fn run(root: &Path, cmd: &Out) -> Result<ExitCode> {
             execute,
             ..
         } => {
-            if prune_dirs(&ws, &live, *execute)? > 0 {
+            if prune_dirs(&ws, &live, *execute)?.failed > 0 {
                 return Ok(ExitCode::FAILURE);
             }
         }
@@ -2289,7 +2309,7 @@ fn set_tier(root: &Path, ws: &Path, ram: bool, execute: bool) -> Result<ExitCode
         };
         match &rec {
             Some(r) => crate::delta::drop_ram(ws, &id, r)?,
-            None if present(&dir)? => remove_build_dir(&dir)?,
+            None if present(&dir)? => remove_tree(&dir)?,
             None => {}
         }
     }
@@ -2308,9 +2328,9 @@ fn set_tier(root: &Path, ws: &Path, ram: bool, execute: bool) -> Result<ExitCode
     Ok(ExitCode::SUCCESS)
 }
 
-/// `out prune` without a flag: build dirs whose checkout is not in `live`, bases beyond the keep rule, and each live checkout's kept gate logs past [`red_logs::KEEP_RUNS`] (red_logs::prune); lists them, `execute` removes them. Returns how many removals failed (a busy dir is skipped, not failed).
+/// `out prune` without a flag: build dirs whose checkout is not in `live`, bases beyond the keep rule, and each live checkout's kept gate logs past [`red_logs::KEEP_RUNS`] (red_logs::prune); lists them, `execute` removes them. Returns what was removed and how many removals failed (a busy dir is skipped, not failed).
 /// Also `land`'s cleanup child, after the landed worktree is gone. The orphans and bases are under the maintainer's standing approval; the kept gate logs past the keep (red_logs.rs) are not on that list, yet this land cleanup (execute) removes them too.
-pub fn prune_dirs(ws: &Path, live: &BTreeSet<String>, execute: bool) -> Result<usize> {
+pub fn prune_dirs(ws: &Path, live: &BTreeSet<String>, execute: bool) -> Result<Pruned> {
     let rows =
         match crate::ws_config::load(ws).and_then(|cfg| crate::disk_floor::pool_rows(ws, &cfg)) {
             Ok(rows) => rows,
@@ -2342,9 +2362,10 @@ pub fn prune_dirs(ws: &Path, live: &BTreeSet<String>, execute: bool) -> Result<u
     } else {
         BTreeMap::new()
     };
-    let mut failed = 0;
+    let mut done = Pruned::default();
     for (id, path) in &dirs {
         if !execute {
+            done.dirs += 1;
             println!(
                 "orphan ws/{id}: {} (checkout gone){}",
                 path.display(),
@@ -2354,14 +2375,17 @@ pub fn prune_dirs(ws: &Path, live: &BTreeSet<String>, execute: bool) -> Result<u
         }
         let gone = |path: &Path| match crate::delta::record(path)? {
             Some(rec) => crate::delta::drop_ram(ws, id, &rec),
-            None => remove_build_dir(path),
+            None => remove_tree(path),
         };
         match build_pool::try_lock_dir(ws, id)? {
             None => println!("orphan ws/{id}: busy, skipped: a process holds it"),
             Some(_lock) => match gone(path) {
-                Ok(()) => println!("orphan ws/{id}: removed"),
+                Ok(()) => {
+                    done.dirs += 1;
+                    println!("orphan ws/{id}: removed");
+                }
                 Err(e) => {
-                    failed += 1;
+                    done.failed += 1;
                     println!("orphan ws/{id}: FAILED: {e:#}");
                 }
             },
@@ -2371,15 +2395,19 @@ pub fn prune_dirs(ws: &Path, live: &BTreeSet<String>, execute: bool) -> Result<u
     let runs = crate::out_run::orphans(ws, store.as_deref(), live)?;
     for (id, path) in &runs {
         if !execute {
+            done.runs += 1;
             println!("orphan run/{id}: {} (checkout gone)", path.display());
             continue;
         }
         match build_pool::try_lock_dir(ws, id)? {
             None => println!("orphan run/{id}: busy, skipped: a process holds it"),
-            Some(_lock) => match crate::out_run::remove(path) {
-                Ok(()) => println!("orphan run/{id}: removed"),
+            Some(_lock) => match remove_tree(path) {
+                Ok(()) => {
+                    done.runs += 1;
+                    println!("orphan run/{id}: removed");
+                }
                 Err(e) => {
-                    failed += 1;
+                    done.failed += 1;
                     println!("orphan run/{id}: FAILED: {e:#}");
                 }
             },
@@ -2388,14 +2416,18 @@ pub fn prune_dirs(ws: &Path, live: &BTreeSet<String>, execute: bool) -> Result<u
     let boots = boot_orphans(ws, live)?;
     for (id, path) in &boots {
         if !execute {
+            done.boots += 1;
             println!("orphan boot/{id}: {} (checkout gone)", path.display());
             continue;
         }
         match remove_boot(ws, id, path) {
-            Ok(true) => println!("orphan boot/{id}: removed"),
+            Ok(true) => {
+                done.boots += 1;
+                println!("orphan boot/{id}: removed");
+            }
             Ok(false) => println!("orphan boot/{id}: busy, skipped: a process holds it"),
             Err(e) => {
-                failed += 1;
+                done.failed += 1;
                 println!("orphan boot/{id}: FAILED: {e:#}");
             }
         }
@@ -2409,28 +2441,36 @@ pub fn prune_dirs(ws: &Path, live: &BTreeSet<String>, execute: bool) -> Result<u
         .map_or_else(Vec::new, |s| crate::delta::orphan_store_dirs(s, ws, &keep));
     for (id, path) in &strays {
         if !execute {
+            done.strays += 1;
             println!("orphan ram delta {id}: {} (checkout gone)", path.display());
             continue;
         }
         match crate::delta::remove_orphan_store(ws, id, path) {
-            Ok(true) => println!("orphan ram delta {id}: removed"),
+            Ok(true) => {
+                done.strays += 1;
+                println!("orphan ram delta {id}: removed");
+            }
             Ok(false) => println!("orphan ram delta {id}: busy, skipped: mounted"),
             Err(e) => {
-                failed += 1;
+                done.failed += 1;
                 println!("orphan ram delta {id}: FAILED: {e:#}");
             }
         }
     }
     for path in &old {
         if !execute {
+            done.bases += 1;
             println!("old base {}{}", path.display(), paths_note(&counts, path));
             continue;
         }
-        match std::fs::remove_dir_all(path) {
-            Ok(()) => println!("old base {}: removed", path.display()),
+        match remove_tree(path) {
+            Ok(()) => {
+                done.bases += 1;
+                println!("old base {}: removed", path.display());
+            }
             Err(e) => {
-                failed += 1;
-                println!("old base {}: FAILED: {e}", path.display());
+                done.failed += 1;
+                println!("old base {}: FAILED: {e:#}", path.display());
             }
         }
     }
@@ -2456,33 +2496,58 @@ pub fn prune_dirs(ws: &Path, live: &BTreeSet<String>, execute: bool) -> Result<u
         };
         let path = part_root(ws, arch).join(commit);
         if !execute {
+            done.parts += 1;
             println!("{label} {arch}/{commit}");
             continue;
         }
-        match std::fs::remove_dir_all(&path) {
-            Ok(()) => println!("{label} {arch}/{commit}: removed"),
+        match remove_tree(&path) {
+            Ok(()) => {
+                done.parts += 1;
+                println!("{label} {arch}/{commit}: removed");
+            }
             Err(e) => {
-                failed += 1;
-                println!("{label} {arch}/{commit}: FAILED: {e}");
+                done.failed += 1;
+                println!("{label} {arch}/{commit}: FAILED: {e:#}");
             }
         }
     }
     let (kept_runs, kept_failed) = red_logs::prune(ws, live, execute)?;
-    failed += kept_failed;
-    let verb = if execute {
-        "removed"
-    } else {
-        "dry run, would remove (add --execute)"
-    };
-    println!(
-        "out prune: {verb} {} orphan build dir(s), {} orphan run dir(s), {} orphan boot dir(s), {} orphan ram delta(s), {} old base(s) and {kept_runs} kept gate-log run(s) past the keep",
-        dirs.len(),
-        runs.len(),
-        boots.len(),
-        strays.len(),
-        old.len()
-    );
-    Ok(failed)
+    done.kept_runs = kept_runs;
+    done.failed += kept_failed;
+    println!("{}", done.line(execute));
+    Ok(done)
+}
+
+/// What [`prune_dirs`] removed (dry run: would remove), per class. A busy skip is in no count.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Pruned {
+    pub dirs: usize,
+    pub runs: usize,
+    pub boots: usize,
+    pub strays: usize,
+    pub bases: usize,
+    pub parts: usize,
+    pub kept_runs: usize,
+    /// Removals that failed.
+    pub failed: usize,
+}
+
+impl Pruned {
+    fn line(&self, execute: bool) -> String {
+        let verb = if execute {
+            "removed"
+        } else {
+            "dry run, would remove (add --execute)"
+        };
+        let failed = match self.failed {
+            0 => String::new(),
+            n => format!("; FAILED to remove {n} (rows above)"),
+        };
+        format!(
+            "out prune: {verb} {} orphan build dir(s), {} orphan run dir(s), {} orphan boot dir(s), {} orphan ram delta(s), {} old base(s), {} arch part(s) and {} kept gate-log run(s) past the keep{failed}",
+            self.dirs, self.runs, self.boots, self.strays, self.bases, self.parts, self.kept_runs
+        )
+    }
 }
 
 #[cfg(test)]
@@ -3073,6 +3138,43 @@ mod tests {
         assert!(old.is_empty(), "a publish may be writing it: {old:?}");
         drop(held);
         std::fs::remove_dir_all(&ws).expect("cleanup");
+    }
+
+    /// Old bases holding read-only dirs: 4 bases and a publish temp = 2 past the keep + 1 temp. A removal that fails (base/ unwritable) is counted as failed, not removed; once writable all 3 go and the newest 2 stay.
+    #[test]
+    fn prune_removes_read_only_trees_and_counts_only_removals() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path, m: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).expect("chmod");
+        };
+        let ws = scratch("prune-ro");
+        let base = pool(&ws).join("base");
+        let trees = ["c0", "c1", "c2", "c3", ".c4.pub-1"].map(|n| base.join(n));
+        for tree in &trees {
+            put(&tree.join("root.data/misc_ce/0/f"));
+            mode(&tree.join("root.data/misc_ce"), 0o551);
+        }
+        let live = BTreeSet::from([MAIN_ID.to_owned()]);
+        let want = |bases, failed| Pruned {
+            bases,
+            failed,
+            ..Pruned::default()
+        };
+        assert_eq!(prune_dirs(&ws, &live, false).expect("dry run"), want(3, 0));
+        mode(&base, 0o555);
+        let held = prune_dirs(&ws, &live, true);
+        mode(&base, 0o755);
+        let held = held.expect("prune");
+        assert_eq!(held, want(0, 3));
+        assert!(
+            held.line(true).contains("0 old base(s)")
+                && held.line(true).contains("FAILED to remove 3"),
+            "{}",
+            held.line(true)
+        );
+        assert_eq!(prune_dirs(&ws, &live, true).expect("prune"), want(3, 0));
+        assert_eq!(trees.iter().filter(|t| t.exists()).count(), 2);
+        remove_tree(&ws).expect("cleanup");
     }
 
     /// Land on the ram tier, end to end without a build tool: laid over base/A, a "build" through the mounted overlay (modify, delete, replace a dir, gate state), publish -> base/B equals the merged view the build saw (minus gate state and `.base`, plus the stamps), ws/land laid again over base/B with the gate state carried and an otherwise empty upper; reset keeps ram; with the store gone reset falls back to the pool and keeps the gate state; a pool dir that would stay pool is kept by publish.

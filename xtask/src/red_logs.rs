@@ -390,7 +390,7 @@ fn beyond(runs: &[PathBuf], keep: usize) -> &[PathBuf] {
     &runs[keep.min(runs.len())..]
 }
 
-/// `out prune`'s pass over the live checkouts' kept logs: lists the runs past [`KEEP_RUNS`] in each bucket (dry run), or removes them under the checkout's build-dir hold (a build holding it is skipped). Returns (runs past the keep, removals that failed).
+/// `out prune`'s pass over the live checkouts' kept logs: lists the runs past [`KEEP_RUNS`] in each bucket (dry run), or removes them under the checkout's build-dir hold (a build holding it is skipped). Returns (runs removed -- dry run: runs past the keep --, removals that failed).
 pub fn prune(ws: &Path, live: &BTreeSet<String>, execute: bool) -> Result<(usize, usize)> {
     let (mut past, mut failed) = (0, 0);
     for id in live {
@@ -400,8 +400,8 @@ pub fn prune(ws: &Path, live: &BTreeSet<String>, execute: bool) -> Result<(usize
             if stale.is_empty() {
                 continue;
             }
-            past += stale.len();
             if !execute {
+                past += stale.len();
                 for run in &stale {
                     println!(
                         "kept {bucket} ws/{id}: {} (past the newest {KEEP_RUNS} runs; dry run)",
@@ -416,7 +416,10 @@ pub fn prune(ws: &Path, live: &BTreeSet<String>, execute: bool) -> Result<(usize
             };
             for run in &stale {
                 match fs::remove_dir_all(run) {
-                    Ok(()) => println!("kept {bucket} ws/{id}: removed {}", run.display()),
+                    Ok(()) => {
+                        past += 1;
+                        println!("kept {bucket} ws/{id}: removed {}", run.display());
+                    }
                     Err(e) => {
                         failed += 1;
                         println!("kept {bucket} ws/{id}: FAILED {}: {e}", run.display());
@@ -492,7 +495,7 @@ mod tests {
         fs::remove_dir_all(&ws).expect("cleanup");
     }
 
-    /// A dir a build holds is counted and skipped, not pruned.
+    /// A dir a build holds is skipped: not pruned, neither removed nor failed.
     #[test]
     fn prune_skips_a_held_dir() {
         let ws = scratch("held");
@@ -503,7 +506,7 @@ mod tests {
         }
         let live = BTreeSet::from(["land".to_owned()]);
         let _hold = build_pool::hold_dir(&ws, "land", || {}).expect("shared hold");
-        assert_eq!(prune(&ws, &live, true).expect("prune"), (1, 0));
+        assert_eq!(prune(&ws, &live, true).expect("prune"), (0, 0));
         assert_eq!(
             runs(&out.join(RED)).expect("list").len(),
             KEEP_RUNS + 1,

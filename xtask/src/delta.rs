@@ -976,7 +976,7 @@ fn evict_one(ws: &Path, store: &Path, id: &str, lock: Flock, why: &str) -> Resul
         .with_context(|| format!("writing the evicted marker of ws/{id}"))?;
     // the leftover's own lock while it is removed: out prune's orphan sweep skips a dir whose removal runs here (`if let` keeps the guard alive)
     if let Some(_leftover) = try_mount_lock(ws, &tmp_name)? {
-        remove_tree(&tmp)?;
+        out::remove_tree(&tmp)?;
     }
     drop(lock);
     Ok(())
@@ -1129,7 +1129,7 @@ fn lay_ram(
             "{} belongs to another workspace (its {OWNER} file): a store is shared by id, so rename this worktree",
             sd.display()
         );
-        remove_tree(&sd)?;
+        out::remove_tree(&sd)?;
     }
     std::fs::create_dir_all(sd.join("upper"))
         .with_context(|| format!("creating {}", sd.display()))?;
@@ -1166,37 +1166,8 @@ pub fn drop_ram(ws: &Path, id: &str, rec: &Record) -> Result<()> {
 
 /// [`drop_ram`] under the mount lock the caller holds.
 fn remove_ram(ws: &Path, id: &str, rec: &Record) -> Result<()> {
-    let sd = rec.dir(id);
-    if out::present(&sd)? {
-        remove_tree(&sd)?;
-    }
-    let dir = out::dir_of(ws, id);
-    if out::present(&dir)? {
-        std::fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()))?;
-    }
-    Ok(())
-}
-
-/// remove_dir_all after giving every dir owner rwx: overlay leaves `work/work` mode 000.
-fn remove_tree(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let mut stack = vec![path.to_owned()];
-    while let Some(d) = stack.pop() {
-        let Ok(m) = std::fs::symlink_metadata(&d) else {
-            continue;
-        };
-        if !m.is_dir() {
-            continue;
-        }
-        if m.permissions().mode() & 0o700 != 0o700 {
-            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755))
-                .with_context(|| format!("chmod {}", d.display()))?;
-        }
-        if let Ok(rd) = std::fs::read_dir(&d) {
-            stack.extend(rd.flatten().map(|e| e.path()));
-        }
-    }
-    std::fs::remove_dir_all(path).with_context(|| format!("removing {}", path.display()))
+    out::remove_tree(&rec.dir(id))?;
+    out::remove_tree(&out::dir_of(ws, id))
 }
 
 /// Whether store dir `sd` names workspace `ws` as its owner ([`OWNER`]).
@@ -1228,7 +1199,7 @@ pub fn remove_orphan_store(ws: &Path, id: &str, path: &Path) -> Result<bool> {
     let Some(_m) = try_mount_lock(ws, id)? else {
         return Ok(false);
     };
-    remove_tree(path)?;
+    out::remove_tree(path)?;
     Ok(true)
 }
 
@@ -3697,7 +3668,7 @@ mod tests {
     /// A scratch workspace dir named `name` for this process, emptied first.
     fn scratch_ws(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
-        let _ = remove_tree(&d);
+        let _ = out::remove_tree(&d);
         d
     }
 
@@ -3769,7 +3740,7 @@ mod tests {
             Some(c1.clone())
         );
         assert_eq!(out::pick_part(&root, &ws, "x86_64").unwrap(), None);
-        remove_tree(&ws).unwrap();
+        out::remove_tree(&ws).unwrap();
     }
 
     /// `lay_part` refuses an upper that holds the arch, as a dir or a link (a whiteout is one of these too): a part under it would be shadowed.
@@ -3802,7 +3773,7 @@ mod tests {
             None
         );
         assert!(rec.parts.is_empty(), "a link there: no part");
-        remove_tree(&ws).unwrap();
+        out::remove_tree(&ws).unwrap();
     }
 
     /// `lay_part` records the newest ancestor part and touches the paths that differ from it; the record is written after the touch.
@@ -3834,7 +3805,7 @@ mod tests {
         let mtime = |p: &Path| std::fs::metadata(p).unwrap().modified().unwrap();
         assert!(mtime(&root.join("a.txt")) > old, "a.txt differs: touched");
         assert_eq!(mtime(&root.join("b.txt")), old, "b.txt equal: kept");
-        remove_tree(&ws).unwrap();
+        out::remove_tree(&ws).unwrap();
     }
 
     /// The overlay [`mount_options`] makes for a laid part, mounted as stage mount does (uid 0 in a user + mount namespace): base and part merge; a delete under the arch dir whites out the part's file; a fresh upper without the arch dir shows the part again.
@@ -3897,7 +3868,7 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        remove_tree(&ws).unwrap();
+        out::remove_tree(&ws).unwrap();
     }
 
     /// Part lines: 0, 1 and 2 parts round-trip; text without part lines (an older xtask's record) parses to none; a line without `@` is refused.

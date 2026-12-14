@@ -268,7 +268,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     // the gate's own data root, kept across its three runs (keystore2's database: the restart check) and made fresh at each gate start
     let data_root = work.join("data-root");
     if data_root.exists() {
-        xtask::out_run::remove(&data_root)?;
+        xtask::out::remove_tree(&data_root)?;
     }
     let rt = rt.with_data_root(&data_root);
     let apk = rt

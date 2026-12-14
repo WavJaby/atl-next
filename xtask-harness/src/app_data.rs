@@ -131,7 +131,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     );
     // the gate starts from an empty root: nothing from an earlier gate run (data or installed code)
     if data_root.exists() {
-        xtask::out_run::remove(&data_root)?;
+        xtask::out::remove_tree(&data_root)?;
     }
     std::fs::create_dir_all(&data_root).with_context(|| data_root.display().to_string())?;
     let mut whys = Vec::new();

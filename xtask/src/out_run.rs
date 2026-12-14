@@ -11,7 +11,6 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Context, Result, bail, ensure};
 use atl_layout::Layout;
@@ -307,21 +306,6 @@ pub fn orphans(ws: &Path, store: Option<&Path>, live: &BTreeSet<String>) -> Resu
         .collect())
 }
 
-/// Removes `dir` (a run dir or a data root; module doc, Locks). Data roots carry app-made modes (a 0500 dir would stop `remove_dir_all`), so dirs get `u+rwx` first.
-pub fn remove(dir: &Path) -> Result<()> {
-    let status = Command::new("chmod")
-        .args(["-R", "u+rwX", "--"])
-        .arg(dir)
-        .status()
-        .context("running chmod")?;
-    ensure!(
-        status.success(),
-        "chmod -R u+rwX {}: {status}",
-        dir.display()
-    );
-    std::fs::remove_dir_all(dir).with_context(|| format!("removing {}", dir.display()))
-}
-
 /// A fresh data root `<run>/<name>` for one app run of the checkout at `root`: a previous root of that name is removed and an empty dir made (the run installs its APK into it). The run dir is made when missing.
 /// On a ram run dir the store must admit one data root of class `run`; when it cannot, the ram run dir is dropped (every root in it is regenerable) and remade on the pool. Returns the root and the build dir's lock, held shared: keep it for the run.
 pub fn fresh_root(root: &Path, name: &str) -> Result<(PathBuf, build_pool::DirLock)> {
@@ -348,7 +332,7 @@ fn fresh_at(
                 out::count(ws, "run-full");
             }
             // under the shared lock: the caller (run-apk) holds it already, so the exclusive one leave/prune take is never free here. Only this checkout's commands use its run dir, and every root in it is regenerable.
-            remove(&dir)?;
+            out::remove_tree(&dir)?;
             eprintln!(
                 "out: run/{id}: ram run dir {} dropped ({}): remade on the pool",
                 dir.display(),
@@ -359,7 +343,7 @@ fn fresh_at(
     }
     let data = dir.join(name);
     if out::present(&data)? {
-        remove(&data)?;
+        out::remove_tree(&data)?;
     }
     std::fs::create_dir(&data).with_context(|| format!("creating {}", data.display()))?;
     Ok((data, held))
@@ -393,7 +377,7 @@ pub fn set_tier(
         let Some(_lock) = build_pool::try_lock_dir(ws, &id)? else {
             bail!("run/{id} is held by a running command: not changed");
         };
-        remove(&dir)?;
+        out::remove_tree(&dir)?;
     }
     let _held = hold(ws, &id)?;
     let dir = make(ws, cfg, &id, (!ram).then_some("out tier pool"))?;
@@ -744,7 +728,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(&second).unwrap().count(), 0);
         assert!(other.join("keep").is_file());
         assert!(fresh_at(&ws, &cfg, "t", ".run").is_err());
-        let _ = remove(&ws);
+        let _ = out::remove_tree(&ws);
     }
 
     /// A ram run dir whose store cannot take another data root (here: a class larger than any store, NeverFits) moves to the pool at the next fresh root, while the caller already holds the build dir lock shared (as run-apk does): the ram dir is gone, the root is on the pool, `run-dir-pool` counted.
@@ -771,7 +755,7 @@ mod tests {
         assert_eq!(moved, run_dir_of(&ws, "m").join("app"));
         assert!(!ram_run_dir_of(&store, "m").exists());
         assert_eq!(counter(&ws, "run-dir-pool"), 1);
-        let _ = remove(&ws);
+        let _ = out::remove_tree(&ws);
         let _ = std::fs::remove_dir_all(&store);
     }
 
@@ -790,7 +774,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o500)).unwrap();
         assert_eq!(make(&ws, &cfg, "t", None).unwrap(), dir);
-        remove(&dir).unwrap();
+        out::remove_tree(&dir).unwrap();
         assert!(!dir.exists());
         let _ = std::fs::remove_dir_all(&ws);
     }

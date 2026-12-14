@@ -1327,9 +1327,10 @@ fn kept(ws: &Path, wt: &Path, branch: &str, why: &str) -> String {
 fn prune_dirs_after_land(repo: &Path, ws: &Path) {
     verdict::step("land:prune");
     match out::live_ids_of(repo).and_then(|live| out::prune_dirs(ws, &live, true)) {
-        Ok(0) => println!("land-prune: ok"),
-        Ok(n) => println!(
-            "land-prune: FAILED: {n} removal(s) failed (rows above); the land itself is done"
+        Ok(p) if p.failed == 0 => println!("land-prune: ok"),
+        Ok(p) => println!(
+            "land-prune: FAILED: {} removal(s) failed (rows above); the land itself is done",
+            p.failed
         ),
         Err(e) => println!("land-prune: FAILED: {e:#}; the land itself is done"),
     }

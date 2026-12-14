@@ -2009,11 +2009,11 @@ impl Runtime {
     }
 }
 
-/// Removes the previous run's root and data root. A data root keeps AOSP modes (`atl_data_root::prepare_checkin`: misc_ce 0551), so a plain `remove_dir_all` fails EACCES on the next start: `out_run::remove` restores owner write first.
+/// Removes the previous run's root and data root. A data root keeps AOSP modes (`atl_data_root::prepare_checkin`: misc_ce 0551), so a plain `remove_dir_all` fails EACCES on the next start: `xtask::out::remove_tree` restores owner write first.
 fn clear_previous_roots<'a>(dirs: impl IntoIterator<Item = &'a PathBuf>) -> Result<()> {
     for dir in dirs {
         if dir.exists() {
-            xtask::out_run::remove(dir)?;
+            xtask::out::remove_tree(dir)?;
         }
     }
     Ok(())
@@ -2055,7 +2055,7 @@ pub fn clear_package_data(data_root: &Path, package: &str) -> Result<()> {
     }
     for dir in dirs {
         if dir.exists() {
-            xtask::out_run::remove(&dir)?;
+            xtask::out::remove_tree(&dir)?;
         }
     }
     // ShortcutService.handlePackageDataCleared drops the package's shortcuts: its file in the services' state dir (atl_data_root::system_dir, atl_services::shortcut::package_file)
@@ -3188,7 +3188,7 @@ mod tests {
     #[test]
     fn clear_previous_roots_removes_a_prepared_data_root() {
         let base = std::env::temp_dir().join(format!("atl-clear-roots-{}", std::process::id()));
-        let _ = xtask::out_run::remove(&base);
+        let _ = xtask::out::remove_tree(&base);
         let root = base.join("root");
         let data = fresh_data_root(&root);
         std::fs::create_dir_all(root.join("logs")).unwrap();
