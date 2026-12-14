@@ -3,6 +3,8 @@ package com.example.atlsessioninstaller;
 
 import android.app.Activity;
 import android.app.PendingIntent;
+import android.app.usage.StorageStats;
+import android.app.usage.StorageStatsManager;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -13,8 +15,11 @@ import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
 import android.os.Bundle;
 import android.os.PersistableBundle;
+import android.os.Process;
+import android.os.storage.StorageManager;
 import android.util.Log;
 
+import java.io.File;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.Arrays;
@@ -34,6 +39,15 @@ public class Main extends Activity {
             Log.i(TAG, "updated version=2 system=" + ((info.flags & ApplicationInfo.FLAG_SYSTEM) != 0)
                     + " updatedSystem=" + ((info.flags & ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0)
                     + " code=" + info.sourceDir);
+            try {
+                // an updated system app's /data code is counted; base.apk is its only APK
+                StorageStats stats = getSystemService(StorageStatsManager.class).queryStatsForUid(StorageManager.UUID_DEFAULT, Process.myUid());
+                long apk = new File(info.sourceDir).length();
+                Log.i(TAG, "updated storage code=" + (stats.getAppBytes() >= apk)
+                        + " apk=" + (stats.getAppBytesByDataType(StorageStats.APP_DATA_TYPE_FILE_TYPE_APK) == apk));
+            } catch (Exception e) {
+                Log.e(TAG, "updated storage failed", e);
+            }
             return;
         }
         new Thread(() -> Usage.watch(this)).start();

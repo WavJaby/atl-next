@@ -146,7 +146,7 @@ struct Args {
     #[arg(long)]
     no_sensor_service: bool,
     /// Test only: these services (`account`, `appops`, `batterystats` (with `batteryproperties`), `connectivity`, `deviceidle`, `jobscheduler`, `locale`, `location`,
-    /// `netstats`, `permissionmgr`, `power`, `rollback`, `shortcut`, `telephony.registry`, `thermalservice`, `uimode`, `webviewupdate`) are not registered (repeat).
+    /// `netstats`, `permissionmgr`, `power`, `rollback`, `shortcut`, `storagestats`, `telephony.registry`, `thermalservice`, `uimode`, `webviewupdate`) are not registered (repeat).
     /// This deliberately breaks the app gate's line for a service (its manager is then null).
     #[arg(long)]
     omit_service: Vec<String>,
@@ -237,6 +237,8 @@ const BATTERY_PROPERTIES: &str = "batteryproperties";
 const APP_OPS: &str = "appops";
 /// Context.USAGE_STATS_SERVICE (Context.java): SystemServer starts UsageStatsService on every phone.
 const USAGE_STATS: &str = "usagestats";
+/// Context.STORAGE_STATS_SERVICE: SystemServer starts StorageStatsService on every device.
+const STORAGE_STATS: &str = "storagestats";
 /// Context.STATS_MANAGER: StatsCompanion publishes StatsManagerService on every device.
 const STATS_MANAGER: &str = "statsmanager";
 /// Context.CREDENTIAL_SERVICE: SystemServer starts CredentialManagerService with FEATURE_CREDENTIALS, which every phone declares.
@@ -362,6 +364,7 @@ fn main() -> Result<()> {
     let desktop: Arc<dyn atl_services::notification::DesktopNotifications> = control.clone();
     // the connectivity service asks atld for the host's network on this connection (control `Network`)
     let network_control = Arc::clone(&control);
+    let disk_control = Arc::clone(&control);
     // the package list: the system packages are scanned now through the host's file work (atl_services::install); the boot's sessions are installed once the table exists (Installer::boot), before any service answers
     let config = install::Config {
         abis: a.abis.clone(),
@@ -880,6 +883,22 @@ fn main() -> Result<()> {
         ),
     )
     .context("addService usagestats")?;
+    if !a.omit_service.iter().any(|s| s == STORAGE_STATS) {
+        binder::add_service(
+            STORAGE_STATS,
+            atl_services::storage_stats::new_binder(
+                Arc::clone(&table),
+                Arc::clone(&permissions),
+                atl_services::appops::AppOps::new(
+                    Arc::clone(&permissions),
+                    Arc::clone(&table),
+                    Arc::clone(&uid_views),
+                ),
+                disk_control,
+            ),
+        )
+        .context("addService storagestats")?;
+    }
     binder::add_service(
         STATS_MANAGER,
         atl_services::statsmanager::new_binder(

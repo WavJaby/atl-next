@@ -24,6 +24,7 @@ pub mod android {
         pub mod ServiceStartArgs;
         pub mod SyncNotedAppOp;
         pub mod usage {
+            pub mod StorageStats;
             pub mod UsageEvents;
             pub mod UsageEventsQuery;
         }

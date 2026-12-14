@@ -7,7 +7,7 @@
 //! - row `platform`: package `android` (framework-res, scanned from /system/framework) is uid 1000, FLAG_SYSTEM, at that path, signed by the platform role (`getPackageInfo("android", GET_SIGNING_CERTIFICATES)` in the fixture).
 //! - row `signature` (`signature_arm`): a platform-signed fixture (java/platform-fixture) holds package android's signature permission GRANT_RUNTIME_PERMISSIONS; a testkey-signed control does not.
 //! - row `privapp` (`privapp_arm`): the same fixture in /product/priv-app holds android's signature|privileged CHANGE_COMPONENT_ENABLED_STATE only by the product privapp allowlist, and with it MANAGE_ROLLBACKS reads the rollback service (no rollbacks, a commit reported unavailable); no row fails the start.
-//! - row `install-session` (`install_session_arm`): a store in /product/priv-app (testdata/session-installer) reads another app's process state and usage history while it is on screen
+//! - row `install-session` (`install_session_arm`): a store in /product/priv-app (testdata/session-installer) reads another app's process state, usage history and storage sizes while it is on screen
 //!   (testdata/usage-target), abandons one PackageInstaller session, installs a base + split APK through another, hears
 //!   PACKAGE_ADDED and STATUS_SUCCESS, and the installed app, started as the desktop's launcher does (atld control `start`), runs with its split. Then, with the store on screen, it updates the installed
 //!   app, is refused a downgrade, and updates itself (a system package): only its processes end, the run goes on, run-apk's app-ended rule stays false, and the new version runs from /data/app.
@@ -1565,6 +1565,16 @@ fn install_session_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode
             "AtlSession: usage stats foreground=true used=true",
         ),
         (
+            "a store reads another app's storage sizes",
+            &store,
+            "AtlSession: storage disk=true cache=true data=true systemApk=0 user=true",
+        ),
+        (
+            "without PACKAGE_USAGE_STATS an app reads its own storage sizes only",
+            &watched,
+            "AtlUsageTarget: storage self=true other=denied",
+        ),
+        (
             "without PACKAGE_USAGE_STATS an app reads its own events only",
             &watched,
             "AtlUsageTarget: all=false self=true",
@@ -1618,6 +1628,11 @@ fn install_session_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode
             "a system package's update runs from /data/app",
             &store,
             "AtlSession: updated version=2 system=true updatedSystem=true code=/data/app/com.example.atlsessioninstaller/",
+        ),
+        (
+            "and its /data code is measured",
+            &store,
+            "AtlSession: updated storage code=true apk=true",
         ),
     ];
     let mut ok = outcome;

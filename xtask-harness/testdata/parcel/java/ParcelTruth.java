@@ -357,6 +357,8 @@ public class ParcelTruth {
         check("NotificationChannelGroup:bare", new NotificationChannelGroup("bare", "Bare"), NotificationChannelGroup.CREATOR);
         // INotificationManager.createNotificationChannelGroups' argument / getNotificationChannelGroups' reply: each element carries a nested slice of channels
         check("ParceledListSlice:groups", new ParceledListSlice<>(Arrays.asList(notificationChannelGroup("g"), new NotificationChannelGroup("bare", "Bare"))), ParceledListSlice.CREATOR);
+        check("StorageStats", storageStats("com.example.app"), android.app.usage.StorageStats.CREATOR);
+        check("StorageStats:user", storageStats(null), android.app.usage.StorageStats.CREATOR);
         check("UsageStats", usageStats("com.example.app"), android.app.usage.UsageStats.CREATOR);
         check("ParceledListSlice:usage", new ParceledListSlice<>(Arrays.asList(usageStats("com.example.app"), usageStats("com.example.other"))), ParceledListSlice.CREATOR);
         check("UsageEvents", new android.app.usage.UsageEvents(Arrays.asList(usageEvent(1, 1000L), usageEvent(23, 2000L)), new String[] {"com.example.app", "com.example.app.Main"}, true), android.app.usage.UsageEvents.CREATOR);
@@ -1772,6 +1774,25 @@ public class ParcelTruth {
         c.setOriginalImportance(NotificationManager.IMPORTANCE_LOW);
         c.lockFields(NotificationChannel.USER_LOCKED_SOUND);
         return c;
+    }
+
+    /// A StorageStats with every field off its default; a null package is a uid or user query.
+    static android.app.usage.StorageStats storageStats(String pkg) {
+        android.app.usage.StorageStats s = new android.app.usage.StorageStats();
+        s.packageName = pkg;
+        s.userHandle = 1;
+        s.uid = 10042;
+        s.codeBytes = 2;
+        s.dataBytes = 3;
+        s.cacheBytes = 4;
+        s.dexoptBytes = 5;
+        s.refProfBytes = 6;
+        s.curProfBytes = 7;
+        s.apkBytes = 8;
+        s.libBytes = 9;
+        s.dmBytes = 10;
+        s.externalCacheBytes = 11;
+        return s;
     }
 
     /// A UsageStats with every modelled field off its default.

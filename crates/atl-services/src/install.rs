@@ -898,7 +898,7 @@ pub fn scan(
 }
 
 /// A system copy, not an update of one (FLAG_UPDATED_SYSTEM_APP clear): what an installed update hides.
-fn is_system_copy(flags: i32) -> bool {
+pub(crate) fn is_system_copy(flags: i32) -> bool {
     flags & FLAG_SYSTEM != 0 && flags & FLAG_UPDATED_SYSTEM_APP == 0
 }
 

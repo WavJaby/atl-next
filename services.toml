@@ -828,6 +828,17 @@ mirrors = [
     "frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/DevicePolicyManagerService.java#DevicePolicyManagerService",
 ]
 
+[storagestats]
+src = ["crates/atl-services/src/storage_stats.rs", "crates/atld/src/app_sizes.rs"]
+mirrors = [
+    "frameworks/base/services/java/com/android/server/SystemServer.java#startOtherServices",
+    "frameworks/base/services/usage/java/com/android/server/usage/StorageStatsService.java#StorageStatsService",
+    "frameworks/base/services/usage/java/com/android/server/usage/StorageStatsService.java#queryStatsForUid",
+    "frameworks/base/services/usage/java/com/android/server/usage/StorageStatsService.java#checkStatsPermission",
+    "frameworks/base/core/java/android/os/FileUtils.java#roundStorageSize",
+    "frameworks/native/cmds/installd/InstalldNativeService.cpp",
+]
+
 [usagestats]
 src = ["crates/atl-services/src/usagestats.rs"]
 mirrors = [

@@ -73,6 +73,7 @@ use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
+mod app_sizes;
 mod applog;
 mod cacerts;
 mod code_swap;
@@ -2760,6 +2761,13 @@ fn answerer(host: Arc<Host>) -> impl FnMut(Request) -> Response + Send + 'static
             Request::Network => Ok(Response::Network {
                 network: host_network().map(|n| n.to_arg()),
             }),
+            Request::DiskSpace => app_sizes::disk_space(&host.root.data_root)
+                .map(|(total, free)| Response::DiskSpace { total, free }),
+            Request::AppSize { packages } => app_sizes::app_size(&host.root.data_root, &packages)
+                .map(|sizes| Response::Sizes { sizes }),
+            Request::UserSize => {
+                app_sizes::user_size(&host.root.data_root).map(|sizes| Response::Sizes { sizes })
+            }
         };
         outcome.unwrap_or_else(|e| {
             log(format_args!("control request failed: {e:#}"));

@@ -7,7 +7,9 @@
 use std::io;
 use std::os::fd::OwnedFd;
 
-use atl_broker::control::{self, Request, Response, StagedName, StartRequest};
+use atl_broker::control::{
+    self, AppSizes, Request, Response, SizedPackage, StagedName, StartRequest,
+};
 
 pub trait ProcessControl: Send + Sync {
     /// Starts the process; its pid (the binderd tag).
@@ -18,6 +20,16 @@ pub trait ProcessControl: Send + Sync {
     fn program_pid(&self, pid: i32) -> io::Result<i32>;
     /// The death of `pid` ended the last app (control `LastAppEnded`); the host decides whether the run ends.
     fn last_app_ended(&self, pid: i32, finished: bool) -> io::Result<()>;
+}
+
+/// The data root as StorageStatsService asks it: the services are sandboxed without `apps/`, so atld measures (installd's role).
+pub trait DiskMeter: Send + Sync {
+    /// (size, free) bytes of the data root filesystem.
+    fn disk_space(&self) -> io::Result<(u64, u64)>;
+    /// installd getAppSize, summed over `packages`.
+    fn app_size(&self, packages: Vec<SizedPackage>) -> io::Result<AppSizes>;
+    /// installd getUserSize.
+    fn user_size(&self) -> io::Result<AppSizes>;
 }
 
 /// An installer run's answer: the frames file's host path, or the installer's parse verdict on the package (`Refused`: PMS skips it). Any other end is an error.
@@ -221,6 +233,32 @@ impl ProcessControl for ControlSocket {
                 "last app ended answered {other:?}"
             ))),
         }
+    }
+}
+
+impl DiskMeter for ControlSocket {
+    fn disk_space(&self) -> io::Result<(u64, u64)> {
+        match self.call(&Request::DiskSpace)? {
+            Response::DiskSpace { total, free } => Ok((total, free)),
+            Response::Error { message } => Err(io::Error::other(message)),
+            other => Err(io::Error::other(format!("disk space answered {other:?}"))),
+        }
+    }
+
+    fn app_size(&self, packages: Vec<SizedPackage>) -> io::Result<AppSizes> {
+        sizes(self.call(&Request::AppSize { packages })?)
+    }
+
+    fn user_size(&self) -> io::Result<AppSizes> {
+        sizes(self.call(&Request::UserSize)?)
+    }
+}
+
+fn sizes(response: Response) -> io::Result<AppSizes> {
+    match response {
+        Response::Sizes { sizes } => Ok(sizes),
+        Response::Error { message } => Err(io::Error::other(message)),
+        other => Err(io::Error::other(format!("size answered {other:?}"))),
     }
 }
 

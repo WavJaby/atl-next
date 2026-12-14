@@ -90,3 +90,9 @@ const USAGE_FLAGS: &str = include_str!(concat!(
 /// `android.app.usage.Flags.useParceledList()`: UsageEvents' list form; the codec (codecs/android/app/usage/UsageEvents.rs) models no other.
 pub const USE_PARCELED_LIST: bool =
     read_only_flag(USAGE_FLAGS, "android.app.usage.use_parceled_list");
+
+/// `android.app.usage.Flags.getAppBytesByDataTypeApi()`: StorageStats' apk, lib and dm sizes are filled only when it is true (StorageStatsService.queryStatsForUid).
+pub const GET_APP_BYTES_BY_DATA_TYPE: bool = read_only_flag(
+    USAGE_FLAGS,
+    "android.app.usage.get_app_bytes_by_data_type_api",
+);

@@ -189,6 +189,8 @@ pub mod status_bar;
 #[cfg(feature = "converter")]
 pub mod storage;
 #[cfg(feature = "converter")]
+pub mod storage_stats;
+#[cfg(feature = "converter")]
 pub mod system_config;
 #[cfg(feature = "converter")]
 pub mod telephony_registry;

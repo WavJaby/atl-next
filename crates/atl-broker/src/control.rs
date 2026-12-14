@@ -152,6 +152,37 @@ pub enum Request {
     },
     /// The host's default network now, read outside the sandbox (GIO's verdict needs the host's main context). Answered [`Response::Network`]. The services ask once at start, after their watch starts, and again on each watch burst.
     Network,
+    /// The data root filesystem size and free space (statvfs; StorageStatsManager getTotalBytes / getFreeBytes). Answered [`Response::DiskSpace`].
+    DiskSpace,
+    /// installd getAppSize over `packages`, summed. Answered [`Response::Sizes`].
+    AppSize {
+        packages: Vec<SizedPackage>,
+    },
+    /// installd getUserSize: every package dir of the data root. Answered [`Response::Sizes`].
+    UserSize,
+}
+
+/// One package of an [`Request::AppSize`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SizedPackage {
+    pub package: String,
+    /// false for a system copy: code in the system image is not counted
+    pub code: bool,
+}
+
+/// installd PackageStats in its manual (no quota) mode, bytes: allocated blocks, except `apk`, `lib`, `dm` (StorageStatsService.computeAppStatsByDataTypes: file lengths in the code dirs).
+/// `data` includes `cache`, `external_data` includes `external_cache`; `obb` is PackageStats.externalCodeSize.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppSizes {
+    pub code: u64,
+    pub data: u64,
+    pub cache: u64,
+    pub obb: u64,
+    pub external_data: u64,
+    pub external_cache: u64,
+    pub apk: u64,
+    pub lib: u64,
+    pub dm: u64,
 }
 
 impl Request {
@@ -166,6 +197,8 @@ impl Request {
             | Request::ScanCommit { .. }
             | Request::RemoveCode { .. }
             | Request::ClearCodeCache { .. }
+            | Request::AppSize { .. }
+            | Request::UserSize
             | Request::Abandon { .. } => true,
             Request::Start(_)
             | Request::Kill { .. }
@@ -173,7 +206,8 @@ impl Request {
             | Request::Notify { .. }
             | Request::Withdraw { .. }
             | Request::LastAppEnded { .. }
-            | Request::Network => false,
+            | Request::Network
+            | Request::DiskSpace => false,
         }
     }
 }
@@ -259,6 +293,14 @@ pub enum Response {
     /// The host's default network as `DefaultNetwork::to_arg` writes it (one JSON object); None = no default route.
     Network {
         network: Option<String>,
+    },
+    /// Bytes of the data root filesystem: its size, and what an unprivileged writer can still use.
+    DiskSpace {
+        total: u64,
+        free: u64,
+    },
+    Sizes {
+        sizes: AppSizes,
     },
     Error {
         message: String,
@@ -906,6 +948,13 @@ mod tests {
                 package: "com.example".into(),
                 uid: 10_001,
             },
+            Request::AppSize {
+                packages: vec![SizedPackage {
+                    package: "com.example".into(),
+                    code: true,
+                }],
+            },
+            Request::UserSize,
         ];
         for call in &calls {
             assert_eq!(client.call(call).expect("call"), Response::Noted);
