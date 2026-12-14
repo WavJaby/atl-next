@@ -67,7 +67,9 @@ fn uid_state_of(state: Option<ProcessState>) -> i32 {
         Some(ProcessState::Top) => UID_STATE_TOP,
         Some(ProcessState::ForegroundService) => UID_STATE_FOREGROUND_SERVICE,
         Some(ProcessState::Service | ProcessState::Receiver) => UID_STATE_BACKGROUND,
-        Some(ProcessState::CachedEmpty) => UID_STATE_CACHED,
+        Some(
+            ProcessState::LastActivity | ProcessState::CachedActivity | ProcessState::CachedEmpty,
+        ) => UID_STATE_CACHED,
         None => UID_STATE_NONEXISTENT,
     }
 }

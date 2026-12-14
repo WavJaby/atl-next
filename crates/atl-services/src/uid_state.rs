@@ -19,7 +19,7 @@ pub const SDK_S: i32 = 31;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum ProcessState {
-    /// :36 hosts a visible Task.
+    /// :36 hosts a visible activity ([`Activity::Visible`]).
     Top = 2,
     /// :42 hosts a foreground service.
     ForegroundService = 4,
@@ -27,15 +27,28 @@ pub enum ProcessState {
     Service = 10,
     /// :68 an active or pending receiver.
     Receiver = 11,
+    /// :81 an activity is stopping (OomAdjuster :1839-1840).
+    LastActivity = 15,
+    /// :84 every activity is stopped (OomAdjuster :1853-1854).
+    CachedActivity = 16,
     /// :95 holds none of the above (a provider is not a connection here, plan P4).
     CachedEmpty = 19,
+}
+
+/// How far the best non-finishing activity record of a process got in leaving the screen; best first (OomAdjuster :1759-1900).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Activity {
+    /// Launching, resumed or paused.
+    Visible,
+    Stopping,
+    Stopped,
 }
 
 /// What a process holds, derived by the caller (S5). A service counts when it is needed: started, or bound with BIND_AUTO_CREATE.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Holdings {
-    /// A Task (visible activity) of this process.
-    pub task: bool,
+    /// The best non-finishing activity record of this process; None: it has none.
+    pub activity: Option<Activity>,
     /// A foreground service.
     pub fgs: bool,
     /// A started service (startRequested).
@@ -54,9 +67,13 @@ pub struct Holdings {
 
 /// The state an app can observe for a process: the best of its holdings, CACHED_EMPTY when there are none.
 pub fn process_state(holdings: &Holdings) -> ProcessState {
-    if holdings.task {
-        ProcessState::Top
-    } else if holdings.fgs {
+    let by_activity = match holdings.activity {
+        Some(Activity::Visible) => ProcessState::Top,
+        Some(Activity::Stopping) => ProcessState::LastActivity,
+        Some(Activity::Stopped) => ProcessState::CachedActivity,
+        None => ProcessState::CachedEmpty,
+    };
+    let by_component = if holdings.fgs {
         ProcessState::ForegroundService
     } else if holdings.started_service || holdings.auto_create_binding {
         ProcessState::Service
@@ -64,7 +81,8 @@ pub fn process_state(holdings: &Holdings) -> ProcessState {
         ProcessState::Receiver
     } else {
         ProcessState::CachedEmpty
-    }
+    };
+    by_activity.min(by_component)
 }
 
 /// What a service outside the activity manager reads of a uid at one instant: AMInternal.getUidProcessState plus the uid observer events ShortcutService and AppOpsService keep.
@@ -97,7 +115,7 @@ pub fn ends(
 }
 
 fn holds_any(h: &Holdings) -> bool {
-    h.task
+    h.activity.is_some()
         || h.fgs
         || h.started_service
         || h.auto_create_binding
@@ -460,7 +478,9 @@ mod tests {
 
     #[test]
     fn process_state_values_and_order_are_aosp() {
-        // ProcessStateEnum.aidl: TOP 2 (:36), FOREGROUND_SERVICE 4 (:42), SERVICE 10 (:62), RECEIVER 11 (:68), CACHED_EMPTY 19 (:95)
+        // ProcessStateEnum.aidl: TOP 2 (:36), FOREGROUND_SERVICE 4 (:42), SERVICE 10 (:62), RECEIVER 11 (:68), LAST_ACTIVITY 15 (:81), CACHED_ACTIVITY 16 (:84), CACHED_EMPTY 19 (:95)
+        assert_eq!(ProcessState::LastActivity as i32, 15);
+        assert_eq!(ProcessState::CachedActivity as i32, 16);
         assert_eq!(ProcessState::Top as i32, 2);
         assert_eq!(ProcessState::ForegroundService as i32, 4);
         assert_eq!(ProcessState::Service as i32, 10);
@@ -505,11 +525,29 @@ mod tests {
         };
         assert_eq!(process_state(&fgs), ProcessState::ForegroundService);
         let visible = Holdings {
-            task: true,
+            activity: Some(Activity::Visible),
             fgs: true,
             ..Default::default()
         };
         assert_eq!(process_state(&visible), ProcessState::Top);
+        // OomAdjuster :1839-1854: stopping is LAST_ACTIVITY (15), stopped CACHED_ACTIVITY (16); a better component state wins over both
+        for (activity, alone) in [
+            (Activity::Stopping, ProcessState::LastActivity),
+            (Activity::Stopped, ProcessState::CachedActivity),
+        ] {
+            let held = Holdings {
+                activity: Some(activity),
+                ..Default::default()
+            };
+            assert_eq!(process_state(&held), alone);
+            assert_eq!(
+                process_state(&Holdings {
+                    receiver: true,
+                    ..held
+                }),
+                ProcessState::Receiver
+            );
+        }
     }
 
     #[test]
@@ -681,8 +719,9 @@ mod tests {
     #[test]
     fn every_holding_keeps_the_process() {
         let holdings = [
+            // a stopped activity is cached and still keeps its process
             Holdings {
-                task: true,
+                activity: Some(Activity::Stopped),
                 ..Default::default()
             },
             Holdings {

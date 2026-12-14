@@ -2,7 +2,7 @@
 //! IActivityManager.getRunningAppProcesses' policy (ActivityManagerService.getRunningAppProcesses -> ProcessList.getRunningAppProcessesLOSP / fillInProcMemInfoLOSP), over the activity service's process table.
 //! Visibility as AOSP: a caller sees only its own uid's processes unless it holds REAL_GET_TASKS (ATM isGetTasksAllowed; no recents component and no privileged GET_TASKS holders here), and only its own
 //! user's unless it holds INTERACT_ACROSS_USERS_FULL. Only attached processes are listed (`app.getThread() != null`, the caller's filter); none visible -> null, as AOSP's lazily made list.
-//! Process state: each listed process answers `uid_state::process_state` of its holdings (Task, FGS, started or auto-create service, receiver, else CACHED_EMPTY) -> `importance` (AOSP procStateToImportance) and processState; lru stays 0 (AOSP sets curAdj for IMPORTANCE_CACHED; no OomAdjuster numbers, plan P1).
+//! Process state: each listed process answers `uid_state::process_state` of its holdings (activity, FGS, started or auto-create service, receiver, else CACHED_EMPTY) -> `importance` (AOSP procStateToImportance) and processState; lru stays 0 (AOSP sets curAdj for IMPORTANCE_CACHED; no OomAdjuster numbers, plan P1).
 //! Left at Java's defaults (no ATL source to fill them truthfully): flags, lastTrimLevel, importanceReason*, isFocused, lastActivityTime, pkgDeps.
 //! processinfo's pid answers (process_info.rs) read the same table: `state_of_pid`, `process_info_answer`.
 
@@ -16,7 +16,7 @@ pub const IMPORTANCE_FOREGROUND: i32 = 100;
 const IMPORTANCE_FOREGROUND_SERVICE: i32 = 125;
 /// IMPORTANCE_SERVICE (ActivityManager.java:3897): procStateToImportance for SERVICE (10) and RECEIVER (11), below TOP_SLEEPING (12) (:3956-3957).
 const IMPORTANCE_SERVICE: i32 = 300;
-/// IMPORTANCE_CACHED (ActivityManager.java:3921): procStateToImportance from HOME (14) up (:3950-3951); CACHED_EMPTY (19) is in that band.
+/// IMPORTANCE_CACHED (ActivityManager.java:3921): procStateToImportance from HOME (14) up (:3950-3951); LAST_ACTIVITY (15), CACHED_ACTIVITY (16) and CACHED_EMPTY (19) are in that band.
 const IMPORTANCE_CACHED: i32 = 400;
 
 /// AOSP procStateToImportance (ActivityManager.java:3947-3967) over the states uid_state derives. Its bands between FOREGROUND_SERVICE and HOME are not reached: no visible-but-not-top, perceptible or heavy-weight state exists here.
@@ -26,7 +26,9 @@ pub fn importance(state: ProcessState) -> i32 {
         ProcessState::Top => IMPORTANCE_FOREGROUND,
         ProcessState::ForegroundService => IMPORTANCE_FOREGROUND_SERVICE,
         ProcessState::Service | ProcessState::Receiver => IMPORTANCE_SERVICE,
-        ProcessState::CachedEmpty => IMPORTANCE_CACHED,
+        ProcessState::LastActivity | ProcessState::CachedActivity | ProcessState::CachedEmpty => {
+            IMPORTANCE_CACHED
+        }
     }
 }
 

@@ -53,6 +53,7 @@ use crate::packages::{PackageTable, Packages, Permissions, real_config_changes};
 use crate::permission_request;
 use crate::tasks::{TaskId, Tasks};
 use crate::token;
+use crate::uid_state::Activity;
 use atl_parcelables::android::content::pm::{ActivityInfo, ConfigurationInfo};
 use atl_parcelables::android::content::res::Configuration;
 use atl_parcelables::codecs::android::content::pm::ResolveInfo::Resolved;
@@ -1528,9 +1529,14 @@ impl ActivityTasks {
         self.machine().holds_other_task(task, |o| o.pid == pid)
     }
 
-    /// A record of the process `pid` is live in some Task, not finishing (Machine::holds_live): a window or an activity the user may see (uid_state::Holdings.task).
+    /// A record of the process `pid` is live in some Task, not finishing (Machine::holds_live): the process has an activity the app did not end, on screen or not.
     pub(crate) fn hosts_activity(&self, pid: i32) -> bool {
         self.machine().holds_live(|o| o.pid == pid)
+    }
+
+    /// uid_state::Holdings.activity of the process `pid` (Machine::visibility).
+    pub(crate) fn activity_state(&self, pid: i32) -> Option<Activity> {
+        self.machine().visibility(|o| o.pid == pid)
     }
 
     /// The process `pid` died, attached or not: its records leave the stack (Machine::drop_owned), the results they owed are answered RESULT_CANCELED and the callers resume. Some when that

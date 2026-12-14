@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::tasks::TaskId;
+use crate::uid_state::Activity;
 
 /// Where an activity is in its lifecycle, as the app has acknowledged it. `Resuming`, `Pausing` and `Stopping` are sent and not yet acknowledged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -513,6 +514,25 @@ impl<K: Clone + PartialEq, O: Clone, L, I, R: Cancelled<K>> Machine<K, O, L, I, 
             .values()
             .flatten()
             .any(|r| !r.finishing && of(&r.owner))
+    }
+
+    /// The best state among the non-finishing records of the owners `of` matches ([`Activity`]); None: they hold none.
+    pub fn visibility(&self, of: impl Fn(&O) -> bool) -> Option<Activity> {
+        self.tasks
+            .values()
+            .flatten()
+            .filter(|r| !r.finishing && of(&r.owner))
+            .map(|r| match r.phase {
+                Phase::Stopping => Activity::Stopping,
+                Phase::Stopped => Activity::Stopped,
+                Phase::Waiting
+                | Phase::Created
+                | Phase::Resuming
+                | Phase::Resumed
+                | Phase::Pausing
+                | Phase::Paused => Activity::Visible,
+            })
+            .min()
     }
 
     /// The Task of the record whose configuration the process of the owners `of` matches carries (WindowProcessController.updateActivityConfigurationListener): its non-finishing record

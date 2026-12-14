@@ -64,6 +64,7 @@ use crate::activity_task::{
 };
 use crate::am_handler::AmHandler;
 use crate::app_errors::StartOrigin;
+use crate::appops::AppOps;
 use crate::broadcast::{
     self, BroadcastFilter, Broadcasts, ExportRefusal, IntentKey, StickyRefusal,
 };
@@ -86,6 +87,7 @@ use crate::shared_memory::ApplicationSharedMemory;
 use crate::tasks::{DisplayChange, TaskId, TaskSize, Tasks, WindowHandle};
 use crate::ui_agents::{AppProcess, UiAgents};
 use crate::uid_state::{self, ProcessState, Settle, UidView};
+use crate::usagestats;
 use atl_services_types::display_model::DisplayModel;
 use atl_services_types::packages::SCREEN_ORIENTATION_UNSPECIFIED;
 use atl_services_types::permission::{self, ROOT_UID, SHELL_UID, SYSTEM_UID};
@@ -1388,6 +1390,48 @@ impl ActivityManager {
             .collect()
     }
 
+    /// The best state of the attached processes running `package`; None: none does.
+    fn package_state(&self, package: &str) -> Option<ProcessState> {
+        let st = self.inner.state();
+        st.processes
+            .iter()
+            .filter(|r| r.package == package && r.attach.is_bound())
+            .map(|r| uid_state::process_state(&self.inner.holdings_locked(&st, r)))
+            .min()
+    }
+
+    /// ActivityManagerService.enforceUsageStatsPermission's two steps (:3109, :7903): SecurityException unless the app op or the held permission grants usage access.
+    fn enforce_usage_stats(
+        &self,
+        method: &str,
+        caller: u32,
+        calling_package: Option<&str>,
+    ) -> binder::Result<()> {
+        const PACKAGE_USAGE_STATS: &str = "android.permission.PACKAGE_USAGE_STATS";
+        if let Some(package) = calling_package {
+            let am = self.clone();
+            let app_ops = AppOps::new(
+                Arc::clone(&self.inner.permissions),
+                Arc::clone(&self.inner.packages),
+                Arc::new(move |uid| am.uid_view(uid)),
+            );
+            if usagestats::usage_stats_permitted(
+                &app_ops,
+                &self.inner.permissions,
+                caller,
+                package,
+            )? {
+                return Ok(());
+            }
+        }
+        if permission::is_system_or_root(caller) || self.inner.holds(caller, PACKAGE_USAGE_STATS) {
+            return Ok(());
+        }
+        Err(security(&format!(
+            "Permission denial for <{method}> from uid={caller} which requires PACKAGE_USAGE_STATS permission"
+        )))
+    }
+
     /// AMInternal.getUidProcessState and the uid observer history, for the shortcut and appops services (uid_state::UidView): the best state of `uid`'s attached processes, read at one instant.
     pub fn uid_view(&self, uid: u32) -> UidView {
         let st = self.inner.state();
@@ -2572,7 +2616,7 @@ impl Inner {
         }
     }
 
-    /// What holds the process (uid_state::Holdings): a visible Task, a started service or BIND_AUTO_CREATE binding (service_records.rs held_by, a waiting start included), a manifest
+    /// What holds the process (uid_state::Holdings): an activity it did not finish, a started service or BIND_AUTO_CREATE binding (service_records.rs held_by, a waiting start included), a manifest
     /// delivery in flight or waiting for it (the dispatcher's queue). A foreground service holds its process (uid_state `ends`: a process with an FGS is never empty).
     fn holdings_locked(&self, st: &State, r: &ProcessRecord) -> uid_state::Holdings {
         let held = st.services.held_by(r.pid, &r.process_name, r.uid);
@@ -2581,7 +2625,10 @@ impl Inner {
             uid: r.uid,
         };
         uid_state::Holdings {
-            task: r.attach.bound().is_some() && self.atm.hosts_activity(r.pid),
+            activity: r
+                .attach
+                .bound()
+                .and_then(|_| self.atm.activity_state(r.pid)),
             fgs: !st.services.foreground_of_pid(r.pid).is_empty(),
             started_service: held.started,
             auto_create_binding: held.bound,
@@ -3473,7 +3520,7 @@ impl IActivityManager for ActivityManager {
             let state = uid_state::process_state(&holdings);
             info.pid = running_processes::pid_seen_by(record.pid, program_pid, pid);
             info.uid = record.uid as i32;
-            info.flags = i32::from(holdings.task) * FLAG_HAS_ACTIVITIES;
+            info.flags = i32::from(holdings.activity.is_some()) * FLAG_HAS_ACTIVITIES;
             info.importance = running_processes::importance(state);
             info.process_state = state as i32;
             // No trim dispatched, OOM adjustment, device TopApp or last-activity clock in this service.
@@ -3481,6 +3528,47 @@ impl IActivityManager for ActivityManager {
         *out_info = Some(info);
         atl_diag::answered(AM, "getMyMemoryState");
         Ok(())
+    }
+
+    /// ActivityManagerService.getUidProcessState:7903: hasUsageStatsPermission or PACKAGE_USAGE_STATS; another user's uid needs INTERACT_ACROSS_USERS_FULL (ALLOW_FULL_ONLY); then the best of the uid's processes, NONEXISTENT with none.
+    fn r#getUidProcessState(&self, uid: i32, calling_package: Option<&str>) -> binder::Result<i32> {
+        let caller = ThreadState::get_calling_uid();
+        self.enforce_usage_stats("getUidProcessState", caller, calling_package)?;
+        let Ok(uid) = u32::try_from(uid) else {
+            return Ok(running_processes::PROCESS_STATE_NONEXISTENT);
+        };
+        if permission::user_id(uid) != permission::user_id(caller)
+            && !permission::is_system_or_root(caller)
+            && !self
+                .inner
+                .holds(caller, "android.permission.INTERACT_ACROSS_USERS_FULL")
+        {
+            return Err(security(&format!(
+                "Permission Denial: getUidProcessState from uid {caller} asks for another user's uid {uid}"
+            )));
+        }
+        atl_diag::answered(AM, "getUidProcessState");
+        Ok(self
+            .uid_view(uid)
+            .state
+            .map_or(running_processes::PROCESS_STATE_NONEXISTENT, |s| s as i32))
+    }
+
+    /// ActivityManagerService.getPackageProcessState:3135: the same permission, then the best of the processes running the package (pkgDeps are not tracked), NONEXISTENT with none.
+    fn r#getPackageProcessState(
+        &self,
+        package_name: Option<&str>,
+        calling_package: Option<&str>,
+    ) -> binder::Result<i32> {
+        self.enforce_usage_stats(
+            "getPackageProcessState",
+            ThreadState::get_calling_uid(),
+            calling_package,
+        )?;
+        atl_diag::answered(AM, "getPackageProcessState");
+        Ok(package_name
+            .and_then(|package| self.package_state(package))
+            .map_or(running_processes::PROCESS_STATE_NONEXISTENT, |s| s as i32))
     }
 
     /// ActivityManagerService.getProcessesInErrorState:10004: the processes that are crashing or not responding, null ("lazy create the list") when none is. ATL keeps no crash / ANR state:

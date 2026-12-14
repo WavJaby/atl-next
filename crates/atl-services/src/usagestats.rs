@@ -35,6 +35,23 @@ const STANDBY_BUCKET_EXEMPTED: i32 = 5;
 /// No AppStandbyController is present in ATL.
 const APP_STANDBY_ENABLED: bool = false;
 
+/// hasUsageStatsPermission (ActivityManagerService :3109, UsageStatsService.hasQueryPermission): note GET_USAGE_STATS for `package`, PACKAGE_USAGE_STATS deciding MODE_DEFAULT.
+pub(crate) fn usage_stats_permitted(
+    app_ops: &AppOps,
+    permissions: &Permissions,
+    caller_uid: u32,
+    package: &str,
+) -> binder::Result<bool> {
+    let Ok(uid) = i32::try_from(caller_uid) else {
+        return Ok(false);
+    };
+    let mode = app_ops.note_mode(caller_uid, app_ops::GET_USAGE_STATS, uid, package)?;
+    if mode == app_ops::DEFAULT {
+        return Ok(permissions.check(caller_uid, Some(PACKAGE_USAGE_STATS)));
+    }
+    Ok(mode == app_ops::ALLOWED)
+}
+
 struct UsageStatsService {
     packages: Arc<PackageTable>,
     permissions: Arc<Permissions>,
@@ -84,21 +101,7 @@ impl UsageStatsService {
         let Some(package) = calling_package else {
             return Ok(false);
         };
-        let uid = i32::try_from(caller_uid).map_err(|_| {
-            illegal_argument(
-                "hasQueryPermission",
-                format!("invalid caller uid {caller_uid}"),
-            )
-        })?;
-        let mode = self
-            .app_ops
-            .note_mode(caller_uid, app_ops::GET_USAGE_STATS, uid, package)?;
-        if mode == app_ops::DEFAULT {
-            return Ok(self
-                .permissions
-                .check(caller_uid, Some(PACKAGE_USAGE_STATS)));
-        }
-        Ok(mode == app_ops::ALLOWED)
+        usage_stats_permitted(&self.app_ops, &self.permissions, caller_uid, package)
     }
 
     fn query<T>(
