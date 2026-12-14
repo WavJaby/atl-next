@@ -2,8 +2,9 @@
 //! IPackageInstaller, the binder IPackageManager.getPackageInstaller answers (PackageInstallerService; ApplicationPackageManager.getPackageInstaller wraps it in a PackageInstaller and NPEs on null).
 //! A session is created, listed and abandoned as createSessionInternal does it, and lives in this process only (AOSP keeps install_sessions.xml across boots).
 //! openSession answers the session binder (installer_session.rs), which writes, commits and installs.
-//! Not carried: the app icon (getSessionInfo answers none), InstallSource's initiating / originating packages (no installer of record until a commit).
+//! Not carried: the app icon (getSessionInfo answers none), InstallSource's originating package (no installer of record until a commit).
 
+use std::collections::BTreeMap;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -21,7 +22,7 @@ use atl_services_types::permission;
 use binder::{BinderFeatures, ExceptionCode, Interface, Status, Strong, ThreadState};
 
 use crate::file_bridge::FileBridge;
-use crate::installer_session::{SessionEngine, SessionTable, install_thread};
+use crate::installer_session::{FileChecksums, SessionEngine, SessionTable, install_thread};
 use crate::packages::{PackageTable, Permissions};
 
 /// The interface name counters use.
@@ -68,7 +69,9 @@ pub struct Session {
     pub installer_uid: u32,
     user: i32,
     /// InstallSource.mInstallerPackageName: the requested installer, None when no such package
-    installer: Option<String>,
+    pub installer: Option<String>,
+    /// InstallSource.mInitiatingPackageName: createSession's installer argument; None for root and shell (AOSP: com.android.shell, "installed by adb", which reads as the requested installer)
+    pub initiating: Option<String>,
     attribution: Option<String>,
     pub params: PackageInstaller_SessionParams,
     created_millis: i64,
@@ -81,6 +84,10 @@ pub struct Session {
     pub bridges: Vec<FileBridge>,
     /// the commit's status receiver: Some = sealed and committed
     pub committed: Option<IntentSender>,
+    /// setChecksums' arguments by staged file name, consumed by the commit (mChecksums)
+    pub checksums: BTreeMap<String, FileChecksums>,
+    /// mHasAppMetadataFile: the stage holds app.metadata
+    pub has_app_metadata: bool,
 }
 
 /// A registerCallback registration.
@@ -241,7 +248,7 @@ impl Sessions {
     }
 
     /// AppOpsManager.checkPackage: the package is the caller's.
-    fn check_package(&self, uid: u32, package: Option<&str>) -> binder::Result<()> {
+    pub fn check_package(&self, uid: u32, package: Option<&str>) -> binder::Result<()> {
         let packages = self.packages.snapshot();
         let owned = package
             .is_some_and(|p| packages.visible(uid, p).is_some() && packages.is_same_app(p, uid));
@@ -571,6 +578,9 @@ impl IPackageInstaller for PackageInstaller {
                 "params is null".to_owned(),
             ));
         };
+        let initiating = installer
+            .filter(|n| valid_package_name(n) && uid != 0 && uid != SHELL_UID)
+            .map(str::to_owned);
         let (params, installer) = self.0.admit(uid, params.clone(), installer, user)?;
         let max = if self.0.permitted(uid, "android.permission.INSTALL_PACKAGES") {
             MAX_SESSIONS_WITH_PERMISSION
@@ -581,6 +591,7 @@ impl IPackageInstaller for PackageInstaller {
             installer_uid: uid,
             user,
             installer,
+            initiating,
             attribution: attribution.map(str::to_owned),
             params,
             created_millis: SystemTime::now()
@@ -591,6 +602,8 @@ impl IPackageInstaller for PackageInstaller {
             progress: 0.0,
             bridges: Vec::new(),
             committed: None,
+            checksums: BTreeMap::new(),
+            has_app_metadata: false,
         };
         let mut state = self.0.state();
         if state

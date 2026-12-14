@@ -307,6 +307,8 @@ public class ParcelTruth {
         check("ComponentName", new ComponentName("com.example.app", "com.example.app.Runner"), ComponentName.CREATOR);
         credentials();
         check("ConfigurationInfo", configurationInfo(), ConfigurationInfo.CREATOR);
+        // IPackageInstallerSession.setChecksums' array element: a SHA-256 of 32 bytes (no padding) and a length that needs padding
+        check("Checksum", new android.content.pm.Checksum(android.content.pm.Checksum.TYPE_WHOLE_SHA256, new byte[] {1, 2, 3, 4, 5}), android.content.pm.Checksum.CREATOR);
         // IPackageManager.getInstallSourceInfo: every name set (String8 update owner included) and a package source; then the services' answer, all null (no installer of record)
         check("InstallSourceInfo", new android.content.pm.InstallSourceInfo("com.example.init", null, "com.example.orig", "com.example.inst", "com.example.owner", 3),
                 android.content.pm.InstallSourceInfo.CREATOR);

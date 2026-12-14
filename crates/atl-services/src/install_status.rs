@@ -14,7 +14,7 @@ pub const INSTALL_SUCCEEDED: i32 = 1;
 const INSTALL_FAILED_INVALID_APK: &str = "INSTALL_FAILED_INVALID_APK";
 
 /// The results this install path produces: name, legacy code, public status.
-const RESULTS: [(&str, i32, i32); 20] = [
+const RESULTS: [(&str, i32, i32); 21] = [
     (INSTALL_FAILED_INVALID_APK, -2, STATUS_FAILURE_INVALID),
     (
         "INSTALL_FAILED_DUPLICATE_PACKAGE",
@@ -99,6 +99,7 @@ const RESULTS: [(&str, i32, i32); 20] = [
         -28,
         STATUS_FAILURE_INCOMPATIBLE,
     ),
+    ("INSTALL_FAILED_SESSION_INVALID", -116, STATUS_FAILURE),
 ];
 
 /// (legacy code, public status) of result `name`; a name not listed is INSTALL_FAILED_INTERNAL_ERROR's.

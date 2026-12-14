@@ -33,8 +33,8 @@ use atl_parcelables::android::app::SyncNotedAppOp;
 use atl_parcelables::android::app::servertransaction::ClientTransaction;
 use atl_parcelables::android::app::{Notification, NotificationChannel, NotificationChannelGroup};
 use atl_parcelables::android::content::pm::{
-    ActivityInfo, ApplicationInfo, ConfigurationInfo, InstallSourceInfo, InstrumentationInfo,
-    PackageInfo, PackageInstaller_SessionInfo, PackageInstaller_SessionParams,
+    ActivityInfo, ApplicationInfo, Checksum, ConfigurationInfo, InstallSourceInfo,
+    InstrumentationInfo, PackageInfo, PackageInstaller_SessionInfo, PackageInstaller_SessionParams,
     PackageManager_Property, ParceledListSlice, PermissionInfo, ProviderInfo, ProviderInfoList,
     ServiceInfo, UserInfo,
 };
@@ -453,6 +453,7 @@ fn round_trip(class: &str, input: &[u8], mode: i32) -> Result<Vec<u8>, String> {
         "android.credentials.PrepareGetCredentialResponseInternal" => round_trip_as::<
             atl_parcelables::android::credentials::PrepareGetCredentialResponseInternal,
         >(input, mode),
+        "android.content.pm.Checksum" => round_trip_as::<Checksum>(input, mode),
         "android.content.pm.ConfigurationInfo" => round_trip_as::<ConfigurationInfo>(input, mode),
         "android.content.pm.InstallSourceInfo" => round_trip_as::<InstallSourceInfo>(input, mode),
         "android.content.pm.PackageInstaller$SessionParams" => {

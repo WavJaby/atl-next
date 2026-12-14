@@ -1,10 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: MIT -->
-<!-- xtask test system-scan row install-session: the store, in /product/priv-app (INSTALL_PACKAGES by the product privapp allowlist). -->
+<!-- xtask test system-scan row install-session: the store, in /product/priv-app (INSTALL_PACKAGES and USE_INSTALLER_V2 by the product privapp allowlist). -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.atlsessioninstaller">
     <uses-sdk android:minSdkVersion="34" android:targetSdkVersion="36" />
     <uses-permission android:name="android.permission.INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+    <uses-permission android:name="com.android.permission.USE_INSTALLER_V2" />
     <application>
         <activity android:name=".Main" android:exported="true">
             <intent-filter>

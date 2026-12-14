@@ -41,6 +41,7 @@ pub mod android {
         pub mod pm {
             pub mod ActivityInfo;
             pub mod ApplicationInfo;
+            pub mod Checksum;
             pub mod ConfigurationInfo;
             pub mod FeatureInfo;
             pub mod InstallSourceInfo;

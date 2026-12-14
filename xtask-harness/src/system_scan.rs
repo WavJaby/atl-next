@@ -1318,7 +1318,7 @@ fn privapp_start(rt: Runtime, dir: &Path) -> Result<PrivappLeft> {
 }
 
 /// Row `install-session` (PackageInstallerSession, G9): the lines are AOSP's for a privileged installer -- no confirmation, STATUS_SUCCESS (0) with the installed package, a `.apk`-less file name accepted,
-/// an abandoned session gone.
+/// an abandoned session gone; the calls a store makes between its writes and its commit (checksums, app metadata, the data loader query) answered, their files installed beside the APKs.
 fn install_session_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
     const STORE: &str = "com.example.atlsessioninstaller";
     const TARGET: &str = "com.example.atlsessiontarget";
@@ -1407,6 +1407,11 @@ fn install_session_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode
             "AtlSession: names [base, split_extra.apk]",
         ),
         (
+            "data loader params of a plain session",
+            &store,
+            "AtlSession: loader=null",
+        ),
+        (
             "PACKAGE_ADDED",
             &store,
             "AtlSession: added com.example.atlsessiontarget",
@@ -1420,6 +1425,11 @@ fn install_session_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode
             "installed app starts with its split",
             &target,
             "AtlSessionTarget: started splits=[extra]",
+        ),
+        (
+            "checksums and app metadata installed",
+            &target,
+            "AtlSessionTarget: digests=40,40 metadata=true",
         ),
     ];
     let mut ok = outcome;

@@ -3,8 +3,10 @@
 //! IPackageInstallerSession (frameworks/base services/core/java/com/android/server/pm/PackageInstallerSession.java): the stage dir a store writes its APKs into, the writes (file_bridge.rs) and the
 //! commit. A session's stage dir is `<stages>/vmdl<id>.tmp`, /data/app's host dir: atld's Install runs the installer over it where it lies and Commit renames it into place (the one install path,
 //! install.rs). Commits run one at a time on the install thread (PackageInstallerService.mInstallThread).
+//! setChecksums' digests are staged beside their APK at commit (maybeStageDigestsLocked: `<apk>.digests` + `.signature`); a PKCS#7 signature is stored unverified (no PKCS#7 verifier).
+//! openWriteAppMetadata writes `app.metadata` into the stage, size-checked at commit.
 //! No user confirmation exists: a session of an installer without INSTALL_PACKAGES fails with INSTALL_FAILED_ABORTED. Not modelled: inherit-existing, multi-package and staged sessions, transfer,
-//! preapproval, checksums, data loaders, app metadata; abandon after commit does nothing (the install runs to its result).
+//! preapproval, data loaders, getAppMetadataFd / removeAppMetadata, requestChecksums; abandon after commit does nothing (the install runs to its result).
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions, Permissions as FilePermissions};
@@ -14,9 +16,13 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 
+use atl_aidl::aidl::android::content::pm::DataLoaderParamsParcel::DataLoaderParamsParcel;
+use atl_aidl::aidl::android::content::pm::DataLoaderType::DataLoaderType;
 use atl_aidl::aidl::android::content::pm::IPackageInstallerSession::{
     BnPackageInstallerSession, EnforcePermission, IPackageInstallerSession,
 };
+use atl_broker::control::StagedName;
+use atl_parcelables::android::content::pm::Checksum;
 use atl_parcelables::android::content::{Intent, IntentSender};
 use atl_parcelables::android::os::Bundle;
 use atl_parcelables::codecs::android::os::Bundle::Value;
@@ -34,6 +40,24 @@ use crate::package_monitor::PackageMonitors;
 /// DEFAULT_FILE_ACCESS_MODE: the installer reads the staged files.
 const FILE_MODE: u32 = 0o644;
 const INSTALL_PACKAGES: &str = "android.permission.INSTALL_PACKAGES";
+/// The AIDL annotations name USE_INSTALLER_V2 by its Manifest constant.
+const USE_INSTALLER_V2: &str = "com.android.permission.USE_INSTALLER_V2";
+/// PackageManagerService.APP_METADATA_FILE_NAME.
+const APP_METADATA: &str = "app.metadata";
+const APP_METADATA_FILE_MODE: u32 = 0o640;
+/// DEFAULT_APP_METADATA_BYTE_SIZE_LIMIT.
+const APP_METADATA_SIZE_LIMIT: u64 = 32_000;
+/// Checksum.MAX_CHECKSUM_SIZE_BYTES.
+const MAX_CHECKSUM_SIZE: usize = 64;
+/// ApkChecksums.MAX_SIGNATURE_SIZE_BYTES.
+const MAX_SIGNATURE_SIZE: usize = 35 * 1024;
+
+/// One file's setChecksums (PerFileChecksum): the checksums and their PKCS#7 signature.
+#[derive(Debug, Clone)]
+pub struct FileChecksums {
+    checksums: Vec<Checksum>,
+    signature: Option<Vec<u8>>,
+}
 
 /// What a session's files and commit need of the running services.
 pub struct SessionEngine {
@@ -95,10 +119,27 @@ fn contents(stage: &Path) -> io::Result<Vec<String>> {
     Ok(names)
 }
 
-/// atld's cluster parse sees `*.apk` alone, AOSP parses every staged file whatever its name: a file without the suffix takes it (the install renames each to its split's name anyway).
+/// sAddedApkFilter: the staged files the parse takes as APKs (the others stay beside them).
+fn added_apk(name: &str) -> bool {
+    ![
+        ".removed",
+        ".idsig",
+        APP_METADATA,
+        ".dm",
+        ".digests",
+        ".signature",
+    ]
+    .iter()
+    .any(|suffix| name.ends_with(suffix))
+}
+
+/// atld's cluster parse sees `*.apk` alone, AOSP parses every added file whatever its name: a file without the suffix takes it (the install renames each to its split's name anyway). Returns the added
+/// files' count.
 fn suffix_apks(stage: &Path) -> io::Result<usize> {
     let names = contents(stage)?;
-    for name in &names {
+    let mut added = 0;
+    for name in names.iter().filter(|n| added_apk(n)) {
+        added += 1;
         if name.ends_with(".apk") {
             continue;
         }
@@ -108,7 +149,71 @@ fn suffix_apks(stage: &Path) -> io::Result<usize> {
         }
         std::fs::rename(stage.join(name), stage.join(to))?;
     }
-    Ok(names.len())
+    Ok(added)
+}
+
+/// Checksum.writeToStream over the array (ApkChecksums.writeChecksums): big-endian int type, int length, the bytes.
+fn serialize(checksums: &[Checksum]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for c in checksums {
+        let value = c.value.as_deref().unwrap_or_default();
+        out.extend(c.kind.to_be_bytes());
+        out.extend(u32::try_from(value.len()).unwrap_or_default().to_be_bytes());
+        out.extend(value);
+    }
+    out
+}
+
+fn write_stage_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    std::fs::write(path, bytes)?;
+    std::fs::set_permissions(path, FilePermissions::from_mode(FILE_MODE))
+}
+
+/// The stage work of validateApkInstallLocked over the parsed files' commit names: maybeStageDigestsLocked per APK (a checksum is keyed by the name the installer staged), then the checks that
+/// nothing it set is left over.
+fn stage_extras(
+    stage: &Path,
+    names: &[StagedName],
+    mut checksums: BTreeMap<String, FileChecksums>,
+    has_app_metadata: bool,
+) -> Result<(), Failure> {
+    let failed = |message: String| Failure {
+        code: "INSTALL_FAILED_SESSION_INVALID",
+        message,
+    };
+    for name in names {
+        let staged = name.staged.as_str();
+        let of = checksums
+            .remove(staged)
+            .or_else(|| checksums.remove(staged.strip_suffix(".apk")?));
+        let Some(of) = of else { continue };
+        if of.checksums.is_empty() {
+            continue;
+        }
+        let digests = format!("{}.digests", name.name.trim_end_matches(".apk"));
+        write_stage_file(&stage.join(&digests), &serialize(&of.checksums))
+            .and_then(|()| match of.signature.as_deref() {
+                Some(signature) if !signature.is_empty() => {
+                    write_stage_file(&stage.join(format!("{digests}.signature")), signature)
+                }
+                _ => Ok(()),
+            })
+            .map_err(|e| failed(format!("Failed to store digests: {e}")))?;
+    }
+    if has_app_metadata && !stage.join(APP_METADATA).is_file() {
+        return Err(failed(format!(
+            "App metadata file expected but not found in {}",
+            stage.display()
+        )));
+    }
+    if !checksums.is_empty() {
+        let names: Vec<_> = checksums.into_keys().collect();
+        return Err(failed(format!(
+            "Invalid checksum name(s): {}",
+            names.join(",")
+        )));
+    }
+    Ok(())
 }
 
 /// Opens `name` of the stage for writing at `offset` (doWriteInternal: O_CREAT without O_TRUNC, mode 0644).
@@ -118,7 +223,12 @@ fn open_target(stage: &Path, name: &str, offset: i64) -> io::Result<File> {
         .write(true)
         .truncate(false)
         .open(stage.join(name))?;
-    file.set_permissions(FilePermissions::from_mode(FILE_MODE))?;
+    let mode = if name == APP_METADATA {
+        APP_METADATA_FILE_MODE
+    } else {
+        FILE_MODE
+    };
+    file.set_permissions(FilePermissions::from_mode(mode))?;
     if let Ok(at @ 1..) = u64::try_from(offset) {
         file.seek(SeekFrom::Start(at))?;
     }
@@ -233,6 +343,43 @@ impl Sessions {
         body(s)
     }
 
+    /// setChecksums' installer package: the initiating package, the requested installer for an adb install.
+    fn installer_of_record(&self, id: i32) -> binder::Result<String> {
+        let state = self.state();
+        let Some(s) = state.sessions.get(&id) else {
+            return Err(security(
+                "addChecksums not allowed after destruction".into(),
+            ));
+        };
+        s.initiating
+            .clone()
+            .or_else(|| s.installer.clone())
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| {
+                illegal(
+                    ExceptionCode::ILLEGAL_STATE,
+                    "Installer package is empty.".into(),
+                )
+            })
+    }
+
+    /// params.dataLoaderParams.getData().
+    fn data_loader_params(&self, id: i32) -> Option<DataLoaderParamsParcel> {
+        let state = self.state();
+        let params = state
+            .sessions
+            .get(&id)?
+            .params
+            .data_loader_params
+            .as_ref()?;
+        Some(DataLoaderParamsParcel {
+            r#type: DataLoaderType(params.kind),
+            packageName: params.package_name.clone(),
+            className: params.class_name.clone(),
+            arguments: params.arguments.clone(),
+        })
+    }
+
     /// The session's end without an install: bridges closed, stage gone, callbacks told it failed.
     pub fn destroy(&self, id: i32, session: &Session) {
         for bridge in &session.bridges {
@@ -246,7 +393,7 @@ impl Sessions {
     /// The install thread's work for committed session `id`: install, broadcasts, status, the session's end.
     fn finish(&self, id: i32) {
         let Ok(engine) = self.engine() else { return };
-        let Some((uid, mode, multi_or_staged, expected, receiver)) =
+        let Some((uid, mode, multi_or_staged, expected, receiver, checksums, has_app_metadata)) =
             self.state().sessions.get(&id).map(|s| {
                 (
                     s.installer_uid,
@@ -254,13 +401,17 @@ impl Sessions {
                     s.params.is_multi_package || s.params.is_staged,
                     s.params.app_package_name.clone(),
                     s.committed.clone(),
+                    s.checksums.clone(),
+                    s.has_app_metadata,
                 )
             })
         else {
             return;
         };
         let stage = engine.stage(id);
-        let result = self.install(engine, id, uid, mode, multi_or_staged);
+        let result = self.install(engine, id, uid, mode, multi_or_staged, |names| {
+            stage_extras(&stage, names, checksums.clone(), has_app_metadata)
+        });
         let result = result.map(|published| {
             engine.activity.package_broadcasts(
                 &published.reports,
@@ -308,6 +459,7 @@ impl Sessions {
         uid: u32,
         mode: i32,
         multi_or_staged: bool,
+        stage_work: impl Fn(&[StagedName]) -> Result<(), Failure>,
     ) -> Result<crate::install::Published, Failure> {
         let failed = |code: &'static str, message: String| Failure { code, message };
         if !self.permitted(uid, INSTALL_PACKAGES) {
@@ -338,7 +490,7 @@ impl Sessions {
             )),
             Ok(_) => engine
                 .installer
-                .session(u32::try_from(id).unwrap_or_default()),
+                .session(u32::try_from(id).unwrap_or_default(), &stage_work),
             Err(e) => Err(failed("INSTALL_FAILED_INTERNAL_ERROR", e.to_string())),
         }
     }
@@ -363,12 +515,29 @@ impl Interface for SessionBinder {}
 
 #[allow(non_snake_case, reason = "AOSP's AIDL method names")]
 impl IPackageInstallerSession for SessionBinder {
-    /// USE_INSTALLER_V2 (the data loader calls) is signature|privileged and unimplemented.
+    /// The @EnforcePermission methods (USE_INSTALLER_V2: the data loader calls), as checkCallingOrSelfPermission.
     fn r#enforce_permission(
         &self,
         method: &str,
         permission: EnforcePermission<'_>,
     ) -> binder::Result<()> {
+        let uid = ThreadState::get_calling_uid();
+        let holds = |name: &&str| {
+            let name = if *name == "USE_INSTALLER_V2" {
+                USE_INSTALLER_V2
+            } else {
+                name
+            };
+            self.sessions.permitted(uid, name)
+        };
+        let granted = match &permission {
+            EnforcePermission::Single(p) => holds(p),
+            EnforcePermission::AllOf(p) => p.iter().all(holds),
+            EnforcePermission::AnyOf(p) => p.iter().any(holds),
+        };
+        if granted {
+            return Ok(());
+        }
         Err(security(format!("{method}: caller lacks {permission:?}")))
     }
 
@@ -384,7 +553,13 @@ impl IPackageInstallerSession for SessionBinder {
         let stage = self.sessions.engine()?.stage(self.id);
         self.sessions.owned(self.id, "getNames", false, |_| {
             let names = contents(&stage).map_err(|e| io_failed(&e))?;
-            Ok(Some(names.into_iter().map(Some).collect()))
+            Ok(Some(
+                names
+                    .into_iter()
+                    .filter(|n| n != APP_METADATA)
+                    .map(Some)
+                    .collect(),
+            ))
         })
     }
 
@@ -397,12 +572,95 @@ impl IPackageInstallerSession for SessionBinder {
         let stage = self.sessions.engine()?.stage(self.id);
         let name = valid_name(name)?;
         self.sessions.owned(self.id, "openWrite", true, |s| {
-            let target = open_target(&stage, name, offset).map_err(|e| io_failed(&e))?;
-            let (bridge, client) = FileBridge::open(target).map_err(|e| io_failed(&e))?;
-            s.bridges.push(bridge);
+            let client = bridged(s, &stage, name, offset)?;
             atl_diag::answered("IPackageInstallerSession", "openWrite");
-            Ok(Some(ParcelFileDescriptor::new(client)))
+            Ok(Some(client))
         })
+    }
+
+    fn r#openWriteAppMetadata(&self) -> binder::Result<Option<ParcelFileDescriptor>> {
+        let stage = self.sessions.engine()?.stage(self.id);
+        self.sessions
+            .owned(self.id, "openWriteAppMetadata", true, |s| {
+                let client = bridged(s, &stage, APP_METADATA, 0)?;
+                s.has_app_metadata = true;
+                atl_diag::answered("IPackageInstallerSession", "openWriteAppMetadata");
+                Ok(Some(client))
+            })
+    }
+
+    fn r#setChecksums(
+        &self,
+        name: Option<&str>,
+        checksums: Option<&[Option<Checksum>]>,
+        signature: Option<&[u8]>,
+    ) -> binder::Result<()> {
+        let Some(checksums) = checksums else {
+            return Err(illegal(
+                ExceptionCode::NULL_POINTER,
+                "checksums is null".into(),
+            ));
+        };
+        if checksums.is_empty() {
+            return Ok(());
+        }
+        let id = self.id;
+        let installer = self.sessions.installer_of_record(id)?;
+        let uid = ThreadState::get_calling_uid();
+        if uid != 0 {
+            self.sessions.check_package(uid, Some(&installer))?;
+        }
+        if let Some(signature) = signature.filter(|s| !s.is_empty()) {
+            if signature.len() > MAX_SIGNATURE_SIZE {
+                return Err(illegal(
+                    ExceptionCode::ILLEGAL_ARGUMENT,
+                    "Can't verify signature: Invalid signature".into(),
+                ));
+            }
+            log(format_args!(
+                "install session {id}: checksum signature stored unverified"
+            ));
+        }
+        let checksums = checksums
+            .iter()
+            .map(|c| {
+                c.clone()
+                    .filter(|c| {
+                        c.value
+                            .as_ref()
+                            .is_some_and(|v| v.len() <= MAX_CHECKSUM_SIZE)
+                    })
+                    .ok_or_else(|| {
+                        illegal(ExceptionCode::ILLEGAL_ARGUMENT, "Invalid checksum.".into())
+                    })
+            })
+            .collect::<binder::Result<Vec<_>>>()?;
+        let name = name.unwrap_or_default().to_owned();
+        self.sessions.owned(id, "addChecksums", true, |s| {
+            if s.checksums.contains_key(&name) {
+                return Err(illegal(
+                    ExceptionCode::ILLEGAL_STATE,
+                    "Duplicate checksums.".into(),
+                ));
+            }
+            let signature = signature.map(<[u8]>::to_vec);
+            s.checksums.insert(
+                name,
+                FileChecksums {
+                    checksums,
+                    signature,
+                },
+            );
+            atl_diag::answered("IPackageInstallerSession", "setChecksums");
+            Ok(())
+        })
+    }
+
+    /// No owner check in AOSP, the permission alone (enforce_permission).
+    fn r#getDataLoaderParams(&self) -> binder::Result<Option<DataLoaderParamsParcel>> {
+        let params = self.sessions.data_loader_params(self.id);
+        atl_diag::answered("IPackageInstallerSession", "getDataLoaderParams");
+        Ok(params)
     }
 
     fn r#openRead(&self, name: Option<&str>) -> binder::Result<Option<ParcelFileDescriptor>> {
@@ -474,6 +732,7 @@ impl IPackageInstallerSession for SessionBinder {
             ));
         };
         let queue = self.sessions.queue.clone();
+        let stage = self.sessions.engine()?.stage(id);
         self.sessions
             .owned(id, &format!("commit of session {id}"), false, |s| {
                 if s.bridges.iter().any(|b| !b.is_closed()) {
@@ -484,6 +743,19 @@ impl IPackageInstallerSession for SessionBinder {
                         ExceptionCode::ILLEGAL_ARGUMENT,
                         "Session has not been transferred".into(),
                     ));
+                }
+                if s.committed.is_none() && s.has_app_metadata {
+                    let file = stage.join(APP_METADATA);
+                    if std::fs::metadata(&file).is_ok_and(|m| m.len() > APP_METADATA_SIZE_LIMIT) {
+                        std::fs::remove_file(&file).map_err(|e| io_failed(&e))?;
+                        s.has_app_metadata = false;
+                        return Err(illegal(
+                            ExceptionCode::ILLEGAL_ARGUMENT,
+                            format!(
+                                "App metadata size exceeds the maximum allowed limit of {APP_METADATA_SIZE_LIMIT}"
+                            ),
+                        ));
+                    }
                 }
                 if s.committed.replace(receiver.clone()).is_none() {
                     queue.send(id).map_err(|_| {
@@ -527,6 +799,19 @@ impl IPackageInstallerSession for SessionBinder {
     }
 }
 
+/// doWriteInternal: `name` of the stage opened for writing, the client's end of its bridge.
+fn bridged(
+    s: &mut Session,
+    stage: &Path,
+    name: &str,
+    offset: i64,
+) -> binder::Result<ParcelFileDescriptor> {
+    let target = open_target(stage, name, offset).map_err(|e| io_failed(&e))?;
+    let (bridge, client) = FileBridge::open(target).map_err(|e| io_failed(&e))?;
+    s.bridges.push(bridge);
+    Ok(ParcelFileDescriptor::new(client))
+}
+
 fn valid_name(name: Option<&str>) -> binder::Result<&str> {
     name.filter(|n| valid_file_name(n)).ok_or_else(|| {
         illegal(
@@ -542,6 +827,49 @@ pub type SessionTable = BTreeMap<i32, Session>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// sAddedApkFilter leaves app.metadata alone; a checksum's digests are staged under its APK's commit name, and a checksum naming no staged file fails the commit.
+    #[test]
+    fn stage_work_names_digests_and_refuses_leftovers() {
+        let dir = std::env::temp_dir().join(format!("atl-stage-extras-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        for f in ["splitx", APP_METADATA] {
+            std::fs::write(dir.join(f), f).expect("write");
+        }
+        assert_eq!(suffix_apks(&dir).expect("suffix"), 1);
+        assert_eq!(
+            contents(&dir).expect("contents"),
+            [APP_METADATA, "splitx.apk"]
+        );
+        let names = [StagedName {
+            staged: "splitx.apk".into(),
+            name: "split_x.apk".into(),
+        }];
+        let sha = Checksum {
+            kind: 8,
+            value: Some(vec![7, 9]),
+        };
+        let of = |signature: &[u8]| FileChecksums {
+            checksums: vec![sha.clone()],
+            signature: Some(signature.to_vec()),
+        };
+        let keyed = BTreeMap::from([("splitx".to_owned(), of(b"sig"))]);
+        stage_extras(&dir, &names, keyed, true).expect("staged");
+        assert_eq!(
+            std::fs::read(dir.join("split_x.digests")).expect("digests"),
+            [0, 0, 0, 8, 0, 0, 0, 2, 7, 9]
+        );
+        assert_eq!(
+            std::fs::read(dir.join("split_x.digests.signature")).expect("signature"),
+            b"sig"
+        );
+        let keyed = BTreeMap::from([("other".to_owned(), of(b""))]);
+        let left = stage_extras(&dir, &names, keyed, false).expect_err("leftover");
+        assert_eq!(left.message, "Invalid checksum name(s): other");
+        std::fs::remove_file(dir.join(APP_METADATA)).expect("remove");
+        assert!(stage_extras(&dir, &names, BTreeMap::new(), true).is_err());
+        std::fs::remove_dir_all(&dir).expect("remove");
+    }
 
     /// Every staged file becomes a `.apk` one; a name already taken is refused.
     #[test]

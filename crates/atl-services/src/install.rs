@@ -200,7 +200,7 @@ impl Installer {
         let mut identity = self.identity.lock().unwrap_or_else(|e| e.into_inner());
         let mut batch = Vec::with_capacity(sessions.len());
         for &session in sessions {
-            match self.install_one(&mut identity, session, Origin::Boot, &batch) {
+            match self.install_one(&mut identity, session, Origin::Boot, &batch, &no_stage_work) {
                 Ok(accepted) => batch.push(accepted),
                 Err(f) if f.code == MISSING_SHARED_LIBRARY => {
                     log(format_args!(
@@ -219,9 +219,10 @@ impl Installer {
     }
 
     /// One session of the running services (installPackagesTraced on PMS's install thread): installed and published, or nothing changed.
-    pub fn session(&self, session: u32) -> Result<Published, Failure> {
+    /// `stage` runs on the parsed files' commit names before the commit (validateApkInstallLocked's stage work); a refusal drops the session.
+    pub fn session(&self, session: u32, stage: StageWork<'_>) -> Result<Published, Failure> {
         let mut identity = self.identity.lock().unwrap_or_else(|e| e.into_inner());
-        let accepted = self.install_one(&mut identity, session, Origin::Session, &[])?;
+        let accepted = self.install_one(&mut identity, session, Origin::Session, &[], stage)?;
         Ok(self.publish(&mut identity, vec![accepted]))
     }
 
@@ -233,6 +234,7 @@ impl Installer {
         session: u32,
         origin: Origin,
         pending: &[Installed],
+        stage: StageWork<'_>,
     ) -> Result<Installed, Failure> {
         let frames = match self
             .control
@@ -257,6 +259,7 @@ impl Installer {
         } = self
             .check(identity, session, &frames, origin, pending)
             .map_err(|f| self.abandon(session, f))?;
+        stage(&names).map_err(|f| self.abandon(session, f))?;
         let name = parsed.name.clone();
         // PackageFreezer (commitInstallPackages :1373-1386, after reconcile): frozen from here to the publish, so no start of the package crosses the swap; a failed commit unfreezes at the return
         let frozen = self.stops.freeze(&name);
@@ -599,6 +602,14 @@ fn native_unmet(
         return None;
     }
     collect_libraries(package, libraries, NATIVE_SHARED, registry)
+}
+
+/// Work on a staged session's files, by their commit names.
+pub type StageWork<'a> = &'a dyn Fn(&[StagedName]) -> Result<(), Failure>;
+
+/// No stage work: a boot scan's session, which is no app's.
+fn no_stage_work(_: &[StagedName]) -> Result<(), Failure> {
+    Ok(())
 }
 
 /// The renames the commit takes: the parse's ApplicationInfo names each staged file (`staged_names`); a parse without one is a refusal.
@@ -1570,7 +1581,7 @@ mod tests {
             Arc::new(CountingStops(Arc::clone(&freezes))),
         );
         let result = installer
-            .install_one(&mut identity, 0, Origin::Session, &[])
+            .install_one(&mut identity, 0, Origin::Session, &[], &no_stage_work)
             .map(|i| i.reported);
         drop(installer);
         drop(control);
@@ -1603,7 +1614,7 @@ mod tests {
         let installer = installer_over(&control, &table, &state);
         let mut identity = Identity::fresh();
         let err = installer
-            .install_one(&mut identity, 0, Origin::Session, &[])
+            .install_one(&mut identity, 0, Origin::Session, &[], &no_stage_work)
             .err()
             .expect("an empty output is refused");
         assert_eq!(err.code, "INSTALL_FAILED_INVALID_APK");
@@ -2007,11 +2018,11 @@ mod tests {
         let mut identity = Identity::fresh();
         assert!(
             installer
-                .install_one(&mut identity, 0, Origin::Session, &[])
+                .install_one(&mut identity, 0, Origin::Session, &[], &no_stage_work)
                 .is_err()
         );
         let second = installer
-            .install_one(&mut identity, 1, Origin::Session, &[])
+            .install_one(&mut identity, 1, Origin::Session, &[], &no_stage_work)
             .expect("the second session installs");
         assert_eq!(second.reported.uid, 10_001);
         drop(installer);
@@ -2070,7 +2081,7 @@ mod tests {
         let mut identity = Identity::fresh();
         stored(&mut identity, "com.example.app", 10_001, 1);
         let accepted = installer
-            .install_one(&mut identity, 0, Origin::Session, &[])
+            .install_one(&mut identity, 0, Origin::Session, &[], &no_stage_work)
             .expect("the update is accepted");
         let reports = installer.publish(&mut identity, vec![accepted]).reports;
         drop(installer);
@@ -2117,7 +2128,7 @@ mod tests {
         let installer = installer_over(&control, &table, &state);
         let mut identity = Identity::fresh();
         let accepted = installer
-            .install_one(&mut identity, 0, Origin::Session, &[])
+            .install_one(&mut identity, 0, Origin::Session, &[], &no_stage_work)
             .expect("the install is accepted");
         let reports = installer.publish(&mut identity, vec![accepted]).reports;
         drop(installer);
