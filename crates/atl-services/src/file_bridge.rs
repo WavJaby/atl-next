@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+//! Derived from the Android Open Source Project: frameworks/base/core/java/android/os/FileBridge.java.
 //! The server end of AOSP's FileBridge (frameworks/base core/java/android/os/FileBridge.java), which `PackageInstaller.Session.openWrite` speaks while `fw.revocable_fd` is off: the client writes
 //! `{command, length}` messages (two big-endian ints) on a stream socket, this end writes the data into the file and echoes a message to confirm FSYNC and CLOSE.
 //! The client never holds the file's descriptor, so a closed bridge writes nothing more: a commit requires every bridge closed.

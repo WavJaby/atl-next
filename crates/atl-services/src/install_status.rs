@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+//! Derived from the Android Open Source Project: frameworks/base/core/java/android/content/pm/PackageManager.java.
 //! PackageManager's install result numbers and their public PackageInstaller status (frameworks/base core/java/android/content/pm/PackageManager.java: the INSTALL_* constants and installStatusToPublicStatus).
 
 /// PackageInstaller.STATUS_*.

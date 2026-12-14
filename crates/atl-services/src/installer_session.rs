@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+//! Derived from the Android Open Source Project: frameworks/base/services/core/java/com/android/server/pm/PackageInstallerSession.java.
 //! IPackageInstallerSession (frameworks/base services/core/java/com/android/server/pm/PackageInstallerSession.java): the stage dir a store writes its APKs into, the writes (file_bridge.rs) and the
 //! commit. A session's stage dir is `<stages>/vmdl<id>.tmp`, /data/app's host dir: atld's Install runs the installer over it where it lies and Commit renames it into place (the one install path,
 //! install.rs). Commits run one at a time on the install thread (PackageInstallerService.mInstallThread).
