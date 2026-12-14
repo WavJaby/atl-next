@@ -3,6 +3,8 @@ package org.atl.platformfixture;
 
 import android.app.Activity;
 import android.app.PendingIntent;
+import android.app.usage.NetworkStats;
+import android.app.usage.NetworkStatsManager;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -10,7 +12,10 @@ import android.content.IntentFilter;
 import android.content.IntentSender;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
+import android.net.ConnectivityManager;
 import android.os.Bundle;
+import android.os.Process;
+import android.os.RemoteException;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.system.OsConstants;
@@ -25,6 +30,7 @@ import java.util.List;
  * GRANT_RUNTIME_PERMISSIONS, a signature permission defined by package android: self GRANTED. The control, org.atl.signingfixture (testkey, same permission request), is installed
  * beside it: DENIED. "control installed" shows the control is there, so DENIED is not a missing package. Row `privapp` places this package (platform- or testkey-signed) in
  * /product/priv-app and reads its verdict of CHANGE_COMPONENT_ENABLED_STATE (signature|privileged, defined by android), which follows the privapp-permissions allowlist.
+ * Row `privapp` also reads netstats: PACKAGE_USAGE_STATS (signature|privileged|appop) follows the same allowlist, its app op left at the default.
  * Row `user-partition` reads the same verdict from a per-user partition source, plus the system flag and sourceDir (`system`) and a write to the sourceDir (`write`).
  */
 public class Main extends Activity {
@@ -60,8 +66,34 @@ public class Main extends Activity {
             Log.i(TAG, "control missing " + CONTROL);
         }
         Log.i(TAG, "control " + PERMISSION + " " + verdict(getPackageManager().checkPermission(PERMISSION, CONTROL)));
+        netStats();
         rollback();
         finish(); // Theme.NoDisplay requires it before onResume
+    }
+
+    /**
+     * NetworkStatsManager over a device that recorded no traffic: the device total needs more than the caller's own uid (NetworkStatsAccess), the per-uid summary and the own uid's history do not.
+     */
+    private void netStats() {
+        NetworkStatsManager manager = getSystemService(NetworkStatsManager.class);
+        long now = System.currentTimeMillis();
+        int wifi = ConnectivityManager.TYPE_WIFI;
+        try {
+            try {
+                NetworkStats.Bucket total = manager.querySummaryForDevice(wifi, null, 0, now);
+                Log.i(TAG, "netstats device rx=" + total.getRxBytes() + " tx=" + total.getTxBytes() + " uid=" + total.getUid());
+            } catch (SecurityException e) {
+                Log.i(TAG, "netstats device SecurityException");
+            }
+            try (NetworkStats summary = manager.querySummary(wifi, null, 0, now)) {
+                Log.i(TAG, "netstats summary buckets=" + summary.hasNextBucket());
+            }
+            try (NetworkStats own = manager.queryDetailsForUid(wifi, null, 0, now, Process.myUid())) {
+                Log.i(TAG, "netstats own buckets=" + own.hasNextBucket());
+            }
+        } catch (RemoteException | RuntimeException e) {
+            Log.i(TAG, "netstats failed " + e);
+        }
     }
 
     /**

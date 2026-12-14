@@ -51,6 +51,7 @@ use atl_parcelables::android::location::{GnssCapabilities, LastLocationRequest};
 use atl_parcelables::android::media::{
     AudioAttributes, AudioDeviceAttributes, PlayerBase_PlayerIdCard, VolumeInfo,
 };
+use atl_parcelables::android::net::{NetworkStats, NetworkStatsHistory, NetworkTemplate};
 use atl_parcelables::android::os::LocaleList;
 use atl_parcelables::android::os::storage::StorageVolume;
 use atl_parcelables::android::os::{BatteryProperty, Bundle, UserHandle, WorkSource};
@@ -454,6 +455,9 @@ fn round_trip(class: &str, input: &[u8], mode: i32) -> Result<Vec<u8>, String> {
             atl_parcelables::android::credentials::PrepareGetCredentialResponseInternal,
         >(input, mode),
         "android.content.pm.Checksum" => round_trip_as::<Checksum>(input, mode),
+        "android.net.NetworkStats" => round_trip_as::<NetworkStats>(input, mode),
+        "android.net.NetworkStatsHistory" => round_trip_as::<NetworkStatsHistory>(input, mode),
+        "android.net.NetworkTemplate" => round_trip_as::<NetworkTemplate>(input, mode),
         "android.content.pm.ConfigurationInfo" => round_trip_as::<ConfigurationInfo>(input, mode),
         "android.content.pm.InstallSourceInfo" => round_trip_as::<InstallSourceInfo>(input, mode),
         "android.content.pm.PackageInstaller$SessionParams" => {

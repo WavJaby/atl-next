@@ -607,8 +607,28 @@ mirrors = [
 ]
 
 ["netstats"]
-src = ["crates/atl-services/src/netstats.rs"]
+src = [
+    "crates/atl-services/src/netstats.rs",
+    "crates/atl-services/src/netstats_session.rs",
+    "crates/atl-parcelables/src/codecs/android/net/NetworkStats.rs",
+    "crates/atl-parcelables/src/codecs/android/net/NetworkStatsHistory.rs",
+    "crates/atl-parcelables/src/codecs/android/net/NetworkTemplate.rs",
+]
 mirrors = [
+    "packages/modules/Connectivity/service-t/src/com/android/server/net/NetworkStatsService.java#openSession",
+    "packages/modules/Connectivity/service-t/src/com/android/server/net/NetworkStatsService.java#openSessionForUsageStats",
+    "packages/modules/Connectivity/service-t/src/com/android/server/net/NetworkStatsService.java#openSessionInternal",
+    "packages/modules/Connectivity/service-t/src/com/android/server/net/NetworkStatsService.java#internalGetSummaryForNetwork",
+    "packages/modules/Connectivity/service-t/src/com/android/server/net/NetworkStatsService.java#enforceTemplatePermissions",
+    "packages/modules/Connectivity/framework-t/src/android/net/NetworkStatsAccess.java#checkAccessLevel",
+    "packages/modules/Connectivity/framework-t/src/android/net/NetworkStatsAccess.java#hasAppOpsPermission",
+    "packages/modules/Connectivity/framework-t/src/android/net/NetworkStatsAccess.java#isAccessibleToUser",
+    "packages/modules/Connectivity/framework-t/src/android/net/NetworkStatsCollection.java#getHistory",
+    "packages/modules/Connectivity/framework-t/src/android/net/NetworkStatsCollection.java#getSummary",
+    "packages/modules/Connectivity/framework-t/src/android/net/NetworkStats.java#writeToParcel",
+    "packages/modules/Connectivity/framework-t/src/android/net/NetworkStatsHistory.java#writeToParcel",
+    "packages/modules/Connectivity/framework-t/src/android/net/NetworkTemplate.java#writeToParcel",
+    "packages/modules/Connectivity/staticlibs/framework/com/android/net/module/util/LocationPermissionChecker.java#checkCallersLocationPermission",
     "packages/modules/Connectivity/service-t/src/com/android/server/net/NetworkStatsService.java#getUidStats",
     "packages/modules/Connectivity/service-t/src/com/android/server/net/NetworkStatsService.java#getIfaceStats",
     "packages/modules/Connectivity/service-t/src/com/android/server/net/NetworkStatsService.java#getTotalStats",

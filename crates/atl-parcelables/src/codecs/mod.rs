@@ -114,6 +114,9 @@ pub mod android {
         pub mod NetworkCapabilities;
         pub mod NetworkInfo;
         pub mod NetworkRequest;
+        pub mod NetworkStats;
+        pub mod NetworkStatsHistory;
+        pub mod NetworkTemplate;
         pub mod Uri;
     }
     pub mod os {

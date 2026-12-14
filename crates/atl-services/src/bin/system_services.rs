@@ -825,8 +825,19 @@ fn main() -> Result<()> {
         .context("addService location")?;
     }
     if !a.omit_service.iter().any(|s| s == NETSTATS) {
-        binder::add_service(NETSTATS, atl_services::netstats::new_binder())
-            .context("addService netstats")?;
+        binder::add_service(
+            NETSTATS,
+            atl_services::netstats::new_binder(
+                Arc::clone(&table),
+                Arc::clone(&permissions),
+                atl_services::appops::AppOps::new(
+                    Arc::clone(&permissions),
+                    Arc::clone(&table),
+                    Arc::clone(&uid_views),
+                ),
+            ),
+        )
+        .context("addService netstats")?;
     }
     if !a.omit_service.iter().any(|s| s == SHORTCUT) {
         binder::add_service(

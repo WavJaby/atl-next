@@ -146,6 +146,7 @@ types = [
     "android.os.IBatteryPropertiesRegistrar",
     # the netstats service (netstats.rs): TrafficStats.init in every app process
     "android.net.INetworkStatsService",
+    "android.net.INetworkStatsSession", # the session binder openSession answers (netstats_session.rs)
     "android.accounts.IAccountManager", # the account service (account.rs)
     # the authenticator the account service binds (account_session.rs): its proxy, and the response it calls back (our server)
     "android.accounts.IAccountAuthenticator",

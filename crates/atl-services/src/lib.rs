@@ -134,6 +134,8 @@ pub mod lock_settings;
 #[cfg(feature = "converter")]
 pub mod netstats;
 #[cfg(feature = "converter")]
+pub mod netstats_session;
+#[cfg(feature = "converter")]
 pub mod notification;
 #[cfg(feature = "converter")]
 pub mod notification_channels;

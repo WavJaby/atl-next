@@ -1454,6 +1454,17 @@ fn install_session_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode
     })
 }
 
+/// The fixture's netstats lines, `device` the answer to the device summary; the per-uid summary and its own uid's history are empty for every caller.
+fn netstats_lines(app: &str, device: &str) -> bool {
+    [
+        format!("netstats device {device}"),
+        "netstats summary buckets=false".into(),
+        "netstats own buckets=false".into(),
+    ]
+    .iter()
+    .all(|l| app.contains(&format!("{PLATFORM_MODULE}: {l}")))
+}
+
 /// Row `privapp` (system-packages SP5-3): android's signature|privileged CHANGE_COMPONENT_ENABLED_STATE for the fixture in /product/priv-app, by the product privapp allowlist under
 /// ro.control_privapp_permissions=enforce (expected values from AOSP restorePermissionState :2767-2772 and checkPrivilegedPermissionAllowlist :3262-3317): allowed -> GRANTED for the platform-signed
 /// build (signer rule) and the debug-key build (privileged branch only); denied -> DENIED for both (the allowlist gates both); no row -> the services fail to start, naming package and permission.
@@ -1515,6 +1526,11 @@ fn privapp_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
                 .iter()
                 .all(|l| left.app.contains(&format!("{PLATFORM_MODULE}: {l}"))),
         ));
+        // NetworkStatsAccess: GET_USAGE_STATS at its default with PACKAGE_USAGE_STATS granted reads the device summary of a device with no traffic
+        checks.push((
+            format!("row privapp: {signer}-signed priv-app reads an empty netstats device summary"),
+            !left.exited && netstats_lines(&left.app, "rx=0 tx=0 uid=-1"),
+        ));
         let left = privapp_run(
             root,
             args,
@@ -1535,6 +1551,10 @@ fn privapp_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
                 && left
                     .app
                     .contains(&format!("{PLATFORM_MODULE}: rollback SecurityException")),
+        ));
+        checks.push((
+            format!("row privapp: deny-permission, {signer}-signed priv-app is refused the netstats device summary, not its own uid's"),
+            !left.exited && netstats_lines(&left.app, "SecurityException"),
         ));
     }
     let left = privapp_run(root, args, work, "none-platform", &platform, None)?;

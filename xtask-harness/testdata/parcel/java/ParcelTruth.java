@@ -309,6 +309,7 @@ public class ParcelTruth {
         check("ConfigurationInfo", configurationInfo(), ConfigurationInfo.CREATOR);
         // IPackageInstallerSession.setChecksums' array element: a SHA-256 of 32 bytes (no padding) and a length that needs padding
         check("Checksum", new android.content.pm.Checksum(android.content.pm.Checksum.TYPE_WHOLE_SHA256, new byte[] {1, 2, 3, 4, 5}), android.content.pm.Checksum.CREATOR);
+        networkStats();
         // IPackageManager.getInstallSourceInfo: every name set (String8 update owner included) and a package source; then the services' answer, all null (no installer of record)
         check("InstallSourceInfo", new android.content.pm.InstallSourceInfo("com.example.init", null, "com.example.orig", "com.example.inst", "com.example.owner", 3),
                 android.content.pm.InstallSourceInfo.CREATOR);
@@ -2096,6 +2097,24 @@ public class ParcelTruth {
         i.pendingUserActionReason = 1;
         i.isAutoInstallingDependenciesEnabled = true;
         return i;
+    }
+
+    /// INetworkStatsSession's values: a table with a row in every column and the shape a query over no traffic has, a history with buckets and one that keeps only rx/tx bytes, a Wi-Fi template with each filter set.
+    static void networkStats() {
+        android.net.NetworkStats stats = new android.net.NetworkStats(4000L, 2);
+        stats.insertEntry(new android.net.NetworkStats.Entry("wlan0", 10007, 1, 3, 1, 1, 1, 11L, 2L, 13L, 4L, 5L));
+        check("NetworkStats", stats, android.net.NetworkStats.CREATOR);
+        check("NetworkStats:empty", new android.net.NetworkStats(4000L, 24), android.net.NetworkStats.CREATOR);
+        android.net.NetworkStatsHistory history = new android.net.NetworkStatsHistory(3_600_000L, 4, android.net.NetworkStatsHistory.FIELD_ALL);
+        history.recordData(1_000L, 7_200_000L, new android.net.NetworkStats.Entry("wlan0", 10007, 1, 0, 1, 1, 1, 7_000L, 70L, 3_000L, 30L, 2L));
+        check("NetworkStatsHistory", history, android.net.NetworkStatsHistory.CREATOR);
+        check("NetworkStatsHistory:empty", new android.net.NetworkStatsHistory(7_200_000L, 0, android.net.NetworkStatsHistory.FIELD_RX_BYTES | android.net.NetworkStatsHistory.FIELD_TX_BYTES),
+                android.net.NetworkStatsHistory.CREATOR);
+        check("NetworkTemplate", new android.net.NetworkTemplate.Builder(android.net.NetworkTemplate.MATCH_WIFI)
+                .setSubscriberIds(java.util.Set.of("310260000000000"))
+                .setWifiNetworkKeys(java.util.Set.of("atl-key"))
+                .setMeteredness(android.net.NetworkStats.METERED_YES)
+                .build(), android.net.NetworkTemplate.CREATOR);
     }
 
     static void check(String name, Parcelable p, Parcelable.Creator<?> creator) {
