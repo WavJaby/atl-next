@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! `SystemServer.startOtherServices` always starts UsageStatsService; ATL publishes `usagestats` so SystemServiceRegistry can create UsageStatsManager.
-//! AOSP's GET_USAGE_STATS app-op / PACKAGE_USAGE_STATS gate is retained: denied usage queries return null; permitted usage-history queries stay UNKNOWN_TRANSACTION because ATL records no usage.
+//! AOSP's GET_USAGE_STATS app-op / PACKAGE_USAGE_STATS gate is retained: denied usage queries return null. Events and per-package stats are the activity tasks' usage history (usage_log.rs);
+//! event and configuration stats stay UNKNOWN_TRANSACTION: ATL records neither.
 //! ATL has no app-standby controller: disabled bucket queries return EXEMPTED and inactivity queries return false. The bucket list needs AppIdleHistory's package set, so permitted list reads stay counted.
 
 use std::sync::Arc;
@@ -10,6 +11,8 @@ use atl_aidl::aidl::android::app::usage::IUsageStatsManager::{
 };
 use atl_parcelables::android::app::usage::{UsageEvents, UsageEventsQuery};
 use atl_parcelables::android::content::pm::ParceledListSlice;
+use atl_parcelables::codecs::android::app::usage::UsageEvents::UsageEvent;
+use atl_parcelables::usage_stats::UsageStats;
 use atl_services_types::{app_ops, permission};
 use binder::{
     BinderFeatures, ExceptionCode, Interface, SpIBinder, Status, StatusCode, ThreadState,
@@ -17,6 +20,7 @@ use binder::{
 
 use crate::appops::AppOps;
 use crate::packages::{PackageTable, Permissions};
+use crate::usage_log::{self, Event, InvalidEventType, PackageStats, UsageLog};
 
 /// IUsageStatsManager: the binder interface that UsageStatsManager uses.
 const INTERFACE: &str = "IUsageStatsManager";
@@ -30,6 +34,8 @@ const USER_CURRENT: i32 = -2;
 const USER_CURRENT_OR_SELF: i32 = -3;
 /// The only user ATL runs.
 const CURRENT_USER: i32 = 0;
+/// UserHandle.USER_NULL: a UsageEventsQuery that names no user.
+const USER_NULL: i32 = -10000;
 /// UsageStatsManager.STANDBY_BUCKET_EXEMPTED (UsageStatsManager.java).
 const STANDBY_BUCKET_EXEMPTED: i32 = 5;
 /// No AppStandbyController is present in ATL.
@@ -56,9 +62,40 @@ struct UsageStatsService {
     packages: Arc<PackageTable>,
     permissions: Arc<Permissions>,
     app_ops: AppOps,
+    history: Arc<UsageLog>,
 }
 
 impl Interface for UsageStatsService {}
+
+fn usage_stats(s: PackageStats) -> UsageStats {
+    UsageStats {
+        package_name: Some(s.package),
+        begin_time: s.begin,
+        end_time: s.end,
+        last_time_used: s.last_used,
+        last_time_visible: s.last_visible,
+        last_time_component_used: s.last_component_used,
+        total_time_in_foreground: s.total_foreground,
+        total_time_visible: s.total_visible,
+        launch_count: s.launch_count,
+        app_launch_count: s.app_launch_count,
+        activities: s.activities.into_iter().collect(),
+        ..UsageStats::default()
+    }
+}
+
+fn usage_event(e: Event) -> UsageEvent {
+    UsageEvent {
+        package_name: Some(e.activity.package),
+        class_name: Some(e.activity.class),
+        instance_id: e.instance,
+        task_root_package_name: Some(e.task_root.package),
+        task_root_class_name: Some(e.task_root.class),
+        event_type: e.kind,
+        time_stamp: e.time,
+        flags: 0,
+    }
+}
 
 fn refused(method: &str, code: ExceptionCode, message: String) -> Status {
     atl_diag::refused(INTERFACE, &format!("{method}: {message}"));
@@ -118,8 +155,31 @@ impl UsageStatsService {
         if permitted {
             return unimplemented(method);
         }
+        self.denied(method)
+    }
+
+    fn denied<T>(&self, method: &str) -> binder::Result<Option<T>> {
         atl_diag::answered(INTERFACE, &format!("{method}: PACKAGE_USAGE_STATS denied"));
         Ok(None)
+    }
+
+    /// The history's events of `[begin, end)`, of `kinds` and of `packages` (empty = all); null when there are none.
+    fn events(
+        &self,
+        method: &str,
+        (begin, end): (i64, i64),
+        kinds: &[i32],
+        packages: &[&str],
+    ) -> binder::Result<Option<UsageEvents>> {
+        let found = self
+            .history
+            .events(begin, end, usage_log::wall_ms(), kinds, packages)
+            .map_err(|InvalidEventType(kind)| {
+                illegal_argument(method, format!("invalid event type: {kind}"))
+            })?;
+        Ok(found.map(|events| UsageEvents {
+            events: events.into_iter().map(usage_event).collect(),
+        }))
     }
 
     /// AOSP UserController.handleIncomingUser for `allowAll = false`; ATL has only current user 0.
@@ -280,18 +340,23 @@ impl IUsageStatsManager for UsageStatsService {
 
     fn r#queryUsageStats(
         &self,
-        _bucket_type: i32,
-        _begin_time: i64,
-        _end_time: i64,
+        bucket_type: i32,
+        begin_time: i64,
+        end_time: i64,
         calling_package: Option<&str>,
         user_id: i32,
     ) -> binder::Result<Option<ParceledListSlice>> {
         let caller_uid = ThreadState::get_calling_uid();
-        let permitted = self.has_query_permission(caller_uid, calling_package)?;
-        if permitted {
-            self.incoming_user("queryUsageStats", caller_uid, user_id, true)?;
+        if !self.has_query_permission(caller_uid, calling_package)? {
+            return self.denied("queryUsageStats");
         }
-        self.query_result("queryUsageStats", permitted)
+        if self.incoming_user("queryUsageStats", caller_uid, user_id, true)? != CURRENT_USER {
+            return Ok(None);
+        }
+        let stats =
+            self.history
+                .usage_stats(bucket_type, begin_time, end_time, usage_log::wall_ms());
+        Ok(stats.map(|stats| ParceledListSlice::new(stats.into_iter().map(usage_stats).collect())))
     }
 
     fn r#queryConfigurationStats(
@@ -324,15 +389,15 @@ impl IUsageStatsManager for UsageStatsService {
 
     fn r#queryEvents(
         &self,
-        _begin_time: i64,
-        _end_time: i64,
+        begin_time: i64,
+        end_time: i64,
         calling_package: Option<&str>,
     ) -> binder::Result<Option<UsageEvents>> {
-        self.query(
-            "queryEvents",
-            ThreadState::get_calling_uid(),
-            calling_package,
-        )
+        let caller_uid = ThreadState::get_calling_uid();
+        if !self.has_query_permission(caller_uid, calling_package)? {
+            return self.denied("queryEvents");
+        }
+        self.events("queryEvents", (begin_time, end_time), &[], &[])
     }
 
     fn r#queryEventsWithFilter(
@@ -340,57 +405,91 @@ impl IUsageStatsManager for UsageStatsService {
         query: Option<&UsageEventsQuery>,
         calling_package: Option<&str>,
     ) -> binder::Result<Option<UsageEvents>> {
-        non_null("queryEventsWithFilter", query)?;
+        let query = non_null("queryEventsWithFilter", query)?;
         let calling_package = non_null("queryEventsWithFilter", calling_package)?;
-        self.query(
+        let caller_uid = ThreadState::get_calling_uid();
+        if !self.has_query_permission(caller_uid, Some(calling_package))? {
+            return self.denied("queryEventsWithFilter");
+        }
+        let own = i32::try_from(permission::user_id(caller_uid)).unwrap_or(i32::MAX);
+        let user_id = match query.user_id {
+            USER_NULL => own,
+            user => user,
+        };
+        self.enforce_cross_user_full("queryEventsWithFilter", caller_uid, user_id)?;
+        if user_id != CURRENT_USER {
+            return Ok(None);
+        }
+        let packages: Vec<&str> = query
+            .package_names
+            .iter()
+            .filter_map(Option::as_deref)
+            .collect();
+        self.events(
             "queryEventsWithFilter",
-            ThreadState::get_calling_uid(),
-            Some(calling_package),
+            (query.begin_time, query.end_time),
+            &query.event_types,
+            &packages,
         )
     }
 
     fn r#queryEventsForPackage(
         &self,
-        _begin_time: i64,
-        _end_time: i64,
+        begin_time: i64,
+        end_time: i64,
         calling_package: Option<&str>,
     ) -> binder::Result<Option<UsageEvents>> {
         let caller_uid = ThreadState::get_calling_uid();
         self.check_same_app("queryEventsForPackage", caller_uid, calling_package)?;
-        let _include_task_root = self.has_query_permission(caller_uid, calling_package)?;
-        unimplemented("queryEventsForPackage")
+        // AOSP notes the app-op to decide on the task roots, which its list form writes either way (ParcelableUsageEventList ignores mIncludeTaskRoots)
+        self.has_query_permission(caller_uid, calling_package)?;
+        let package = non_null("queryEventsForPackage", calling_package)?;
+        self.events(
+            "queryEventsForPackage",
+            (begin_time, end_time),
+            &[],
+            &[package],
+        )
     }
 
     fn r#queryEventsForUser(
         &self,
-        _begin_time: i64,
-        _end_time: i64,
+        begin_time: i64,
+        end_time: i64,
         user_id: i32,
         calling_package: Option<&str>,
     ) -> binder::Result<Option<UsageEvents>> {
         let caller_uid = ThreadState::get_calling_uid();
-        let permitted = self.has_query_permission(caller_uid, calling_package)?;
-        if permitted {
-            self.enforce_cross_user_full("queryEventsForUser", caller_uid, user_id)?;
+        if !self.has_query_permission(caller_uid, calling_package)? {
+            return self.denied("queryEventsForUser");
         }
-        self.query_result("queryEventsForUser", permitted)
+        self.enforce_cross_user_full("queryEventsForUser", caller_uid, user_id)?;
+        if user_id != CURRENT_USER {
+            return Ok(None);
+        }
+        self.events("queryEventsForUser", (begin_time, end_time), &[], &[])
     }
 
     fn r#queryEventsForPackageForUser(
         &self,
-        _begin_time: i64,
-        _end_time: i64,
+        begin_time: i64,
+        end_time: i64,
         user_id: i32,
         package: Option<&str>,
         calling_package: Option<&str>,
     ) -> binder::Result<Option<UsageEvents>> {
+        const METHOD: &str = "queryEventsForPackageForUser";
         let caller_uid = ThreadState::get_calling_uid();
-        let permitted = self.has_query_permission(caller_uid, calling_package)?;
-        if permitted {
-            self.enforce_cross_user_full("queryEventsForPackageForUser", caller_uid, user_id)?;
-            self.check_system_or_same_app("queryEventsForPackageForUser", caller_uid, package)?;
+        if !self.has_query_permission(caller_uid, calling_package)? {
+            return self.denied(METHOD);
         }
-        self.query_result("queryEventsForPackageForUser", permitted)
+        self.enforce_cross_user_full(METHOD, caller_uid, user_id)?;
+        self.check_system_or_same_app(METHOD, caller_uid, package)?;
+        let package = non_null(METHOD, package)?;
+        if user_id != CURRENT_USER {
+            return Ok(None);
+        }
+        self.events(METHOD, (begin_time, end_time), &[], &[package])
     }
 
     fn r#isAppStandbyEnabled(&self) -> binder::Result<bool> {
@@ -516,12 +615,14 @@ pub fn new_binder(
     packages: Arc<PackageTable>,
     permissions: Arc<Permissions>,
     app_ops: AppOps,
+    history: Arc<UsageLog>,
 ) -> SpIBinder {
     BnUsageStatsManager::new_binder(
         UsageStatsService {
             packages,
             permissions,
             app_ops,
+            history,
         },
         BinderFeatures::default(),
     )
@@ -556,6 +657,7 @@ mod tests {
                 packages: table,
                 permissions,
                 app_ops,
+                history: Arc::new(UsageLog::new(1_000)),
             },
             uid,
         )
@@ -577,16 +679,46 @@ mod tests {
     }
 
     #[test]
-    fn denied_usage_query_is_null_and_permitted_history_stays_counted() {
+    fn denied_usage_query_is_null_and_unrecorded_stats_stay_counted() {
         let (service, _) = service();
         let denied: Option<()> = service
-            .query_result("queryUsageStats", false)
+            .query_result("queryEventStats", false)
             .expect("permission denial is a null result");
         assert_eq!(denied, None);
         let error = service
-            .query_result::<()>("queryUsageStats", true)
-            .expect_err("recorded usage is not available");
+            .query_result::<()>("queryEventStats", true)
+            .expect_err("event stats are not recorded");
         assert_eq!(error.transaction_error(), StatusCode::UNKNOWN_TRANSACTION);
+    }
+
+    #[test]
+    fn events_are_the_history_of_the_asked_packages_and_types() {
+        let (service, _) = service();
+        for (package, time) in [("org.a", 2_000), ("org.b", 3_000)] {
+            service.history.report(Event {
+                kind: usage_log::ACTIVITY_RESUMED,
+                activity: usage_log::Component {
+                    package: package.to_owned(),
+                    class: format!("{package}.Main"),
+                },
+                instance: 1,
+                task_root: usage_log::Component::default(),
+                time,
+            });
+        }
+        let found = |kinds: &[i32], packages: &[&str]| {
+            service
+                .events("test", (0, 4_000), kinds, packages)
+                .expect("valid query")
+                .map(|e| e.events.iter().map(|e| e.time_stamp).collect::<Vec<_>>())
+        };
+        assert_eq!(found(&[], &[]), Some(vec![2_000, 3_000]));
+        assert_eq!(found(&[], &["org.b"]), Some(vec![3_000]));
+        assert_eq!(found(&[usage_log::ACTIVITY_PAUSED], &[]), None);
+        let bad = service
+            .events("test", (0, 4_000), &[99], &[])
+            .expect_err("no such event type");
+        assert_eq!(bad.exception_code(), ExceptionCode::ILLEGAL_ARGUMENT);
     }
 
     #[test]

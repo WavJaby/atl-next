@@ -23,6 +23,10 @@ pub mod android {
         pub mod PendingIntent;
         pub mod ServiceStartArgs;
         pub mod SyncNotedAppOp;
+        pub mod usage {
+            pub mod UsageEvents;
+            pub mod UsageEventsQuery;
+        }
         pub mod job {
             pub mod JobInfo;
             pub mod JobParameters;

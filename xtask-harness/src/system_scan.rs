@@ -7,7 +7,8 @@
 //! - row `platform`: package `android` (framework-res, scanned from /system/framework) is uid 1000, FLAG_SYSTEM, at that path, signed by the platform role (`getPackageInfo("android", GET_SIGNING_CERTIFICATES)` in the fixture).
 //! - row `signature` (`signature_arm`): a platform-signed fixture (java/platform-fixture) holds package android's signature permission GRANT_RUNTIME_PERMISSIONS; a testkey-signed control does not.
 //! - row `privapp` (`privapp_arm`): the same fixture in /product/priv-app holds android's signature|privileged CHANGE_COMPONENT_ENABLED_STATE only by the product privapp allowlist, and with it MANAGE_ROLLBACKS reads the rollback service (no rollbacks, a commit reported unavailable); no row fails the start.
-//! - row `install-session` (`install_session_arm`): a store in /product/priv-app (testdata/session-installer) abandons one PackageInstaller session, installs a base + split APK through another, hears
+//! - row `install-session` (`install_session_arm`): a store in /product/priv-app (testdata/session-installer) reads another app's process state and usage history while it is on screen
+//!   (testdata/usage-target), abandons one PackageInstaller session, installs a base + split APK through another, hears
 //!   PACKAGE_ADDED and STATUS_SUCCESS, and the installed app, started as the desktop's launcher does (atld control `start`), runs with its split. Then, with the store on screen, it updates the installed
 //!   app, is refused a downgrade, and updates itself (a system package): only its processes end, the run goes on, run-apk's app-ended rule stays false, and the new version runs from /data/app.
 //! - row `user-partition` (`user_partition_arm`, plan u1a): the privapp row's fixture and allowlist, as plain copies under a fresh data root's `partitions/product` (no `--file`), are scanned,
@@ -1324,6 +1325,7 @@ fn privapp_start(rt: Runtime, dir: &Path) -> Result<PrivappLeft> {
 fn install_session_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
     const STORE: &str = "com.example.atlsessioninstaller";
     const TARGET: &str = "com.example.atlsessiontarget";
+    const WATCHED: &str = "com.example.atlusagetarget";
     let rt = fixture_runtime(root, args)?;
     let dir = work.join("install-session");
     let fixtures = root.join("xtask-harness/testdata");
@@ -1351,6 +1353,7 @@ fn install_session_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode
     std::fs::copy(build_v2("session-target")?, assets.join("target2.apk"))?;
     std::fs::copy(build_v2("session-installer")?, assets.join("self2.apk"))?;
     let store = build("session-installer", Some(&assets))?;
+    let watched = build("usage-target", None)?;
     // the store is an activity, so its app needs a window (without one ActivityManager ends it) and hwui a GL driver
     let nested = crate::nested_wayland::NestedCompositor::start(&dir.join("nested"))?;
     let rt = fixture_runtime(root, args)?
@@ -1358,6 +1361,13 @@ fn install_session_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode
         .with_gl_driver(root)?
         .with_ui("gtk")
         .with_wayland(&nested.socket)
+        .with_fixture_file(
+            watched,
+            &format!(
+                "{}/app/AtlUsageTarget/AtlUsageTarget.apk",
+                atl_android_paths::PRODUCT
+            ),
+        )
         .with_fixture_file(
             store,
             &format!(
@@ -1395,6 +1405,34 @@ fn install_session_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode
         .every(LOOP_POLL),
         &mut atld,
     );
+    // another app on screen and gone, as the store reads it (testdata/session-installer Usage)
+    let watching = |t: &str| t.contains("AtlSession: usage watching");
+    let watched_read = |t: &str| t.contains("AtlSession: usage stats ");
+    let mut outcome = until_child(
+        &Wait::log(
+            "system-scan-install-session-usage-watching",
+            format!("the store did not watch within {LIMIT:?}"),
+            LIMIT,
+            &store_log,
+            &watching,
+        )
+        .every(LOOP_POLL),
+        &mut atld,
+    )
+    .is_ok()
+        && run.control(&format!("start {WATCHED}/.Main")).is_ok()
+        && until_child(
+            &Wait::log(
+                "system-scan-install-session-usage",
+                format!("the store did not read the usage of {WATCHED} within {LIMIT:?}"),
+                LIMIT,
+                &store_log,
+                &watched_read,
+            )
+            .every(LOOP_POLL),
+            &mut atld,
+        )
+        .is_ok();
     // the desktop's launcher starts it: a store's own start of another package's activity in a new task is not modelled (activity_start.rs)
     let log = run.log(TARGET);
     let started = |t: &str| t.contains("AtlSessionTarget: started");
@@ -1406,7 +1444,7 @@ fn install_session_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode
         &started,
     )
     .every(LOOP_POLL);
-    let mut outcome = run.control(&format!("start {TARGET}/.Main")).is_ok()
+    outcome &= run.control(&format!("start {TARGET}/.Main")).is_ok()
         && until_child(&done, &mut atld).is_ok();
     // the store's updates, on screen (the installed app starts them, testdata/session-target): the last one kills the store
     let services_log = run.log("services");
@@ -1443,7 +1481,33 @@ fn install_session_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode
     drop(nested);
     let read = atl_diag::logfiles::read;
     let (store, target) = (read(&store_log), read(&log));
+    let watched = read(&run.log(WATCHED));
     let checks = [
+        (
+            "an app on screen is PROCESS_STATE_TOP to another",
+            &store,
+            "AtlSession: usage on screen state=2",
+        ),
+        (
+            "and no longer once it left",
+            &store,
+            "AtlSession: usage left the screen",
+        ),
+        (
+            "usage events: resumed, paused, stopped",
+            &store,
+            "AtlSession: usage events=[1, 2, 23]",
+        ),
+        (
+            "usage stats of the time on screen",
+            &store,
+            "AtlSession: usage stats foreground=true used=true",
+        ),
+        (
+            "without PACKAGE_USAGE_STATS an app reads its own events only",
+            &watched,
+            "AtlUsageTarget: all=false self=true",
+        ),
         (
             "abandoned session is gone",
             &store,

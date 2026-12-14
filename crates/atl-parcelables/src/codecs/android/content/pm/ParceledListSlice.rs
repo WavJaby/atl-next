@@ -27,6 +27,7 @@ use crate::codecs::android::app::ServiceStartArgs::ServiceStartArgs;
 use crate::codecs::android::app::job::JobInfo::JobInfo;
 use crate::parcel::*;
 use crate::parts::*;
+use crate::usage_stats::UsageStats;
 
 /// `IBinder.getSuggestedMaxIpcSizeBytes()`: 64 KiB (IBinder.java).
 const MAX_IPC_SIZE: i32 = 64 * 1024;
@@ -108,6 +109,8 @@ elements! {
     PackageManager_Property => "android.content.pm.PackageManager$Property",
     // IPackageInstaller.getMySessions / getAllSessions
     PackageInstaller_SessionInfo => "android.content.pm.PackageInstaller$SessionInfo",
+    // IUsageStatsManager.queryUsageStats
+    UsageStats => "android.app.usage.UsageStats",
 }
 
 /// AIDL names it raw (`ParceledListSlice`) and typed (`ParceledListSlice<ApplicationStartInfo>`) alike, so the type parameter is only a marker (default `()`, as `opaque!` does for the generic ones): the
@@ -166,24 +169,43 @@ impl<T> std::fmt::Debug for ParceledListSlice<T> {
     }
 }
 
-/// Writes int32 1 and the element for each of `items` while the parcel is below [`MAX_IPC_SIZE`]; how many it wrote.
-fn write_elements(p: &mut In<'_>, items: &[Element]) -> Result<usize> {
-    let mut n = 0;
-    for item in items {
-        if p.get_data_size() >= MAX_IPC_SIZE {
-            break;
-        }
+/// Writes the element at an index.
+pub(crate) type WriteItem = Box<dyn Fn(&mut In<'_>, usize) -> Result<()> + Send + Sync>;
+
+/// Writes int32 1 and each element from `from` to `len` while the parcel is below [`MAX_IPC_SIZE`]; the index it stopped at.
+fn write_chunk(p: &mut In<'_>, from: usize, len: usize, item: &WriteItem) -> Result<usize> {
+    let mut i = from;
+    while i < len && p.get_data_size() < MAX_IPC_SIZE {
         w_i32(p, 1)?;
-        item.write(p)?;
-        n += 1;
+        item(p, i)?;
+        i += 1;
     }
-    Ok(n)
+    Ok(i)
 }
 
-/// The binder a split list ends with (BaseParceledListSlice.writeToParcel's anonymous Binder): FIRST_CALL_TRANSACTION with an index answers no exception, then the elements from that index while the reply is
-/// below the limit, then int32 0 if some are left. Java calls it with a plain Parcel, so its class takes no interface token.
+/// The `len` elements of a sliced list: inline while they fit, then int32 0 and a [`Retriever`] for the rest.
+pub(crate) fn write_split(p: &mut In<'_>, len: usize, item: WriteItem) -> Result<()> {
+    if write_chunk(p, 0, len, &item)? < len {
+        w_i32(p, 0)?;
+        let rest = Retriever { len, item };
+        w_binder(p, &Some(Binder::new(rest).as_binder()))?;
+    }
+    Ok(())
+}
+
+/// The int32 1 before an inline element; a split list (int32 0) is refused as `what`.
+pub(crate) fn r_split_marker(p: &In<'_>, what: &'static str) -> Result<()> {
+    match r_i32(p)? {
+        1 => Ok(()),
+        _ => Err(crate::refuse(what)),
+    }
+}
+
+/// The binder a split list ends with (BaseParceledListSlice.writeToParcel's anonymous Binder, the same in ParcelableUsageEventList): FIRST_CALL_TRANSACTION with an index answers no exception, then the
+/// elements from that index while the reply is below the limit, then int32 0 if some are left. Java calls it with a plain Parcel, so its class takes no interface token.
 struct Retriever {
-    items: Vec<Element>,
+    len: usize,
+    item: WriteItem,
 }
 
 impl Remotable for Retriever {
@@ -201,9 +223,11 @@ impl Remotable for Retriever {
             return Err(StatusCode::UNKNOWN_TRANSACTION);
         }
         let from = usize::try_from(r_i32(data)?).map_err(|_| StatusCode::BAD_VALUE)?;
-        let rest = self.items.get(from..).ok_or(StatusCode::BAD_VALUE)?;
+        if from > self.len {
+            return Err(StatusCode::BAD_VALUE);
+        }
         w_i32(reply, 0)?; // Parcel.writeNoException
-        if write_elements(reply, rest)? < rest.len() {
+        if write_chunk(reply, from, self.len, &self.item)? < self.len {
             w_i32(reply, 0)?;
         }
         Ok(())
@@ -236,15 +260,12 @@ impl<T> Part for ParceledListSlice<T> {
                 "android.content.pm.ParceledListSlice (mixed classes)",
             ));
         }
-        let inline = write_elements(p, &self.items)?;
-        if inline < self.items.len() {
-            w_i32(p, 0)?;
-            let rest = Retriever {
-                items: self.items.clone(),
-            };
-            w_binder(p, &Some(Binder::new(rest).as_binder()))?;
-        }
-        Ok(())
+        let items = self.items.clone();
+        write_split(
+            p,
+            items.len(),
+            Box::new(move |p, i| items.get(i).map_or(Ok(()), |item| item.write(p))),
+        )
     }
 
     /// The inline form only: every element follows (the int32 1 before each). A list the sender split (an int32 0 and a binder to fetch the rest) or of a class with no row is refused.
@@ -264,11 +285,9 @@ impl<T> Part for ParceledListSlice<T> {
             ));
         };
         let items = (0..n)
-            .map(|_| match r_i32(p)? {
-                1 => read(p),
-                _ => Err(crate::refuse(
-                    "android.content.pm.ParceledListSlice (split list)",
-                )),
+            .map(|_| {
+                r_split_marker(p, "android.content.pm.ParceledListSlice (split list)")?;
+                read(p)
             })
             .collect::<Result<_>>()?;
         Ok(ParceledListSlice {

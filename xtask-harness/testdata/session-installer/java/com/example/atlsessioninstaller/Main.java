@@ -36,6 +36,7 @@ public class Main extends Activity {
                     + " code=" + info.sourceDir);
             return;
         }
+        new Thread(() -> Usage.watch(this)).start();
         IntentFilter added = new IntentFilter(Intent.ACTION_PACKAGE_ADDED);
         added.addDataScheme("package");
         getApplicationContext().registerReceiver(new BroadcastReceiver() {

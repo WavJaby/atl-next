@@ -80,3 +80,13 @@ pub const TOOLKIT_SET_FRAME_RATE_READ_ONLY: bool = read_only_flag(
     VIEW_FLAGS,
     "android.view.flags.toolkit_set_frame_rate_read_only",
 );
+
+/// android.app.usage (core/java/android/app/usage/flags.aconfig, module `android.app.usage.flags-aconfig`).
+const USAGE_FLAGS: &str = include_str!(concat!(
+    env!("OUT_DIR"),
+    "/android.app.usage.flags-aconfig.aconfig.txt"
+));
+
+/// `android.app.usage.Flags.useParceledList()`: UsageEvents' list form; the codec (codecs/android/app/usage/UsageEvents.rs) models no other.
+pub const USE_PARCELED_LIST: bool =
+    read_only_flag(USAGE_FLAGS, "android.app.usage.use_parceled_list");

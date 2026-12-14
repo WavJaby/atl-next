@@ -4,5 +4,6 @@
     <privapp-permissions package="com.example.atlsessioninstaller">
         <permission name="android.permission.INSTALL_PACKAGES" />
         <permission name="com.android.permission.USE_INSTALLER_V2" />
+        <permission name="android.permission.PACKAGE_USAGE_STATS" />
     </privapp-permissions>
 </permissions>

@@ -1366,6 +1366,11 @@ impl ActivityManager {
         Arc::clone(&self.inner.atm)
     }
 
+    /// The activity usage history `usagestats` answers from.
+    pub fn usage_log(&self) -> Arc<crate::usage_log::UsageLog> {
+        self.inner.atm.usage_log()
+    }
+
     /// The PendingIntent records (pending_intent.rs): ActivityTaskService::startActivityIntentSender sends an activity record through them.
     pub(crate) fn pending_intents(&self) -> &PendingIntents {
         &self.inner.pending

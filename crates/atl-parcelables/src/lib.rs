@@ -20,6 +20,7 @@ pub mod parcel;
 pub mod parts;
 pub mod squash;
 pub mod task_info;
+pub mod usage_stats;
 
 pub use opaque::{NICHE, Niche, refuse};
 

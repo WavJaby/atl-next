@@ -358,6 +358,15 @@ impl<K: Clone + PartialEq, O: Clone, L, I, R: Cancelled<K>> Machine<K, O, L, I, 
         self.find(token).map(|(task, _)| task)
     }
 
+    /// Every record of every Task, with its Task and phase (the usage log's look at the stack).
+    pub fn stack(&self) -> impl Iterator<Item = (TaskId, &K, &O, Phase)> {
+        self.tasks.iter().flat_map(|(task, records)| {
+            records
+                .iter()
+                .map(move |r| (*task, &r.token, &r.owner, r.phase))
+        })
+    }
+
     /// TaskView identity follows the base intent; this root is the first live record from bottom.
     pub fn root_of(&self, task: TaskId) -> Option<&K> {
         self.tasks

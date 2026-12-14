@@ -357,6 +357,11 @@ public class ParcelTruth {
         check("NotificationChannelGroup:bare", new NotificationChannelGroup("bare", "Bare"), NotificationChannelGroup.CREATOR);
         // INotificationManager.createNotificationChannelGroups' argument / getNotificationChannelGroups' reply: each element carries a nested slice of channels
         check("ParceledListSlice:groups", new ParceledListSlice<>(Arrays.asList(notificationChannelGroup("g"), new NotificationChannelGroup("bare", "Bare"))), ParceledListSlice.CREATOR);
+        check("UsageStats", usageStats("com.example.app"), android.app.usage.UsageStats.CREATOR);
+        check("ParceledListSlice:usage", new ParceledListSlice<>(Arrays.asList(usageStats("com.example.app"), usageStats("com.example.other"))), ParceledListSlice.CREATOR);
+        check("UsageEvents", new android.app.usage.UsageEvents(Arrays.asList(usageEvent(1, 1000L), usageEvent(23, 2000L)), new String[] {"com.example.app", "com.example.app.Main"}, true), android.app.usage.UsageEvents.CREATOR);
+        check("UsageEvents:empty", new android.app.usage.UsageEvents(new java.util.ArrayList<>(), new String[0], true), android.app.usage.UsageEvents.CREATOR);
+        check("UsageEventsQuery", new android.app.usage.UsageEventsQuery.Builder(5L, 9L).setEventTypes(1, 2).setPackageNames("com.example.app", "com.example.other").build(), android.app.usage.UsageEventsQuery.CREATOR);
         ClientTransaction transaction = new ClientTransaction();
         transaction.addTransactionItem(new LaunchActivityItem(null, intent, 3, activity, config, new Configuration(), 0,
                 "com.example.referrer", null, 2, null, null, null, null, null, true, null, null, null, null, false, null, null,
@@ -1767,6 +1772,39 @@ public class ParcelTruth {
         c.setOriginalImportance(NotificationManager.IMPORTANCE_LOW);
         c.lockFields(NotificationChannel.USER_LOCKED_SOUND);
         return c;
+    }
+
+    /// A UsageStats with every modelled field off its default.
+    static android.app.usage.UsageStats usageStats(String pkg) {
+        android.app.usage.UsageStats s = new android.app.usage.UsageStats();
+        s.mPackageName = pkg;
+        s.mBeginTimeStamp = 1;
+        s.mEndTimeStamp = 2;
+        s.mLastTimeUsed = 3;
+        s.mLastTimeVisible = 4;
+        s.mLastTimeComponentUsed = 5;
+        s.mLastTimeForegroundServiceUsed = 6;
+        s.mTotalTimeInForeground = 7;
+        s.mTotalTimeVisible = 8;
+        s.mTotalTimeForegroundServiceUsed = 9;
+        s.mLaunchCount = 10;
+        s.mAppLaunchCount = 11;
+        s.mLastEvent = 12;
+        s.mActivities.put(2, 1);
+        s.mActivities.put(7, 2);
+        return s;
+    }
+
+    /// An activity event with every field of a payload-free event set.
+    static android.app.usage.UsageEvents.Event usageEvent(int type, long time) {
+        android.app.usage.UsageEvents.Event e = new android.app.usage.UsageEvents.Event(type, time);
+        e.mPackage = "com.example.app";
+        e.mClass = "com.example.app.Main";
+        e.mInstanceId = 3;
+        e.mTaskRootPackage = "com.example.app";
+        e.mTaskRootClass = "com.example.app.Root";
+        e.mFlags = 1;
+        return e;
     }
 
     /// A NotificationChannelGroup with every parcelled field off its default: description, blocked, a locked field and one channel.

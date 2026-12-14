@@ -872,6 +872,7 @@ fn main() -> Result<()> {
                 Arc::clone(&table),
                 Arc::clone(&uid_views),
             ),
+            activity.usage_log(),
         ),
     )
     .context("addService usagestats")?;

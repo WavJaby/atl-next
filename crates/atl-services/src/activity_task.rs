@@ -54,6 +54,7 @@ use crate::permission_request;
 use crate::tasks::{TaskId, Tasks};
 use crate::token;
 use crate::uid_state::Activity;
+use crate::usage_log::{self, UsageLog};
 use atl_parcelables::android::content::pm::{ActivityInfo, ConfigurationInfo};
 use atl_parcelables::android::content::res::Configuration;
 use atl_parcelables::codecs::android::content::pm::ResolveInfo::Resolved;
@@ -369,6 +370,10 @@ pub struct ActivityTasks {
     idents: AtomicI32,
     /// the machine's settled state as last logged; written only under the machine lock (note_settle)
     settled: AtomicBool,
+    /// the phases as usage events last saw them; written only under the machine lock (note_settle)
+    seen: Mutex<usage_log::Tracker<SpIBinder>>,
+    /// the activity history `usagestats` answers from
+    usage: Arc<UsageLog>,
     /// The test-only `--hold-attach-launch`: the process name whose waiting records are never launched at its attach (the deliberate break of the app gate's cross-package sub-gate)
     held: Mutex<Option<String>>,
     /// The test-only `--no-intent-sender-start`: startActivityIntentSender answers START_SUCCESS and starts nothing (the deliberate break of the app gate's intent-sender row)
@@ -391,6 +396,8 @@ impl ActivityTasks {
             procs: Mutex::new(Vec::new()),
             idents: AtomicI32::new(0),
             settled: AtomicBool::new(true),
+            seen: Mutex::new(usage_log::Tracker::default()),
+            usage: Arc::new(UsageLog::new(usage_log::wall_ms())),
             held: Mutex::new(None),
             drop_intent_sender: AtomicBool::new(false),
         }
@@ -432,8 +439,9 @@ impl ActivityTasks {
     }
 
     /// Logs each change of the machine's settled state: `activity unsettled` once a launch, start or lifecycle step is sent and not acknowledged, `activity settled` once all is. run-apk reads the last one.
-    /// Called under the machine lock, before the commands are sent, so the line precedes the acks it can cause.
+    /// Called under the machine lock, before the commands are sent, so the line precedes the acks it can cause. Every machine change comes through here, so the usage events are told here too.
     fn note_settle(&self, m: &Lifecycle) {
+        self.note_usage(m);
         let now = m.settled();
         if self.settled.swap(now, Ordering::Relaxed) != now {
             let state = if now { "settled" } else { "unsettled" };
@@ -442,6 +450,31 @@ impl ActivityTasks {
                 atl_diag::wall_stamp()
             ));
         }
+    }
+
+    /// Records the usage events of the phase changes since the last look.
+    fn note_usage(&self, m: &Lifecycle) {
+        let records = m.stack().map(|(task, token, owner, phase)| {
+            let root = m.root_of(task).and_then(|t| m.owner(t)).unwrap_or(owner);
+            usage_log::Observed {
+                token,
+                phase,
+                activity: (&owner.package, &owner.component),
+                task_root: (&root.package, &root.component),
+            }
+        });
+        let events = self
+            .seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .observe(records, usage_log::wall_ms());
+        for event in events {
+            self.usage.report(event);
+        }
+    }
+
+    pub(crate) fn usage_log(&self) -> Arc<UsageLog> {
+        Arc::clone(&self.usage)
     }
 
     /// The transaction item of one step of `token`'s record, which runs in the process `pid`. None: a launch of a package that is no longer installed (counted, never reached).
