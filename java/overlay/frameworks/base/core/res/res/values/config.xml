@@ -5,4 +5,6 @@
     <bool name="config_voice_capable">false</bool>
     <bool name="config_sms_capable">false</bool>
     <bool name="config_mobile_data_capable">false</bool>
+    <!-- AppWidgetService without FEATURE_APP_WIDGETS (no widget host here): SystemServers and AppWidgetHosts other condition. The service is atl-services appwidget.rs. -->
+    <bool name="config_enableAppWidgetService">true</bool>
 </resources>

@@ -73,6 +73,8 @@ pub mod alarm;
 #[cfg(feature = "converter")]
 pub mod appops;
 #[cfg(feature = "converter")]
+pub mod appwidget;
+#[cfg(feature = "converter")]
 pub mod audio;
 #[cfg(feature = "converter")]
 pub mod auth;

@@ -1312,6 +1312,7 @@ public class Main extends Activity {
         Log.i("AtlTest", "keyguard: " + keyguard());
         Log.i("AtlTest", "credential: " + credential());
         Log.i("AtlTest", "crossprofileapps: " + crossProfile());
+        Log.i("AtlTest", "appwidget: " + appWidgets());
         Log.i("AtlTest", "restrictions: " + restrictions());
         Log.i("AtlTest", "grammatical: " + grammatical());
         Log.i("AtlTest", "biometric: " + biometric());
@@ -2962,6 +2963,37 @@ public class Main extends Activity {
             }
         }
         return r.toString().trim();
+    }
+
+    /**
+     * AppWidgetManager and AppWidgetHost with no widget host (AOSP config_enableAppWidgetService): the app's provider has no ids, no provider is listed, another package's ids are refused, a host is handed
+     * consecutive ids and binds nothing; "absent" without the manager; else what it threw.
+     */
+    private String appWidgets() {
+        try {
+            android.appwidget.AppWidgetManager manager = android.appwidget.AppWidgetManager.getInstance(this);
+            if (manager == null) {
+                return "absent";
+            }
+            android.content.ComponentName own = new android.content.ComponentName(this, "com.example.atltest.NoProvider");
+            int ids = manager.getAppWidgetIds(own).length;
+            int providers = manager.getInstalledProviders().size();
+            String other = "none";
+            try {
+                manager.getAppWidgetIds(new android.content.ComponentName("android", "com.example.atltest.NoProvider"));
+            } catch (SecurityException e) {
+                other = "SecurityException";
+            }
+            android.appwidget.AppWidgetHost host = new android.appwidget.AppWidgetHost(this, 1);
+            host.startListening();
+            int first = host.allocateAppWidgetId();
+            boolean allocated = first > 0 && host.allocateAppWidgetId() == first + 1;
+            boolean bound = manager.bindAppWidgetIdIfAllowed(first, own);
+            host.stopListening();
+            return "ids=" + ids + " providers=" + providers + " other=" + other + " allocated=" + allocated + " bound=" + bound;
+        } catch (Throwable t) {
+            return "threw " + t;
+        }
     }
 
     /** CredentialManager on a device whose user enabled no provider: the app's own component is not enabled, and getCredential ends in the no-credential error; "absent" without the manager; else what it threw. */

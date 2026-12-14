@@ -239,7 +239,7 @@ const MEDIAPLAYER: &str = "AtlTest: mediaplayer: ";
 const MEDIAPLAYER_START: &str = "MediaPlayerNative: start called in state 1";
 /// The names for which an ordinary app's getSystemService answers null today (`!`: throws): services ATL does not publish, or that a phone also hides from an app without the hardware or the permission.
 /// The literal is what the run shows, not what a phone answers: publishing a service takes its name out.
-const NULL_SERVICES: &str = "adb advanced_protection ambient_context app_function app_hibernation app_prediction appwidget attestation_verification authentication_policy blocked_numbers broadcastradio bugreport color_display! consumer_ir content_capture contexthub contextual_search dataloader_manager device_lock device_state! dream dynamic_system ecm_enhanced_confirmation ethernet face file_integrity fingerprint font game hardware_properties hdmi_control healthconnect incremental intrusion_detection ipsec iris lights media_metrics media_quality media_router! midi nearby netd netpolicy network_score network_watchlist oem_lock on_device_intelligence pac_proxy people permission_controller! persistent_data_block ranging reboot_readiness recovery role rttmanager search! search_ui security_state sensor_privacy serial servicediscovery shared_connectivity smartspace soundtrigger supervision system_update test_network! textservices time_detector time_manager time_zone_detector translation transparency tv_ad tv_input tv_interactive_app tv_tuner_resource_mgr ui_translation usb uwb virtualdevice virtualization vpn_management! vrmanager wallpaper_effects_generation wearable_sensing webviewupdate wifi wifi_usd wifiaware wifip2p wifirtt wifiscanner";
+const NULL_SERVICES: &str = "adb advanced_protection ambient_context app_function app_hibernation app_prediction attestation_verification authentication_policy blocked_numbers broadcastradio bugreport color_display! consumer_ir content_capture contexthub contextual_search dataloader_manager device_lock device_state! dream dynamic_system ecm_enhanced_confirmation ethernet face file_integrity fingerprint font game hardware_properties hdmi_control healthconnect incremental intrusion_detection ipsec iris lights media_metrics media_quality media_router! midi nearby netd netpolicy network_score network_watchlist oem_lock on_device_intelligence pac_proxy people permission_controller! persistent_data_block ranging reboot_readiness recovery role rttmanager search! search_ui security_state sensor_privacy serial servicediscovery shared_connectivity smartspace soundtrigger supervision system_update test_network! textservices time_detector time_manager time_zone_detector translation transparency tv_ad tv_input tv_interactive_app tv_tuner_resource_mgr ui_translation usb uwb virtualdevice virtualization vpn_management! vrmanager wallpaper_effects_generation wearable_sensing webviewupdate wifi wifi_usd wifiaware wifip2p wifirtt wifiscanner";
 
 /// Main.onCreate's lines for services an app reaches through a manager that is null without them: (servicemanager name, line prefix, expected value; None = derived from the host, [`service_want`]). A missing service logs `absent`.
 /// connectivity: [`connectivity_want`].
@@ -318,7 +318,13 @@ const NULL_SERVICES: &str = "adb advanced_protection ambient_context app_functio
 /// the shipped Java jar renamed (jarjar, `android.net.connectivity.` prefix; atl-aidl's `--rust_jarjar_rules`), so a stub with the source descriptor answers BAD_TYPE and the call throws IllegalArgumentException (gms.persistent's crash loop);
 /// a desktop has no radio idle state, so the default network is active (rule 3).
 /// sync: Main.sync, ContentResolver.requestSync(account, authority, extras) and requestSync(SyncRequest): the services parse the SyncRequest (BAD_VALUE without its codec) and hand both to the SyncManager they lack ([`SYNC_HANDOVER`]).
-const SERVICE_LINES: [(&str, &str, Option<&str>); 46] = [
+/// appwidget: Main.appWidgets with no widget host (appwidget.rs): no provider listed or bound, ids handed to a host, another package's provider refused.
+const SERVICE_LINES: [(&str, &str, Option<&str>); 47] = [
+    (
+        "appwidget",
+        "AtlTest: appwidget: ",
+        Some("ids=0 providers=0 other=SecurityException allocated=true bound=false"),
+    ),
     (
         "auth",
         "AtlTest: biometric: ",
@@ -659,8 +665,17 @@ const SYNC_HANDOVER: &str = "IContentService.scheduleSync (no SyncManager)";
 /// locale: Main.locales' own getApplicationLocales: the empty list is also what a reply without a LocaleList would make of an app that sets none, so the count shows the service answered.
 /// netstats: a missing getUidStats / getTotalStats reads back as null stats = UNSUPPORTED -1 too; only the count tells them apart.
 /// account / deviceidle: a missing getAccountsAsUser / isPowerSaveWhitelistApp reads back as an empty array / false too; only the count tells them apart.
+/// appwidget: a missing getAppWidgetIds / bindAppWidgetId reads back as an empty array / false too; only the count tells them apart.
 /// performance_hint: libandroid surfaces any Binder failure as a null legacy session. Confirm HintManagerService deliberately refused creation.
-const SERVICE_CALLS: [(&str, &str); 19] = [
+const SERVICE_CALLS: [(&str, &str); 21] = [
+    (
+        "appwidget",
+        "IAppWidgetService.getAppWidgetIds (nothing bound)",
+    ),
+    (
+        "appwidget",
+        "IAppWidgetService.bindAppWidgetId (no provider: false)",
+    ),
     (
         "performance_hint",
         "IHintManager.createHintSessionWithConfig (no ADPF)",

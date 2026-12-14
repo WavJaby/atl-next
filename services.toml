@@ -1024,3 +1024,15 @@ mirrors = [
     "frameworks/base/services/core/java/com/android/server/pm/verify/domain/DomainVerificationEnforcer.java#assertApprovedUserSelector",
     "frameworks/base/services/core/java/com/android/server/pm/verify/domain/DomainVerificationEnforcer.java#assertOwnerQuerent",
 ]
+
+[appwidget]
+src = ["crates/atl-services/src/appwidget.rs"]
+mirrors = [
+    "frameworks/base/services/java/com/android/server/SystemServer.java#startOtherServices",
+    "frameworks/base/services/appwidget/java/com/android/server/appwidget/AppWidgetServiceImpl.java#startListening",
+    "frameworks/base/services/appwidget/java/com/android/server/appwidget/AppWidgetServiceImpl.java#allocateAppWidgetId",
+    "frameworks/base/services/appwidget/java/com/android/server/appwidget/AppWidgetServiceImpl.java#incrementAndGetAppWidgetIdLocked",
+    "frameworks/base/services/appwidget/java/com/android/server/appwidget/AppWidgetServiceImpl.java#bindAppWidgetId",
+    "frameworks/base/services/appwidget/java/com/android/server/appwidget/AppWidgetServiceImpl.java#getAppWidgetIds",
+    "frameworks/base/services/appwidget/java/com/android/server/appwidget/AppWidgetServiceImpl.java#getInstalledProvidersForProfile",
+]

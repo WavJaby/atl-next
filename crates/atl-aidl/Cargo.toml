@@ -157,6 +157,7 @@ types = [
     "android.app.admin.IDevicePolicyManager", # the device_policy service (device_policy.rs)
     "android.app.usage.IUsageStatsManager", # the usage stats service (usagestats.rs)
     "android.app.usage.IStorageStatsManager", # the storage stats service (storage_stats.rs)
+    "com.android.internal.appwidget.IAppWidgetService", # the appwidget service (appwidget.rs)
     "android.os.IStatsManagerService", # the statsmanager service (statsmanager.rs)
     # its callbacks belong to the unstable aidl_interface statsd-aidl: naming them compiles it into this crate
     "android.os.IPullAtomCallback",

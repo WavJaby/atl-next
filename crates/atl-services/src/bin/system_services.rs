@@ -145,7 +145,7 @@ struct Args {
     /// Test only: `sensorservice` is not registered, the deliberate break of the sensors gate's empty stage (SensorManager then waits for it, SensorManager.cpp `waitForSensorService`).
     #[arg(long)]
     no_sensor_service: bool,
-    /// Test only: these services (`account`, `appops`, `batterystats` (with `batteryproperties`), `connectivity`, `deviceidle`, `jobscheduler`, `locale`, `location`,
+    /// Test only: these services (`account`, `appops`, `appwidget`, `batterystats` (with `batteryproperties`), `connectivity`, `deviceidle`, `jobscheduler`, `locale`, `location`,
     /// `netstats`, `permissionmgr`, `power`, `rollback`, `shortcut`, `storagestats`, `telephony.registry`, `thermalservice`, `uimode`, `webviewupdate`) are not registered (repeat).
     /// This deliberately breaks the app gate's line for a service (its manager is then null).
     #[arg(long)]
@@ -239,6 +239,8 @@ const APP_OPS: &str = "appops";
 const USAGE_STATS: &str = "usagestats";
 /// Context.STORAGE_STATS_SERVICE: SystemServer starts StorageStatsService on every device.
 const STORAGE_STATS: &str = "storagestats";
+/// Context.APPWIDGET_SERVICE: AppWidgetManager.getInstance is null without it.
+const APPWIDGET: &str = "appwidget";
 /// Context.STATS_MANAGER: StatsCompanion publishes StatsManagerService on every device.
 const STATS_MANAGER: &str = "statsmanager";
 /// Context.CREDENTIAL_SERVICE: SystemServer starts CredentialManagerService with FEATURE_CREDENTIALS, which every phone declares.
@@ -883,6 +885,13 @@ fn main() -> Result<()> {
         ),
     )
     .context("addService usagestats")?;
+    if !a.omit_service.iter().any(|s| s == APPWIDGET) {
+        binder::add_service(
+            APPWIDGET,
+            atl_services::appwidget::new_binder(Arc::clone(&table), Arc::clone(&permissions)),
+        )
+        .context("addService appwidget")?;
+    }
     if !a.omit_service.iter().any(|s| s == STORAGE_STATS) {
         binder::add_service(
             STORAGE_STATS,
