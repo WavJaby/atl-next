@@ -515,13 +515,15 @@ enum Root {
     Launcher,
     /// The HOME activity [`ActivityManager::start_home`] resolved, by class
     Home(String),
+    /// The activity of an app's start into a new Task, whose process was not running: the Task and its record exist, the process becomes its host
+    Started { task: TaskId, class: String },
 }
 
 impl Root {
     fn activity<'a>(&self, packages: &Packages, p: &'a PackageRecord) -> Option<&'a ActivityInfo> {
         match self {
             Root::Launcher => packages.launcher(p),
-            Root::Home(class) => p.activity(class),
+            Root::Home(class) | Root::Started { class, .. } => p.activity(class),
         }
     }
 
@@ -530,6 +532,8 @@ impl Root {
         match self {
             Root::Launcher => activity_task::CATEGORY_LAUNCHER,
             Root::Home(_) => activity_task::CATEGORY_HOME,
+            // never read: its record carries the start's own intent
+            Root::Started { .. } => "",
         }
     }
 
@@ -537,7 +541,9 @@ impl Root {
     fn missing(&self, p: &PackageRecord) -> std::io::Error {
         std::io::Error::other(match self {
             Root::Launcher => format!("{} has no launcher activity", p.name()),
-            Root::Home(class) => format!("{} has no activity {class}", p.name()),
+            Root::Home(class) | Root::Started { class, .. } => {
+                format!("{} has no activity {class}", p.name())
+            }
         })
     }
 }
@@ -1422,10 +1428,10 @@ impl ActivityManager {
         self.inner.tasks.starting_window_task(pid)
     }
 
-    /// A start chose a Task to show (activity_task::Started.open), after the machine lock: a new Task counts for its uid as a launch Task does (open_tasks, uid state). The window: OPEN_TASK
+    /// A start chose a Task to show (activity_task::Started.open), after the machine lock: a new Task counts for its owner's uid as a launch Task does (open_tasks, uid state). The window: OPEN_TASK
     /// to the host process after the state lock is dropped (the same call for a reused Task: its window, to front).
-    pub(crate) fn task_opened(&self, uid: u32, open: TaskOpen) {
-        if open.new {
+    pub(crate) fn task_opened(&self, open: TaskOpen) {
+        if let Some(uid) = self.inner.tasks.owner(open.task).filter(|_| open.new) {
             let now = self.inner.now_ms();
             let mut st = self.inner.state();
             self.inner.task_added_locked(&mut st, open.task, uid, now);
@@ -2457,11 +2463,28 @@ impl Inner {
                 .find(|r| r.uid == w.uid && r.process_name == w.process)
                 .map(|r| r.pid)
         };
+        let task = self.tasks.task_of_token(Some(&w.token));
+        // a start's new Task with no process yet: this one is its host, started as a launch (the control `start` path)
+        let hostless = task.filter(|&t| self.tasks.host(t).is_none());
+        let root = hostless.map(|task| Root::Started {
+            task,
+            class: w.class.clone(),
+        });
+        let mut running = false;
         let pid = match find(&st) {
-            Some(pid) => Some(pid),
+            Some(pid) => {
+                running = true;
+                Some(pid)
+            }
             None => match packages.by_name(&w.package) {
                 Some(p) => {
-                    match self.start_process_locked(&mut st, p, Some(&w.process), None, None) {
+                    match self.start_process_locked(
+                        &mut st,
+                        p,
+                        Some(&w.process),
+                        root.as_ref(),
+                        None,
+                    ) {
                         Ok(()) => find(&st),
                         Err(e) => {
                             log(format_args!(
@@ -2477,13 +2500,18 @@ impl Inner {
         };
         match pid {
             Some(pid) => {
+                // a running process not attached yet (start_process_locked took the one it started): the new Task is its window
+                let adopted = hostless.filter(|_| running);
+                if let Some(task) = adopted {
+                    self.tasks.set_host(task, pid, false);
+                }
                 // a process that is not the Task's host shows the Task as a child toplevel: registered before the record can launch (state -> machine -> tasks), so its first window is admitted
-                let viewer = self
-                    .tasks
-                    .task_of_token(Some(&w.token))
-                    .filter(|task| self.tasks.add_viewer(*task, pid));
+                let viewer = task.filter(|&t| self.tasks.add_viewer(t, pid));
                 self.atm.bind_waiting(&w.token, pid);
                 drop(st);
+                if let Some(task) = adopted {
+                    self.send_open_task(task, None);
+                }
                 if let Some(task) = viewer {
                     self.show_viewer(task, pid);
                 }
@@ -2491,6 +2519,11 @@ impl Inner {
             None => {
                 atl_diag::refused(AM, "activity process start failed (result cancelled)");
                 self.atm.start_failed(&w.token);
+                // the new Task goes with its only record: no process will show it
+                if let Some(task) = hostless {
+                    self.task_gone_locked(&mut st, task);
+                    self.tasks.remove(task);
+                }
             }
         }
     }
@@ -2619,7 +2652,7 @@ impl Inner {
     }
 
     /// A process start's launch Task, made before its attach at the turned size and shown by the process `host`: the composer asks for its bounds and package at its window's install
-    /// (TASK_INFO). The launcher's record is pushed in it, waiting for `host`. None without a launcher.
+    /// (TASK_INFO). The launcher's record is pushed in it, waiting for `host`. A start's Task ([`Root::Started`]) has both already: it only gets its host. None without a root.
     fn open_task(
         &self,
         st: &mut State,
@@ -2629,6 +2662,10 @@ impl Inner {
         now: u64,
     ) -> Option<TaskId> {
         let (root, a) = root?;
+        if let Root::Started { task, .. } = root {
+            self.tasks.set_host(*task, host, true);
+            return Some(*task);
+        }
         let size = self.tasks.opening_size(&crate::packages::bounds_input(a));
         let task = self.tasks.new_task(p.uid, p.name(), host, size);
         self.task_added_locked(st, task, p.uid, now);
@@ -5773,23 +5810,17 @@ mod tests {
             .inner
             .tasks
             .new_task(BIND_UID, BIND_PACKAGE, BIND_PID, size);
-        am.task_opened(
-            BIND_UID,
-            TaskOpen {
-                task: started,
-                opener: Some(launch),
-                new: true,
-            },
-        );
+        am.task_opened(TaskOpen {
+            task: started,
+            opener: Some(launch),
+            new: true,
+        });
         // a reused Task: the same call, its window to front
-        am.task_opened(
-            BIND_UID,
-            TaskOpen {
-                task: launch,
-                opener: Some(started),
-                new: false,
-            },
-        );
+        am.task_opened(TaskOpen {
+            task: launch,
+            opener: Some(started),
+            new: false,
+        });
         assert_eq!(
             *calls.lock().expect("calls"),
             vec![

@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MIT
 //! What the services do for a startActivity call: ActivityStarter's decision as a pure function ([`decide`], no binder), so the tests build without the converter feature.
 //! An implicit intent arrives here already resolved by the package manager (activity_task: ActivityTaskSupervisor.resolveIntent), so `component` is None only when nothing matched.
-//! Accepted: an explicit component of any installed package the caller may start (exported, its permission held; the owner's uid always), in the activity's own process: where it runs is the lifecycle's (activity_task: the process of the declaration, started and waited for when it is not attached). The decision follows ActivityStarter.startActivityInner's order: FORWARD_RESULT, the launch flags
-//! (setInitialState, computeLaunchingTaskFlags), the explicit NEW_TASK's result cancel, the Task (resolveReusableTask: findTask / findActivity over the caller's Tasks, else computeTargetTask:
+//! Accepted: an explicit component of any installed package the caller may start (exported, its permission held; the owner's uid always), in the activity's own process: where it runs is the lifecycle's (activity_task: the process of the declaration, started and waited for when it is not attached); a new Task is shown by that process, as its own window. The decision follows ActivityStarter.startActivityInner's order: FORWARD_RESULT, the launch flags
+//! (setInitialState, computeLaunchingTaskFlags), the explicit NEW_TASK's result cancel, the Task (resolveReusableTask: findTask / findActivity over every Task, else computeTargetTask:
 //! the source's Task or a new one, [`Where`]), then in an existing Task complyActivityFlags (NEW_TASK|CLEAR_TASK, CLEAR_TOP / singleTask / singleInstance(PerTask), REORDER_TO_FRONT, the root's
 //! class), deliverToCurrentTopIfNeeded, else a push ([`Plan`]).
 //! A shell / home start (no caller app) of a package's launcher whose process is not running is [`check_shell`].
 //! Every other call is refused: a SecurityException when the caller does not own the activity it names (fail-closed; counted `exception:SECURITY` by the reply hook, not here), otherwise the START code
 //! AOSP returns for the case (ActivityManager.java:162 FIRST_START_FATAL = -100), counted by `atl_diag::refused` under its reason. Refusals are never silent: the app sees the code, the log sees the count.
-//! Refused, not modelled: implicit intents of the shell path, a chooser tie (no ResolverActivity), another package's activity in a new Task (a visible callee: windowing W1), NEW_DOCUMENT, LAUNCH_ADJACENT with NEW_TASK, task reset,
+//! Refused, not modelled: implicit intents of the shell path, a chooser tie (no ResolverActivity), NEW_DOCUMENT, LAUNCH_ADJACENT with NEW_TASK, task reset,
 //! a new Task from a process without a UI, bringing a running app's task to front from the shell.
 
 use atl_services_types::permission::{SHELL_UID, SYSTEM_UID};
@@ -194,6 +194,8 @@ impl Call<'_> {
 /// One record of a Task, as the decision reads it, bottom -> top.
 #[derive(Debug, Clone, Copy)]
 pub struct Rec<'a> {
+    /// The package whose activity it is: an activity's identity is its ComponentName (two apps' Tasks may hold a class of one name, e.g. a shared library's).
+    pub package: &'a str,
     /// Its activity class.
     pub class: &'a str,
     /// ActivityRecord.finishing
@@ -204,20 +206,22 @@ pub struct Rec<'a> {
     pub launch_mode: i32,
 }
 
-/// One Task of the caller, as the reuse search reads it (RootWindowContainer.findTask, findActivity).
+/// One Task, of any app, as the reuse search reads it (RootWindowContainer.findTask, findActivity).
 #[derive(Debug, Clone, Copy)]
 pub struct TaskView<'a> {
-    /// Task.realActivity: the class of the activity that made the Task.
-    pub real_activity: &'a str,
+    /// Task.realActivity: the (package, class) of the activity that made the Task.
+    pub real_activity: (&'a str, &'a str),
     /// Task.rootAffinity: its first root's taskAffinity; None for no affinity (`taskAffinity=""`), which matches nothing.
     pub root_affinity: Option<&'a str>,
     pub recs: &'a [Rec<'a>],
+    /// Task.isSameIntentFilter (:1063): the start's intent filterEquals the Task's base intent (its root record's), read when the start's class is the Task's realActivity.
+    pub same_intent: bool,
 }
 
 impl TaskView<'_> {
     /// Task.getRootActivity: the bottom record that is not finishing.
-    fn root_class(&self) -> Option<&str> {
-        self.recs.iter().find(|r| !r.finishing).map(|r| r.class)
+    fn root(&self) -> Option<&Rec<'_>> {
+        self.recs.iter().find(|r| !r.finishing)
     }
 
     /// Task.getTopNonFinishingActivity.
@@ -226,15 +230,15 @@ impl TaskView<'_> {
     }
 }
 
-/// The component's package's declaration of the class, and the caller's Tasks.
+/// The component's package's declaration of the class, and every Task.
 #[derive(Debug, Clone, Copy)]
 pub struct Target<'a> {
     pub decl: Option<&'a Declared>,
     /// The caller holds `decl`'s permission (true when it names none). START_ANY_ACTIVITY is not read: signature|installer, no app holds it.
     pub holds_permission: bool,
-    /// Every Task of the caller's uid, in AOSP's search order: top Task first (before a focused Task is known, the newest first). The source's record is in one of them.
+    /// Every Task, in AOSP's search order: top Task first (before a focused Task is known, the newest first). The source's record is in one of them.
     pub tasks: &'a [TaskView<'a>],
-    /// The calling process shows windows: a new Task needs one (a process without a UI has no toplevel to open; refused until W3).
+    /// The calling process shows a window: a start into a new Task needs one (ATL's stand-in for the background-activity-start limits, which it does not model).
     pub has_ui: bool,
 }
 
@@ -283,6 +287,8 @@ pub fn inherits_bounds(launch_mode: i32, flags: i32) -> bool {
 pub enum Then {
     /// A new record on top of the Task, owing the start's result.
     Push,
+    /// No record and no intent: the found Task only comes to front (complyActivityFlags :2590-2596: the start's intent is the root's, as a launcher's "open" of a running app).
+    Keep,
     /// The record `to` gets the intent (onNewIntent). `to_front`: moved to the top first (REORDER_TO_FRONT). `cancel`: the start's owed result is answered RESULT_CANCELED first
     /// (deliverToCurrentTopIfNeeded, :2469); false: recycleTask's reuse sends none, the result is never answered.
     Deliver {
@@ -297,25 +303,29 @@ impl Plan {
     pub fn code(&self) -> i32 {
         match self.then {
             Then::Push => START_SUCCESS,
-            Then::Deliver { .. } if self.to_front => START_TASK_TO_FRONT,
-            Then::Deliver { .. } => START_DELIVERED_TO_TOP,
+            Then::Keep | Then::Deliver { .. } if self.to_front => START_TASK_TO_FRONT,
+            Then::Keep | Then::Deliver { .. } => START_DELIVERED_TO_TOP,
         }
     }
 }
 
 /// RootWindowContainer.findActivity (compareIntentFilters false): the top non-finishing record of `class` in any Task, as (task, record).
-fn find_activity(tasks: &[TaskView<'_>], class: &str) -> Option<(usize, usize)> {
+fn find_activity(tasks: &[TaskView<'_>], package: &str, class: &str) -> Option<(usize, usize)> {
     tasks.iter().enumerate().find_map(|(t, view)| {
         view.recs
             .iter()
-            .rposition(|r| !r.finishing && r.class == class)
+            .rposition(|r| !r.finishing && r.package == package && r.class == class)
             .map(|r| (t, r))
     })
 }
 
 /// RootWindowContainer.findTask (:355-430): skip a Task whose top is singleInstance or that has no live record; a Task made by `class` wins at once, else the first Task whose
 /// rootAffinity equals `affinity` (both present; documents are not modelled).
-fn find_task(tasks: &[TaskView<'_>], class: &str, affinity: Option<&str>) -> Option<usize> {
+fn find_task(
+    tasks: &[TaskView<'_>],
+    component: (&str, &str),
+    affinity: Option<&str>,
+) -> Option<usize> {
     let mut candidate = None;
     for (i, view) in tasks.iter().enumerate() {
         if view
@@ -324,7 +334,7 @@ fn find_task(tasks: &[TaskView<'_>], class: &str, affinity: Option<&str>) -> Opt
         {
             continue;
         }
-        if view.real_activity == class {
+        if view.real_activity == component {
             return Some(i);
         }
         if candidate.is_none() && view.root_affinity.is_some() && view.root_affinity == affinity {
@@ -365,8 +375,7 @@ pub fn decide<'a>(call: &Call<'_>, target: Target<'a>) -> Result<(&'a Declared, 
             0,
         ));
     };
-    // another package, or a start made as another uid than the process the Task is shown by (a PendingIntent's, as its creator): the callee is not the caller's own process's concern
-    let cross = package != call.calling_package || call.real_calling_uid != call.calling_uid;
+    let cross = package != call.calling_package;
     if cross {
         // checkStartAnyActivityPermission -> checkComponentPermission (ActivityTaskSupervisor.java:1167-1212, ActivityManager.checkComponentPermission): root / system and the owner's
         // uid pass; else !exported -> denied; else a named permission the caller lacks -> denied. A denial throws SecurityException (Instrumentation: START_PERMISSION_DENIED)
@@ -451,11 +460,20 @@ pub fn decide<'a>(call: &Call<'_>, target: Target<'a>) -> Result<(&'a Declared, 
     let reused = if !search {
         None
     } else if single_instance {
-        find_activity(target.tasks, class).map(|(t, _)| t)
+        find_activity(target.tasks, package, class).map(|(t, _)| t)
     } else {
-        find_task(target.tasks, class, decl.task_affinity.as_deref())
+        find_task(
+            target.tasks,
+            (package, class),
+            decl.task_affinity.as_deref(),
+        )
     }
-    .filter(|&t| !per_task || target.tasks[t].root_class() == Some(class));
+    .filter(|&t| {
+        !per_task
+            || target.tasks[t]
+                .root()
+                .is_some_and(|r| r.package == package && r.class == class)
+    });
     // complyActivityFlags :2493-2497 resets only a reused task
     if reused.is_some() && flags & RESET_TASK_IF_NEEDED != 0 {
         return Err(refused(
@@ -471,14 +489,6 @@ pub fn decide<'a>(call: &Call<'_>, target: Target<'a>) -> Result<(&'a Declared, 
         (None, Some((t, _))) => Where::Existing(t),
         (None, None) => return Err(refused(START_CANCELED, "no task to start into", 0)),
     };
-    // a Task of another package's activity needs a window of that package's process over the caller's (a visible callee: slice W1, with its window refusal X2)
-    if cross && task == Where::New {
-        return Err(refused(
-            START_CANCELED,
-            "another package's activity in a new task (not modelled)",
-            0,
-        ));
-    }
     if task == Where::New && !target.has_ui {
         return Err(refused(
             START_CANCELED,
@@ -494,7 +504,12 @@ pub fn decide<'a>(call: &Call<'_>, target: Target<'a>) -> Result<(&'a Declared, 
         .map(|(t, _)| t)
         .or((!target.tasks.is_empty()).then_some(0));
     let mut plan = match task {
-        Where::Existing(t) => comply(owed, flags, decl, target.tasks[t].recs),
+        Where::Existing(t) => {
+            let view = &target.tasks[t];
+            // only a Task the search found comes to front without a record (mAddingToTask: a start into the source's own Task adds one)
+            let same_root = reused.is_some() && view.same_intent;
+            comply(owed, flags, (package, decl), view.recs, same_root)
+        }
         Where::New => Plan {
             task,
             finish: Vec::new(),
@@ -503,7 +518,10 @@ pub fn decide<'a>(call: &Call<'_>, target: Target<'a>) -> Result<(&'a Declared, 
             user_leaving: true,
             cancel_result,
             to_front: false,
-            inherit_from: front.filter(|_| inherits_bounds(mode, flags)),
+            // "the top Task of its package": a Task of another app's gives no bounds
+            inherit_from: front.filter(|&t| {
+                inherits_bounds(mode, flags) && target.tasks[t].real_activity.0 == package
+            }),
             destroy_elsewhere: None,
         },
     };
@@ -520,7 +538,7 @@ pub fn decide<'a>(call: &Call<'_>, target: Target<'a>) -> Result<(&'a Declared, 
                     .then(|| {
                         view.recs
                             .iter()
-                            .rposition(|r| !r.finishing && r.class == class)
+                            .rposition(|r| !r.finishing && r.package == package && r.class == class)
                     })
                     .flatten()
                     .map(|r| (o, r))
@@ -532,11 +550,18 @@ pub fn decide<'a>(call: &Call<'_>, target: Target<'a>) -> Result<(&'a Declared, 
 
 /// complyActivityFlags (ActivityStarter.java:2490-2611) on an existing Task, then deliverToCurrentTopIfNeeded (:2441-2484) when the start still adds a record. `owed`: a result is
 /// still owed. The fields past `then` are the caller's.
-fn comply(owed: bool, flags: i32, decl: &Declared, task: &[Rec<'_>]) -> Plan {
+fn comply(
+    owed: bool,
+    flags: i32,
+    (package, decl): (&str, &Declared),
+    task: &[Rec<'_>],
+    same_root: bool,
+) -> Plan {
     let class = decl.name.as_str();
+    let is = |r: &Rec<'_>| r.package == package && r.class == class;
     let live = |i: &usize| !task[*i].finishing;
     // Task.findActivityInHistory: the newest non-finishing record of the class
-    let newest = task.iter().rposition(|r| !r.finishing && r.class == class);
+    let newest = task.iter().rposition(|r| !r.finishing && is(r));
     let single_top = flags & SINGLE_TOP != 0 || decl.launch_mode == LAUNCH_SINGLE_TOP;
     let mut finish: Vec<usize> = Vec::new();
     let mut then = None;
@@ -568,16 +593,18 @@ fn comply(owed: bool, flags: i32, decl: &Declared, task: &[Rec<'_>]) -> Plan {
             to_front: true,
             cancel: false,
         });
-    } else if task.first().is_some_and(|root| root.class == class) {
-        // the Task's root class (realActivity): singleTop with the class on top and no result -> the intent to the top. A root intent equal to the start's would bring the Task to front
-        // without a record (:2590-2596); the Task's base intent is not kept, so the start adds a record (plan S3)
+    } else if task.first().is_some_and(is) {
+        // the Task's root component (realActivity): singleTop with it on top and no result -> the intent to the top; else the root's own intent only brings the Task to front
+        // (:2590-2596), another intent adds a record
         let top = task.iter().rposition(|r| !r.finishing);
-        if let Some(t) = top.filter(|&t| single_top && task[t].class == class && !owed) {
+        if let Some(t) = top.filter(|&t| single_top && is(&task[t]) && !owed) {
             then = Some(Then::Deliver {
                 to: t,
                 to_front: false,
                 cancel: false,
             });
+        } else if same_root {
+            then = Some(Then::Keep);
         }
     }
     let then = then.unwrap_or_else(|| {
@@ -587,7 +614,7 @@ fn comply(owed: bool, flags: i32, decl: &Declared, task: &[Rec<'_>]) -> Plan {
             !task[*i].finishing && !finish.contains(i) && !(skip_source && task[*i].source)
         });
         match top {
-            Some(t) if single_top && task[t].class == class => Then::Deliver {
+            Some(t) if single_top && is(&task[t]) => Then::Deliver {
                 to: t,
                 to_front: false,
                 cancel: true,
@@ -709,6 +736,7 @@ mod tests {
 
     /// The Task [Splash (source, top)].
     const SPLASH_TASK: &[Rec<'static>] = &[Rec {
+        package: PACKAGE,
         class: SPLASH,
         finishing: false,
         source: true,
@@ -718,7 +746,8 @@ mod tests {
     /// A Task of the package affinity made by its bottom record.
     fn view<'a>(recs: &'a [Rec<'a>]) -> TaskView<'a> {
         TaskView {
-            real_activity: recs.first().map_or("", |r| r.class),
+            real_activity: recs.first().map_or(("", ""), |r| (r.package, r.class)),
+            same_intent: false,
             root_affinity: Some(PACKAGE),
             recs,
         }
@@ -947,7 +976,7 @@ mod tests {
             code_of(decide(&as_sender, target(&hidden, SPLASH_TASK))),
             Refusal::Security(m) if m.contains("not exported")
         ));
-        let new_task = Call {
+        let in_new_task = Call {
             flags: NEW_TASK,
             ..as_creator
         };
@@ -956,8 +985,8 @@ mod tests {
             ..hidden
         };
         assert_eq!(
-            code_of(decide(&new_task, target(&own_affinity, SPLASH_TASK))),
-            canceled("another package's activity in a new task (not modelled)", 0)
+            plan_of(decide(&in_new_task, target(&own_affinity, SPLASH_TASK))),
+            new_task(None)
         );
     }
 
@@ -1075,9 +1104,9 @@ mod tests {
         assert_eq!(plan_of(decide(&c, target(&main, SPLASH_TASK))), push());
     }
 
-    /// NEW_TASK of another package's activity (no source Task to join) is refused until windowing (W1).
+    /// NEW_TASK of another package's activity of another affinity: a new Task (startActivityInner: resolveReusableTask finds none).
     #[test]
-    fn another_packages_activity_in_a_new_task_is_refused() {
+    fn another_packages_activity_in_a_new_task_makes_its_own() {
         let mut main = decl(MAIN);
         main.task_affinity = Some(OTHER_PACKAGE.to_owned());
         let c = Call {
@@ -1086,8 +1115,62 @@ mod tests {
             ..call()
         };
         assert_eq!(
-            code_of(decide(&c, target(&main, SPLASH_TASK))),
-            canceled("another package's activity in a new task (not modelled)", 0)
+            plan_of(decide(&c, target(&main, SPLASH_TASK))),
+            new_task(None)
+        );
+    }
+
+    /// The other app's running Task, found by its realActivity (a ComponentName: the caller's Task of a class of the same name does not match): the root's own intent only brings it to
+    /// front (recycleTask START_TASK_TO_FRONT, no record); another intent (extras do not count) adds a record; its singleTop top gets the intent.
+    #[test]
+    fn another_apps_running_task_is_reused() {
+        let mut main = decl(MAIN);
+        main.task_affinity = Some(OTHER_PACKAGE.to_owned());
+        let c = Call {
+            flags: NEW_TASK,
+            component: Some((OTHER_PACKAGE, MAIN)),
+            ..call()
+        };
+        let theirs = [Rec {
+            package: OTHER_PACKAGE,
+            ..rec(MAIN, LAUNCH_MODE_STANDARD, false)
+        }];
+        let own = [rec(MAIN, LAUNCH_MODE_STANDARD, true)];
+        let tasks = |same_intent| {
+            [
+                TaskView {
+                    root_affinity: Some(PACKAGE),
+                    ..view(&own)
+                },
+                TaskView {
+                    root_affinity: Some(OTHER_PACKAGE),
+                    same_intent,
+                    ..view(&theirs)
+                },
+            ]
+        };
+        let (_, plan) = decide(&c, targets(&main, &tasks(true))).expect("started");
+        assert_eq!(
+            (plan.task, plan.then, plan.to_front, plan.code()),
+            (Where::Existing(1), Then::Keep, true, START_TASK_TO_FRONT)
+        );
+        let (_, plan) = decide(&c, targets(&main, &tasks(false))).expect("started");
+        assert_eq!(
+            (plan.task, plan.then, plan.code()),
+            (Where::Existing(1), Then::Push, START_SUCCESS)
+        );
+        let top = Call {
+            flags: NEW_TASK | SINGLE_TOP,
+            ..c
+        };
+        let (_, plan) = decide(&top, targets(&main, &tasks(true))).expect("started");
+        assert_eq!(
+            plan.then,
+            Then::Deliver {
+                to: 0,
+                to_front: false,
+                cancel: false
+            }
         );
     }
 
@@ -1175,6 +1258,7 @@ mod tests {
 
     fn rec(class: &'static str, mode: i32, source: bool) -> Rec<'static> {
         Rec {
+            package: PACKAGE,
             class,
             finishing: false,
             source,
@@ -1405,6 +1489,7 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(i, c)| Rec {
+                package: PACKAGE,
                 class: c,
                 finishing: false,
                 source: i + 1 == n,
@@ -1449,6 +1534,7 @@ mod tests {
             .collect();
         match plan.then {
             Then::Push => stack.push(None),
+            Then::Keep => {}
             Then::Deliver { to, to_front, .. } => {
                 if to_front {
                     stack.retain(|r| *r != Some(to));

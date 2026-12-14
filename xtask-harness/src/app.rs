@@ -1149,7 +1149,7 @@ const fn flag_line(row: &'static str, prefix: &'static str, want: &'static str) 
     }
 }
 
-/// The cross-package callee fixture (testdata/xpkg-peer): another package and signer, placed in every run here, started only by Xpkg.Caller; no launcher, so its process has no Task.
+/// The cross-package callee fixture (testdata/xpkg-peer): another package and signer, placed in every run here, started only by Xpkg.Caller; no launcher, so its main process has no Task.
 const XPKG_FIXTURE: &str = "xtask-harness/testdata/xpkg-peer";
 const XPKG_PACKAGE: &str = "com.example.atlpeer";
 
@@ -1164,7 +1164,10 @@ const XPKG_PACKAGE: &str = "com.example.atlpeer";
 /// (IActivityTaskManager.startActivityIntentSender -> PendingIntentRecord.sendInner, ATMS :1319-1355): the target is the caller's non-exported NoDisplay Third, which only a start made as the
 /// PendingIntent's creator may start (ActivityTaskSupervisor.checkStartAnyActivityPermission, callingUid = the creator's uid). Third's result (getCallingPackage = the peer: the result record is the
 /// sender's, resultTo) reaches PeerSender, which forwards "third" = Third's extra + "/" + its calling package; the caller sees, as for xpkg-visible, p, t (opaque PeerSender), the result, r.
-const XPKG_LINES: [Line; 3] = [
+/// xpkg-task: the peer's launch intent (NEW_TASK) started for a result: the result is cancelled at once (sendNewTaskResultRequestIfNeeded, ActivityStarter.java:2718), the peer's :task process
+/// starts and shows a Task of its own; the caller's window stays visible beside it, so it is neither paused nor stopped (multi-window: every visible Task's top stays resumed, Android 10+).
+/// The second start of the same intent only brings that Task to front (complyActivityFlags :2590-2596): no second activity, no new intent.
+const XPKG_LINES: [Line; 4] = [
     Line {
         row: "xpkg-result",
         prefix: "AtlTest: xpkg-result: ",
@@ -1183,6 +1186,12 @@ const XPKG_LINES: [Line; 3] = [
         want: Want::Exact(
             "Caller[p,t,s33:-1:atl-peer-sender/com.example.atltest/atl-third-ok/com.example.atlpeer,r]",
         ),
+        timing: Timing::Async,
+    },
+    Line {
+        row: "xpkg-task",
+        prefix: "AtlTest: xpkg-task: ",
+        want: Want::Exact("Caller[s34:0:none]"),
         timing: Timing::Async,
     },
 ];
@@ -1252,6 +1261,10 @@ fn xpkg_failures(peer: &str, services: &str) -> Vec<String> {
             1,
         ),
         ("sender uncaught ", 0),
+        ("task created ", 1),
+        ("task resumed", 1),
+        ("task new intent", 0),
+        ("task uncaught ", 0),
     ] {
         let n = peer_lines.iter().filter(|l| l.starts_with(prefix)).count();
         if n != want {
@@ -1283,6 +1296,44 @@ fn xpkg_failures(peer: &str, services: &str) -> Vec<String> {
     }
     if added("PeerResult") != 0 {
         whys.push("xpkg: the NoDisplay activity added a window".to_owned());
+    }
+    // the NEW_TASK start: a new Task of the peer, in a process started for it, its window presented; the second start raises it
+    if added("PeerTask") != 1 {
+        whys.push(format!(
+            "xpkg: {} `window add` lines for the launch activity of the new Task, want one",
+            added("PeerTask")
+        ));
+    }
+    if !peer_lines
+        .iter()
+        .position(|l| l.starts_with("task created "))
+        .is_some_and(|i| i > 0 && peer_lines[i - 1].starts_with("process created "))
+    {
+        whys.push(
+            "xpkg: the new Task's activity was not created by its own process start".to_owned(),
+        );
+    }
+    let made = format!("for Some((\"{XPKG_PACKAGE}\", \"{XPKG_PACKAGE}.PeerTask\"))");
+    let tasks: Vec<&str> = services
+        .lines()
+        .filter(|l| l.contains("activity start makes task ") && l.contains(&made))
+        .filter_map(|l| l.split_once("makes task ")?.1.split(' ').next())
+        .collect();
+    match tasks.as_slice() {
+        [task] => {
+            if count(peer, &format!("task {task} first present")) != 1 {
+                whys.push(format!("xpkg: the new Task {task} presented no window"));
+            }
+            if count(services, &format!("task {task} to front ")) != 1 {
+                whys.push(format!(
+                    "xpkg: the second start did not bring Task {task} to front"
+                ));
+            }
+        }
+        other => whys.push(format!(
+            "xpkg: {} new Tasks for the launch activity in the services log, want one",
+            other.len()
+        )),
     }
     // one handle request per child window the Task's other process opens: the visible and the sender activity are started one after the other, and whether the first's destroy closes the child
     // window before the second starts is the machine's timing, so one window serves both or two open in turn (1 or 2), each with its own answer
@@ -6762,15 +6813,22 @@ mod tests {
                     I AtlPeer: sender created\n\
                     I AtlPeer: sender starting\n\
                     I AtlPeer: sender result code=-1 third=atl-third-ok/com.example.atlpeer\n\
-                    atl-composer: ui: window parent applied task 3\n";
+                    atl-composer: ui: window parent applied task 3\n\
+                    I AtlPeer: process created pid=11\n\
+                    I AtlPeer: task created pid=11\n\
+                    I AtlPeer: task resumed\n\
+                    atl-composer: ui: task 4 first present after_open_ms=1\n";
         let services = "services: task 3 handle exported\n\
                         services: task 3: child window in pid 9, parent exported\n\
                         services: window add com.example.atlpeer/com.example.atlpeer.PeerVisible type 1 attrs 1x1\n\
                         services: window add com.example.atlpeer/com.example.atlpeer.PeerSender type 1 attrs 1x1\n\
-                        services: intent sender start com.example.atltest uid=10123 by uid=10124 pid=9 for Some(\"com.example.atltest/com.example.atltest.Xpkg$Third\") at=1.0\n";
+                        services: intent sender start com.example.atltest uid=10123 by uid=10124 pid=9 for Some(\"com.example.atltest/com.example.atltest.Xpkg$Third\") at=1.0\n\
+                        services: activity start makes task 4 1x1 for Some((\"com.example.atlpeer\", \"com.example.atlpeer.PeerTask\")) opener=0\n\
+                        services: window add com.example.atlpeer/com.example.atlpeer.PeerTask type 1 attrs 1x1\n\
+                        services: task 4 to front (opener 0)\n";
         assert_eq!(xpkg_failures(peer, services), Vec::<String>::new());
-        // no window of the visible or sender activity, no handle, no IntentSender start
-        assert_eq!(xpkg_failures(peer, "").len(), 5);
+        // no window of the visible, sender or new-Task activity, no handle, no IntentSender start, no new Task
+        assert_eq!(xpkg_failures(peer, "").len(), 7);
         // the sender never got its result, or the start reached the services twice, or three child windows opened
         let no_result = peer.replace("sender result code=-1", "sender result code=0");
         assert_eq!(xpkg_failures(&no_result, services).len(), 1);

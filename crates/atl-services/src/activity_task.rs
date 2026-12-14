@@ -206,6 +206,8 @@ pub(crate) struct WaitingStart {
     pub uid: u32,
     pub package: String,
     pub process: String,
+    /// the record's activity class: the root of its Task when the Task has no process yet
+    pub class: String,
 }
 
 /// A process that finished its attach (finishAttachApplication): what a start reads to run an activity in it.
@@ -236,9 +238,10 @@ pub(crate) struct TaskOpen {
     pub new: bool,
 }
 
-/// One record of a caller's Task as `start` reads it for the decision, with its token.
+/// One record of a Task as `start` reads it for the decision, with its token.
 struct TaskRecordView {
     token: SpIBinder,
+    package: String,
     class: String,
     affinity: Option<String>,
     finishing: bool,
@@ -741,7 +744,7 @@ impl ActivityTasks {
     /// startActivity as `who`, the one start path of startActivity and of a PendingIntent's start (ActivityTaskService::startActivityIntentSender): validate, choose the Task
     /// (activity_start::decide over every Task with a record of the calling uid or of the sender's: the source's Task is in the sender's), then reuse a record or push a new one and send its launch.
     /// Ok: the START code (>= 0 started, else refused) and the Task whose window must open or come to front. A foreign resultTo (not one of this caller's records) is no source.
-    /// The new record runs in the process of its declaration (the caller's, an attached one, or a [`Started::waiting`] one the caller starts); a new Task is minted here, under the machine lock, shown by the caller's process (plan S2 Ordering).
+    /// The new record runs in the process of its declaration (the caller's, an attached one, or a [`Started::waiting`] one the caller starts); a new Task is minted here, under the machine lock, shown by that process (plan S2 Ordering).
     pub(crate) fn start_as(
         &self,
         who: StartAs<'_>,
@@ -850,19 +853,17 @@ impl ActivityTasks {
             self.send(&m, commands);
             return Ok(Started::code(activity_start::START_SUCCESS));
         }
-        // every Task of the caller's uid, newest first (the search order until a focused Task is known, plan W4), each with its records bottom -> top as the decision reads them
+        // every Task (findTask searches all apps' Tasks: another app's running Task is reused), newest first (the search order until a focused Task is known, plan W4), each with its records
+        // bottom -> top as the decision reads them
         let tasks: Vec<(TaskId, Vec<TaskRecordView>)> = m
             .task_ids()
             .rev()
-            .filter(|&task| {
-                m.records(task)
-                    .any(|(_, o)| o.uid == calling_uid || o.uid == real_calling_uid)
-            })
             .map(|task| {
                 let records = m
                     .records(task)
                     .map(|(k, o)| TaskRecordView {
                         token: k.clone(),
+                        package: o.package.clone(),
                         class: o.component.clone(),
                         affinity: o.affinity.clone(),
                         finishing: m.is_finishing(k) == Some(true),
@@ -878,6 +879,7 @@ impl ActivityTasks {
                 records
                     .iter()
                     .map(|r| Rec {
+                        package: &r.package,
                         class: &r.class,
                         finishing: r.finishing,
                         source: source.as_ref().is_some_and(|(t, _)| *t == r.token),
@@ -886,14 +888,29 @@ impl ActivityTasks {
                     .collect()
             })
             .collect();
+        let start_key = intent.map(|i| crate::activity::intent_key(i, None));
         let views: Vec<TaskView<'_>> = tasks
             .iter()
             .zip(&recs)
-            .map(|((_, records), recs)| TaskView {
-                // Task.realActivity / rootAffinity: its first root's, kept here as its bottom record's
-                real_activity: records.first().map_or("", |r| r.class.as_str()),
-                root_affinity: records.first().and_then(|r| r.affinity.as_deref()),
-                recs,
+            .map(|((_, records), recs)| {
+                // Task.realActivity / rootAffinity / intent: its first root's, kept here as its bottom record's
+                let root = records.first();
+                TaskView {
+                    real_activity: root.map_or(("", ""), |r| (&r.package, &r.class)),
+                    root_affinity: root.and_then(|r| r.affinity.as_deref()),
+                    recs,
+                    // Task.isSameIntentFilter: component and package taken from the base intent, both naming the Task's realActivity
+                    same_intent: root
+                        .filter(|r| component == Some((&r.package, &r.class)))
+                        .and_then(|r| m.owner(&r.token))
+                        .zip(start_key.clone())
+                        .is_some_and(|(o, mut key)| {
+                            let base = crate::activity::intent_key(&o.intent, None);
+                            key.component.clone_from(&base.component);
+                            key.package.clone_from(&base.package);
+                            key.filter_equals(&base)
+                        }),
+                }
             })
             .collect();
         let target = Target {
@@ -903,7 +920,8 @@ impl ActivityTasks {
                 .and_then(|d| d.permission.as_deref())
                 .is_none_or(|p| self.permissions.check(calling_uid, Some(p))),
             tasks: &views,
-            has_ui: !self.tasks.hosted_by(calling_pid).is_empty(),
+            has_ui: !self.tasks.hosted_by(calling_pid).is_empty()
+                || !self.tasks.viewed_by(calling_pid).is_empty(),
         };
         let (decl, plan) = match activity_start::decide(&call, target) {
             Ok((_, plan)) => (
@@ -955,7 +973,29 @@ impl ActivityTasks {
             self.send(&m, commands);
             return Ok(Started::code(activity_start::START_CANCELED));
         }
-        let opener = source.as_ref().and_then(|(t, _)| m.task_of(t));
+        // the record is the target's: its package, uid and process (ActivityRecord: info.applicationInfo, processName). An attached process of that (uid, process name) runs it at once,
+        // else it waits for the process the caller starts (Started::waiting); the caller's own process is attached, so a same-process start never waits
+        let target_package = component.map_or(calling_package, |(p, _)| p);
+        let target_uid = package.map_or(calling_uid, |p| p.uid);
+        let process = decl
+            .component
+            .process_name
+            .clone()
+            .or_else(|| package.map(|p| p.process_name().to_owned()))
+            .unwrap_or_default();
+        let proc = self
+            .procs()
+            .iter()
+            .find(|p| p.uid == target_uid && p.process == process)
+            .cloned();
+        // a window holds its opener's only in one process: a Task another process shows has none
+        let opener = source
+            .as_ref()
+            .and_then(|(t, _)| m.task_of(t))
+            .filter(|&o| {
+                proc.as_ref()
+                    .is_some_and(|p| self.tasks.host(o) == Some(p.pid))
+            });
         // :1964-1973: the singleInstance's instance in another Task is destroyed (destroyIfPossible: it finishes, its owed result answered RESULT_CANCELED)
         if let Some((t, r)) = plan.destroy_elsewhere {
             let other = tasks[t].1[r].token.clone();
@@ -979,9 +1019,11 @@ impl ActivityTasks {
                     self.tasks
                         .opening_size(&crate::packages::bounds_input(decl))
                 });
-                let task = self
-                    .tasks
-                    .new_task(calling_uid, calling_package, calling_pid, size);
+                // the Task is the target's and is shown by the process of its root activity, as a window of its own; one not running yet is set when it is started (bind_waiting_start)
+                let task = self.tasks.new_task(target_uid, target_package, None, size);
+                if let Some(p) = &proc {
+                    self.tasks.set_host(task, p.pid, false);
+                }
                 log(format_args!(
                     "activity start makes task {} {}x{}{} for {component:?} opener={} at={}",
                     task.raw(),
@@ -1025,6 +1067,23 @@ impl ActivityTasks {
         }
         let finished: Vec<SpIBinder> = plan.finish.iter().map(|&i| token_at(i)).collect();
         commands.extend(m.finish_for_start(&finished));
+        if plan.then == Then::Keep {
+            // moveTaskToFront only: no record, no intent; the result the start would owe stays unanswered (recycleTask)
+            if let Some(top) = records.iter().rev().find(|r| !r.finishing)
+                && plan.to_front
+            {
+                m.move_to_top(&top.token);
+                self.tasks.raise_token(&top.token);
+            }
+            self.note_settle(&m);
+            self.send(&m, commands);
+            return Ok(Started {
+                code: plan.code(),
+                open,
+                waiting: None,
+                viewer: None,
+            });
+        }
         if let Then::Deliver {
             to,
             to_front,
@@ -1061,22 +1120,8 @@ impl ActivityTasks {
         }
         let token = token::new();
         self.tasks.bind_token(token.clone(), task);
-        // the record is the target's: its package, uid and process (ActivityRecord: info.applicationInfo, processName). An attached process of that (uid, process name) runs it at once,
-        // else it waits for the process the caller starts (Started::waiting); the caller's own process is attached, so a same-process start never waits
-        let target_package = component.map_or(calling_package, |(p, _)| p);
-        let target_uid = package.map_or(calling_uid, |p| p.uid);
-        let process = decl
-            .component
-            .process_name
-            .clone()
-            .or_else(|| package.map(|p| p.process_name().to_owned()))
-            .unwrap_or_default();
-        let proc = self
-            .procs()
-            .iter()
-            .find(|p| p.uid == target_uid && p.process == process)
-            .cloned();
         let waiting = proc.is_none();
+        let launched_class = decl.component.item.name.clone().unwrap_or_default();
         let owner = Owner {
             thread: proc.as_ref().map(|p| p.thread.clone()),
             pid: proc.as_ref().map_or(0, |p| p.pid),
@@ -1123,6 +1168,7 @@ impl ActivityTasks {
                 uid: target_uid,
                 package: target_package.to_owned(),
                 process,
+                class: launched_class,
             }),
         })
     }
@@ -1620,11 +1666,10 @@ impl ActivityTaskService {
 
     /// One start as `who`, then the host-side work its outcome asks for (the one path of startActivity and startActivityIntentSender). Ok: the START code.
     fn start_and_open(&self, who: StartAs<'_>, args: StartArgs<'_>) -> binder::Result<i32> {
-        let calling_uid = who.calling_uid;
         let started = self.atm.start_as(who, args)?;
         // after the machine lock: the activity service takes its state lock for the new Task's uid bookkeeping, then asks the host for the window
         if let Some(open) = started.open {
-            self.am.task_opened(calling_uid, open);
+            self.am.task_opened(open);
         }
         // the new record runs in an attached process that is not its Task's host: that process opens a child toplevel for the Task
         if let Some((task, pid)) = started.viewer {

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: MIT -->
 <!-- `xtask test app`: the cross-package start's callee (app.rs XPKG rows), a second package the fixture app starts activities of. No launcher: it only starts as a callee, in a process of its own
-     without a Task. Software rendering: the visible activity's window is refused before any frame. -->
+     without a Task, or (PeerTask, a process of its own) by a NEW_TASK start of the app's launch intent. Software rendering: the visible activity's window is refused before any frame. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.example.atlpeer"
     android:versionCode="1"
@@ -16,5 +16,12 @@
         <activity android:name="com.example.atlpeer.PeerVisible" android:exported="true" />
         <!-- a window, and starts an IntentSender (a PendingIntent of the caller's package) for a result -->
         <activity android:name="com.example.atlpeer.PeerSender" android:exported="true" />
+        <!-- the app's launch intent (getLaunchIntentForPackage: MAIN + INFO; no LAUNCHER, so no desktop launcher starts it): a window of its own Task in a process that is not running yet -->
+        <activity android:name="com.example.atlpeer.PeerTask" android:exported="true" android:process=":task">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.INFO" />
+            </intent-filter>
+        </activity>
     </application>
 </manifest>

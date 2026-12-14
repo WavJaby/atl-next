@@ -53,8 +53,8 @@ pub enum WindowHandle {
 struct TaskRecord<C> {
     owner: u32,
     package: String,
-    /// the pid of the process whose window shows the Task (its root activity's process when the Task is made)
-    host: i32,
+    /// the pid of the process whose window shows the Task (its root activity's process when the Task is made); None while that process is being started ([`Tasks::set_host`])
+    host: Option<i32>,
     /// the other processes that show the Task as child toplevels of the host's window (a record of another package or process in the Task, W1): each opens its own toplevel for the Task
     viewers: Vec<Viewer>,
     /// the host window's xdg-foreign handle, asked of the host once the first viewer needs it
@@ -314,13 +314,20 @@ impl<C: Clone + PartialEq> Tasks<C> {
         self.lock()
             .tasks
             .iter()
-            .find(|(_, t)| t.host == pid)
+            .find(|(_, t)| t.host == Some(pid))
             .filter(|(_, t)| t.starting_window)
             .map(|(id, _)| *id)
     }
 
-    /// A new Task of the app `owner` (its uid) made by a start of `package`, at `size`, shown by the process `host` (pid): a process start's launch Task or a start into a new Task.
-    pub fn new_task(&self, owner: u32, package: &str, host: i32, size: TaskSize) -> TaskId {
+    /// A new Task of the app `owner` (its uid) made by a start of `package`, at `size`, shown by the process `host` (pid; None: not started yet): a process start's launch Task or a
+    /// start into a new Task.
+    pub fn new_task(
+        &self,
+        owner: u32,
+        package: &str,
+        host: impl Into<Option<i32>>,
+        size: TaskSize,
+    ) -> TaskId {
         let mut st = self.lock();
         st.last_id = st.last_id.checked_add(1).expect("TaskId space exhausted");
         let id = TaskId(st.last_id);
@@ -330,7 +337,7 @@ impl<C: Clone + PartialEq> Tasks<C> {
             TaskRecord {
                 owner,
                 package: package.to_owned(),
-                host,
+                host: host.into(),
                 viewers: Vec::new(),
                 handle: None,
                 container_token: None,
@@ -343,9 +350,17 @@ impl<C: Clone + PartialEq> Tasks<C> {
         id
     }
 
-    /// The pid of the process whose window shows `task`; None for no Task.
+    /// The pid of the process whose window shows `task`; None for no Task, or one whose process is not started yet.
     pub fn host(&self, task: TaskId) -> Option<i32> {
-        self.lock().tasks.get(&task).map(|t| t.host)
+        self.lock().tasks.get(&task).and_then(|t| t.host)
+    }
+
+    /// The process `pid` shows `task`, a start's new Task. `at_start`: it was just started for it, so it may open the window as its starting window; a running process gets OPEN_TASK.
+    pub fn set_host(&self, task: TaskId, pid: i32, at_start: bool) {
+        if let Some(t) = self.lock().tasks.get_mut(&task) {
+            t.host = Some(pid);
+            t.starting_window &= at_start;
+        }
     }
 
     /// The Tasks the process `pid` shows, oldest first: the first is its launch Task while that lives.
@@ -353,7 +368,7 @@ impl<C: Clone + PartialEq> Tasks<C> {
         self.lock()
             .tasks
             .iter()
-            .filter(|(_, t)| t.host == pid)
+            .filter(|(_, t)| t.host == Some(pid))
             .map(|(id, _)| *id)
             .collect()
     }
@@ -362,7 +377,7 @@ impl<C: Clone + PartialEq> Tasks<C> {
     pub fn add_viewer(&self, task: TaskId, pid: i32) -> bool {
         let mut st = self.lock();
         match st.tasks.get_mut(&task) {
-            Some(t) if t.host != pid && !t.viewers.iter().any(|v| v.pid == pid) => {
+            Some(t) if t.host != Some(pid) && !t.viewers.iter().any(|v| v.pid == pid) => {
                 t.viewers.push(Viewer { pid, opened: false });
                 true
             }
@@ -384,7 +399,7 @@ impl<C: Clone + PartialEq> Tasks<C> {
         self.lock()
             .tasks
             .get(&task)
-            .is_some_and(|t| t.host == pid || t.viewers.iter().any(|v| v.pid == pid))
+            .is_some_and(|t| t.host == Some(pid) || t.viewers.iter().any(|v| v.pid == pid))
     }
 
     /// The Tasks `pid` shows as a child toplevel, oldest first; the Tasks it hosts are [`Tasks::hosted_by`].

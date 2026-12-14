@@ -6,6 +6,8 @@ import android.app.PendingIntent;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
 
 /**
@@ -13,7 +15,8 @@ import android.util.Log;
  * next resume (after that result) its exported visible activity. Events per stage: c create, r onResume, p onPause, t onStop, s<request>:<code>:<extra> onActivityResult (extra = the callee's
  * "peer" + "/" + "calling" extras, "none" without data; "/" + "third" when the callee forwards a third activity's result). The callee side (process starts, its own lines) is judged from the peer's
  * log (app.rs xpkg_failures). After the visible activity, the exported visible PeerSender is given a PendingIntent of this package's non-exported Third and starts its IntentSender for a result
- * (startActivityIntentSender, row xpkg-sender); Third's result goes to PeerSender, which forwards it here.
+ * (startActivityIntentSender, row xpkg-sender); Third's result goes to PeerSender, which forwards it here. Last (row xpkg-task) the peer's launch intent is started for a result (NEW_TASK: the
+ * result is cancelled at once, the peer gets a Task and window of its own, this one stays resumed), and started again (the running Task only comes to front).
  */
 public final class Xpkg {
     private Xpkg() {}
@@ -22,6 +25,9 @@ public final class Xpkg {
     private static final int REQUEST_RESULT = 31;
     private static final int REQUEST_VISIBLE = 32;
     private static final int REQUEST_SENDER = 33;
+    private static final int REQUEST_TASK = 34;
+    /** Until the second start of the launch intent; the peer's activity stays longer (PeerTask.SHOWN_MS). */
+    private static final long AGAIN_MS = 2000;
 
     static void start(Activity main) {
         main.startActivity(new Intent(main, Caller.class));
@@ -80,7 +86,20 @@ public final class Xpkg {
             } else if (stage == 3) {
                 stage = 4;
                 report("xpkg-sender");
-                finish();
+                try {
+                    startActivityForResult(getPackageManager().getLaunchIntentForPackage(PEER), REQUEST_TASK);
+                    new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                        startActivity(getPackageManager().getLaunchIntentForPackage(PEER));
+                        new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                            report("xpkg-task");
+                            finish();
+                        }, AGAIN_MS);
+                    }, AGAIN_MS);
+                } catch (RuntimeException e) {
+                    event("x:" + e.getClass().getName());
+                    report("xpkg-task");
+                    finish();
+                }
             }
         }
 
