@@ -1152,6 +1152,8 @@ const fn flag_line(row: &'static str, prefix: &'static str, want: &'static str) 
 /// The cross-package callee fixture (testdata/xpkg-peer): another package and signer, placed in every run here, started only by Xpkg.Caller; no launcher, so its main process has no Task.
 const XPKG_FIXTURE: &str = "xtask-harness/testdata/xpkg-peer";
 const XPKG_PACKAGE: &str = "com.example.atlpeer";
+/// PeerTask's process (android:process=":task").
+const XPKG_TASK_PROCESS: &str = "com.example.atlpeer:task";
 
 /// Xpkg.Caller's rows (cross-package-activity-start.md S-min), the caller's events c create, r onResume, p onPause, t onStop, s<request>:<code>:<extra> onActivityResult. Expected from AOSP:
 /// xpkg-result: startActivityForResult of another package's exported NoDisplay activity (resolveForStart ignores visibility, ActivityTaskSupervisor.checkStartAnyActivityPermission :1167-1210 passes
@@ -1164,8 +1166,8 @@ const XPKG_PACKAGE: &str = "com.example.atlpeer";
 /// (IActivityTaskManager.startActivityIntentSender -> PendingIntentRecord.sendInner, ATMS :1319-1355): the target is the caller's non-exported NoDisplay Third, which only a start made as the
 /// PendingIntent's creator may start (ActivityTaskSupervisor.checkStartAnyActivityPermission, callingUid = the creator's uid). Third's result (getCallingPackage = the peer: the result record is the
 /// sender's, resultTo) reaches PeerSender, which forwards "third" = Third's extra + "/" + its calling package; the caller sees, as for xpkg-visible, p, t (opaque PeerSender), the result, r.
-/// xpkg-task: the peer's launch intent (NEW_TASK) started for a result: the result is cancelled at once (sendNewTaskResultRequestIfNeeded, ActivityStarter.java:2718), the peer's :task process
-/// starts and shows a Task of its own; the caller's window stays visible beside it, so it is neither paused nor stopped (multi-window: every visible Task's top stays resumed, Android 10+).
+/// xpkg-task: the peer's launch intent (NEW_TASK) started for a result: the result is cancelled at once (sendNewTaskResultRequestIfNeeded, ActivityStarter.java:2718; a resumed caller is paused
+/// around its delivery, ActivityThread.handleSendResult: p, s34, r), the peer's :task process starts and shows a Task of its own; the caller's window stays visible beside it, so it is not stopped (multi-window: every visible Task's top stays resumed, Android 10+).
 /// The second start of the same intent only brings that Task to front (complyActivityFlags :2590-2596): no second activity, no new intent.
 const XPKG_LINES: [Line; 4] = [
     Line {
@@ -1191,7 +1193,7 @@ const XPKG_LINES: [Line; 4] = [
     Line {
         row: "xpkg-task",
         prefix: "AtlTest: xpkg-task: ",
-        want: Want::Exact("Caller[s34:0:none]"),
+        want: Want::Exact("Caller[p,s34:0:none,r]"),
         timing: Timing::Async,
     },
 ];
@@ -5412,7 +5414,9 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
     }
     // the cross-package starts' callee side (Xpkg.Caller's rows are XPKG_LINES): the peer's own log and the services' refusals
     if passed {
-        whys.extend(xpkg_failures(&read(&run.log(XPKG_PACKAGE)), &services_log));
+        // PeerTask runs in a process of its own, whose log is its own file
+        let peer_log = read(&run.log(XPKG_PACKAGE)) + &read(&run.log(XPKG_TASK_PROCESS));
+        whys.extend(xpkg_failures(&peer_log, &services_log));
     }
     // the application context's software-layer limit (Main.drawingCache): 0 hides every software-layer view
     if passed {

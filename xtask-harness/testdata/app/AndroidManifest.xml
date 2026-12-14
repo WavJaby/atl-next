@@ -26,6 +26,8 @@
     <queries>
         <package android:name="com.example.atlclient" />
         <package android:name="com.example.atlhidden" />
+        <!-- Xpkg.Caller asks for the peer's launch intent, which needs it visible -->
+        <package android:name="com.example.atlpeer" />
     </queries>
 
     <application android:label="ATL test">
