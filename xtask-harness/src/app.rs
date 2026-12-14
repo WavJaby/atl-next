@@ -269,6 +269,9 @@ const NULL_SERVICES: &str = "adb advanced_protection ambient_context app_functio
 /// ApplicationPackageManager.getReceiverInfo turns into NameNotFoundException. A service without the method answers null for both: `own=threw NameNotFoundException`.
 /// installer: Main.installerSessions: IPackageManagerBase.getPackageInstaller:599 answers the installer service; with no session PackageInstallerService.getMySessions:1374 and getAllSessions:1354
 /// are empty and getSessionInfo:1324 null. A service without getPackageInstaller answers null, and PackageInstaller's first call throws NullPointerException.
+/// session: Main.storeSession: createSessionInternal keeps the params a store sets (the installer the caller's own package, so no permission is needed) and the session is the caller's in
+/// getSessionInfo and getMySessions / getAllSessions until abandonSession:1170; the callback hears onSessionCreated and onSessionFinished(false). openSession is not implemented: the
+/// `session-write:` line is read by a person, not the gate.
 /// audiodevices: Main.audioDevices: the app's AudioPolicyService (atl-audioflinger policy.rs) lists one device port, the speaker (AudioPolicyManager::listAudioPorts:5275; AudioDeviceInfo.TYPE_BUILTIN_SPEAKER 2,
 /// a sink), no input; A2DP is not connected (getDeviceConnectionState:523 UNAVAILABLE). Without listAudioPorts, AudioManager.updateAudioPortCache fails and getDevices answers no device: `outputs=[]`.
 /// telephony.registry: Main.telephony on a Wi-Fi-only device: no android.hardware.telephony* feature declared, and framework-res's legacy config_voice/sms/mobile_data_capable all false (java/overlay), which
@@ -315,7 +318,7 @@ const NULL_SERVICES: &str = "adb advanced_protection ambient_context app_functio
 /// the shipped Java jar renamed (jarjar, `android.net.connectivity.` prefix; atl-aidl's `--rust_jarjar_rules`), so a stub with the source descriptor answers BAD_TYPE and the call throws IllegalArgumentException (gms.persistent's crash loop);
 /// a desktop has no radio idle state, so the default network is active (rule 3).
 /// sync: Main.sync, ContentResolver.requestSync(account, authority, extras) and requestSync(SyncRequest): the services parse the SyncRequest (BAD_VALUE without its codec) and hand both to the SyncManager they lack ([`SYNC_HANDOVER`]).
-const SERVICE_LINES: [(&str, &str, Option<&str>); 45] = [
+const SERVICE_LINES: [(&str, &str, Option<&str>); 46] = [
     (
         "auth",
         "AtlTest: biometric: ",
@@ -456,6 +459,13 @@ const SERVICE_LINES: [(&str, &str, Option<&str>); 45] = [
         "package",
         "AtlTest: installer: ",
         Some("my=0 all=0 info=null"),
+    ),
+    (
+        "package",
+        "AtlTest: session: ",
+        Some(
+            "id>0=true pkg=com.example.atlstored label=Stored installer=com.example.atltest mine=true mode=1 size=123456 reason=4 source=2 action=2 originating=https://example.com/from referrer=https://example.com/ref active=false sealed=false my=1 all=1 abandoned info=null my=0 created=true finished=true:false",
+        ),
     ),
     (
         "package",

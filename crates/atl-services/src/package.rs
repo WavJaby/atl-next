@@ -516,7 +516,10 @@ impl PackageManager {
         gl_es_version: i32,
     ) -> Self {
         PackageManager {
-            installer: crate::package_installer::new(Arc::clone(&packages)),
+            installer: crate::package_installer::new(
+                Arc::clone(&packages),
+                Arc::clone(&permissions),
+            ),
             packages,
             permissions,
             features,

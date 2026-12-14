@@ -548,6 +548,12 @@ impl Packages {
         (!names.is_empty()).then_some(names)
     }
 
+    /// getFlagsForUid's FLAG_SYSTEM: any package of the uid's app id is a system app.
+    pub fn uid_system(&self, uid: u32) -> bool {
+        self.by_app_id(permission::app_id(uid))
+            .any(|p| p.app().flags & FLAG_SYSTEM != 0)
+    }
+
     /// SELinuxMMAC.getSeInfo's isPrivileged (:413-415) for a process of `uid`: its package, or any member of its shared user (SharedUserSetting ORs its packages' private flags), is privileged.
     pub fn uid_privileged(&self, uid: u32) -> bool {
         self.by_app_id(permission::app_id(uid))

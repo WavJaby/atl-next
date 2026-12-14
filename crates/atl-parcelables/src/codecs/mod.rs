@@ -46,6 +46,8 @@ pub mod android {
             pub mod InstallSourceInfo;
             pub mod InstrumentationInfo;
             pub mod PackageInfo;
+            pub mod PackageInstaller_SessionInfo;
+            pub mod PackageInstaller_SessionParams;
             pub mod PackageManager_Property;
             pub mod ParceledListSlice;
             pub mod PermissionInfo;

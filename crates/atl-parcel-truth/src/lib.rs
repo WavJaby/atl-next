@@ -34,8 +34,9 @@ use atl_parcelables::android::app::servertransaction::ClientTransaction;
 use atl_parcelables::android::app::{Notification, NotificationChannel, NotificationChannelGroup};
 use atl_parcelables::android::content::pm::{
     ActivityInfo, ApplicationInfo, ConfigurationInfo, InstallSourceInfo, InstrumentationInfo,
-    PackageInfo, PackageManager_Property, ParceledListSlice, PermissionInfo, ProviderInfo,
-    ProviderInfoList, ServiceInfo, UserInfo,
+    PackageInfo, PackageInstaller_SessionInfo, PackageInstaller_SessionParams,
+    PackageManager_Property, ParceledListSlice, PermissionInfo, ProviderInfo, ProviderInfoList,
+    ServiceInfo, UserInfo,
 };
 use atl_parcelables::android::content::res::{CompatibilityInfo, Configuration};
 use atl_parcelables::android::content::{
@@ -454,6 +455,12 @@ fn round_trip(class: &str, input: &[u8], mode: i32) -> Result<Vec<u8>, String> {
         >(input, mode),
         "android.content.pm.ConfigurationInfo" => round_trip_as::<ConfigurationInfo>(input, mode),
         "android.content.pm.InstallSourceInfo" => round_trip_as::<InstallSourceInfo>(input, mode),
+        "android.content.pm.PackageInstaller$SessionParams" => {
+            round_trip_as::<PackageInstaller_SessionParams>(input, mode)
+        }
+        "android.content.pm.PackageInstaller$SessionInfo" => {
+            round_trip_as::<PackageInstaller_SessionInfo>(input, mode)
+        }
         "android.content.SyncRequest" => round_trip_as::<SyncRequest>(input, mode),
         "android.content.pm.PackageManager$Property" => {
             round_trip_as::<PackageManager_Property>(input, mode)

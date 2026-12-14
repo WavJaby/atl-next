@@ -17,6 +17,7 @@ use binder::{Interface, StatusCode};
 use super::FeatureInfo::FeatureInfo;
 use super::InstrumentationInfo::InstrumentationInfo;
 use super::PackageInfo::PackageInfo;
+use super::PackageInstaller_SessionInfo::PackageInstaller_SessionInfo;
 use super::PackageManager_Property::PackageManager_Property;
 use super::ResolveInfo::ResolveInfo;
 use super::ShortcutInfo::ShortcutInfo;
@@ -105,6 +106,8 @@ elements! {
     ShortcutInfo => "android.content.pm.ShortcutInfo",
     // IPackageManager.queryProperty's reply (getClass().getName() of the nested class)
     PackageManager_Property => "android.content.pm.PackageManager$Property",
+    // IPackageInstaller.getMySessions / getAllSessions
+    PackageInstaller_SessionInfo => "android.content.pm.PackageInstaller$SessionInfo",
 }
 
 /// AIDL names it raw (`ParceledListSlice`) and typed (`ParceledListSlice<ApplicationStartInfo>`) alike, so the type parameter is only a marker (default `()`, as `opaque!` does for the generic ones): the

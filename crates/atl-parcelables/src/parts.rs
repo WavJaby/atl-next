@@ -471,6 +471,60 @@ pub fn r_uri(p: &In<'_>) -> Result<Option<String>> {
     }
 }
 
+/// Parcel.writeParcelable of a Uri: its concrete class name (null = none), then Uri.writeToParcel: the type id the class fixes and the String8 (Uri.java:520, :899, :1225).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParcelableUri {
+    /// StringUri 1, OpaqueUri 2, HierarchicalUri 3
+    pub kind: i32,
+    pub uri: Option<String>,
+}
+
+const URI_CLASSES: [&str; 3] = [
+    "android.net.Uri$StringUri",
+    "android.net.Uri$OpaqueUri",
+    "android.net.Uri$HierarchicalUri",
+];
+
+pub fn w_parcelable_uri(p: &mut In<'_>, v: &Option<ParcelableUri>) -> Result<()> {
+    let Some(v) = v else { return w_class(p, None) };
+    let class = usize::try_from(v.kind - 1)
+        .ok()
+        .and_then(|i| URI_CLASSES.get(i))
+        .ok_or(binder::StatusCode::BAD_VALUE)?;
+    w_class(p, Some(class))?;
+    w_i32(p, v.kind)?;
+    w_str8(p, &v.uri)
+}
+pub fn r_parcelable_uri(p: &In<'_>) -> Result<Option<ParcelableUri>> {
+    let Some(class) = r_str16(p)? else {
+        return Ok(None);
+    };
+    let kind = r_i32(p)?;
+    let named = URI_CLASSES.iter().position(|c| *c == class);
+    if named.and_then(|i| i32::try_from(i + 1).ok()) != Some(kind) {
+        return Err(crate::refuse("android.net.Uri (unknown class)"));
+    }
+    Ok(Some(ParcelableUri {
+        kind,
+        uri: r_str8(p)?,
+    }))
+}
+
+const BITMAP_CLASS: &str = "android.graphics.Bitmap";
+
+/// Parcel.writeParcelable of a Bitmap: the class name (null = none), then Bitmap.writeToParcel. A present one is read past; writing it is refused (the Bitmap codec).
+pub fn w_parcelable_bitmap(p: &mut In<'_>, v: &Option<Bitmap>) -> Result<()> {
+    let Some(v) = v else { return w_class(p, None) };
+    w_class(p, Some(BITMAP_CLASS))?;
+    v.write(p)
+}
+pub fn r_parcelable_bitmap(p: &In<'_>) -> Result<Option<Bitmap>> {
+    match r_class(p, BITMAP_CLASS, BITMAP_CLASS)? {
+        Some(()) => Bitmap::read(p).map(Some),
+        None => Ok(None),
+    }
+}
+
 /// android.content.pm.PackageItemInfo (content/pm/PackageItemInfo.java writeToParcel / PackageItemInfo(Parcel)). No `PartialEq`: metaData is a Bundle, which has none (its body is a Parcel).
 #[derive(Debug, Clone, Default)]
 pub struct PackageItemInfo {

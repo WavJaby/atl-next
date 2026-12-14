@@ -1332,6 +1332,7 @@ public class Main extends Activity {
         Log.i("AtlTest", "receiver: " + receiverInfo());
         Log.i("AtlTest", "componentstate: " + componentState());
         Log.i("AtlTest", "installer: " + installerSessions());
+        Log.i("AtlTest", "session: " + storeSession());
         Log.i("AtlTest", "audiodevices: " + audioDevices());
         Log.i("AtlTest", "telephony: " + telephony());
         Log.i("AtlTest", "appops: " + appOps());
@@ -2745,6 +2746,99 @@ public class Main extends Activity {
             return "my=" + pi.getMySessions().size() + " all=" + pi.getAllSessions().size() + " info=" + pi.getSessionInfo(1);
         } catch (Throwable t) {
             return "threw " + t.getClass().getSimpleName();
+        }
+    }
+
+    /**
+     * A store's install session: the params a store sets (every public setter it uses, the app icon included), createSession, the session as getSessionInfo and both lists answer it and its
+     * callback hears it, abandonSession. Logs what openSession + openWrite meet on the way as `session-write:`.
+     */
+    private String storeSession() {
+        try {
+            android.content.pm.PackageInstaller pi = getPackageManager().getPackageInstaller();
+            android.os.HandlerThread thread = new android.os.HandlerThread("session-callback");
+            thread.start();
+            SessionEvents events = new SessionEvents();
+            pi.registerSessionCallback(events, new android.os.Handler(thread.getLooper()));
+            android.content.pm.PackageInstaller.SessionParams params = new android.content.pm.PackageInstaller.SessionParams(
+                    android.content.pm.PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+            params.setAppPackageName("com.example.atlstored");
+            params.setAppLabel("Stored");
+            params.setAppIcon(Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888));
+            params.setSize(123456);
+            params.setInstallReason(android.content.pm.PackageManager.INSTALL_REASON_USER);
+            params.setInstallScenario(android.content.pm.PackageManager.INSTALL_SCENARIO_FAST);
+            params.setInstallLocation(android.content.pm.PackageInfo.INSTALL_LOCATION_AUTO);
+            params.setPackageSource(android.content.pm.PackageInstaller.PACKAGE_SOURCE_STORE);
+            params.setRequireUserAction(android.content.pm.PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED);
+            params.setInstallerPackageName(getPackageName());
+            params.setOriginatingUid(android.os.Process.myUid());
+            params.setOriginatingUri(android.net.Uri.parse("https://example.com/from"));
+            params.setReferrerUri(new android.net.Uri.Builder().scheme("https").authority("example.com").path("ref").build());
+            params.setAutoRevokePermissionsMode(true);
+            params.setWhitelistedRestrictedPermissions(java.util.Collections.<String>emptySet());
+            params.setApplicationEnabledSettingPersistent();
+            params.setDontKillApp(false);
+            params.setRequestUpdateOwnership(true);
+            int id = pi.createSession(params);
+            android.content.pm.PackageInstaller.SessionInfo info = pi.getSessionInfo(id);
+            String out = "id>0=" + (id > 0) + " pkg=" + info.getAppPackageName() + " label=" + info.getAppLabel()
+                    + " installer=" + info.getInstallerPackageName() + " mine=" + (info.getInstallerUid() == android.os.Process.myUid())
+                    + " mode=" + info.getMode() + " size=" + info.getSize() + " reason=" + info.getInstallReason()
+                    + " source=" + info.getPackageSource() + " action=" + info.getRequireUserAction() + " originating=" + info.getOriginatingUri()
+                    + " referrer=" + info.getReferrerUri() + " active=" + info.isActive() + " sealed=" + info.isSealed()
+                    + " my=" + pi.getMySessions().size() + " all=" + pi.getAllSessions().size();
+            Log.i("AtlTest", "session-write: " + sessionWrite(pi, id));
+            pi.abandonSession(id);
+            out += " abandoned info=" + pi.getSessionInfo(id) + " my=" + pi.getMySessions().size();
+            out += " created=" + events.created.tryAcquire(5, java.util.concurrent.TimeUnit.SECONDS)
+                    + " finished=" + events.finished.tryAcquire(5, java.util.concurrent.TimeUnit.SECONDS) + ":" + events.success;
+            pi.unregisterSessionCallback(events);
+            thread.quitSafely();
+            return out;
+        } catch (Throwable t) {
+            Log.w("AtlTest", "session", t);
+            return "threw " + t;
+        }
+    }
+
+    private static String sessionWrite(android.content.pm.PackageInstaller pi, int id) {
+        try (android.content.pm.PackageInstaller.Session session = pi.openSession(id);
+                java.io.OutputStream apk = session.openWrite("base.apk", 0, 4)) {
+            apk.write(new byte[] {'P', 'K', 3, 4});
+            session.fsync(apk);
+            return "written";
+        } catch (Throwable t) {
+            return "threw " + t;
+        }
+    }
+
+    private static final class SessionEvents extends android.content.pm.PackageInstaller.SessionCallback {
+        final java.util.concurrent.Semaphore created = new java.util.concurrent.Semaphore(0);
+        final java.util.concurrent.Semaphore finished = new java.util.concurrent.Semaphore(0);
+        volatile boolean success = true;
+
+        @Override
+        public void onCreated(int sessionId) {
+            created.release();
+        }
+
+        @Override
+        public void onBadgingChanged(int sessionId) {
+        }
+
+        @Override
+        public void onActiveChanged(int sessionId, boolean active) {
+        }
+
+        @Override
+        public void onProgressChanged(int sessionId, float progress) {
+        }
+
+        @Override
+        public void onFinished(int sessionId, boolean ok) {
+            success = ok;
+            finished.release();
         }
     }
 

@@ -311,6 +311,13 @@ public class ParcelTruth {
         check("InstallSourceInfo", new android.content.pm.InstallSourceInfo("com.example.init", null, "com.example.orig", "com.example.inst", "com.example.owner", 3),
                 android.content.pm.InstallSourceInfo.CREATOR);
         check("InstallSourceInfo:none", new android.content.pm.InstallSourceInfo(null, null, null, null, null, 0), android.content.pm.InstallSourceInfo.CREATOR);
+        // IPackageInstaller.createSession's params (every field off its default and distinct, so a swapped pair shows; no app icon: the codec reads one past and cannot re-encode it) and the
+        // defaults; getSessionInfo's answer, alone and in getMySessions' list
+        check("SessionParams", sessionParams(), android.content.pm.PackageInstaller.SessionParams.CREATOR);
+        check("SessionParams:default", new android.content.pm.PackageInstaller.SessionParams(android.content.pm.PackageInstaller.SessionParams.MODE_FULL_INSTALL),
+                android.content.pm.PackageInstaller.SessionParams.CREATOR);
+        check("SessionInfo", sessionInfo(), android.content.pm.PackageInstaller.SessionInfo.CREATOR);
+        check("ParceledListSlice:sessions", new ParceledListSlice<>(Arrays.asList(sessionInfo(), sessionInfo())), ParceledListSlice.CREATOR);
         // IContentService.sync / syncAsUser's SyncRequest (ContentResolver.requestSync): a one-off for an account and authority with custom extras and the config flags, and a periodic one (flex and run times)
         Bundle syncExtras = new Bundle();
         syncExtras.putString("atl.sync", "fixture");
@@ -2001,6 +2008,92 @@ public class ParcelTruth {
         check("RegisterCredentialDescriptionRequest", new android.credentials.RegisterCredentialDescriptionRequest(description), android.credentials.RegisterCredentialDescriptionRequest.CREATOR);
         check("UnregisterCredentialDescriptionRequest", new android.credentials.UnregisterCredentialDescriptionRequest(description), android.credentials.UnregisterCredentialDescriptionRequest.CREATOR);
         check("PrepareGetCredentialResponseInternal", new android.credentials.PrepareGetCredentialResponseInternal(true, null, false, false, null), android.credentials.PrepareGetCredentialResponseInternal.CREATOR);
+    }
+
+    static android.content.pm.PackageInstaller.SessionParams sessionParams() {
+        android.content.pm.PackageInstaller.SessionParams p = new android.content.pm.PackageInstaller.SessionParams(
+                android.content.pm.PackageInstaller.SessionParams.MODE_INHERIT_EXISTING);
+        p.installFlags = 0x12;
+        p.installLocation = 3;
+        p.installReason = 4;
+        p.installScenario = 5;
+        p.sizeBytes = 6L << 40;
+        p.appPackageName = "com.example.app";
+        p.appLabel = "Label";
+        p.originatingUri = android.net.Uri.parse("https://example.com/from");
+        p.originatingUid = 10007;
+        p.referrerUri = new android.net.Uri.Builder().scheme("https").authority("example.com").path("ref").build();
+        p.abiOverride = "arm64-v8a";
+        p.volumeUuid = "uuid";
+        p.setPermissionState("android.permission.CAMERA", android.content.pm.PackageInstaller.SessionParams.PERMISSION_STATE_GRANTED);
+        p.setPermissionState("android.permission.RECORD_AUDIO", android.content.pm.PackageInstaller.SessionParams.PERMISSION_STATE_DENIED);
+        p.whitelistedRestrictedPermissions = Arrays.asList("android.permission.SEND_SMS", "android.permission.READ_SMS");
+        p.autoRevokePermissionsMode = 1;
+        p.installerPackageName = "com.example.installer";
+        p.isMultiPackage = true;
+        p.isStaged = false;
+        p.forceQueryableOverride = true;
+        p.requiredInstalledVersionCode = 7L << 33;
+        p.setDataLoaderParams(android.content.pm.DataLoaderParams.forStreaming(new ComponentName("com.example.loader", "com.example.loader.Service"), "args"));
+        p.rollbackDataPolicy = 1;
+        p.rollbackLifetimeMillis = 8L << 35;
+        p.rollbackImpactLevel = 2;
+        p.requireUserAction = 9;
+        p.packageSource = 10;
+        p.applicationEnabledSettingPersistent = true;
+        p.developmentInstallFlags = 11;
+        p.unarchiveId = 12;
+        p.dexoptCompilerFilter = "speed";
+        p.isAutoInstallDependenciesEnabled = true;
+        return p;
+    }
+
+    static android.content.pm.PackageInstaller.SessionInfo sessionInfo() {
+        android.content.pm.PackageInstaller.SessionInfo i = new android.content.pm.PackageInstaller.SessionInfo();
+        i.sessionId = 1234;
+        i.userId = 10;
+        i.installerPackageName = "com.example.installer";
+        i.installerAttributionTag = "tag";
+        i.resolvedBaseCodePath = "/data/app/x/base.apk";
+        i.progress = 0.25f;
+        i.sealed = true;
+        i.active = false;
+        i.mode = 2;
+        i.installReason = 4;
+        i.installScenario = 5;
+        i.sizeBytes = 6L << 40;
+        i.appPackageName = "com.example.app";
+        i.appLabel = "Label";
+        i.installLocation = 3;
+        i.originatingUri = android.net.Uri.parse("https://example.com/from");
+        i.originatingUid = 10007;
+        i.referrerUri = android.net.Uri.parse("mailto:a@example.com");
+        i.grantedRuntimePermissions = new String[] {"android.permission.CAMERA"};
+        i.whitelistedRestrictedPermissions = Arrays.asList("android.permission.SEND_SMS");
+        i.autoRevokePermissionsMode = 1;
+        i.installFlags = 0x12;
+        i.isMultiPackage = false;
+        i.isStaged = true;
+        i.forceQueryable = false;
+        i.parentSessionId = -1;
+        i.childSessionIds = new int[] {5, 6};
+        i.isSessionApplied = true;
+        i.isSessionReady = false;
+        i.isSessionFailed = true;
+        i.setSessionErrorCode(2, "failed");
+        i.isCommitted = false;
+        i.isPreapprovalRequested = true;
+        i.rollbackDataPolicy = 1;
+        i.rollbackLifetimeMillis = 8L << 35;
+        i.rollbackImpactLevel = 2;
+        i.createdMillis = 1_700_000_000_000L;
+        i.requireUserAction = 9;
+        i.installerUid = 10008;
+        i.packageSource = 10;
+        i.applicationEnabledSettingPersistent = false;
+        i.pendingUserActionReason = 1;
+        i.isAutoInstallingDependenciesEnabled = true;
+        return i;
     }
 
     static void check(String name, Parcelable p, Parcelable.Creator<?> creator) {
