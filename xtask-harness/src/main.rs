@@ -26,6 +26,8 @@ mod compositor;
 mod crossing;
 mod cts;
 mod cts_report;
+mod dist;
+mod dist_elf;
 mod drive;
 mod drive_gate;
 mod egl_bridge;
@@ -115,6 +117,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Writes the install tree `<out>/dist/<host>/` (plan remote-install RI2a): the product's executables, libraries, ART and data at the places of the install table, ELF files stripped (symbols kept in `<host>.symbols/`), and `install.manifest`.
+    ///
+    /// The tree is the one `run-apk` runs from, composed by the same runtime; links are resolved to files, so no path of the build dir remains. Replaces an earlier tree of the same host.
+    Dist(dist::Args),
     /// Runs a test APK row (test-apks.toml), or an APK file given by path, under atld the way an app is: its launcher activity in a GTK window (UI mode), no probe, no injected input.
     ///
     /// A row's file comes from `<workspace>/cache/test-apks`, downloaded and verified on first use; the package file is the APK's own manifest, which must match the row. A path runs unpinned: no row checks its bytes, signer or identity. The APK is copied to `<out>/run-apk`. Pass: the app reports its resume (onResume), no fault in its log for the watch after it, and a presented frame.
@@ -421,6 +427,7 @@ fn main() -> Result<ExitCode> {
     wait::install_needs(&root);
     let name = verdict_name(&cli.command);
     let mut result = match cli.command {
+        Command::Dist(args) => dist::run(&root, &args),
         Command::RunApk(args) => run_apk::run(&root, &args),
         Command::Remote { remote } => remote::run(&root, &remote),
         Command::Test {
@@ -692,6 +699,7 @@ fn check_step(
 /// The verdict-line name of a command whose failures end in a verdict line.
 fn verdict_name(command: &Command) -> Option<&'static str> {
     Some(match command {
+        Command::Dist(_) => "dist",
         Command::RunApk(_) => "run-apk",
         Command::Remote { .. } => "remote",
         Command::Test { test } => match test {

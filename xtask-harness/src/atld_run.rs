@@ -2476,6 +2476,16 @@ impl Runtime {
         tree
     }
 
+    /// Fails when one of `staged` is a build output of a test-only upstream (licenses.toml): what a run or an install tree ships carries none.
+    pub fn refuse_test_only(&self, staged: &[&Path]) -> Result<()> {
+        crate::licenses::refuse_test_only(staged, &self.test_only)
+    }
+
+    /// The LLVM runtimes' dir ([`remote::LLVM_RUNTIMES`] live there).
+    pub fn llvm_lib(&self) -> &Path {
+        &self.llvm_lib
+    }
+
     /// atld's command for `run`, and the files it wrote under `run.scratch` (the package and permission files it reads).
     fn atld_command(&self, run: &Run) -> Result<(Command, Vec<PathBuf>)> {
         let mut written = Vec::new();
@@ -2499,7 +2509,7 @@ impl Runtime {
         staged.extend(tree.keyboards.iter().map(|(f, _)| f.as_path()));
         staged.extend(self.gl_driver.iter().map(|(f, _)| f.as_path()));
         staged.extend(self.native_bridge_guest.iter().map(|(f, _)| f.as_path()));
-        crate::licenses::refuse_test_only(&staged, &self.test_only)?;
+        self.refuse_test_only(&staged)?;
         // unshare and sh both exec (no --fork): the child's pid stays atld's, so stop() still reaches it
         let atld = install.path(Input::Atld)?;
         let mut cmd = match &self.fake_devices {

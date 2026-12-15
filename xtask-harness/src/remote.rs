@@ -68,7 +68,7 @@ pub fn llvm_lib_dir(root: &Path, out: &Path) -> Result<PathBuf> {
     Ok(xtask::deps::sysroot_root(root, &sysroot)?.join(LLVM_LIB_DIR.trim_start_matches('/')))
 }
 /// (soname, file in [`LLVM_LIB_DIR`]). Each file's SONAME must equal its soname before it is bundled.
-const LLVM_RUNTIMES: [(&str, &str); 3] = [
+pub(crate) const LLVM_RUNTIMES: [(&str, &str); 3] = [
     ("libc++.so.1", "libc++.so.1.0"),
     ("libc++abi.so.1", "libc++abi.so.1.0"),
     ("libunwind.so.1", "libunwind.so.1.0"),

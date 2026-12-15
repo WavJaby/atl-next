@@ -115,6 +115,9 @@ enum Command {
     /// Cargo's target runner while check step `test` lists the test binaries (test_run.rs).
     #[command(hide = true)]
     RecordTest(test_run::RecordArgs),
+    /// Writes the install tree `<out>/dist/<host>/` and its `install.manifest` (xtask-harness; `dist --help` for its options).
+    #[command(disable_help_flag = true)]
+    Dist(Passthrough),
     /// Runs a test APK row (test-apks.toml), or an APK file given by path, under atld the way an app is (xtask-harness; `run-apk --help` for its options).
     #[command(disable_help_flag = true)]
     RunApk(Passthrough),
@@ -175,7 +178,7 @@ fn namespace(command: &Command) -> (Namespace, &'static str) {
             B,
             "a ninja edge of the build: runs inside, judges the build dir's link outputs",
         ),
-        Command::Test(_) | Command::RunApk(_) | Command::Remote(_) => (
+        Command::Test(_) | Command::Dist(_) | Command::RunApk(_) | Command::Remote(_) => (
             B,
             "harness gates read their build dir (build_state::gate_out)",
         ),
@@ -300,6 +303,7 @@ pub fn main() -> Result<ExitCode> {
             | Command::Check(_)
             | Command::Cross(_)
             | Command::Test(_)
+            | Command::Dist(_)
             | Command::RunApk(_)
             | Command::Remote(_)
     );
@@ -330,6 +334,7 @@ pub fn main() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::RecordTest(_) => unreachable!("main handles record-test first"),
+        Command::Dist(p) => harness::pass_through(&root, "dist", &p.args),
         Command::RunApk(p) => harness::pass_through(&root, "run-apk", &p.args),
         Command::Remote(p) => harness::pass_through(&root, "remote", &p.args),
         Command::Test(p) => harness::pass_through(&root, "test", &p.args),
@@ -430,6 +435,7 @@ mod tests {
             ),
             (&["upgrade-diff", "a", "b"], o),
             (&["record-test", "d", "x"], Namespace::Runner),
+            (&["dist", "--host", "h"], b),
             (&["run-apk", "x"], b),
             (&["remote", "x"], b),
             (&["test", "x"], b),

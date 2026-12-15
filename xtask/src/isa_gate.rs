@@ -827,7 +827,10 @@ fn ext_name(part: &str) -> &str {
 }
 
 /// The undefined dynamic symbols of `f` that carry a version (`.gnu.version_r` needs), named.
-fn glibc_needs<'data>(f: &ElfFile64<'data, Endianness>, data: &'data [u8]) -> Result<Vec<Need>> {
+pub fn glibc_needs<'data>(
+    f: &ElfFile64<'data, Endianness>,
+    data: &'data [u8],
+) -> Result<Vec<Need>> {
     let endian = f.endian();
     let Some(versions) = f.elf_section_table().versions(endian, data)? else {
         return Ok(Vec::new());
@@ -876,7 +879,7 @@ fn glibc_violations(needs: &[Need], floor: &[u32]) -> Result<Vec<String>> {
 }
 
 /// `GLIBC_2.39` -> `[2, 39]`. Other namespaces and `GLIBC_PRIVATE` are not version numbers: None. A GLIBC_ name with non-numeric parts is an error.
-fn glibc_version(name: &str) -> Result<Option<Vec<u32>>> {
+pub fn glibc_version(name: &str) -> Result<Option<Vec<u32>>> {
     match name.strip_prefix("GLIBC_") {
         None | Some("PRIVATE") => Ok(None),
         Some(dotted) => arches::dotted_version(dotted)
@@ -885,7 +888,7 @@ fn glibc_version(name: &str) -> Result<Option<Vec<u32>>> {
     }
 }
 
-fn dotted(version: &[u32]) -> String {
+pub fn dotted(version: &[u32]) -> String {
     version
         .iter()
         .map(u32::to_string)
