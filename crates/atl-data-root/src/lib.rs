@@ -10,6 +10,7 @@
 //!   `packages.json`, every package's appId, code path, version and flags and the shared users' appIds (atl_services::package_settings, packages.xml's role).
 //! - `partitions/{product,system_ext}/`: the per-user partition sources (plan U1a, D-G3 a): every file below them is placed at the same path in the runtime root's /product or /system_ext at start ([`partitions`]).
 //!   Nothing else is a source: a file under another name, a link or a special file refuses the start. Read-only in every process that sees a partition.
+//! - `.format`: the layout version ([`stamp`]); an unstamped root is format 1.
 //! - `.lock`: held by the one atld using the root ([`lock`]), its pid inside.
 
 use std::io::Write;
@@ -115,6 +116,34 @@ pub fn lock(data_root: &Path) -> Result<std::fs::File> {
     write!(file, "{}", std::process::id())?;
     file.flush()?;
     Ok(file)
+}
+
+/// The layout version this build reads and writes; bumped by a change an older build cannot read.
+pub const FORMAT: u32 = 1;
+
+/// Stamps the data root with [`FORMAT`] (`.format`): an absent stamp is a root from before stamping, which is format 1, so it gets written; a newer stamp refuses, naming both versions, because this build would misread or damage the layout.
+/// The caller runs it before atld takes the root (`atl run`).
+pub fn stamp(data_root: &Path) -> Result<()> {
+    let path = data_root.join(".format");
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            let found: u32 = text.trim().parse().with_context(|| {
+                format!("{}: not a format number: {:?}", path.display(), text.trim())
+            })?;
+            anyhow::ensure!(
+                found <= FORMAT,
+                "data root {} has format {found}, this build reads format {FORMAT}: use the newer atl, or another data root",
+                data_root.display()
+            );
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(data_root)?;
+            std::fs::write(&path, format!("{FORMAT}\n"))
+                .with_context(|| format!("writing {}", path.display()))
+        }
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
 }
 
 /// `system`: the services' state dir (`--system-dir`), seen by no app.
@@ -437,6 +466,25 @@ mod tests {
             format!("{err:#}").contains(&link.display().to_string()),
             "{err:#}"
         );
+        std::fs::remove_dir_all(&r).unwrap();
+    }
+
+    /// An unstamped root is format 1 and gets stamped; a stamped current root is untouched; a newer stamp refuses naming both versions and leaves the file.
+    #[test]
+    fn stamp_writes_accepts_refuses() {
+        let r = scratch("stamp");
+        stamp(&r).unwrap();
+        assert_eq!(read(&r, ".format").as_deref(), Some("1\n"));
+        stamp(&r).unwrap();
+        plant(&r, ".format", "2\n");
+        let err = format!("{:#}", stamp(&r).unwrap_err());
+        assert!(
+            err.contains("format 2") && err.contains("format 1"),
+            "{err}"
+        );
+        assert_eq!(read(&r, ".format").as_deref(), Some("2\n"));
+        plant(&r, ".format", "x\n");
+        assert!(stamp(&r).is_err());
         std::fs::remove_dir_all(&r).unwrap();
     }
 
