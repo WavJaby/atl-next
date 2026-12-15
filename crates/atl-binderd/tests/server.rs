@@ -473,3 +473,44 @@ fn exit_with_unread_reply_is_no_fault() {
         s.faults()
     );
 }
+
+/// The door's order (plan adbd S3): the peer connects and sends its Hello before the broker registers the accepted connection; each registration is one row, and each peer's Hello is answered once it is registered.
+#[test]
+fn door_registrations_are_one_row_each_and_answer_a_queued_hello() {
+    let h = Harness::start();
+    let mut clients = Vec::new();
+    for pid in [4242, 4243] {
+        let (ours, theirs) = pair();
+        proto::send(
+            ours.as_fd(),
+            &Request::Hello { version: VERSION }.encode(),
+            &[],
+        )
+        .unwrap();
+        proto::send(
+            h.admin.as_fd(),
+            &encode_register(&Registration {
+                uid: 2000,
+                host_pid: pid,
+                sandboxed: true,
+                context_manager: false,
+                context: "u:r:shell:s0".into(),
+            }),
+            &[theirs.as_fd()],
+        )
+        .unwrap();
+        assert_eq!(recv(&h.admin), Reply::Status(0));
+        clients.push(ours);
+    }
+    for c in &clients {
+        assert_eq!(
+            recv(c),
+            Reply::Hello {
+                version: VERSION,
+                binder_version: BINDER_CURRENT_PROTOCOL_VERSION
+            }
+        );
+    }
+    let s = h.stop();
+    assert_eq!(s.registered(), [(4242, 2000), (4243, 2000)]);
+}

@@ -250,3 +250,21 @@ pub extern "C" fn binder_driver_poll_fd(fd: c_int) -> c_int {
     }
     int(process().and_then(Process::poll_fd))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No door in this process's view (the test runs outside the adb sandbox): ENOENT, the error `binder_driver_open` reports for a device that is not there.
+    #[test]
+    fn no_door_is_enoent() {
+        assert_eq!(door().unwrap_err(), Errno::NOENT);
+    }
+
+    /// The inherited variable keeps its meaning: a number below zero or not a number is BADF before any fd is adopted.
+    #[test]
+    fn inherited_fd_must_be_a_number() {
+        assert_eq!(inherited("-1").unwrap_err(), Errno::BADF);
+        assert_eq!(inherited("x").unwrap_err(), Errno::BADF);
+    }
+}
