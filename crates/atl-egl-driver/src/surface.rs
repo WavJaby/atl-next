@@ -16,8 +16,9 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::time::Instant;
 
 use atl_egl_host::{DmabufPlane, Image};
-use atl_gralloc::format::{DRM_FORMAT_ABGR8888, DRM_FORMAT_XBGR8888};
+use atl_gralloc::format::{DRM_FORMAT_ABGR8888, DRM_FORMAT_RGB565, DRM_FORMAT_XBGR8888};
 use atl_gralloc::handle::{FD_DMABUF, Params};
+use atl_gralloc::rgb565;
 use atl_gralloc::usage;
 use atl_gralloc_dmabuf::{Mapping, SYNC_WRITE, begin_cpu_access, end_cpu_access};
 use rustix::event::{PollFd, PollFlags, poll};
@@ -59,6 +60,15 @@ struct Mapped {
     fd: OwnedFd,
     /// Row pitch in bytes.
     pitch: u32,
+    /// RGB_565 memory (DRM RGB565): `glReadPixels` has no byte-exact 565 read of an RGBA8 frame, so the frame is read as RGBA8 and packed on the CPU.
+    rgb565: bool,
+}
+
+/// `Readback` tier, 565 buffers: the frame as `glReadPixels` wrote it, and one packed row, kept between frames.
+#[derive(Default)]
+struct Scratch {
+    rgba: Vec<u8>,
+    row: Vec<u8>,
 }
 
 pub struct WindowSurface {
@@ -74,6 +84,7 @@ pub struct WindowSurface {
     targets: HashMap<(usize, u64), Target>,
     depth: HashMap<usize, (u32, i32, i32)>,
     backs: HashMap<usize, Back>,
+    scratch: Scratch,
     current: Option<(Buffer, u64)>,
 }
 
@@ -101,10 +112,11 @@ impl WindowSurface {
             targets: HashMap::new(),
             depth: HashMap::new(),
             backs: HashMap::new(),
+            scratch: Scratch::default(),
             current: None,
         };
         if connected_here {
-            // the front sets the buffers format to the config's on create (egl_platform_entries.cpp); the producer's own format may differ (Happy Jump's SurfaceView asked RGB_565, which atl-gralloc has no row for)
+            // the front sets the buffers format to the config's on create (egl_platform_entries.cpp); the producer's own format may differ
             let format = d.window_format(config).ok_or(e::EGL_BAD_MATCH)?;
             s.window
                 .set_buffers_format(format)
@@ -228,7 +240,7 @@ impl WindowSurface {
             (gl.glGetIntegerv)(g::GL_RENDERBUFFER_BINDING as u32, &mut prev);
             (gl.glGenRenderbuffers)(1, &mut color);
             (gl.glBindRenderbuffer)(g::GL_RENDERBUFFER as u32, color);
-            // both window formats (RGBA_8888, RGBX_8888) are 8-bit normalized: a blit between them converts nothing but the ignored X byte
+            // every window format is normalized fixed-point (RGBA_8888, RGBX_8888, RGB_565), so a blit into the buffer's image converts between them (GL rounds to the destination's depth)
             (gl.glRenderbufferStorage)(g::GL_RENDERBUFFER as u32, g::GL_RGBA8 as u32, w, h);
             (gl.glBindRenderbuffer)(g::GL_RENDERBUFFER as u32, prev as u32);
             (gl.glGenFramebuffers)(1, &mut fbo);
@@ -285,8 +297,14 @@ impl WindowSurface {
             g::GL_PACK_SKIP_PIXELS,
             g::GL_PACK_ALIGNMENT,
         ];
-        // RGBA_8888 / RGBX_8888 rows: 4 bytes per pixel (map_buffer admits no other format)
-        let ours = [(m.pitch / 4) as i32, 0, 0, 4];
+        // RGBA_8888 / RGBX_8888: glReadPixels writes the mapping's rows itself, 4 bytes per pixel. RGB_565: it writes tight rows into the scratch frame, packed into the mapping below
+        let (ours, dst) = if m.rgb565 {
+            let frame = &mut self.scratch.rgba;
+            frame.resize(w as usize * h as usize * 4, 0);
+            ([0, 0, 0, 4], frame.as_mut_ptr())
+        } else {
+            ([(m.pitch / 4) as i32, 0, 0, 4], m.map.as_ptr())
+        };
         let mut saved = [0; 4];
         let mut pbo = 0;
         let t0 = Instant::now();
@@ -298,7 +316,7 @@ impl WindowSurface {
         })?;
         let t1 = Instant::now();
         let mut t2 = t1;
-        // SAFETY: the current context; `read` is its complete FBO of size w x h; the mapping holds pitch x h bytes (map_buffer) and a row of w pixels fits in pitch (gralloc's layout), so the write stays inside it; every pack parameter and the pack buffer binding are restored.
+        // SAFETY: the current context; `read` is its complete FBO of size w x h; `dst` is the mapping (pitch x h bytes, map_buffer; a row of w pixels fits in pitch, gralloc's layout) or the scratch frame (w x h x 4 bytes, sized above, tight rows), so the write stays inside it; every pack parameter and the pack buffer binding are restored.
         unsafe {
             (gl.glGetIntegerv)(g::GL_PIXEL_PACK_BUFFER_BINDING as u32, &mut pbo);
             (gl.glBindBuffer)(g::GL_PIXEL_PACK_BUFFER as u32, 0);
@@ -316,7 +334,7 @@ impl WindowSurface {
                     h,
                     g::GL_RGBA as u32,
                     g::GL_UNSIGNED_BYTE as u32,
-                    m.map.as_ptr().cast(),
+                    dst.cast(),
                 );
                 t2 = Instant::now();
             }
@@ -324,6 +342,14 @@ impl WindowSurface {
                 (gl.glPixelStorei)(p as u32, s);
             }
             (gl.glBindBuffer)(g::GL_PIXEL_PACK_BUFFER as u32, pbo as u32);
+        }
+        if m.rgb565 && !cfg!(atl_egl_no_readback) {
+            let Scratch { rgba, row } = &mut self.scratch;
+            for (y, src) in rgba.chunks_exact(w as usize * 4).enumerate() {
+                row.clear();
+                rgb565::pack_row(src, row);
+                m.map.write(y * m.pitch as usize, row);
+            }
         }
         end_cpu_access(m.fd.as_fd(), SYNC_WRITE).map_err(|err| {
             log(&format!(
@@ -765,11 +791,15 @@ fn probe_destination(
     (dest, image)
 }
 
-/// `Readback` tier: a CPU mapping of buffer `p` (dma-buf `fd`) to write frames into. Only what `glReadPixels(GL_RGBA, GL_UNSIGNED_BYTE)` writes byte-exact is admitted: RGBA_8888 / RGBX_8888 memory (DRM ABGR8888 / XBGR8888) in LINEAR layout; anything else is refused named, EGL_BAD_MATCH.
+/// `Readback` tier: a CPU mapping of buffer `p` (dma-buf `fd`) to write frames into. Admitted: RGBA_8888 / RGBX_8888 memory (DRM ABGR8888 / XBGR8888), which `glReadPixels(GL_RGBA, GL_UNSIGNED_BYTE)` writes byte-exact, and RGB_565 (DRM RGB565), packed from that read; all in LINEAR layout. Anything else is refused named, EGL_BAD_MATCH.
 fn map_buffer(p: &Params, fd: i32) -> Result<Mapped, EglError> {
-    if !matches!(p.fourcc, DRM_FORMAT_ABGR8888 | DRM_FORMAT_XBGR8888) || p.modifier != 0 {
+    if !matches!(
+        p.fourcc,
+        DRM_FORMAT_ABGR8888 | DRM_FORMAT_XBGR8888 | DRM_FORMAT_RGB565
+    ) || p.modifier != 0
+    {
         log(&format!(
-            "readback: buffer fourcc {:#x} modifier {:#x} is not RGBA8 LINEAR, EGL_BAD_MATCH",
+            "readback: buffer fourcc {:#x} modifier {:#x} is not RGBA8 / RGB565 LINEAR, EGL_BAD_MATCH",
             p.fourcc, p.modifier
         ));
         return Err(e::EGL_BAD_MATCH);
@@ -789,6 +819,7 @@ fn map_buffer(p: &Params, fd: i32) -> Result<Mapped, EglError> {
         map,
         fd,
         pitch: p.pitch,
+        rgb565: p.fourcc == DRM_FORMAT_RGB565,
     })
 }
 

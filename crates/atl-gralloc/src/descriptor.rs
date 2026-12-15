@@ -183,8 +183,8 @@ mod tests {
         d.layer_count = 2;
         assert_eq!(d.check(), Err(Refusal::BadShape));
         let mut d = ok();
-        d.format = 4;
-        assert_eq!(d.check(), Err(Refusal::UnsupportedFormat(4)));
+        d.format = 5;
+        assert_eq!(d.check(), Err(Refusal::UnsupportedFormat(5)));
         let mut d = ok();
         d.usage |= 1 << 14;
         assert_eq!(d.check(), Err(Refusal::UnsupportedUsage(1 << 14)));

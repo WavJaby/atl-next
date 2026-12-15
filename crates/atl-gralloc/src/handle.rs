@@ -305,6 +305,26 @@ mod tests {
         assert!(wrong_device_refusals() > before);
     }
 
+    /// A 565 buffer: 2 bytes per pixel, so 64 pixels of 128 bytes, and a pitch a pixel multiple of 2 bytes.
+    #[test]
+    fn rgb565_handle_round_trips() {
+        let p = Params {
+            pixel_format: format::RGB_565,
+            fourcc: format::DRM_FORMAT_RGB565,
+            pitch: 128,
+            size: 8192,
+            ..sample()
+        };
+        assert_eq!(Params::from_handle(NUM_FDS, &p.to_ints()), Ok(p));
+        assert_eq!(p.pixel_stride(), 64);
+        assert_eq!(p.layout().bytes_per_pixel, 2);
+        let narrow = Params { pitch: 127, ..p };
+        assert_eq!(
+            Params::from_handle(NUM_FDS, &narrow.to_ints()),
+            Err(HandleError::Inconsistent("pitch"))
+        );
+    }
+
     #[test]
     fn pixel_stride_is_pitch_over_bytes_per_pixel() {
         assert_eq!(sample().pixel_stride(), 64);
@@ -337,7 +357,8 @@ mod tests {
         v[I_VERSION] = VERSION + 1;
         assert_eq!(Params::from_handle(NUM_FDS, &v), Err(HandleError::Foreign));
         for (idx, val, why) in [
-            (I_PIXEL_FORMAT, 4, "pixel format"),
+            (I_PIXEL_FORMAT, 5, "pixel format"), // BGRA_8888: no row
+            (I_PIXEL_FORMAT, 4, "fourcc"),       // RGB_565 with RGBA's fourcc
             (I_FOURCC, 0, "fourcc"),
             (I_WIDTH, 0, "empty"),
             (I_PITCH, 255, "pitch"), // under one row (64 px * 4) and not a pixel multiple

@@ -547,7 +547,7 @@ mod tests {
     #[test]
     fn probed_fourccs_are_the_gpu_rows() {
         let names: Vec<String> = probed_fourccs().map(fourcc_name).collect();
-        assert_eq!(names, ["AB24", "XB24"]);
+        assert_eq!(names, ["AB24", "XB24", "RG16"]);
     }
 
     #[test]

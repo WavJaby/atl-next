@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use atl_egl_host::{Device, Display, Host};
-use atl_gralloc::format::{self, RGBA_8888, RGBX_8888};
+use atl_gralloc::format::{self, RGB_565, RGBA_8888, RGBX_8888};
 use atl_gralloc::handle::DeviceNumber;
 use atl_gralloc::node::{self, NodeSource};
 
@@ -372,12 +372,11 @@ const FORMATS: &[Layout] = &[
         float: false,
         format: RGBX_8888,
     },
-    // 5 + 6 + 5 bits in 16, no alpha. Android lists RGB565 window configs (cocos2d-x's setEGLConfigChooser(5, 6, 5, 0, 16, 0) is a GLSurfaceView ComponentSizeChooser: it takes only an exact-size config, and without one throws "No config chosen"), and their visual id is RGB_565 (0x4).
-    // Here it is RGBX_8888: atl-gralloc has no 565 row (one spans the allocator, the scene reader, the presenter and every driver tier), and the front would have the window's buffers allocated as 565. Every window already renders 8-bit (the back FBO is GL_RGBA8, an imported buffer is 8888), so a 565 window renders at more than its config's precision.
+    // 5 + 6 + 5 bits in 16, no alpha. Android lists RGB565 window configs (cocos2d-x's setEGLConfigChooser(5, 6, 5, 0, 16, 0) is a GLSurfaceView ComponentSizeChooser: it takes only an exact-size config, and without one throws "No config chosen"), and their visual id is RGB_565 (0x4): the window's buffers are 565.
     Layout {
         rgba: [5, 6, 5, 0],
         float: false,
-        format: RGBX_8888,
+        format: RGB_565,
     },
     // four 16-bit half floats: a 64-bit pixel
     Layout {
@@ -405,13 +404,12 @@ fn format_of(rgba: [i32; 4], float: bool) -> Option<i32> {
 mod tests {
     use super::*;
 
-    /// Expected values from PixelFormat.aidl (RGBA_8888 0x1, RGBX_8888 0x2, RGBA_FP16 0x16, RGBA_1010102 0x2B) and the channel sizes of each packing; not from the table.
-    /// RGB565 (aidl RGB_565 0x4) maps to RGBX_8888: its window's buffers are the format the front sets, and gralloc has no 565 row (see FORMATS).
+    /// Expected values from PixelFormat.aidl (RGBA_8888 0x1, RGBX_8888 0x2, RGB_565 0x4, RGBA_FP16 0x16, RGBA_1010102 0x2B) and the channel sizes of each packing; not from the table.
     #[test]
     fn each_packing_maps_to_its_format() {
         assert_eq!(format_of([8, 8, 8, 8], false), Some(0x1));
         assert_eq!(format_of([8, 8, 8, 0], false), Some(0x2));
-        assert_eq!(format_of([5, 6, 5, 0], false), Some(0x2));
+        assert_eq!(format_of([5, 6, 5, 0], false), Some(0x4));
         assert_eq!(format_of([16, 16, 16, 16], true), Some(0x16));
         assert_eq!(format_of([10, 10, 10, 2], false), Some(0x2B));
     }

@@ -253,9 +253,10 @@ fn modifier_lines(
     for fourcc in node::probed_fourccs() {
         let format = gbm::Format::try_from(fourcc)
             .map_err(|_| anyhow!("fourcc {} unknown to gbm", node::fourcc_name(fourcc)))?;
+        // a display whose EGL does not know the fourcc (EGL_BAD_PARAMETER from eglQueryDmaBufModifiersEXT) lists no modifier for it: the format falls to the implicit trial below, which fails on its import, so that one format is refused and the others keep their sets
         let set = node::modifier_set(
-            &device.modifiers(fourcc)?,
-            &presenter.modifiers(fourcc)?,
+            &device.modifiers(fourcc).unwrap_or_default(),
+            &presenter.modifiers(fourcc).unwrap_or_default(),
             |m| gbm.format_modifier_plane_count(format, gbm::Modifier::from(m)),
         );
         let set = if set.is_empty() {

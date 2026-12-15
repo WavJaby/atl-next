@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: MIT
 //! A Scene buffer as an importer sees it ([`DmabufView`]: the window's dmabuf texture) and as the CPU reads it ([`read_pixels`]: the headless sink's readback, the CPU reference of tests); the acquire-fence poll the compositor latches by ([`fence_signalled`]).
 //! The only `unsafe` is borrowing a quad's descriptor; mapping and the dma-buf CPU-access bracket are atl-gralloc-dmabuf's.
-//! A quad's buffer is a gralloc handle (`atl-gralloc` `handle`): fd 0 is the dma-buf (or, in tests and for software producers, any mappable file such as a memfd) holding linear RGBA_8888 or RGBX_8888 rows of `stride` pixels.
+//! A quad's buffer is a gralloc handle (`atl-gralloc` `handle`): fd 0 is the dma-buf (or, in tests and for software producers, any mappable file such as a memfd) holding linear RGBA_8888, RGBX_8888 or RGB_565 rows of `stride` pixels.
 //! The CPU-access sync does not wait for GPU rendering: the acquire fence does (the compositor latches only signalled buffers).
 
 use std::io;
 use std::os::fd::BorrowedFd;
 
 use atl_compositor::scene::{SceneBuffer, SceneFd};
-use atl_gralloc::format::{self, COMPONENT_A, DRM_FORMAT_MOD_LINEAR, RGBA_8888, RGBX_8888};
+use atl_gralloc::format::{
+    self, COMPONENT_A, DRM_FORMAT_MOD_LINEAR, RGB_565, RGBA_8888, RGBX_8888,
+};
 use atl_gralloc::handle::{DeviceNumber, FD_DMABUF, Params, wrong_device_refusals};
 use atl_gralloc::layout::Layout;
+use atl_gralloc::rgb565;
 use atl_gralloc_dmabuf::{Mapping, SYNC_READ, begin_cpu_access, end_cpu_access};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::fstat;
@@ -26,7 +29,7 @@ pub struct Pixels {
     pub height: u32,
     /// Distance between row starts, in bytes.
     pub stride_bytes: usize,
-    /// `stride_bytes * height` bytes in memory order R, G, B, A; A is 255 when the buffer has no alpha (RGBX_8888, whose byte 3 is undefined).
+    /// `stride_bytes * height` bytes in memory order R, G, B, A; A is 255 when the buffer has no alpha (RGBX_8888, whose byte 3 is undefined; RGB_565, unpacked to tight rows).
     pub bytes: Vec<u8>,
 }
 
@@ -99,10 +102,10 @@ pub fn fence_signalled(fence: &SceneFd) -> Result<bool, String> {
 /// Copies `buffer`'s pixels out of its dma-buf. Every field comes from another process's parcel, so the geometry is checked against the format table and the fd's real size before anything is mapped (a mapping past the end of a file faults on access).
 pub fn read_pixels(buffer: &SceneBuffer) -> Result<Pixels, String> {
     let info = format::lookup(buffer.format)
-        .filter(|f| matches!(f.pixel_format, RGBA_8888 | RGBX_8888))
+        .filter(|f| matches!(f.pixel_format, RGBA_8888 | RGBX_8888 | RGB_565))
         .ok_or_else(|| {
             format!(
-                "pixel format {} is not RGBA_8888 or RGBX_8888",
+                "pixel format {} is not RGBA_8888, RGBX_8888 or RGB_565",
                 buffer.format
             )
         })?;
@@ -152,6 +155,19 @@ pub fn read_pixels(buffer: &SceneBuffer) -> Result<Pixels, String> {
     sync_if_dmabuf(fd, begin_cpu_access).map_err(|e| format!("sync start: {e}"))?;
     let mut bytes = mapping.read();
     sync_if_dmabuf(fd, end_cpu_access).map_err(|e| format!("sync end: {e}"))?;
+    if info.pixel_format == RGB_565 {
+        // rows of `stride` 565 words become tight RGBA rows, opaque
+        let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+        for row in bytes.chunks_exact(stride_bytes).take(height as usize) {
+            rgb565::unpack_row(&row[..width as usize * 2], &mut rgba);
+        }
+        return Ok(Pixels {
+            width,
+            height,
+            stride_bytes: width as usize * 4,
+            bytes: rgba,
+        });
+    }
     if !info.components.iter().any(|c| c.0 == COMPONENT_A) {
         bytes.iter_mut().skip(3).step_by(4).for_each(|a| *a = 255);
     }
@@ -289,6 +305,30 @@ mod tests {
         assert_eq!(p.bytes, [1, 2, 3, 255, 4, 5, 6, 255]);
     }
 
+    /// RGB_565: little-endian words in rows of `stride` pixels, read as tight opaque RGBA rows; the pixels past `width` in a row are padding. Words from drm_fourcc.h's layout: 0xF800 red, 0x07E0 green, 0x001F blue, 0xFFFF white.
+    #[test]
+    fn rgb565_reads_as_tight_opaque_rgba() {
+        // 2x2 pixels, stride 3: red, green, (pad) / blue, white, (pad)
+        let words: [u16; 6] = [0xF800, 0x07E0, 0x1234, 0x001F, 0xFFFF, 0x4321];
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let fd = memfd_with(&bytes);
+        let mut b = buffer(&fd, 2, 2, 3);
+        b.format = RGB_565;
+        let p = read_pixels(&b).expect("readable");
+        assert_eq!((p.width, p.height, p.stride_bytes), (2, 2, 8));
+        assert_eq!(
+            p.bytes,
+            [
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255
+            ]
+        );
+        // the geometry check counts 2 bytes per pixel: 3 pixels x 2 rows x 2 bytes = 12 bytes
+        let short = memfd_with(&bytes[..11]);
+        let mut b = buffer(&short, 2, 2, 3);
+        b.format = RGB_565;
+        assert!(read_pixels(&b).expect_err("short").contains("holds 11"));
+    }
+
     /// A parcel can claim any geometry; a file shorter than it needs must be refused, not mapped (access past the end of a file faults).
     #[test]
     fn refuses_geometry_larger_than_the_file() {
@@ -301,7 +341,7 @@ mod tests {
     fn refuses_foreign_input() {
         let fd = memfd_with(&[0u8; 64]);
         let mut b = buffer(&fd, 2, 2, 2);
-        b.format = 4; // RGB_565: no row in the format table
+        b.format = 5; // BGRA_8888: no row in the format table
         assert!(read_pixels(&b).expect_err("format").contains("RGBA_8888"));
         assert!(read_pixels(&buffer(&fd, 0, 2, 2)).is_err());
         assert!(
