@@ -95,6 +95,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "atl"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "atl-android-paths",
+ "atl-apk-sig",
+ "atl-data-root",
+ "clap",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "zip",
+]
+
+[[package]]
 name = "atl-aidl"
 version = "0.0.0"
 dependencies = [
