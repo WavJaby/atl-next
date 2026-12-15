@@ -9,8 +9,8 @@ use std::sync::OnceLock;
 use atl_binder_wire::proto::DOOR;
 use atl_binder_wire::uapi::*;
 use rustix::io::{Errno, fcntl_dupfd_cloexec};
-use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, socket_with};
 use rustix::net::connect as connect_unix;
+use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, socket_with};
 
 use crate::process::{DEVICE, Process};
 

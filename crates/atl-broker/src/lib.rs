@@ -14,6 +14,8 @@ mod cgroup;
 pub use atl_specialize::{ChildExit, Landlock};
 pub use cgroup::AppGroup;
 pub mod control;
+mod door;
+pub use door::DOOR;
 pub mod gpu;
 pub mod installer_end;
 mod seccomp;
@@ -186,7 +188,7 @@ pub enum Profile {
     /// The package installer ([`Broker::spawn_installer`], plan 4b): AOSP's package parse and native-code choice over the caller's package dir and one output dir.
     /// Its own uid ([`INSTALLER_UID`]), no network namespace, not registered with binderd (no binder), the caller's environment alone, the installer allow-list ([`seccomp`]).
     Installer,
-    /// AOSP's adbd ([`Broker::spawn_adbd`], plan adbd S2): a user namespace mapped by the setuid helpers ([`adb`]) so its drop_privileges runs unpatched, the host's network (its listener is loopback by property), the app seccomp program, not registered with binderd (S3 gives its shell a binder door).
+    /// AOSP's adbd ([`Broker::spawn_adbd`], plan adbd S2): a user namespace mapped by the setuid helpers ([`adb`]) so its drop_privileges runs unpatched, the host's network (its listener is loopback by property), the app seccomp program, not registered with binderd itself: its shell processes register through the binder door ([`door`]).
     Adb,
     /// A WebKit web process an app asked for ([`webspawn`]): built inside the app's mount namespace (bind sources are app paths) as a child of its pid namespace, the app's uid,
     /// no further user namespaces, its own network (loopback only), ipc, uts and session, no `/dev/socket`, `/.flatpak-info` (WebKit's route switch), Landlock over exactly its binds, the app seccomp program with INET refused whatever the app holds (`seccomp::profile_inet`).
@@ -824,7 +826,7 @@ fn innermost_pid(status: &str) -> Option<i32> {
 
 /// The broker's side of binderd: its admin connection. Dropping it closes the connection, which ends binderd.
 pub struct Broker {
-    admin: OwnedFd,
+    admin: Arc<door::Admin>,
     /// Held across a spawn: the fds made inheritable for it must not reach another spawn's child. Shared with the web-process channels' threads, whose starts inherit fds too.
     spawning: Arc<Mutex<()>>,
     /// Whether apps get the thread-priority rule of the app seccomp filter (seccomp.rs); off only for the `--no-app-seccomp` check. The INTERNET rules are on regardless.
@@ -1051,7 +1053,7 @@ impl Broker {
     /// Ends binderd the way its admin contract says (atl-binderd main: it exits on a closed admin connection and prints its counters), while threads still hold this Broker: shuts the
     /// connection down for both directions. Spawns after it fail.
     pub fn close_admin(&self) -> io::Result<()> {
-        rustix::net::shutdown(&self.admin, rustix::net::Shutdown::Both).map_err(io::Error::from)
+        self.admin.shutdown()
     }
 
     fn new(
@@ -1061,7 +1063,7 @@ impl Broker {
         landlock: atl_specialize::Landlock,
     ) -> Self {
         Broker {
-            admin,
+            admin: Arc::new(door::Admin::new(admin)),
             spawning: Arc::new(Mutex::new(())),
             app_seccomp: true,
             landlock,
@@ -1159,18 +1161,18 @@ impl Broker {
             inherit,
             None,
         )?;
-        atl_binderd::server::register(
-            self.admin.as_fd(),
-            ours.as_fd(),
-            &atl_binderd::server::Registration {
-                uid: spawn.uid,
-                host_pid,
-                sandboxed: spawn.binder_pids == BinderPids::Sandbox,
-                context_manager: spawn.context_manager,
-                context: spawn.context,
-            },
-        )
-        .map_err(|e| registration_error(host_pid, e))?;
+        self.admin
+            .register(
+                ours.as_fd(),
+                &atl_binderd::server::Registration {
+                    uid: spawn.uid,
+                    host_pid,
+                    sandboxed: spawn.binder_pids == BinderPids::Sandbox,
+                    context_manager: spawn.context_manager,
+                    context: spawn.context,
+                },
+            )
+            .map_err(|e| registration_error(host_pid, e))?;
         if let (Some(channel), Some(_)) = (broker_end, &self.webspawn) {
             // opened while the broker's own child holds the sandbox: no pid reuse can redirect a start
             let (pidns, mntns) = app_namespaces(host_pid)?;
@@ -1415,13 +1417,26 @@ impl Broker {
 impl Broker {
     /// Starts adbd in [`Profile::Adb`] on atl-sandbox with external id maps: the launcher blocks after its unshare until `maps` are written ([`adb::write_maps`] on the launcher's own pid), then runs adbd
     /// (its seccomp program allows INET: it listens on TCP) as namespace [`adb::AID_SHELL`] keeping [`adb::ADBD_CAPS`]. The app view otherwise ([`plan_of`]: own pid namespace, /proc, Landlock).
-    /// `spawn.uid` must be AID_SHELL (the id the maps give the caller); its environment is `spawn.env` alone (init's, as adbd's on a device); no binderd registration. Maps that fail to write end the sandbox.
-    pub fn spawn_adbd(&self, mut spawn: Spawn, maps: &adb::IdMaps) -> io::Result<Process> {
+    /// `spawn.uid` must be AID_SHELL (the id the maps give the caller); its environment is `spawn.env` alone (init's, as adbd's on a device); adbd itself is not registered with binderd. Maps that fail to write end the sandbox.
+    /// `door`: a host path in a private directory, where the broker listens and shows the socket at [`DOOR`]: each process of adbd's pid namespace that connects there (`adb shell` children) is registered with binderd as `spawn.uid` in `spawn.context`,
+    /// until adbd's init exits ([`door`] module).
+    pub fn spawn_adbd(
+        &self,
+        mut spawn: Spawn,
+        maps: &adb::IdMaps,
+        door: &Path,
+    ) -> io::Result<Process> {
         if spawn.uid != adb::AID_SHELL || spawn.context_manager || !spawn.devices.is_empty() {
             return Err(other(
                 "adbd spawn refused: uid must be AID_SHELL, no context manager, no devices",
             ));
         }
+        let listener = door::listener(door).map_err(|e| door::start_error(door, e))?;
+        spawn.mounts.push(door::mount(door));
+        let tag = door::Tag {
+            uid: spawn.uid,
+            context: spawn.context.clone(),
+        };
         let _one_at_a_time = self.spawning.lock().unwrap_or_else(|e| e.into_inner());
         complete_mounts(&mut spawn)?;
         let mut plan = plan_of(
@@ -1435,7 +1450,7 @@ impl Broker {
         );
         plan.id_map = atl_specialize::IdMap::External;
         plan.keep_caps = adb::ADBD_CAPS;
-        launch_sandbox(
+        let process = launch_sandbox(
             &self.sandbox,
             SandboxLaunch {
                 plan: &plan,
@@ -1448,7 +1463,21 @@ impl Broker {
             },
             vec![],
             Some(maps),
-        )
+        )?;
+        let (init, pidfd, path, admin) = (
+            process.host_pid,
+            process.pidfd.try_clone()?,
+            door.to_path_buf(),
+            Arc::downgrade(&self.admin),
+        );
+        std::thread::Builder::new()
+            .name("binder-door".into())
+            .spawn(move || door::serve(listener, path, init, pidfd, admin, tag))
+            .map_err(|e| {
+                let _ = process.kill();
+                door::start_error(door, e)
+            })?;
+        Ok(process)
     }
 }
 

@@ -560,8 +560,7 @@ impl Broker {
             pidfd,
             group,
         };
-        if let Err(e) = atl_binderd::server::register(
-            self.admin.as_fd(),
+        if let Err(e) = self.admin.register(
             ours.as_fd(),
             &atl_binderd::server::Registration {
                 uid: spawn.uid,

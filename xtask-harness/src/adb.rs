@@ -62,6 +62,8 @@ const ADBD_LOG: &str = "adbd.log";
 const BINDERD_LOG: &str = "binderd.log";
 const HOST_LOG: &str = "host.log";
 const STATE: &str = "host.state";
+/// The binder door's socket the broker listens on ([`Broker::spawn_adbd`]).
+const DOOR_FILE: &str = "door";
 /// The gate binaries [`host`] runs (gate_build.rs `BINS`).
 const STAGED_BINS: [&str; 2] = ["atl-binderd", "atl-sandbox"];
 /// State lines: `ready <comm of adbd> <comm of each ancestor up to host>`, `exited <status>`, `error <why>`.
@@ -416,7 +418,9 @@ fn serve(dir: &Path, state: &Path) -> Result<()> {
     s.property_area = Some(dir.join(AREA));
     (s.stdout, s.stderr) = to_log(std::fs::File::create(dir.join(ADBD_LOG))?)?;
     let maps = adb::host_maps()?;
-    let mut p = b.spawn_adbd(s, &maps).context("starting adbd")?;
+    let mut p = b
+        .spawn_adbd(s, &maps, &dir.join(DOOR_FILE))
+        .context("starting adbd")?;
     // the init forks the program at once; its pid shows in the init's children a moment later
     let start = Instant::now();
     let program = loop {
