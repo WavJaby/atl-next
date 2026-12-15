@@ -123,7 +123,7 @@ fn quad_node(
         .map(|s| s.texture.clone());
     let texture = match reused {
         Some(t) => t,
-        None => dmabuf::texture(display, &view, b.opaque).map_err(fail)?,
+        None => dmabuf::texture(display, &b.buffer, &view, b.opaque).map_err(fail)?,
     };
     let first = view
         .fds

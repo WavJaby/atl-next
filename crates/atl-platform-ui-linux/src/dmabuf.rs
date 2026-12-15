@@ -1,14 +1,60 @@
 // SPDX-License-Identifier: MIT
-//! A Scene buffer as a `GdkDmabufTexture`: GSK imports the dma-buf itself (GL: an EGLImage, Vulkan: an imported memory), nothing is copied on the CPU (maintainer decision O3: dmabuf only, no CPU fallback).
-//! The layout (fourcc, modifier, plane offsets and strides) is the one gralloc's handle states (`atl_scene_buffer::DmabufView`); a format/modifier pair the display cannot import is refused here, before GDK would fall back to mmap and a CPU download.
-//! Fd lifetime: GDK borrows the plane fds until the texture's release func runs. The texture owns dups of them (closed in that func), so a Scene fd the composer closes after release cannot pull the memory away under a texture GSK still holds.
+//! A Scene buffer as a GSK texture, by tier chosen from what the display lists (`gdk::Display::dmabuf_formats`): a (fourcc, modifier) pair it lists is a `GdkDmabufTexture` (GSK imports the dma-buf itself: GL an EGLImage, Vulkan an imported memory, nothing copied on the CPU); a pair it does not list takes the memory tier (maintainer decision O3, relaxed 2026-12-15: dmabuf wherever the display can import it, else a CPU unpack).
+//! The layout (fourcc, modifier, plane offsets and strides) is the one gralloc's handle states (`atl_scene_buffer::DmabufView`). The probe is the display's own list, never the environment; GDK's mmap download of a listed format stays GDK's.
+//! Memory tier: `atl_scene_buffer::read_pixels` (LINEAR RGBA_8888 / RGBX_8888 / RGB_565 only; another format or a tiled modifier is refused) into a `gdk::MemoryTexture`; each use is counted (`MEMORY_TIER`) and logged.
+//! Fd lifetime (dmabuf tier): GDK borrows the plane fds until the texture's release func runs. The texture owns dups of them (closed in that func), so a Scene fd the composer closes after release cannot pull the memory away under a texture GSK still holds.
 
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use atl_compositor::scene::SceneBuffer;
 use atl_gralloc::format::{DRM_FORMAT_ABGR8888, DRM_FORMAT_XBGR8888};
-use atl_scene_buffer::DmabufView;
+use atl_scene_buffer::{DmabufView, read_pixels};
 use gtk4::gdk;
+use gtk4::glib;
 use gtk4::prelude::*;
+
+/// How a buffer reaches GSK.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tier {
+    Dmabuf,
+    Memory,
+}
+
+/// Textures built by the memory tier in this process.
+static MEMORY_TIER: AtomicU64 = AtomicU64::new(0);
+
+/// The tier for a (fourcc, modifier) pair: dmabuf iff the display lists it.
+fn tier(listed: impl Fn(u32, u64) -> bool, fourcc: u32, modifier: u64) -> Tier {
+    if listed(fourcc, modifier) {
+        Tier::Dmabuf
+    } else {
+        Tier::Memory
+    }
+}
+
+/// Forces the alpha byte (byte 3 of each RGBA pixel) to 255: a layer flagged opaque is shown without alpha.
+fn force_opaque(rgba: &mut [u8]) {
+    rgba.iter_mut().skip(3).step_by(4).for_each(|a| *a = 255);
+}
+
+/// `buffer`'s pixels as a premultiplied RGBA8 memory texture.
+fn memory_texture(buffer: &SceneBuffer, opaque: bool) -> Result<gdk::Texture, String> {
+    let mut pixels = read_pixels(buffer)?;
+    if opaque {
+        force_opaque(&mut pixels.bytes);
+    }
+    let width = i32::try_from(pixels.width).map_err(|e| e.to_string())?;
+    let height = i32::try_from(pixels.height).map_err(|e| e.to_string())?;
+    Ok(gdk::MemoryTexture::new(
+        width,
+        height,
+        gdk::MemoryFormat::R8g8b8a8Premultiplied,
+        &glib::Bytes::from_owned(pixels.bytes),
+        pixels.stride_bytes,
+    )
+    .upcast())
+}
 
 /// The fourcc a layer flagged opaque is shown with: the same memory read without alpha (byte 3 undefined), as the opaque memory-format path did.
 fn shown_fourcc(fourcc: u32, opaque: bool) -> u32 {
@@ -22,20 +68,33 @@ fn fourcc_name(fourcc: u32) -> String {
     String::from_utf8_lossy(&fourcc.to_le_bytes()).into_owned()
 }
 
-/// `view`'s dma-buf as a texture of `display`. Android buffers hold premultiplied colour.
+/// `buffer` (whose dma-buf `view` describes) as a texture of `display`, by `tier`. Android buffers hold premultiplied colour.
 pub fn texture(
     display: &gdk::Display,
+    buffer: &SceneBuffer,
     view: &DmabufView<'_>,
     opaque: bool,
 ) -> Result<gdk::Texture, String> {
     let layout = &view.layout;
     let fourcc = shown_fourcc(layout.fourcc, opaque);
-    if !display.dmabuf_formats().contains(fourcc, layout.modifier) {
-        return Err(format!(
-            "the display cannot import fourcc {} modifier {:#x} as a dmabuf",
-            fourcc_name(fourcc),
-            layout.modifier
-        ));
+    let formats = display.dmabuf_formats();
+    if tier(|f, m| formats.contains(f, m), fourcc, layout.modifier) == Tier::Memory {
+        let n = MEMORY_TIER.fetch_add(1, Ordering::Relaxed) + 1;
+        // the first 16 uses, then each power of two: a per-frame line would flood the log
+        if n <= 16 || n.is_power_of_two() {
+            tracing::info!(
+                "atl-platform-ui: memory tier: fourcc {} modifier {:#x} not listed by the display (use {n})",
+                fourcc_name(fourcc),
+                layout.modifier
+            );
+        }
+        return memory_texture(buffer, opaque).map_err(|e| {
+            format!(
+                "the display cannot import fourcc {} modifier {:#x} as a dmabuf and the CPU reader refuses it: {e}",
+                fourcc_name(fourcc),
+                layout.modifier
+            )
+        });
     }
     let owned = view
         .fds
@@ -81,5 +140,34 @@ mod tests {
             DRM_FORMAT_XBGR8888
         );
         assert_eq!(fourcc_name(DRM_FORMAT_XBGR8888), "XB24");
+    }
+
+    /// A pair the display lists takes the dmabuf tier whatever else it lists; an unlisted fourcc or an unlisted modifier of a listed fourcc takes the memory tier (a display that lacks RG16 is the WSL case).
+    #[test]
+    fn tier_follows_the_display_list() {
+        use atl_gralloc::format::{DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_RGB565};
+        let xbgr_only = |f, m| (f, m) == (DRM_FORMAT_XBGR8888, DRM_FORMAT_MOD_LINEAR);
+        let with_565 =
+            |f, m| (f, m) == (DRM_FORMAT_RGB565, DRM_FORMAT_MOD_LINEAR) || xbgr_only(f, m);
+        assert_eq!(
+            tier(xbgr_only, DRM_FORMAT_XBGR8888, DRM_FORMAT_MOD_LINEAR),
+            Tier::Dmabuf
+        );
+        assert_eq!(
+            tier(xbgr_only, DRM_FORMAT_RGB565, DRM_FORMAT_MOD_LINEAR),
+            Tier::Memory
+        );
+        assert_eq!(tier(xbgr_only, DRM_FORMAT_XBGR8888, 1), Tier::Memory);
+        assert_eq!(
+            tier(with_565, DRM_FORMAT_RGB565, DRM_FORMAT_MOD_LINEAR),
+            Tier::Dmabuf
+        );
+    }
+
+    #[test]
+    fn opaque_forces_alpha_only() {
+        let mut px = [1, 2, 3, 0, 4, 5, 6, 77];
+        force_opaque(&mut px);
+        assert_eq!(px, [1, 2, 3, 255, 4, 5, 6, 255]);
     }
 }
