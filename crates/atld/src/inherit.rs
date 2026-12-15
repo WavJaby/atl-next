@@ -2,7 +2,7 @@
 //! The inherit step of a MODE_INHERIT_EXISTING install session (PackageInstallerSession.validateApkInstallLocked): which files of the installed package carry over into the session's staging dir.
 //! The installed base and splits stay unless the session names them: a staged split of the same name replaces it, a staged base replaces the base, a `<split>.removed` marker (Session.removeSplit) drops one.
 //! A staged APK's split name is its manifest's `split` attribute (atl-apk-sig), the one fact read here; package name, versionCode and signers across the whole dir are the installer's parse
-//! and the services' update check. The carried files are linked in under `inherited.<installed name>`; the commit's rename gives them their parsed names like every staged file.
+//! and the services' update check. The carried files are linked in under `inherited.<installed name>`; the commit's rename gives them their parsed names like every staged file. A carried APK's `.digests` (+ `.signature`) come along under their final names.
 
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -101,6 +101,14 @@ pub fn inherit(stage: &Path, installed: &Path, package: &str) -> Result<Inherit>
         let to = stage.join(format!("{INHERITED}{name}"));
         anyhow::ensure!(!to.exists(), "{} is staged already", to.display());
         crate::stage_file(&installed.join(name), &to)?;
+        // inheritFileLocked: the digests of a carried APK and their signature, under the names the commit keeps (`<apk name>.digests`)
+        let digests = format!("{}.digests", name.trim_end_matches(".apk"));
+        for kept in [format!("{digests}.signature"), digests] {
+            let from = installed.join(&kept);
+            if from.is_file() {
+                crate::stage_file(&from, &stage.join(&kept))?;
+            }
+        }
     }
     for marker in markers {
         std::fs::remove_file(&marker).with_context(|| format!("removing {}", marker.display()))?;
@@ -158,6 +166,9 @@ mod tests {
     fn a_new_split_is_added_to_the_installed_files() {
         let (stage, installed) = fixture("add", &["a"]);
         apk(&stage.join("new.apk"), "p", Some("b"));
+        std::fs::write(installed.join("base.digests"), "d").expect("digests");
+        std::fs::write(installed.join("split_a.digests"), "d").expect("digests");
+        std::fs::write(installed.join("split_a.digests.signature"), "s").expect("signature");
         let done = inherit(&stage, &installed, "p").expect("inherit");
         assert_eq!(
             done,
@@ -165,8 +176,28 @@ mod tests {
         );
         assert_eq!(
             names(&stage),
-            ["inherited.base.apk", "inherited.split_a.apk", "new.apk"]
+            [
+                "base.digests",
+                "inherited.base.apk",
+                "inherited.split_a.apk",
+                "new.apk",
+                "split_a.digests",
+                "split_a.digests.signature"
+            ]
         );
+    }
+
+    /// The digests of a replaced or removed APK are not carried.
+    #[test]
+    fn digests_of_dropped_files_stay_behind() {
+        let (stage, installed) = fixture("digests", &["a", "b"]);
+        apk(&stage.join("x.apk"), "p", Some("a"));
+        std::fs::write(stage.join("b.removed"), "").expect("marker");
+        for name in ["split_a.digests", "split_b.digests"] {
+            std::fs::write(installed.join(name), "d").expect("digests");
+        }
+        inherit(&stage, &installed, "p").expect("inherit");
+        assert_eq!(names(&stage), ["inherited.base.apk", "x.apk"]);
     }
 
     /// A staged split of an installed name replaces it, a staged base replaces the base; a removal marker drops a split and is consumed.

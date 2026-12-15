@@ -834,7 +834,7 @@ impl IPackageInstallerSession for SessionBinder {
                 ));
             }
             File::create(stage.join(&marker))
-                .and_then(|file| file.set_permissions(FilePermissions::from_mode(0)))
+                .and_then(|file| file.set_permissions(FilePermissions::from_mode(0o000)))
                 .map_err(|e| io_failed(&e))?;
             atl_diag::answered("IPackageInstallerSession", "removeSplit");
             Ok(())

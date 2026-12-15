@@ -30,6 +30,10 @@ public class Main extends Activity {
     static final String TAG = "AtlSession";
     static final String TARGET = "com.example.atlsessiontarget";
     private static final String STATUS = "com.example.atlsessioninstaller.STATUS";
+    private static final String INHERIT_STATUS = "com.example.atlsessioninstaller.INHERIT_STATUS";
+
+    /** The inherit session, kept open past its commit: a store abandons it after the install finished. */
+    private PackageInstaller.Session inheriting;
 
     @Override
     protected void onCreate(Bundle saved) {
@@ -65,6 +69,12 @@ public class Main extends Activity {
                 status(intent);
             }
         }, new IntentFilter(STATUS), Context.RECEIVER_NOT_EXPORTED);
+        getApplicationContext().registerReceiver(new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                inherited(intent);
+            }
+        }, new IntentFilter(INHERIT_STATUS), Context.RECEIVER_NOT_EXPORTED);
         try {
             abandoned();
             install();
@@ -145,5 +155,49 @@ public class Main extends Activity {
         Log.i(TAG, "status=" + status
                 + " package=" + intent.getStringExtra(PackageInstaller.EXTRA_PACKAGE_NAME)
                 + " message=" + intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE));
+        try {
+            inherit();
+        } catch (Exception e) {
+            Log.e(TAG, "inherit failed", e);
+        }
+    }
+
+    /** A store's split install (Play's module download): a session that inherits the installed package and adds one split. */
+    private void inherit() throws Exception {
+        PackageInstaller.SessionParams params =
+                new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_INHERIT_EXISTING);
+        params.setAppPackageName(TARGET);
+        int id = installer().createSession(params);
+        inheriting = installer().openSession(id);
+        write(this, inheriting, "split_more.apk", "split-more.apk");
+        PersistableBundle metadata = new PersistableBundle();
+        metadata.putString("atl", "inherit");
+        inheriting.setAppMetadata(metadata);
+        Intent intent = new Intent(INHERIT_STATUS).setPackage(getPackageName());
+        PendingIntent status = PendingIntent.getBroadcast(
+                getApplicationContext(), id, intent, PendingIntent.FLAG_MUTABLE);
+        inheriting.commit(status.getIntentSender());
+    }
+
+    /** The inherit commit's status, the splits the package now holds, and an abandon of the finished session by its owner. */
+    private void inherited(Intent intent) {
+        Log.i(TAG, "inherit status=" + intent.getIntExtra(PackageInstaller.EXTRA_STATUS, -1)
+                + " package=" + intent.getStringExtra(PackageInstaller.EXTRA_PACKAGE_NAME)
+                + " message=" + intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE));
+        try {
+            ApplicationInfo info = getPackageManager().getPackageInfo(TARGET, 0).applicationInfo;
+            String[] names = info.splitNames.clone();
+            Arrays.sort(names);
+            Log.i(TAG, "inherit splits=" + Arrays.toString(names));
+        } catch (Exception e) {
+            Log.e(TAG, "inherit check failed", e);
+        }
+        try {
+            inheriting.abandon();
+            inheriting.close();
+            Log.i(TAG, "inherit abandon=ok");
+        } catch (Exception e) {
+            Log.i(TAG, "inherit abandon=" + e);
+        }
     }
 }

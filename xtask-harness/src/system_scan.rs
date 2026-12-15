@@ -1351,6 +1351,10 @@ fn install_session_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode
     std::fs::create_dir_all(&assets)?;
     std::fs::copy(build("session-target", None)?, assets.join("base.apk"))?;
     std::fs::copy(build("session-split", None)?, assets.join("split.apk"))?;
+    std::fs::copy(
+        build("session-split-more", None)?,
+        assets.join("split-more.apk"),
+    )?;
     std::fs::copy(build_v2("session-target")?, assets.join("target2.apk"))?;
     std::fs::copy(build_v2("session-installer")?, assets.join("self2.apk"))?;
     let store = build("session-installer", Some(&assets))?;
@@ -1392,9 +1396,13 @@ fn install_session_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode
         log_tags: "*:i".into(),
     };
     let mut atld = rt.start_atld(&run)?;
-    // the status and the broadcast reach the store on their own queues
+    // the status and the broadcast reach the store on their own queues; the inherit session (a split added to the installed app, then its abandon) follows the first status and ends the store's install work, so the app starts after it
     let store_log = run.log(STORE);
-    let told = |t: &str| t.contains("AtlSession: added ") && t.contains("AtlSession: status=");
+    let told = |t: &str| {
+        t.contains("AtlSession: added ")
+            && t.contains("AtlSession: status=")
+            && t.contains("AtlSession: inherit abandon=")
+    };
     let _ = until_child(
         &Wait::log(
             "system-scan-install-session-status",
@@ -1543,6 +1551,16 @@ fn install_session_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode
     drop(nested);
     let (store, target) = (read(&store_log), read(&log));
     let watched = read(&run.log(WATCHED));
+    let hash = |name: &str| -> Result<String> {
+        Ok(crate::test_apks::sha256_hex(&std::fs::read(
+            assets.join(name),
+        )?))
+    };
+    let files = format!(
+        "AtlSessionTarget: files base={} split={}",
+        hash("base.apk")?,
+        hash("split-more.apk")?
+    );
     let checks = [
         (
             "an app on screen is PROCESS_STATE_TOP to another",
@@ -1605,9 +1623,34 @@ fn install_session_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode
             "AtlSession: status=0 package=com.example.atlsessiontarget message=INSTALL_SUCCEEDED",
         ),
         (
-            "installed app starts with its split",
+            "a MODE_INHERIT_EXISTING session commits",
+            &store,
+            "AtlSession: inherit status=0 package=com.example.atlsessiontarget message=INSTALL_SUCCEEDED",
+        ),
+        (
+            "and the package holds the inherited split beside the installed one",
+            &store,
+            "AtlSession: inherit splits=[extra, more]",
+        ),
+        (
+            "the owner's abandon of the finished session succeeds",
+            &store,
+            "AtlSession: inherit abandon=ok",
+        ),
+        (
+            "installed app starts with its splits",
             &target,
-            "AtlSessionTarget: started splits=[extra]",
+            "AtlSessionTarget: started splits=[extra, more]",
+        ),
+        (
+            "the base is kept and the split is the session's file, byte for byte (the store's assets, hashed here)",
+            &target,
+            files.as_str(),
+        ),
+        (
+            "and runs the inherited split's code",
+            &target,
+            "AtlSessionTarget: split code=inherited-split-code",
         ),
         (
             "checksums and app metadata installed",
