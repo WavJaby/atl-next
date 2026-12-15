@@ -560,9 +560,9 @@ fn no_line(what: &str, lines: &[String]) -> String {
 
 /// The probe's GLSurfaceView chooser requests (Probe.java `CHOOSE`): name, r, g, b, a, depth, stencil, and the native visual id the exact-size config reports.
 /// GLSurfaceView's ComponentSizeChooser takes the first config whose depth / stencil reach the request and whose r, g, b, a equal it; a device lists such a config for each (Android's window configs: RGB565, RGB888 and RGBA8888 with depth 16 / 24 and stencil 0 / 8, ES2, window bit, EGL_RECORDABLE_ANDROID).
-/// Visual ids are PixelFormat.aidl's: RGBA_8888 0x1, RGBX_8888 0x2 (RGB with a padding byte). A device's RGB565 config has RGB_565 0x4; here atl-gralloc has no 565 row and the front allocates a window's buffers in its config's visual id format, so it is RGBX_8888 (driver.rs FORMATS).
+/// Visual ids are PixelFormat.aidl's: RGBA_8888 0x1, RGBX_8888 0x2 (RGB with a padding byte). The RGB565 config has RGB_565 0x4, as on a device (atl-gralloc RGB_565 row; driver.rs FORMATS).
 const CHOOSE: [(&str, [i32; 6], i32); 4] = [
-    ("rgb565-d16", [5, 6, 5, 0, 16, 0], 0x2),
+    ("rgb565-d16", [5, 6, 5, 0, 16, 0], 0x4),
     ("rgb888-d16", [8, 8, 8, 0, 16, 0], 0x2),
     ("rgba8888-d24-s8", [8, 8, 8, 8, 24, 8], 0x1),
     ("rgba8888-d16", [8, 8, 8, 8, 16, 0], 0x1),
@@ -796,21 +796,21 @@ mod tests {
     #[test]
     fn configs_need_each_request_chosen_exactly() {
         let judge = |rgb565: &str| judge_configs(&config_lines(rgb565), DIAG);
-        let good = "config rgb565-d16 5,6,5,0,16,0 window=1 visual=2 recordable=1 of 30";
+        let good = "config rgb565-d16 5,6,5,0,16,0 window=1 visual=4 recordable=1 of 30";
         assert!(judge(good).is_ok());
         // deeper depth / stencil than asked is a match (ComponentSizeChooser: at least)
         assert!(
-            judge("config rgb565-d16 5,6,5,0,24,8 window=1 visual=2 recordable=1 of 30").is_ok()
+            judge("config rgb565-d16 5,6,5,0,24,8 window=1 visual=4 recordable=1 of 30").is_ok()
         );
         // the pc-run52 failure: the list held no exact 565 config
         let none = judge("config rgb565-d16 none of 24").expect_err("none");
         assert!(none.contains("rgb565-d16"), "{none}");
         for bad in [
-            "config rgb565-d16 8,8,8,0,16,0 window=1 visual=2 recordable=1 of 30",
-            "config rgb565-d16 5,6,5,0,8,0 window=1 visual=2 recordable=1 of 30",
-            "config rgb565-d16 5,6,5,0,16,0 window=0 visual=2 recordable=1 of 30",
-            "config rgb565-d16 5,6,5,0,16,0 window=1 visual=4 recordable=1 of 30",
-            "config rgb565-d16 5,6,5,0,16,0 window=1 visual=2 recordable=0 of 30",
+            "config rgb565-d16 8,8,8,0,16,0 window=1 visual=4 recordable=1 of 30",
+            "config rgb565-d16 5,6,5,0,8,0 window=1 visual=4 recordable=1 of 30",
+            "config rgb565-d16 5,6,5,0,16,0 window=0 visual=4 recordable=1 of 30",
+            "config rgb565-d16 5,6,5,0,16,0 window=1 visual=2 recordable=1 of 30",
+            "config rgb565-d16 5,6,5,0,16,0 window=1 visual=4 recordable=0 of 30",
         ] {
             assert!(judge(bad).is_err(), "{bad}");
         }
@@ -819,7 +819,7 @@ mod tests {
 
     #[test]
     fn an_unmeetable_request_counts_zero_and_is_logged() {
-        let good = "config rgb565-d16 5,6,5,0,16,0 window=1 visual=2 recordable=1 of 30";
+        let good = "config rgb565-d16 5,6,5,0,16,0 window=1 visual=4 recordable=1 of 30";
         let found = config_lines(good);
         assert!(judge_configs(&found, "").is_err(), "no diagnostic line");
         assert!(
