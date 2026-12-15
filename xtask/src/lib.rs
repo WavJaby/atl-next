@@ -67,6 +67,7 @@ pub mod out_tasks;
 pub mod packages;
 pub mod par;
 pub mod patch;
+pub mod path_maps;
 pub mod provided_gate;
 pub mod provider_refusals;
 pub mod providers;

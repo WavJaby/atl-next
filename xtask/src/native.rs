@@ -521,6 +521,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
                 .map(str::to_owned),
         );
         argv.extend(nb.flags.iter().cloned());
+        argv.extend(crate::path_maps::converter_args(root)?);
         argv.extend(sepolicy.iter().cloned());
         argv.extend(args.goals.iter().cloned());
         argv.extend(aidl_goals.iter().cloned());
@@ -1557,7 +1558,8 @@ fn provide<'a>(
     let flags: upstream::Flags = serde_json::from_str(&crate::host_art::output(
         Command::new(ctx.converter)
             .args(["-upstream-toolchain", "-cc", ctx.cc, "-cxx", ctx.cxx])
-            .args(m.flags),
+            .args(m.flags)
+            .args(crate::path_maps::converter_args(ctx.root)?),
         "bp2ninja -upstream-toolchain",
     )?)
     .context("parsing bp2ninja -upstream-toolchain")?;
@@ -1658,6 +1660,7 @@ fn build_crates<'a>(
             ("cdylib", "so")
         };
         let mut cargo = Command::new("cargo");
+        crate::path_maps::apply(&mut cargo, root)?;
         cargo.args([
             "cinstall",
             "--profile",

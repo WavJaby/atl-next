@@ -146,6 +146,8 @@ type Config struct {
 	// the build machine's arch (arches.toml row, arches.rs build_machine) and pointer width: the build side's (toolSide); set exactly when HostCross is
 	BuildArch string
 	BuildBits int
+	// build-path prefixes every compile rewrites (-path-map, pathmap.go); none = the paths as built
+	PathMaps PathMaps
 }
 
 // Multilib is Soong's multilib name for the arch: `multilib: { lib32/lib64 }` blocks, cc_genrule's CC_MULTILIB.

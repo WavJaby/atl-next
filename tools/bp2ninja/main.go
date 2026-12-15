@@ -95,6 +95,8 @@ func main() {
 	buildArch := flag.String("build-arch", "", "cross host: Soong arch name of the build machine (its arches.toml row, xtask arches::build_machine): the build side, which compiles every node a build rule executes or loads; given exactly with the -host-* flags")
 	buildBits := flag.Int("build-pointer-bits", 0, "cross host: pointer width of -build-arch (its arches.toml pointer_bits)")
 	nbExports := flag.String("nb-exports", "", "module: instead of a build, print as JSON the include flags its -native-bridge variant hands dependents (exportsOf), for builds outside the converter that compile against bionic's headers (xtask runtimes: libc_headers); takes no goals")
+	var pathMaps PathMaps
+	flag.Var(&pathMaps, "path-map", "FROM=TO, repeatable (general first, specific last; the last matching pair wins): a build-path prefix every C, C++, assembler and Rust compile rewrites in the strings it embeds (clang -ffile-prefix-map, rustc --remap-path-prefix), so shipped binaries name no build machine path; -upstream-toolchain's compile list carries the clang flags (pathmap.go)")
 	flag.Usage = func() {
 		fmt.Fprintf(flag.CommandLine.Output(), "usage: bp2ninja [flags] goal...\n       bp2ninja %s|%s <file>   (the flags and goals, one per line; build.ninja regenerates itself: regen.go)\n", argsFlag, bootstrapFlag)
 		flag.PrintDefaults()
@@ -154,7 +156,7 @@ func main() {
 		os.Exit(2)
 	}
 	if *upstreamToolchain {
-		tc, err := upstreamToolchainOf(Tools{CC: *cc, CXX: *cxx}, cross)
+		tc, err := upstreamToolchainOf(Tools{CC: *cc, CXX: *cxx}, cross, pathMaps)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "bp2ninja:", err)
 			os.Exit(1)
@@ -211,7 +213,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "bp2ninja: -native-bridge-arch-variant needs -native-bridge")
 		os.Exit(1)
 	}
-	cfg := Config{Arch: *arch, PointerBits: *bits, ArchVariant: *variant, ABI: *abi, NativeBridge: *nbArch, NativeBridgeBits: *nbBits, NativeBridgeArchVariant: *nbArchVariant, HostCross: cross, BuildArch: *buildArch, BuildBits: *buildBits}
+	cfg := Config{Arch: *arch, PointerBits: *bits, ArchVariant: *variant, ABI: *abi, NativeBridge: *nbArch, NativeBridgeBits: *nbBits, NativeBridgeArchVariant: *nbArchVariant, HostCross: cross, BuildArch: *buildArch, BuildBits: *buildBits, PathMaps: pathMaps}
 	// the probe compiles, links nothing: its libc provider may be headers only, so checkLibs does not apply
 	if *cxxProbe != "" {
 		if err := deviceCxxFlags(*tree, *out, cfg, provided, *cxx, *cxxProbe); err != nil {

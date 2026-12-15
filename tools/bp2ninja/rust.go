@@ -97,7 +97,7 @@ func (g *Graph) rustSideFlags(s Side) []string {
 	if g.cfg.machine(s) == "host" {
 		flags = append(flags, g.cfg.HostCross.rustFlags()...)
 	}
-	return flags
+	return append(flags, g.cfg.PathMaps.rust()...)
 }
 
 // rustCrate is what a Rust node compiles.

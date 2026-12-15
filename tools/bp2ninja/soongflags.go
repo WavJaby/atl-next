@@ -180,7 +180,7 @@ type UpstreamToolchain struct {
 }
 
 // upstreamToolchainOf: the host side's compilers (ccTools), the converter's libc++ and host target flags. Link adds -fuse-ld=lld, which the converter's host links get from Soong's lldflags (readLldflags) and which a cross link needs: the distro's ld is the build machine's.
-func upstreamToolchainOf(tools Tools, h HostCross) (UpstreamToolchain, error) {
+func upstreamToolchainOf(tools Tools, h HostCross, maps PathMaps) (UpstreamToolchain, error) {
 	dir, err := libcxxProvider(tools.CXX, h)
 	if err != nil {
 		return UpstreamToolchain{}, err
@@ -191,7 +191,7 @@ func upstreamToolchainOf(tools Tools, h HostCross) (UpstreamToolchain, error) {
 		CXX:    tools.CXX,
 		Libcxx: dir,
 		// non-nil: the build machine's empty list must read as [] (json: nil -> null)
-		Compile: append([]string{}, h.compileFlags()...),
+		Compile: slices.Concat([]string{}, h.compileFlags(), maps.clang()),
 		Link:    append(h.linkFlags(), "-fuse-ld=lld"),
 	}, nil
 }
@@ -410,6 +410,8 @@ func readGlobalFlags(cfg Config, dev DeviceArch) (GlobalFlags, error) {
 			g.Head[side] = slices.Concat(cfg.HostCross.compileFlags(), g.Head[side])
 			g.Link[side] = cfg.HostCross.linkFlags()
 		}
+		// the path maps close the head: ahead of every module flag, and a module has no flag that would undo them
+		g.Head[side] = slices.Concat(g.Head[side], cfg.PathMaps.clang())
 	}
 	if err := readRustTriples(cfg, arches, g.RustTriple); err != nil {
 		return g, err

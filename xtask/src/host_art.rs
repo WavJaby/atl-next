@@ -866,14 +866,13 @@ pub fn output(cmd: &mut Command, what: &str) -> Result<String> {
 
 /// [`PROPERTY_SERVICE`], release, in the cargo target dir `target` (cargo's own staleness check: a no-op when current); its path.
 pub fn build_property_service(root: &Path, target: &Path) -> Result<PathBuf> {
-    crate::unit_use::exec(
-        crate::cargo_command()
-            .current_dir(root)
-            .args(["build", "--release", "--locked", "-p", PROPERTY_SERVICE])
-            .arg("--target-dir")
-            .arg(target),
-        "cargo build (property service)",
-    )?;
+    let mut cmd = crate::cargo_command();
+    cmd.current_dir(root)
+        .args(["build", "--release", "--locked", "-p", PROPERTY_SERVICE])
+        .arg("--target-dir")
+        .arg(target);
+    crate::path_maps::apply(&mut cmd, root)?;
+    crate::unit_use::exec(&mut cmd, "cargo build (property service)")?;
     let bin = target.join("release").join(PROPERTY_SERVICE);
     ensure!(bin.is_file(), "{} missing after cargo build", bin.display());
     Ok(bin)

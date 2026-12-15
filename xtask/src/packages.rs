@@ -648,6 +648,9 @@ impl<'a> Selection<'a> {
             None => Vec::new(),
         };
         flags.push(format!("-Clink-arg={link_arg}"));
+        // the target's rustflags replace CARGO_BUILD_RUSTFLAGS, so the maps ride in this array; the env gives build scripts' C compiles theirs
+        flags.extend(crate::path_maps::rust_flags(self.root)?);
+        crate::path_maps::apply(&mut cmd, self.root)?;
         cmd.args(["--config", "profile.release.panic=\"abort\""])
             .args([
                 "--config",

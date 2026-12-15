@@ -50,6 +50,8 @@ pub fn release_build(root: &Path, out: &Path, packages: &[&str]) -> Result<(Comm
     cmd.arg("--target-dir")
         .arg(out.join("cargo"))
         .current_dir(root);
+    // shipped code: no build-machine path in it (a cross host's own flags carry the maps, cross.rs)
+    crate::path_maps::apply(&mut cmd, root)?;
     let mut release = out.join("cargo");
     if let Some(c) = &cross {
         cmd.args(["--target", &c.triple])

@@ -102,7 +102,12 @@ pub fn cargo_target(root: &Path, arch: &str) -> Result<CargoTarget> {
         "sysroot path {} has whitespace",
         sysroot.display()
     );
-    let rustflags = rustflags(&arches::rustc_target_features(isa)?, clang, &sysroot, &lib);
+    // this target's RUSTFLAGS replace CARGO_BUILD_RUSTFLAGS, and its CFLAGS_<triple> the generic CFLAGS (path_maps::cargo_env): the build-path maps ride in both
+    let rustflags = format!(
+        "{} {}",
+        rustflags(&arches::rustc_target_features(isa)?, clang, &sysroot, &lib),
+        crate::path_maps::rust_flags(root)?.join(" ")
+    );
     // the host's own compiler links its crates, as it links the converter's modules
     let driver = deps::binary(root, cc)?;
     let cxx = host
@@ -111,8 +116,9 @@ pub fn cargo_target(root: &Path, arch: &str) -> Result<CargoTarget> {
         .with_context(|| format!("{}: [{arch}.host] has no cxx", arches::FILE))?;
     // build scripts compiling C/C++ through cc-rs (link-cplusplus, ...) take the same compiler, target, sysroot and ISA as the converter's modules
     let cflags = format!(
-        "--target={clang} --sysroot={} -march={isa}",
-        sysroot.display()
+        "--target={clang} --sysroot={} -march={isa} {}",
+        sysroot.display(),
+        crate::path_maps::clang_flags(root)?.join(" ")
     );
     // C++: the sysroot's libc++, selected as the converter selects it for its host modules (upstream.rs `toolchain_cache`, bp2ninja stl.go); cc-rs links it by CXXSTDLIB
     let libcxx = atl_layout::libcxx_dir(&sysroot)?;
