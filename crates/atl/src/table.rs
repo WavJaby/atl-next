@@ -206,12 +206,21 @@ impl fmt::Display for Input {
     }
 }
 
-/// The install root's data files: the boot jar names in `--boot-jar` order, the device ABIs as `abi=isa` lines, the installed components, and the directory of the `--file` placements (`<files>/<android path>`).
-pub const BOOT_JARS: &str = "share/atl/boot-jars";
+/// The install root's declaration of itself ([`crate::Manifest`]): its components, the device ABIs, the boot jars' order, the `--file` placements and every file's digest.
+pub const MANIFEST: &str = "install.manifest";
+/// Where the boot jars the manifest names live.
 pub const BOOT_DIR: &str = "lib/atl/boot";
-pub const ABIS: &str = "share/atl/abis";
-pub const COMPONENTS: &str = "share/atl/components";
+/// The directory of the `--file` placements (`<files>/<android path>`): the manifest's rows below it.
 pub const FILES_DIR: &str = "share/atl/files";
+
+/// The product's own executables, which atld does not read: (cargo binary, path in an install root). The user runs `bin/atl`; `bin/atl-launch` is the desktop-entry and GPU-choice binary.
+pub const PRODUCT_BINS: [(&str, &str); 2] = [("atl", "bin/atl"), ("atl-launch", "bin/atl-launch")];
+
+/// The symlinks of an install root that name an absolute path, which exists only inside the app sandbox: (path in the root, target). Every other link is relative and stays inside the root (the dist gate).
+pub const ABSOLUTE_LINKS: [(&str, &str); 1] = [(
+    "lib/atl/art/etc/security/cacerts",
+    atl_android_paths::SYSTEM_CACERTS,
+)];
 
 /// AOSP's keyboard files (`frameworks/base/data/keyboards`) and where each goes below /system (AOSP's own places: InputDevice.cpp getInputDeviceConfigurationFilePathByName): the input service loads the `.kcm` maps through atl-libinput at start, the app's input thread the `.kl` layout.
 pub const KEYBOARD_FILES: [(&str, &str); 3] = [

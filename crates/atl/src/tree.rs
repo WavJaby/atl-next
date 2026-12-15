@@ -5,10 +5,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::table::{
-    ABIS, BOOT_DIR, BOOT_JARS, COMPONENTS, Component, FILES_DIR, Input, KEYBOARD_FILES, Kind,
-    keyboard_path,
-};
+use crate::manifest::Manifest;
+use crate::table::{BOOT_DIR, Component, Input, KEYBOARD_FILES, Kind, keyboard_path};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -16,6 +14,8 @@ pub enum Error {
     Missing { input: Input },
     #[error("{}: not an install root ({what} missing)", root.display())]
     NotInstalled { root: PathBuf, what: &'static str },
+    #[error(transparent)]
+    Manifest(#[from] crate::manifest::Error),
     #[error("{}: {source}", path.display())]
     Io {
         path: PathBuf,
@@ -75,27 +75,13 @@ impl Tree {
         Ok(())
     }
 
-    /// The tree an install root holds: the components its `share/atl/components` names, each input at [`Input::rel`] (it must exist), the boot jars, the ABIs and the placed files.
+    /// The tree an install root holds: what its `install.manifest` declares (components, boot jars, ABIs, placed files), each input at [`Input::rel`] (it must exist).
     pub fn at_root(root: &Path) -> Result<Tree, Error> {
-        let io = |path: &Path| {
-            let path = path.to_path_buf();
-            move |source| Error::Io { path, source }
-        };
-        let components = root.join(COMPONENTS);
-        let text = std::fs::read_to_string(&components).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                Error::NotInstalled {
-                    root: root.to_path_buf(),
-                    what: COMPONENTS,
-                }
-            } else {
-                io(&components)(e)
-            }
-        })?;
+        let manifest = Manifest::read(root)?;
         let mut names = Vec::new();
-        for name in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        for name in &manifest.components {
             names.push(Component::from_name(name).ok_or_else(|| Error::Malformed {
-                path: components.clone(),
+                path: root.join(crate::table::MANIFEST),
                 what: format!("unknown component `{name}`"),
             })?);
         }
@@ -107,19 +93,14 @@ impl Tree {
             }
             .then_some(path)
         })?;
-        let boot = root.join(BOOT_JARS);
-        let list = std::fs::read_to_string(&boot).map_err(io(&boot))?;
-        tree.boot = list
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
+        tree.boot = manifest
+            .boot
+            .iter()
             .map(|jar| root.join(BOOT_DIR).join(jar))
             .collect();
-        let abis = root.join(ABIS);
-        let list = std::fs::read_to_string(&abis).map_err(io(&abis))?;
-        for line in list.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        for line in &manifest.abis {
             let (abi, isa) = line.split_once('=').ok_or_else(|| Error::Malformed {
-                path: abis.clone(),
+                path: root.join(crate::table::MANIFEST),
                 what: format!("`{line}` is not abi=isa"),
             })?;
             tree.abis.push(Abi {
@@ -127,14 +108,15 @@ impl Tree {
                 isa: isa.to_owned(),
             });
         }
-        let files = root.join(FILES_DIR);
-        let mut rows = Vec::new();
-        walk(&files, &files, &mut rows)?;
+        let mut rows: Vec<(PathBuf, String)> = manifest
+            .placements()
+            .map(|(path, android)| (root.join(path), android))
+            .collect();
         let keyboard_at: Vec<String> = KEYBOARD_FILES
             .iter()
             .map(|(file, dir)| keyboard_path(file, dir))
             .collect();
-        // keyboards in the table's order, whatever the walk's
+        // keyboards in the table's order, whatever the manifest's
         for at in &keyboard_at {
             if let Some(i) = rows.iter().position(|(_, a)| a == at) {
                 tree.keyboards.push(rows.remove(i));
@@ -178,27 +160,4 @@ impl Tree {
             })
             .collect()
     }
-}
-
-/// The regular files below `dir` (one `--file` row each: host path, `/` + the path below `base`), each dir in name order.
-fn walk(base: &Path, dir: &Path, out: &mut Vec<(PathBuf, String)>) -> Result<(), Error> {
-    let io = |source| Error::Io {
-        path: dir.to_path_buf(),
-        source,
-    };
-    let mut entries = std::fs::read_dir(dir)
-        .map_err(io)?
-        .collect::<std::io::Result<Vec<_>>>()
-        .map_err(io)?;
-    entries.sort_by_key(|e| e.file_name());
-    for e in entries {
-        let host = e.path();
-        if host.is_dir() {
-            walk(base, &host, out)?;
-        } else {
-            let rel = host.strip_prefix(base).unwrap_or(&host);
-            out.push((host.clone(), format!("/{}", rel.display())));
-        }
-    }
-    Ok(())
 }

@@ -4,12 +4,17 @@
 //! The harness (`xtask-harness` atld_run.rs) calls [`atld_argv`] on a tree of the build dir and appends only its test knobs; `cargo xtask dist` writes an install root from the same table. No second closure of atld's inputs exists.
 
 pub mod argv;
+pub mod manifest;
 pub mod run;
 pub mod table;
 pub mod tree;
 
 pub use argv::{Session, atld_argv, keyboard_rows};
-pub use table::{Component, Input, KEYBOARD_FILES, Kind, keyboard_path};
+pub use manifest::{Entry, Manifest};
+pub use table::{
+    ABSOLUTE_LINKS, BOOT_DIR, Component, FILES_DIR, Input, KEYBOARD_FILES, Kind, MANIFEST,
+    PRODUCT_BINS, keyboard_path,
+};
 pub use tree::{Abi, Error, Tree};
 
 /// `atl --version`: the release (README "Versioning": `0.x` until the first version ships) and the AOSP level in build metadata.

@@ -5,7 +5,8 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use super::*;
-use crate::table::{ABIS, BOOT_DIR, BOOT_JARS, COMPONENTS, FILES_DIR};
+use crate::manifest::{Entry, Manifest};
+use crate::table::{BOOT_DIR, FILES_DIR, MANIFEST};
 
 const GOLDEN: &str = include_str!("../testdata/user-launch.argv");
 
@@ -193,32 +194,40 @@ fn put(root: &Path, rel: &str, text: &str) {
     std::fs::write(p, text).unwrap();
 }
 
-/// An install root with the `base` and `gpu` components laid out by the table.
+/// An install root with the `base` and `gpu` components laid out by the table, its manifest declaring them.
 fn install_root(name: &str) -> PathBuf {
     let root = scratch(name);
-    put(&root, COMPONENTS, "base\ngpu\n");
+    let mut m = Manifest {
+        components: vec!["base".into(), "gpu".into()],
+        abis: vec!["x86_64=x86_64".into(), "arm64-v8a=arm64".into()],
+        boot: vec!["core-oj.jar".into(), "framework.jar".into()],
+        ..Manifest::default()
+    };
+    let mut file = |root: &Path, rel: &str| {
+        put(root, rel, "");
+        m.entries.push(Entry::File {
+            sha256: manifest::sha256_hex(b""),
+            size: 0,
+            executable: false,
+            path: rel.to_owned(),
+        });
+    };
     for input in Input::ALL {
         if !matches!(input.component(), Component::Base | Component::Gpu) {
             continue;
         }
         match input.kind() {
-            Kind::File => put(&root, input.rel(), ""),
+            Kind::File => file(&root, input.rel()),
             Kind::Dir => std::fs::create_dir_all(root.join(input.rel())).unwrap(),
         }
     }
-    put(&root, BOOT_JARS, "core-oj.jar\nframework.jar\n");
-    put(&root, &format!("{BOOT_DIR}/core-oj.jar"), "");
-    put(&root, ABIS, "x86_64=x86_64\narm64-v8a=arm64\n");
-    put(
-        &root,
-        &format!("{FILES_DIR}/system/etc/media_codecs.xml"),
-        "",
-    );
-    put(
+    file(&root, &format!("{BOOT_DIR}/core-oj.jar"));
+    file(&root, &format!("{FILES_DIR}/system/etc/media_codecs.xml"));
+    file(
         &root,
         &format!("{FILES_DIR}/system/usr/keylayout/Generic.kl"),
-        "",
     );
+    put(&root, MANIFEST, &m.render());
     root
 }
 
@@ -288,7 +297,7 @@ fn an_install_root_missing_a_file_is_refused() {
         err.contains("Binderd") && err.contains(Input::Binderd.rel()),
         "{err}"
     );
-    std::fs::remove_file(root.join(COMPONENTS)).unwrap();
+    std::fs::remove_file(root.join(MANIFEST)).unwrap();
     let err = Tree::at_root(&root).unwrap_err().to_string();
     assert!(err.contains("not an install root"), "{err}");
     std::fs::remove_dir_all(&root).unwrap();
