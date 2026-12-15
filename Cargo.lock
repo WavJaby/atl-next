@@ -3148,6 +3148,7 @@ name = "xtask-harness"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "atl",
  "atl-android-paths",
  "atl-bridgegen",
  "atl-broker",

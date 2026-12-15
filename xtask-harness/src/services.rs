@@ -192,7 +192,7 @@ pub fn stage(
     let host = packages::bin(root, out, PACKAGE, "atl-system-services")?;
     // the services read their .kcm maps from one directory: AOSP's keyboards dir holds both
     let keychars = tree::keyboards(&Layout::of(root)?);
-    for (file, _) in tree::KEYBOARD_FILES {
+    for (file, _) in atl::KEYBOARD_FILES {
         let path = keychars.join(file);
         ensure!(path.is_file(), "missing input {}", path.display());
     }

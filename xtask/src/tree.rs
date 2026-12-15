@@ -25,17 +25,10 @@ pub fn shared_tree(layout: &Layout) -> PathBuf {
     layout.src().join("aosp")
 }
 
-/// AOSP's keyboard files (`frameworks/base/data/keyboards`), the ones [`KEYBOARD_FILES`] lists: the input service loads the `.kcm` maps through atl-libinput at start, the app's input thread the `.kl` layout; the parcel gate hands Virtual.kcm's Parcel form to its driver.
+/// AOSP's keyboard files (`frameworks/base/data/keyboards`), the ones atl `KEYBOARD_FILES` lists: the input service loads the `.kcm` maps through atl-libinput at start, the app's input thread the `.kl` layout; the parcel gate hands Virtual.kcm's Parcel form to its driver.
 pub fn keyboards(layout: &Layout) -> PathBuf {
     shared_tree(layout).join("frameworks/base/data/keyboards")
 }
-
-/// The keyboard files the runtime uses and where each goes below /system (AOSP's own places: InputDevice.cpp getInputDeviceConfigurationFilePathByName, `usr/keylayout` / `usr/keychars`).
-pub const KEYBOARD_FILES: [(&str, &str); 3] = [
-    ("Virtual.kcm", "usr/keychars"),
-    ("Generic.kcm", "usr/keychars"),
-    ("Generic.kl", "usr/keylayout"),
-];
 
 /// One bind mount: the task copy `copy` shown at `target` (`src/aosp/<project>`). Git needs no binds of its own: both `.git` gitfiles point into `src/.git-dirs/` (atl_layout::Layout::git_dir), which no bind covers.
 #[derive(Debug, Clone, PartialEq)]

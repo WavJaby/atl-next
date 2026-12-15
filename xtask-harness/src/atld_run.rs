@@ -11,6 +11,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
+use atl::Input;
 use atl_layout::Layout;
 use atl_property_service::abilist;
 use atl_services_types::display_model::DisplayModel;
@@ -28,22 +29,22 @@ use crate::{out, packages, remote, tree};
 /// The keystore modules (gate_goals.rs `keystore`), each installed at `<out>/device/<module>/<module>`.
 const KEYSTORE2: &str = "keystore2";
 const KEYMINT_HAL: &str = "android.hardware.security.keymint-service.nonsecure";
-/// The `vintf_fragment_modules` of keystore2 (system/security/keystore2/Android.bp `keystore2_defaults`) and of the HAL (hardware/interfaces/security/keymint/aidl/default/Android.bp), by partition, below the tree.
-const KEYSTORE_FRAGMENTS: [(&str, &str); 4] = [
+/// The `vintf_fragment_modules` of keystore2 (system/security/keystore2/Android.bp `keystore2_defaults`) and of the HAL (hardware/interfaces/security/keymint/aidl/default/Android.bp), below the tree; their partitions are the table's (`Input::vintf_partition`).
+const KEYSTORE_FRAGMENTS: [(Input, &str); 4] = [
     (
-        "system",
+        Input::Keystore2Fragment,
         "system/security/keystore2/android.system.keystore2-service.xml",
     ),
     (
-        "vendor",
+        Input::KeymintFragment,
         "hardware/interfaces/security/keymint/aidl/default/android.hardware.security.keymint-service.xml",
     ),
     (
-        "vendor",
+        Input::SharedSecretFragment,
         "hardware/interfaces/security/keymint/aidl/default/android.hardware.security.sharedsecret-service.xml",
     ),
     (
-        "vendor",
+        Input::SecureClockFragment,
         "hardware/interfaces/security/keymint/aidl/default/android.hardware.security.secureclock-service.xml",
     ),
 ];
@@ -53,15 +54,6 @@ const KEYSTORE_FRAGMENTS: [(&str, &str); 4] = [
 const HEALTH_HAL: &str = "android.hardware.health-service.example";
 const HEALTH_FRAGMENT: &str =
     "hardware/interfaces/health/aidl/default/android.hardware.health-service.example.xml";
-
-/// [`Runtime::with_keystore`]'s inputs.
-#[derive(Clone)]
-struct Keystore {
-    keystore2: PathBuf,
-    keymint: PathBuf,
-    /// (partition, fragment file)
-    fragments: Vec<(String, PathBuf)>,
-}
 
 /// framework-res.apk in the Java pipeline's out: built as Soong builds it (manifest_fixer, link, merge, align; bp2ninja app.go), unsigned.
 const FRAMEWORK_RES: &str = "device/framework-res/framework-res.apk";
@@ -548,48 +540,23 @@ pub struct Runtime {
     host: String,
     pub java_out: PathBuf,
     pub apk: ApkTools,
-    servicemanager: PathBuf,
-    services: PathBuf,
-    /// atl-am, atld's `--am`: the control command `start`
-    am: PathBuf,
-    /// atl-screencap, atld's `--screencap`: the control command `capture`
-    screencap: PathBuf,
-    binderd: PathBuf,
-    /// atl-sandbox, atld's `--sandbox`: every sandbox's launcher
-    sandbox: PathBuf,
-    /// The `flatpak-spawn` shim: atld's `--flatpak-spawn` (the apps' web-process channel, atl_broker::webspawn)
-    flatpak_spawn: PathBuf,
+    /// Every host path atld is given, by the product's install table (atl `Input`): the build dir's executables, ART, libraries, fonts, HALs and VINTF fragments; the optional parts ([`Runtime::with_gralloc`], [`Runtime::with_keystore`], [`Runtime::with_qemu_engine`]) set their inputs.
+    /// Its placed rows, keyboards, boot jars and ABIs stay empty here: [`Runtime::atld_command`] fills them from the fields below, which gates mutate.
+    install: atl::Tree,
     /// What a remote run starts beside its own labwc on the target (remote.rs `nested_headless_script`); atld never sees it.
     labwc_setup: PathBuf,
     /// Whether atld gets the shim; false only for the deliberate break that shows WebKit's abort without the channel.
     webspawn: bool,
     /// atld's `--loose-web-process`: the webview gate's confinement break ([`Runtime::with_loose_web_processes`]).
     loose_web: bool,
-    atld: PathBuf,
-    /// atl-installer and the api-impl dex: atld's `--installer`, `--installer-class-path`
-    installer: PathBuf,
-    api_impl: PathBuf,
-    framework_res: PathBuf,
     /// The pinned test fonts atld reads as the desktop's (test_fonts.rs): its FONTCONFIG_FILE and `--font-data`.
     fonts: crate::test_fonts::TestFonts,
     /// `<out>/<key>-fonts`: where [`Runtime::with_sans_serif`] restages the set.
     fonts_dir: PathBuf,
     /// [`Runtime::for_user_launch`]: atld reads the desktop's own fontconfig, not the pinned set (`--font-data` stays AOSP's).
     desktop_fonts: bool,
-    /// AOSP's keyboards dir: its [`tree::KEYBOARD_FILES`] are linked into /system (the input service loads the maps, the app's input thread the layout).
+    /// AOSP's keyboards dir: its [`atl::KEYBOARD_FILES`] are linked into /system (the input service loads the maps, the app's input thread the layout).
     keychars: PathBuf,
-    /// The graphics allocator HAL and the directory of `mapper.atl.so`, when [`Runtime::with_gralloc`] asked for them.
-    gralloc: Option<(PathBuf, PathBuf)>,
-    /// keystore2, the KeyMint HAL and their VINTF fragments, when [`Runtime::with_keystore`] asked for them.
-    keystore: Option<Keystore>,
-    /// The health HAL ([`HEALTH_HAL`]) and its VINTF fragment, in every run.
-    health: (PathBuf, PathBuf),
-    /// atl-egl-probe, atld's GPU selector (`--gpu-probe`), with [`Runtime::with_gralloc`].
-    gpu_probe: Option<PathBuf>,
-    /// atl-vulkan-driver-probe, atld's Vulkan driver set and loader check (`--vk-probe`), with [`Runtime::with_gralloc`].
-    vk_probe: Option<PathBuf>,
-    /// atl-engine-cpuinfo, atld's guest cpuinfo source (`--cpuinfo-probe`), with [`Runtime::with_qemu_engine`].
-    cpuinfo_probe: Option<PathBuf>,
     /// The GL driver and the fronts, when [`Runtime::with_gl_driver`] asked for them: files placed by atld `--file`.
     gl_driver: Vec<(PathBuf, String)>,
     /// A gate's own test files placed by atld `--file` ([`Runtime::with_fixture_file`]): never shipped, so outside `refuse_test_only`.
@@ -598,10 +565,6 @@ pub struct Runtime {
     native_bridge_guest: Vec<(PathBuf, String)>,
     /// The media stack's /system files ([`platform_rows`]), placed by every run.
     platform_files: Vec<(PathBuf, String)>,
-    /// The directory of the NativeBridge core (atl-native-bridge `LIBRARY`), which ART of every app process opens by name (`ro.dalvik.vm.native.bridge`).
-    native_bridge: PathBuf,
-    /// The directory of the platform module (`libatl_platform_ui_linux.so`, ui_module.rs `stage_module`), which the launcher's atl-platform-ui facade opens by name: on every app's library path, UI or not (the audio output is in it too).
-    platform_module: PathBuf,
     /// The device's ABIs, preferred first (`ro.product.cpu.abilist`'s role), for the install's native-library extraction and each app's instruction set ([`device_abis`]).
     abis: Vec<SupportedAbi>,
     /// Pointer width of each arches.toml `[guest]` row, by ISA: where its guest libraries install (atl-android-paths `native_bridge_lib`).
@@ -1227,7 +1190,7 @@ impl Runtime {
         platform_files.push(webview_provider_row(&out)?);
         platform_files.extend(sepolicy_rows(&out)?);
         platform_files.extend(aconfig_storage_rows(&out)?);
-        for (file, _) in tree::KEYBOARD_FILES {
+        for (file, _) in atl::KEYBOARD_FILES {
             let path = keychars.join(file);
             ensure!(path.is_file(), "missing input {}", path.display());
         }
@@ -1246,13 +1209,35 @@ impl Runtime {
         let test_only = crate::licenses::test_only_outputs(&licenses, &out)?;
         let llvm_lib = remote::llvm_lib_dir(root, &out)?;
         let identity = crate::arches::identity(root, host)?;
+        let mut sources = std::collections::BTreeMap::from([
+            (Input::Atld, atld),
+            (Input::Binderd, binderd),
+            (Input::Sandbox, sandbox),
+            (Input::FlatpakSpawn, flatpak_spawn),
+            (Input::Servicemanager, servicemanager),
+            (Input::Services, services),
+            (Input::Am, am),
+            (Input::Screencap, screencap),
+            (Input::Installer, installer),
+            (Input::InstallerClassPath, api_impl),
+            (Input::Launcher, art.launcher.clone()),
+            (Input::ArtRoot, art.art.clone()),
+            (Input::ArtLibDir, art.lib_path.clone()),
+            (Input::NativeBridgeLibDir, native_bridge),
+            (Input::PlatformModuleDir, platform_module),
+            (Input::FrameworkRes, framework_res),
+            (Input::BuildProp, art.build_prop.clone()),
+            (Input::FontData, fonts.font_data.clone()),
+            (Input::Health, health),
+            (Input::HealthFragment, health_fragment),
+        ]);
+        let install = atl::Tree::from_sources(&[], |input| sources.remove(&input))?;
         let rt = Runtime {
             llvm_lib,
             gate: gate.to_owned(),
             tree: tree::shared_tree(&layout),
             test_only,
-            native_bridge,
-            platform_module,
+            install,
             abis,
             guest_bits,
             art,
@@ -1260,30 +1245,13 @@ impl Runtime {
             host: host.to_owned(),
             java_out,
             apk,
-            servicemanager,
-            services,
-            am,
-            screencap,
-            binderd,
-            sandbox,
-            flatpak_spawn,
             labwc_setup,
-            keystore: None,
-            health: (health, health_fragment),
             webspawn: true,
             loose_web: false,
-            atld,
-            installer,
-            api_impl,
-            framework_res,
             fonts,
             fonts_dir,
             desktop_fonts: false,
             keychars,
-            gralloc: None,
-            gpu_probe: None,
-            vk_probe: None,
-            cpuinfo_probe: None,
             gl_driver: Vec::new(),
             fixture_files: Vec::new(),
             native_bridge_guest: Vec::new(),
@@ -1386,22 +1354,18 @@ impl Runtime {
             );
             Ok(p)
         };
-        let keystore2 = bin(KEYSTORE2)?;
-        let keymint = bin(KEYMINT_HAL)?;
         let tree = tree::shared_tree(&Layout::of(root)?);
-        let fragments = KEYSTORE_FRAGMENTS
-            .iter()
-            .map(|(partition, file)| {
-                let f = tree.join(file);
-                ensure!(f.is_file(), "{} missing in the tree", f.display());
-                Ok(((*partition).to_owned(), f))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        self.keystore = Some(Keystore {
-            keystore2,
-            keymint,
-            fragments,
-        });
+        let mut sources = std::collections::BTreeMap::from([
+            (Input::Keystore2, bin(KEYSTORE2)?),
+            (Input::Keymint, bin(KEYMINT_HAL)?),
+        ]);
+        for (input, file) in KEYSTORE_FRAGMENTS {
+            let f = tree.join(file);
+            ensure!(f.is_file(), "{} missing in the tree", f.display());
+            sources.insert(input, f);
+        }
+        self.install
+            .add_component(atl::Component::Keystore, |input| sources.remove(&input))?;
         Ok(self)
     }
 
@@ -1415,9 +1379,20 @@ impl Runtime {
             "atl-gralloc-allocator",
         )?;
         let lib = crate::gralloc::stage_mapper(root, &self.out)?;
-        self.gralloc = Some((allocator, lib));
-        self.gpu_probe = Some(cargo_bin(root, &self.out, "atl-egl-probe")?);
-        self.vk_probe = Some(cargo_bin(root, &self.out, "atl-vulkan-driver-probe")?);
+        let mut sources = std::collections::BTreeMap::from([
+            (Input::Gralloc, allocator),
+            (Input::MapperDir, lib),
+            (
+                Input::GpuProbe,
+                cargo_bin(root, &self.out, "atl-egl-probe")?,
+            ),
+            (
+                Input::VkProbe,
+                cargo_bin(root, &self.out, "atl-vulkan-driver-probe")?,
+            ),
+        ]);
+        self.install
+            .add_component(atl::Component::Gpu, |input| sources.remove(&input))?;
         Ok(self)
     }
 
@@ -1455,6 +1430,8 @@ impl Runtime {
     /// Restages the test fonts with `family` preferred for sans-serif (the font gate's deliberate break: the mono font).
     pub fn with_sans_serif(mut self, layout: &Layout, family: &str) -> Result<Self> {
         self.fonts = crate::test_fonts::stage(layout, &self.fonts_dir, family)?;
+        self.install
+            .set(Input::FontData, self.fonts.font_data.clone());
         Ok(self)
     }
 
@@ -1510,13 +1487,16 @@ impl Runtime {
         let probe = crate::qemu::cpuinfo_exe(root, &b, &dir)?;
         self.platform_files
             .push((probe, atl_android_paths::engine_cpuinfo(isa)));
-        self.cpuinfo_probe = Some(cargo_bin(root, &self.out, "atl-engine-cpuinfo")?);
+        self.install.set(
+            Input::CpuinfoProbe,
+            cargo_bin(root, &self.out, "atl-engine-cpuinfo")?,
+        );
         Ok(self)
     }
 
     /// The cpuinfo break (`test app --cpuinfo-break`): atld gets no `--cpuinfo-probe`, so translated apps' host readers see the host's /proc/cpuinfo.
     pub fn without_cpuinfo(mut self) -> Self {
-        self.cpuinfo_probe = None;
+        self.install.remove(Input::CpuinfoProbe);
         self
     }
 
@@ -2327,65 +2307,35 @@ impl Runtime {
     /// Every host path the runtime reads: the staged daemons and their libraries, ART, fonts, keyboards, the media stack's files, the GL driver, the gralloc HAL and the native bridge.
     fn runtime_inputs(&self) -> Result<remote::Inputs> {
         let mut inputs = art_inputs(&self.art);
-        inputs.files.extend([
-            self.servicemanager.clone(),
-            self.services.clone(),
-            self.am.clone(),
-            self.screencap.clone(),
-            self.binderd.clone(),
-            self.sandbox.clone(),
-            self.flatpak_spawn.clone(),
-            self.labwc_setup.clone(),
-            self.atld.clone(),
-            self.installer.clone(),
-            self.api_impl.clone(),
-            self.framework_res.clone(),
-        ]);
-        // a directory (atld's `--font-data`): the record takes its tree whole
-        inputs.dirs.push(self.fonts.font_data.clone());
+        inputs.files.push(self.labwc_setup.clone());
+        // art_inputs holds the launcher, build.prop and the ART dirs; a library dir takes its libraries, the fonts dir its tree whole (atld `--font-data`)
+        for (input, path) in self.install.paths() {
+            match input {
+                Input::Launcher | Input::BuildProp | Input::ArtRoot | Input::ArtLibDir => {}
+                Input::FontData => inputs.dirs.push(path.to_path_buf()),
+                Input::NativeBridgeLibDir | Input::PlatformModuleDir | Input::MapperDir => {
+                    inputs.files.extend(remote::lib_files(path)?);
+                }
+                _ => inputs.files.push(path.to_path_buf()),
+            }
+        }
         if let Some((conf, files)) = self.pinned_fonts() {
             inputs.files.push(conf.to_path_buf());
             inputs.files.extend(files.iter().cloned());
         }
         inputs.files.extend(
-            tree::KEYBOARD_FILES
+            atl::KEYBOARD_FILES
                 .iter()
                 .map(|(f, _)| self.keychars.join(f)),
         );
-        if let Some((allocator, mapper_dir)) = &self.gralloc {
-            inputs.files.push(allocator.clone());
-            inputs.files.extend(remote::lib_files(mapper_dir)?);
+        for rows in [
+            &self.gl_driver,
+            &self.fixture_files,
+            &self.native_bridge_guest,
+            &self.platform_files,
+        ] {
+            inputs.files.extend(rows.iter().map(|(f, _)| f.clone()));
         }
-        inputs
-            .files
-            .extend([self.health.0.clone(), self.health.1.clone()]);
-        if let Some(k) = &self.keystore {
-            inputs
-                .files
-                .extend([k.keystore2.clone(), k.keymint.clone()]);
-            inputs
-                .files
-                .extend(k.fragments.iter().map(|(_, f)| f.clone()));
-        }
-        inputs.files.extend(self.gpu_probe.iter().cloned());
-        inputs.files.extend(self.vk_probe.iter().cloned());
-        inputs.files.extend(self.cpuinfo_probe.iter().cloned());
-        inputs
-            .files
-            .extend(self.gl_driver.iter().map(|(f, _)| f.clone()));
-        inputs
-            .files
-            .extend(self.fixture_files.iter().map(|(f, _)| f.clone()));
-        inputs
-            .files
-            .extend(self.native_bridge_guest.iter().map(|(f, _)| f.clone()));
-        inputs
-            .files
-            .extend(self.platform_files.iter().map(|(f, _)| f.clone()));
-        inputs.files.extend(remote::lib_files(&self.native_bridge)?);
-        inputs
-            .files
-            .extend(remote::lib_files(&self.platform_module)?);
         // a remote agent (window.rs `agent`, run_apk.rs `scenario_agent`) runs on the target as this binary; a build-dir file, so the bundle maps it under `out/`
         if self.agent_binary {
             inputs.files.push(self.harness_exe()?);
@@ -2495,44 +2445,31 @@ impl Runtime {
     /// atld's command for `run`, and the files it wrote under `run.scratch` (the package and permission files it reads).
     fn atld_command(&self, run: &Run) -> Result<(Command, Vec<PathBuf>)> {
         let mut written = Vec::new();
-        let keychars: Vec<PathBuf> = tree::KEYBOARD_FILES
-            .iter()
-            .map(|(file, _)| self.keychars.join(file))
-            .collect();
-        let mut staged: Vec<&Path> = vec![
-            &self.art.lib_path,
-            &self.native_bridge,
-            &self.platform_module,
-            &self.framework_res,
-        ];
+        let install = &self.install;
+        let keychars = atl::keyboard_rows(&self.keychars);
+        let mut staged: Vec<&Path> = [
+            Input::ArtLibDir,
+            Input::NativeBridgeLibDir,
+            Input::PlatformModuleDir,
+            Input::FrameworkRes,
+            Input::MapperDir,
+        ]
+        .into_iter()
+        .filter_map(|i| install.get(i))
+        .collect();
         staged.extend(
             self.pinned_fonts()
                 .into_iter()
                 .flat_map(|(_, files)| files.iter().map(PathBuf::as_path)),
         );
-        staged.extend(keychars.iter().map(PathBuf::as_path));
-        staged.extend(self.gralloc.iter().map(|(_, dir)| dir.as_path()));
+        staged.extend(keychars.iter().map(|(f, _)| f.as_path()));
         staged.extend(self.gl_driver.iter().map(|(f, _)| f.as_path()));
         staged.extend(self.native_bridge_guest.iter().map(|(f, _)| f.as_path()));
         crate::licenses::refuse_test_only(&staged, &self.test_only)?;
-        // the staged ART's library dir, the NativeBridge core's, the platform module's, then mapper.atl.so's (a PathBuf would take the absolute second as a replacement)
-        let mut lib_path = std::ffi::OsString::from(self.art.lib_path.as_os_str());
-        lib_path.push(":");
-        lib_path.push(&self.native_bridge);
-        lib_path.push(":");
-        lib_path.push(&self.platform_module);
-        if let Some((_, dir)) = &self.gralloc {
-            lib_path.push(":");
-            lib_path.push(dir);
-        }
-        // a remote target has no libc++ of its own: the bundle's `lib/` (relocated from `llvm_lib`) joins the runtime's library path there
-        if matches!(self.site, remote::Site::Remote(_)) {
-            lib_path.push(":");
-            lib_path.push(&self.llvm_lib);
-        }
         // unshare and sh both exec (no --fork): the child's pid stays atld's, so stop() still reaches it
+        let atld = install.path(Input::Atld)?;
         let mut cmd = match &self.fake_devices {
-            None => Command::new(&self.atld),
+            None => Command::new(atld),
             Some(fake) => {
                 let saved = run.scratch.join("host-dev");
                 std::fs::create_dir_all(&saved)
@@ -2545,7 +2482,7 @@ impl Runtime {
                 for (name, host) in &fake.nodes {
                     c.arg(name).arg(host);
                 }
-                c.arg("--").arg(&self.atld);
+                c.arg("--").arg(atld);
                 c
             }
         };
@@ -2559,134 +2496,87 @@ impl Runtime {
                 .arg(inner.get_program())
                 .args(inner.get_args());
         }
+        // the product's argument list (atl `atld_argv`, shared with `atl run`) over this run's tree; the gates' knobs follow it
+        let mut tree = install.clone();
+        tree.placed = self
+            .gl_driver
+            .iter()
+            .chain(&self.native_bridge_guest)
+            .chain(&self.fixture_files)
+            .chain(&self.platform_files)
+            .cloned()
+            .collect();
+        tree.keyboards = keychars;
+        tree.boot.clone_from(&self.art.boot);
+        tree.abis = self
+            .abis
+            .iter()
+            .map(|a| atl::Abi {
+                abi: a.abi.clone(),
+                isa: a.isa.clone(),
+            })
+            .collect();
+        let mut session = atl::Session::product(
+            run.root.clone(),
+            self.data_root
+                .clone()
+                .unwrap_or_else(|| fresh_data_root(&run.root)),
+        );
+        session.mouse_touch = self.mouse_touch;
+        session.esc_back = self.esc_back;
+        session.exit_with_last_app = self.exit_with_last_app;
+        session.flatpak_spawn = self.webspawn;
+        // a remote target has no libc++ of its own: the bundle's `lib/` (relocated from `llvm_lib`) joins the runtime's library path there
+        if matches!(self.site, remote::Site::Remote(_)) {
+            session.extra_lib_dirs.push(self.llvm_lib.clone());
+        }
+        session.log_tags.clone_from(&run.log_tags);
+        session.headless_pointer.clone_from(&self.headless_pointer);
+        session.monitor.clone_from(&self.monitor);
+        session.declared.clone_from(&self.declared);
+        session.ui.clone_from(&self.ui);
+        // the compositor logs its `present` lines (first and power-of-two counts) at debug (atl-composer ui_window.rs): the UI runs that read them enable it; read in the app processes, so
+        // it goes as --app-env (atld forwards nothing else of its own). GTK's dmabuf lines are the window gate's own (window.rs).
+        session.app_env = self
+            .ui
+            .iter()
+            .map(|_| "RUST_LOG=info,atl_composer=debug".to_owned())
+            .chain(self.app_env.iter().cloned())
+            .collect();
+        session.landlock = self.landlock.to_string();
+        session.skip_setup_wizard = self.skip_setup_wizard;
+        session.relaunch_after_update = self.relaunch_after_update;
+        session.grant_notifications = self.grant_notifications;
+        for (i, package) in run.packages.iter().enumerate() {
+            let file = run.scratch.join(format!("package-{i}.json"));
+            std::fs::write(
+                &file,
+                serde_json::to_vec_pretty(&PackageSource {
+                    files: &package.files,
+                })?,
+            )?;
+            written.push(file.clone());
+            session.packages.push(file);
+        }
+        session.launch.clone_from(&run.launch);
+        cmd.args(atl::atld_argv(&tree, &session)?);
         if let Some(extra) = &self.tilt_keys {
             cmd.arg("--tilt-keys").args(extra);
         }
-        cmd.args([
-            "--mouse-touch",
-            if self.mouse_touch { "true" } else { "false" },
-            "--esc-back",
-            if self.esc_back { "true" } else { "false" },
-            "--exit-with-last-app",
-            if self.exit_with_last_app {
-                "true"
-            } else {
-                "false"
-            },
-        ]);
         if !self.sensor_service {
             cmd.arg("--no-sensor-service");
         }
         for s in &self.omitted_services {
             cmd.args(["--omit-service", s]);
         }
-        let placed = self
-            .gl_driver
-            .iter()
-            .chain(&self.native_bridge_guest)
-            .chain(&self.fixture_files)
-            .chain(&self.platform_files);
-        for (host, at) in placed {
-            cmd.arg("--file").arg(format!("{}={at}", host.display()));
+        if self.webspawn && self.loose_web {
+            cmd.arg("--loose-web-process");
         }
-        if let Some(probe) = &self.gpu_probe {
-            cmd.arg("--gpu-probe").arg(probe);
-        }
-        if let Some(probe) = &self.vk_probe {
-            cmd.arg("--vk-probe").arg(probe);
-        }
-        if let Some(probe) = &self.cpuinfo_probe {
-            cmd.arg("--cpuinfo-probe").arg(probe);
-        }
-        if let Some((allocator, _)) = &self.gralloc {
-            cmd.arg("--gralloc").arg(allocator);
-        }
-        cmd.arg("--health")
-            .arg(&self.health.0)
-            .arg("--vintf-fragment")
-            .arg(format!("vendor={}", self.health.1.display()));
-        if let Some(k) = &self.keystore {
-            cmd.arg("--keystore2")
-                .arg(&k.keystore2)
-                .arg("--keymint")
-                .arg(&k.keymint);
-            for (partition, file) in &k.fragments {
-                cmd.arg("--vintf-fragment")
-                    .arg(format!("{partition}={}", file.display()));
-            }
-        }
-        cmd.arg("--root")
-            .arg(&run.root)
-            .arg("--binderd")
-            .arg(&self.binderd)
-            .arg("--sandbox")
-            .arg(&self.sandbox);
-        let data_root = self
-            .data_root
-            .clone()
-            .unwrap_or_else(|| fresh_data_root(&run.root));
-        cmd.arg("--data-root").arg(data_root);
-        if self.webspawn {
-            cmd.arg("--flatpak-spawn").arg(&self.flatpak_spawn);
-            if self.loose_web {
-                cmd.arg("--loose-web-process");
-            }
-        }
-        cmd.arg("--servicemanager")
-            .arg(&self.servicemanager)
-            .arg("--services")
-            .arg(&self.services)
-            .arg("--am")
-            .arg(&self.am)
-            .arg("--screencap")
-            .arg(&self.screencap)
-            .arg("--launcher")
-            .arg(&self.art.launcher)
-            .arg("--installer")
-            .arg(&self.installer)
-            .arg("--installer-class-path")
-            .arg(&self.api_impl)
-            .arg("--lib-path")
-            .arg(&lib_path)
-            .arg("--art-root")
-            .arg(&self.art.art)
-            .arg("--build-prop")
-            .arg(&self.art.build_prop)
-            .arg("--framework-res")
-            .arg(&self.framework_res)
-            .arg("--font-data")
-            .arg(&self.fonts.font_data)
-            // atld asks fontconfig for the desktop's fonts: the pinned set (test_fonts.rs), or for_user_launch the desktop's own config
-            .envs(self.pinned_fonts().map(|(conf, _)| ("FONTCONFIG_FILE", conf)))
-            .args(tree::KEYBOARD_FILES.iter().flat_map(|(file, dir)| {
-                [
-                    "--file".to_owned(),
-                    format!(
-                        "{}=/system/{dir}/{file}",
-                        self.keychars.join(file).display()
-                    ),
-                ]
-            }))
-            .args(["--log-tags", &run.log_tags]);
-        if let Some(script) = &self.headless_pointer {
-            cmd.args(["--headless-pointer", script]);
-        }
-        if let Some(monitor) = &self.monitor {
-            cmd.args(["--monitor", monitor]);
-        }
-        if let Some(declared) = &self.declared {
-            cmd.args(["--declare-display", declared]);
-        }
-        if let Some(mode) = &self.ui {
-            // the compositor logs its `present` lines (first and power-of-two counts) at debug (atl-composer ui_window.rs): the UI runs that read them enable it; read in the app processes, so
-            // it goes as --app-env (atld forwards nothing else of its own). GTK's dmabuf lines are the window gate's own (window.rs).
-            cmd.args(["--ui", mode])
-                .arg("--app-env")
-                .arg("RUST_LOG=info,atl_composer=debug");
-        }
-        for var in &self.app_env {
-            cmd.arg("--app-env").arg(var);
-        }
+        // atld asks fontconfig for the desktop's fonts: the pinned set (test_fonts.rs), or for_user_launch the desktop's own config
+        cmd.envs(
+            self.pinned_fonts()
+                .map(|(conf, _)| ("FONTCONFIG_FILE", conf)),
+        );
         // never the user's session bus: a gate's own private bus (with_desktop_env, after this), else an address with no socket (atld's notification tier none)
         cmd.env(
             "DBUS_SESSION_BUS_ADDRESS",
@@ -2721,7 +2611,6 @@ impl Runtime {
         if self.break_vk_driver_files {
             cmd.arg("--break-vk-driver-files");
         }
-        cmd.arg("--landlock").arg(self.landlock.to_string());
         if !self.app_seccomp {
             cmd.arg("--no-app-seccomp");
         }
@@ -2758,30 +2647,6 @@ impl Runtime {
         if self.invalidate_owner_check {
             cmd.arg("--invalidate-owner-check");
         }
-        cmd.args([
-            "--skip-setup-wizard",
-            if self.skip_setup_wizard {
-                "true"
-            } else {
-                "false"
-            },
-        ]);
-        cmd.args([
-            "--relaunch-after-update",
-            if self.relaunch_after_update {
-                "true"
-            } else {
-                "false"
-            },
-        ]);
-        cmd.args([
-            "--grant-notifications",
-            if self.grant_notifications {
-                "true"
-            } else {
-                "false"
-            },
-        ]);
         if !self.back_finish {
             cmd.arg("--no-back-finish");
         }
@@ -2793,26 +2658,6 @@ impl Runtime {
         }
         if self.orientation_unresizeable {
             cmd.args(["--orientation-reshape", "unresizeable"]);
-        }
-        for jar in &self.art.boot {
-            cmd.arg("--boot-jar").arg(jar);
-        }
-        for a in &self.abis {
-            cmd.arg("--abi").arg(format!("{}={}", a.abi, a.isa));
-        }
-        for (i, package) in run.packages.iter().enumerate() {
-            let file = run.scratch.join(format!("package-{i}.json"));
-            std::fs::write(
-                &file,
-                serde_json::to_vec_pretty(&PackageSource {
-                    files: &package.files,
-                })?,
-            )?;
-            written.push(file.clone());
-            cmd.arg("--package").arg(file);
-        }
-        if let Some(p) = &run.launch {
-            cmd.args(["--launch", p]);
         }
         if let Some(s) = &run.shell {
             cmd.args(["--run-class", &s.class])
