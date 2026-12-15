@@ -747,10 +747,14 @@ impl Cluster<'_> {
         let target_sdk = vm.call_int(self.lite, target_sdk, &[], "PackageLite.getTargetSdk")?;
         let use_32bit = vm.method(lite, c"isUse32bitAbi", c"()Z", false)?;
         let use_32bit = vm.call_bool(self.lite, use_32bit, "PackageLite.isUse32bitAbi")?;
-        let flags = vm.find_class(c"android/content/pm/Flags")?;
-        let force = vm.method(flags, c"forceMultiArchNativeLibsMatch", c"()Z", true)?;
-        let force_match = target_sdk >= VANILLA_ICE_CREAM
-            && vm.call_static_bool(flags, force, &[], "Flags.forceMultiArchNativeLibsMatch")?;
+        // the framework dex holds the aconfig flag classes repackaged under `hidden_from_bootclasspath` (its own callers reference that name), never at `android/content/pm/Flags`
+        let force_match = target_sdk >= VANILLA_ICE_CREAM && {
+            let flags = vm.find_class(
+                c"com/android/internal/hidden_from_bootclasspath/android/content/pm/Flags",
+            )?;
+            let force = vm.method(flags, c"forceMultiArchNativeLibsMatch", c"()Z", true)?;
+            vm.call_static_bool(flags, force, &[], "Flags.forceMultiArchNativeLibsMatch")?
+        };
         let [abis32, abis64] = lists;
         let (supported32, supported64) = if force_match {
             (
