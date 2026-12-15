@@ -144,6 +144,8 @@ pub const ROWS: &[Row] = &[
     Row::new(&["sandbox"], true, true),
     // adbd runs as a user service outside xtask's namespace (adb.rs `host`), on a free loopback port
     Row::new(&["adb"], true, true),
+    // writes the install tree below --out and reads it back (dist_gate.rs)
+    Row::new(&["dist"], true, true),
     Row::new(&["signing"], true, true),
     Row::new(&["sepolicy"], true, true),
     Row::new(&["gl-dispatch"], false, true),

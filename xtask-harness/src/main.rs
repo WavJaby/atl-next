@@ -28,6 +28,7 @@ mod cts;
 mod cts_report;
 mod dist;
 mod dist_elf;
+mod dist_gate;
 mod drive;
 mod drive_gate;
 mod egl_bridge;
@@ -267,6 +268,8 @@ enum Test {
     ///
     /// The app then calls into WindowManager, which no service provides yet: its log after the marker and the services' counters that rose after it are printed.
     Window(window::Args),
+    /// The install tree `cargo xtask dist` writes, read back: no path of this machine in any file, no absolute or non-`$ORIGIN` run path, no `GLIBC_` above arches.toml `glibc_floor`, every ELF stripped, every link relative inside the tree, every NEEDED soname provided by the tree or the host system, the tree equal to its `install.manifest`. `--break unstripped|abs-link|leak` must each turn it red naming the damage.
+    Dist(dist_gate::Args),
     /// `run-apk --drive` on fixtures, judged from its PNGs: a shot's pixels are the known quadrants (also after `resize`), and a tap visibly changes the frame. `--break-blank` and `--break-colour` must turn it red.
     Drive(drive_gate::Args),
     /// check's quick form of `drive` (a gates row): one widgets run, first shot non-uniform + one tap that changes pixels (drive_gate.rs `tap`). `--break-input` must turn it red.
@@ -466,6 +469,9 @@ fn main() -> Result<ExitCode> {
         Command::Test {
             test: Test::Adb(args),
         } => adb::run(&root, &args),
+        Command::Test {
+            test: Test::Dist(args),
+        } => dist_gate::run(&root, &args),
         Command::Test {
             test: Test::Sandbox(args),
         } => sandbox::run(&root, &args),
@@ -717,6 +723,7 @@ fn verdict_name(command: &Command) -> Option<&'static str> {
             Test::Gralloc(_) => "gralloc",
             Test::Binder(_) => "binder",
             Test::Adb(_) => "adb",
+            Test::Dist(_) => "dist",
             Test::Sandbox(_) => "sandbox",
             Test::App(_) => "app",
             Test::AudioApp(_) => "audio-app",

@@ -407,10 +407,6 @@ pub const OUTSIDE_CHECK_ROWS: &[(&str, &str)] = &[
         "cts",
         "CTS failures are progress data; the command checks regressions only with a saved baseline.",
     ),
-    (
-        "dist",
-        "Writes the install tree; its check row comes with the dist gate (plan RI2a).",
-    ),
     ("drive", "check runs its quick form, row drive-tap."),
     ("es1-angle", "Standalone ANGLE ES1 spike."),
     ("gl", "No reason recorded: candidate for check."),

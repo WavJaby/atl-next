@@ -83,6 +83,16 @@ pub fn facts(data: &[u8]) -> Result<Option<Facts>> {
     Ok(Some(facts))
 }
 
+/// The first section a stripped file has none of (`.symtab`, `.debug_*`); None for a stripped file, or a file that is no 64-bit ELF.
+pub fn unstripped(data: &[u8]) -> Option<String> {
+    use object::{Object as _, ObjectSection as _};
+    let file = ElfFile64::<Endianness>::parse(data).ok()?;
+    file.sections()
+        .filter_map(|s| s.name().ok())
+        .find(|n| *n == ".symtab" || n.starts_with(".debug_"))
+        .map(str::to_owned)
+}
+
 /// Replaces `runpath` in `data` by `new`, NUL-padded to the old length: the file keeps its layout, so no section moves. A longer string needs a layout change this does not do.
 pub fn set_runpath(data: &mut [u8], runpath: &RunPath, new: &str) -> Result<()> {
     ensure!(
@@ -172,6 +182,20 @@ pub(crate) mod fixture {
 
     /// The file's bytes. `needed` and `soname` are DT entries, `runpath` a DT_RUNPATH.
     pub fn lib(needed: &[&str], soname: Option<&str>, runpath: Option<&str>) -> Vec<u8> {
+        build(needed, soname, runpath, ".shstrtab")
+    }
+
+    /// [`lib`] with a section named `.symtab` (the name table's own section, renamed: only the name counts for the stripped check).
+    pub fn lib_unstripped(needed: &[&str], soname: Option<&str>) -> Vec<u8> {
+        build(needed, soname, None, ".symtab")
+    }
+
+    fn build(
+        needed: &[&str],
+        soname: Option<&str>,
+        runpath: Option<&str>,
+        last_section: &str,
+    ) -> Vec<u8> {
         let mut strtab = vec![0u8];
         let mut dynamic: Vec<(i64, u64)> = Vec::new();
         for n in needed {
@@ -188,7 +212,7 @@ pub(crate) mod fixture {
             .iter()
             .flat_map(|(t, v)| t.to_le_bytes().into_iter().chain(v.to_le_bytes()))
             .collect();
-        let names = b"\0.dynstr\0.dynamic\0.shstrtab\0";
+        let names = format!("\0.dynstr\0.dynamic\0{last_section}\0").into_bytes();
         let mut file = vec![0u8; 64];
         let strtab_at = file.len() as u64;
         file.extend(&strtab);
@@ -196,7 +220,7 @@ pub(crate) mod fixture {
         let dynamic_at = file.len() as u64;
         file.extend(&dynamic);
         let names_at = file.len() as u64;
-        file.extend(names);
+        file.extend(&names);
         align8(&mut file);
         let table_at = file.len() as u64;
         let mut table = vec![0u8; 64];

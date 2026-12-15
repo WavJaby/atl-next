@@ -38,6 +38,18 @@ pub struct Args {
     verbose: bool,
 }
 
+impl Args {
+    /// The arguments of a tree built for `host` by another command (the dist gate).
+    pub fn new(host: &str, out: Option<PathBuf>, java_out: Option<PathBuf>, verbose: bool) -> Args {
+        Args {
+            host: host.to_owned(),
+            out,
+            java_out,
+            verbose,
+        }
+    }
+}
+
 /// Where a tree entry comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
@@ -419,7 +431,21 @@ fn strip_tool(llvm_lib: &Path) -> Result<PathBuf> {
     Ok(tool)
 }
 
-pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
+/// A tree written by [`build`].
+pub struct Built {
+    /// The install root.
+    pub dest: PathBuf,
+    /// The unstripped ELF files, at the same relative paths.
+    pub symbols: PathBuf,
+    pub manifest: Manifest,
+    /// arches.toml `glibc_floor` of the host row, dotted.
+    pub glibc_floor: Option<String>,
+    /// The runtime the tree was composed by (its build dir, LLVM dir).
+    pub rt: Runtime,
+}
+
+/// Composes the user-launch runtime of `args` and writes its install tree below `<out>/dist/<host>`.
+pub fn build(root: &Path, args: &Args) -> Result<Built> {
     let rt = Runtime::new(
         root,
         "dist",
@@ -488,19 +514,26 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     };
     let dist = rt.out.join("dist");
     let dest = dist.join(&args.host);
-    let manifest = write(
-        &items,
-        &spec,
-        &dest,
-        &dist.join(format!("{}.symbols", args.host)),
-    )?;
+    let symbols = dist.join(format!("{}.symbols", args.host));
+    let manifest = write(&items, &spec, &dest, &symbols)?;
+    Ok(Built {
+        dest,
+        symbols,
+        manifest,
+        glibc_floor: row.host.glibc_floor.clone(),
+        rt,
+    })
+}
+
+pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
+    let b = build(root, args)?;
     println!(
         "dist: ok {} tree {} ({} entries, glibc {}, {} host libraries needed)",
-        dest.display(),
-        manifest.tree_id(),
-        manifest.entries.len(),
-        manifest.glibc,
-        manifest.needs.len()
+        b.dest.display(),
+        b.manifest.tree_id(),
+        b.manifest.entries.len(),
+        b.manifest.glibc,
+        b.manifest.needs.len()
     );
     Ok(ExitCode::SUCCESS)
 }
