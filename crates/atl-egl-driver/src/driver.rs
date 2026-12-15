@@ -353,11 +353,11 @@ struct Layout {
 }
 
 /// `PixelFormat` values with no atl-gralloc row (hardware/interfaces/graphics/common/aidl PixelFormat.aidl). A config mapped to one is listed by eglGetConfigs / eglChooseConfig, but no window gets it.
-const RGB_565: i32 = 0x4;
 const RGBA_FP16: i32 = 0x16;
 const RGBA_1010102: i32 = 0x2B;
 
 /// The Android formats a config can map to, by its color layout: a host config matching no row is not handed out.
+/// `format` is the config's EGL_NATIVE_VISUAL_ID and so the format of its window's buffers: AOSP's libEGL front sets the window's buffers format to it at eglCreateWindowSurface (egl_platform_entries.cpp), and an app may set it too (`ANativeWindow_setBuffersGeometry` with the visual id).
 /// Rows: the channel sizes of each format's packing. AOSP's getNativePixelFormat (egl_platform_entries.cpp) maps the 16-bit FIXED layout to RGBA_1010102 by a colour-depth test; no row here, so those configs are not listed.
 const FORMATS: &[Layout] = &[
     // 4 x 8 bits: a 32-bit pixel with alpha
@@ -372,11 +372,12 @@ const FORMATS: &[Layout] = &[
         float: false,
         format: RGBX_8888,
     },
-    // 5 + 6 + 5 bits in 16, no alpha
+    // 5 + 6 + 5 bits in 16, no alpha. Android lists RGB565 window configs (cocos2d-x's setEGLConfigChooser(5, 6, 5, 0, 16, 0) is a GLSurfaceView ComponentSizeChooser: it takes only an exact-size config, and without one throws "No config chosen"), and their visual id is RGB_565 (0x4).
+    // Here it is RGBX_8888: atl-gralloc has no 565 row (one spans the allocator, the scene reader, the presenter and every driver tier), and the front would have the window's buffers allocated as 565. Every window already renders 8-bit (the back FBO is GL_RGBA8, an imported buffer is 8888), so a 565 window renders at more than its config's precision.
     Layout {
         rgba: [5, 6, 5, 0],
         float: false,
-        format: RGB_565,
+        format: RGBX_8888,
     },
     // four 16-bit half floats: a 64-bit pixel
     Layout {
@@ -404,14 +405,24 @@ fn format_of(rgba: [i32; 4], float: bool) -> Option<i32> {
 mod tests {
     use super::*;
 
-    /// Expected values from PixelFormat.aidl (RGBA_8888 0x1, RGBX_8888 0x2, RGB_565 0x4, RGBA_FP16 0x16, RGBA_1010102 0x2B) and the channel sizes of each packing; not from the table.
+    /// Expected values from PixelFormat.aidl (RGBA_8888 0x1, RGBX_8888 0x2, RGBA_FP16 0x16, RGBA_1010102 0x2B) and the channel sizes of each packing; not from the table.
+    /// RGB565 (aidl RGB_565 0x4) maps to RGBX_8888: its window's buffers are the format the front sets, and gralloc has no 565 row (see FORMATS).
     #[test]
     fn each_packing_maps_to_its_format() {
         assert_eq!(format_of([8, 8, 8, 8], false), Some(0x1));
         assert_eq!(format_of([8, 8, 8, 0], false), Some(0x2));
-        assert_eq!(format_of([5, 6, 5, 0], false), Some(0x4));
+        assert_eq!(format_of([5, 6, 5, 0], false), Some(0x2));
         assert_eq!(format_of([16, 16, 16, 16], true), Some(0x16));
         assert_eq!(format_of([10, 10, 10, 2], false), Some(0x2B));
+    }
+
+    /// The 8-bit rows are the formats a window can take: atl-gralloc has a row for the config's format, 565 included.
+    #[test]
+    fn window_configs_map_to_formats_gralloc_allocates() {
+        for rgba in [[8, 8, 8, 8], [8, 8, 8, 0], [5, 6, 5, 0]] {
+            let f = format_of(rgba, false).expect("row");
+            assert!(atl_gralloc::format::lookup(f).is_some(), "{rgba:?} -> {f}");
+        }
     }
 
     /// Layouts that are no Android format: the host's 16-bit FIXED configs (ids 51-60 on the WSL llvmpipe host), RGBA_5551, R_8, and a float layout with FIXED sizes.

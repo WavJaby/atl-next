@@ -12,8 +12,9 @@
 //! 6. scene: the last frame of a timed scene ([`TIMED_SIZE`] pixels; [`FRAMES`] frames after one untimed warm-up, each clear + draw + glFinish) reads back [`TEXEL`] on every pixel.
 //! 7. frames: one wall-clock time per timed frame. The gate prints their median and p95 (nearest rank) with the 1/5/15-minute load average before and after (`uptime`'s figures).
 //!    A baseline only while the 1-minute load before the run is below [`QUIET_LOAD`]; the gate never fails on it.
+//! 8. configs: the GLSurfaceView chooser ([`CHOOSE`], through the framework's EGL14 eglChooseConfig) finds the exact-size window config of each request, as on a device; the config's native visual id is PixelFormat.aidl's for its layout.
 //!
-//! Then a deliberate break, every run: the probe skips glClear and the timed draws, calls a no-op in place of the extension, and mangles the host renderer; the pixel, scene, extension and renderer checks must fail.
+//! Then a deliberate break, every run: the probe skips glClear and the timed draws, calls a no-op in place of the extension, and mangles the host renderer; the config, pixel, scene, extension and renderer checks must fail.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -185,9 +186,11 @@ fn judge(root: &Path, args: &Args, site: remote::Site) -> Result<ExitCode> {
         let ext = judge_extension(&lines);
         let scene_pixels = judge_scene(&lines);
         let renderer = judge_renderer(&lines);
+        let configs = judge_configs(&lines, &log);
         if broken {
             // the break passes when every check fires
             for (what, r) in [
+                ("configs", &configs),
                 ("pixels", &pixels),
                 ("extension", &ext),
                 ("scene", &scene_pixels),
@@ -219,6 +222,7 @@ fn judge(root: &Path, args: &Args, site: remote::Site) -> Result<ExitCode> {
             .map(|ns| format!("{} frame times, all positive", ns.len()))
             .map_err(String::clone);
         for (what, r) in [
+            ("configs", &configs),
             ("pixels", &pixels),
             ("extension", &ext),
             ("device", &device),
@@ -554,6 +558,68 @@ fn no_line(what: &str, lines: &[String]) -> String {
     format!("no `{what}` line (probe said: {})", lines.join(" | "))
 }
 
+/// The probe's GLSurfaceView chooser requests (Probe.java `CHOOSE`): name, r, g, b, a, depth, stencil, and the native visual id the exact-size config reports.
+/// GLSurfaceView's ComponentSizeChooser takes the first config whose depth / stencil reach the request and whose r, g, b, a equal it; a device lists such a config for each (Android's window configs: RGB565, RGB888 and RGBA8888 with depth 16 / 24 and stencil 0 / 8, ES2, window bit, EGL_RECORDABLE_ANDROID).
+/// Visual ids are PixelFormat.aidl's: RGBA_8888 0x1, RGBX_8888 0x2 (RGB with a padding byte). A device's RGB565 config has RGB_565 0x4; here atl-gralloc has no 565 row and the front allocates a window's buffers in its config's visual id format, so it is RGBX_8888 (driver.rs FORMATS).
+const CHOOSE: [(&str, [i32; 6], i32); 4] = [
+    ("rgb565-d16", [5, 6, 5, 0, 16, 0], 0x2),
+    ("rgb888-d16", [8, 8, 8, 0, 16, 0], 0x2),
+    ("rgba8888-d24-s8", [8, 8, 8, 8, 24, 8], 0x1),
+    ("rgba8888-d16", [8, 8, 8, 8, 16, 0], 0x1),
+];
+
+/// Each [`CHOOSE`] request yields a config with exactly its r, g, b, a, at least its depth and stencil, the window bit, its layout's visual id and EGL_RECORDABLE_ANDROID set.
+/// The probe line is `config <name> <r,g,b,a,d,s> window=<0|1> visual=<id> recordable=<0|1> of <n>`, or `config <name> none of <n>`.
+/// A request no config meets (Probe.java: DEPTH_SIZE 100) counts 0, and the driver's no-match diagnostic, a line of the run's whole `log`, names it.
+fn judge_configs(lines: &[String], log: &str) -> Result<String, String> {
+    let mut wrong = Vec::new();
+    for (name, want, visual) in CHOOSE {
+        let prefix = format!("config {name} ");
+        let line = lines
+            .iter()
+            .find_map(|l| l.strip_prefix(&prefix))
+            .ok_or_else(|| no_line(&prefix, lines))?;
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let (Some(sizes), Some(window), Some(got_visual), Some(recordable)) = (
+            fields.first(),
+            fields.get(1).and_then(|f| f.strip_prefix("window=")),
+            fields
+                .get(2)
+                .and_then(|f| f.strip_prefix("visual="))
+                .and_then(|v| v.parse::<i32>().ok()),
+            fields.get(3).and_then(|f| f.strip_prefix("recordable=")),
+        ) else {
+            wrong.push(format!("{name}: no config (`{line}`)"));
+            continue;
+        };
+        let got: Vec<i32> = sizes.split(',').filter_map(|v| v.parse().ok()).collect();
+        let sized =
+            got.len() == 6 && got[..4] == want[..4] && got[4] >= want[4] && got[5] >= want[5];
+        if !sized || window != "1" || got_visual != visual || recordable != "1" {
+            wrong.push(format!(
+                "{name}: got `{line}`, want sizes {want:?} (depth, stencil at least), window=1 visual={visual} recordable=1"
+            ));
+        }
+    }
+    if !lines.iter().any(|l| l == "config nomatch none of 0") {
+        wrong.push(no_line("config nomatch none of 0", lines));
+    }
+    if !log.contains("eglChooseConfig matched no config") || !log.contains("DEPTH_SIZE=0x64") {
+        wrong.push(
+            "the driver logged no `eglChooseConfig matched no config` line naming DEPTH_SIZE=0x64"
+                .to_owned(),
+        );
+    }
+    if wrong.is_empty() {
+        Ok(format!(
+            "{} requests each chose their exact config; an unmeetable one counts 0 and is logged",
+            CHOOSE.len()
+        ))
+    } else {
+        Err(wrong.join(" | "))
+    }
+}
+
 /// Every GL_ENTRY name of entries.in (`GL_ENTRY(ret, name, args)`): the names AOSP's fronts dispatch themselves; any other reaches eglGetProcAddress's extension path.
 fn entry_names(entries_in: &str) -> Vec<String> {
     entries_in
@@ -713,6 +779,64 @@ mod tests {
             [0.64, 1.70, 0.99]
         );
         assert!(parse_loadavg("1.00 2.00").is_err());
+    }
+
+    const DIAG: &str = "libEGL_atl: eglChooseConfig matched no config (host matched 4) for [DEPTH_SIZE=0x64 RENDERABLE_TYPE=0x4] count=1";
+
+    fn config_lines(rgb565: &str) -> Vec<String> {
+        lines(&[
+            rgb565,
+            "config rgb888-d16 8,8,8,0,16,0 window=1 visual=2 recordable=1 of 12",
+            "config rgba8888-d24-s8 8,8,8,8,24,8 window=1 visual=1 recordable=1 of 1",
+            "config rgba8888-d16 8,8,8,8,16,0 window=1 visual=1 recordable=1 of 6",
+            "config nomatch none of 0",
+        ])
+    }
+
+    #[test]
+    fn configs_need_each_request_chosen_exactly() {
+        let judge = |rgb565: &str| judge_configs(&config_lines(rgb565), DIAG);
+        let good = "config rgb565-d16 5,6,5,0,16,0 window=1 visual=2 recordable=1 of 30";
+        assert!(judge(good).is_ok());
+        // deeper depth / stencil than asked is a match (ComponentSizeChooser: at least)
+        assert!(
+            judge("config rgb565-d16 5,6,5,0,24,8 window=1 visual=2 recordable=1 of 30").is_ok()
+        );
+        // the pc-run52 failure: the list held no exact 565 config
+        let none = judge("config rgb565-d16 none of 24").expect_err("none");
+        assert!(none.contains("rgb565-d16"), "{none}");
+        for bad in [
+            "config rgb565-d16 8,8,8,0,16,0 window=1 visual=2 recordable=1 of 30",
+            "config rgb565-d16 5,6,5,0,8,0 window=1 visual=2 recordable=1 of 30",
+            "config rgb565-d16 5,6,5,0,16,0 window=0 visual=2 recordable=1 of 30",
+            "config rgb565-d16 5,6,5,0,16,0 window=1 visual=4 recordable=1 of 30",
+            "config rgb565-d16 5,6,5,0,16,0 window=1 visual=2 recordable=0 of 30",
+        ] {
+            assert!(judge(bad).is_err(), "{bad}");
+        }
+        assert!(judge_configs(&lines(&["renderer x"]), DIAG).is_err());
+    }
+
+    #[test]
+    fn an_unmeetable_request_counts_zero_and_is_logged() {
+        let good = "config rgb565-d16 5,6,5,0,16,0 window=1 visual=2 recordable=1 of 30";
+        let found = config_lines(good);
+        assert!(judge_configs(&found, "").is_err(), "no diagnostic line");
+        assert!(
+            judge_configs(
+                &found,
+                "libEGL_atl: eglChooseConfig matched no config for []"
+            )
+            .is_err()
+        );
+        let matched: Vec<String> = found
+            .iter()
+            .map(|l| l.replace("none of 0", "none of 3"))
+            .collect();
+        assert!(
+            judge_configs(&matched, DIAG).is_err(),
+            "a config met depth 100"
+        );
     }
 
     #[test]

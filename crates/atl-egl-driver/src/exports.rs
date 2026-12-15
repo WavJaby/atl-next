@@ -297,10 +297,53 @@ pub unsafe extern "C" fn eglChooseConfig(
     }) else {
         return 0;
     };
+    let host_matched = all.len();
     all.retain(|&c| handed_out(d, c, window));
+    if all.is_empty() {
+        // SAFETY: the same NONE-terminated list (or null) as above.
+        log_no_match(&unsafe { attrib_pairs(attribs) }, host_matched);
+    }
     // SAFETY: `num` is non-null (checked above); `configs` is null or the caller's `size` slots.
     unsafe { write_configs(&all, configs, size, num) };
     e::EGL_TRUE as u32
+}
+
+/// The no-match diagnostic's cap: the first misses of a process are logged, every one counted. An app that probes for formats (hwui's wide-gamut and swap-behavior fallbacks) misses a few times by design; a loop of misses must not flood the log.
+const NO_MATCH_LOGGED: usize = 16;
+
+/// A request eglChooseConfig answered with no config: the attributes the app asked for (the colour, depth, stencil and type keys named, others hex), how many configs the host matched before the driver's filter, and the miss count.
+fn log_no_match(requested: &[(i32, i32)], host_matched: usize) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static MISSES: AtomicUsize = AtomicUsize::new(0);
+    let n = MISSES.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > NO_MATCH_LOGGED {
+        return;
+    }
+    let attrs: Vec<String> = requested
+        .iter()
+        .map(|&(k, v)| {
+            let name = match k {
+                e::EGL_RED_SIZE => "RED_SIZE",
+                e::EGL_GREEN_SIZE => "GREEN_SIZE",
+                e::EGL_BLUE_SIZE => "BLUE_SIZE",
+                e::EGL_ALPHA_SIZE => "ALPHA_SIZE",
+                e::EGL_DEPTH_SIZE => "DEPTH_SIZE",
+                e::EGL_STENCIL_SIZE => "STENCIL_SIZE",
+                e::EGL_SURFACE_TYPE => "SURFACE_TYPE",
+                e::EGL_RENDERABLE_TYPE => "RENDERABLE_TYPE",
+                e::EGL_CONFIG_ID => "CONFIG_ID",
+                _ => return format!("{k:#x}={v:#x}"),
+            };
+            format!("{name}={v:#x}")
+        })
+        .collect();
+    #[allow(clippy::print_stderr, reason = "counted and capped by NO_MATCH_LOGGED")]
+    {
+        eprintln!(
+            "libEGL_atl: eglChooseConfig matched no config (host matched {host_matched}) for [{}] count={n}",
+            attrs.join(" ")
+        );
+    }
 }
 
 /// # Safety

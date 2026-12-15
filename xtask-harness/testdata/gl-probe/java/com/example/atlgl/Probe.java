@@ -71,6 +71,63 @@ public class Probe {
         }
     }
 
+    /// GLSurfaceView's chooser requests: `SimpleEGLConfigChooser(true)` (GLSurfaceView.java) is {8, 8, 8, 0, 16, 0}; the others are cocos2d-x's setEGLConfigChooser calls and hwui's RGBA8888 + stencil 8 window config. {name, r, g, b, a, depth, stencil}; the gate (gl_probe.rs CHOOSE) holds the same rows.
+    static final Object[][] CHOOSE = {
+        {"rgb565-d16", 5, 6, 5, 0, 16, 0},
+        {"rgb888-d16", 8, 8, 8, 0, 16, 0},
+        {"rgba8888-d24-s8", 8, 8, 8, 8, 24, 8},
+        {"rgba8888-d16", 8, 8, 8, 8, 16, 0},
+    };
+
+    /// GLSurfaceView.ComponentSizeChooser, step for step: eglChooseConfig for the minimum sizes with ES2 and the default (window) surface type, then the first config whose depth / stencil reach the request and whose r, g, b, a equal it exactly.
+    /// One line per request: the chosen config's sizes, window bit, native visual id and EGL_RECORDABLE_ANDROID, or `none`. `broken` asks for one more red bit than it requests, which no config has.
+    static void chooseConfigs(EGLDisplay d, boolean broken) {
+        int[] sizes = {EGL14.EGL_RED_SIZE, EGL14.EGL_GREEN_SIZE, EGL14.EGL_BLUE_SIZE, EGL14.EGL_ALPHA_SIZE, EGL14.EGL_DEPTH_SIZE, EGL14.EGL_STENCIL_SIZE};
+        for (Object[] c : CHOOSE) {
+            int[] v = new int[6];
+            for (int i = 0; i < 6; i++) v[i] = (Integer) c[1 + i];
+            int[] spec = new int[2 * 6 + 3];
+            for (int i = 0; i < 6; i++) {
+                spec[2 * i] = sizes[i];
+                spec[2 * i + 1] = v[i];
+            }
+            spec[12] = EGL14.EGL_RENDERABLE_TYPE;
+            spec[13] = EGL14.EGL_OPENGL_ES2_BIT;
+            spec[14] = EGL14.EGL_NONE;
+            int[] n = new int[1];
+            check(EGL14.eglChooseConfig(d, spec, 0, null, 0, 0, n, 0), "eglChooseConfig count " + c[0]);
+            EGLConfig[] list = new EGLConfig[n[0]];
+            check(EGL14.eglChooseConfig(d, spec, 0, list, 0, n[0], n, 0), "eglChooseConfig list " + c[0]);
+            EGLConfig chosen = null;
+            int[] got = new int[6];
+            int[] one = new int[1];
+            for (int k = 0; k < n[0] && chosen == null; k++) {
+                for (int i = 0; i < 6; i++) {
+                    check(EGL14.eglGetConfigAttrib(d, list[k], sizes[i], one, 0), "eglGetConfigAttrib size");
+                    got[i] = one[0];
+                }
+                int red = v[0] + (broken ? 1 : 0);
+                if (got[4] >= v[4] && got[5] >= v[5] && got[0] == red && got[1] == v[1] && got[2] == v[2] && got[3] == v[3]) chosen = list[k];
+            }
+            if (chosen == null) {
+                say("config " + c[0] + " none of " + n[0]);
+                continue;
+            }
+            check(EGL14.eglGetConfigAttrib(d, chosen, EGL14.EGL_SURFACE_TYPE, one, 0), "eglGetConfigAttrib surface type");
+            int window = (one[0] & EGL14.EGL_WINDOW_BIT) != 0 ? 1 : 0;
+            check(EGL14.eglGetConfigAttrib(d, chosen, EGL14.EGL_NATIVE_VISUAL_ID, one, 0), "eglGetConfigAttrib visual");
+            int visual = one[0];
+            check(EGL14.eglGetConfigAttrib(d, chosen, EGLExt.EGL_RECORDABLE_ANDROID, one, 0), "eglGetConfigAttrib recordable");
+            say("config " + c[0] + " " + got[0] + "," + got[1] + "," + got[2] + "," + got[3] + "," + got[4] + "," + got[5]
+                + " window=" + window + " visual=" + visual + " recordable=" + (one[0] != 0 ? 1 : 0) + " of " + n[0]);
+        }
+        // a request no config meets (a 100-bit depth buffer): the count is 0 and the driver logs the request (gl_probe.rs judge_configs)
+        int[] none = {EGL14.EGL_DEPTH_SIZE, 100, EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT, EGL14.EGL_NONE};
+        int[] n = new int[1];
+        check(EGL14.eglChooseConfig(d, none, 0, null, 0, 0, n, 0), "eglChooseConfig count nomatch");
+        say("config nomatch none of " + n[0]);
+    }
+
     /// `what <r,g,b,a>x<count> ...`: every distinct RGBA value of the first `count` pixels in `buf` and how often, so the gate needs no image.
     static String summary(String what, ByteBuffer buf, int count) {
         java.util.TreeMap<String, Integer> seen = new java.util.TreeMap<>();
@@ -189,6 +246,7 @@ public class Probe {
         check(EGL14.eglInitialize(d, version, 0, version, 1), "eglInitialize");
         String held = drmNodes();
         say("drm " + held);
+        chooseConfigs(d, broken);
         int[] attrs = {EGL14.EGL_RENDERABLE_TYPE, EGLExt.EGL_OPENGL_ES3_BIT_KHR, EGL14.EGL_SURFACE_TYPE, EGL14.EGL_PBUFFER_BIT,
             EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8, EGL14.EGL_BLUE_SIZE, 8, EGL14.EGL_ALPHA_SIZE, 8, EGL14.EGL_NONE};
         EGLConfig[] config = new EGLConfig[1];
