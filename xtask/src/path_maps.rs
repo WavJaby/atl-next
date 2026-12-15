@@ -17,7 +17,7 @@ const CARGO_TO: &str = "/cargo";
 const CHECKOUT_TO: &str = "/atl/repo";
 
 /// One prefix map; `c` = also applied to C/C++/assembler compiles.
-/// The C side carries the workspace map only: the checkout differs per task, so a per-checkout flag would make every compiler-cache key differ between checkouts, and the C sources (AOSP, upstreams, the generated tree) lie under the workspace's shared dirs.
+/// The C side never carries the checkout map: it differs per task, so a per-checkout flag would make every compiler-cache key differ between checkouts, and the C sources (AOSP, upstreams, the generated tree, registry crates) lie under the workspace's shared dirs or cargo's home.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Map {
     pub from: PathBuf,
@@ -33,10 +33,11 @@ pub fn table(workspace: &Path, cargo_home: Option<&Path>, checkout: &Path) -> Re
         c: true,
     }];
     if let Some(home) = cargo_home {
+        // C too: cc-rs build scripts compile registry C++ (cxx's cxx.cc), whose `__FILE__` names it; one path per machine, so the cache keys stay equal across checkouts
         maps.push(Map {
             from: home.to_owned(),
             to: CARGO_TO,
-            c: false,
+            c: true,
         });
     }
     maps.push(Map {
@@ -69,7 +70,7 @@ fn pair(m: &Map) -> String {
     format!("{}={}", m.from.display(), m.to)
 }
 
-/// The converter's `-path-map FROM=TO` arguments (bp2ninja pathmap.go): the maps of C and Rust compiles alike, since it compiles AOSP's Rust modules too; only the workspace map, as for every C compile.
+/// The converter's `-path-map FROM=TO` arguments (bp2ninja pathmap.go): the C-side maps, which its Rust compiles take too (AOSP's Rust modules); never the checkout's.
 pub fn converter_args(root: &Path) -> Result<Vec<String>> {
     Ok(of(root)?
         .iter()
@@ -138,12 +139,12 @@ mod tests {
         );
     }
 
-    /// The C side carries the workspace only (shared compiler-cache keys across checkouts); Rust carries all three.
+    /// The C side carries the maps every checkout shares (compiler-cache keys stay equal across checkouts), never the checkout's; Rust carries all three.
     #[test]
-    fn c_side_is_the_workspace_only() {
+    fn c_side_has_no_checkout_map() {
         let maps = sample();
         let c: Vec<_> = maps.iter().filter(|m| m.c).map(pair).collect();
-        assert_eq!(c, ["/h/atl-next=/atl"]);
+        assert_eq!(c, ["/h/atl-next=/atl", "/h/.cargo=/cargo"]);
         let rust: Vec<_> = maps.iter().map(pair).collect();
         assert_eq!(
             rust,
