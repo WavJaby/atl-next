@@ -8,10 +8,64 @@
 //! A shell / home start (no caller app) of a package's launcher whose process is not running is [`check_shell`].
 //! Every other call is refused: a SecurityException when the caller does not own the activity it names (fail-closed; counted `exception:SECURITY` by the reply hook, not here), otherwise the START code
 //! AOSP returns for the case (ActivityManager.java:162 FIRST_START_FATAL = -100), counted by `atl_diag::refused` under its reason. Refusals are never silent: the app sees the code, the log sees the count.
-//! Refused, not modelled: implicit intents of the shell path, a chooser tie (no ResolverActivity), NEW_DOCUMENT, LAUNCH_ADJACENT with NEW_TASK, task reset,
-//! a new Task from a process without a UI, bringing a running app's task to front from the shell.
+//! A start by a uid with no visible activity is a background start ([`Background`], BackgroundActivityStartController.checkBackgroundActivityStart). Blocked, into a new Task or a Task holding no activity of the caller's uid it is aborted
+//! (isAllowedToStart: START_ABORTED, which getExternalResult makes START_SUCCESS: the app sees no error, nothing starts, an owed result is answered RESULT_CANCELED; [`Refusal::Aborted`], counted and logged here);
+//! into a Task of the caller's own uid it is started but the Task is not brought to front.
+//! Refused, not modelled: implicit intents of the shell path, a chooser tie (no ResolverActivity), NEW_DOCUMENT, LAUNCH_ADJACENT with NEW_TASK, task reset, bringing a running app's task to front from the shell.
 
 use atl_services_types::permission::{SHELL_UID, SYSTEM_UID};
+
+/// UserHandle.PER_USER_RANGE: a uid is `user * 100000 + appId`.
+const PER_USER_RANGE: u32 = 100_000;
+/// Process.NFC_UID (Process.java:151).
+const NFC_UID: u32 = 1027;
+/// The permission BackgroundActivityStartController.hasBalPermission reads.
+pub const START_ACTIVITIES_FROM_BACKGROUND: &str =
+    "android.permission.START_ACTIVITIES_FROM_BACKGROUND";
+
+/// What a uid's background-activity-start check reads of it: BackgroundActivityStartController's BalState for the calling uid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Standing {
+    pub uid: u32,
+    /// The uid has an activity that is visible: launching, resumed or paused, in any of its processes (BalState.mCallingUidHasVisibleActivity; the same fact as ProcessState::Top).
+    pub visible: bool,
+    /// The uid holds START_ACTIVITIES_FROM_BACKGROUND.
+    pub permission: bool,
+}
+
+/// BackgroundActivityStartController's verdict for a start: the rule that allows it, or blocked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Background {
+    Allowed(&'static str),
+    Blocked,
+}
+
+impl Background {
+    /// checkBackgroundActivityStartAllowedByCaller (:991-1015, no PendingIntent): the first rule of the chain that allows, in AOSP's order. Rules read are mCheckCallerVisible (the uid's activity is visible;
+    /// the app-switch state is always allowed here), mCheckCallerIsAllowlistedUid (root, system, NFC), mCheckCallerHasBackgroundPermission. mCheckCallerProcessAllowsForeground
+    /// (hasActivityInVisibleTask) is the visible rule again here: a Task is visible when an activity of it is. Not modelled: the 10 s grace after a launch or finish, bound by a foreground uid,
+    /// background-start tokens, SYSTEM_ALERT_WINDOW, the home app, the IME, persistent apps, recents, device owner, companion apps.
+    pub fn of(standing: Standing) -> Self {
+        if standing.visible {
+            Background::Allowed("callingUid has visible window")
+        } else if standing.uid == 0 || matches!(standing.uid % PER_USER_RANGE, SYSTEM_UID | NFC_UID)
+        {
+            Background::Allowed("important callingUid")
+        } else if standing.permission {
+            Background::Allowed("START_ACTIVITIES_FROM_BACKGROUND permission granted")
+        } else {
+            Background::Blocked
+        }
+    }
+
+    /// A PendingIntent's start: the creator or the sender allowing is enough (checkBackgroundActivityStart :816-846; the opt-in modes of the two are not modelled).
+    pub fn or(self, other: Background) -> Self {
+        match self {
+            Background::Blocked => other,
+            allowed => allowed,
+        }
+    }
+}
 
 /// What a start's check reads of the activity it starts (the installed ActivityInfo's, crate::packages::declared): its class, launch mode, process, task affinity, noHistory and access.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,8 +191,10 @@ pub fn flag_names(bits: i32) -> String {
 }
 
 /// Why a start is refused. `Security` is thrown as a SecurityException; `Code` is returned as the startActivity result; `flags`: the intent flag bits the refusal is about (0: none).
+/// `Aborted` is START_ABORTED: the start is dropped and the caller is told START_SUCCESS (ActivityStarter.getExternalResult), so the app throws nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
+    Aborted(&'static str),
     Security(&'static str),
     Code {
         code: i32,
@@ -200,6 +256,8 @@ pub struct Rec<'a> {
     pub class: &'a str,
     /// ActivityRecord.finishing
     pub finishing: bool,
+    /// The uid of the app whose activity it is (ActivityRecord.getUid): Task.isUidPresent.
+    pub uid: u32,
     /// It is the start's source record.
     pub source: bool,
     /// ActivityRecord.launchMode (its ActivityInfo's)
@@ -238,8 +296,8 @@ pub struct Target<'a> {
     pub holds_permission: bool,
     /// Every Task, in AOSP's search order: top Task first (before a focused Task is known, the newest first). The source's record is in one of them.
     pub tasks: &'a [TaskView<'a>],
-    /// The calling process shows a window: a start into a new Task needs one (ATL's stand-in for the background-activity-start limits, which it does not model).
-    pub has_ui: bool,
+    /// The background-activity-start verdict of the caller ([`Background::of`], the creator's or the PendingIntent sender's).
+    pub background: Background,
 }
 
 /// The Task a start goes into.
@@ -474,14 +532,6 @@ pub fn decide<'a>(call: &Call<'_>, target: Target<'a>) -> Result<(&'a Declared, 
                 .root()
                 .is_some_and(|r| r.package == package && r.class == class)
     });
-    // complyActivityFlags :2493-2497 resets only a reused task
-    if reused.is_some() && flags & RESET_TASK_IF_NEEDED != 0 {
-        return Err(refused(
-            START_CANCELED,
-            "RESET_TASK_IF_NEEDED on a reused task (task reset is not modelled)",
-            RESET_TASK_IF_NEEDED,
-        ));
-    }
     // computeTargetTask (:2161-2185): no result owed and NEW_TASK -> a new Task; else the source's
     let task = match (reused, source_at) {
         (Some(t), _) => Where::Existing(t),
@@ -489,11 +539,44 @@ pub fn decide<'a>(call: &Call<'_>, target: Target<'a>) -> Result<(&'a Declared, 
         (None, Some((t, _))) => Where::Existing(t),
         (None, None) => return Err(refused(START_CANCELED, "no task to start into", 0)),
     };
-    if task == Where::New && !target.has_ui {
+    // isAllowedToStart (:2245-2249), before the flags are complied with: a blocked background start (BAL_BLOCK; default_background_activity_starts_enabled is false, so handleBackgroundActivityAbort
+    // aborts) into a new Task or a Task with no activity of the calling uid is START_ABORTED. Into the uid's own Task it goes on, but the Task is not moved to front (:2833-2836 MOVE_TO_FRONT_AVOID_LEGACY;
+    // its mDoResume = false is not modelled: the records of a uid with no visible activity are stopped, so a Task of its own is not resumed by the push either)
+    let mut avoid_front = false;
+    match target.background {
+        Background::Allowed(why) => {
+            atl_diag::answered(
+                INTERFACE,
+                &format!("startActivity background check allowed ({why})"),
+            );
+        }
+        Background::Blocked => {
+            let uid_present = match task {
+                Where::New => false,
+                Where::Existing(t) => target.tasks[t]
+                    .recs
+                    .iter()
+                    .any(|r| r.uid == call.calling_uid),
+            };
+            if !uid_present {
+                let why =
+                    "background activity start blocked (the calling uid has no visible activity)";
+                atl_diag::refused(INTERFACE, &format!("startActivity ({why})"));
+                return Err(Refusal::Aborted(why));
+            }
+            atl_diag::answered(
+                INTERFACE,
+                "startActivity background check blocked, into the caller's own Task: not brought to front",
+            );
+            avoid_front = true;
+        }
+    }
+    // complyActivityFlags :2493-2497 resets only a reused task
+    if reused.is_some() && flags & RESET_TASK_IF_NEEDED != 0 {
         return Err(refused(
             START_CANCELED,
-            "a new task from a process without a UI",
-            0,
+            "RESET_TASK_IF_NEEDED on a reused task (task reset is not modelled)",
+            RESET_TASK_IF_NEEDED,
         ));
     }
     if call.source.is_none() {
@@ -543,6 +626,12 @@ pub fn decide<'a>(call: &Call<'_>, target: Target<'a>) -> Result<(&'a Declared, 
                     .flatten()
                     .map(|r| (o, r))
             });
+        }
+    }
+    if avoid_front {
+        plan.to_front = false;
+        if let Then::Deliver { to_front, .. } = &mut plan.then {
+            *to_front = false;
         }
     }
     Ok((decl, plan))
@@ -739,6 +828,7 @@ mod tests {
         package: PACKAGE,
         class: SPLASH,
         finishing: false,
+        uid: UID,
         source: true,
         launch_mode: LAUNCH_MODE_STANDARD,
     }];
@@ -763,7 +853,7 @@ mod tests {
             decl: Some(main),
             holds_permission: true,
             tasks,
-            has_ui: true,
+            background: Background::Allowed("test"),
         }
     }
 
@@ -1133,6 +1223,7 @@ mod tests {
         };
         let theirs = [Rec {
             package: OTHER_PACKAGE,
+            uid: UID + 1,
             ..rec(MAIN, LAUNCH_MODE_STANDARD, false)
         }];
         let own = [rec(MAIN, LAUNCH_MODE_STANDARD, true)];
@@ -1261,6 +1352,7 @@ mod tests {
             package: PACKAGE,
             class,
             finishing: false,
+            uid: UID,
             source,
             launch_mode: mode,
         }
@@ -1390,15 +1482,80 @@ mod tests {
         };
         assert!(plan_of(decide(&p_result, targets(&pt, &only_opener))).cancel_result);
 
-        // a new Task from a process without a UI: refused, counted
+        // a new Task from a uid with no visible activity: aborted (START_ABORTED), not refused with a code
         let headless = Target {
-            has_ui: false,
+            background: Background::Blocked,
             ..targets(&si, &only_opener)
         };
         assert_eq!(
             code_of(decide(&start(S), headless)),
-            canceled("a new task from a process without a UI", 0)
+            Refusal::Aborted(
+                "background activity start blocked (the calling uid has no visible activity)"
+            )
         );
+    }
+
+    /// BackgroundActivityStartController's chain, in AOSP's order (:1000-1015): a visible activity, the important uids (root, system, NFC, in any user), the permission; else blocked.
+    #[test]
+    fn background_rules_allow_by_visibility_uid_or_permission() {
+        let of = |uid, visible, permission| {
+            Background::of(Standing {
+                uid,
+                visible,
+                permission,
+            })
+        };
+        assert_eq!(
+            of(UID, true, false),
+            Background::Allowed("callingUid has visible window")
+        );
+        for uid in [0, 1000, 1027, 101_000, 101_027] {
+            assert_eq!(
+                of(uid, false, false),
+                Background::Allowed("important callingUid")
+            );
+        }
+        assert_eq!(
+            of(UID, false, true),
+            Background::Allowed("START_ACTIVITIES_FROM_BACKGROUND permission granted")
+        );
+        assert_eq!(of(UID, false, false), Background::Blocked);
+        // the shell uid has no exemption of its own here (it holds the permission)
+        assert_eq!(of(SHELL_UID, false, false), Background::Blocked);
+        // a PendingIntent's start: the creator or the sender allowing is enough
+        assert_eq!(
+            Background::Blocked.or(Background::Allowed("x")),
+            Background::Allowed("x")
+        );
+        assert_eq!(
+            Background::Allowed("a").or(Background::Blocked),
+            Background::Allowed("a")
+        );
+    }
+
+    /// A blocked start into a Task that holds an activity of the calling uid goes on (isAllowedToStart blocks only a new Task or a Task without the uid), and an existing Task is not raised.
+    #[test]
+    fn blocked_start_into_the_callers_own_task_is_not_aborted() {
+        let main = decl(MAIN);
+        let blocked = Target {
+            background: Background::Blocked,
+            ..target(&main, SPLASH_TASK)
+        };
+        let plan = plan_of(decide(&call(), blocked));
+        assert_eq!(plan, push());
+        // another uid's Task: the calling uid is absent from it
+        let theirs = [Rec {
+            uid: UID + 1,
+            ..SPLASH_TASK[0]
+        }];
+        let blocked_elsewhere = Target {
+            background: Background::Blocked,
+            ..target(&main, Box::leak(Box::new(theirs)))
+        };
+        assert!(matches!(
+            decide(&call(), blocked_elsewhere),
+            Err(Refusal::Aborted(_))
+        ));
     }
 
     /// The bounds rule: singleTask / singleInstance / singleInstancePerTask, unless MULTIPLE_TASK without CLEAR_TASK.
@@ -1492,6 +1649,7 @@ mod tests {
                 package: PACKAGE,
                 class: c,
                 finishing: false,
+                uid: UID,
                 source: i + 1 == n,
                 // no record here is singleInstance: the source's mode is read only for that
                 launch_mode: LAUNCH_MODE_STANDARD,

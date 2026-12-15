@@ -44,7 +44,7 @@ const EXTENDED_FLAG_FILTER_MISMATCH: i32 = 1 << 0;
 use crate::activity_stack::{Cancelled, Push};
 use crate::activity_stack::{Command, Machine, ResultTo, Step};
 use crate::activity_start::{
-    self, Call, NEW_TASK, Rec, Refusal, Source, Target, TaskView, Then, Where,
+    self, Background, Call, NEW_TASK, Rec, Refusal, Source, Standing, Target, TaskView, Then, Where,
 };
 use crate::config_diff::Config;
 use crate::desktop_bounds::{ActivityInput, ActivityOrientation};
@@ -247,6 +247,7 @@ struct TaskRecordView {
     class: String,
     affinity: Option<String>,
     finishing: bool,
+    uid: u32,
     launch_mode: i32,
 }
 
@@ -901,6 +902,7 @@ impl ActivityTasks {
                         class: o.component.clone(),
                         affinity: o.affinity.clone(),
                         finishing: m.is_finishing(k) == Some(true),
+                        uid: o.uid,
                         launch_mode: o.launch_mode,
                     })
                     .collect();
@@ -916,6 +918,7 @@ impl ActivityTasks {
                         package: &r.package,
                         class: &r.class,
                         finishing: r.finishing,
+                        uid: r.uid,
                         source: source.as_ref().is_some_and(|(t, _)| *t == r.token),
                         launch_mode: r.launch_mode,
                     })
@@ -954,8 +957,19 @@ impl ActivityTasks {
                 .and_then(|d| d.permission.as_deref())
                 .is_none_or(|p| self.permissions.check(calling_uid, Some(p))),
             tasks: &views,
-            has_ui: !self.tasks.hosted_by(calling_pid).is_empty()
-                || !self.tasks.viewed_by(calling_pid).is_empty(),
+            // a uid's visible activity is Lifecycle::visibility, the one derivation ProcessState::Top is made from (activity.rs holdings_locked); the creator's or the sender's allowing is enough
+            background: [calling_uid, real_calling_uid]
+                .into_iter()
+                .map(|uid| {
+                    Background::of(Standing {
+                        uid,
+                        visible: m.visibility(|o| o.uid == uid) == Some(Activity::Visible),
+                        permission: self
+                            .permissions
+                            .check(uid, Some(activity_start::START_ACTIVITIES_FROM_BACKGROUND)),
+                    })
+                })
+                .fold(Background::Blocked, Background::or),
         };
         let (decl, plan) = match activity_start::decide(&call, target) {
             Ok((_, plan)) => (
@@ -986,6 +1000,17 @@ impl ActivityTasks {
                 self.note_settle(&m);
                 self.send(&m, cancelled);
                 return Ok(Started::code(code));
+            }
+            // START_ABORTED: the app is told START_SUCCESS, an owed result is answered cancelled (ActivityStarter.handleBackgroundActivityAbort :1545-1553)
+            Err(Refusal::Aborted(reason)) => {
+                log(format_args!(
+                    "activity start aborted ({reason}): component={component:?} flags=0x{flags:x} request_code={request_code} caller={calling_package} uid={calling_uid} pid={calling_pid} at={}",
+                    atl_diag::wall_stamp()
+                ));
+                let cancelled = cancel_owed(&mut m, owed.as_ref());
+                self.note_settle(&m);
+                self.send(&m, cancelled);
+                return Ok(Started::code(activity_start::START_SUCCESS));
             }
             Err(Refusal::Security(msg)) => return Err(security(msg)),
         };
