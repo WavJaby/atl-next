@@ -6,8 +6,11 @@ use core::mem::{offset_of, size_of};
 use std::os::fd::{BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::OnceLock;
 
+use atl_binder_wire::proto::DOOR;
 use atl_binder_wire::uapi::*;
 use rustix::io::{Errno, fcntl_dupfd_cloexec};
+use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, socket_with};
+use rustix::net::connect as connect_unix;
 
 use crate::process::{DEVICE, Process};
 
@@ -17,16 +20,34 @@ pub const CONTROL_ENV: &str = "ATL_BINDER_FD";
 /// The process's connection or why there is none, decided once: the inherited fd is taken exactly once, so a failed handshake is not retried on an fd number since reused.
 static PROCESS: OnceLock<Result<Process, Errno>> = OnceLock::new();
 
-fn connect() -> Result<Process, Errno> {
-    let raw: RawFd = std::env::var(CONTROL_ENV)
-        .map_err(|_| Errno::NOENT)?
-        .parse()
-        .map_err(|_| Errno::BADF)?;
+/// The inherited control connection: fd number `value` of [`CONTROL_ENV`].
+fn inherited(value: &str) -> Result<OwnedFd, Errno> {
+    let raw: RawFd = value.parse().map_err(|_| Errno::BADF)?;
     if raw < 0 {
         return Err(Errno::BADF);
     }
     // SAFETY: the broker passes this fd for the driver alone and nothing else in the process uses it; OnceLock runs this once, so this is its only owner. A wrong fd fails the socket-type check in `connect` and is closed.
-    let control = unsafe { OwnedFd::from_raw_fd(raw) };
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+/// A control connection of the process's own, from the broker's door ([`DOOR`]): for a process nobody spawned with one (adbd's shell children), as `open("/dev/binder")` gives a device process its own binder_proc.
+/// No door in this sandbox: ENOENT, as for a path that does not exist.
+fn door() -> Result<OwnedFd, Errno> {
+    let sock = socket_with(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    )?;
+    connect_unix(&sock, &SocketAddrUnix::new(DOOR)?)?;
+    Ok(sock)
+}
+
+fn connect() -> Result<Process, Errno> {
+    let control = match std::env::var(CONTROL_ENV) {
+        Ok(value) => inherited(&value)?,
+        Err(_) => door()?,
+    };
     Process::connect(control)
 }
 

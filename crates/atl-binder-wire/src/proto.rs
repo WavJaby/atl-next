@@ -3,6 +3,7 @@
 //!
 //! Connections:
 //! - control, one per process: the broker makes a socketpair per spawned process and gives binderd one end tagged with the process's identity; the process inherits the other (`ATL_BINDER_FD`). Carries the ioctls that are per process: handshake, mapping, thread-pool size, context manager, new thread connections.
+//! - door: a process with no inherited control connection (a shell child of adbd) connects a SEQPACKET socket to [`DOOR`]; the broker's door thread accepts it, tags it with the door's fixed identity and the peer's pid (`SO_PEERCRED`) and registers it as that process's control connection: what `open("/dev/binder")` gives a device process.
 //! - thread, one per binder thread: `NewThread` on control returns a fresh socketpair end by `SCM_RIGHTS`, same tag. It is binderd's `binder_thread`: no tids are trusted. Closing it = `BINDER_THREAD_EXIT`.
 //!
 //! Every request gets exactly one reply on the same connection, in order. A `WriteRead` whose read would sleep in the kernel gets its reply when the read completes.
@@ -26,6 +27,9 @@ use rustix::net::{
 
 /// Protocol version, checked for equality in the handshake. Bump on any change to the messages below.
 pub const VERSION: u32 = 1;
+
+/// The door's path inside a sandbox: init's `/dev/socket` is where Android keeps its daemons' sockets.
+pub const DOOR: &str = "/dev/socket/atl_binder";
 
 /// Largest fragment: well under the default AF_UNIX send buffer (net.core.wmem_default, 208 KiB), so one fragment never fails with EMSGSIZE.
 pub const FRAGMENT: usize = 32 * 1024;

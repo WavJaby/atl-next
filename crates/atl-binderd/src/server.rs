@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
+pub use atl_binder_wire::proto::DOOR;
 use atl_binder_wire::proto::{self, Assembler, Reply, Request, VERSION, WriteReadReply};
 use atl_binder_wire::uapi::BINDER_CURRENT_PROTOCOL_VERSION;
 use rustix::event::{PollFd, PollFlags, poll};
@@ -137,6 +138,8 @@ pub struct Server {
     by_thread: BTreeMap<ThreadId, ConnId>,
     next: u64,
     faults: BTreeMap<Fault, u64>,
+    /// Every registered process, in order: (host pid, uid). A process has one control connection, so a pid listed twice is two connections for one process (or a reused pid).
+    registered: Vec<(i32, u32)>,
 }
 
 fn errno_of(e: Errno) -> i32 {
@@ -158,6 +161,7 @@ impl Server {
             by_thread: BTreeMap::new(),
             next: 0,
             faults: BTreeMap::new(),
+            registered: Vec::new(),
         };
         s.admin = Some(s.add_conn(admin, Kind::Admin));
         s
@@ -169,6 +173,11 @@ impl Server {
 
     pub fn faults(&self) -> &BTreeMap<Fault, u64> {
         &self.faults
+    }
+
+    /// The processes registered so far, as (host pid, uid), one entry per control connection.
+    pub fn registered(&self) -> &[(i32, u32)] {
+        &self.registered
     }
 
     fn fault(&mut self, f: Fault) {
@@ -310,6 +319,7 @@ impl Server {
             },
             may_be_context_manager: r.context_manager,
         });
+        self.registered.push((r.host_pid, r.uid));
         self.add_conn(control, Kind::Control { proc, hello: false });
     }
 
