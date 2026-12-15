@@ -1169,6 +1169,8 @@ const XPKG_FIXTURE: &str = "xtask-harness/testdata/xpkg-peer";
 const XPKG_PACKAGE: &str = "com.example.atlpeer";
 /// PeerTask's process (android:process=":task").
 const XPKG_TASK_PROCESS: &str = "com.example.atlpeer:task";
+/// PeerBg's and PeerBgTarget's process (android:process=":bg").
+const XPKG_BG_PROCESS: &str = "com.example.atlpeer:bg";
 
 /// Xpkg.Caller's rows (cross-package-activity-start.md S-min), the caller's events c create, r onResume, p onPause, t onStop, s<request>:<code>:<extra> onActivityResult. Expected from AOSP:
 /// xpkg-result: startActivityForResult of another package's exported NoDisplay activity (resolveForStart ignores visibility, ActivityTaskSupervisor.checkStartAnyActivityPermission :1167-1210 passes
@@ -1225,6 +1227,10 @@ fn judged_lines() -> impl Iterator<Item = &'static Line> {
 /// The callee side of the cross-package rows, from the peer's own log and the services' log: the NoDisplay start made exactly one process start and one activity (a line `process created` right
 /// before `result created`, the caller's package as calling); the visible start's activity was created once and died of the BadTokenException the refused window raised; the services refused
 /// exactly the visible activity's window (`window refused <package>/<class>`, and the counter), none of the NoDisplay one, and added none of the peer's (`window add`).
+/// The background starts (BackgroundActivityStartController.checkBackgroundActivityStart; Xpkg.Caller runs PeerBg first, before the uid has any activity): the NEW_TASK start from PeerBg's service
+/// context is blocked (the uid has no visible activity and no grace period), ActivityStarter.isAllowedToStart returns START_ABORTED and getExternalResult makes it START_SUCCESS: the app sees no exception
+/// ("bg blocked returned", never "bg uncaught"), nothing starts (no "bg target created case=blocked", no Task, no window), and the services log one `activity start aborted`. The same start from
+/// PeerTask's application context, a uid with a resumed window, is allowed: one Task and window of PeerBgTarget (own taskAffinity), "bg target created case=visible".
 fn xpkg_failures(peer: &str, services: &str) -> Vec<String> {
     let mut whys = Vec::new();
     let peer_lines: Vec<&str> = peer
@@ -1282,6 +1288,12 @@ fn xpkg_failures(peer: &str, services: &str) -> Vec<String> {
         ("task resumed", 1),
         ("task new intent", 0),
         ("task uncaught ", 0),
+        // PeerBg (no visible activity of the uid): the blocked start returns, no exception; its target is never created. PeerTask (a window of the uid): its start is allowed
+        ("bg blocked starting", 1),
+        ("bg blocked returned", 1),
+        ("bg uncaught ", 0),
+        ("bg target created case=blocked", 0),
+        ("bg target created case=visible", 1),
     ] {
         let n = peer_lines.iter().filter(|l| l.starts_with(prefix)).count();
         if n != want {
@@ -1351,6 +1363,33 @@ fn xpkg_failures(peer: &str, services: &str) -> Vec<String> {
             "xpkg: {} new Tasks for the launch activity in the services log, want one",
             other.len()
         )),
+    }
+    // the background starts (BackgroundActivityStartController): the blocked one (new Task, uid without a visible activity) is START_ABORTED in the services, answered as success; the allowed one
+    // (the uid shows PeerTask's window) makes the Task of PeerBgTarget and presents its window
+    let target = format!("{XPKG_PACKAGE}.PeerBgTarget");
+    let aborted = services
+        .lines()
+        .filter(|l| l.contains("activity start aborted") && l.contains(&target))
+        .count();
+    if aborted != 1 {
+        whys.push(format!(
+            "xpkg: {aborted} `activity start aborted` lines for the blocked background start, want one"
+        ));
+    }
+    let bg_tasks = services
+        .lines()
+        .filter(|l| l.contains("activity start makes task ") && l.contains(&target))
+        .count();
+    if bg_tasks != 1 {
+        whys.push(format!(
+            "xpkg: {bg_tasks} new Tasks for the allowed background start's activity, want one"
+        ));
+    }
+    if added("PeerBgTarget") != 1 {
+        whys.push(format!(
+            "xpkg: {} `window add` lines for the background start's activity, want one",
+            added("PeerBgTarget")
+        ));
     }
     // one handle request per child window the Task's other process opens: the visible and the sender activity are started one after the other, and whether the first's destroy closes the child
     // window before the second starts is the machine's timing, so one window serves both or two open in turn (1 or 2), each with its own answer
@@ -5430,7 +5469,10 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
     // the cross-package starts' callee side (Xpkg.Caller's rows are XPKG_LINES): the peer's own log and the services' refusals
     if passed {
         // PeerTask runs in a process of its own, whose log is its own file
-        let peer_log = read(&run.log(XPKG_PACKAGE)) + &read(&run.log(XPKG_TASK_PROCESS));
+        // (the main process's lines come first: the NoDisplay start's process-start order is read from them)
+        let peer_log = read(&run.log(XPKG_PACKAGE))
+            + &read(&run.log(XPKG_TASK_PROCESS))
+            + &read(&run.log(XPKG_BG_PROCESS));
         whys.extend(xpkg_failures(&peer_log, &services_log));
     }
     // the application context's software-layer limit (Main.drawingCache): 0 hides every software-layer view
@@ -6836,7 +6878,11 @@ mod tests {
                     I AtlPeer: process created pid=11\n\
                     I AtlPeer: task created pid=11\n\
                     I AtlPeer: task resumed\n\
-                    atl-composer: ui: task 4 first present after_open_ms=1\n";
+                    atl-composer: ui: task 4 first present after_open_ms=1\n\
+                    I AtlPeer: process created pid=13\n\
+                    I AtlPeer: bg blocked starting\n\
+                    I AtlPeer: bg blocked returned\n\
+                    I AtlPeer: bg target created case=visible\n";
         let services = "services: task 3 handle exported\n\
                         services: task 3: child window in pid 9, parent exported\n\
                         services: window add com.example.atlpeer/com.example.atlpeer.PeerVisible type 1 attrs 1x1\n\
@@ -6844,10 +6890,28 @@ mod tests {
                         services: intent sender start com.example.atltest uid=10123 by uid=10124 pid=9 for Some(\"com.example.atltest/com.example.atltest.Xpkg$Third\") at=1.0\n\
                         services: activity start makes task 4 1x1 for Some((\"com.example.atlpeer\", \"com.example.atlpeer.PeerTask\")) opener=0\n\
                         services: window add com.example.atlpeer/com.example.atlpeer.PeerTask type 1 attrs 1x1\n\
-                        services: task 4 to front (opener 0)\n";
+                        services: task 4 to front (opener 0)\n\
+                        services: activity start aborted (background activity start blocked (the calling uid has no visible activity)): component=Some((\"com.example.atlpeer\", \"com.example.atlpeer.PeerBgTarget\")) flags=0x10000000 request_code=-1 caller=com.example.atlpeer uid=10124 pid=8 at=1.0\n\
+                        services: activity start makes task 5 1x1 for Some((\"com.example.atlpeer\", \"com.example.atlpeer.PeerBgTarget\")) opener=0\n\
+                        services: window add com.example.atlpeer/com.example.atlpeer.PeerBgTarget type 1 attrs 1x1\n";
         assert_eq!(xpkg_failures(peer, services), Vec::<String>::new());
-        // no window of the visible, sender or new-Task activity, no handle, no IntentSender start, no new Task
-        assert_eq!(xpkg_failures(peer, "").len(), 7);
+        // no window of the visible, sender or new-Task activity, no handle, no IntentSender start, no new Task, no abort, no allowed start's Task and window
+        assert_eq!(xpkg_failures(peer, "").len(), 10);
+        // the blocked background start threw (START_CANCELED made an exception) or reached its target; the abort or the allowed start's Task missing or doubled
+        let threw = peer.replace(
+            "bg blocked returned",
+            "bg uncaught java.lang.SecurityException",
+        );
+        assert_eq!(xpkg_failures(&threw, services).len(), 2);
+        let reached = format!("{peer}I AtlPeer: bg target created case=blocked\n");
+        assert_eq!(xpkg_failures(&reached, services).len(), 1);
+        let not_aborted = services.replace("activity start aborted", "activity start refused");
+        assert_eq!(xpkg_failures(peer, &not_aborted).len(), 1);
+        let made = services
+            .lines()
+            .find(|l| l.contains("makes task 5"))
+            .unwrap();
+        assert_eq!(xpkg_failures(peer, &format!("{services}{made}\n")).len(), 1);
         // the sender never got its result, or the start reached the services twice, or three child windows opened
         let no_result = peer.replace("sender result code=-1", "sender result code=0");
         assert_eq!(xpkg_failures(&no_result, services).len(), 1);

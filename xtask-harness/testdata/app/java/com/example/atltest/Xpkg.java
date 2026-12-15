@@ -8,10 +8,12 @@ import android.content.Intent;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.ResultReceiver;
 import android.util.Log;
 
 /**
- * Cross-package start scenarios (app.rs XPKG_LINES), run after Tasks' last case. Caller starts, at its first resume, the exported NoDisplay activity of another package for a result, and at the
+ * Cross-package start scenarios (app.rs XPKG_LINES), run after Tasks' last case. Caller starts, at its first resume, the peer's service PeerBg (a background activity start of a uid with no visible
+ * activity, judged from the peer's and the services' logs) and waits for its reply, then the exported NoDisplay activity of another package for a result, and at the
  * next resume (after that result) its exported visible activity. Events per stage: c create, r onResume, p onPause, t onStop, s<request>:<code>:<extra> onActivityResult (extra = the callee's
  * "peer" + "/" + "calling" extras, "none" without data; "/" + "third" when the callee forwards a third activity's result). The callee side (process starts, its own lines) is judged from the peer's
  * log (app.rs xpkg_failures). After the visible activity, the exported visible PeerSender is given a PendingIntent of this package's non-exported Third and starts its IntentSender for a result
@@ -61,7 +63,12 @@ public final class Xpkg {
             event("r");
             if (stage == 0) {
                 stage = 1;
-                startActivityForResult(peer("PeerResult"), REQUEST_RESULT);
+                // first the peer's background start (PeerBg, in the process ":bg": blocked while the peer uid has no visible activity and no grace period), whose reply releases the first start
+                startService(peer("PeerBg").putExtra("reply", new ResultReceiver(new Handler(Looper.getMainLooper())) {
+                    @Override protected void onReceiveResult(int code, Bundle data) {
+                        startActivityForResult(peer("PeerResult"), REQUEST_RESULT);
+                    }
+                }));
             } else if (stage == 1) {
                 stage = 2;
                 report("xpkg-result");
