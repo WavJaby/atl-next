@@ -5,7 +5,11 @@
 //! `/data/misc/adb/adb_keys` holding the client's public key, init's environment. adbd reads `ro.adb.secure` only when the build is unlocked (orange, as this area reports) or debuggable (daemon/main.cpp:221-231); build.prop's user variant sets it to 1, so auth stays required.
 //! Gate: `adb -s 127.0.0.1:<port> shell getprop ro.build.version.sdk` prints the build.prop's value (the source the property service loads, read here independently); the only listener on the port is 127.0.0.1 (`/proc/net/tcp{,6}`, what `ss -ltn` reads); the shell's `/proc/self/status` shows uid/gid 2000 and exactly drop_privileges' 14 groups.
 //! Row `adbd_runs_under_atl_sandbox`: adbd's host ancestors include atl-sandbox.
-//! Break `--break-auth`: no adb_keys -> the client's device state is `unauthorized` and the shell never runs.
+//! Break `--break-auth`: no adb_keys -> the client's device state is `unauthorized` and the shell never runs (so no door runs are made).
+//!
+//! Binder door (plan adbd S3): [`host`] also runs servicemanager and atl-system-services (the broker's binder processes, as atld starts them), and adbd's broker listens on the door ([`atl_broker::Broker::spawn_adbd`]).
+//! Gate: [`DOOR_RUNS`] times `adb shell service list` lists exactly services.toml's names (less [`NEEDS_HEALTH`]) plus `manager`, and binderd's log (written when the host ends it) holds one sandboxed uid-2000 `binderd: process` row per `service` run, pids distinct: one connection per process.
+//! Break `--break-door`: the door's socket file made unconnectable (mode 0) once adbd serves -> like `--break-auth`, the run passes only if every `service list` fails with no names and binderd registered no door peer; the unbroken run's checks are the red ones.
 //!
 //! Where it runs: adbd's maps need setuid `newuidmap`, which writes them only where host uid 0 is mapped, and every gate runs in xtask's build namespace (an unprivileged userns; a ram build dir exists only there).
 //! So the gate stages adbd's run files into the checkout's run dir (a plain dir, visible outside: xtask out_run.rs), and [`host`] (hidden `adb-host`) runs binderd + the broker's adbd from there as a `systemd-run --user`
@@ -18,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use atl_android_paths::{DATA, SDCARD, SYSTEM, SYSTEM_BIN};
-use atl_broker::{Broker, Link, Mount, Spawn, adb, to_log};
+use atl_broker::{Broker, Link, Mount, Spawn, adb, control, to_log};
 
 use crate::binder::{spawn_of, wait_limited};
 use crate::stage_env::lib_env;
@@ -34,6 +38,9 @@ pub struct Args {
     /// Break: adbd gets no adb_keys; passes only if the client sees `unauthorized` and no shell output.
     #[arg(long)]
     break_auth: bool,
+    /// Break: the binder door's socket is made unconnectable; passes only if `adb shell service list` fails every run and binderd registered no shell process.
+    #[arg(long)]
+    break_door: bool,
     /// Keep adbd serving this many seconds after the checks (a manual client, e.g. another machine's adb, connects meanwhile); the verdict is printed first.
     #[arg(long, value_name = "SECS")]
     serve: Option<u64>,
@@ -51,6 +58,9 @@ pub struct HostArgs {
     /// The staged run dir ([`stage`]'s layout).
     #[arg(long)]
     run_dir: PathBuf,
+    /// A device ABI the services get, `<abi>=<isa>` (repeat, preferred first): atld_run::device_abis, read by the gate where arches.toml is.
+    #[arg(long = "abi")]
+    abis: Vec<String>,
 }
 
 /// The staged run dir's layout, shared by the gate and [`host`]: programs, adbd's libraries, the device view, the property area, logs, and the state file [`host`] appends one line per event to.
@@ -64,8 +74,20 @@ const HOST_LOG: &str = "host.log";
 const STATE: &str = "host.state";
 /// The binder door's socket the broker listens on ([`Broker::spawn_adbd`]).
 const DOOR_FILE: &str = "door";
+/// servicemanager's layout (VINTF manifests, policy files: `binder::fresh_layout`, `place_policy`, copied: the build dir is empty outside xtask's namespace) and the keyboard maps the services read.
+const SM_ROOT: &str = "sm";
+const KEYCHARS: &str = "keychars";
+const SERVICES_LOG: &str = "services.log";
+/// The file the gate creates to end the run: [`host`] then ends adbd, the services and binderd in order (binderd prints its process rows when its admin connection closes) and writes `exited`.
+const STOP: &str = "host.stop";
 /// The gate binaries [`host`] runs (gate_build.rs `BINS`).
 const STAGED_BINS: [&str; 2] = ["atl-binderd", "atl-sandbox"];
+/// `adb shell service list` runs the door check makes: each is one process, so one door connection.
+const DOOR_RUNS: usize = 3;
+/// services.toml rows atl-system-services registers only when atld's health HAL is declared (system_services.rs `IHEALTH` check); this gate runs no HAL, so they are not listed.
+const NEEDS_HEALTH: [&str; 2] = ["batteryproperties", "batterystats"];
+/// How long the services may take to print `services: ready`.
+const SERVICES_READY: Duration = Duration::from_secs(60);
 /// State lines: `ready <comm of adbd> <comm of each ancestor up to host>`, `exited <status>`, `error <why>`.
 const READY: &str = "ready";
 const EXITED: &str = "exited";
@@ -158,6 +180,7 @@ fn device_view(dir: &Path, device: &Path, keys: &[PathBuf]) -> Result<()> {
     std::fs::create_dir_all(&bin)?;
     std::fs::copy(device.join("sh/sh"), bin.join("sh"))?;
     std::fs::copy(device.join("toolbox/toolbox"), bin.join("toolbox"))?;
+    std::fs::copy(device.join("service/service"), bin.join("service"))?;
     std::os::unix::fs::symlink("toolbox", bin.join("getprop"))?;
     let misc = dir.join("data/misc/adb");
     std::fs::create_dir_all(&misc)?;
@@ -238,25 +261,59 @@ fn library_closure(programs: &[PathBuf], dirs: &[PathBuf]) -> Result<Vec<PathBuf
     Ok(found)
 }
 
-/// Copies what [`host`] runs into run dir `dir`: this harness binary, [`STAGED_BINS`] and adbd in `bin`, adbd's library closure from `out`'s library dirs in `lib` (the build dir may be a ram delta, visible only in this namespace).
-fn stage(dir: &Path, out: &Path, built: &crate::gate_build::Products) -> Result<()> {
+/// Copies what [`host`] runs into run dir `dir`: this harness binary, [`STAGED_BINS`], adbd, servicemanager, `service` and atl-system-services in `bin`, their library closure from `out`'s library dirs in `lib` (the build dir may be a ram delta, visible only in this namespace),
+/// and the services' layout ([`SM_ROOT`], [`KEYCHARS`]). Returns the device ABIs the services get (`<abi>=<isa>`).
+fn stage(
+    root: &Path,
+    host_arch: &str,
+    dir: &Path,
+    out: &Path,
+    built: &crate::gate_build::Products,
+) -> Result<Vec<String>> {
     let (bin, lib) = (dir.join(BIN), dir.join(LIB));
     std::fs::create_dir_all(&bin)?;
     std::fs::create_dir_all(&lib)?;
-    let adbd = out.join("device/adbd/adbd");
+    let device = out.join("device");
+    let adbd = device.join("adbd/adbd");
+    let (servicemanager, service) = (
+        device.join("servicemanager/servicemanager"),
+        device.join("service/service"),
+    );
+    let services = crate::packages::bin(
+        root,
+        out,
+        crate::services::PACKAGE,
+        crate::services::SYSTEM_SERVICES,
+    )?;
     let mut copies = vec![
         (std::env::current_exe()?, bin.join(HARNESS)),
         (adbd.clone(), bin.join("adbd")),
+        (servicemanager.clone(), bin.join("servicemanager")),
+        (service.clone(), bin.join("service")),
+        (services.clone(), bin.join(crate::services::SYSTEM_SERVICES)),
     ];
     copies.extend(STAGED_BINS.map(|b| (built.bin(b), bin.join(b))));
+    crate::binder::fresh_layout(&dir.join(SM_ROOT))?;
+    crate::binder::place_policy(&dir.join(SM_ROOT), out, "", true)?;
+    let keychars = crate::tree::keyboards(&atl_layout::Layout::of(root)?);
+    std::fs::create_dir_all(dir.join(KEYCHARS))?;
+    for (file, _) in atl::KEYBOARD_FILES {
+        copies.push((keychars.join(file), dir.join(KEYCHARS).join(file)));
+    }
     let dirs: Vec<PathBuf> = lib_env(out)?
         .iter()
         .filter(|(k, _)| k == "LD_LIBRARY_PATH")
         .flat_map(|(_, v)| std::env::split_paths(v).collect::<Vec<_>>())
         .collect();
-    let device = out.join("device");
     for l in library_closure(
-        &[adbd, device.join("sh/sh"), device.join("toolbox/toolbox")],
+        &[
+            adbd,
+            device.join("sh/sh"),
+            device.join("toolbox/toolbox"),
+            servicemanager,
+            service,
+            services,
+        ],
         &dirs,
     )? {
         let name = l.file_name().context("library without a name")?.to_owned();
@@ -265,7 +322,11 @@ fn stage(dir: &Path, out: &Path, built: &crate::gate_build::Products) -> Result<
     for (from, to) in copies {
         std::fs::copy(&from, &to).with_context(|| format!("staging {}", from.display()))?;
     }
-    Ok(())
+    let arches = crate::arches::load(root)?;
+    Ok(crate::atld_run::device_abis(&arches, host_arch)?
+        .iter()
+        .map(|a| format!("{}={}", a.abi, a.isa))
+        .collect())
 }
 
 /// The staged harness binary's name.
@@ -277,11 +338,11 @@ struct HostUnit {
 }
 
 impl HostUnit {
-    fn start(dir: &Path) -> Result<Self> {
+    fn start(dir: &Path, abis: &[String]) -> Result<Self> {
         let name = format!("atl-adb-{}", std::process::id());
         let log = dir.join(HOST_LOG);
-        let status = Command::new("systemd-run")
-            .args(["--user", "--collect", "--quiet", "--unit", &name])
+        let mut cmd = Command::new("systemd-run");
+        cmd.args(["--user", "--collect", "--quiet", "--unit", &name])
             .arg(format!(
                 "--property=StandardOutput=append:{}",
                 log.display()
@@ -291,7 +352,11 @@ impl HostUnit {
             .arg(dir.join(BIN).join(HARNESS))
             .arg("adb-host")
             .arg("--run-dir")
-            .arg(dir)
+            .arg(dir);
+        for a in abis {
+            cmd.arg("--abi").arg(a);
+        }
+        let status = cmd
             .stdin(Stdio::null())
             .status()
             .context("running systemd-run")?;
@@ -372,14 +437,14 @@ fn append(file: &Path, line: &str) -> Result<()> {
 /// `adb-host`: binderd and adbd from staged run dir `dir`, outside every namespace (started by [`HostUnit`]); its state lines go to [`STATE`]. Ends when adbd does (the gate stops the unit).
 pub fn host(args: &HostArgs) -> Result<ExitCode> {
     let state = args.run_dir.join(STATE);
-    if let Err(e) = serve(&args.run_dir, &state) {
+    if let Err(e) = serve(&args.run_dir, &state, &args.abis) {
         append(&state, &format!("{ERROR} {e:#}"))?;
         return Err(e);
     }
     Ok(ExitCode::SUCCESS)
 }
 
-fn serve(dir: &Path, state: &Path) -> Result<()> {
+fn serve(dir: &Path, state: &Path, abis: &[String]) -> Result<()> {
     let uid_map = std::fs::read_to_string("/proc/self/uid_map")?;
     ensure!(
         maps_host_root(&uid_map),
@@ -396,6 +461,21 @@ fn serve(dir: &Path, state: &Path) -> Result<()> {
         atl_broker::Landlock::Required,
     )
     .context("starting atl-binderd")?;
+    // the binder processes atld starts before adbd: servicemanager, then the services (the staged library dir is their whole library path)
+    let env = vec![(
+        "LD_LIBRARY_PATH".to_owned(),
+        dir.join(LIB).display().to_string(),
+    )];
+    let (mut sm, (found, text)) = crate::binder::spawn_servicemanager(
+        &b,
+        &dir.join(SM_ROOT),
+        &bin.join("servicemanager"),
+        &bin.join("service"),
+        &env,
+    )
+    .context("starting servicemanager")?;
+    ensure!(found, "servicemanager: {text}");
+    let mut services = start_services(&b, dir, abis, &env)?;
     let view = dir.join(VIEW);
     let mut cmd = Command::new(bin.join("adbd"));
     cmd.env("LD_LIBRARY_PATH", dir.join(LIB))
@@ -436,11 +516,167 @@ fn serve(dir: &Path, state: &Path) -> Result<()> {
         }
     };
     append(state, &format!("{READY} {}", ancestry(program)?.join(" ")))?;
-    let status = p.child.wait()?;
-    append(state, &format!("{EXITED} {status}"))?;
+    // until adbd ends by itself or the gate asks for the end (STOP)
+    let status = loop {
+        if let Some(status) = p.child.try_wait()? {
+            break status;
+        }
+        if dir.join(STOP).exists() {
+            p.kill()?;
+            break p.child.wait()?;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    // the binder processes end before their daemon: binderd prints its process rows when the admin connection closes
+    for process in [&mut services, &mut sm] {
+        let _ = process.child.kill();
+        let _ = process.child.wait();
+    }
     drop(b);
     let _ = wait_limited("exit-adb-binderd", &mut binderd.child, RUN_LIMIT)?;
+    append(state, &format!("{EXITED} {status}"))?;
     Ok(())
+}
+
+/// atl-system-services in the run dir's layout, ready: its control connection answers every request with an error (no installer, no launcher: atld's other jobs), and the log gets `services: ready` once everything is registered.
+fn start_services(
+    b: &Broker,
+    dir: &Path,
+    abis: &[String],
+    env: &[(String, String)],
+) -> Result<atl_broker::Process> {
+    let log = dir.join(SERVICES_LOG);
+    let mut s = crate::services::system_services_spawn(
+        &dir.join(BIN).join(crate::services::SYSTEM_SERVICES),
+        abis,
+        &dir.join(KEYCHARS),
+        &[],
+        env,
+    )?;
+    let (ours, theirs) = rustix::net::socketpair(
+        rustix::net::AddressFamily::UNIX,
+        rustix::net::SocketType::SEQPACKET,
+        rustix::net::SocketFlags::CLOEXEC,
+        None,
+    )?;
+    s.stdin = Some(theirs);
+    (s.stdout, s.stderr) = to_log(std::fs::File::create(&log)?)?;
+    // ends with the services' end of the socket
+    let refuse = |request: control::Request| control::Response::Error {
+        message: format!("adb gate: no process control ({request:?})"),
+    };
+    std::thread::Builder::new()
+        .name("services-control".into())
+        .spawn(move || {
+            let _ = control::serve_lanes(ours, refuse, refuse);
+        })?;
+    let mut services = b.spawn(s).context("starting atl-system-services")?;
+    let start = Instant::now();
+    while !std::fs::read_to_string(&log)?.contains("services: ready") {
+        if let Some(status) = services.child.try_wait()? {
+            bail!(
+                "atl-system-services exited {status}: {}",
+                std::fs::read_to_string(&log)?.trim()
+            );
+        }
+        if start.elapsed() > SERVICES_READY {
+            let _ = services.child.kill();
+            bail!("atl-system-services not ready after {SERVICES_READY:?}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(services)
+}
+
+/// The names `adb shell service list` must show: services.toml's rows that atl-system-services registers without a health HAL ([`NEEDS_HEALTH`] left out) and servicemanager's own `manager` (cmds/servicemanager/main.cpp), sorted.
+fn door_names(services: &[String]) -> Vec<String> {
+    let mut names: Vec<String> = services
+        .iter()
+        .filter(|s| !NEEDS_HEALTH.contains(&s.as_str()))
+        .cloned()
+        .collect();
+    names.push("manager".to_owned());
+    names.sort();
+    names
+}
+
+/// The service names in `service list` output (cmds/service/service.cpp: `Found N services:`, then `<index>\t<name>: [<interface>]` per service), sorted.
+fn listed_names(text: &str) -> Vec<String> {
+    let mut names: Vec<String> = text
+        .lines()
+        .filter_map(|l| {
+            let (index, rest) = l.split_once('\t')?;
+            index.trim().parse::<usize>().ok()?;
+            Some(rest.split(": [").next()?.to_owned())
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// The host pids of the door's peers in binderd's log: its `binderd: process <pid> uid 2000 sandboxed 1` rows (a sandboxed shell-uid registration comes only through the door; the gate's own shell-uid processes are not sandboxed-tagged).
+fn door_pids(log: &str) -> Vec<i32> {
+    log.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l
+                .strip_prefix("binderd: process ")?
+                .split_whitespace()
+                .collect();
+            matches!(f.get(1..)?, ["uid", "2000", "sandboxed", "1"])
+                .then(|| f[0].parse().ok())
+                .flatten()
+        })
+        .collect()
+}
+
+/// The door check's failures. Unbroken: every run listed `want` exactly and binderd holds one door row per run, pids distinct. Broken (`broken`): every run listed nothing and binderd holds no door row.
+fn door_fails(want: &[String], listed: &[Vec<String>], pids: &[i32], broken: bool) -> Vec<String> {
+    let mut fails = Vec::new();
+    for (i, names) in listed.iter().enumerate() {
+        let ok = if broken {
+            names.is_empty()
+        } else {
+            names == want
+        };
+        if !ok {
+            fails.push(format!(
+                "binder door: `service list` run {i} listed {names:?}, want {}",
+                if broken {
+                    "nothing".to_owned()
+                } else {
+                    format!("{want:?}")
+                }
+            ));
+        }
+    }
+    let mut distinct = pids.to_vec();
+    distinct.sort_unstable();
+    distinct.dedup();
+    let rows = if broken { 0 } else { listed.len() };
+    if pids.len() != rows || distinct.len() != pids.len() {
+        fails.push(format!(
+            "binder door: binderd registered shell processes {pids:?}, want {rows} distinct pids (one connection per process)"
+        ));
+    }
+    fails
+}
+
+/// Asks [`host`] to end the run and waits for it to: adbd, the services and binderd are gone when it answers `exited`. Returns binderd's log.
+fn end_host(dir: &Path) -> Result<String> {
+    std::fs::write(dir.join(STOP), "")?;
+    let start = Instant::now();
+    while !std::fs::read_to_string(dir.join(STATE))?
+        .lines()
+        .any(|l| l.starts_with(EXITED))
+    {
+        ensure!(
+            start.elapsed() < RUN_LIMIT,
+            "adb-host did not end within {RUN_LIMIT:?}: {}",
+            std::fs::read_to_string(dir.join(HOST_LOG)).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(std::fs::read_to_string(dir.join(BINDERD_LOG))?)
 }
 
 /// A binary the gate runs is not built: `b`, then adb's command on `host`.
@@ -460,6 +696,8 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         &adbd,
         &device.join("sh/sh"),
         &device.join("toolbox/toolbox"),
+        &device.join("service/service"),
+        &device.join("servicemanager/servicemanager"),
         &adb_client,
     ] {
         ensure!(b.is_file(), "{}", missing(b, &args.host));
@@ -482,7 +720,9 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     }
     // held shared for the run: the run dir stays while adbd runs from it
     let (test, _held) = xtask::out_run::fresh_root(root, "adb")?;
-    stage(
+    let abis = stage(
+        root,
+        &args.host,
         &test,
         &out,
         &crate::gate_build::ensure(root, &out, &[crate::gate_build::Group::Release])?,
@@ -529,7 +769,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     ensure!(status.success(), "atl-property-service failed ({status})");
     device_view(&test.join(VIEW), &device, &keys)?;
 
-    let unit = HostUnit::start(&test)?;
+    let unit = HostUnit::start(&test, &abis)?;
     let adbd_log = test.join(ADBD_LOG);
     let mut fails = Vec::new();
     let start = Instant::now();
@@ -630,6 +870,40 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             ));
         }
     }
+    // binder door: each `service list` is one process of adbd's shell, so one door connection
+    let want_names = door_names(&crate::sepolicy::services_names(root)?);
+    if args.break_door {
+        std::fs::set_permissions(
+            test.join(DOOR_FILE),
+            std::os::unix::fs::PermissionsExt::from_mode(0o000),
+        )?;
+    }
+    // `--break-auth`: the shell never runs, so no `service` process and no door row is expected
+    let door_runs = if args.break_auth { 0 } else { DOOR_RUNS };
+    let mut listed = Vec::new();
+    for _ in 0..door_runs {
+        let (text, _) = client(
+            &adb_client,
+            &home,
+            server_port,
+            &["-s", &serial, "shell", "service", "list"],
+        )?;
+        println!("adb: service list: {}", text.trim().replace('\n', " | "));
+        listed.push(listed_names(&text));
+    }
+    if args.serve.is_none() {
+        let binderd_log = end_host(&test)?;
+        fails.extend(door_fails(
+            &want_names,
+            &listed,
+            &door_pids(&binderd_log),
+            args.break_door,
+        ));
+    } else {
+        println!(
+            "adb: binder door rows not checked with --serve (binderd prints them when the run ends)"
+        );
+    }
     for f in &fails {
         println!("adb: FAIL {f}");
     }
@@ -639,8 +913,10 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             "adb: pass ({} via AOSP adb -> adbd on 127.0.0.1:{port})",
             if args.break_auth {
                 "unauthorized without adb_keys"
+            } else if args.break_door {
+                "no service list through the broken door"
             } else {
-                "getprop + id"
+                "getprop + id + service list through the door"
             }
         );
     } else {
@@ -756,5 +1032,76 @@ mod tests {
             Some("36")
         );
         assert_eq!(prop_of("a=1\n", SDK_PROP), None);
+    }
+
+    fn names(l: &[&str]) -> Vec<String> {
+        l.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    /// services.toml's rows plus `manager`, sorted whatever the input order; the health-HAL rows are not expected.
+    #[test]
+    fn door_names_add_manager_sorted() {
+        assert_eq!(
+            door_names(&names(&[
+                "window",
+                "batterystats",
+                "activity",
+                "batteryproperties"
+            ])),
+            names(&["activity", "manager", "window"])
+        );
+    }
+
+    /// `service list` output (service.cpp): the `Found N services:` header and a line without an index are skipped; the interface after `: [` is cut.
+    #[test]
+    fn listed_names_read_service_list() {
+        let t = "Found 3 services:\n0\tmanager: [android.os.IServiceManager]\n1\twindow: []\n10\tactivity: [android.app.IActivityManager]\nnoise\n";
+        assert_eq!(listed_names(t), names(&["activity", "manager", "window"]));
+        assert!(listed_names("Found 0 services:\n").is_empty());
+        assert!(listed_names("service: not found\n").is_empty());
+    }
+
+    /// Only `uid 2000 sandboxed 1` rows are door peers: a host-tagged shell-uid row, another uid, a truncated row and other binderd lines are not.
+    #[test]
+    fn door_pids_take_sandboxed_shell_rows() {
+        let log = "binderd: process 11 uid 2000 sandboxed 1\nbinderd: process 12 uid 2000 sandboxed 0\nbinderd: process 13 uid 1000 sandboxed 1\nbinderd: process 14 uid 2000\nbinderd: process \nbinderd: process 15 uid 2000 sandboxed 1\nbinderd: fault x\n";
+        assert_eq!(door_pids(log), [11, 15]);
+        assert!(door_pids("").is_empty());
+    }
+
+    /// Unbroken: all runs list `want` and pids are one distinct row per run. A wrong list, a missing row and a repeated pid each fail alone.
+    #[test]
+    fn door_fails_unbroken() {
+        let want = names(&["manager", "window"]);
+        let ok = vec![want.clone(); 3];
+        assert!(door_fails(&want, &ok, &[5, 6, 7], false).is_empty());
+        let mut bad = ok.clone();
+        bad[1] = names(&["manager"]);
+        let f = door_fails(&want, &bad, &[5, 6, 7], false);
+        assert_eq!(f.len(), 1);
+        assert!(f[0].contains("run 1"), "{f:?}");
+        let f = door_fails(&want, &ok, &[5, 6], false);
+        assert_eq!(f.len(), 1);
+        assert!(f[0].contains("registered"), "{f:?}");
+        assert_eq!(door_fails(&want, &ok, &[5, 6, 6], false).len(), 1);
+    }
+
+    /// `--break-auth` makes no `service list` run: no runs expect no door row (a shell that ran anyway shows as a row).
+    #[test]
+    fn door_fails_without_runs() {
+        let want = names(&["manager"]);
+        assert!(door_fails(&want, &[], &[], false).is_empty());
+        assert_eq!(door_fails(&want, &[], &[5], false).len(), 1);
+    }
+
+    /// Broken: passes only when every run listed nothing and binderd saw no door peer; a working door under `--break-door` fails.
+    #[test]
+    fn door_fails_broken() {
+        let want = names(&["manager"]);
+        let empty = vec![Vec::new(); 3];
+        assert!(door_fails(&want, &empty, &[], true).is_empty());
+        assert_eq!(door_fails(&want, &empty, &[5], true).len(), 1);
+        let works = vec![want.clone(); 3];
+        assert_eq!(door_fails(&want, &works, &[], true).len(), 3);
     }
 }

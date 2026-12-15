@@ -164,7 +164,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
 }
 
 /// services.toml's row keys: the names atl-system-services registers (step `tables` checks them against its add_service calls).
-fn services_names(root: &Path) -> Result<Vec<String>> {
+pub(crate) fn services_names(root: &Path) -> Result<Vec<String>> {
     let text =
         std::fs::read_to_string(root.join("services.toml")).context("reading services.toml")?;
     let t: toml::Table = toml::from_str(&text).context("parsing services.toml")?;

@@ -138,8 +138,8 @@ pub struct Server {
     by_thread: BTreeMap<ThreadId, ConnId>,
     next: u64,
     faults: BTreeMap<Fault, u64>,
-    /// Every registered process, in order: (host pid, uid). A process has one control connection, so a pid listed twice is two connections for one process (or a reused pid).
-    registered: Vec<(i32, u32)>,
+    /// Every registered process, in order: (host pid, uid, sandboxed). A process has one control connection, so a pid listed twice is two connections for one process (or a reused pid).
+    registered: Vec<(i32, u32, bool)>,
 }
 
 fn errno_of(e: Errno) -> i32 {
@@ -175,8 +175,8 @@ impl Server {
         &self.faults
     }
 
-    /// The processes registered so far, as (host pid, uid), one entry per control connection.
-    pub fn registered(&self) -> &[(i32, u32)] {
+    /// The processes registered so far, as (host pid, uid, sandboxed), one entry per control connection.
+    pub fn registered(&self) -> &[(i32, u32, bool)] {
         &self.registered
     }
 
@@ -319,7 +319,7 @@ impl Server {
             },
             may_be_context_manager: r.context_manager,
         });
-        self.registered.push((r.host_pid, r.uid));
+        self.registered.push((r.host_pid, r.uid, r.sandboxed));
         self.add_conn(control, Kind::Control { proc, hello: false });
     }
 

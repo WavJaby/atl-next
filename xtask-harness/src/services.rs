@@ -25,7 +25,9 @@ use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
 use crate::atld_run::without_stamp;
 use crate::{binder, packages, tree};
 
-const PACKAGE: &str = "atl-services";
+pub(crate) const PACKAGE: &str = "atl-services";
+/// The services' binary in [`PACKAGE`].
+pub(crate) const SYSTEM_SERVICES: &str = "atl-system-services";
 /// The test package: its uid (the services' allocator's first id; the stub control refuses any other, so a wrong allocation fails this stage), paths, launcher activity and start.
 const APP: &str = "com.example.atltest";
 const APP_UID: u32 = crate::atld_run::FIRST_APP_UID;
@@ -169,6 +171,27 @@ fn refusal_verdict(refused: &Run) -> Vec<String> {
     )]
 }
 
+/// atl-system-services `host` as the broker's [`atl_broker::Spawn`] (uid system, domain system_server): the device ABIs `abis` (`<abi>=<isa>`), the keyboard maps read from `keychars` (shown read-only at its own path) and `extra` arguments (`--session`, `--launch`).
+pub(crate) fn system_services_spawn(
+    host: &Path,
+    abis: &[String],
+    keychars: &Path,
+    extra: &[&str],
+    env: &[(String, String)],
+) -> Result<atl_broker::Spawn> {
+    let mut cmd = Command::new(host);
+    for a in abis {
+        cmd.arg("--abi").arg(a);
+    }
+    cmd.arg("--keychars")
+        .arg(keychars)
+        .args(extra)
+        .envs(env.iter().cloned());
+    let mut s = binder::spawn_of(&cmd, AID_SYSTEM, atl_sepolicy::domains::SYSTEM_SERVER)?;
+    s.mounts.extend(atl_broker::tree_mounts(keychars)?);
+    Ok(s)
+}
+
 /// Runs the stage; the passes are printed, the failures returned. `host_arch`: the arches.toml `[host]` row the services run on; the device ABIs the services get are its rows (atld_run::device_abis).
 /// `break_install`: `Install` is answered with atld's installer-exit error; the stage then passes only if the services exit unsuccessfully before `ready` and log no installed package.
 #[allow(clippy::too_many_arguments)]
@@ -189,7 +212,7 @@ pub fn stage(
         "{host_arch}: no {} row with [host]",
         crate::arches::FILE
     );
-    let host = packages::bin(root, out, PACKAGE, "atl-system-services")?;
+    let host = packages::bin(root, out, PACKAGE, SYSTEM_SERVICES)?;
     // the services read their .kcm maps from one directory: AOSP's keyboards dir holds both
     let keychars = tree::keyboards(&Layout::of(root)?);
     for (file, _) in atl::KEYBOARD_FILES {
@@ -215,21 +238,18 @@ pub fn stage(
         SocketFlags::CLOEXEC,
         None,
     )?;
-    let mut cmd = Command::new(&host);
-    cmd.args(["--session", "0"]);
-    for a in crate::atld_run::device_abis(&arches, host_arch)? {
-        cmd.arg("--abi").arg(format!("{}={}", a.abi, a.isa));
-    }
-    cmd.arg("--keychars")
-        .arg(&keychars)
-        .args(["--launch", APP])
-        .envs(env.iter().cloned());
-    let mut services_spawn =
-        binder::spawn_of(&cmd, AID_SYSTEM, atl_sepolicy::domains::SYSTEM_SERVER)?;
-    // what the services read by path, read-only at their own paths: the installer's frames and the keyboard maps (--keychars)
-    services_spawn
-        .mounts
-        .extend(atl_broker::tree_mounts(Path::new(&keychars))?);
+    let abis: Vec<String> = crate::atld_run::device_abis(&arches, host_arch)?
+        .iter()
+        .map(|a| format!("{}={}", a.abi, a.isa))
+        .collect();
+    let mut services_spawn = system_services_spawn(
+        &host,
+        &abis,
+        &keychars,
+        &["--session", "0", "--launch", APP],
+        env,
+    )?;
+    // what the services read by path, read-only at their own paths: the installer's frames
     services_spawn.mounts.push(atl_broker::Mount {
         host: frames.clone(),
         at: frames.clone(),

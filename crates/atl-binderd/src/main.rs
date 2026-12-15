@@ -11,7 +11,7 @@ use atl_binderd::server::Server;
 
 /// The line an orderly exit always ends with (xtask test app reads it from the run's binderd.log).
 const EXIT_LINE: &str = "binderd: exit";
-/// One line per registered control connection: `binderd: process <host pid> uid <uid>`.
+/// One line per registered control connection: `binderd: process <host pid> uid <uid> sandboxed <0|1>`.
 const PROCESS_PREFIX: &str = "binderd: process ";
 
 fn main() -> ExitCode {
@@ -26,8 +26,12 @@ fn main() -> ExitCode {
     let result = server.run();
     let mut err = std::io::stderr().lock();
     // not counters: who registered, one line per control connection (a gate counts a uid's lines against its processes)
-    for (pid, uid) in server.registered() {
-        let _ = writeln!(err, "{PROCESS_PREFIX}{pid} uid {uid}");
+    for (pid, uid, sandboxed) in server.registered() {
+        let _ = writeln!(
+            err,
+            "{PROCESS_PREFIX}{pid} uid {uid} sandboxed {}",
+            u8::from(*sandboxed)
+        );
     }
     for (k, n) in server.core().rejects() {
         let _ = writeln!(err, "binderd: reject {k:?} {n}");

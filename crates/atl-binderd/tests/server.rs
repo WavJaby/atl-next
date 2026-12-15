@@ -512,5 +512,5 @@ fn door_registrations_are_one_row_each_and_answer_a_queued_hello() {
         );
     }
     let s = h.stop();
-    assert_eq!(s.registered(), [(4242, 2000), (4243, 2000)]);
+    assert_eq!(s.registered(), [(4242, 2000, true), (4243, 2000, true)]);
 }

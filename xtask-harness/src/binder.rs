@@ -82,13 +82,18 @@ fn layout(root: &Path, vendor_hals: &str) -> Result<()> {
 /// Places each (host file, absolute Android path) row below `root`, as atld's `system_layout` places its `--file` rows below the product root: a link, or a copy where the reader refuses a link
 /// (atl-android-paths `staged_as_file`). The rows are `atld_run::platform_rows` (+ `nb_guest_rows`).
 pub(crate) fn link_rows(root: &Path, rows: &[(PathBuf, String)]) -> Result<()> {
+    place_rows(root, rows, false)
+}
+
+/// [`link_rows`], with every row copied when `copy_all`: a layout read where the build dir's host files do not exist (outside the build namespace, `adb::host`).
+pub(crate) fn place_rows(root: &Path, rows: &[(PathBuf, String)], copy_all: bool) -> Result<()> {
     for (host, at) in rows {
         let dst = root.join(at.trim_start_matches('/'));
         ensure!(!dst.exists(), "two files at {}", dst.display());
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        if atl_android_paths::staged_as_file(Path::new(at)) {
+        if copy_all || atl_android_paths::staged_as_file(Path::new(at)) {
             std::fs::copy(host, &dst).with_context(|| format!("copying {}", host.display()))?;
         } else {
             std::os::unix::fs::symlink(std::path::absolute(host)?, &dst)?;
@@ -298,7 +303,8 @@ fn verdict(
 
 /// The build's policy files (converter goal atl-sepolicy in `out`) below `root` where a device installs them, as every atld run places them (`atld_run::sepolicy_rows`): servicemanager labels each name
 /// through the service_contexts files and decides by the service access table. `test_rows`, if any, are a gate's own service_contexts rows, appended to a copy of system_ext_service_contexts.
-fn place_policy(root: &Path, out: &Path, test_rows: &str) -> Result<()> {
+/// `copy_all`: see [`place_rows`].
+pub(crate) fn place_policy(root: &Path, out: &Path, test_rows: &str, copy_all: bool) -> Result<()> {
     let mut rows = crate::atld_run::sepolicy_rows(out)?;
     if !test_rows.is_empty() {
         let at = atl_android_paths::SYSTEM_EXT_SERVICE_CONTEXTS;
@@ -310,7 +316,7 @@ fn place_policy(root: &Path, out: &Path, test_rows: &str) -> Result<()> {
         std::fs::write(&copy, std::fs::read_to_string(&row.0)? + test_rows)?;
         row.0 = copy;
     }
-    link_rows(root, &rows)
+    place_rows(root, &rows, copy_all)
 }
 
 /// servicemanager as the context manager (uid 1000, domain servicemanager) in the test layout under `test_root` (which `layout` filled; the build's policy files from `out` are placed here, with
@@ -324,7 +330,18 @@ pub(crate) fn start_servicemanager(
     service: &Path,
     env: &[(String, String)],
 ) -> Result<(Process, (bool, String))> {
-    place_policy(test_root, out, test_rows)?;
+    place_policy(test_root, out, test_rows, false)?;
+    spawn_servicemanager(b, test_root, servicemanager, service, env)
+}
+
+/// [`start_servicemanager`] over a layout whose policy files are placed already (`place_policy`).
+pub(crate) fn spawn_servicemanager(
+    b: &Broker,
+    test_root: &Path,
+    servicemanager: &Path,
+    service: &Path,
+    env: &[(String, String)],
+) -> Result<(Process, (bool, String))> {
     let mut cmd = Command::new(servicemanager);
     cmd.envs(env.iter().cloned());
     let mut s = spawn_of(&cmd, AID_SYSTEM, domains::SERVICEMANAGER)?;
