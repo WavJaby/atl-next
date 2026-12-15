@@ -21,6 +21,7 @@
 //! - `pthread_gettid_np` (`thread`), where glibc lacks it (< 2.42).
 //! - `setprogname` / `getprogname` (`progname`): the short name in glibc's `program_invocation_short_name`.
 //! - `<bionic/reserved_signals.h>`: bionic's reserved signal numbers, constants only.
+//! - `mallopt` (`mallopt`), as bionic's allocator answers it, exported as `atl_bionic_mallopt` so glibc's own `mallopt` stays the host's: the guest libc's `native_bridge_mallopt` stub binds it (native-bridge build.rs `HOST_SYMBOLS`).
 //! - malloc introspection (`malloc_iterate`, `malloc_disable`, `malloc_enable`, `malloc_backtrace`): glibc's heap cannot be walked: `malloc_iterate` fails (`ENOTSUP`), the rest answer as a bionic allocator without the support does (no frames).
 //! - `android_getaddrinfofornet`: single network, the host's `getaddrinfo`.
 //! - `sys_signame` / `sys_siglist`: bionic's BSD signal-name tables, as data (`ffi`).
@@ -55,6 +56,10 @@ mod generated {
     }
     pub mod malloc_introspection {
         include!(concat!(env!("OUT_DIR"), "/malloc_introspection.rs"));
+    }
+    /// `mallopt`'s signature (checked against `ffi::mallopt`, exported as `atl_bionic_mallopt`) and its option numbers.
+    pub mod mallopt {
+        include!(concat!(env!("OUT_DIR"), "/mallopt.rs"));
     }
     pub mod resolv_netid {
         include!(concat!(env!("OUT_DIR"), "/resolv_netid.rs"));
@@ -105,6 +110,7 @@ mod ffi;
 pub mod image;
 #[allow(unsafe_code)]
 mod linker;
+mod mallopt;
 #[allow(unsafe_code)]
 mod map;
 #[cfg_attr(not(atl_bionic_api = "progname"), allow(dead_code))]

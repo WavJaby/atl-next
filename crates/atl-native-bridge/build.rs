@@ -122,51 +122,27 @@ fn bionic_thread(
     atl_bridgegen::rust::layout_module(&iface, &host.arch)
 }
 
-/// The guest libc stubs whose host is the process's bionic provider (`libatl_bionic`: the bionic-only API glibc lacks, implemented with bionic's signature from these same headers, atl-bionic build.rs `APIS`), by header relative to the AOSP tree.
-/// The one list: the binding table binds these names to the provider's own handle (`Host::Provider`), except the [`SHIMS`] among them; `provider.rs` types them by the header's signatures.
-const PROVIDER_APIS: &[(&str, &[&str])] = &[
-    (
-        "sys/system_properties.h",
-        &[
-            "__system_properties_init",
-            "__system_property_area_serial",
-            "__system_property_find",
-            "__system_property_foreach",
-            "__system_property_get",
-            "__system_property_read",
-            "__system_property_read_callback",
-            "__system_property_serial",
-            "__system_property_set",
-            "__system_property_wait",
-        ],
-    ),
-    (
-        "android/set_abort_message.h",
-        &["android_set_abort_message"],
-    ),
-    // a platform header: bionic/libc/platform
-    ("bionic/malloc.h", &["android_mallopt"]),
-];
-const PROVIDER_FILES: &[&str] = &[
-    "bionic/libc/include/sys/system_properties.h",
-    "bionic/libc/include/android/set_abort_message.h",
-    "bionic/libc/platform/bionic/malloc.h",
-];
+/// The provider functions `provider.rs` types, by header relative to the AOSP tree: the two the guest hands a guest function ([`SHIMS`], their host sides in provider.rs call the provider through these types). The rest of the provider's rows pass straight through ([`HOST_SYMBOLS`]) and need no type here.
+const PROVIDER_TYPED: &[(&str, &[&str])] = &[(
+    "sys/system_properties.h",
+    &[
+        "__system_property_foreach",
+        "__system_property_read_callback",
+    ],
+)];
+const PROVIDER_FILES: &[&str] = &["bionic/libc/include/sys/system_properties.h"];
 
-/// `provider.rs`: `NAMES` (every `PROVIDER_APIS` function) and per function its fn-pointer type from the guest's bionic view (`import_module`), parsed as bionic's C++ sources are.
+/// `provider.rs`: per [`PROVIDER_TYPED`] function its fn-pointer type from the guest's bionic view (`import_module`), parsed as bionic's C++ sources are.
 fn provider(up: &Upstreams, host: &buildscript::ArchRow, out: &std::path::Path) -> Result<String> {
     // the platform level, as atl-bionic reads them: `__system_property_read_callback` sits behind an availability guard (26)
-    let mut target = buildscript::bionic_platform_target(
+    let target = buildscript::bionic_platform_target(
         up,
         host,
         buildscript::future_level(up, host)?,
         Some(&buildscript::libcxx_include_dir()?),
     );
-    target
-        .args
-        .push(format!("-I{}", up.aosp("bionic/libc/platform").display()));
     let unit = out.join("provider.cc");
-    let includes: String = PROVIDER_APIS
+    let includes: String = PROVIDER_TYPED
         .iter()
         .map(|(h, _)| format!("#include <{h}>\n"))
         .collect();
@@ -180,12 +156,12 @@ fn provider(up: &Upstreams, host: &buildscript::ArchRow, out: &std::path::Path) 
     };
     let iface = atl_bridgegen::interface(
         "provider",
-        "bionic sys/system_properties.h + android/set_abort_message.h + bionic/malloc.h",
+        "bionic sys/system_properties.h",
         &src,
         std::slice::from_ref(&target),
     )
     .context("provider API")?;
-    let functions: Vec<&str> = PROVIDER_APIS
+    let functions: Vec<&str> = PROVIDER_TYPED
         .iter()
         .flat_map(|(_, f)| f.iter().copied())
         .collect();
@@ -347,54 +323,100 @@ const ENV_SHIMS: &[&str] = &[
     "AndroidBitmap_unlockPixels",
 ];
 
-/// Guest libc stubs glibc's `libc.so.6` serves with the same ABI, by (stub name, glibc symbol). NBS names the allocator entries `native_bridge_<fn>` (one heap: the guest libc's malloc calls them).
-/// The pthread rows rest on intercepts.rs's size gates (`pthread_key_t` int, `pthread_attr_t` only ever filled and read by glibc since every `pthread_attr_*` is here); none takes a `pthread_t`, which is the guest's own handle ([`SHIMS`]); the rest are the C contract (memory, allocation, time), identical in bionic and glibc on LP64.
-const GLIBC: &[(&str, &str)] = &[
-    ("memcpy", "memcpy"),
-    ("memset", "memset"),
-    ("memcmp", "memcmp"),
-    ("native_bridge_malloc", "malloc"),
-    ("native_bridge_free", "free"),
-    ("native_bridge_calloc", "calloc"),
-    ("native_bridge_realloc", "realloc"),
-    ("native_bridge_memalign", "memalign"),
-    ("native_bridge_posix_memalign", "posix_memalign"),
-    ("native_bridge_aligned_alloc", "aligned_alloc"),
-    ("native_bridge_malloc_usable_size", "malloc_usable_size"),
-    // NBS exit.c: the guest's `exit` runs its `__cxa_finalize`, then this; the host `exit` (upstream's trampoline target) runs the process's own handlers
-    ("native_bridge_exit", "exit"),
-    ("clock_gettime", "clock_gettime"),
-    ("clock_getres", "clock_getres"),
-    ("gettimeofday", "gettimeofday"),
-    ("time", "time"),
-    ("pthread_attr_destroy", "pthread_attr_destroy"),
-    ("pthread_attr_getdetachstate", "pthread_attr_getdetachstate"),
-    ("pthread_attr_getguardsize", "pthread_attr_getguardsize"),
+/// The host library a bound guest libc stub's symbol is looked up in: `bindings.rs` `Host`, the two a libc row names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostLib {
+    Glibc,
+    Provider,
+}
+
+impl HostLib {
+    /// The `Host` variant's path in the generated table.
+    fn literal(self) -> &'static str {
+        match self {
+            HostLib::Glibc => "Host::Glibc",
+            HostLib::Provider => "Host::Provider",
+        }
+    }
+}
+
+/// The one table of guest libc stubs bound to a host library's own symbol: per host library, (stub name, host symbol) rows that bind straight through, no shell ([`SHIMS`] are the stubs that need one). A stub and its symbol are separate names: NBS names the allocator entries `native_bridge_<fn>`, and a provider symbol differs from the stub's where the host namesake means something else.
+/// The glibc rows are the stubs glibc's `libc.so.6` serves with the same ABI. The pthread rows rest on intercepts.rs's size gates (`pthread_key_t` int, `pthread_attr_t` only ever filled and read by glibc since every `pthread_attr_*` is here); none takes a `pthread_t`, which is the guest's own handle ([`SHIMS`]); the rest are the C contract (memory, allocation, time), identical in bionic and glibc on LP64.
+const HOST_SYMBOLS: &[(HostLib, &[(&str, &str)])] = &[
     (
-        "pthread_attr_getinheritsched",
-        "pthread_attr_getinheritsched",
+        HostLib::Glibc,
+        &[
+            ("memcpy", "memcpy"),
+            ("memset", "memset"),
+            ("memcmp", "memcmp"),
+            ("native_bridge_malloc", "malloc"),
+            ("native_bridge_free", "free"),
+            ("native_bridge_calloc", "calloc"),
+            ("native_bridge_realloc", "realloc"),
+            ("native_bridge_memalign", "memalign"),
+            ("native_bridge_posix_memalign", "posix_memalign"),
+            ("native_bridge_aligned_alloc", "aligned_alloc"),
+            ("native_bridge_malloc_usable_size", "malloc_usable_size"),
+            // NBS exit.c: the guest's `exit` runs its `__cxa_finalize`, then this; the host `exit` (upstream's trampoline target) runs the process's own handlers
+            ("native_bridge_exit", "exit"),
+            ("clock_gettime", "clock_gettime"),
+            ("clock_getres", "clock_getres"),
+            ("gettimeofday", "gettimeofday"),
+            ("time", "time"),
+            ("pthread_attr_destroy", "pthread_attr_destroy"),
+            ("pthread_attr_getdetachstate", "pthread_attr_getdetachstate"),
+            ("pthread_attr_getguardsize", "pthread_attr_getguardsize"),
+            (
+                "pthread_attr_getinheritsched",
+                "pthread_attr_getinheritsched",
+            ),
+            ("pthread_attr_getschedparam", "pthread_attr_getschedparam"),
+            ("pthread_attr_getschedpolicy", "pthread_attr_getschedpolicy"),
+            ("pthread_attr_getscope", "pthread_attr_getscope"),
+            ("pthread_attr_getstack", "pthread_attr_getstack"),
+            ("pthread_attr_getstacksize", "pthread_attr_getstacksize"),
+            ("pthread_attr_init", "pthread_attr_init"),
+            ("pthread_attr_setdetachstate", "pthread_attr_setdetachstate"),
+            ("pthread_attr_setguardsize", "pthread_attr_setguardsize"),
+            (
+                "pthread_attr_setinheritsched",
+                "pthread_attr_setinheritsched",
+            ),
+            ("pthread_attr_setschedparam", "pthread_attr_setschedparam"),
+            ("pthread_attr_setschedpolicy", "pthread_attr_setschedpolicy"),
+            ("pthread_attr_setscope", "pthread_attr_setscope"),
+            ("pthread_attr_setstack", "pthread_attr_setstack"),
+            ("pthread_attr_setstacksize", "pthread_attr_setstacksize"),
+            ("pthread_getspecific", "pthread_getspecific"),
+            ("pthread_setspecific", "pthread_setspecific"),
+            // NBS patch 0009 stubs it on both lists. bionic's h_errno is *__get_h_errno(), the guest's own resolver slot, which the gethostby* shims never set; glibc's location is the one slot both sides use (the guest dereferences it, as it does the netdb lists)
+            ("__get_h_errno", "__h_errno_location"),
+        ],
     ),
-    ("pthread_attr_getschedparam", "pthread_attr_getschedparam"),
-    ("pthread_attr_getschedpolicy", "pthread_attr_getschedpolicy"),
-    ("pthread_attr_getscope", "pthread_attr_getscope"),
-    ("pthread_attr_getstack", "pthread_attr_getstack"),
-    ("pthread_attr_getstacksize", "pthread_attr_getstacksize"),
-    ("pthread_attr_init", "pthread_attr_init"),
-    ("pthread_attr_setdetachstate", "pthread_attr_setdetachstate"),
-    ("pthread_attr_setguardsize", "pthread_attr_setguardsize"),
+    // the process's bionic provider (`libatl_bionic`: the bionic-only API glibc lacks, atl-bionic build.rs `APIS`), which exports each under bionic's name with bionic's signature, so the guest shares the host's one property store and abort message; an entry whose glibc namesake means something else is exported under another name (`atl_bionic_mallopt`: glibc's `mallopt` takes other option numbers)
     (
-        "pthread_attr_setinheritsched",
-        "pthread_attr_setinheritsched",
+        HostLib::Provider,
+        &[
+            ("__system_properties_init", "__system_properties_init"),
+            (
+                "__system_property_area_serial",
+                "__system_property_area_serial",
+            ),
+            ("__system_property_find", "__system_property_find"),
+            ("__system_property_get", "__system_property_get"),
+            ("__system_property_read", "__system_property_read"),
+            ("__system_property_serial", "__system_property_serial"),
+            ("__system_property_set", "__system_property_set"),
+            ("__system_property_wait", "__system_property_wait"),
+            ("android_set_abort_message", "android_set_abort_message"),
+            ("android_mallopt", "android_mallopt"),
+            // the guest libc's allocator dispatch (bionic malloc_init.cpp) calls these for what the allocator behind it does not: atl-bionic answers as a bionic allocator without the support does (`mallopt` as scudo's, `malloc_iterate` failing ENOTSUP without calling the guest's callback)
+            ("native_bridge_mallopt", "atl_bionic_mallopt"),
+            ("native_bridge_malloc_disable", "malloc_disable"),
+            ("native_bridge_malloc_enable", "malloc_enable"),
+            ("native_bridge_malloc_iterate", "malloc_iterate"),
+        ],
     ),
-    ("pthread_attr_setschedparam", "pthread_attr_setschedparam"),
-    ("pthread_attr_setschedpolicy", "pthread_attr_setschedpolicy"),
-    ("pthread_attr_setscope", "pthread_attr_setscope"),
-    ("pthread_attr_setstack", "pthread_attr_setstack"),
-    ("pthread_attr_setstacksize", "pthread_attr_setstacksize"),
-    ("pthread_getspecific", "pthread_getspecific"),
-    ("pthread_setspecific", "pthread_setspecific"),
-    // NBS patch 0009 stubs it on both lists. bionic's h_errno is *__get_h_errno(), the guest's own resolver slot, which the gethostby* shims never set; glibc's location is the one slot both sides use (the guest dereferences it, as it does the netdb lists)
-    ("__get_h_errno", "__h_errno_location"),
 ];
 
 /// The provider's soname, as cargo-c names a cdylib (`lib<crate>.so.<v>`): `<v>` is the version's semver-compatible prefix -- the major from 1.0, `0.<minor>` below it, the whole `0.0.<patch>` below that (measured: `libatl_bionic.so.0.0.0`, readelf SONAME). Read from atl-bionic's own manifest so a version bump moves it.
@@ -962,6 +984,8 @@ const LP64_LIBC_HEADERS: &[&str] = &[
     "time.h",
     "sys/time.h",
 ];
+/// Headers outside bionic's include dirs that declare libc stubs' prototypes, by path in the AOSP tree: libmemunreachable's `bionic.h` declares `malloc_disable`, `malloc_enable` and `malloc_iterate` as its caller sees them (no bionic header declares them; atl-bionic implements them from the same header), the prototypes of the NBS `native_bridge_malloc_{disable,enable,iterate}` stubs.
+const LIBC_EXTRA_HEADERS: &[&str] = &["system/memory/libmemunreachable/bionic.h"];
 /// The prototype name of libc stub `name`: NBS names a stub whose guest-libc wrapper keeps the public name `native_bridge_<public>` (exit.c `exit` -> `native_bridge_exit`; the trampoline json's `custom_thunk` for the malloc family), so its prototype is the public function's.
 fn libc_prototype_name(name: &str) -> &str {
     name.strip_prefix("native_bridge_").unwrap_or(name)
@@ -1042,8 +1066,14 @@ fn libc_interface(
         .collect();
     text.push_str(&cxa_thread_atexit_decl(up)?);
     text.push_str(&clone_for_fork_decl(up)?);
-    std::fs::write(unit, text)?;
     let mut also = Vec::new();
+    for h in LIBC_EXTRA_HEADERS {
+        let path = up.aosp(h);
+        buildscript::rerun_if_changed(&path);
+        text.push_str(&format!("#include \"{}\"\n", path.display()));
+        also.push(path);
+    }
+    std::fs::write(unit, text)?;
     for h in headers {
         let path = ["bionic/libc/include", "bionic/libc/platform"]
             .iter()
@@ -1226,7 +1256,7 @@ const ILP32_EXPECTED: &[(&str, usize, &str)] = &[
 /// Macros read from both prototype views: equal values = an equal data model, where the identity rule holds; else the ILP32 classifier decides every row.
 const DATA_MODEL: &[&str] = &["__SIZEOF_POINTER__", "__SIZEOF_LONG__"];
 
-/// The libc rows: per NBS libc stub, its entry -- [`SHIMS`] (+ [`SIGNAL_SHIMS`] for the x86_64 list), [`GLIBC`], the provider's [`PROVIDER_APIS`], else a named trap. A name in those lists that the stub list lacks fails the build (a stale row), on the LP64 lists (an ILP32 list lacks the allocator and `pthread_attr_*` rows: NBS patch 0012 leaves them to the guest's bionic).
+/// The libc rows: per NBS libc stub, its entry -- [`SHIMS`] (+ [`SIGNAL_SHIMS`] for the x86_64 list), [`HOST_SYMBOLS`], else a named trap. A name in those lists that the stub list lacks fails the build (a stale row), on the LP64 lists (an ILP32 list lacks the allocator and `pthread_attr_*` rows: NBS patch 0012 leaves them to the guest's bionic).
 /// LP64 rows cross with `Sig::INT` (no prototype; LP64 bionic and every host side agree). `ilp32`: the guest's and the host's bionic prototypes ([`libc_prototypes`]) classify each row ([`ilp32_libc_entry`]), and a bound row carries the guest view's lanes.
 fn libc_entries(
     names: &[String],
@@ -1280,10 +1310,6 @@ fn libc_lp64_entries(
     stale: bool,
     protos: Option<&atl_bridgegen::ir::Interface>,
 ) -> Result<Vec<std::result::Result<String, &'static str>>> {
-    let provider: Vec<&str> = PROVIDER_APIS
-        .iter()
-        .flat_map(|(_, f)| f.iter().copied())
-        .collect();
     let per_isa: &[&str] = if qemu { &[] } else { SIGNAL_SHIMS };
     // cargo sets CARGO_FEATURE_<NAME> for build scripts; identity and shipped builds keep the glibc rows
     let counted: &[&str] = if qemu && std::env::var_os("CARGO_FEATURE_CROSSING_COUNT").is_some() {
@@ -1297,11 +1323,21 @@ fn libc_lp64_entries(
         .chain(counted)
         .copied()
         .collect();
-    for n in shims
-        .iter()
-        .chain(GLIBC.iter().map(|(n, _)| n))
-        .chain(&provider)
-    {
+    let mut bound_names: Vec<&str> = Vec::new();
+    for (_, rows) in HOST_SYMBOLS {
+        for (n, _) in *rows {
+            ensure!(
+                !bound_names.contains(n),
+                "libc.so: {n} is in HOST_SYMBOLS twice (one stub, one row)"
+            );
+            ensure!(
+                !shims.contains(n),
+                "libc.so: {n} is in HOST_SYMBOLS and in a shim list (a shim is its own host side: a stale row)"
+            );
+            bound_names.push(n);
+        }
+    }
+    for n in shims.iter().chain(&bound_names) {
         ensure!(
             !stale || names.iter().any(|s| s == n),
             "libc.so: {n} is in a binding list but not an NBS libc stub"
@@ -1327,10 +1363,15 @@ fn libc_lp64_entries(
                 Ok(format!("Entry::Generic(Host::Glibc, {name:?}, {{sig}})"))
             } else if shims.contains(&name.as_str()) {
                 Ok("Entry::Shim({sig})".to_owned())
-            } else if let Some((_, sym)) = GLIBC.iter().find(|(n, _)| n == name) {
-                Ok(format!("Entry::Generic(Host::Glibc, {sym:?}, {{sig}})"))
-            } else if provider.contains(&name.as_str()) {
-                Ok(format!("Entry::Generic(Host::Provider, {name:?}, {{sig}})"))
+            } else if let Some((host, sym)) = HOST_SYMBOLS.iter().find_map(|(host, rows)| {
+                rows.iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, sym)| (host, sym))
+            }) {
+                Ok(format!(
+                    "Entry::Generic({}, {sym:?}, {{sig}})",
+                    host.literal()
+                ))
             } else {
                 Err("unbound: no host side")
             }

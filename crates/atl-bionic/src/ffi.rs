@@ -316,6 +316,20 @@ pub extern "C" fn android_mallopt(_opcode: c_int, _arg: *mut c_void, _arg_size: 
     false
 }
 
+unsafe extern "C" {
+    /// glibc's `malloc_trim`: releases free heap memory to the OS.
+    fn malloc_trim(pad: usize) -> c_int;
+}
+
+/// bionic's `mallopt(option, value)`, answered as bionic's allocator answers it (`mallopt`). Exported as `atl_bionic_mallopt`, never `mallopt`: glibc's has other option numbers, and a second `mallopt` in the process would interpose it for every host user of this library. The guest libc's `native_bridge_mallopt` stub binds it (native-bridge build.rs `HOST_SYMBOLS`).
+#[unsafe(export_name = "atl_bionic_mallopt")]
+pub extern "C" fn mallopt(option: c_int, value: c_int) -> c_int {
+    crate::mallopt::mallopt(option, value, || {
+        // SAFETY: glibc's `malloc_trim` takes a pad size and no pointer; it locks and trims the arenas itself
+        unsafe { malloc_trim(0) };
+    })
+}
+
 // bionic's malloc introspection (malloc_common.cpp, malloc_common_dynamic.cpp), for libmemunreachable. glibc's allocator offers
 // no heap walk and no way to stop other threads' allocations, so each answers as bionic's allocators without the support do:
 // disable / enable do nothing (as HWASan's), malloc_backtrace has 0 frames (as without malloc debug).

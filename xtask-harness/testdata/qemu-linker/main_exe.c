@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Main executable of the guest-main gate (xtask `test qemu-linker`, harness qemu_main): a PIE on the guest's stub libc. The host calls fx_run, which ends the way bionic's __libc_init ends a process: exit(main(...)).
 // Guest exit runs the guest's __cxa_finalize, then NBS's native_bridge_exit stub, whose host side is the host's exit: the harness reads the status there.
+#include <malloc.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdint.h>
@@ -116,6 +117,16 @@ static int thread_dtors(void) {
     return 0;
 }
 
+// An option no bionic allocator tunes: glibc's M_ARENA_MAX (malloc.h of glibc), which glibc's own mallopt accepts with 1. scudo's `mallopt` answers 0 for what it does not know (wrappers_c.inc `default:`), so a plain bind of glibc's would answer 1 here.
+#define OPTION_NOT_BIONIC (-8)
+
+// 0 when the guest libc's allocator dispatch (bionic malloc_init.cpp -> NBS native_bridge_mallopt) answers as scudo's `mallopt` does: M_PURGE (-101) releases memory and answers 1 (WeChat's :push process aborted on its first call), an option scudo does not know answers 0. Else 12 / 13.
+static int malloc_options(void) {
+    if (mallopt(M_PURGE, 0) != 1) return 12;
+    if (mallopt(OPTION_NOT_BIONIC, 0) != 0) return 13;
+    return 0;
+}
+
 // 0 when a thread of an explicit attr ran and joined with its answer; else which step failed (1..5): main then returns that instead of MAIN_STATUS.
 static int thread_round_trip(void) {
     pthread_attr_t attr;
@@ -176,6 +187,7 @@ int main(void) {
     int failed = thread_round_trip();
     if (!failed) failed = thread_dtors();
     if (!failed) failed = detached_state();
+    if (!failed) failed = malloc_options();
     return failed ? failed : MAIN_STATUS;
 }
 

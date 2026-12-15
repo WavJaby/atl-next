@@ -163,6 +163,18 @@ const APIS: &[Api] = &[
             records: &[],
         },
     },
+    // the public <malloc.h>'s `mallopt`, exported as `atl_bionic_mallopt` (the `export_name` of `ffi::mallopt`; the check is by the Rust name), and the option numbers it answers.
+    // No header printed: the host's <malloc.h> declares glibc's `mallopt`.
+    Api {
+        name: "mallopt",
+        source: "bionic/libc/include/malloc.h",
+        lang: Lang::C,
+        header: None,
+        functions: &["mallopt"],
+        macros: &["M_DECAY_TIME", "M_PURGE", "M_PURGE_ALL", "M_LOG_STATS"],
+        include_dirs: &[],
+        kept: DECLARATIONS,
+    },
     // bionic's malloc introspection, declared by its one caller (2026-11-01: libmemunreachable bionic.h, C++ so `()` is `(void)`).
     // No header printed: libmemunreachable includes its own declaration.
     Api {
