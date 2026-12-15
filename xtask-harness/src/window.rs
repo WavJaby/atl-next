@@ -47,6 +47,7 @@ mod ime;
 mod move_output;
 mod opening;
 mod popups;
+mod rgb565;
 mod rotation;
 mod slow_display;
 mod splash;
@@ -333,6 +334,8 @@ enum Stage {
     Gles2,
     /// UI mode, routing keys empty: a Java GLSurfaceView that never sets a client version (ES1 default) draws with GL10 on the driver's embedded ANGLE; the app's readback, its GL_VERSION and the window's picture at its probes (xtask-harness/src/window/gles1.rs; gl-honesty H2b).
     Gles1,
+    /// UI mode: a Java-only ES 2 GLSurfaceView requests exact RGB565 (5, 6, 5, 0, 16, 0) as cocos2d-x does, so the window's buffers are RGB_565; the chosen config, the app's readback and the window's picture at the probes are the expectation (xtask-harness/src/window/rgb565.rs).
+    Rgb565,
     /// UI mode: the probe sends the maximized control, then the suspended state through the proxy; the platform layer must log each as the toplevel's state (xtask-harness/src/window/suspended.rs; window lifecycle S0).
     Suspended,
     /// UI mode with the portrait fixture (xtask-harness/testdata/window-portrait): the readback and every layout are [`portrait_expected`] on the gate output.
@@ -386,6 +389,7 @@ impl Stage {
             Stage::Popups => "popups",
             Stage::Gles2 => "gles2",
             Stage::Gles1 => "gles1",
+            Stage::Rgb565 => "rgb565",
             Stage::Suspended => "suspended",
             Stage::AuxProcess => "aux-process",
             Stage::Portrait => "portrait",
@@ -411,6 +415,7 @@ impl Stage {
             | Stage::Hwui
             | Stage::Gles2
             | Stage::Gles1
+            | Stage::Rgb565
             | Stage::Portrait
             | Stage::Tiled
             | Stage::Orientation
@@ -537,6 +542,7 @@ fn takes_pictures(stage: Stage) -> bool {
             | Stage::Tiled
             | Stage::Gles2
             | Stage::Gles1
+            | Stage::Rgb565
             | Stage::Widgets
             | Stage::SurfaceView
             | Stage::WebView
@@ -710,6 +716,7 @@ fn marker(stage: Stage) -> &'static str {
         Stage::Popups => popups::MARKER,
         Stage::Gles2 => gles2::MARKER,
         Stage::Gles1 => gles1::MARKER,
+        Stage::Rgb565 => rgb565::MARKER,
     }
 }
 
@@ -2991,6 +2998,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         | Stage::Popups
         | Stage::Gles2
         | Stage::Gles1
+        | Stage::Rgb565
         | Stage::Suspended
         | Stage::AuxProcess
         | Stage::MouseTouch => {
@@ -3606,6 +3614,10 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
                 Some(capture_probe) => gles1::drive(p, &log, capture_probe),
                 None => Err(Miss::Wrong("no capture probe".to_owned())),
             },
+            (Stage::Rgb565, _, _) => match &capture_probe {
+                Some(capture_probe) => rgb565::drive(p, &log, capture_probe),
+                None => Err(Miss::Wrong("no capture probe".to_owned())),
+            },
             (Stage::Resize | Stage::Relaunch | Stage::Declared | Stage::StartFinish, _, _) => {
                 match &capture_probe {
                     Some(capture_probe) => drive_resize(p, &log, capture_probe),
@@ -3954,6 +3966,7 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
             c.subs
         }
         (Stage::Gles1, Some(_)) => gles1::checks(root, &app, display, &liveness, &captured),
+        (Stage::Rgb565, Some(_)) => rgb565::checks(root, &app, display, &liveness, &captured),
         (Stage::Suspended, Some(_)) => {
             let c = suspended::checks(&after_marker(&app, marker), &liveness);
             timed = c.timed;
@@ -4362,6 +4375,7 @@ fn fixture(stage: Stage, declared: bool, opener_stays: bool) -> &'static str {
         Stage::Popups => popups::FIXTURE,
         Stage::Gles2 => gles2_fixture::FIXTURE,
         Stage::Gles1 => gles1::FIXTURE,
+        Stage::Rgb565 => rgb565::FIXTURE,
         Stage::Portrait => PORTRAIT_FIXTURE,
         Stage::Orientation if declared => REQUEST_LANDSCAPE_FIXTURE,
         Stage::Orientation => ORIENTATION_FIXTURE,

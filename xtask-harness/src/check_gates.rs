@@ -211,6 +211,8 @@ pub const ROWS: &[Row] = &[
     Row::new(&["window", "--stage", "ui-block"], true, true).serial(),
     // a tiling compositor's first configure differs from the requested size: the app must lay out at the configured one
     Row::new(&["window", "--stage", "tiled"], true, true),
+    // a 565 window (cocos2d-x's RGB565 config request) allocates, draws and shows: the chooser finds a config, the presenter takes RG16 by dmabuf or its memory tier
+    Row::new(&["window", "--stage", "rgb565"], true, true),
     // a floating compositor that keeps the first commit's size for good: that commit must be the Task's dp size
     Row::new(&["window", "--stage", "opening"], true, true),
     Row::new(
