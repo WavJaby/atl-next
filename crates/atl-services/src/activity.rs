@@ -1348,6 +1348,8 @@ impl ActivityManager {
             Ok(()) => {}
             Err(Refusal::Code { code, .. }) => return Ok(code),
             Err(Refusal::Security(msg)) => return Err(security(msg)),
+            // an aborted start reads as success outside (getExternalResult); a shell start has no background check, so none arises here
+            Err(Refusal::Aborted(_)) => return Ok(activity_start::START_SUCCESS),
         }
         let Some(p) = p else {
             return Ok(activity_start::START_CLASS_NOT_FOUND);
