@@ -400,6 +400,13 @@ pub fn rustc_target_features(isa: &str) -> Result<String> {
 /// The base is the riscv64gc Rust target's (G = IMAFD_Zicsr_Zifencei, plus C); the implications are the RISC-V unprivileged ISA's. rv64 only: zcf (C with F) is an rv32 rule.
 pub fn isa_closure(isa: &str) -> Result<BTreeSet<String>> {
     const BASE: [&str; 8] = ["i", "m", "a", "f", "d", "c", "zicsr", "zifencei"];
+    let mut set: BTreeSet<String> = BASE.iter().map(|e| e.to_string()).collect();
+    set.extend(isa_extensions(isa)?);
+    Ok(close_extensions(set))
+}
+
+/// `set` plus every extension the RISC-V unprivileged ISA implies for it (a CPU's reported list is closed the same way: the kernel's `isa` line omits implied ones).
+pub fn close_extensions(mut set: BTreeSet<String>) -> BTreeSet<String> {
     const IMPLIED: [(&[&str], &[&str]); 6] = [
         (&["m"], &["zmmul"]),
         (&["a"], &["zaamo", "zalrsc"]),
@@ -408,8 +415,6 @@ pub fn isa_closure(isa: &str) -> Result<BTreeSet<String>> {
         (&["c"], &["zca"]),
         (&["c", "d"], &["zcd"]),
     ];
-    let mut set: BTreeSet<String> = BASE.iter().map(|e| e.to_string()).collect();
-    set.extend(isa_extensions(isa)?);
     loop {
         let before = set.len();
         for (premises, implied) in IMPLIED {
@@ -418,7 +423,7 @@ pub fn isa_closure(isa: &str) -> Result<BTreeSet<String>> {
             }
         }
         if set.len() == before {
-            return Ok(set);
+            return set;
         }
     }
 }
