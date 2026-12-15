@@ -14,7 +14,7 @@ use xtask::prebuilt::{self, Record};
 use crate::{cargo_command, cdylib, unit_use};
 
 /// The release binaries (`<out>/cargo/release/<name>`) as (package, bin name): the broker's helpers and atld (atld_run), binderd (binder.rs), the gates' probes.
-const BINS: [(&str, &str); 9] = [
+const BINS: [(&str, &str); 11] = [
     ("atl-binderd", "atl-binderd"),
     // atld's Vulkan driver set and loader check (`--vk-probe`)
     ("atl-vulkan-driver", "atl-vulkan-driver-probe"),
@@ -27,6 +27,9 @@ const BINS: [(&str, &str); 9] = [
     ("atl-engine-cpuinfo", "atl-engine-cpuinfo"),
     // the labwc setup a remote test run starts on its target beside its labwc (remote.rs `nested_headless_script`)
     ("atl-labwc-setup", "atl-labwc-setup"),
+    // the product's own executables (atl `PRODUCT_BINS`), which `cargo xtask dist` ships
+    ("atl", "atl"),
+    ("atl-launch", "atl-launch"),
 ];
 
 /// atld runs: the native bridge's dir on every app's library path (atld_run).

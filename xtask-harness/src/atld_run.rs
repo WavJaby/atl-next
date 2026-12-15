@@ -541,7 +541,7 @@ pub struct Runtime {
     pub java_out: PathBuf,
     pub apk: ApkTools,
     /// Every host path atld is given, by the product's install table (atl `Input`): the build dir's executables, ART, libraries, fonts, HALs and VINTF fragments; the optional parts ([`Runtime::with_gralloc`], [`Runtime::with_keystore`], [`Runtime::with_qemu_engine`]) set their inputs.
-    /// Its placed rows, keyboards, boot jars and ABIs stay empty here: [`Runtime::atld_command`] fills them from the fields below, which gates mutate.
+    /// Its placed rows, keyboards, boot jars and ABIs stay empty here: [`Runtime::tree`] fills them from the fields below, which gates mutate.
     install: atl::Tree,
     /// What a remote run starts beside its own labwc on the target (remote.rs `nested_headless_script`); atld never sees it.
     labwc_setup: PathBuf,
@@ -2451,11 +2451,36 @@ impl Runtime {
         Ok(())
     }
 
+    /// The product's tree as this runtime composes it: the install table's host paths plus the placed rows (GL driver, native-bridge guest, media files and a gate's fixtures), keyboards, boot jars and ABIs.
+    /// [`Runtime::atld_command`] and the dist writer ([`crate::dist`]) both read it.
+    pub fn tree(&self) -> atl::Tree {
+        let mut tree = self.install.clone();
+        tree.placed = self
+            .gl_driver
+            .iter()
+            .chain(&self.native_bridge_guest)
+            .chain(&self.fixture_files)
+            .chain(&self.platform_files)
+            .cloned()
+            .collect();
+        tree.keyboards = atl::keyboard_rows(&self.keychars);
+        tree.boot.clone_from(&self.art.boot);
+        tree.abis = self
+            .abis
+            .iter()
+            .map(|a| atl::Abi {
+                abi: a.abi.clone(),
+                isa: a.isa.clone(),
+            })
+            .collect();
+        tree
+    }
+
     /// atld's command for `run`, and the files it wrote under `run.scratch` (the package and permission files it reads).
     fn atld_command(&self, run: &Run) -> Result<(Command, Vec<PathBuf>)> {
         let mut written = Vec::new();
-        let install = &self.install;
-        let keychars = atl::keyboard_rows(&self.keychars);
+        let tree = self.tree();
+        let install = &tree;
         let mut staged: Vec<&Path> = [
             Input::ArtLibDir,
             Input::NativeBridgeLibDir,
@@ -2471,7 +2496,7 @@ impl Runtime {
                 .into_iter()
                 .flat_map(|(_, files)| files.iter().map(PathBuf::as_path)),
         );
-        staged.extend(keychars.iter().map(|(f, _)| f.as_path()));
+        staged.extend(tree.keyboards.iter().map(|(f, _)| f.as_path()));
         staged.extend(self.gl_driver.iter().map(|(f, _)| f.as_path()));
         staged.extend(self.native_bridge_guest.iter().map(|(f, _)| f.as_path()));
         crate::licenses::refuse_test_only(&staged, &self.test_only)?;
@@ -2506,25 +2531,6 @@ impl Runtime {
                 .args(inner.get_args());
         }
         // the product's argument list (atl `atld_argv`, shared with `atl run`) over this run's tree; the gates' knobs follow it
-        let mut tree = install.clone();
-        tree.placed = self
-            .gl_driver
-            .iter()
-            .chain(&self.native_bridge_guest)
-            .chain(&self.fixture_files)
-            .chain(&self.platform_files)
-            .cloned()
-            .collect();
-        tree.keyboards = keychars;
-        tree.boot.clone_from(&self.art.boot);
-        tree.abis = self
-            .abis
-            .iter()
-            .map(|a| atl::Abi {
-                abi: a.abi.clone(),
-                isa: a.isa.clone(),
-            })
-            .collect();
         let mut session = atl::Session::product(
             run.root.clone(),
             self.data_root
