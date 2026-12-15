@@ -418,6 +418,11 @@ pub(super) extern "C" fn pthread_gettid_np(handle: usize) -> i32 {
     thread::tid_of(handle).filter(|&t| t != 0).unwrap_or(-1)
 }
 
+/// `int __clone_for_fork(void)`: the clone step of the guest bionic's `fork()` (NBS makes it a stub; bionic's own runs the atfork handlers around it and, in the child, its fdsan / fdtrack reset). Host `fork()`, as a native Linux program's: the host libraries' atfork handlers run (QEMU's RCU prefork among them), the child is the calling thread alone. Its answer is bionic's: the child's pid in the parent, 0 in the child, -1 with errno set.
+pub(super) extern "C" fn clone_for_fork() -> i32 {
+    thread::fork()
+}
+
 /// The glibc rows whose first parameter is a `pthread_t` and that leave the thread's life alone: the handle mapped (thread.rs `glibc_of`), the rest passed as they are. Every such function takes at most three more int lanes (`pthread_sigqueue`'s `union sigval` is one, an INTEGER-class union in SysV and one register in AAPCS64) and answers an `int` errno.
 pub(super) const BY_HANDLE: [&str; 8] = [
     "pthread_getcpuclockid",

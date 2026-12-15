@@ -248,6 +248,49 @@ pub fn adopt_record(record: usize) {
     RECORD.with(|r| r.set(record));
 }
 
+/// A lock that a panic elsewhere poisoned is still a lock: its guard is what [`fork`] holds across the fork.
+fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// bionic `__clone_for_fork` (fork.cpp) on a glibc host: `fork()` from the calling thread, which alone survives in the child. Parent: the child's pid, or -1 with the guest's errno set. Child: 0, its record carries its own tid and cached pid (bionic's `clone(CLONE_CHILD_SETTID, &self->tid)` and `set_cached_pid(gettid())`), and every other thread's entry is gone (their records stay as bionic's own thread list leaves them, but no handle maps to a glibc thread that no longer exists).
+/// This file's locks are held across the fork, so the child never inherits one that another thread held. Engine state outside this file (JNI handle tables, the symbol-handle cache) is not held: the child is expected to `exec` or `_exit` before it crosses to any of it.
+pub fn fork() -> i32 {
+    let record = current();
+    let mut threads = locked(&THREADS);
+    let _dtors = locked(&GUEST_DTORS);
+    let _tls = locked(&STATIC_TLS);
+    // SAFETY: plain fork of a multi-threaded process; the child continues in guest code that, as after any fork, only runs until `exec` / `_exit`.
+    let pid = unsafe { libc::fork() };
+    match pid {
+        // deliberate break (`--features break-fork_keep_ids`): the child keeps the parent's tid and cached pid (g2 `forkIds`)
+        0 if cfg!(atl_nb_fork_keep_ids) => {}
+        0 => {
+            threads.retain(|t| t.record == record);
+            // SAFETY: plain syscall without arguments.
+            let tid = unsafe { libc::gettid() };
+            let a = abi();
+            let (shift, width) = a.pid_bits;
+            let mask = ((1u32 << width) - 1) << shift;
+            // SAFETY: this thread's live record of the generated layout (`build`): `tid` is `pid_t`, the pid unit a `uint32_t` whose other bit (`vforked_`) stays.
+            unsafe {
+                let rec = record as *mut u8;
+                rec.add(a.tid).cast::<i32>().write_volatile(tid);
+                let unit = rec.add(a.pid_unit).cast::<u32>();
+                unit.write_volatile(
+                    (unit.read_volatile() & !mask) | (((tid as u32) << shift) & mask),
+                );
+            }
+        }
+        -1 => {
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            set_guest_errno(errno);
+        }
+        _ => {}
+    }
+    pid
+}
+
 /// Join's end (intercepts.rs `pthread_join` after glibc's): the thread has exited, its record goes.
 pub fn joined(handle: usize) {
     let handle = record_of(handle);

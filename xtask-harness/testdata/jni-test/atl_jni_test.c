@@ -35,6 +35,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/system_properties.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define JNI_CLS "atl/bridge1/testlib/AtlJniTest"
@@ -83,6 +84,89 @@ JNI_FN(jint, errnoRoundTrip)(JNIEnv *env, jclass cls)
         return -1;
     }
     return errno; // ENOENT = 2
+}
+
+// Fork gate (atl-native-bridge g2): bionic fork() -> the bridge's __clone_for_fork host side. The values below are this file's own contract, which g2 states again as its expectations.
+#define FORK_CHILD_STATUS 42
+#define FORK_EXEC_STATUS 7
+#define FORK_STR_(x) #x
+#define FORK_STR(x) FORK_STR_(x)
+
+// waitpid of `pid`: its exit status; 1000 + signal when it was killed; -1 when waitpid answered another pid
+static int fork_reap(pid_t pid)
+{
+    int status = 0;
+    pid_t got;
+    do {
+        got = waitpid(pid, &status, 0);
+    } while (got < 0 && errno == EINTR);
+    if (got != pid)
+        return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 1000 + WTERMSIG(status);
+}
+
+// The child leaves with FORK_CHILD_STATUS; the parent answers what waitpid saw.
+JNI_FN(jint, forkExit)(JNIEnv *env, jclass cls)
+{
+    pid_t pid = fork();
+    if (pid < 0)
+        return -2;
+    if (pid == 0)
+        _exit(FORK_CHILD_STATUS);
+    return fork_reap(pid);
+}
+
+static volatile int atfork_seen; // bit 0 prepare, 1 parent, 2 child: each in the process whose copy of the variable it is
+static void atfork_prepare(void) { atfork_seen |= 1; }
+static void atfork_parent(void) { atfork_seen |= 2; }
+static void atfork_child(void) { atfork_seen |= 4; }
+
+// bionic's fork semantics: the atfork handlers (prepare + parent in the parent, prepare + child in the child), the child's cached pid and thread id are its own (getpid() != the parent's, getpid() == gettid(), pthread_gettid_np(pthread_self()) == gettid()), the parent's pid is the child's. The child leaves with the bits of what failed; the parent answers that, or 200 + its own failed bits.
+JNI_FN(jint, forkIds)(JNIEnv *env, jclass cls)
+{
+    static int registered;
+    if (!registered) {
+        if (pthread_atfork(atfork_prepare, atfork_parent, atfork_child) != 0)
+            return -3;
+        registered = 1;
+    }
+    pid_t parent = getpid();
+    atfork_seen = 0;
+    pid_t pid = fork();
+    if (pid < 0)
+        return -2;
+    if (pid == 0) {
+        int bad = 0;
+        if (getpid() == parent)
+            bad |= 1;
+        if (getpid() != gettid())
+            bad |= 2;
+        if (pthread_gettid_np(pthread_self()) != gettid())
+            bad |= 4;
+        if (atfork_seen != (1 | 4))
+            bad |= 8;
+        _exit(bad);
+    }
+    int child = fork_reap(pid);
+    int bad = 0;
+    if (getpid() != parent)
+        bad |= 1;
+    if (atfork_seen != (1 | 2))
+        bad |= 2;
+    return bad ? 200 + bad : child;
+}
+
+// The child execs a shell that exits FORK_EXEC_STATUS; 127 from the child means the exec failed.
+JNI_FN(jint, forkExec)(JNIEnv *env, jclass cls)
+{
+    pid_t pid = fork();
+    if (pid < 0)
+        return -2;
+    if (pid == 0) {
+        execl("/bin/sh", "sh", "-c", "exit " FORK_STR(FORK_EXEC_STATUS), (char *)NULL);
+        _exit(127);
+    }
+    return fork_reap(pid);
 }
 
 // Guest liblog (AOSP's, built for the guest) -> /dev/socket/logdw; returns __android_log_print's 1, which it returns whether or not the line reached anyone, so the gate reads the line from the app log

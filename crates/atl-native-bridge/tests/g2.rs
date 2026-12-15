@@ -3,8 +3,8 @@
 //! Spike gate g2 (bridge-1 route N): the guest linker `dlopen`s an NDK-built app library and its native functions run, the host thread intact after each call.
 //! Library: `libatl-jni-test.so` built by NDK r29 for android-29 (native ELF TLS: `__thread` through the guest's `__tls_get_addr`), linked against guest `libc++_shared.so`; it dlopens `libatl-jni-sibling.so` itself.
 //! Env: tests/common/mod.rs, plus `ATL_NB_TESTLIB`; SKIP without them. Its JNI functions are called with env = cls = NULL: the ones called use neither.
-//! Checks per call: the return value, then FS == host and the host probe. Calls: `tlsCounter` x2 (1 then 2: one guest TLS slot kept across crossings), `errnoRoundTrip` (ENOENT through guest errno), `dlopenSibling` (guest dlopen + dlsym from guest code: 42), `cppThrowCatch` (libc++ throw + unwind through guest `dl_iterate_phdr`: 1).
-//! Deliberate break: `--features break-no_fs_restore` -> the first call's FS check fails. Control, every run: a library the guest cannot find gives NULL (the dlopen check responds).
+//! Checks per call: the return value, then FS == host and the host probe. Calls: `tlsCounter` x2 (1 then 2: one guest TLS slot kept across crossings), `errnoRoundTrip` (ENOENT through guest errno), `dlopenSibling` (guest dlopen + dlsym from guest code: 42), `cppThrowCatch` (libc++ throw + unwind through guest `dl_iterate_phdr`: 1), `forkExit` / `forkIds` / `forkExec` (guest bionic `fork()` on the host's `fork`: the child's `_exit` status, its atfork handlers and own tid / cached pid, an exec; statuses are the fixture's constants).
+//! Deliberate break: `--features break-no_fs_restore` -> the first call's FS check fails. `--features break-fork_keep_ids` (xtask `test nb-identity --break-fork`) -> `forkIds` fails. Control, every run: a library the guest cannot find gives NULL (the dlopen check responds).
 #![allow(
     clippy::print_stdout,
     clippy::print_stderr,
@@ -23,7 +23,7 @@ const LIB: &CStr = c"libatl-jni-test.so";
 const PREFIX: &str = "Java_atl_bridge1_testlib_AtlJniTest_";
 
 /// (function, expected return) in call order; values from apk/bridge1-testlib/src (atl_jni_test.c, atl_jni_cxx.cpp).
-const CALLS: [(&str, usize); 5] = [
+const CALLS: [(&str, usize); 8] = [
     ("tlsCounter", 1),
     ("tlsCounter", 2),
     // ENOENT
@@ -31,6 +31,12 @@ const CALLS: [(&str, usize); 5] = [
     // atl_jni_sibling.c atl_sibling_answer
     ("dlopenSibling", 42),
     ("cppThrowCatch", 1),
+    // bionic fork() through the host's `__clone_for_fork` (engine/thread.rs `fork`): the child `_exit`s 42 and the parent's waitpid reads it (atl_jni_test.c FORK_CHILD_STATUS)
+    ("forkExit", 42),
+    // the child's atfork handlers, cached pid and tid are its own: it exits with the bits of what failed, 0 when none (the parent adds 200 for its own)
+    ("forkIds", 0),
+    // the child execs `/bin/sh -c "exit 7"` (atl_jni_test.c FORK_EXEC_STATUS)
+    ("forkExec", 7),
 ];
 
 fn sym(g: &mut Guest, dlsym: usize, h: usize, name: &str) -> Result<usize, String> {

@@ -350,6 +350,8 @@ fn shim(name: &str) -> Option<usize> {
         "pthread_join" => super::intercepts::pthread_join as *const () as usize,
         "pthread_detach" => super::intercepts::pthread_detach as *const () as usize,
         "pthread_gettid_np" => super::intercepts::pthread_gettid_np as *const () as usize,
+        // bionic fork()'s clone step: host fork, then the child's guest record (both engines)
+        "__clone_for_fork" => super::intercepts::clone_for_fork as *const () as usize,
         // tr-first blocker 4: the handle-mapped glibc rows (build.rs `SHIMS`, intercepts.rs `BY_HANDLE`)
         n if super::intercepts::by_handle_fn(n).is_some() => super::intercepts::by_handle_fn(n)?,
         // Q7-7 / bridge-keydtor: both engines (`Engine::end_call`)

@@ -204,6 +204,8 @@ const SHIMS: &[&str] = &[
     "pthread_join",
     "pthread_detach",
     "pthread_gettid_np",
+    // intercepts.rs `clone_for_fork`: bionic `fork()`'s clone step (the one NBS leaves to the bridge): glibc `fork`, then the child's record carries its own tid and cached pid
+    "__clone_for_fork",
     // intercepts.rs: ends the start routine's guest call (`Engine::end_call`)
     "pthread_exit",
     // intercepts.rs: the guest destructor wrapped for glibc's thread-exit list, as NBS cxa_trampolines.cc wraps it for the host's
@@ -913,6 +915,8 @@ const ILP32_SHIMS: &[&str] = &[
     "pthread_detach",
     "pthread_gettid_np",
     "pthread_exit",
+    // intercepts.rs: no argument, an int result; the child's record is written by the guest's own layout (thread.rs `abi`)
+    "__clone_for_fork",
     // intercepts.rs: a guest function and its argument, both lane values, kept as words; the dso handle unused
     "native_bridge___cxa_thread_atexit_impl",
     // intercepts.rs `BY_HANDLE`: the handle mapped, the rest lane values or pointers to ints, chars and `sched_param` (one int on both)
@@ -979,6 +983,19 @@ fn cxa_thread_atexit_decl(up: &Upstreams) -> Result<String> {
     Ok(format!("{}\n", &text[start..=end]))
 }
 
+/// bionic's own declaration of `__clone_for_fork` (no header declares it; `fork.cpp` defines it, `extern "C"` through `__BIONIC_WEAK_FOR_NATIVE_BRIDGE_INLINE`): the prototype `int __clone_for_fork(void);`, checked against the definition at the pin so a changed signature fails the build.
+fn clone_for_fork_decl(up: &Upstreams) -> Result<String> {
+    const REL: &str = "bionic/libc/bionic/fork.cpp";
+    let path = up.aosp(REL);
+    buildscript::rerun_if_changed(&path);
+    let text = std::fs::read_to_string(&path).with_context(|| path.display().to_string())?;
+    ensure!(
+        text.contains("\nint __clone_for_fork() {"),
+        "{REL}: no `int __clone_for_fork()` definition (the prototype in build.rs `clone_for_fork_decl` is stale)"
+    );
+    Ok("extern \"C\" int __clone_for_fork(void);\n".to_owned())
+}
+
 /// The libc stubs' prototypes in two bionic views, `guest` (the guest's row) and `host` (the host arch's row): an ILP32 table classifies each bound libc row by them ([`libc_entries`]).
 fn libc_prototypes(
     up: &Upstreams,
@@ -1010,7 +1027,7 @@ fn libc_view(up: &Upstreams, row: &buildscript::ArchRow, name: &str) -> Result<T
     Ok(t)
 }
 
-/// One libc unit: `headers` and the NBS `__cxa_thread_atexit_impl` declaration in `unit`, parsed in `views`. Declarations count only from the headers themselves (`Source::also`), each in bionic's public or platform include dir.
+/// One libc unit: `headers`, the NBS `__cxa_thread_atexit_impl` declaration and bionic's `__clone_for_fork` one in `unit`, parsed in `views`. Declarations count only from the headers themselves (`Source::also`), each in bionic's public or platform include dir.
 fn libc_interface(
     up: &Upstreams,
     unit: &std::path::Path,
@@ -1024,6 +1041,7 @@ fn libc_interface(
         .map(|h| format!("#include <{h}>\n"))
         .collect();
     text.push_str(&cxa_thread_atexit_decl(up)?);
+    text.push_str(&clone_for_fork_decl(up)?);
     std::fs::write(unit, text)?;
     let mut also = Vec::new();
     for h in headers {
@@ -3074,6 +3092,8 @@ const BREAKS: &[(&str, &str)] = &[
     ("main_tls_dtor_unbound", "atl_nb_main_tls_dtor_unbound"),
     // P4b s3e (engine/thread.rs `run_cleanup`): the guest record's cleanup handlers never run at thread exit (qemu-linker gate, qemu_main status 8)
     ("exit_skip_cleanup", "atl_nb_exit_skip_cleanup"),
+    // engine/thread.rs `fork`: the forked child's record keeps the parent's tid and cached pid (g2, `forkIds`)
+    ("fork_keep_ids", "atl_nb_fork_keep_ids"),
     // Q6-2 (engine/dispatch.rs `call_object`): x3 and x4 exchanged, so CallStaticIntMethod(2, 3) reaches the host as (3, 2) (qemu-jni gate, `c`)
     ("jni_swap", "atl_nb_jni_swap"),
     // Q6-7 (engine/va_list.rs `fp`): a guest va_list's fp arguments are read from its integer save area (qemu-jni gate, `V`)

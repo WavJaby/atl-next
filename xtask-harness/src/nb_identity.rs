@@ -27,6 +27,9 @@ pub(crate) const PACKAGE: &str = "atl-native-bridge";
 pub(crate) const GATES: [&str; 5] = ["g1", "g2", "g3", "g4", "g5"];
 /// The arches.toml row whose NB build and guest libraries this runs (the identity guest is the host arch).
 pub(crate) const ARCH: &str = "x86_64";
+const G2: &str = "g2";
+/// g2's break: built with feature `break-fork_keep_ids` (build.rs `BREAKS`).
+const G2_BREAK: &str = "fork_keep_ids";
 const G4: &str = "g4";
 /// g4's break: built with feature `break-g4_break` (build.rs `BREAKS`).
 const G4_BREAK: &str = "g4_break";
@@ -44,6 +47,9 @@ pub struct Args {
     /// Deliberate break: g4 built with `break-g4_break` (syscalls on the crossed path): the band must fail.
     #[arg(long)]
     pub break_g4: bool,
+    /// Deliberate break: g2 built with `break-fork_keep_ids` (the forked child keeps the parent's tid and cached pid): the fork row must fail.
+    #[arg(long)]
+    pub break_fork: bool,
 }
 
 pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
@@ -55,7 +61,11 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     // the faults the starvation rule weighs: one Late (g4's band) alone is excused
     let mut faults: Vec<Miss> = Vec::new();
     for gate in GATES {
-        let brk = (args.break_g4 && gate == G4).then_some(G4_BREAK);
+        let brk = match gate {
+            G4 if args.break_g4 => Some(G4_BREAK),
+            G2 if args.break_fork => Some(G2_BREAK),
+            _ => None,
+        };
         match gate_run(root, &dir, &env, gate, brk) {
             Ok(stdout) if gate == G4 => match g4_band(&stdout) {
                 Ok(text) => println!("g4 band: {text}"),
