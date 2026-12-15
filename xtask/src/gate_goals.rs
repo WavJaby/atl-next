@@ -379,6 +379,8 @@ pub const GATES: &[(&str, GoalsOf)] = &[
             "libjavacrypto",
         ]))
     }),
+    // the install tree is composed by the runtime run-apk runs (dist.rs)
+    ("dist", || app().with(keystore_daemons())),
     ("run-apk", || app().with(keystore_daemons())),
     // a riscv64 host's libz (its V-tier TU) and libunwindstack (vlenb in a ucontext unwind), run under qemu-user (rv_qemu.rs)
     ("rv-qemu", || Goals::host(&["libz", "libunwindstack"])),
@@ -404,6 +406,10 @@ pub const OUTSIDE_CHECK_ROWS: &[(&str, &str)] = &[
     (
         "cts",
         "CTS failures are progress data; the command checks regressions only with a saved baseline.",
+    ),
+    (
+        "dist",
+        "Writes the install tree; its check row comes with the dist gate (plan RI2a).",
     ),
     ("drive", "check runs its quick form, row drive-tap."),
     ("es1-angle", "Standalone ANGLE ES1 spike."),
