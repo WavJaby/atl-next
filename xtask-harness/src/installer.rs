@@ -14,6 +14,10 @@
 //! 6. `feature`: an app linked here requesting CAMERA only with `<required-feature android.hardware.camera>` -> on this device (no declared features, the installer gets no `--feature`) AOSP drops the request (ParsingPackageUtils.java:1464-1471): no uses-permission.
 //! 8. `libraries`: an app linked here declaring an `<instrumentation>` and `<uses-library>` required, optional, optional-then-required and both ways -> PackageInfo's instrumentation and the uses-library frame equal the xmltree oracle
 //!    (AOSP's merge rule, ParsingPackageUtils.parseUsesLibrary). Checks 1-3 compare both against their rows' xmltree too.
+//! 9. `multi-*`: apps linked here with `android:multiArch="true"` and `lib/<abi>/libatlmulti.so` (a distinct payload per ABI) for chosen ABIs of the device's two lists (`ro.product.cpu.abilist64` / `abilist32`), target SDK 34 or 35, `android:use32bitAbi` true or false.
+//!    The oracle (`multi_arch_want`, written from derivePackageAbi:387-475 over the lists and the ABIs the fixture's zip carries, never the installer's code): primary = the first 64-bit-list ABI the zip carries, secondary = the first 32-bit-list one, swapped by use32bitAbi; a list that has ABIs and matches none of them
+//!    while the zip carries libraries is `INSTALL_FAILED_MULTI_ARCH_NOT_MATCH_ALL_NATIVE_ABIS` (-131) at target SDK 35+ (`Flags.forceMultiArchNativeLibsMatch`, enabled read-only in every pinned release; the property set has no `ro.dalvik.vm.isa.*`, so every listed ABI is native) and no error below it.
+//!    Each ABI's lib dir holds exactly `libatlmulti.so` with that ABI's payload sha256; the two dirs differ.
 //!
 //! The installer's output is frames of upstream parcels (atl-services-types installer_output); every check reads it decoded by atl-services (`installed::decode`, through atl-installer-dump).
 //! 7. `alto-corrupt-length`, `alto-truncated-parcel`: check 1's output with its first frame length past the end, and with the PackageInfo parcel cut by 8 bytes -> the decode refuses each by name, decoding nothing.
@@ -21,7 +25,8 @@
 //! Measured: the installer's VM start, lite parse, full parse and natives times (its stderr `time-ms` line) and the process wall time of each run.
 //! Breaks: `--break drop-split` (check 1's dir without its split: splits, primary ABI and libraries must turn red); `--break abi-x86_64` (the device's ABI lists are x86_64 only, so the row's arm64 libraries match nothing: AOSP's no-match, `native error -113`, must turn check 1 red);
 //! `--break feature` (check 6's installer is told the device has android.hardware.camera: the forwarder's hasFeature answers true, uses-permission must turn red);
-//! `--break libraries` (check 8's installer parses a variant with the optional library required and no instrumentation, against the original's oracle: uses-library and instrumentation must both turn red).
+//! `--break libraries` (check 8's installer parses a variant with the optional library required and no instrumentation, against the original's oracle: uses-library and instrumentation must both turn red);
+//! `--break multi-arch` (check 9's `multi-use32` installer gets the `use32bitAbi=false` manifest while the oracle expects the swap: primary-abi and secondary-abi must turn red).
 //! Every installer run is spawned through the broker's installer profile (atl-broker `spawn_installer`, plan 4b M5): the runtime, framework-res, the api-impl dex and the package dir read-only at their own paths, one output dir read-write,
 //! no network namespace, no binder, the measured installer seccomp filter, the installer's own uid. The verdict counts the seccomp denials dmesg recorded during the run (kill mode: a denial also ends the process with SIGSYS).
 //! Breaks, each must turn the gate red and name the refusal: `read-outside` (alto's package dir is not in the view: ENOENT), `write-outside` (alto's output dir is inside the read-only package dir: EROFS),
@@ -67,6 +72,13 @@ const FEATURE: &str = "android.hardware.camera";
 const FEATURE_PERMISSION: &str = "android.permission.CAMERA";
 const BREAK_FEATURE: &str = "feature";
 const BREAK_LIBRARIES: &str = "libraries";
+/// Break `multi-arch` (check 9): the `use32bitAbi` case's installer gets the manifest without it.
+const BREAK_MULTI_ARCH: &str = "multi-arch";
+/// Check 9's library name (one per ABI dir, a distinct payload per ABI).
+const MULTI_LIB: &str = "libatlmulti.so";
+/// PackageManager.INSTALL_FAILED_MULTI_ARCH_NOT_MATCH_ALL_NATIVE_ABIS, and the target SDK from which `Flags.forceMultiArchNativeLibsMatch` applies (VANILLA_ICE_CREAM).
+const MULTI_ARCH_NOT_MATCH_ALL: i32 = -131;
+const FORCE_MATCH_SDK: i32 = 35;
 /// The M5 breaks (module doc): each must turn the gate red with the refusal named.
 const BREAK_READ_OUTSIDE: &str = "read-outside";
 const BREAK_WRITE_OUTSIDE: &str = "write-outside";
@@ -107,8 +119,9 @@ pub struct Args {
     out: Option<PathBuf>,
     /// Deliberate break that must turn the gate red with the refusal named (module doc): `drop-split` (check 1: no config split in the dir), `abi-x86_64` (check 1: the device's ABI lists are x86_64 only, so the row's arm64 libraries match nothing), `feature` (check 6: the installer is told the device has android.hardware.camera),
     /// `read-outside`, `write-outside`, `no-framework-res` (check 1's view lacks its package dir / its output dir is read-only / framework-res), `net` (the probe in the profile reaches for TCP).
-    /// `libraries` (check 8's installer parses an APK whose optional library is required and which has no instrumentation; the oracle stays the original's).
-    #[arg(long, value_parser = ["drop-split", "abi-x86_64", "feature", BREAK_LIBRARIES, BREAK_READ_OUTSIDE, BREAK_WRITE_OUTSIDE, BREAK_NO_FRAMEWORK, BREAK_NET])]
+    /// `libraries` (check 8's installer parses an APK whose optional library is required and which has no instrumentation; the oracle stays the original's),
+    /// `multi-arch` (check 9's use32bitAbi case is installed without use32bitAbi; the oracle expects the swap).
+    #[arg(long, value_parser = ["drop-split", "abi-x86_64", "feature", BREAK_LIBRARIES, BREAK_MULTI_ARCH, BREAK_READ_OUTSIDE, BREAK_WRITE_OUTSIDE, BREAK_NO_FRAMEWORK, BREAK_NET])]
     r#break: Option<String>,
     /// Print each installer command and its output.
     #[arg(long)]
@@ -293,6 +306,145 @@ fn link_libraries(tools: &ApkTools, work: &Path, broken: bool) -> Result<PathBuf
     )
 }
 
+/// Check 9's payload of one ABI's library: distinct per ABI, so a lib dir's sha256 names the ABI it was copied from.
+fn multi_payload(abi: &str) -> Vec<u8> {
+    format!("atl multi-arch fixture {abi}\n").into_bytes()
+}
+
+/// Check 9's app `org.atl.fixture.multiarch` in `<work>/fixture-<name>`: `android:multiArch="true"`, `android:use32bitAbi`, `targetSdkVersion`, and `lib/<abi>/libatlmulti.so` for each of `abis`.
+fn link_multi_arch(
+    tools: &ApkTools,
+    work: &Path,
+    name: &str,
+    target_sdk: i32,
+    use32: bool,
+    abis: &[String],
+) -> Result<PathBuf> {
+    let libs: Vec<(String, Vec<u8>)> = abis
+        .iter()
+        .map(|abi| (format!("lib/{abi}/{MULTI_LIB}"), multi_payload(abi)))
+        .collect();
+    link_with_libs(
+        tools,
+        &work.join(format!("fixture-{name}")),
+        &format!(
+            "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" package=\"org.atl.fixture.multiarch\" android:versionCode=\"1\">\n  <uses-sdk android:minSdkVersion=\"24\" android:targetSdkVersion=\"{target_sdk}\"/>\n  <application android:hasCode=\"false\" android:multiArch=\"true\" android:use32bitAbi=\"{use32}\"/>\n</manifest>\n"
+        ),
+        &libs,
+    )
+}
+
+/// What AOSP's multi-arch `derivePackageAbi` must give a package (module doc check 9).
+#[derive(Debug, PartialEq, Eq)]
+enum MultiWant {
+    Installed {
+        primary: Option<String>,
+        secondary: Option<String>,
+    },
+    /// `native error <code>`
+    Refused(i32),
+}
+
+/// Check 9's oracle, from derivePackageAbi:387-475 over the device's two ABI lists and the ABIs the fixture's zip carries a library for (not the installer's code): each list picks the first of its ABIs the zip carries;
+/// the 64-bit list's is primary, the 32-bit list's secondary, swapped by `use32bitAbi` when both exist. A non-empty list with no pick while the zip carries libraries is NO_MATCHING_ABIS for that list: an error only once the match is forced
+/// (`Flags.forceMultiArchNativeLibsMatch`, target SDK 35+; every listed ABI is native here, so the natively supported lists equal the device's).
+fn multi_arch_want(
+    abis32: &[String],
+    abis64: &[String],
+    carried: &[String],
+    use32: bool,
+    target_sdk: i32,
+) -> MultiWant {
+    let pick = |list: &[String]| list.iter().find(|a| carried.contains(a)).cloned();
+    let (p32, p64) = (pick(abis32), pick(abis64));
+    let unmatched = [(abis32, &p32), (abis64, &p64)]
+        .iter()
+        .any(|(list, pick)| !list.is_empty() && pick.is_none());
+    if target_sdk >= FORCE_MATCH_SDK && !carried.is_empty() && unmatched {
+        return MultiWant::Refused(MULTI_ARCH_NOT_MATCH_ALL);
+    }
+    let (primary, secondary) = match (p64, p32) {
+        (Some(a64), Some(a32)) if use32 => (Some(a32), Some(a64)),
+        (Some(a64), Some(a32)) => (Some(a64), Some(a32)),
+        (only, None) | (None, only) => (only, None),
+    };
+    MultiWant::Installed { primary, secondary }
+}
+
+/// Check 9's cases: which ABIs the zip carries, the target SDK, `use32bitAbi`.
+struct MultiCase {
+    name: &'static str,
+    target_sdk: i32,
+    use32: bool,
+    carries: Carries,
+}
+
+#[derive(Clone, Copy)]
+enum Carries {
+    /// every ABI of both lists: each list's first is the pick
+    All,
+    /// the last ABI of each list: the pick is not the first
+    LastOfEach,
+    /// the first 64-bit ABI alone: the 32-bit list has no match
+    Only64,
+}
+
+impl Carries {
+    fn abis(self, abis32: &[String], abis64: &[String]) -> Vec<String> {
+        match self {
+            Carries::All => abis64.iter().chain(abis32).cloned().collect(),
+            Carries::LastOfEach => abis64
+                .last()
+                .into_iter()
+                .chain(abis32.last())
+                .cloned()
+                .collect(),
+            Carries::Only64 => abis64.first().cloned().into_iter().collect(),
+        }
+    }
+}
+
+const MULTI_CASES: [MultiCase; 6] = [
+    MultiCase {
+        name: "multi-all",
+        target_sdk: 34,
+        use32: false,
+        carries: Carries::All,
+    },
+    MultiCase {
+        name: "multi-last",
+        target_sdk: 34,
+        use32: false,
+        carries: Carries::LastOfEach,
+    },
+    MultiCase {
+        name: "multi-use32",
+        target_sdk: 34,
+        use32: true,
+        carries: Carries::All,
+    },
+    MultiCase {
+        name: "multi-64-only",
+        target_sdk: 34,
+        use32: false,
+        carries: Carries::Only64,
+    },
+    MultiCase {
+        name: "multi-64-only-sdk35",
+        target_sdk: 35,
+        use32: false,
+        carries: Carries::Only64,
+    },
+    MultiCase {
+        name: "multi-all-sdk35",
+        target_sdk: 35,
+        use32: false,
+        carries: Carries::All,
+    },
+];
+/// The case the `multi-arch` break feeds the manifest without `use32bitAbi`.
+const MULTI_BREAK_CASE: &str = "multi-use32";
+
 /// `manifest` linked by aapt2 against the SDK's android.jar into `<dir>/app.apk`.
 fn link(tools: &ApkTools, dir: &Path, manifest_text: &str) -> Result<PathBuf> {
     link_with_libs(tools, dir, manifest_text, &[])
@@ -367,9 +519,14 @@ fn device_area(host: &HostArt, dir: &Path, abi: Option<&str>) -> Result<(Vec<Pro
 
 /// The device's ABIs, preferred first: `ro.product.cpu.abilist` of the property set.
 fn device_list(props: &[Property]) -> Vec<String> {
+    abi_list(props, ABILIST)
+}
+
+/// One of the property set's ABI lists (`ro.product.cpu.abilist`, `abilist32`, `abilist64`), preferred first.
+fn abi_list(props: &[Property], key: &str) -> Vec<String> {
     props
         .iter()
-        .find(|(name, _)| name.as_str() == ABILIST)
+        .find(|(name, _)| name.as_str() == key)
         .map_or_else(Vec::new, |(_, list)| {
             list.split(',')
                 .filter(|a| !a.is_empty())
@@ -1044,6 +1201,128 @@ impl Gate<'_> {
         Ok(())
     }
 
+    /// Check 9 (`MULTI_CASES`): each fixture installed and compared with `multi_arch_want` over the property set's 32- and 64-bit lists. `broken` (break `multi-arch`): the `use32bitAbi` case's manifest lacks it, the oracle's does not.
+    fn multi_arch(
+        &mut self,
+        tools: &ApkTools,
+        area: &Path,
+        (abis32, abis64): (&[String], &[String]),
+        broken: bool,
+    ) -> Result<()> {
+        for case in &MULTI_CASES {
+            let name = case.name;
+            let carried = case.carries.abis(abis32, abis64);
+            let want = multi_arch_want(abis32, abis64, &carried, case.use32, case.target_sdk);
+            let use32 = case.use32 && !(broken && name == MULTI_BREAK_CASE);
+            let apk = link_multi_arch(tools, &self.work, name, case.target_sdk, use32, &carried)?;
+            let dir = self.work.join(name);
+            stage_dir(&dir, &[(None, &apk)])?;
+            let lib_root = self.work.join(format!("{name}-lib"));
+            let (r, frames, _) = self.run(area, &dir, &lib_root, Show::ALL)?;
+            match want {
+                MultiWant::Refused(code) => {
+                    let line = r
+                        .stderr
+                        .lines()
+                        .find(|l| l.contains(&format!("native error {code}")));
+                    match (line, r.ok) {
+                        (Some(l), false) => println!("{name}: PASS refused {}", l.trim()),
+                        _ => self.fail(
+                            name,
+                            format!(
+                                "no `native error {code}` refusal ({}): {}",
+                                r.status,
+                                r.failure()
+                            ),
+                        ),
+                    }
+                }
+                MultiWant::Installed { primary, secondary } => {
+                    if !r.ok {
+                        self.fail(name, format!("installer {}: {}", r.status, r.failure()));
+                        continue;
+                    }
+                    let decoded = match self.decode(&frames)? {
+                        Ok(d) => d,
+                        Err(e) => {
+                            self.fail(name, format!("decode: {e}"));
+                            continue;
+                        }
+                    };
+                    let p = parse_output(&decoded, &r.stderr)?;
+                    let mut bad = Vec::new();
+                    let shown = |a: &Option<String>| a.as_deref().unwrap_or("none").to_owned();
+                    for (what, got, exp, ldir) in [
+                        ("primary", &p.primary_abi, &primary, &p.lib_dir),
+                        (
+                            "secondary",
+                            &p.secondary_abi,
+                            &secondary,
+                            &p.secondary_lib_dir,
+                        ),
+                    ] {
+                        if got != exp {
+                            bad.push(format!(
+                                "{what}-abi {} != oracle {}",
+                                shown(got),
+                                shown(exp)
+                            ));
+                        }
+                        match (ldir, exp) {
+                            (Some(d), Some(abi)) => {
+                                if d.parent() != Some(lib_root.as_path()) {
+                                    bad.push(format!(
+                                        "{what} lib-dir {} is not under {}",
+                                        d.display(),
+                                        lib_root.display()
+                                    ));
+                                }
+                                let sums = [(
+                                    MULTI_LIB.to_owned(),
+                                    test_apks::sha256_hex(&multi_payload(abi)),
+                                )];
+                                match dir_files(d) {
+                                    Ok(files) if files == sums => {}
+                                    Ok(files) => bad.push(format!(
+                                        "{what} lib-dir files {files:?} != oracle {sums:?} (the {abi} payload)"
+                                    )),
+                                    Err(e) => bad.push(format!("{e:#}")),
+                                }
+                            }
+                            (None, None) => {}
+                            (found, _) => bad.push(format!(
+                                "{what} lib-dir {} != oracle {}",
+                                found
+                                    .as_ref()
+                                    .map_or("none".to_owned(), |d| d.display().to_string()),
+                                if exp.is_some() {
+                                    "a copied dir"
+                                } else {
+                                    "none"
+                                }
+                            )),
+                        }
+                    }
+                    if p.lib_dir.is_some() && p.lib_dir == p.secondary_lib_dir {
+                        bad.push("primary and secondary share one lib dir".to_owned());
+                    }
+                    if bad.is_empty() {
+                        println!(
+                            "{name}: PASS target-sdk {} use32bitAbi {} carried {carried:?} primary {} secondary {} (oracle from abilist64 {abis64:?}, abilist32 {abis32:?}; lib dirs sha256 equal the ABI's payload)",
+                            case.target_sdk,
+                            case.use32,
+                            shown(&primary),
+                            shown(&secondary)
+                        );
+                    } else {
+                        self.fail(name, bad.join("; "));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Check `name`: the installer over `dir` exits non-zero with AOSP's refusal `parse error <code>: <marker>...`.
     fn refuse(
         &mut self,
@@ -1391,6 +1670,17 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     stage_dir(&dir, &[(None, &input)])?;
     gate.libraries(&area, &dir, &work.join("libraries-lib"), &good)?;
 
+    // 9. multi-arch: both ABIs of a multiArch package against the oracle over the device's two lists
+    gate.multi_arch(
+        &tools,
+        &area,
+        (
+            &abi_list(&device_props, ABILIST32),
+            &abi_list(&device_props, ABILIST64),
+        ),
+        args.r#break.as_deref() == Some(BREAK_MULTI_ARCH),
+    )?;
+
     if let Some(probe) = &probe {
         gate.net_break(probe)?;
     }
@@ -1426,7 +1716,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
 
 #[cfg(test)]
 mod tests {
-    use super::{device_list, none_or, parse_output};
+    use super::{MultiWant, device_list, multi_arch_want, none_or, parse_output};
     use atl_property_service::Property;
 
     #[test]
@@ -1468,6 +1758,52 @@ mod tests {
         assert_eq!((none.primary_abi, none.lib_dir), (None, None));
         assert!(parse_output("version-code 7\n", "").is_err());
         assert_eq!(none_or("none"), None);
+    }
+
+    fn names(abis: &[&str]) -> Vec<String> {
+        abis.iter().map(|a| (*a).to_owned()).collect()
+    }
+
+    /// The oracle against literals worked out by hand from derivePackageAbi:387-475 (an x86_64 device bridging arm: abilist64 x86_64,arm64-v8a; abilist32 x86,armeabi-v7a).
+    #[test]
+    fn multi_arch_oracle_literals() {
+        let (a32, a64) = (
+            names(&["x86", "armeabi-v7a"]),
+            names(&["x86_64", "arm64-v8a"]),
+        );
+        let want =
+            |carried: &[&str], use32, sdk| multi_arch_want(&a32, &a64, &names(carried), use32, sdk);
+        let installed = |primary: &str, secondary: Option<&str>| MultiWant::Installed {
+            primary: Some(primary.to_owned()),
+            secondary: secondary.map(str::to_owned),
+        };
+        let every = ["x86_64", "arm64-v8a", "x86", "armeabi-v7a"];
+        assert_eq!(want(&every, false, 34), installed("x86_64", Some("x86")));
+        assert_eq!(want(&every, true, 34), installed("x86", Some("x86_64")));
+        assert_eq!(want(&every, false, 35), installed("x86_64", Some("x86")));
+        // the second ABI of each list, the first absent
+        assert_eq!(
+            want(&["arm64-v8a", "armeabi-v7a"], false, 34),
+            installed("arm64-v8a", Some("armeabi-v7a"))
+        );
+        // 64-bit libraries alone: primary only below SDK 35, -131 from it
+        assert_eq!(want(&["x86_64"], false, 34), installed("x86_64", None));
+        assert_eq!(want(&["x86_64"], true, 34), installed("x86_64", None));
+        assert_eq!(want(&["x86_64"], false, 35), MultiWant::Refused(-131));
+        // 32-bit libraries alone
+        assert_eq!(want(&["x86"], false, 34), installed("x86", None));
+        assert_eq!(want(&["x86"], false, 35), MultiWant::Refused(-131));
+        // no library at all (NO_NATIVE_LIBRARIES): nothing derived, never an error
+        assert_eq!(
+            want(&[], false, 35),
+            MultiWant::Installed {
+                primary: None,
+                secondary: None
+            }
+        );
+        // a 64-bit-only device has no 32-bit list to leave unmatched
+        let only64 = multi_arch_want(&[], &a64, &names(&["x86_64"]), false, 35);
+        assert_eq!(only64, installed("x86_64", None));
     }
 
     #[test]
