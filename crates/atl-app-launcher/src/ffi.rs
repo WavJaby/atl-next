@@ -396,15 +396,34 @@ pub struct Natives {
     pub primary_abi: Option<String>,
     /// The dir the primary ABI's libraries were copied to; None when nothing was copied: no native code, or `extractNativeLibs` false (the libraries load from the APK).
     pub lib_dir: Option<PathBuf>,
+    /// `secondaryCpuAbi`: the other width's ABI of a multi-arch package that carries both; None otherwise.
+    pub secondary_abi: Option<String>,
+    /// The dir the secondary ABI's libraries were copied to, as `lib_dir`.
+    pub secondary_lib_dir: Option<PathBuf>,
 }
 
-/// PackageManager install codes of the native path (core/java/android/content/pm/PackageManager.java: 2104, 2122, 2258, 2485, 2518, 2528).
+impl Natives {
+    /// No native code: no ABI, nothing copied.
+    fn none() -> Natives {
+        Natives {
+            primary_abi: None,
+            lib_dir: None,
+            secondary_abi: None,
+            secondary_lib_dir: None,
+        }
+    }
+}
+
+/// PackageManager install codes of the native path (core/java/android/content/pm/PackageManager.java: 2104, 2122, 2258, 2485, 2518, 2528, 2660).
 const INSTALL_SUCCEEDED: i32 = 1;
 const INSTALL_FAILED_INVALID_APK: i32 = -2;
 const INSTALL_FAILED_CPU_ABI_INCOMPATIBLE: i32 = -16;
 const INSTALL_FAILED_INTERNAL_ERROR: i32 = -110;
 const INSTALL_FAILED_NO_MATCHING_ABIS: i32 = -113;
 const NO_NATIVE_LIBRARIES: i32 = -114;
+const INSTALL_FAILED_MULTI_ARCH_NOT_MATCH_ALL_NATIVE_ABIS: i32 = -131;
+/// `Build.VERSION_CODES.VANILLA_ICE_CREAM`: the first target SDK whose multi-arch package must match every natively supported ABI (derivePackageAbi:391-393).
+const VANILLA_ICE_CREAM: i32 = 35;
 
 /// The installer's error for an install code of the native path.
 fn native_error(code: i32) -> anyhow::Error {
@@ -413,16 +432,152 @@ fn native_error(code: i32) -> anyhow::Error {
         INSTALL_FAILED_CPU_ABI_INCOMPATIBLE => "INSTALL_FAILED_CPU_ABI_INCOMPATIBLE",
         INSTALL_FAILED_INTERNAL_ERROR => "INSTALL_FAILED_INTERNAL_ERROR",
         INSTALL_FAILED_NO_MATCHING_ABIS => "INSTALL_FAILED_NO_MATCHING_ABIS",
+        INSTALL_FAILED_MULTI_ARCH_NOT_MATCH_ALL_NATIVE_ABIS => {
+            "INSTALL_FAILED_MULTI_ARCH_NOT_MATCH_ALL_NATIVE_ABIS"
+        }
         _ => "unnamed",
     };
     anyhow!("native error {code}: {name}")
 }
 
+/// One ABI of a multi-arch package's choice: its name and, when its libraries were extracted, their dir `lib_root/<isa>`.
+struct Pick {
+    abi: String,
+    dir: Option<PathBuf>,
+}
+
+/// `NativeLibraryHelper` over one package's handle: the derive step's two calls and the library dir they fill.
+struct Derive<'a> {
+    vm: &'a Vm,
+    helper: JClass,
+    handle: JObject,
+    lib_root: Option<&'a Path>,
+}
+
+impl Derive<'_> {
+    /// `findSupportedAbi(handle, list)`: the index of the first ABI of `list` the package carries (or a negative install code).
+    fn find(&self, list: JObject) -> Result<i32> {
+        let vm = self.vm;
+        let find = vm.method(
+            self.helper,
+            c"findSupportedAbi",
+            c"(Lcom/android/internal/content/NativeLibraryHelper$Handle;[Ljava/lang/String;)I",
+            true,
+        )?;
+        vm.call_static_int(
+            self.helper,
+            find,
+            &[jni::jvalue { l: self.handle }, jni::jvalue { l: list }],
+            "findSupportedAbi",
+        )
+    }
+
+    /// `copyNativeBinariesForSupportedAbi(handle, lib_root, list, isa-specific subdirs, not incremental)`: finds the ABI as `find` does, copies its libraries to `lib_root/<isa>`, returns its index.
+    fn copy(&self, list: JObject) -> Result<i32> {
+        let vm = self.vm;
+        let copy = vm.method(
+            self.helper,
+            c"copyNativeBinariesForSupportedAbi",
+            c"(Lcom/android/internal/content/NativeLibraryHelper$Handle;Ljava/io/File;[Ljava/lang/String;ZZ)I",
+            true,
+        )?;
+        let root = vm.file(self.lib_root.context("no library root to copy into")?)?;
+        vm.call_static_int(
+            self.helper,
+            copy,
+            &[
+                jni::jvalue { l: self.handle },
+                jni::jvalue { l: root },
+                jni::jvalue { l: list },
+                jni::jvalue { z: 1 },
+                jni::jvalue { z: 0 },
+            ],
+            "copyNativeBinariesForSupportedAbi",
+        )
+    }
+
+    /// The library dir of the ABI `list[index]`: `lib_root/<isa>` (deriveNativeLibraryPaths).
+    fn lib_dir(&self, list: JObject, index: i32) -> Result<PathBuf> {
+        let vm = self.vm;
+        let abi = vm.array_get(list, index)?;
+        let isa = self.instruction_set(abi)?;
+        Ok(self
+            .lib_root
+            .context("no library root")?
+            .join(vm.string(isa)?.context("null instruction set")?))
+    }
+
+    /// `VMRuntime.getInstructionSet(abi)`.
+    fn instruction_set(&self, abi: JObject) -> Result<JObject> {
+        let vm = self.vm;
+        let runtime = vm.find_class(c"dalvik/system/VMRuntime")?;
+        let isa_of = vm.method(
+            runtime,
+            c"getInstructionSet",
+            c"(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        )?;
+        vm.call_static_object(
+            runtime,
+            isa_of,
+            &[jni::jvalue { l: abi }],
+            "VMRuntime.getInstructionSet",
+        )
+    }
+
+    /// The derive step's ABI index for `list` (derivePackageAbi:420-433, 538-545): `copy` with `extract`, else `find`.
+    /// `installed` (the boot scan of an installed package, no copy at all): `find` alone, and `copy` only when the chosen ABI's dir is missing.
+    fn choose(&self, list: JObject, extract: bool, installed: bool) -> Result<i32> {
+        match (extract, installed) {
+            (false, _) => self.find(list),
+            (true, false) => self.copy(list),
+            (true, true) => {
+                let found = self.find(list)?;
+                if found >= 0 && !self.lib_dir(list, found)?.is_dir() {
+                    self.copy(list)
+                } else {
+                    Ok(found)
+                }
+            }
+        }
+    }
+
+    /// `getNativelySupportedAbis(list)` (PackageAbiHelperImpl:317-331): the ABIs of `list` whose instruction set has no `ro.dalvik.vm.isa.<isa>` property, which a native bridge sets for an ISA it emulates.
+    fn natively_supported(&self, list: JObject) -> Result<JObject> {
+        let vm = self.vm;
+        let props = vm.find_class(c"android/os/SystemProperties")?;
+        let get = vm.method(
+            props,
+            c"get",
+            c"(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        )?;
+        let mut kept = Vec::new();
+        for i in 0..vm.array_len(list)? {
+            let abi = vm.array_get(list, i)?;
+            let isa = vm.string(self.instruction_set(abi)?)?.context("null ISA")?;
+            let key = vm.new_string(&format!("ro.dalvik.vm.isa.{isa}"))?;
+            let translated = vm.call_static_object(
+                props,
+                get,
+                &[jni::jvalue { l: key }],
+                "SystemProperties.get",
+            )?;
+            if vm.string(translated)?.is_none_or(|t| t.is_empty()) {
+                kept.push(CString::new(vm.string(abi)?.context("null ABI name")?)?);
+            }
+        }
+        vm.string_array(kept.iter().map(CString::as_c_str))
+            .map_err(|e| anyhow!(e))
+    }
+}
+
 impl Cluster<'_> {
-    /// Installer slice M2: the native code of this package dir on AOSP's install path, `PackageAbiHelperImpl.derivePackageAbi` (called at InstallPackageHelper.java:1952) for a non-multi-arch cluster install.
+    /// Installer slice M2: the native code of this package dir on AOSP's install path, `PackageAbiHelperImpl.derivePackageAbi` (called at InstallPackageHelper.java:1952).
     /// `Handle.create(lite)`; the device's `Build.SUPPORTED_ABIS` (RenderScript bitcode on a 64-bit device: the 32-bit list, derivePackageAbi:481-494); with `extractNativeLibs` `copyNativeBinariesForSupportedAbi` into `lib_root/<isa>` (it finds the ABI and returns its index), else `findSupportedAbi` alone.
-    /// No `lib_root`: a system copy as PMS's system scan derives it (ScanPackageUtils -> derivePackageAbi with `extractLibs` false, shouldExtractLibs): nothing is copied or checked for copying, the ABI is the APK's, multi-arch included (64-bit first, else 32-bit; `use32bitAbi` and the secondary ABI are not recorded).
-    /// `lib_root` stands for AOSP's cluster `<codePath>/lib` (deriveNativeLibraryPaths:209); its parent must exist (createNativeLibrarySubdir makes one level). Multi-arch packages are refused: their 32/64-bit branch depends on the aconfig flag forceMultiArchNativeLibsMatch.
+    /// A multi-arch package derives both widths (`derive_multi_arch`: the 64-bit list's ABI is primary, the 32-bit list's secondary, swapped by `use32bitAbi`).
+    /// No `lib_root`: a system copy as PMS's system scan derives it (ScanPackageUtils -> derivePackageAbi with `extractLibs` false, shouldExtractLibs): nothing is copied or checked for copying, the ABIs are the APK's.
+    /// `lib_root` stands for AOSP's cluster `<codePath>/lib` (deriveNativeLibraryPaths:209); its parent must exist (createNativeLibrarySubdir makes one level).
     /// A no-match is `native error -113: INSTALL_FAILED_NO_MATCHING_ABIS`; a Java exception is described on stderr.
     /// `installed`: the dir is an installed package's code and `lib_root` its library root, as PMS's boot scan sees it without SCAN_FIRST_BOOT_OR_UPGRADE (ScanPackageUtils:156-175, 342-349): no copy at
     /// all, the ABI the install chose (`findSupportedAbi`: the choice `copyNativeBinariesForSupportedAbi` makes before copying). Re-copying would rewrite every ELF library on ext4, where the copy's
@@ -433,12 +588,11 @@ impl Cluster<'_> {
         let lite = vm.find_class(c"android/content/pm/parsing/PackageLite")?;
         let is_multi_arch = vm.method(lite, c"isMultiArch", c"()Z", false)?;
         let multi_arch = vm.call_bool(self.lite, is_multi_arch, "PackageLite.isMultiArch")?;
-        ensure!(
-            !multi_arch || lib_root.is_none(),
-            "multi-arch package: not in installer slice M2 (derivePackageAbi:387)"
-        );
         let is_extract = vm.method(lite, c"isExtractNativeLibs", c"()Z", false)?;
+        // shouldExtractLibs (derivePackageAbi:536-545): not a library, extractNativeLibs requested, and not a system app's own copy (no `lib_root`)
+        let library = self.is_library(lite)?;
         let extract = lib_root.is_some()
+            && !library
             && vm.call_bool(self.lite, is_extract, "PackageLite.isExtractNativeLibs")?;
 
         let handle_class =
@@ -465,6 +619,7 @@ impl Cluster<'_> {
         // The session's step first (PackageInstallerSession.extractNativeLibraries:4512): copyNativeBinariesWithOverride(handle, <stage>/lib, no override, not incremental). With extractNativeLibs=false it
         // copies nothing and refuses compressed or non-page-aligned libraries (NativeLibraryHelper.cpp copyFileIfChanged) -> INSTALL_FAILED_INVALID_APK. Its hole punching in the APK fails on the
         // read-only staged mount and only warns there (as AOSP's does where punching fails), so a staged hard link never changes its source. The derive step below finds the copies unchanged.
+        // A multi-arch handle copies both widths' libraries (NativeLibraryHelper:392-421).
         let with_override = vm.method(
             helper,
             c"copyNativeBinariesWithOverride",
@@ -495,6 +650,15 @@ impl Cluster<'_> {
         let abis = vm.static_object_field(build, c"SUPPORTED_ABIS", string_array)?;
         let abis32 = vm.static_object_field(build, c"SUPPORTED_32_BIT_ABIS", string_array)?;
         let abis64 = vm.static_object_field(build, c"SUPPORTED_64_BIT_ABIS", string_array)?;
+        let derive = Derive {
+            vm,
+            helper,
+            handle: handle.obj,
+            lib_root,
+        };
+        if multi_arch {
+            return self.derive_multi_arch(&derive, lite, [abis32, abis64], (extract, installed));
+        }
         let has_rs = vm.method(
             helper,
             c"hasRenderscriptBitcode",
@@ -502,8 +666,7 @@ impl Cluster<'_> {
             true,
         )?;
         // derivePackageAbi:481-494: RenderScript bitcode on a 64-bit device runs as 32-bit
-        let (list, rs_override) = if !multi_arch
-            && vm.array_len(abis64)? > 0
+        let (list, rs_override) = if vm.array_len(abis64)? > 0
             && vm.call_static_bool(
                 helper,
                 has_rs,
@@ -518,111 +681,27 @@ impl Cluster<'_> {
             (abis, false)
         };
 
-        let copy_for_supported = || -> Result<i32> {
-            let copy = vm.method(
-                helper,
-                c"copyNativeBinariesForSupportedAbi",
-                c"(Lcom/android/internal/content/NativeLibraryHelper$Handle;Ljava/io/File;[Ljava/lang/String;ZZ)I",
-                true,
-            )?;
-            let root = vm.file(lib_root.context("no library root to copy into")?)?;
-            vm.call_static_int(
-                helper,
-                copy,
-                &[
-                    jni::jvalue { l: handle.obj },
-                    jni::jvalue { l: root },
-                    jni::jvalue { l: list },
-                    jni::jvalue { z: 1 },
-                    jni::jvalue { z: 0 },
-                ],
-                "copyNativeBinariesForSupportedAbi",
-            )
-        };
-        let find_in = |list: JObject| -> Result<i32> {
-            let find = vm.method(
-                helper,
-                c"findSupportedAbi",
-                c"(Lcom/android/internal/content/NativeLibraryHelper$Handle;[Ljava/lang/String;)I",
-                true,
-            )?;
-            vm.call_static_int(
-                helper,
-                find,
-                &[jni::jvalue { l: handle.obj }, jni::jvalue { l: list }],
-                "findSupportedAbi",
-            )
-        };
-        let find_supported = || find_in(list);
-        // the chosen ABI's library dir `lib_root/<isa>` (deriveNativeLibraryPaths)
-        let lib_dir_of = |index: i32| -> Result<PathBuf> {
-            let abi = vm.array_get(list, index)?;
-            let runtime = vm.find_class(c"dalvik/system/VMRuntime")?;
-            let isa_of = vm.method(
-                runtime,
-                c"getInstructionSet",
-                c"(Ljava/lang/String;)Ljava/lang/String;",
-                true,
-            )?;
-            let isa = vm.call_static_object(
-                runtime,
-                isa_of,
-                &[jni::jvalue { l: abi }],
-                "VMRuntime.getInstructionSet",
-            )?;
-            Ok(lib_root
-                .context("no library root")?
-                .join(vm.string(isa)?.context("null instruction set")?))
-        };
-        if multi_arch {
-            // derivePackageAbi:387-475: a list with no match is not an error
-            for list in [abis64, abis32] {
-                if vm.array_len(list)? == 0 {
-                    continue;
-                }
-                let found = find_in(list)?;
-                if found >= 0 {
-                    let abi = vm.array_get(list, found)?;
-                    return Ok(Natives {
-                        primary_abi: Some(vm.string(abi)?.context("null ABI name")?),
-                        lib_dir: None,
-                    });
-                }
-                if found != NO_NATIVE_LIBRARIES && found != INSTALL_FAILED_NO_MATCHING_ABIS {
-                    return Err(native_error(found));
-                }
-            }
-            return Ok(Natives {
-                primary_abi: None,
-                lib_dir: None,
-            });
-        }
-        let copy = match (extract, installed) {
-            (false, _) => find_supported()?,
-            (true, false) => copy_for_supported()?,
-            (true, true) => {
-                let found = find_supported()?;
-                if found >= 0 && !lib_dir_of(found)?.is_dir() {
-                    copy_for_supported()?
-                } else {
-                    found
-                }
-            }
-        };
+        let copy = derive.choose(list, extract, installed)?;
         if copy < 0 && copy != NO_NATIVE_LIBRARIES {
             return Err(native_error(copy));
         }
         if copy >= 0 {
+            // derivePackageAbi:508-512: a library with native code must be multi-arch
+            if library {
+                return Err(native_error(INSTALL_FAILED_INTERNAL_ERROR)
+                    .context("Shared library with native libs must be multiarch"));
+            }
             let abi = vm.array_get(list, copy)?;
             let primary_abi = vm.string(abi)?.context("null ABI name")?;
             let lib_dir = if extract {
-                Some(lib_dir_of(copy)?)
+                Some(derive.lib_dir(list, copy)?)
             } else {
                 None
             };
             return Ok(Natives {
                 primary_abi: Some(primary_abi),
                 lib_dir,
+                ..Natives::none()
             });
         }
         if rs_override {
@@ -630,12 +709,100 @@ impl Cluster<'_> {
             let first = vm.array_get(list, 0)?;
             return Ok(Natives {
                 primary_abi: Some(vm.string(first)?.context("null ABI name")?),
-                lib_dir: None,
+                ..Natives::none()
             });
         }
+        Ok(Natives::none())
+    }
+
+    /// `AndroidPackageUtils.isLibrary` over the lite: an SDK library, a static library, or any `<library>` the manifest declares (ApkLiteParseUtils:651-695 fills these three).
+    fn is_library(&self, lite: JClass) -> Result<bool> {
+        let vm = self.vm;
+        for name in [c"isIsSdkLibrary", c"isIsStaticLibrary"] {
+            let is = vm.method(lite, name, c"()Z", false)?;
+            if vm.call_bool(self.lite, is, "PackageLite library flag")? {
+                return Ok(true);
+            }
+        }
+        let declared = vm.method(lite, c"getDeclaredLibraries", c"()Ljava/util/List;", false)?;
+        let list = vm.call_object(self.lite, declared, &[], "PackageLite.getDeclaredLibraries")?;
+        let list_class = vm.find_class(c"java/util/List")?;
+        let is_empty = vm.method(list_class, c"isEmpty", c"()Z", false)?;
+        Ok(!vm.call_bool(list, is_empty, "List.isEmpty")?)
+    }
+
+    /// The multi-arch branch of derivePackageAbi (:387-475): the 32-bit and the 64-bit list each choose their ABI (copying its libraries with `extract`), the 64-bit one is primary, the 32-bit one secondary,
+    /// and `use32bitAbi` swaps them. `lists` = [32-bit, 64-bit] `Build.SUPPORTED_*_BIT_ABIS`; `mode` = (extract, installed) as `Derive::choose`.
+    /// `Flags.forceMultiArchNativeLibsMatch` (aconfig, fixed read-only, ENABLED in every pinned release) with a target SDK of 35 or more narrows the lists to the natively supported ABIs and refuses a package that matches
+    /// none of one list that has any (-131); below that, or with the flag off, a list with no match is not an error. No `cpuAbiOverride` exists here, so the override's exemption never applies.
+    fn derive_multi_arch(
+        &self,
+        derive: &Derive,
+        lite: JClass,
+        lists: [JObject; 2],
+        (extract, installed): (bool, bool),
+    ) -> Result<Natives> {
+        let vm = self.vm;
+        let target_sdk = vm.method(lite, c"getTargetSdk", c"()I", false)?;
+        let target_sdk = vm.call_int(self.lite, target_sdk, &[], "PackageLite.getTargetSdk")?;
+        let use_32bit = vm.method(lite, c"isUse32bitAbi", c"()Z", false)?;
+        let use_32bit = vm.call_bool(self.lite, use_32bit, "PackageLite.isUse32bitAbi")?;
+        let flags = vm.find_class(c"android/content/pm/Flags")?;
+        let force = vm.method(flags, c"forceMultiArchNativeLibsMatch", c"()Z", true)?;
+        let force_match = target_sdk >= VANILLA_ICE_CREAM
+            && vm.call_static_bool(flags, force, &[], "Flags.forceMultiArchNativeLibsMatch")?;
+        let [abis32, abis64] = lists;
+        let (supported32, supported64) = if force_match {
+            (
+                derive.natively_supported(abis32)?,
+                derive.natively_supported(abis64)?,
+            )
+        } else {
+            (abis32, abis64)
+        };
+        // derivePackageAbi:405-475 for one list; `maybeThrowExceptionForMultiArchCopy` is the two refusals
+        let pick = |list: JObject, bits: u32| -> Result<Option<Pick>> {
+            let supported = vm.array_len(list)? > 0;
+            let found = if supported {
+                derive.choose(list, extract, installed)?
+            } else {
+                NO_NATIVE_LIBRARIES
+            };
+            if found < 0 && found != NO_NATIVE_LIBRARIES && found != INSTALL_FAILED_NO_MATCHING_ABIS
+            {
+                return Err(native_error(found).context(format!(
+                    "Error unpackaging {bits} bit native libs for multiarch app."
+                )));
+            }
+            if found == INSTALL_FAILED_NO_MATCHING_ABIS && force_match && supported {
+                return Err(
+                    native_error(INSTALL_FAILED_MULTI_ARCH_NOT_MATCH_ALL_NATIVE_ABIS).context(
+                        "The multiArch app's native libs don't support all the natively supported ABIs of the device.",
+                    ),
+                );
+            }
+            if found < 0 {
+                return Ok(None);
+            }
+            let abi = vm.string(vm.array_get(list, found)?)?;
+            Ok(Some(Pick {
+                abi: abi.context("null ABI name")?,
+                dir: extract.then(|| derive.lib_dir(list, found)).transpose()?,
+            }))
+        };
+        let abi32 = pick(supported32, 32)?;
+        let abi64 = pick(supported64, 64)?;
+        let (primary, secondary) = match (abi64, abi32) {
+            (Some(a64), Some(a32)) if use_32bit => (a32, Some(a64)),
+            (Some(a64), Some(a32)) => (a64, Some(a32)),
+            (Some(only), None) | (None, Some(only)) => (only, None),
+            (None, None) => return Ok(Natives::none()),
+        };
         Ok(Natives {
-            primary_abi: None,
-            lib_dir: None,
+            primary_abi: Some(primary.abi),
+            lib_dir: primary.dir,
+            secondary_abi: secondary.as_ref().map(|s| s.abi.clone()),
+            secondary_lib_dir: secondary.and_then(|s| s.dir),
         })
     }
 }

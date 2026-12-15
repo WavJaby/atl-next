@@ -1266,6 +1266,8 @@ pub struct InstallFields<'a> {
     pub code_dir: &'a str,
     /// the instruction set's directory name under `<code>/lib`
     pub isa: &'a str,
+    /// the secondary ABI's instruction set (a multi-arch package's other width), its directory name under `<code>/lib`; None without a secondary ABI
+    pub secondary_isa: Option<&'a str>,
     /// `/data/user/0/<package>`
     pub data_dir: &'a str,
     /// `/data/user_de/0/<package>`; with it the CE dir = `data_dir`. None for package `android`: PackageInfoUtils.initForUser sets dataDir only, CE and DE stay null
@@ -1320,6 +1322,8 @@ impl InstallFields<'_> {
             i.credential_protected_data_dir = app.credential_protected_data_dir.clone();
             i.primary_cpu_abi = app.primary_cpu_abi.clone();
             i.native_library_dir = app.native_library_dir.clone();
+            i.secondary_cpu_abi = app.secondary_cpu_abi.clone();
+            i.secondary_native_library_dir = app.secondary_native_library_dir.clone();
         }
     }
 
@@ -1345,7 +1349,7 @@ impl InstallFields<'_> {
         }
         a.flags |= self.flags;
         a.private_flags |= self.private_flags;
-        // PackageAbiHelperImpl.deriveNativeLibraryPaths for a non-system app: root `<code>/lib`, dir `<root>/<isa>`, set with or without native code (LoadedApk.makePaths needs a non-null dir)
+        // PackageAbiHelperImpl.deriveNativeLibraryPaths for a non-system app: root `<code>/lib`, dir `<root>/<isa>`, set with or without native code (LoadedApk.makePaths needs a non-null dir); the secondary dir `<root>/<secondary isa>` with a secondary ABI
         let root = format!(
             "{}/{}",
             self.code_dir,
@@ -1357,6 +1361,7 @@ impl InstallFields<'_> {
             a.native_library_root_requires_isa = false;
         } else {
             a.native_library_dir = Some(format!("{root}/{}", self.isa));
+            a.secondary_native_library_dir = self.secondary_isa.map(|isa| format!("{root}/{isa}"));
             a.native_library_root_dir = Some(root);
             a.native_library_root_requires_isa = true;
         }
@@ -2508,6 +2513,7 @@ mod tests {
             uid: 10_005,
             code_dir: "/code/a",
             isa: "x86_64",
+            secondary_isa: None,
             data_dir: "/ce/a",
             device_protected_data_dir: Some("/de/a"),
             uniform_names: true,
@@ -2534,6 +2540,40 @@ mod tests {
         }
     }
 
+    /// A multi-arch package's secondary ABI gets `<code>/lib/<secondary isa>` (deriveNativeLibraryPaths:213-217, literal) on the app and a component's copy; without one the dir stays null.
+    #[test]
+    fn a_secondary_abi_has_its_own_lib_dir() {
+        let fields = |secondary_isa| InstallFields {
+            uid: 10_005,
+            code_dir: "/code/a",
+            isa: "arm64",
+            secondary_isa,
+            data_dir: "/ce/a",
+            device_protected_data_dir: Some("/de/a"),
+            uniform_names: true,
+            flags: 0,
+            private_flags: 0,
+        };
+        let mut r = record("a");
+        r.info.activities = Some(vec![Some(activity("a", "a.Main"))]);
+        fields(Some("arm")).apply(&mut r.info);
+        for a in [
+            r.app(),
+            &r.activity("a.Main")
+                .expect("activity")
+                .component
+                .application_info,
+        ] {
+            assert_eq!(a.native_library_dir.as_deref(), Some("/code/a/lib/arm64"));
+            assert_eq!(
+                a.secondary_native_library_dir.as_deref(),
+                Some("/code/a/lib/arm")
+            );
+        }
+        fields(None).apply(&mut r.info);
+        assert_eq!(r.app().secondary_native_library_dir, None);
+    }
+
     /// LN7-1: the system WebView provider's native dir is the platform lib dir (literal), on the app and a component's copy; the same package outside a system partition keeps `<code>/lib/<isa>`.
     #[test]
     fn the_system_webview_provider_has_the_platform_lib_dir() {
@@ -2541,6 +2581,7 @@ mod tests {
             uid: 10_002,
             code_dir: "/product/app/webview",
             isa: "x86_64",
+            secondary_isa: None,
             data_dir: "/ce/w",
             device_protected_data_dir: Some("/de/w"),
             uniform_names: false,
@@ -2588,6 +2629,7 @@ mod tests {
             uid: 10_001,
             code_dir: "/part/app/A",
             isa: "x86_64",
+            secondary_isa: None,
             data_dir: "/ce/a",
             device_protected_data_dir: Some("/de/a"),
             uniform_names: false,

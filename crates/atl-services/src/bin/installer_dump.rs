@@ -155,6 +155,11 @@ fn lines(installed: &Installed) -> Result<Vec<String>> {
     }
     out.push(format!("primary-abi {}", or_none(&app.primary_cpu_abi)));
     out.push(format!("lib-dir {}", or_none(&app.native_library_dir)));
+    out.push(format!("secondary-abi {}", or_none(&app.secondary_cpu_abi)));
+    out.push(format!(
+        "secondary-lib-dir {}",
+        or_none(&app.secondary_native_library_dir)
+    ));
     Ok(out)
 }
 

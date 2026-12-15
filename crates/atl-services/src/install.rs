@@ -1069,6 +1069,11 @@ impl Parsed {
             .as_ref()
             .and_then(|a| a.primary_cpu_abi.clone());
         let isa = instruction_set(primary.as_deref(), &c.abis).to_owned();
+        let secondary_isa = info
+            .application_info
+            .as_ref()
+            .and_then(|a| a.secondary_cpu_abi.as_deref())
+            .map(|abi| instruction_set(Some(abi), &c.abis).to_owned());
         // PackageInfoUtils.initForUser (AOSP :1062-1068): package `android` keeps dataDir = /data/system, with no device-protected dir
         let system = name == atl_services_types::permission::PLATFORM_PACKAGE;
         let data_dir = if system {
@@ -1081,6 +1086,7 @@ impl Parsed {
             uid,
             code_dir,
             isa: &isa,
+            secondary_isa: secondary_isa.as_deref(),
             data_dir: &data_dir,
             device_protected_data_dir: device_dir.as_deref(),
             uniform_names,

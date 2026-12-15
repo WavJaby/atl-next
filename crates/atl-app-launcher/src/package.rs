@@ -185,6 +185,9 @@ pub struct Abi<'a> {
     pub primary: Option<&'a str>,
     /// the dir the libraries were copied to; None when none were (extractNativeLibs=false)
     pub lib_dir: Option<&'a Path>,
+    /// `secondaryCpuAbi` and its library dir, as `primary` and `lib_dir`: a multi-arch package's other width
+    pub secondary: Option<&'a str>,
+    pub secondary_lib_dir: Option<&'a Path>,
 }
 
 impl Parsed {
@@ -203,21 +206,22 @@ impl Parsed {
             ensure!(!app.is_null(), "PackageInfo without applicationInfo");
             let ai = vm.find_class(c"android/content/pm/ApplicationInfo")?;
             let string = c"Ljava/lang/String;";
-            let primary = abi.primary.map(|a| vm.new_string(a)).transpose()?;
-            let lib_dir = abi
-                .lib_dir
-                .map(|d| vm.new_string(&d.to_string_lossy()))
-                .transpose()?;
-            vm.set_object_field(
-                app,
-                vm.field(ai, c"primaryCpuAbi", string)?,
-                primary.unwrap_or(core::ptr::null_mut()),
-            )?;
-            vm.set_object_field(
-                app,
-                vm.field(ai, c"nativeLibraryDir", string)?,
-                lib_dir.unwrap_or(core::ptr::null_mut()),
-            )?;
+            let lib_dirs = [abi.lib_dir, abi.secondary_lib_dir]
+                .map(|d| d.map(|d| d.to_string_lossy().into_owned()));
+            let fields = [
+                (c"primaryCpuAbi", abi.primary),
+                (c"nativeLibraryDir", lib_dirs[0].as_deref()),
+                (c"secondaryCpuAbi", abi.secondary),
+                (c"secondaryNativeLibraryDir", lib_dirs[1].as_deref()),
+            ];
+            for (name, value) in fields {
+                let value = value.map(|v| vm.new_string(v)).transpose()?;
+                vm.set_object_field(
+                    app,
+                    vm.field(ai, name, string)?,
+                    value.unwrap_or(core::ptr::null_mut()),
+                )?;
+            }
             let write = vm.method(pi, c"writeToParcel", c"(Landroid/os/Parcel;I)V", false)?;
             let bytes = marshal(vm, |parcel| {
                 vm.call_void_with(

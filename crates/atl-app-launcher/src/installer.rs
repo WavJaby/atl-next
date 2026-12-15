@@ -98,6 +98,8 @@ fn run(argv: Vec<OsString>) -> Result<()> {
         &package::Abi {
             primary: natives.primary_abi.as_deref(),
             lib_dir: natives.lib_dir.as_deref(),
+            secondary: natives.secondary_abi.as_deref(),
+            secondary_lib_dir: natives.secondary_lib_dir.as_deref(),
         },
     )?;
     let mut out = std::io::stdout().lock();

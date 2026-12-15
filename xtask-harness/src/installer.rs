@@ -148,7 +148,7 @@ fn badging(aapt2: &Path, apk: &Path) -> Result<Badging> {
     })
 }
 
-/// What the installer returned, from its decoded output (atl-installer-dump: `package`, `version-code`, `split`*, `primary-abi`, `lib-dir`; the full parse's other lines are installer_parse.rs's) and its stderr
+/// What the installer returned, from its decoded output (atl-installer-dump: `package`, `version-code`, `split`*, `primary-abi`, `lib-dir`, `secondary-abi`, `secondary-lib-dir`; the full parse's other lines are installer_parse.rs's) and its stderr
 /// (`time-ms vm <n> lite <n> parse <n> natives <n>`).
 #[derive(Debug, Default)]
 struct Parsed {
@@ -157,6 +157,8 @@ struct Parsed {
     splits: Vec<String>,
     primary_abi: Option<String>,
     lib_dir: Option<PathBuf>,
+    secondary_abi: Option<String>,
+    secondary_lib_dir: Option<PathBuf>,
     vm_ms: u64,
     lite_ms: u64,
     parse_ms: u64,
@@ -179,6 +181,8 @@ fn parse_output(decoded: &str, stderr: &str) -> Result<Parsed> {
             "split" => p.splits.push(value.to_owned()),
             "primary-abi" => p.primary_abi = none_or(value).map(str::to_owned),
             "lib-dir" => p.lib_dir = none_or(value).map(PathBuf::from),
+            "secondary-abi" => p.secondary_abi = none_or(value).map(str::to_owned),
+            "secondary-lib-dir" => p.secondary_lib_dir = none_or(value).map(PathBuf::from),
             "time-ms" => {
                 let f: Vec<&str> = value.split(' ').collect();
                 ensure!(
@@ -291,6 +295,16 @@ fn link_libraries(tools: &ApkTools, work: &Path, broken: bool) -> Result<PathBuf
 
 /// `manifest` linked by aapt2 against the SDK's android.jar into `<dir>/app.apk`.
 fn link(tools: &ApkTools, dir: &Path, manifest_text: &str) -> Result<PathBuf> {
+    link_with_libs(tools, dir, manifest_text, &[])
+}
+
+/// `link` with `libs` = (zip entry, bytes) added stored and page-aligned before signing (the signature covers the zip).
+fn link_with_libs(
+    tools: &ApkTools,
+    dir: &Path,
+    manifest_text: &str,
+    libs: &[(String, Vec<u8>)],
+) -> Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     let manifest = dir.join("AndroidManifest.xml");
     std::fs::write(&manifest, manifest_text)?;
@@ -306,6 +320,26 @@ fn link(tools: &ApkTools, dir: &Path, manifest_text: &str) -> Result<PathBuf> {
             .arg(&apk),
         "aapt2 link",
     )?;
+    if !libs.is_empty() {
+        use std::io::Write as _;
+        let mut zip = zip::ZipWriter::new_append(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&apk)?,
+        )
+        .with_context(|| format!("appending to {}", apk.display()))?;
+        for (name, bytes) in libs {
+            zip.start_file(
+                name,
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored)
+                    .with_alignment(4096),
+            )?;
+            zip.write_all(bytes)?;
+        }
+        zip.finish()?;
+    }
     tools.signer.sign(&apk)?;
     Ok(apk)
 }
