@@ -463,12 +463,33 @@ pub fn build_api_impl(root: &Path, out: &Path) -> Result<Option<PathBuf>> {
     .map(Some)
 }
 
-/// The shared libraries every runtime run's library path holds, as [`stage_art`] links them into its lib dir: each `<out>/device/<module>/*.so` the converter linked, plus the provided libraries built outside the tree ([`provided_lib_dirs`]).
+/// The device modules of the build dir's current graph (graph.json `artifacts."device/<module>"`): a module dir below `<out>/device` that is not one holds outputs of an earlier goal set (a long-lived or reflinked build dir keeps them), which no run or install may carry.
+pub fn graph_device_modules(out: &Path) -> Result<std::collections::BTreeSet<String>> {
+    let file = out.join("graph.json");
+    let text =
+        std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
+    let graph: serde_json::Value =
+        serde_json::from_str(&text).with_context(|| file.display().to_string())?;
+    Ok(graph["artifacts"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, _)| k.strip_prefix("device/").map(str::to_owned))
+        .collect())
+}
+
+/// The shared libraries every runtime run's library path holds, as [`stage_art`] links them into its lib dir: each `<out>/device/<module>/*.so` of a module in the current graph ([`graph_device_modules`]), plus the provided libraries built outside the tree ([`provided_lib_dirs`]).
 pub fn runtime_libs(out: &Path) -> Result<Vec<PathBuf>> {
     let mut libs = Vec::new();
+    let current = graph_device_modules(out)?;
     for module in std::fs::read_dir(out.join("device"))? {
         let module = module?.path();
-        if !module.is_dir() {
+        if !module.is_dir()
+            || !module
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| current.contains(n))
+        {
             continue;
         }
         for f in std::fs::read_dir(&module)? {
@@ -754,6 +775,8 @@ fn boot_image(out: &Path, isa: &str, art: &Path, lib: &Path, boot: &[PathBuf]) -
         .env("ANDROID_ROOT", &empty)
         .env("ANDROID_DATA", &data)
         .env("ANDROID_LOG_TAGS", "*:e")
+        // Soong's first flag too: without it the oat header keeps the whole command line (the build dir's jar paths) in its key-value store, which ships in the install tree
+        .arg("--avoid-storing-invocation")
         .args(["--runtime-arg", "-Xms64m", "--runtime-arg", "-Xmx64m"])
         .arg("--base=0x70000000");
     for j in boot {
@@ -888,6 +911,29 @@ mod tests {
         let (src, at) = PUBLIC_LIBRARIES;
         assert_eq!(src, "system/core/rootdir/etc/public.libraries.android.txt");
         assert_eq!(at, "etc/public.libraries.txt");
+    }
+
+    /// A device module the current graph.json does not name (its outputs are left over from an earlier goal set) contributes no library.
+    #[test]
+    fn runtime_libs_skip_modules_outside_the_current_graph() {
+        let out = std::env::temp_dir().join(format!("atl-runtime-libs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        for m in ["libnow", "libstale"] {
+            std::fs::create_dir_all(out.join("device").join(m)).unwrap();
+            std::fs::write(out.join("device").join(m).join(format!("{m}.so")), b"").unwrap();
+        }
+        std::fs::write(
+            out.join("graph.json"),
+            r#"{"artifacts": {"device/libnow": {"out": "x"}, "nb/x86_64/libz": {"out": "y"}}}"#,
+        )
+        .unwrap();
+        let libs = runtime_libs(&out).unwrap();
+        std::fs::remove_dir_all(&out).unwrap();
+        let names: Vec<_> = libs
+            .iter()
+            .filter_map(|l| l.file_name()?.to_str())
+            .collect();
+        assert_eq!(names, ["libnow.so"]);
     }
 
     /// D1 (a): only the unprovided rows leave (libamidi, libneuralnetworks with its option, libRS); other rows, options and comments stay.

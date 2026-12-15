@@ -196,6 +196,11 @@ func (g *Graph) sepolicyNinja(t sepolicyTools) string {
 	// selinux_contexts.go buildGeneralContexts
 	newline := at("newline")
 	g.genFile(newline, "\n")
+	// m4 -s writes this path into the output (`#line` markers of the shipped contexts): relative to the tree root like the inputs, never the build machine's absolute path
+	newlineArg, err := filepath.Rel(g.tree, newline)
+	if err != nil {
+		return fail("newline file %s: %v", newline, err)
+	}
 	ctxDefs := append([]string{"-D target_board_api_level=" + level}, flagDefs...)
 	contexts := func(name, module, tag string) (string, bool) {
 		files, err := g.seBuildFiles(module, tag, t)
@@ -213,7 +218,7 @@ func (g *Graph) sepolicyNinja(t sepolicyTools) string {
 		files = append([]string{macros[0].path}, files...)
 		var ins []string
 		for _, f := range files {
-			ins = append(ins, f, newline)
+			ins = append(ins, f, newlineArg)
 		}
 		edge([]string{o}, abs(files), name, fmt.Sprintf("%s --fatal-warnings -s %s %s > %s", shellEscape(t.M4), strings.Join(ctxDefs, " "), q(ins), shellEscape(o)))
 		return o, true

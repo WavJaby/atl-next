@@ -8,10 +8,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use anyhow::{Context, Result, bail, ensure};
-use atl::{ABSOLUTE_LINKS, Entry, MANIFEST, Manifest};
+use atl::{ABSOLUTE_LINKS, Entry, Input, MANIFEST, Manifest};
 
 use crate::dist::{self, Built};
 use crate::dist_elf;
+use crate::remote;
 
 #[derive(clap::Args, Clone)]
 pub struct Args {
@@ -50,6 +51,8 @@ pub struct Judge<'a> {
     pub needles: &'a [String],
     /// Whether a soname the tree does not provide is a library of the host system.
     pub host_lib: &'a dyn Fn(&str) -> bool,
+    /// Whether a file name in the ART library dir is an output of the build's current graph: the tree holds the closure of this build, never a leftover of an earlier goal set.
+    pub produced: &'a dyn Fn(&str) -> bool,
 }
 
 /// What a tree holds, and what is wrong with it.
@@ -81,10 +84,21 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     needles.extend(root.to_str().map(str::to_owned));
     needles.extend(std::env::home_dir().map(|h| h.display().to_string()));
     let host = host_libraries()?;
+    // read from graph.json and the build dir again, not from what the writer planned
+    let mut current: BTreeSet<String> = xtask::host_art::runtime_libs(&built.rt.out)?
+        .iter()
+        .filter_map(|f| f.file_name().and_then(|n| n.to_str()).map(str::to_owned))
+        .collect();
+    current.extend(
+        remote::LLVM_RUNTIMES
+            .iter()
+            .map(|(soname, _)| (*soname).to_owned()),
+    );
     let judge = Judge {
         floor: built.glibc_floor.as_deref(),
         needles: &needles,
         host_lib: &|soname| host.contains(soname),
+        produced: &|name| current.contains(name),
     };
     let report = verify(&built.dest, &judge)?;
     if args.verbose {
@@ -249,6 +263,13 @@ pub fn verify(tree: &Path, judge: &Judge) -> Result<Report> {
                     ),
                 );
                 provided.insert(name_of(rel).to_owned());
+                if rel.rsplit_once('/').map(|(dir, _)| dir) == Some(Input::ArtLibDir.rel())
+                    && !(judge.produced)(name_of(rel))
+                {
+                    r.violations.push(format!(
+                        "{rel}: not an output of the current build graph (a leftover of an earlier build)"
+                    ));
+                }
                 for needle in judge.needles.iter().filter(|n| !n.is_empty()) {
                     if contains(&data, needle.as_bytes()) {
                         r.violations.push(format!("{rel}: holds the path {needle}"));
@@ -543,6 +564,7 @@ mod tests {
             floor: Some("2.39"),
             needles,
             host_lib: host,
+            produced: &|name| name != "libstale.so",
         }
     }
 
@@ -598,6 +620,26 @@ mod tests {
         assert_eq!(r.violations, Vec::<String>::new());
         assert_eq!((r.files, r.elfs, r.links), (3, 2, 1));
         assert_eq!(r.needs.into_iter().collect::<Vec<_>>(), ["libc.so.6"]);
+    }
+
+    #[test]
+    fn a_library_the_current_graph_does_not_build_is_named() {
+        let dir = Scratch::new("stale");
+        let tree = good(&dir);
+        std::fs::copy(
+            tree.join("lib/atl/art/lib64/libx.so"),
+            tree.join("lib/atl/art/lib64/libstale.so"),
+        )
+        .unwrap();
+        let found = violations(&tree, &[]);
+        only(
+            &found,
+            "lib/atl/art/lib64/libstale.so: not an output of the current build graph",
+        );
+        assert!(
+            !found.iter().any(|v| v.contains("libx.so: not an output")),
+            "{found:?}"
+        );
     }
 
     #[test]
@@ -712,6 +754,7 @@ mod tests {
                 floor: Some(&floor),
                 needles: &[],
                 host_lib: &|_| true,
+                produced: &|_| true,
             },
         )
         .unwrap();

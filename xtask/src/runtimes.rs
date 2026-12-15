@@ -321,7 +321,7 @@ pub fn build_shared(
         &SHARED,
         (cc, cxx),
         &format!("{}{PLATFORM_API}", guest.clang),
-        &includes(bionic)?,
+        &includes(root, bionic)?,
         link,
     )?
     .pop()
@@ -381,7 +381,7 @@ pub fn build_guest(
     let src = llvm_src(root)?;
     let base = out.join("upstream").join(UPSTREAM).join(arch);
     let triple = format!("{}{PLATFORM_API}", guest.clang);
-    let includes = includes(bionic)?;
+    let includes = includes(root, bionic)?;
     let variants = variants_of(arch);
     let mut built = Vec::new();
     for v in variants.iter().copied() {
@@ -424,14 +424,16 @@ fn llvm_src(root: &Path) -> Result<PathBuf> {
     Ok(llvm_checkout(root)?.1)
 }
 
-/// The C/C++ include flags of every guest runtimes compile: bionic's (`bionic`, the converter's `libc_headers` exports) instead of the host's.
-fn includes(bionic: &[String]) -> Result<String> {
+/// The C/C++ flags of every guest runtimes compile: bionic's include dirs (`bionic`, the converter's `libc_headers` exports) instead of the host's, and the path maps (the guest runtimes ship in the install tree, whose files hold no build path).
+fn includes(root: &Path, bionic: &[String]) -> Result<String> {
     ensure!(
         bionic.iter().any(|f| f == "-isystem"),
         "libc_headers exports no include dir: {bionic:?}"
     );
+    let maps = crate::path_maps::clang_flags(root)?;
     Ok(std::iter::once("-nostdlibinc")
         .chain(bionic.iter().map(String::as_str))
+        .chain(maps.iter().map(String::as_str))
         .collect::<Vec<_>>()
         .join(" "))
 }

@@ -5184,6 +5184,12 @@ esac
             std::fs::create_dir_all(out.join("device").join(module)).unwrap();
             std::fs::copy(&elf, out.join(format!("device/{module}/{module}.so"))).unwrap();
         }
+        // the current graph: stage_art takes the libraries of the modules it names
+        std::fs::write(
+            out.join("graph.json"),
+            r#"{"artifacts": {"device/libart": {}, "device/libnativehelper": {}, "device/libandroid": {}}}"#,
+        )
+        .unwrap();
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("repo root");
@@ -5224,6 +5230,12 @@ esac
             std::fs::create_dir_all(out.join("device").join(module)).unwrap();
             std::fs::copy(&elf, out.join(format!("device/{module}/{module}.so"))).unwrap();
         }
+        // the current graph: stage_art takes the libraries of the modules it names
+        std::fs::write(
+            out.join("graph.json"),
+            r#"{"artifacts": {"device/libart": {}, "device/libnativehelper": {}, "device/libandroid": {}}}"#,
+        )
+        .unwrap();
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("repo root");

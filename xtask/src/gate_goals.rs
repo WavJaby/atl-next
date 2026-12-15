@@ -313,15 +313,18 @@ fn gl_proxies() -> Goals {
     Goals::host(&libs).with(Goals::nb(&proxies))
 }
 
+/// AOSP adbd (device variant) and what `adb shell` runs: a product component (off by default), so the install tree's build holds it.
+fn adbd() -> Goals {
+    Goals::host(&["adbd", "sh", "toolbox", "service", "cmd", "dumpsys"])
+}
+
 /// A gate's goals.
 type GoalsOf = fn() -> Goals;
 
 /// Every gate that reads a native out dir: `xtask test <name>`, `xtask run-apk`, and the `xtask check` steps that read built files. Declared here, not in the gates' own modules: `xtask native --for` (bootstrap) reads them, and the gates live in xtask-harness.
 pub const GATES: &[(&str, GoalsOf)] = &[
-    // AOSP adbd (device variant), what `adb shell` runs, and AOSP's `adb` client (cc_binary_host: its host variant, ccGoalSide)
-    ("adb", || {
-        Goals::host(&["adbd", "sh", "toolbox", "service", "cmd", "dumpsys", "adb"])
-    }),
+    // adbd's goals and AOSP's `adb` client (cc_binary_host: its host variant, ccGoalSide)
+    ("adb", || adbd().with(Goals::host(&["adb"]))),
     ("app", app),
     ("audio-app", app),
     ("binder", binder),
@@ -380,7 +383,7 @@ pub const GATES: &[(&str, GoalsOf)] = &[
         ]))
     }),
     // the install tree is composed by the runtime run-apk runs (dist.rs)
-    ("dist", || app().with(keystore_daemons())),
+    ("dist", || app().with(keystore_daemons()).with(adbd())),
     ("run-apk", || app().with(keystore_daemons())),
     // a riscv64 host's libz (its V-tier TU) and libunwindstack (vlenb in a ucontext unwind), run under qemu-user (rv_qemu.rs)
     ("rv-qemu", || Goals::host(&["libz", "libunwindstack"])),
