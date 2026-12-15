@@ -18,7 +18,7 @@
 #                     prebuilt build-only tools the converter runs (aconfig, ...). xtask native reads the build machine's row (the one whose `rust` is rustc's host), so a cross host row has none.
 #                     Absent = Soong ships none there. Checked: a linux value PrebuiltOS returns, and the directory exists in the fetched tree.
 #   isa               ISA baseline of this host's own code, cross builds only (`xtask cross`, `xtask native` of a host other than the build machine): `rv64gc_` + Z extensions. The Rust target fixes the base; each extension becomes a `+ext` rustc target feature. Checked: base is rv64gc, every extension is a rustc feature of `rust`. isa_gate checks each output's `Tag_RISCV_arch` against the closure (implied extensions included, arches.rs isa_closure); isa-tiers.toml rows let one source of a module claim one more extension (run-time tier, isa_tiers.rs).
-#   glibc_floor       newest GLIBC_x.y an output of this host may need: the glibc of the oldest machine it runs on (maintainer decision). Cross hosts only (with isa). Checked: dotted version; isa_gate fails any output that needs a newer one.
+#   glibc_floor       newest GLIBC_x.y an output of this host may need: the glibc of the oldest machine it runs on (maintainer decision). Required with isa (a cross host); a native host may declare it too, for its install tree. Checked: dotted version; isa_gate (cross hosts) fails any output that needs a newer one; `cargo xtask dist` fails a tree file that does.
 #   clang             clang triple of the cross compiler and link driver (`--target=<it>`), cross builds only; its arch part is the arch name. Checked: clang accepts it.
 #   sysroot           deps.toml row of this host's sysroot (a `sysroot_debs` row). Every host's atl-bridgegen probes read it (atl-bridgegen buildscript::host_sysroot_args), the build machine's too; a cross build also links against it. Checked: the row exists.
 #   cc, cxx, lld      deps.toml rows of the cross compiler (C driver, C++ driver) and of the ld.lld it links with; required with isa, absent on the build machine (deps.toml `clang` / `clang-cxx`).
@@ -135,6 +135,8 @@ native_bridge = ["arm64", "arm"]
 archlinux = "x86_64"
 soong_prebuilt_os = "linux-x86"
 sysroot = "x86-64-sysroot"
+# the install tree (`cargo xtask dist`) runs on desktops with glibc 2.39 or newer, the riscv64 floor (RI2a plan, to be confirmed by the maintainer); the build machine's own glibc is newer, so the dist writer measures each file against this
+glibc_floor = "2.39"
 
 [x86_64.guest]
 android_abis = ["x86_64"]

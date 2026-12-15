@@ -44,7 +44,7 @@ pub struct Host {
     pub isa: Option<String>,
     pub clang: Option<String>,
     pub sysroot: Option<String>,
-    /// Newest GLIBC_x.y an output may need (dotted, `2.39`): the glibc of the oldest machine the outputs run on. Required with isa.
+    /// Newest GLIBC_x.y an output may need (dotted, `2.39`): the glibc of the oldest machine the outputs run on. Required with isa; a native host may set it for its install tree (`cargo xtask dist`).
     pub glibc_floor: Option<String>,
     /// deps.toml rows of the cross compiler (C, C++) and the lld it resolves; required with isa.
     pub cc: Option<String>,
