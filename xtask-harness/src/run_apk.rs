@@ -274,7 +274,8 @@ pub struct RemoteArgs {
     shot: Vec<u64>,
     /// Serves the window's display over VNC for the run, its tunnel line printed; PORT (default 5900) is the local end. The server follows the target's display: the run's own headless labwc (no
     /// session) -> wayvnc on the target's loopback at PORT; labwc nested in an X11 session -> x0vncserver on that X display (the whole X desktop) on a 0600 unix socket in the ssh user's runtime dir,
-    /// tunnelled to PORT. Refused on a session's own Wayland display, and by name when the server is not on the target's PATH. Installs nothing.
+    /// tunnelled to PORT. Where that server is not on the target's PATH: an Xvnc (with `-rfbunixpath`) the run starts, the window in a labwc nested in it (software rendering), on a 0600 unix socket likewise.
+    /// Refused on a session's own Wayland display, and by name when none of them is there. Installs nothing.
     #[arg(long, value_name = "PORT", num_args = 0..=1, default_missing_value = "5900")]
     view: Option<u16>,
     /// labwc's render node on the run's own headless labwc (`WLR_RENDER_DRM_DEVICE`): `/dev/dri/renderD<n>`, e.g. sifive's on-chip PowerVR `renderD128` (its GTX 1050 is `renderD129`). Refused where the window is on the session's or an X11 nest's labwc, which the run does not start.
@@ -1118,7 +1119,7 @@ pub fn remote(root: &Path, a: &RemoteArgs) -> Result<ExitCode> {
         }
         if let Some(port) = a.view {
             println!(
-                "view: on, port {port}: --apply serves the run's own labwc (wayvnc) on a target with no session, or the X display of an X11 nest (x0vncserver, unix socket), and prints the tunnel line"
+                "view: on, port {port}: --apply serves the run's own headless labwc (wayvnc), else the window in a labwc nested in an Xvnc the run starts (unix socket), else on an X11 session the whole X desktop (x0vncserver, unix socket, last resort); it prints the tunnel line"
             );
         }
         return Ok(ExitCode::SUCCESS);
@@ -1141,17 +1142,31 @@ pub fn remote(root: &Path, a: &RemoteArgs) -> Result<ExitCode> {
         "remote run-apk: the target has no display for the window: {why}"
     );
     println!("remote run-apk: display: {why}");
-    if let Some(node) = &a.render_node {
-        ensure!(
-            display == remote::Display::NestedHeadless,
-            "remote run-apk --render-node {node}: labwc renders on the node only on the run's own headless labwc; this target gives {why}"
-        );
-        println!("remote run-apk: labwc renders on {node} (WLR_RENDER_DRM_DEVICE)");
-    }
+    // the viewing ladder (remote.rs View): wayvnc on the run's headless labwc, else a run-owned Xvnc, else x0vncserver on the X session; the chosen server's display replaces the probed one
     let view = a
         .view
         .map(|port| target.check_view(display, port))
         .transpose()?;
+    let probed = display;
+    let display = view.as_ref().map_or(display, remote::View::display);
+    if display != probed {
+        let what = match display {
+            remote::Display::NestedHeadless => {
+                "the run's own headless labwc (--view tier 1: wayvnc is on the target)"
+            }
+            _ => {
+                "the run's own Xvnc with a labwc nested in it (--view tier 2: no wayvnc on the target)"
+            }
+        };
+        println!("remote run-apk: display: {what}, instead of the probed display ({why})");
+    }
+    if let Some(node) = &a.render_node {
+        ensure!(
+            display == remote::Display::NestedHeadless,
+            "remote run-apk --render-node {node}: labwc renders on the node only on the run's own headless labwc; this run's display is {display:?} ({why})"
+        );
+        println!("remote run-apk: labwc renders on {node} (WLR_RENDER_DRM_DEVICE)");
+    }
     if let Some(v) = &view {
         for line in v.lines(&a.host) {
             println!("{line}");

@@ -3418,6 +3418,8 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
                         "on labwc nested in the X11 session (the full gate)",
                     crate::remote::Display::NestedHeadless =>
                         "on its own headless labwc (the full gate)",
+                    crate::remote::Display::NestedXvnc =>
+                        "on labwc nested in the run's own Xvnc (viewing only: software rendering)",
                 },
                 REMOTE_LIMIT.as_secs()
             );
