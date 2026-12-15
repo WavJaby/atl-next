@@ -50,6 +50,19 @@ impl ControlSocket {
         }
     }
 
+    /// Links the installed files of `package` that app session `session` keeps into its stage ([`Request::Inherit`]): None when done, the refusal text otherwise.
+    pub fn inherit(&self, session: u32, package: &str) -> io::Result<Option<String>> {
+        match self.call(&Request::Inherit {
+            session,
+            package: package.to_owned(),
+        })? {
+            Response::Inherited => Ok(None),
+            Response::Refused { message } => Ok(Some(message)),
+            Response::Error { message } => Err(io::Error::other(message)),
+            other => Err(io::Error::other(format!("inherit answered {other:?}"))),
+        }
+    }
+
     /// Drops staged session `session` after the services refused it with `refusal` (`CODE: message`, [`Request::Abandon`]).
     pub fn abandon(&self, session: u32, refusal: &str) -> io::Result<()> {
         match self.call(&Request::Abandon {

@@ -4,7 +4,7 @@
 //! Layout: the end-of-central-directory record gives the central directory's offset; the signing block ends there with a footer of its size (8 bytes) and the magic `APK Sig Block 42`.
 //! The block holds ID-value pairs (v2 = 0x7109871a, v3 = 0xf05368c0). A v2/v3 value is a length-prefixed sequence of signers; a signer starts with its signed data, which holds the digests, then the certificates (DER).
 //! Every length is checked: a truncated or hostile file is an error, never a panic.
-//! [`manifest_package`] reads the package name from a binary XML AndroidManifest.xml (the root `<manifest package>`); the zip entry it comes from is the caller's to read.
+//! [`manifest_package`] and [`manifest_split`] read the package name and the split name from a binary XML AndroidManifest.xml (the root `<manifest package>` and `<manifest split>`); the zip entry they come from is the caller's to read.
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -133,6 +133,16 @@ const NO_ENTRY: u32 = 0xffff_ffff;
 /// The `package` attribute of the root element of a binary XML manifest (`ResXMLTree`, frameworks/base/libs/androidfw/include/androidfw/ResourceTypes.h).
 /// Only the first start element is read: it must be `<manifest>`.
 pub fn manifest_package(manifest: &[u8]) -> Result<String> {
+    root_attribute(manifest, "package")?.context("<manifest> has no package attribute")
+}
+
+/// The `split` attribute of the root `<manifest>`: the split name of a split APK, None for a base APK (`ApkLite.getSplitName`).
+pub fn manifest_split(manifest: &[u8]) -> Result<Option<String>> {
+    root_attribute(manifest, "split")
+}
+
+/// The string attribute `name` of the root element of a binary XML manifest; None when the element has none.
+fn root_attribute(manifest: &[u8], name: &str) -> Result<Option<String>> {
     ensure!(u16_at(manifest, 0)? == RES_XML, "not a binary XML manifest");
     let mut strings = None;
     let mut at = usize::from(u16_at(manifest, 2)?);
@@ -153,7 +163,7 @@ pub fn manifest_package(manifest: &[u8]) -> Result<String> {
                 let pool = strings
                     .as_deref()
                     .context("binary XML: an element before its string pool")?;
-                return root_package(chunk, pool);
+                return root_string(chunk, pool, name);
             }
             _ => {}
         }
@@ -162,8 +172,8 @@ pub fn manifest_package(manifest: &[u8]) -> Result<String> {
     bail!("binary XML manifest has no element")
 }
 
-/// The `package` attribute of the first start element: `<manifest>`'s 20-byte attributes follow its 16-byte node header and 20-byte `attrExt`.
-fn root_package(chunk: &[u8], strings: &[String]) -> Result<String> {
+/// The attribute `name` of the first start element: `<manifest>`'s 20-byte attributes follow its 16-byte node header and 20-byte `attrExt`.
+fn root_string(chunk: &[u8], strings: &[String], name: &str) -> Result<Option<String>> {
     ensure!(
         string(strings, u32_at(chunk, 20)?)? == "manifest",
         "the root element is not <manifest>"
@@ -173,21 +183,21 @@ fn root_package(chunk: &[u8], strings: &[String]) -> Result<String> {
     ensure!(stride >= 20, "attribute size {stride} below 20");
     for i in 0..usize::from(u16_at(chunk, 28)?) {
         let a = first + i * stride;
-        if string(strings, u32_at(chunk, a + 4)?)? != "package" {
+        if string(strings, u32_at(chunk, a + 4)?)? != name {
             continue;
         }
         let raw = u32_at(chunk, a + 8)?;
         if raw != NO_ENTRY {
-            return Ok(string(strings, raw)?.to_owned());
+            return Ok(Some(string(strings, raw)?.to_owned()));
         }
         // typedValue: size u16, res0 u8, dataType u8, data u32
         ensure!(
             chunk.get(a + 15) == Some(&TYPE_STRING),
-            "<manifest package> is not a string"
+            "<manifest {name}> is not a string"
         );
-        return Ok(string(strings, u32_at(chunk, a + 16)?)?.to_owned());
+        return Ok(Some(string(strings, u32_at(chunk, a + 16)?)?.to_owned()));
     }
-    bail!("<manifest> has no package attribute")
+    Ok(None)
 }
 
 /// The strings of a string-pool chunk.
@@ -268,11 +278,16 @@ fn u32_at(buf: &[u8], at: usize) -> Result<u32> {
 
 /// A binary XML manifest with one `<manifest package=...>` element: UTF-16 strings, as aapt2 writes them (test fixtures use it).
 pub fn manifest_xml(package: &str) -> Vec<u8> {
-    encode_manifest(package, false)
+    encode_manifest(&[("package", package)], false)
 }
 
-/// The encoder behind [`manifest_xml`]: a document with a string pool (`utf8` picks the encoding) and one `<manifest>` start element.
-fn encode_manifest(package: &str, utf8: bool) -> Vec<u8> {
+/// [`manifest_xml`] of a split APK: `<manifest package=... split=...>`.
+pub fn split_manifest_xml(package: &str, split: &str) -> Vec<u8> {
+    encode_manifest(&[("package", package), ("split", split)], false)
+}
+
+/// The encoder behind [`manifest_xml`]: a document with a string pool (`utf8` picks the encoding) and one `<manifest>` start element holding the string attributes `attributes`.
+fn encode_manifest(attributes: &[(&str, &str)], utf8: bool) -> Vec<u8> {
     fn encode(s: &str, utf8: bool) -> Vec<u8> {
         if utf8 {
             let mut out = vec![s.chars().count() as u8, s.len() as u8];
@@ -288,10 +303,13 @@ fn encode_manifest(package: &str, utf8: bool) -> Vec<u8> {
             out
         }
     }
-    let names = ["manifest", "package", package];
+    // string i: 0 = "manifest", then each attribute's name and value
+    let names: Vec<&str> = std::iter::once("manifest")
+        .chain(attributes.iter().flat_map(|(n, v)| [*n, *v]))
+        .collect();
     let mut data = Vec::new();
     let mut offsets = Vec::new();
-    for s in names {
+    for s in &names {
         offsets.extend_from_slice(&(data.len() as u32).to_le_bytes());
         data.extend_from_slice(&encode(s, utf8));
     }
@@ -310,17 +328,25 @@ fn encode_manifest(package: &str, utf8: bool) -> Vec<u8> {
     pool.extend_from_slice(&0u32.to_le_bytes());
     pool.extend_from_slice(&offsets);
     pool.extend_from_slice(&data);
-    // start element: node header (16), attrExt (20), one attribute (20)
+    // start element: node header (16), attrExt (20), the attributes (20 each)
+    let count = attributes.len();
     let mut element = Vec::new();
     element.extend_from_slice(&RES_XML_START_ELEMENT.to_le_bytes());
     element.extend_from_slice(&16u16.to_le_bytes());
-    element.extend_from_slice(&56u32.to_le_bytes());
+    element.extend_from_slice(&((36 + 20 * count) as u32).to_le_bytes());
     element.extend_from_slice(&[1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]);
     element.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
-    element.extend_from_slice(&[20, 0, 20, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
-    element.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 1, 0, 0, 0, 2, 0, 0, 0]);
-    element.extend_from_slice(&[8, 0, 0, TYPE_STRING]);
-    element.extend_from_slice(&2u32.to_le_bytes());
+    element.extend_from_slice(&[20, 0, 20, 0]);
+    element.extend_from_slice(&(count as u16).to_le_bytes());
+    element.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    for i in 0..count {
+        let (name, value) = ((1 + 2 * i) as u32, (2 + 2 * i) as u32);
+        element.extend_from_slice(&[0xff, 0xff, 0xff, 0xff]);
+        element.extend_from_slice(&name.to_le_bytes());
+        element.extend_from_slice(&value.to_le_bytes());
+        element.extend_from_slice(&[8, 0, 0, TYPE_STRING]);
+        element.extend_from_slice(&value.to_le_bytes());
+    }
     let mut out = RES_XML.to_le_bytes().to_vec();
     out.extend_from_slice(&8u16.to_le_bytes());
     out.extend_from_slice(&((8 + pool.len() + element.len()) as u32).to_le_bytes());
@@ -439,11 +465,32 @@ mod tests {
     #[test]
     fn manifest_package_reads_both_string_encodings() {
         const GMS: &str = "com.google.android.gms";
-        assert_eq!(manifest_package(&encode_manifest(GMS, false)).unwrap(), GMS);
-        assert_eq!(manifest_package(&encode_manifest(GMS, true)).unwrap(), GMS);
+        assert_eq!(
+            manifest_package(&encode_manifest(&[("package", GMS)], false)).unwrap(),
+            GMS
+        );
+        assert_eq!(
+            manifest_package(&encode_manifest(&[("package", GMS)], true)).unwrap(),
+            GMS
+        );
         assert_eq!(
             manifest_package(&manifest_xml("com.android.vending")).unwrap(),
             "com.android.vending"
+        );
+    }
+
+    /// A split APK names its split, a base APK has none; the package is read beside it.
+    #[test]
+    fn manifest_split_reads_the_split_attribute() {
+        let split = split_manifest_xml("com.example.app", "config.arm64_v8a");
+        assert_eq!(
+            manifest_split(&split).unwrap().as_deref(),
+            Some("config.arm64_v8a")
+        );
+        assert_eq!(manifest_package(&split).unwrap(), "com.example.app");
+        assert_eq!(
+            manifest_split(&manifest_xml("com.example.app")).unwrap(),
+            None
         );
     }
 

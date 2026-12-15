@@ -200,7 +200,14 @@ impl Installer {
         let mut identity = self.identity.lock().unwrap_or_else(|e| e.into_inner());
         let mut batch = Vec::with_capacity(sessions.len());
         for &session in sessions {
-            match self.install_one(&mut identity, session, Origin::Boot, &batch, &no_stage_work) {
+            match self.install_one(
+                &mut identity,
+                session,
+                Origin::Boot,
+                None,
+                &batch,
+                &no_stage_work,
+            ) {
                 Ok(accepted) => batch.push(accepted),
                 Err(f) if f.code == MISSING_SHARED_LIBRARY => {
                     log(format_args!(
@@ -220,22 +227,48 @@ impl Installer {
 
     /// One session of the running services (installPackagesTraced on PMS's install thread): installed and published, or nothing changed.
     /// `stage` runs on the parsed files' commit names before the commit (validateApkInstallLocked's stage work); a refusal drops the session.
-    pub fn session(&self, session: u32, stage: StageWork<'_>) -> Result<Published, Failure> {
+    /// `inherit`: the installed package a MODE_INHERIT_EXISTING session keeps the files of (its `appPackageName`): the session's files are completed with them before the parse.
+    pub fn session(
+        &self,
+        session: u32,
+        inherit: Option<&str>,
+        stage: StageWork<'_>,
+    ) -> Result<Published, Failure> {
         let mut identity = self.identity.lock().unwrap_or_else(|e| e.into_inner());
-        let accepted = self.install_one(&mut identity, session, Origin::Session, &[], stage)?;
+        let accepted =
+            self.install_one(&mut identity, session, Origin::Session, inherit, &[], stage)?;
         Ok(self.publish(&mut identity, vec![accepted]))
     }
 
-    /// One session up to its commit: control `install`, then `check` (the refusals), the freeze, control `commit`. A refusal drops the staged session (control `abandon`); a failed
+    /// One session up to its commit: control `inherit` (an inheriting session), control `install`, then `check` (the refusals), the freeze, control `commit`. A refusal drops the staged session (control `abandon`); a failed
     /// commit is atld's to clean up (its staging dir and entry go) and releases a fresh uid. The caller holds the install lock; nothing is published.
     fn install_one(
         &self,
         identity: &mut Identity,
         session: u32,
         origin: Origin,
+        inherit: Option<&str>,
         pending: &[Installed],
         stage: StageWork<'_>,
     ) -> Result<Installed, Failure> {
+        if let Some(package) = inherit {
+            // validateApkInstallLocked: "Missing existing base package" is the first refusal of a partial install
+            if self.table.snapshot().by_name(package).is_none() {
+                return Err(refusal_text(
+                    INVALID_APK,
+                    format!("Missing existing base package {package}"),
+                ));
+            }
+            match self
+                .control
+                .inherit(session, package)
+                .with_context(|| format!("inheriting {package} into session {session}"))
+                .map_err(|e| failure(INTERNAL, e))?
+            {
+                None => {}
+                Some(message) => return Err(refusal_text(INVALID_APK, message)),
+            }
+        }
         let frames = match self
             .control
             .install(session)
@@ -257,7 +290,7 @@ impl Installer {
             fresh,
             flags,
         } = self
-            .check(identity, session, &frames, origin, pending)
+            .check(identity, session, &frames, origin, inherit, pending)
             .map_err(|f| self.abandon(session, f))?;
         stage(&names).map_err(|f| self.abandon(session, f))?;
         let name = parsed.name.clone();
@@ -295,12 +328,20 @@ impl Installer {
         session: u32,
         frames: &str,
         origin: Origin,
+        inherit: Option<&str>,
         pending: &[Installed],
     ) -> Result<Checked, Failure> {
         let parsed = Parsed::read(frames)
             .with_context(|| format!("session {session}"))
             .map_err(|e| refusal(INVALID_APK, e))?;
         let name = parsed.name.clone();
+        // assertPackageConsistentLocked("Existing"): an inheriting session is the installed package's own
+        if let Some(expected) = inherit.filter(|e| *e != name) {
+            return Err(refusal_text(
+                INVALID_APK,
+                format!("Inconsistent package {name} in session {session}; expected {expected}"),
+            ));
+        }
         let snapshot = self.table.snapshot();
         let old = snapshot.by_name(&name);
         if pending.iter().any(|i| i.record.name() == name) {
@@ -311,7 +352,7 @@ impl Installer {
         }
         let recorded = identity.version_code(&name);
         if let Some(old) = old {
-            return self.update(session, parsed, old, recorded, origin);
+            return self.update(session, parsed, old, recorded, origin, inherit);
         }
         // checked before the commit, so a refused session leaves the installed code as it was (InstallPackageHelper.java :2884-2920 refuses ahead of any file move)
         let version = long_version(&parsed.info);
@@ -383,9 +424,20 @@ impl Installer {
         old: &PackageRecord,
         recorded: Option<i64>,
         origin: Origin,
+        inherit: Option<&str>,
     ) -> Result<Checked, Failure> {
         let name = parsed.name.clone();
         let version = long_version(&parsed.info);
+        // assertPackageConsistentLocked("Existing", ..., versionCode): a partial install keeps the installed versionCode
+        if inherit.is_some() && version != long_version(&old.info) {
+            return Err(refusal_text(
+                INVALID_APK,
+                format!(
+                    "Inconsistent version code {version} in session {session}; expected {}",
+                    long_version(&old.info)
+                ),
+            ));
+        }
         // the stored version, else the installed code's; a lower one is a Downgrade, counted by change_of
         let from = recorded.unwrap_or_else(|| long_version(&old.info));
         let change = match change_of(Some(from), version) {
@@ -1581,7 +1633,7 @@ mod tests {
             Arc::new(CountingStops(Arc::clone(&freezes))),
         );
         let result = installer
-            .install_one(&mut identity, 0, Origin::Session, &[], &no_stage_work)
+            .install_one(&mut identity, 0, Origin::Session, None, &[], &no_stage_work)
             .map(|i| i.reported);
         drop(installer);
         drop(control);
@@ -1614,7 +1666,7 @@ mod tests {
         let installer = installer_over(&control, &table, &state);
         let mut identity = Identity::fresh();
         let err = installer
-            .install_one(&mut identity, 0, Origin::Session, &[], &no_stage_work)
+            .install_one(&mut identity, 0, Origin::Session, None, &[], &no_stage_work)
             .err()
             .expect("an empty output is refused");
         assert_eq!(err.code, "INSTALL_FAILED_INVALID_APK");
@@ -2018,11 +2070,11 @@ mod tests {
         let mut identity = Identity::fresh();
         assert!(
             installer
-                .install_one(&mut identity, 0, Origin::Session, &[], &no_stage_work)
+                .install_one(&mut identity, 0, Origin::Session, None, &[], &no_stage_work)
                 .is_err()
         );
         let second = installer
-            .install_one(&mut identity, 1, Origin::Session, &[], &no_stage_work)
+            .install_one(&mut identity, 1, Origin::Session, None, &[], &no_stage_work)
             .expect("the second session installs");
         assert_eq!(second.reported.uid, 10_001);
         drop(installer);
@@ -2081,7 +2133,7 @@ mod tests {
         let mut identity = Identity::fresh();
         stored(&mut identity, "com.example.app", 10_001, 1);
         let accepted = installer
-            .install_one(&mut identity, 0, Origin::Session, &[], &no_stage_work)
+            .install_one(&mut identity, 0, Origin::Session, None, &[], &no_stage_work)
             .expect("the update is accepted");
         let reports = installer.publish(&mut identity, vec![accepted]).reports;
         drop(installer);
@@ -2128,7 +2180,7 @@ mod tests {
         let installer = installer_over(&control, &table, &state);
         let mut identity = Identity::fresh();
         let accepted = installer
-            .install_one(&mut identity, 0, Origin::Session, &[], &no_stage_work)
+            .install_one(&mut identity, 0, Origin::Session, None, &[], &no_stage_work)
             .expect("the install is accepted");
         let reports = installer.publish(&mut identity, vec![accepted]).reports;
         drop(installer);

@@ -78,6 +78,7 @@ mod applog;
 mod cacerts;
 mod code_swap;
 mod host_props;
+mod inherit;
 mod installed_code;
 mod processes;
 use processes::Processes;
@@ -1242,6 +1243,46 @@ impl Host {
                     let _ = std::fs::remove_dir_all(&host_dir);
                 }
                 Err(e)
+            }
+        }
+    }
+
+    /// Request `Inherit`: the installed files of `package` that session `session` keeps are linked into its staging dir ([`inherit::inherit`]), ahead of its `Install`. Nothing is staged yet: a refusal
+    /// leaves the dir to the services, which remove their stage after every commit.
+    fn inherit(&self, session: u32, package: &str) -> Result<Response> {
+        ensure!(
+            valid_package_name(package),
+            "{package:?}: not a package name"
+        );
+        ensure!(
+            !self
+                .installd
+                .staged
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&session),
+            "session {session}: already staged"
+        );
+        let stage = self
+            .root
+            .data()
+            .join("app")
+            .join(atl_broker::control::staging_name(session));
+        ensure!(stage.is_dir(), "session {session}: no such session");
+        let installed = self.root.package(package, atl_data_root::Item::Apk);
+        match inherit::inherit(&stage, &installed, package)? {
+            inherit::Inherit::Linked(names) => {
+                log(format_args!(
+                    "install session {session}: inherits {package}'s {}",
+                    names.join(", ")
+                ));
+                Ok(Response::Inherited)
+            }
+            inherit::Inherit::Refused(message) => {
+                log(format_args!(
+                    "install session {session}: inherit refused: {message}"
+                ));
+                Ok(Response::Refused { message })
             }
         }
     }
@@ -2723,6 +2764,7 @@ fn answerer(host: Arc<Host>) -> impl FnMut(Request) -> Response + Send + 'static
                 .program_pid(pid)
                 .map(|pid| Response::ProgramPid { pid }),
             Request::Install { session } => host.install(session),
+            Request::Inherit { session, package } => host.inherit(session, &package),
             Request::Commit {
                 session,
                 package,

@@ -5,7 +5,8 @@
 //! install.rs). Commits run one at a time on the install thread (PackageInstallerService.mInstallThread).
 //! setChecksums' digests are staged beside their APK at commit (maybeStageDigestsLocked: `<apk>.digests` + `.signature`); a PKCS#7 signature is stored unverified (no PKCS#7 verifier).
 //! openWriteAppMetadata writes `app.metadata` into the stage, size-checked at commit.
-//! No user confirmation exists: a session of an installer without INSTALL_PACKAGES fails with INSTALL_FAILED_ABORTED. Not modelled: inherit-existing, multi-package and staged sessions, transfer,
+//! MODE_INHERIT_EXISTING: the commit asks atld to link the installed package's unreplaced files into the stage (control Inherit), so the parse sees the whole package; removeSplit writes AOSP's marker file.
+//! No user confirmation exists: a session of an installer without INSTALL_PACKAGES fails with INSTALL_FAILED_ABORTED. Not modelled: multi-package and staged sessions, transfer,
 //! preapproval, data loaders, getAppMetadataFd / removeAppMetadata, requestChecksums; abandon after commit does nothing (the install runs to its result).
 
 use std::collections::BTreeMap;
@@ -304,11 +305,13 @@ impl Sessions {
                 self.notify(&mut state, &s, |c| c.r#onSessionActiveChanged(id, true));
             }
         }
+        let owner = s.installer_uid;
         state.sessions.insert(id, s);
         prepared.map_err(|e| io_failed(&e))?;
         Ok(BnPackageInstallerSession::new_binder(
             SessionBinder {
                 sessions: Arc::clone(self),
+                owner,
                 id,
             },
             BinderFeatures::default(),
@@ -409,9 +412,14 @@ impl Sessions {
             return;
         };
         let stage = engine.stage(id);
-        let result = self.install(engine, id, uid, mode, multi_or_staged, |names| {
-            stage_extras(&stage, names, checksums.clone(), has_app_metadata)
-        });
+        let result = self.install(
+            engine,
+            id,
+            uid,
+            (mode, expected.as_deref()),
+            multi_or_staged,
+            |names| stage_extras(&stage, names, checksums.clone(), has_app_metadata),
+        );
         let result = result.map(|published| {
             engine.activity.package_broadcasts(
                 &published.reports,
@@ -457,7 +465,7 @@ impl Sessions {
         engine: &SessionEngine,
         id: i32,
         uid: u32,
-        mode: i32,
+        (mode, package): (i32, Option<&str>),
         multi_or_staged: bool,
         stage_work: impl Fn(&[StagedName]) -> Result<(), Failure>,
     ) -> Result<crate::install::Published, Failure> {
@@ -473,24 +481,42 @@ impl Sessions {
                     .into(),
             ));
         }
-        if mode == MODE_INHERIT_EXISTING || multi_or_staged {
+        if multi_or_staged {
             atl_diag::refused(
                 "IPackageInstallerSession",
                 "commit of an unmodelled session kind",
             );
             return Err(failed(
                 "INSTALL_FAILED_INTERNAL_ERROR",
-                "inherit-existing, multi-package and staged sessions are not modelled".into(),
+                "multi-package and staged sessions are not modelled".into(),
             ));
         }
-        match suffix_apks(&engine.stage(id)) {
-            Ok(0) => Err(failed(
+        let inherit = if mode == MODE_INHERIT_EXISTING {
+            let Some(package) = package else {
+                return Err(failed(
+                    "INSTALL_FAILED_INVALID_APK",
+                    "Missing existing base package".into(),
+                ));
+            };
+            Some(package)
+        } else {
+            None
+        };
+        let stage = engine.stage(id);
+        // validateApkInstallLocked: no added file is an error, unless the session only removes splits
+        let removed = contents(&stage)
+            .map(|names| names.iter().filter(|n| n.ends_with(".removed")).count())
+            .unwrap_or_default();
+        match suffix_apks(&stage) {
+            Ok(0) if removed == 0 => Err(failed(
                 "INSTALL_FAILED_INVALID_APK",
                 format!("Session {id} has no staged files"),
             )),
-            Ok(_) => engine
-                .installer
-                .session(u32::try_from(id).unwrap_or_default(), &stage_work),
+            Ok(_) => engine.installer.session(
+                u32::try_from(id).unwrap_or_default(),
+                inherit,
+                &stage_work,
+            ),
             Err(e) => Err(failed("INSTALL_FAILED_INTERNAL_ERROR", e.to_string())),
         }
     }
@@ -509,6 +535,8 @@ fn remove_stage(stage: &Path) {
 struct SessionBinder {
     sessions: Arc<Sessions>,
     id: i32,
+    /// the session's installer uid, kept past the session's table row: the owner check of its binder
+    owner: u32,
 }
 
 impl Interface for SessionBinder {}
@@ -767,10 +795,50 @@ impl IPackageInstallerSession for SessionBinder {
             })
     }
 
-    /// The installer, root or system; committed already -> the install runs on.
+    /// assertCallerIsOwnerOrRootOrSystem against this binder's own session (its owner outlives the session's table row), then: a finished session is cleaned up already, nothing to do
+    /// (isInTerminalState); committed, not finished -> the install runs on.
     fn r#abandon(&self) -> binder::Result<()> {
         let uid = ThreadState::get_calling_uid();
+        if uid != 0 && uid != self.owner && uid != atl_services_types::permission::SYSTEM_UID {
+            return Err(security(format!(
+                "Session {} does not belong to uid {uid}",
+                self.id
+            )));
+        }
+        if !self.sessions.state().sessions.contains_key(&self.id) {
+            atl_diag::answered("IPackageInstallerSession", "abandon of a finished session");
+            return Ok(());
+        }
         self.sessions.abandon(self.id, uid, true)
+    }
+
+    /// createRemoveSplitMarker: an empty `<split>.removed` file, mode 0, in the stage; the inherit step reads and consumes it.
+    fn r#removeSplit(&self, split: Option<&str>) -> binder::Result<()> {
+        let stage = self.sessions.engine()?.stage(self.id);
+        let marker = format!("{}.removed", split.unwrap_or_default());
+        if !valid_file_name(&marker) {
+            return Err(illegal(
+                ExceptionCode::ILLEGAL_ARGUMENT,
+                format!("Invalid marker: {marker}"),
+            ));
+        }
+        self.sessions.owned(self.id, "removeSplit", true, |s| {
+            if s.params
+                .app_package_name
+                .as_deref()
+                .is_none_or(str::is_empty)
+            {
+                return Err(illegal(
+                    ExceptionCode::ILLEGAL_STATE,
+                    "Must specify package name to remove a split".into(),
+                ));
+            }
+            File::create(stage.join(&marker))
+                .and_then(|file| file.set_permissions(FilePermissions::from_mode(0)))
+                .map_err(|e| io_failed(&e))?;
+            atl_diag::answered("IPackageInstallerSession", "removeSplit");
+            Ok(())
+        })
     }
 
     fn r#isMultiPackage(&self) -> binder::Result<bool> {

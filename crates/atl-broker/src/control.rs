@@ -94,6 +94,14 @@ pub enum Request {
     Install {
         session: u32,
     },
+    /// PackageInstallerSession.validateApkInstallLocked's inherit step for a MODE_INHERIT_EXISTING session `session` (an app's: the services staged its files in `/data/app/vmdl<session>.tmp`),
+    /// run before its `Install`: the files of installed package `package` (`apps/<package>/apk`) that the session neither replaces (a staged split of the same name; a staged base replaces the base)
+    /// nor removes (a `<split>.removed` marker, consumed here) are linked into the staging dir, so the installer parses the whole package. Answered [`Response::Inherited`]; a package that
+    /// is not installed, a staged split twice, or a removed split the package lacks is [`Response::Refused`] (INSTALL_FAILED_INVALID_APK).
+    Inherit {
+        session: u32,
+        package: String,
+    },
     /// Rename each staged file to the name its parsed split gives (`names`: PackageInstallerSession's uniform naming, ApkLiteParseUtils.splitNameToFileName), then the staged dir to
     /// `/data/app/<package>`, and create the package's data dirs (installd createAppData): the services decoded the frames and accepted them. `names` covers every staged file once.
     /// `uid` (the package's uid, chosen by the services after the parse) must be above the installer's own ([`crate::INSTALLER_UID`]).
@@ -192,6 +200,7 @@ impl Request {
     pub fn is_installer_op(&self) -> bool {
         match self {
             Request::Install { .. }
+            | Request::Inherit { .. }
             | Request::Scan { .. }
             | Request::Commit { .. }
             | Request::ScanCommit { .. }
@@ -272,6 +281,8 @@ pub enum Response {
     Refused {
         message: String,
     },
+    /// The installed package's files are in the staging dir ([`Request::Inherit`]).
+    Inherited,
     /// The package is in place.
     Committed,
     /// The refused session's staged entry is gone ([`Request::Abandon`]).
