@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Wed, 16 Dec 2026 00:31:21 +0800
+Subject: [PATCH] SettingsProvider: default device_name from
+ persist.sys.device_name
+
+The first-start default of Settings.Global.DEVICE_NAME is Build.MODEL. Read persist.sys.device_name first, so an environment that names its machine sets the device name without changing the model; unset, the default is unchanged.
+
+Upstream-Status: Inappropriate [the property is this runtime's, AOSP has none for a device name]
+Patch-Reason: Build.MODEL (ro.product.model) is the runtime's identity and must not carry a host's name, and def_device_name_simple is a build-time resource, so neither the property area nor a resource overlay can supply a per-host default; the provider reads no other source.
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: Apache-2.0
+ .../src/com/android/providers/settings/DatabaseHelper.java   | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/packages/SettingsProvider/src/com/android/providers/settings/DatabaseHelper.java b/packages/SettingsProvider/src/com/android/providers/settings/DatabaseHelper.java
+index e057682d6d952af567fc5e0795d48964b3d24704..1c57ea33847d8be4d87422ce01efcfa6f3f6a32e 100644
+--- a/packages/SettingsProvider/src/com/android/providers/settings/DatabaseHelper.java
++++ b/packages/SettingsProvider/src/com/android/providers/settings/DatabaseHelper.java
+@@ -2521,6 +2521,11 @@ class DatabaseHelper extends SQLiteOpenHelper {
+     }
+ 
+     private String getDefaultDeviceName() {
++        // The host's name for itself, when the environment states one; else the model as before.
++        final String hostName = SystemProperties.get("persist.sys.device_name");
++        if (!hostName.isEmpty()) {
++            return hostName;
++        }
+         return mContext.getResources().getString(R.string.def_device_name_simple, Build.MODEL);
+     }
+ 

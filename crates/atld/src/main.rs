@@ -3312,6 +3312,15 @@ fn run(a: &Args) -> Result<ExitCode> {
     if let Some(id) = &zone {
         defaults.push(atl_property_service::persist_timezone(id));
     }
+    // the host's name for itself (PRETTY_HOSTNAME, else the static hostname: atl_platform_host::device_name): persist.sys.device_name, the default of Settings.Global device_name when the provider first creates a data root's settings; none: AOSP's Build.MODEL ("ATL")
+    let device_name = atl_platform_host::device_name();
+    log(format_args!(
+        "device name: {}",
+        device_name.as_deref().unwrap_or("none, Build.MODEL")
+    ));
+    if let Some(name) = &device_name {
+        defaults.push(atl_property_service::persist_device_name(name));
+    }
     // the run's GPU's device class (gpu::device_class), as AOSP grants an app gpu_device per device (system/sepolicy private/app.te:393): the host EGL driver renders into, and imports, the gralloc dmabufs through them;
     // without them it falls back to the software device, which cannot import a window's buffers. No gralloc: no chosen GPU, every GPU's class.
     // + the DMABUF system heap on the heap tier only (narrowest grant): Codec2 allocates linear blocks from it in the app process

@@ -472,6 +472,72 @@ pub fn bcp47_of_posix(name: &str) -> Option<String> {
     Some(tag)
 }
 
+/// The longest device name a non-`ro.` system property can carry (bionic `PROP_VALUE_MAX` 92 with its NUL).
+pub const DEVICE_NAME_MAX_BYTES: usize = 91;
+
+/// The name a native Linux program gives this machine: systemd's `PRETTY_HOSTNAME` (machine-info(5), `machine_info`), else the static hostname (hostname(5), `hostname`); `None` when neither holds a usable name.
+/// A source is usable when it has a non-empty value of printable characters; one that is not falls through to the next. A name longer than [`DEVICE_NAME_MAX_BYTES`] is cut at a character boundary: the property it becomes holds no more.
+pub fn device_name_from(machine_info: Option<&str>, hostname: Option<&str>) -> Option<String> {
+    let pretty = machine_info.and_then(|text| env_file_value(text, "PRETTY_HOSTNAME"));
+    let static_name = hostname.and_then(|text| {
+        text.lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(str::to_owned)
+    });
+    [pretty, static_name]
+        .into_iter()
+        .flatten()
+        .find_map(|name| usable_name(&name))
+}
+
+/// `name` trimmed and cut to [`DEVICE_NAME_MAX_BYTES`]; `None` when empty or holding a control character.
+fn usable_name(name: &str) -> Option<String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().any(char::is_control) {
+        return None;
+    }
+    let mut end = name.len().min(DEVICE_NAME_MAX_BYTES);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(name[..end].trim_end().to_owned())
+}
+
+/// The value of `key` in a systemd env file (`KEY=value` lines; `#` and `;` comment lines): the last assignment wins.
+/// A value is bare (to the end of the line), `"..."` (a backslash makes the next character literal) or `'...'` (literal); text after a closing quote is ignored.
+fn env_file_value(text: &str, key: &str) -> Option<String> {
+    let mut found = None;
+    for line in text.lines().map(str::trim_start) {
+        if line.starts_with(['#', ';']) {
+            continue;
+        }
+        let Some((name, raw)) = line.split_once('=') else {
+            continue;
+        };
+        if name.trim_end() != key {
+            continue;
+        }
+        let raw = raw.trim();
+        let mut chars = raw.chars();
+        found = Some(match chars.next() {
+            Some(quote @ ('"' | '\'')) => {
+                let mut value = String::new();
+                while let Some(c) = chars.next() {
+                    match c {
+                        c if c == quote => break,
+                        '\\' if quote == '"' => value.extend(chars.next()),
+                        c => value.push(c),
+                    }
+                }
+                value
+            }
+            _ => raw.to_owned(),
+        });
+    }
+    found
+}
+
 /// The zone id a native Linux program runs in (glibc `tzset`): `TZ` when present, else the zone `/etc/localtime` links to.
 /// `zoneinfo`: the host zoneinfo dir; `zone_file_exists(name)`: is `zoneinfo/<name>` a file (the Linux crate's check). A leading `:` is dropped.
 /// An empty name is UTC: glibc reads `TZ=""` and `TZ=:` as UTC (offset 0) and never falls back to `/etc/localtime` (measured in a private mount namespace).
@@ -550,6 +616,84 @@ mod tests {
         ] {
             assert_eq!(bcp47_of_posix(name), None, "{name:?}");
         }
+    }
+
+    #[test]
+    fn pretty_hostname_beats_the_static_hostname() {
+        // machine-info(5) values: double-quoted, single-quoted and bare; hostname(5) is one line
+        for (info, want) in [
+            ("PRETTY_HOSTNAME=\"Wav's Laptop\"\n", "Wav's Laptop"),
+            ("PRETTY_HOSTNAME='Desk 2'\n", "Desk 2"),
+            ("PRETTY_HOSTNAME=Desk\n", "Desk"),
+            (
+                "ICON_NAME=computer\nPRETTY_HOSTNAME=\"Say \\\"hi\\\"\"\n",
+                "Say \"hi\"",
+            ),
+            // the last assignment wins; a comment line assigns nothing
+            (
+                "PRETTY_HOSTNAME=Old\n#PRETTY_HOSTNAME=Commented\nPRETTY_HOSTNAME=New\n",
+                "New",
+            ),
+        ] {
+            assert_eq!(
+                device_name_from(Some(info), Some("archbox\n")).as_deref(),
+                Some(want),
+                "{info:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn static_hostname_when_no_usable_pretty_hostname() {
+        for info in [
+            None,
+            Some(""),
+            Some("ICON_NAME=computer\n"),
+            Some("PRETTY_HOSTNAME=\n"),
+            Some("PRETTY_HOSTNAME=\"\"\n"),
+            Some("PRETTY_HOSTNAME=\"tab\there\"\n"),
+        ] {
+            assert_eq!(
+                device_name_from(info, Some("archbox\n")).as_deref(),
+                Some("archbox"),
+                "{info:?}"
+            );
+        }
+        // hostname(5): comment and blank lines are skipped
+        assert_eq!(
+            device_name_from(None, Some("# static\n\n  lab-7  \n")).as_deref(),
+            Some("lab-7")
+        );
+    }
+
+    #[test]
+    fn no_name_when_neither_source_is_usable() {
+        assert_eq!(device_name_from(None, None), None);
+        assert_eq!(
+            device_name_from(Some("ICON_NAME=x\n"), Some("\n# c\n")),
+            None
+        );
+        assert_eq!(
+            device_name_from(Some("PRETTY_HOSTNAME=\n"), Some("a\u{7}b")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_long_name_is_cut_at_the_property_limit_on_a_character_boundary() {
+        // 91 bytes is the most a non-ro property holds (value length < PROP_VALUE_MAX 92)
+        let ascii = "a".repeat(100);
+        let info = format!("PRETTY_HOSTNAME={ascii}\n");
+        assert_eq!(device_name_from(Some(&info), None), Some("a".repeat(91)));
+        // 60 two-byte characters = 120 bytes: 45 whole ones fit (90 bytes); a 46th would end at 92
+        let wide = "\u{e9}".repeat(60);
+        assert_eq!(
+            device_name_from(None, Some(&wide)),
+            Some("\u{e9}".repeat(45))
+        );
+        // a space at the cut is not kept
+        let spaced = format!("{} b", "a".repeat(90));
+        assert_eq!(device_name_from(None, Some(&spaced)), Some("a".repeat(90)));
     }
 
     #[test]

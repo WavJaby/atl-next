@@ -89,6 +89,16 @@ pub fn persist_timezone(id: &str) -> Property {
     (PERSIST_TIMEZONE.to_owned(), id.to_owned())
 }
 
+/// `persist.sys.device_name`: the host's name for itself, the default of `Settings.Global.DEVICE_NAME` (Settings > About > Device name).
+/// AOSP has no such property: its SettingsProvider defaults the setting to `Build.MODEL` (DatabaseHelper.getDefaultDeviceName), which stays the runtime's identity (`ro.product.model`); the name of the property is this runtime's, in the family of [`PERSIST_LOCALE`] and [`PERSIST_TIMEZONE`].
+/// The patch to frameworks/base reads it when the provider first creates a data root's settings; unset, the provider keeps `Build.MODEL`. A user's change of the setting wins from then on.
+pub const PERSIST_DEVICE_NAME: &str = "persist.sys.device_name";
+
+/// [`PERSIST_DEVICE_NAME`] for the host's name `name`; at most 91 bytes (a non-`ro.` value: `atl_platform_host::DEVICE_NAME_MAX_BYTES`).
+pub fn persist_device_name(name: &str) -> Property {
+    (PERSIST_DEVICE_NAME.to_owned(), name.to_owned())
+}
+
 /// Why the default set or its area could not be built.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -378,6 +388,16 @@ mod tests {
         assert_eq!(
             persist_timezone("Asia/Taipei"),
             ("persist.sys.timezone".to_owned(), "Asia/Taipei".to_owned())
+        );
+        // the device name is the host's, added by atld; the runtime's identity stays "ATL"
+        assert_eq!(read(&a, "persist.sys.device_name"), None);
+        assert_eq!(read(&a, "ro.product.model").as_deref(), Some("ATL"));
+        assert_eq!(
+            persist_device_name("Fixture Laptop"),
+            (
+                "persist.sys.device_name".to_owned(),
+                "Fixture Laptop".to_owned()
+            )
         );
         // init's layout over the constants above and the fixture's id / release / incremental / tags
         assert_eq!(

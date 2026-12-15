@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: MIT
+ICON_NAME=computer-laptop
+PRETTY_HOSTNAME="Fixture Pretty Name"
+CHASSIS=laptop
