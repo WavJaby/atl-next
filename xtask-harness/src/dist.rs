@@ -484,9 +484,9 @@ fn strip(tool: &Path, file: &Path, keep_symtab: bool) -> Result<()> {
     Ok(())
 }
 
-/// `llvm-strip` of the build machine's LLVM (the runtimes' dir is its `lib/`).
-fn strip_tool(llvm_lib: &Path) -> Result<PathBuf> {
-    let tool = llvm_lib
+/// `llvm-strip` of the build machine's LLVM, never the runtime's: a cross host's runtimes dir (its sysroot's LLVM) holds a binary of the host's ISA, which cannot run here, and `llvm-strip` reads any target.
+fn strip_tool() -> Result<PathBuf> {
+    let tool = Path::new(remote::LLVM_LIB_DIR)
         .parent()
         .context("the LLVM dir has no parent")?
         .join("bin/llvm-strip");
@@ -560,7 +560,7 @@ pub fn build(root: &Path, args: &Args) -> Result<Built> {
         })
         .collect();
     rt.refuse_test_only(&staged)?;
-    let strip = strip_tool(rt.llvm_lib())?;
+    let strip = strip_tool()?;
     let refuse = |p: &Path| rt.refuse_test_only(&[p]);
     let spec = Spec {
         arch: &row.name,
