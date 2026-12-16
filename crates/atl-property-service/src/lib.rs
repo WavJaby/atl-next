@@ -5,14 +5,16 @@
 //! Defaults, by source (a key no AOSP code needs from us stays unset: readers take their own default, e.g. `ro.hw_timeout_multiplier` -> 1, `log.tag.*` -> INFO):
 //! - the converter's build.prop (bp2ninja buildprop.go): `ro.build.id`, `ro.build.version.*` from the release config, `ro.build.version.incremental` = the build's commit; `ro.build.tags` from the key set that signed the build (get_build_keys); the user variant block (`ro.build.type`, `ro.secure`, `ro.adb.secure`, `ro.debuggable`, ...).
 //! - `CONSTANTS`: what neither the tree nor the host decides, each with its reason.
-//! - arches.toml as the board config, AOSP's board_config.mk rules (build.rs): `ro.product.cpu.abilist`, `abilist32`, `abilist64`.
+//! - the caller's device ABIs (atld `--abi`: what its tree holds an engine for), classed by AOSP's board_config.mk rules over arches.toml (build.rs): `ro.product.cpu.abilist`, `abilist32`, `abilist64`.
 //! - derived as init derives it when unset: `ro.build.fingerprint` (`fingerprint`).
 //! - probed from the run's GPU (atld, after its render-path choice): `ro.opengles.version` (`gles_version`).
 #![forbid(unsafe_code)]
 
 use std::fmt;
+use std::sync::atomic::AtomicU32;
 
 use atl_bionic::image::{AddError, Image};
+use atl_bionic::props::Area;
 
 /// The ABI lists' rule (AOSP board_config.mk over arches.toml `native_bridge`); the harness's `device_abis` calls it too.
 pub mod abilist;
@@ -106,6 +108,10 @@ pub enum Error {
     BuildProp { line: usize, text: String },
     /// bionic's add refused the property (`AddError`: duplicate, value too long, area full, ...).
     Add { name: String, error: AddError },
+    /// A device ABI that no engine of this build's board runs.
+    Abi(String),
+    /// An area file that does not read back.
+    Area(String),
 }
 
 impl fmt::Display for Error {
@@ -115,6 +121,8 @@ impl fmt::Display for Error {
                 write!(f, "build.prop line {line}: not `name=value`: {text:?}")
             }
             Error::Add { name, error } => write!(f, "property {name}: not added: {error:?}"),
+            Error::Abi(abi) => write!(f, "device ABI {abi:?}: not on this build's board"),
+            Error::Area(what) => f.write_str(what),
         }
     }
 }
@@ -193,8 +201,37 @@ pub fn gles_version(gl_version: &str) -> Option<Property> {
     Some((GLES_VERSION.to_owned(), encoded.to_string()))
 }
 
-/// The default set: `build_prop`'s properties, `CONSTANTS`, the linear allocator tier's properties, the ABI lists, then the fingerprint derived from them.
-pub fn defaults(build_prop: &str, tier: LinearTier) -> Result<Vec<Property>, Error> {
+/// The ABIs of this build's board, preferred first: the host's CPU ABIs, then those of every engine its arches.toml `native_bridge` lists, whether or not a tree holds it.
+/// The device ABIs of a build-dir run; an install tree's are the ones it has (atld `--abi`).
+pub fn board_abis() -> Vec<&'static str> {
+    abis::BOARD.iter().map(|(abi, ..)| *abi).collect()
+}
+
+/// `[abilist, abilist64, abilist32]` of the device ABIs `device`, in its order, each with `board`'s pointer width. An ABI the board lacks is refused: nothing in this build could run it.
+fn abilists(board: &[(&str, &str, u32)], device: &[&str]) -> Result<[String; 3], Error> {
+    let device = device
+        .iter()
+        .map(|name| {
+            board
+                .iter()
+                .find(|(abi, ..)| abi == name)
+                .map(|&(abi, isa, pointer_bits)| abilist::Abi {
+                    abi: abi.to_owned(),
+                    isa: isa.to_owned(),
+                    pointer_bits,
+                })
+                .ok_or_else(|| Error::Abi((*name).to_owned()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(abilist::lists(&device))
+}
+
+/// The default set: `build_prop`'s properties, `CONSTANTS`, the linear allocator tier's properties, the ABI lists of `device_abis` (preferred first), then the fingerprint derived from them.
+pub fn defaults(
+    build_prop: &str,
+    tier: LinearTier,
+    device_abis: &[&str],
+) -> Result<Vec<Property>, Error> {
     let mut props = parse_build_prop(build_prop)?;
     props.extend(
         CONSTANTS
@@ -207,12 +244,13 @@ pub fn defaults(build_prop: &str, tier: LinearTier) -> Result<Vec<Property>, Err
             POOLMASK_BLOB.to_owned(),
         ));
     }
+    let [all, l64, l32] = abilists(abis::BOARD, device_abis)?;
     for (name, value) in [
-        ("ro.product.cpu.abilist", abis::ABILIST),
-        ("ro.product.cpu.abilist32", abis::ABILIST32),
-        ("ro.product.cpu.abilist64", abis::ABILIST64),
+        ("ro.product.cpu.abilist", all),
+        ("ro.product.cpu.abilist32", l32),
+        ("ro.product.cpu.abilist64", l64),
     ] {
-        props.push((name.to_owned(), value.to_owned()));
+        props.push((name.to_owned(), value));
     }
     let fingerprint = fingerprint(&props);
     props.push(("ro.build.fingerprint".to_owned(), fingerprint));
@@ -241,7 +279,26 @@ fn fingerprint(props: &[Property]) -> String {
     )
 }
 
-/// The property-area file holding `props`, built by bionic's add in order; the first property bionic refuses fails it.
+/// The properties an area file holds, sorted by name as getprop sorts them.
+pub fn entries(area: &[u8]) -> Result<Vec<Property>, Error> {
+    let words: Vec<AtomicU32> = area
+        .chunks(4)
+        .map(|c| {
+            let mut w = [0u8; 4];
+            w[..c.len()].copy_from_slice(c);
+            AtomicU32::new(u32::from_ne_bytes(w))
+        })
+        .collect();
+    let area =
+        Area::new(&words).map_err(|e| Error::Area(format!("not a property area ({e:?})")))?;
+    let mut entries = area
+        .entries()
+        .ok_or_else(|| Error::Area("corrupt property area".to_owned()))?;
+    entries.sort();
+    Ok(entries)
+}
+
+/// The property-area file holding `props`,built by bionic's add in order; the first property bionic refuses fails it.
 pub fn area(props: &[Property]) -> Result<Vec<u8>, Error> {
     let mut image = Image::new();
     for (name, value) in props {
@@ -296,7 +353,7 @@ mod tests {
         ] {
             assert_eq!(gles_version(bad), None, "{bad:?}");
         }
-        let mut props = defaults(BUILD_PROP, LinearTier::DmaBufHeap).unwrap();
+        let mut props = defaults(BUILD_PROP, LinearTier::DmaBufHeap, &board_abis()).unwrap();
         let bytes = area(&props).unwrap();
         let w = words(&bytes);
         assert_eq!(read(&Area::new(&w).unwrap(), GLES_VERSION), None);
@@ -331,7 +388,8 @@ mod tests {
 
     #[test]
     fn defaults_readable_from_the_area() {
-        let bytes = area(&defaults(BUILD_PROP, LinearTier::DmaBufHeap).unwrap()).unwrap();
+        let bytes =
+            area(&defaults(BUILD_PROP, LinearTier::DmaBufHeap, &board_abis()).unwrap()).unwrap();
         let w = words(&bytes);
         let a = Area::new(&w).unwrap();
         assert_eq!(read(&a, "ro.build.version.sdk").as_deref(), Some("36"));
@@ -371,7 +429,9 @@ mod tests {
         let all = a.entries().unwrap();
         assert_eq!(
             all.len(),
-            defaults(BUILD_PROP, LinearTier::DmaBufHeap).unwrap().len()
+            defaults(BUILD_PROP, LinearTier::DmaBufHeap, &board_abis())
+                .unwrap()
+                .len()
         );
         assert!(all.contains(&("apex.all.ready".to_owned(), "true".to_owned())));
         assert!(
@@ -413,7 +473,7 @@ mod tests {
     /// property_get_int32 parses with strtoll base 0: 0xd0000 = 1<<16 | 1<<18 | 1<<19 (ION, BUFFERQUEUE, BLOB)
     #[test]
     fn blob_tier_sets_the_blob_bit() {
-        let props = defaults(BUILD_PROP, LinearTier::GrallocBlob).unwrap();
+        let props = defaults(BUILD_PROP, LinearTier::GrallocBlob, &board_abis()).unwrap();
         let mask = props
             .iter()
             .find(|(n, _)| n == "debug.stagefright.c2-poolmask")
@@ -426,19 +486,67 @@ mod tests {
     /// arches.toml on an x86_64 host (`native_bridge` arm64, arm): CPU ABI x86_64, bridged 64-bit arm64-v8a, bridged 32-bit armeabi-v7a, armeabi. No riscv64 or x86: no engine runs them.
     #[cfg(target_arch = "x86_64")]
     #[test]
-    fn abi_lists_on_x86_64() {
-        assert_eq!(abis::ABILIST, "x86_64,arm64-v8a,armeabi-v7a,armeabi");
-        assert_eq!(abis::ABILIST64, "x86_64,arm64-v8a");
-        assert_eq!(abis::ABILIST32, "armeabi-v7a,armeabi");
+    fn board_on_x86_64() {
+        assert_eq!(
+            board_abis(),
+            ["x86_64", "arm64-v8a", "armeabi-v7a", "armeabi"]
+        );
     }
 
-    /// arches.toml on a riscv64 host (`native_bridge` arm64): CPU ABI riscv64, bridged 64-bit arm64-v8a; no 32-bit list (the 32-bit engine is not measured on riscv64).
+    /// arches.toml on a riscv64 host (`native_bridge` arm64): CPU ABI riscv64, bridged 64-bit arm64-v8a; no 32-bit ABI (the 32-bit engine is not measured on riscv64).
     #[cfg(target_arch = "riscv64")]
     #[test]
-    fn abi_lists_on_riscv64() {
-        assert_eq!(abis::ABILIST, "riscv64,arm64-v8a");
-        assert_eq!(abis::ABILIST64, "riscv64,arm64-v8a");
-        assert_eq!(abis::ABILIST32, "");
+    fn board_on_riscv64() {
+        assert_eq!(board_abis(), ["riscv64", "arm64-v8a"]);
+    }
+
+    /// A riscv64 board with both engines (rows as arches.toml's guests).
+    const BOARD: &[(&str, &str, u32)] = &[
+        ("riscv64", "riscv64", 64),
+        ("arm64-v8a", "arm64", 64),
+        ("armeabi-v7a", "arm", 32),
+        ("armeabi", "arm", 32),
+    ];
+
+    /// The device states what it can execute: a tree without an engine lists the host ABI alone, each engine it holds adds that guest's ABIs to its width's list.
+    #[test]
+    fn abi_lists_follow_the_engines_held() {
+        let of = |device: &[&str]| abilists(BOARD, device).unwrap();
+        assert_eq!(of(&["riscv64"]), ["riscv64", "riscv64", ""]);
+        assert_eq!(
+            of(&["riscv64", "arm64-v8a"]),
+            ["riscv64,arm64-v8a", "riscv64,arm64-v8a", ""]
+        );
+        assert_eq!(
+            of(&["riscv64", "armeabi-v7a", "armeabi"]),
+            [
+                "riscv64,armeabi-v7a,armeabi",
+                "riscv64",
+                "armeabi-v7a,armeabi"
+            ]
+        );
+        assert_eq!(
+            abilists(BOARD, &["riscv64", "x86"]),
+            Err(Error::Abi("x86".into()))
+        );
+    }
+
+    /// The area states the caller's list, not the board's: the host ABI alone leaves no foreign one in any of the three.
+    #[test]
+    fn area_lists_the_callers_abis() {
+        let host = board_abis()[0];
+        let bytes = area(&defaults(BUILD_PROP, LinearTier::DmaBufHeap, &[host]).unwrap()).unwrap();
+        let props = entries(&bytes).unwrap();
+        let value = |name: &str| {
+            props
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(value("ro.product.cpu.abilist"), Some(host));
+        assert_eq!(value("ro.product.cpu.abilist64"), Some(host));
+        assert_eq!(value("ro.product.cpu.abilist32"), Some(""));
+        assert!(entries(b"not an area").is_err());
     }
 
     #[test]
@@ -455,7 +563,7 @@ mod tests {
         // a build.prop setting a constant: bionic's add refuses the second
         let dup = format!("{BUILD_PROP}ro.product.brand=x\n");
         assert_eq!(
-            area(&defaults(&dup, LinearTier::DmaBufHeap).unwrap()),
+            area(&defaults(&dup, LinearTier::DmaBufHeap, &board_abis()).unwrap()),
             Err(Error::Add {
                 name: "ro.product.brand".into(),
                 error: AddError::Exists

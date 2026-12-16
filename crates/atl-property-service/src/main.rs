@@ -6,9 +6,8 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU32;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use atl_property_service::LinearTier;
 use clap::Parser;
 
@@ -50,7 +49,8 @@ fn main() -> Result<()> {
         "atl-property-service: linear allocator tier {}",
         tier.name()
     )?;
-    let props = atl_property_service::defaults(&text, tier)
+    // a build-dir run: the build's whole board
+    let props = atl_property_service::defaults(&text, tier, &atl_property_service::board_abis())
         .with_context(|| build_prop.display().to_string())?;
     let bytes = atl_property_service::area(&props)?;
     let mut tmp = out.clone().into_os_string();
@@ -70,20 +70,8 @@ fn main() -> Result<()> {
 /// `--dump`: the area's properties, sorted by name as getprop sorts them.
 fn dump(path: &Path) -> Result<()> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    let words: Vec<AtomicU32> = bytes
-        .chunks(4)
-        .map(|c| {
-            let mut w = [0u8; 4];
-            w[..c.len()].copy_from_slice(c);
-            AtomicU32::new(u32::from_ne_bytes(w))
-        })
-        .collect();
-    let area = atl_bionic::props::Area::new(&words)
-        .map_err(|e| anyhow!("{}: not a property area ({e:?})", path.display()))?;
-    let Some(mut entries) = area.entries() else {
-        bail!("{}: corrupt property area", path.display());
-    };
-    entries.sort();
+    let entries =
+        atl_property_service::entries(&bytes).with_context(|| path.display().to_string())?;
     let mut out = std::io::stdout().lock();
     for (name, value) in entries {
         writeln!(out, "[{name}]: [{value}]")?;

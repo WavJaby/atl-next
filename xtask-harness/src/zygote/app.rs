@@ -366,7 +366,11 @@ fn startup_order(
 fn ui_area(host: &HostArt, file: &Path, broken: bool) -> Result<()> {
     let text = std::fs::read_to_string(&host.build_prop)
         .with_context(|| format!("reading {}", host.build_prop.display()))?;
-    let mut props = atl_property_service::defaults(&text, LinearTier::probe())?;
+    let mut props = atl_property_service::defaults(
+        &text,
+        LinearTier::probe(),
+        &atl_property_service::board_abis(),
+    )?;
     if !broken {
         props.push((UI_PROPERTY.to_owned(), "gtk".to_owned()));
     }

@@ -184,7 +184,7 @@ struct Args {
     /// The api-impl dex (its ParsingPackageUtils.Callback forwarder): the installer VM's `-Djava.class.path`.
     #[arg(long)]
     installer_class_path: PathBuf,
-    /// A device ABI with its instruction set (repeat, preferred first): `<abi>=<isa>` (arches.toml row key); forwarded to the services, which map primaryCpuAbi to the instruction set.
+    /// A device ABI with its instruction set (repeat, preferred first): `<abi>=<isa>` (arches.toml row key); only ABIs the tree can run: they are `ro.product.cpu.abilist*`, the zygote's `--abi-list` and, forwarded to the services, primaryCpuAbi's instruction sets.
     #[arg(long = "abi", required = true)]
     abis: Vec<String>,
     /// liblog's ANDROID_LOG_TAGS for every app process.
@@ -1760,6 +1760,11 @@ impl Host {
     }
 }
 
+/// The ABI name of an `--abi` row `<abi>=<isa>`.
+fn abi_name(row: &str) -> &str {
+    row.split_once('=').map_or(row, |(abi, _)| abi)
+}
+
 /// Writes the default property area (system processes map it) and returns the properties it holds, to which each app process's area adds its own.
 /// Sources as init's property service loads them: /system/build.prop, then /vendor/build.prop when `--file` places one (the device's: `ro.hardware.egl`), then the host's vendor props (`host_vendor`).
 /// `tier`: the Codec2 linear allocator tier the host supports (atl_property_service::LinearTier::probe); its properties go into the set.
@@ -1778,7 +1783,12 @@ fn property_area(
         text += &std::fs::read_to_string(host)
             .with_context(|| format!("reading {}", host.display()))?;
     }
-    let mut props = host_props::apply(atl_property_service::defaults(&text, tier)?, host_vendor);
+    // ro.product.cpu.abilist* state what this tree runs: the `--abi` list, the zygote's and the services' too
+    let abis: Vec<&str> = a.abis.iter().map(|a| abi_name(a)).collect();
+    let mut props = host_props::apply(
+        atl_property_service::defaults(&text, tier, &abis)?,
+        host_vendor,
+    );
     props.push((
         atl_diag::PROP_MAX_KEYS_PROPERTY.to_owned(),
         a.prop_diag_max_keys.to_string(),
@@ -1849,7 +1859,7 @@ fn start_zygote(r: &Root, broker: &Broker, launcher: &Path, s: ZygoteSetup<'_>) 
     let abi_list = s
         .abis
         .iter()
-        .map(|a| a.split_once('=').map_or(a.as_str(), |(abi, _)| abi))
+        .map(|a| abi_name(a))
         .collect::<Vec<_>>()
         .join(",");
     let args: Vec<OsString> = [

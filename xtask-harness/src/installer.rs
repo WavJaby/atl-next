@@ -24,8 +24,10 @@
 //! The installer's output is frames of upstream parcels (atl-services-types installer_output); every check reads it decoded by atl-services (`installed::decode`, through atl-installer-dump).
 //! 7. `alto-corrupt-length`, `alto-truncated-parcel`: check 1's output with its first frame length past the end, and with the PackageInfo parcel cut by 8 bytes -> the decode refuses each by name, decoding nothing.
 //!
-//! Measured: the installer's VM start, lite parse, full parse and natives times (its stderr `time-ms` line) and the process wall time of each run.
-//! Breaks: `--break drop-split` (check 1's dir without its split: splits, primary ABI and libraries must turn red); `--break abi-x86_64` (the device's ABI lists are x86_64 only, so the row's arm64 libraries match nothing: AOSP's no-match, `native error -113`, must turn check 1 red);
+//! 10. `*engine*`: an arm64-only package on a device without the arm64 engine (its lists: the CPU ABI alone) and with it: refused `-113` without (multiArch under `--partial-multi-arch`: installs with no ABI, as AOSP), arm64-v8a with; break `no-engine-board`.
+//!
+//! Measured:the installer's VM start, lite parse, full parse and natives times (its stderr `time-ms` line) and the process wall time of each run.
+//! Breaks:`--break drop-split` (check 1's dir without its split: splits, primary ABI and libraries must turn red); `--break abi-x86_64` (the device's ABI lists are x86_64 only, so the row's arm64 libraries match nothing: AOSP's no-match, `native error -113`, must turn check 1 red);
 //! `--break feature` (check 6's installer is told the device has android.hardware.camera: the forwarder's hasFeature answers true, uses-permission must turn red);
 //! `--break libraries` (check 8's installer parses a variant with the optional library required and no instrumentation, against the original's oracle: uses-library and instrumentation must both turn red);
 //! `--break multi-arch` (check 9's `multi-use32` installer gets the `use32bitAbi=false` manifest while the oracle expects the swap: primary-abi and secondary-abi must turn red);
@@ -112,6 +114,12 @@ const ABILIST64: &str = "ro.product.cpu.abilist64";
 /// Break `abi-x86_64`: the device's only ABI, so Alto's arm64 libraries match nothing (AOSP: INSTALL_FAILED_NO_MATCHING_ABIS, -113).
 const BREAK_ABI: &str = "abi-x86_64";
 const BROKEN_DEVICE_ABI: &str = "x86_64";
+/// Check 10's foreign ABI: both host rows bridge arm64.
+const ARM64: &str = "arm64-v8a";
+/// PackageManager.INSTALL_FAILED_NO_MATCHING_ABIS.
+const NO_MATCHING_ABIS: i32 = -113;
+/// Break `no-engine-board`: check 10's device without the engine lists the build's whole board, so the arm64-only package installs.
+const BREAK_NO_ENGINE: &str = "no-engine-board";
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -128,8 +136,9 @@ pub struct Args {
     /// `read-outside`, `write-outside`, `no-framework-res` (check 1's view lacks its package dir / its output dir is read-only / framework-res), `net` (the probe in the profile reaches for TCP).
     /// `libraries` (check 8's installer parses an APK whose optional library is required and which has no instrumentation; the oracle stays the original's),
     /// `multi-arch` (check 9's use32bitAbi case is installed without use32bitAbi; the oracle expects the swap),
-    /// `partial-multi-arch` (check 9's adaptation case runs without the switch; the oracle expects the install).
-    #[arg(long, value_parser = ["drop-split", "abi-x86_64", "feature", BREAK_LIBRARIES, BREAK_MULTI_ARCH, BREAK_PARTIAL, BREAK_READ_OUTSIDE, BREAK_WRITE_OUTSIDE, BREAK_NO_FRAMEWORK, BREAK_NET])]
+    /// `partial-multi-arch` (check 9's adaptation case runs without the switch; the oracle expects the install),
+    /// `no-engine-board` (check 10's device without the engine lists the whole board; the refusal must not come).
+    #[arg(long, value_parser = ["drop-split", "abi-x86_64", "feature", BREAK_LIBRARIES, BREAK_MULTI_ARCH, BREAK_PARTIAL, BREAK_READ_OUTSIDE, BREAK_WRITE_OUTSIDE, BREAK_NO_FRAMEWORK, BREAK_NET, BREAK_NO_ENGINE])]
     r#break: Option<String>,
     /// Print each installer command and its output.
     #[arg(long)]
@@ -530,12 +539,17 @@ fn link_with_libs(
     Ok(apk)
 }
 
-/// The device's property area file: atl-property-service's default set over the host's build.prop, its ABI lists replaced by `abi` when given, laid out by its area writer into `dir`.
+/// The device's property area file: atl-property-service's default set over the host's build.prop with the device ABIs `device` (what its tree runs), its ABI lists replaced by `abi` when given, laid out by its area writer into `dir`.
 /// Returns the set (the oracle reads the device's ABI list from it) and the file (the broker maps it at PROPERTY_AREA).
-fn device_area(host: &HostArt, dir: &Path, abi: Option<&str>) -> Result<(Vec<Property>, PathBuf)> {
+fn device_area(
+    host: &HostArt,
+    dir: &Path,
+    device: &[&str],
+    abi: Option<&str>,
+) -> Result<(Vec<Property>, PathBuf)> {
     let text = std::fs::read_to_string(&host.build_prop)
         .with_context(|| format!("reading {}", host.build_prop.display()))?;
-    let mut props = atl_property_service::defaults(&text, LinearTier::probe())?;
+    let mut props = atl_property_service::defaults(&text, LinearTier::probe(), device)?;
     if let Some(abi) = abi {
         for (name, value) in &mut props {
             match name.as_str() {
@@ -1247,6 +1261,58 @@ impl Gate<'_> {
         Ok(())
     }
 
+    /// Check 10: a package with arm64 libraries only, on the device without the engine (`bare`) and with it (`engine`). Single-arch without: AOSP's no-match. multiArch under the desktop adaptation without: installs with no ABI (a no-match of one width is not thrown, maybeThrowExceptionForMultiArchCopy). With the engine both take arm64-v8a.
+    fn engines(&mut self, tools: &ApkTools, bare: &Path, engine: &Path) -> Result<()> {
+        let arm64 = [ARM64.to_owned()];
+        let single = link_with_libs(
+            tools,
+            &self.work.join("fixture-engine"),
+            "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" package=\"org.atl.fixture.engine\" android:versionCode=\"1\">\n  <uses-sdk android:minSdkVersion=\"24\" android:targetSdkVersion=\"35\"/>\n  <application android:hasCode=\"false\"/>\n</manifest>\n",
+            &[(format!("lib/{ARM64}/{MULTI_LIB}"), multi_payload(ARM64))],
+        )?;
+        let multi = link_multi_arch(tools, &self.work, "engine-multi", 35, false, &arm64)?;
+        for (name, area, apk, switch, want) in [
+            ("no-engine", bare, &single, false, Err(NO_MATCHING_ABIS)),
+            ("engine-arm64", engine, &single, false, Ok(Some(ARM64))),
+            ("no-engine-multi-arch", bare, &multi, true, Ok(None)),
+            (
+                "engine-arm64-multi-arch",
+                engine,
+                &multi,
+                true,
+                Ok(Some(ARM64)),
+            ),
+        ] {
+            let dir = self.work.join(name);
+            stage_dir(&dir, &[(None, apk)])?;
+            let lib_root = self.work.join(format!("{name}-lib"));
+            let options: Vec<String> = switch
+                .then(|| PARTIAL_FLAG.to_owned())
+                .into_iter()
+                .collect();
+            let (r, frames, _) = self.run_options(area, &options, &dir, &lib_root, Show::ALL)?;
+            let got = if r.ok {
+                match self.decode(&frames)? {
+                    Ok(d) => Ok(parse_output(&d, &r.stderr)?.primary_abi),
+                    Err(e) => Err(format!("decode: {e}")),
+                }
+            } else {
+                Err(r.failure().to_string())
+            };
+            let pass = match (&want, &got) {
+                (Ok(abi), Ok(primary)) => primary.as_deref() == *abi,
+                (Err(code), Err(why)) => why.contains(&format!("native error {code}")),
+                _ => false,
+            };
+            if pass {
+                println!("{name}: PASS {got:?}");
+            } else {
+                self.fail(name, format!("got {got:?}, want {want:?}"));
+            }
+        }
+        Ok(())
+    }
+
     /// Check 9 (`MULTI_CASES`): each fixture installed and compared with `multi_arch_want` over the property set's 32- and 64-bit lists. `broken` (break `multi-arch`): the `use32bitAbi` case's manifest lacks it, the oracle's does not.
     /// `broken_partial` (break `partial-multi-arch`): the adaptation case's installer runs without the switch, the oracle's does not.
     fn multi_arch(
@@ -1455,7 +1521,12 @@ pub fn install_fixture(
     let apk = link(&tools, &work.join("app"), manifest_text)?;
     let dir = work.join("pkg");
     stage_dir(&dir, &[(None, &apk)])?;
-    let (props, area) = device_area(&host, &work.join("device"), None)?;
+    let (props, area) = device_area(
+        &host,
+        &work.join("device"),
+        &atl_property_service::board_abis(),
+        None,
+    )?;
     std::fs::create_dir_all(work.join("data"))?;
     let gate = Gate {
         host: &host,
@@ -1512,14 +1583,21 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         std::fs::remove_dir_all(&work)?;
     }
     std::fs::create_dir_all(work.join("data"))?;
-    let (device_props, area) = device_area(&host, &work.join("device"), None)?;
+    let board = atl_property_service::board_abis();
+    let (device_props, area) = device_area(&host, &work.join("device"), &board, None)?;
     let device = device_list(&device_props);
     ensure!(
         !device.is_empty(),
         "the default property set has no {ABILIST}"
     );
     let alto_area = if args.r#break.as_deref() == Some(BREAK_ABI) {
-        device_area(&host, &work.join("device-broken"), Some(BROKEN_DEVICE_ABI))?.1
+        device_area(
+            &host,
+            &work.join("device-broken"),
+            &board,
+            Some(BROKEN_DEVICE_ABI),
+        )?
+        .1
     } else {
         area.clone()
     };
@@ -1741,6 +1819,17 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             args.r#break.as_deref() == Some(BREAK_PARTIAL),
         ),
     )?;
+
+    // 10. engines: the device without the arm64 engine lists its CPU ABI alone, the one with it arm64-v8a too
+    let cpu = board[0];
+    let without: &[&str] = if args.r#break.as_deref() == Some(BREAK_NO_ENGINE) {
+        &board
+    } else {
+        std::slice::from_ref(&cpu)
+    };
+    let (_, bare) = device_area(&host, &work.join("device-bare"), without, None)?;
+    let (_, engine) = device_area(&host, &work.join("device-engine"), &[cpu, ARM64], None)?;
+    gate.engines(&tools, &bare, &engine)?;
 
     if let Some(probe) = &probe {
         gate.net_break(probe)?;
