@@ -239,6 +239,21 @@ impl Process {
         Ok(poll(&mut fds, Some(&t))? > 0)
     }
 
+    /// How the sandbox ended, waiting up to `grace` for it to: its launcher's exit status as [`atl_specialize::exec::describe_exit`] names it (a refused Landlock layer, a failed setup step, a program's signal), or the signal that ended the launcher itself.
+    /// Reaps the launcher. `None`: still running after `grace`.
+    pub fn end_cause(&mut self, grace: std::time::Duration) -> io::Result<Option<String>> {
+        use std::os::unix::process::ExitStatusExt as _;
+        if !self.ended(Some(grace))? {
+            return Ok(None);
+        }
+        let status = self.child.wait()?;
+        Ok(Some(match (status.code(), status.signal()) {
+            (Some(code), _) => atl_specialize::exec::describe_exit(code),
+            (None, Some(signal)) => format!("its launcher died of signal {signal}"),
+            (None, None) => status.to_string(),
+        }))
+    }
+
     /// SIGKILL to the sandbox's init (pid 1 of its pid namespace, so every process in it dies with it) through its pidfd: a sandbox that already ended is left alone (ESRCH), and no other process can receive it.
     pub fn kill(&self) -> io::Result<()> {
         match pidfd_send_signal(&self.pidfd, Signal::KILL) {
@@ -1602,12 +1617,12 @@ fn resolver_view(path: &Path) -> io::Result<(Vec<Mount>, Vec<Link>)> {
     Ok((Vec::new(), Vec::new()))
 }
 
-/// A failed registration of `host_pid`: a closed admin connection (EPIPE / ECONNRESET on the SEQPACKET socket) means binderd has ended -- killed by its seccomp filter, crashed, or exited -- and its log says which.
+/// A failed registration of `host_pid`: a closed admin connection (EPIPE / ECONNRESET on the SEQPACKET socket) means binderd has ended -- killed by its seccomp filter, crashed, refused its Landlock layer, or exited. The error cannot say which: the caller that holds binderd's [`Process`] asks [`Process::end_cause`].
 fn registration_error(host_pid: i32, e: impl Into<io::Error>) -> io::Error {
     let e: io::Error = e.into();
     match e.kind() {
         io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => other(format!(
-            "binderd ended (its admin connection is closed) before pid {host_pid} could register: see binderd's log; a SIGSYS end is its seccomp allow-list"
+            "binderd ended (its admin connection is closed) before pid {host_pid} could register: see binderd's log"
         )),
         _ => other(format!("registering pid {host_pid} with binderd: {e}")),
     }
@@ -1644,6 +1659,62 @@ fn info_record(info: impl AsFd) -> io::Result<(String, Vec<OwnedFd>)> {
 mod tests {
     use super::*;
     use atl_android_paths::{DATA, PROC_CPUINFO, PROPERTY_AREA, SDCARD, SHARED_STORAGE, SYSTEM};
+
+    /// A stand-in for a started sandbox: `script` under sh as the launcher, its pidfd taken at once as the launcher side does.
+    fn launcher_running(script: &str) -> Process {
+        let child = runtime_command(
+            Path::new("/bin/sh"),
+            vec!["-c".into(), script.into()],
+            vec![],
+        )
+        .spawn()
+        .expect("sh");
+        let host_pid = i32::try_from(child.id()).expect("pid");
+        let pid = Pid::from_raw(host_pid).expect("pid");
+        let pidfd =
+            rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).expect("pidfd");
+        Process {
+            child,
+            host_pid,
+            pidfd,
+        }
+    }
+
+    /// `end_cause` names how a sandbox ended from its launcher's status: the refused Landlock layer by its own status, a setup failure, a signal that ended the launcher; a sandbox still running says nothing.
+    /// Break: reading the status as a plain "exit status N" (no `describe_exit`) fails the first row.
+    #[test]
+    fn end_cause_names_the_launchers_status() {
+        let grace = std::time::Duration::from_secs(10);
+        let cause = |script: &str| {
+            launcher_running(script)
+                .end_cause(grace)
+                .expect("wait")
+                .expect("ended")
+        };
+        let landlock = cause("exit 3");
+        assert!(
+            landlock.contains("exit status 3") && landlock.contains("Landlock is not enforced"),
+            "{landlock}"
+        );
+        let setup = cause("exit 2");
+        assert!(setup.contains("could not build the sandbox"), "{setup}");
+        let seccomp = cause("exit 159");
+        assert!(
+            seccomp.contains("signal 31") && seccomp.contains("seccomp"),
+            "{seccomp}"
+        );
+        let killed = cause("kill -9 $$");
+        assert_eq!(killed, "its launcher died of signal 9");
+        let mut running = launcher_running("exec sleep 30");
+        assert_eq!(
+            running
+                .end_cause(std::time::Duration::from_millis(20))
+                .expect("wait"),
+            None
+        );
+        running.kill().expect("kill");
+        assert!(running.end_cause(grace).expect("wait").is_some());
+    }
 
     /// `spawn`'s atl-sandbox plan in `profile` as the broker builds it, over `root`, seccomp program `[0; 8]`, nice on.
     fn plan_for(sp: &Spawn, profile: Profile, root: &[RootEntry]) -> atl_specialize::Plan {

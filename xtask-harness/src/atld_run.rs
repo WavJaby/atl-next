@@ -2575,7 +2575,7 @@ impl Runtime {
             .map(|_| "RUST_LOG=info,atl_composer=debug".to_owned())
             .chain(self.app_env.iter().cloned())
             .collect();
-        session.landlock = self.landlock.to_string();
+        session.landlock = self.landlock;
         session.skip_setup_wizard = self.skip_setup_wizard;
         session.relaunch_after_update = self.relaunch_after_update;
         session.grant_notifications = self.grant_notifications;

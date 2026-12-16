@@ -3106,7 +3106,11 @@ fn run(a: &Args) -> Result<ExitCode> {
     let mut sm_spawn = system_spawn("servicemanager", &a.servicemanager, vec![], true, None)?;
     sm_spawn.context = atl_sepolicy::domains::SERVICEMANAGER.to_owned();
     let sm_log = kernel_log_to_log(&mut sm_spawn, &r.log("servicemanager"))?;
-    let mut sm = broker.spawn(sm_spawn).context("starting servicemanager")?;
+    // the first registration with binderd: a binderd that ended at its own start (a refused Landlock layer, a failed setup step, a seccomp kill) shows here, and its end names the cause
+    let mut sm = broker
+        .spawn(sm_spawn)
+        .map_err(|e| startup_error(e, &mut binderd, Duration::from_millis(a.stop_grace_ms)))
+        .context("starting servicemanager")?;
     log(format_args!("servicemanager: host pid {}", sm.host_pid));
     // the daemons servicemanager's clients reach, in init's order: the HALs (hal / early_hal classes), then keystore2 (class main); each logs through its own logdw socket
     let mut daemons = Vec::new();
@@ -4188,6 +4192,17 @@ const RUN_ENDS: &str = "run ends: ";
 
 /// atld's diag outcome for a system daemon that exited before the run's end (api = its name, cause = its status).
 const SYSTEM_DIED: &str = "system:died";
+
+/// A system process that failed to start, with how binderd's sandbox ended when it did (waiting up to `grace`, the run's stop grace: a closed admin connection is how a spawn learns of binderd's end, and its exit follows within it).
+/// Otherwise the spawn's own error: binderd is running and the failure is the process's.
+fn startup_error(e: std::io::Error, binderd: &mut Process, grace: Duration) -> anyhow::Error {
+    match binderd.end_cause(grace) {
+        Ok(Some(cause)) => {
+            anyhow::anyhow!("binderd's sandbox ended with {cause}; the spawn said: {e}")
+        }
+        _ => e.into(),
+    }
+}
 
 /// Every system daemon atld started except the services (whose exit ends the run): servicemanager, gralloc, step 4's daemons (health HAL, the keystore pair).
 fn system_processes<'a>(

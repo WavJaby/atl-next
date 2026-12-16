@@ -8,7 +8,7 @@
 //! Here the init exits as soon as P ends (as the former launcher did): the namespace's other processes die with it, as they would on a device when the service's init exits.
 //! Joined shape ([`Join`]: a web process inside its app): J, the broker's child, joins the other sandbox's pid namespace and a private copy of its mount view, then forks H, which goes on as above.
 //! Usage: `atl-sandbox --plan N [--info N] [--block N] [--join-pid N --join-mnt N [--join-cgroup N]] -- PROGRAM [ARGS]...`; the plan is a [`Plan`] as JSON (a memfd: read from its start). The program inherits the launcher's environment.
-//! Exit: the program's status, 128+n on signal n, [`SETUP_FAILED`] when the sandbox could not be built, [`EXEC_FAILED`] when the program could not be exec'd.
+//! Exit: the program's status, 128+n on signal n, [`SETUP_FAILED`] when the sandbox could not be built, [`LANDLOCK_NOT_ENFORCED`] when its Landlock ruleset is not enforced, [`EXEC_FAILED`] when the program could not be exec'd; [`describe_exit`] reads them back.
 
 use std::ffi::OsString;
 use std::io::{Read, Seek, Write};
@@ -25,10 +25,45 @@ use crate::{Error, IdMap, Plan, Step, confine, ns, root};
 
 /// Exit status when the sandbox cannot be built (bad arguments or plan, a refused step): the former stub stage's value.
 pub const SETUP_FAILED: i32 = 2;
+/// Exit status when the Landlock layer is not enforced: the mode is `Required` and the kernel has no Landlock, or the kernel did not enforce the ruleset in any mode ([`confine::NOT_ENFORCED_STEP`]).
+/// Its own status so the launching side names the cause from the status alone, not from a log line.
+pub const LANDLOCK_NOT_ENFORCED: i32 = 3;
 /// Exit status when the program cannot be exec'd (AOSP init's child: service.cpp:696 `_exit(127)`, the shell's "not found").
 pub const EXEC_FAILED: i32 = 127;
 /// The exit status the program's death by signal n becomes (the shell's convention).
 const SIGNAL_BASE: i32 = 128;
+
+/// The exit status of a program's setup that failed at `step`.
+fn setup_status(step: &str) -> i32 {
+    match step {
+        "exec" => EXEC_FAILED,
+        confine::NOT_ENFORCED_STEP => LANDLOCK_NOT_ENFORCED,
+        _ => SETUP_FAILED,
+    }
+}
+
+/// What an `atl-sandbox` exit status `code` means, for the error of a launcher that ended: the statuses above by name, 128+n as signal n (a seccomp kill is SIGSYS), any other as the program's own status.
+pub fn describe_exit(code: i32) -> String {
+    match code {
+        SETUP_FAILED => format!(
+            "exit status {code}: atl-sandbox could not build the sandbox (its stderr line says which step)"
+        ),
+        LANDLOCK_NOT_ENFORCED => format!(
+            "exit status {code}: Landlock is not enforced (`--landlock required` fails on a kernel without it; `--landlock when-available` starts without that layer)"
+        ),
+        EXEC_FAILED => format!("exit status {code}: the program could not be exec'd"),
+        c if c > SIGNAL_BASE && c < SIGNAL_BASE + 65 => {
+            let signal = c - SIGNAL_BASE;
+            let seccomp = if signal == libc::SIGSYS {
+                " (a seccomp kill: the program called a syscall outside its allow-list)"
+            } else {
+                ""
+            };
+            format!("exit status {code}: the program died of signal {signal}{seccomp}")
+        }
+        c => format!("exit status {c}"),
+    }
+}
 
 /// The launcher's descriptors besides the plan.
 pub struct Fds {
@@ -465,11 +500,7 @@ fn init_main(plan: &Plan, program: &OsString, args: &[OsString]) -> Result<i32, 
     let Some(child) = fork()? else {
         let e = program_main(plan, program, args);
         say(&e);
-        std::process::exit(if e.step == "exec" {
-            EXEC_FAILED
-        } else {
-            SETUP_FAILED
-        })
+        std::process::exit(setup_status(e.step))
     };
     // the init runs nothing of the program's: it keeps no capability and gains none
     rustix::thread::set_no_new_privs(true).step("init no_new_privs")?;
@@ -527,5 +558,50 @@ fn program_main(plan: &Plan, program: &OsString, args: &[OsString]) -> Error {
     Error {
         step: "exec",
         source: std::io::Error::new(e.kind(), format!("{}: {e}", program.to_string_lossy())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A refused Landlock enforcement has its own status; a failed exec and any other failed step keep theirs. Break: mapping the enforce step to SETUP_FAILED fails the first row.
+    #[test]
+    fn a_setup_step_picks_its_exit_status() {
+        for (step, want) in [
+            ("landlock enforce", 3),
+            ("exec", 127),
+            ("landlock rule", 2),
+            ("capset effective", 2),
+        ] {
+            assert_eq!(setup_status(step), want, "{step}");
+        }
+        assert_eq!(
+            setup_status(confine::NOT_ENFORCED_STEP),
+            LANDLOCK_NOT_ENFORCED
+        );
+    }
+
+    /// The description names each status and a signal's number; a seccomp kill (SIGSYS, 31 on every arch we ship) says so, another signal does not.
+    #[test]
+    fn describe_exit_names_the_status_or_the_signal() {
+        let d = describe_exit(2);
+        assert!(
+            d.starts_with("exit status 2:") && d.contains("could not build"),
+            "{d}"
+        );
+        let d = describe_exit(3);
+        assert!(
+            d.contains("Landlock is not enforced") && d.contains("when-available"),
+            "{d}"
+        );
+        let d = describe_exit(127);
+        assert!(d.contains("exec"), "{d}");
+        let d = describe_exit(128 + 31);
+        assert!(d.contains("signal 31") && d.contains("seccomp"), "{d}");
+        let d = describe_exit(128 + 9);
+        assert!(d.contains("signal 9") && !d.contains("seccomp"), "{d}");
+        assert_eq!(describe_exit(0), "exit status 0");
+        assert_eq!(describe_exit(42), "exit status 42");
     }
 }

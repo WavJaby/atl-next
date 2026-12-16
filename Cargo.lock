@@ -102,6 +102,7 @@ dependencies = [
  "atl-android-paths",
  "atl-apk-sig",
  "atl-data-root",
+ "atl-specialize",
  "clap",
  "serde",
  "serde_json",

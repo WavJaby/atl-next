@@ -17,6 +17,9 @@ const WANT: ABI = ABI::V6;
 /// One `struct sock_filter`: code u16, jt u8, jf u8, k u32.
 const SOCK_FILTER_LEN: usize = 8;
 
+/// The step of the error a ruleset the kernel does not enforce ([`verdict`]) fails with; the launcher's exit status for it is [`crate::exec::LANDLOCK_NOT_ENFORCED`].
+pub(crate) const NOT_ENFORCED_STEP: &str = "landlock enforce";
+
 /// The log line of a process started without Landlock under [`Landlock::WhenAvailable`].
 pub(crate) const ABSENT_LINE: &str = "landlock absent: the kernel has no Landlock (not built in or disabled at boot); no file-access confinement (landlock when-available)";
 
@@ -113,7 +116,7 @@ fn landlock(plan: &Plan) -> Result<Effect, Error> {
         .map_err(err)
         .step("landlock restrict")?;
     verdict(plan.landlock, status.ruleset, status.landlock).map_err(|e| Error {
-        step: "landlock enforce",
+        step: NOT_ENFORCED_STEP,
         source: std::io::Error::other(e),
     })
 }

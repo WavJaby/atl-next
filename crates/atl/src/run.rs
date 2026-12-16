@@ -6,6 +6,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
+use atl_specialize::Landlock;
 use serde::Serialize;
 
 use crate::argv::{Session, atld_argv};
@@ -78,17 +79,19 @@ struct PackageFile {
     path: PathBuf,
 }
 
-/// atld's program and arguments for `target` on the install root `install` with `data_root`: stamps the data root, writes the package file, composes the command.
+/// atld's program and arguments for `target` on the install root `install` with `data_root` and the Landlock layer `landlock` (`atl run --landlock`): stamps the data root, writes the package file, composes the command.
 pub fn plan(
     install: &Path,
     data_root: &Path,
     target: &Target,
+    landlock: Landlock,
 ) -> Result<(PathBuf, Vec<std::ffi::OsString>)> {
     let tree = Tree::at_root(install)?;
     atl_data_root::stamp(data_root)?;
     let run_dir = data_root.join("run");
     std::fs::create_dir_all(&run_dir).with_context(|| format!("creating {}", run_dir.display()))?;
     let mut session = Session::product(run_dir.join("root"), data_root.to_path_buf());
+    session.landlock = landlock;
     session.launch = Some(target.package().to_owned());
     if let Target::Apk { files, .. } = target {
         let file = run_dir.join("package-0.json");

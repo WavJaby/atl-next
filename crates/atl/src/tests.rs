@@ -4,6 +4,8 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use atl_specialize::Landlock;
+
 use super::*;
 use crate::manifest::{Entry, Manifest};
 use crate::table::{BOOT_DIR, FILES_DIR, MANIFEST};
@@ -309,7 +311,7 @@ fn atl_run_plans_the_product_launch() {
     let root = install_root("run");
     let data = scratch("run-data");
     let target = run::Target::parse("org.example.app", &[]).unwrap();
-    let (atld, argv) = run::plan(&root, &data, &target).unwrap();
+    let (atld, argv) = run::plan(&root, &data, &target, Landlock::Required).unwrap();
     assert_eq!(atld, root.join(Input::Atld.rel()));
     let argv = strings(argv);
     for (flag, want) in [
@@ -330,9 +332,44 @@ fn atl_run_plans_the_product_launch() {
     );
     // a data root a newer atl wrote is refused before atld starts
     std::fs::write(data.join(".format"), "2\n").unwrap();
-    let err = format!("{:#}", run::plan(&root, &data, &target).unwrap_err());
+    let err = format!(
+        "{:#}",
+        run::plan(&root, &data, &target, Landlock::Required).unwrap_err()
+    );
     assert!(err.contains("format 2"), "{err}");
     assert!(run::Target::parse("not a package", &[]).is_err());
+    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::remove_dir_all(&data).unwrap();
+}
+
+/// The Landlock layer reaches atld through the one composer, once, as atld's own `--landlock` value: `atl run --landlock when-available` differs from the default in that value alone.
+/// Break: ignoring `session.landlock` in `atld_argv` (always `required`) fails this test.
+#[test]
+fn the_landlock_setting_reaches_atld_through_the_one_composer() {
+    let root = install_root("landlock");
+    let data = scratch("landlock-data");
+    let target = run::Target::parse("org.example.app", &[]).unwrap();
+    let argv_of = |mode| strings(run::plan(&root, &data, &target, mode).unwrap().1);
+    let required = argv_of(Landlock::Required);
+    let when_available = argv_of(Landlock::WhenAvailable);
+    assert_eq!(values(&required, "--landlock"), ["required"]);
+    assert_eq!(values(&when_available, "--landlock"), ["when-available"]);
+    let strip = |argv: &[String]| {
+        let at = argv.iter().position(|a| a == "--landlock").unwrap();
+        argv.iter()
+            .enumerate()
+            .filter(|(i, _)| *i != at + 1)
+            .map(|(_, a)| a.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(strip(&required), strip(&when_available));
+    // the harness's composition: a Session carries the setting, the product default is Required
+    let tree = Tree::at_root(&root).unwrap();
+    let mut session = Session::product(root.join("run-root"), data.clone());
+    assert_eq!(session.landlock, Landlock::Required);
+    session.landlock = Landlock::WhenAvailable;
+    let argv = strings(atld_argv(&tree, &session).unwrap());
+    assert_eq!(values(&argv, "--landlock"), ["when-available"]);
     std::fs::remove_dir_all(&root).unwrap();
     std::fs::remove_dir_all(&data).unwrap();
 }

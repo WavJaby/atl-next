@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use atl::run::{Target, install_root, plan};
+use atl_specialize::Landlock;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -23,6 +24,10 @@ enum Command {
         /// The data root (default `$XDG_DATA_HOME/atl`): the installed apps and their data; the same root keeps them across runs.
         #[arg(long)]
         data_root: Option<PathBuf>,
+        /// The sandboxes' Landlock layer (file-access confinement; namespaces and seccomp are on in every mode): `required` fails a start on a kernel without Landlock;
+        /// `when-available` (desktop adaptation for kernels built without it or with it off at boot) enforces it where the kernel has it and otherwise starts without it.
+        #[arg(long, default_value = "required")]
+        landlock: Landlock,
         /// A package name, or the base APK file.
         target: String,
         /// The base APK's split APKs.
@@ -34,12 +39,13 @@ fn main() -> Result<()> {
     match Args::parse().command {
         Command::Run {
             data_root,
+            landlock,
             target,
             splits,
         } => {
             let target = Target::parse(&target, &splits)?;
             let data_root = atl_data_root::resolve(data_root.as_deref())?;
-            let (atld, argv) = plan(&install_root()?, &data_root, &target)?;
+            let (atld, argv) = plan(&install_root()?, &data_root, &target, landlock)?;
             Err(exec(&atld, argv)).with_context(|| format!("starting {}", atld.display()))
         }
     }
@@ -53,4 +59,41 @@ fn main() -> Result<()> {
 )]
 fn exec(atld: &std::path::Path, argv: Vec<std::ffi::OsString>) -> std::io::Error {
     std::process::Command::new(atld).args(argv).exec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn landlock_of(args: &[&str]) -> Result<Landlock, clap::Error> {
+        let args = Args::try_parse_from(["atl", "run"].into_iter().chain(args.iter().copied()))?;
+        let Command::Run { landlock, .. } = args.command;
+        Ok(landlock)
+    }
+
+    /// `atl run --landlock`: the default stays `required`, `when-available` is the one other setting; `off` (the zygote's own mode) and anything else is a usage error naming the values.
+    #[test]
+    fn landlock_option_defaults_to_required_and_takes_when_available() {
+        assert_eq!(
+            landlock_of(&["org.example.app"]).unwrap(),
+            Landlock::Required
+        );
+        assert_eq!(
+            landlock_of(&["--landlock", "required", "org.example.app"]).unwrap(),
+            Landlock::Required
+        );
+        assert_eq!(
+            landlock_of(&["--landlock", "when-available", "org.example.app"]).unwrap(),
+            Landlock::WhenAvailable
+        );
+        for bad in ["off", "best-effort", ""] {
+            let err = landlock_of(&["--landlock", bad, "org.example.app"])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("`required` or `when-available`"),
+                "{bad}: {err}"
+            );
+        }
+    }
 }

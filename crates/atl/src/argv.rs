@@ -4,6 +4,8 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use atl_specialize::Landlock;
+
 use crate::table::{Input, KEYBOARD_FILES, keyboard_path};
 use crate::tree::{Error, Tree};
 
@@ -31,8 +33,8 @@ pub struct Session {
     pub ui: Option<String>,
     /// `KEY=VALUE` for every app process.
     pub app_env: Vec<String>,
-    /// `required`, `best-effort` or `off`.
-    pub landlock: String,
+    /// atld's `--landlock`: `Required`, or `WhenAvailable` (desktop adaptation for kernels without Landlock). `Off` is the zygote's own, not a setting: atld refuses it.
+    pub landlock: Landlock,
     pub skip_setup_wizard: bool,
     pub relaunch_after_update: bool,
     pub grant_notifications: bool,
@@ -60,7 +62,7 @@ impl Session {
             declared: None,
             ui: Some("gtk".to_owned()),
             app_env: Vec::new(),
-            landlock: "required".to_owned(),
+            landlock: Landlock::Required,
             skip_setup_wizard: true,
             relaunch_after_update: true,
             grant_notifications: true,
@@ -204,7 +206,7 @@ pub fn atld_argv(tree: &Tree, session: &Session) -> Result<Vec<OsString>, Error>
         a.push(var.into());
     }
     a.push("--landlock".into());
-    a.push(session.landlock.clone().into());
+    a.push(session.landlock.to_string().into());
     for (flag, value) in [
         ("--skip-setup-wizard", session.skip_setup_wizard),
         ("--relaunch-after-update", session.relaunch_after_update),
