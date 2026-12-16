@@ -9,7 +9,7 @@ use crate::codecs::android::content::IntentFilter::IntentFilter;
 use crate::codecs::android::content::pm::ActivityInfo::ActivityInfo;
 use crate::codecs::android::content::pm::ApplicationInfo::ApplicationInfo;
 use crate::codecs::android::content::res::Configuration::Configuration;
-use crate::codecs::android::os::Bundle::{Bundle, r_bundle, w_bundle};
+use crate::codecs::android::os::Bundle::{Bundle, VAL_INTARRAY, r_bundle, w_bundle};
 use crate::codecs::android::util::MergedConfiguration::MergedConfiguration;
 use crate::parcel::*;
 
@@ -48,6 +48,36 @@ pub fn w_typed_list<T: Part>(p: &mut In<'_>, v: &Option<Vec<Option<T>>>) -> Resu
         }
     }
 }
+/// Parcel.writeSparseArray of `int[]` values, i.e. `splitDependencies` (SparseArray<int[]>: split index -> its parents' indexes, built by SplitDependencyLoader.createDependenciesFromPackage for an isolated-splits package):
+/// -1 for null, else the count and each key followed by writeValue(int[]) = VAL_INTARRAY and writeIntArray. Empty = null: AOSP never writes a size-0 array there (PackageImpl.toAppInfoWithoutState and
+/// PackageInfoUtils.generateInstrumentationInfo set null for it).
+pub fn w_sparse_int_arrays(p: &mut In<'_>, v: &[(i32, Vec<i32>)]) -> Result<()> {
+    if v.is_empty() {
+        return w_null(p);
+    }
+    w_i32(p, len_i32(v.len())?)?;
+    v.iter().try_for_each(|(key, ints)| {
+        w_i32(p, *key)?;
+        w_i32(p, VAL_INTARRAY)?;
+        w_i32(p, len_i32(ints.len())?)?;
+        ints.iter().try_for_each(|x| w_i32(p, *x))
+    })
+}
+/// Parcel.readSparseArray with `int[]` values: null and size 0 both read as empty; a value of another type (or a null `int[]`) is refused as `what`.
+pub fn r_sparse_int_arrays(p: &In<'_>, what: &'static str) -> Result<Vec<(i32, Vec<i32>)>> {
+    let n = r_i32(p)?;
+    let mut out = Vec::new();
+    for _ in 0..n.max(0) {
+        let key = r_i32(p)?;
+        if r_i32(p)? != VAL_INTARRAY {
+            return Err(crate::refuse(what));
+        }
+        let ints = r_i32_array(p)?.ok_or_else(|| crate::refuse(what))?;
+        out.push((key, ints));
+    }
+    Ok(out)
+}
+
 /// Parcel.createTypedArrayList.
 pub fn r_typed_list<T: Part>(p: &In<'_>) -> Result<Option<Vec<Option<T>>>> {
     let n = r_i32(p)?;

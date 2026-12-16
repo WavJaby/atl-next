@@ -20,6 +20,8 @@ extern crate gui_aidl_types_rs;
 #[cfg(test)]
 mod capture;
 mod compositor;
+#[cfg(test)]
+mod split_dependencies;
 
 use atl_parcelables::android::accounts::{Account, AuthenticatorDescription};
 use atl_parcelables::android::app::ActivityManager_MemoryInfo;

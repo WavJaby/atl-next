@@ -1317,6 +1317,7 @@ impl InstallFields<'_> {
             i.split_names = app.split_names.clone();
             i.split_source_dirs = app.split_source_dirs.clone();
             i.split_public_source_dirs = app.split_public_source_dirs.clone();
+            i.split_dependencies = app.split_dependencies.clone();
             i.data_dir = app.data_dir.clone();
             i.device_protected_data_dir = app.device_protected_data_dir.clone();
             i.credential_protected_data_dir = app.credential_protected_data_dir.clone();

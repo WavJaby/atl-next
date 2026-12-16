@@ -91,6 +91,7 @@ import android.view.WindowManager;
 import android.view.WindowRelayoutResult;
 import android.window.ClientWindowFrames;
 import android.util.MergedConfiguration;
+import android.util.SparseArray;
 import android.net.Uri;
 import android.os.Binder;
 import android.os.Bundle;
@@ -1474,6 +1475,7 @@ public class ParcelTruth {
         ai.dataDir = "/data/user/0/com.example.app";
         ai.nativeLibraryDir = "/data/app/com.example.app/lib/x86_64";
         ai.splitNames = new String[] {"config.xxhdpi"};
+        ai.splitDependencies = splitDependencies();
         ai.storageUuid = new UUID(0x0123456789abcdefL, 0x7edcba9876543210L);
         ai.setVersionCode(0x100000002L);
         ai.enabled = true;
@@ -1490,6 +1492,14 @@ public class ParcelTruth {
         // as the activity manager hands them over, i.e. as read from a parcel: readParcelableList leaves an empty list where null was written, which Java then writes as a count 0
         ai.sharedLibraryInfos = Arrays.asList(reparceled(runner), reparceled(base), reparceled(split));
         return ai;
+    }
+
+    /** What SplitDependencyLoader.createDependenciesFromPackage builds for an isolated-splits package (the installer's frame of gms): the base has no parent (-1), split 1 loads on the base. */
+    static SparseArray<int[]> splitDependencies() {
+        SparseArray<int[]> deps = new SparseArray<>();
+        deps.put(0, new int[] {-1});
+        deps.put(1, new int[] {0});
+        return deps;
     }
 
     static ActivityInfo activityInfo(ApplicationInfo ai) {
@@ -1867,6 +1877,7 @@ public class ParcelTruth {
         i.splitNames = new String[] {"config.xxhdpi"};
         i.splitSourceDirs = new String[] {"/data/app/com.example.app/split_config.xxhdpi.apk"};
         i.splitPublicSourceDirs = i.splitSourceDirs;
+        i.splitDependencies = ai.splitDependencies;
         i.dataDir = ai.dataDir;
         i.deviceProtectedDataDir = "/data/user_de/0/com.example.app";
         i.credentialProtectedDataDir = ai.dataDir;

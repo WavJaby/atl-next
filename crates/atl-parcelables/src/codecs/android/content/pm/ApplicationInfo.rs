@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! android.content.pm.ApplicationInfo: content/pm/ApplicationInfo.java writeToParcel / ApplicationInfo(Parcel), behind Parcel.maybeWriteSquashed / readSquashed.
-//! Squashing: inside a value that allows it (PackageInfo, ProviderInfoList), a later copy is a back-reference offset (`crate::squash`). Not modelled, null only: splitDependencies (SparseArray), optionalSharedLibraryInfos.
+//! Squashing: inside a value that allows it (PackageInfo, ProviderInfoList), a later copy is a back-reference offset (`crate::squash`). Not modelled, null only: optionalSharedLibraryInfos.
 
 use crate::parcel::*;
 use crate::parts::*;
@@ -28,6 +28,8 @@ pub struct ApplicationInfo {
     pub split_names: Option<Vec<Option<String>>>,
     pub split_source_dirs: Option<Vec<Option<String>>>,
     pub split_public_source_dirs: Option<Vec<Option<String>>>,
+    /// splitDependencies (SparseArray<int[]>: split index -> parent indexes, set for an isolated-splits package); empty = null
+    pub split_dependencies: Vec<(i32, Vec<i32>)>,
     pub native_library_dir: Option<String>,
     pub secondary_native_library_dir: Option<String>,
     pub native_library_root_dir: Option<String>,
@@ -124,7 +126,7 @@ impl ApplicationInfo {
         w_str8_array(p, &self.split_names)?;
         w_str8_array(p, &self.split_source_dirs)?;
         w_str8_array(p, &self.split_public_source_dirs)?;
-        w_null(p)?; // splitDependencies
+        w_sparse_int_arrays(p, &self.split_dependencies)?;
         w_str8(p, &self.native_library_dir)?;
         w_str8(p, &self.secondary_native_library_dir)?;
         w_str8(p, &self.native_library_root_dir)?;
@@ -210,7 +212,8 @@ impl ApplicationInfo {
         let split_names = r_str8_array(p)?;
         let split_source_dirs = r_str8_array(p)?;
         let split_public_source_dirs = r_str8_array(p)?;
-        r_null(p, "android.content.pm.ApplicationInfo.splitDependencies")?;
+        let split_dependencies =
+            r_sparse_int_arrays(p, "android.content.pm.ApplicationInfo.splitDependencies")?;
         let native_library_dir = r_str8(p)?;
         let secondary_native_library_dir = r_str8(p)?;
         let native_library_root_dir = r_str8(p)?;
@@ -287,6 +290,7 @@ impl ApplicationInfo {
             split_names,
             split_source_dirs,
             split_public_source_dirs,
+            split_dependencies,
             native_library_dir,
             secondary_native_library_dir,
             native_library_root_dir,

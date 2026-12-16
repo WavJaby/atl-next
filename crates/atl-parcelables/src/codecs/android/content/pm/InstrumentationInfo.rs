@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! android.content.pm.InstrumentationInfo: content/pm/InstrumentationInfo.java writeToParcel / InstrumentationInfo(Parcel), after the PackageItemInfo base (parts.rs). Not modelled, null only: splitDependencies (a SparseArray; writeSparseArray writes -1 for null).
+//! android.content.pm.InstrumentationInfo: content/pm/InstrumentationInfo.java writeToParcel / InstrumentationInfo(Parcel), after the PackageItemInfo base (parts.rs).
 //! handleProfiling / functionalTest: writeInt(0|1) on write, readInt() != 0 on read (w_bool / r_bool).
 
 use crate::parcel::*;
@@ -15,6 +15,8 @@ pub struct InstrumentationInfo {
     pub split_names: Option<Vec<Option<String>>>,
     pub split_source_dirs: Option<Vec<Option<String>>>,
     pub split_public_source_dirs: Option<Vec<Option<String>>>,
+    /// splitDependencies, as ApplicationInfo's; empty = null
+    pub split_dependencies: Vec<(i32, Vec<i32>)>,
     pub data_dir: Option<String>,
     pub device_protected_data_dir: Option<String>,
     pub credential_protected_data_dir: Option<String>,
@@ -36,7 +38,7 @@ impl Part for InstrumentationInfo {
         w_str8_array(p, &self.split_names)?;
         w_str8_array(p, &self.split_source_dirs)?;
         w_str8_array(p, &self.split_public_source_dirs)?;
-        w_null(p)?; // splitDependencies
+        w_sparse_int_arrays(p, &self.split_dependencies)?;
         w_str8(p, &self.data_dir)?;
         w_str8(p, &self.device_protected_data_dir)?;
         w_str8(p, &self.credential_protected_data_dir)?;
@@ -57,7 +59,7 @@ impl Part for InstrumentationInfo {
         let split_names = r_str8_array(p)?;
         let split_source_dirs = r_str8_array(p)?;
         let split_public_source_dirs = r_str8_array(p)?;
-        r_null(
+        let split_dependencies = r_sparse_int_arrays(
             p,
             "android.content.pm.InstrumentationInfo.splitDependencies",
         )?;
@@ -79,6 +81,7 @@ impl Part for InstrumentationInfo {
             split_names,
             split_source_dirs,
             split_public_source_dirs,
+            split_dependencies,
             data_dir,
             device_protected_data_dir,
             credential_protected_data_dir,
