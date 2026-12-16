@@ -1042,6 +1042,30 @@ fn app_env_var(s: &str) -> Result<(OsString, OsString), String> {
     }
 }
 
+/// GTK's renderer variable, which atld sets for the apps only on a display with no GPU path ([`gsk_tier`]).
+const GSK_RENDERER: &str = "GSK_RENDERER";
+
+/// Which GTK renderer the apps run, decided once from the display probe's GL renderer.
+#[derive(Debug, PartialEq, Eq)]
+enum GskTier {
+    /// the harness's `--app-env` names GSK_RENDERER: its value wins
+    Explicit,
+    /// the display draws on a Mesa CPU rasterizer: GTK's GL and Vulkan renderers would JIT their shaders on the CPU (30 s on rv64 for the first frame, past the 15 s bind deadline), so `GSK_RENDERER=cairo`
+    Cairo,
+    /// GTK picks its own
+    Default,
+}
+
+fn gsk_tier(display_renderer: Option<&str>, explicit: &[(OsString, OsString)]) -> GskTier {
+    if explicit.iter().any(|(k, _)| k == GSK_RENDERER) {
+        GskTier::Explicit
+    } else if display_renderer.is_some_and(node::is_software_renderer) {
+        GskTier::Cairo
+    } else {
+        GskTier::Default
+    }
+}
+
 /// `--file`'s `<host path>=<absolute path below a FILE_PARTITIONS partition>` -> (host, path relative to the root).
 fn partition_file(s: &str) -> Result<(PathBuf, PathBuf), String> {
     let (host, at) = s
@@ -3215,6 +3239,8 @@ fn run(a: &Args) -> Result<ExitCode> {
     // (node, how chosen, the display's modifier lists, the display probe's renderer or why it named no node)
     type Planned = (String, NodeSource, Vec<(u32, Vec<u64>)>, String);
     let mut planned: Option<Planned> = None;
+    // the display probe's GL renderer (None: no display probe ran); the apps' GTK renderer follows it (gsk_tier)
+    let mut display_renderer: Option<String> = None;
     if a.gralloc.is_some() {
         let Some(probe) = &a.gpu_probe else {
             bail!("--gralloc needs --gpu-probe (atl-egl-probe)");
@@ -3250,6 +3276,7 @@ fn run(a: &Args) -> Result<ExitCode> {
                         )
                     })?;
                 let modifiers = node::parse_modifiers_lines(&text);
+                display_renderer = Some(renderer.clone());
                 node.map(|n| (n, renderer.clone(), modifiers))
                     .ok_or(format!("renderer {renderer}"))
             }
@@ -3715,6 +3742,21 @@ fn run(a: &Args) -> Result<ExitCode> {
     // AOSP's ro.hw_timeout_multiplier (Build.java:1744): the services scale their timers by it; the host file's value, when set, is the one in `defaults`
     let (hw, source) = host_props::hw_multiplier(&defaults, &host_vendor.props);
     log(format_args!("hw timeouts: x{} {source}", hw.to_arg()));
+    if a.ui.is_some() {
+        let shown = display_renderer.as_deref().unwrap_or("not probed");
+        match gsk_tier(display_renderer.as_deref(), &a.app_env) {
+            GskTier::Explicit => log(format_args!("gtk-renderer: {GSK_RENDERER} from --app-env")),
+            GskTier::Cairo => {
+                app_env.push((GSK_RENDERER.into(), "cairo".into()));
+                log(format_args!(
+                    "gtk-renderer: cairo (display renderer {shown} is a CPU rasterizer)"
+                ));
+            }
+            GskTier::Default => log(format_args!(
+                "gtk-renderer: GTK's choice (display renderer {shown})"
+            )),
+        }
+    }
     app_env.extend(a.app_env.iter().cloned());
     log(format_args!("apps' devices {app_devices:?}"));
     let desktop_ro = if a.ui.is_some() {
@@ -4319,6 +4361,21 @@ mod tests {
         assert_eq!(on[1..], off[..]);
         assert_eq!(off[0], "-Xbootclasspath:/a.jar:/b.jar");
         assert_eq!(off.last().expect("options"), "-Djava.class.path=/api.dex");
+    }
+
+    /// ademo's Xvnc display (measured): llvmpipe -> cairo; a GPU display, a display never probed and WSL's d3d12 (GPU, no node) -> GTK's choice; the harness's own GSK_RENDERER wins on both.
+    #[test]
+    fn gtk_renderer_follows_the_display_and_the_harness_wins() {
+        let ngl = [("GSK_RENDERER".into(), "ngl".into())];
+        let other = [("RUST_LOG".into(), "info".into())];
+        let cpu = Some("llvmpipe (LLVM 21.1.8, 128 bits)");
+        assert_eq!(gsk_tier(cpu, &[]), GskTier::Cairo);
+        assert_eq!(gsk_tier(cpu, &other), GskTier::Cairo);
+        assert_eq!(gsk_tier(cpu, &ngl), GskTier::Explicit);
+        let d3d12 = Some("D3D12 (NVIDIA GeForce RTX 4070 Laptop GPU)");
+        assert_eq!(gsk_tier(d3d12, &[]), GskTier::Default);
+        assert_eq!(gsk_tier(d3d12, &ngl), GskTier::Explicit);
+        assert_eq!(gsk_tier(None, &[]), GskTier::Default);
     }
 
     /// A stand-in daemon: `sh -c script`, its own pid as `host_pid` (no sandbox: the pidfd logic is the same).

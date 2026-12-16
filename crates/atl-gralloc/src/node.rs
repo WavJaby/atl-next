@@ -114,6 +114,15 @@ pub fn parse_display_line(text: &str) -> Option<(Option<String>, String)> {
     Some((node, renderer.to_owned()))
 }
 
+/// Whether a GL_RENDERER string names a Mesa CPU rasterizer (llvmpipe, softpipe, swrast, incl. zink on them): a display drawing on one has no GPU path, so GTK's GL and Vulkan renderers only add shader JIT cost.
+/// Not "the display names no node" (WSL's d3d12 names none and is a GPU) and not Vulkan's `cpu-device` (WSL reports it too).
+pub fn is_software_renderer(renderer: &str) -> bool {
+    let r = renderer.to_ascii_lowercase();
+    ["llvmpipe", "softpipe", "swrast", "software rasterizer"]
+        .iter()
+        .any(|name| r.contains(name))
+}
+
 /// The probe's `--renderer` line: what a GLES context on one EGL device reports, under the probe's environment (atld's render-path choice, atl-broker gpu::RENDER_PATHS).
 pub const RENDERER_LINE: &str = "gpu-renderer:";
 
@@ -548,6 +557,29 @@ mod tests {
     fn probed_fourccs_are_the_gpu_rows() {
         let names: Vec<String> = probed_fourccs().map(fourcc_name).collect();
         assert_eq!(names, ["AB24", "XB24", "RG16"]);
+    }
+
+    /// The strings are what Mesa reports: ademo's Xvnc display (measured), Mesa's other CPU drivers, zink over lavapipe; the GPUs include WSL's d3d12.
+    #[test]
+    fn software_renderers_are_the_mesa_cpu_rasterizers_only() {
+        for cpu in [
+            "llvmpipe (LLVM 21.1.8, 128 bits)",
+            "softpipe",
+            "Software Rasterizer",
+            "zink Vulkan 1.3(llvmpipe (LLVM 21.1.8, 128 bits) (MESA_LLVMPIPE))",
+            "Mesa swrast",
+        ] {
+            assert!(is_software_renderer(cpu), "{cpu}");
+        }
+        for gpu in [
+            "D3D12 (NVIDIA GeForce RTX 4070 Laptop GPU)",
+            "Mesa Intel(R) Graphics (LNL)",
+            "AMD Radeon Graphics (radeonsi, renoir, LLVM 21.1.8, DRM 3.61)",
+            "NVIDIA GeForce RTX 4070/PCIe/SSE2",
+            "",
+        ] {
+            assert!(!is_software_renderer(gpu), "{gpu}");
+        }
     }
 
     #[test]
