@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! `cargo xtask test dist --host <h>`: the install tree `cargo xtask dist` writes holds what a copy to another machine needs and nothing of this one (plan remote-install RI2a).
 //! [`verify`] reads the written tree back and fails on any of: a file holding a path of this machine (the home directory, the workspace, the checkout), an absolute run path or one not `$ORIGIN`-relative, a `GLIBC_` newer than arches.toml `glibc_floor`, an ELF that still has `.symtab` or `.debug_*`, a link that is absolute (but `atl::ABSOLUTE_LINKS`), leaves the tree or dangles, a NEEDED soname that neither the tree nor the build machine's system libraries provide, and any difference between the tree and its `install.manifest` (files, digests, sizes, modes, links, `need` and `glibc` rows).
-//! `--break unstripped|abs-link|leak` damages the written tree the one way each check exists for: the gate must go red naming the damage.
+//! A cross row's tree (`riscv64`, `riscv64-gc`) is also held to its row: the manifest names the row's arch and isa, every ELF outside [`FILES_DIR`] is RISC-V, every riscv64 ELF anywhere (the guest files too) claims only the row's ISA (isa-tiers.toml lets a tier module's product claim more), and a needed soname is judged against the riscv64 sysroot's libraries. Its runtime half is skipped: riscv64 code cannot run here.
+//! `--break unstripped|abs-link|leak|isa` damages the written tree the one way each check exists for: the gate must go red naming the damage.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -42,6 +43,8 @@ enum Break {
     AbsLink,
     /// One file holding the workspace path.
     Leak,
+    /// One host riscv64 ELF whose `Tag_RISCV_arch` claims V (cross hosts only).
+    Isa,
 }
 
 /// What [`verify`] judges a tree by.
@@ -54,6 +57,20 @@ pub struct Judge<'a> {
     pub host_lib: &'a dyn Fn(&str) -> bool,
     /// Whether a file name in the ART library dir is an output of the build's current graph: the tree holds the closure of this build, never a leftover of an earlier goal set.
     pub produced: &'a dyn Fn(&str) -> bool,
+    /// The row's name: the manifest's `arch`.
+    pub arch: &'a str,
+    /// The row's isa tag: the manifest's `isa`.
+    pub isa: &'a str,
+    /// The `e_machine` the host's own code has ([`xtask::isa_gate::host_machine`]); an ELF below [`FILES_DIR`] (the guest's own filesystem) may be any machine.
+    pub machine: u16,
+    /// Cross rows only: the rules a riscv64 file is read against. A native row has none.
+    pub rules: Option<Rules<'a>>,
+}
+
+/// What holds a riscv64 file of the tree to its row.
+pub struct Rules<'a> {
+    pub host: &'a xtask::arches::Host,
+    pub tiers: &'a xtask::isa_tiers::Tiers,
 }
 
 /// What a tree holds, and what is wrong with it.
@@ -65,6 +82,8 @@ pub struct Report {
     pub links: usize,
     /// The sonames no file of the tree provides, from the files themselves.
     pub needs: BTreeSet<String>,
+    /// The `Tag_RISCV_arch` strings of the tree's riscv64 files (cross rows).
+    pub isas: BTreeSet<String>,
 }
 
 pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
@@ -84,7 +103,16 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let mut needles: Vec<String> = vec![layout.workspace().display().to_string()];
     needles.extend(root.to_str().map(str::to_owned));
     needles.extend(std::env::home_dir().map(|h| h.display().to_string()));
-    let host = host_libraries()?;
+    let arches = xtask::arches::load(root)?;
+    let row = xtask::arches::host(&arches, &args.host)?;
+    // a cross row's tree is read against the riscv64 sysroot's libraries and the row's isa, not this machine's loader cache
+    let tiers = xtask::isa_tiers::load(root)?;
+    let cross = row.host.isa.is_some();
+    let host = if cross {
+        xtask::isa_gate::sysroot_names(&xtask::isa_gate::sysroot_dirs(root, &row.host)?)?
+    } else {
+        host_libraries()?
+    };
     // read from graph.json and the build dir again, not from what the writer planned
     let mut current: BTreeSet<String> = xtask::host_art::runtime_libs(&built.rt.out)?
         .iter()
@@ -100,8 +128,16 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         needles: &needles,
         host_lib: &|soname| host.contains(soname),
         produced: &|name| current.contains(name),
+        arch: &row.name,
+        isa: row.host.isa.as_deref().unwrap_or(row.arch_name),
+        machine: xtask::isa_gate::host_machine(&row.host)?,
+        rules: cross.then_some(Rules {
+            host: &row.host,
+            tiers: &tiers,
+        }),
     };
     let report = verify(&built.dest, &judge)?;
+    let isas = report.isas.iter().cloned().collect::<Vec<_>>().join(" | ");
     if args.verbose {
         println!(
             "dist: {} files ({} ELF), {} links, host libraries: {}",
@@ -113,17 +149,29 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     }
     if report.violations.is_empty() {
         println!(
-            "dist: ok {} tree {} ({} files, {} ELF stripped, {} links, glibc {}, {} host libraries)",
+            "dist: ok {} tree {} ({} files, {} ELF stripped, {} links, glibc {}, {} host libraries{})",
             built.dest.display(),
             built.manifest.tree_id(),
             report.files,
             report.elfs,
             report.links,
             built.manifest.glibc,
-            report.needs.len()
+            report.needs.len(),
+            if cross {
+                format!(", isa [{isas}]")
+            } else {
+                String::new()
+            }
         );
         // a deliberately damaged tree is judged by the read-back alone
         if args.r#break.is_some() {
+            return Ok(ExitCode::SUCCESS);
+        }
+        if cross {
+            println!(
+                "dist: runtime skipped: {} code cannot run on this machine (covered by the RI5 host runs and the rvvm exec smoke)",
+                args.host
+            );
             return Ok(ExitCode::SUCCESS);
         }
         let verdict = dist_run::run(root, &built)?;
@@ -164,8 +212,42 @@ fn damage(built: &Built, brk: Break) -> Result<()> {
             let path = built.dest.join("lib/atl/break-leak.txt");
             std::fs::write(path, built.rt.out.display().to_string())?;
         }
+        Break::Isa => {
+            let mut files = Vec::new();
+            files_below(&built.dest, &built.dest, &mut files)?;
+            for rel in files.iter().filter(|r| !dist::keeps_symbols(r)) {
+                let path = built.dest.join(rel);
+                let mut data = std::fs::read(&path)?;
+                if break_isa(&mut data)? {
+                    std::fs::write(&path, data)?;
+                    return Ok(());
+                }
+            }
+            bail!(
+                "--break isa: no host riscv64 ELF of the tree claims the C extension (an x86_64 tree has none)"
+            );
+        }
     }
     Ok(())
+}
+
+/// Rewrites the C extension of `data`'s `Tag_RISCV_arch` (`_c2p0`) to V (`_v1p0`), in place and at the same length; false when the file is no riscv64 ELF or claims no C.
+fn break_isa(data: &mut [u8]) -> Result<bool> {
+    let Some(claim) = xtask::isa_gate::riscv_claim(data)? else {
+        return Ok(false);
+    };
+    let Some(at) = claim.find("_c2p0") else {
+        return Ok(false);
+    };
+    let claim = claim.as_bytes();
+    let Some(start) = data.windows(claim.len()).position(|w| w == claim) else {
+        bail!(
+            "the claim `{}` is not in the file bytes",
+            String::from_utf8_lossy(claim)
+        );
+    };
+    data[start + at..start + at + "_c2p0".len()].copy_from_slice(b"_v1p0");
+    Ok(true)
 }
 
 fn files_below(root: &Path, cur: &Path, out: &mut Vec<String>) -> Result<()> {
@@ -223,6 +305,12 @@ pub fn verify(tree: &Path, judge: &Judge) -> Result<Report> {
         .transpose()?;
     let manifest = Manifest::read(tree).with_context(|| format!("reading {MANIFEST}"))?;
     let mut r = Report::default();
+    if manifest.arch != judge.arch || manifest.isa != judge.isa {
+        r.violations.push(format!(
+            "{MANIFEST}: arch {} isa {}, but the row is arch {} isa {}",
+            manifest.arch, manifest.isa, judge.arch, judge.isa
+        ));
+    }
     let mut seen_files: BTreeMap<String, (String, u64, bool)> = BTreeMap::new();
     let mut seen_links: BTreeMap<String, String> = BTreeMap::new();
     let mut provided = BTreeSet::new();
@@ -289,6 +377,28 @@ pub fn verify(tree: &Path, judge: &Judge) -> Result<Report> {
                 }
                 if !dist_elf::is_elf(&data) {
                     continue;
+                }
+                if let Some(machine) = xtask::isa_gate::elf_machine(&data)
+                    && machine != judge.machine
+                    && !dist::keeps_symbols(rel)
+                {
+                    r.violations.push(format!(
+                        "{rel}: {} code, but the tree is for {}",
+                        xtask::isa_gate::machine_label(machine),
+                        xtask::isa_gate::machine_label(judge.machine)
+                    ));
+                }
+                if let Some(rules) = &judge.rules
+                    && let Some(file) = xtask::isa_gate::check_tree_file(
+                        rel,
+                        &tier_name(rel),
+                        &data,
+                        rules.host,
+                        rules.tiers,
+                    )?
+                {
+                    r.violations.extend(file.violations);
+                    r.isas.extend(file.claim);
                 }
                 if let Some(section) = dist_elf::unstripped(&data, dist::keeps_symbols(rel)) {
                     r.violations
@@ -447,6 +557,15 @@ fn name_of(rel: &str) -> &str {
     rel.rsplit('/').next().unwrap_or(rel)
 }
 
+/// The name isa-tiers.toml knows a tree file by: a library of the ART library dir is the device product `device/<module>/<file>` of the module named like it (`libz.so` -> `device/libz/libz.so`); any other file is its own path (no row names it).
+fn tier_name(rel: &str) -> String {
+    let (dir, file) = rel.rsplit_once('/').unwrap_or(("", rel));
+    match file.strip_suffix(".so") {
+        Some(module) if dir == Input::ArtLibDir.rel() => format!("device/{module}/{file}"),
+        _ => rel.to_owned(),
+    }
+}
+
 /// The tree path a relative link `target` in directory `parent` names, by text; None when it climbs out of the tree.
 fn inside(parent: &str, target: &str) -> Option<String> {
     let mut parts: Vec<&str> = parent.split('/').filter(|p| !p.is_empty()).collect();
@@ -484,6 +603,11 @@ mod tests {
     use crate::dist::{Item, Source, Spec};
     use crate::dist_elf::fixture;
 
+    const EM_X86_64: u16 = 62;
+    const EM_RISCV: u16 = 243;
+    /// What clang writes for the `riscv64` row (`rv64gc_zba_zbb`).
+    const ROW_CLAIM: &str = "rv64i2p1_m2p0_a2p1_f2p2_d2p2_c2p0_zicsr2p0_zifencei2p0_zmmul1p0_zaamo1p0_zalrsc1p0_zba1p0_zbb1p0";
+
     /// A scratch dir removed on drop.
     struct Scratch(PathBuf);
 
@@ -519,12 +643,16 @@ mod tests {
 
     /// Writes `items` as a tree (the strip tool does nothing: a file stays as the fixture made it) and returns its root.
     fn write_tree(dir: &Scratch, items: &[Item]) -> PathBuf {
+        write_tree_for(dir, items, "x86_64", "x86_64")
+    }
+
+    fn write_tree_for(dir: &Scratch, items: &[Item], arch: &str, isa: &str) -> PathBuf {
         let strip = dir.0.join("no-strip");
         atl_exec_fixture::write_exe(&strip, "#!/bin/sh\nexit 0\n");
         let allow = |_: &Path| Ok(());
         let spec = Spec {
-            arch: "x86_64",
-            isa: "x86_64",
+            arch,
+            isa,
             glibc_floor: None,
             components: vec![],
             abis: vec![],
@@ -577,6 +705,10 @@ mod tests {
             needles,
             host_lib: host,
             produced: &|name| name != "libstale.so",
+            arch: "x86_64",
+            isa: "x86_64",
+            machine: EM_X86_64,
+            rules: None,
         }
     }
 
@@ -800,11 +932,164 @@ mod tests {
                 needles: &[],
                 host_lib: &|_| true,
                 produced: &|_| true,
+                arch: "x86_64",
+                isa: "x86_64",
+                machine: EM_X86_64,
+                rules: None,
             },
         )
         .unwrap();
         only(&r.violations, "bin/tool: ");
         only(&r.violations, &format!("above the floor {floor}"));
+    }
+
+    /// The `riscv64` row and the tier table as the repo has them.
+    fn riscv_rows() -> (xtask::arches::Host, xtask::isa_tiers::Tiers) {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("repo root");
+        let arches = xtask::arches::load(root).unwrap();
+        let row = xtask::arches::host(&arches, "riscv64").unwrap();
+        (row.host, xtask::isa_tiers::load(root).unwrap())
+    }
+
+    /// The violations of a riscv64 tree of `files` (dest, ELF bytes) read as the `riscv64` row.
+    fn riscv_violations(tag: &str, files: &[(&str, Vec<u8>)], arch: &str) -> Vec<String> {
+        let dir = Scratch::new(tag);
+        let items: Vec<Item> = files
+            .iter()
+            .map(|(dest, data)| file(dest, dir.put(&format!("in/{dest}"), data)))
+            .collect();
+        let tree = write_tree_for(&dir, &items, "riscv64", "rv64gc_zba_zbb");
+        let (host, tiers) = riscv_rows();
+        let judge = Judge {
+            floor: None,
+            needles: &[],
+            host_lib: &libc_only,
+            produced: &|_| true,
+            arch,
+            isa: "rv64gc_zba_zbb",
+            machine: EM_RISCV,
+            rules: Some(Rules {
+                host: &host,
+                tiers: &tiers,
+            }),
+        };
+        verify(&tree, &judge).unwrap().violations
+    }
+
+    fn riscv(claim: Option<&str>) -> Vec<u8> {
+        fixture::riscv(&["libc.so.6"], None, claim)
+    }
+
+    #[test]
+    fn a_riscv_tree_within_its_row_has_no_violation() {
+        let vector = "rv64i2p1_m2p0_a2p1_f2p2_d2p2_c2p0_v1p0_zicsr2p0_zifencei2p0_zba1p0_zbb1p0_zvl128b1p0_zve64d1p0_zve64f1p0_zve64x1p0_zve32f1p0_zve32x1p0_zvl64b1p0_zvl32b1p0";
+        let found = riscv_violations(
+            "rv-good",
+            &[
+                ("lib/atl/bin/prog", riscv(Some(ROW_CLAIM))),
+                // the tier module's product may claim V
+                ("lib/atl/art/lib64/libz.so", riscv(Some(vector))),
+                (
+                    "share/atl/files/system/lib64/libguest.so",
+                    riscv(Some(ROW_CLAIM)),
+                ),
+            ],
+            "riscv64",
+        );
+        assert_eq!(found, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_riscv_file_claiming_more_than_the_row_is_named_in_the_guest_files_too() {
+        let wide = "rv64i2p1_m2p0_a2p1_f2p2_d2p2_c2p0_zicsr2p0_zifencei2p0_zba1p0_zbb1p0_zbs1p0";
+        let found = riscv_violations(
+            "rv-wide",
+            &[
+                ("lib/atl/bin/prog", riscv(Some(wide))),
+                (
+                    "share/atl/files/system/lib64/libguest.so",
+                    riscv(Some(wide)),
+                ),
+                ("lib/atl/art/lib64/libm.so", riscv(None)),
+            ],
+            "riscv64",
+        );
+        only(&found, "lib/atl/bin/prog: Tag_RISCV_arch");
+        only(&found, "extension `zbs` is outside isa `rv64gc_zba_zbb`");
+        only(
+            &found,
+            "share/atl/files/system/lib64/libguest.so: Tag_RISCV_arch",
+        );
+        only(&found, "lib/atl/art/lib64/libm.so: no Tag_RISCV_arch");
+    }
+
+    #[test]
+    fn host_code_of_another_machine_is_named_outside_the_guest_files() {
+        let x86 = fixture::lib(&["libc.so.6"], None, None);
+        let found = riscv_violations(
+            "rv-machine",
+            &[
+                ("lib/atl/bin/prog", riscv(Some(ROW_CLAIM))),
+                ("lib/atl/bin/stray", x86.clone()),
+                ("share/atl/files/system/bin/x86_64/linker64", x86),
+            ],
+            "riscv64",
+        );
+        only(
+            &found,
+            "lib/atl/bin/stray: x86-64 code, but the tree is for RISC-V",
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+    }
+
+    #[test]
+    fn a_manifest_of_another_row_is_named() {
+        let found = riscv_violations(
+            "rv-row",
+            &[("lib/atl/bin/prog", riscv(Some(ROW_CLAIM)))],
+            "riscv64-gc",
+        );
+        only(
+            &found,
+            "install.manifest: arch riscv64 isa rv64gc_zba_zbb, but the row is arch riscv64-gc isa rv64gc_zba_zbb",
+        );
+    }
+
+    #[test]
+    fn libraries_of_the_art_dir_are_named_as_the_tier_table_names_products() {
+        assert_eq!(
+            tier_name("lib/atl/art/lib64/libz.so"),
+            "device/libz/libz.so"
+        );
+        assert_eq!(tier_name("lib/atl/bin/libz.so"), "lib/atl/bin/libz.so");
+        assert_eq!(
+            tier_name("lib/atl/art/lib64/libz.so.1"),
+            "lib/atl/art/lib64/libz.so.1"
+        );
+    }
+
+    #[test]
+    fn break_isa_gives_a_file_the_v_extension_at_the_same_length() {
+        let mut data = riscv(Some(ROW_CLAIM));
+        let before = data.len();
+        assert!(break_isa(&mut data).unwrap());
+        assert_eq!(data.len(), before);
+        let claim = xtask::isa_gate::riscv_claim(&data).unwrap().unwrap();
+        assert_eq!(claim, ROW_CLAIM.replace("_c2p0", "_v1p0"));
+        let (host, tiers) = riscv_rows();
+        let file = xtask::isa_gate::check_tree_file("lib/a.so", "lib/a.so", &data, &host, &tiers)
+            .unwrap()
+            .unwrap();
+        only(
+            &file.violations,
+            "extension `v` is outside isa `rv64gc_zba_zbb`",
+        );
+        // no riscv64 file, no claim of C: nothing to break
+        assert!(!break_isa(&mut fixture::lib(&[], None, None)).unwrap());
+        assert!(!break_isa(&mut riscv(None)).unwrap());
+        assert!(!break_isa(&mut riscv(Some("rv64i2p1_m2p0"))).unwrap());
     }
 
     #[test]

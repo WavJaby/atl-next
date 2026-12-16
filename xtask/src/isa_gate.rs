@@ -292,7 +292,7 @@ pub fn check(
 }
 
 /// The library names the shared objects in `sysroot` (sysroot_dirs) answer to.
-fn sysroot_names(sysroot: &[PathBuf]) -> Result<BTreeSet<String>> {
+pub fn sysroot_names(sysroot: &[PathBuf]) -> Result<BTreeSet<String>> {
     let mut names = BTreeSet::new();
     for dir in sysroot {
         for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
@@ -621,7 +621,7 @@ fn machine_violation(
 }
 
 /// The name of an e_machine value, for messages.
-fn machine_label(machine: u16) -> String {
+pub fn machine_label(machine: u16) -> String {
     match machine {
         m if m == elf::EM_RISCV.0 => "RISC-V".to_owned(),
         m if m == elf::EM_X86_64.0 => "x86-64".to_owned(),

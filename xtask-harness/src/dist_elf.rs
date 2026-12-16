@@ -180,9 +180,17 @@ pub(crate) mod fixture {
         t.extend(entsize.to_le_bytes());
     }
 
+    const EM_X86_64: u16 = 62;
+    const EM_RISCV: u16 = 243;
+
     /// The file's bytes. `needed` and `soname` are DT entries, `runpath` a DT_RUNPATH.
     pub fn lib(needed: &[&str], soname: Option<&str>, runpath: Option<&str>) -> Vec<u8> {
-        build(needed, soname, runpath, ".shstrtab")
+        build(needed, soname, runpath, ".shstrtab", EM_X86_64, None)
+    }
+
+    /// [`lib`] for RISC-V, its `Tag_RISCV_arch` the `claim` (none: no `.riscv.attributes`).
+    pub fn riscv(needed: &[&str], soname: Option<&str>, claim: Option<&str>) -> Vec<u8> {
+        build(needed, soname, None, ".shstrtab", EM_RISCV, claim)
     }
 
     /// [`lib`] with a section named `.symtab` (the name table's own section, renamed: only the name counts for the stripped check).
@@ -192,7 +200,26 @@ pub(crate) mod fixture {
 
     /// [`lib`] whose last section carries the name `section` (`.symtab`, `.debug_info`).
     pub fn lib_section(needed: &[&str], soname: Option<&str>, section: &str) -> Vec<u8> {
-        build(needed, soname, None, section)
+        build(needed, soname, None, section, EM_X86_64, None)
+    }
+
+    /// `.riscv.attributes` holding one Tag_File attribute, Tag_RISCV_arch (5) = `claim`.
+    fn riscv_attributes(claim: &str) -> Vec<u8> {
+        let mut attr = vec![5u8];
+        attr.extend(claim.as_bytes());
+        attr.push(0);
+        let vendor = b"riscv\0";
+        // the sub-subsection's size counts its tag and size bytes too
+        let mut sub_sub = vec![1u8];
+        sub_sub.extend(((attr.len() + 5) as u32).to_le_bytes());
+        sub_sub.extend(attr);
+        let mut sub = Vec::new();
+        sub.extend(((4 + vendor.len() + sub_sub.len()) as u32).to_le_bytes());
+        sub.extend(vendor);
+        sub.extend(sub_sub);
+        let mut out = vec![b'A'];
+        out.extend(sub);
+        out
     }
 
     fn build(
@@ -200,6 +227,8 @@ pub(crate) mod fixture {
         soname: Option<&str>,
         runpath: Option<&str>,
         last_section: &str,
+        machine: u16,
+        claim: Option<&str>,
     ) -> Vec<u8> {
         let mut strtab = vec![0u8];
         let mut dynamic: Vec<(i64, u64)> = Vec::new();
@@ -217,7 +246,9 @@ pub(crate) mod fixture {
             .iter()
             .flat_map(|(t, v)| t.to_le_bytes().into_iter().chain(v.to_le_bytes()))
             .collect();
-        let names = format!("\0.dynstr\0.dynamic\0{last_section}\0").into_bytes();
+        let names =
+            format!("\0.dynstr\0.dynamic\0{last_section}\0.riscv.attributes\0").into_bytes();
+        let attrs_name = (names.len() - ".riscv.attributes\0".len()) as u32;
         let mut file = vec![0u8; 64];
         let strtab_at = file.len() as u64;
         file.extend(&strtab);
@@ -227,6 +258,12 @@ pub(crate) mod fixture {
         let names_at = file.len() as u64;
         file.extend(&names);
         align8(&mut file);
+        let attrs = claim.map(riscv_attributes);
+        let attrs_at = file.len() as u64;
+        if let Some(a) = &attrs {
+            file.extend(a);
+            align8(&mut file);
+        }
         let table_at = file.len() as u64;
         let mut table = vec![0u8; 64];
         let strtab_ty = elf::SHT_STRTAB.0;
@@ -260,18 +297,31 @@ pub(crate) mod fixture {
             1,
             0,
         );
+        if let Some(a) = &attrs {
+            // section 4: SHT_RISCV_ATTRIBUTES
+            shdr(
+                &mut table,
+                attrs_name,
+                0x7000_0003,
+                attrs_at,
+                a.len() as u64,
+                0,
+                1,
+                0,
+            );
+        }
         file.extend(&table);
         file[..4].copy_from_slice(&elf::ELFMAG);
         file[4] = elf::ELFCLASS64.0;
         file[5] = 1; // little endian
         file[6] = 1; // EV_CURRENT
         file[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
-        file[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        file[18..20].copy_from_slice(&machine.to_le_bytes());
         file[20..24].copy_from_slice(&1u32.to_le_bytes());
         file[40..48].copy_from_slice(&table_at.to_le_bytes());
         file[52..54].copy_from_slice(&64u16.to_le_bytes());
         file[58..60].copy_from_slice(&64u16.to_le_bytes());
-        file[60..62].copy_from_slice(&4u16.to_le_bytes());
+        file[60..62].copy_from_slice(&(4 + u16::from(attrs.is_some())).to_le_bytes());
         file[62..64].copy_from_slice(&3u16.to_le_bytes());
         file
     }
