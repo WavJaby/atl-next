@@ -36,6 +36,7 @@ pub struct Session {
     pub skip_setup_wizard: bool,
     pub relaunch_after_update: bool,
     pub grant_notifications: bool,
+    pub partial_multi_arch: bool,
     /// atld `--package` files (the APKs to install at start).
     pub packages: Vec<PathBuf>,
     /// The package to launch.
@@ -63,6 +64,7 @@ impl Session {
             skip_setup_wizard: true,
             relaunch_after_update: true,
             grant_notifications: true,
+            partial_multi_arch: true,
             packages: Vec::new(),
             launch: None,
         }
@@ -207,6 +209,7 @@ pub fn atld_argv(tree: &Tree, session: &Session) -> Result<Vec<OsString>, Error>
         ("--skip-setup-wizard", session.skip_setup_wizard),
         ("--relaunch-after-update", session.relaunch_after_update),
         ("--grant-notifications", session.grant_notifications),
+        ("--partial-multi-arch", session.partial_multi_arch),
     ] {
         a.push(flag.into());
         a.push(self::flag(value).into());

@@ -579,11 +579,17 @@ impl Cluster<'_> {
     /// No `lib_root`: a system copy as PMS's system scan derives it (ScanPackageUtils -> derivePackageAbi with `extractLibs` false, shouldExtractLibs): nothing is copied or checked for copying, the ABIs are the APK's.
     /// `lib_root` stands for AOSP's cluster `<codePath>/lib` (deriveNativeLibraryPaths:209); its parent must exist (createNativeLibrarySubdir makes one level).
     /// A no-match is `native error -113: INSTALL_FAILED_NO_MATCHING_ABIS`; a Java exception is described on stderr.
+    /// `partial_multi_arch` (desktop adaptation, atld `--partial-multi-arch`): a multi-arch package does not have to match every natively supported ABI, whatever its target SDK (`derive_multi_arch`); off = AOSP.
     /// `installed`: the dir is an installed package's code and `lib_root` its library root, as PMS's boot scan sees it without SCAN_FIRST_BOOT_OR_UPGRADE (ScanPackageUtils:156-175, 342-349): no copy at
     /// all, the ABI the install chose (`findSupportedAbi`: the choice `copyNativeBinariesForSupportedAbi` makes before copying). Re-copying would rewrite every ELF library on ext4, where the copy's
     /// hole punching (NativeLibraryHelper.cpp extractNativeLibFromApk -> punchHolesInElf64) moves its mtime past the zip's, so isFileDifferent never matches it again. If the chosen ABI's dir is
     /// missing (the device's ABI list changed since the install: AOSP's upgrade, which derives again), the derive copy runs.
-    pub fn install_natives(&self, lib_root: Option<&Path>, installed: bool) -> Result<Natives> {
+    pub fn install_natives(
+        &self,
+        lib_root: Option<&Path>,
+        installed: bool,
+        partial_multi_arch: bool,
+    ) -> Result<Natives> {
         let vm = self.vm;
         let lite = vm.find_class(c"android/content/pm/parsing/PackageLite")?;
         let is_multi_arch = vm.method(lite, c"isMultiArch", c"()Z", false)?;
@@ -657,7 +663,13 @@ impl Cluster<'_> {
             lib_root,
         };
         if multi_arch {
-            return self.derive_multi_arch(&derive, lite, [abis32, abis64], (extract, installed));
+            return self.derive_multi_arch(
+                &derive,
+                lite,
+                [abis32, abis64],
+                (extract, installed),
+                partial_multi_arch,
+            );
         }
         let has_rs = vm.method(
             helper,
@@ -735,12 +747,14 @@ impl Cluster<'_> {
     /// and `use32bitAbi` swaps them. `lists` = [32-bit, 64-bit] `Build.SUPPORTED_*_BIT_ABIS`; `mode` = (extract, installed) as `Derive::choose`.
     /// `Flags.forceMultiArchNativeLibsMatch` (aconfig, fixed read-only, ENABLED in every pinned release) with a target SDK of 35 or more narrows the lists to the natively supported ABIs and refuses a package that matches
     /// none of one list that has any (-131); below that, or with the flag off, a list with no match is not an error. No `cpuAbiOverride` exists here, so the override's exemption never applies.
+    /// `partial_multi_arch` (desktop adaptation): the match is never forced, as with the flag off. A user-supplied package for another CPU (an arm64 GApps set on an x86_64 host) carries none of the host's libraries, which the rule assumes a store serves.
     fn derive_multi_arch(
         &self,
         derive: &Derive,
         lite: JClass,
         lists: [JObject; 2],
         (extract, installed): (bool, bool),
+        partial_multi_arch: bool,
     ) -> Result<Natives> {
         let vm = self.vm;
         let target_sdk = vm.method(lite, c"getTargetSdk", c"()I", false)?;
@@ -748,7 +762,7 @@ impl Cluster<'_> {
         let use_32bit = vm.method(lite, c"isUse32bitAbi", c"()Z", false)?;
         let use_32bit = vm.call_bool(self.lite, use_32bit, "PackageLite.isUse32bitAbi")?;
         // the framework dex holds the aconfig flag classes repackaged under `hidden_from_bootclasspath` (its own callers reference that name), never at `android/content/pm/Flags`
-        let force_match = target_sdk >= VANILLA_ICE_CREAM && {
+        let force_match = !partial_multi_arch && target_sdk >= VANILLA_ICE_CREAM && {
             let flags = vm.find_class(
                 c"com/android/internal/hidden_from_bootclasspath/android/content/pm/Flags",
             )?;

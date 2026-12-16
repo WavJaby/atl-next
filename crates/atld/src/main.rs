@@ -321,6 +321,10 @@ struct Args {
     /// screens, e.g. from an imported GApps set) is not started as the boot's HOME. `false` = AOSP: the HOME activity of the highest priority, the wizard included. Passed to the services.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     skip_setup_wizard: bool,
+    /// Desktop adaptation: a multi-arch package (`android:multiArch`) installs with the native libraries it has for each ABI width, as AOSP does below target SDK 35. A package imported for another CPU (an arm64 GApps set on an x86_64 host, run through the native bridge) carries none of the host's libraries,
+    /// which AOSP's `forceMultiArchNativeLibsMatch` rule (target SDK 35+: `INSTALL_FAILED_MULTI_ARCH_NOT_MATCH_ALL_NATIVE_ABIS`, -131) assumes a store serves. `false` = AOSP: refused. Passed to every installer run (installs, boot rescans, scans).
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    partial_multi_arch: bool,
     /// Decision D2 (per-app "start at login", default off): a package named here gets LOCKED_BOOT_COMPLETED and BOOT_COMPLETED when the services start (repeat). A package not named is
     /// opted out for this run. Passed to the services.
     #[arg(long = "autostart", value_name = "PACKAGE")]
@@ -1064,13 +1068,37 @@ fn partition_file(s: &str) -> Result<(PathBuf, PathBuf), String> {
     Ok((PathBuf::from(host), rel.to_path_buf()))
 }
 
+/// The options of every installer run, before its paths: `--partial-multi-arch` when the desktop adaptation is on (atld `--partial-multi-arch`), then the VM options (boot classpath of `boot_jars`, the api-impl dex `class_path`).
+fn installer_options(
+    boot_jars: &[PathBuf],
+    class_path: &Path,
+    partial_multi_arch: bool,
+) -> Vec<OsString> {
+    let boot = boot_jars
+        .iter()
+        .map(|j| j.display().to_string())
+        .collect::<Vec<_>>()
+        .join(":");
+    partial_multi_arch
+        .then(|| "--partial-multi-arch".to_owned())
+        .into_iter()
+        .chain([
+            format!("-Xbootclasspath:{boot}"),
+            format!("-Xbootclasspath-locations:{boot}"),
+            "-Xnoimage-dex2oat".to_owned(),
+            format!("-Djava.class.path={}", class_path.display()),
+        ])
+        .map(OsString::from)
+        .collect()
+}
+
 /// installd's file work for the services' install (maintainer option I): the sessions' files, the installer's view, and what was staged and committed.
 struct Installd {
     /// session i's files, base first (`--package` i)
     sessions: Vec<Vec<PackageFile>>,
     installer: PathBuf,
-    /// VM options + `-Djava.class.path` (the api-impl dex)
-    vm: Vec<OsString>,
+    /// every installer run's options (`installer_options`): the desktop adaptation switches, then the VM options + `-Djava.class.path` (the api-impl dex)
+    options: Vec<OsString>,
     env: Vec<(OsString, OsString)>,
     /// read-only, every installer run: the ART root, boot jars, api-impl dex at their own paths
     mounts: Vec<Mount>,
@@ -1337,7 +1365,7 @@ impl Host {
                 args: installed
                     .then(|| OsString::from("--installed"))
                     .into_iter()
-                    .chain(i.vm.iter().cloned())
+                    .chain(i.options.iter().cloned())
                     .chain([at.as_os_str().to_owned(), at.join(lib).into_os_string()])
                     .collect(),
                 env: i.env.clone(),
@@ -1540,7 +1568,7 @@ impl Host {
                         .collect(),
                     [OsString::from("--installed")]
                         .into_iter()
-                        .chain(i.vm.iter().cloned())
+                        .chain(i.options.iter().cloned())
                         .chain([OsString::from(dir), lib.into_os_string()])
                         .collect(),
                 )
@@ -1557,7 +1585,11 @@ impl Host {
                 (
                     index.to_string(),
                     i.mounts.iter().chain(&i.scan_mounts).cloned().collect(),
-                    i.vm.iter().cloned().chain([OsString::from(dir)]).collect(),
+                    i.options
+                        .iter()
+                        .cloned()
+                        .chain([OsString::from(dir)])
+                        .collect(),
                 )
             }
         };
@@ -3767,23 +3799,7 @@ fn run(a: &Args) -> Result<ExitCode> {
         installd: Installd {
             sessions,
             installer: a.installer.clone(),
-            vm: {
-                let boot = a
-                    .boot_jars
-                    .iter()
-                    .map(|j| j.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(":");
-                [
-                    format!("-Xbootclasspath:{boot}"),
-                    format!("-Xbootclasspath-locations:{boot}"),
-                    "-Xnoimage-dex2oat".to_owned(),
-                    format!("-Djava.class.path={}", a.installer_class_path.display()),
-                ]
-                .into_iter()
-                .map(OsString::from)
-                .collect()
-            },
+            options: installer_options(&a.boot_jars, &a.installer_class_path, a.partial_multi_arch),
             // ART's environment with the property area at bionic's default path, where the profile mounts it (as the app profile does)
             env: art_env(&a.art_root, &lib, &a.log_tags)
                 .into_iter()
@@ -4266,6 +4282,19 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every installer run gets the adaptation switch ahead of its VM options when on (the default), and none when off: exact AOSP.
+    #[test]
+    fn installer_options_carry_the_partial_multi_arch_switch() {
+        let jars = [PathBuf::from("/a.jar"), PathBuf::from("/b.jar")];
+        let dex = Path::new("/api.dex");
+        let on = installer_options(&jars, dex, true);
+        let off = installer_options(&jars, dex, false);
+        assert_eq!(on[0], "--partial-multi-arch");
+        assert_eq!(on[1..], off[..]);
+        assert_eq!(off[0], "-Xbootclasspath:/a.jar:/b.jar");
+        assert_eq!(off.last().expect("options"), "-Djava.class.path=/api.dex");
+    }
 
     /// A stand-in daemon: `sh -c script`, its own pid as `host_pid` (no sandbox: the pidfd logic is the same).
     fn daemon(script: &str) -> Process {

@@ -277,7 +277,7 @@ impl Installer {
         {
             ScanReply::Staged(frames) => frames,
             ScanReply::Refused(message) => {
-                let code = install_status::of_parse_verdict(&message);
+                let code = install_status::of_verdict(&message);
                 return Err(refusal_text(code, message));
             }
         };

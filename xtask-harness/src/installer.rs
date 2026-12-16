@@ -17,6 +17,8 @@
 //! 9. `multi-*`: apps linked here with `android:multiArch="true"` and `lib/<abi>/libatlmulti.so` (a distinct payload per ABI) for chosen ABIs of the device's two lists (`ro.product.cpu.abilist64` / `abilist32`), target SDK 34 or 35, `android:use32bitAbi` true or false.
 //!    The oracle (`multi_arch_want`, written from derivePackageAbi:387-475 over the lists and the ABIs the fixture's zip carries, never the installer's code): primary = the first 64-bit-list ABI the zip carries, secondary = the first 32-bit-list one, swapped by use32bitAbi; a list that has ABIs and matches none of them
 //!    while the zip carries libraries is `INSTALL_FAILED_MULTI_ARCH_NOT_MATCH_ALL_NATIVE_ABIS` (-131) at target SDK 35+ (`Flags.forceMultiArchNativeLibsMatch`, enabled read-only in every pinned release; the property set has no `ro.dalvik.vm.isa.*`, so every listed ABI is native) and no error below it.
+//!    The desktop adaptation (`atl-installer --partial-multi-arch`, atld `--partial-multi-arch`, default on) never forces the match: `multi-bridge-only-sdk35` (a zip with the last 64-bit-list ABI only, the bridged guest's on a bridging host: an arm64 GApps set on x86_64) installs with it,
+//!    `multi-bridge-only-sdk35-aosp` (the same zip, no flag = AOSP) is refused -131 wherever the device also lists 32-bit ABIs. The refusal's text is checked as `native error -131: INSTALL_FAILED_MULTI_ARCH_NOT_MATCH_ALL_NATIVE_ABIS`, the verdict the broker and services end the session with (installer_end.rs, install_status.rs).
 //!    Each ABI's lib dir holds exactly `libatlmulti.so` with that ABI's payload sha256; the two dirs differ.
 //!
 //! The installer's output is frames of upstream parcels (atl-services-types installer_output); every check reads it decoded by atl-services (`installed::decode`, through atl-installer-dump).
@@ -26,7 +28,8 @@
 //! Breaks: `--break drop-split` (check 1's dir without its split: splits, primary ABI and libraries must turn red); `--break abi-x86_64` (the device's ABI lists are x86_64 only, so the row's arm64 libraries match nothing: AOSP's no-match, `native error -113`, must turn check 1 red);
 //! `--break feature` (check 6's installer is told the device has android.hardware.camera: the forwarder's hasFeature answers true, uses-permission must turn red);
 //! `--break libraries` (check 8's installer parses a variant with the optional library required and no instrumentation, against the original's oracle: uses-library and instrumentation must both turn red);
-//! `--break multi-arch` (check 9's `multi-use32` installer gets the `use32bitAbi=false` manifest while the oracle expects the swap: primary-abi and secondary-abi must turn red).
+//! `--break multi-arch` (check 9's `multi-use32` installer gets the `use32bitAbi=false` manifest while the oracle expects the swap: primary-abi and secondary-abi must turn red);
+//! `--break partial-multi-arch` (check 9's `multi-bridge-only-sdk35` installer runs without the flag while the oracle expects the install: the refusal must turn it red).
 //! Every installer run is spawned through the broker's installer profile (atl-broker `spawn_installer`, plan 4b M5): the runtime, framework-res, the api-impl dex and the package dir read-only at their own paths, one output dir read-write,
 //! no network namespace, no binder, the measured installer seccomp filter, the installer's own uid. The verdict counts the seccomp denials dmesg recorded during the run (kill mode: a denial also ends the process with SIGSYS).
 //! Breaks, each must turn the gate red and name the refusal: `read-outside` (alto's package dir is not in the view: ENOENT), `write-outside` (alto's output dir is inside the read-only package dir: EROFS),
@@ -74,6 +77,10 @@ const BREAK_FEATURE: &str = "feature";
 const BREAK_LIBRARIES: &str = "libraries";
 /// Break `multi-arch` (check 9): the `use32bitAbi` case's installer gets the manifest without it.
 const BREAK_MULTI_ARCH: &str = "multi-arch";
+/// Break `partial-multi-arch` (check 9): the adaptation case's installer runs without the switch.
+const BREAK_PARTIAL: &str = "partial-multi-arch";
+/// The installer's switch of the desktop adaptation (atld `--partial-multi-arch`).
+const PARTIAL_FLAG: &str = "--partial-multi-arch";
 /// Check 9's library name (one per ABI dir, a distinct payload per ABI).
 const MULTI_LIB: &str = "libatlmulti.so";
 /// PackageManager.INSTALL_FAILED_MULTI_ARCH_NOT_MATCH_ALL_NATIVE_ABIS, and the target SDK from which `Flags.forceMultiArchNativeLibsMatch` applies (VANILLA_ICE_CREAM).
@@ -120,8 +127,9 @@ pub struct Args {
     /// Deliberate break that must turn the gate red with the refusal named (module doc): `drop-split` (check 1: no config split in the dir), `abi-x86_64` (check 1: the device's ABI lists are x86_64 only, so the row's arm64 libraries match nothing), `feature` (check 6: the installer is told the device has android.hardware.camera),
     /// `read-outside`, `write-outside`, `no-framework-res` (check 1's view lacks its package dir / its output dir is read-only / framework-res), `net` (the probe in the profile reaches for TCP).
     /// `libraries` (check 8's installer parses an APK whose optional library is required and which has no instrumentation; the oracle stays the original's),
-    /// `multi-arch` (check 9's use32bitAbi case is installed without use32bitAbi; the oracle expects the swap).
-    #[arg(long, value_parser = ["drop-split", "abi-x86_64", "feature", BREAK_LIBRARIES, BREAK_MULTI_ARCH, BREAK_READ_OUTSIDE, BREAK_WRITE_OUTSIDE, BREAK_NO_FRAMEWORK, BREAK_NET])]
+    /// `multi-arch` (check 9's use32bitAbi case is installed without use32bitAbi; the oracle expects the swap),
+    /// `partial-multi-arch` (check 9's adaptation case runs without the switch; the oracle expects the install).
+    #[arg(long, value_parser = ["drop-split", "abi-x86_64", "feature", BREAK_LIBRARIES, BREAK_MULTI_ARCH, BREAK_PARTIAL, BREAK_READ_OUTSIDE, BREAK_WRITE_OUTSIDE, BREAK_NO_FRAMEWORK, BREAK_NET])]
     r#break: Option<String>,
     /// Print each installer command and its output.
     #[arg(long)]
@@ -347,20 +355,19 @@ enum MultiWant {
 
 /// Check 9's oracle, from derivePackageAbi:387-475 over the device's two ABI lists and the ABIs the fixture's zip carries a library for (not the installer's code): each list picks the first of its ABIs the zip carries;
 /// the 64-bit list's is primary, the 32-bit list's secondary, swapped by `use32bitAbi` when both exist. A non-empty list with no pick while the zip carries libraries is NO_MATCHING_ABIS for that list: an error only once the match is forced
-/// (`Flags.forceMultiArchNativeLibsMatch`, target SDK 35+; every listed ABI is native here, so the natively supported lists equal the device's).
+/// (`Flags.forceMultiArchNativeLibsMatch`, target SDK 35+; every listed ABI is native here, so the natively supported lists equal the device's). `partial`: the desktop adaptation (`--partial-multi-arch`) never forces it.
 fn multi_arch_want(
     abis32: &[String],
     abis64: &[String],
     carried: &[String],
-    use32: bool,
-    target_sdk: i32,
+    (use32, target_sdk, partial): (bool, i32, bool),
 ) -> MultiWant {
     let pick = |list: &[String]| list.iter().find(|a| carried.contains(a)).cloned();
     let (p32, p64) = (pick(abis32), pick(abis64));
     let unmatched = [(abis32, &p32), (abis64, &p64)]
         .iter()
         .any(|(list, pick)| !list.is_empty() && pick.is_none());
-    if target_sdk >= FORCE_MATCH_SDK && !carried.is_empty() && unmatched {
+    if !partial && target_sdk >= FORCE_MATCH_SDK && !carried.is_empty() && unmatched {
         return MultiWant::Refused(MULTI_ARCH_NOT_MATCH_ALL);
     }
     let (primary, secondary) = match (p64, p32) {
@@ -371,11 +378,12 @@ fn multi_arch_want(
     MultiWant::Installed { primary, secondary }
 }
 
-/// Check 9's cases: which ABIs the zip carries, the target SDK, `use32bitAbi`.
+/// Check 9's cases: which ABIs the zip carries, the target SDK, `use32bitAbi`, the installer's `--partial-multi-arch`.
 struct MultiCase {
     name: &'static str,
     target_sdk: i32,
     use32: bool,
+    partial: bool,
     carries: Carries,
 }
 
@@ -387,6 +395,8 @@ enum Carries {
     LastOfEach,
     /// the first 64-bit ABI alone: the 32-bit list has no match
     Only64,
+    /// the last 64-bit ABI alone: a bridged guest's on a bridging host (arm64-v8a of an x86_64 device: a package imported for the other CPU), the host's own where none is bridged; the 32-bit list has no match
+    Last64,
 }
 
 impl Carries {
@@ -400,50 +410,74 @@ impl Carries {
                 .cloned()
                 .collect(),
             Carries::Only64 => abis64.first().cloned().into_iter().collect(),
+            Carries::Last64 => abis64.last().cloned().into_iter().collect(),
         }
     }
 }
 
-const MULTI_CASES: [MultiCase; 6] = [
+const MULTI_CASES: [MultiCase; 8] = [
     MultiCase {
         name: "multi-all",
         target_sdk: 34,
         use32: false,
+        partial: false,
         carries: Carries::All,
     },
     MultiCase {
         name: "multi-last",
         target_sdk: 34,
         use32: false,
+        partial: false,
         carries: Carries::LastOfEach,
     },
     MultiCase {
         name: "multi-use32",
         target_sdk: 34,
         use32: true,
+        partial: false,
         carries: Carries::All,
     },
     MultiCase {
         name: "multi-64-only",
         target_sdk: 34,
         use32: false,
+        partial: false,
         carries: Carries::Only64,
     },
     MultiCase {
         name: "multi-64-only-sdk35",
         target_sdk: 35,
         use32: false,
+        partial: false,
         carries: Carries::Only64,
     },
     MultiCase {
         name: "multi-all-sdk35",
         target_sdk: 35,
         use32: false,
+        partial: false,
         carries: Carries::All,
+    },
+    // the desktop adaptation: the bridged-only zip installs with the flag, AOSP's refusal without it
+    MultiCase {
+        name: "multi-bridge-only-sdk35",
+        target_sdk: 35,
+        use32: false,
+        partial: true,
+        carries: Carries::Last64,
+    },
+    MultiCase {
+        name: "multi-bridge-only-sdk35-aosp",
+        target_sdk: 35,
+        use32: false,
+        partial: false,
+        carries: Carries::Last64,
     },
 ];
 /// The case the `multi-arch` break feeds the manifest without `use32bitAbi`.
 const MULTI_BREAK_CASE: &str = "multi-use32";
+/// The case the `partial-multi-arch` break runs without the switch.
+const MULTI_PARTIAL_BREAK_CASE: &str = "multi-bridge-only-sdk35";
 
 /// `manifest` linked by aapt2 against the SDK's android.jar into `<dir>/app.apk`.
 fn link(tools: &ApkTools, dir: &Path, manifest_text: &str) -> Result<PathBuf> {
@@ -799,8 +833,20 @@ impl Gate<'_> {
         lib_root: &Path,
         show: Show,
     ) -> Result<(ArtRun, Vec<u8>, u128)> {
-        let own: Vec<String> = features.iter().map(|f| format!("--feature={f}")).collect();
-        let own: Vec<&str> = own.iter().map(String::as_str).collect();
+        let options: Vec<String> = features.iter().map(|f| format!("--feature={f}")).collect();
+        self.run_options(area, &options, dir, lib_root, show)
+    }
+
+    /// `run_with` with the installer's own options spelled out (`--feature=<name>`, `--partial-multi-arch`) ahead of the VM options.
+    fn run_options(
+        &self,
+        area: &Path,
+        options: &[String],
+        dir: &Path,
+        lib_root: &Path,
+        show: Show,
+    ) -> Result<(ArtRun, Vec<u8>, u128)> {
+        let own: Vec<&str> = options.iter().map(String::as_str).collect();
         let mut cmd = self
             .host
             .art_command(&self.installer, &own, &self.data, IN_VIEW_AREA);
@@ -1202,23 +1248,35 @@ impl Gate<'_> {
     }
 
     /// Check 9 (`MULTI_CASES`): each fixture installed and compared with `multi_arch_want` over the property set's 32- and 64-bit lists. `broken` (break `multi-arch`): the `use32bitAbi` case's manifest lacks it, the oracle's does not.
+    /// `broken_partial` (break `partial-multi-arch`): the adaptation case's installer runs without the switch, the oracle's does not.
     fn multi_arch(
         &mut self,
         tools: &ApkTools,
         area: &Path,
         (abis32, abis64): (&[String], &[String]),
-        broken: bool,
+        (broken, broken_partial): (bool, bool),
     ) -> Result<()> {
         for case in &MULTI_CASES {
             let name = case.name;
             let carried = case.carries.abis(abis32, abis64);
-            let want = multi_arch_want(abis32, abis64, &carried, case.use32, case.target_sdk);
+            let want = multi_arch_want(
+                abis32,
+                abis64,
+                &carried,
+                (case.use32, case.target_sdk, case.partial),
+            );
             let use32 = case.use32 && !(broken && name == MULTI_BREAK_CASE);
             let apk = link_multi_arch(tools, &self.work, name, case.target_sdk, use32, &carried)?;
             let dir = self.work.join(name);
             stage_dir(&dir, &[(None, &apk)])?;
             let lib_root = self.work.join(format!("{name}-lib"));
-            let (r, frames, _) = self.run(area, &dir, &lib_root, Show::ALL)?;
+            // the installer gets the switch the oracle assumes, except the one case the `partial-multi-arch` break runs without it
+            let switch = case.partial && !(broken_partial && name == MULTI_PARTIAL_BREAK_CASE);
+            let options: Vec<String> = switch
+                .then(|| PARTIAL_FLAG.to_owned())
+                .into_iter()
+                .collect();
+            let (r, frames, _) = self.run_options(area, &options, &dir, &lib_root, Show::ALL)?;
             match want {
                 MultiWant::Refused(code) => {
                     let line = r
@@ -1678,7 +1736,10 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             &abi_list(&device_props, ABILIST32),
             &abi_list(&device_props, ABILIST64),
         ),
-        args.r#break.as_deref() == Some(BREAK_MULTI_ARCH),
+        (
+            args.r#break.as_deref() == Some(BREAK_MULTI_ARCH),
+            args.r#break.as_deref() == Some(BREAK_PARTIAL),
+        ),
     )?;
 
     if let Some(probe) = &probe {
@@ -1771,8 +1832,9 @@ mod tests {
             names(&["x86", "armeabi-v7a"]),
             names(&["x86_64", "arm64-v8a"]),
         );
-        let want =
-            |carried: &[&str], use32, sdk| multi_arch_want(&a32, &a64, &names(carried), use32, sdk);
+        let want = |carried: &[&str], use32, sdk| {
+            multi_arch_want(&a32, &a64, &names(carried), (use32, sdk, false))
+        };
         let installed = |primary: &str, secondary: Option<&str>| MultiWant::Installed {
             primary: Some(primary.to_owned()),
             secondary: secondary.map(str::to_owned),
@@ -1802,8 +1864,18 @@ mod tests {
             }
         );
         // a 64-bit-only device has no 32-bit list to leave unmatched
-        let only64 = multi_arch_want(&[], &a64, &names(&["x86_64"]), false, 35);
+        let only64 = multi_arch_want(&[], &a64, &names(&["x86_64"]), (false, 35, false));
         assert_eq!(only64, installed("x86_64", None));
+        // the desktop adaptation: the bridged guest's libraries alone (an arm64 set on an x86_64 host) install at SDK 35, AOSP refuses
+        let bridged = names(&["arm64-v8a"]);
+        assert_eq!(
+            multi_arch_want(&a32, &a64, &bridged, (false, 35, false)),
+            MultiWant::Refused(-131)
+        );
+        assert_eq!(
+            multi_arch_want(&a32, &a64, &bridged, (false, 35, true)),
+            installed("arm64-v8a", None)
+        );
     }
 
     #[test]

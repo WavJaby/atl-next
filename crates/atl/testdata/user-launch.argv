@@ -264,6 +264,8 @@ true
 true
 --grant-notifications
 true
+--partial-multi-arch
+true
 --boot-jar
 $OUT/device/core-oj/dex-withres-aligned/core-oj.jar
 --boot-jar

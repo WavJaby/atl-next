@@ -635,6 +635,8 @@ pub struct Runtime {
     skip_setup_wizard: bool,
     /// A package whose live activity its own update killed is started again (atld `--relaunch-after-update`, the desktop default on) unless this is cleared: AOSP leaves it stopped.
     relaunch_after_update: bool,
+    /// A multi-arch package installs with the libraries it has (atld `--partial-multi-arch`, the desktop default on) unless this is cleared: AOSP's -131 refusal.
+    partial_multi_arch: bool,
     /// An unhandled Back finishes an activity unless this is cleared (`--no-back-finish`, the dialog gate's back sub-gate's deliberate break).
     back_finish: bool,
     /// CLOSE_TASK is sent when a Task leaves while its process lives unless this is cleared (`--no-close-task`, the tasks stage's deliberate break).
@@ -1288,6 +1290,7 @@ impl Runtime {
             grant_notifications: true,
             skip_setup_wizard: true,
             relaunch_after_update: true,
+            partial_multi_arch: true,
             back_finish: true,
             close_task: true,
             root_back_close: false,
@@ -1885,6 +1888,12 @@ impl Runtime {
     /// atld `--relaunch-after-update false`: an app its own update killed stays stopped (AOSP).
     pub fn without_relaunch_after_update(mut self) -> Self {
         self.relaunch_after_update = false;
+        self
+    }
+
+    /// atld `--partial-multi-arch false`: a multi-arch package of target SDK 35+ must carry libraries for every natively supported ABI width, else -131 (AOSP).
+    pub fn without_partial_multi_arch(mut self) -> Self {
+        self.partial_multi_arch = false;
         self
     }
 
@@ -2547,6 +2556,7 @@ impl Runtime {
         session.skip_setup_wizard = self.skip_setup_wizard;
         session.relaunch_after_update = self.relaunch_after_update;
         session.grant_notifications = self.grant_notifications;
+        session.partial_multi_arch = self.partial_multi_arch;
         for (i, package) in run.packages.iter().enumerate() {
             let file = run.scratch.join(format!("package-{i}.json"));
             std::fs::write(

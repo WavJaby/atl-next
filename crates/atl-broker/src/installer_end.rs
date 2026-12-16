@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! How an installer run ended, as a scan and a session take it. The installer (atl-app-launcher installer.rs) exits 0 with its frames when the package parses, and exits 1 with the parser's verdict `parse error <code>: <message>` on stderr when it does not. Any other end has no verdict: a signal death (a seccomp kill is SIGSYS, named with its audit record by `death`) or an exit without one. PMS skips only a package that fails to parse (InstallPackageHelper "Failed to parse"); a killed installer is AOSP's "Unexpected exception occurred while parsing", which fails the start.
+//! How an installer run ended, as a scan and a session take it. The installer (atl-app-launcher installer.rs) exits 0 with its frames when the package parses, and exits 1 with a verdict on stderr when it does not: the parser's `parse error <code>: <message>`, or the native-code choice's `native error <code>: <name>` (PMS's PackageManagerException, e.g. -113 no matching ABI, -131 multi-arch mismatch). Any other end has no verdict: a signal death (a seccomp kill is SIGSYS, named with its audit record by `death`) or an exit without one. PMS skips only a package that fails to parse (InstallPackageHelper "Failed to parse"); a killed installer is AOSP's "Unexpected exception occurred while parsing", which fails the start.
 
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::Path;
@@ -12,16 +12,21 @@ use crate::seccomp::death;
 /// The head of a failed run's text: `atl-installer exited <status>`. The billing harness (xtask-harness billing.rs) finds a run's first error by it.
 pub const HEAD: &str = "atl-installer exited";
 
-/// The verdict line `parse error <code>: <message>`: a code (negative for an INSTALL_PARSE_FAILED_* value) then `: `. A line that only contains the words is not one.
+/// The verdict markers: `parse error <code>: <message>` (a negative INSTALL_PARSE_FAILED_* value) and `native error <code>: <name>` (an INSTALL_FAILED_* value of the native-code choice, the PackageManagerException of derivePackageAbi).
+const VERDICT_MARKERS: [&str; 2] = ["parse error ", "native error "];
+
+/// The verdict line: a marker of [`VERDICT_MARKERS`], a code, then `: `. A line that only contains the words is not one.
 fn is_verdict(line: &str) -> bool {
-    let Some((_, rest)) = line.split_once("parse error ") else {
-        return false;
-    };
-    let Some((code, _)) = rest.split_once(": ") else {
-        return false;
-    };
-    let digits = code.strip_prefix('-').unwrap_or(code);
-    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+    VERDICT_MARKERS.iter().any(|marker| {
+        let Some((_, rest)) = line.split_once(marker) else {
+            return false;
+        };
+        let Some((code, _)) = rest.split_once(": ") else {
+            return false;
+        };
+        let digits = code.strip_prefix('-').unwrap_or(code);
+        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+    })
 }
 
 /// How an installer run ended.
@@ -143,6 +148,15 @@ mod tests {
         assert_eq!(
             of("echo 'atl-installer: parse error -2: not an APK' >&2; exit 1"),
             InstallerEnd::Refused("atl-installer: parse error -2: not an APK".into())
+        );
+    }
+
+    #[test]
+    fn a_native_error_of_a_clean_exit_one_is_a_refusal() {
+        let line = "atl-installer: The multiArch app's native libs don't support all the natively supported ABIs of the device.: native error -131: INSTALL_FAILED_MULTI_ARCH_NOT_MATCH_ALL_NATIVE_ABIS";
+        assert_eq!(
+            of(&format!("echo \"{line}\" >&2; exit 1")),
+            InstallerEnd::Refused(line.into())
         );
     }
 
