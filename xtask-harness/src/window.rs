@@ -3111,6 +3111,10 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let mut env = args.app_env.clone();
     // GTK's dmabuf lines: the import verdict and its tier (dmabuf_check, gdk_dmabuf.rs); only this gate reads them, and on a download tier GDK writes one per frame, so other runs go without
     env.push(format!("GDK_DEBUG={}", crate::gdk_dmabuf::GDK_DEBUG));
+    // the gates judge GTK's GL dmabuf import; the gate's own compositor draws on llvmpipe, where atld would pin cairo for the apps (atld gsk_tier: a CPU-rasterizer display), so the harness says ngl itself
+    if !env.iter().any(|e| e.starts_with("GSK_RENDERER=")) {
+        env.push("GSK_RENDERER=ngl".to_owned());
+    }
     if matches!(args.stage, Stage::Hwui) {
         env.push("LD_DEBUG=bindings".to_owned());
         if args.break_global_module {
