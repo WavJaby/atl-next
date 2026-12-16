@@ -421,3 +421,53 @@ fn the_host_dir_table_names_the_project_dir() {
         "run/repo-riscv64-gc"
     );
 }
+
+fn installed_with_abis(arch: &str, abis: &[&str]) -> Manifest {
+    Manifest {
+        arch: arch.into(),
+        isa: "rv64gc".into(),
+        abis: abis.iter().map(|a| (*a).to_owned()).collect(),
+        ..Manifest::default()
+    }
+}
+
+#[test]
+fn an_update_keeps_the_engines_of_the_installed_tree_and_with_is_exactly_its_set() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("repo root");
+    let arches = arches::load(root).unwrap();
+    let none = dist::With::default();
+    let names = |w: Result<dist::With>| w.unwrap().names;
+    // the foreign abi rows of the installed manifest are its engines; the host's own abi is not one
+    let engine = installed_with_abis("riscv64-gc", &["riscv64=riscv64", "arm64-v8a=arm64"]);
+    assert_eq!(
+        names(components_for(&arches, &none, &engine)),
+        ["engine-arm64"]
+    );
+    let bare = installed_with_abis("riscv64-gc", &["riscv64=riscv64"]);
+    assert_eq!(
+        names(components_for(&arches, &none, &bare)),
+        Vec::<String>::new()
+    );
+    // two abis of one isa are one engine
+    let twice = installed_with_abis(
+        "x86_64",
+        &["x86_64=x86_64", "arm64-v8a=arm64", "arm64=arm64"],
+    );
+    assert_eq!(
+        names(components_for(&arches, &none, &twice)),
+        ["engine-arm64"]
+    );
+    // --with given: exactly that set, the installed engine dropped when it is not named
+    let asked = dist::With {
+        names: vec!["engine-arm".into()],
+    };
+    assert_eq!(
+        names(components_for(&arches, &asked, &engine)),
+        ["engine-arm"]
+    );
+    // a manifest of a row the table lacks cannot name its engines
+    let gone = installed_with_abis("mips64", &[]);
+    assert!(components_for(&arches, &none, &gone).is_err());
+}

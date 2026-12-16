@@ -27,6 +27,8 @@ pub struct Args {
     /// Java pipeline build directory (default: this checkout's build dir).
     #[arg(long)]
     java_out: Option<PathBuf>,
+    #[command(flatten)]
+    with: dist::With,
     /// Deliberate failure: damages the written tree one way; the gate must go red naming it.
     #[arg(long, value_enum)]
     r#break: Option<Break>,
@@ -93,6 +95,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             &args.host,
             args.out.clone(),
             args.java_out.clone(),
+            args.with.clone(),
             args.verbose,
         ),
     )?;

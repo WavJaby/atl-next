@@ -60,6 +60,8 @@ pub struct SourceArgs {
     /// The native out dir the built tree comes from (default: this checkout's build dir, see `cargo xtask out show`).
     #[arg(long)]
     pub out: Option<PathBuf>,
+    #[command(flatten)]
+    pub with: dist::With,
 }
 
 #[derive(clap::Args)]
@@ -347,8 +349,14 @@ impl<'a> Ctx<'a> {
         Ok(())
     }
 
+    /// The manifest of the tree installed in slot `rel` (read on the target); the inner error is a manifest that does not parse.
+    fn installed(&self, rel: &str) -> Result<std::result::Result<Manifest, atl::manifest::Error>> {
+        let text = self.script(CAT_SH, &[("@R@", &sh_quote(rel))])?;
+        Ok(Manifest::parse(Path::new(MANIFEST), &text))
+    }
+
     /// The slot's state, its tree verified against its own manifest on the target, its running processes, its library gaps, and (with `source`) whether the build dir's dist is the same tree.
-    fn status(&self, rel: &str, source: &dyn Fn(&str) -> Option<Manifest>) -> Result<Report> {
+    fn status(&self, rel: &str, source: &dyn Fn(&Manifest) -> Option<Manifest>) -> Result<Report> {
         self.host.reach()?;
         let place = self.place(rel);
         let mut report = Report::default();
@@ -362,8 +370,7 @@ impl<'a> Ctx<'a> {
             report.fail(format!("{place}: not installed (no {MANIFEST})"));
             return Ok(report);
         }
-        let text = self.script(CAT_SH, &[("@R@", &sh_quote(rel))])?;
-        let installed = match Manifest::parse(Path::new(MANIFEST), &text) {
+        let installed = match self.installed(rel)? {
             Ok(m) => m,
             Err(e) => {
                 report.fail(format!("{place}: {e}"));
@@ -414,7 +421,7 @@ impl<'a> Ctx<'a> {
         if state.busy {
             report.say(format!("{RUN_LOCK}: held by a run, check or copy"));
         }
-        match source(&installed.arch) {
+        match source(&installed) {
             None => report.say("build dir: not compared (`--build` builds this checkout's tree, `--tree <dir>` names one)".to_owned()),
             Some(built) if built.tree_id() == id => {
                 report.say("build dir: up to date (same tree id)".to_owned());
@@ -958,18 +965,44 @@ fn parse_roots(text: &str) -> Vec<Root> {
 // ---- commands ----
 
 /// The tree of `row` built from this checkout's build dir. It exists only inside the command that builds it (the build namespace's ram delta is discarded afterwards): one tree location, `dist::build`'s own.
-fn build_tree(root: &Path, source: &SourceArgs, row: &str) -> Result<(PathBuf, Manifest)> {
-    let built = dist::build(root, &dist::Args::new(row, source.out.clone(), None, false))?;
+fn build_tree(
+    root: &Path,
+    source: &SourceArgs,
+    row: &str,
+    with: dist::With,
+) -> Result<(PathBuf, Manifest)> {
+    let built = dist::build(
+        root,
+        &dist::Args::new(row, source.out.clone(), None, with, false),
+    )?;
     Ok((built.dest, built.manifest))
 }
 
-/// The tree a command copies: `--tree` as it is, else the one built now for the row the target probes as. Its manifest is checked against the target ([`runnable`]) and `--arch`.
+/// The components a build must hold for a tree already installed as `installed`: `--with` as given, else its engines (`engine-<isa>` per foreign ISA among its ABIs): a rebuild never silently drops a component of the installed tree.
+fn components_for(arches: &Arches, asked: &dist::With, installed: &Manifest) -> Result<dist::With> {
+    if !asked.names.is_empty() {
+        return Ok(asked.clone());
+    }
+    let own = arches::host(arches, &installed.arch)?.arch_name;
+    let foreign: BTreeSet<&str> = installed
+        .abis
+        .iter()
+        .filter_map(|line| line.split_once('=').map(|(_, isa)| isa))
+        .filter(|isa| *isa != own)
+        .collect();
+    Ok(dist::With {
+        names: foreign.into_iter().map(dist::engine_component).collect(),
+    })
+}
+
+/// The tree a command copies: `--tree` as it is, else the one built now for the row the target probes as; an update's build keeps the components of the tree installed in the slot ([`components_for`]). Its manifest is checked against the target ([`runnable`]) and `--arch`.
 fn resolve_tree(
     root: &Path,
     ctx: &Ctx,
     facts: &Facts,
     target: &TargetArgs,
     source: &SourceArgs,
+    mode: Mode,
 ) -> Result<(PathBuf, Manifest)> {
     let (tree, manifest) = if let Some(dir) = &source.tree {
         let m = Manifest::read(dir).map_err(|e| anyhow!("--tree: {e}"))?;
@@ -984,7 +1017,18 @@ fn resolve_tree(
         (dir.clone(), m)
     } else {
         let row = choose(ctx.arches, facts, target.arch.as_deref())?;
-        build_tree(root, source, &row)?
+        let mut with = source.with.clone();
+        if mode == Mode::Update {
+            let rel = slot_rel(target.slot, &out::checkout_id(root)?, &row)?;
+            // a slot without a tree is `copy`'s refusal to name
+            if ctx.state(&rel)?.manifest {
+                let installed = ctx
+                    .installed(&rel)?
+                    .map_err(|e| anyhow!("{}: {e}", ctx.place(&rel)))?;
+                with = components_for(ctx.arches, &source.with, &installed)?;
+            }
+        }
+        build_tree(root, source, &row, with)?
     };
     runnable(ctx.arches, &manifest, facts)?;
     Ok((tree, manifest))
@@ -1008,7 +1052,7 @@ pub fn copy_cmd(root: &Path, a: &CopyArgs, update: bool) -> Result<ExitCode> {
     let mode = if update { Mode::Update } else { Mode::Install };
     ctx.host.reach()?;
     let facts = ctx.facts()?;
-    let (tree, manifest) = resolve_tree(root, &ctx, &facts, &a.target, &a.source)?;
+    let (tree, manifest) = resolve_tree(root, &ctx, &facts, &a.target, &a.source, mode)?;
     let rel = slot_rel(a.target.slot, &out::checkout_id(root)?, &manifest.arch)?;
     let report = ctx.copy(mode, &tree, &manifest, &rel, a.apply, a.checksum)?;
     Ok(finish(mode.name(), &report))
@@ -1027,9 +1071,12 @@ pub fn status_cmd(root: &Path, a: &StatusArgs) -> Result<ExitCode> {
     let arches = arches::load(root)?;
     let ctx = Ctx::new(Host::parse(&a.target.host)?, &arches);
     let rel = slot_of(root, &ctx, &a.target)?;
-    let built = |arch: &str| match (&a.source.tree, a.build) {
+    let built = |installed: &Manifest| match (&a.source.tree, a.build) {
         (Some(dir), _) => Manifest::read(dir).ok(),
-        (None, true) => build_tree(root, &a.source, arch).ok().map(|(_, m)| m),
+        (None, true) => components_for(&arches, &a.source.with, installed)
+            .and_then(|with| build_tree(root, &a.source, &installed.arch, with))
+            .ok()
+            .map(|(_, m)| m),
         (None, false) => None,
     };
     Ok(finish("status", &ctx.status(&rel, &built)?))

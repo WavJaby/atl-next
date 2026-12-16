@@ -33,18 +33,74 @@ pub struct Args {
     /// Java pipeline build directory: boot jars, aapt2, d8 (default: this checkout's build dir).
     #[arg(long)]
     java_out: Option<PathBuf>,
+    #[command(flatten)]
+    with: With,
     /// Print the stripping and staging detail.
     #[arg(short, long)]
     verbose: bool,
 }
 
+/// The optional components of a tree (`--with`), shared by every command that builds one.
+#[derive(clap::Args, Clone, Default)]
+pub struct With {
+    /// An optional component of the tree, repeatable: `engine-<isa>` adds the QEMU engine and the guest of foreign guest `<isa>` (an arches.toml `native_bridge` entry of the host row; its graph is built by `cargo xtask native --host <h> --native-bridge <isa> --for dist`). Default: none; `remote update` and `remote status --build` keep the engines of the installed tree. Given, it is exactly that set.
+    #[arg(long = "with", value_name = "COMPONENT")]
+    pub names: Vec<String>,
+}
+
+/// The prefix of an engine component name (`engine-arm64`).
+const ENGINE: &str = "engine-";
+
+/// The name of the component that adds foreign guest `isa`.
+pub fn engine_component(isa: &str) -> String {
+    format!("{ENGINE}{isa}")
+}
+
+/// The foreign guest ISAs `with` names, each once, in order: every name is `engine-<isa>` of an ISA in the row's `native_bridge`.
+pub fn engine_isas(row: &xtask::arches::HostRow, with: &With) -> Result<Vec<String>> {
+    let mut isas: Vec<String> = Vec::new();
+    for name in &with.names {
+        let isa = name
+            .strip_prefix(ENGINE)
+            .filter(|isa| row.host.native_bridge.iter().any(|b| b == isa))
+            .with_context(|| {
+                let known: Vec<String> = row
+                    .host
+                    .native_bridge
+                    .iter()
+                    .map(|isa| engine_component(isa))
+                    .collect();
+                format!(
+                    "--with {name}: host `{}` has no such component (known: {})",
+                    row.name,
+                    if known.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        known.join(", ")
+                    }
+                )
+            })?;
+        if !isas.iter().any(|i| i == isa) {
+            isas.push(isa.to_owned());
+        }
+    }
+    Ok(isas)
+}
+
 impl Args {
-    /// The arguments of a tree built for `host` by another command (the dist gate).
-    pub fn new(host: &str, out: Option<PathBuf>, java_out: Option<PathBuf>, verbose: bool) -> Args {
+    /// The arguments of a tree built for `host` by another command (the dist gate, remote install).
+    pub fn new(
+        host: &str,
+        out: Option<PathBuf>,
+        java_out: Option<PathBuf>,
+        with: With,
+        verbose: bool,
+    ) -> Args {
         Args {
             host: host.to_owned(),
             out,
             java_out,
+            with,
             verbose,
         }
     }
@@ -457,7 +513,10 @@ pub struct Built {
 
 /// Composes the user-launch runtime of `args` and writes its install tree below `<out>/dist/<host>`.
 pub fn build(root: &Path, args: &Args) -> Result<Built> {
-    let rt = Runtime::new(
+    let arches = xtask::arches::load(root)?;
+    let row = xtask::arches::host(&arches, &args.host)?;
+    let engines = engine_isas(&row, &args.with)?;
+    let mut rt = Runtime::new(
         root,
         "dist",
         &args.host,
@@ -470,11 +529,13 @@ pub fn build(root: &Path, args: &Args) -> Result<Built> {
     .with_gl_driver(root)?
     .with_keystore(root)?
     .for_user_launch();
-    let arches = xtask::arches::load(root)?;
-    let row = xtask::arches::host(&arches, &args.host)?;
+    for isa in &engines {
+        rt = rt.with_foreign_engine(root, isa, "dist")?;
+    }
     let mut tree = rt.tree();
-    // a foreign ISA's guest comes with its engine component, which this tree does not hold yet: only the host's own ABIs are declared
-    tree.abis.retain(|a| a.isa == row.arch_name);
+    // a foreign ISA's guest is declared only with its engine component (`--with engine-<isa>`)
+    tree.abis
+        .retain(|a| a.isa == row.arch_name || engines.contains(&a.isa));
     let built = gate_build::ensure(root, &rt.out, &[Group::Release])?;
     let bins: Vec<(PathBuf, &str)> = PRODUCT_BINS
         .iter()
@@ -959,5 +1020,45 @@ mod tests {
         assert_ne!(first.tree_id(), second.tree_id());
         assert!(!dest.join("bin/gone").exists());
         assert!(!sibling(&dest, PARTIAL).exists());
+    }
+
+    /// The foreign ISAs `--with <names>` selects on host `host` of the repo's arches.toml.
+    fn engines(host: &str, names: &[&str]) -> Result<Vec<String>> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("repo root");
+        let arches = xtask::arches::load(root).unwrap();
+        let row = xtask::arches::host(&arches, host).unwrap();
+        let with = With {
+            names: names.iter().map(|n| (*n).to_owned()).collect(),
+        };
+        engine_isas(&row, &with)
+    }
+
+    #[test]
+    fn with_names_the_engines_of_the_rows_native_bridge_once_each() {
+        assert_eq!(engines("riscv64", &[]).unwrap(), Vec::<String>::new());
+        assert_eq!(engines("riscv64", &["engine-arm64"]).unwrap(), ["arm64"]);
+        assert_eq!(engines("riscv64-gc", &["engine-arm64"]).unwrap(), ["arm64"]);
+        assert_eq!(
+            engines("x86_64", &["engine-arm", "engine-arm64", "engine-arm"]).unwrap(),
+            ["arm", "arm64"]
+        );
+    }
+
+    #[test]
+    fn a_component_the_row_does_not_have_is_named_with_the_known_ones() {
+        let err = engines("riscv64", &["engine-arm"]).unwrap_err().to_string();
+        assert!(
+            err.contains(
+                "--with engine-arm: host `riscv64` has no such component (known: engine-arm64)"
+            ),
+            "{err}"
+        );
+        // the isa without its component prefix, and a name of no component at all
+        assert!(engines("riscv64", &["arm64"]).is_err());
+        assert!(engines("riscv64", &["gapps"]).is_err());
+        let err = engines("arm64", &["engine-arm64"]).unwrap_err().to_string();
+        assert!(err.contains("(known: none)"), "{err}");
     }
 }
