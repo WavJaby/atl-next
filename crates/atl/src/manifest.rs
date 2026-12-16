@@ -25,6 +25,7 @@ use std::path::Path;
 use sha2::{Digest as _, Sha256};
 
 use crate::table::{FILES_DIR, MANIFEST};
+use crate::tree::Abi;
 
 pub const FORMAT: u32 = 1;
 const MAGIC: &str = "atl-install-manifest";
@@ -218,6 +219,23 @@ impl Manifest {
             }
         })?;
         Manifest::parse(&path, &text).map_err(crate::tree::Error::Manifest)
+    }
+
+    /// The `abi` rows: the device ABIs the tree can run, preferred first (atld's `--abi`, so its abilist). `root` names the manifest in errors.
+    pub fn device_abis(&self, root: &Path) -> Result<Vec<Abi>, Error> {
+        self.abis
+            .iter()
+            .map(|line| match line.split_once('=') {
+                Some((abi, isa)) => Ok(Abi {
+                    abi: abi.to_owned(),
+                    isa: isa.to_owned(),
+                }),
+                None => Err(Error::Malformed {
+                    path: root.join(MANIFEST),
+                    what: format!("`{line}` is not abi=isa"),
+                }),
+            })
+            .collect()
     }
 
     /// The `--file` placements the tree declares: (path in the root, Android path), in manifest order.

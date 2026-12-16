@@ -75,6 +75,9 @@ pub struct Args {
     /// Leave the stored fingerprint unchanged before the upgrade row's third run (deliberate break): no upgrade, so its upgrade and code cache checks must fail.
     #[arg(long)]
     break_no_clear: bool,
+    /// List the import row's stand-in ABI among the device's (deliberate break): its check that a package built for none of them is refused must fail.
+    #[arg(long)]
+    break_import_abi: bool,
     /// Print the app's whole log.
     #[arg(long, short)]
     verbose: bool,
@@ -100,6 +103,8 @@ const FIXTURE_PACKAGE: &str = "org.atl.platformfixture";
 const PLATFORM_DONE: &str = "AtlPlatformFixture: done";
 const CONTROL_MODULE: &str = "AtlSigningFixture";
 const CONTROL_PACKAGE: &str = "org.atl.signingfixture";
+/// An APK `lib/<abi>/` name no device runs.
+const UNRUN_ABI: &str = "atl-no-such-abi";
 /// GRANT_RUNTIME_PERMISSIONS: signature|installer|verifier (core/res/AndroidManifest.xml:6407-6408).
 const PERMISSION: &str = "android.permission.GRANT_RUNTIME_PERMISSIONS";
 /// Application.onCreate of the fixture (AtlApp.java): one line per process start, after its attach.
@@ -2117,10 +2122,11 @@ fn import_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
         rt.platform_packages()
     );
     let mut checks: Vec<(String, bool)> = Vec::new();
+    let board = atl_property_service::board_abis();
 
     // a non-core app is not the Google set's: skipped and listed, its dir not placed
     let skipped_data = fresh_data_dir(&dir, "skipped")?;
-    let skipped = atl_system_import::import(&tree, &skipped_data, GOOGLE_SIGNERS)?;
+    let skipped = atl_system_import::import(&tree, &skipped_data, GOOGLE_SIGNERS, &board)?;
     checks.push((
         format!("row import: the Google set skips the non-core platform-signed APK, listing it with its SHA-256 {platform_sha}"),
         skipped.placed.is_empty()
@@ -2136,7 +2142,8 @@ fn import_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
     let tree_unsigned = dir.join("tree-unsigned");
     write_tree(&tree_unsigned, &with_unsigned)?;
     let unsigned_data = fresh_data_dir(&dir, "unsigned")?;
-    let unsigned = atl_system_import::import(&tree_unsigned, &unsigned_data, GOOGLE_SIGNERS);
+    let unsigned =
+        atl_system_import::import(&tree_unsigned, &unsigned_data, GOOGLE_SIGNERS, &board);
     checks.push((
         "row import: an APK no signer can be read from is skipped and listed with its reason, the Google set's refusal not applied to a non-core APK".into(),
         matches!(&unsigned, Ok(i) if i.placed.is_empty() && i.skipped.len() == 2
@@ -2158,7 +2165,7 @@ fn import_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
     ));
 
     let good = fresh_data_dir(&dir, "good")?;
-    let signed = atl_system_import::import(&zip, &good, &[platform_fp]);
+    let signed = atl_system_import::import(&zip, &good, &[platform_fp], &board);
     checks.push((
         "row import: the platform set imports the zip: one APK placed, its signer line trusted yes, none skipped".into(),
         matches!(&signed, Ok(i) if i.skipped.is_empty()
@@ -2239,6 +2246,7 @@ fn import_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
         &core_tree,
         &core_data,
         GOOGLE_SIGNERS,
+        &board,
     ));
     checks.push((
         format!("row import: the Google set refuses the core app {MICROG} signed by another key, naming it and its SHA-256, writing nothing"),
@@ -2246,6 +2254,8 @@ fn import_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
             && core_msg.contains(&format!("product/priv-app/{MICROG}/{MICROG}.apk"))
             && !core_data.join("partitions").exists(),
     ));
+    let mg_apk_copy = dir.join("testkey.apk");
+    std::fs::copy(&mg_apk, &mg_apk_copy)?;
     let mg_data = fresh_data_dir(&dir, "microg")?;
     let mg = identity_run(
         fixture_runtime(root, args)?.with_data_root(&mg_data),
@@ -2258,7 +2268,7 @@ fn import_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
         format!("row import: a testkey copy named {MICROG} is installed by atld"),
         uid_of(&mg.atld, MICROG).is_some(),
     ));
-    let mg_refused = atl_system_import::import(&zip, &mg_data, &[platform_fp]);
+    let mg_refused = atl_system_import::import(&zip, &mg_data, &[platform_fp], &board);
     let msg = failure(&mg_refused);
     checks.push((
         "row import: microG installed refuses the import, naming the package, writing nothing"
@@ -2281,6 +2291,7 @@ fn import_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
                 &zip,
                 &locked_data,
                 &[platform_fp],
+                &board,
             ));
             !holder.is_empty()
                 && msg.contains(&format!("in use by atld pid {holder}"))
@@ -2302,6 +2313,7 @@ fn import_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
         &bad_tree,
         &bad_data,
         &[platform_fp],
+        &board,
     ));
     checks.push((
         "row import: an entry under system/ outside product, system_ext and addon.d refuses, naming it, writing nothing".into(),
@@ -2309,7 +2321,7 @@ fn import_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
     ));
 
     let with_import = fresh_data_dir(&dir, "vending")?;
-    atl_system_import::import(&zip, &with_import, &[platform_fp])?;
+    atl_system_import::import(&zip, &with_import, &[platform_fp], &board)?;
     let with = fixture_runtime(root, args)?
         .with_data_root(&with_import)
         .with_billing_unavailable()?;
@@ -2323,6 +2335,50 @@ fn import_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
     checks.push((
         "row import: without an import the billing stub is placed (control)".into(),
         without.places_vending(),
+    ));
+
+    // native code for no ABI of the device: a testkey copy with a library under a made-up ABI, its signer the trusted set
+    let native_apk = dir.join("native.apk");
+    std::fs::copy(&mg_apk_copy, &native_apk)?;
+    let mut z = zip::ZipWriter::new_append(
+        std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&native_apk)?,
+    )?;
+    z.start_file(
+        format!("lib/{UNRUN_ABI}/libstandin.so"),
+        zip::write::SimpleFileOptions::default(),
+    )?;
+    z.write_all(b"stand-in library")?;
+    z.finish()?;
+    rt.apk.signer.sign(&native_apk)?;
+    let cert = std::fs::read(&native_apk)?;
+    let native_fp = fingerprint_of(&atl::manifest::sha256_hex(
+        atl_system_import::apk_sig::signing_certificate(&cert)?,
+    ))?;
+    let native_tree = dir.join("native-tree");
+    write_tree(
+        &native_tree,
+        &[(
+            "system/product/app/Native/Native.apk".to_owned(),
+            native_apk,
+        )],
+    )?;
+    let native_data = fresh_data_dir(&dir, "native")?;
+    let mut device = board.clone();
+    if args.break_import_abi {
+        device.push(UNRUN_ABI);
+    }
+    let msg = failure(&atl_system_import::import(
+        &native_tree,
+        &native_data,
+        &[native_fp],
+        &device,
+    ));
+    checks.push((
+        "row import: a package whose native code is for no ABI of the device refuses, naming both, writing nothing".into(),
+        msg.contains(&format!("its native code is built for {UNRUN_ABI} only")) && !native_data.join("partitions").exists(),
     ));
 
     let checks: Vec<(&str, bool)> = checks.iter().map(|(n, ok)| (n.as_str(), *ok)).collect();

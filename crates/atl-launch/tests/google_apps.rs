@@ -12,8 +12,26 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_atl-launch")
+/// `atl-launch` in a stand-in install root running `abis`: `import` and `setup` read the install's ABIs from the `install.manifest` beside `bin/`.
+/// A hard link below cargo's temp dir (the binary's own filesystem), so no executable is written while other tests fork.
+fn installed(name: &str, abis: &[&str]) -> PathBuf {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("install-{name}"));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("bin")).unwrap();
+    let manifest = atl::Manifest {
+        abis: abis.iter().map(|a| (*a).to_owned()).collect(),
+        ..atl::Manifest::default()
+    };
+    std::fs::write(root.join(atl::MANIFEST), manifest.render()).unwrap();
+    let bin = root.join("bin/atl-launch");
+    std::fs::hard_link(env!("CARGO_BIN_EXE_atl-launch"), &bin).unwrap();
+    bin
+}
+
+/// The x86_64 install most tests run.
+fn bin() -> &'static Path {
+    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| installed("x86_64", &["x86_64=x86_64"]))
 }
 
 fn scratch(name: &str) -> PathBuf {
@@ -235,4 +253,52 @@ fn installer_files_are_skipped_not_refused_as_layout() {
     );
     assert!(!stdout.contains("not in the GApps layout"), "{stdout}");
     assert!(!root.join("partitions/product/priv-app/X").exists());
+}
+
+/// Step 3 names the ABIs of the install the binary is in, in the manifest's order.
+#[test]
+fn setup_names_the_abis_of_its_install() {
+    let bin = installed("riscv64", &["riscv64=riscv64", "arm64-v8a=arm64"]);
+    let root = scratch("setup-abis").join("root");
+    let out = Command::new(bin)
+        .args(["google-apps", "setup", "--data-root"])
+        .arg(&root)
+        .args(["--acknowledge", "google-licence-uncertified-device"])
+        .args(["--package", "/nonexistent.zip"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stdout = text(&out.stdout);
+    assert!(
+        stdout.contains("preferred first: riscv64, arm64-v8a.\n"),
+        "{stdout}"
+    );
+    assert!(!root.join("partitions").exists());
+}
+
+/// Outside an install root there is no ABI list: `import` and `setup` refuse by name before writing; `status` needs none.
+#[test]
+fn outside_an_install_root_import_and_setup_are_refused() {
+    let root = scratch("no-install").join("root");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_atl-launch"))
+            .arg("google-apps")
+            .args(args)
+            .arg("--data-root")
+            .arg(&root)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+    };
+    for args in [&["import", "/nonexistent.zip"][..], &["setup"]] {
+        let out = run(args);
+        assert!(!out.status.success(), "{args:?}");
+        let err = text(&out.stderr);
+        assert!(err.contains("not an install root"), "{err}");
+        assert!(err.contains("run <install>/bin/atl-launch"), "{err}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        assert!(!root.exists(), "{args:?}");
+    }
+    assert!(run(&["status"]).status.success());
 }

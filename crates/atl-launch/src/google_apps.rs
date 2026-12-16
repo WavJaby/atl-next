@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! `google-apps setup` (req:16): the guided step of ATL's install flow for user-supplied Google apps (uncertified); one call a future installer makes. Also the one data root of every `google-apps` subcommand ([`data_root`]).
-//! Order ([`setup`]): what works / what will not -> the terms + consent -> where the package comes from (project name and page; the user downloads it) -> the file path -> signer check + import
-//! ([`atl_system_import::import`]: core apps signed by the trusted set; other APKs not verified as Google-signed are skipped and listed) -> how to start Play Store, read the GSF android_id and register it. Every refusal comes before any write, names the cause and the fix.
+//! Order ([`setup`]): what works / what will not -> the terms + consent -> which ABIs this install runs and where the package comes from (project name and page; the user downloads it) -> the file path -> signer and ABI check + import
+//! ([`atl_system_import::import`]: core apps signed by the trusted set; other APKs not verified as Google-signed are skipped and listed; native code for none of the install's ABIs refused) -> how to start Play Store, read the GSF android_id and register it. Every refusal comes before any write, names the cause and the fix.
 //! Consent ([`consent`]): interactive = the user types [`CONSENT_PHRASE`] after the terms; no default, anything else (EOF included) stops. Non-interactive (developers, CI) = `--acknowledge` naming
 //! [`ACKNOWLEDGEMENT`] plus `--package`, only when stdin is not a terminal, so no flag skips the reading in a terminal; the whole text is printed either way.
 //! No network path, by construction: the flow's only I/O is the reader and writer it is given and the import's filesystem reads and writes; the crate links no network crate (test
@@ -24,6 +24,8 @@ pub const DEFAULT_ROOT_NAME: &str = "atl-gapps";
 const ANDROID_RELEASE: &str = "Android 16";
 /// A GApps project by name and project page (design Q4: by project name, never a binary link).
 const PACKAGE_PROJECT: (&str, &str) = ("MindTheGapps", "https://github.com/MindTheGapps");
+/// Guidance text, decides nothing (the import reads the file): the project's Android 16 repositories on 2026-12-17 (16.0.0-arm64, 16.0.0-arm and their TV forms).
+const PACKAGE_BUILDS: &str = "MindTheGapps builds for Android 16 known to fit: arm64 (ABI arm64-v8a) and arm (ABI armeabi-v7a); none for x86_64 or riscv64. None for any ABI above: install ATL with `--with engine-arm64`.";
 /// Google's help page stating that Google apps on uncertified devices are not licensed (support.google.com/android/answer/7165974).
 const UNCERTIFIED_HELP: &str = "https://support.google.com/android/answer/7165974";
 /// Google's page for registering an uncertified device's GSF id.
@@ -76,11 +78,13 @@ fn beside(user_root: &Path) -> PathBuf {
 }
 
 /// Runs the guided step on `data_root`, reading answers from `input` and writing the text to `out`; core apps must be signed by `trusted` (the shipped command binds `GOOGLE_SIGNERS`).
+/// `abis`: the ABIs of this ATL install, preferred first; step 3 names them and the import refuses a package built for none.
 /// Returns what was placed and what was skipped (both printed too). A refusal writes nothing to the data root.
 pub fn setup(
     consent: &Consent,
     data_root: &Path,
     trusted: &[Fingerprint],
+    abis: &[&str],
     input: &mut dyn BufRead,
     out: &mut dyn Write,
 ) -> Result<Imported> {
@@ -137,10 +141,13 @@ pub fn setup(
         out,
         "\n\
          Step 3 of 5: get the package yourself\n\
-         - Download a GApps package built for {ANDROID_RELEASE} and for this computer's architecture (`uname -m` prints it), e.g. from the {project} project: {page}\n\
+         - This ATL install runs native code for, preferred first: {}.\n\
+         - Download a GApps package built for {ANDROID_RELEASE} and for the first of these that its project publishes a build for, e.g. from the {project} project: {page}\n\
+         - {PACKAGE_BUILDS}\n\
          - ATL never downloads it. Keep the file as downloaded, unmodified.\n\
          \n\
-         Step 4 of 5: import"
+         Step 4 of 5: import",
+        abis.join(", ")
     )?;
     let package = match package {
         Some(p) => p,
@@ -154,12 +161,12 @@ pub fn setup(
         }
     };
     writeln!(out, "package: {}", package.display())?;
-    let imported = match atl_system_import::import(&package, data_root, trusted) {
+    let imported = match atl_system_import::import(&package, data_root, trusted, abis) {
         Ok(i) => i,
         Err(e) => bail!(
             "import refused: {e:#}; nothing was changed. Fix, by the cause named: not found -> give the path of the file you downloaded; \
              a core app (Google Play services, Google Services Framework, Play Store) not Google-signed, no signer, or not in the GApps layout -> use the package as downloaded from its project, unmodified, built for {ANDROID_RELEASE}; \
-             partitions/ exists -> keep that import, or run `atl-launch google-apps remove --data-root {root}` and setup again; \
+             native code for none of this install's ABIs -> as that line says;              partitions/ exists -> keep that import, or run `atl-launch google-apps remove --data-root {root}` and setup again; \
              microG installed -> remove microG from this data root; in use by atld -> stop that atld, then run setup again"
         ),
     };
@@ -281,6 +288,21 @@ mod tests {
 
     /// A zip with `manifest` as its `AndroidManifest.xml`; the signing block for `cert` before the central directory when `cert` is Some, none (unsigned) otherwise.
     fn fixture_with(manifest: &[u8], cert: Option<&[u8]>) -> Vec<u8> {
+        fixture_zip(manifest, &[], cert)
+    }
+
+    /// [`fixture_apk`] with a `lib/<abi>/` library for each of `abis`, signed by the trusted test key: a stand-in for a package built for them.
+    fn native_apk(package: &str, abis: &[&str]) -> Vec<u8> {
+        let libs: Vec<String> = abis.iter().map(|a| format!("lib/{a}/libx.so")).collect();
+        fixture_zip(
+            &atl_system_import::apk_sig::manifest_xml(package),
+            &libs,
+            Some(CERT),
+        )
+    }
+
+    /// The zip of [`fixture_with`], its `libs` entries (stand-in bytes) after the manifest.
+    fn fixture_zip(manifest: &[u8], libs: &[String], cert: Option<&[u8]>) -> Vec<u8> {
         use std::io::Write as _;
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         let stored = zip::write::SimpleFileOptions::default()
@@ -288,6 +310,10 @@ mod tests {
         zip.start_file("AndroidManifest.xml", stored)
             .expect("entry");
         zip.write_all(manifest).expect("manifest");
+        for lib in libs {
+            zip.start_file(lib.as_str(), stored).expect("entry");
+            zip.write_all(b"stand-in library").expect("lib");
+        }
         let mut file = zip.finish().expect("zip").into_inner();
         let Some(cert) = cert else {
             return file;
@@ -355,8 +381,26 @@ mod tests {
         trusted: &[Fingerprint],
         typed: &str,
     ) -> (Result<Imported>, String) {
+        run_on(&["x86_64"], consent, root, trusted, typed)
+    }
+
+    /// [`run`] on an install whose ABIs are `abis`.
+    fn run_on(
+        abis: &[&str],
+        consent: &Consent,
+        root: &Path,
+        trusted: &[Fingerprint],
+        typed: &str,
+    ) -> (Result<Imported>, String) {
         let mut out = Vec::new();
-        let r = setup(consent, root, trusted, &mut typed.as_bytes(), &mut out);
+        let r = setup(
+            consent,
+            root,
+            trusted,
+            abis,
+            &mut typed.as_bytes(),
+            &mut out,
+        );
         (r, String::from_utf8(out).expect("utf-8"))
     }
 
@@ -709,6 +753,70 @@ mod tests {
         assert!(!root.exists());
     }
 
+    /// Setup on an install running `abis` over a stand-in package whose GMS ships libraries for `built_for`: the result, the text, the data root.
+    fn setup_native(
+        name: &str,
+        abis: &[&str],
+        built_for: &[&str],
+    ) -> (Result<Imported>, String, PathBuf) {
+        let gms = native_apk(GMS.1, built_for);
+        let (_dir, pkg, root) = tree(
+            name,
+            &[(GSF, CERT), (PLAY_STORE, CERT)],
+            &[(GMS.0, &gms[..])],
+        );
+        let typed = format!("I accept\n{}\n", pkg.display());
+        let (r, text) = run_on(abis, &Consent::Interactive, &root, &trusted(), &typed);
+        (r, text, root)
+    }
+
+    #[test]
+    fn x86_64_takes_an_x86_64_package() {
+        let (r, text, _root) = setup_native("x86-own", &["x86_64"], &["x86_64"]);
+        assert_eq!(r.expect("imported").placed.len(), 3);
+        assert!(
+            text.contains("runs native code for, preferred first: x86_64.\n"),
+            "{text}"
+        );
+    }
+
+    /// An arm64 package on a CPU of another ISA runs under the installed arm64 engine: the install's ABI list holds arm64-v8a.
+    #[test]
+    fn an_arm64_engine_takes_an_arm64_package() {
+        for (name, abis, listed) in [
+            (
+                "riscv-engine",
+                ["riscv64", "arm64-v8a"],
+                "riscv64, arm64-v8a",
+            ),
+            ("x86-engine", ["x86_64", "arm64-v8a"], "x86_64, arm64-v8a"),
+        ] {
+            let (r, text, root) = setup_native(name, &abis, &["arm64-v8a"]);
+            assert_eq!(r.expect("imported").placed.len(), 3, "{name}");
+            assert!(
+                text.contains(&format!("preferred first: {listed}.\n")),
+                "{text}"
+            );
+            assert!(root.join("partitions").is_dir(), "{name}");
+        }
+    }
+
+    /// The same package without the engine is refused by name, with the engine hint, before anything is written.
+    #[test]
+    fn a_package_for_no_abi_of_the_install_is_refused() {
+        for (name, native) in [("riscv-none", "riscv64"), ("x86-none", "x86_64")] {
+            let (r, _text, root) = setup_native(name, &[native], &["arm64-v8a", "armeabi-v7a"]);
+            let e = err(r);
+            assert!(
+                e.contains(&format!("its native code is built for arm64-v8a, armeabi-v7a only, and this ATL install runs {native}")),
+                "{e}"
+            );
+            assert!(e.contains("--with engine-arm64"), "{e}");
+            assert!(!root.join("partitions").exists(), "{name}");
+            assert!(!root.join("partitions.import").exists(), "{name}");
+        }
+    }
+
     #[test]
     fn default_root_is_atl_gapps_beside_the_user_root() {
         assert_eq!(
@@ -739,6 +847,7 @@ mod tests {
             deps,
             [
                 "anyhow",
+                "atl",
                 "atl-data-root",
                 "atl-system-import",
                 "clap",

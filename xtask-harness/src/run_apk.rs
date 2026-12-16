@@ -478,7 +478,7 @@ fn check_package(args: &Args) -> Result<()> {
     };
     ensure!(
         args.reuse_data_root.is_some() || args.user_data,
-        "--package {package}: needs --reuse-data-root DIR (a root that holds it, e.g. one `atl-launch google-apps import <file> --data-root DIR` filled) or --user-data: a fresh root has nothing installed"
+        "--package {package}: needs --reuse-data-root DIR (a root that holds it, e.g. one an install tree's `atl-launch google-apps import <file> --data-root DIR` filled) or --user-data: a fresh root has nothing installed"
     );
     ensure!(
         atl_android_paths::valid_package_name(package),

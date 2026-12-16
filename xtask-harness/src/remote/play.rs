@@ -260,11 +260,11 @@ pub(super) fn play(root: &Path, a: &PlayArgs) -> Result<ExitCode> {
     let found = parse_found(&ctx.host.run_script(&probe_sh(&project))?);
     ensure!(
         found.installed,
-        "remote play: {host}:{project}/{INSTALL_DIR} holds no install; first: cargo xtask remote install --host {host} --apply (add --with engine-arm64 for an arm64 GApps package on another CPU)"
+        "remote play: {host}:{project}/{INSTALL_DIR} holds no install; first: cargo xtask remote install --host {host} --apply (add --with engine-arm64: an arm64 GApps package runs under it on another CPU)"
     );
     let manifest = ctx.installed(INSTALL_DIR)??;
     println!(
-        "remote play: {host}: install tree {}, {}, runs ABIs {} (a GApps package for another CPU needs its engine: remote update --host {host} --with engine-arm64 --apply; there is no riscv64 package)",
+        "remote play: {host}: install tree {}, {}, runs ABIs {} (a GApps package for another CPU needs its engine: remote update --host {host} --with engine-arm64 --apply)",
         manifest.tree_id(),
         manifest.arch,
         manifest.abis.join(" ")

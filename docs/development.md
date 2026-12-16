@@ -103,7 +103,7 @@ Hosts other than the build machine's arch (riscv64 today) are cross-built from t
 
 Once per host:
 
-1. Build and install, with the arm64 engine (there is no riscv64 GApps package). `<row>` is `riscv64`, or `riscv64-gc` for a target without Zba/Zbb (the refusal names what is missing):
+1. Build and install, with the arm64 engine (MindTheGapps has no Android 16 package for riscv64 or x86_64, so the arm64 one runs under the engine). `<row>` is `riscv64`, or `riscv64-gc` for a target without Zba/Zbb (the refusal names what is missing):
    `cargo xtask native --host <row> --for dist`, `cargo xtask native --host <row> --native-bridge arm64 --for dist`, then `cargo xtask remote install --host <alias> --with engine-arm64 --apply` (`update` when the slot already holds a tree).
 2. Download an Android 16 arm64 GApps package (MindTheGapps, https://github.com/MindTheGapps) and copy it to the project dir: `scp <package.zip> <alias>:atl-next/`.
 3. In a terminal: `cargo xtask remote play --host <alias> --apply`. The guided setup asks you to type the consent phrase, then the package path (`atl-next/<package.zip>`). Play Store starts after the import.

@@ -7,12 +7,14 @@
 //! - Signer: a core app ([`CORE_PACKAGES`], matched by manifest package name) must be signed by a digest of the trusted set (the shipped command binds [`GOOGLE_SIGNERS`]; the gate binds the platform role's).
 //!   Any other `.apk` the set signed is placed. One it did not sign, or whose signer cannot be read, is skipped with its app dir (see [`app_dir`]) and listed in [`Imported::skipped`]. An APK whose manifest cannot be read is not a core app.
 //!   Identity only: AOSP's ApkSignatureVerifier still verifies each signature at the scan.
-//! - Refused, nothing written: a core app not signed by the set, microG installed (`apps/<gms|gsf>/apk/base.apk` signed outside the set), `partitions/` present (`remove` first), an atld holding the data root ([`atl_data_root::lock`]).
+//! - Refused, nothing written: a core app not signed by the set, microG installed (`apps/<gms|gsf>/apk/base.apk` signed outside the set), `partitions/` present (`remove` first), an atld holding the data root ([`atl_data_root::lock`]),
+//!   native code (`lib/<abi>/` of the placed APKs, taken together) for none of the device's ABIs: the installer would refuse it at the scan. The package file is the only source of which ABIs it is built for.
 //!   The Play Store is not checked for microG: ATL's billing stub has its name and is signed by the platform role.
 //! - Writes: staged in `partitions.import/`, then renamed to `partitions/` (one rename; a crash leaves only the staging dir, which the next import or `remove` clears).
 
 pub use atl_apk_sig as apk_sig;
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -92,8 +94,14 @@ impl Skipped {
 }
 
 /// Imports `src` (a GApps zip or a directory) into `data_root`'s partition sources. A core app must be signed by a digest in `trusted`; another APK not signed by one is skipped with its app dir.
+/// `abis`: the ABIs the ATL that will run this data root runs (its abilist).
 /// Refused, nothing written: see the module doc.
-pub fn import(src: &Path, data_root: &Path, trusted: &[Fingerprint]) -> Result<Imported> {
+pub fn import(
+    src: &Path,
+    data_root: &Path,
+    trusted: &[Fingerprint],
+    abis: &[&str],
+) -> Result<Imported> {
     let _lock = atl_data_root::lock(data_root)?;
     ensure!(
         !partitions_dir(data_root).exists(),
@@ -108,6 +116,22 @@ pub fn import(src: &Path, data_root: &Path, trusted: &[Fingerprint]) -> Result<I
     let mut input = open(src)?;
     let entries = collect(&mut input)?;
     let checked = check(&mut input, &entries, trusted)?;
+    ensure!(
+        checked.native_abis.is_empty()
+            || checked
+                .native_abis
+                .iter()
+                .any(|a| abis.contains(&a.as_str())),
+        "{}: its native code is built for {} only, and this ATL install runs {}. Fix: use a package built for one of these, or install ATL with the arm64 engine (`--with engine-arm64`) and use an arm64 package",
+        src.display(),
+        checked
+            .native_abis
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", "),
+        abis.join(", ")
+    );
     let placed: Vec<Entry> = entries
         .into_iter()
         .filter(|e| !checked.skipped_at.iter().any(|dir| e.rel.starts_with(dir)))
@@ -303,6 +327,8 @@ fn place(name: &Path) -> Result<Option<PathBuf>> {
 struct Checked {
     imported: Imported,
     skipped_at: Vec<PathBuf>,
+    /// The ABIs the placed APKs ship native libraries for; empty when they ship none.
+    native_abis: BTreeSet<String>,
 }
 
 /// Reads each APK's signer and package name. An APK `trusted` signed is placed. Any other is skipped with its [`app_dir`], unless it is a core app by name: that refuses.
@@ -312,6 +338,7 @@ fn check(input: &mut Input, entries: &[Entry], trusted: &[Fingerprint]) -> Resul
     let mut imported = Imported::default();
     let mut skipped_at = Vec::new();
     let mut placed_at = Vec::new();
+    let mut native_abis = BTreeSet::new();
     for e in entries
         .iter()
         .filter(|e| e.rel.extension().is_some_and(|x| x == "apk"))
@@ -325,6 +352,7 @@ fn check(input: &mut Input, entries: &[Entry], trusted: &[Fingerprint]) -> Resul
         let why = match signer {
             Ok(fp) if trusted.contains(&fp) => {
                 placed_at.push(e.rel.clone());
+                add_native_abis(&bytes, &mut native_abis).with_context(|| path.clone())?;
                 imported.placed.push(ApkSigner {
                     path,
                     sha256: hex(&fp),
@@ -358,7 +386,23 @@ fn check(input: &mut Input, entries: &[Entry], trusted: &[Fingerprint]) -> Resul
     Ok(Checked {
         imported,
         skipped_at,
+        native_abis,
     })
+}
+
+/// Adds the `<abi>` of every `lib/<abi>/lib*.so` of an APK: the entries PackageManager picks an app's ABI from (frameworks/base/core/jni/com_android_internal_content_NativeLibraryHelper.cpp findSupportedAbi).
+fn add_native_abis(apk: &[u8], into: &mut BTreeSet<String>) -> Result<()> {
+    let zip = zip::ZipArchive::new(Cursor::new(apk))?;
+    for name in zip.file_names() {
+        let name = name?;
+        let Some((abi, file)) = name.strip_prefix("lib/").and_then(|n| n.split_once('/')) else {
+            continue;
+        };
+        if !file.contains('/') && file.starts_with("lib") && file.ends_with(".so") {
+            into.insert(abi.to_owned());
+        }
+    }
+    Ok(())
 }
 
 /// The dir an app occupies: its first three parts (`product/app/X`). A path with three parts or fewer (`product/app/X.apk`) is its own unit.

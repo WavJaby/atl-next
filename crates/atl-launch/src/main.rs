@@ -147,13 +147,29 @@ fn main() -> Result<()> {
     }
 }
 
+/// The ABIs of the install this binary is part of, preferred first: install.manifest's `abi` rows, what `atl run` passes atld as `--abi` (so its abilist).
+/// A build dir holds no such list: `import` and `setup` refuse there.
+fn install_abis() -> Result<Vec<String>> {
+    let root = atl::run::install_root()?;
+    let manifest = atl::Manifest::read(&root).context(
+        "google-apps import and setup check the package against the ABIs of an ATL install: run <install>/bin/atl-launch (`cargo xtask dist` builds one)",
+    )?;
+    Ok(manifest
+        .device_abis(&root)?
+        .into_iter()
+        .map(|a| a.abi)
+        .collect())
+}
+
 /// `google-apps`: the user-supplied (uncertified) Google apps. The shipped command binds [`GOOGLE_SIGNERS`]; there is no flag, file or variable that changes the set.
 fn google_apps(command: GoogleAppsCmd) -> Result<()> {
     let mut out = std::io::stdout();
     match command {
         GoogleAppsCmd::Import { path, root } => {
+            let abis = install_abis()?;
+            let abis: Vec<&str> = abis.iter().map(String::as_str).collect();
             let root = root.resolve()?;
-            let imported = atl_system_import::import(&path, &root, GOOGLE_SIGNERS)?;
+            let imported = atl_system_import::import(&path, &root, GOOGLE_SIGNERS, &abis)?;
             for s in &imported.placed {
                 writeln!(out, "signer {} trusted yes {}", s.sha256, s.path)?;
             }
@@ -193,8 +209,17 @@ fn google_apps(command: GoogleAppsCmd) -> Result<()> {
         } => {
             let stdin = std::io::stdin();
             let consent = google_apps::consent(acknowledge.zip(package), stdin.is_terminal())?;
+            let abis = install_abis()?;
+            let abis: Vec<&str> = abis.iter().map(String::as_str).collect();
             let root = root.resolve()?;
-            google_apps::setup(&consent, &root, GOOGLE_SIGNERS, &mut stdin.lock(), &mut out)?;
+            google_apps::setup(
+                &consent,
+                &root,
+                GOOGLE_SIGNERS,
+                &abis,
+                &mut stdin.lock(),
+                &mut out,
+            )?;
         }
     }
     Ok(())

@@ -98,16 +98,7 @@ impl Tree {
             .iter()
             .map(|jar| root.join(BOOT_DIR).join(jar))
             .collect();
-        for line in &manifest.abis {
-            let (abi, isa) = line.split_once('=').ok_or_else(|| Error::Malformed {
-                path: root.join(crate::table::MANIFEST),
-                what: format!("`{line}` is not abi=isa"),
-            })?;
-            tree.abis.push(Abi {
-                abi: abi.to_owned(),
-                isa: isa.to_owned(),
-            });
-        }
+        tree.abis = manifest.device_abis(root)?;
         let mut rows: Vec<(PathBuf, String)> = manifest
             .placements()
             .map(|(path, android)| (root.join(path), android))

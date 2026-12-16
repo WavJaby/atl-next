@@ -13,6 +13,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+atl = { path = "../atl" }
 atl-data-root = { path = "../atl-data-root" }
 atl-system-import = { path = "../atl-system-import" }
 clap.workspace = true
