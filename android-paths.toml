@@ -82,3 +82,28 @@ reason = "test fixture: the permission file Soong's sdkLibraryXml writes for org
 file = "crates/atl-services-types/src/system_config.rs"
 literal = "/system/framework/android.test.runner.jar"
 reason = "test fixture: platform.xml's android.test.runner row (frameworks/base/data/etc/platform.xml:334-336)"
+
+[[allow]]
+file = "crates/atl/src/manifest.rs"
+literal = "/system/etc/a.xml"
+reason = "test input: a `--file` placement's Android path in a manifest round trip, any path serves"
+
+[[allow]]
+file = "xtask-harness/src/dist.rs"
+literal = "/system/usr/keylayout/Generic.kl"
+reason = "test input: a keyboard row's Android path in a synthetic tree, any path serves"
+
+[[allow]]
+file = "xtask-harness/src/dist.rs"
+literal = "/system/etc/a.xml"
+reason = "test input: a `--file` placement's Android path in a synthetic tree, any path serves"
+
+[[allow]]
+file = "xtask-harness/src/dist.rs"
+literal = "/system/etc/security/cacerts"
+reason = "test's expected value: the sandbox-only absolute link of atl::ABSOLUTE_LINKS as the writer must keep it, independent of the table under test"
+
+[[allow]]
+file = "xtask-harness/src/dist.rs"
+literal = "/system/etc/other"
+reason = "test input: a second absolute link target the writer must refuse"
