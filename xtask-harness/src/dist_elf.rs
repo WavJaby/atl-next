@@ -83,13 +83,13 @@ pub fn facts(data: &[u8]) -> Result<Option<Facts>> {
     Ok(Some(facts))
 }
 
-/// The first section a stripped file has none of (`.symtab`, `.debug_*`); None for a stripped file, or a file that is no 64-bit ELF.
-pub fn unstripped(data: &[u8]) -> Option<String> {
+/// The first section a stripped file has none of (`.symtab` unless `keep_symtab`, `.debug_*`); None for a stripped file, or a file that is no 64-bit ELF.
+pub fn unstripped(data: &[u8], keep_symtab: bool) -> Option<String> {
     use object::{Object as _, ObjectSection as _};
     let file = ElfFile64::<Endianness>::parse(data).ok()?;
     file.sections()
         .filter_map(|s| s.name().ok())
-        .find(|n| *n == ".symtab" || n.starts_with(".debug_"))
+        .find(|n| (*n == ".symtab" && !keep_symtab) || n.starts_with(".debug_"))
         .map(str::to_owned)
 }
 
@@ -187,7 +187,12 @@ pub(crate) mod fixture {
 
     /// [`lib`] with a section named `.symtab` (the name table's own section, renamed: only the name counts for the stripped check).
     pub fn lib_unstripped(needed: &[&str], soname: Option<&str>) -> Vec<u8> {
-        build(needed, soname, None, ".symtab")
+        lib_section(needed, soname, ".symtab")
+    }
+
+    /// [`lib`] whose last section carries the name `section` (`.symtab`, `.debug_info`).
+    pub fn lib_section(needed: &[&str], soname: Option<&str>, section: &str) -> Vec<u8> {
+        build(needed, soname, None, section)
     }
 
     fn build(

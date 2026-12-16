@@ -86,6 +86,21 @@ pub fn run(root: &Path, built: &Built) -> Result<Verdict> {
                 line: format!("atld ended on its own: {status}{}", tail(&run.atld_log())),
             };
         }
+        if run.app_ended() {
+            // the services name a crash before atld sees the process end
+            let crash = services
+                .lines()
+                .find(|l| l.contains("crash report"))
+                .map(|l| format!(": {}", l.chars().take(400).collect::<String>()))
+                .unwrap_or_default();
+            break Verdict {
+                ok: false,
+                line: format!(
+                    "the app ended before it was presented{crash}{}",
+                    tail(&run.atld_log())
+                ),
+            };
+        }
         if started.elapsed() > window::LIMIT {
             break Verdict {
                 ok: false,

@@ -2,7 +2,7 @@
 //! `cargo xtask dist --host <h>`: writes the install tree `<out>/dist/<h>/` (plan remote-install RI2a): the product's executables, the runtime's libraries, ART and the data, laid out as the install table says (`atl::Input::rel`), plus `install.manifest` (`atl::Manifest`).
 //! The tree is composed by the harness's [`Runtime`] ([`Runtime::tree`], the user-launch configuration of `run-apk`), so the files an install holds are the files a run uses.
 //! Every file is copied (a link to a file is resolved, so the tree holds no path of the build dir); a link to a directory stays a relative link inside the tree, the sandbox-only absolute links of `atl::ABSOLUTE_LINKS` stay as they are, any other link fails.
-//! Every ELF is stripped with `llvm-strip --strip-all` (the unstripped file, symbols intact, kept at `<out>/dist/<h>.symbols/<path>`); an absolute run path of the build dir is rewritten in place to a `$ORIGIN`-relative path to the ART library dir.
+//! Every host ELF is stripped with `llvm-strip --strip-all`, a guest file ([`keeps_symbols`]) with `--strip-debug` only (the unstripped file, symbols intact, kept at `<out>/dist/<h>.symbols/<path>`); an absolute run path of the build dir is rewritten in place to a `$ORIGIN`-relative path to the ART library dir.
 //! The manifest's `need` rows are the NEEDED sonames no file of the tree provides (the host's libraries); its `glibc` row is the newest `GLIBC_` any file needs, held to arches.toml `glibc_floor`.
 
 use std::collections::BTreeSet;
@@ -370,7 +370,7 @@ fn finish(copy: Staged, spec: &Spec, symbols: &Path) -> Result<Manifest> {
                 std::fs::create_dir_all(parent)?;
             }
             std::fs::write(&kept, &data).with_context(|| format!("keeping symbols of {rel}"))?;
-            strip(spec.strip, &path).with_context(|| rel.clone())?;
+            strip(spec.strip, &path, keeps_symbols(rel)).with_context(|| rel.clone())?;
             data = std::fs::read(&path)?;
         }
         let mode =
@@ -401,15 +401,26 @@ fn finish(copy: Staged, spec: &Spec, symbols: &Path) -> Result<Manifest> {
     })
 }
 
-fn strip(tool: &Path, file: &Path) -> Result<()> {
+/// A file below [`FILES_DIR`] is the guest's own filesystem (placed by `--file`), not host code: the engine reads the guest linker's local `__dl_*` hooks from its `.symtab` (native-bridge `Image::symbol`), so only its debug sections go.
+pub fn keeps_symbols(rel: &str) -> bool {
+    rel.strip_prefix(FILES_DIR)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn strip(tool: &Path, file: &Path, keep_symtab: bool) -> Result<()> {
+    let flag = if keep_symtab {
+        "--strip-debug"
+    } else {
+        "--strip-all"
+    };
     let out = Command::new(tool)
-        .arg("--strip-all")
+        .arg(flag)
         .arg(file)
         .output()
         .with_context(|| format!("running {}", tool.display()))?;
     ensure!(
         out.status.success(),
-        "{} --strip-all: {}: {}",
+        "{} {flag}: {}: {}",
         tool.display(),
         out.status,
         String::from_utf8_lossy(&out.stderr).trim()
@@ -568,10 +579,13 @@ mod tests {
         }
     }
 
-    /// A strip that appends `!` to its file, so the test sees which files were stripped.
+    /// A strip that appends `!` and its mode (`all` or `debug`) to its file, so the test sees which files were stripped how.
     fn fake_strip(dir: &Scratch) -> PathBuf {
         let path = dir.0.join("fake-strip");
-        atl_exec_fixture::write_exe(&path, "#!/bin/sh\nprintf '!' >> \"$2\"\n");
+        atl_exec_fixture::write_exe(
+            &path,
+            "#!/bin/sh\nprintf '!%s' \"${1#--strip-}\" >> \"$2\"\n",
+        );
         path
     }
 
@@ -794,7 +808,9 @@ mod tests {
         let exe = src.put("b/atl-installer", &lib);
         let so = src.put("b/libown.so", &own);
         let text = src.put("b/script.sh", b"#!/bin/sh\n");
+        let guest = src.put("b/linker64", &own);
         let items = [
+            Item::file("share/atl/files/system/bin/x86_64/linker64", &guest),
             Item::file("lib/atl/bin/atl-installer", &exe),
             Item::file("lib/atl/art/lib64/libown.so", &so),
             Item::file("share/atl/script.sh", &text),
@@ -806,8 +822,16 @@ mod tests {
         assert!(
             std::fs::read(dest.join("lib/atl/bin/atl-installer"))
                 .unwrap()
-                .ends_with(b"!")
+                .ends_with(b"!all")
         );
+        // a guest file keeps its symbol table: the engine reads the linker's hooks from it
+        assert!(
+            std::fs::read(dest.join("share/atl/files/system/bin/x86_64/linker64"))
+                .unwrap()
+                .ends_with(b"!debug")
+        );
+        assert!(keeps_symbols("share/atl/files/system/bin/x86_64/linker64"));
+        assert!(!keeps_symbols("share/atl/files-x/a") && !keeps_symbols("lib/atl/bin/atl"));
         assert_eq!(
             std::fs::read(dest.join("share/atl/script.sh")).unwrap(),
             b"#!/bin/sh\n"
@@ -817,7 +841,7 @@ mod tests {
         let kept = std::fs::read(symbols.join("lib/atl/bin/atl-installer")).unwrap();
         let f = dist_elf::facts(&kept).unwrap().unwrap();
         assert_eq!(f.runpath.unwrap().text, "$ORIGIN/../art/lib64");
-        assert!(!kept.ends_with(b"!"));
+        assert!(!kept.ends_with(b"!all"));
         // the manifest digests the stripped bytes
         let Entry::File { sha256, size, .. } = entry(&m, "lib/atl/bin/atl-installer") else {
             panic!()

@@ -152,8 +152,9 @@ fn damage(built: &Built, brk: Break) -> Result<()> {
             let mut elfs = Vec::new();
             files_below(&built.symbols, &built.symbols, &mut elfs)?;
             let rel = elfs
-                .first()
-                .context("no ELF file with kept symbols to put back")?;
+                .iter()
+                .find(|r| !dist::keeps_symbols(r))
+                .context("no host ELF file with kept symbols to put back")?;
             std::fs::copy(built.symbols.join(rel), built.dest.join(rel))?;
         }
         Break::AbsLink => {
@@ -289,7 +290,7 @@ pub fn verify(tree: &Path, judge: &Judge) -> Result<Report> {
                 if !dist_elf::is_elf(&data) {
                     continue;
                 }
-                if let Some(section) = dist_elf::unstripped(&data) {
+                if let Some(section) = dist_elf::unstripped(&data, dist::keeps_symbols(rel)) {
                     r.violations
                         .push(format!("{rel}: not stripped (section {section})"));
                 }
@@ -663,6 +664,39 @@ mod tests {
         only(
             &found,
             "lib/atl/art/lib64/libx.so: not stripped (section .symtab)",
+        );
+    }
+
+    #[test]
+    fn a_guest_file_may_keep_its_symbol_table_but_not_debug_sections() {
+        let dir = Scratch::new("guest");
+        let tree = good(&dir);
+        let at = tree.join("share/atl/files/system/bin/x86_64");
+        std::fs::create_dir_all(&at).unwrap();
+        std::fs::write(
+            at.join("linker64"),
+            fixture::lib_section(&["libc.so.6"], None, ".symtab"),
+        )
+        .unwrap();
+        std::fs::write(
+            at.join("debug64"),
+            fixture::lib_section(&["libc.so.6"], None, ".debug_info"),
+        )
+        .unwrap();
+        let mut m = Manifest::read(&tree).unwrap();
+        for name in ["linker64", "debug64"] {
+            let data = std::fs::read(at.join(name)).unwrap();
+            m.entries.push(Entry::File {
+                sha256: atl::manifest::sha256_hex(&data),
+                size: data.len() as u64,
+                executable: false,
+                path: format!("share/atl/files/system/bin/x86_64/{name}"),
+            });
+        }
+        std::fs::write(tree.join(MANIFEST), m.render()).unwrap();
+        only(
+            &violations(&tree, &[]),
+            "share/atl/files/system/bin/x86_64/debug64: not stripped (section .debug_info)",
         );
     }
 
