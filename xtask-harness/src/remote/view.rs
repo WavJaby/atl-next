@@ -25,7 +25,7 @@ const XVNC_GEOMETRY: &str = "1280x720";
 /// ssh tunnel the run prints. `VN` = its pid; the EXIT trap ends it with the run's labwc, the normal end does too ([`super::Plan::script`]). Exit 5 when wayvnc is gone 2 s on (its log comes back: `logs`).
 pub(super) fn view_script(port: u16, log: &str, logs: &str) -> String {
     format!(
-        "VNC=$(command -v wayvnc) || {{ echo \"remote run-apk: wayvnc is not on PATH on the target\" >&2; {logs}; exit 5; }}\nenv -i PATH=/usr/local/bin:/usr/bin:/bin HOME=\"$HOME\" XDG_RUNTIME_DIR=\"$NEST_DIR\" WAYLAND_DISPLAY=\"$WL\" \"$VNC\" 127.0.0.1 {port} < /dev/null > {log} 2>&1 &\nVN=$!\ntrap 'kill -TERM \"$VN\" 2>/dev/null; nest_end' EXIT\nsleep 2\nkill -0 \"$VN\" 2>/dev/null || {{ echo \"remote run-apk: wayvnc exited at once (its log comes back with the run)\" >&2; {logs}; exit 5; }}\n"
+        "VNC=$(command -v wayvnc) || {{ echo \"remote view: wayvnc is not on PATH on the target\" >&2; {logs}; exit 5; }}\nenv -i PATH=/usr/local/bin:/usr/bin:/bin HOME=\"$HOME\" XDG_RUNTIME_DIR=\"$NEST_DIR\" WAYLAND_DISPLAY=\"$WL\" \"$VNC\" 127.0.0.1 {port} < /dev/null > {log} 2>&1 &\nVN=$!\ntrap 'kill -TERM \"$VN\" 2>/dev/null; nest_end' EXIT\nsleep 2\nkill -0 \"$VN\" 2>/dev/null || {{ echo \"remote view: wayvnc exited at once (its log comes back with the run)\" >&2; {logs}; exit 5; }}\n"
     )
 }
 
@@ -35,7 +35,7 @@ pub(super) fn view_script(port: u16, log: &str, logs: &str) -> String {
 pub(super) fn x0vnc_script(sock: &str, log: &str, logs: &str) -> String {
     let sock = sh_quote(sock);
     format!(
-        "XVNC=$(command -v x0vncserver) || {{ echo \"remote run-apk: x0vncserver is not on PATH on the target\" >&2; {logs}; exit 5; }}\nrm -f {sock}\nenv -i PATH=/usr/local/bin:/usr/bin:/bin HOME=\"$HOME\" DISPLAY=\"$XD\" XAUTHORITY=\"$XA\" \"$XVNC\" -rfbport -1 -rfbunixpath {sock} -rfbunixmode 384 -SecurityTypes None < /dev/null > {log} 2>&1 &\nXV=$!\nview_end() {{\n  kill -TERM \"$XV\" 2>/dev/null\n  kill -TERM \"$LW\" 2>/dev/null\n  rm -f {sock}\n}}\ntrap view_end EXIT\ntrap 'exit 129' HUP\ntrap 'exit 130' INT\ntrap 'exit 141' PIPE\ntrap 'exit 143' TERM\nsleep 2\nkill -0 \"$XV\" 2>/dev/null || {{ echo \"remote run-apk: x0vncserver exited at once (its log comes back with the run)\" >&2; {logs}; exit 5; }}\n"
+        "XVNC=$(command -v x0vncserver) || {{ echo \"remote view: x0vncserver is not on PATH on the target\" >&2; {logs}; exit 5; }}\nrm -f {sock}\nenv -i PATH=/usr/local/bin:/usr/bin:/bin HOME=\"$HOME\" DISPLAY=\"$XD\" XAUTHORITY=\"$XA\" \"$XVNC\" -rfbport -1 -rfbunixpath {sock} -rfbunixmode 384 -SecurityTypes None < /dev/null > {log} 2>&1 &\nXV=$!\nview_end() {{\n  kill -TERM \"$XV\" 2>/dev/null\n  kill -TERM \"$LW\" 2>/dev/null\n  rm -f {sock}\n}}\ntrap view_end EXIT\ntrap 'exit 129' HUP\ntrap 'exit 130' INT\ntrap 'exit 141' PIPE\ntrap 'exit 143' TERM\nsleep 2\nkill -0 \"$XV\" 2>/dev/null || {{ echo \"remote view: x0vncserver exited at once (its log comes back with the run)\" >&2; {logs}; exit 5; }}\n"
     )
 }
 
@@ -105,31 +105,31 @@ impl View {
         }
     }
 
-    /// The lines run-apk prints: what serves, the tunnel to keep open (`host` = the ssh alias), how to connect.
-    pub fn lines(&self, host: &str) -> [String; 2] {
+    /// The lines command `cmd` prints: what serves, the tunnel to keep open (`host` = the ssh alias), how to connect.
+    pub fn lines(&self, cmd: &str, host: &str) -> [String; 2] {
         match self {
             View::Wayvnc { port } => [
                 format!(
-                    "remote run-apk: view: tier 1, wayvnc on the target's loopback 127.0.0.1:{port} for this run; the tunnel, in another shell and kept open: ssh -N -L {port}:127.0.0.1:{port} {host}"
+                    "remote {cmd}: view: tier 1, wayvnc on the target's loopback 127.0.0.1:{port} for this run; the tunnel, in another shell and kept open: ssh -N -L {port}:127.0.0.1:{port} {host}"
                 ),
                 format!(
-                    "remote run-apk: view: connect a VNC client to localhost:{port} while the tunnel is up (no password: only the target's loopback serves it)"
+                    "remote {cmd}: view: connect a VNC client to localhost:{port} while the tunnel is up (no password: only the target's loopback serves it)"
                 ),
             ],
             View::Xvnc { port, sock } => [
                 format!(
-                    "remote run-apk: view: tier 2, Xvnc started by the run, the window in a labwc nested in it (software rendering), at unix socket {sock} for this run; the tunnel, in another shell and kept open: ssh -N -L {port}:{sock} {host}"
+                    "remote {cmd}: view: tier 2, Xvnc started by the run, the window in a labwc nested in it (software rendering), at unix socket {sock} for this run; the tunnel, in another shell and kept open: ssh -N -L {port}:{sock} {host}"
                 ),
                 format!(
-                    "remote run-apk: view: connect a VNC client to localhost:{port} while the tunnel is up (no password: the socket is 0600 in the ssh user's runtime dir)"
+                    "remote {cmd}: view: connect a VNC client to localhost:{port} while the tunnel is up (no password: the socket is 0600 in the ssh user's runtime dir)"
                 ),
             ],
             View::X0vnc { port, sock } => [
                 format!(
-                    "remote run-apk: view: tier 3 (last resort), x0vncserver on the target's X display: the WHOLE X desktop, the user's live session, not only the window, at unix socket {sock} for this run; the tunnel, in another shell and kept open: ssh -N -L {port}:{sock} {host}"
+                    "remote {cmd}: view: tier 3 (last resort), x0vncserver on the target's X display: the WHOLE X desktop, the user's live session, not only the window, at unix socket {sock} for this run; the tunnel, in another shell and kept open: ssh -N -L {port}:{sock} {host}"
                 ),
                 format!(
-                    "remote run-apk: view: connect a VNC client to localhost:{port} while the tunnel is up (no password: the socket is 0600 in the ssh user's runtime dir)"
+                    "remote {cmd}: view: connect a VNC client to localhost:{port} while the tunnel is up (no password: the socket is 0600 in the ssh user's runtime dir)"
                 ),
             ],
         }
@@ -157,7 +157,7 @@ impl Server {
     }
 }
 
-/// The `--view` check ([`super::Target::check_view`]), read only: the user's runtime dir, then each server of the ladder that the target has, in ladder order. wayvnc and x0vncserver count when on PATH; Xvnc only when its `-help` lists
+/// The `--view` check ([`super::Host::check_view`]), read only: the user's runtime dir, then each server of the ladder that the target has, in ladder order. wayvnc and x0vncserver count when on PATH; Xvnc only when its `-help` lists
 /// `-rfbunixpath` (TigerVNC's: an Xvnc without it, such as TightVNC's, cannot serve the socket the run needs). One line, `<dir> <binary>...`.
 pub(super) fn view_probe_script() -> String {
     format!(
@@ -175,7 +175,7 @@ pub(super) fn parse_view_probe(display: Display, out: &str, port: u16, run: u32)
         Display::NestedX11 => &[Server::Wayvnc, Server::Xvnc, Server::X0vnc],
         Display::NestedXvnc => &[Server::Xvnc],
         Display::Session | Display::Headless => bail!(
-            "remote run-apk --view: the window is on the target's own session (or no display); --view serves the run's own headless labwc, a labwc nested in an Xvnc the run starts, or the X display an X11 nest runs in"
+            "remote --view: the window is on the target's own session (or no display); --view serves the run's own headless labwc, a labwc nested in an Xvnc the run starts, or the X display an X11 nest runs in"
         ),
     };
     let line = out.lines().next().unwrap_or_default().trim();
@@ -194,7 +194,7 @@ pub(super) fn parse_view_probe(display: Display, out: &str, port: u16, run: u32)
         None => {
             let names: Vec<&str> = tiers.iter().map(|s| s.binary()).collect();
             bail!(
-                "remote run-apk --view: none of {} is on PATH on the target (Xvnc: with -rfbunixpath); the run installs nothing there",
+                "remote --view: none of {} is on PATH on the target (Xvnc: with -rfbunixpath); the run installs nothing there",
                 names.join(", ")
             )
         }

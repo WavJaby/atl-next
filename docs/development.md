@@ -95,4 +95,19 @@ Hosts other than the build machine's arch (riscv64 today) are cross-built from t
 | `cargo xtask cross --arch riscv64 -- <cargo args>` | cargo for that arch (target, ISA flags, linker, sysroot); dry run without `--execute` |
 | `cargo xtask native --host riscv64` | the AOSP build for that host |
 | `cargo xtask isa-gate --arch riscv64` | static gate over the outputs: ISA extensions and GLIBC symbol versions within the row's limits, every `DT_NEEDED` resolved |
-| `cargo xtask remote <push\|test\|run-apk\|prune> --host <alias>` | runs built outputs on a target machine over ssh (`<alias>` from your ssh config) or in `local:<dir>`; read-only or dry run unless `--apply` |
+| `cargo xtask remote <push\|test\|run-apk\|prune\|install\|update\|uninstall\|status\|play> --host <alias>` | runs built outputs on a target machine over ssh (`<alias>` from your ssh config) or in `local:<dir>`; read-only or dry run unless `--apply` |
+
+## Google Play on a test host
+
+`cargo xtask remote play` runs Play Store from the host's install slot on a data root of its own (`<project dir>/data/atl-gapps`), shown over VNC. Google's apps are licensed by Google, not by ATL; you download the package, accept the terms and sign in yourself. Each host has its own root: nothing is copied between machines. `cargo xtask remote status --host <alias>` prints the root's state and the next commands.
+
+Once per host:
+
+1. Build and install, with the arm64 engine (there is no riscv64 GApps package). `<row>` is `riscv64`, or `riscv64-gc` for a target without Zba/Zbb (the refusal names what is missing):
+   `cargo xtask native --host <row> --for dist`, `cargo xtask native --host <row> --native-bridge arm64 --for dist`, then `cargo xtask remote install --host <alias> --with engine-arm64 --apply` (`update` when the slot already holds a tree).
+2. Download an Android 16 arm64 GApps package (MindTheGapps, https://github.com/MindTheGapps) and copy it to the project dir: `scp <package.zip> <alias>:atl-next/`.
+3. In a terminal: `cargo xtask remote play --host <alias> --apply`. The guided setup asks you to type the consent phrase, then the package path (`atl-next/<package.zip>`). Play Store starts after the import.
+4. In a second terminal run the `ssh -N -L ...` line it printed, and connect a VNC client to the `localhost:<port>` it names.
+5. Register the device: read the GSF android_id on the host with the `sqlite3` command the setup printed, enter it at https://g.co/AndroidDeviceRegistration, wait 10-20 minutes, close Play and start it again, then sign in.
+
+Every later start: `cargo xtask remote play --host <alias> --apply`, then the tunnel and the VNC client. It ends when you close the Play window or press Ctrl-C; `--hold <seconds>` ends it after a time. The logs stay on the host (`atl-next/run/play/atl.log`): they can name your account, so nothing copies them back.

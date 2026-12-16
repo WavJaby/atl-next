@@ -23,15 +23,15 @@ use crate::{dist, out, verdict};
 /// Home-relative project dir of hosts that differ from [`DEFAULT_PROJECT_DIR`]: the laptop keeps everything of this project in `~/Projects/atl-next/` (D1).
 const PROJECT_DIRS: [(&str, &str); 1] = [("laptop", "Projects/atl-next")];
 const DEFAULT_PROJECT_DIR: &str = "atl-next";
-const INSTALL_DIR: &str = "install";
-const RUN_DIR: &str = "run";
+pub(super) const INSTALL_DIR: &str = "install";
+pub(super) const RUN_DIR: &str = "run";
 /// Data roots, one dir each (D3: the persistent Play root is `data/atl-gapps`).
-const DATA_DIR: &str = "data";
+pub(super) const DATA_DIR: &str = "data";
 /// A copy is built in `<slot>.new`; the tree it replaces waits in `<slot>.old` for the swap's last step.
 const STAGING: &str = ".new";
 const RETIRED: &str = ".old";
 /// The lock file of a data root (atl-data-root `lock`): held by the atld that runs on it.
-const DATA_LOCK: &str = ".lock";
+pub(super) const DATA_LOCK: &str = ".lock";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum SlotKind {
@@ -166,9 +166,9 @@ fn slot_rel(kind: SlotKind, checkout: &str, arch: &str) -> Result<String> {
 
 /// A host and the arches table its trees are chosen from.
 pub struct Ctx<'a> {
-    host: Host,
+    pub(super) host: Host,
     arches: &'a Arches,
-    project: String,
+    pub(super) project: String,
 }
 
 impl<'a> Ctx<'a> {
@@ -352,7 +352,10 @@ impl<'a> Ctx<'a> {
     }
 
     /// The manifest of the tree installed in slot `rel` (read on the target); the inner error is a manifest that does not parse.
-    fn installed(&self, rel: &str) -> Result<std::result::Result<Manifest, atl::manifest::Error>> {
+    pub(super) fn installed(
+        &self,
+        rel: &str,
+    ) -> Result<std::result::Result<Manifest, atl::manifest::Error>> {
         let text = self.script(CAT_SH, &[("@R@", &sh_quote(rel))])?;
         Ok(Manifest::parse(Path::new(MANIFEST), &text))
     }
@@ -1150,7 +1153,11 @@ pub fn status_cmd(root: &Path, a: &StatusArgs) -> Result<ExitCode> {
             .map(|(_, m)| m),
         (None, false) => None,
     };
-    Ok(finish("status", &ctx.status(&rel, &built)?))
+    let mut report = ctx.status(&rel, &built)?;
+    if a.target.slot == SlotKind::Install {
+        report.lines.extend(super::play::status_lines(&ctx)?);
+    }
+    Ok(finish("status", &report))
 }
 
 pub fn uninstall_cmd(root: &Path, a: &UninstallArgs) -> Result<ExitCode> {

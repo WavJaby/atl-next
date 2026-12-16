@@ -24,6 +24,8 @@ use crate::test_apks::sha256_hex;
 use crate::{arches, gate_goals, gl_probe, nested_wayland, out, provided_gate, verdict};
 
 mod install;
+mod nest;
+mod play;
 mod view;
 pub use view::View;
 use view::{
@@ -171,6 +173,8 @@ pub enum Remote {
     Uninstall(install::UninstallArgs),
     /// A slot's tree id, ISA tier and components; the tree verified on the target (`sha256sum -c` of `install.manifest`); whether an atld runs from it; whether the build dir's dist is the same tree; the host libraries it lacks.
     Status(install::StatusArgs),
+    /// Google Play from the install slot on the host's persistent Google data root (`data/atl-gapps`), shown over VNC: first use runs the installed `google-apps setup` on this terminal, then `atl run`.
+    Play(play::PlayArgs),
 }
 
 #[derive(clap::Args)]
@@ -326,6 +330,7 @@ pub fn run(root: &Path, cmd: &Remote) -> Result<ExitCode> {
         Remote::Update(a) => install::copy_cmd(root, a, true),
         Remote::Uninstall(a) => install::uninstall_cmd(root, a),
         Remote::Status(a) => install::status_cmd(root, a),
+        Remote::Play(a) => play::play(root, a),
     }
 }
 
@@ -1237,97 +1242,29 @@ impl Plan {
             self.tag,
             dq(&shown)
         ));
+        let nest = nest::Nest {
+            tag: &self.tag,
+            scratch: &self.scratch,
+            display: self.display,
+            view: self.view.as_ref(),
+            // atld's sibling: both come from one release dir ([`RUN_PROGRAMS`]), a cross host's under its triple
+            setup: word(&format!(
+                "{}/{LABWC_SETUP}",
+                self.program.rsplit_once('/').map_or("", |(d, _)| d)
+            )),
+            dmabuf_probe: self.dmabuf_probe,
+            render_node: self.render_node.as_deref(),
+            logs: &tar_sh,
+        };
+        if self.display == Display::Session {
+            s.push_str(&session_script(&self.tag));
+            if self.maps_window() {
+                s.push_str(&workspace_script(&self.tag));
+            }
+        }
         // the logs of the display's processes started so far: they come back wherever the run stops
-        let mut display_logs = Vec::new();
-        if self.display.nested() {
-            display_logs.push(format!("{}/{LABWC_LOG}", self.scratch));
-        }
-        let labwc_log = word(&out_path(&format!("{}/{LABWC_LOG}", self.scratch)));
-        match self.display {
-            Display::Headless => {}
-            Display::Session => {
-                s.push_str(&session_script(&self.tag));
-                if self.maps_window() {
-                    s.push_str(&workspace_script(&self.tag));
-                }
-            }
-            Display::NestedX11 => {
-                s.push_str(&nested_script(
-                    &self.tag,
-                    &word(&out_path(&labwc_dir(&self.scratch))),
-                    &labwc_log,
-                    &tar_sh(&display_logs),
-                ));
-                if let Some(View::X0vnc { sock, .. }) = &self.view {
-                    let log = format!("{}/{X0VNC_LOG}", self.scratch);
-                    display_logs.push(log.clone());
-                    s.push_str(&x0vnc_script(
-                        sock,
-                        &word(&out_path(&log)),
-                        &tar_sh(&display_logs),
-                    ));
-                }
-            }
-            Display::NestedXvnc => {
-                let Some(View::Xvnc { sock, .. }) = &self.view else {
-                    unreachable!(
-                        "Display::NestedXvnc without View::Xvnc: check_view makes the pair"
-                    )
-                };
-                let xvnc_log = format!("{}/{XVNC_LOG}", self.scratch);
-                let display_file = format!("{}/{XVNC_DISPLAY}", self.scratch);
-                // Xvnc's files first in the list: the nest's own failure paths send the logs of what started before them
-                display_logs.push(xvnc_log.clone());
-                display_logs.push(display_file.clone());
-                s.push_str(&xvnc_nest_script(&XvncNest {
-                    tag: &self.tag,
-                    sock,
-                    cfg: &word(&out_path(&labwc_dir(&self.scratch))),
-                    labwc_log: &labwc_log,
-                    xvnc_log: &word(&out_path(&xvnc_log)),
-                    display_file: &word(&out_path(&display_file)),
-                    logs: &tar_sh(&display_logs),
-                }));
-            }
-            Display::NestedHeadless => {
-                display_logs.push(format!("{}/{LABWC_SETUP_LOG}", self.scratch));
-                // atld's sibling: both come from one release dir ([`RUN_PROGRAMS`]), a cross host's under its triple
-                let dir = self.program.rsplit_once('/').map_or("", |(d, _)| d);
-                let setup = word(&format!("{dir}/{LABWC_SETUP}"));
-                let setup_log = word(&out_path(&format!("{}/{LABWC_SETUP_LOG}", self.scratch)));
-                s.push_str(&nested_headless_script(
-                    &self.tag,
-                    SESSION_DIR,
-                    &word(&out_path(&labwc_dir(&self.scratch))),
-                    (&labwc_log, &setup_log),
-                    &setup,
-                    &tar_sh(&display_logs),
-                    self.render_node.as_deref(),
-                ));
-                if self.dmabuf_probe {
-                    let limit = format!("{}/{HOST_LIMIT_FILE}", self.scratch);
-                    let mut logs = display_logs.clone();
-                    logs.push(limit.clone());
-                    s.push_str(&dmabuf_probe_sh(
-                        &self.tag,
-                        &setup,
-                        &setup_log,
-                        &word(&out_path(&limit)),
-                        &tar_sh(&logs),
-                    ));
-                }
-                if let Some(View::Wayvnc { port }) = self.view {
-                    // tar --ignore-failed-read: the log may not exist yet on a failure before wayvnc starts
-                    let log = format!("{}/{VIEW_LOG}", self.scratch);
-                    display_logs.push(log.clone());
-                    s.push_str(&view_script(
-                        port,
-                        &word(&out_path(&log)),
-                        &tar_sh(&display_logs),
-                    ));
-                }
-            }
-        }
+        let (start, display_logs) = nest.start();
+        s.push_str(&start);
         for name in &self.session_env {
             s.push_str(&session_env_script(name));
         }
@@ -1455,37 +1392,7 @@ mkdir -p {pw_dir}
                 s.push_str(crate::audio_pcm::holder_end_sh());
             }
         }
-        // the view ends with the run: wayvnc goes before the labwc whose socket it serves; x0vncserver with its socket
-        match &self.view {
-            Some(View::Wayvnc { .. }) if self.display == Display::NestedHeadless => s.push_str(
-                "kill -TERM \"$VN\" 2>/dev/null || true\nwait \"$VN\" 2>/dev/null || true\n",
-            ),
-            Some(View::X0vnc { sock, .. }) if self.display == Display::NestedX11 => {
-                s.push_str(&format!(
-                    "kill -TERM \"$XV\" 2>/dev/null || true\nwait \"$XV\" 2>/dev/null || true\nrm -f {}\n",
-                    sh_quote(sock)
-                ))
-            }
-            _ => {}
-        }
-        // the labwc setup helper ends first: its devices go with labwc's socket, and the run's labwc log keeps labwc's own end
-        if self.display == Display::NestedHeadless {
-            s.push_str(
-                "kill -TERM \"$HS\" 2>/dev/null || true\nwait \"$HS\" 2>/dev/null || true\n",
-            );
-        }
-        // the nested compositor lives for the run only: its window leaves the target's desktop with it
-        if self.display.nested() {
-            s.push_str(
-                "kill -TERM \"$LW\" 2>/dev/null || true\nwait \"$LW\" 2>/dev/null || true\n",
-            );
-        }
-        // Xvnc is labwc's X server: it goes after the client, so labwc's log keeps its own end
-        if let Some(View::Xvnc { sock, .. }) = &self.view
-            && self.display == Display::NestedXvnc
-        {
-            s.push_str(&xvnc_end_sh(sock));
-        }
+        s.push_str(&nest.end());
         s.push_str(&format!(
             "printf '%s\\n' \"$rc\" > {}\n",
             word(&out_path(&format!("{}/{ATLD_RC}", self.scratch)))
@@ -1839,6 +1746,20 @@ impl Host {
         Ok(())
     }
 
+    /// [`Target::check_view`] of this host.
+    fn check_view(&self, display: Display, port: u16) -> Result<View> {
+        if matches!(display, Display::Session | Display::Headless) {
+            return parse_view_probe(display, "", port, std::process::id());
+        }
+        let out = self.run_bounded(&view_probe_script(), DISPLAY_PROBE_LIMIT)?;
+        parse_view_probe(
+            display,
+            &String::from_utf8_lossy(&out),
+            port,
+            std::process::id(),
+        )
+    }
+
     /// Runs the prerequisite script on the target (`sh -s`, the script on stdin); its stdout. Only a zero exit is a result: a dropped ssh leaves partial stdout, which must not read as a verdict. A script that cannot reach its directory exits 2 and fails here.
     fn run_script(&self, script: &str) -> Result<String> {
         let mut cmd = match self {
@@ -2128,16 +2049,7 @@ impl Target {
     /// `--view`'s server for the display the display probe chose (`display`) on local `port` ([`parse_view_probe`]): the first tier on the target's PATH ([`view_probe_script`], read only) -- wayvnc, Xvnc, then x0vncserver on an X11 session --
     /// whose [`View::display`] replaces `display`; refused by name when none is there, and on a session's own display.
     pub fn check_view(&self, display: Display, port: u16) -> Result<View> {
-        if matches!(display, Display::Session | Display::Headless) {
-            return parse_view_probe(display, "", port, std::process::id());
-        }
-        let out = self.run_bounded(&view_probe_script(), DISPLAY_PROBE_LIMIT)?;
-        parse_view_probe(
-            display,
-            &String::from_utf8_lossy(&out),
-            port,
-            std::process::id(),
-        )
+        self.host.check_view(display, port)
     }
 }
 
@@ -4843,7 +4755,7 @@ esac
     /// The printed tunnel lines (by hand): loopback TCP forward for wayvnc, a unix socket forward for x0vncserver.
     #[test]
     fn view_lines_name_the_tunnel() {
-        let [serve, _] = View::Wayvnc { port: 5900 }.lines("sifive");
+        let [serve, _] = View::Wayvnc { port: 5900 }.lines("run-apk", "sifive");
         assert!(
             serve.ends_with("ssh -N -L 5900:127.0.0.1:5900 sifive"),
             "{serve}"
@@ -4852,7 +4764,7 @@ esac
             port: 5901,
             sock: "/run/user/1000/atl-view-42.sock".to_owned(),
         }
-        .lines("ademo");
+        .lines("run-apk", "ademo");
         assert!(
             serve.ends_with("ssh -N -L 5901:/run/user/1000/atl-view-42.sock ademo"),
             "{serve}"
@@ -4866,7 +4778,7 @@ esac
             port: 5902,
             sock: "/run/user/1000/atl-view-43.sock".to_owned(),
         }
-        .lines("ademo");
+        .lines("run-apk", "ademo");
         assert!(
             serve.ends_with("ssh -N -L 5902:/run/user/1000/atl-view-43.sock ademo"),
             "{serve}"

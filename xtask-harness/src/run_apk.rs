@@ -1175,7 +1175,7 @@ pub fn remote(root: &Path, a: &RemoteArgs) -> Result<ExitCode> {
         println!("remote run-apk: labwc renders on {node} (WLR_RENDER_DRM_DEVICE)");
     }
     if let Some(v) = &view {
-        for line in v.lines(&a.host) {
+        for line in v.lines("run-apk", &a.host) {
             println!("{line}");
         }
     }
