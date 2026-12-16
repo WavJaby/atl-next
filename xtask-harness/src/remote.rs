@@ -2791,6 +2791,9 @@ pub fn parse_prereq(text: &str) -> Prereq {
 /// The lock a run or a check holds on its dir ([`lock_sh`]). `prune` tries the same lock before it removes a dir, so no dir is removed under a run or a check.
 const RUN_LOCK: &str = ".run.lock";
 
+/// The `sh -c` body that removes `$1` (the arg after the `sh` argv0): owner write first, because a data root keeps AOSP modes (`misc_ce` 0551, atl-data-root) that stop a bare `rm -rf` (EACCES). One removal for orphan run dirs ([`remove_script`]) and `uninstall --purge-data`.
+const REMOVE_TREE_SH: &str = "chmod -R u+rwX -- \"$1\" 2>/dev/null; rm -rf -- \"$1\"";
+
 /// The lock part of a script that runs in its dir: fd 9 holds [`RUN_LOCK`] until the script's processes end (children inherit fd 9, so an atld run keeps the lock while it runs). Exit 6 when another run, check or prune holds it; `what` names the caller.
 fn lock_sh(what: &str) -> String {
     format!(
@@ -2925,7 +2928,7 @@ fn remove_script(base: &str, names: &[String]) -> Result<String> {
         );
         let (q, lock) = (sh_quote(name), sh_quote(&format!("{name}/{RUN_LOCK}")));
         s.push_str(&format!(
-            "if flock -n -E 75 {lock} sh -c 'chmod -R u+rwX -- \"$1\" 2>/dev/null; rm -rf -- \"$1\"' sh {q}; then printf 'removed\\t%s\\n' {q}; else rc=$?; if [ \"$rc\" -eq 75 ]; then printf 'busy\\t%s\\n' {q}; else printf 'failed\\t%s\\t%s\\n' {q} \"$rc\"; fi; fi\n"
+            "if flock -n -E 75 {lock} sh -c '{REMOVE_TREE_SH}' sh {q}; then printf 'removed\\t%s\\n' {q}; else rc=$?; if [ \"$rc\" -eq 75 ]; then printf 'busy\\t%s\\n' {q}; else printf 'failed\\t%s\\t%s\\n' {q} \"$rc\"; fi; fi\n"
         ));
     }
     s.push_str("exit 0\n");

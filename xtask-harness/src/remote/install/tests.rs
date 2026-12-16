@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! `local:` targets: the same scripts and rsync as an ssh host, on a directory of this machine, with synthetic trees.
 
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::time::Duration;
 
 use atl::manifest::sha256_hex;
@@ -34,6 +34,20 @@ fn arches() -> Arches {
     arches::parse(include_str!("../../../../arches.toml")).unwrap()
 }
 
+/// Writes `content` to `f`; a rewrite of an existing file gets an mtime 2 s after the old one's. rsync's quick check compares whole seconds and the size, so a v1 -> v2 rewrite of the same size inside one second (a fast test) would be skipped, the manifest included: a real rebuild differs by more. The test of that very gap sets its own mtime afterwards.
+fn write_newer(f: &Path, content: &str) {
+    let old = std::fs::metadata(f).and_then(|m| m.modified()).ok();
+    std::fs::write(f, content).unwrap();
+    if let Some(old) = old {
+        std::fs::File::options()
+            .write(true)
+            .open(f)
+            .unwrap()
+            .set_modified(old + Duration::from_secs(2))
+            .unwrap();
+    }
+}
+
 /// Writes `files` (a file is rewritten only when its content changed, so an unchanged file keeps its mtime) and a link `lib/link.so -> a.so` under `dir`, with their `install.manifest` for x86_64.
 fn tree(dir: &Path, files: &[(&str, &str)], needs: &[&str]) -> Manifest {
     let mut entries = Vec::new();
@@ -41,7 +55,7 @@ fn tree(dir: &Path, files: &[(&str, &str)], needs: &[&str]) -> Manifest {
         let f = dir.join(p);
         std::fs::create_dir_all(f.parent().unwrap()).unwrap();
         if std::fs::read_to_string(&f).ok().as_deref() != Some(*c) {
-            std::fs::write(&f, c).unwrap();
+            write_newer(&f, c);
         }
         entries.push(Entry::File {
             sha256: sha256_hex(c.as_bytes()),
@@ -66,7 +80,7 @@ fn tree(dir: &Path, files: &[(&str, &str)], needs: &[&str]) -> Manifest {
         entries,
         ..Manifest::default()
     };
-    std::fs::write(dir.join(MANIFEST), m.render()).unwrap();
+    write_newer(&dir.join(MANIFEST), &m.render());
     m
 }
 
@@ -313,6 +327,7 @@ fn riscv(isa: &str) -> Facts {
     Facts {
         machine: "riscv64".into(),
         isa: Some(isa.into()),
+        hwprobe: None,
         glibc: Some("2.43".into()),
     }
 }
@@ -357,6 +372,7 @@ fn a_tree_beyond_the_targets_isa_is_refused() {
     let x86 = Facts {
         machine: "x86_64".into(),
         isa: None,
+        hwprobe: None,
         glibc: Some("2.43".into()),
     };
     let err = runnable(&a, &manifest_of("riscv64", "rv64gc_zba_zbb", "2.39"), &x86)
@@ -387,6 +403,7 @@ fn the_most_capable_row_the_target_contains_is_chosen() {
     let x86 = Facts {
         machine: "x86_64".into(),
         isa: None,
+        hwprobe: None,
         glibc: None,
     };
     assert_eq!(choose(&a, &x86, None).unwrap(), "x86_64");
@@ -402,6 +419,185 @@ fn the_isa_line_expands_g_and_implied_extensions() {
     }
     assert!(!set.contains("zbb"));
     assert!(host_extensions("armv8").is_err());
+}
+
+// Real reports, read 2026-12-16 from /proc/cpuinfo and riscv_hwprobe (keys 3 and 4) on the test hosts.
+/// ademo, kernel 6.1.47: the `isa` line lists single letters only; riscv_hwprobe fails ENOSYS (before 6.4).
+const ADEMO_ISA: &str = "rv64imafdc";
+/// sifive, kernel 6.12.33: `isa` line, and hwprobe `ext0` (FD, C, ZBA, ZBB; bits above 5 are not read).
+const SIFIVE_ISA: &str = "rv64imafdch_zicsr_zifencei_zca_zcd_zba_zbb_sscofpmf";
+const SIFIVE_HWPROBE: Hwprobe = Hwprobe {
+    base: 1,
+    ext0: 0x28000000001b,
+};
+/// k3, kernel 6.18.3: hwprobe `ext0` low byte 0xff (FD, C, V, ZBA, ZBB, ZBS and two more).
+const K3_HWPROBE: Hwprobe = Hwprobe {
+    base: 1,
+    ext0: 0x038d_bff9_ffff_00ff,
+};
+
+fn probed(isa: Option<&str>, hwprobe: Option<Hwprobe>) -> Facts {
+    Facts {
+        machine: "riscv64".into(),
+        isa: isa.map(str::to_owned),
+        hwprobe,
+        glibc: Some("2.44".into()),
+    }
+}
+
+#[test]
+fn a_kernel_isa_line_that_predates_the_z_listing_still_fits_the_gc_row() {
+    // zicsr and zifencei follow from `i` (the kernel needs both), so the 6.1 line `rv64imafdc` holds the rv64gc closure
+    let set = host_extensions(ADEMO_ISA).unwrap();
+    for e in ["i", "m", "a", "f", "d", "c", "zicsr", "zifencei"] {
+        assert!(set.contains(e), "{e} in {set:?}");
+    }
+    // zba and zbb are never implied: no report, no proof
+    assert!(!set.contains("zba") && !set.contains("zbb"), "{set:?}");
+
+    let a = arches();
+    let facts = probed(Some(ADEMO_ISA), None);
+    assert_eq!(choose(&a, &facts, None).unwrap(), "riscv64-gc");
+    assert_eq!(
+        choose(&a, &facts, Some("riscv64-gc")).unwrap(),
+        "riscv64-gc"
+    );
+    let err = choose(&a, &facts, Some("riscv64")).unwrap_err().to_string();
+    assert!(
+        err.contains("zba, zbb") && !err.contains("zifencei"),
+        "{err}"
+    );
+    runnable(&a, &manifest_of("riscv64-gc", "rv64gc", "2.39"), &facts).unwrap();
+    let err = runnable(
+        &a,
+        &manifest_of("riscv64", "rv64gc_zba_zbb", "2.39"),
+        &facts,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("zba, zbb") && err.contains("SIGILL"), "{err}");
+}
+
+#[test]
+fn a_missing_zba_is_still_refused() {
+    let a = arches();
+    // Zbb without Zba: the riscv64 row needs both
+    let facts = probed(Some("rv64imafdc_zicsr_zifencei_zbb"), None);
+    let err = choose(&a, &facts, Some("riscv64")).unwrap_err().to_string();
+    assert!(err.contains("needs zba which"), "{err}");
+    assert_eq!(choose(&a, &facts, None).unwrap(), "riscv64-gc");
+    let err = runnable(
+        &a,
+        &manifest_of("riscv64", "rv64gc_zba_zbb", "2.39"),
+        &facts,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("needs zba which"), "{err}");
+    // the same through hwprobe: FD | C | ZBB (bits 0, 1, 4)
+    let facts = probed(
+        None,
+        Some(Hwprobe {
+            base: 1,
+            ext0: 0x13,
+        }),
+    );
+    let err = choose(&a, &facts, Some("riscv64")).unwrap_err().to_string();
+    assert!(err.contains("needs zba which"), "{err}");
+}
+
+#[test]
+fn hwprobe_decides_where_the_isa_line_is_silent() {
+    let a = arches();
+    let sifive = hwprobe_extensions(SIFIVE_HWPROBE);
+    for e in [
+        "i", "m", "a", "f", "d", "c", "zba", "zbb", "zicsr", "zifencei",
+    ] {
+        assert!(sifive.contains(e), "{e} in {sifive:?}");
+    }
+    assert!(
+        !sifive.contains("v") && !sifive.contains("zbs"),
+        "{sifive:?}"
+    );
+    // hwprobe alone (no isa line at all), and the line plus hwprobe, give the same row
+    assert_eq!(
+        choose(&a, &probed(None, Some(SIFIVE_HWPROBE)), None).unwrap(),
+        "riscv64"
+    );
+    assert_eq!(
+        choose(&a, &probed(Some(SIFIVE_ISA), Some(SIFIVE_HWPROBE)), None).unwrap(),
+        "riscv64"
+    );
+    let k3 = hwprobe_extensions(K3_HWPROBE);
+    for e in ["v", "zba", "zbb", "zbs"] {
+        assert!(k3.contains(e), "{e} in {k3:?}");
+    }
+    // a line without Zba (6.1 style) plus a hwprobe that has it: hwprobe adds
+    let facts = probed(Some(ADEMO_ISA), Some(SIFIVE_HWPROBE));
+    assert_eq!(choose(&a, &facts, None).unwrap(), "riscv64");
+    // a kernel that reports neither proves nothing
+    let err = choose(&a, &probed(None, None), None)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("neither riscv_hwprobe"), "{err}");
+}
+
+#[test]
+fn the_refusal_names_every_refused_row() {
+    let a = arches();
+    // no C: both riscv rows need it
+    let err = choose(&a, &probed(Some("rv64imafd"), None), None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("riscv64 (isa rv64gc_zba_zbb) needs")
+            && err.contains("riscv64-gc (isa rv64gc) needs"),
+        "{err}"
+    );
+}
+
+#[test]
+fn the_probe_output_parses_with_and_without_hwprobe() {
+    let f = parse_facts("machine riscv64\nisa rv64imafdc\nglibc 2.44\n").unwrap();
+    assert_eq!(f, probed(Some("rv64imafdc"), None));
+    let f = parse_facts(&format!(
+        "machine riscv64\nisa {SIFIVE_ISA}\nhwprobe-base 1\nhwprobe-ext0 28000000001b\nglibc 2.44\n"
+    ))
+    .unwrap();
+    assert_eq!(f, probed(Some(SIFIVE_ISA), Some(SIFIVE_HWPROBE)));
+    // one key only (the kernel did not know the other): no hwprobe
+    let f = parse_facts("machine riscv64\nhwprobe-base 1\n").unwrap();
+    assert_eq!(f.hwprobe, None);
+    assert!(parse_facts("machine riscv64\nhwprobe-base zz\nhwprobe-ext0 1\n").is_err());
+}
+
+#[test]
+fn the_probe_script_runs_here_and_asks_hwprobe_only_on_riscv64() {
+    let out = std::process::Command::new("sh")
+        .args(["-c", PROBE_SH])
+        .output()
+        .unwrap();
+    let facts = parse_facts(&String::from_utf8(out.stdout).unwrap()).unwrap();
+    if facts.machine != "riscv64" {
+        // syscall 258 is another call on other machines: never made
+        assert_eq!(facts.hwprobe, None);
+    }
+}
+
+#[test]
+fn a_purge_removes_a_data_root_with_read_only_dirs() {
+    // the product's data root: misc_ce is 0551 (atl-data-root), so a bare `rm -rf` cannot unlink what is inside it
+    let d = Dir::new("purge-ro");
+    let a = arches();
+    let project = d.0.join("proj");
+    let ctx = Ctx::new(Host::Local(project.clone()), &a);
+    let ce = project.join("data/atl-gapps/device/data/misc_ce");
+    std::fs::create_dir_all(ce.join("0/com.example")).unwrap();
+    std::fs::write(ce.join("0/com.example/state"), "x").unwrap();
+    std::fs::set_permissions(&ce, std::fs::Permissions::from_mode(0o551)).unwrap();
+    ctx.uninstall(SlotKind::Install, "install", true, true)
+        .unwrap();
+    assert!(!project.join("data/atl-gapps").exists());
 }
 
 #[test]

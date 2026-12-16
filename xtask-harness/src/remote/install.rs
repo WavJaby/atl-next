@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! `cargo xtask remote install|update|uninstall|status`: a dist tree (`cargo xtask dist`, `install.manifest`) on a host, in a slot (plan remote-install I3/I4).
 //! A slot is the tree at one directory of the host's project dir ([`project_dir`]): `install/` (landed builds, what the maintainer plays from) or `run/<checkout>-<arch>/` (one per checkout, what its gates run from); user data lives beside them in `data/`, never inside a slot.
-//! The arch is probed on the target, never named: `uname -m` picks the arches.toml rows of that machine, the `isa` line of `/proc/cpuinfo` ([`host_extensions`]) must contain the row's ISA closure, and the most capable row wins ([`choose`]); `--arch` only asserts.
+//! The arch is probed on the target, never named: `uname -m` picks the arches.toml rows of that machine, what the target reports of its extensions (`riscv_hwprobe` where the kernel has it, plus the `isa` line of `/proc/cpuinfo`: [`known_extensions`]) must contain the row's ISA closure, and the most capable row wins ([`choose`]); `--arch` only asserts.
 //! A tree whose ISA or glibc the target lacks is refused ([`runnable`]); a library the target lacks is reported, never installed ([`gaps`]).
 //! Copy = rsync into `<slot>.new` hard-linking unchanged files against the old tree, the manifest verified on the target (`sha256sum -c`) while the live tree stays untouched, then a rename swap under the slot's [`RUN_LOCK`]:
 //! a failed or interrupted copy never changes a running install, and rsync's size+mtime quick check cannot leave a wrong file behind (the verify names it; `--checksum` repairs it).
@@ -14,7 +14,9 @@ use std::process::{Command, ExitCode, Stdio};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use atl::{Entry, Input, MANIFEST, Manifest};
 
-use super::{Host, RUN_LOCK, push_lock_sh, sh_quote, size_label, ssh_opts_sh, valid_name};
+use super::{
+    Host, REMOVE_TREE_SH, RUN_LOCK, push_lock_sh, sh_quote, size_label, ssh_opts_sh, valid_name,
+};
 use crate::arches::{self, Arches};
 use crate::{dist, out, verdict};
 
@@ -515,7 +517,7 @@ impl<'a> Ctx<'a> {
                     sh_quote(&format!("{DATA_DIR}/{name}/{DATA_LOCK}")),
                 );
                 script.push_str(&format!(
-                    "if flock -n -E 75 {lock} sh -c 'rm -rf -- \"$1\"' sh {dir}; then echo \"purged {name}\"; else echo \"busy {name}\"; fi\n"
+                    "if flock -n -E 75 {lock} sh -c '{REMOVE_TREE_SH}' sh {dir}; then echo \"purged {name}\"; else echo \"busy {name}\"; fi\n"
                 ));
             }
             let out = self.script(&format!("cd @P@ || exit 2\n{script}exit 0\n"), &[])?;
@@ -590,14 +592,41 @@ fn list_some(items: &[String]) -> String {
 pub struct Facts {
     /// `uname -m`.
     pub machine: String,
-    /// The `isa` line of `/proc/cpuinfo` (riscv kernels print it), if any.
+    /// The `isa` line of `/proc/cpuinfo` (riscv kernels print it), if any. A kernel lists only the extensions it recognizes, so absence proves nothing (kernel `Documentation/arch/riscv/uabi.rst`).
     pub isa: Option<String>,
+    /// `riscv_hwprobe` (riscv, Linux 6.4+), if the target answers it.
+    pub hwprobe: Option<Hwprobe>,
     /// The target's glibc (`getconf GNU_LIBC_VERSION`), if it answers.
     pub glibc: Option<String>,
 }
 
+/// The two `riscv_hwprobe` keys that carry the extensions a tree's ISA closure can need (kernel `Documentation/arch/riscv/hwprobe.rst`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hwprobe {
+    /// `RISCV_HWPROBE_KEY_BASE_BEHAVIOR` (3).
+    pub base: u64,
+    /// `RISCV_HWPROBE_KEY_IMA_EXT_0` (4).
+    pub ext0: u64,
+}
+
+/// `RISCV_HWPROBE_BASE_BEHAVIOR_IMA`: rv64ima.
+const HWPROBE_BASE_IMA: u64 = 1 << 0;
+/// `RISCV_HWPROBE_KEY_IMA_EXT_0` bits -> the extensions they name (uapi `asm/hwprobe.h`: IMA_FD 0, IMA_C 1, IMA_V 2, EXT_ZBA 3, EXT_ZBB 4, EXT_ZBS 5).
+const HWPROBE_EXT0: [(u64, &[&str]); 6] = [
+    (1 << 0, &["f", "d"]),
+    (1 << 1, &["c"]),
+    (1 << 2, &["v"]),
+    (1 << 3, &["zba"]),
+    (1 << 4, &["zbb"]),
+    (1 << 5, &["zbs"]),
+];
+
+/// The riscv64 `riscv_hwprobe` (syscall 258, a riscv number: only asked on a riscv64 machine) of the two keys, through perl's `syscall` (perl-base, on every Debian/Ubuntu target): nothing printed where the kernel lacks the syscall (ENOSYS before 6.4) or perl is missing, so the `isa` line alone decides there. A key the kernel does not know comes back with key -1 and prints nothing.
 const PROBE_SH: &str = r#"echo "machine $(uname -m)"
 sed -n 's/^isa[[:space:]]*:[[:space:]]*/isa /p' /proc/cpuinfo 2>/dev/null | head -n 1
+if [ "$(uname -m)" = riscv64 ] && command -v perl >/dev/null 2>&1; then
+  perl -e '$p = pack("qQqQ", 3, 0, 4, 0); syscall(258, $p, 2, 0, 0, 0) == 0 or exit; @a = unpack("qQqQ", $p); printf "hwprobe-base %x\n", $a[1] if $a[0] == 3; printf "hwprobe-ext0 %x\n", $a[3] if $a[2] == 4' 2>/dev/null
+fi
 v=$(getconf GNU_LIBC_VERSION 2>/dev/null)
 [ -n "$v" ] && echo "glibc ${v#glibc }"
 exit 0
@@ -609,14 +638,30 @@ pub fn parse_facts(text: &str) -> Result<Facts> {
             .find_map(|l| l.strip_prefix(key))
             .map(|v| v.trim().to_owned())
     };
+    let hex = |key: &str| -> Result<Option<u64>> {
+        find(key)
+            .map(|v| u64::from_str_radix(&v, 16).with_context(|| format!("`{key}{v}`: not hex")))
+            .transpose()
+    };
     Ok(Facts {
         machine: find("machine ").context("the target's `uname -m` printed nothing")?,
         isa: find("isa "),
+        hwprobe: hex("hwprobe-base ")?
+            .zip(hex("hwprobe-ext0 ")?)
+            .map(|(base, ext0)| Hwprobe { base, ext0 }),
         glibc: find("glibc "),
     })
 }
 
-/// The extensions a `/proc/cpuinfo` `isa` line names, `g` expanded and implied ones added: `rv64imafdc_zicntr_zba_zbb` -> i m a f d c zicntr zba zbb zmmul ...
+/// What a Linux riscv target has beyond the extensions its report names. Zicsr and Zifencei follow from `i`: the kernel is built with both (arch/riscv/Makefile adds `_zicsr_zifencei` to its `-march`), so hardware that boots it has them, and a kernel whose `isa` line predates the Z-extension listing (6.1 prints `rv64imafdc`) cannot name them. `uabi.rst`: "the absence of an extension in these lines does not necessarily mean the hardware does not support that feature". Zba, Zbb and the rest are never assumed: no report of them, no proof.
+fn host_closure(mut set: BTreeSet<String>) -> BTreeSet<String> {
+    if set.contains("i") {
+        set.extend(["zicsr", "zifencei"].map(str::to_owned));
+    }
+    arches::close_extensions(set)
+}
+
+/// The extensions a `/proc/cpuinfo` `isa` line names, `g` expanded and implied ones added ([`host_closure`]): `rv64imafdc_zicntr_zba_zbb` -> i m a f d c zicntr zba zbb zmmul ...
 pub fn host_extensions(isa: &str) -> Result<BTreeSet<String>> {
     let isa = isa.trim().to_ascii_lowercase();
     let rest = isa
@@ -626,24 +671,54 @@ pub fn host_extensions(isa: &str) -> Result<BTreeSet<String>> {
     let mut set = BTreeSet::new();
     for c in parts.next().unwrap_or_default().chars() {
         if c == 'g' {
-            set.extend(["i", "m", "a", "f", "d", "zicsr", "zifencei"].map(str::to_owned));
+            set.extend(["i", "m", "a", "f", "d"].map(str::to_owned));
         } else {
             set.insert(c.to_string());
         }
     }
     set.extend(parts.filter(|p| !p.is_empty()).map(str::to_owned));
-    Ok(arches::close_extensions(set))
+    Ok(host_closure(set))
 }
 
-/// The extensions of `need` the target lacks. A tier with extensions needs the target's `isa` line: without it nothing proves the tree would not fault.
+/// The extensions `riscv_hwprobe` reports, closed like [`host_extensions`].
+pub fn hwprobe_extensions(h: Hwprobe) -> BTreeSet<String> {
+    let mut set = BTreeSet::new();
+    if h.base & HWPROBE_BASE_IMA != 0 {
+        set.extend(["i", "m", "a"].map(str::to_owned));
+    }
+    for (bit, names) in HWPROBE_EXT0 {
+        if h.ext0 & bit != 0 {
+            set.extend(names.iter().map(|n| (*n).to_owned()));
+        }
+    }
+    host_closure(set)
+}
+
+/// What the target proves it has: `riscv_hwprobe` and the `isa` line together, each only adds (a kernel without hwprobe still has its line, and a line that omits an extension the hwprobe reports loses to it).
+fn known_extensions(facts: &Facts) -> Result<BTreeSet<String>> {
+    ensure!(
+        facts.isa.is_some() || facts.hwprobe.is_some(),
+        "the target answers neither riscv_hwprobe nor an `isa` line in /proc/cpuinfo: cannot show that it runs this ISA tier"
+    );
+    let mut set = BTreeSet::new();
+    if let Some(isa) = &facts.isa {
+        set.extend(host_extensions(isa)?);
+    }
+    if let Some(h) = facts.hwprobe {
+        set.extend(hwprobe_extensions(h));
+    }
+    Ok(host_closure(set))
+}
+
+/// The extensions of `need` the target lacks ([`known_extensions`]); a tier with extensions needs a report: without one nothing proves the tree would not fault.
 fn missing(need: &BTreeSet<String>, facts: &Facts) -> Result<BTreeSet<String>> {
     if need.is_empty() {
         return Ok(BTreeSet::new());
     }
-    let isa = facts.isa.as_deref().context(
-        "the target's /proc/cpuinfo has no `isa` line: cannot show that it runs this ISA tier",
-    )?;
-    Ok(need.difference(&host_extensions(isa)?).cloned().collect())
+    Ok(need
+        .difference(&known_extensions(facts)?)
+        .cloned()
+        .collect())
 }
 
 /// The ISA closure a host row's tree needs: its `isa` column's, or none (x86_64, arm64: the machine alone).
@@ -683,7 +758,7 @@ pub fn choose(arches: &Arches, facts: &Facts, asked: Option<&str>) -> Result<Str
         return Ok(name.to_owned());
     }
     let mut best: Option<(usize, String)> = None;
-    let mut refusal: Option<String> = None;
+    let mut refusals: Vec<String> = Vec::new();
     for row in &rows {
         let need = need_of(row.host.isa.as_deref())?;
         let lacks = missing(&need, facts)?;
@@ -691,8 +766,8 @@ pub fn choose(arches: &Arches, facts: &Facts, asked: Option<&str>) -> Result<Str
             if best.as_ref().is_none_or(|(n, _)| need.len() > *n) {
                 best = Some((need.len(), row.name.clone()));
             }
-        } else if refusal.is_none() {
-            refusal = Some(format!(
+        } else {
+            refusals.push(format!(
                 "{} (isa {}) needs {}",
                 row.name,
                 row.host.isa.as_deref().unwrap_or_default(),
@@ -700,12 +775,8 @@ pub fn choose(arches: &Arches, facts: &Facts, asked: Option<&str>) -> Result<Str
             ));
         }
     }
-    best.map(|(_, name)| name).with_context(|| {
-        format!(
-            "no host build runs on this target: {}",
-            refusal.unwrap_or_default()
-        )
-    })
+    best.map(|(_, name)| name)
+        .with_context(|| format!("no host build runs on this target: {}", refusals.join("; ")))
 }
 
 /// Refuses a tree the target cannot run: another machine, an ISA beyond its `isa` line, a glibc newer than its own.
