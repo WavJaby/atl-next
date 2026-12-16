@@ -2686,7 +2686,7 @@ fn presented_of(line: &str) -> u64 {
 
 /// Whether a frame was presented at or after `from_ms`: a present or fps report stamped there, or the composer's count rising after it ([`counted_after`]). A present line is logged only for a presented frame,
 /// so one is enough; but it is sampled (n = 1, 2, 4, ...) and an fps window closes at a later event, possibly never: a quiet activity's few frames show only in the counters.
-fn presented_after(app_log: &str, from_ms: u64) -> bool {
+pub(crate) fn presented_after(app_log: &str, from_ms: u64) -> bool {
     app_log
         .lines()
         .filter(|l| reports_present(l))

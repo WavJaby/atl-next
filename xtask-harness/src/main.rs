@@ -29,6 +29,7 @@ mod cts_report;
 mod dist;
 mod dist_elf;
 mod dist_gate;
+mod dist_run;
 mod drive;
 mod drive_gate;
 mod egl_bridge;

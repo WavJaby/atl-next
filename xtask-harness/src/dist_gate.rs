@@ -12,6 +12,7 @@ use atl::{ABSOLUTE_LINKS, Entry, Input, MANIFEST, Manifest};
 
 use crate::dist::{self, Built};
 use crate::dist_elf;
+use crate::dist_run;
 use crate::remote;
 
 #[derive(clap::Args, Clone)]
@@ -121,7 +122,17 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             built.manifest.glibc,
             report.needs.len()
         );
-        return Ok(ExitCode::SUCCESS);
+        // a deliberately damaged tree is judged by the read-back alone
+        if args.r#break.is_some() {
+            return Ok(ExitCode::SUCCESS);
+        }
+        let verdict = dist_run::run(root, &built)?;
+        if verdict.ok {
+            println!("dist: runtime ok {}", verdict.line);
+            return Ok(ExitCode::SUCCESS);
+        }
+        println!("dist: runtime FAILED {}", verdict.line);
+        return Ok(ExitCode::FAILURE);
     }
     for v in &report.violations {
         println!("dist: {v}");
