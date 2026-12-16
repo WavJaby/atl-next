@@ -435,6 +435,9 @@ mod tests {
             matches!(nap, rustix::thread::NanosleepRelativeResult::Ok),
             "clock_nanosleep: {nap:?}"
         );
+        // ld.so's `$ORIGIN` lookup of a relocatable tree (arch.rs item 6)
+        let exe = rustix::fs::readlinkat(rustix::fs::CWD, "/proc/self/exe", Vec::new());
+        assert!(exe.is_ok(), "readlinkat /proc/self/exe: {exe:?}");
         let _ = writeln!(std::io::stdout(), "probe: mode=installer done=1");
     }
 
@@ -482,6 +485,7 @@ mod tests {
     /// The allow-list holds this arch's numbers for the calls glibc makes here: a number from another arch's table (or a missing swap in arch.rs) leaves the call unlisted, and the kernel kills the child before its line.
     /// Break-checked on x86_64 2026-11-15: x86 rows with SYS_renameat2 in place of SYS_rename -> no probe line (SIGSYS).
     /// Break-checked on x86_64 2026-11-24: without SYS_clock_nanosleep (arch.rs item 5) -> no probe line (SIGSYS).
+    /// Break-checked on x86_64 2026-12-16: without SYS_readlinkat (arch.rs item 6) -> no probe line (SIGSYS).
     #[test]
     fn installer_list_matches_this_arch_glibc_calls() {
         let dir = std::env::temp_dir().join(format!("atl-seccomp-probe-{}", std::process::id()));
