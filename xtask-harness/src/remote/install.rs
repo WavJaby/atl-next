@@ -16,7 +16,7 @@ use atl::{Entry, Input, MANIFEST, Manifest};
 
 use super::{Host, RUN_LOCK, push_lock_sh, sh_quote, size_label, ssh_opts_sh, valid_name};
 use crate::arches::{self, Arches};
-use crate::{out, verdict};
+use crate::{dist, out, verdict};
 
 /// Home-relative project dir of hosts that differ from [`DEFAULT_PROJECT_DIR`]: the laptop keeps everything of this project in `~/Projects/atl-next/` (D1).
 const PROJECT_DIRS: [(&str, &str); 1] = [("laptop", "Projects/atl-next")];
@@ -54,10 +54,10 @@ pub struct TargetArgs {
 
 #[derive(clap::Args)]
 pub struct SourceArgs {
-    /// The tree to copy (a `cargo xtask dist` output with `install.manifest`). Default: `<out>/dist/<row>` of the row the target probes as.
+    /// The tree to copy (a `cargo xtask dist` output with `install.manifest`, copied out of the command that built it). Default: the tree this command builds for the row the target probes as (`dist::build`, written below the build dir's `dist/<row>`, which the build namespace discards when the command ends).
     #[arg(long)]
     pub tree: Option<PathBuf>,
-    /// The native out dir the default tree comes from (default: this checkout's build dir, see `cargo xtask out show`).
+    /// The native out dir the built tree comes from (default: this checkout's build dir, see `cargo xtask out show`).
     #[arg(long)]
     pub out: Option<PathBuf>,
 }
@@ -82,6 +82,9 @@ pub struct StatusArgs {
     pub target: TargetArgs,
     #[command(flatten)]
     pub source: SourceArgs,
+    /// Also builds the tree of this checkout (`dist::build`, minutes) and reports whether the slot is up to date with it; without it only `--tree` is compared.
+    #[arg(long)]
+    pub build: bool,
 }
 
 #[derive(clap::Args)]
@@ -412,10 +415,7 @@ impl<'a> Ctx<'a> {
             report.say(format!("{RUN_LOCK}: held by a run, check or copy"));
         }
         match source(&installed.arch) {
-            None => report.say(format!(
-                "build dir: no dist tree for {} (`cargo xtask dist --host {}`)",
-                installed.arch, installed.arch
-            )),
+            None => report.say("build dir: not compared (`--build` builds this checkout's tree, `--tree <dir>` names one)".to_owned()),
             Some(built) if built.tree_id() == id => {
                 report.say("build dir: up to date (same tree id)".to_owned());
             }
@@ -957,20 +957,13 @@ fn parse_roots(text: &str) -> Vec<Root> {
 
 // ---- commands ----
 
-/// The default tree of `row`: `cargo xtask dist --host <row>` writes `<out>/dist/<row>/`.
-fn default_tree(root: &Path, out: Option<&Path>, row: &str) -> Result<PathBuf> {
-    Ok(xtask::native::host_out(root, out, row)?
-        .join("dist")
-        .join(row))
+/// The tree of `row` built from this checkout's build dir. It exists only inside the command that builds it (the build namespace's ram delta is discarded afterwards): one tree location, `dist::build`'s own.
+fn build_tree(root: &Path, source: &SourceArgs, row: &str) -> Result<(PathBuf, Manifest)> {
+    let built = dist::build(root, &dist::Args::new(row, source.out.clone(), None, false))?;
+    Ok((built.dest, built.manifest))
 }
 
-fn read_tree(dir: &Path, row: &str) -> Result<Manifest> {
-    Manifest::read(dir).map_err(|e| {
-        anyhow!("{e}: build it with `cargo xtask dist --host {row}`, or name a tree with --tree")
-    })
-}
-
-/// The tree a command copies: `--tree` as it is, else the default of the row the target probes as. Its manifest is checked against the target ([`runnable`]) and `--arch`.
+/// The tree a command copies: `--tree` as it is, else the one built now for the row the target probes as. Its manifest is checked against the target ([`runnable`]) and `--arch`.
 fn resolve_tree(
     root: &Path,
     ctx: &Ctx,
@@ -991,9 +984,7 @@ fn resolve_tree(
         (dir.clone(), m)
     } else {
         let row = choose(ctx.arches, facts, target.arch.as_deref())?;
-        let dir = default_tree(root, source.out.as_deref(), &row)?;
-        let m = read_tree(&dir, &row)?;
-        (dir, m)
+        build_tree(root, source, &row)?
     };
     runnable(ctx.arches, &manifest, facts)?;
     Ok((tree, manifest))
@@ -1036,12 +1027,10 @@ pub fn status_cmd(root: &Path, a: &StatusArgs) -> Result<ExitCode> {
     let arches = arches::load(root)?;
     let ctx = Ctx::new(Host::parse(&a.target.host)?, &arches);
     let rel = slot_of(root, &ctx, &a.target)?;
-    let built = |arch: &str| {
-        let dir = match &a.source.tree {
-            Some(dir) => dir.clone(),
-            None => default_tree(root, a.source.out.as_deref(), arch).ok()?,
-        };
-        Manifest::read(&dir).ok()
+    let built = |arch: &str| match (&a.source.tree, a.build) {
+        (Some(dir), _) => Manifest::read(dir).ok(),
+        (None, true) => build_tree(root, &a.source, arch).ok().map(|(_, m)| m),
+        (None, false) => None,
     };
     Ok(finish("status", &ctx.status(&rel, &built)?))
 }
