@@ -2030,7 +2030,7 @@ fn runtime(
     let mut rt = configure(root, args, rt, foreign.as_ref())?;
     if let Some(dir) = data.filter(|_| args.package.is_some()) {
         for a in installed_foreign(rt.abis(), &args.host, &dir.join("partitions"))? {
-            rt = with_foreign_guest(root, args, rt, &a)?;
+            rt = rt.with_foreign_engine(root, &a.isa, "run-apk")?;
         }
     }
     Ok((rt, foreign))
@@ -2066,13 +2066,6 @@ fn installed_foreign(
     Ok(found)
 }
 
-/// `rt` with foreign ABI `a`'s guest and QEMU engine, its guest graph checked first.
-fn with_foreign_guest(root: &Path, args: &Args, rt: Runtime, a: &SupportedAbi) -> Result<Runtime> {
-    crate::build_state::foreign_out(root, &rt.out, &args.host, &a.isa, "run-apk")?;
-    rt.with_native_bridge_guest(&a.isa)?
-        .with_qemu_engine(root, &a.isa)
-}
-
 /// The run-apk configuration of the staged runtime `rt` for `args` and the APKs' foreign ABI `foreign`: the window gate's staging with the GL driver, the native bridge guest of the host (identity hosts only) and the GTK UI; for a foreign ISA, that ISA's guest and QEMU engine; then `args`' toggles.
 /// The builders accumulate (`with_native_bridge_guest` extends its list): configure a staged runtime once.
 pub(crate) fn configure(
@@ -2088,7 +2081,7 @@ pub(crate) fn configure(
         .with_keystore(root)?;
     let rt = rt.with_ui("gtk");
     let rt = match foreign {
-        Some(a) => with_foreign_guest(root, args, rt, a)?,
+        Some(a) => rt.with_foreign_engine(root, &a.isa, "run-apk")?,
         None => rt,
     };
     let rt = if args.no_app_seccomp {

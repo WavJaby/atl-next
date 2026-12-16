@@ -1477,6 +1477,13 @@ impl Runtime {
         &self.abis
     }
 
+    /// Foreign guest `isa` as a gate or an install holds it: its native-bridge graph checked first for `gate` (build_state.rs `foreign_out`), then its guest files and its QEMU engine.
+    pub fn with_foreign_engine(self, root: &Path, isa: &str, gate: &str) -> Result<Self> {
+        crate::build_state::foreign_out(root, &self.out, &self.host, isa, gate)?;
+        self.with_native_bridge_guest(isa)?
+            .with_qemu_engine(root, isa)
+    }
+
     /// Also places the QEMU engine of foreign guest ISA `isa` (test images only, [`qemu_engine_files`]): `xtask qemu --pic` of its arch for this run's host (built when stale), the engine `.so` linked from it and the boot executable, kept under `<qemu dir>/app-engine`.
     pub fn with_qemu_engine(mut self, root: &Path, isa: &str) -> Result<Self> {
         let b = crate::qemu::plan_on(root, isa, Some(&self.host), None, true)?;

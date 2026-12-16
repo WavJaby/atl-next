@@ -219,8 +219,15 @@ pub fn check(
         if let Some(f) = riscv64_elf(&data).with_context(|| name.clone())? {
             report.files += 1;
             let claim = isa_claim(&f, &data).with_context(|| name.clone())?;
-            let (violations, tier) =
-                file_check(&name, claim.as_deref(), tiers, isa, &allowed, current)?;
+            let (violations, tier) = file_check(
+                &name,
+                &name,
+                claim.as_deref(),
+                tiers,
+                isa,
+                &allowed,
+                current,
+            )?;
             for line in violations {
                 report.fail(Check::Isa, line);
             }
@@ -361,6 +368,71 @@ pub fn check_executable(path: &Path, host: &arches::Host, sysroot: &[PathBuf]) -
     Ok(report)
 }
 
+/// What [`check_tree_file`] read of one riscv64 ELF.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct TreeFile {
+    /// Its `Tag_RISCV_arch` string; None when it carries no RISC-V attributes.
+    pub claim: Option<String>,
+    /// `<module> (<ext>)` when a tier row let it claim its extension.
+    pub tier: Option<String>,
+    /// One line per ISA violation, prefixed with the file.
+    pub violations: Vec<String>,
+}
+
+/// One file of an install tree held to `host`'s row (`dist` read-back): a riscv64 ELF64 claims only the row's ISA, and a tier module's product (`tier_name`, as the tier table names a product: `device/<module>/<file>.so`) also its tier's extension. None for a file that is no riscv64 ELF64; its machine is the caller's to judge ([`host_machine`]).
+/// `name` prefixes the violations. GLIBC needs are not read here: the tree's `glibc_floor` check reads them with [`glibc_needs`] for every host.
+pub fn check_tree_file(
+    name: &str,
+    tier_name: &str,
+    data: &[u8],
+    host: &arches::Host,
+    tiers: &isa_tiers::Tiers,
+) -> Result<Option<TreeFile>> {
+    let Some(isa) = &host.isa else {
+        bail!("{}: the isa gate needs the row's isa", arches::FILE);
+    };
+    let Some(f) = riscv64_elf(data).with_context(|| name.to_owned())? else {
+        return Ok(None);
+    };
+    let claim = isa_claim(&f, data).with_context(|| name.to_owned())?;
+    let (violations, tier) = file_check(
+        name,
+        tier_name,
+        claim.as_deref(),
+        tiers,
+        isa,
+        &arches::isa_closure(isa)?,
+        &BTreeSet::new(),
+    )?;
+    Ok(Some(TreeFile {
+        claim,
+        tier,
+        violations,
+    }))
+}
+
+/// `data`'s `Tag_RISCV_arch` string; None for a file that is no riscv64 ELF64 or has no attributes.
+pub fn riscv_claim(data: &[u8]) -> Result<Option<String>> {
+    match riscv64_elf(data)? {
+        Some(f) => isa_claim(&f, data),
+        None => Ok(None),
+    }
+}
+
+/// The e_machine of an ELF file (either class); None for any other file.
+pub fn elf_machine(data: &[u8]) -> Option<u16> {
+    elf_header(data).map(|(_, machine)| machine)
+}
+
+/// The machine `host`'s own code has: RISC-V for a cross host (this gate is the riscv64 host's), else the build machine's.
+pub fn host_machine(host: &arches::Host) -> Result<u16> {
+    if host.isa.is_some() {
+        Ok(PRODUCT_MACHINE)
+    } else {
+        build_machine()
+    }
+}
+
 /// The gate's first violation's line, None when it passes.
 pub fn first_violation(report: &Report) -> Option<&str> {
     report.violations.first().map(|(_, line)| line.as_str())
@@ -403,15 +475,18 @@ pub fn summary(report: &Report) -> Vec<String> {
 /// An object of this graph (`current`) that a row names must claim the row's extension: without it the row did not reach the source.
 fn file_check(
     name: &str,
+    tier_name: &str,
     claim: Option<&str>,
     tiers: &isa_tiers::Tiers,
     isa: &str,
     allowed: &BTreeSet<String>,
     current: &BTreeSet<String>,
 ) -> Result<(Vec<String>, Option<String>)> {
-    let row = isa_tiers::object_row(tiers, name)
+    let row = isa_tiers::object_row(tiers, tier_name)
         .map(|(module, row)| (module, row, true))
-        .or_else(|| isa_tiers::product_row(tiers, name).map(|(module, row)| (module, row, false)));
+        .or_else(|| {
+            isa_tiers::product_row(tiers, tier_name).map(|(module, row)| (module, row, false))
+        });
     let Some((module, row, object)) = row else {
         let out = isa_violations(claim, allowed, isa)
             .into_iter()
@@ -423,7 +498,7 @@ fn file_check(
         .into_iter()
         .map(|v| format!("{name}: {v}"))
         .collect();
-    if object && current.contains(name) && claim.is_some_and(|c| !claims(c, &row.ext)) {
+    if object && current.contains(tier_name) && claim.is_some_and(|c| !claims(c, &row.ext)) {
         out.push(format!(
             "{name}: tier `{module}` {} does not claim `{}`: the row did not reach its source",
             row.src, row.ext
@@ -1271,6 +1346,117 @@ mod tests {
         assert_eq!(report.build_elfs, 2);
         assert_eq!(report.unclassified, 0);
         std::fs::remove_dir_all(&root).expect("test dir cleanup");
+    }
+
+    /// A cross host row of the shape arches.toml has, at `isa`.
+    fn host_at(isa: &str) -> arches::Host {
+        arches::Host {
+            rust: "riscv64gc-unknown-linux-gnu".to_owned(),
+            identity: false,
+            native_bridge: Vec::new(),
+            meson_cpu_family: "riscv64".to_owned(),
+            debian: "riscv64".to_owned(),
+            archlinux: None,
+            soong_prebuilt_os: None,
+            isa: Some(isa.to_owned()),
+            clang: None,
+            sysroot: None,
+            glibc_floor: Some("2.39".to_owned()),
+            cc: None,
+            cxx: None,
+            lld: None,
+            module_flags: Vec::new(),
+            variants: Default::default(),
+        }
+    }
+
+    fn riscv_lib(isa: Option<&str>) -> Vec<u8> {
+        fixture::lib(&fixture::Lib {
+            machine: elf::EM_RISCV.0,
+            isa,
+            needed: &[],
+            soname: Some("libx.so"),
+            need: None,
+        })
+    }
+
+    /// An install tree's files held to the row: a claim inside the row passes, one outside is named, the tier module's product may claim its extension, a file of another machine is no riscv64 ELF.
+    #[test]
+    fn tree_files_are_held_to_the_rows_isa() {
+        let row = host_at("rv64gc_zba_zbb");
+        let tiers: isa_tiers::Tiers = [(
+            "libz".to_owned(),
+            isa_tiers::Tier {
+                src: "adler32_simd.c".to_owned(),
+                ext: "v".to_owned(),
+                gate: "adler32.c:riscv_cpu_enable_rvv".to_owned(),
+                reason: "test".to_owned(),
+            },
+        )]
+        .into();
+        let judge = |name: &str, tier: &str, data: &[u8]| {
+            check_tree_file(name, tier, data, &row, &tiers)
+                .unwrap()
+                .expect("a riscv64 ELF64")
+        };
+        let ok = judge("lib/a.so", "lib/a.so", &riscv_lib(Some(RV64GC_ZBA_ZBB)));
+        assert_eq!(ok.violations, Vec::<String>::new());
+        assert_eq!(ok.claim.as_deref(), Some(RV64GC_ZBA_ZBB));
+        // Zbs is outside rv64gc_zba_zbb (maintainer 2026-11-08: the test host has none)
+        let wide = "rv64i2p1_m2p0_a2p1_f2p2_d2p2_c2p0_zicsr2p0_zifencei2p0_zba1p0_zbb1p0_zbs1p0";
+        let bad = judge("lib/b.so", "lib/b.so", &riscv_lib(Some(wide)));
+        assert_eq!(
+            bad.violations,
+            [
+                "lib/b.so: Tag_RISCV_arch `rv64i2p1_m2p0_a2p1_f2p2_d2p2_c2p0_zicsr2p0_zifencei2p0_zba1p0_zbb1p0_zbs1p0`: extension `zbs` is outside isa `rv64gc_zba_zbb`"
+            ]
+        );
+        let none = judge("lib/c.so", "lib/c.so", &riscv_lib(None));
+        assert_eq!(
+            none.violations,
+            ["lib/c.so: no Tag_RISCV_arch: the ISA cannot be checked against `rv64gc_zba_zbb`"]
+        );
+        // the tier module's product (the tree names it by the table's `device/<module>/<file>`) may claim V; the same claim elsewhere may not
+        let vector = "rv64i2p1_m2p0_a2p1_f2p2_d2p2_c2p0_v1p0_zicsr2p0_zifencei2p0_zba1p0_zbb1p0_zvl128b1p0_zve64d1p0_zve64f1p0_zve64x1p0_zve32f1p0_zve32x1p0_zvl64b1p0_zvl32b1p0";
+        let tier = judge(
+            "lib/atl/art/lib64/libz.so",
+            "device/libz/libz.so",
+            &riscv_lib(Some(vector)),
+        );
+        assert_eq!(tier.violations, Vec::<String>::new());
+        assert_eq!(tier.tier.as_deref(), Some("libz (v)"));
+        let other = judge(
+            "lib/atl/art/lib64/libm.so",
+            "device/libm/libm.so",
+            &riscv_lib(Some(vector)),
+        );
+        assert!(other.violations.iter().any(|v| v.contains("`v`")));
+        let x86 = fixture::lib(&fixture::Lib {
+            machine: elf::EM_X86_64.0,
+            isa: None,
+            needed: &[],
+            soname: None,
+            need: None,
+        });
+        assert!(
+            check_tree_file("x", "x", &x86, &row, &tiers)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(elf_machine(&x86), Some(elf::EM_X86_64.0));
+        assert_eq!(elf_machine(b"#!/bin/sh"), None);
+        assert_eq!(
+            riscv_claim(&riscv_lib(Some(wide))).unwrap().as_deref(),
+            Some(wide)
+        );
+        assert_eq!(riscv_claim(&x86).unwrap(), None);
+        // a row without an isa is no cross host: the machine is the build machine's
+        assert_eq!(host_machine(&row).unwrap(), elf::EM_RISCV.0);
+        let native = arches::Host {
+            isa: None,
+            ..host_at("rv64gc")
+        };
+        assert_eq!(host_machine(&native).unwrap(), build_machine().unwrap());
     }
 
     /// Test fixtures: small ELF64 little-endian files holding the sections the gates read (header, section table, `.dynstr`, `.dynamic`, `.riscv.attributes`, and `.dynsym` with its version needs).
