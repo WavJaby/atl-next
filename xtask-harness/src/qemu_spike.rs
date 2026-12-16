@@ -1067,6 +1067,8 @@ fn engine_staticlib(
     .arg(&target)
     .env("ATL_QEMU_BUILD", b.build_dir())
     .current_dir(root);
+    // the engine `.so` ships in the install tree: its Rust and the C of its build scripts must not name this machine
+    xtask::path_maps::apply(&mut cmd, root)?;
     if let Some(t) = rust_target {
         cmd.args(["--target", t]);
     }

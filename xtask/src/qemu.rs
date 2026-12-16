@@ -77,6 +77,8 @@ pub struct Build {
     pub ninja: String,
     /// The host of another arch than the build machine, None for a native build.
     pub cross: Option<Cross>,
+    /// `-ffile-prefix-map` flags of the build machine's paths ([`crate::path_maps::clang_flags`]), applied to the PIC build only (what ships): its objects must not name this machine's workspace. Part of the configuration, so a changed table reconfigures.
+    pub path_maps: Vec<String>,
 }
 
 /// A cross host for QEMU's own configure: `--cross-prefix` makes it write a meson cross file (`[host_machine]` from `--cpu`, which QEMU maps to meson's cpu_family); compiler, binutils and pkg-config come from the arches.toml host row and deps rows, never from `<prefix>gcc` tools the build machine lacks.
@@ -167,6 +169,8 @@ impl Build {
             // --disable-pie drops -fPIE (meson.build: -fno-pie instead); the explicit -fPIC then sets the codegen.
             args.push("--disable-pie".to_owned());
             args.push("--extra-cflags=-fPIC".to_owned());
+            // the PIC build is the shipped engine `.so`; the plain executable is a gate tool and keeps its configuration (and its cached build). `--extra-cflags` reaches meson's c_args and cpp_args (configure: EXTRA_CFLAGS, EXTRA_CXXFLAGS), one flag each as configure appends them
+            args.extend(self.path_maps.iter().map(|m| format!("--extra-cflags={m}")));
         }
         args
     }
@@ -222,6 +226,7 @@ pub fn plan_on(
         cc: deps::binary(root, "clang")?,
         ninja: deps::binary(root, "ninja")?,
         cross,
+        path_maps: crate::path_maps::clang_flags(root)?,
     })
 }
 
@@ -537,6 +542,8 @@ fn guest_exe(root: &Path, b: &Build, out: &Path, name: &str, cfg: Option<&str>) 
             "-C",
             "target-feature=+crt-static",
         ])
+        // the guest executable ships in the install tree: its panic locations must not name this machine
+        .args(crate::path_maps::rust_flags(root)?)
         .arg("-o")
         .arg(&bin)
         .arg(root.join(BOOT_CRATE))
@@ -683,6 +690,7 @@ mod tests {
             cc: "clang-19".to_owned(),
             ninja: "ninja".to_owned(),
             cross: None,
+            path_maps: Vec::new(),
         }
     }
 
@@ -719,6 +727,20 @@ mod tests {
         let args = b.configure_args();
         assert!(args.contains(&"--disable-pie".to_owned()));
         assert!(args.contains(&"--extra-cflags=-fPIC".to_owned()));
+    }
+
+    /// The shipped (PIC) build maps the build machine's workspace out of its objects, one `--extra-cflags` per flag; the plain gate executable keeps its configuration.
+    #[test]
+    fn only_the_pic_build_carries_the_path_maps() {
+        let map = "-ffile-prefix-map=/h/atl-next=/atl".to_owned();
+        let mut b = build("aarch64");
+        b.path_maps = vec![map.clone()];
+        assert!(!b.configure_args().iter().any(|a| a.contains("prefix-map")));
+        b.pic = true;
+        assert!(
+            b.configure_args()
+                .contains(&format!("--extra-cflags={map}"))
+        );
     }
 
     /// A cross host: configure only writes a meson cross file with --cross-prefix; the cross clang is one --cc word list, the build machine's clang builds the build-time tools, and pkg-config sees only the sysroot.
