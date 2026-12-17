@@ -86,6 +86,9 @@ const STAGED_BINS: [&str; 2] = ["atl-binderd", "atl-sandbox"];
 const DOOR_RUNS: usize = 3;
 /// services.toml rows atl-system-services registers only when atld's health HAL is declared (system_services.rs `IHEALTH` check); this gate runs no HAL, so they are not listed.
 const NEEDS_HEALTH: [&str; 2] = ["batteryproperties", "batterystats"];
+/// services.toml rows atl-system-services registers only with FEATURE_WIFI (system_services.rs, SystemServer's rule), which atld's `--network-as-wifi` declares; this gate starts the services
+/// without atld's feature file, so they are not listed.
+const NEEDS_WIFI_FEATURE: [&str; 1] = ["wifi"];
 /// How long the services may take to print `services: ready`.
 const SERVICES_READY: Duration = Duration::from_secs(60);
 /// State lines: `ready <comm of adbd> <comm of each ancestor up to host>`, `exited <status>`, `error <why>`.
@@ -588,11 +591,14 @@ fn start_services(
     Ok(services)
 }
 
-/// The names `adb shell service list` must show: services.toml's rows that atl-system-services registers without a health HAL ([`NEEDS_HEALTH`] left out) and servicemanager's own `manager` (cmds/servicemanager/main.cpp), sorted.
+/// The names `adb shell service list` must show: services.toml's rows that atl-system-services registers without a health HAL or FEATURE_WIFI ([`NEEDS_HEALTH`], [`NEEDS_WIFI_FEATURE`] left out)
+/// and servicemanager's own `manager` (cmds/servicemanager/main.cpp), sorted.
 fn door_names(services: &[String]) -> Vec<String> {
     let mut names: Vec<String> = services
         .iter()
-        .filter(|s| !NEEDS_HEALTH.contains(&s.as_str()))
+        .filter(|s| {
+            !NEEDS_HEALTH.contains(&s.as_str()) && !NEEDS_WIFI_FEATURE.contains(&s.as_str())
+        })
         .cloned()
         .collect();
     names.push("manager".to_owned());
