@@ -50,8 +50,7 @@ use atl_parcelables::parts::{
     ConfigurationChangeItem, LaunchActivityItem, ResumeActivityItem,
 };
 use atl_services_types::hw_timeouts::{
-    BIND_APPLICATION_TIMEOUT_BASE_MS, HwTimeouts, KILL_TASK_PROCESSES_TIMEOUT,
-    PROC_START_TIMEOUT_BASE_MS,
+    HwTimeouts, KILL_TASK_PROCESSES_TIMEOUT, PROC_START_TIMEOUT_BASE_MS,
 };
 use binder::{
     BinderFeatures, DeathRecipient, ExceptionCode, IBinder, Interface, SpIBinder, Status, Strong,
@@ -602,8 +601,6 @@ enum Timer {
     Restart((String, String)),
     /// a process's start timeout (PROC_START_TIMEOUT_BASE_MS x the multiplier), by ProcessRecord.start_seq: a process still unattached when it fires failed to attach; the one place an unattached process ends
     ProcessStart(i64),
-    /// the bind deadline (BIND_APPLICATION_TIMEOUT_BASE_MS x the multiplier) from attach, by ProcessRecord.start_seq; a still-pending process binds on the current display
-    BindDeadline(i64),
     /// a broadcast delivery's timeout (BROADCAST_FG / BG_TIMEOUT): the delivery (pid, broadcast, receiver index); broadcasts_am.rs ignores a delivery that ended
     Broadcast { pid: i32, id: u64, index: usize },
     /// a cold start's backstop (hw_timeouts: PENDING_COLD_START_ABANDON_BASE_MS x the multiplier): the start of process `key` named by its token; releases the broadcast queue's slot, ends no process
@@ -2277,9 +2274,6 @@ impl Inner {
             Timer::EmptyProcess(seq) => self.end_headless(|r| r.start_seq == seq),
             Timer::Restart(component) => self.restart_service(component),
             Timer::ProcessStart(start_seq) => self.process_start_timed_out(start_seq),
-            Timer::BindDeadline(start_seq) => {
-                self.bind_deadline_timed_out(start_seq);
-            }
             Timer::Broadcast { pid, id, index } => self.broadcast_timeout(pid, id, index),
             Timer::ColdStart { key, token } => self.cold_start_timeout(&key, token),
             Timer::TempExpiry(uid) => self.temp_expired(uid),
@@ -2291,7 +2285,7 @@ impl Inner {
     }
 
     /// A registered UI agent releases a pending process to bind. Every Task the process hosts but the one TASK_INFO answered ([`Tasks::starting_window_task`]) gets its
-    /// OPEN_TASK now: a start whose OPEN_TASK found no agent yet (a bind at the deadline, before REGISTER), and a Task with no starting window. If the oldest left before REGISTER, the
+    /// OPEN_TASK now: a start whose OPEN_TASK found no agent yet (before REGISTER), and a Task with no starting window. If the oldest left before REGISTER, the
     /// window TASK_INFO opened is the next one's and that one is skipped: kept, since TASK_INFO answers the oldest hosted Task too.
     fn ui_registered(&self, process: AppProcess) {
         {
@@ -2312,26 +2306,6 @@ impl Inner {
         }
     }
 
-    /// A still-pending process binds on the current display at its attach-relative deadline.
-    fn bind_deadline_timed_out(&self, start_seq: i64) -> Option<String> {
-        let mut st = self.state();
-        let process = st
-            .processes
-            .iter()
-            .find(|r| r.start_seq == start_seq && r.attach.is_pending())
-            .map(|r| AppProcess {
-                uid: r.uid,
-                pid: r.pid,
-            })?;
-        match self.bind_locked(&mut st, process, "deadline") {
-            Ok(line) => line,
-            Err(e) => {
-                log(format_args!("bind {process} by=deadline: {e}"));
-                None
-            }
-        }
-    }
-
     /// Link the app thread, publish Pending, and bind immediately if REGISTER already won the race.
     fn attach_application(
         inner: &Arc<Self>,
@@ -2345,7 +2319,6 @@ impl Inner {
             .program_pid(pid)
             .inspect_err(|e| log(format_args!("program pid of {pid}: {e}")))
             .ok();
-        let process = AppProcess { uid, pid };
         let mut st = inner.state();
         let Some(i) = st.processes.iter().position(|r| {
             r.attach.is_none()
@@ -2385,24 +2358,31 @@ impl Inner {
             .link_to_death(&mut death)
             .map_err(|e| illegal_state(&format!("linkToDeath: {e:?}")))?;
 
-        let attached_at_ms = inner.now_ms();
-        st.processes[i].attach = Attach::Pending(Attached {
+        let attached = Attached {
             thread: thread.clone(),
             program_pid,
-            attached_at_ms,
+            attached_at_ms: inner.now_ms(),
             _death: death,
-        });
-        inner.arm(
-            Timer::BindDeadline(start_seq),
-            attached_at_ms.saturating_add(inner.hw.scale(BIND_APPLICATION_TIMEOUT_BASE_MS)),
-        );
-        if inner.agents.contains(process) {
-            inner.bind_locked(&mut st, process, "attach")?;
+        };
+        inner.publish_attach(&mut st, i, attached)
+    }
+
+    /// The attach step after the checks and the death link: publish Pending (process `i` of the table), and bind at once when REGISTER already won the race.
+    /// Only a registered UI agent releases a pending process, and no timer does: a bind before REGISTER leaves every IWindowSession call failing "no UI agent registered" for good, however late REGISTER comes (a slow display: GTK's first frame took 37 s on ademo).
+    /// A process that dies leaves by its death link ([`Inner::app_died`]); AOSP's BIND_APPLICATION_TIMEOUT (ActivityManagerService.java:4786) is armed after bindApplication is sent and times the app's completion, not a wait before it.
+    fn publish_attach(&self, st: &mut State, i: usize, attached: Attached) -> binder::Result<()> {
+        let process = AppProcess {
+            uid: st.processes[i].uid,
+            pid: st.processes[i].pid,
+        };
+        st.processes[i].attach = Attach::Pending(attached);
+        if self.agents.contains(process) {
+            self.bind_locked(st, process, "attach")?;
         }
         Ok(())
     }
 
-    /// The sole bindApplication path for attach, REGISTER and the deadline.
+    /// The sole bindApplication path, for attach and REGISTER.
     fn bind_locked(
         &self,
         st: &mut State,
@@ -2423,7 +2403,6 @@ impl Inner {
             .expect("pending attach has a thread");
         let thread = attached.thread.clone();
         let attached_at_ms = attached.attached_at_ms;
-        let start_seq = record.start_seq;
         let process_name = record.process_name.clone();
         let package_name = record.package.clone();
         // the launch goes into the launch Task: the oldest the process shows
@@ -2518,7 +2497,6 @@ impl Inner {
         )?;
 
         st.processes[i].attach.mark_bound();
-        self.handler.remove(&Timer::BindDeadline(start_seq));
         let line = format!(
             "process {process_name} bound waited={} by={reason}",
             self.now_ms().saturating_sub(attached_at_ms)
@@ -5836,25 +5814,24 @@ mod tests {
         thread: &Strong<dyn IApplicationThread>,
     ) {
         let attached_at_ms = am.inner.now_ms();
-        let start_seq = {
-            let mut st = am.inner.state();
-            let record = st
-                .processes
-                .iter_mut()
-                .find(|r| r.uid == process.uid && r.pid == process.pid)
-                .expect("pending process");
-            record.attach = Attach::Pending(Attached {
-                thread: thread.clone(),
-                program_pid: None,
-                attached_at_ms,
-                _death: DeathRecipient::new(|| {}),
-            });
-            record.start_seq
-        };
-        am.inner.arm(
-            Timer::BindDeadline(start_seq),
-            attached_at_ms.saturating_add(am.inner.hw.scale(BIND_APPLICATION_TIMEOUT_BASE_MS)),
-        );
+        let mut st = am.inner.state();
+        let i = st
+            .processes
+            .iter()
+            .position(|r| r.uid == process.uid && r.pid == process.pid)
+            .expect("pending process");
+        am.inner
+            .publish_attach(
+                &mut st,
+                i,
+                Attached {
+                    thread: thread.clone(),
+                    program_pid: None,
+                    attached_at_ms,
+                    _death: DeathRecipient::new(|| {}),
+                },
+            )
+            .expect("publish attach");
     }
 
     #[test]
@@ -5882,6 +5859,38 @@ mod tests {
                 .lock()
                 .expect("configurations")
                 .is_empty()
+        );
+    }
+
+    /// A slow display delays REGISTER past every timer (ademo: GTK's first frame took 37 s): the test clock fires everything the attach armed, the process stays unbound with no agent, and the late
+    /// REGISTER binds it, so its window session finds the agent. A timer that bound it blind would leave addToDisplay failing "no UI agent registered" for good.
+    #[test]
+    fn register_after_every_timer_fired_still_binds() {
+        let (am, process) = bind_gate_manager();
+        let (thread, events) = binding_caller();
+        mark_pending_bind_process(&am, process, &thread);
+
+        for timer in am.inner.handler.drain_all() {
+            am.inner.on_timer(timer);
+        }
+
+        assert!(am.inner.state().processes[0].attach.is_pending());
+        assert!(am.inner.agents.agent(process).is_none());
+        assert!(
+            events
+                .configurations
+                .lock()
+                .expect("configurations")
+                .is_empty()
+        );
+
+        register_bind_process(&am, process);
+
+        assert!(am.inner.state().processes[0].attach.is_bound());
+        assert!(am.inner.agents.agent(process).is_some());
+        assert_eq!(
+            events.configurations.lock().expect("configurations").len(),
+            1
         );
     }
 
@@ -6029,14 +6038,6 @@ mod tests {
         );
 
         mark_pending_bind_process(&am, process, &thread);
-        let mut st = am.inner.state();
-        assert!(
-            am.inner
-                .bind_locked(&mut st, process, "attach")
-                .expect("bind after attach")
-                .is_some()
-        );
-        drop(st);
 
         assert!(am.inner.state().processes[0].attach.is_bound());
         assert_eq!(
@@ -6064,26 +6065,6 @@ mod tests {
 
         register_bind_process(&am, process);
 
-        let configurations = events.configurations.lock().expect("configurations");
-        assert_eq!(configurations.len(), 1);
-        assert_eq!(configurations[0].screen_width_dp, 1920);
-        assert_eq!(configurations[0].screen_height_dp, 1080);
-    }
-
-    #[test]
-    fn bind_deadline_uses_current_display_and_logs_its_reason() {
-        let (am, process) = bind_gate_manager();
-        let (thread, events) = binding_caller();
-        mark_pending_bind_process(&am, process, &thread);
-        report_bind_monitor(&am, "1920x1080@60,160,0");
-
-        let line = am
-            .inner
-            .bind_deadline_timed_out(BIND_START_SEQ)
-            .expect("pending process binds at deadline");
-
-        assert!(line.contains("by=deadline"), "{line}");
-        assert!(am.inner.state().processes[0].attach.is_bound());
         let configurations = events.configurations.lock().expect("configurations");
         assert_eq!(configurations.len(), 1);
         assert_eq!(configurations[0].screen_width_dp, 1920);

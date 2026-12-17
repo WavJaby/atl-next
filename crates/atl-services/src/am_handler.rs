@@ -44,6 +44,15 @@ impl<K, M> DelayQueue<K, M> {
     pub fn next_due(&self) -> Option<Instant> {
         self.due.first_key_value().map(|(&(at, _), _)| at)
     }
+
+    /// Test clock: every message leaves the queue in deadline order, as if every deadline had passed.
+    #[cfg(test)]
+    pub fn drain_all(&mut self) -> Vec<M> {
+        std::mem::take(&mut self.due)
+            .into_values()
+            .map(|(_, msg)| msg)
+            .collect()
+    }
 }
 
 impl<K: PartialEq, M> DelayQueue<K, M> {
@@ -95,6 +104,12 @@ impl<K: PartialEq + Send + 'static, M: Send + 'static> AmHandler<K, M> {
     /// Handler.removeMessages (see [`DelayQueue::remove`]). No wake: a removed head only makes the thread wake early and sleep again.
     pub fn remove(&self, key: &K) {
         self.lock().queue.remove(key);
+    }
+
+    /// Test clock: every pending message, as if every deadline had passed (see [`DelayQueue::drain_all`]); the caller dispatches them.
+    #[cfg(test)]
+    pub fn drain_all(&self) -> Vec<M> {
+        self.lock().queue.drain_all()
     }
 
     fn lock(&self) -> MutexGuard<'_, Pending<K, M>> {

@@ -187,7 +187,7 @@ struct ZygoteProcess {
 impl ZygoteProcess {
     /// A child's onZygoteInit: what app mode does before and at ZygoteInit, from the request's launcher options (broker `spawn_app`): step 1b, the target SDK, 1d (UI mode), 1c, 5b, 5b'.
     /// UI bring-up is asynchronous: the child starts atl-ui-start and the fast composer path before returning, but ActivityThread need not wait for the window or first placement.
-    /// Services gate bindApplication on REGISTER or their settle deadline.
+    /// Services gate bindApplication on REGISTER, however long it takes.
     /// A 32-bit guest's process width is not answered here: Build is initialised before the fork, so such an app needs the second zygote (prefork plan P4).
     fn start_child(&self) -> Result<()> {
         let started = std::time::Instant::now();

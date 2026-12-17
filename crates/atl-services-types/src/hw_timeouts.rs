@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! `ro.hw_timeout_multiplier`: AOSP's scale of the framework's timeouts on hardware slower than a phone (Build.HW_TIMEOUT_MULTIPLIER, Build.java:1744-1745).
 //! Plumbing: atld reads the property from its props (the bundled build.prop, then the host's /etc/atl/vendor.prop, atld's host_props: the later set wins) and passes the multiplier to atl-system-services as `--hw-timeout-multiplier`; each timer is `scale(BASE)`.
-//! Scaled: process start, BindDeadline (AOSP BIND_APPLICATION_TIMEOUT, 15 s base; ActivityManagerService.java:571), broadcast FG/BG, cold-start abandon. Not scaled: the FGS timers (ActivityManagerConstants.java:245, :318, :320), removeTask's kill, or SERVICE_TIMEOUT (ActivityManagerConstants.java:327).
+//! Scaled: process start, broadcast FG/BG, cold-start abandon. Not scaled: the FGS timers (ActivityManagerConstants.java:245, :318, :320), removeTask's kill, or SERVICE_TIMEOUT (ActivityManagerConstants.java:327). No BIND_APPLICATION_TIMEOUT timer (ActivityManagerService.java:571): the services never bind a process before its UI agent registers, however long that takes.
 
 use std::time::Duration;
 
@@ -13,8 +13,6 @@ pub const BROADCAST_FG_TIMEOUT_BASE_MS: u64 = 10 * 1000;
 pub const BROADCAST_BG_TIMEOUT_BASE_MS: u64 = 60 * 1000;
 /// BroadcastConstants.java:294-299 PENDING_COLD_START_ABANDON_TIMEOUT_MILLIS: a cold start not attached within it releases the broadcast queue's slot.
 pub const PENDING_COLD_START_ABANDON_BASE_MS: u64 = 5 * 60 * 1000;
-/// ActivityManagerService.java:571 BIND_APPLICATION_TIMEOUT: bind after attach before the app startup ANR deadline.
-pub const BIND_APPLICATION_TIMEOUT_BASE_MS: u64 = 15 * 1000;
 
 /// ActivityTaskSupervisor.java:207 KILL_TASK_PROCESSES_TIMEOUT_MS: how long a removed Task's processes wait for its shown top's activityDestroyed. Not scaled (:1868-1869 posts it as is).
 pub const KILL_TASK_PROCESSES_TIMEOUT: Duration = Duration::from_millis(1000);
@@ -66,13 +64,12 @@ impl HwTimeouts {
 mod tests {
     use super::*;
 
-    /// Expected values are the AOSP literals times m (ActivityManagerService.java:568, :571, :584, :585; BroadcastConstants.java:295), not this module's constants.
+    /// Expected values are the AOSP literals times m (ActivityManagerService.java:568, :584, :585; BroadcastConstants.java:295), not this module's constants.
     #[test]
     fn scales_each_aosp_base_by_the_multiplier() {
         for m in [1u64, 2, 3] {
             let hw = HwTimeouts::from_prop(Some(&m.to_string()));
             assert_eq!(hw.scale(PROC_START_TIMEOUT_BASE_MS), 10 * 1000 * m);
-            assert_eq!(hw.scale(BIND_APPLICATION_TIMEOUT_BASE_MS), 15 * 1000 * m);
             assert_eq!(hw.scale(BROADCAST_FG_TIMEOUT_BASE_MS), 10 * 1000 * m);
             assert_eq!(hw.scale(BROADCAST_BG_TIMEOUT_BASE_MS), 60 * 1000 * m);
             assert_eq!(
