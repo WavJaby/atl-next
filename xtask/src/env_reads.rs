@@ -90,7 +90,13 @@ const ALLOWED: &[(&str, &str, Class, &str)] = &[
         "crates/atl-platform-host-linux/src/data_dir.rs",
         "HOME",
         Class::Platform,
-        "XDG_DATA_HOME's default base",
+        "XDG_DATA_HOME's and XDG_CONFIG_HOME's default base",
+    ),
+    (
+        "crates/atl-platform-host-linux/src/data_dir.rs",
+        "XDG_CONFIG_HOME",
+        Class::Platform,
+        "where per-user settings live (XDG base dirs): atl-launch's apps.toml",
     ),
     (
         "crates/atl-platform-host-linux/src/locale.rs",

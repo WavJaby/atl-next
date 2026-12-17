@@ -311,6 +311,9 @@ exports = ["xtask"]
 # exec-fixture: its tests write their fake executables with write_exe (dev-dependency)
 uses = ["layout", "services-types", "android-paths", "fonts-table", "exec-fixture", "apk-sig", "flock"]
 
+[xtask.direct_link.platform-host]
+reason = "step tables checks the launcher entries' AOSP category constants (APP_CATEGORIES, FLAG_IS_GAME) against ApplicationInfo at the pin: they live in the pure-data api crate; the facade links GTK, which the bootstrap closure must not"
+
 # the product launcher (plan remote-install RI1): the install table (every host path atld reads, with its place in an install root and its component), the one composer of atld's command line (`atld_argv`: `atl run` and the test harness both call it) and `atl run`; atl-launch (GPU choice, `.desktop`) stays its own module
 # android-paths: the keyboard files' Android paths; apk-sig: the package name of an APK; broker: atl-specialize's `Landlock`, the one type of atld's `--landlock` setting (`Session`, `atl run --landlock`); data-root: the data root `atl run` stamps and resolves; services-types: `TiltKeys`, the one type of atld's `--tilt-keys` setting (`Session`, `atl run --tilt-keys`)
 [atl]

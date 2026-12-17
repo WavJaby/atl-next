@@ -81,7 +81,7 @@ fn discrete_second_entry_matches_golden() {
         enabled: true,
         discrete_gpu: true,
     };
-    let text = desktop_entry(&a, 1, Path::new("/data/a b 100%"), prefs).unwrap();
+    let text = desktop_entry(&a, 1, Path::new("/srv/a b 100%"), prefs).unwrap();
     assert_eq!(
         text,
         golden(include_str!("../../testdata/entry-discrete.desktop"))
