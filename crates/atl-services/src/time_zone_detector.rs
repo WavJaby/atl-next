@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `time_zone_detector` service (Context.TIME_ZONE_DETECTOR_SERVICE): TimeZoneDetector's constructor needs it (SystemServiceRegistry getServiceOrThrow), else getSystemService returns null and an app that
 //! uses the manager unchecked dies with an NPE (Google's setupwizard, at every process start).
 //! Behaviour = TimeZoneDetectorService (ITimeZoneDetectorService.Stub): every call starts with `enforceCallingPermission` on a signature / privileged permission, so an ordinary app is answered a SecurityException

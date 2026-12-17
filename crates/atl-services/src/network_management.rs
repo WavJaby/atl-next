@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `network_management` service (Context.NETWORKMANAGEMENT_SERVICE): INetworkManagementService, which AMS puts in every app's bindApplication services (getCommonServicesLocked) and apps reach by name (StrictMode's
 //! cleartext policy, Google's setupwizard at every process start: a null service is an NPE there).
 //! Behaviour = NetworkManagementService.java: every call is gated first, by NetworkStack (`PermissionUtils.enforceNetworkStackPermission`: NETWORK_STACK or MAINLINE_NETWORK_STACK, CONNECTIVITY_INTERNAL too where
