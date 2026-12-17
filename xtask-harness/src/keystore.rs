@@ -13,13 +13,15 @@
 //! - a key generated with an attestation challenge gets AOSP's software attestation chain (plan keystore S3b, D-K1 (a)): keystore2 asks sec_key_att_app_id_provider for the application id, which the service answers from the installed packages' certificates (crates/atl-services/src/key_attestation.rs).
 //! - an app without READ_PRIVILEGED_PHONE_STATE asking for ATTESTATION_ID_IMEI gets CANNOT_ATTEST_IDS from keystore2's own permission check (utils.rs:143-148), which asks the `permission` service (crates/atl-services/src/permission_controller.rs; AOSP ActivityManagerService.PermissionController).
 //! - an app reads the boot state of an unlocked device with no verified boot: ro.boot.verifiedbootstate orange, ro.boot.vbmeta.device_state unlocked (manager 2026-11-23; CONSTANTS in atl-property-service).
+//! - keystore2 judges its callers by the service access table the compiled policy gives (the caller's context is binderd's, `with_calling_sid`): the table lets gmscore_app `gen_unique_id` (gmscore_app.te:39) and untrusted_app not,
+//!   and the app's own unique-id request is PERMISSION_DENIED. Red control `--break-allow-all`: the table grants everything, the unique-id request is served.
 //!
 //!
 //! App stage (plan keystore S2): AesActivity launched as an app (the launcher installs AndroidKeyStoreProvider as zygote's preload did) generates an AES-256-GCM key, round-trips, reports KeyInfo
 //! SOFTWARE / not in secure hardware and StrongBox refused; a second atld run on the same data root decrypts the first's ciphertext. Red controls: `--break-wipe` (keys lost -> "restart key absent");
 //! by hand, drop the launcher's install call -> "KeyStoreException: AndroidKeyStore not found".
 //!
-//! Red control (by hand): drop the providers.toml `atl_no_selinux` rows and rebuild: keystore2's log names "Cannot check permission without calling_sid" and the generate and delete checks fail.
+//! Red control (by hand): drop the providers.toml `atl_no_selinux` row and rebuild: keystore2 reads libselinux, which is not the table's, and the generate and delete checks fail.
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -139,7 +141,7 @@ const RKP_SERVICE: &str = "remote_provisioning";
 const RKP_NAME: &str = "remote_provisioning uid=";
 
 /// The lines the probe must print (Probe.java), each with what it shows.
-fn checks() -> [(&'static str, String); 18] {
+fn checks() -> [(&'static str, String); 19] {
     [
         // servicemanager decides from the compiled pinned policy (Access over libselinux, atl-selinux's table): untrusted_app may not find hal_keymint_service (private/app_neverallows.te:254,
         // public/service.te:336: no allow), so checkService / getService answer null (ServiceManager.cpp tryGetService) and isDeclared fails EX_SECURITY (ServiceManager.cpp:716-733)
@@ -210,6 +212,11 @@ fn checks() -> [(&'static str, String); 18] {
         (
             "a challenged key asking ATTESTATION_ID_IMEI: CANNOT_ATTEST_IDS",
             format!("AtlKeystore: attest-ids imei-challenge error {CANNOT_ATTEST_IDS}"),
+        ),
+        // keystore2 checks keystore2_key gen_unique_id of the caller's binder context (security_level.rs add_required_parameters) against the table: untrusted_app has no grant, and no READ_PRIVILEGED_PHONE_STATE
+        (
+            "a challenged key asking a unique ID: PERMISSION_DENIED",
+            format!("AtlKeystore: unique-id error {PERMISSION_DENIED}"),
         ),
         // the boot state of an unlocked device with no verified boot (manager 2026-11-23; CONSTANTS in atl-property-service): orange and unlocked, never green
         (
@@ -386,13 +393,37 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         .filter(|c| c.outcome == atl_diag::SERVICE_MISS && c.api.starts_with(RKP_NAME))
         .map(|c| c.count)
         .sum();
-    let ok = rkp_misses == 0;
+    let rkp_ok = rkp_misses == 0;
     println!(
         "keystore: {} servicemanager's log: no null lookup of {RKP_SERVICE} ({rkp_misses} counted)",
-        if ok { "pass" } else { "FAIL" }
+        if rkp_ok { "pass" } else { "FAIL" }
     );
-    if !ok {
+    if !rkp_ok {
         failed.push(format!("null lookups of {RKP_SERVICE}"));
+    }
+    // the table keystore2 reads (the compiled pinned policy's keystore2_key rows): GMS's domain holds gen_unique_id (gmscore_app.te:39), an ordinary app's does not (neverallow domain.te:1628)
+    let table_path = rt.out.join("gen/sepolicy/service_access");
+    let table = atl_sepolicy::Table::parse(
+        &std::fs::read_to_string(&table_path).with_context(|| table_path.display().to_string())?,
+    )
+    .with_context(|| table_path.display().to_string())?;
+    let unique_id = |domain: &str| {
+        table
+            .check(
+                &format!("u:r:{domain}:s0"),
+                "u:r:keystore:s0",
+                "keystore2_key",
+                "gen_unique_id",
+            )
+            .allowed()
+    };
+    let table_ok = unique_id("gmscore_app") && !unique_id("untrusted_app");
+    println!(
+        "keystore: {} the service access table: gmscore_app may gen_unique_id on keystore, untrusted_app may not",
+        if table_ok { "pass" } else { "FAIL" }
+    );
+    if !table_ok {
+        failed.push("gen_unique_id rows of the service access table".to_owned());
     }
     let avc_lines: Vec<String> = sm_log
         .lines()

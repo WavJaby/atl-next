@@ -42,6 +42,8 @@ public final class Probe {
     private static final int SHA_2_256 = 4;
     /** keymint Tag.ATTESTATION_CHALLENGE = TagType.BYTES | 708 (Tag.aidl:652) */
     private static final int TAG_ATTESTATION_CHALLENGE = (9 << 28) | 708;
+    /** keymint Tag.INCLUDE_UNIQUE_ID = TagType.BOOL | 202 (Tag.aidl) */
+    private static final int TAG_INCLUDE_UNIQUE_ID = (7 << 28) | 202;
     /** keymint Tag.ATTESTATION_ID_BRAND = TagType.BYTES | 710 (Tag.aidl:691) */
     private static final int TAG_ATTESTATION_ID_BRAND = (9 << 28) | 710;
     /** keymint Tag.ATTESTATION_ID_IMEI = TagType.BYTES | 714 (Tag.aidl:743) */
@@ -149,6 +151,30 @@ public final class Probe {
             line("attest-ids " + label + " generated");
         } catch (Throwable t) {
             line("attest-ids " + label + " " + outcome(t));
+        }
+    }
+
+    /**
+     * A challenged key asking for a unique ID. keystore2 grants it only to a domain the policy lets `gen_unique_id` on keystore (private/gmscore_app.te:39, neverallow domain.te:1628) or to a caller
+     * with READ_PRIVILEGED_PHONE_STATE; this app is untrusted_app with neither, so the request is PERMISSION_DENIED (security_level.rs add_required_parameters). The domain is the caller's binder context.
+     */
+    private static void uniqueId(Object level) throws Exception {
+        Class<?> pc = Class.forName(KM + "KeyParameter");
+        Object params = Array.newInstance(pc, 7);
+        Array.set(params, 0, param(TAG_ALGORITHM, "algorithm", int.class, EC));
+        Array.set(params, 1, param(TAG_PURPOSE, "keyPurpose", int.class, SIGN));
+        Array.set(params, 2, param(TAG_EC_CURVE, "ecCurve", int.class, P_256));
+        Array.set(params, 3, param(TAG_DIGEST, "digest", int.class, SHA_2_256));
+        Array.set(params, 4, param(TAG_NO_AUTH_REQUIRED, "boolValue", boolean.class, true));
+        Array.set(params, 5, param(TAG_INCLUDE_UNIQUE_ID, "boolValue", boolean.class, true));
+        Array.set(params, 6, param(TAG_ATTESTATION_CHALLENGE, "blob", byte[].class, "atl-probe-challenge".getBytes(StandardCharsets.US_ASCII)));
+        Class<?> kdc = Class.forName(KS + "KeyDescriptor");
+        try {
+            level.getClass().getMethod("generateKey", kdc, kdc, params.getClass(), int.class, byte[].class)
+                    .invoke(level, descriptor("atl-probe-unique-id"), null, params, 0, new byte[0]);
+            line("unique-id generated");
+        } catch (Throwable t) {
+            line("unique-id " + outcome(t));
         }
     }
 
@@ -282,6 +308,7 @@ public final class Probe {
                     attested(ks, level);
                     challengedId(level, TAG_ATTESTATION_ID_BRAND, "brand-challenge");
                     challengedId(level, TAG_ATTESTATION_ID_IMEI, "imei-challenge");
+                    uniqueId(level);
                 }
             }
         } catch (Throwable t) {

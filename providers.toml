@@ -172,10 +172,6 @@ srcs = [
 ]
 
 # Rust crates compiled with cfgs their patch reads
-["libkeystore2"]
-defines = ["atl_no_selinux"]
-reason = "keystore2's permission checks need the binder caller's SELinux context (utils.rs check_*_permission: ThreadState::with_calling_sid); binderd sends none (binder Q3), so every app call fails \"Cannot check permission without calling_sid\". Under the cfg (patches/aosp/system/security) the caller's context is its uid's AOSP domain. Rung 4: the environment (2) cannot make binderd invent SIDs without a policy, and a substitute (3) cannot reach a binder crate call"
-
 ["libkeystore2_selinux"]
 defines = ["atl_no_selinux"]
-reason = "keystore2_selinux wraps libselinux: getcon returns the host's label (AppArmor on Debian/Ubuntu) or fails, and selinux_check_access grants everything where SELinux is off (apps would get maintenance perms) or judges Android contexts by the host policy (Fedora). Under the cfg getcon is keystore's AOSP context and check_access reads a table of system/sepolicy's keystore2 / keystore2_key grants; libselinux is never called. Rung 4: the host has no Android policy (2), and libselinux's own disabled path (3) grants every permission"
+reason = "keystore2_selinux wraps libselinux: getcon returns the host's label (AppArmor on Debian/Ubuntu) or fails, and selinux_check_access grants everything where SELinux is off (apps would get maintenance perms) or judges Android contexts by the host policy (Fedora). Under the cfg (patches/aosp/system/security) getcon is keystore's AOSP context and check_access reads the service access table (the compiled pinned policy's keystore2 / keystore2_key grants, atl-sepolicy-av); the caller's context is binderd's per-process one; libselinux is never called. Rung 4: the host has no Android policy (2), and libselinux's own disabled path (3) grants every permission"

@@ -538,7 +538,9 @@ mod tests {
         assert_eq!(perm_bit(0, b"find"), 0);
         assert_eq!(perm_name(1, 0b110), Some(c"find"));
         assert_eq!(class_name(1), Some(c"service_manager"));
-        assert_eq!(class_name(2), None);
+        assert_eq!(class_name(2), Some(c"keystore2"));
+        assert_eq!(class_name(3), Some(c"keystore2_key"));
+        assert_eq!(class_name(4), None);
     }
 
     /// stringrep.c's formats: `null` / `{ a b }` (security_av_string), ` null` / ` { a b }` / trailing ` 0x<rest>` (print_access_vector).
@@ -578,7 +580,7 @@ mod tests {
             ),
             Ok(0)
         );
-        assert_eq!(q("u:object_r:activity_service:s0", 2), Err(libc::EINVAL));
+        assert_eq!(q("u:object_r:activity_service:s0", 4), Err(libc::EINVAL));
         assert_eq!(
             allowed(None, app, "u:object_r:activity_service:s0", 1),
             Err(libc::ENOENT)

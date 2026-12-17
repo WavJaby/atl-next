@@ -7,8 +7,49 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The classes and permissions the table holds, as the policy names them (`private/access_vectors` `class service_manager { add find list }`).
-pub const CLASSES: &[(&str, &[&str])] = &[("service_manager", &["add", "find", "list"])];
+/// The classes and permissions the table holds, as the policy names them (`private/access_vectors`: `class service_manager { add find list }`, keystore2's `class keystore2` and `class keystore2_key`).
+/// New classes append: a class value is its 1-based position here (atl-selinux).
+pub const CLASSES: &[(&str, &[&str])] = &[
+    ("service_manager", &["add", "find", "list"]),
+    (
+        "keystore2",
+        &[
+            "add_auth",
+            "change_password",
+            "change_user",
+            "clear_ns",
+            "clear_uid",
+            "delete_all_keys",
+            "early_boot_ended",
+            "get_attestation_key",
+            "get_auth_token",
+            "get_last_auth_time",
+            "get_state",
+            "list",
+            "lock",
+            "pull_metrics",
+            "report_off_body",
+            "reset",
+            "unlock",
+        ],
+    ),
+    (
+        "keystore2_key",
+        &[
+            "convert_storage_key_to_ephemeral",
+            "delete",
+            "gen_unique_id",
+            "get_info",
+            "grant",
+            "manage_blob",
+            "rebind",
+            "req_forced_op",
+            "update",
+            "use",
+            "use_dev_id",
+        ],
+    ),
+];
 
 /// AOSP domains of the processes atld starts, each as the process's context: init's `seclabel` / the domain its `.rc` executable transitions to on a device.
 pub mod domains {

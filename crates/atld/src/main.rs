@@ -390,14 +390,18 @@ const AID_NOBODY: u32 = 9999;
 /// The installer's context: AOSP parses packages in system_server (PackageManagerService); the installer holds no binder, so only its own view of itself could read it.
 const INSTALLER_CONTEXT: &str = atl_sepolicy::domains::SYSTEM_SERVER;
 
-/// The image's plat_seapp_contexts (a `--file` at atl_android_paths::SEAPP_CONTEXTS, from the converter's sepolicy goal): every app process's context comes from it, so a run without it does not start.
-/// `files`: `--file` rows as [`partition_file`] keeps them, the Android path relative to `/`.
-fn load_seapp(files: &[(PathBuf, PathBuf)]) -> Result<atl_sepolicy::Seapp> {
-    let at = Path::new(atl_android_paths::SEAPP_CONTEXTS);
-    let (host, _) = files
+/// The host file a `--file` row places at the Android path `at`. `files`: the rows as [`partition_file`] keeps them, the Android path relative to `/`.
+fn placed_file<'a>(files: &'a [(PathBuf, PathBuf)], at: &str) -> Result<&'a Path> {
+    files
         .iter()
-        .find(|(_, a)| Path::new("/").join(a) == at)
-        .with_context(|| format!("no --file places {}", at.display()))?;
+        .find(|(_, a)| Path::new("/").join(a) == Path::new(at))
+        .map(|(host, _)| host.as_path())
+        .with_context(|| format!("no --file places {at}"))
+}
+
+/// The image's plat_seapp_contexts (a `--file` at atl_android_paths::SEAPP_CONTEXTS, from the converter's sepolicy goal): every app process's context comes from it, so a run without it does not start.
+fn load_seapp(files: &[(PathBuf, PathBuf)]) -> Result<atl_sepolicy::Seapp> {
+    let host = placed_file(files, atl_android_paths::SEAPP_CONTEXTS)?;
     let text =
         std::fs::read_to_string(host).with_context(|| format!("reading {}", host.display()))?;
     Ok(atl_sepolicy::Seapp::parse(&text)?)
@@ -3200,6 +3204,12 @@ fn run(a: &Args) -> Result<ExitCode> {
             host: db,
             at: KEYSTORE_DB.into(),
             writable: true,
+        });
+        // the caller checks read the service access table (patches/aosp/system/security 0001, cfg atl_no_selinux): the compiled policy's keystore2 rows
+        ks.mounts.push(Mount {
+            host: placed_file(&a.files, atl_android_paths::SERVICE_ACCESS)?.to_owned(),
+            at: atl_android_paths::SERVICE_ACCESS.into(),
+            writable: false,
         });
         daemons.push(("keystore2", broker.spawn(ks).context("starting keystore2")?));
     }

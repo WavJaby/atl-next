@@ -143,6 +143,12 @@ fn main() -> Result<()> {
             .expect("a context")
             .to_owned(),
     );
+    // keystore2 checks its callers against its own context (permission.rs: `keystore2` and `keystore2_key` on `keystore`; the key namespaces of keystore2_key_contexts are not queried, so a lookup on one is denied)
+    targets.insert(
+        context_type(domains::KEYSTORE)
+            .expect("a context")
+            .to_owned(),
+    );
     let mut table = Table::new(sources.clone(), targets.clone());
     let mut queries = 0u64;
     for (class_name, perms) in CLASSES {
