@@ -110,4 +110,6 @@ Once per host:
 4. In a second terminal run the `ssh -N -L ...` line it printed, and connect a VNC client to the `localhost:<port>` it names.
 5. Register the device: read the GSF android_id on the host with the `sqlite3` command the setup printed, enter it at https://g.co/AndroidDeviceRegistration, wait 10-20 minutes, close Play and start it again, then sign in.
 
+Landlock: `remote play` passes `--landlock required|when-available` to `atl run` (default `required`). It asks the target's kernel (the `landlock_create_ruleset` syscall, else the LSM list in `/sys/kernel/security/lsm`), `remote status` prints the answer, and a target without Landlock refuses `required` with a hint naming `--landlock when-available` (the sandboxes then run without the file-access layer; namespaces and seccomp stay on).
+
 Every later start: `cargo xtask remote play --host <alias> --apply`, then the tunnel and the VNC client. It ends when you close the Play window or press Ctrl-C; `--hold <seconds>` ends it after a time. The logs stay on the host (`atl-next/run/play/atl.log`): they can name your account, so nothing copies them back.

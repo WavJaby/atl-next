@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: MIT
+use atl_broker::Landlock;
+
 use super::*;
 
 /// The launch is `atl run` of the install slot on the data root under the project dir (D3), naming Play as an installed package.
 #[test]
 fn the_launch_is_atl_run_on_the_project_data_root() {
     assert_eq!(
-        launch_words("/h/atl-next"),
+        launch_words("/h/atl-next", Landlock::Required),
         [
             "\"/h/atl-next/install/bin/atl\"",
             "run",
+            "--landlock",
+            "required",
             "--data-root",
             "\"/h/atl-next/data/atl-gapps\"",
             "com.android.vending",
@@ -26,7 +30,7 @@ fn a_first_use_names_the_installed_setup_and_the_copy() {
         setup_sh("atl-next"),
         "cd 'atl-next' && exec install/bin/atl-launch google-apps setup --data-root data/atl-gapps"
     );
-    let lines = root_lines("k3", "atl-next", &Found::default()).join("\n");
+    let lines = root_lines("k3", "atl-next", &Found::default(), Kernel::Has(Some(6))).join("\n");
     assert!(lines.contains("play: data root k3:atl-next/data/atl-gapps: not created yet"));
     assert!(lines.contains("scp <package.zip> k3:atl-next/"));
     assert!(lines.contains("ssh -t k3 'cd '\\''atl-next'\\'' && exec install/bin/atl-launch"));
@@ -37,10 +41,10 @@ fn a_first_use_names_the_installed_setup_and_the_copy() {
         imported: true,
         busy: false,
     };
-    let lines = root_lines("k3", "atl-next", &done);
+    let lines = root_lines("k3", "atl-next", &done, Kernel::Has(Some(6)));
     assert_eq!(
         lines.len(),
-        2,
+        3,
         "no first-use steps once imported: {lines:?}"
     );
 }
@@ -109,14 +113,14 @@ fn the_script_serves_the_view_around_the_launch() {
         (View::X0vnc { port: 25900, sock }, "x0vncserver"),
     ];
     for (view, server) in tiers {
-        let script = play_script("atl-next", &view, Some(30));
+        let script = play_script("atl-next", &view, Some(30), Landlock::Required);
         let at = |needle: &str| {
             script
                 .find(needle)
                 .unwrap_or_else(|| panic!("{needle:?} not in:\n{script}"))
         };
         let launch = at(
-            "setsid timeout --foreground -k 10 30 \"$ABS/install/bin/atl\" run --data-root \"$ABS/data/atl-gapps\" com.android.vending",
+            "setsid timeout --foreground -k 10 30 \"$ABS/install/bin/atl\" run --landlock required --data-root \"$ABS/data/atl-gapps\" com.android.vending",
         );
         assert!(at(server) < launch);
         assert!(at("wait \"$pid\"") > launch);
@@ -129,6 +133,84 @@ fn the_script_serves_the_view_around_the_launch() {
             .unwrap();
         assert!(parses.success(), "{script}");
     }
-    let endless = play_script("atl-next", &View::Wayvnc { port: 25900 }, None);
+    let endless = play_script(
+        "atl-next",
+        &View::Wayvnc { port: 25900 },
+        None,
+        Landlock::Required,
+    );
     assert!(endless.contains("setsid timeout --foreground -k 10 0 "));
+}
+
+/// The probe's words -> the kernel's verdict: the syscall decides where it answered, the LSM list where it did not, nothing readable is no verdict.
+#[test]
+fn the_kernel_verdict_follows_the_syscall_then_the_lsm_list() {
+    assert_eq!(parse_kernel("abi 4\nlsm no\n"), Kernel::Has(Some(4)));
+    assert_eq!(parse_kernel("errno 38\nlsm yes\n"), Kernel::Lacks);
+    assert_eq!(parse_kernel("errno 95\n"), Kernel::Lacks);
+    // a filtered syscall (EPERM) says nothing: the list speaks
+    assert_eq!(parse_kernel("errno 1\nlsm yes\n"), Kernel::Has(None));
+    assert_eq!(parse_kernel("lsm no\n"), Kernel::Lacks);
+    assert_eq!(parse_kernel("errno 1\n"), Kernel::Unknown);
+    assert_eq!(parse_kernel(""), Kernel::Unknown);
+}
+
+/// The script runs on this machine and prints only words the parser knows.
+#[test]
+fn the_landlock_probe_runs_and_prints_known_words() {
+    let out = Host::Local(std::env::temp_dir())
+        .run_script(LANDLOCK_SH)
+        .unwrap();
+    for line in out.lines() {
+        assert!(
+            ["abi ", "errno ", "lsm "]
+                .iter()
+                .any(|k| line.starts_with(k)),
+            "{line:?}"
+        );
+    }
+}
+
+/// `required` (the default) refuses a kernel without Landlock and names the flag; `when-available` passes, and so does a kernel that has it or whose state is unknown.
+#[test]
+fn required_refuses_a_kernel_without_landlock() {
+    let refuse = landlock_blocker(Landlock::Required, Kernel::Lacks).expect("refused");
+    assert!(refuse.contains("--landlock when-available"), "{refuse}");
+    assert_eq!(
+        landlock_blocker(Landlock::WhenAvailable, Kernel::Lacks),
+        None
+    );
+    for kernel in [Kernel::Has(Some(3)), Kernel::Has(None), Kernel::Unknown] {
+        assert_eq!(landlock_blocker(Landlock::Required, kernel), None);
+    }
+}
+
+/// `remote status` names the state, and on a kernel without Landlock the start command carries the flag the manager needs.
+#[test]
+fn status_shows_the_landlock_state_and_the_flag_it_needs() {
+    let lines = root_lines("ademo", "atl-next", &Found::default(), Kernel::Lacks).join("\n");
+    assert!(lines.contains("play: Landlock: the target's kernel has none"));
+    assert!(lines.ends_with(
+        "play: start: cargo xtask remote play --host ademo --landlock when-available --apply"
+    ));
+    assert!(
+        lines.contains("remote play --host ademo --landlock when-available --apply` in a terminal")
+    );
+    let lines = root_lines("k3", "atl-next", &Found::default(), Kernel::Has(Some(4))).join("\n");
+    assert!(lines.contains("play: Landlock: the target's kernel has it (ABI 4)"));
+    assert!(lines.ends_with("play: start: cargo xtask remote play --host k3 --apply"));
+}
+
+/// The option reaches the launch: the other setting says `when-available` in the words and in the script.
+#[test]
+fn the_landlock_option_reaches_the_launch() {
+    let words = launch_words("/h/atl-next", Landlock::WhenAvailable);
+    assert_eq!(&words[1..4], ["run", "--landlock", "when-available"]);
+    let script = play_script(
+        "atl-next",
+        &View::Wayvnc { port: 25900 },
+        None,
+        Landlock::WhenAvailable,
+    );
+    assert!(script.contains("install/bin/atl\" run --landlock when-available --data-root"));
 }

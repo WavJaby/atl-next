@@ -43,6 +43,9 @@ pub struct PlayArgs {
     /// Ends Play after this many seconds. Default: it runs until the window closes (or Ctrl-C).
     #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
     pub hold: Option<u64>,
+    /// `atl run --landlock`: `required` (default) refuses a target whose kernel has no Landlock; `when-available` runs the sandboxes without that layer there.
+    #[arg(long, default_value = "required")]
+    pub landlock: atl_broker::Landlock,
     /// Runs it. Without it: prints the plan (read only on the target).
     #[arg(long)]
     pub apply: bool,
@@ -65,6 +68,74 @@ impl Found {
             (true, true, false) => "exists, Google apps imported",
             (true, false, false) => "exists, no Google apps imported",
         }
+    }
+}
+
+/// What the target's kernel says about Landlock, asked the way the sandbox asks (the syscall), by capability and never by host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kernel {
+    /// The ABI version `landlock_create_ruleset` returned, or `None` when only the LSM list shows it.
+    Has(Option<u32>),
+    Lacks,
+    /// Neither the syscall nor the LSM list could be read: no verdict.
+    Unknown,
+}
+
+/// `landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)` (syscall 444 on every arch of arches.toml: the generic table) through perl, as `install.rs` PROBE_SH does for `riscv_hwprobe`: prints `abi N` or `errno E`. ENOSYS (38, kernel built without) and EOPNOTSUPP (95, off at boot) are a measured absence, any other errno (a filtered syscall) is no verdict. Where perl is missing, or has no verdict, the LSM list decides (`landlock` in `/sys/kernel/security/lsm`, 5.13+): `lsm yes` / `lsm no`; nothing is printed where securityfs is not readable.
+const LANDLOCK_SH: &str = r#"if command -v perl >/dev/null 2>&1; then
+  perl -e '$v = syscall(444, 0, 0, 1); if ($v > 0) { print "abi $v\n" } else { print "errno ", $!+0, "\n" }' 2>/dev/null
+fi
+if [ -r /sys/kernel/security/lsm ]; then
+  case ",$(cat /sys/kernel/security/lsm 2>/dev/null)," in *,landlock,*) echo "lsm yes" ;; *) echo "lsm no" ;; esac
+fi
+exit 0
+"#;
+
+fn parse_kernel(text: &str) -> Kernel {
+    let find = |key: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(key))
+            .map(str::trim)
+    };
+    if let Some(abi) = find("abi ").and_then(|v| v.parse().ok()) {
+        return Kernel::Has(Some(abi));
+    }
+    if matches!(find("errno "), Some("38" | "95")) {
+        return Kernel::Lacks;
+    }
+    match find("lsm ") {
+        Some("yes") => Kernel::Has(None),
+        Some("no") => Kernel::Lacks,
+        _ => Kernel::Unknown,
+    }
+}
+
+impl Kernel {
+    fn line(self) -> String {
+        match self {
+            Kernel::Has(Some(abi)) => format!("play: Landlock: the target's kernel has it (ABI {abi})"),
+            Kernel::Has(None) => "play: Landlock: the target's kernel lists it".to_owned(),
+            Kernel::Lacks => "play: Landlock: the target's kernel has none".to_owned(),
+            Kernel::Unknown => {
+                "play: Landlock: unknown (no perl, no readable /sys/kernel/security/lsm); atld's own refusal names it".to_owned()
+            }
+        }
+    }
+}
+
+/// The `required` setting needs a kernel that has Landlock; an unknown kernel is left to atld, whose refusal names the cause.
+fn landlock_blocker(setting: atl_broker::Landlock, kernel: Kernel) -> Option<String> {
+    (setting == atl_broker::Landlock::Required && kernel == Kernel::Lacks).then(|| {
+        "the target's kernel has no Landlock, so `atl run --landlock required` would refuse to start: add `--landlock when-available` (the sandboxes then run without the file-access layer; namespaces and seccomp stay on)".to_owned()
+    })
+}
+
+/// The flag a start of Play on this kernel needs, for the commands printed to the manager.
+fn landlock_flag(kernel: Kernel) -> &'static str {
+    if kernel == Kernel::Lacks {
+        " --landlock when-available"
+    } else {
+        ""
     }
 }
 
@@ -100,11 +171,13 @@ fn setup_sh(project: &str) -> String {
     )
 }
 
-/// The launch, `atl run` of the install slot under the absolute project dir `abs` (a shell expression).
-fn launch_words(abs: &str) -> [String; 5] {
+/// The launch, `atl run` of the install slot under the absolute project dir `abs` (a shell expression), with the Landlock setting passed through.
+fn launch_words(abs: &str, landlock: atl_broker::Landlock) -> [String; 7] {
     [
         format!("\"{abs}/{INSTALL_DIR}/bin/atl\""),
         "run".to_owned(),
+        "--landlock".to_owned(),
+        landlock.to_string(),
         "--data-root".to_owned(),
         format!("\"{abs}/{}\"", data_rel()),
         PLAY_STORE.to_owned(),
@@ -112,24 +185,28 @@ fn launch_words(abs: &str) -> [String; 5] {
 }
 
 /// The lines `remote status` and the plan print about the data root: its state and the commands of a first use.
-fn root_lines(host: &str, project: &str, found: &Found) -> Vec<String> {
+fn root_lines(host: &str, project: &str, found: &Found, kernel: Kernel) -> Vec<String> {
     let setup = setup_sh(project);
-    let mut lines = vec![format!(
-        "play: data root {host}:{project}/{}: {}",
-        data_rel(),
-        found.root_state()
-    )];
+    let flag = landlock_flag(kernel);
+    let mut lines = vec![
+        format!(
+            "play: data root {host}:{project}/{}: {}",
+            data_rel(),
+            found.root_state()
+        ),
+        kernel.line(),
+    ];
     if !found.imported {
         lines.push(format!(
             "play: first use, 1: download a GApps package (Android 16) yourself and copy it there: scp <package.zip> {host}:{project}/"
         ));
         lines.push(format!(
-            "play: first use, 2: `cargo xtask remote play --host {host} --apply` in a terminal asks for consent and the package path (`{project}/<package.zip>`); by hand: ssh -t {host} {}",
+            "play: first use, 2: `cargo xtask remote play --host {host}{flag} --apply` in a terminal asks for consent and the package path (`{project}/<package.zip>`); by hand: ssh -t {host} {}",
             sh_quote(&setup)
         ));
     }
     lines.push(format!(
-        "play: start: cargo xtask remote play --host {host} --apply"
+        "play: start: cargo xtask remote play --host {host}{flag} --apply"
     ));
     lines
 }
@@ -137,7 +214,8 @@ fn root_lines(host: &str, project: &str, found: &Found) -> Vec<String> {
 /// [`root_lines`] of the context's host, for `remote status`.
 pub(super) fn status_lines(ctx: &Ctx) -> Result<Vec<String>> {
     let found = parse_found(&ctx.host.run_script(&probe_sh(&ctx.project))?);
-    Ok(root_lines(&ctx.host.label(), &ctx.project, &found))
+    let kernel = parse_kernel(&ctx.host.run_script(LANDLOCK_SH)?);
+    Ok(root_lines(&ctx.host.label(), &ctx.project, &found, kernel))
 }
 
 /// The display the ladder starts from: a display the run owns, whatever the target's session is; only an X11 session is kept, for its last tier.
@@ -152,7 +230,12 @@ fn ladder_display(probed: Display) -> Option<Display> {
 }
 
 /// The script the target runs on stdin: the display and its VNC server, then `atl run` until its window closes, `hold` passes or the pipe to this host closes.
-fn play_script(project: &str, view: &View, hold: Option<u64>) -> String {
+fn play_script(
+    project: &str,
+    view: &View,
+    hold: Option<u64>,
+    landlock: atl_broker::Landlock,
+) -> String {
     let nest = Nest {
         tag: "play",
         scratch: SCRATCH,
@@ -172,7 +255,7 @@ fn play_script(project: &str, view: &View, hold: Option<u64>) -> String {
     };
     let (start, _) = nest.start();
     let cfg = labwc_dir(SCRATCH);
-    let argv = launch_words("$ABS").join(" ");
+    let argv = launch_words("$ABS", landlock).join(" ");
     let limit = hold.unwrap_or(0);
     format!(
         "# xtask remote play: written by remote/play.rs, do not edit\n{{\ncd {} || exit 2\nABS=$(pwd)\ncd {RUN_DIR}/{PLAY_DIR} || exit 2\nset -u\nBASE=$(pwd)\nexec 7<&0\n{}rm -rf \"$BASE/out/{SCRATCH}\"\nmkdir -p \"$BASE/out/{cfg}\"\ncat > \"$BASE/out/{cfg}/rc.xml\" <<'ATL_EOF'\n{}\nATL_EOF\n{start}env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=\"$HOME\" LANG=\"${{LANG:-C.UTF-8}}\" XDG_RUNTIME_DIR=\"/run/user/$(id -u)\" DBUS_SESSION_BUS_ADDRESS=\"unix:path=/run/user/$(id -u)/bus\" WAYLAND_DISPLAY=\"$WL\" setsid timeout --foreground -k {STOP_GRACE} {limit} {argv} < /dev/null 7<&- > \"$BASE/atl.log\" 2>&1 &\npid=$!\n( cat <&7 > /dev/null 2>&1; kill -TERM \"$pid\" 2>/dev/null ) > /dev/null 2>&1 &\nWD=$!\necho \"remote play: Play Store is starting; close its window or press Ctrl-C to end. atld's log stays on the target: $BASE/atl.log\" >&2\nwait \"$pid\"\nrc=$?\nkill \"$WD\" 2>/dev/null || true\nkill -KILL -- \"-$pid\" 2>/dev/null || true\n{}exit \"$rc\"\n}}\n",
@@ -269,10 +352,12 @@ pub(super) fn play(root: &Path, a: &PlayArgs) -> Result<ExitCode> {
         manifest.arch,
         manifest.abis.join(" ")
     );
-    for line in root_lines(&host, &project, &found) {
+    let kernel = parse_kernel(&ctx.host.run_script(LANDLOCK_SH)?);
+    for line in root_lines(&host, &project, &found, kernel) {
         println!("{line}");
     }
     let mut blockers = Vec::new();
+    blockers.extend(landlock_blocker(a.landlock, kernel));
     if found.busy {
         blockers.push("the data root is in use: end the running Play first".to_owned());
     }
@@ -292,7 +377,9 @@ pub(super) fn play(root: &Path, a: &PlayArgs) -> Result<ExitCode> {
     }
     println!(
         "remote play: runs {} {}",
-        launch_words(&project).join(" ").replace('"', ""),
+        launch_words(&project, a.landlock)
+            .join(" ")
+            .replace('"', ""),
         a.hold.map_or_else(
             || "until its window closes".to_owned(),
             |s| format!("for at most {s} s")
@@ -327,7 +414,7 @@ pub(super) fn play(root: &Path, a: &PlayArgs) -> Result<ExitCode> {
     if matches!(view, View::Wayvnc { .. }) {
         push_helper(root, &ctx.host, &project, &manifest.arch)?;
     }
-    let status = run_held(&ctx.host, &play_script(&project, &view, a.hold))?;
+    let status = run_held(&ctx.host, &play_script(&project, &view, a.hold, a.landlock))?;
     let held = a.hold.is_some() && status.code() == Some(TIMED_OUT);
     if status.success() || held {
         println!(
