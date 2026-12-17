@@ -92,6 +92,10 @@ pub struct Args {
     /// On (default): the grant is the state (PERMISSION_GRANTED_BY_DEFAULT), and the notification rows judge the on mode.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     grant_notifications: bool,
+    /// The switch-off run (atld `--network-as-wifi false` = AOSP without Wi-Fi): no FEATURE_WIFI, no `wifi` service (WifiManager null), the host network as Ethernet.
+    /// On (default): the wifi, connectivity, features and null-services rows judge the on mode (one connected, redacted Wi-Fi).
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    network_as_wifi: bool,
     /// The routing break: the legacy fixture is linked without DT_NEEDED `libc.so`, so the NativeBridge core refuses it, glibc's dlerror surfaces and the legacy rows must go red.
     #[arg(long)]
     legacy_no_libc: bool,
@@ -197,6 +201,7 @@ pub fn remote(root: &Path, a: &crate::remote::TestArgs) -> Result<ExitCode> {
         account_break: false,
         invalidate_break: false,
         grant_notifications: true,
+        network_as_wifi: true,
         legacy_no_libc: false,
         priority_break: false,
         cpuinfo_break: false,
@@ -322,7 +327,8 @@ const NULL_SERVICES: &str = "adb advanced_protection ambient_context app_functio
 /// a desktop has no radio idle state, so the default network is active (rule 3).
 /// sync: Main.sync, ContentResolver.requestSync(account, authority, extras) and requestSync(SyncRequest): the services parse the SyncRequest (BAD_VALUE without its codec) and hand both to the SyncManager they lack ([`SYNC_HANDOVER`]).
 /// appwidget: Main.appWidgets with no widget host (appwidget.rs): no provider listed or bound, ids handed to a host, another package's provider refused.
-const SERVICE_LINES: [(&str, &str, Option<&str>); 49] = [
+/// wifi: Main.wifi, WifiManager as an app without location access reads it ([`wifi_want`]; `absent` in the switch-off run).
+const SERVICE_LINES: [(&str, &str, Option<&str>); 50] = [
     (
         "appwidget",
         "AtlTest: appwidget: ",
@@ -500,6 +506,7 @@ const SERVICE_LINES: [(&str, &str, Option<&str>); 49] = [
         ),
     ),
     ("connectivity", "AtlTest: connectivity: ", None),
+    ("wifi", "AtlTest: wifi: ", None),
     (
         "connectivity",
         "AtlTest: netactive: ",
@@ -1654,20 +1661,45 @@ const LOG_LINES: [Line; 42] = [
     COMPONENT_STATE_RECEIVE,
 ];
 
-/// A [`SERVICE_LINES`] expectation: the fixed value, or this host's (None): [`connectivity_want`], [`battery_want`].
+/// A [`SERVICE_LINES`] expectation: the fixed value, or this host's (None): [`connectivity_want`], [`wifi_want`], [`battery_want`].
 /// appops' `{post}` = POST_NOTIFICATION's mode, which the run's switch decides (granted -> MODE_ALLOWED 0, denied -> MODE_IGNORED 1).
 /// notification's `{enabled}` / `{importance}`: areNotificationsEnabled and getPackageImportance from the same grant (NMS :4313-4331, :4420-4428: true / IMPORTANCE_DEFAULT 3, else false / NONE 0).
-fn service_want(service: &str, fixed: Option<&str>, grant: bool) -> String {
+/// nullservices: with `--network-as-wifi` the `wifi` name is served, so it leaves the null list.
+fn service_want(service: &str, fixed: Option<&str>, grant: bool, wifi: bool) -> String {
     match (fixed, service) {
+        (Some(f), "nullservices") if wifi => f
+            .split(' ')
+            .filter(|name| *name != "wifi")
+            .collect::<Vec<_>>()
+            .join(" "),
         (Some(f), "appops") => f.replace("{post}", if grant { "0" } else { "1" }),
         (Some(f), "notification") => f
             .replace("{enabled}", if grant { "true" } else { "false" })
             .replace("{importance}", if grant { "3" } else { "0" }),
         (Some(f), _) => f.to_owned(),
         (None, "batterystats") => battery_want(),
-        (None, "connectivity") => connectivity_want(),
+        (None, "connectivity") => connectivity_want(wifi),
+        (None, "wifi") => wifi_want(wifi),
         (None, other) => format!("<no host-derived want for {other}>"),
     }
+}
+
+/// The wifi line (Main.wifi). Off: no `wifi` service, WifiManager null -> `absent`. On: the radio enabled (WIFI_STATE_ENABLED 3), the connection redacted as for an app without location access
+/// (WifiInfo copy constructor: SSID WifiManager.UNKNOWN_SSID, BSSID and MAC WifiInfo.DEFAULT_MAC_ADDRESS, network id -1), COMPLETED with RSSI WifiManager.MAX_RSSI -55 while the host has a
+/// default network ([`connectivity_want`] not offline), else reset()'s DISCONNECTED / INVALID_RSSI -127; link speed LINK_SPEED_UNKNOWN -1, frequency UNKNOWN_FREQUENCY -1; no scan results
+/// (location off: getScanResults null -> empty list); one multicast lock acquired and released.
+fn wifi_want(wifi: bool) -> String {
+    if !wifi {
+        return "absent".to_owned();
+    }
+    let (supplicant, rssi) = if connectivity_want(true).starts_with("active=null") {
+        ("DISCONNECTED", -127)
+    } else {
+        ("COMPLETED", -55)
+    };
+    format!(
+        "state=3 ssid=<unknown ssid> bssid=02:00:00:00:00:00 mac=02:00:00:00:00:00 netid=-1 supplicant={supplicant} rssi={rssi} speed=-1 freq=-1 scans=0 held=true released=true"
+    )
 }
 
 /// The battery line (Main.battery) for this host, from its power-supply sysfs read here, not through the HAL: each `/sys/class/power_supply/<name>`'s `type`; a `Battery` gives present (`present`, else 1),
@@ -1756,12 +1788,12 @@ const COMPONENT_STATE_RECEIVE: Line = Line {
 };
 
 /// The connectivity line (Main.connectivity) for this host, read with the host's own tools, not the platform layer's code: the default route's interface from iproute2 (`ip route show default`, IPv4 then IPv6, lowest metric);
-/// its kind from sysfs (`wireless` dir -> Wi-Fi agent "WIFI", else Ethernet agent "Ethernet"); the Internet verdict and metered flag as GIO's network monitor takes them from NetworkManager (`nmcli`: connectivity none -> offline,
+/// its agent from the run's switch, not the link (`wifi` = `--network-as-wifi`: the Wi-Fi agent "WIFI", else the Ethernet agent "Ethernet", on every host); the Internet verdict and metered flag as GIO's network monitor takes them from NetworkManager (`nmcli`: connectivity none -> offline,
 /// full / unknown -> VALIDATED, limited / portal -> not; device GENERAL.METERED yes) and, without NetworkManager, as its netlink base does (a default route = full, not metered).
 /// Online: the active network's NetworkInfo is CONNECTED (NetworkAgent.markConnected), INTERNET is held, and the default-network callback delivers the same network with the same values.
 /// A registerNetworkCallback for INTERNET hears that network once and nothing after unregister; one for the cellular transport hears nothing.
 /// Offline: ConnectivityService with no agent (getActiveNetworkInfo null, isActiveNetworkMetered true) and no callback.
-fn connectivity_want() -> String {
+fn connectivity_want(wifi: bool) -> String {
     const OFFLINE: &str = "active=null metered=true internet=false validated=false iface=null of=null callback=none listen=0 cellular=0 after=0";
     let run = |args: &[&str]| -> Option<String> {
         let out = std::process::Command::new(args[0])
@@ -1813,15 +1845,7 @@ fn connectivity_want() -> String {
             }
         }
     };
-    let kind = if Path::new("/sys/class/net")
-        .join(&iface)
-        .join("wireless")
-        .exists()
-    {
-        "WIFI"
-    } else {
-        "Ethernet"
-    };
+    let kind = if wifi { "WIFI" } else { "Ethernet" };
     format!(
         "active={kind}/CONNECTED metered={metered} internet=true validated={validated} iface={iface} of={kind}/CONNECTED callback=same validated={validated} iface={iface} listen=1 cellular=0 after=0"
     )
@@ -1843,8 +1867,9 @@ const PRIORITY_ASKS: [(&str, Option<i32>); 3] = [
 /// - landscape: an always-present feature (atld_run.rs FEATURE_FILES, AOSP's own file in /system/etc/permissions) -> true;
 /// - touchscreen: none, as no window takes input (atld declares it only with `--ui` and mouse-touch) -> false;
 /// - aep: atld's advertised feature, the host's: equal to `gl-aep` (the app's own ES 3 context; GL_EXTENSIONS has GL_ANDROID_extension_pack_es31a);
-/// - listed: getSystemAvailableFeatures holds landscape; `gles` (its GL ES entry) = `config` (ActivityManager.getDeviceConfigurationInfo().reqGlEsVersion), both ro.opengles.version, non-zero (the run probes GL).
-fn features_why(line: Option<&str>) -> Option<String> {
+/// - listed: getSystemAvailableFeatures holds landscape; `gles` (its GL ES entry) = `config` (ActivityManager.getDeviceConfigurationInfo().reqGlEsVersion), both ro.opengles.version, non-zero (the run probes GL);
+/// - wifi: FEATURE_WIFI = the run's `--network-as-wifi` (`wifi`).
+fn features_why(line: Option<&str>, wifi: bool) -> Option<String> {
     let Some(line) = line else {
         return Some("no line".to_owned());
     };
@@ -1857,6 +1882,7 @@ fn features_why(line: Option<&str>) -> Option<String> {
         ("landscape", "true"),
         ("touchscreen", "false"),
         ("listed", "true"),
+        ("wifi", if wifi { "true" } else { "false" }),
     ] {
         if get(key) != Some(want) {
             return Some(format!("{key}: want {want}, got {:?}", get(key)));
@@ -3206,6 +3232,11 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     } else {
         rt.without_grant_notifications()
     };
+    let rt = if args.network_as_wifi {
+        rt
+    } else {
+        rt.without_network_as_wifi()
+    };
     let rt = if args.result_break {
         rt.without_activity_result()
     } else {
@@ -3489,6 +3520,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
                 foreground: &ForegroundCase::default(),
                 desktop: None,
                 grant_notifications: args.grant_notifications,
+                network_as_wifi: args.network_as_wifi,
             })?;
             println!("remote test app: transcript {}", log.display());
             return Ok(code);
@@ -3661,6 +3693,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         foreground: &foreground,
         desktop: Some(fake.calls()),
         grant_notifications: args.grant_notifications,
+        network_as_wifi: args.network_as_wifi,
     })?;
     if !account_restarts(&mut rt, &work, &account_apks, &m.name, &args.log_tags)? {
         return Ok(ExitCode::FAILURE);
@@ -4971,6 +5004,8 @@ struct AppJudge<'a> {
     desktop: Option<Vec<crate::session_bus::Call>>,
     /// The run's switch (`--grant-notifications`): the permission request's expected answer ([`permission_failures`]).
     grant_notifications: bool,
+    /// The run's switch (`--network-as-wifi`): the wifi, connectivity, features and null-services wants ([`service_want`], [`features_why`]).
+    network_as_wifi: bool,
 }
 
 /// The checks a remote UI run (app.rs `remote` with a target display) does not claim, each with why (printed as `app: SKIP`); every other row of the local gate is judged from the logs that came back.
@@ -5136,6 +5171,7 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
         ref local,
         ref desktop,
         grant_notifications,
+        network_as_wifi,
     } = *j;
     let read = atl_diag::logfiles::read;
     let app = read(&run.log(app_name));
@@ -5255,7 +5291,7 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
         .iter()
         .filter(|(_, _, w)| !remote || w.is_some())
     {
-        let want = service_want(service, *want, grant_notifications);
+        let want = service_want(service, *want, grant_notifications, network_as_wifi);
         let got = app
             .lines()
             .find_map(|l| l.split_once(prefix).map(|(_, r)| r.to_owned()));
@@ -5404,7 +5440,7 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
     let features = app
         .lines()
         .find_map(|l| l.split_once(FEATURES).map(|(_, r)| r.trim_end().to_owned()));
-    if passed && let Some(why) = features_why(features.as_deref()) {
+    if passed && let Some(why) = features_why(features.as_deref(), network_as_wifi) {
         whys.push(format!("features: {why} (line {features:?})"));
     }
     let priority = app
@@ -5603,7 +5639,7 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
         {
             println!(
                 "app: pass {service} {}",
-                service_want(service, *want, grant_notifications)
+                service_want(service, *want, grant_notifications, network_as_wifi)
             );
         }
         println!("app: pass processes {PROCESSES_WANT}");
@@ -6264,24 +6300,29 @@ mod tests {
     #[test]
     fn features_line_judges_presence_probe_and_gles() {
         // the host GL lists AEP and the device advertises it
-        let ok = "landscape=true touchscreen=false aep=true gl-aep=true listed=true gles=0x30002 config=0x30002";
-        assert_eq!(features_why(Some(ok)), None);
-        let no_aep = "landscape=true touchscreen=false aep=false gl-aep=false listed=true gles=0x30001 config=0x30001";
-        assert_eq!(features_why(Some(no_aep)), None);
+        let ok = "landscape=true touchscreen=false aep=true gl-aep=true listed=true gles=0x30002 config=0x30002 wifi=true";
+        assert_eq!(features_why(Some(ok), true), None);
+        let no_aep = "landscape=true touchscreen=false aep=false gl-aep=false listed=true gles=0x30001 config=0x30001 wifi=true";
+        assert_eq!(features_why(Some(no_aep), true), None);
+        // the switch-off run: no FEATURE_WIFI
+        let off = "landscape=true touchscreen=false aep=false gl-aep=false listed=true gles=0x30001 config=0x30001 wifi=false";
+        assert_eq!(features_why(Some(off), false), None);
+        assert!(features_why(Some(off), true).is_some());
+        assert!(features_why(Some(ok), false).is_some());
         for bad in [
             // --features-break: no static permission files
-            "landscape=false touchscreen=false aep=false gl-aep=false listed=false gles=0x30002 config=0x30002",
-            "landscape=true touchscreen=true aep=false gl-aep=false listed=true gles=0x30002 config=0x30002",
-            "landscape=true touchscreen=false aep=false gl-aep=false listed=true gles=0x0 config=0x0",
-            "landscape=true touchscreen=false aep=false gl-aep=false listed=true gles=0x30002 config=0x30001",
+            "landscape=false touchscreen=false aep=false gl-aep=false listed=false gles=0x30002 config=0x30002 wifi=true",
+            "landscape=true touchscreen=true aep=false gl-aep=false listed=true gles=0x30002 config=0x30002 wifi=true",
+            "landscape=true touchscreen=false aep=false gl-aep=false listed=true gles=0x0 config=0x0 wifi=true",
+            "landscape=true touchscreen=false aep=false gl-aep=false listed=true gles=0x30002 config=0x30001 wifi=true",
             // the host GL lists AEP, the device does not advertise it
-            "landscape=true touchscreen=false aep=false gl-aep=true listed=true gles=0x30002 config=0x30002",
+            "landscape=true touchscreen=false aep=false gl-aep=true listed=true gles=0x30002 config=0x30002 wifi=true",
             // advertised, the app's GL does not list it
-            "landscape=true touchscreen=false aep=true gl-aep=false listed=true gles=0x30002 config=0x30002",
+            "landscape=true touchscreen=false aep=true gl-aep=false listed=true gles=0x30002 config=0x30002 wifi=true",
         ] {
-            assert!(features_why(Some(bad)).is_some(), "{bad}");
+            assert!(features_why(Some(bad), true).is_some(), "{bad}");
         }
-        assert!(features_why(None).is_some());
+        assert!(features_why(None, true).is_some());
     }
 
     /// A good end passes; the break (services SIGKILLed: no stop line, only the power-of-two line 2, lower bounds in the summary, no binderd exit line) fails on each count.

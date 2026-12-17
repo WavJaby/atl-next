@@ -311,6 +311,7 @@ public class ParcelTruth {
         // IPackageInstallerSession.setChecksums' array element: a SHA-256 of 32 bytes (no padding) and a length that needs padding
         check("Checksum", new android.content.pm.Checksum(android.content.pm.Checksum.TYPE_WHOLE_SHA256, new byte[] {1, 2, 3, 4, 5}), android.content.pm.Checksum.CREATOR);
         networkStats();
+        wifiInfo();
         // IPackageManager.getInstallSourceInfo: every name set (String8 update owner included) and a package source; then the services' answer, all null (no installer of record)
         check("InstallSourceInfo", new android.content.pm.InstallSourceInfo("com.example.init", null, "com.example.orig", "com.example.inst", "com.example.owner", 3),
                 android.content.pm.InstallSourceInfo.CREATOR);
@@ -2185,6 +2186,20 @@ public class ParcelTruth {
                 .setWifiNetworkKeys(java.util.Set.of("atl-key"))
                 .setMeteredness(android.net.NetworkStats.METERED_YES)
                 .build(), android.net.NetworkTemplate.CREATOR);
+    }
+
+    /// IWifiManager.getConnectionInfo's answer: a connection with an SSID, BSSID, network id and security type set (the SSID present path), and the same copied with every redaction
+    /// (NetworkCapabilities REDACT_FOR_ACCESS_FINE_LOCATION 1 | REDACT_FOR_LOCAL_MAC_ADDRESS 2 | REDACT_FOR_NETWORK_SETTINGS 4), the shape the wifi service sends.
+    static void wifiInfo() {
+        android.net.wifi.WifiInfo info = new android.net.wifi.WifiInfo.Builder()
+                .setSsid(new byte[] {'a', 't', 'l'})
+                .setBssid("02:00:00:00:00:07")
+                .setRssi(-60)
+                .setNetworkId(3)
+                .setCurrentSecurityType(2)
+                .build();
+        check("WifiInfo", info, android.net.wifi.WifiInfo.CREATOR);
+        check("WifiInfo:redacted", info.makeCopy(1L | 2L | 4L), android.net.wifi.WifiInfo.CREATOR);
     }
 
     static void check(String name, Parcelable p, Parcelable.Creator<?> creator) {

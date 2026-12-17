@@ -745,6 +745,31 @@ mirrors = [
     "packages/modules/Connectivity/service/src/com/android/server/ConnectivityService.java#getEnabledConnectivityManagerFeatures",
     "packages/modules/Connectivity/service/src/com/android/server/ConnectivityService.java#ensureSufficientPermissionsForRequest",
     "packages/modules/Connectivity/service/src/com/android/server/ConnectivityService.java#restrictRequestUidsForCallerAndSetRequestorInfo",
+    "packages/modules/Wifi/service/java/com/android/server/wifi/ClientModeImpl.java#getNetworkAgentConfigInternal",
+]
+
+[wifi]
+src = [
+    "crates/atl-services/src/wifi.rs",
+    "crates/atl-parcelables/src/codecs/android/net/wifi/WifiInfo.rs",
+]
+mirrors = [
+    "packages/modules/Wifi/service/java/com/android/server/wifi/WifiServiceImpl.java#getConnectionInfo",
+    "packages/modules/Wifi/service/java/com/android/server/wifi/WifiServiceImpl.java#getScanResults",
+    "packages/modules/Wifi/service/java/com/android/server/wifi/WifiServiceImpl.java#getWifiEnabledState",
+    "packages/modules/Wifi/service/java/com/android/server/wifi/WifiServiceImpl.java#startScan",
+    "packages/modules/Wifi/service/java/com/android/server/wifi/WifiServiceImpl.java#setWifiEnabled",
+    "packages/modules/Wifi/service/java/com/android/server/wifi/WifiServiceImpl.java#acquireMulticastLock",
+    "packages/modules/Wifi/service/java/com/android/server/wifi/WifiServiceImpl.java#releaseMulticastLock",
+    "packages/modules/Wifi/service/java/com/android/server/wifi/WifiServiceImpl.java#isMulticastEnabled",
+    "packages/modules/Wifi/service/java/com/android/server/wifi/WifiServiceImpl.java#acquireWifiLock",
+    "packages/modules/Wifi/service/java/com/android/server/wifi/WifiServiceImpl.java#releaseWifiLock",
+    "packages/modules/Wifi/service/java/com/android/server/wifi/WifiMulticastLockManager.java#acquireLock",
+    "packages/modules/Wifi/service/java/com/android/server/wifi/WifiMulticastLockManager.java#releaseLock",
+    "packages/modules/Wifi/service/java/com/android/server/wifi/WifiLockManager.java#isValidLockMode",
+    "packages/modules/Wifi/framework/java/android/net/wifi/WifiInfo.java#writeToParcel",
+    "packages/modules/Wifi/framework/java/android/net/wifi/WifiInfo.java#reset",
+    "frameworks/base/services/java/com/android/server/SystemServer.java#startOtherServices",
 ]
 
 [permissionmgr]

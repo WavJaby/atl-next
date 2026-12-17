@@ -15,7 +15,7 @@ use crate::{arches, packages, tree};
 const BOOTCLASSPATH: &str = "bootclasspath.txt";
 /// The class jars a test compiles against (javac's bootclasspath, d8's --lib): ART's core, framework, framework-location (android.location), framework-permission-s (android.safetycenter) and framework-connectivity-t (android.net.NetworkStats), each its own boot jar, the API the tests use.
 /// The framework ones are header jars as dependents see them: turbine output after the module's jarjar rules (bp2ninja java.go javaHeaders, Soong compileJavaHeader).
-const JAVAC_BOOT: [&str; 6] = [
+const JAVAC_BOOT: [&str; 8] = [
     "device/core-oj/javac/core-oj.jar",
     "device/core-libart/javac/core-libart.jar",
     "device/framework-minus-apex/jarjar/turbine/framework.jar",
@@ -23,6 +23,9 @@ const JAVAC_BOOT: [&str; 6] = [
     // no dependent module compiles against it, so no header jar exists: the class jar the dex is made from
     "device/framework-permission-s.impl/jarjar/framework-permission-s.jar",
     "device/framework-connectivity-t.impl/jarjar/framework-connectivity-t.jar",
+    // WifiInfo implements framework-connectivity's TransportInfo, which javac must resolve
+    "device/framework-connectivity.impl/jarjar/framework-connectivity.jar",
+    "device/framework-wifi.impl/jarjar/framework-wifi.jar",
 ];
 /// The property service binary, built by cargo into <out>/cargo (the launcher: packages.rs).
 const PROPERTY_SERVICE: &str = "atl-property-service";

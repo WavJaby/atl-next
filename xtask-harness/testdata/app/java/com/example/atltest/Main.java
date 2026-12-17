@@ -1293,6 +1293,7 @@ public class Main extends Activity {
         Log.i("AtlTest", "soundpool: " + soundPool());
         mediaPlayer();
         Log.i("AtlTest", "connectivity: " + connectivity());
+        Log.i("AtlTest", "wifi: " + wifi());
         Log.i("AtlTest", "netactive: " + netActive());
         Log.i("AtlTest", "sync: " + sync());
         Log.i("AtlTest", "permission: " + permission());
@@ -2023,6 +2024,32 @@ public class Main extends Activity {
             String rest = mine == null ? "" : " name=" + mine.processName.equals(getApplicationInfo().processName)
                     + " pkg=" + java.util.Arrays.equals(mine.pkgList, new String[] {getPackageName()}) + " importance=" + mine.importance;
             return "count=" + list.size() + " own=" + own + " uid=" + uid + rest;
+        } catch (Throwable t) {
+            return "threw " + t;
+        }
+    }
+
+    /**
+     * "state=<int> ssid=<s> bssid=<s> mac=<s> netid=<int> supplicant=<name> rssi=<int> speed=<int> freq=<int> scans=<n> held=<bool> released=<bool>": WifiManager as an app reads it
+     * (getWifiState, getConnectionInfo, getScanResults) and one multicast lock acquired and released (each call reaches the service; a refusal throws). "absent" when WifiManager is null (no `wifi` service).
+     */
+    private String wifi() {
+        try {
+            android.net.wifi.WifiManager wm = (android.net.wifi.WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+            if (wm == null) {
+                return "absent";
+            }
+            android.net.wifi.WifiInfo info = wm.getConnectionInfo();
+            android.net.wifi.WifiManager.MulticastLock lock = wm.createMulticastLock("atl:test");
+            lock.acquire();
+            boolean held = lock.isHeld();
+            lock.release();
+            return "state=" + wm.getWifiState() + " ssid=" + info.getSSID() + " bssid=" + info.getBSSID()
+                    + " mac=" + info.getMacAddress() + " netid=" + info.getNetworkId()
+                    + " supplicant=" + info.getSupplicantState() + " rssi=" + info.getRssi()
+                    + " speed=" + info.getLinkSpeed() + " freq=" + info.getFrequency()
+                    + " scans=" + wm.getScanResults().size() + " held=" + held
+                    + " released=" + !lock.isHeld();
         } catch (Throwable t) {
             return "threw " + t;
         }
@@ -3542,7 +3569,8 @@ public class Main extends Activity {
                     + " touchscreen=" + pm.hasSystemFeature(android.content.pm.PackageManager.FEATURE_TOUCHSCREEN)
                     + " aep=" + pm.hasSystemFeature(android.content.pm.PackageManager.FEATURE_OPENGLES_EXTENSION_PACK)
                     + " gl-aep=" + glAep + " listed=" + listed + " gles=0x" + Integer.toHexString(gles)
-                    + " config=0x" + Integer.toHexString(am.getDeviceConfigurationInfo().reqGlEsVersion);
+                    + " config=0x" + Integer.toHexString(am.getDeviceConfigurationInfo().reqGlEsVersion)
+                    + " wifi=" + pm.hasSystemFeature(android.content.pm.PackageManager.FEATURE_WIFI);
         } catch (Throwable t) {
             return "threw " + t;
         }

@@ -6,6 +6,8 @@ true
 true
 --exit-with-last-app
 true
+--network-as-wifi
+true
 --file
 $OUT/egl/libEGL_atl.so=/vendor/lib64/egl/libEGL_atl.so
 --file

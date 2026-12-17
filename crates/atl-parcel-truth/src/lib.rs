@@ -462,6 +462,9 @@ fn round_trip(class: &str, input: &[u8], mode: i32) -> Result<Vec<u8>, String> {
         "android.net.NetworkStats" => round_trip_as::<NetworkStats>(input, mode),
         "android.net.NetworkStatsHistory" => round_trip_as::<NetworkStatsHistory>(input, mode),
         "android.net.NetworkTemplate" => round_trip_as::<NetworkTemplate>(input, mode),
+        "android.net.wifi.WifiInfo" => {
+            round_trip_as::<atl_parcelables::android::net::wifi::WifiInfo>(input, mode)
+        }
         "android.content.pm.ConfigurationInfo" => round_trip_as::<ConfigurationInfo>(input, mode),
         "android.content.pm.InstallSourceInfo" => round_trip_as::<InstallSourceInfo>(input, mode),
         "android.content.pm.PackageInstaller$SessionParams" => {
