@@ -123,6 +123,9 @@ pub mod android {
         pub mod NetworkStatsHistory;
         pub mod NetworkTemplate;
         pub mod Uri;
+        pub mod wifi {
+            pub mod WifiInfo;
+        }
     }
     pub mod os {
         pub mod BatteryProperty;

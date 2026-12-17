@@ -101,15 +101,6 @@ pub struct NetworkError(
     pub String,
 );
 
-/// The kind of link the default route leaves through, as the host's driver reports it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum LinkKind {
-    /// A wireless LAN interface.
-    Wifi,
-    /// Any other interface (wired, virtual): a desktop's default.
-    Ethernet,
-}
-
 /// The system's verdict on reaching the Internet over the default route, as the desktop's network monitor reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Connectivity {
@@ -121,15 +112,13 @@ pub enum Connectivity {
     Full,
 }
 
-/// The host's default network: the link its default route leaves through.
+/// The host's default network: the link its default route leaves through. Its kind (wired, wireless) is not carried: the transport apps see is the device's (atld `--network-as-wifi`), never the link's.
 /// Read where a native program runs, never inside an app sandbox: GIO's monitor there reaches no NetworkManager (no system bus is shown) and falls to another backend; GLib 2.90's systemd one
 /// answers "local" (offline) on a host whose link NetworkManager manages (measured on Arch 2026-11-22). atld reads it; the system services get it over the control connection as [`DefaultNetwork::to_arg`].
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DefaultNetwork {
     /// The interface name (`eth0`, `wlp2s0`).
     pub interface: String,
-    /// Its kind.
-    pub kind: LinkKind,
     /// Its hardware address as the kernel prints it (`aa:bb:..`); `None` where it has none.
     pub hw_address: Option<String>,
     /// Its MTU; `None` where unreadable.
@@ -858,7 +847,6 @@ mod tests {
     fn a_network_survives_its_arg_form() {
         let full = DefaultNetwork {
             interface: "wlp2s0".into(),
-            kind: LinkKind::Wifi,
             hw_address: Some("02:00:00:00:00:01".into()),
             mtu: Some(1500),
             gateways: vec!["192.0.2.1".parse().unwrap(), "fe80::1".parse().unwrap()],
@@ -869,7 +857,6 @@ mod tests {
         };
         let bare = DefaultNetwork {
             interface: "eth0".into(),
-            kind: LinkKind::Ethernet,
             hw_address: None,
             mtu: None,
             gateways: Vec::new(),

@@ -33,7 +33,7 @@ use atl_parcelables::codecs::android::content::Intent::Intent;
 use atl_parcelables::codecs::android::net::LinkProperties::{RTN_UNICAST, RouteInfo};
 use atl_parcelables::codecs::android::net::NetworkCapabilities::*;
 use atl_parcelables::codecs::android::os::Bundle::Value;
-use atl_platform_host::{Connectivity, DefaultNetwork, LinkKind, NetworkSource, PlatformNetwork};
+use atl_platform_host::{Connectivity, DefaultNetwork, NetworkSource, PlatformNetwork};
 use binder::{
     BinderFeatures, DeathRecipient, ExceptionCode, FromIBinder, IBinder, Interface, SpIBinder,
     Status, Strong, ThreadState,
@@ -112,7 +112,9 @@ impl Agent {
     /// The agent of `n` under netId `net_id`. Capabilities: those an Ethernet / Wi-Fi agent declares (INTERNET, NOT_ROAMING, NOT_CONGESTED, NOT_SUSPENDED; NOT_METERED unless metered) on top of the constructor's defaults,
     /// plus what ConnectivityService mixes in for a default network (FOREGROUND, NOT_VCN_MANAGED) and its validation result: VALIDATED for full connectivity, CAPTIVE_PORTAL behind a portal, neither when limited.
     /// Owner, administrator and requestor fields stay unset: networkCapabilitiesRestrictedForCallerPermissions clears them for an unprivileged caller.
-    fn of(n: &DefaultNetwork, net_id: i32) -> Agent {
+    /// Transport: the device's, not the host link's. `as_wifi` (the device has FEATURE_WIFI, atld `--network-as-wifi`) -> the Wi-Fi agent ClientModeImpl registers; else the Ethernet agent
+    /// EthernetNetworkFactory registers, also over a host Wi-Fi link (a device without the Wi-Fi feature has no Wi-Fi transport).
+    fn of(n: &DefaultNetwork, net_id: i32, as_wifi: bool) -> Agent {
         let mut nc = NetworkCapabilities::new();
         nc.capabilities |= bits(&[
             NET_CAPABILITY_INTERNET,
@@ -130,15 +132,17 @@ impl Agent {
             Connectivity::Portal => bits(&[NET_CAPABILITY_CAPTIVE_PORTAL]),
             Connectivity::Limited => 0,
         };
-        let (transport, network_type, type_name, extra_info) = match n.kind {
-            LinkKind::Wifi => (TRANSPORT_WIFI, TYPE_WIFI, "WIFI", None),
+        let (transport, network_type, type_name, extra_info) = if as_wifi {
+            // ClientModeImpl's NetworkAgentConfig: TYPE_WIFI, NETWORKTYPE "WIFI", no legacy extra info
+            (TRANSPORT_WIFI, TYPE_WIFI, "WIFI", None)
+        } else {
             // EthernetNetworkFactory: legacy extra info = the interface's hardware address
-            LinkKind::Ethernet => (
+            (
                 TRANSPORT_ETHERNET,
                 TYPE_ETHERNET,
                 "Ethernet",
                 n.hw_address.clone(),
-            ),
+            )
         };
         nc.transports = bits(&[transport]);
         let routes = n
@@ -283,6 +287,19 @@ struct Shared {
     /// Orders each change with its deliveries (listener, callbacks, sticky): held across apply and publish, never inside `state` or `requests`.
     order: Mutex<()>,
     listener: NetworkListener,
+    /// The device has FEATURE_WIFI: the agent is the Wi-Fi one (Agent::of).
+    as_wifi: bool,
+}
+
+/// The current agent's host network, read by the wifi service (wifi.rs): the one network both services present, no second probe.
+#[derive(Clone)]
+pub struct NetworkView(Arc<Shared>);
+
+impl NetworkView {
+    /// The host network the agent was built from; None = no agent (no default route).
+    pub fn current(&self) -> Option<DefaultNetwork> {
+        self.0.agent().map(|a| a.source)
+    }
 }
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -412,14 +429,12 @@ impl Shared {
             let old = st.agent.clone();
             let new = match (&old, next) {
                 (Some(o), Some(n)) if o.source == n => return,
-                (Some(o), Some(n))
-                    if o.source.interface == n.interface && o.source.kind == n.kind =>
-                {
-                    Some(Agent::of(&n, o.net_id))
+                (Some(o), Some(n)) if o.source.interface == n.interface => {
+                    Some(Agent::of(&n, o.net_id, self.as_wifi))
                 }
                 (_, Some(n)) => {
                     st.last_net_id += 1;
-                    Some(Agent::of(&n, st.last_net_id))
+                    Some(Agent::of(&n, st.last_net_id, self.as_wifi))
                 }
                 (_, None) => None,
             };
@@ -849,14 +864,16 @@ impl IConnectivityManager for ConnectivityService {
 }
 
 /// The service's binder, registered with `addService`, and its watch. The host's network is read at start, after the watch starts (so a change between the two is seen), and again on each watch burst.
-/// `host` asks atld; `sticky` sends the CONNECTIVITY_ACTION broadcasts through the activity manager; `listener` gets the network at each change and once at start (subscribe, then snapshot).
+/// `host` asks atld; `sticky` sends the CONNECTIVITY_ACTION broadcasts through the activity manager; `listener` gets the network at each change and once at start (subscribe, then snapshot);
+/// `as_wifi`: the device has FEATURE_WIFI (Agent::of). Also returns the agent's view for the wifi service.
 pub fn start(
     permissions: Arc<Permissions>,
     packages: Arc<PackageTable>,
     host: HostNetwork,
     sticky: StickyBroadcast,
     listener: NetworkListener,
-) -> io::Result<SpIBinder> {
+    as_wifi: bool,
+) -> io::Result<(SpIBinder, NetworkView)> {
     let shared = Arc::new(Shared {
         permissions,
         state: Mutex::new(State {
@@ -869,6 +886,7 @@ pub fn start(
         sticky,
         order: Mutex::new(()),
         listener,
+        as_wifi,
     });
     let (tx, rx) = std::sync::mpsc::channel();
     match PlatformNetwork.watch(tx) {
@@ -889,13 +907,15 @@ pub fn start(
     }
     shared.refresh(&host);
     shared.publish();
-    Ok(
+    let view = NetworkView(Arc::clone(&shared));
+    Ok((
         BnConnectivityManager::new_binder(
             ConnectivityService { shared },
             BinderFeatures::default(),
         )
         .as_binder(),
-    )
+        view,
+    ))
 }
 
 #[cfg(test)]
@@ -905,8 +925,7 @@ mod tests {
     fn host(connectivity: Connectivity) -> DefaultNetwork {
         DefaultNetwork {
             interface: "eth0".to_owned(),
-            kind: LinkKind::Ethernet,
-            hw_address: None,
+            hw_address: Some("02:00:00:00:00:01".to_owned()),
             gateways: Vec::new(),
             dns: Vec::new(),
             search: None,
@@ -923,9 +942,28 @@ mod tests {
         nc
     }
 
+    /// The transport is the device's (FEATURE_WIFI), whatever the host link is: the same wired host is the Wi-Fi agent (ClientModeImpl: TYPE_WIFI "WIFI", no extra info) with the feature,
+    /// the Ethernet agent (EthernetNetworkFactory: TYPE_ETHERNET "Ethernet", extra info = hardware address) without.
+    #[test]
+    fn the_transport_follows_the_wifi_feature() {
+        let wifi = Agent::of(&host(Connectivity::Full), 100, true);
+        assert_eq!(wifi.capabilities.transports, 1 << 1);
+        assert_eq!(wifi.info.network_type, 1);
+        assert_eq!(wifi.info.type_name.as_deref(), Some("WIFI"));
+        assert_eq!(wifi.info.extra_info, None);
+        let ethernet = Agent::of(&host(Connectivity::Full), 100, false);
+        assert_eq!(ethernet.capabilities.transports, 1 << 3);
+        assert_eq!(ethernet.info.network_type, 9);
+        assert_eq!(ethernet.info.type_name.as_deref(), Some("Ethernet"));
+        assert_eq!(
+            ethernet.info.extra_info.as_deref(),
+            Some("02:00:00:00:00:01")
+        );
+    }
+
     #[test]
     fn a_listen_matches_by_capability_and_transport() {
-        let have = Agent::of(&host(Connectivity::Full), 100).capabilities;
+        let have = Agent::of(&host(Connectivity::Full), 100, false).capabilities;
         assert!(satisfies(&have, &want(&[NET_CAPABILITY_INTERNET])));
         assert!(satisfies(&have, &want(&[NET_CAPABILITY_VALIDATED])));
         assert!(!satisfies(&have, &want(&[NET_CAPABILITY_CAPTIVE_PORTAL])));
@@ -941,9 +979,9 @@ mod tests {
 
     #[test]
     fn a_request_hears_only_the_networks_it_matches() {
-        let full = Agent::of(&host(Connectivity::Full), 100);
-        let limited = Agent::of(&host(Connectivity::Limited), 100);
-        let replaced = Agent::of(&host(Connectivity::Full), 101);
+        let full = Agent::of(&host(Connectivity::Full), 100, false);
+        let limited = Agent::of(&host(Connectivity::Limited), 100, false);
+        let replaced = Agent::of(&host(Connectivity::Full), 101, false);
         let internet = want(&[NET_CAPABILITY_INTERNET]);
         let validated = want(&[NET_CAPABILITY_VALIDATED]);
         assert_eq!(transition(&validated, None, Some(&limited)), []);

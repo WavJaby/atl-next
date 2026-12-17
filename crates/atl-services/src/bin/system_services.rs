@@ -146,7 +146,7 @@ struct Args {
     #[arg(long)]
     no_sensor_service: bool,
     /// Test only: these services (`account`, `appops`, `appwidget`, `batterystats` (with `batteryproperties`), `connectivity`, `deviceidle`, `jobscheduler`, `locale`, `location`,
-    /// `netstats`, `network_management`, `permissionmgr`, `power`, `remote_provisioning`, `rollback`, `shortcut`, `storagestats`, `telephony.registry`, `thermalservice`, `time_zone_detector`, `uimode`, `webviewupdate`) are not registered (repeat).
+    /// `netstats`, `network_management`, `permissionmgr`, `power`, `remote_provisioning`, `rollback`, `shortcut`, `storagestats`, `telephony.registry`, `thermalservice`, `time_zone_detector`, `uimode`, `webviewupdate`, `wifi`) are not registered (repeat).
     /// This deliberately breaks the app gate's line for a service (its manager is then null).
     #[arg(long)]
     omit_service: Vec<String>,
@@ -204,6 +204,9 @@ const JOB_SCHEDULER: &str = "jobscheduler";
 const SENSOR: &str = "sensorservice";
 /// Context.CONNECTIVITY_SERVICE (ConnectivityFrameworkInitializer.registerServiceWrappers looks it up by this name).
 const CONNECTIVITY: &str = "connectivity";
+/// Context.WIFI_SERVICE (WifiFrameworkInitializer); started only with FEATURE_WIFI (SystemServer.startOtherServices).
+const WIFI: &str = "wifi";
+const FEATURE_WIFI: &str = "android.hardware.wifi";
 /// The name PermissionManager's constructor looks IPermissionManager up by (PermissionManager.java getServiceOrThrow("permissionmgr")).
 const PERMISSION_MANAGER: &str = "permissionmgr";
 /// Context.POWER_SERVICE and Context.THERMAL_SERVICE: SystemServiceRegistry builds PowerManager from both (getServiceOrThrow each).
@@ -558,6 +561,7 @@ fn main() -> Result<()> {
     .context("addService activity_task")?;
     let features = system.features;
     let automotive = features.has("android.hardware.type.automotive", 0);
+    let wifi = features.has(FEATURE_WIFI, 0);
     writeln!(
         std::io::stderr(),
         "services: system features {}: {}",
@@ -737,7 +741,7 @@ fn main() -> Result<()> {
         // the host's network comes from atld (control `Network`), never from GIO here: inside the sandbox GIO reaches no NetworkManager (DefaultNetwork doc)
         let host_control = Arc::clone(&network_control);
         let sticky_activity = activity.clone();
-        let connectivity = atl_services::connectivity::start(
+        let (connectivity, network) = atl_services::connectivity::start(
             Arc::clone(&permissions),
             Arc::clone(&table),
             Arc::new(move || host_control.network()),
@@ -745,9 +749,22 @@ fn main() -> Result<()> {
                 sticky_activity.broadcast_as_system_max_api(intent, true, max);
             }),
             jobs.network_listener(),
+            wifi,
         )
         .context("connectivity watch")?;
         binder::add_service(CONNECTIVITY, connectivity).context("addService connectivity")?;
+        // the Wi-Fi connection is the connectivity agent's network: without connectivity (test only) there is none to show
+        if wifi && !a.omit_service.iter().any(|s| s == WIFI) {
+            binder::add_service(
+                WIFI,
+                atl_services::wifi::new_binder(
+                    Arc::clone(&permissions),
+                    Arc::clone(&table),
+                    network,
+                ),
+            )
+            .context("addService wifi")?;
+        }
     }
     if !a.omit_service.iter().any(|s| s == POWER) {
         binder::add_service(

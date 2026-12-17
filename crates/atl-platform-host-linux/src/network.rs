@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The host's default network as a native Linux program sees it: the default route from the kernel's route tables (/proc/net/route, /proc/net/ipv6_route: lowest metric, IPv4 first), the link's kind, address and MTU from sysfs,
+//! The host's default network as a native Linux program sees it: the default route from the kernel's route tables (/proc/net/route, /proc/net/ipv6_route: lowest metric, IPv4 first), the link's address and MTU from sysfs,
 //! the resolver servers and search domains from /etc/resolv.conf (what glibc's stub resolver uses), and the Internet verdict and metered flag from GIO's GNetworkMonitor, which asks NetworkManager (or the portal in a sandbox) where present
 //! and otherwise answers "full" whenever a default route exists (its netlink base). GIO's LOCAL means no route to the Internet: no default network then, whatever the tables say.
 //! Changes: `watch` reports rtnetlink link, address and route events as bursts. It says only that something changed; the caller re-reads `default_network`, which dispatches GIO's queued events before it reads GIO's verdict.
@@ -9,7 +9,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
 use std::sync::mpsc::Sender;
 
-use atl_platform_host_api::{Connectivity, DefaultNetwork, LinkKind, NetworkError, NetworkSource};
+use atl_platform_host_api::{Connectivity, DefaultNetwork, NetworkError, NetworkSource};
 use gtk4::gio;
 use gtk4::gio::prelude::*;
 use nix::errno::Errno;
@@ -165,18 +165,11 @@ impl NetworkSource for HostNetwork {
             .filter_map(|r| r.gateway)
             .collect();
         let sys = Path::new(SYS_NET).join(&route.interface);
-        // the wireless extensions' dir, present for every cfg80211 interface
-        let kind = if sys.join("wireless").exists() {
-            LinkKind::Wifi
-        } else {
-            LinkKind::Ethernet
-        };
         let (dns, search) = resolver(&std::fs::read_to_string(RESOLV_CONF).unwrap_or_default());
         Ok(Some(DefaultNetwork {
             hw_address: read_opt(&sys.join("address")).filter(|a| !a.is_empty()),
             mtu: read_opt(&sys.join("mtu")).and_then(|m| m.parse().ok()),
             interface: route.interface,
-            kind,
             gateways,
             dns,
             search,

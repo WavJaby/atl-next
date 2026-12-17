@@ -631,6 +631,8 @@ pub struct Runtime {
     invalidate_owner_check: bool,
     /// POST_NOTIFICATIONS starts granted (atld `--grant-notifications`, the desktop default on) unless this is cleared: the app gate's switch-off run, AOSP's denied state.
     grant_notifications: bool,
+    /// The device has Wi-Fi and the host network is one Wi-Fi connection (atld `--network-as-wifi`, the desktop default on) unless this is cleared: the app gate's switch-off run, AOSP without Wi-Fi.
+    network_as_wifi: bool,
     /// A vendor setup wizard is not the boot HOME (atld `--skip-setup-wizard`, the desktop default on) unless this is cleared: AOSP's HOME resolution.
     skip_setup_wizard: bool,
     /// A package whose live activity its own update killed is started again (atld `--relaunch-after-update`, the desktop default on) unless this is cleared: AOSP leaves it stopped.
@@ -1288,6 +1290,7 @@ impl Runtime {
             account_add: true,
             invalidate_owner_check: false,
             grant_notifications: true,
+            network_as_wifi: true,
             skip_setup_wizard: true,
             relaunch_after_update: true,
             partial_multi_arch: true,
@@ -1883,6 +1886,12 @@ impl Runtime {
     /// atld `--grant-notifications false`: POST_NOTIFICATIONS starts denied (AOSP). The app gate's switch-off run expects the dismissed request (`[-1]`).
     pub fn without_grant_notifications(mut self) -> Self {
         self.grant_notifications = false;
+        self
+    }
+
+    /// atld `--network-as-wifi false`: no FEATURE_WIFI, no `wifi` service, the host network as Ethernet (AOSP without Wi-Fi). The app gate's switch-off run.
+    pub fn without_network_as_wifi(mut self) -> Self {
+        self.network_as_wifi = false;
         self
     }
 
@@ -2557,6 +2566,7 @@ impl Runtime {
         session.mouse_touch = self.mouse_touch;
         session.esc_back = self.esc_back;
         session.exit_with_last_app = self.exit_with_last_app;
+        session.network_as_wifi = self.network_as_wifi;
         session.flatpak_spawn = self.webspawn;
         // a remote target has no libc++ of its own: the bundle's `lib/` (relocated from `llvm_lib`) joins the runtime's library path there
         if matches!(self.site, remote::Site::Remote(_)) {

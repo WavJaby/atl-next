@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Java `android.os.Parcel` primitives over libbinder_rs's parcel (AOSP's C++ Parcel underneath), byte for byte as Parcel.java / Parcel.cpp write them.
-//! - int / long / float: native-endian, 4-byte aligned (Parcel.cpp writeInt32 / writeInt64 / writeFloat); Java's writeBoolean is writeInt(0|1), readBoolean `!= 0`.
+//! - int / long / float / double: native-endian, 4-byte aligned (Parcel.cpp writeInt32 / writeInt64 / writeFloat / writeDouble); Java's writeBoolean is writeInt(0|1), readBoolean `!= 0`.
 //! - String16 (Java writeString / writeString16): libbinder_rs `Option<String>` (AParcel_writeString -> Parcel::writeString16): int32 UTF-16 length or -1, the units, a 0 unit, padded to 4.
 //! - String8 (Java writeString8 -> Parcel::writeString8): int32 byte length or -1, the UTF-8 bytes, a 0 byte, zero-padded to 4. libbinder_rs has no String8, so it goes as int32 words: same bytes.
 //! - binder (writeStrongBinder): libbinder_rs `Option<SpIBinder>`; null writes no object, so the parcel stays marshallable.
@@ -28,6 +28,12 @@ pub fn w_f32(p: &mut In<'_>, v: f32) -> Result<()> {
     p.write(&v)
 }
 pub fn r_f32(p: &In<'_>) -> Result<f32> {
+    p.read()
+}
+pub fn w_f64(p: &mut In<'_>, v: f64) -> Result<()> {
+    p.write(&v)
+}
+pub fn r_f64(p: &In<'_>) -> Result<f64> {
     p.read()
 }
 /// Java writeBoolean / `writeInt(b ? 1 : 0)`.

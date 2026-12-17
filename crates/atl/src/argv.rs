@@ -12,10 +12,11 @@ use crate::tree::{Error, Tree};
 /// What one launch chooses beyond the tree: the product flags of atld, in the order [`atld_argv`] emits them.
 #[derive(Clone, Debug)]
 pub struct Session {
-    /// The desktop adaptations (CLAUDE.md behaviour decision 2): the left mouse button as one finger, Esc as Back, the run ends with its last app.
+    /// The desktop adaptations (CLAUDE.md behaviour decision 2): the left mouse button as one finger, Esc as Back, the run ends with its last app, the host network as Wi-Fi.
     pub mouse_touch: bool,
     pub esc_back: bool,
     pub exit_with_last_app: bool,
+    pub network_as_wifi: bool,
     /// The runtime root atld builds (`--root`).
     pub root: PathBuf,
     pub data_root: PathBuf,
@@ -52,6 +53,7 @@ impl Session {
             mouse_touch: true,
             esc_back: true,
             exit_with_last_app: true,
+            network_as_wifi: true,
             root,
             data_root,
             flatpak_spawn: true,
@@ -90,6 +92,8 @@ pub fn atld_argv(tree: &Tree, session: &Session) -> Result<Vec<OsString>, Error>
         os(flag(session.esc_back)),
         os("--exit-with-last-app"),
         os(flag(session.exit_with_last_app)),
+        os("--network-as-wifi"),
+        os(flag(session.network_as_wifi)),
     ]);
     for (host, at) in &tree.placed {
         a.push("--file".into());

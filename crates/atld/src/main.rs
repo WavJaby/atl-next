@@ -296,6 +296,11 @@ struct Args {
     /// On by default; `--esc-back false` is exact AOSP's map. Passed to the services, which serve the map.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     esc_back: bool,
+    /// Desktop adaptation: the device has Wi-Fi (FEATURE_WIFI, so the `wifi` service runs) and the host's default network, wired or not, is shown to apps as one connected Wi-Fi network
+    /// (TYPE_WIFI / TRANSPORT_WIFI, SSID and BSSID redacted). Many apps and stores require Wi-Fi or call WifiManager without a null check.
+    /// On by default; `--network-as-wifi false` is exact AOSP for a device without Wi-Fi: no feature, no `wifi` service, the host's network as Ethernet.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    network_as_wifi: bool,
     /// Desktop adaptation: the run ends (status 0) once the last app process ends after its window was closed or it finished its last activity, or exited 0 by itself (the services'
     /// control `LastAppEnded`), so nothing stays running after the window is gone. AOSP's system_server outlives its apps. Default: on with `--ui`, off headless; `false` = the run ends only
     /// on `stop`, the `--run-class` command's exit or the services' exit.
@@ -1001,6 +1006,8 @@ const FEATURE_OPENGLES_AEP: (&str, i32) = ("android.hardware.opengles.aep", 0);
 /// PackageManager.FEATURE_WEBVIEW (frameworks/native/data/etc/android.software.webview.xml): declared when the web engine module loads (the `webview-probe` process, webview plan S6); absent -> apps
 /// get AOSP's no-WebView device (getProvider throws UnsupportedOperationException). The provider package ships with every runtime; without the feature AOSP never asks for it.
 const FEATURE_WEBVIEW: (&str, i32) = ("android.software.webview", 0);
+/// PackageManager.FEATURE_WIFI (frameworks/native/data/etc/android.hardware.wifi.xml): `--network-as-wifi`. The services start `wifi` and present the network as Wi-Fi from it alone.
+const FEATURE_WIFI: (&str, i32) = ("android.hardware.wifi", 0);
 /// atld's first argument that makes it the web engine probe instead of a run: load the module (atl_platform_ui::probe_web_engine), say why on stderr, exit 0 when it loaded. atld starts it through
 /// the broker with the apps' library path, so the module resolves as an app's first WebView call resolves it, and GTK never loads into atld.
 const PROBE_WEB_ENGINE: &str = "--probe-web-engine";
@@ -3422,6 +3429,9 @@ fn run(a: &Args) -> Result<ExitCode> {
     if a.ui.is_some() && a.mouse_touch {
         // the left button is one finger on SOURCE_TOUCHSCREEN: a single-touch screen, as AOSP's android.hardware.touchscreen.xml declares it (no multitouch: one pointer)
         host_features.extend(FEATURES_TOUCHSCREEN);
+    }
+    if a.network_as_wifi {
+        host_features.push(FEATURE_WIFI);
     }
     // whether the apps' GPUs import a gralloc buffer, as the probe of the path that runs reports it (node::IMPORT_LINE): gralloc's allocator tier
     let mut imports = None;

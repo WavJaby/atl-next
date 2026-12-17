@@ -219,4 +219,6 @@ pub mod volume_listeners;
 #[cfg(feature = "converter")]
 pub mod webview_update;
 #[cfg(feature = "converter")]
+pub mod wifi;
+#[cfg(feature = "converter")]
 pub mod window;

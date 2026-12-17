@@ -318,6 +318,7 @@ fn atl_run_plans_the_product_launch() {
         ("--mouse-touch", "true"),
         ("--esc-back", "true"),
         ("--exit-with-last-app", "true"),
+        ("--network-as-wifi", "true"),
         ("--ui", "gtk"),
         ("--landlock", "required"),
         ("--launch", "org.example.app"),
