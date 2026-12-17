@@ -43,7 +43,7 @@ exports = ["atl-android-paths"]
 [data-root]
 crates = ["atl-data-root"]
 exports = ["atl-data-root"]
-uses = ["platform-host", "android-paths"]
+uses = ["platform-host", "android-paths", "flock"]
 
 # M2 wiring: binderd, servicemanager, the services and the apps, each a process started through the broker; serves the services' process control; the install step reads the package records (services' plain types); the VINTF manifests declare the graphics HALs (gralloc's definitions); the system font files come from the desktop's fonts (fonts); the run's end summary parses every process's counter lines (diag); its web engine probe loads the WebView module through the facade (platform-ui) to decide FEATURE_WEBVIEW; the services' notifications go to the desktop through platform-host under the app's desktop id (launch: `app_id`)
 [atld]
@@ -309,7 +309,7 @@ crates = ["xtask"]
 exports = ["xtask"]
 # services-types: the package manifest records xtask writes for atld and the AppOpInfo table (step tables); android-paths: the roots its android-paths check step scans for; fonts-table: the tables step checks fonts.toml
 # exec-fixture: its tests write their fake executables with write_exe (dev-dependency)
-uses = ["layout", "services-types", "android-paths", "fonts-table", "exec-fixture", "apk-sig"]
+uses = ["layout", "services-types", "android-paths", "fonts-table", "exec-fixture", "apk-sig", "flock"]
 
 # the product launcher (plan remote-install RI1): the install table (every host path atld reads, with its place in an install root and its component), the one composer of atld's command line (`atld_argv`: `atl run` and the test harness both call it) and `atl run`; atl-launch (GPU choice, `.desktop`) stays its own module
 # android-paths: the keyboard files' Android paths; apk-sig: the package name of an APK; broker: atl-specialize's `Landlock`, the one type of atld's `--landlock` setting (`Session`, `atl run --landlock`); data-root: the data root `atl run` stamps and resolves
@@ -328,6 +328,11 @@ uses = ["xtask", "layout", "broker", "services-types", "gralloc", "platform-host
 [exec-fixture]
 crates = ["atl-exec-fixture"]
 exports = ["atl-exec-fixture"]
+
+# the held flock that unlocks on drop, so a child forked by another thread cannot keep a released lock until its exec; every flock the workspace takes in process goes through it
+[flock]
+crates = ["atl-flock"]
+exports = ["atl-flock"]
 
 # the test environment's Wayland wire client: requests written by hand, events read by roundtrip, and the fd forwarding the window proxy shares. Test-environment only: no product crate depends on it
 [wayland-wire]

@@ -313,6 +313,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "atl-android-paths",
+ "atl-flock",
  "atl-platform-host",
  "rustix",
 ]
@@ -387,6 +388,13 @@ version = "0.0.0"
 dependencies = [
  "atl-broker",
  "libc",
+ "rustix",
+]
+
+[[package]]
+name = "atl-flock"
+version = "0.0.0"
+dependencies = [
  "rustix",
 ]
 
@@ -3131,6 +3139,7 @@ dependencies = [
  "atl-android-paths",
  "atl-apk-sig",
  "atl-exec-fixture",
+ "atl-flock",
  "atl-fonts-table",
  "atl-layout",
  "atl-services-types",

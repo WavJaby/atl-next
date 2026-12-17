@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 
-use crate::flock::{Flock, Mode};
+use atl_flock::{Flock, Mode};
 
 /// Ticket counter: the same process queues several tickets from several threads in one nanosecond.
 static TICKETS: AtomicU64 = AtomicU64::new(0);

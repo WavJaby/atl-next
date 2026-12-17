@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use atl_android_paths::valid_package_name;
+use atl_flock::{Flock, Mode};
 
 /// The Android partitions a per-user partition source may hold, as their paths in the runtime root (`/product`, `/system_ext`); the source dir names are these without `/`.
 pub const PARTITION_SOURCES: [&str; 2] =
@@ -90,20 +91,21 @@ pub fn prepare_checkin(data_root: &Path) -> Result<PathBuf> {
     Ok(checkin)
 }
 
-/// The data root's lock (shared-atld T3): `flock(LOCK_EX | LOCK_NB)` on `<data_root>/.lock`, held while the returned file lives (the kernel drops it with the process: a crash leaves no stale lock).
+/// The data root's lock (shared-atld T3): `flock(LOCK_EX | LOCK_NB)` on `<data_root>/.lock`, held while the returned [`Flock`] lives and free as soon as it drops (the kernel drops it with the process: a crash leaves no stale lock).
 /// The holder's pid is written into the file; a second atld on the root fails naming it.
-pub fn lock(data_root: &Path) -> Result<std::fs::File> {
-    use rustix::fs::{FlockOperation, flock};
+pub fn lock(data_root: &Path) -> Result<Flock> {
     std::fs::create_dir_all(data_root)?;
     let path = data_root.join(".lock");
-    let mut file = std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(&path)
         .with_context(|| format!("opening {}", path.display()))?;
-    if flock(&file, FlockOperation::NonBlockingLockExclusive).is_err() {
+    let Some(mut lock) = Flock::try_take(file, Mode::Exclusive)
+        .with_context(|| format!("flock {}", path.display()))?
+    else {
         let holder = std::fs::read_to_string(&path).unwrap_or_default();
         anyhow::bail!(
             "data root {}: in use by atld pid {} ({} is locked)",
@@ -111,11 +113,12 @@ pub fn lock(data_root: &Path) -> Result<std::fs::File> {
             holder.trim(),
             path.display()
         );
-    }
+    };
+    let file = lock.file();
     file.set_len(0)?;
     write!(file, "{}", std::process::id())?;
     file.flush()?;
-    Ok(file)
+    Ok(lock)
 }
 
 /// The layout version this build reads and writes; bumped by a change an older build cannot read.

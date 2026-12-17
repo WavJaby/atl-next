@@ -21,9 +21,9 @@ use std::time::{Duration, Instant};
 
 use rustix::fs::{Mode as RawMode, OFlags};
 
-use crate::flock::{Flock, Mode};
 use crate::timing::PoolWaits;
 use anyhow::{Context, Result, bail, ensure};
+use atl_flock::{Flock, Mode};
 
 use crate::ws_config::{self, PoolConfig};
 

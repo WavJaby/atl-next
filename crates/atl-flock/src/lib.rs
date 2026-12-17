@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 //! A held `flock`, released by an explicit unlock on drop.
 //!
-//! A flock belongs to the open file description. A child that any thread of this process forks shares that description until the child's exec (`O_CLOEXEC` acts only at exec), so closing our fd alone leaves the lock held for that window: a lock this process just "released" reads as busy to the next taker. `LOCK_UN` frees the description's lock whatever fds still share it, so [`Flock`] unlocks before its file closes. Every flock xtask takes goes through this type -- a bare `File` + `flock` reopens the race.
-//! OFD (`F_OFD_SETLK`) locks share the description the same way; POSIX record locks are not inherited but do not exclude threads of one process, which the pool and dir locks rely on.
+//! A flock belongs to the open file description. A child that any thread of this process forks shares that description until the child's exec (`O_CLOEXEC` acts only at exec), so closing our fd alone leaves the lock held for that window: a lock this process just "released" reads as busy to the next taker. `LOCK_UN` frees the description's lock whatever fds still share it, so [`Flock`] unlocks before its file closes. Every flock this workspace takes in process goes through this type -- a bare `File` + `flock` reopens the race. A lock meant to outlive this process in children that inherit the fd is kept in `ManuallyDrop`.
+//! OFD (`F_OFD_SETLK`) locks share the description the same way; POSIX record locks are not inherited but do not exclude threads of one process, which xtask's pool and dir locks rely on.
+#![forbid(unsafe_code)]
 
 use rustix::fs::{FlockOperation, flock};
 use std::fs::File;
@@ -85,7 +86,7 @@ mod tests {
     /// The race itself: a bare file's flock, closed while a forked child still shares its description, reads as held.
     #[test]
     fn a_closed_file_lock_stays_held_by_a_pending_fork() {
-        let p = std::env::temp_dir().join(format!("xtask-flock-bare-{}", std::process::id()));
+        let p = std::env::temp_dir().join(format!("atl-flock-bare-{}", std::process::id()));
         let file = open(&p);
         flock(&file, FlockOperation::NonBlockingLockExclusive).expect("free");
         let child = pending_fork(&file);
@@ -102,7 +103,7 @@ mod tests {
     /// The fix: a dropped Flock is free at once, a pending fork or not.
     #[test]
     fn a_dropped_flock_is_free_despite_a_pending_fork() {
-        let p = std::env::temp_dir().join(format!("xtask-flock-{}", std::process::id()));
+        let p = std::env::temp_dir().join(format!("atl-flock-{}", std::process::id()));
         let mut held = Flock::try_take(open(&p), Mode::Exclusive)
             .unwrap()
             .expect("free");

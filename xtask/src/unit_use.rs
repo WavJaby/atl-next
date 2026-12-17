@@ -24,8 +24,8 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::flock::{Flock, Mode};
 use crate::{cargo_lock, timing};
+use atl_flock::{Flock, Mode};
 
 /// JSON messages on stdout; diagnostics stay rendered on stderr.
 const MESSAGE_FORMAT: &str = "--message-format=json-render-diagnostics";

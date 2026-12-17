@@ -11,6 +11,7 @@ publish.workspace = true
 anyhow.workspace = true
 atl-android-paths = { path = "../crates/atl-android-paths" }
 atl-fonts-table = { path = "../crates/atl-fonts-table" }
+atl-flock = { path = "../crates/atl-flock" }
 atl-layout = { path = "../crates/atl-layout" }
 # the APK certificate reader (test APKs' signers): one implementation, shared with the user-supplied Google apps import
 atl-apk-sig = { path = "../crates/atl-apk-sig" }

@@ -70,8 +70,10 @@ fn the_probe_reads_the_project_dir() {
     assert!(found.installed && found.root && !found.imported && !found.busy);
     std::fs::create_dir_all(dir.join("data/atl-gapps/partitions")).unwrap();
     assert!(read().imported);
-    let lock = atl_data_root::lock(&dir.join("data/atl-gapps")).unwrap();
+    let mut lock = atl_data_root::lock(&dir.join("data/atl-gapps")).unwrap();
     assert!(read().busy);
+    // what a child forked by another test thread holds until its exec: the same open file description. The dropped lock must read free all the same.
+    let _pending_fork = lock.file().try_clone().unwrap();
     drop(lock);
     assert!(!read().busy);
     std::fs::remove_dir_all(&dir).unwrap();

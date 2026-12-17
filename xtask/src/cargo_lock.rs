@@ -206,10 +206,11 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("temp dir");
         let lock = dir.join("lock");
         let file = std::fs::File::create(&lock).expect("lock file");
-        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
-            .expect("flock");
+        let flock = atl_flock::Flock::try_take(file, atl_flock::Mode::Exclusive)
+            .expect("flock")
+            .expect("free");
         let held = holder(&lock);
-        drop(file);
+        drop(flock);
         let _ = std::fs::remove_dir_all(&dir);
         let held = held.expect("the holder of a flock held here");
         assert!(

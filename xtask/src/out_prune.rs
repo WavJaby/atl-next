@@ -21,9 +21,9 @@ use anyhow::{Context, Result, bail};
 use rustix::fs::{Mode as RawMode, OFlags, ResolveFlags};
 
 use crate::build_pool;
-use crate::flock::{Flock, Mode};
 use crate::out;
 use crate::unit_use::{self, BUILD, DEPS, EXAMPLES, FINGERPRINT};
+use atl_flock::{Flock, Mode};
 
 /// Default `--older-than`, in days: a unit no cargo build used for this long is stale. First guess, not measured. A shorter cutoff frees more but recompiles stable dependencies more often; a rebuilt dependency also recompiles its dependents (2026-11-08: pruning one unit recompiled it and its dependent crate). Re-fit from the rebuild counts after a few lands.
 pub const PRUNE_AFTER_DAYS: u64 = 14;

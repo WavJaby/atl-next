@@ -254,7 +254,7 @@ fn update_is_refused_while_a_process_runs_from_the_slot() {
     ctx.copy(Mode::Install, &src, &m1, "install", true, false)
         .unwrap();
     let sleeper = project.join("install/lib/sleeper");
-    std::fs::copy("/bin/sleep", &sleeper).unwrap();
+    atl_exec_fixture::copy_exe(Path::new("/bin/sleep"), &sleeper);
     let mut child = Child(
         std::process::Command::new(&sleeper)
             .arg("30")

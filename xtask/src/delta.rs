@@ -19,9 +19,9 @@ use anyhow::{Context, Result, bail, ensure};
 use atl_layout::Layout;
 
 use crate::build_pool;
-use crate::flock::{Flock, Mode};
 use crate::out;
 use crate::ws_config::DeltaConfig;
+use atl_flock::{Flock, Mode};
 
 /// In a ram dir's mount point (outside every namespace): `base=<commit>` and `store=<path>`.
 pub const RECORD: &str = ".delta";
@@ -1445,7 +1445,7 @@ pub fn enter(
             println!("{line}");
         }
     }
-    // every process of the namespace inherits the fd, and the lock is never unlocked by hand: it lives while any of them does (crate::flock's unlock-on-drop would free it for all)
+    // every process of the namespace inherits the fd, and the lock is never unlocked by hand: it lives while any of them does (atl_flock::Flock's unlock-on-drop would free it for all)
     let mut lock = std::mem::ManuallyDrop::new(lock);
     rustix::io::fcntl_setfd(&*lock.file(), rustix::io::FdFlags::empty())
         .context("keeping the mount lock across exec")?;

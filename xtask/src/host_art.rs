@@ -766,7 +766,7 @@ fn boot_image(out: &Path, isa: &str, art: &Path, lib: &Path, boot: &[PathBuf]) -
         .write(true)
         .open(&lock_path)
         .with_context(|| format!("opening {}", lock_path.display()))?;
-    let _lock = crate::flock::Flock::take(lock_file, crate::flock::Mode::Exclusive)
+    let _lock = atl_flock::Flock::take(lock_file, atl_flock::Mode::Exclusive)
         .with_context(|| format!("flock {}", lock_path.display()))?;
     // ANDROID_ROOT / --android-root: an empty dir, as Soong's out/empty (the image reads nothing from it)
     let (data, empty) = (tmp.join("data"), tmp.join("empty"));

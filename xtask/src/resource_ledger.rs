@@ -19,8 +19,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::build_pool::{self, Demand};
-use crate::flock::{Flock, Mode};
 use crate::out;
+use atl_flock::{Flock, Mode};
 
 /// The ledger's file name under [`out::POOL`].
 pub const LEDGER: &str = "resource-ledger.tsv";
