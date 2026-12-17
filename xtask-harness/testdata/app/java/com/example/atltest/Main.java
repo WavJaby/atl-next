@@ -1309,6 +1309,8 @@ public class Main extends Activity {
         Log.i("AtlTest", "uimode: " + uiMode());
         Log.i("AtlTest", "locale: " + locales());
         Log.i("AtlTest", "shortcut: " + shortcuts());
+        Log.i("AtlTest", "netmgmt: " + networkManagement());
+        Log.i("AtlTest", "tzdetector: " + timeZoneDetector());
         Log.i("AtlTest", "keyguard: " + keyguard());
         Log.i("AtlTest", "credential: " + credential());
         Log.i("AtlTest", "crossprofileapps: " + crossProfile());
@@ -2563,6 +2565,53 @@ public class Main extends Activity {
      * LocaleManager: the fixture's own app locales (none set: the empty list, printed "[]"); the system locales, "config" when they equal the app Configuration's (one source), else their tags;
      * another package's app locales without READ_APP_SPECIFIC_LOCALES ("android") and an unknown package's, each what it threw. "absent" when getSystemService returns null; else what it threw.
      */
+    /** One raw AIDL transaction on a service found by name: the exception class name when the reply carries one, else the int that follows ("ok" for a void reply). code = the method's 1-based position in the AIDL file. */
+    private static String rawCall(String service, String descriptor, int code, int... args) throws Exception {
+        android.os.IBinder b = (android.os.IBinder) Class.forName("android.os.ServiceManager").getMethod("getService", String.class).invoke(null, service);
+        android.os.Parcel d = android.os.Parcel.obtain();
+        android.os.Parcel r = android.os.Parcel.obtain();
+        try {
+            d.writeInterfaceToken(descriptor);
+            for (int a : args) {
+                d.writeInt(a);
+            }
+            b.transact(android.os.IBinder.FIRST_CALL_TRANSACTION + code - 1, d, r, 0);
+            r.readException();
+            return r.dataAvail() >= 4 ? String.valueOf(r.readInt()) : "ok";
+        } catch (Throwable t) {
+            return t.getClass().getSimpleName();
+        } finally {
+            d.recycle();
+            r.recycle();
+        }
+    }
+
+    /** network_management (INetworkManagementService, found by name as StrictMode does): isBandwidthControlEnabled, listInterfaces and the own-uid setUidCleartextNetworkPolicy. "absent" without the service. */
+    private String networkManagement() {
+        try {
+            if (Class.forName("android.os.ServiceManager").getMethod("getService", String.class).invoke(null, "network_management") == null) {
+                return "absent";
+            }
+            String d = "android.os.INetworkManagementService";
+            return "bandwidth=" + rawCall("network_management", d, 22) + " list=" + rawCall("network_management", d, 3)
+                    + " own=" + rawCall("network_management", d, 21, android.os.Process.myUid(), 0);
+        } catch (Throwable t) {
+            return "threw " + t;
+        }
+    }
+
+    /** time_zone_detector: the manager SystemServiceRegistry builds (null without the service) and getCapabilitiesAndConfig, which enforces MANAGE_TIME_AND_ZONE_DETECTION. */
+    private String timeZoneDetector() {
+        try {
+            if (getSystemService("time_zone_detector") == null) {
+                return "absent";
+            }
+            return "manager=yes capabilities=" + rawCall("time_zone_detector", "android.app.timezonedetector.ITimeZoneDetectorService", 1);
+        } catch (Throwable t) {
+            return "threw " + t;
+        }
+    }
+
     private String locales() {
         try {
             android.app.LocaleManager lm = getSystemService(android.app.LocaleManager.class);

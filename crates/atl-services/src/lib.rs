@@ -139,6 +139,8 @@ pub mod netstats;
 #[cfg(feature = "converter")]
 pub mod netstats_session;
 #[cfg(feature = "converter")]
+pub mod network_management;
+#[cfg(feature = "converter")]
 pub mod notification;
 #[cfg(feature = "converter")]
 pub mod notification_channels;
@@ -196,6 +198,8 @@ pub mod storage_stats;
 pub mod system_config;
 #[cfg(feature = "converter")]
 pub mod telephony_registry;
+#[cfg(feature = "converter")]
+pub mod time_zone_detector;
 #[cfg(feature = "converter")]
 mod token;
 #[cfg(feature = "converter")]

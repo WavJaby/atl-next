@@ -239,7 +239,7 @@ const MEDIAPLAYER: &str = "AtlTest: mediaplayer: ";
 const MEDIAPLAYER_START: &str = "MediaPlayerNative: start called in state 1";
 /// The names for which an ordinary app's getSystemService answers null today (`!`: throws): services ATL does not publish, or that a phone also hides from an app without the hardware or the permission.
 /// The literal is what the run shows, not what a phone answers: publishing a service takes its name out.
-const NULL_SERVICES: &str = "adb advanced_protection ambient_context app_function app_hibernation app_prediction attestation_verification authentication_policy blocked_numbers broadcastradio bugreport color_display! consumer_ir content_capture contexthub contextual_search dataloader_manager device_lock device_state! dream dynamic_system ecm_enhanced_confirmation ethernet face file_integrity fingerprint font game hardware_properties hdmi_control healthconnect incremental intrusion_detection ipsec iris lights media_metrics media_quality media_router! midi nearby netd netpolicy network_score network_watchlist oem_lock on_device_intelligence pac_proxy people permission_controller! persistent_data_block ranging reboot_readiness recovery role rttmanager search! search_ui security_state sensor_privacy serial servicediscovery shared_connectivity smartspace soundtrigger supervision system_update test_network! textservices time_detector time_manager time_zone_detector translation transparency tv_ad tv_input tv_interactive_app tv_tuner_resource_mgr ui_translation usb uwb virtualdevice virtualization vpn_management! vrmanager wallpaper_effects_generation wearable_sensing webviewupdate wifi wifi_usd wifiaware wifip2p wifirtt wifiscanner";
+const NULL_SERVICES: &str = "adb advanced_protection ambient_context app_function app_hibernation app_prediction attestation_verification authentication_policy blocked_numbers broadcastradio bugreport color_display! consumer_ir content_capture contexthub contextual_search dataloader_manager device_lock device_state! dream dynamic_system ecm_enhanced_confirmation ethernet face file_integrity fingerprint font game hardware_properties hdmi_control healthconnect incremental intrusion_detection ipsec iris lights media_metrics media_quality media_router! midi nearby netd netpolicy network_score network_watchlist oem_lock on_device_intelligence pac_proxy people permission_controller! persistent_data_block ranging reboot_readiness recovery role rttmanager search! search_ui security_state sensor_privacy serial servicediscovery shared_connectivity smartspace soundtrigger supervision system_update test_network! textservices time_detector time_manager translation transparency tv_ad tv_input tv_interactive_app tv_tuner_resource_mgr ui_translation usb uwb virtualdevice virtualization vpn_management! vrmanager wallpaper_effects_generation wearable_sensing webviewupdate wifi wifi_usd wifiaware wifip2p wifirtt wifiscanner";
 
 /// Main.onCreate's lines for services an app reaches through a manager that is null without them: (servicemanager name, line prefix, expected value; None = derived from the host, [`service_want`]). A missing service logs `absent`.
 /// connectivity: [`connectivity_want`].
@@ -255,6 +255,9 @@ const NULL_SERVICES: &str = "adb advanced_protection ambient_context app_functio
 /// shortcut: Main.shortcuts against ShortcutService (svc/pm/ShortcutService.java): max 15 per activity (DEFAULT_MAX_SHORTCUTS_PER_ACTIVITY :182), icon 96 dp (:188), not rate-limited = calls left (the fixture is in front: getApiCallCount resets for a foreground uid, ShortcutPackage :695), no launcher to pin -> pinSupported false; set [a, b] + add [c] answer true; ids come out in ArrayMap order
 /// (String.hashCode "a" 97 < "b" 98 < "c" 99) with ranks 0..2 by adjustRanks (set's implicit ranks, then the added one last); nothing pinned; removing b re-ranks c to 1; 16 at once exceed 15 for the
 /// one activity (enforceMaxActivityShortcuts :1805) -> IllegalArgumentException; package `android` is not the caller's (verifyCaller :1740) -> SecurityException; requestPinShortcut false; removeAll -> 0.
+/// network_management: Main.netmgmt, raw transactions of INetworkManagementService (AIDL order: listInterfaces 3, setUidCleartextNetworkPolicy 21, isBandwidthControlEnabled 22): NetworkManagementService answers
+/// isBandwidthControlEnabled true to anyone (1), listInterfaces needs NETWORK_STACK / CONNECTIVITY_INTERNAL (SecurityException for the fixture), setUidCleartextNetworkPolicy of the caller's own uid needs nothing (StrictMode's call).
+/// time_zone_detector: Main.tzdetector: TimeZoneDetector's constructor needs the service (getServiceOrThrow; `manager=yes`), and getCapabilitiesAndConfig enforces MANAGE_TIME_AND_ZONE_DETECTION (SecurityException for the fixture).
 /// trust: Main.keyguard: KeyguardManager's constructor needs `trust` (getServiceOrThrow) and the window service's keyguard calls; with no lock-screen credential the manager is non-null and isDeviceLocked, isKeyguardLocked, isDeviceSecure, isKeyguardSecure are all false.
 /// jobscheduler: Main.jobs: each enqueue answers RESULT_SUCCESS (1); the second, of an equal JobInfo, joins the first job (JobSchedulerService.scheduleAsPackage), so one job is pending; cancel removes it;
 /// a job whose service is an activity fails enforceValidJobRequest ("non-existent component") -> IllegalArgumentException.
@@ -319,7 +322,7 @@ const NULL_SERVICES: &str = "adb advanced_protection ambient_context app_functio
 /// a desktop has no radio idle state, so the default network is active (rule 3).
 /// sync: Main.sync, ContentResolver.requestSync(account, authority, extras) and requestSync(SyncRequest): the services parse the SyncRequest (BAD_VALUE without its codec) and hand both to the SyncManager they lack ([`SYNC_HANDOVER`]).
 /// appwidget: Main.appWidgets with no widget host (appwidget.rs): no provider listed or bound, ids handed to a host, another package's provider refused.
-const SERVICE_LINES: [(&str, &str, Option<&str>); 47] = [
+const SERVICE_LINES: [(&str, &str, Option<&str>); 49] = [
     (
         "appwidget",
         "AtlTest: appwidget: ",
@@ -542,6 +545,16 @@ const SERVICE_LINES: [(&str, &str, Option<&str>); 47] = [
         "locale",
         "AtlTest: locale: ",
         Some("app=[] system=config other=SecurityException unknown=IllegalArgumentException"),
+    ),
+    (
+        "network_management",
+        "AtlTest: netmgmt: ",
+        Some("bandwidth=1 list=SecurityException own=ok"),
+    ),
+    (
+        "time_zone_detector",
+        "AtlTest: tzdetector: ",
+        Some("manager=yes capabilities=SecurityException"),
     ),
     (
         "trust",

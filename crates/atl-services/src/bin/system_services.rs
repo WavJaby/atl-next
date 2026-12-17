@@ -146,7 +146,7 @@ struct Args {
     #[arg(long)]
     no_sensor_service: bool,
     /// Test only: these services (`account`, `appops`, `appwidget`, `batterystats` (with `batteryproperties`), `connectivity`, `deviceidle`, `jobscheduler`, `locale`, `location`,
-    /// `netstats`, `permissionmgr`, `power`, `rollback`, `shortcut`, `storagestats`, `telephony.registry`, `thermalservice`, `uimode`, `webviewupdate`) are not registered (repeat).
+    /// `netstats`, `network_management`, `permissionmgr`, `power`, `rollback`, `shortcut`, `storagestats`, `telephony.registry`, `thermalservice`, `time_zone_detector`, `uimode`, `webviewupdate`) are not registered (repeat).
     /// This deliberately breaks the app gate's line for a service (its manager is then null).
     #[arg(long)]
     omit_service: Vec<String>,
@@ -216,6 +216,9 @@ const UI_MODE: &str = "uimode";
 const LOCALE: &str = "locale";
 /// Context.TRUST_SERVICE (KeyguardManager's and TrustManager's constructors look ITrustManager up by it).
 const TRUST: &str = "trust";
+/// Context.NETWORKMANAGEMENT_SERVICE (StrictMode, and every app's bindApplication services map, look INetworkManagementService up by it) and Context.TIME_ZONE_DETECTOR_SERVICE (TimeZoneDetector's constructor, getServiceOrThrow).
+const NETWORK_MANAGEMENT: &str = "network_management";
+const TIME_ZONE_DETECTOR: &str = "time_zone_detector";
 /// Context.TELEPHONY_REGISTRY_SERVICE (TelephonyRegistryManager's registry; SystemServer adds it on every device).
 const TELEPHONY_REGISTRY: &str = "telephony.registry";
 /// Context.NETWORK_STATS_SERVICE (NetworkStatsManager; TrafficStats.init in every app process).
@@ -786,6 +789,20 @@ fn main() -> Result<()> {
         atl_services::trust::new_binder(Arc::clone(&permissions)),
     )
     .context("addService trust")?;
+    if !a.omit_service.iter().any(|s| s == NETWORK_MANAGEMENT) {
+        binder::add_service(
+            NETWORK_MANAGEMENT,
+            atl_services::network_management::new_binder(Arc::clone(&permissions)),
+        )
+        .context("addService network_management")?;
+    }
+    if !a.omit_service.iter().any(|s| s == TIME_ZONE_DETECTOR) {
+        binder::add_service(
+            TIME_ZONE_DETECTOR,
+            atl_services::time_zone_detector::new_binder(Arc::clone(&permissions)),
+        )
+        .context("addService time_zone_detector")?;
+    }
     if !a.omit_service.iter().any(|s| s == TELEPHONY_REGISTRY) {
         binder::add_service(
             TELEPHONY_REGISTRY,

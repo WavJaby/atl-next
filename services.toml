@@ -516,6 +516,29 @@ mirrors = [
     "frameworks/base/services/java/com/android/server/SystemConfigService.java#getDefaultVrComponents",
 ]
 
+[network_management]
+src = ["crates/atl-services/src/network_management.rs"]
+mirrors = [
+    "frameworks/base/services/core/java/com/android/server/net/NetworkManagementService.java#listInterfaces",
+    "frameworks/base/services/core/java/com/android/server/net/NetworkManagementService.java#setUidCleartextNetworkPolicy",
+    "frameworks/base/services/core/java/com/android/server/net/NetworkManagementService.java#isBandwidthControlEnabled",
+    "frameworks/base/services/core/java/com/android/server/net/NetworkManagementService.java#enforceSystemUid",
+    "packages/modules/Connectivity/staticlibs/framework/com/android/net/module/util/PermissionUtils.java#enforceNetworkStackPermission",
+    "packages/modules/Connectivity/staticlibs/framework/com/android/net/module/util/PermissionUtils.java#enforceNetworkStackPermissionOr",
+    "packages/modules/Connectivity/staticlibs/framework/com/android/net/module/util/PermissionUtils.java#enforceAnyPermissionOf",
+]
+
+[time_zone_detector]
+src = ["crates/atl-services/src/time_zone_detector.rs"]
+mirrors = [
+    "frameworks/base/services/core/java/com/android/server/timezonedetector/TimeZoneDetectorService.java#getCapabilitiesAndConfig",
+    "frameworks/base/services/core/java/com/android/server/timezonedetector/TimeZoneDetectorService.java#addListener",
+    "frameworks/base/services/core/java/com/android/server/timezonedetector/TimeZoneDetectorService.java#removeListener",
+    "frameworks/base/services/core/java/com/android/server/timezonedetector/TimeZoneDetectorService.java#getTimeZoneState",
+    "frameworks/base/services/core/java/com/android/server/timezonedetector/TimeZoneDetectorService.java#confirmTimeZone",
+    "frameworks/base/services/core/java/com/android/server/timezonedetector/TimeZoneDetectorService.java#enforceManageTimeZoneDetectorPermission",
+]
+
 [uimode]
 src = ["crates/atl-services/src/uimode.rs"]
 mirrors = [
