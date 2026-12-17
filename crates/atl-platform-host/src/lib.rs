@@ -8,6 +8,8 @@ pub use atl_platform_host_api::*;
 #[cfg(target_os = "linux")]
 pub use atl_platform_host_linux::FcFonts as PlatformFonts;
 #[cfg(target_os = "linux")]
+pub use atl_platform_host_linux::FdoLauncherEntries as PlatformLauncherEntries;
+#[cfg(target_os = "linux")]
 pub use atl_platform_host_linux::FdoNotifications as PlatformNotifications;
 #[cfg(target_os = "linux")]
 pub use atl_platform_host_linux::GdkDesktop as PlatformDesktop;
@@ -36,12 +38,21 @@ pub use atl_platform_host_linux::now;
 /// Per-app-process PipeWire security contexts + atld as their permission manager; probed into tiers (enforced / write-restricted), `Probe::Unavailable` without SecurityContext or when the probe proves no restriction.
 #[cfg(target_os = "linux")]
 pub use atl_platform_host_linux::pipewire_context;
+/// A BCP-47 language tag as the POSIX locale name a desktop matches `Name[...]` keys against; `None` where POSIX has no name.
+#[cfg(target_os = "linux")]
+pub use atl_platform_host_linux::posix_locale;
 /// The desktop's time zone id as a native program resolves it: `TZ`, else the zone `/etc/localtime` links to; `None` where it names none.
 #[cfg(target_os = "linux")]
 pub use atl_platform_host_linux::time_zone;
 /// The desktop's UI language as one BCP-47 tag, from the process's locale variables (`LC_ALL`, `LC_MESSAGES`, `LANG`); `None` for C/POSIX, none set, or a malformed name.
 #[cfg(target_os = "linux")]
 pub use atl_platform_host_linux::ui_locale;
+/// ATL's per-user config dir (Linux: `$XDG_CONFIG_HOME/atl`, else `~/.config/atl`); `None` where the OS names no such dir.
+#[cfg(target_os = "linux")]
+pub use atl_platform_host_linux::user_config_dir;
+/// The desktop's per-user data dir (Linux: `$XDG_DATA_HOME`, else `~/.local/share`), where launcher entries and icons go; `None` where the OS names no such dir.
+#[cfg(target_os = "linux")]
+pub use atl_platform_host_linux::user_data_home;
 /// The user's persistent data root (atld `--data-root` default) in the desktop's per-user data dir (Linux: `$XDG_DATA_HOME/atl`, else `~/.local/share/atl`); `None` where the OS names no such dir.
 #[cfg(target_os = "linux")]
 pub use atl_platform_host_linux::user_data_root;
@@ -70,6 +81,8 @@ fn implements_the_api() {
     notifications::<PlatformNotifications>();
     fn alarm_timers<T: AlarmTimers>() {}
     alarm_timers::<PlatformAlarmTimers>();
+    fn launcher_entries<T: LauncherEntries>() {}
+    launcher_entries::<PlatformLauncherEntries>();
     fn bit_tubes<T: BitTube>() {}
     bit_tubes::<PlatformBitTube>();
 }

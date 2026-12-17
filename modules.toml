@@ -50,13 +50,13 @@ uses = ["platform-host", "android-paths", "flock"]
 crates = ["atld"]
 uses = ["binder", "broker", "diag", "gralloc", "launch", "platform-host", "platform-ui", "property-service", "services", "services-types", "services-wire", "android-paths", "fonts", "fonts-table", "sepolicy", "data-root", "apk-sig"]
 
-# the user's launch surface (plan gpu-selection S2.5): `run --gpu`, the per-app GPU preference, the `.desktop` writer; it execs the ATL command (or switcherooctl); exports the app's desktop id (`app_id`), which atld's notifications, the app's window (composer) and its audio streams (launcher) carry;
-# its `google-apps` subcommands are the user-facing import (system-import)
+# the user's launch surface (plan gpu-selection S2.5): `run --gpu`, the per-app GPU and launcher-entry preferences (the entries are written by atld through platform-host's `LauncherEntries`); it execs the ATL command (or switcherooctl); exports the app's desktop id (`app_id`), which atld's notifications, the app's window (composer) and its audio streams (launcher) carry;
+# its `google-apps` subcommands are the user-facing import (system-import); platform-host: `set-gpu` / `set-desktop-entry` re-render the launcher entries of a root's record (main.rs only)
 [launch]
 crates = ["atl-launch"]
 exports = ["atl-launch"]
 # system-import: `google-apps import|remove|status|setup`, data-root: the data root the import writes (its lock and partitions) and setup's GSF path; atl: the install root's manifest, whose ABIs the import checks the package against; exec-fixture: the tests' fake tools, written with write_exe (dev-dependency)
-uses = ["exec-fixture", "system-import", "data-root", "atl"]
+uses = ["exec-fixture", "system-import", "data-root", "atl", "platform-host"]
 
 # the APK certificate reader (plan U1b): the signing certificate of an APK, with no ATL runtime crate so xtask's bootstrap closure may use it; xtask's test APKs and system-import read signers through it
 [apk-sig]

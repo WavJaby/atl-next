@@ -11,6 +11,7 @@
 
 pub mod android_paths;
 pub mod aosp;
+pub mod app_category_table;
 pub mod app_ops_table;
 pub mod arches;
 pub mod bootstrap_gate;

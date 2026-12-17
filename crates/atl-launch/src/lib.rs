@@ -2,8 +2,8 @@
 //! atl-launch: how a user starts an ATL app on the GPU they chose. ATL selects no GPU and reads no GPU env var: the desktop decides.
 //! - `default`: the command runs unchanged, on the desktop's default GPU.
 //! - `discrete`: from a terminal the command is re-executed through `switcherooctl launch` (switcheroo-control), which applies the desktop's own offload env for the non-default GPU;
-//!   from a desktop launcher the generated `.desktop` entry carries `PrefersNonDefaultGPU=true` (Desktop Entry spec 1.4) and the launcher applies it. No switcherooctl -> [`LaunchError::NoSwitcheroo`], never a silent fallback.
-//! - the per-app preference lives in one TOML file ([`Settings`]); the `.desktop` writer reads it.
+//!   from a desktop launcher the app's `.desktop` entry carries `PrefersNonDefaultGPU=true` (Desktop Entry spec 1.4) and the launcher applies it. No switcherooctl -> [`LaunchError::NoSwitcheroo`], never a silent fallback.
+//! - the per-app preferences live in one TOML file ([`Settings`]); the launcher entries (platform-host `LauncherEntries`, written by atld on install) are rendered from it, and `set-gpu` / `set-desktop-entry` re-render them.
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
@@ -76,17 +76,53 @@ pub fn exec(argv: &[OsString]) -> LaunchError {
     }
 }
 
-/// Per-app preferences, keyed by package name: `[apps."<package>"] gpu = "discrete"`. A package not listed runs on `default`.
+/// Per-app preferences, keyed by package name: `[apps."<package>"] gpu = "discrete"`, `desktop_entry = false`; and `[desktop] entries = false` for all apps. A package not listed runs on `default` and gets a launcher entry.
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
+    #[serde(default)]
+    pub desktop: DesktopSettings,
     #[serde(default)]
     pub apps: BTreeMap<String, AppSettings>,
 }
 
-#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// `[desktop]`: ATL's launcher entries as a whole.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopSettings {
+    /// Write a launcher entry (+ icon) per installed app; false leaves the desktop alone. Default true (desktop adaptation, CLAUDE.md decision 2).
+    #[serde(default = "yes")]
+    pub entries: bool,
+}
+
+impl Default for DesktopSettings {
+    fn default() -> Self {
+        Self { entries: true }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
     pub gpu: Gpu,
+    /// This app's launcher entry; false = none for this app. Stored only when false.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub desktop_entry: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            gpu: Gpu::Default,
+            desktop_entry: true,
+        }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
 }
 
 impl Settings {
@@ -118,117 +154,36 @@ impl Settings {
     pub fn set_gpu(&mut self, package: &str, gpu: Gpu) {
         self.apps.entry(package.to_owned()).or_default().gpu = gpu;
     }
+
+    /// Does `package` get a launcher entry: the global switch and its own.
+    pub fn desktop_entry(&self, package: &str) -> bool {
+        self.desktop.entries && self.apps.get(package).is_none_or(|a| a.desktop_entry)
+    }
+
+    pub fn set_desktop_entry(&mut self, package: &str, on: bool) {
+        self.apps
+            .entry(package.to_owned())
+            .or_default()
+            .desktop_entry = on;
+    }
 }
 
+/// `app_id` was given something that is not an Android package name.
 #[derive(Debug, thiserror::Error)]
-pub enum DesktopError {
-    #[error("package name {0:?} is not an Android package name ([A-Za-z0-9_.])")]
-    Package(String),
-    #[error("{field} contains a control character: {value:?}")]
-    Control { field: &'static str, value: String },
-}
+#[error("package name {0:?} is not an Android package name ([A-Za-z0-9_.])")]
+pub struct InvalidPackage(pub String);
 
-/// What a generated entry describes.
-pub struct DesktopApp<'a> {
-    pub package: &'a str,
-    pub name: &'a str,
-    /// The command the launcher runs (the ATL invocation for this app), one element per argument.
-    pub exec: &'a [String],
-    pub gpu: Gpu,
-}
-
-/// The app's desktop identity `atl.<package>`: the desktop file ID without `.desktop` (spec "Desktop File ID": reverse-DNS, no clash with a native app's own ID), also its notification `desktop-entry`.
-pub fn app_id(package: &str) -> Result<String, DesktopError> {
-    check_package(package)?;
-    Ok(format!("atl.{package}"))
-}
-
-/// Desktop file ID: [`app_id`] + `.desktop`.
-pub fn desktop_file_name(package: &str) -> Result<String, DesktopError> {
-    Ok(format!("{}.desktop", app_id(package)?))
-}
-
-fn check_package(package: &str) -> Result<(), DesktopError> {
+/// The app's desktop identity `atl.<package>`: the desktop file ID without `.desktop` (spec "Desktop File ID": reverse-DNS, no clash with a native app's own ID), also its window class, notification `desktop-entry` and audio stream name.
+/// The launcher entries (platform-host `LauncherEntries`) are written under it.
+pub fn app_id(package: &str) -> Result<String, InvalidPackage> {
     if package.is_empty()
         || !package
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
     {
-        return Err(DesktopError::Package(package.to_owned()));
+        return Err(InvalidPackage(package.to_owned()));
     }
-    Ok(())
-}
-
-/// The entry's text. `Exec` runs the command with `--gpu=default` semantics (as given): for a discrete app the desktop applies the offload env itself on `PrefersNonDefaultGPU=true`, so ATL must not re-route it again.
-pub fn desktop_entry(app: &DesktopApp) -> Result<String, DesktopError> {
-    check_package(app.package)?;
-    let name = string_value("Name", app.name)?;
-    let exec = app
-        .exec
-        .iter()
-        .map(|a| exec_arg(a))
-        .collect::<Result<Vec<_>, _>>()?
-        .join(" ");
-    let mut out = String::from("[Desktop Entry]\nType=Application\nVersion=1.4\n");
-    out += &format!("Name={name}\nExec={}\n", string_value("Exec", &exec)?);
-    if app.gpu == Gpu::Discrete {
-        out += "PrefersNonDefaultGPU=true\n";
-    }
-    Ok(out)
-}
-
-/// Spec "Possible value types", string: `\s \n \t \r \\` escapes; other control characters are not representable.
-fn string_value(field: &'static str, value: &str) -> Result<String, DesktopError> {
-    let mut out = String::with_capacity(value.len());
-    for c in value.chars() {
-        match c {
-            '\\' => out += "\\\\",
-            '\n' => out += "\\n",
-            '\t' => out += "\\t",
-            '\r' => out += "\\r",
-            c if c.is_control() => {
-                return Err(DesktopError::Control {
-                    field,
-                    value: value.to_owned(),
-                });
-            }
-            c => out.push(c),
-        }
-    }
-    if out.starts_with(' ') {
-        out.replace_range(0..1, "\\s");
-    }
-    Ok(out)
-}
-
-/// Spec "The Exec key": an argument with a reserved character is double-quoted, `" ` $ \` escaped by backslash inside; `%` is a field code prefix, so a literal one is `%%`.
-fn exec_arg(arg: &str) -> Result<String, DesktopError> {
-    const RESERVED: &[char] = &[
-        ' ', '\t', '\n', '"', '\'', '\\', '>', '<', '~', '|', '&', ';', '$', '*', '?', '#', '(',
-        ')', '`',
-    ];
-    if arg
-        .chars()
-        .any(|c| c.is_control() && c != '\t' && c != '\n')
-    {
-        return Err(DesktopError::Control {
-            field: "Exec",
-            value: arg.to_owned(),
-        });
-    }
-    let arg = arg.replace('%', "%%");
-    if !arg.is_empty() && !arg.contains(RESERVED) {
-        return Ok(arg);
-    }
-    let mut out = String::from("\"");
-    for c in arg.chars() {
-        if matches!(c, '"' | '`' | '$' | '\\') {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out.push('"');
-    Ok(out)
+    Ok(format!("atl.{package}"))
 }
 
 #[cfg(test)]
@@ -296,77 +251,31 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    fn app(gpu: Gpu) -> DesktopApp<'static> {
-        const EXEC: &[String] = &[];
-        DesktopApp {
-            package: "com.example.game",
-            name: "Example Game",
-            exec: EXEC,
-            gpu,
-        }
-    }
-
     #[test]
-    fn discrete_entry_matches_golden() {
-        let exec = [
-            "atl-launch".to_owned(),
-            "run".to_owned(),
-            "--".to_owned(),
-            "/opt/atl/run game".to_owned(),
-            "100%".to_owned(),
-        ];
-        let entry = desktop_entry(&DesktopApp {
-            exec: &exec,
-            ..app(Gpu::Discrete)
-        })
-        .unwrap();
-        // the golden's first line is its SPDX comment (repo rule), not generator output
-        let golden = include_str!("../testdata/discrete.desktop");
-        let golden = golden.split_once('\n').map(|(_, rest)| rest).unwrap();
-        assert_eq!(entry, golden);
-    }
-
-    #[test]
-    fn key_present_iff_discrete() {
-        let exec = ["atl-launch".to_owned()];
-        let d = desktop_entry(&DesktopApp {
-            exec: &exec,
-            ..app(Gpu::Discrete)
-        })
-        .unwrap();
-        let n = desktop_entry(&DesktopApp {
-            exec: &exec,
-            ..app(Gpu::Default)
-        })
-        .unwrap();
-        assert!(d.lines().any(|l| l == "PrefersNonDefaultGPU=true"));
-        assert!(!n.contains("PrefersNonDefaultGPU"));
-    }
-
-    #[test]
-    fn exec_quoting_follows_the_spec() {
-        assert_eq!(exec_arg("plain").unwrap(), "plain");
-        assert_eq!(exec_arg("a b").unwrap(), "\"a b\"");
-        assert_eq!(exec_arg("$x\"`\\").unwrap(), "\"\\$x\\\"\\`\\\\\"");
-        assert_eq!(exec_arg("50%").unwrap(), "50%%");
-        assert_eq!(exec_arg("").unwrap(), "\"\"");
-    }
-
-    #[test]
-    fn bad_package_and_control_chars_are_refused() {
-        assert!(desktop_file_name("com/evil").is_err());
-        assert_eq!(
-            desktop_file_name("com.example.game").unwrap(),
-            "atl.com.example.game.desktop"
-        );
-        let exec = ["x".to_owned()];
+    fn desktop_entry_setting_is_global_and_per_app() {
+        let mut s: Settings = toml::from_str("").unwrap();
+        assert!(s.desktop_entry("com.example.game"));
+        s.set_desktop_entry("com.example.game", false);
+        assert!(!s.desktop_entry("com.example.game"));
+        assert!(s.desktop_entry("com.example.other"));
+        // the stored form is the documented one, and a default value is not stored
+        let text = toml::to_string(&s).unwrap();
+        assert!(text.contains("desktop_entry = false"), "{text}");
+        s.set_desktop_entry("com.example.game", true);
+        assert!(!toml::to_string(&s).unwrap().contains("desktop_entry"));
+        let off: Settings = toml::from_str("[desktop]\nentries = false\n").unwrap();
+        assert!(!off.desktop_entry("com.example.other"));
         assert!(
-            desktop_entry(&DesktopApp {
-                name: "bad\u{7}",
-                exec: &exec,
-                ..app(Gpu::Default)
-            })
-            .is_err()
+            toml::to_string(&Settings::default())
+                .unwrap()
+                .contains("entries = true")
         );
+    }
+
+    #[test]
+    fn app_id_refuses_what_is_not_a_package_name() {
+        assert!(app_id("com/evil").is_err());
+        assert!(app_id("").is_err());
+        assert_eq!(app_id("com.example.game").unwrap(), "atl.com.example.game");
     }
 }

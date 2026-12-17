@@ -15,6 +15,7 @@ atl-flock = { path = "../crates/atl-flock" }
 atl-layout = { path = "../crates/atl-layout" }
 # the APK certificate reader (test APKs' signers): one implementation, shared with the user-supplied Google apps import
 atl-apk-sig = { path = "../crates/atl-apk-sig" }
+atl-platform-host-api = { path = "../crates/atl-platform-host-api" }
 atl-services-types = { path = "../crates/atl-services-types" }
 clap.workspace = true
 object.workspace = true

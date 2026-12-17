@@ -19,6 +19,9 @@ nix.workspace = true
 # per-app PipeWire security contexts + permission manager (pipewire_context.rs); same libpipewire-0.3 as the app's PCM output (deps.toml [pipewire])
 pipewire = { workspace = true, features = ["v0_3_49"] }
 rustix.workspace = true
+thiserror.workspace = true
+# the per-root record of the launcher entries (launcher_entries.rs)
+toml.workspace = true
 tracing.workspace = true
 # atld's own compositor connection, only to register per-app security contexts (wayland_context.rs; staging protocol security-context-v1)
 wayland-client.workspace = true

@@ -1,0 +1,154 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Registered categories of the freedesktop Desktop Menu Specification, appendix A (fetched 2026-12-17 from https://specifications.freedesktop.org/menu-spec/latest/category-registry.html and additional-category-registry.html).
+# Format: Category | Related categories (additional only; `Main` = a main category) | Notes
+Main | AudioVideo | | 
+Main | Audio | | Desktop entry must include AudioVideo as well
+Main | Video | | Desktop entry must include AudioVideo as well
+Main | Development | | 
+Main | Education | | 
+Main | HealthFitness | | 
+Main | Game | | 
+Main | Graphics | | 
+Main | Network | | 
+Main | Office | | 
+Main | Science | | 
+Main | Settings | | Entries may appear in a separate menu or as part of a "Control Center"
+Main | System | | 
+Main | Utility | | 
+Additional | Building | Development |
+Additional | Debugger | Development |
+Additional | IDE | Development |
+Additional | GUIDesigner | Development |
+Additional | Profiling | Development |
+Additional | RevisionControl | Development |
+Additional | Translation | Development |
+Additional | Calendar | Office |
+Additional | ContactManagement | Office |
+Additional | Database | Office or Development or AudioVideo |
+Additional | Dictionary | Office or TextTools |
+Additional | Chart | Office |
+Additional | Email | Office or Network |
+Additional | Finance | Office |
+Additional | FlowChart | Office |
+Additional | PDA | Office |
+Additional | ProjectManagement | Office or Development |
+Additional | Presentation | Office |
+Additional | Spreadsheet | Office |
+Additional | WordProcessor | Office |
+Additional | 2DGraphics | Graphics |
+Additional | VectorGraphics | Graphics;2DGraphics |
+Additional | RasterGraphics | Graphics;2DGraphics |
+Additional | 3DGraphics | Graphics |
+Additional | Scanning | Graphics |
+Additional | OCR | Graphics;Scanning |
+Additional | Photography | Graphics or Office |
+Additional | Publishing | Graphics or Office |
+Additional | Viewer | Graphics or Office |
+Additional | TextTools | Utility |
+Additional | DesktopSettings | Settings |
+Additional | HardwareSettings | Settings |
+Additional | Printing | HardwareSettings;Settings |
+Additional | PackageManager | Settings |
+Additional | Dialup | Network |
+Additional | InstantMessaging | Network |
+Additional | Chat | Network |
+Additional | IRCClient | Network |
+Additional | Feed | Network |
+Additional | FileTransfer | Network |
+Additional | HamRadio | Network or Audio |
+Additional | News | Network |
+Additional | P2P | Network |
+Additional | RemoteAccess | Network |
+Additional | Telephony | Network |
+Additional | TelephonyTools | Utility |
+Additional | VideoConference | Network |
+Additional | WebBrowser | Network |
+Additional | WebDevelopment | Network or Development |
+Additional | Midi | AudioVideo;Audio |
+Additional | Mixer | AudioVideo;Audio |
+Additional | Sequencer | AudioVideo;Audio |
+Additional | Tuner | AudioVideo;Audio |
+Additional | TV | AudioVideo;Video |
+Additional | AudioVideoEditing | Audio or Video or AudioVideo |
+Additional | Player | Audio or Video or AudioVideo |
+Additional | Recorder | Audio or Video or AudioVideo |
+Additional | DiscBurning | AudioVideo |
+Additional | ActionGame | Game |
+Additional | AdventureGame | Game |
+Additional | ArcadeGame | Game |
+Additional | BoardGame | Game |
+Additional | BlocksGame | Game |
+Additional | CardGame | Game |
+Additional | KidsGame | Game |
+Additional | LogicGame | Game |
+Additional | RolePlaying | Game |
+Additional | Shooter | Game |
+Additional | Simulation | Game |
+Additional | SportsGame | Game |
+Additional | StrategyGame | Game |
+Additional | LauncherStore | Game |
+Additional | GameTool | Game |
+Additional | Exercise | HealthFitness |
+Additional | Medication | HealthFitness |
+Additional | Mindfulness | HealthFitness |
+Additional | Nutrition | HealthFitness |
+Additional | CareProvider | HealthFitness |
+Additional | Sleep | HealthFitness |
+Additional | Art | Education or Science |
+Additional | Construction | Education or Science |
+Additional | Music | AudioVideo or Education |
+Additional | Languages | Education or Science |
+Additional | ArtificialIntelligence | Education or Science |
+Additional | Astronomy | Education or Science |
+Additional | Biology | Education or Science |
+Additional | Chemistry | Education or Science |
+Additional | ComputerScience | Education or Science |
+Additional | DataVisualization | Education or Science |
+Additional | Economy | Education or Science |
+Additional | Electricity | Education or Science |
+Additional | Geography | Education or Science |
+Additional | Geology | Education or Science |
+Additional | Geoscience | Education or Science |
+Additional | History | Education or Science |
+Additional | Humanities | Education or Science |
+Additional | ImageProcessing | Education or Science |
+Additional | Literature | Education or Science |
+Additional | Maps | Education or Science or Utility |
+Additional | Math | Education or Science |
+Additional | NumericalAnalysis | Education;Math or Science;Math |
+Additional | MedicalSoftware | Education or Science |
+Additional | Physics | Education or Science |
+Additional | Robotics | Education or Science |
+Additional | Spirituality | Education or Science or Utility |
+Additional | Sports | Education or Science |
+Additional | ParallelComputing | Education;ComputerScience or Science;ComputerScience |
+Additional | Amusement |  |
+Additional | Archiving | Utility |
+Additional | Compression | Utility;Archiving |
+Additional | Electronics |  |
+Additional | Emulator | System or Game |
+Additional | Engineering |  |
+Additional | FileTools | Utility or System |
+Additional | FileManager | System;FileTools |
+Additional | TerminalEmulator | System |
+Additional | Filesystem | System |
+Additional | Monitor | System or Network |
+Additional | Security | Settings or System |
+Additional | Accessibility | Settings or Utility |
+Additional | Calculator | Utility |
+Additional | Clock | Utility |
+Additional | TextEditor | Utility |
+Additional | Documentation |  |
+Additional | Adult |  |
+Additional | Core |  |
+Additional | KDE | QT |
+Additional | COSMIC |  |
+Additional | GNOME | GTK |
+Additional | LXQt | QT |
+Additional | XFCE | GTK |
+Additional | DDE | Qt |
+Additional | GTK |  |
+Additional | Qt |  |
+Additional | Motif |  |
+Additional | Java |  |
+Additional | ConsoleOnly |  |

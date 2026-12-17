@@ -14,9 +14,9 @@ use crate::timing::{self, PoolWaits, Timings};
 use crate::unit_use::{self, Echo, Units};
 use crate::verdict::{self, Failure, Verdict};
 use crate::{
-    aosp, app_ops_table, arches, build_state, converter, cts_table, deps, gtk_baseline,
-    libcxx_gate, licenses, modules, out, packages, patch, providers, prune, service_mirrors,
-    sources, test_apks, workspace,
+    aosp, app_category_table, app_ops_table, arches, build_state, converter, cts_table, deps,
+    gtk_baseline, libcxx_gate, licenses, modules, out, packages, patch, providers, prune,
+    service_mirrors, sources, test_apks, workspace,
 };
 use atl_layout::Layout;
 
@@ -526,6 +526,13 @@ fn tables(root: &Path) -> Result<()> {
                 checked.mirrored_entries,
                 checked.decision_methods,
                 checked.exceptions
+            )])
+        }),
+        Box::new(|| {
+            // the launcher entries' category constants against ApplicationInfo at the pin
+            let n = app_category_table::check(&sources.aosp, &aosp_dir)?;
+            Ok(vec![format!(
+                "app_categories ok ({n} CATEGORY_* constants and FLAG_IS_GAME at the pin)"
             )])
         }),
         Box::new(|| {

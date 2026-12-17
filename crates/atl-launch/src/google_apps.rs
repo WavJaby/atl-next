@@ -849,6 +849,8 @@ mod tests {
                 "anyhow",
                 "atl",
                 "atl-data-root",
+                // reviewed: already a dependency of atl-data-root; main.rs reaches only its launcher entries (file writes), no bus or socket
+                "atl-platform-host",
                 "atl-system-import",
                 "clap",
                 "serde",

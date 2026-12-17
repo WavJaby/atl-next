@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+[Desktop Entry]
+Type=Application
+Version=1.4
+Name=Second Mode
+Exec="/opt/atl/run game" run --data-root "/data/a b 100%%" com.example.game/com.example.game.Second
+TryExec=/opt/atl/run game
+Icon=atl.com.example.game.1
+StartupWMClass=atl.com.example.game
+PrefersNonDefaultGPU=true
+X-ATL-DataRoot=/data/a b 100%
+X-ATL-Package=com.example.game
+X-ATL-Stamp=s1

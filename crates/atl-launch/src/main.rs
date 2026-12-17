@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! atl-launch: run an ATL app on the chosen GPU, set an app's GPU preference, write its `.desktop` entry, import the user's own Google apps (crate docs in lib.rs).
+//! atl-launch: run an ATL app on the chosen GPU, set an app's GPU and launcher-entry preferences (re-rendering its entries), import the user's own Google apps (crate docs in lib.rs).
 #![forbid(unsafe_code)]
 
 // Binary-only, like every `google-apps` path: the lib is linked into app processes and atld (atl-app-launcher, atl-composer, atld use `app_id`), and this module's
@@ -11,7 +11,8 @@ use std::io::{IsTerminal as _, Write};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use atl_launch::{DesktopApp, Gpu, Settings, argv, desktop_entry, desktop_file_name, exec};
+use atl_launch::{Gpu, Settings, app_id, argv, exec};
+use atl_platform_host::{LauncherEntries, LauncherPrefs, PlatformLauncherEntries, user_config_dir};
 use atl_system_import::GOOGLE_SIGNERS;
 use clap::{Parser, Subcommand};
 
@@ -32,34 +33,78 @@ enum Command {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<OsString>,
     },
-    /// Store PACKAGE's GPU preference in SETTINGS (TOML, `[apps."<package>"] gpu = ...`).
+    /// Store PACKAGE's GPU preference in SETTINGS (TOML, `[apps."<package>"] gpu = ...`), then re-render its launcher entries: `PrefersNonDefaultGPU=true` on `discrete`, a hint that launchers ignoring it (many wlroots/Hyprland ones) leave on the default GPU.
     SetGpu {
-        #[arg(long)]
-        settings: PathBuf,
+        #[command(flatten)]
+        store: Store,
         package: String,
         #[arg(value_enum)]
         gpu: Gpu,
     },
-    /// Write `<out>/atl.<package>.desktop`; `PrefersNonDefaultGPU=true` when SETTINGS has the package on `discrete`. A hint: launchers that ignore it (many wlroots/Hyprland ones) start it on the default GPU.
-    Desktop {
-        #[arg(long)]
-        settings: PathBuf,
-        /// Directory of the entry, e.g. `~/.local/share/applications`.
-        #[arg(long)]
-        out: PathBuf,
-        /// The entry's display name.
-        #[arg(long)]
-        name: String,
+    /// Store whether PACKAGE gets a launcher entry (`[apps."<package>"] desktop_entry = ...`; `[desktop] entries = false` turns all off), then apply it: `off` removes its entries at once, `on` writes them from the record the last install left. A package never installed has no record: its entries appear when atld installs or starts it.
+    SetDesktopEntry {
+        #[command(flatten)]
+        store: Store,
         package: String,
-        /// The command the entry runs, after `--` (written as `atl-launch run -- CMD`).
-        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
-        cmd: Vec<String>,
+        #[arg(value_enum)]
+        state: Switch,
     },
     /// User-supplied Google apps (uncertified): the guided setup, or import a GApps package you already have, show it, or remove it. Nothing is downloaded.
     GoogleApps {
         #[command(subcommand)]
         command: GoogleAppsCmd,
     },
+}
+
+/// Where the preferences live and whose launcher entries a change re-renders.
+#[derive(clap::Args)]
+struct Store {
+    /// The settings file (default: `apps.toml` in ATL's config dir, `$XDG_CONFIG_HOME/atl`).
+    #[arg(long)]
+    settings: Option<PathBuf>,
+    /// A data root whose entries are re-rendered, repeatable (default: the user's ATL data root and the `google-apps` one).
+    #[arg(long)]
+    data_root: Vec<PathBuf>,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Switch {
+    On,
+    Off,
+}
+
+impl Store {
+    fn path(&self) -> Result<PathBuf> {
+        match &self.settings {
+            Some(p) => Ok(p.clone()),
+            None => Ok(user_config_dir()
+                .context("no default settings file: neither XDG_CONFIG_HOME nor HOME names an absolute dir; pass --settings")?
+                .join("apps.toml")),
+        }
+    }
+
+    /// Re-renders PACKAGE's entries in every root that holds a record of it, under `settings`. No data home -> no desktop to write to.
+    fn apply(&self, settings: &Settings, package: &str) -> Result<()> {
+        let Some(entries) = PlatformLauncherEntries::user() else {
+            return Ok(());
+        };
+        let prefs = LauncherPrefs {
+            enabled: settings.desktop_entry(package),
+            discrete_gpu: settings.gpu(package) == Gpu::Discrete,
+        };
+        let roots = if self.data_root.is_empty() {
+            vec![google_apps::data_root(None)?, atl_data_root::resolve(None)?]
+        } else {
+            self.data_root
+                .iter()
+                .map(|r| atl_data_root::resolve(Some(r)))
+                .collect::<Result<_>>()?
+        };
+        for root in roots {
+            entries.apply(&root, package, prefs)?;
+        }
+        Ok(())
+    }
 }
 
 /// The data root every `google-apps` subcommand works on.
@@ -112,37 +157,28 @@ fn main() -> Result<()> {
         Command::Run { gpu, cmd } => Err(exec(&argv(gpu, &cmd)?).into()),
         Command::GoogleApps { command } => google_apps(command),
         Command::SetGpu {
-            settings,
+            store,
             package,
             gpu,
         } => {
-            desktop_file_name(&package)?;
-            let mut s = Settings::load(&settings)?;
+            app_id(&package)?;
+            let path = store.path()?;
+            let mut s = Settings::load(&path)?;
             s.set_gpu(&package, gpu);
-            s.save(&settings)
+            s.save(&path)?;
+            store.apply(&s, &package)
         }
-        Command::Desktop {
-            settings,
-            out,
-            name,
+        Command::SetDesktopEntry {
+            store,
             package,
-            cmd,
+            state,
         } => {
-            let gpu = Settings::load(&settings)?.gpu(&package);
-            let exec: Vec<String> = ["atl-launch", "run", "--"]
-                .iter()
-                .map(|s| (*s).to_owned())
-                .chain(cmd)
-                .collect();
-            let entry = desktop_entry(&DesktopApp {
-                package: &package,
-                name: &name,
-                exec: &exec,
-                gpu,
-            })?;
-            std::fs::create_dir_all(&out).with_context(|| format!("creating {}", out.display()))?;
-            let path = out.join(desktop_file_name(&package)?);
-            std::fs::write(&path, entry).with_context(|| format!("writing {}", path.display()))
+            app_id(&package)?;
+            let path = store.path()?;
+            let mut s = Settings::load(&path)?;
+            s.set_desktop_entry(&package, matches!(state, Switch::On));
+            s.save(&path)?;
+            store.apply(&s, &package)
         }
     }
 }

@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+[Desktop Entry]
+Type=Application
+Version=1.4
+Name=Example Game
+Name[de]=Beispielspiel
+Name[sr@latin]=Primer
+Name[zh_TW]=範例遊戲
+Exec=/opt/atl/bin/atl run --data-root /home/u/.local/share/atl com.example.game
+TryExec=/opt/atl/bin/atl
+Icon=atl.com.example.game
+StartupWMClass=atl.com.example.game
+Categories=Game;
+X-ATL-DataRoot=/home/u/.local/share/atl
+X-ATL-Package=com.example.game
+X-ATL-Stamp=abc123

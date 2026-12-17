@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The binary with a controlled PATH: missing switcherooctl -> named error, never a fallback; a stub switcherooctl receives the documented argv; `desktop` writes the key iff discrete.
+//! The binary with a controlled PATH: missing switcherooctl -> named error, never a fallback; a stub switcherooctl receives the documented argv; `set-gpu` / `set-desktop-entry` re-render the entries of a root's record (key iff discrete, entry iff on).
 #![expect(
     clippy::disallowed_types,
     reason = "the test runs the launcher binary and the validator as child processes"
@@ -83,75 +83,141 @@ fn default_runs_the_command_directly() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A root with the record of `com.example.game` published by the platform writer into `home`: what atld leaves behind after an install.
+fn installed(dir: &Path) -> (PathBuf, PathBuf) {
+    use atl_platform_host::{
+        LauncherApp, LauncherEntries, LauncherEntry, LauncherPrefs, PlatformLauncherEntries,
+    };
+    let (home, root) = (dir.join("home"), dir.join("root"));
+    let app = LauncherApp {
+        app_id: "atl.com.example.game".to_owned(),
+        package: "com.example.game".to_owned(),
+        category: None,
+        stamp: "s".to_owned(),
+        atl: PathBuf::from("/opt/atl/bin/atl"),
+        entries: vec![LauncherEntry {
+            activity: "Main".to_owned(),
+            label: "Game".to_owned(),
+            labels: Default::default(),
+            icon_png: None,
+        }],
+    };
+    PlatformLauncherEntries::new(home.clone())
+        .publish(
+            &root,
+            &app,
+            LauncherPrefs {
+                enabled: true,
+                discrete_gpu: false,
+            },
+        )
+        .unwrap();
+    (home, root)
+}
+
 #[test]
-fn desktop_entry_carries_the_key_iff_discrete() {
+fn set_gpu_and_set_desktop_entry_re_render_the_entry() {
     let dir = scratch("desktop");
+    let (home, root) = installed(&dir);
     let settings = dir.join("apps.toml");
+    let (s, r) = (settings.to_str().unwrap(), root.to_str().unwrap());
     let run = |args: &[&str]| {
-        let out = Command::new(bin()).args(args).output().unwrap();
+        let out = Command::new(bin())
+            .env("XDG_DATA_HOME", &home)
+            .args(args)
+            .output()
+            .unwrap();
         assert!(
             out.status.success(),
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
     };
-    let s = settings.to_str().unwrap();
-    let o = dir.to_str().unwrap();
-    run(&["set-gpu", "--settings", s, "com.example.game", "discrete"]);
+    let entry = home.join("applications/atl.com.example.game.desktop");
+    let text = || std::fs::read_to_string(&entry).unwrap();
+    assert!(!text().contains("PrefersNonDefaultGPU"));
     run(&[
-        "desktop",
+        "set-gpu",
         "--settings",
         s,
-        "--out",
-        o,
-        "--name",
-        "Game",
+        "--data-root",
+        r,
         "com.example.game",
-        "--",
-        "atld",
-        "--package",
-        "game",
+        "discrete",
     ]);
+    assert!(
+        text().lines().any(|l| l == "PrefersNonDefaultGPU=true"),
+        "{}",
+        text()
+    );
     run(&[
-        "desktop",
+        "set-desktop-entry",
         "--settings",
         s,
-        "--out",
-        o,
-        "--name",
-        "Other",
-        "com.example.other",
-        "--",
-        "atld",
+        "--data-root",
+        r,
+        "com.example.game",
+        "off",
     ]);
-    let game = std::fs::read_to_string(dir.join("atl.com.example.game.desktop")).unwrap();
-    let other = std::fs::read_to_string(dir.join("atl.com.example.other.desktop")).unwrap();
+    assert!(!entry.exists());
+    // the setting is stored, and the entry stays off while the GPU changes
     assert!(
-        game.lines().any(|l| l == "PrefersNonDefaultGPU=true"),
-        "{game}"
+        std::fs::read_to_string(&settings)
+            .unwrap()
+            .contains("desktop_entry = false")
     );
+    run(&[
+        "set-gpu",
+        "--settings",
+        s,
+        "--data-root",
+        r,
+        "com.example.game",
+        "default",
+    ]);
+    assert!(!entry.exists());
+    run(&[
+        "set-desktop-entry",
+        "--settings",
+        s,
+        "--data-root",
+        r,
+        "com.example.game",
+        "on",
+    ]);
+    assert!(!text().contains("PrefersNonDefaultGPU"));
+    // a package without a record changes the settings and writes nothing
+    run(&[
+        "set-desktop-entry",
+        "--settings",
+        s,
+        "--data-root",
+        r,
+        "com.example.other",
+        "off",
+    ]);
     assert!(
-        game.lines()
-            .any(|l| l == "Exec=atl-launch run -- atld --package game"),
-        "{game}"
+        !home
+            .join("applications/atl.com.example.other.desktop")
+            .exists()
     );
-    assert!(!other.contains("PrefersNonDefaultGPU"), "{other}");
     // desktop-file-validate where installed (not in WSL Debian at the time of writing; nothing is installed for this test)
     let validator = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .map(|d| d.join("desktop-file-validate"))
         .find(|p| p.exists());
     if let Some(v) = validator {
-        for f in [
-            "atl.com.example.game.desktop",
-            "atl.com.example.other.desktop",
-        ] {
-            let out = Command::new(&v).arg(dir.join(f)).output().unwrap();
-            assert!(
-                out.status.success() && out.stdout.is_empty(),
-                "{f}: {}",
-                String::from_utf8_lossy(&out.stdout)
-            );
-        }
+        let out = Command::new(&v).arg(&entry).output().unwrap();
+        assert!(
+            out.status.success() && out.stdout.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_desktop_subcommand_is_retired() {
+    let out = Command::new(bin()).arg("desktop").output().unwrap();
+    assert!(!out.status.success());
 }

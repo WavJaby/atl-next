@@ -7,15 +7,26 @@ use std::path::PathBuf;
 
 /// The default data root (atld `--data-root`): `<data home>/atl`, one per user, kept across runs. `None` when neither variable names an absolute dir.
 pub fn user_data_root() -> Option<PathBuf> {
-    data_root_in(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
+    Some(user_data_home()?.join("atl"))
 }
 
-/// [`user_data_root`] for the values `xdg_data_home` and `home`.
-fn data_root_in(xdg_data_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+/// The XDG data home (`$XDG_DATA_HOME`, else `$HOME/.local/share`): where the desktop looks for `applications/` and `icons/`.
+pub fn user_data_home() -> Option<PathBuf> {
+    data_home_in(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
+}
+
+/// ATL's config dir (`<config home>/atl`; config home = `$XDG_CONFIG_HOME`, else `$HOME/.config`), same absolute-path rule.
+pub fn user_config_dir() -> Option<PathBuf> {
     let absolute = |v: Option<OsString>| v.map(PathBuf::from).filter(|p| p.is_absolute());
-    let data_home =
-        absolute(xdg_data_home).or_else(|| absolute(home).map(|h| h.join(".local/share")))?;
-    Some(data_home.join("atl"))
+    let home = absolute(std::env::var_os("XDG_CONFIG_HOME"))
+        .or_else(|| absolute(std::env::var_os("HOME")).map(|h| h.join(".config")))?;
+    Some(home.join("atl"))
+}
+
+/// [`user_data_home`] for the values `xdg_data_home` and `home`.
+fn data_home_in(xdg_data_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+    let absolute = |v: Option<OsString>| v.map(PathBuf::from).filter(|p| p.is_absolute());
+    absolute(xdg_data_home).or_else(|| absolute(home).map(|h| h.join(".local/share")))
 }
 
 #[cfg(test)]
@@ -23,7 +34,7 @@ mod tests {
     use super::*;
 
     fn root(xdg: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
-        data_root_in(xdg.map(OsString::from), home.map(OsString::from))
+        data_home_in(xdg.map(OsString::from), home.map(OsString::from)).map(|h| h.join("atl"))
     }
 
     /// XDG spec: an absolute XDG_DATA_HOME wins; else $HOME/.local/share.
@@ -59,10 +70,11 @@ mod tests {
     fn temp_data_home_names_the_root() {
         let xdg = std::env::temp_dir().join("atl-data-home-test");
         assert_eq!(
-            data_root_in(
+            data_home_in(
                 Some(xdg.clone().into_os_string()),
                 Some(OsString::from("/home/u"))
-            ),
+            )
+            .map(|h| h.join("atl")),
             Some(xdg.join("atl"))
         );
     }

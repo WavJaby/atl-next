@@ -1,7 +1,0 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
-[Desktop Entry]
-Type=Application
-Version=1.4
-Name=Example Game
-Exec=atl-launch run -- "/opt/atl/run game" 100%%
-PrefersNonDefaultGPU=true

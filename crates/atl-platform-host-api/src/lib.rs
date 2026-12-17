@@ -8,9 +8,13 @@
 //! The alarm service's timers ([`AlarmTimers`]): one absolute deadline per clock (wall and boot), a wait that ends when a deadline passed or the wall clock was set. Both clocks come from one static reader ([`HostClocks`], ns) that the alarm, sensor and tilt paths share.
 //! The sensor service's event channel ([`BitTube`]): whole packets to one client, never blocking.
 //! The desktop's notification service ([`Notifications`]): shows, replaces and withdraws notifications atld posts on the apps' behalf; tiers probed per session ([`NotificationTier`]).
+//! The desktop's application launcher ([`LauncherEntries`]): one entry and icon per launcher activity of an installed package.
 //! No OS or toolkit dependency, no unsafe; core crates use the `atl-platform-host` facade, not this crate or the implementation directly.
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
+
+mod launcher_entries;
+pub use launcher_entries::*;
 
 /// The desktop could not be reached: no display server answers, or the toolkit refused to start.
 #[derive(Debug, thiserror::Error)]
