@@ -3513,7 +3513,10 @@ fn run(a: &Args) -> Result<ExitCode> {
                 }
                 match gles {
                     Some(prop) => {
-                        log(format_args!("gles: {}={} ({})", prop.0, prop.1, r.version));
+                        log(format_args!(
+                            "gles: {}={} ({}) renderer {:?} node {n}",
+                            prop.0, prop.1, r.version, r.renderer
+                        ));
                         defaults.push(prop);
                     }
                     None => log(format_args!(
@@ -3523,6 +3526,18 @@ fn run(a: &Args) -> Result<ExitCode> {
                 }
             }
             None => log(format_args!("gles: unset (no renderer probed)")),
+        }
+        // the apps draw on a CPU rasterizer while the host has a real GPU render node: the run is slow for a reason the node choice can fix (a trial that landed on a node with no EGL device); `error:` lines are what the log tools count
+        if let Some(r) = &ran
+            && node::is_software_renderer(&r.renderer)
+            && let Some(gpu) =
+                node::real_render_node(Path::new("/dev/dri"), Path::new(node::SYS_DRM))
+        {
+            log(format_args!(
+                "error: gles: the apps render on software renderer {:?} (node {n}) while {} is a real GPU render node",
+                r.renderer,
+                gpu.display()
+            ));
         }
     }
     // the apps' VK_DRIVER_FILES (after the render path: its env replaces app_env, its nodes join the grant the loader check runs in): the set's manifests, or for none an empty dir every app sees

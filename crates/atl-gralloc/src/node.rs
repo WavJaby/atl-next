@@ -497,6 +497,32 @@ pub fn parse_modifiers_lines(text: &str) -> Vec<(u32, Vec<u64>)> {
 mod tests {
     use super::*;
 
+    /// vgem (no driver link: the platform device's directory names it) is virtual, a PCI driver is real; `real_render_node` skips the virtual one whatever its number.
+    #[test]
+    fn real_render_node_skips_virtual() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("atl-node-real-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (dev, sys) = (root.join("dev"), root.join("sys"));
+        std::fs::create_dir_all(&dev).expect("dev");
+        let vgem = root.join("devices/platform/vgem");
+        let pci = root.join("devices/pci/0000:01:00.0");
+        std::fs::create_dir_all(&vgem).expect("vgem");
+        std::fs::create_dir_all(&pci).expect("pci");
+        symlink("../../../bus/pci/drivers/amdgpu", pci.join("driver")).expect("driver");
+        for (name, device) in [("renderD128", &vgem), ("renderD129", &pci)] {
+            std::fs::write(dev.join(name), b"").expect("node");
+            std::fs::create_dir_all(sys.join(name)).expect("class");
+            symlink(device, sys.join(name).join("device")).expect("link");
+        }
+        assert_eq!(kernel_driver(&sys, "renderD128").as_deref(), Some("vgem"));
+        assert_eq!(kernel_driver(&sys, "renderD129").as_deref(), Some("amdgpu"));
+        assert_eq!(real_render_node(&dev, &sys), Some(dev.join("renderD129")));
+        std::fs::remove_file(dev.join("renderD129")).expect("rm");
+        assert_eq!(real_render_node(&dev, &sys), None);
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
     /// Strings as WSL's d3d12 reports them (gpu-readback slice 1): spaces and parentheses in both survive the round trip.
     #[test]
     fn renderer_line_round_trips() {
