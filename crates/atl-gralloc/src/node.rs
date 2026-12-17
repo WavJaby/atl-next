@@ -31,6 +31,45 @@ impl NodeSource {
     }
 }
 
+/// The kernel's DRM class directory: `<node name>/device` is the node's device.
+pub const SYS_DRM: &str = "/sys/class/drm";
+
+/// Kernel drivers that only allocate: no GPU behind them, so no EGL or Vulkan device renders on their nodes.
+const VIRTUAL_DRIVERS: [&str; 2] = ["vgem", "vkms"];
+
+/// The kernel driver behind DRM node `name` (`renderD128`) under `sys_drm`: the `device/driver` link's name, else the device directory's own name (vgem and vkms are platform devices no platform driver binds, so only the directory `platform/vgem` names them). None: no sysfs device.
+pub fn kernel_driver(sys_drm: &std::path::Path, name: &str) -> Option<String> {
+    let device = sys_drm.join(name).join("device");
+    let last = |p: std::path::PathBuf| p.file_name().map(|n| n.to_string_lossy().into_owned());
+    std::fs::read_link(device.join("driver"))
+        .ok()
+        .and_then(last)
+        .or_else(|| last(std::fs::canonicalize(&device).ok()?))
+}
+
+/// Whether DRM node `name` is a virtual device ([`VIRTUAL_DRIVERS`]); a node whose driver cannot be read counts as real (the trial still tries it, in number order).
+pub fn is_virtual_node(sys_drm: &std::path::Path, name: &str) -> bool {
+    kernel_driver(sys_drm, name).is_some_and(|d| VIRTUAL_DRIVERS.contains(&d.as_str()))
+}
+
+/// The first real (non-virtual) render node under `dev_dri`, in number order: whether a GPU could render for this host.
+pub fn real_render_node(
+    dev_dri: &std::path::Path,
+    sys_drm: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    let mut nodes: Vec<(u32, std::path::PathBuf)> = std::fs::read_dir(dev_dri)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let num = name.strip_prefix("renderD")?.parse().ok()?;
+            (!is_virtual_node(sys_drm, &name)).then(|| (num, e.path()))
+        })
+        .collect();
+    nodes.sort();
+    nodes.into_iter().next().map(|(_, p)| p)
+}
+
 /// The device number of DRM node `path` (`st_rdev`): what the allocator writes into every handle and what an importer compares it with (handle::Params::check_device). Not a character device, or a number past 32 bits: an error naming the path.
 pub fn device_number(path: &std::path::Path) -> std::io::Result<crate::handle::DeviceNumber> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};

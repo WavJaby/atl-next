@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The allocation backend, two tiers behind one `allocate`: GBM (dma-bufs from the host's DRM device, LINEAR or a layout GBM picks from the request's modifier set; the baseline) and udmabuf (memfd pages, udmabuf.rs; asked for by atld where no GPU of an app process imports, node::choose_allocator_tier).
 //! GBM objects are not `Send`, so one thread owns the device and serves allocation requests over a channel; the binder threads only send requests.
-//! Node choice is by trial, not by driver name: every `renderD*` then every `card*` node under the DRM directory is opened and asked for a test buffer, and the first that gives one wins.
+//! Node choice is by trial, not by driver name: every node under the DRM directory is opened and asked for a test buffer in `candidates` order (real GPUs before virtual ones, `renderD*` before `card*`), and the first that gives one wins.
 //! Render nodes are tried first because on real GPUs they allocate without master rights; a driver that only allocates dumb / linear buffers on its card node (the kernel's `vgem`, which the WSL setup uses: measured 2026-11-04 on 6.6.87.2-microsoft-standard-WSL2, `DRM_IOCTL_MODE_CREATE_DUMB` on `renderD128` fails EACCES, on `card0` works) is found the same way.
 
 use std::fmt;
@@ -169,24 +169,27 @@ pub struct Backend {
     counters: Arc<Counters>,
 }
 
-/// `renderD*` nodes in number order, then `card*` nodes (names sorted, which orders same-width numbers).
-fn candidates(dir: &Path) -> Vec<PathBuf> {
-    let mut render = Vec::new();
-    let mut card = Vec::new();
+/// The trial order: real GPU nodes first, then virtual ones (`atl_gralloc::node::is_virtual_node`: vgem, vkms; decided by the kernel driver under `sys_drm`, never by host); inside each, `renderD*` before `card*`, ties by node number.
+/// Not by `boot_vga`: on a two-GPU host it names the display adapter, not the faster renderer (sifive 2026-12-17: boot_vga is the GTX 1050 under nouveau, glmark2 765 vs the PowerVR's 2088 on renderD128). The display-following tier runs before any trial.
+fn candidates(dir: &Path, sys_drm: &Path) -> Vec<PathBuf> {
+    let mut nodes = Vec::new();
     if let Ok(entries) = std::fs::read_dir(dir) {
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with("renderD") {
-                render.push(e.path());
-            } else if name.starts_with("card") {
-                card.push(e.path());
-            }
+            let (card, number) = if let Some(n) = name.strip_prefix("renderD") {
+                (false, n)
+            } else if let Some(n) = name.strip_prefix("card") {
+                (true, n)
+            } else {
+                continue;
+            };
+            let number: u32 = number.parse().unwrap_or(u32::MAX);
+            let virtual_node = atl_gralloc::node::is_virtual_node(sys_drm, &name);
+            nodes.push(((virtual_node, card, number, name), e.path()));
         }
     }
-    render.sort();
-    card.sort();
-    render.extend(card);
-    render
+    nodes.sort();
+    nodes.into_iter().map(|(_, p)| p).collect()
 }
 
 fn gbm_format(fourcc: u32) -> Result<Format, BackendError> {
@@ -307,7 +310,7 @@ impl Backend {
         let udmabuf_dev = udmabuf_dev.to_path_buf();
         let nodes = match node {
             Some(n) => vec![n.to_path_buf()],
-            None => candidates(dir),
+            None => candidates(dir, Path::new(atl_gralloc::node::SYS_DRM)),
         };
         let counters = Arc::new(Counters::default());
         let thread_counters = Arc::clone(&counters);
@@ -432,27 +435,82 @@ mod tests {
 
     use super::*;
 
-    /// `renderD*` in number order before any `card*`.
+    /// A fake /dev/dri + /sys/class/drm: `nodes` are (name, kernel driver); vgem and vkms are platform devices with no `driver` link, the rest PCI devices with one.
+    fn fake_host(tag: &str, nodes: &[(&str, &str)]) -> (PathBuf, PathBuf, PathBuf) {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("atl-gralloc-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (dev, sys) = (root.join("dev/dri"), root.join("sys/class/drm"));
+        std::fs::create_dir_all(&dev).expect("dev");
+        for (i, (name, driver)) in nodes.iter().enumerate() {
+            std::fs::write(dev.join(name), b"").expect("node");
+            let device = if matches!(*driver, "vgem" | "vkms") {
+                root.join(format!("sys/devices/platform/{driver}"))
+            } else {
+                root.join(format!("sys/devices/pci0000:00/0000:0{i}:00.0"))
+            };
+            std::fs::create_dir_all(&device).expect("device");
+            if !matches!(*driver, "vgem" | "vkms") {
+                symlink(
+                    format!("../../../bus/pci/drivers/{driver}"),
+                    device.join("driver"),
+                )
+                .expect("driver link");
+            }
+            std::fs::create_dir_all(sys.join(name)).expect("class");
+            symlink(&device, sys.join(name).join("device")).expect("device link");
+        }
+        for n in ["by-path", "controlD64"] {
+            std::fs::write(dev.join(n), b"").expect("noise");
+        }
+        (root, dev, sys)
+    }
+
+    /// Real GPU nodes first (`renderD*` before `card*`, number order), virtual ones (vgem, vkms) last whatever their numbers; no `boot_vga` in the order.
     #[test]
     fn candidate_order() {
-        let dir = std::env::temp_dir().join(format!("atl-gralloc-dri-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("dir");
-        for n in [
-            "card1",
-            "renderD129",
-            "card0",
-            "renderD128",
-            "by-path",
-            "controlD64",
-        ] {
-            std::fs::write(dir.join(n), b"").expect("file");
-        }
-        let names: Vec<String> = candidates(&dir)
+        let (root, dev, sys) = fake_host(
+            "order",
+            &[
+                ("renderD128", "vgem"),
+                ("card0", "vgem"),
+                ("renderD130", "pvrsrvkm"),
+                ("renderD129", "amdgpu"),
+                ("card1", "amdgpu"),
+                ("renderD131", "vkms"),
+            ],
+        );
+        let names: Vec<String> = candidates(&dev, &sys)
             .iter()
             .map(|p| p.file_name().expect("name").to_string_lossy().into_owned())
             .collect();
-        assert_eq!(names, ["renderD128", "renderD129", "card0", "card1"]);
-        std::fs::remove_dir_all(&dir).expect("cleanup");
+        assert_eq!(
+            names,
+            [
+                "renderD129",
+                "renderD130",
+                "card1",
+                "renderD128",
+                "renderD131",
+                "card0"
+            ]
+        );
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// No readable sysfs (a node the host does not describe) ranks as real: plain number order.
+    #[test]
+    fn candidate_order_without_sysfs() {
+        let (root, dev, _) = fake_host(
+            "nosys",
+            &[("card1", "x"), ("renderD129", "x"), ("renderD128", "x")],
+        );
+        let names: Vec<String> = candidates(&dev, &root.join("no-sys"))
+            .iter()
+            .map(|p| p.file_name().expect("name").to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["renderD128", "renderD129", "card1"]);
+        std::fs::remove_dir_all(&root).expect("cleanup");
     }
 
     #[test]

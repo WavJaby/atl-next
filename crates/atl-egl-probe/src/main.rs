@@ -74,7 +74,7 @@ struct Args {
     /// KEY=VALUE of the render path under test (repeatable; atld passes a gpu::RENDER_PATHS row's variables): set after the import probe's buffer is allocated and before EGL loads, as an app process gets them and the allocator does not.
     #[arg(long = "render-env", value_name = "KEY=VALUE", requires = "renderer")]
     render_env: Vec<String>,
-    /// Print the DRM node gralloc's own trial picks (atl_gralloc::node::trial_line): the first of /dev/dri's render then card nodes that allocates, through the allocator's backend; atld runs it when the display names no node, before gralloc starts.
+    /// Print the DRM node gralloc's own trial picks (atl_gralloc::node::trial_line): the first of /dev/dri's nodes that allocates, through the allocator's backend (real GPU nodes before virtual ones, render before card, node number order); atld runs it when the display names no node, before gralloc starts.
     #[arg(long)]
     trial_node: bool,
 }
