@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! riscv64 host: completes a misaligned scalar load/store of translated code that the host refused with an access fault, so a legal guest access never reaches the guest as a fault.
 //! Why: a hart may raise a load/store ACCESS fault (scause 5/7, not the address-misaligned trap Linux emulates) for a misaligned access to device / PCIe memory. Measured on an Andes AX45MP: TCG `sd` at addr % 8 == 4 into a `rw-s` /dev/dri amdgpu BO mapping (an AArch64 `st1 {v0.4s}` at 12-byte stride). Linux reports it as SIGSEGV SEGV_ACCERR with si_addr = epc (`do_trap_load_fault` / `do_trap_store_fault`).
 //! Signature, all from the fault itself: SEGV_ACCERR, si_addr == host pc, the insn at pc a scalar integer load/store, its address not aligned to its width. A page-permission fault reports si_addr = the data address -> never taken. No mapping test (/proc/self/maps): the access-fault signature already names the hardware cause, and the split is correct for any memory the aligned pieces may touch.

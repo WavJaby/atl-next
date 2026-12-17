@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The host Vulkan ICD this process drives: found the way the Khronos loader finds ICDs on Linux (JSON manifests in `vulkan/icd.d` under the XDG config and data dirs and `/etc`, Khronos loader `LoaderDriverInterface.md` "Driver Discovery on Linux"), loaded `RTLD_NOW | RTLD_LOCAL` so its symbols never reach the app's scope.
 //! Chosen: the first manifest, in search order then file name, whose ICD creates an instance and enumerates at least one physical device. The XDG variables and `VK_DRIVER_FILES` are the discovery spec's own inputs (the desktop sets the first for every Vulkan program; atld sets the second to the run's GPU's drivers, the set [`run_set`] picks), not switches of ours.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The sampler responds. A spinner pinned to one CPU in its own scope, with three burners pinned to that CPU, each in a scope of its own: four equal groups, so the spinner gets a quarter of the CPU and waits three quarters. Alone it waits for nothing, unless the host runs its own work on that CPU: then the alone check is undecided (it prints the measured foreign share) and the burner check still judges.
 //! The burner check judges the stall against the foreign CPU of the same intervals (an always-runnable spinner waits exactly while others run), not a fixed 0.75: host load can raise the foreign share (work on that CPU) or lower the burners' (a loaded host runs them late).
 //! Its premise is the burners' own CPU (their scopes' `cpu.stat`, read apart from the sampler): none at all is a broken test (red); some but under [`ONE_BURNER`] is a host that kept them from their share (undecided, printed).

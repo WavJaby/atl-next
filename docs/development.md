@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: MIT -->
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 # Developing ATL-next
 
 How to build, test and change the code. Design rules, coding conventions and the definition of done live in [`AGENTS.md`](../AGENTS.md); licences, clean-room rules and how changes land live in [`CONTRIBUTING.md`](../CONTRIBUTING.md). Setting up a machine and running apps: [`install.md`](install.md).

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `android.gui.ISurfaceComposer` ("SurfaceFlingerAIDL"), `ISurfaceComposerClient` and `IDisplayEventConnection` on the converter's stubs: the calls BLASTBufferQueue, Choreographer's DisplayEventReceiver,
 //! SurfaceControl and ViewRootImpl make through libgui. Answers follow SurfaceFlinger's (SurfaceFlinger.cpp `getStaticDisplayInfo` / `getDynamicDisplayInfoFromId` / `getDisplayState`) for the one display
 //! the display model describes; every other method keeps the stub's default body: UNKNOWN_TRANSACTION, counted by the reply hook (atl-diag).

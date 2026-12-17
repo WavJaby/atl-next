@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `/proc/self/mountinfo` (proc(5)): the mount that holds a path.
 
 use std::path::{Path, PathBuf};

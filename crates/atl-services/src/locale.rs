@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `locale` service (Context.LOCALE_SERVICE): LocaleManager's constructor needs it (SystemServiceRegistry getServiceOrThrow), else getSystemService(LocaleManager.class) is null (androidx AppCompat's
 //! getApplicationLocales / getSystemLocales; Temple Run, Angry Birds 2 log `No service published for: locale`).
 //! Behaviour = LocaleManagerService's read side with no per-app locale ever stored:

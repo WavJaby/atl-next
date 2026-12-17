@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- SPDX-License-Identifier: MIT -->
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 <!-- `xtask test window`, stage relaunch: the window fixture (java/ links to it) with a size-qualified resource (res/values-sw600dp) and no configChanges, so a resize across 600 dp smallest width relaunches it. -->
 
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"

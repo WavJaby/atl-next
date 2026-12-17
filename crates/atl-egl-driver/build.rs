@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Generates with atl-bridgegen (bridge controls 1 and 2) `OUT_DIR/window.rs`: libnativewindow's `ANativeWindow` / `ANativeWindowBuffer` / `native_handle_t` records with clang's layout asserted; `OUT_DIR/angle.rs`: ANGLE's EGL entries and external-context constants (eglext_angle.h).
 //! `OUT_DIR/es1_ext.rs`: per-call selecting shells for the ES1 extension entries (from AOSP's `entries_gles1.in` and `GLES/glext.h`).
 //! The EGL / GLES ABI is atl-egl-host's (one typing of every entry, its build.rs); this crate adds only the window side.

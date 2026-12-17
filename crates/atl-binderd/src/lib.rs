@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! binderd core: the binder driver as a pure, synchronous state machine. Processes (tagged by the broker
 //! with uid / host pid / pid namespace), threads (one per connection), nodes, per-process handle tables,
 //! refcounts, transactions, the thread pool and death notifications, reproducing the Linux driver's

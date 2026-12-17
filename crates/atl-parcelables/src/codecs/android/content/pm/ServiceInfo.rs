@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.content.pm.ServiceInfo: content/pm/ServiceInfo.java writeToParcel (:728) / ServiceInfo(Parcel) (:745), after ComponentInfo.
 
 use crate::parcel::*;

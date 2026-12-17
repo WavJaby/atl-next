@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Android's system font list from the desktop's (plan C7). fontconfig (through the platform layer's [`FontSource`]) answers which faces, in what order, for which language; the font's own tables answer what a face is (face.rs).
 //! Inputs: the tracked `fonts.toml` (named families), AOSP's `alias.json` and `fallback_order.json` (frameworks/base/data/fonts, read as-is). Output: [`Model`], written as `font_fallback.xml` (SystemFonts.FONTS_XML, the Java/minikin path) and the legacy `fonts.xml` (NDK ASystemFontIterator, bundled Skia's SkFontMgr_android) by xml.rs.
 //! Faces are named `<k>/<basename>` below /system/fonts/ (FontListParser.readFont: path = fontDir + text, so subdirectories work), k = index of the face's directory in [`Model::dirs`], which the sandbox binds read-only at /system/fonts/<k>.

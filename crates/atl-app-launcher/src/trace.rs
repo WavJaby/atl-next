@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The app process's tracing subscriber: stderr, which atld points at the process's log (`log/<process>.log`), so the composer's and the platform layer's events sit beside liblog's records, stamped as they are (WallStamp).
 //! Level from `RUST_LOG` (EnvFilter syntax); `info` when unset or unparsable. A directive list must start with its default level: `info,atl_composer=debug`, since a list without a bare level turns every target it does not name off (the platform layer's content-origin line went missing that way). Per-frame lines are debug: a normal run writes none, the UI-mode gates enable them (xtask atld_run.rs).
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `licenses.toml`: the licence policy per shipped artifact. Column meanings live in that file's header.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,6 +19,8 @@ const BRIDGE: &str = "qemu-bridge";
 /// The exceptions under which GPL-2.0-only code may enter a process: each lets code of any licence use it.
 /// Classpath: linking with independent modules (libcore ojluni, libjdwp; maintainer 2026-10-29). Linux-syscall-note: programs using the kernel through system calls, i.e. the kernel uapi headers (maintainer 2026-10-31).
 const GPL2_LINKING_EXCEPTIONS: &[&str] = &["Classpath-exception-2.0", "Linux-syscall-note"];
+/// Our own code's licence: allowed bare in the runtime, combinable with the GPL-3 bridge through section 13 of both licences.
+const OUR_LICENCE: &str = "AGPL-3.0-or-later";
 /// The exceptions under which GPL-3 code may enter the runtime: each frees the works using it from copyleft (libgcc_s, Bison parsers).
 const GPL3_FREEING_EXCEPTIONS: &[&str] = &["GCC-exception-3.1", "Bison-exception-2.2"];
 
@@ -307,7 +309,9 @@ pub(crate) fn parse(text: &str, upstreams: &BTreeSet<String>) -> Result<Licenses
                     "[artifact.{name}]: `{entry}`; GPL-2.0-only only `WITH` one of {GPL2_LINKING_EXCEPTIONS:?}"
                 );
             }
-            let gpl3 = licence.id.starts_with("GPL-3.0") || licence.id.starts_with("AGPL-3.0");
+            // our own code is AGPL-3.0-or-later (dual-licensed, maintainer 2026-12-17): the one GPL-3-family id the runtime takes bare
+            let gpl3 = (licence.id.starts_with("GPL-3.0") || licence.id.starts_with("AGPL-3.0"))
+                && licence.id != OUR_LICENCE;
             ensure!(
                 !(name == RUNTIME
                     && gpl3
@@ -508,6 +512,9 @@ mod tests {
         let gpl3 = "GPL-3 only `WITH`";
         assert!(err("[artifact.runtime]\nallow = [\"GPL-3.0-or-later\"]\n").contains(gpl3));
         assert!(err("[artifact.runtime]\nallow = [\"AGPL-3.0-only\"]\n").contains(gpl3));
+        // our own licence is the one bare GPL-3-family id the runtime takes
+        let ours = "[artifact.runtime]\nallow = [\"AGPL-3.0-or-later\"]\n";
+        assert!(parse(ours, &upstreams()).is_ok());
         let text =
             "[artifact.runtime]\nallow = [\"GPL-3.0-or-later WITH Autoconf-exception-3.0\"]\n";
         assert!(err(text).contains(gpl3));

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #![cfg(atl_nb_identity)]
 //! Spike gate g4 (bridge-1 route N): crossing cost. RUNS rounds of CALLS calls each; per round the three loops run back to back, so a load change moves all of them together:
 //! - baseline: a guest loop (`g4_guest_loop`, run on a stand-in guest TCB) calls `base_target`, an empty host function (loop + indirect call, no crossing);

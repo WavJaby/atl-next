@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! UI mode's hand-off between the composer's clock thread and the toolkit thread (design: composer threading S2), one per Task's window (its layer stack). Toolkit-neutral: no GTK here.
 //! - One slot: the clock publishes a scene, the toolkit takes it. The slot's untaken scene is the composer's pending present (its "present fence not signalled"): the clock does not latch over it
 //!   ([`Latch::pending_since`], host.rs `BACKPRESSURE_BOUND_NS`). Past that bound the window is not presenting, and the clock publishes over it, latest wins: the replaced scene is dropped, and the core released

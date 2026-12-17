@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Main executable of the Q4-5 dlopen gate (xtask `test qemu-linker`, harness qemu_dlopen, QEMU bridge plan Q4-5): a PIE with DT_NEEDED on libc.so (the guest's stub libc, whose constructor intercepts its stubs) and libdl.so.
 // The guest linker loads it as argv[1]; the host then calls these functions through the crossing (`Guest::call`), so this code's dlopen runs on the guest.
 // `libfix.so` is found by name through LD_LIBRARY_PATH (the gate's library path).

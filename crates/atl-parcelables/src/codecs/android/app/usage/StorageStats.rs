@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.app.usage.StorageStats (StorageStats.java writeToParcel / StorageStats(Parcel)): the reply of IStorageStatsManager's package, uid and user queries.
 //! Wire: String8 package (null for a uid or user query), user, uid, then ten longs: code, data, cache, dexopt, reference profile, current profile, apk, lib, dm, external cache.
 

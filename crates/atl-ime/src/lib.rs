@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The app process's in-app input method (IME plan route R1): IMMS-lite binds the Rust `IInputMethod` this crate serves (`new_binder`, handed out by the app's UI agent), and its session drives
 //! the focused field's `InputConnection` from the desktop's input method (`atl-platform-ui` TextInput, `attach`).
 //! Modules: `method` (the binder servers, binder threads), `field` (display thread: TextInput events -> IRemoteInputConnection), [`editor_text`] (the field's copy of the editor's text, which

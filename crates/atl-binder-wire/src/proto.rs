@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The app <-> binderd wire protocol, version `VERSION`: AF_UNIX `SOCK_SEQPACKET` connections, native-endian fields.
 //!
 //! Connections:

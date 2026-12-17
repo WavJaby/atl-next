@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The web engine behind `android.webkit.WebView` (webview plan S4.1, M68): shaped by its first implementation, WebKitGTK (atl-webview-linux), and by what the provider needs so far (W1 default UA; W2 views: load, JS, script dialogs, load events).
 //! Threads (display-thread plan D5): the engine runs on the display thread only (the owner of GLib's default context, the UI module's thread). [`WebEngine::create_view`] and the [`WebView`] commands run
 //! on the view's own thread (the WebView's Looper thread, any thread) and are queued to the display thread in call order, returning at once; events and results arrive on the display thread, where

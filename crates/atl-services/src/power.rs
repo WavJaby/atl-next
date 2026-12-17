@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `power` service (Context.POWER_SERVICE) and the `thermalservice` binder it needs: SystemServiceRegistry builds PowerManager only when both `getServiceOrThrow` lookups succeed,
 //! else getSystemService returns null (Angry Birds 2's vungle AndroidPlatform.<init> casts it unchecked and dies).
 //! Behaviour = PowerManagerService.BinderService for a desktop that is awake with battery saver off: interactive, no power save, no device idle. The power source is battery.rs's (the health HAL's),

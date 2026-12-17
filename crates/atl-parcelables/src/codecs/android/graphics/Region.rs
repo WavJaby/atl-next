@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.graphics.Region as a parcelable (frameworks/base/libs/hwui/jni/Region.cpp Region_writeToParcel / Region_createFromParcel: an int32 vector of rects, four int32s each, left top right
 //! bottom), as IWindowSession.setInsets carries the window's touchable region. Empty = no rects. A count that is not a multiple of four, or negative, is refused.
 

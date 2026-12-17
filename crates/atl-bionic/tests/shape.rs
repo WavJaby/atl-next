@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The generated headers give the host libc bionic's header shape where AOSP code relies on it: each
 //! case uses a name bionic's header brings in through an include, or a bionic-only header itself provides
 //! (cited from bionic's header at the pin), compiled as C against the host libc without the generated headers (must fail: the gap exists,

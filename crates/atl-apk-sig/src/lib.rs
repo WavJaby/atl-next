@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The signing certificate of an APK: the first certificate of the first signer of its APK Signature Scheme v2 block (v3 when there is no v2).
 //! v1 (JAR) signatures are not read: an APK that has only those has no block and is refused.
 //! Layout: the end-of-central-directory record gives the central directory's offset; the signing block ends there with a footer of its size (8 bytes) and the magic `APK Sig Block 42`.

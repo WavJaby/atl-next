@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! A bare binder object used as an identity token (an activity's token, as ActivityRecord.Token is a Binder in AOSP): it answers no transaction.
 
 use binder::binder_impl::{Binder, BorrowedParcel, TransactionCode};

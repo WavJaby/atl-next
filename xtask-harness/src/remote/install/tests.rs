@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `local:` targets: the same scripts and rsync as an ssh host, on a directory of this machine, with synthetic trees.
 
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};

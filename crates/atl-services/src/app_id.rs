@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The one appId allocator: AOSP's AppIdSettingMap (frameworks/base services/core/java/com/android/server/pm/AppIdSettingMap.java) for application ids. System and /data packages share one
 //! pool; an id is handed out as `acquireAndRegisterNewAppId` does -- the lowest unregistered id >= `mFirstAvailableAppId` (FIRST_APPLICATION_UID at start), none past LAST_APPLICATION_UID.
 //! `removeSetting` frees an id but raises `mFirstAvailableAppId` to id + 1, so within one run a freed id below that mark is not handed out again (a later boot, rebuilding from packages.xml, may).

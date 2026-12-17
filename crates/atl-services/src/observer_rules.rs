@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Which registered content observers hear a notification: ContentService.ObserverNode.collectMyObserversLocked (ContentService.java:1858-1904), flattened from AOSP's per-segment tree into one list of [`Watch`]es.
 //! Segments are compared as written; AOSP compares decoded ones, and the M2 URIs carry no escapes.
 

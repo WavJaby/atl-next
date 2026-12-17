@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.view.InsetsState (frameworks/base/core/java/android/view/InsetsState.java writeToParcel:799-815, readFromParcel:825-845): the insets of a window's display, the reply of
 //! addToDisplayAsUser and relayout. Order: displayFrame (Rect), displayCutout (ParcelableWrapper, writeCutoutToParcel), roundedCorners (writeTypedObject), roundedCornerFrame (Rect),
 //! privacyIndicatorBounds (writeTypedObject), displayShape (writeTypedObject), seq, then the sources as a count and writeTypedObject each.

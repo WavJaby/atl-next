@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The sandboxes' seccomp filters, one per [`Profile`]. The launcher installs it (atl-sandbox last before its exec, the plan's `seccomp` field) before the sandboxed program runs, so every thread inherits it.
 //! BinderDaemon: a measured allow-list, everything else kills ([`binderd_program`]; derivation in arch.rs).
 //! App: the INTERNET rule (socket(AF_INET | AF_INET6) -> EPERM unless the process holds Net, [`inet_rules`]), io_uring_setup -> EACCES, then the thread-priority rule (seccompiler 0.5); every other syscall is allowed.

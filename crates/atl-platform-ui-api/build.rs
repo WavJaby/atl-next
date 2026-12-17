@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `abi::ABI_ID`: FNV-1a 64 over the sources whose definitions cross the platform module's C ABI (this crate's `src/`, atl-platform-types') and the pinned toolchain (`rust-toolchain.toml`). The facade and the module compile this crate in one build, so equal ids mean one build; a module from another build is refused by the loader before any other vtable field is read.
 
 use std::path::{Path, PathBuf};

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! AOSP libinput for ATL-next, run as the converter builds it: key and motion events published over an InputChannel, the consumer end the publish gate reads them with, and the KeyCharacterMap of a `.kcm` file in the Parcel form an InputDevice carries.
 //! Without feature `converter` the crate is empty: libinput and its C++ come from the converter.
 //! The C++ is the cxx glue (bridge.rs) and adapters (wrap/input.{h,cpp}) that convert types and call AOSP's public API; the logic is here.

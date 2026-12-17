@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `credential` service: AOSP's CredentialManagerService on a device (FEATURE_CREDENTIALS) whose user has enabled no provider. Without the service CredentialManager is null in every app, which Play services do not survive.
 //! Every get / create / clear passes AOSP's caller checks and then reports its no-provider error to the callback. No provider is ever reported as enabled.
 //! Not built, and counted as unimplemented where a call would reach it: provider sessions (also for an installed system provider, which AOSP would ask), the chooser UI, the list of installed providers, storing the user's choice of providers.

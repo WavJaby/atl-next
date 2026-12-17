@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Physical keys as Android KeyEvents: KeyboardInputMapper's part (keycode from the device's `.kl`, meta state) plus InputDispatcher's repeat numbering.
 //! Pure: [`Keys::translate`] takes AOSP's key layout lookup and meta update as functions (atl-libinput's `KeyLayoutMap::map_key`, `update_meta_state` in the converter build).
 //! * Keycode = the layout's for the scan code; a code it does not list -> KEYCODE_UNKNOWN 0, still delivered (KeyboardInputMapper::processKey keeps going on a failed mapKey).

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.window.OnBackInvokedCallbackInfo (window/OnBackInvokedCallbackInfo.java writeToParcel:59-63, the Parcel constructor :46-50): strong interface (IOnBackInvokedCallback), int
 //! priority, boolean isAnimationCallback (writeBoolean = one int), int overrideBehavior. Passed by IWindowSession.setOnBackInvokedCallbackInfo: the system's copy of the window's top back callback.
 

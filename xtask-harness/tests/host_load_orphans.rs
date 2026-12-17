@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! A killed host-load gate leaves no burner: each burner runs under `setpriv --pdeathsig KILL` (host_load.rs `Burners::start`), so the kernel ends it with its gate.
 #![expect(
     clippy::disallowed_types,

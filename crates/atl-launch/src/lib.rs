@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! atl-launch: how a user starts an ATL app on the GPU they chose. ATL selects no GPU and reads no GPU env var: the desktop decides.
 //! - `default`: the command runs unchanged, on the desktop's default GPU.
 //! - `discrete`: from a terminal the command is re-executed through `switcherooctl launch` (switcheroo-control), which applies the desktop's own offload env for the non-default GPU;

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Source rule `env-reads` (check step source-scan, source_scan.rs): product code reads no environment-variable switch (AGENTS Design: no env switches, no test-only product paths).
 //! A read = `env::var(` / `env::var_os(` / `env::vars(` / `env::vars_os(` / `env!(` / `option_env!(` in a crate's `src/` or `build.rs`, before its `#[cfg(test)]`; its name is the literal, or the `const` it names resolved (same file first, else the one workspace const of that name), else the argument text.
 //! Cargo's own build/test variables (`CARGO_*`, `OUT_DIR`, `TARGET`, ...) pass unlisted. Every other read is listed in [`ALLOWED`] with its class and reason; an entry no read matches fails, so the list cannot rot.

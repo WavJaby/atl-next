@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `sensorservice` on binder: libsensor's wire is hand-written C++ (ISensorServer.cpp, ISensorEventConnection.cpp), not AIDL, so both interfaces are declared here with libsensor's descriptors and codes; replies carry no status header (BnSensorServer::onTransact writes the values only).
 //! The server (atl-services sensor_wire.rs) implements the traits; [`Injector`] is the client side of data injection (SystemSensorManager InjectEventQueue + SensorEventQueue::injectSensorEvent), for an in-ATL injector such as the composer's key tilt.
 

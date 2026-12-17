@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # The media extractor service an app process serves in-process (audio M1): AOSP's MediaExtractorService constructed as instantiate() does minus addService, as `media.extractor`. Its constructor loads the
 # extractor plugins (MediaExtractorFactory::LoadExtractors), which the app process needs: its MediaExtractorFactory runs in-process (media.stagefright.extractremote=false), and the service's name is looked up before every setDataSource.
 # C++ is cxx glue (src/bridge.rs) plus wrap/extractors.{h,cpp}: the construction and the AIBinder conversion, nothing else. No logic (project CLAUDE.md, C++ exception).

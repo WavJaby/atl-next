@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Gate `egl-bridge` (GS2.2 G1, identity engine): `eglGetProcAddress` through the bridge. An NDK x86_64 fixture (`xtask-harness/testdata/egl-bridge/fixture.c`, DT_NEEDED libEGL.so and libGLESv2.so -> the guest proxies) imports glVertexAttrib4f and glTexImage2D, asks eglGetProcAddress for them, for glFinish and for two names no row holds. The host side is the recorder (`examples/egl_recorder.rs`), the process's `/system/lib64/libEGL.so` and `libGLESv2.so` (the harness's sandbox root).
 //! Env: tests/common/mod.rs (`ATL_NB`, `ATL_NB_LIBCXX`, `ATL_NB_TESTLIB`, the fixture dir); SKIP without them. `ATL_EGL_CASE=trap` runs check c alone.
 //! Checks (line `egl-bridge: (<c>) ok`; expected values from the GL headers and the fixture's literals, never from the bridge):

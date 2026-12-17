@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.content.res.CompatibilityInfo: content/res/CompatibilityInfo.java writeToParcel / CompatibilityInfo(Parcel).
 
 use crate::parcel::*;

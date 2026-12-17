@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! A ninja build's deps log (`<dir>/.ninja_deps`, `deps = gcc` records), read-only: each output's dependencies as its last record names them, what `ninja -t deps` prints.
 //! Read from the file, never through `ninja -t deps`: that loads the log for writing, which recompacts it when ninja finds it worth it (`DepsLog::OpenForWrite`), and truncates a torn last record (`DepsLog::Load`) --
 //! inside a running build (the licence gate is one of its edges) or beside one (keepset over a build dir mid-build) either rewrites the log under the build that appends to it.

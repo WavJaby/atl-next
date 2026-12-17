@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The C ABI between a process and the platform module it loads with `dlopen(RTLD_NOW | RTLD_LOCAL)` (launcher-ui-module plan S2, slices M1 + M3): the module's toolkit and host libraries (GTK, GLib, PipeWire and their closure) stay out of the process's global symbol scope, so an app `.so` that needs `libvulkan.so` or `libz.so` binds AOSP's copy, not the host's.
 //! Shape: the module exports one symbol, [`ENTRY_SYMBOL`] (an [`Entry`]), which returns its static [`UiVtable`]: one `extern "C"` fn per trait method of this crate over opaque handles. The facade (`atl-platform-ui`) wraps the vtable in proxies implementing the traits; the module wraps its implementation in the exports. Both sides compile these definitions, so no layout is copied by hand.
 //! Identity, not versioning: [`UiVtable::abi`] is [`ABI_ID`], a hash of this crate's sources, atl-platform-types' and the rustc version (build.rs). The loader reads it before any other field and refuses a module of another build by name.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `appwidget` service (Context.APPWIDGET_SERVICE, IAppWidgetService) as AppWidgetServiceImpl answers it on a device with no widget host: without it AppWidgetManager.getInstance is null, and callers that do not expect that die (Play).
 //! AOSP's `config_enableAppWidgetService` path (java/overlay): SystemServer starts the service and AppWidgetHost binds it, while FEATURE_APP_WIDGETS is not declared, since nothing renders a widget.
 //! State: no provider is listed and nothing is bound, so ids are handed out, bindAppWidgetId finds no provider, and getAppWidgetIds and startListening are empty. Every other method is not implemented (the stub's UNKNOWN_TRANSACTION, counted).

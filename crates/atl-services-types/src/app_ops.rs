@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! App-op modes as AppOpsService answers them for an app nobody changed (the `appops` service, appops.rs): no per-uid or per-package mode was ever set, so an op's mode is its switch op's
 //! default (AppOpsManager.opToDefaultMode(opToSwitch(code)), checkOperationUnchecked's fall-through), except where PermissionPolicyService sets the uid mode from a runtime permission's grant
 //! (synchronizePackagePermissionsAndAppOpsForUser, over the package's requested permissions only: granted -> MODE_ALLOWED, denied -> MODE_IGNORED; an unrequested one keeps the default). Foreground-only grants, restrictions, suspension and user-set modes are not modelled.

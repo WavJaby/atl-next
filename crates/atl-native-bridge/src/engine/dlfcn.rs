@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! bionic dlopen constants that depend on the guest's pointer width: the one definition loader.rs and the tests pass to the guest linker.
 //! Source: src/aosp/bionic/libc/include/dlfcn.h, the header the guest linker is built from. LP64: `RTLD_NOW` 0x2 (line 191), `RTLD_DEFAULT` 0 (line 169). The `!__LP64__` block (lines 211-220): LP32 `RTLD_NOW` 0x0, `RTLD_DEFAULT` 0xffffffff, and `RTLD_GLOBAL` 0x2 (line 219), which is LP64's `RTLD_NOW` value.
 //! An LP32 guest dlopen with 2 therefore loads its library RTLD_GLOBAL; AOSP's 32-bit ART passes `RTLD_NOW` = 0 (RTLD_LOCAL).

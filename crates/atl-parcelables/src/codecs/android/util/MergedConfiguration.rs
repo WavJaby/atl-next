@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.util.MergedConfiguration (frameworks/base/core/java/android/util/MergedConfiguration.java writeToParcel:61-65, readFromParcel:67-71): the global, override and merged
 //! Configurations a relayout reports to the client. Three Configuration.writeToParcel bodies in that order, no presence flags (the Java object always holds all three).
 

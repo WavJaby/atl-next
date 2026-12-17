@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `statsmanager` service: AOSP's StatsManagerService (packages/modules/StatsD) while statsd is not up, which on a desktop is always.
 //! Permission checks as AOSP. The registrations (subscribers, fetch operations, pullers) return normally and are not kept: AOSP keeps them only to replay to statsd when it comes up. Every call that needs statsd throws AOSP's IllegalStateException, querySql reports its failure to the callback.
 //! One difference: AOSP's waitForStatsd blocks 5 s for statsd before it throws; here nothing can arrive, so the answer is immediate.

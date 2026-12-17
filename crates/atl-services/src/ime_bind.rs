@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! IMMS-lite's bind state machine (IME plan route R1, step 4): per app client, the in-app input method (the app's IUiAgent INPUT_METHOD) bound the way InputMethodManagerService binds an IME,
 //! with no binder types, so the order of calls is unit-tested here; input_method.rs carries it over binder ([`Peer`]).
 //! AOSP flow mirrored (services/core/java/com/android/server/inputmethod/InputMethodManagerService.java):

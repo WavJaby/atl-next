@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! binderd runs in its exec-time sandbox (atl-sandbox, plan D2-4): `Broker::start` launches this test binary in binderd's place -- same plan, seccomp filter and launcher -- and the probe reports what it can see.
 //! The root holds only the binary's ELF closure, so the launcher is absent (`sandbox=err:2`), and the launcher logs its Landlock ABI (`atl-sandbox: landlock abi=`): the domain applied.
 //! Deliberate break: the plan also binds the launcher -> `sandbox` opens -> this fails.

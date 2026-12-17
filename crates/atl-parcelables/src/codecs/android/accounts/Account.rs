@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.accounts.Account (accounts/Account.java writeToParcel :138-142 / Account(Parcel) :95-104): three String16s, name, type, accessId (null unless the account reached the caller through a visibility grant).
 //! Account(Parcel) throws BadParcelableException for an empty name or type -> refused here. The account service sends only empty Account[] today (no store, plan S17); the codec lets an app's own
 //! Account arguments (addAccountExplicitly, getPassword, ...) decode.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.os.BatteryProperty (core/java/android/os/BatteryProperty.java writeToParcel:78-81, readFromParcel:73-76): a long then a String8.
 //! The `out` value of IBatteryPropertiesRegistrar.getProperty (battery.rs): the service fills one value, BatteryManager reads getLong / getString.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! atl-egl-driver-probe: renders through the GLES driver (`libEGL_atl.so`, crate atl-egl-driver) into an ANativeWindow and checks every pixel of every queued buffer, orientation included.
 //! Loads the driver as AOSP's Loader.cpp does (`initialize_api`: each egl* by dlsym, else the driver's eglGetProcAddress; each gl* the same, and the driver must export no gl* name) and calls it as libEGL's fronts would after their own window setup.
 //! The window is this probe's: [`EDGE`]-square RGBA_8888 gralloc buffers (gralloc's GBM backend, LINEAR, pre-filled with [`POISON`]) behind window.h's hooks, recording the transform and fence of each queue.

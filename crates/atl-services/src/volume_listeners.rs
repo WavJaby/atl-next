@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! AudioService's side of the volume-change seam (atl-services-wire `audio_listener`, A23 slice 5): the app processes' listeners, keyed per process ((uid, pid)) as AudioPolicyService.mNotificationClients is,
 //! and the commit that tells them a stream was written.
 //! A commit goes to the listeners of the written uid only. A listener whose delivery fails is dropped: its process is gone. Each listener is linked to its binder's death; a death removes its own registration only,

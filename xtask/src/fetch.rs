@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask fetch`: upstream checkouts at the pins in sources.toml, with `patches/<upstream>/` applied
 //! on the checkout's patch branch -- each checkout where the layout resolves it: `src/<up>` (only
 //! while this repo checkout's pin and patches are origin/main's, `Main`) or the task copy.

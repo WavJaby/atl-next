@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #include "wrap/capture.h"
 
 #include <android/binder_libbinder.h>

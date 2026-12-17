@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.media.AudioDeviceAttributes (media/java/android/media/AudioDeviceAttributes.java writeToParcel:340-350, AudioDeviceAttributes(Parcel):352-364), field for field.
 //! The device IAudioService.registerDeviceVolumeDispatcherForAbsoluteVolume names and IAudioDeviceVolumeDispatcher echoes back: role, type, address, name, native type, then the profiles and descriptors as writeParcelableArray (count, then each with its class name).
 //! Only the empty profile and descriptor lists are modelled (an app-side absolute-volume device declares none); a non-empty list is refused, and so is a null one (-1: Java's Arrays.asList(null) throws).

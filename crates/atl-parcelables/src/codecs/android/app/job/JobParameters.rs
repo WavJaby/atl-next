@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.app.job.JobParameters (apex/jobscheduler/framework/java/android/app/job/JobParameters.java writeToParcel / JobParameters(Parcel)), every field in wire order: jobId, namespace, extras
 //! (writePersistableBundle) and transientExtras (writeBundle) through the Bundle codec, the clipData presence int, the IJobCallback binder, overrideDeadlineExpired (int), expedited and
 //! user-initiated (writeBoolean), the triggered content Uris (writeTypedArray) and authorities, the Network presence int, the two stop reasons and the debug stop reason.

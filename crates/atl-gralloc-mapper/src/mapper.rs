@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The mapper's logic, in safe Rust: the table of imported buffers and what IMapper v5 does with them (import, free, lock / unlock around the dma-buf mapping, metadata).
 //! The C ABI shells (`exports`) turn raw pointers into the arguments here and the results back; this module never sees a raw pointer from the caller.
 //! An imported buffer is identified by the address of its handle (`buffer_handle_t`): a number looked up in the table, never dereferenced, so a stale or foreign handle is `BAD_BUFFER`, not undefined behaviour.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The compositor registry service (compositor_registry.rs is the protocol). REGISTER takes the app process's UI agent (ui_agent.rs) and compositor, kept under the calling process (uid + binder
 //! calling pid, ui_agents.rs) in the table the window service reads: constructor injection into [`Registry`], so the table is not part of the interface.
 

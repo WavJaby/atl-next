@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The record of check's prebuild: every product a gate row runs, keyed (`converter/<package>/<file>`, `release/dir`, `gl-dispatch`, `test/<package>/<test>[@<break>]`, ...).
 //! check writes it once per gates step; a row started with `test --prebuilt <file>` installs it and builds nothing: a key it lacks is an error, not a build.
 //! Without `--prebuilt` (a by-hand run) nothing is installed and every builder builds as before.

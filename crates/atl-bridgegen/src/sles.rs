@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! OpenSL ES interface tables (opensl-es plan 2.2 item 1): each `struct SL<X>Itf_` of `OpenSLES.h` / `OpenSLES_Android.h` is one proxy object table, its slots the struct's function fields in order, as `JNINativeInterface` is for a guest `JNIEnv`. An SL interface is `const struct SL<X>Itf_ * const *`, so a guest proxy (word 0 its table, word 1 the host itf) is called through the same object stubs as a guest env.
 //! The interface ID of a table is `SL_IID_<X>` with `<X>` upper-cased (`SLAndroidSimpleBufferQueueItf_` -> `SL_IID_ANDROIDSIMPLEBUFFERQUEUE`), the naming both headers follow; a table whose ID the headers do not declare has no IID row and is reached only as an out-param of a known call.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Where a frame goes: the platform layer's presentation (M3 slice 6 puts the window here). Until an app process has a window, [`ReportSink`] is the sink: it reads every quad's buffer through atl-scene-buffer, the way the
 //! window's presenter does, and reports what it saw as one line per quad, so the buffers a client posted can be checked against the pixels it drew (`xtask test composer`).
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The alarms the `alarm` service holds (alarm.rs): what AlarmManagerService keeps per set alarm, for matching, removal and delivery.
 //! Matching is AlarmManagerService's: an alarm with an operation matches that operation (PendingIntent identity), one without matches its listener (Alarm.java:171-175). A set replaces the alarm already held for its key (setImplLocked:2271).
 //! take_due is the due test and the re-arm of a repeating alarm (AlarmManagerService.java:4228-4243, the recurrence after a delivery). A one-shot leaves the table when it is due.

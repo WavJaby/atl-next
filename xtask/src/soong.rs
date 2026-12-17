@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Source rule `soong` (check step source-scan, source_scan.rs): tracked code never invokes Soong (`soong_ui`, `build/soong/soong_ui.bash`, `lunch`). Soong is retired (a84d9b6, 2026-11-04). The converter reads Soong's `.go` sources as the reference for build behaviour, which stays allowed.
 //! Allowed: whole-line comments, a trailing ` //` comment, and Markdown (prose, not code). This file names the tokens it looks for, so it is exempt by path.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! One process's connection to binderd, safe: the control connection, the region, the calling thread's connection, and each driver operation as protocol messages.
 
 use std::cell::RefCell;

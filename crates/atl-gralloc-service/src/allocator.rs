@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! One allocation: a checked descriptor becomes a dma-buf from the backend, the shared metadata page, and the handle parameters (`atl_gralloc::handle::Params`) the mapper parses in the importing process.
 
 use std::io::Write;

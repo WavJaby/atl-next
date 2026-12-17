@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! java.util.Map as framework AIDL's generic `Map<K, V>` carries it (aidl `--rust_java_type Map<>`, bp2ninja aidlJavaOnly), modelled for `Map<String, String>` (IPackageManager.notifyDexLoad's
 //! classLoaderContextMap): the aidl Java backend's generated Proxy writes size then writeString(key) / writeString(value) per entry, its Stub reads them back the same way (N < 0 -> null).
 //! No VAL_* tags: the raw `Map` is Parcel.writeMap's tagged form ([`super::Map`]) -- decoding these bytes as that form read a string length as a tag and refused every app's dex-load report.

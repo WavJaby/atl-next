@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! atl-binder-sweep, `xtask test binder` stage `sweep`: transactions of every size up to libbinder's limit, in both directions and oneway, through binderd.
 //! `server` (uid 1000) registers `atl.sweep` and serves. `client` (an app uid) runs each direction's grid, finds its limit by bisection and checks the rows around it.
 //! put: the request carries the bytes, the reply is their FNV-1a. get: the reply carries `n` bytes of [`pattern`]. sink: oneway, the server counts it and keeps its sequence number, length and FNV-1a (`state`).

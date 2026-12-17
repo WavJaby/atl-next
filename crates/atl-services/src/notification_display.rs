@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! A posted Notification's desktop form (notifications plan N4, the baseline tier's columns): what the desktop's notification service shows for it, and which Android fields it leaves out.
 //! Text: EXTRA_TITLE (EXTRA_TITLE_BIG under BigTextStyle) is the summary; EXTRA_TEXT (EXTRA_BIG_TEXT under BigTextStyle) the body, EXTRA_SUB_TEXT and EXTRA_INFO_TEXT appended on their own lines.
 //! Spans are not interpreted (a span-carrying text ends the extras walk: refused, counted). Importance: the channel's (PreferencesHelper), LOW/MIN quiet, DEFAULT and above the ordinary banner;

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Source rule `provider-refusals` (check step source-scan, source_scan.rs): the WebView provider (java/webview-provider) throws UnsupportedOperationException only for the class-C methods in [`CLASS_C`].
 //! AOSP's `android.webkit` contract never throws it, and SDKs call WebView methods unconditionally on the main thread, so every other unimplemented method answers the contract's
 //! default / failure value / no-op, counted (`Unimplemented.accept` / `answer`). A refusal not in the table fails, and so does a table entry no source refuses (the table cannot rot).

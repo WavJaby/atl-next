@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.content.pm.ResolveInfo: content/pm/ResolveInfo.java writeToParcel (:478) / ResolveInfo(Parcel) (:525). Wire: a component tag (1 activityInfo, 2 serviceInfo, 3 providerInfo, 0 none) and
 //! that info's writeToParcel; a presence int + the IntentFilter; priority, preferredOrder, match, specificIndex, labelRes, nonLocalizedLabel (TextUtils.writeToParcel), icon, resolvePackageName
 //! (String8), targetUserId, system, noResourceId, iconResourceId, handleAllWebDataURI, mAutoResolutionAllowed, isInstantAppAvailable (ints), the userHandle id (USER_CURRENT -2 for null).

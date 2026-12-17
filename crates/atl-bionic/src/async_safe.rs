@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! bionic's async-signal-safe formatting and logging (libasync_safe, `libc/async_safe/async_safe_log.cpp`):
 //! no allocation, no locks, fixed stack buffers, raw `writev`. Behaviour is that file's, quirks included:
 //!

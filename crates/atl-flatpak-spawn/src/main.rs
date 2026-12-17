@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! flatpak-spawn as an app sandbox shows it (at atl_broker::webspawn::SHIM_AT, the name WebKit runs): the subset of Flatpak's `flatpak-spawn` CLI WebKitGTK uses (FlatpakLauncher.cpp, ProcessLauncherGLib.cpp), turned into one request
 //! on the app's web-process channel. Nothing runs here: the broker starts the process, or refuses. This program is no security boundary (it runs with the app's rights); the broker's check is.
 //!

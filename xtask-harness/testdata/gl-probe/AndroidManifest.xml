@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- SPDX-License-Identifier: MIT -->
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 <!-- `xtask test gl`: the GL gate's package. No activity: its class runs as a plain app process (atld's run-class option), with the GL driver placed as for an app. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.example.atlgl"

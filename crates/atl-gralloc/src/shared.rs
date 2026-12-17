@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The shared metadata page: one memfd page every process holding the buffer maps, so a `setMetadata` in one process is seen by the others ("Buffer metadata must be global", IMapper.h; the recommended mechanism is "an extra page of shared memory ... stored in the buffer's native_handle_t").
 //! Holds the buffer name (written once by the allocator) and the fields the framework sets: dataspace, blend mode, SMPTE 2086 and CTA 861.3.
 //! All access is by offset into a byte slice the mapper obtained from the mapping, so this module has no memory-model of its own: a field is a naturally aligned 4-byte store, the mapper's only synchronisation is that (IMapper.h: no explicit metadata synchronisation).

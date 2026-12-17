@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! atl-platform-ui-api on GTK4 (M3 slice 6): the toolkit session and main loop ([`GtkUi`]), the window with its frame clock and pointer input ([`GtkWindow`]).
 //! A presented `Scene` becomes one GSK render node tree with a `GdkDmabufTexture` per buffer quad (`scene`, `dmabuf`), drawn by the window's one widget (`view`); GSK's GL or Vulkan renderer imports the dma-bufs (no CPU copy, maintainer decision O3).
 //! [`GtkUi`] starts the display thread, which owns GTK and runs GLib's default main loop; every other thread reaches it through the session's invoker.

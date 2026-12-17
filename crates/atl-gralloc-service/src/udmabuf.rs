@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The udmabuf tier: dma-bufs over memfd pages (ordinary cached system memory) through the kernel's `/dev/udmabuf` (`UDMABUF_CREATE`, linux/udmabuf.h).
 //! atld asks for it only where no GPU in the process imports gralloc's buffers (node::choose_allocator_tier), so every access is a CPU access -- GDK's mmap download, the readback driver's writes, the mapper's locks -- and cached memory is what they read fast; a GPU tier's dumb buffers are write-combined (vgem: ~7 ms per 1440x900 read vs ~1.2 ms here).
 //! What a buffer reports, and why it is honest: modifier LINEAR (plain rows, no tiling: the memory has no layout but the one we write down), pitch = row bytes rounded up to [`PITCH_ALIGN`], size = pitch x rows rounded up to a page (udmabuf maps whole pages).

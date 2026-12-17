@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The exec shape (`atl-sandbox`, atl_specialize::exec) as the broker will run it: each case launches `/bin/sh -c SCRIPT` under a plan over the host's `/usr`, reads what the shell prints,
 //! and checks the process shape from outside through the info fd and /proc (H = the spawned child, C = init = pid 1, P = the program = pid 2).
 #![expect(

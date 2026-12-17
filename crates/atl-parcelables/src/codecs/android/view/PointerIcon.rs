@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.view.PointerIcon (frameworks/base/core/java/android/view/PointerIcon.java writeToParcel / CREATOR): the int32 type; for TYPE_CUSTOM the Bitmap (parts.rs), the hot spot floats and the drop-shadow flag follow.
 //! A system type is the whole form: the receiver reloads the image from resources. A custom icon is read whole; its pixels are read past and not kept (the image cursor is the next slice), so it cannot be written back: the encode is refused and counted.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Build scripts of packages `xtask native` builds after the Blueprint converter: a workspace package naming converter modules in its Cargo.toml (`[package.metadata.atl] converter = ["device/libbinder_rs"]`, graph.json module directories `<side>/<name>`) gets them linked when its feature `converter` is on.
 //! What is linked comes from `$ATL_NATIVE_OUT/graph.json` `artifacts` (tools/bp2ninja graph.go), so it is what the converter's own links take: an rlib as a crate (`extern crate <name>;` finds it on the `crate=` search path, its crate closure on `dependency=`) plus its cc libraries as link-driver arguments; a static library as its archive plus the arguments a final link of it takes beyond it; a shared library as `-l` + RUNPATH, after the provided shared libraries it names (`needs`) are searched.
 //! `rustc-link-lib` lands before std's `-lc`, so a shared module leads DT_NEEDED in the order named (libsigchain must precede libc); rlib link arguments are `rustc-link-arg`, which reach only this package's own links (a dependent package names the modules itself).

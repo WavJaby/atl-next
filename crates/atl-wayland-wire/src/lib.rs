@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #![forbid(unsafe_code)]
 //! The test environment's Wayland wire client: requests written by hand ([`Client::send`]), events read back by roundtrip ([`Client::roundtrip`]), and [`forward`], the fd-carrying send both use.
 //! No protocol bindings: the users (atl-labwc-setup; xtask-harness nested_wayland.rs and wayland_proxy.rs) know the opcodes they send. Test-environment only.

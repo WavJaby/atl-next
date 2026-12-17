@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! P1's hook (patches/qemu 0001 aarch64, 0005 arm): QEMU's `cpu_loop` calls `atl_svc_hook(env, imm)` on every `svc`; this strong definition replaces the patch's weak default.
 //! Answer: 0 handled (resume at pc, already past the svc), 1 leave this `cpu_loop` (a guest call returned), <0 not ours (QEMU's syscall path).
 //! Immediates, aarch64 (imm16): Linux ignores the svc immediate and bionic uses `svc #0`, so nonzero values in the 0x7a1x range are ours, and so is any immediate with bit 15 ([`BIND`]: a binding thunk, id = the low 15 bits). The guest fixture (xtask-harness/testdata/qemu-spike/fixture.c) repeats them.

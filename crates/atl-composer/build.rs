@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! With feature `converter` (`xtask native` turns it on): links the converter's libbinder_rs, libatl_parcelables, the AIDL stubs and librustutils (Cargo.toml `[package.metadata.atl]`).
 //! Without it nothing: the binder modules are not built.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Stage `webview-overlay` of `xtask test window`: an in-game survey's arrangement (Angry Birds 2, maintainer 2026-11-18): one activity, an animating focused GLSurfaceView, a full-window WebView added
 //! over it at runtime (xtask-harness/testdata/webview-overlay, Main.java). UI mode on the nested labwc; every input goes through the Wayland proxy, so it takes the real GTK path (toplevel key
 //! controller, keyboard focus, the sideband gate), not a headless injection.

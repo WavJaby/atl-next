@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.app.job.JobWorkItem (apex/jobscheduler/framework/java/android/app/job/JobWorkItem.java writeToParcel / JobWorkItem(Parcel)): a presence int + the Intent, the extras (writePersistableBundle:
 //! the Bundle codec), the three network byte counts, mDeliveryCount and mWorkId. mGrants is not parcelled. The service sets delivery count and work id when it hands an item out (JobStatus.enqueueWorkLocked).
 

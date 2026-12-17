@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Where a quad's buffer lands on the screen: the 2D map from buffer pixels to layer-stack pixels, pure arithmetic so it is tested without a display.
 
 use atl_libgui_parcel::state::FloatRect;

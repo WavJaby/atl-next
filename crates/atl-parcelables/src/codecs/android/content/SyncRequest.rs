@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.content.SyncRequest (SyncRequest.java writeToParcel :155-166 / SyncRequest(Parcel) :168-179): IContentService.sync / syncAsUser's argument, which ContentResolver.requestSync(SyncRequest) and
 //! requestSync(Account, String, Bundle) (through a Builder) send. Every field is modelled, the Account as writeParcelable carries it (class name, then the body); another class there is refused.
 

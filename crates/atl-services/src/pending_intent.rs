@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The PendingIntent records of the activity service: the table (pending_intent_table.rs) under a lock, and the IIntentSender binder each record is handed out as.
 //! Same key -> same record -> same binder: PendingIntent.equals compares the binder, and AlarmManager matches an alarm by it (alarm_table.rs).
 //! IIntentSender.send (PendingIntentRecord.sendInner) of a BROADCAST record sends the request intent through [`IntentSink`] as the creator uid; a SERVICE or FOREGROUND_SERVICE record starts its service the same way (startServiceInPackage).

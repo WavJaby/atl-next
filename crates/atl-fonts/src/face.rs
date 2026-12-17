@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! What a face is, read from the file's own tables (read-fonts): OS/2 `usWeightClass` + italic bit, `post.isFixedPitch`, `fvar` axes, name ID 6.
 //! fontconfig is not asked: its weights are its own scale (regular 80, bold 200) and the conversion to OpenType lives only in its C code.
 

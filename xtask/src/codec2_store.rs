@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The Codec2 store's soft-codec libraries: every `emplace("lib….so")` in AOSP's `C2Store.cpp`, the list the in-process store's constructor dlopens. A listed library that will not load aborts the process (ComponentModule::init), so every process that can decode needs all of them.
 //! Read from the source the build reads ([`tree::build_file`]: the task copy when frameworks/av is edited, else the shared tree), so patches/aosp/frameworks/av 0002's drops are already out of it; nothing here restates the list.
 //! Consumers: gate_goals.rs builds the list into each runtime gate's goals (`Goals::codec_store`), native_load.rs breaks one of its libraries on request (`--break-codec`).

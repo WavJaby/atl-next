@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! With feature `converter` (`xtask native` turns it on): puts the converter's rlibs (the AIDL stubs and their types, the libbinder_rs crates) on the link line, as atl-resource-manager does. Without the feature nothing: the crate is empty.
 
 use std::path::PathBuf;

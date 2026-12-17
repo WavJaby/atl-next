@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! WebChromeClient.onCreateWindow's transport state on the WebView's thread (a34): pure, so every terminal path is a unit case; jni.rs does the JNI and the engine calls the effects name.
 //! AOSP WebChromeClient.java:132-196: true = the app will send resultMsg with a WebView set on its WebViewTransport (WebView.java:130-150), possibly turns later (no timer); false = no window
 //! (a send after false is undefined: stale here). The target may be attached before the send; it must be a fresh WebView of this provider and thread that has loaded nothing.

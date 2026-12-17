@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.content.pm.verify.domain.DomainOwner (DomainOwner.java writeToParcel :144-152 / DomainOwner(Parcel) :161-175): a flag byte written as an int (0x2 = overrideable), then the package name.
 
 use crate::parcel::*;

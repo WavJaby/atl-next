@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The app volume (behaviour decision 3: the host's per-application volume is the app's volume): [`AppVolume`] holds the one value, an AOSP music index and a mute flag, for the app's own host stream.
 //! It is the only writer to that stream's volume (output.rs applies what it hands out) and follows what the host reports back (a desktop mixer, the session manager's restore). The host stays the source of truth: an outside value is kept as the host has it, only the index is quantised.
 //! AOSP model: an absolute-volume device (AudioManager.DEVICE_VOLUME_BEHAVIOR_ABSOLUTE), whose controller this is.

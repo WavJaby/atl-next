@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Builds only through the go.work xtask writes (xtask converter.rs go_work): it points each module below at its pinned checkout, whose path depends on the workspace (repo or worktree).
 // android/soong: its toolchain config packages are read as data (soongflags.go); google.golang.org/protobuf is what Soong's android package imports.
 module atl-next/bp2ninja

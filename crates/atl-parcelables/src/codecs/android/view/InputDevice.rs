@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.view.InputDevice (frameworks/base/core/java/android/view/InputDevice.java writeToParcel:1604-1644; the reading constructor :540-560). The first field is the KeyCharacterMap as Java frames it (frameworks/base/core/jni/android_view_KeyCharacterMap.cpp nativeWriteToParcel): the map's deviceId, a present flag (1), then libinput's KeyCharacterMap::writeToParcel bytes. Rust never parses or writes libinput's part: those bytes are the map atl-libinput writes (`KeyCharacterMap::writeToParcel` of Virtual.kcm), passed through verbatim. The map's length is not in the stream, so a read needs those bytes first ([`set_key_character_map`]) and compares its words against them. The map's deviceId is the device's id (the map is loaded for that device). Motion ranges are modelled as none (a device with ranges is refused by name). HostUsiVersion is two int32 (mMajorVersion, mMinorVersion), always present.
 
 use std::sync::OnceLock;

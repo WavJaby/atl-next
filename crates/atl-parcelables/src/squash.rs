@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Parcel squashing (os/Parcel.java allowSquashing :2895, maybeWriteSquashed :2962, readSquashed :3010): inside a value that allows it (PackageInfo, ProviderInfoList writeToParcel), a later write of an
 //! ApplicationInfo already written to the same parcel is one int, the offset from the byte after that int back to the first copy's body; a first write is int 0, then the body. ApplicationInfo is the only class
 //! AOSP squashes (its writeToParcel is the only maybeWriteSquashed caller).

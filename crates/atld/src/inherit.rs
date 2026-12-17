@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The inherit step of a MODE_INHERIT_EXISTING install session (PackageInstallerSession.validateApkInstallLocked): which files of the installed package carry over into the session's staging dir.
 //! The installed base and splits stay unless the session names them: a staged split of the same name replaces it, a staged base replaces the base, a `<split>.removed` marker (Session.removeSplit) drops one.
 //! A staged APK's split name is its manifest's `split` attribute (atl-apk-sig), the one fact read here; package name, versionCode and signers across the whole dir are the installer's parse

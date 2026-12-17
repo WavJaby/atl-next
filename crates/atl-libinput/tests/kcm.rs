@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! KeyCharacterMap combine / fallback / Parcel round trip through atl-libinput, against AOSP's documented semantics.
 //! Expected values: android/keycodes.h (ESCAPE 111, BACK 4, HOME 3, MENU 82, A 29), android/input.h meta bits (ALT_ON 0x02, ALT_LEFT_ON 0x10, CTRL_ON 0x1000);
 //! KeyCharacterMap.cpp getFallbackAction (fallback meta = event meta minus the behaviour's own modifiers), combine (an overlay key replaces the base key whole: `mKeys.insert_or_assign`).

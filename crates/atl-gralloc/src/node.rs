@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The DRM node gralloc allocates on, as atld hands it to every app process: the node and how it was chosen, two system properties.
 //! One node per atld run (gpu-selection D4): gralloc allocates there, the app's GLES driver renders on the EGL device of that node, so no buffer crosses GPUs.
 

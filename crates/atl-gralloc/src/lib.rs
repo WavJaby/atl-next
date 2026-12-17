@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The gralloc core: the agreement between AOSP libui (Gralloc5: AIDL `IAllocator` + stable-C `IMapper` v5) and our two halves of it, the allocator service and `mapper.atl.so`.
 //! Core crate: plain Rust, no unsafe, no binder, no DRM.
 //! Wire-visible facts come from AOSP, each cited at its constant: `BufferUsage.aidl`, `PixelFormat.aidl`, `StandardMetadataType.aidl`, `IMapperMetadataTypes.h`, `IMapper.h`.

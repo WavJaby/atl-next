@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.window.ClientWindowFrames (frameworks/base/core/java/android/window/ClientWindowFrames.java writeToParcel:97-106, readFromParcel:86-95): the frames of a window the
 //! client lays out with, part of WindowRelayoutResult. Order: frame, displayFrame, parentFrame (Rects), attachedFrame (writeTypedObject), isParentFrameClippedByDisplayCutout,
 //! compatScale, seq. Every field is modelled.

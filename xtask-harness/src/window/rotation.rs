@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Stages `landscape` and `orientation` with `--declare-display WxH` (plan display-model-owner S4): on a declared display whose smallest side is under 600 dp, a fixed-orientation
 //! activity turns the display as a phone does (sides swapped, rotation 1), the window takes the turned shape, and the activity is not relaunched. Expectations are worked out here from
 //! AOSP's rule (DisplayRotation.rotationForOrientation: a portrait natural panel, a landscape request -> ROTATION_90 = 1) and the declaration, never read from the services.

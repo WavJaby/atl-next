@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `android_dlopen_ext`'s extended flags (bionic `linker.cpp` `do_dlopen`): which ones a load here takes,
 //! and bionic's refusal text for the rest. Only `ANDROID_DLEXT_USE_NAMESPACE` is taken -- the one flag the
 //! native closure passes (2026-10-31: libEGL Loader.cpp, libvulkan driver.cpp, libstagefright MediaCodec /

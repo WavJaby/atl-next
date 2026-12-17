@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.window.SizeConfigurationBuckets (core/java/android/window/SizeConfigurationBuckets.java, DataClass genAidl): the size thresholds an app's resources name (layout-w800dp, drawable-sw400dp, ...), reported by ActivityThread.reportSizeConfigurations (ActivityThread.java:4489-4500).
 //! Parcel (writeToParcel:337-352): one flag byte as an int (0x1 horizontal, 0x2 vertical, 0x4 smallest, 0x8 screen layout size present; 0x10 = mScreenLayoutLongSet), then only the present int[]s. An app with no size-qualified resource sends the flags alone, 0.
 //! The filter that reads them (filterDiff) is size_buckets.rs in atl-services: this crate builds only under the converter (`#![cfg(soong)]`), so its logic would have no test run.

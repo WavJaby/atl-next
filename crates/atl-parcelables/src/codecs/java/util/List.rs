@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! java.util.List as framework AIDL's raw `in List` carries it (IPackageManager.requestPackageChecksums' trustedInstallers): the aidl Java backend's Proxy calls Parcel.writeList -- size
 //! (-1 = null), then writeValue per element = a VAL_* tag and the value; its Stub reads it back with readArrayList. The one element type modelled is what that caller sends:
 //! ApplicationPackageManager.encodeCertificates' `byte[]` (VAL_BYTEARRAY, then writeByteArray) and null (VAL_NULL, tag only). Any other tag is refused and counted.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Which libraries the NB core takes: `isSupported` answers from the file alone, as libnativeloader asks it after glibc's `dlopen` refused the path.
 //! Ours = an ELF of the process engine's machine (engine/mod.rs `Active::machine`: the host's for identity, the guest's for QEMU) that links against bionic: DT_NEEDED `libc.so` (bionic's soname; glibc's is `libc.so.6`).
 //! No symbol-version marker: NDK stubs without version nodes produced binaries with no verneed at all, and those are the old games; a `LIBC` verneed exists only in newer NDK output.

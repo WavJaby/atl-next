@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `device_identifiers` service: DeviceIdentifiersPolicyService, which SystemServer always starts. `Build.getSerial()` reaches it; without it the call dies on a null binder.
 //! The answer is `ro.serialno` as this build's property area has it, else `Build.UNKNOWN`: this build sets no `ro.serialno` (no kernel command line, no `ro.boot.serialno` to copy), so every permitted caller reads "unknown". No serial is made up.
 //! Who may read it is TelephonyPermissions.checkCallingOrSelfReadDeviceIdentifiers: the USE_ICC_AUTH_WITH_DEVICE_IDENTIFIER app-op, carrier privilege (no subscription exists, so never), then LegacyPermissionManager.checkDeviceIdentifierAccess ([`LegacyPermission`]); a refused caller targeting below Q that holds READ_PHONE_STATE gets "unknown", any other refused caller a SecurityException.

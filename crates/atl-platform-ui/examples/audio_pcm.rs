@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The client of `xtask test audio-pcm` (plan A0): a sine tone through the `atl-platform-ui` facade's PCM output to the server's default sink.
 //! Prints one line per fact the harness reads (`spec`, `callbacks`, `quantum_frames`, `frames`, `rt_fallbacks`, `underruns`, `done`); a refused call prints `error <reason>` and exits 1.
 //! The harness checks what reaches the sink against values derived from these arguments, not against this program.

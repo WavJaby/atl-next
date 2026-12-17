@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test provider`: an app's ContentProviders in an atld run (isolated runtime tier). Fixture xtask-harness/testdata/provider; checks are lines of its log (tag AtlProvider):
 //! - order: High (initOrder 9), then Low (1), then Application.onCreate (bindApplication's list, ActivityThread.installContentProviders);
 //! - filter: the disabled provider and the one of process `:other` do not start here;

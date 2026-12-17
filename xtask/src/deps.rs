@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `deps.toml` (what must be installed outside the repo) and `xtask deps`. Column meanings live in that
 //! file's header.
 

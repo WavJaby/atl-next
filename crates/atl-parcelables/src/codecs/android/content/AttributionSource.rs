@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.content.AttributionSource (content/AttributionSource.java writeToParcel :617 / AttributionSource(Parcel) :184): `mAttributionSourceState.writeToParcel`, the Java-generated writer of the structured AIDL parcelable android.content.AttributionSourceState
 //! (frameworks/native/libs/permission/aidl/android/content/AttributionSourceState.aidl): int32 size header, pid, uid, deviceId, packageName (String16), attributionTag (String16), token (binder), renouncedPermissions (String[] or null) and `next` (typed array: count, per element the non-null flag 1 and its own sized record).
 //! Java's reading constructor also enforces the calling uid and pid during the unparcel (enforceCallingUid / enforceCallingPid); a codec only decodes, so the service that takes the source does that check itself.

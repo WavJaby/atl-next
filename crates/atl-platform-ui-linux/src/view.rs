@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `SceneView`: the one widget of a window, drawing the presented scene's pieces. No per-widget GTK peers (plan S3): Android renders every pixel of the app, GTK draws only these nodes and its own chrome.
 //! The one exception is a sideband quad's content (webview plan S2.2 amended): a toolkit widget registered under its stream (`sideband`; WebKit's view), made a child of the view whose scene shows it,
 //! allocated at the quad's place and drawn by `snapshot_child` at the quad's depth under its scissor and alpha, so GTK's picking finds it there.

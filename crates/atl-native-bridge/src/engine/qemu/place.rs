@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! QEMU placement: the thunk pool of the guest arch and the binding table, the placeholder rewrites that point a guest stub, linker hook or vdso entry at a pool slot (`patch_site`, `patch_hook`, `patch_entry`), the JNI slots, and page registration with QEMU (`register`, `register_data`). `mod.rs` holds the engine itself.
 //! Pools (bridgegen aarch64.rs / arm.rs): aarch64 `svc #(BIND|k); ret` replacing `mov x3, #0; blr x3`; arm (A32) `svc #(BIND|k); bx lr` replacing `mov r3, #0; bx r3`. Both 8 bytes, little-endian.
 

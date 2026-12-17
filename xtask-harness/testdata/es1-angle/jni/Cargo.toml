@@ -1,10 +1,10 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # `xtask test es1-angle`'s JNI library (gl-honesty H1 spike): our driver's window surface through AOSP libEGL, ANGLE's ES1 external context drawing into it. Its own package (and workspace) for `unsafe`; never shipped.
 [package]
 name = "atl-es1-angle"
 version = "0.0.0"
 edition = "2024"
-license = "MIT"
+license = "AGPL-3.0-or-later"
 publish = false
 
 [lib]

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! JNI native of com.example.atles1.Client. Mode `driver` ([`run_driver`], gl-honesty H2a): the driver's ES1 context kind as an app reaches it. Modes `spike` / `break` (H1, O1 mechanism = ANGLE external context): the same sequence done from outside the driver, below.
 //! 1. ANGLE display over our driver: eglGetPlatformDisplay(OPENGLES, EGL_PLATFORM_ANGLE_EGL_HANDLE_ANGLE = the driver's dlopen handle), eglInitialize. ANGLE's init leaves its mock pbuffer + renderer context current on the driver, so this goes first.
 //! 2. Host carrier: our driver's window surface on the app's Surface + an ES3 context through AOSP libEGL, made current (break: the driver's current context is cleared instead, so ANGLE finds none).

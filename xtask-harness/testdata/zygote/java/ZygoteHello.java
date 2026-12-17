@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Test main of `xtask test zygote` (xtask-harness/src/zygote.rs), run in a zygote child on host ART; never shipped. On the boot class path: ZygoteInit's child path finds its main through the boot class loader.
 // One line on stdout, which the gate parses: the request's tag, System.nanoTime (CLOCK_MONOTONIC, the gate's clock), the bottom stack frame, the process's pid, ppid and uid, whether the native bridge is still mapped.
 import java.io.BufferedReader;

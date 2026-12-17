@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! With feature `converter` (`xtask native` turns it on): compiles the cxx glue of src/bridge.rs and the adapter in wrap/extractors.cpp with the C++ argv of `device/libmediaextractorservice`'s own compiles
 //! (graph.json `cxx`) and of `device/libbinder_ndk` (AIBinder_fromPlatformBinder's header), then links the service.
 //! The service's header sits in its own directory, which the module does not export: that directory is added here, where this checkout reads AOSP (a task copy included).

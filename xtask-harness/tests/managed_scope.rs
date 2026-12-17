@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! A managed row measured under systemd, as `RowRun::row` runs it (atl-host-load `scoped_command` + `supervise`): a normal exit, a plain SIGKILL, a kill at the leaf's own limit, a process that leaves the leaf, a gate that measures its leaf without relaunching, and the cleanup after the supervisor died.
 //! Needs the user manager that makes scopes with `Delegate=yes`; without it the test fails (nothing can be measured).
 #![expect(

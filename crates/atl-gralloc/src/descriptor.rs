@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The allocation request (`android.hardware.graphics.allocator.BufferDescriptorInfo`) and its validation against what the allocator supports.
 
 use crate::format::{self, FormatInfo};

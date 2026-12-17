@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Q4-3 gate (QEMU bridge plan Q4-3), harness-less: the six NB entries are placed in place on the real arm64 `linker64` and vdso (`vdso::bind_linker`, `vdso::bind`), and their placed words are checked before the fixture runs: QEMU boots on the fixture first (BOOT only records `run_sites`), because the images map into engine windows (`Active::reserve`). Then the pool and both images are registered with QEMU; the fixture calls each placed site as its AOSP prototype says, and the host answers each binding trap and checks ids and arguments.
 //! Env (xtask qemu_linker.rs sets it; unset prints SKIP): ATL_ENGINE_SO (the engine `.so`), ATL_QEMU_SPIKE_FIXTURE (testdata/qemu-linker/fixture.c, built static), ATL_NB_LINKER (arm64 linker64), ATL_NB_VDSO (arm64 libnative_bridge_vdso.so).
 //! Expected values: the AOSP prototypes and the fixture's literals (fixture.c), never the engine. A placed id is read back from the svc immediate (ARM ARM: imm16 at bits 20:5) and must match the id of the trap that arrives.

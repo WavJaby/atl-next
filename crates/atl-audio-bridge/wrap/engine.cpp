@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The five calls of wrap/engine.h: forwards to the engine, AOSP's AIDL conversions, and the parcel encoding of the answers. Status is AOSP's status_t, unchanged.
 //! The service rules (the public stream range, NONE with the fallback) are policy.rs's, at the overrides that AudioPolicyInterfaceImpl.cpp implements.
 #include "wrap/engine.h"

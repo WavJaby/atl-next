@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.media.AudioAttributes (media/java/android/media/AudioAttributes.java writeToParcel:1364-1383, AudioAttributes(Parcel):1385-1412), field for field.
 //! Holders write it inline as `writeToParcel(dest, 0)` (PlayerBase.PlayerIdCard, IAudioService.playerAttributes): usage, content type, source, flags, the parcel flags, the tags, the bundle.
 //! The tags are either a String16 array (writeStringArray; the set's order, kept as read) or, with FLATTEN_TAGS, one String16. The bundle is a marker (-1977 null, 1980 valid), then writeBundle.

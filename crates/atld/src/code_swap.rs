@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Putting a package's staged code in place: one syscall, so no state lies between the old code and the new (P4b D4).
 
 use anyhow::{Context, Result, anyhow};

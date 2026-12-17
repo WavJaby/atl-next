@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! With feature `converter` (`xtask native` turns it on): compiles the cxx glue of src/bridge.rs and the adapters in wrap/ with the C++ argv of `device/libbinder_ndk`'s own compiles (graph.json `cxx`): libc++, device defines, libbinder's and libbinder_ndk's headers.
 //! That compile is also the gate on the test-named libbinder helper the adapter calls (wrap/view.cpp): a pin bump that removes it or changes its signature fails here, at `xtask native`, naming the header line.
 //! Without the feature nothing: the crate is empty.

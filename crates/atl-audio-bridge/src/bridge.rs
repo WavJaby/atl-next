@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The cxx bridge to wrap/mix.h and wrap/engine.h. Handles and scalars cross; raw pointers cross only for memory the caller maps (lib.rs `Mapping`) and the mixer's quantum buffer (lib.rs `Mix`), and each `unsafe` call says so.
 //! The mixer's wrappers forward AOSP calls and nothing else: the quantum loop and the gains are Rust's (lib.rs).
 //! Engine answers: a status (AOSP's status_t, 0 = NO_ERROR) and an out value; list answers are AIDL parcel bytes (engine.rs).

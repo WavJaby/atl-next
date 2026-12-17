@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // The Application of `xtask test zygote`'s broker stage (xtask-harness/src/zygote/app.rs), never shipped. On the boot class path, so its package needs no code: ActivityThread.handleBindApplication finds it through the package's class loader's parent.
 package com.example.atltest;
 

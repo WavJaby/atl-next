@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `--view`: the viewing ladder of remote-install plan I6, and the VNC servers the run starts on the target.
 //! The ladder prefers displays the run owns over the user's live desktop: tier 1 = wayvnc on the run's own headless labwc ([`Display::NestedHeadless`]), tier 2 = a run-owned Xvnc the labwc nests in through wlroots' x11 backend
 //! ([`Display::NestedXvnc`], isolated, software rendering: Xvnc has no DRI3), tier 3 = x0vncserver on the X session's display ([`Display::NestedX11`]): it exports the whole X desktop, so it is the last resort.

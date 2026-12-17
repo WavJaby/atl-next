@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Guest side of the JNI gate (xtask `test qemu-jni`, QEMU bridge plan Q6-2 and Q6-3): a bionic PIE executable that the guest linker loads; the host calls qj_run with a guest env (tests/qemu_jni.rs), and each JNI call below crosses to the fake host JNIEnv there.
 // Calls no libc symbol: only the stub libc's intercepted stubs resolve in the guest (see qemu-thread's fixture.c).
 // Results go to out[] (one per check in the gate), not a packed return, so each check names its own value.

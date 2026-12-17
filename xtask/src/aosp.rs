@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The AOSP side of fetching: the pinned manifest (project git names, the tree's link/copy files,
 //! `sync-j`), and the index of every project's `Android.bp` modules used to find which projects a
 //! build needs.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The bionic provider for harnesses that start a guest on the stub libc (qemu_dlopen, qemu_main).
 
 use std::path::Path;

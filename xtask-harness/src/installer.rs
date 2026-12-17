@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test installer`: the installer process (atl-installer, plan item 4b slices M1-M3) runs AOSP's `ApkLiteParseUtils.parsePackageLite`, the full `ParsingPackageUtils.parsePackage` (through the api-impl ParseCallback forwarder) and then AOSP's
 //! native-code choice (`NativeLibraryHelper`, `PackageAbiHelperImpl.derivePackageAbi`) on host ART over a package dir laid out as PackageManager stages one (`base.apk`, `split_<name>.apk`).
 //! Oracles, read here independently of the installer: `aapt2 dump badging` of each file (package, versionCode, `split`); the full parse's oracle (installer_parse.rs: badging + the manifest's xmltree);

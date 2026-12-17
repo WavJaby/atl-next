@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.app.usage.UsageStats (UsageStats.java writeToParcel :659-701 / CREATOR): the elements of IUsageStatsManager.queryUsageStats' ParceledListSlice.
 //! Wire: package, 9 longs, launch / app launch / last event ints, the chooser-counts Bundle, the activities SparseIntArray (size, then key and value), the foreground-services Bundle.
 //! Both Bundles are modelled empty only (int 0): ATL counts no chooser actions and no foreground services.

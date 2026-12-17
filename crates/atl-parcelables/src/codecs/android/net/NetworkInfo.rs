@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.net.NetworkInfo (Connectivity framework/src/android/net/NetworkInfo.java writeToParcel / CREATOR), field for field: type, subtype, the two names, State and DetailedState by enum name,
 //! failover / available / roaming as int flags, reason and extra info.
 

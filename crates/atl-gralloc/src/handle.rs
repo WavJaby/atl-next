@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The buffer handle: a `native_handle_t` of two fds (the dma-buf, the shared metadata page) and [`NUM_INTS`] ints.
 //! The allocator builds it, the mapper parses it in the importing process; both sides call the same functions, so the layout has one definition.
 //! Everything the mapper needs to answer the allocation-time metadata is in the ints; what any process may change (dataspace, ...) lives in the page ([`crate::shared`]).

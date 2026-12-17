@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Upstreams built by their own build system for `providers.toml` rows `upstream:<name>`: `xtask native` configures, builds and installs each into `<out>/upstream/<name>/prefix` before the converter runs, then hands the converter one `Provided` entry per module (artifact, include dirs, defines; bp2ninja `-provided`).
 //! CMake only: the one upstream built this way is BoringSSL (CLAUDE.md). `cmake` is shared with the LLVM runtimes for the bionic targets (`runtimes`), CMake's other allowed use. A second build system becomes a `Recipe` field when its first upstream arrives.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `splitDependencies` (SparseArray<int[]>) in ApplicationInfo and InstrumentationInfo: the installer's Package frame of an isolated-splits package (gms) carries it, and a codec that refuses it fails the install (INSTALL_FAILED_INVALID_APK, `refused-parcel`).
 //! Expected words come from AOSP's writers (Parcel.writeSparseArray, writeValue(int[]) = VAL_INTARRAY 18 then writeIntArray) and SplitDependencyLoader.createDependenciesFromPackage (base -> {-1}, split n -> {parent}), never from the codec.
 //! The byte-for-byte check against Java's own Parcelables is `xtask test parcel` (ParcelTruth.java); these run under the converter and need no ART. Test-only.

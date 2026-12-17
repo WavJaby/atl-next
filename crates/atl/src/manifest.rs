@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `install.manifest`: what an install root holds, declared by `cargo xtask dist` and read by [`crate::Tree::at_root`], `atl` and the remote installer.
 //! Text, one record per line, entries sorted by path so the same tree always renders the same bytes:
 //!

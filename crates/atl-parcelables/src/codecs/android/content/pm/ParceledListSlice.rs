@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.content.pm.ParceledListSlice: content/pm/BaseParceledListSlice.java writeToParcel (:172-195) / BaseParceledListSlice(Parcel) (:60-100). Wire: int32 N; for N > 0 the element class name
 //! (writeParcelableCreator: writeString of the class name), then int32 1 and the element's writeToParcel for each element while the parcel is below `IBinder.getSuggestedMaxIpcSizeBytes()`; if some are
 //! left, int32 0 and a binder the reader asks for the rest ([`Retriever`]).

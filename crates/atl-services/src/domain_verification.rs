@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `domain_verification` service: DomainVerificationService's binder (DomainVerificationManagerStub), part of PackageManagerService, always present. Without it `Context.getSystemService(DomainVerificationManager.class)` is null and Play services' `queryValidVerificationPackageNames` dereferences it.
 //! The verification agent is picked once at start, as PackageManagerService does (`Packages::domain_verification_agent`: a system package holding DOMAIN_VERIFICATION_AGENT with an enabled DOMAINS_NEED_VERIFICATION receiver; none -> AOSP's `DomainVerificationProxyUnavailable`, `isCallerVerifier` false for every uid). `isCallerVerifier(uid)` = the uid is the agent package's. Every method runs AOSP's DomainVerificationEnforcer checks, in its order, then:
 //! - queryValidVerificationPackageNames / setDomainVerificationStatus: root, shell, system and the agent pass the enforcer; any other app, whatever it holds, fails `assertApprovedVerifier` (its own SecurityException texts).

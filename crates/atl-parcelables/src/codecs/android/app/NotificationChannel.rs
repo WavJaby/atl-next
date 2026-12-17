@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.app.NotificationChannel (app/NotificationChannel.java writeToParcel :439-506, NotificationChannel(Parcel) :357-437), field for field. `writeByte` is writeInt, so the presence bytes and the
 //! byte booleans are int32 words. Reading trims as the Java reader does: the strings and the sound's string to MAX_TEXT_LENGTH UTF-16 units, the vibration pattern to MAX_VIBRATION_LENGTH.
 //! The trailing VibrationEffect slot exists because `Flags.notificationChannelVibrationEffectApi()` is a READ_ONLY true flag in every release config (build/release/aconfig/*/android.app); VibrationEffect

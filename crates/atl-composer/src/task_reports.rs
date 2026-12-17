@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! What the window reports to the services about its Task (compositor_registry; tasks.rs there): its content size as the Task's bounds (`SET_BOUNDS`) and the monitor it is on (`REPORT_MONITOR`).
 //! The monitor's reply is the display the services answer with; this process's compositor takes it as its display ([`Composer::set_display`]). The registry needs only the app's uid for a monitor (the Task exists from process start), and the Task's number is known from the window's birth (TASK_INFO), so every report goes at once.
 //! The platform reports at each change, many in a burst during a drag: only the latest of each is kept and sent, so a burst costs one transaction, not one per step. The monitor goes before the size: a size measured on the new monitor belongs to the new display.

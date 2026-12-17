@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Tables checks scalar-int check/note methods for every served AIDL interface.
 //! An unimplemented int call can send an empty reply: Java reads 0 as allowed; native proxies report UNKNOWN_TRANSACTION.
 //! Exceptions carry reasons and become errors when their method disappears or gains a body.

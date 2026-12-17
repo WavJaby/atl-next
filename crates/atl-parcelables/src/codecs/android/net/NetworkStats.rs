@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.net.NetworkStats (Connectivity framework-t/src/android/net/NetworkStats.java writeToParcel / NetworkStats(Parcel)): elapsed time, row count, capacity, then one array per column.
 //! Java writes each column whole, so its length is the capacity, not `size`; a table with no columns (`clear`) writes them as null.
 

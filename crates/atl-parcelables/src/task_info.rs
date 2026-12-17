@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Shared payload of ActivityManager.RunningTaskInfo and RecentTaskInfo (TaskInfo.java:543,599).
 
 use binder::{SpIBinder, StatusCode};

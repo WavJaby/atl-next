@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: MIT -->
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 # udev rules for the buffered accelerometer tier
 
 Two rules. Both match the display accelerometer by sensor name (`accel_3d`), not by machine or user. ATL runs without them on the polled tier (sysfs reads, about 330 ms per sample). The stream log says which tier runs: `accelerometer tier: buffered` or `accelerometer tier: polled (<reason>)`.

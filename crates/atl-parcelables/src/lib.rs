@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Rust types of the Java-only parcelables framework AIDL passes, so ATL's Rust services can implement framework interfaces (IApplicationThread, IActivityManager, ...).
 //! Rung 6 of "AOSP's own code first": these types exist only as Java `Parcelable`s (writeToParcel / createFromParcel); no AOSP C++ or Rust implementation reads them, and the Rust services need them.
 //!

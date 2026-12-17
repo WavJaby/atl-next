@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! A Transaction marshalled by AOSP's own libgui C++ writer (android-16.0.0_r1, captured by `xtask test compositor --golden`; testdata/transaction_libgui_writer.dump holds data + object table, `WireParcel::to_dump`).
 //! Java built it with real `SurfaceControl.Transaction` setters (values in CompositorTruth.java `Fixture`); the codec must decode it, and encode the state again byte for byte.
 //! Object fields (binder / cookie pointers) are those of the capturing process; they are carried, not interpreted.

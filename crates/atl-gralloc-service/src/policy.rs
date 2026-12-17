@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The allocation policy: which DRM modifiers a buffer may use, from its usage and atld's display probe (the capability oracle; gralloc stays a pure GBM allocator).
 
 use atl_gralloc::format::{self, DRM_FORMAT_MOD_LINEAR};

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // rv-qemu zlib tier check (rv_qemu.rs): the converter-built libz, whose adler32_simd.c is the one V-tier TU (isa-tiers.toml), against an independent adler32 and a compress/uncompress round trip.
 // zlib dispatches on getauxval(AT_HWCAP) bit 'v' (cpu_features.c); this prints the same bit, so the verdict names the tier the library took. Whether V code actually ran is measured outside (QEMU's translation log).
 // Lines: `tier v=<0|1>`, `adler32 <n> sizes ok` or `adler32 len <n>: lib <x> ref <y>`, `roundtrip <n> sizes ok` or a mismatch line. Exit 0 only when every line is ok.

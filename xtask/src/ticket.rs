@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! FIFO queue tickets in a directory: one file per waiter, exclusively flocked by it for as long as it lives (the lock is taken before the file is visible), so a killed waiter's ticket is skipped and removed by the next reader -- no stale-ticket cleanup exists or is needed.
 //! Names sort in arrival order (`<prefix><nanos:020>-<pid:010>-<seq:010>`); the prefix lets a user order tiers before arrival (build_pool.rs `Tier`). The file holds a short payload its waiter wrote (a class name, a state).
 //! Users: the build pool's queue (`cache/build-pool/queue/`) and the RAM store's admission queue (delta.rs, `cache/build-pool/delta/queue/`).

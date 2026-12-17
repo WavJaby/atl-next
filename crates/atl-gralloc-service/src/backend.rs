@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The allocation backend, two tiers behind one `allocate`: GBM (dma-bufs from the host's DRM device, LINEAR or a layout GBM picks from the request's modifier set; the baseline) and udmabuf (memfd pages, udmabuf.rs; asked for by atld where no GPU of an app process imports, node::choose_allocator_tier).
 //! GBM objects are not `Send`, so one thread owns the device and serves allocation requests over a channel; the binder threads only send requests.
 //! Node choice is by trial, not by driver name: every `renderD*` then every `card*` node under the DRM directory is opened and asked for a test buffer, and the first that gives one wins.

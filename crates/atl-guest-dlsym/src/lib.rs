@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `dlsym` for static guest bionic executables (the native bridge's `linker64`), which link no libdl: Soong links them `--no-undefined`, so a `dlsym` reference fails the link.
 //! The reference comes from rustup's std: `panic_abort` looks up `android_set_abort_message` with `dlsym(RTLD_DEFAULT, ..)` (library/panic_abort/src/android.rs) and skips the abort message when it gets NULL.
 //! Android's own std links that function statically instead (toolchain/android_rust patches/longterm/rustc-0014-Statically-link-android_set_abort_message.patch), so this answers exactly that lookup with the statically linked function and NULL for every other name, which keeps the abort message Android's std would set.

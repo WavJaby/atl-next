@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The system property service (plan decision 7a): this runtime's default property set, written as a property area in bionic's own format through `atl_bionic::image`, the file every app process maps.
 //! The broker's role, played for now by xtask and test harnesses through the `atl-property-service` binary; atld's live service (setprop, persist.*) comes later.
 //!

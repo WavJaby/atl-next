@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Host ART as an app process starts, for test stages that run Java on it (`xtask test native-load`, `xtask test parcel`): the converter's ART staged as an install lays it out (`stage_art`),
 //! atl-app-launcher over the default property area atl-property-service writes (the broker's place), the Java pipeline's derived boot classpath, a test's Java compiled with the Java pipeline's JDK and d8.
 //! atl-app-launcher is linked against the converter's libsigchain as `xtask native` links it (packages.rs), atl-property-service built plainly, both with cargo into <out>/cargo; the area from the converter's <out>/gen/build.prop.

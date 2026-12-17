@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The in-app IInputMethod and IInputMethodSession (IME plan route R1, step 5): what IMMS-lite binds (atl-services ime_bind.rs) and the app's InputMethodManager talks to, served in the app
 //! process. Reference, the IME side of AOSP: core/java/android/inputmethodservice/IInputMethodWrapper.java (createSession -> callback.sessionCreated, startInput, unbindInput) and
 //! IInputMethodSessionWrapper.java (finishInput, invalidateInput). Calls arrive on binder threads; every one that touches the field goes to the display thread through the invoker (field.rs).

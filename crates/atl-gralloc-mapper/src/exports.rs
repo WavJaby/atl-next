@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The C ABI of `mapper.atl.so`: `AIMapper_loadIMapper` and the 15 entries of the `AIMapperV5` table it returns.
 //! The entry shells are generated from IMapper.h (build.rs, atl-bridgegen `Table`): each has the header's exact signature, calls the function of the same name below with its arguments unchanged inside `catch_unwind` (a Rust panic must not cross into libui's C++; a panic answers `NO_RESOURCES`, `-NO_RESOURCES` for the getters), and `AIMapperV5::shells()` fills the table.
 //! The functions below are the thin-shell pattern of AGENTS.md: each turns the caller's raw pointers into safe arguments at once (a handle's descriptors and ints, byte slices, an owned fence), calls [`Mapper`], and writes results back through the caller's out-pointers. Their signatures are checked by the compiler against the generated shells' calls.

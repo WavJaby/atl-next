@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! IAudioFlingerService (AOSP AudioFlinger.cpp; AIDL in libaudioclient `aidl/`): the calls AudioSystem makes for an id, the output's rate, frame count and latency (the served profile, output.rs) and the primary output's (AudioManager's output properties), the client registration, and createTrack (A1b, A2).
 //! Other methods keep the stub's default (UNKNOWN_TRANSACTION, counted). openOutput and the rest come with later slices.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! NDK-surface gate on runtimes pass 2: `libc++.so` links against the converter-built guest `libc/libm/libdl.so` (runtimes.rs SHARED), where llvm_android links against the NDK stubs.
 //! The real libs export more than the stubs -- `LIBC_PRIVATE` / `LIBC_PLATFORM` nodes, apex/llndk/systemapi symbols -- so a libc++ that binds one of those would load on our libc but not on a device's, and depends on a private bionic surface.
 //! This gate fails on any version-needed symbol the NDK stub of that lib would not export. Rules are symbolfile's NDK mode (build/soong/cc/symbolfile `should_omit_version` / `should_omit_symbol`): a version node is omitted when private (`*_PRIVATE` / `*_PLATFORM`), `platform-only`, carrying a mode tag, or not for this arch; a symbol when it carries a mode tag or is not for this arch.

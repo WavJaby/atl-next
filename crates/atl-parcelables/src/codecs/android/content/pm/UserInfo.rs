@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.content.pm.UserInfo (frameworks/base/core/java/android/content/pm/UserInfo.java writeToParcel / UserInfo(Parcel)): id, name, icon path, flags, user type, serial number,
 //! creation and last-login times, last-login fingerprint, partial, pre-created, profile group, guest-to-remove, restricted-profile parent, profile badge. IUserManager.getUsers / getUserInfo return it.
 

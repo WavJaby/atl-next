@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! [`atld_argv`]: the one composition of atld's command line from a [`Tree`] and a [`Session`]. `atl run` and the test harness both call it; the harness appends only its test knobs.
 
 use std::ffi::OsString;

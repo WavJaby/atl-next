@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The sensor service's logic (`sensorservice`, AOSP frameworks/native/services/sensorservice; the binder side is sensor_wire.rs): the sensor list, each client's event channel and the sources polled for them.
 //! Sensors come from the platform layer ([`atl_platform_host::Sensors`]): one accelerometer per device it lists; none listed -> an empty list, which SensorManager takes as "no sensors" (getDefaultSensor null, registerListener false).
 //! AOSP behaviour kept:

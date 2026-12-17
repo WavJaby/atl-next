@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! AOSP's audio policy engine (libaudiopolicyenginedefault) behind [`PolicyEngine`]: the queries of IAudioPolicyService that atl-audioflinger's policy serves. Each query answers AOSP's status (0 = NO_ERROR) with its result; a list is the AIDL parcel of an int32 count and each parcelable (wrap/engine.cpp).
 //! Attributes go in as the AudioAttributes parcelable's bytes, so the AIDL conversion is AOSP's. No strategy table or matcher lives here.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The compositor core: layer tree keyed by layer handle, the client buffer cache, per-apply-token transaction queues, buffer hand-off and the callbacks that go with it.
 //! Message driven and synchronous: the front-end feeds decoded [`TransactionState`]s and layer create/destroy, calls [`Compositor::on_frame`] on each frame tick of the platform's clock, and delivers the [`ClientCall`]s
 //! and the [`Scene`] that come back.

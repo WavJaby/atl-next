@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Bindings of pipewire's SecurityContext extension (`pipewire/extensions/security-context.h`), generated from the installed header as pipewire-sys generates the core API: pipewire-sys has no binding for
 //! the extension, and a hand-copied method table would call the wrong slot after a header change. spa types come from pipewire-sys's own spa_sys (blocklisted here, one definition).
 use std::path::PathBuf;

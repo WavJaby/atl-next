@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Activity.requestPermissions' start (`REQUEST_PERMISSIONS`) while no permission controller is installed: answered as the user dismissing GrantPermissionsActivity's dialog (runtime-permissions plan P1).
 //! Condition: `Packages::permission_controller()` is None. Once PermissionController is installed as the controller (plan S4) the start takes the normal path and this module is deleted.
 //! Dismissal in AOSP (PermissionController GrantPermissionsActivity): back / outside tap -> onPermissionGrantResult(CANCELED) -> setResultAndFinish -> setResultIfNeeded(RESULT_OK): the original requested names and, for a

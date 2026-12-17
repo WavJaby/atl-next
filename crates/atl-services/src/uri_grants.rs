@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! URI grant rules from AOSP UriGrantsManagerService and UriPermission; no binder or package lookup.
 //! Provider facts, caller/target UIDs, URI text, modes and permission answers come from the caller.
 //! One-user table: GrantUri.resolve strips the URI user part before keying content URIs.

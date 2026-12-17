@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The pixel formats the allocator supports: a table keyed by `android.hardware.graphics.common.PixelFormat`.
 
 /// `PixelFormat.BLOB` (PixelFormat.aidl `BLOB = 0x21`): untyped bytes, width = size in bytes, height 1. Codec2's linear blocks on the gralloc tier (C2AllocatorBlob).

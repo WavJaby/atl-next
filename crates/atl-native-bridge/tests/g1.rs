@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #![cfg(atl_nb_identity)]
 //! Spike gate g1 (bridge-1 route N): the identity crossing leaves the host thread intact, and the guest linker initialises through it.
 //! Build env: tests/common/mod.rs; stage 2 prints SKIP without a native-bridge build.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `android_set_abort_message`: bionic keeps the first message of the process for debuggerd ("the first
 //! crash is the one most worth reporting"; null is stored as `(null)`), and `async_safe_fatal` sets it
 //! too. Stored here, in this process-wide library: `message()` is the reader, for the crash handler

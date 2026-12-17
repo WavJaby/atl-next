@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 ICON_NAME=computer-laptop
 PRETTY_HOSTNAME="Fixture Pretty Name"
 CHASSIS=laptop

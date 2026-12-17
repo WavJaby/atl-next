@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask patch`: our commits on upstream checkouts, kept as `patches/<upstream>/*.patch` and
 //! re-applied on the checkout's patch branch by `xtask fetch`; the task copies (`--edit`, `--done`) a task edits them in; plus the drift check that keeps checkout and patches/ identical.
 

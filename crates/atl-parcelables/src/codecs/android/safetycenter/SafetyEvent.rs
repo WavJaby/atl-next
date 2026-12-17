@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.safetycenter.SafetyEvent (packages/modules/Permission framework-s/java/android/safetycenter/SafetyEvent.java writeToParcel): the type int, then three nullable Strings (refresh broadcast id, issue id, issue action id).
 
 use crate::parcel::*;

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! com.android.internal.inputmethod.InputMethodInfoSafeList (InputMethodInfoSafeList.java CREATOR: readBlob; writeToParcel: writeBlob of the marshalled InputMethodInfo array).
 //! Modelled: the empty list only (InputMethodInfoSafeList.empty(), a null buffer), which writeBlob(null) writes as length -1 (android_os_Parcel writeBlob). A non-empty list is refused:
 //! IMMS-lite has no input methods to list. Callers need it non-null: extractFrom dereferences its argument.

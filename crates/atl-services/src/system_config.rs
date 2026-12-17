@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `system_config` service (SystemConfigService's ISystemConfig, frameworks/base/services/java/com/android/server/SystemConfigService.java): SettingsProvider's first-boot defaults
 //! (SettingsProvider.UpgradeController) ask it for the default VR components. getDefaultVrComponents enforces QUERY_ALL_PACKAGES, then answers SystemConfig's `<default-enabled-vr-app>`
 //! entries; no permission file of this runtime declares one (system_config.rs in atl-services-types reads features, libraries and the implicit-broadcast allow list; the runtime's sysconfig files are atld's derived feature file and AOSP's framework-sysconfig.xml, neither with that tag), so the

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Mouse and touchpad input as Android MotionEvents: the part of AOSP's input pipeline between the device and the window (CursorInputMapper, GestureConverter, PointerChoreographer, InputDispatcher's hover synthesis) for one pointer.
 //! Pure: [`Pointer::translate`] turns one platform event into the [`Motion`]s Android would deliver, in order; the publisher stamps seq and ids and writes them.
 //! * Buttons: DOWN then BUTTON_PRESS per button, BUTTON_RELEASE then UP (CursorInputMapper.cpp sync). DOWN and UP follow primary, secondary and tertiary only (isPointerDown); back and forward only press. A button with no Android bit is ignored. Back and forward also send a key ([`button_keys`]).

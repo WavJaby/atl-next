@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The host's system EGL behind safe types: what the GLES driver for AOSP's libEGL fronts renders through (replan 2026-11-09: no GPU driver shipped, the host's glvnd EGL does the work).
 //! The device is chosen by probing EGL devices (`EGL_EXT_device_enumeration` + `EGL_EXT_platform_device`), each named by its DRM render node; Mesa's software device has none and carries `EGL_MESA_device_software`.
 //! Buffers come from our gralloc as dma-bufs and are imported as EGLImages (`EGL_EXT_image_dma_buf_import_modifiers`), bound to a texture (`GL_OES_EGL_image`) and rendered through an FBO.

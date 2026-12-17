@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The arguments a display capture may ask for and the checks that refuse the rest (AOSP CaptureArgs / DisplayCaptureArgs). Plain values, so the table runs without binder types:
 //! the converter build maps the AIDL structs to [`Args`] (service.rs), and the reply is capture_reply.rs.
 

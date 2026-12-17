@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! What a user of the gates' headless compositor sees, as pixels: `zwlr_screencopy_manager_v1` on the nested labwc, into a `wl_shm` buffer of a memfd.
 //! Why the compositor's output and not the buffer the proxy forwards: the output is the composited result (GTK chrome, subsurfaces, dialogs), whatever buffer type the client attached; a dmabuf the proxy forwards is unreadable from here, and it would be one buffer of several. The memfd is read with `read_at`, not mapped: xtask forbids unsafe.
 

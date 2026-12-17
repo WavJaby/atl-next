@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The launcher's last word on a fatal signal: one line on stderr, the process's log, before the signal is resent.
 //!
 //! Why: with no ART handler ahead of the resend, a crash left no line at all (Alto's Odyssey, 2026-11-17: exit 139, nothing logged; `on_crash` had reset the disposition). debuggerd's tombstone is the device's; this is the host's minimum: signal, fault address, thread, and each frame as `path+offset`, which `nm` or `addr2line` resolve on that file.

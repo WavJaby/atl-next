@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.view.inputmethod.InputBinding (InputBinding.java writeToParcel:131-135): the connection token (strong binder), the client's uid and pid. IMMS-lite sends it in IInputMethod.bindInput, as
 //! InputMethodManagerService.attachNewInputLocked does with the client's binding.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Touchscreen contacts as Android MotionEvents: TouchInputMapper's dispatch (dispatchTouches) for the contacts down, one gesture from the first contact down to the last up.
 //! Pure: [`Touch::translate`] turns one platform contact event into the [`Motion`]s Android would deliver.
 //! * Pointer id = the platform's contact id (both the lowest free id while down, TouchEvent contract); pointers listed in id order (TouchInputMapper walks its id bits ascending).

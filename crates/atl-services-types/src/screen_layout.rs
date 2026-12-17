@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Configuration.screenLayout's SIZE, LONG and COMPAT bits: the AOSP rule (Configuration.reduceScreenLayout, Configuration.java:428-488) and the caller that applies it to a screen's dp (WindowContainer.computeScreenLayout, WindowContainer.java:1728-1735). Pure; the default test step runs it.
 //! LAYOUTDIR (0xC0) and ROUND (0x300) are not computed by the rule: the caller adds them (activity.rs global_configuration): LAYOUTDIR from the locale (`layout_direction_bits`, Configuration.setLayoutDirection:2419-2424), ROUND_NO (DisplayContent.java:2493-2496). The rule keeps the bits it is given; compute_screen_layout drops them.
 

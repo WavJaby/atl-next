@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Window frames inside their parent frame, as WindowLayout.computeFrames places them: Gravity.apply, then Gravity.applyDisplay
 //! (frameworks/base core/java/android/view/Gravity.java, axis by axis; margins not modelled).
 

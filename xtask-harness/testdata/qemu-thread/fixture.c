@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Guest side of the Q5-6 thread gate (xtask `test qemu-thread`, QEMU bridge plan Q5-6): a bionic PIE executable that the guest linker loads; the host calls its qt_* functions through the crossing (tests/qemu_thread.rs).
 // The properties are the gate's: xtask writes `atl.qt.p.<i>` and `atl.qt.expect` into the area the provider maps (ATL_PROP_AREA). The guest cannot set properties (the provider's set is ENOENT until the property service lands), so qt_props_count counts the store and qt_props_expected reads the seeded count.
 // qt_routine adds QT_JOIN_OFFSET. Libc calls: the stub libc's intercepted stubs (pthread_*, __system_property_*) and, for the Q7-7 checks, guest bionic code (the setjmp family; sigprocmask through the guest's rt_sigprocmask syscall).

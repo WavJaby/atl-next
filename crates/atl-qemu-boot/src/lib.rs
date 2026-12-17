@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The QEMU engine's static guest executables, which the engine `.so`'s QEMU main loads first (`atl_engine.create`'s `boot_exe`). Two entries, one chosen per build by cfg:
 //! - boot (default; atl-android-paths `engine_boot`): `_start` hands the host the auxv QEMU built for it through BOOT; the host records that trap, attaches a CPU and starts the guest linker from it (atl-native-bridge engine/qemu `boot`); BOOT's answer in x0 is this process's exit status.
 //! - cpuinfo (`--cfg atl_qb_cpuinfo`; atl-android-paths `engine_cpuinfo`): copies the guest's `/proc/cpuinfo` to fd 1 and exits 0 (1 on any syscall error), no trap. The engine answers that open with its own formatter (QEMU linux-user `open_cpuinfo`), so the output is exactly what guest code reads; atld runs it once (atl-engine-cpuinfo) and binds the file over the host readers' /proc/cpuinfo, as a device binds the bridge's `cpuinfo.<isa>.txt` (libnativebridge `MountCpuinfoForInstructionSet`).

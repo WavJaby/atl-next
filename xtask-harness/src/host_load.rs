@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test host-load`: the starvation rule (starvation.rs) on a process tree the gate controls, no atld. Each case is its own gate process
 //! (`test host-load --case <c>`, its own sampler), pinned to one CPU with `taskset`: its sampler's CPU set is that CPU, so foreign load is what shares it. By hand each case relaunches into
 //! its own `atl-gate-<pid>.scope`; in a managed row (check_gates, land) it measures the row's leaf instead, which also holds this gate's waiting parent: the cases run one at a time, so the

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! atl-specialize: the one sandbox builder, two shapes over the same steps. A freshly forked zygote child specializes in-process, without exec ([`specialize`]; prefork plan S3, AOSP's `SpecializeCommon`, com_android_internal_os_Zygote.cpp);
 //! every other process goes through the `atl-sandbox` launcher, which splits the steps over an outer process, a pid-1 init and the program ([`exec`]; AOSP init `Service::Start`).
 //! Order: own user + mount (+ net without INTERNET) namespaces with the app uid mapped onto the zygote's ([`ns`]); a tmpfs root holding only the plan's binds, then `pivot_root` ([`root`]);

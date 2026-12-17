@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! x86_64 entry shells, call pools and patch encodings of the identity engine (QEMU bridge plan Q5-7). Every byte is the ISA's: CALL rel32 `E8 cd`, MOVABS r64, imm64 `REX.W+B B8+rd io` (r10 `49 BA`, r11 `49 BB`), JMP r/m64 `FF /4` with REX.B (`jmp *%r11` = `41 FF E3`), UD2 `0F 0B`, INT3 `CC` (Intel SDM Vol. 2). tests/x86_words.rs checks each encoder against literals, never against the emitter.
 //! Generated: the two entry shells, the two call pools they index, and the byte templates the engine copies and fills. Not generated: the FS-switch core (`atl_nb_up`, `atl_nb_call_guest`, `atl_nb_cross_to_guest*`, `atl_nb_signal_entry`), which stays hand-written in atl-native-bridge's `global_asm!`.
 //! Two emitted forms: [`entries_asm`] (assembled into the engine's `global_asm!`) and [`constants_rust`] (the templates). build.rs writes both into OUT_DIR, so no crate depends on this one at run time.

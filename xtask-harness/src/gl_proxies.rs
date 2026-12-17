@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test gl-proxies` (a check gates row): the guest proxies (NBS `libnative_bridge_guest_*`, built by `xtask native --native-bridge`: the GL fronts and the NDK libraries of C3) against what an NDK app may call and what the host libraries serve. Static tier, on the build dir's built files:
 //! 1. every NDK name of an AOSP `<lib>.map.txt` (any `introduced` level; `# llndk` names are vendor-only, not NDK) is a defined dynamic symbol of the guest proxy, or an [`ABSENT`] entry;
 //! 2. every stub of the binding table (atl-native-bridge engine `bindings::rows`) of a checked library is a defined dynamic symbol of its host library, unless the table traps it as unbound (no prototype in the EGL/GLES headers, or C++ internals);

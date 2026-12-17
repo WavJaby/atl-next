@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! libbinder_driver for binderd: libbinder's binder driver I/O (`BinderDriver.h`, patches/aosp/frameworks/native 0002) over binderd's socket protocol (`atl_binder_wire::proto`), instead of the kernel's `/dev/binder` (providers.toml `libbinder_driver`).
 //!
 //! - `binder_driver_open("/dev/binder")`: the process's control connection, inherited as fd `ATL_BINDER_FD` (none inherited: one of its own from the door, `atl_binder_wire::proto::DOOR`), is handshaken once; each open returns a dup of it. Other paths (`/dev/vndbinder`, `/dev/hwbinder`): ENOENT.

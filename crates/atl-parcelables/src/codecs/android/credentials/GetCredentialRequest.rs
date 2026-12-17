@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.credentials.GetCredentialRequest (core/java/android/credentials/GetCredentialRequest.java writeToParcel / GetCredentialRequest(Parcel)): the CredentialOptions as a typed list, the data Bundle, a boolean, the origin String8.
 //! One CredentialOption (CredentialOption.java writeToParcel): type String8, two Bundles, a boolean, then `writeArraySet` of the allowed providers' ComponentNames:
 //! the count (-1 = null) and per element writeValue: VAL_PARCELABLE, the value's byte length, then writeParcelable's class name String16 and ComponentName.writeToParcel.

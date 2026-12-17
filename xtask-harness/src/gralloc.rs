@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test gralloc`: our allocator service and `mapper.atl.so` against AOSP's own libui, in binder.rs's harness (binderd + AOSP servicemanager).
 //! 1. The test layout's /vendor manifest declares what atld declares (`atl_gralloc::vintf::device_hals`): the allocator instance and the mapper library. servicemanager would refuse the @VintfStability service otherwise, and libui checks `isDeclared` before it loads anything.
 //! 2. `atl-gralloc-allocator` as uid 1000 registers `android.hardware.graphics.allocator.IAllocator/default` and allocates through GBM on this host's DRM device (WSL: vgem), or with `--allocator-tier udmabuf` through `/dev/udmabuf` (its own gate row: the tier line must name it and `alloc_udmabuf` count the buffers; a host without the device gets "host lacks udmabuf").

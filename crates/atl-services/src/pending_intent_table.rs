@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The PendingIntent records the activity service keeps (PendingIntentController.java): one per PendingIntentRecord.Key, handed out as its IIntentSender binder (pending_intent.rs).
 //! Same key -> same record -> same binder: PendingIntent.equals compares the binder, and AlarmManager matches an alarm by it (alarm_table.rs).
 //! Key.equals (PendingIntentRecord.java:191-238): type, user, package, feature, activity token (binder identity), who, requestCode, the request intent by filterEquals (broadcast::IntentKey), its resolved type, and the flags left once the lookup flags are cleared. Options and the other intents of an array are not part of it.

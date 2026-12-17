@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Crossing counter (QEMU bridge plan section 5, Q5-8 / Q5-8b; feature `crossing-count`, absent from shipped builds).
 //!
 //! Per pool slot: the host target that ran and the crossings it took. Three pools, each its own slot space: QEMU's binding slots (`count_binding`, called by `dispatch::call_binding`), the identity engine's host thunks (`atl_nb_count_host`, called by the counted shells of `atl-bridgegen` `x86::entries_asm`), and the proxy object slots of both engines per (table, slot) (`count_object`, called only by `dispatch::count_object`: QEMU's `call_object` and the identity object shell share that one entry). One stub pool serves every table (objects.rs), so the table comes from the guest object, not the stub; the dump names a slot by its table's record and entry. Per [`Mem`] kind: a histogram of the sizes the counted `memcpy`/`memset`/`memcmp` shims were given. Bin = bit length of the size: bin 0 = size 0, bin k = 2^(k-1) <= size < 2^k.

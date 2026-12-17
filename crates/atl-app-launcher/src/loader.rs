@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The loader both executables of this package are (`main.rs` = atl-app-launcher, `bin/atl-installer.rs`): its global scope is glibc + the converter's libsigchain (DT_NEEDED ahead of libc, build.rs), nothing of AOSP: the process's runtime (`libatl_app_runtime.so`, this package's cdylib, lib.rs) is
 //! `dlopen`ed `RTLD_LOCAL`, so AOSP objects resolve inside its group and host objects loaded later (the UI module's GTK closure) never bind them, nor they host ones (launcher-closure.toml).
 //! The ABI is one C function per executable: `<entry>(argc, argv)` -> exit status, which ends the process with `_exit` (ART's FastExit: no static destructors while runtime daemons may still run).

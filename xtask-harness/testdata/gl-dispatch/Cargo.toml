@@ -1,10 +1,10 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Probe of `xtask test gl-dispatch`: a cargo package (not a workspace member; it needs `unsafe` for dlopen and raw GL tables); built by xtask at test time, never shipped.
 [package]
 name = "gl-dispatch-probe"
 version = "0.0.0"
 edition = "2024"
-license = "MIT"
+license = "AGPL-3.0-or-later"
 publish = false
 
 [dependencies]

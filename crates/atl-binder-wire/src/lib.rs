@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Binder kernel uapi for host processes: the generated layouts and codes (`uapi`, from bionic's
 //! `linux/android/binder.h` by atl-bridgegen, layout-asserted for the target), and safe codecs over
 //! byte buffers for the BC command and BR return streams and the flat objects inside transaction data.

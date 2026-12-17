@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Inspect what atl-bridgegen makes of one header: the per-arch IR, host Rust types, ABI-identity report.
 //!
 //! Crates get the same output from their `build.rs`; this binary only writes it where you can read it.

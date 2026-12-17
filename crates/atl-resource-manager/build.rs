@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! With feature `converter` (`xtask native` turns it on): compiles the cxx glue of src/bridge.rs and the adapter in wrap/rms.cpp with the C++ argv of `device/libresourcemanagerservice`'s own compiles (graph.json `cxx`): libc++, device defines, the service's own and libbinder_ndk's headers.
 //! Without the feature nothing: the crate is empty.
 

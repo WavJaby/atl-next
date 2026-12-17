@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Where a checkout's git dir lives: `src/.git-dirs/<dir>.git` (atl_layout::Layout::git_dir), `src/<dir>/.git` a relative gitfile. A task copy's worktree admin dir is then `<store>/worktrees/<n>`, outside every path the task-copy namespace binds over, so git works there with no binds of its own.
 //! `cargo xtask fetch --migrate-git-dirs [--execute]` moves in-tree git dirs there once per workspace: per checkout rename (same filesystem, no copy, no download -- promisor/sparse config moves with the dir), gitfile, `git worktree repair` of its task copies, then HEAD / branch / status / sparse file compared before and after.
 //! Resumable by state, not by a journal: `.git` dir + no store -> migrate; gitfile -> store -> done; no `.git` + store (killed between rename and gitfile) -> write the gitfile, repair; both -> refused, by hand.

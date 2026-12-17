@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.net.LinkProperties (Connectivity framework/src/android/net/LinkProperties.java writeToParcel / CREATOR), field for field, with its parts written in place:
 //! LinkAddress (LinkAddress.java: address bytes, prefix length, flags, scope, deprecation and expiration times), RouteInfo (RouteInfo.java: an IpPrefix by writeParcelable, gateway bytes, interface, type, MTU),
 //! IpPrefix (IpPrefix.java: address bytes, prefix length). An InetAddress is writeAddress's form: the bytes (4 or 16), and for IPv6 a scope flag (+ the scope id).

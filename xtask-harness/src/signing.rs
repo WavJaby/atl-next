@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test signing`: the converter signs each product APK with the key set role its `certificate` names (bp2ninja app.go appCertificate, signApk) and installs it below `<out>/partitions` (installDir).
 //! - framework-res (`certificate: "platform"`) at `system/framework/framework-res.apk` carries the platform role's certificate;
 //! - the repo bind's fixture (`java/signing-fixture`, seen at `src/aosp/vendor/atl`, no certificate = the default role) at `system/app/AtlSigningFixture/AtlSigningFixture.apk` carries testkey's.

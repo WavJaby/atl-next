@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The C ABI of `libatl_native_bridge.so`: `NativeBridgeItf` and the functions behind its entries.
 //! The entry shells are generated from native_bridge.h (build.rs, atl-bridgegen `Table`): each has the header's exact signature and calls the function of the same name below inside `catch_unwind`. The functions below turn raw pointers into safe types at their first line (thin-shell pattern, AGENTS.md); their signatures are checked by the compiler at the shells' calls.
 //! `isSupported` classifies, `loadLibrary` / `unloadLibrary` go to the process's guest (loader.rs); the namespace API (v3+) forwards to the guest linker's `__loader_android_*` entries (linker-namespaces LN5): the handles are guest pointers, the errors the guest's text.

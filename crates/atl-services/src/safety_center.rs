@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `safety_center` service: SafetyCenterService's Stub (packages/modules/Permission) while Safety Center is not usable.
 //! AOSP publishes the binder unconditionally and answers every call with `isApiEnabled() = canUseSafetyCenter() && SafetyCenterFlags.getSafetyCenterEnabled()`; `canUseSafetyCenter` needs the Safety Center resources APK (an activity for the resources action in the PermissionController module) and a readable config.
 //! This build has no PermissionController, so onStart ends at "Cannot init Safety Center resources, Safety Center will be disabled" and every call takes AOSP's disabled path: permission, user and package checks first, then the call is dropped (void), answered null, or answered with SafetyCenterDataFactory.getDefaultSafetyCenterData.

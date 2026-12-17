@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.app.job.JobInfo (apex/jobscheduler/framework/java/android/app/job/JobInfo.java writeToParcel :1097-1143 / JobInfo(Parcel) :1006-1055), every field in wire order.
 //! extras is writePersistableBundle and transientExtras writeBundle: both are BaseBundle.writeToParcelInner behind a -1 null, so both use the Bundle codec (byte- and object-exact).
 //! JobInfo(Parcel) turns a null extras into PersistableBundle.EMPTY; kept as read here, a re-write of a null sends -1, which reads back as EMPTY again: the same JobInfo.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The generated layout asserts bite: the records part of build.rs's output compiles as generated, and fails to compile once one field is given a wrong type (bridge control 2, plan S11).
 #![allow(
     clippy::unwrap_used,

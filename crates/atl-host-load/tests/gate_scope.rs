@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The gate's own scope is delegated: atld (atl-platform-host-linux `ensure_delegated`) then stays in it with the app it starts, so the stall the judge reads includes the app's.
 //! Its own test binary: [`atl_host_load::Gate::begin`] relaunches the process (exec through `systemd-run`), which would end every other test running in it.
 #![expect(

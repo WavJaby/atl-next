@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The native-library facts PackageManagerService records around an install: the device's ABI list and the instruction set an app's `primaryCpuAbi` selects. The copy itself is AOSP's
 //! NativeLibraryHelper, run by the installer process (atl-app-launcher installer.rs).
 

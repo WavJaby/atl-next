@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.content.pm.verify.domain.DomainSet (DomainSet.java parcelDomains / unparcelDomains :39-47, writeToParcel :107-112): the host set through DomainVerificationUtils.writeHostSet.
 
 use crate::parcel::*;

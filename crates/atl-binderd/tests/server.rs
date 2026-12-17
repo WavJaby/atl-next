@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The socket server end to end: a server thread, clients speaking `proto` over real SEQPACKET socketpairs. Expected values from the protocol (proto module doc) and the uapi, never from the server.
 #![allow(
     clippy::unwrap_used,

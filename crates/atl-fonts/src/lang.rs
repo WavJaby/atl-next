@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! AOSP fallback lang tags (`fallback_order.json`, BCP-47: `und-Hebr`, `zh-Hant`, `ja`, `und-Zsye`) -> the language ids a desktop font lists (fontconfig's: `he`, `zh-tw`, `ja`, `und-zsye`).
 //! Candidates, best first: the tag itself lowercased (fontconfig carries `und-zsye`, `ja`, `ko` as-is); then CLDR's likely language-region and language (`und-Hebr` -> `he-il`, `he`), but only when that language's own likely script is the tag's script: `und-Zsye` maximizes to English, and English text is not emoji.
 

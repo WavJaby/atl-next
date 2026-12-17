@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The publish gate: events published through the adapters arrive at AOSP's InputConsumer with the fields they were published with, and the consumer's finished signals reach the publisher.
 //! Expected values are the published inputs and AOSP's constants (android/input.h, android/keycodes.h, Input.h), never values read back from the code under test.
 

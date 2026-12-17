@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # The media resource manager an app process serves in-process (audio M1): AOSP's ResourceManagerService (frameworks/av/services/mediaresourcemanager, built as-is by the converter), as `media.resource_manager`.
 # C++ is cxx glue (src/bridge.rs) plus wrap/rms.{h,cpp}: the construction AOSP's ResourceManagerService::instantiate does, minus its servicemanager registration. No logic (project CLAUDE.md, C++ exception).
 [package]

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `cargo xtask out prune --units`: deletes the cargo units of the target trees that no recorded build used for `--older-than` days, and the incremental sessions no build will load.
 //! Trees (a profile dir holding `.fingerprint`, or `<triple>/<profile>`) under these roots: each build dir's `cargo`, `cargo-converter`, `cargo-converter-test`, `cargo-converter-lint`, `target` (what a checkout's `target/` links to), `gl/cargo*`, `vk-driver/cargo*` and `egl-driver/cargo*`; with the unowned trees also a real `repo/target`, which no build dir owns.
 //! Use is the record each recorded build writes (`unit_use`): a unit's last reported build, fresh or rebuilt. A unit with no entry is judged by its fingerprint dir's mtime, which cargo moves when it rebuilds the unit: approximate, and the worst case is one rebuild.

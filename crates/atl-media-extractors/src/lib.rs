@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The media extractor service an app process serves in-process (audio M1): AOSP's `MediaExtractorService`, as `media.extractor`.
 //! Served by [`serve`] at launch (atl-app-launcher step 1c), after `atl_service_view::install`: MediaPlayerService::Client::setDataSource_pre asks for this name (getService) on the caller's thread before every
 //! setDataSource, and a name no one serves waits 5 s there. Made at launch, not at the first lookup: the plugins load in the constructor, and MediaExtractorFactory::Create runs in-process

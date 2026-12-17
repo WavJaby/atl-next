@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The GTK baseline's symbol source: the deb of `gtk-baseline.toml`, downloaded and verified into the cache and extracted. The names its library exports are the GTK 4.14 set that gtk_imports.rs checks against.
 
 use std::collections::{BTreeMap, BTreeSet};

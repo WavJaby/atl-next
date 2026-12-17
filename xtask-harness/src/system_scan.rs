@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test system-scan`: a preinstalled package (plan system-packages SP2). Fixture xtask-harness/testdata/system-scan, placed by atld `--file` at `/product/app/AtlSystemScan/AtlSystemScan.apk`
 //! and launched; checks are lines of its log (tag AtlSystemScan) and of the services' log:
 //! - the services' scan accepted the fixture beside the platform packages every run places (`scan: <n> system packages, 0 skipped`, n = `Runtime::platform_packages` (framework-res included) + 1);

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The one way xtask runs cargo, and the unit use it records per target tree: the record `out prune --units` reads instead of rebuild times.
 //!
 //! [`run`] is the only spawn point. A `Units::Recorded` run (build, test, clippy) gets `--message-format=json-render-diagnostics` (human diagnostics stay on stderr, JSON messages come on stdout), returns those messages, and records each unit that a `compiler-artifact` or `build-script-executed` message names, fresh ones included. Cargo reports every unit of a build's graph on every build, reused or not, so the last build that reports a unit is its last use. Schema: cargo book, External tools, JSON messages (https://doc.rust-lang.org/cargo/reference/external-tools.html#json-messages). `compiler-artifact` carries `package_id`, `filenames`, `executable`, `fresh`; `build-script-executed` carries `package_id`, `out_dir`.

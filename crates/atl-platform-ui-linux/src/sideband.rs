@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Sideband widgets (webview plan S2.2 amended): toolkit widgets registered as the content of a sideband stream `[SIDEBAND_WEB_VIEW, key]` (WebKit's view), drawn by `SceneView`, and the input gate.
 //! Input: Android's dispatch decides which View gets an event (OnTouchListener, onInterceptTouchEvent, per-pixel overlap), so a toolkit event aimed at the widget is held, not delivered:
 //! the window's controllers (capture phase) record the monotonic time they stamp it with, and a press's origin, then publish it to Android as every event ([`publish`]); the gate on the widget (capture phase) holds it;

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! atld, M2 wiring: starts the system the Android way, each process through the broker, then serves the services' process control until the run ends (step 7).
 //! 0. a cgroup subtree of its own (atl_platform_host::cgroup_scope): each app process gets a leaf there.
 //! 1. the runtime root `--root` (made fresh): `properties` (the property area of the processes started before the probes, atl-property-service), `properties.d/system` (the run's area after the probes: the services', the zygote's and so every app's, the shell command's),

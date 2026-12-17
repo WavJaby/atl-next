@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Proxy object tables (opensl-es plan 2.2 item 1): a guest object whose word 0 is a guest function table and word 1 the host object it stands for (`GuestObj`). The guest `JNIEnv` / `JavaVM` (jni.rs) and each OpenSL ES interface (sles.rs) are rows of one registry, generated from their headers (build.rs `object_tables`).
 //! Every table slot is an object stub (arch `object_stub`) that crosses to the host object's own slot with only the object argument rewritten (identity `atl_nb_object_up`: `mov 8(%rdi)`), or a special's bound host function. One stub pool serves every table, so slot `k` of any table is stub `k`.
 //! Under QEMU the trap names only the slot; the table is found from the guest object's word 0 ([`table_of`]), which also validates it: an address no registered table backs is refused, never dereferenced as a host object.

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # README demo clip: fossify-math 1.4.0 (F-Droid, offline, pinned row) computes 12 x 34 / 8 and 2 ^ 10 on the headless compositor. Fixed demo input only: no account, login, contacts or notification screen.
 # Not a scenario (no gate). Run: cargo xtask run-apk fossify-math --host x86_64 --drive xtask-harness/demo/readme.drive --keep-shots <dir>  -> <dir>/demo.webp, demo.mp4, still.png
 # 15 captures/s: what a 1440x900 window capture holds on the headless compositor (pixman readback, x86_64 desktop: 14.8/s asked 15, ~50 ms a capture).

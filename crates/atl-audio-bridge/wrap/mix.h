@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! AOSP's server side of a track and its mixer, behind the cxx bridge in src/bridge.rs.
 //! Track: AudioTrackServerProxy (streaming) or StaticAudioTrackServerProxy (shared buffer) over the control block Rust maps, read by the mixer through AudioBufferProvider (Tracks.cpp Track::getNextBuffer / releaseBuffer), and the track's VolumeHandler (Tracks.cpp:909).
 //! Mix: AudioMixerBase at the output's quantum and rate, float mixing, stereo out. The mixer's state and its quantum loop are Rust's (src/lib.rs `Mix`); the functions here forward to AOSP.

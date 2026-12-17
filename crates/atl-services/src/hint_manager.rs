@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! HintManagerService on a host without ADPF. The client waits for this binder even when the Power HAL rejects hints.
 
 use atl_aidl::aidl::android::os::IHintManager::HintManagerClientData::HintManagerClientData;

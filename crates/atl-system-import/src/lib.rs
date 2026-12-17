@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #![forbid(unsafe_code)]
 //! User-supplied Google apps (plan U1b, D-G3 a, D-G5, D-G6: "user-supplied Google apps (uncertified)"). [`import`] maps a GApps zip or directory the user already has into the data root's
 //! partition sources (`partitions/{product,system_ext}`, [`atl_data_root::partitions`]), which atld places at every start. Nothing is fetched (L4): the package is the user's.

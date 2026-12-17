@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The system services' plain types and policy: platform permission definitions and shared libraries, display model, the compositor registry names, input devices, the installer's output frames, the logcat record and logd's write socket, SystemConfig's system features, app-op modes and their AppOpInfo table, uid identity and permission rules. No binder, no build script, no workspace runtime crate: shared by atl-services, atld and xtask.
 #![forbid(unsafe_code)]
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `storagestats` service (IStorageStatsManager) as StorageStatsService.java answers it; AOSP publishes it on every device, and StorageStatsManager is null without it.
 //! Sizes are installd's manual (no quota) measure, taken by atld ([`DiskMeter`]); one filesystem, the data root's, is the internal volume, and no other volume UUID exists.
 //! getTotalBytes' "block device" is that filesystem too (Linux's own rule, statvfs). Not implemented, so counted by the reply hook: external and crate queries, ART-managed stats, cache quotas, reserved blocks.

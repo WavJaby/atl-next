@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! INetworkStatsSession: what NetworkStatsService.openSession / openSessionForUsageStats hand out (packages/modules/Connectivity service-t NetworkStatsService.java openSessionInternal), over collections that hold
 //! no traffic: the host accounts none per app (netstats.rs), so every query answers as AOSP does on a device that has recorded nothing. The caller's access level still decides what throws.
 //! Not here because no traffic is recorded: polling on open and its rate limit, the subscription plan augmentation (no carrier), tags and operation counts.

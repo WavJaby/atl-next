@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `sec_key_att_app_id_provider` service (keystore2's attestation application id source): the converter's IKeyAttestationApplicationIdProvider stub, reproducing AOSP's KeyAttestationApplicationIdProviderService (frameworks/base/services/core/java/com/android/server/security/KeyAttestationApplicationIdProviderService.java). Keystore asks for a challenged key's ATTESTATION_APPLICATION_ID (system/security/keystore/keystore_attestation_id.cpp gather_attestation_application_id): the packages of the caller's app id, their version codes and their signing certificates as the installer parsed them from the installed APKs (DER, what Signature.toByteArray returns). Only keystore and credstore may ask (KeyAttestationApplicationIdProviderService.java:50-54). A package whose certificate is missing fails the request: keystore's digest of an empty certificate would be an invented identity.
 //! ATL has one user (system, 0): packages are looked up by app id as PackageManager.getPackagesForUid does (package.rs r#getPackagesForUid), not per user.
 

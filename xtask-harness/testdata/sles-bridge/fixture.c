@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Gate sles-bridge fixture (opensl-es plan O1): an NDK x86_64 library linked against libOpenSLES.so, driven step by step by crates/atl-native-bridge/tests/sles_bridge.rs through the identity engine.
 // Each step returns an SLresult (0 = success) or a step-local error code; the test reads the exported globals for the values its checks compare.
 #include <SLES/OpenSLES.h>

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Per-uid state (AOSP UidRecord): the idle flag, the background clock and its settle sweep, the temp allowlist; and the answers that read them: start mode, FGS start from background, process state, the headless end rule.
 //! AOSP references (android-16.0.0_r1, services/core/java/com/android/server/am/ unless named): UidRecord.java :187 (new uid idle), OomAdjuster.java :1585-1631 (background clock, cleared while active), :3984-4043 (idleUids sweep),
 //! ActivityManagerService.java :6360-6436 (getAppStartModeLOSP, isOnDeviceIdleAllowlistLOSP), :8109-8112 (isUidActiveLOSP), :15746-15767 (tempAllowlistUidLocked), FgsTempAllowList.java :76-127, ActiveServices.java :1036-1054 and :8954-8985 (FGS start gate), ProcessStateEnum.aidl :36-95.

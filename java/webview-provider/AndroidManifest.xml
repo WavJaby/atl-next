@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- SPDX-License-Identifier: MIT -->
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 <!-- versionCode = WebViewFactoryProvider.MINIMUM_SUPPORTED_VERSION_CODE (WebViewFactoryProvider.java:51), the lowest isCompatibleImplementationPackage accepts under use_b_entry_point; targetSdkVersion
      comes from platform_apis (the platform's), which meets the other branch (>= TIRAMISU). forceQueryable: AppsFilterImpl makes a system package with it visible to every app, as WebViewFactory's
      getPackageInfo of the provider needs. The meta-data names the provider's JNI library (WebViewFactory.getWebViewLibrary); WebViewFactory ignores its relro load, the factory loads it itself. -->

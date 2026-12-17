@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Stage `ui-block` of `xtask test window` (composer threading S2, composer backpressure, display-thread S5d): a SurfaceView whose thread keeps posting frames (xtask-harness/testdata/ui-block, Main.java)
 //! while the app's UI thread sleeps 2 s (block). The fixture's steady phase before it is stage slow-display's subject (slow_display.rs); here it is only the window's own idle rate.
 //! The window runs on the platform's display thread, which waits on no app thread (display-thread plan D2), so the block must not stop it. Judged on local runs only (the proxy and the app share

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `cargo xtask remote`: runs WSL-built outputs on a Linux desktop over ssh (the maintainer's laptop, plan L1).
 //!
 //! The record: a gate's last run in a build dir writes what its runtime read (atld_run.rs `record_inputs`, via [`write_record`]): host files, and host directories whose trees the bundle takes whole.

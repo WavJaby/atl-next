@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! fdsan as libbase's `unique_fd` and libcutils' `native_handle` call it, on real descriptors. Expected values from bionic's
 //! fdsan.cpp: tags `type << 56 | value & (2^56 - 1)` (fdsan.h: `ANDROID_FDSAN_OWNER_TYPE_UNIQUE_FD` = 3), `close_with_tag`
 //! returns `close`'s result, an unknown fd is unowned. One test: the error level is process-wide.

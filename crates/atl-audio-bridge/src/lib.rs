@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The server side of AOSP's track shared memory and mixer, for atl-audioflinger (game audio A2). A track's control block and buffer are mapped here; AOSP's server proxy reads them (ServerProxy, AudioTrackServerProxy, StaticAudioTrackServerProxy); AudioMixerBase mixes every enabled track into one quantum of float output.
 //! The quantum loop, the enabled set, the drains and the gains are Rust's ([`Mix`]); the AOSP calls go through wrap/mix.cpp, which only forwards (the AudioBufferProvider callbacks stay there: AOSP's process() calls them).
 //! [`Mapping`] is the only place pointers into shared memory are made. [`Track`] and [`Mix`] own the C++ objects and the mappings they read. [`Mix`] is `Send`: its C++ state has no thread affinity. [`MixCell`] gives the mixer to one holder at a time (the output's realtime fill or one control call), so no lock is shared with the fill.

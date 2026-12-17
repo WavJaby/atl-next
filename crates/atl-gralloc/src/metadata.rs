@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! IMapper v5 standard metadata: which `StandardMetadataType` values the mapper answers and sets, and the byte encoding of each.
 //! The encoding is AOSP's (hardware/interfaces/graphics/mapper/stable-c/implutils/include/android/hardware/graphics/mapper/utils/IMapperMetadataTypes.h, `MetadataWriter` / `MetadataReader` / `MetadataValue`): every value starts with a header, the string "android.hardware.graphics.common.StandardMetadataType" (an i64 length, then the bytes) and the type as i64;
 //! then the payload in host byte order: integers at their width, floats as f32, strings as i64 length + bytes, `ExtendableType` as string + i64, vectors as an i64 count + the elements.

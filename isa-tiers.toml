@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Run-time ISA tiers of a cross host (route B; study plan/atl-next/riscv-vector-tiers.md). A source of a module is compiled with the host row's `isa` (arches.toml) plus one extension, because upstream runs it only behind a run-time CPU check. Every other source of the module keeps the row's isa; isa_gate checks each object and product against this table (isa_gate.rs).
 # One binary serves every riscv64 host: no second build, no AOSP source patch, no per-function target pragma.
 #

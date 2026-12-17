@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.content.IntentSender (IntentSender.java writeToParcel:397-399): one strong binder, the IIntentSender's. The NULL flag before it is the caller's (libbinder's Option impl).
 //! A null binder is refused: the CREATOR (:401-408) reads it as a null IntentSender, which the writer never sends for a non-null one.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `cargo xtask out prune --tasks`: the task dirs `<workspace>/out/<task>/` (task = a worktree or branch name; a task's run outputs, data roots and logs) whose task is retired.
 //! Every top-level entry of `out/` gets one class. Keep: a name in [`KEEP`] (pool, shared tools, locks), never removable. Live: the name is a checkout id ([`out::live_ids_of`]: worktree with its checkout dir present), a local or remote branch not merged into [`MAIN_REF`], or a process has its cwd, an open fd or a mapped file inside it. Orphan: a dir whose name is a known task id (any branch, a pool build dir or a landed task in [`RETIRED`] of that name) and which is not live: listed with its size, removed by `--execute`. Unknown: everything else (loose files, symlinks, dirs naming no task id, names that are not plain UTF-8): listed, never removed.
 //! A deletion tool removes only what it can prove belongs to a retired task: a dir whose branch was deleted and that no build dir and no [`RETIRED`] line names is unknown, not orphan.

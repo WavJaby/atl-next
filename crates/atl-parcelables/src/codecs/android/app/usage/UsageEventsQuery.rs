@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.app.usage.UsageEventsQuery (UsageEventsQuery.java writeToParcel / UsageEventsQuery(Parcel)): IUsageStatsManager.queryEventsWithFilter's argument.
 //! Wire: begin, end; the event type count, then writeIntArray of them; the user id; the package count, then writeStringArray of the names.
 

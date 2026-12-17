@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Recorder OpenSL ES library for gate `sles-bridge` (opensl-es plan slice O1): a host `libOpenSLES.so` stand-in that records what the bridge hands it. Test-only: a cargo example (cdylib), never staged by `xtask native`; the harness copies it to `/system/lib64/libOpenSLES.so` in its sandbox root.
 //! Objects: engine (Object + Engine), output mix (Object + OutputMix), audio player (Object + Play + AndroidSimpleBufferQueue + BufferQueue + Volume). An interface is the address of one `*const Slot` field of its object (OpenSLES.h: `SLxxxItf` = `const struct SLxxxItf_ * const *`).
 //! Every slot has one C type here (`Slot`: seven word arguments, SLresult): SysV passes the first six in registers and the caller cleans the stack, so a method taking fewer arguments reads garbage only in words it ignores, and a `void` method's caller ignores eax.

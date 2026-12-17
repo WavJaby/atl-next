@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.graphics.Point (graphics/Point.java writeToParcel / readFromParcel): two int32s, x then y. IDisplayManager.getStableDisplaySize returns one.
 
 use crate::parcel::*;

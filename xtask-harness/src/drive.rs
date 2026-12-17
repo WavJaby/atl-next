@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask run-apk --drive <script>`: an agent's hands and eyes on a real APK, headless. A script runs against the app's window once run-apk's own wait is over (resumed, settled, a frame presented, the watch done).
 //! Input goes through the window proxy (wayland_proxy.rs), captures from [`Pictures`], compared in memory: locally the nested compositor's output (screencopy.rs), which holds the window at output (0, 0) ([`NestedCompositor::start_placed`]) at output scale 1;
 //! on a remote target's desktop (run_apk.rs `scenario_agent`) the composer's capture of the window content, never the desktop around it.

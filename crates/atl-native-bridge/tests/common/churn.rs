@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Thread churn check (qemu_thread `c`, qemu_main `c`): guest threads created and joined give back every `Active::reserve` block (engine `unmap_window`, break `qt_keep_windows`) and leave no host heap or resident growth past [`CHURN_BOUND`] per thread (QEMU patch 0007, the ARM CPU finalizer; engine break `keep-cpu`).
 
 use std::time::Instant;

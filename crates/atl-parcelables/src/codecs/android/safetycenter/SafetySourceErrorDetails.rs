@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.safetycenter.SafetySourceErrorDetails (framework-s/java/android/safetycenter/SafetySourceErrorDetails.java writeToParcel): its SafetyEvent as a typed object.
 
 use super::SafetyEvent::SafetyEvent;

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Release-config flags a codec's format or a PackageManager default depends on, as aconfig itself evaluated them: the converter puts the flag dump of each `aconfig` declarations module (Cargo.toml) in OUT_DIR as
 //! `<module>.aconfig.txt`, lines `<package>.<flag>:<permission>=<true|false>` (aconfig dump-cache). Only a READ_ONLY flag is a build constant (framework.jar compiles the same value in);
 //! a missing flag or a READ_WRITE one fails the build here, at compile time.

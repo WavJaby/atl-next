@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The pinned test font set and the fontconfig config that makes atld's desktop fonts deterministic: a generated `fonts.conf` with one `<dir>`, its own `<cachedir>` and explicit `<alias>` prefers, no `<include>`, so no distro `conf.d` rule (aliases, synthetic emboldening, lang rules) applies.
 //! Set: AOSP's Roboto (variable wght/ital/wdth, external/roboto-fonts) for sans-serif, AOSP's DroidSansMono for monospace; both Apache-2.0 (their Soong packages), never shipped.
 //! serif, cursive and courier (serif-monospace's query) are aliased to fonts the rows reject (fonts.toml `differs`), so those families emit nothing instead of whatever fontconfig ranks first.

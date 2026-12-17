@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The per-thread crossing record both engines run guest code on (`Engine::Cpu`): the guest thread pointer a guest call installs and stores back, and the stack the thread's guest code runs on.
 //! The shadow stack, host thread pointer and exit frame belong to the identity crossing, whose asm addresses them by fixed offsets (asserted below); QEMU keeps its thread pointer in the engine CPU state and leaves them unused.
 

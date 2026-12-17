@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The installer's output (atl-services-types `installer_output`) decoded into the upstream types: the PackageInfo, and per component the parsed intent filters PackageInfo does not carry.
 //! All or nothing: a frame defect, a parcel a codec refuses, bytes left after a value, a missing or second PackageInfo or uses-library frame, or an intents frame naming no component of its kind is an error naming it.
 

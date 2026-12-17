@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The compositor of one app process: the core ([`Compositor`], [`EventThread`]) behind one lock, the binders it knows, the vsync channels, the frame clock thread, and the calls into libgui that the core's callbacks become.
 //! Binder threads call in (a transaction arrived, a connection asked for vsync); the clock thread ticks in both modes (SurfaceFlinger `commit`): it applies what is due, writes the vsync events and hands the
 //! new scene on: headless to the present thread's [`SceneSink`], UI mode to the window's [`Mailbox`]. The present thread delivers the core's calls to the clients. Nothing here waits for the window's

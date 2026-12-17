@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Stage `tasks`: one process, two Tasks, two windows. The fixture's opener (Opener.java, window 1) starts a singleInstance activity (Single.java, window 2), whose first draw is held back 1 s.
 //! Default run, the trampoline: the opener finishes at once. Its window must stay, with its last picture, until window 2 has presented: toplevels 1 -> 2 -> 1, never 0.
 //! `--opener-stays`: both windows live; the desktop closes window 1, and the process and window 2 go on.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! bionic's thread-pointer slots (`__get_tls()`, build.rs `TLS_HEADER`): one array per thread, owned here.
 //! bionic's `__get_tls()` returns the thread pointer, with slots MIN_TLS_SLOT..=MAX_TLS_SLOT around it; on
 //! glibc the thread pointer is glibc's TCB, so the slots live in this library's `thread_local` instead.

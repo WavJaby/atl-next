@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.app.ActivityManager.TaskDescription (ActivityManager.java:1816, writeToParcel / readFromParcel): the values an activity sends with IActivityClientController.setTaskDescription,
 //! which Activity.onApplyThemeResource sends for every themed activity. Written as Parcel.writeTypedObject: the presence int, then the fields in the order below.
 //! Not modelled: the icon (an android.graphics.drawable.Icon). A held icon is refused here; the icon's own presence flag is written 0 by this codec, which never holds one.

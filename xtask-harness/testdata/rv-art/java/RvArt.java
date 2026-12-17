@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // rv-art fixture (rv_art.rs): `hello` prints one line; `loop <reps>` runs hot() reps times and prints the sum the gate recomputes in Rust.
 // hot() uses what the riscv64 code paths specialise on Zba/Zbb: long[] indexing (sh3add), rotates, bitCount, min/max, so a JIT that emits an extension the CPU lacks dies by SIGILL.
 // OPS[i & 1].apply() alternates two receivers that CHA cannot resolve. Baseline code of hot() then counts hotness and keeps inline caches, so the JIT enqueues an Optimized recompile.

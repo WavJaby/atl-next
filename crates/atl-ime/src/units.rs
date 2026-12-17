@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Text index conversions between Android and the desktop toolkit; every unit change of the IME path happens here and nowhere else.
 //! Android: Java `String` indices are UTF-16 code units (selection, composing span, `setComposingText` cursor); `deleteSurroundingTextInCodePoints` counts code points.
 //! Toolkit (`atl-platform-ui` TextInput, GTK's units): surrounding text is UTF-8 with byte indices; preedit cursor and delete-surrounding count chars.

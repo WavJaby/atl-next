@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The binary with a controlled PATH: missing switcherooctl -> named error, never a fallback; a stub switcherooctl receives the documented argv; `desktop` writes the key iff discrete.
 #![expect(
     clippy::disallowed_types,

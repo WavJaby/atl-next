@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // QEMU's own answer, for engine/aarch64.rs: can this build's load/store helpers do an aligned 16-byte access atomically, without `cpu_loop_exit_atomic`?
 // RW, not RO: on RO 0 + RW 1 (x86 without AVX, arm64 without LSE2) the helper loads with a 16-byte compare-exchange and does not exit; RO 1 implies RW 1 on every host.
 #include "qemu/osdep.h"

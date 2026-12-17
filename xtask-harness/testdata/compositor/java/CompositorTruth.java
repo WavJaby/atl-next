@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Driver of `xtask test compositor` on host ART (framework.jar on the boot classpath): atl-compositor's codecs against AOSP's own libgui C++ (libandroid_runtime's SurfaceControl JNI over libgui), both directions. Never shipped.
 //   writer:*   Java builds a SurfaceControl.Transaction with real setters (distinct values); libgui's C++ writer marshals it; libatl_parcel_truth decodes it with atl-compositor, checks every value Java set,
 //              and re-encodes: bytes and object table must equal libgui's.

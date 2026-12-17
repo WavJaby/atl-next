@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Generates `OUT_DIR/looper.rs` with atl-bridgegen from NDK `looper.h` (bionic view), twice and failing unless byte-identical: per function its fn-pointer type and the `ALOOPER_*` constants, so a header change fails the build, not a run.
 
 use anyhow::Result;

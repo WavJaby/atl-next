@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The verdict line `native`, `check` and every `test <gate>` end with.
 //!
 //! Success: `<cmd>: ok`, or `<cmd>: ok (<n> <unit>)` when the run counts its steps.

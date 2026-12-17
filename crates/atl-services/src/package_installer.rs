@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! IPackageInstaller, the binder IPackageManager.getPackageInstaller answers (PackageInstallerService; ApplicationPackageManager.getPackageInstaller wraps it in a PackageInstaller and NPEs on null).
 //! A session is created, listed and abandoned as createSessionInternal does it, and lives in this process only (AOSP keeps install_sessions.xml across boots).
 //! openSession answers the session binder (installer_session.rs), which writes, commits and installs.

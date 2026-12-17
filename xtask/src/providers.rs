@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `providers.toml`: Android.bp modules provided by our crates, upstreams built by their own build system, or system libraries instead of AOSP source. Column meanings live in that file's header.
 
 use std::collections::{BTreeMap, BTreeSet};

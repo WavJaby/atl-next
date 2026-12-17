@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Always: `OUT_DIR/thunk_constants.rs`, atl-bridgegen's aarch64 and arm thunk constants (`lib.rs` `thunk`).
 //! With feature `qemu`: `OUT_DIR/qemu_layout.rs`, atl-bridgegen's `layout_module` of QEMU's `target/arm/cpu.h` (`CPUArchState` and the records it holds), parsed with the exact flags the PIC build compiles its target's `linux-user/<target>/cpu_loop.c` with -- the file P1's hook is called from ([`TARGETS`]: aarch64 or arm); cfg `atl_qe_guest = "<target>"` names it for the engine's per-target code.
 //! With feature `qemu`: `OUT_DIR/engine_abi_layout.rs`, the engine C ABI's sizes, offsets and values from atl-engine-api's `atl_engine.h` (atl-bridgegen `engine_abi`); lib.rs checks the Rust mirror against them.

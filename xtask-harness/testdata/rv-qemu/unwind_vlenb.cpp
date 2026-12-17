@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // rv-qemu unwinder check (rv_qemu.rs): the converter-built libunwindstack unwinds from a signal's ucontext, as ART's fatal-signal dump does (runtime_common.cc -> AndroidLocalUnwinder).
 // RegsRiscv64::CreateFromUcontext reads vlenb (patch 0002: only when AT_HWCAP has V; before it, csrr vlenb raised SIGILL inside the handler on a core without V).
 // Lines: `vlenb <n>` (the value the unwinder stored), `frames <n> main at #<k>` or `frames <n> no main: <names>`. Exit 0 when the unwind reached main.

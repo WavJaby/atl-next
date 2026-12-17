@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The headless pointer (M3 slice 5, sub-gate c): a script (atld `--headless-pointer`, delivered as `ro.atl.headless.pointer`) injected once the first frame reached the compositor.
 //! Items are `kind:x,y` separated by spaces, kind `down`, `move` or `up`, positions in physical pixels, or `wait:MS` (the rest goes in that much later). UI mode runs the script from its first present (run-apk `--pointer`).
 //! The script's events and a desktop window's both reach the input thread with their Task; the publisher on the app window's input channel (the server end the UI agent's INPUT_SERVER hands over) turns them into MotionEvents (converter-only [`spawn`]).

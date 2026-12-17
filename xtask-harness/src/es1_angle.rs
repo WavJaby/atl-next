@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test es1-angle`: ANGLE embedded over our driver draws an ES1 frame into the window surface our driver connected.
 //! The fixture (xtask-harness/testdata/es1-angle) runs as a plain app process (`--run-class`) with the GL driver + ANGLE placed as for an app (`Runtime::with_gl_driver`); one layer + BLASTBufferQueue, its Surface handed to the JNI lib.
 //! Runs ([`Mode`]): `run` (H1 spike: the external-context sequence done from outside the driver, jni/lib.rs `run`), `driver` (H2a: the driver's own ES1 context kind through libEGL and the libGLESv1_CM front, jni/lib.rs `run_driver`).

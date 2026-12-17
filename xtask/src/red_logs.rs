@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Kept gate logs. A check gate that ends red keeps its log in `<workspace>/out/<checkout id>/check-gates-red/<run>/<gate>.log`; an undecided one in `check-gates-undecided/`. The next check overwrites `check-gates/<gate>.log` in the build dir but never these. `<run>` is the check run's UTC start (`YYYYMMDD-HHMMSS-mmm`), so the names sort oldest first. A rerun's log is `<gate>.rerun.log` (the first attempt's is never overwritten); the outcome ledger `gate-ledger.tsv` sits beside the buckets ([`LEDGER`]).
 //! The logs sit beside the checkout's task logs, not in its build dir: a build dir is regenerable (a ram tier shows it empty outside a build; a land reset, refresh or tier change remakes it), and the evidence must outlive it. A path under `out/<id>/` is readable from any shell.
 //! `prune` (out.rs `prune_dirs`: `out prune`, and land's cleanup) keeps the newest [`KEEP_RUNS`] runs of each bucket of each live checkout and removes the rest. Undecided has its own bucket: it is routine on a GPU-starved host, and one shared count would evict the red runs.

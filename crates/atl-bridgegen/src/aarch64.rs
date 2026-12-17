@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! aarch64 guest thunks for the QEMU engine (QEMU bridge plan Q4). A binding thunk is two words, `svc #(BIND | id)` then `ret`; the svc immediate carries the binding id, which atl-qemu-engine's trap decode reads.
 //! One encoder ([`place_words`]), three emitted forms: [`pool_asm`] for a guest fixture (assembled by the NDK clang, no host code links it), [`pool_rust`] for a host pool, and [`constants_rust`] for the host constants. The host forms are `include!`d from the consumer's build.rs output, so no crate depends on this one at run time.
 //! The pool is a page-aligned run of thunks in an executable section (guest) or a page-aligned `static` (host), slot k holding binding k.

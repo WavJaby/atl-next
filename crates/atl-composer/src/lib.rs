@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The in-app SurfaceFlinger (M3 slice 4; plan C3 "Amended 2026-11-04"): AOSP's own compositor interfaces served from the app's process over the atl-compositor core.
 //! libgui and libhwui run as-is in the app; the one thing they cannot find is a SurfaceFlinger, so the app process hosts one. Per process:
 //! 1. [`start`] (the launcher calls it in app mode, before ActivityThread) builds the [`host::Composer`] around the core and its frame clock thread ([`clock`]; UI mode hands scenes to the window through [`mailbox`]), and the service objects: `android.ui.ISurfaceComposer` raw ([`surface_flinger`],

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The calls back into libgui's `TransactionCompletedListener` (hand-written C++, `android.gui.ITransactionComposerListener`: raw one-way transactions, no AIDL). The interface exists here only to make a
 //! proxy: libbinder_rs's `prepare_transact` needs a class associated with the binder, which `into_interface` does (and checks the descriptor against the listener's own).
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! JNI natives of com.example.atlgl.Probe: `ext64` calls glGetInteger64vEXT(GL_MAX_TEXTURE_SIZE) through the address AOSP libEGL's eglGetProcAddress returns (patch 0010: the driver's, not a
 //! forwarder); `owner` names the object that address lies in (dladdr); `hostRenderer` is the host EGL's GL_RENDERER on the device of the held DRM nodes, queried on the host's libEGL.so.1 through atl-egl-host, not through AOSP's fronts. Test fixture: glibc's dl* directly, atl-egl-host for the host EGL.
 

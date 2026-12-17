@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The live app processes atld started for the services, one record each, by host pid: the pid the services know (binderd tags them with it), as ProcessList's `mPidsSelfLocked` keys its records by pid.
 //! A kill and a program-pid request are for these only. `kill`: the services' kill went out (marked under the same lock as the signal), the process is dying and not left running at the end of the run. `ended`: the zygote reported its exit, the record goes.
 //! `wait_gone`: an update of a package waits until every one of its processes ended. A kill only signals, so a killed process still counts as alive.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.app.ActivityManager.MemoryInfo (ActivityManager.java, writeToParcel / readFromParcel): IActivityManager.getMemoryInfo's out parameter, read by games' quality tiers and low-memory checks.
 
 use crate::parcel::*;

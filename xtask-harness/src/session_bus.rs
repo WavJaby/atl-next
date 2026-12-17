@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! A private D-Bus session bus for a gate, and a fake freedesktop notification service on it (notifications plan Gates): atld is pointed at the bus by its environment
 //! (`DBUS_SESSION_BUS_ADDRESS`), so a test never reaches the user's own session. The bus reads its own config: no service directories (nothing on the host is ever activated), any name may be owned.
 //! The fake service records every call; it leaves the bus when it closes its first notification, so the next post finds no service (the gate's tier-none row).

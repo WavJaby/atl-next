@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Host sides of the guest libc's pthread stubs (NBS `stubs_x86_64.cpp`): guest threads are glibc threads, as NBS makes them host threads.
 //! Pass-through to glibc where the ABI is the same (build.rs `HOST_SYMBOLS`, the `Host::Glibc` rows of the binding table): `pthread_key_t` (int), `pthread_attr_t` (56 bytes, only ever filled and read by glibc, since every `pthread_attr_*` is a glibc row too) -- sizes gated below against the generated bionic layout.
 //! A `pthread_t` is the guest's own handle, the thread's bionic record (thread.rs `THREADS`): every row taking one maps it to glibc's (`pthread_join`, `pthread_detach`, `pthread_gettid_np`, `pthread_getattr_np`, [`BY_HANDLE`]); `pthread_self` and `pthread_equal` are guest bionic and agree with `pthread_create`'s answer.

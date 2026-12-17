@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The runtime half of `cargo xtask test dist` (plan remote-install RI2a): the install tree, copied to a place of its own, starts fossify-math through its own `bin/atl run` on a fresh data root.
 //! The copy proves the tree relocatable (no run reads the build dir through the manifest's files); the data root is `out_run::fresh_root`'s (a clean install, never kept).
 //! The app's window maps in a headless compositor of the gate. The run passes when the app reports resume, the services settle and the app presents a frame.

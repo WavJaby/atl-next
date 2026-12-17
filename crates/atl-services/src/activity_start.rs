@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! What the services do for a startActivity call: ActivityStarter's decision as a pure function ([`decide`], no binder), so the tests build without the converter feature.
 //! An implicit intent arrives here already resolved by the package manager (activity_task: ActivityTaskSupervisor.resolveIntent), so `component` is None only when nothing matched.
 //! Accepted: an explicit component of any installed package the caller may start (exported, its permission held; the owner's uid always), in the activity's own process: where it runs is the lifecycle's (activity_task: the process of the declaration, started and waited for when it is not attached); a new Task is shown by that process, as its own window. The decision follows ActivityStarter.startActivityInner's order: FORWARD_RESULT, the launch flags

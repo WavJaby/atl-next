@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `sensorservice`'s server on binder: the interfaces, codes and modes are libsensor's hand-written wire (atl-services-wire `sensor_wire`); this module serves them over sensor.rs's logic.
 //! Codes not served (direct channels, operation parameters) are answered UNKNOWN_TRANSACTION, counted by the dispatcher's reply hook (atl-services-wire `sensor_wire`).
 

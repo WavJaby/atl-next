@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The preinstalled ("system") packages PackageManager scans at start: which directories, in which order, with which flags. One table read by atld (which runs the installer over each dir and
 //! checks a scan request names one) and by the services (which ask for each and set the flags).
 //! Order = InitAppsHelper.scanSystemDirs (services/core/java/com/android/server/pm/InitAppsHelper.java:317-350): per partition in PackagePartitions.SYSTEM_PARTITIONS order

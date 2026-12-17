@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The window's presented frame count and elapsed time, one line per window: the `composer: fps ...` line, so a run tells its frame rate and the sizes it ran at without parsing the toolkit's stderr.
 //! The rate is presented / elapsed, computed by the reader (run-apk): `presented` alone is a count, never frames per second.
 //! One line per completed window while frames flow, none while idle (diagnostics F4: no per-frame flood). Toolkit-neutral: the caller passes times and sizes.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The cargo workspace as `cargo metadata` resolves it: member crates, the edges between them, and which members run a build script.
 
 use std::collections::{BTreeMap, BTreeSet};

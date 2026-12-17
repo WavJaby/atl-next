@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.app.SyncNotedAppOp (SyncNotedAppOp.java writeToParcel:208-220, DataClass-generated): IAppOpsService.noteOperation's answer, whose op mode AppOpsManager.noteOpNoThrow returns.
 //! Layout: a flag byte (written as an int: 0x4 = attribution tag present, 0x8 = package present), op mode, op code, then the present strings in that order.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Backend: the ABI-identity report. Two arches agree on a record when size, alignment and every
 //! field's offset and type agree; that is what lets a value pass between them unconverted. Pass-through
 //! is derived here, never annotated.

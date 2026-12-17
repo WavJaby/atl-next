@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! IActivityManager.getRunningAppProcesses' policy (ActivityManagerService.getRunningAppProcesses -> ProcessList.getRunningAppProcessesLOSP / fillInProcMemInfoLOSP), over the activity service's process table.
 //! Visibility as AOSP: a caller sees only its own uid's processes unless it holds REAL_GET_TASKS (ATM isGetTasksAllowed; no recents component and no privileged GET_TASKS holders here), and only its own
 //! user's unless it holds INTERACT_ACROSS_USERS_FULL. Only attached processes are listed (`app.getThread() != null`, the caller's filter); none visible -> null, as AOSP's lazily made list.

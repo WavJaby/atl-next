@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The fatal-signal report, one implementation for every engine: identity's signal paths and the QEMU engine's `atl_host.fault_report` both end here.
 //! TLS-free and heap-free (stack buffers, raw syscalls): callable from a signal handler on any thread pointer, including a guest TCB or FS 0. Per host arch only the raw syscall and the ucontext's pc/sp differ (`cfg(target_arch)`, this module only).
 

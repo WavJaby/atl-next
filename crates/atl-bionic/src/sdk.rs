@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! API levels: the device's and the application's target SDK.
 
 use std::sync::atomic::{AtomicI32, Ordering::Relaxed};

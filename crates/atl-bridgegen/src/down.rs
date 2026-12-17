@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Down shells of the QEMU engine (host->guest, Q6-4), one generator interface with a backend per host ISA ([`backend`]): x86_64 SysV (`x86.rs`), riscv64 LP64D (`riscv64.rs`).
 //! A down shell is runtime-copied bytes: a template assembled once (`atl_nb_down_shell`..`atl_nb_down_shell_end`, [`SHELL_LEN`] bytes) whose position-independent code loads two 8-byte literals stored after it -- the entry address ([`SHELL_ENTRY_AT`]) and the shell's `DownSlot` pointer ([`SHELL_SLOT_AT`]) -- and jumps to the entry with the slot pointer in a scratch register. The engine copies the template into its code chunks (atl-native-bridge engine/code_chunk.rs) and writes the two literals, so no shell count is fixed at build time (berberis' `CodePool` is unbounded too).
 //! The entry stores the host call's argument registers and [`HOST_STACK_WORDS`] caller stack words into an `atl_lanes` image on its own frame (the rest zeroed), calls `atl_nb_down_dispatch(slot, lanes)` (atl-native-bridge engine/dispatch.rs), and returns lanes.ret[0] in the integer result register and lanes.fp[0] in the fp one.

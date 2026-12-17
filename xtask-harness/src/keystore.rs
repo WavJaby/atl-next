@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test keystore` (plan keystore S1): atld starts AOSP's keystore2 and Rust software KeyMint HAL (`Runtime::with_keystore`); the fixture (xtask-harness/testdata/keystore) runs as a plain app
 //! process under its package's app uid and calls them over binder as the framework's KeyStore2 would:
 //! - `IKeystoreService.getSecurityLevel(TRUSTED_ENVIRONMENT)` returns a binder (keystore2 connected the VINTF-declared `IKeyMintDevice/default`);

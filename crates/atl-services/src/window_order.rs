@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! WindowManager's order of one Task's windows, bottom to top, and each window's touchable region: what the composer layers and the input dispatcher targets by (tasks.rs publishes them).
 //! Order (WindowManagerService / DisplayArea tree): type layers (WindowManagerPolicy.getWindowLayerFromTypeLw: application 2, toast 7, application overlay 11), then the activities in Task order
 //! (their tokens'), then within a token the base application window at the bottom (ActivityRecord.addWindow, ActivityRecord.java:4402) and the rest in add order. A sub-window belongs to its parent

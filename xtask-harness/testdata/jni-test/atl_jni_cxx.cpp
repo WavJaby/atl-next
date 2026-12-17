@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // bridge-1 fixture, C++ side: throw/catch through libc++ (linked as libc++_shared.so).
 #include <jni.h>
 #include <cstring>

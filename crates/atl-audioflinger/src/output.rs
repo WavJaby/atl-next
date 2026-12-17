@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The PCM output and its mixer (AOSP AudioFlinger's PlaybackThread, Threads.cpp): one output on the platform layer, whose each cycle mixes every enabled track into the quantum (atl-audio-bridge, AudioMixerBase).
 //! The output opens on the first request that needs it (a profile query or createTrack), not at launch: AOSP opens an output when a client first asks for one, and an app that never plays starts without the audio server.
 //! A server that cannot be reached fails those requests with AOSP's no-output answers (AudioFlinger.cpp:1155 BAD_VALUE, :1283-1337 zero), and the next request tries again.

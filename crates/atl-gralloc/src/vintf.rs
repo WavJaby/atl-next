@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! What the system declares for the graphics allocator: the service name, the mapper library's suffix and the VINTF manifest that declares both.
 //! libui (`Gralloc5.cpp` `waitForAllocator`, `loadIMapperLibrary`) and servicemanager (`addService` of a @VintfStability binder) consult the manifest; declaring is the AOSP way to tell them the HAL exists (rung 2: the environment supplies it).
 //! One definition: atld writes it into the runtime root, the test harness into its layout.

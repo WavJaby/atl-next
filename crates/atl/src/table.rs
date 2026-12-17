@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The install table: every host path atld reads as one [`Input`], with its place in an install root and the [`Component`] that carries it.
 //! The install root is `bin/{atl,atl-launch}`, `lib/atl/**` (executables, ART, libraries) and `share/atl/**` (data); `cargo xtask dist` writes it from this table and [`crate::Tree::at_root`] reads it.
 

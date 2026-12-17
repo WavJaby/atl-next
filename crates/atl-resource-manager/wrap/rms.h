@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Adapter from the cxx bridge (src/bridge.rs) to AOSP's ResourceManagerService: converts types and forwards, no logic (project CLAUDE.md, C++ exception).
 #pragma once
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Hand-off counters of the input path (sideband gate, window key controller) and the ping hold (`ping`): `atl-platform-ui: count <what> <n>` at the first hit and each power of two (atl-diag's log policy), so a run's log says how
 //! many events took each branch without a line per event. Not atl-diag itself: this crate is a dlopened module, and a cargo-linked atl-diag would be a second map beside the converter's one copy.
 //! Toolkit thread only in practice; a Mutex keeps it sound anyway.

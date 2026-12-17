@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- SPDX-License-Identifier: MIT -->
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 <!-- `xtask test window`, stage aux-process: two processes of one uid. The launcher (.AuxStart) binds .Aux in ":aux" and starts .AuxMain (window's quadrants) once it is
      connected, so the second process registers its UI agent before the window's first layout; AuxMain then kills ":aux", binds a new one, and shows a dialog. -->
 

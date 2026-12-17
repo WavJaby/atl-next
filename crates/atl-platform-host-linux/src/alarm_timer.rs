@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The alarm service's timers on Linux (atl-platform-host-api `AlarmTimers`): a timerfd on CLOCK_BOOTTIME for the elapsed-realtime alarms and one on CLOCK_REALTIME for the wall-clock ones.
 //! Each is absolute and armed to the earliest trigger of its clock, or disarmed. The realtime one is CANCEL_ON_SET: a clock set cancels it, its read fails with ECANCELED and the wait returns, so the caller re-evaluates.
 //! No suspend wake: a BOOTTIME timer does not wake a suspended host (BOOTTIME_ALARM would). A desktop program does not wake the machine.

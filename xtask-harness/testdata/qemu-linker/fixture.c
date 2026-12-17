@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Guest side of the Q4-3 placement gate (xtask `test qemu-linker`, QEMU bridge plan Q4-3): a static bionic executable that QEMU's main loads.
 // main hands the host `run_sites` through BOOT; the host calls it with x0 = a page holding the six placed NB sites. Each site is called as its AOSP prototype says (vdso.h, __libc_init_main_thread.cpp, static_tls_config.h); the answers go back as REPORT traps, in order: R0 the stub address, R1 get_host_pthread, R2 the stub's answer, R3 call_guest's answer.
 // Trap immediates, as crates/atl-qemu-engine/src/trap.rs: 0x7a11 RET (a host call returns), 0x7a12 REPORT (x0 = value), 0x7a13 BOOT (x0 = run_sites, x1 = return stub; x0 = exit status).

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.app.ActivityManager.PendingIntentInfo (ActivityManager.java writeToParcel:6566-6571): IActivityManager.getInfoForIntentSender's answer, which PendingIntent.getCreatorPackage / getCreatorUid /
 //! isImmutable / isBroadcast read. Written as a typed object: the presence int (the caller's), then the four fields below.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test audio-pcm` (plan A0): the PCM output of atl-platform-ui-linux plays a 1 kHz tone through PipeWire; this side records the sink it plays into and checks the recording.
 //! The client is `crates/atl-platform-ui/examples/audio_pcm.rs`: this side builds and runs it, then checks the recording against values derived here from the arguments it was given, never from the client's own report. Gates:
 //! 1. **frequency**: rising zero crossings, linearly interpolated over the tone's central part, give 1000 Hz ±1 Hz on both channels.

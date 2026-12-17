@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The AOSP tree a repo checkout builds from: always `src/aosp`. A task with AOSP task copies builds inside a mount namespace where each task copy is bind-mounted over its `src/aosp/<project>`
 //! ([`enter`]: xtask re-executes itself in a [`Stage`], util-linux `unshare` + `mount`), so every path, canonical or not, is the one a plain build sees.
 //! [`Stage`] is the one namespace form of the build tools: this tree, delta.rs's overlay (same stage, mounted first), the bootstrap gate's hidden dirs, the harness's staged `/system` and small-pid runs.

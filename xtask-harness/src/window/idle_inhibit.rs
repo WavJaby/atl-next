@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Stage `idle-inhibit` (brief idle-inhibit): a driven window holds a Wayland idle inhibitor on its own surface (wayland_proxy.rs `donate_frame`), so the compositor's idle notification does not fire while the window lives.
 //! Judged on the nested labwc through a second connection outside any security context (labwc's `ext_idle_notifier_v1` is privileged inside one; screencopy.rs connects the same way).
 //! Control, before atld starts: a notification with no inhibitor must get `idled`, or the observer or labwc cannot show idleness and the verdict proves nothing.

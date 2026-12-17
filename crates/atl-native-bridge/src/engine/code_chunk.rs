@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Generated host code made at run time: the down shells of both engines (identity `down`, QEMU place.rs `down`). One allocator, no fixed count (berberis' `CodePool` is unbounded too).
 //! W^X: each chunk is one memfd mapped twice, a RW view the allocator writes and a RX view the code runs from; no page is ever writable and executable, and a placed piece never changes protection. A full chunk stays mapped (its code is in use); pieces are never freed, as shells are bound for the process.
 //! Thread safety: one mutex, held for the bump, the copy of one piece (tens of bytes) and the icache flush; a chunk's mmap happens under it once per [`CHUNK`] bytes.

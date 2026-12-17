@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #![forbid(unsafe_code)]
 //! A headless labwc's test setup over its Wayland socket, shared by the local gates and the remote test runs: the outputs (`zwlr_output_manager_v1`: mode, rate, scale, transform, position) and the seat's pointer and keyboard (`zwlr_virtual_pointer_manager_v1`, `zwp_virtual_keyboard_manager_v1`).
 //! labwc 0.8 ignores rc.xml for output modes, and a seat with no input devices has no `wl_pointer` or `wl_keyboard`, so a client sends these requests. The devices live as long as the connection: [`setup`] returns the control that keeps it open.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The GPU device class: the device nodes a process rendering on one GPU opens, derived from what the kernel reports for that GPU (sysfs, procfs), never from the environment.
 //! AOSP grants an app `gpu_device` per device (system/sepolicy private/app.te); flatpak's `--device=dri` binds a fixed vendor list for every GPU (flatpak-run.c `FLATPAK_CONTEXT_DEVICE_DRI`). Here: the chosen GPU's DRM nodes plus its kernel driver's control nodes, nothing of another GPU.
 

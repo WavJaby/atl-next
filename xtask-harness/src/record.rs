@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The drive step `record FILE... FPS MS`: the window's content captured every 1/FPS s for MS ms on a thread of its own while later steps run, then encoded with ffmpeg into each FILE by its extension.
 //! Frames go to PNG files in a frame dir of the run's log dir (a writer thread, so encoding a PNG does not delay the next capture), each with its capture time; the encode reads them through an
 //! ffconcat list whose per-frame durations are the measured gaps, so the clip plays at true speed whatever rate the captures reached. Captures are paced, never caught up: a late capture moves the schedule.

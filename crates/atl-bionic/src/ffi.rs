@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The C ABI (bridge 1 class b): thin shells that turn raw pointers into safe values at once and call
 //! safe code. `generated::*` checks every signature here against bionic's headers.
 //!

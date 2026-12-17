@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Static gate over a cross host's ELF outputs: `xtask native --host <arch>` runs it after the build, `xtask isa-gate --arch <arch>` alone.
 //! ISA: every riscv64 ELF64 file under the arch's out dir claims only the ISA its arches.toml row allows (`Tag_RISCV_arch`, implied extensions included: arches::isa_closure), and every GLIBC_x.y version its undefined dynamic symbols need is at or below the row's `glibc_floor`.
 //! Machine: every ELF in a product dir (device/, host/, the provided set's crates/, upstream/, cinstall/, and obj/device, obj/host) is RISC-V; every ELF in a build dir (build/, build-provided/, obj/build) is the build machine's, which is this binary's own e_machine (the machine that runs the build). Every ELF is 64-bit. Other dirs (cargo/, bp2ninja/) mix machines and are counted, not read.

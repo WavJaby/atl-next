@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: MIT -->
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 # Contributing to ATL-next
 
 Pull requests are welcome. This page says what a contribution must carry and how it lands. Building and testing: [docs/development.md](docs/development.md). Design rules, coding conventions and the definition of done: [AGENTS.md](AGENTS.md).
@@ -21,8 +21,8 @@ ATL-next is a clean-room rewrite; the full rule is [AGENTS.md](AGENTS.md), secti
 
 Your sign-off (next section) certifies that you may submit the change under the licence named in each file it touches.
 
-- New files are MIT and carry an SPDX header in the file's comment syntax, e.g. `// SPDX-License-Identifier: MIT` or `<!-- SPDX-License-Identifier: MIT -->`.
-- A file translated from AOSP source stays Apache-2.0 (`SPDX-License-Identifier: Apache-2.0`) and names the AOSP file it comes from; its crate's `license` is `MIT AND Apache-2.0`.
+- New files are AGPL-3.0-or-later and carry an SPDX header in the file's comment syntax, e.g. `// SPDX-License-Identifier: AGPL-3.0-or-later` or `<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->`.
+- A file translated from AOSP source stays Apache-2.0 (`SPDX-License-Identifier: Apache-2.0`) and names the AOSP file it comes from; its crate's `license` is `AGPL-3.0-or-later AND Apache-2.0`.
 - Changes to AOSP, QEMU or another upstream are patch files under `patches/<upstream>/`, made with `cargo xtask patch --edit` and `--export` ([docs/development.md](docs/development.md#changing-upstream-code)). A patch carries the licence of the file it patches and the trailers `Upstream-Status:` and `Patch-Reason:`. Upstream sources, imported AOSP Java and generated code are never committed.
 - New dependencies must pass the licence rules in [AGENTS.md](AGENTS.md), section Licence (`licenses.toml`, cargo-deny).
 

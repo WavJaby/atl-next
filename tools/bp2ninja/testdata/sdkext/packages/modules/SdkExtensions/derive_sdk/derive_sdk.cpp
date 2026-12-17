@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Synthetic stand-in in derive_sdk.cpp's declaration shapes, for sdkext_test.go. Not AOSP's text: the real file is read from the tree.
 
 static const std::unordered_map<std::string, SdkModule> kApexNameToModule = {

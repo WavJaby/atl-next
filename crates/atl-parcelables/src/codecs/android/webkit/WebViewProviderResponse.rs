@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.webkit.WebViewProviderResponse (frameworks/base/core/java/android/webkit/WebViewProviderResponse.java writeToParcel / WebViewProviderResponse(Parcel)): the provider package as
 //! writeTypedObject (null = no valid provider), then the status, one of WebViewFactory.LIBLOAD_*. IWebViewUpdateService.waitForAndGetProvider returns it.
 

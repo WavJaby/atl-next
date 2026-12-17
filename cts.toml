@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # The CTS modules `xtask test cts` builds, installs and runs with `am instrument`: its per-module pass count is the progress metric of the CTS port. One row per `android_test` module of the pinned AOSP tree.
 #
 # Row key: the module's `name` in its Android.bp. Checked against the module index of the pinned tree (`xtask aosp --index`): it must be defined there as an `android_test` (step `tables` of `xtask check`).

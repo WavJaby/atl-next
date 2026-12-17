@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.app.ContentProviderHolder: app/ContentProviderHolder.java writeToParcel / ContentProviderHolder(Parcel): the ProviderInfo in place, then two binders and two booleans.
 
 use binder::SpIBinder;

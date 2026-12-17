@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Per-window paint cost: one line `atl-platform-ui: paint ...` per second of frame-clock activity (never per frame), deltas since the last line; no line while the clock is idle.
 //! Stages, each `mean/max` us over the frames that ran it: `build` (present: the Scene -> render nodes + textures, `scene::build`), `snapshot` (the view's snapshot), `render` (the rest of the paint phase:
 //! GSK render, which also downloads/uploads a texture GSK cannot import, and the swap), `after` (paint end -> our after-paint: GDK's after-paint and the buffer releases).

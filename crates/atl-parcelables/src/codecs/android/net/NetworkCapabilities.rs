@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.net.NetworkCapabilities (Connectivity framework/src/android/net/NetworkCapabilities.java writeToParcel:2404-2426 / CREATOR:2431-2464), field for field.
 //! Not modelled, null only: the network specifier and the transport info (each a writeParcelable of an app-defined class). The uid set is UidRange parcelables (UidRange.java writeToParcel: start, stop).
 

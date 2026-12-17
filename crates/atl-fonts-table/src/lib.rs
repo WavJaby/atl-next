@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The font tables Android's system font list is built from (plan C7), as definitions only: the tracked `fonts.toml` ([`Table`], checked against AOSP's own fonts.xml names), AOSP's `alias.json` and `fallback_order.json` (frameworks/base/data/fonts, read as-is). The fallback groups are the `group` rows of the tracked `deps.toml` ([`groups`]).
 //! No desktop access and no build script: atl-fonts builds the model from these with the platform layer's fonts; xtask step `tables` checks `fonts.toml` with the same parser.
 #![forbid(unsafe_code)]

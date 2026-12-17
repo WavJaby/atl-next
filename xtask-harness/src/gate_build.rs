@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The cargo products the runtime gates run, built and staged by one function ([`ensure`]) that every gate and `check`'s gates step call; nothing else in the harness builds them.
 //! Each group is one fixed cargo invocation: the same package set every time, so feature unification gives one artifact per product and a second call is a no-op that neither recompiles nor
 //! re-uplifts (cargo hard-links `release/<bin>` anew only when another package set built the unit last). Per-row package sets did exactly that: the stub flipped between two artifacts 8 times per

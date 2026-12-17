@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Proof that a cargo-built binary links the converter's AOSP binder: `ServiceDebugInfo` (a structured parcelable of IServiceManager's AIDL, stub from atl-aidl) round-trips through AOSP's C++ Parcel (libbinder_rs -> libbinder_ndk AParcel -> libbinder Parcel).
 //! No binder driver: a Parcel needs none (`ProcessState` would open /dev/binder and abort). Exit 0 = equal value back and the byte count Parcel's encoding gives; otherwise the error.
 //! `--want-bytes <n>` replaces the expected byte count, so `xtask test parcel` can show the size check fires.

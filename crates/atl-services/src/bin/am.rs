@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! atl-am: `am start -n <package>/<class>` reduced to the binder call, as the shell uid with no caller app: IActivityTaskManager.startActivity(caller null, "com.android.shell", intent with
 //! the component and FLAG_ACTIVITY_NEW_TASK), what ActivityManagerShellCommand.runStartActivity ends in. atld spawns it for its control command `start` (a home screen tap later in the run).
 //! Prints `am: start <package>/<class> -> <START code>`; exit 0 = a success code (>= 0, ActivityManager.START_SUCCESS and the delivered/to-front codes).

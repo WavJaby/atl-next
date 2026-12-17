@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Source rule `android-paths` (check step source-scan, source_scan.rs): an Android path literal (a string literal equal to or below one of `atl_android_paths::ROOTS`) lives only in crate atl-android-paths, so the guest layout has one home (plan S18) and a port to another host layout edits one file.
 //! Scanned: every `.rs` file the next commit can contain (spdx.rs `Tree`), outside that crate and this file (its tests hold literals on purpose). A line is read up to `//` outside a string (comments, docs); a literal is `"..."` with `\` escapes, any prefix (`c`, `b`, `format!`). Raw strings (`r"..."`) and `/*` block comments are not handled.
 //! `android-paths.toml` `[[allow]]` rows exempt one literal in one file, with the reason: a test's independently derived expected value, a fixture path no layout owns. A row that matches nothing fails (stale).

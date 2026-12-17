@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Raw EGL / GLES types, enums and the resolved function table, all from the ABI build.rs generates from AOSP's Khronos headers: one typing of every entry, shared with atl-egl-driver.
 //! The generator resolves typedefs to their types and types macros as `i32`; the names and typed constants below only restate those (no value is written here).
 

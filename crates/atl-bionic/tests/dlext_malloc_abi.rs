@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `android_dlopen_ext`, libdl_android's namespace calls and `android_mallopt` as C calls them. Expected
 //! values: bionic's sources (dlext.h, malloc.h, linker.cpp, dlfcn.cpp, malloc_heapprofd.cpp) and glibc's
 //! (`dl-open.c`, `dlerror.c`), never this crate's.

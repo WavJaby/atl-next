@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test gl-dispatch`: AOSP's GL fronts built with `USE_SLOW_BINDING` (providers.toml `defines`) dispatch each thread's GL calls through the hooks table that thread stored, across the libEGL -> libGLESv2 boundary.
 //! The slot is atl-bionic's `__get_tls()` array (one per thread, one storage for every DSO); the probe (xtask-harness/testdata/gl-dispatch, its own cargo package for `unsafe`) stores two fake tables on two threads with libEGL's `setGlThreadSpecific` and calls libGLESv2's `glGetError` on each.
 //! Control, every run: libGLESv2 loaded by `dlmopen(LM_ID_NEWLM)` gets its own atl-bionic, i.e. its own slot array -- the per-DSO-copy failure; the probe must fail there.

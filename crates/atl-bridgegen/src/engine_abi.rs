@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The engine C ABI's build-time facts, all from `crates/atl-engine-api/include/atl_engine.h`: the layouts and values clang reads from it (the route QEMU's CPU layouts take, `rust::layout_module`), and the version script of the engine `.so`.
 //! Consumers: atl-qemu-engine's build script (the layout check against atl-engine-api's Rust mirror) and xtask's engine link and nm gate, which take [`TLS_EXPORTS`] and [`version_script`] as the one list.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `permissionmgr` service (IPermissionManager): PermissionManager's constructor fetches it with getServiceOrThrow (PermissionManager.java:279), so without it getSystemService(PermissionManager) is null and PackageManager.checkPermission(perm, pkg) (PermissionManager.checkPackageNamePermission, PermissionManager.java:2037 -> checkPackageNamePermissionUncached, :2006 -> IPermissionManager.checkPermission) throws NPE (Cut the Rope's ZSystemInfo.getNetworkType, from native code).
 //! Answers from the PermissionManager state (`packages::Permissions`: install-time states, runtime states, runtime grants) as PermissionManagerServiceImpl does: checkPermission (:936, checkPermissionInternal :948, then FULLER_PERMISSION_MAP :232), getPermissionFlags, grantRuntimePermission.
 //! Not modelled: package visibility (filterAppAccess), instant apps, device ids, revoke (plan runtime-permissions S6: AOSP kills the app), flag updates. Every other method stays counted.

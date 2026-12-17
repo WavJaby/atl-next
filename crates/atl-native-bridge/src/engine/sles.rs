@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! OpenSL ES over the proxy object tables (opensl-es plan 2.2 items 2-4): the guest holds guest proxies (objects.rs `GuestObj`), the host library (AOSP wilhelm, resolved as the binding table's `libOpenSLES.so`) holds the real interfaces.
 //! The map: host interface + table -> guest proxy (callbacks, out-parameters), guest proxy -> host interface (validated by membership before word 1 is trusted). A proxy made for an object (`slCreateEngine`, `Create*`) or by its `GetInterface` is owned by that object and freed after the host `Destroy`. A proxy first met as a callback's caller is owned by nobody and kept: it is (table, host address), so a later interface at a reused address of the same table is the same proxy.
 //! Specials (host functions bound into a table, as jni.rs `GetJavaVM`): `slCreateEngine` (a binding shim), Object `GetInterface` / `Destroy` / `RegisterCallback`, Engine `CreateOutputMix` / `CreateAudioPlayer`, `RegisterCallback` of BufferQueue, AndroidSimpleBufferQueue, Play and PrefetchStatus (guest callback -> down shell of kind `Down::Itf`).

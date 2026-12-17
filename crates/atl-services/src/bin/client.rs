@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! atl-services-client: `xtask test binder`'s client of the M2 services, through binderd and AOSP servicemanager. Prints `client: pass|FAIL <check> <detail>`; exit 0 = all passed.
 //! - `app`: the calls an app process makes, as the app uid: getService of each; attachApplication -> bindApplication with the package's ApplicationInfo; finishAttachApplication ->
 //!   scheduleTransaction(LaunchActivityItem) of its launcher activity; getDisplayId on the controller it carries; the PackageManager subset (an absent package reads as null);

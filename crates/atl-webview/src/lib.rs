@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `libatl_webview.so`, the WebView provider's natives (webview plan S4.1): the Java forwarders in package com.android.webview.chromium call here.
 //! Built: `getStatics` (one instance per process, as Chromium's provider keeps one), `Statics.getDefaultUserAgent` ([`ua`], the engine's tokens through `PlatformWebEngine`); W2 `createWebView` and the
 //! core of `WebViewProviderImpl` / `WebSettingsImpl` (load, `evaluateJavascript`, [`bridge`], client callbacks). Every other method throws UnsupportedOperationException("<Interface>.<method>"),

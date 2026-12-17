@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The key set product APKs are signed with: Soong's DefaultAppCertificateDir layout, `<role>.x509.pem` + `<role>.pk8` (PKCS#8 DER, unencrypted) per `certificate` role, the converter's `-keys` (bp2ninja app.go appCertificate).
 //! Dev builds: one set per workspace, `<workspace>/keys`, shared by every build dir so a build dir change never changes a signer; made once by `xtask keys --execute` as AOSP's development/tools/make_key makes a key (openssl genrsa -f4 2048, req -x509 -sha256 -days 10000, pkcs8 -topk8 -nocrypt).
 //! Never AOSP's published keys (build/make/target/product/security): our PackageManager grants `android`'s signature permissions to every APK signed like `android`, so a published platform key would hand them to any downloaded APK signed with it.

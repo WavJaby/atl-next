@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Layout of an app process's log as atld's capture writes it (atld applog.rs): `<name>.log` holds the head (start of the output), then a tail ring `<name>.log.1` (newest) .. `<name>.log.<k>`
 //! (oldest), logrotate's numbering. Every reader of an app log reads it through [`read`], so a long run's last lines are seen and not only its head.
 

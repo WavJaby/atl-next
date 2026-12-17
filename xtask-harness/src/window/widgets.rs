@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Stage `widgets` of `xtask test window`: the widget fixture (xtask-harness/testdata/widgets, real resources under the Material theme) in UI mode, checked from the fixture's log lines.
 //! The probe presses the header bar (where GTK draws one: not on a tiling or decorating compositor), then taps the Button and the EditText, hovers, turns the wheel and swipes the touchpad over the ListView, and drags it, at the fixture's own rectangles shifted by the content origin the platform logs (the proxy injects surface points).
 //! Sub-gates ([`checks`]): probe (every injection got its answer), layout (geometry from the XML), text (the fixture's settled software frame is the first picture's digest, so the text is in the capture),

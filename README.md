@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: MIT -->
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 # ATL-next
 
 English | [繁體中文](README.zh-TW.md)
@@ -73,11 +73,15 @@ How contributions are licensed, signed off and landed: [CONTRIBUTING.md](CONTRIB
 
 ## Licence
 
-Our code is MIT ([LICENSE](LICENSE)), except files whose SPDX header says otherwise:
+Copyright (c) 2026 WavJaby. Our code is AGPL-3.0-or-later ([LICENSE](LICENSE)), except files whose SPDX header says otherwise:
 
 - files translated from AOSP sources stay Apache-2.0, are marked in their SPDX header and name their source;
 - `patches/<upstream>/` carry the licence of the files they patch, with that upstream's licence text beside them;
 - a build combines third-party code under its own licences ([licenses.toml](licenses.toml)).
+
+### Commercial licence
+
+For use under other terms (for example closed-source or commercial products), contact the copyright holder, WavJaby, for a commercial licence. Releases published under the MIT licence before the move to AGPL-3.0-or-later stay MIT.
 
 ## Relationship and trademarks
 

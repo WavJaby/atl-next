@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Exporting a GEM buffer as a dma-buf the way the CPU path needs it: close-on-exec and read-write (`DRM_IOCTL_PRIME_HANDLE_TO_FD`, drm.h).
 //! GBM's own export (`gbm_bo_get_fd`) is read-only on Mesa's software (KMS dumb-buffer) driver, the one behind vgem: it calls `drmPrimeHandleToFD(..., DRM_CLOEXEC)` without `DRM_RDWR` (measured 2026-11-04: the descriptor is O_RDONLY, and a dma-buf cannot be reopened through /proc: ENXIO).
 //! The kernel refuses a shared writable `mmap` of a descriptor opened read-only (EACCES), and the mapper maps what it is sent. Hardware drivers export read-write; exporting the GEM handle ourselves makes every driver alike.

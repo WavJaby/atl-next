@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! With feature `converter` (`xtask native` turns it on): links the converter's libbinder_rs and libatl_parcelables (Cargo.toml `[package.metadata.atl]`), and compiles the golden's cxx glue (src/capture.rs) with the adapters in wrap/capture.cpp.
 //! The adapters take the C++ argv of `device/libgui` and `device/libbinder_ndk` (graph.json `cxx`): libgui's headers and libbinder_ndk's platform header (android/binder_libbinder.h). Without the feature nothing.
 

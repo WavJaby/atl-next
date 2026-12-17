@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The display's turn for a fixed-orientation request (plan display-model-owner S4): AOSP's DisplayRotation.rotationForOrientation (:1051-1243) as a pure function of the panel's natural
 //! size, the requested orientation and the last rotation. No state here: tasks.rs keeps the rotation and asks under its own lock.
 //! Modelled: the default display, a sensor-less desktop (the sensor reads the last rotation, :1077), config_supportAutoRotation true and the user rotation locked (the defaults).

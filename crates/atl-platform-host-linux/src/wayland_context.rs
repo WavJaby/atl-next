@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Per-process Wayland security contexts (staging protocol `wp_security_context_v1`, the mechanism Flatpak uses): atld makes one listening socket per app process and registers it with the compositor under
 //! sandbox engine + app id + instance id; the app sandbox shows only that socket, at the compositor socket's path, so the compositor can withhold its privileged globals (screen capture, clipboard managers,
 //! foreign toplevels, virtual input) from every client connecting through it. Which globals a compositor withholds is its own policy, not the protocol's.

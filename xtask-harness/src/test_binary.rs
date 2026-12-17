@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! One test binary under a managed scope: `xtask` (test_run.rs) runs each test binary through this. The scope's supervisor runs the binary in its leaf (atl-host-load `supervise`); this launcher stays outside the scope, stops the scope on every path, and writes the measured record to `--result` as JSON. No checkout, no gate.
 
 use std::ffi::OsString;

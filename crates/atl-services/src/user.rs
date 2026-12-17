@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `user` service (Context.USER_SERVICE): the converter's IUserManager stub. ContextImpl.getSharedPreferences on a credential-protected context of a target >= O asks the
 //! UserManager whether the user is unlocked (ContextImpl.java:3144-3146 for the flag, :620-632 for the check), and throws IllegalStateException when the service is missing.
 //! ATL has one user, the system user (UserHandle.USER_SYSTEM = 0), always running and unlocked. The three state queries answer for it and nothing else; getUsers / getUserInfo describe it

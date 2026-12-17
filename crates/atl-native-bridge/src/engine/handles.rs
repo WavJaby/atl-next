@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! ILP32 handles (phase4-32bit P4b s4): a host object a 32-bit guest only names back (an `opaque` row position: `EGLDisplay`, `AAsset*`, `ALooper*`) crosses as a 32-bit handle, never as its address. One rule for every such value, whatever the address: a host pointer below 4 GiB is not passed raw "because it fits", so a guest cannot forge a host address -- only a handle this table issued resolves.
 //! - One table for every type (a type tag per slot for the live counts, not checked on use: the NDK passes one object under several typedef names, `EGLImage` / `EGLImageKHR` / `GLeglImageOES`).
 //! - One handle per live host address: the same object answers the same handle (`eglGetDisplay`, `AChoreographer_getInstance`), so the guest's comparisons hold.

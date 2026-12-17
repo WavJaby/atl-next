@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // arm64 guest code for the engine's riscv64 code generator: NEON instructions whose translation ands / ors / xors a vector with a constant, against the same operation on scalar lanes. Static bionic, NDK-built: app code and the guest libc take the same paths (strrchr).
 // One line per check, `<name> ok` or `<name> wrong`; exit 1 when any is wrong.
 #include <arm_neon.h>

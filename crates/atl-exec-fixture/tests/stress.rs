@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Stress for the race `write_exe` avoids: a fork of another thread holds a write fd of a just-written file, and exec of the file fails with ETXTBSY until that child execs.
 //! Run by hand: `cargo test -p atl-exec-fixture -- --ignored`.
 #![expect(

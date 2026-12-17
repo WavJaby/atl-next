@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `eglGetProcAddress` (GS2.2 G1): the guest's name in, the address the guest calls that name by out.
 //! A name with a row answers the row's exported entry, the address the guest's own import of that name resolves to (vdso.rs `intercept_symbol` records it), so a lookup and an import agree. The exported entry jumps to the row's stub, which is bound to the same host function as the row.
 //! A name with no row goes to the host's libEGL: NULL stays NULL; a host answer is bound by its prototype descriptor (`bindings::prototypes`), once per host address; a host answer with no descriptor, or whose parameters the QEMU crossing refuses, gets a named trap (P-a: not NULL, never the raw host pointer).

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! An app process's cgroup leaf (AOSP libprocessgroup: `createProcessGroup` per app process, `killProcessGroup` through `cgroup.kill` where the kernel has it, processgroup.cpp):
 //! a cgroup v2 dir below the broker's own, which the child joins itself before anything else ([`atl_specialize::FdRole::Cgroup`]), and a web process it asks for joins too (atl-sandbox `--join-cgroup`).
 //! Zygote children share the zygote's pid namespace, so the leaf, not a namespace, is what ends everything an app started.

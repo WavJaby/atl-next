@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `batteryproperties` and `batterystats` services, and the sticky ACTION_BATTERY_CHANGED: SystemServiceRegistry builds BatteryManager only when both lookups succeed (SystemServiceRegistry.java:507),
 //! else getSystemService(BATTERY_SERVICE) is null (WeChat died on the cast). The one power-source fact of the services: power.rs's plugged state, were PowerManager ever to answer one, reads [`Battery`].
 //! Source = AOSP's default health HAL (`android.hardware.health-service.example`, atld `--health`): its BatteryMonitor is the only reader of the host's /sys/class/power_supply; this service is its IHealth

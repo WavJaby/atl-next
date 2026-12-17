@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `atl-sandbox-probe pipewire REMOTE SINK SOURCE`: what an app process's PipeWire client sees and may do through REMOTE (the socket the sandbox shows at the PipeWire socket's path).
 //! Uses the host's own PipeWire clients, as an app's native code would use libpipewire: `pw-dump` for the graph as this client sees it (each object's permission bits), `pw-record` for a capture attempt
 //! from SOURCE, `pw-play` for a playback of silence into SINK; both streams `node.dont-fallback` so a target the client cannot see fails instead of reaching another node. `-` for either: see [`DEFAULT`].

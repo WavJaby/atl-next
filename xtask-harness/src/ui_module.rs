@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test ui-module` (launcher-ui-module plan slice M1): GTK, GLib and PipeWire loaded as an `RTLD_LOCAL` module stay out of the process's global symbol scope, while the module still drives a window on its own display thread and logs through the process's subscriber.
 //! The process is `atl-platform-ui-module-fixture` (linked as the launcher is: libsigchain leads DT_NEEDED; built by `xtask native`). It finds `libatl_platform_ui_linux.so` by file name through LD_LIBRARY_PATH (staged here like the other runtime cdylibs), opens one colour window in the gate's headless labwc, connects the module's audio host to a private PipeWire server, then dlopens an app library. The app (NDK-built stand-in) imports `vkCreateInstance` from `libvulkan.so`; the AOSP stand-in of that library returns [`AOSP_VALUE`], a value no Vulkan loader returns.
 //! Gates (normal run, `LD_DEBUG=bindings`):

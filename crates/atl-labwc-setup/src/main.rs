@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #![forbid(unsafe_code)]
 //! `atl-labwc-setup <socket>`: gives a headless labwc its gate output and seat devices (the local gates' setup, `atl_labwc_setup::setup`), prints what it set, then holds the devices until labwc closes the socket.
 //! `atl-labwc-setup --dmabuf <socket>`: one line, whether the compositor imports a client dmabuf (`atl_labwc_setup::dmabuf`), then exits.

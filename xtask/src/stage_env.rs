@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The library environment of a process run from a converter build: what every runtime gate's process and the converter packages' test binaries get (packages.rs).
 
 use std::path::Path;

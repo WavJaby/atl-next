@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! libsensor's event record and the constants both ends of `sensorservice` agree on: the service (atl-services sensor.rs) and the injector ([`crate::sensor_wire::Injector`]). Plain Rust.
 
 /// `ASensorEvent` as clang lays it out from the pinned android/sensor.h (build.rs): field offsets for the encoder here and the service's reading of injected records.

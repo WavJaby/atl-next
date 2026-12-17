@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The compositor registry (M3 slice 4, plan C3 "Amended 2026-11-04"): how an app process's in-process SurfaceFlinger tells the system process about its UI agent (ui_agent.rs) and its window.
 //! The app process serves its service objects under AOSP's names to its own lookups (atl-service-view), so libgui finds them unchanged. REGISTER hands the registry its compositor too, and GET_COMPOSER gives it to the shell and system uids (the harness's capture, screencap.rs), as AOSP's SurfaceFlinger serves capture to READ_FRAME_BUFFER holders.
 //! The registry keys what it holds by the caller's uid, taken from the transaction. Processes of one uid trust each other (one app); a restarted process re-registers and replaces the dead entry.

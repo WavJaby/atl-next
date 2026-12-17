@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.content.pm.InstrumentationInfo: content/pm/InstrumentationInfo.java writeToParcel / InstrumentationInfo(Parcel), after the PackageItemInfo base (parts.rs).
 //! handleProfiling / functionalTest: writeInt(0|1) on write, readInt() != 0 on read (w_bool / r_bool).
 

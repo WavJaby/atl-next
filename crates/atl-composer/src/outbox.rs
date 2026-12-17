@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The outbox: one VM-attached thread for the binder calls the window's thread starts (display-thread plan D2 rule B1: the display thread makes no JNI or binder call).
 //! An in-process Java binder runs its onTransact on the caller's thread and needs that thread's JNIEnv (AOSP android_util_Binder.cpp `javavm_to_jnienv` is GetEnv, NULL on an unattached thread),
 //! and a capture listener in the app attaches the calling thread itself (android_window_ScreenCapture.cpp `getenv`): so capture replies, the Task's reports and the input method's calls

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # The Rust system services (crate atl-services) and the AOSP code each one reproduces: what an AOSP tag bump must be reviewed against (`xtask upgrade-diff <old> <new>` prints the churn per entry).
 #
 # Row key: the servicemanager name the service is registered under. The set of rows must equal the names atl-system-services registers (`binder::add_service` in crates/atl-services/src/bin/system_services.rs), checked by step `tables` of `xtask check`.

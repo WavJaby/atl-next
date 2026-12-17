@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The machine's own name as a native Linux program reads it: `/etc/machine-info` `PRETTY_HOSTNAME`, else `/etc/hostname`; the pure rule is `atl_platform_host_api::device_name_from`.
 
 use std::path::Path;

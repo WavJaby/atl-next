@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # rtnetlink events the kernel sent to a socket bound to RTMGRP_LINK|IPV4_IFADDR|IPV4_ROUTE|IPV6_IFADDR|IPV6_ROUTE (0x551).
 # Recorded in a private user+network namespace (`unshare -Urn`), kernel 6.6.87.2-microsoft-standard-WSL2, driven by:
 #   ip link set lo up; ip addr add 192.0.2.1/24 dev lo; ip route add default via 192.0.2.254 dev lo;

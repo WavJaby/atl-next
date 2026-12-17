@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `atl-engine-cpuinfo <isa>`: runs guest ISA `isa`'s engine `.so` (atl-android-paths `engine_library`) on its cpuinfo probe (`engine_cpuinfo`) in this process. The probe copies the guest's `/proc/cpuinfo` to stdout and exits the process with 0, so `create` never returns on success.
 //! Run by atld once per start inside the sandbox, where both paths are the installed ones; stdout is atld's cached guest cpuinfo, which the broker binds over translated apps' /proc/cpuinfo.
 //! The engine answers the guest's open of /proc/cpuinfo with its own formatter (QEMU linux-user `open_cpuinfo`: one block per host online CPU, hwcaps of the engine's cpu model), so the file is exactly what guest code reads, on this host; one formatter, no copy of it here.

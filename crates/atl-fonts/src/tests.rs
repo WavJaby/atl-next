@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Synthetic desktop answers -> model -> XML, read back with the rules of FontListParser.java / SystemFonts.java (line numbers: android-16.0.0_r1).
 
 use std::collections::{BTreeMap, BTreeSet};

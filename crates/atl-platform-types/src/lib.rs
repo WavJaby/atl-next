@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Value types both platform halves share: the app side (atl-platform-ui-api: a window's monitor) and the host side (atl-platform-host-api: the desktop's monitors for atld). One definition, so the two sides cannot disagree on a monitor.
 //! Sizes are physical pixels with an explicit [`Scale`]; [`Monitor::from_desktop`] is the one conversion from a desktop's report (logical size, milli-Hz, scale factor, panel mm), used by every `-<os>` implementation.
 #![forbid(unsafe_code)]

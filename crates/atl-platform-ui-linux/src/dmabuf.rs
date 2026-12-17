@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! A Scene buffer as a GSK texture, by tier chosen from what the display lists (`gdk::Display::dmabuf_formats`): a (fourcc, modifier) pair it lists is a `GdkDmabufTexture` (GSK imports the dma-buf itself: GL an EGLImage, Vulkan an imported memory, nothing copied on the CPU); a pair it does not list takes the memory tier (maintainer decision O3, relaxed 2026-12-15: dmabuf wherever the display can import it, else a CPU unpack).
 //! The layout (fourcc, modifier, plane offsets and strides) is the one gralloc's handle states (`atl_scene_buffer::DmabufView`). The probe is the display's own list, never the environment; GDK's mmap download of a listed format stays GDK's.
 //! Memory tier: `atl_scene_buffer::read_pixels` (LINEAR RGBA_8888 / RGBX_8888 / RGB_565 only; another format or a tiled modifier is refused) into a `gdk::MemoryTexture`; each use is counted (`MEMORY_TIER`) and logged.

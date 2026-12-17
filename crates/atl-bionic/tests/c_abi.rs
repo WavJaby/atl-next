@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The exported C ABI as C code calls it, over an area file named by `ATL_PROP_AREA`. One test: the area
 //! is mapped once per process.
 

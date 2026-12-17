@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The activity usage history apps read back: which lifecycle changes become usage events ([`Tracker`]) and the log they are queried from ([`UsageLog`]). Pure, no binder.
 //! AOSP references (android-16.0.0_r1): services/core/java/com/android/server/wm/ActivityRecord.java :5668-5712 (setState), am/ActivityManagerService.java :2976-2986 (updateActivityUsageStats),
 //! services/usage/java/com/android/server/usage/UsageStatsService.java :1139-1290 (reportEvent), UserUsageStatsService.java :302-372 and :440-720, core/java/android/app/usage/UsageStats.java :479-640.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! With feature `converter` (`xtask native` turns it on): compiles the cxx glue of src/bridge.rs and the adapter in wrap/player.cpp with the C++ argv of `device/libmediaplayerservice`'s own compiles (graph.json `cxx`) and of `device/libbinder_ndk` (its include_platform holds binder_libbinder.h, which the adapter needs), then links the service.
 //! Without the feature nothing: the crate is empty.
 

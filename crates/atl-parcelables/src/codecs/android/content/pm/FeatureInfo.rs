@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.content.pm.FeatureInfo (frameworks/base/core/java/android/content/pm/FeatureInfo.java writeToParcel / FeatureInfo(Parcel)): writeString8 name, then version, reqGlEsVersion, flags.
 //! IPackageManager.getSystemAvailableFeatures returns a ParceledListSlice of them: one per SystemConfig feature (name set), plus one with only reqGlEsVersion (name null).
 

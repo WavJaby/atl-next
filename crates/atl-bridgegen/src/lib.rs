@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! C-ABI interface description: a header (or a C++ source and the headers holding its types) parsed by
 //! libclang once per target arch -> the IR (every layout number is clang's) -> generated Rust types
 //! with layout asserts, signature checks, layout constants, C declarations, and the ABI-identity report.

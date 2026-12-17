@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Where ATL keeps a user's persistent state, as a native Linux program does: the XDG Base Directory spec's data home (`$XDG_DATA_HOME`, else `$HOME/.local/share`), under `atl/`.
 //! The spec ignores a relative `XDG_DATA_HOME` ("all paths ... must be absolute"), so a relative or empty value falls back to `HOME`; a relative or empty `HOME` gives no dir.
 

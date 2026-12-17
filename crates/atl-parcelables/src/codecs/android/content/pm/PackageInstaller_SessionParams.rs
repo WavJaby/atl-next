@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.content.pm.PackageInstaller.SessionParams (content/pm/PackageInstaller.java writeToParcel / SessionParams(Parcel)): what IPackageInstaller.createSession takes.
 //! Field order is Java's, every write unconditional. appIcon is read past (the Bitmap codec refuses to encode, so a session with an icon does not re-encode); a Uri is its concrete class name then
 //! Uri.writeToParcel; mPermissionStates is writeMap of String -> Integer; dataLoaderParams is writeParcelable of the AIDL-structured DataLoaderParamsParcel (size-prefixed).

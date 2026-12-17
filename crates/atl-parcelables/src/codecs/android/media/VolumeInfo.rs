@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.media.VolumeInfo (media/java/android/media/VolumeInfo.java writeToParcel:356-367, VolumeInfo(Parcel):369-382), field for field.
 //! The volume an absolute-volume device's dispatcher receives (IAudioDeviceVolumeDispatcher) and registers with (registerDeviceVolumeDispatcherForAbsoluteVolume's list): stream form only.
 //! The volume-group form (mUsesStreamType false) appends an AudioVolumeGroup, which is not modelled: refused on read and unrepresentable on write.

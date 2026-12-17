@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! atl-gralloc-allocator: registers `android.hardware.graphics.allocator.IAllocator/default` with servicemanager and serves it on libbinder's thread pool until SIGTERM (exit totals, exit 0) or killed.
 //! Runs as the system uid (servicemanager accepts addService from it) and needs the VINTF manifest to declare the instance (atl_gralloc::vintf::device_hals): servicemanager refuses to register an undeclared @VintfStability service.
 //! Prints `gralloc: allocator tier <gbm|udmabuf> (<why>)` once its backend runs, `gralloc: ready (<DRM node>)` once registered; refusals and allocation failures print on stderr.

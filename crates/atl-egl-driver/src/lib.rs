@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `libEGL_atl.so`: the GLES driver AOSP's libEGL fronts load in Loader.cpp's three-library form (`libEGL_<ro.hardware.egl>.so`, `libGLESv1_CM_<..>.so`, `libGLESv2_<..>.so`). The same file is also placed as `libGLESv2_atl.so`, so the ES2 table comes from this driver: egl* by dlsym, then this driver's eglGetProcAddress; every gl* through eglGetProcAddress, so this library exports no gl* name.
 //! `libGLESv1_CM_atl.so` is ANGLE's `libGLESv1_CM_angle.so` (environment-side): libEGL's ES1 table points straight at ANGLE, and ES1 contexts are ANGLE contexts embedded here ([`es1`]).
 //! ES2/ES3 contexts render through the host's system EGL (atl-egl-host) on one device, and the driver hands out the host's own handles (display, configs, contexts, images, syncs, pbuffers): every entry it does not implement is the host's, passed through by eglGetProcAddress.

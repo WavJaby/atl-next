@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # ATL's service names that AOSP's private/service_contexts lacks, compiled with the platform policy in the role of SYSTEM_EXT_PRIVATE_SEPOLICY_DIRS (tools/bp2ninja sepolicy.go).
 # A row takes AOSP's type where AOSP has one for the role (device rows, which a device puts in its vendor service_contexts), else a type declared in atl.te with the reason it exists. Names AOSP already labels are never relabelled here.
 

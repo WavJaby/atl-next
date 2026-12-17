@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test egl-driver`: the GLES driver over the host's system EGL (crate atl-egl-driver, `libEGL_atl.so`) rendering into an ANativeWindow, every pixel checked, orientation included (atl-egl-driver-probe's module doc has the scenario and the judge).
 //! Runs on this host's own EGL: llvmpipe on WSL, the GPU of gralloc's node on a desktop. No native build and no build dir: the driver and the probe are plain cargo outputs (in --out).
 //! Two runs, one per orientation tier (driver.rs `Orientation`): the driver as built for this host (its probe picks the tier, logged), then built with feature `tier-blit` (the baseline, forced through the probe's input). Both must pass.

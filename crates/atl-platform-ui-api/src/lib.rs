@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The app-process half of the platform layer as traits (plan S1 `atl-platform-ui`; M3 slice 6).
 //! * [`Ui`]: the toolkit session; [`DisplayInvoker`] reaches its thread, the display thread, from any other. The implementation starts the display thread at attach and runs the toolkit's own main loop there (display-thread plan D2); app threads, Android's UI thread included, run their Looper apart from it. A compositor ping is answered only after the app's main Looper ran a liveness token ([`LooperPoster`]), so a UI thread that stops polling answers none and the desktop shows its own "not responding" dialog.
 //! * [`Window`]: a toplevel the compositor's [`Scene`] is presented into; [`FrameClock`] and [`InputSource`] are the display's vsync and pointer events of that window.

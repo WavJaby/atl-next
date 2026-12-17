@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The vsync channel: libgui's BitTube is a non-blocking SOCK_SEQPACKET socketpair (`BitTube::init`); the client reads whole `DisplayEventReceiver::Event` structs from the end it steals (`stealReceiveChannel`),
 //! the compositor writes one event per datagram to the other. Both ends are non-blocking, and the status flags belong to the open file description, so the client's end stays non-blocking after it crosses the parcel.
 

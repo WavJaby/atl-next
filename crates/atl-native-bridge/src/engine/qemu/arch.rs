@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The guest architectures the QEMU engine runs (phase4-32bit P3): one row each -- ISA, pointer width, ELF machine, calling convention -- the one definition every guest-dependent part of the core reads (engine/mod.rs `Active::Qemu`, dispatch.rs placement, the engine `.so` and guest library paths).
 
 use crate::engine::dispatch::{AAPCS32, AAPCS64, HostRules};

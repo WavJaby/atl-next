@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Transactions: target resolution, buffer allocation, object translation, delivery queues, failure
 //! paths and buffer release (kernel `binder_transaction`, binder.c:2987-3860; `binder_proc_transaction`
 //! :2842; `binder_send_failed_reply` :1685; `binder_free_buf` :4000-4040).

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The exec shape: binary `atl-sandbox`, which the broker spawns for every non-zygote-child process. The process shape kept for its consumers (program_host_pid, seccomp_death, the harness's pid and comm filters):
 //! H, the outer process (the broker's child), enters the namespaces ([`crate::ns`], plus a new pid namespace), forks C and reports C's host pid and pidfd on the info fd (`{"child-pid": N}`, [`read_info`]), then exits with C's status;
 //! C = pid 1, the init, builds the root ([`crate::root`]), forks the program P (pid 2), drops its own capabilities and reaps until P ends, then exits with P's status, or 128+n when signal n killed P;

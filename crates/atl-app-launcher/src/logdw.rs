@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! logd's write socket for this process: `/dev/socket/logdw`, where a liblog without our logger sends (`__android_log_logd_logger`, the `__ANDROID__` default, logger_write.cpp).
 //! Such a liblog is the native-bridge guest's: AOSP liblog built for the guest (NBS `NATIVE_BRIDGE_ORIG_GUEST_LIBS`), whose logger we cannot set from the host. Its records go to the same sink as the
 //! host liblog's ([`log::write`]), so one app log holds both. The receiver is atl-services-types `logcat::serve_logdw`.

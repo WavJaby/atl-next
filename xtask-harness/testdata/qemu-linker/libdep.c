@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // DT_NEEDED target of libfix.so (xtask `test qemu-linker`, harness qemu_dlopen, QEMU bridge plan Q4-5). Built `-shared -fPIC -nostdlib -Wl,-soname,libdep.so`.
 // Its relocation class the guest linker must apply is R_AARCH64_RELATIVE: `self_addr` holds the address of `table`, written at load time. The NDK's lld packs that relocation into DT_ANDROID_RELR (`llvm-readelf -d`), which the guest linker must unpack.
 // Break `skip_reloc` zeroes DT_ANDROID_RELRSZ (xtask qemu_linker.rs), so `self_addr` stays unrelocated and dep_value() returns 0.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.window.ImeOnBackInvokedDispatcher (window/ImeOnBackInvokedDispatcher.java writeToParcel:136-138): writeTypedObject of its ResultReceiver, which writes one strong binder
 //! (os/ResultReceiver.java writeToParcel:114-121). Passed by IInputMethodManager.startInputOrWindowGainedFocusAsync; the IME would send back-callback results through the binder.
 

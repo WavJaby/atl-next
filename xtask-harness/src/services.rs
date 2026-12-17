@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test binder` stage `services`: the M2 Rust services (crate atl-services) registered with AOSP servicemanager and called through binderd, inside binder.rs's harness.
 //! 1. atl-system-services as uid 1000 (AID_SYSTEM) registers `activity` and `package` (addService) for one test package, whose launcher the services start (`--launch`). The harness stands in for atld:
 //!    the package is a code-less fixture APK the real installer parsed (installer::install_fixture) before the services start, answered to their control `Install` / `Commit`; it serves the services'

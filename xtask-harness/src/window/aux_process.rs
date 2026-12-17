@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Stage `aux-process` of `xtask test window`: two processes of one uid, as WeChat's main process and its `:push`. The fixture (xtask-harness/testdata/window-aux) starts `:aux` before its window
 //! activity's first layout, kills it after the window presented, starts a new `:aux` (so one registers after the first layout too), then shows a dialog: a new window of the main process.
 //! Each app process registers its own UI agent and compositor (atl-services ui_agents.rs); a window's layers must reach the compositor of the process that opened its session, whichever process of

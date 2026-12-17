@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Source rule `riscv-asm-isa` (check step source-scan, source_scan.rs): ART's hand-written riscv64 assembly uses a Zba/Zbb/Zbs instruction only inside `#if defined(__riscv_<ext>)`, so it assembles at plain rv64gc (patches/aosp/art 0006 macros in asm_support_riscv64.S; the second riscv64 host target is plain rv64gc). Text only; the build's -march is the run-time side.
 
 use std::path::Path;

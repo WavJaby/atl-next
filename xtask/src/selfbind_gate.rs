@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Gate after `xtask native`'s build: no converter-built glibc-side shared library reaches a strong definition of its own through a dynamic relocation.
 //! Such a relocation is resolved by ld.so's scope search, global scope first, so any library already in the global scope that defines the same name takes the reference over (seen: GTK's GL renderer put Mesa's libLLVM in the global scope before ART loaded; libart bound LLVM's `__jit_debug_descriptor` and aborted).
 //! A device cannot hit this: its linker namespaces keep foreign libraries out. Here the converter links glibc-side shared libraries `-Bsymbolic-non-weak` (bp2ninja ninja.go `selfBind`); the gate checks the class on the built files, whatever the host loads.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Host load over one test gate's run: how much CPU the gate's own processes waited for while other work held the CPUs.
 //!
 //! The gate runs in its own cgroup ([`scope`]), so the scope's `cpu.pressure` is the gate's own stall and its `cpu.stat` the gate's own CPU. `/proc/stat` gives the busy CPU of the gate's allowed set; the rest of it is foreign load.

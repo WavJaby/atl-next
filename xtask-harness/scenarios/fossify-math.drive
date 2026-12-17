@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # fossify-math 1.4.0 (F-Droid, Java only, no network): 7 + 5 = changes the display. Positions read at 1440x900 content; display region = the result rows above the keypad, keypad = the rows below it.
 size 1440 900
 network offline

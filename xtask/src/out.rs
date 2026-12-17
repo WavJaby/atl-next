@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Build dirs: the out dir a checkout builds into when `--out` / `--java-out` is not given.
 //!
 //! Pool `<workspace>/out/pool` (one copy-on-write filesystem where the host has one): `ws/<id>` per checkout -- `repo` for the main checkout, the git worktree name otherwise (`.git/worktrees/<name>`), so no record file exists -- and `base/<commit>`, main's published builds: copies of `ws/land` taken by land after a green verify (`land::LAND_WT`, [`publish`]).

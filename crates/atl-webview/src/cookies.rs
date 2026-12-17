@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! CookieManager's synchronous copy (webview plan D5): the cookie store as last seen, read on any thread without touching the engine.
 //! Writes (setCookie, removeAll*) land here at once and go to the engine; cookies a page sets arrive through the engine's change watch (a full list per change) -> a web-set cookie is
 //! invisible until its change notification is processed (the accepted D5 cost, measured by the webview-cookies row).

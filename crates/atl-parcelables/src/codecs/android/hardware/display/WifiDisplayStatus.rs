@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.hardware.display.WifiDisplayStatus (frameworks/base/core/java/android/hardware/display/WifiDisplayStatus.java writeToParcel / CREATOR), the record
 //! IDisplayManager.getWifiDisplayStatus returns: int featureState, int scanState, int activeDisplayState, activeDisplay (int presence flag, then WifiDisplay),
 //! WifiDisplay[] (int count, then each record), then WifiDisplaySessionInfo.writeToParcel (int client, int sessionId, writeString group, passphrase, IP).

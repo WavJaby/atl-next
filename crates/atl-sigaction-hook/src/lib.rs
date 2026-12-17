@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The process-wide seam where a host signal handler is installed: an executable that invokes `interpose!()` defines `sigaction`, `signal`, `bsd_signal`, `sigset`, `sysv_signal` (exported, `link_arg`), so every library's call binds to it ahead of libsigchain and libc. Each forwards to the next definition (`dlsym(RTLD_NEXT)`: libsigchain where the executable links it, else libc), then calls the hook a later-loaded library registers through the exported setter `SETTER` -- the native bridge wraps the new kernel action there, so a handler a host library installs at any time runs on the host thread pointer (atl-native-bridge engine/signal.rs).
 //! A macro, not `#[no_mangle]` items here: an rlib's definitions would also be pulled into every cdylib linking this crate, binding that library's own calls to a copy whose RTLD_NEXT skips libsigchain.
 //! `bsd_signal` goes through `signal` (as sigchain's own does on LP64-less targets): glibc's is an alias of its `signal`, which would skip sigchain. `sigset` / `sysv_signal` forward to libc's (sigchain has none).

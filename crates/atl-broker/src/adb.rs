@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! [`Profile::Adb`](crate::Profile::Adb): AOSP's adbd, unpatched (plan adbd D1 rung 2). adbd starts with the rights its `drop_privileges` needs (setgroups to its 14 AID groups, then uid/gid AID_SHELL and a capability drop: minijail aborts on any failure),
 //! so its user namespace maps more than one id: the setuid `newuidmap`/`newgidmap` write the maps from the user's `/etc/subuid` / `/etc/subgid` range (rootless podman's model), atl-sandbox blocking after its unshare until they are written
 //! (atl-specialize `IdMap::External`). They run where host uid 0 is mapped: a caller inside an unprivileged user namespace cannot write them.

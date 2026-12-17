@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test rv-art --host <riscv64 host>`: the host build's ART (libart, atl-app-launcher) under qemu-user in this build machine, once per CPU model. The CPU-only proof that the build's isa is all ART needs: hand-written asm (nterp, entrypoints) and the JIT's emitted code.
 //!
 //! Models: `baseline` = the host row's isa as QEMU `rv64i` + exactly its extensions (rv_qemu.rs `baseline_cpu`); `--model` adds QEMU `-cpu` strings.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Stage `surface-view` of `xtask test window` (SV2): software SurfaceViews (xtask-harness/testdata/surface-view, Main.java) in a software window, UI mode on the nested labwc at scale [`SCALE`].
 //! The picture is worked out here from the fixture's spec (its colours, and the rectangles it logs after layout), never from the code under test:
 //! the window colour everywhere; A (below the window, its hole punched) with the window's overlay drawn above it; B (setZOrderOnTop) covering its overlay; C (below, opaque, never drawn) showing its

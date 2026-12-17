@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `launcher-closure.toml`: what of the host the app launcher's process may reach. Column meanings live in that file's header.
 //! Two judges read it: `xtask check` step `launcher-closure` ([`check_own`]: the launcher's DT_NEEDED closure as glibc's own loader resolves it over the runtime library path) and `xtask test window --stage hwui` ([`judge_bindings`]: one UI-mode run's `LD_DEBUG=bindings` records).
 //! Membership in "ours / AOSP" is derived, never listed: an object is host when it resolves outside the runtime library path ([`crate::host_art::runtime_libs`]) in the closure, or under a system lib dir ([`is_host`]) in a run's records.

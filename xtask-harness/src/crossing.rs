@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test crossing`: the crossing counter (QEMU bridge plan Q5-8 / Q5-8b; counters.rs, feature `crossing-count`).
 //!
 //! Identity side (Q5-8b, `tests/identity_crossing.rs`): in-process on the host, no image. Thunk and JNI shell crossings counted exactly per host target, JNI also per slot, 2^16 crossings dump once. The `id_count` break (the shells count nothing, so only QEMU counts JNI) must turn its JNI check `j` red.

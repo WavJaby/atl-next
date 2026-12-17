@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `SystemServer.startOtherServices` always starts UsageStatsService; ATL publishes `usagestats` so SystemServiceRegistry can create UsageStatsManager.
 //! AOSP's GET_USAGE_STATS app-op / PACKAGE_USAGE_STATS gate is retained: denied usage queries return null. Events and per-package stats are the activity tasks' usage history (usage_log.rs);
 //! event and configuration stats stay UNKNOWN_TRANSACTION: ATL records neither.

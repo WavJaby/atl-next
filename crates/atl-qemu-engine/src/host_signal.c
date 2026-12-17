@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // QEMU's own host fault decode for signal.rs, exported: `host-signal.h` is the build's host dir (linux-user/include/host/<host>), static inline there.
 // x86_64 reads REG_ERR's write bit; riscv64's sigcontext has no fault cause, so QEMU decodes the store at the pc -> one decode per host, QEMU's.
 #include "qemu/osdep.h"

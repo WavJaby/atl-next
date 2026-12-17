@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! A gate's scope: the cgroup v2 dir of the transient user scope `systemd-run --user --scope` makes. The sampler reads `cpu.pressure`, `cpu.stat` and `memory.peak` there.
 //! A test gate relaunches itself into `atl-gate-<pid>.scope` when its host can make one. The exec keeps the pid, so the relaunched process recognises its unit ([`relaunched`]) and never relaunches again.
 //! A managed row (`xtask-harness` `RowRun::row`) is a scope `atl-row-<pid>-<n>.scope` whose main process is the supervisor ([`supervise`]): the supervisor sits in `supervisor/`, the row in the `workload/` leaf. The leaf's final counters are read after the row exited and before the leaf is drained; the row's own gate measures the leaf ([`in_managed_leaf`]) and never relaunches.

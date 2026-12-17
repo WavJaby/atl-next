@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The media resource manager an app process serves in-process (audio M1): AOSP's `ResourceManagerService`, as `media.resource_manager`.
 //! libstagefright's MediaCodec waits for that name (`ResourceManagerServiceProxy::init` -> `AServiceManager_waitForService`) before a codec is configured; on Android mediaserver registers it. Rung 1: AOSP's service built as-is; its codec bookkeeping and reclaim then cover this process's own codecs only, which is all one app sees.
 //! The resource observer service (`media.resource_observer`, AOSP's instantiate registers it too) is not served: nothing in an app process looks it up.

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- SPDX-License-Identifier: MIT -->
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 <!-- `xtask test gles2-fixture`: a GLSurfaceView app shaped like Cut the Rope's draw path (Java GLSurfaceView + EGL14 from the framework, GLES2 calls in an NDK .so). The gate reads glEsVersion and hardwareAccelerated back from the built APK. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.example.atlgles2"

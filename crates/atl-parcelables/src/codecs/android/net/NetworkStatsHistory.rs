@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.net.NetworkStatsHistory (Connectivity framework-t/src/android/net/NetworkStatsHistory.java writeToParcel / NetworkStatsHistory(Parcel)): the bucket duration, one array per bucket column (null for a column
 //! the history does not keep), then the total bytes. Each array holds the used buckets only (ParcelUtils.writeLongArray).
 

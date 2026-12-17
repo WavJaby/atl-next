@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! atl-launch: run an ATL app on the chosen GPU, set an app's GPU preference, write its `.desktop` entry, import the user's own Google apps (crate docs in lib.rs).
 #![forbid(unsafe_code)]
 

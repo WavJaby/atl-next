@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The device's ABI lists over arches.toml rows, as AOSP's board_config.mk builds `ro.product.cpu.abilist*` (build/make/core/board_config.mk:355-396, sysprop.mk:58-66).
 //! - CPU ABIs: the host row's `android_abis`, 64-bit (one 64-bit process per app: no 32-bit CPU ABI).
 //! - bridged ABIs: `android_abis` of each guest row the host row lists in `native_bridge` (the engines its build ships); AOSP's TARGET_NATIVE_BRIDGE_ABI / _2ND_ABI (board_config.mk:340-351).

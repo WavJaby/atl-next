@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The Codec2 store an app process serves in-process (audio M1 step 2): AOSP's `codec2::aidl::utils::ComponentStore` over `C2PlatformComponentStore`, as `IComponentStore/default`.
 //! The instance name is the one AOSP's manifest declares (manifest_media_c2_default.xml, hal/services/vendor.cpp:198), so the Codec2 client's declared-instance walk (client.cpp:2441-2448) finds it; atl-service-view answers that walk for it locally (no VINTF entry in this process).
 //! Served by [`serve`] at launch, after `atl_service_view::install` (atl-app-launcher). Boundary crate (cxx, raw AIBinder): `unsafe` only at the bridge call.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `atl run <package | file.apk [splits...]>`: the launch of an install root's atld.
 //! The runtime root and the package file live in `<data root>/run/`: the data root's lock admits one atld, so the dir is never shared.
 

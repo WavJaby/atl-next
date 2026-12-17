@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # temple-run-2 1.137.0 (Google Play split APK, Unity il2cpp, arm64 only -> native bridge). Positions read at 562x900 content.
 # Fresh root, offline: "Loading..." splash -> menu with the bundled "New This Season!" news (OK) -> bare menu -> PLAY -> "Swipe To Jump" tutorial.
 # Online adds network-config dialogs whose order and timing vary between fresh roots (Daily Reward, Starter Bundle; scn-s4): this scenario is offline only.

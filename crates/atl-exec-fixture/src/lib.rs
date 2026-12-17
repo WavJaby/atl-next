@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Test support: writes or copies the executables a test then exec's.
 //! Why: a fork of another test thread inherits a write fd until its own exec; an exec of the file in that window fails with ETXTBSY.
 #![forbid(unsafe_code)]

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Host side of NBS `libnative_bridge_vdso.so` (soname `linux-vdso.so.1`), the guest's door to the host: the guest linker takes it as the kernel vdso (auxv AT_SYSINFO_EHDR, bionic linker_main.cpp `add_vdso`), and the guest libc imports `native_bridge_intercept_symbol` from it.
 //! How an entry, a linker hook or a stub reaches its host function is the process engine's (`Active::patch_entry`, `patch_hook`, `patch_site`, `is_stub`): x86_64 rewrites `st_value` and movabs immediates, QEMU writes binding thunks in place. The vdso file stays unpatched.
 //! `native_bridge_intercept_symbol` binds a guest libc stub (NBS `interceptable_functions.h`) by writing the thunk of its binding (bindings.rs, keyed (library, name)) into the stub. A stub the table lacks, or whose host symbol is absent, stays unbound: it jumps to 0 if called.

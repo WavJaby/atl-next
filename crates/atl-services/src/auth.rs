@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `auth` service (Context.AUTH_SERVICE): AOSP's AuthService (over BiometricService's PreAuthInfo) for a device with no biometric sensor and no lock-screen credential.
 //! BiometricManager's SystemServiceRegistry fetcher uses getServiceOrThrow("auth"), so without it getSystemService(BiometricManager) is null: gms's SetupServices "Exception loading UI" NullPointerException in canAuthenticate.
 //! Facts: no sensor is registered (a desktop has none, config_biometric_sensors empty), so AuthService finds no fingerprint or face service; the credential state is lock_settings::is_secure. The flag `mandatory_biometrics` is ENABLED in every pinned release config.

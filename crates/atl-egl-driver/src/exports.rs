@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The exported egl* entries Loader.cpp dlsyms (build.rs `EGL_EXPORTS`), each checked against the header's signature below.
 //! A handle that is not the driver's own (a pbuffer, any context / config / image / sync) goes to the host entry unchanged: the driver hands out the host's handles.
 

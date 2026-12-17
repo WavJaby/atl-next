@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! With feature `converter` (`xtask native` turns it on): links the converter's libnativewindow (Cargo.toml `[package.metadata.atl]`). Without it nothing.
 
 use std::path::PathBuf;

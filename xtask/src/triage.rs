@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Failure triage for `xtask native`: ninja's failed steps grouped by module directory (`<side>/<module>`), each with its cause (compiler `error:` / rustc `error[E…]:` lines, a link's undefined symbols),
 //! ranked against the converter's `graph.json` (tools/bp2ninja graph.go): which failed modules each goal reaches, which have no failed dependency (fixing one lets it finish), how many closure modules wait on each.
 

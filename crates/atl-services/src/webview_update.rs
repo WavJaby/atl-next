@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `webviewupdate` service (IWebViewUpdateService): WebViewFactory asks it for the provider package (getProvider -> waitForAndGetProvider) once FEATURE_WEBVIEW is declared.
 //! Behaviour = WebViewUpdateServiceImpl2 over config_webview_packages' one candidate, `com.android.webview` (availableByDefault, no signatures), on a user build (ro.debuggable=0).
 //! The current package is decided once at start (packages change only at atld start): the candidate if installed, enabled and valid (validityResult), else none.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `appops` service (Context.APP_OPS_SERVICE): IAppOpsService-lite. Without it SystemServiceRegistry gives apps a null AppOpsManager (Battle Cats TW asks 8 times at startup).
 //! Behaviour = AppOpsService for a device where nobody changed a mode (app_ops.rs): checkOperation and its Raw / ForDevice forms (checkOperationImpl:2992 -> checkOperationUnchecked), noteOperation (noteOperationImpl:3356 ->
 //! noteOperationUnchecked: the mode, nothing recorded), checkPackage (:3186), shouldCollectNotes and the not-sampled stack-trace config (AppOpsManager's first noted op needs both). Package validity = isIncomingPackageValid (installed + visible to the caller, Packages::visible); the

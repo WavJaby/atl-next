@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.os.ResultReceiver (os/ResultReceiver.java writeToParcel :114-121 / ResultReceiver(Parcel) :123-127): one strong binder, the receiver's IResultReceiver. The reader keeps a null binder as a
 //! receiver whose `send` does nothing (`mReceiver == null`), so `target` is optional.
 

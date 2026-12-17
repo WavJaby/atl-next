@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Host sides of the guest resolver stubs, both engines (build.rs `SHIMS`): bionic's `struct addrinfo` swaps `ai_canonname` and `ai_addr` against glibc's, and every AI_ / NI_ / EAI_ value differs (bionic netdb.h vs glibc netdb.h), so each call converts. The bionic side is generated from bionic's netdb.h (thread.rs `layout::qemu`; `layout::identity` asserted equal below), the glibc side is the libc crate; both gated below.
 //! Two guest views, chosen by the guest's pointer width ([`view`]): LP64 (identity + arm64, one netdb.h, asserted equal) and ILP32 (arm, `layout::qemu_arm`: 4-byte pointers, same constants, asserted). Every structure handed to the guest is built in its view in memory from the window allocator (`Active::reserve`, below 4 GiB for a 32-bit guest; counted in `RESERVED`), and given back on its free path: an addrinfo list at `freeaddrinfo`, a thread's hostent at its next lookup or at thread exit, the gai_strerror text never (one block per process).
 //! `gai_strerror` answers bionic's own text (build.rs `gai_errlist_rs`), no host call.

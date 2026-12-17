@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.net.Network (packages/modules/Connectivity framework/src/android/net/Network.java writeToParcel / CREATOR): the netId, one int.
 
 use crate::parcel::*;

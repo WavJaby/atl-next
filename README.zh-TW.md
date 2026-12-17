@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: MIT -->
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 # ATL-next
 
 [English](README.md) | 繁體中文
@@ -73,11 +73,15 @@ cargo xtask run-apk <test row or path/to/app.apk> --host x86_64 --hold 600
 
 ## 授權
 
-我們的程式碼採用 MIT 授權（[LICENSE](LICENSE)），但 SPDX 標頭另有標示的檔案除外：
+Copyright (c) 2026 WavJaby。我們的程式碼採用 AGPL-3.0-or-later 授權（[LICENSE](LICENSE)），但 SPDX 標頭另有標示的檔案除外：
 
 - 由 AOSP 原始碼翻譯而來的檔案維持 Apache-2.0，於其 SPDX 標頭中標示，並註明其來源；
 - `patches/<upstream>/` 採用其所修補檔案的授權，並在旁附上該上游專案的授權條款全文；
 - 建置結果會結合第三方程式碼，各自適用其本身的授權（[licenses.toml](licenses.toml)）。
+
+### 商業授權
+
+若需以其他條款使用（例如閉源或商業產品），請聯絡著作權人 WavJaby 取得商業授權。改採 AGPL-3.0-or-later 之前以 MIT 授權發布的版本仍維持 MIT。
 
 ## 關係與商標
 

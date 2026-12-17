@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Per-process PipeWire security contexts (`PipeWire:Interface:SecurityContext`, pipewire >= 1.0: the mechanism Flatpak and `pw-container` use) and atld as the permission manager of the clients arriving through them.
 //! atld makes one listening socket per app process and hands it to PipeWire with `pipewire.sec.engine` / `.app-id` / `.instance-id` + `pipewire.access`; PipeWire copies those onto every client connecting through it,
 //! and a client can neither set nor change them (pipewire impl-client.c `check_client_property_update`). The sandbox shows only that socket.

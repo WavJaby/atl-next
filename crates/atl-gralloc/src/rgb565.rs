@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `RGB_565` pixels (DRM_FORMAT_RGB565: one little-endian 16-bit word, R in bits 15..11, G in 10..5, B in 4..0) to and from 8-bit RGB, the one definition the CPU paths share: the driver's readback tier packs a frame into a 565 buffer, the scene reader unpacks one.
 //! Both directions round to nearest, as GL's normalized-integer conversion does, so a GPU blit into a 565 image and these CPU paths agree.
 

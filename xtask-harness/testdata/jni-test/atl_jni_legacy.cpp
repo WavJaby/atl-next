@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // C12 legacy fixture (gs3 C12, game-support §4): the calls old NDK binaries make -- pre-23 stdio (`stdout` = `&__sF[1]`), the `_ctype_` table, fortified string calls, C++ new/delete and a guarded static, zlib -- linked against libstdc++.so and libz.so (NDK stubs; the guest's AOSP libstdc++ and zlib answer them). Built by jni_fixture.rs as libatl-jni-legacy.so; expected values are app.rs BRIDGE1_CALLS. C++ because new/delete and the function-local static need it.
 #include <errno.h>
 #include <fcntl.h>

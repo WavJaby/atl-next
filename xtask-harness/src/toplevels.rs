@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The toplevels a proxied client opened, each with its life as the proxy read it off the wire (wayland_proxy.rs `note_request`): created, first commit with a buffer, every commit, destroyed.
 //! The window stage `tasks` judges a process with two Task windows by it. Popups are no toplevels and are not recorded.
 

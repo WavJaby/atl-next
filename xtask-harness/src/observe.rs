@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `remote run-apk --observe` / `--shot`: while the app holds on the target, watch its Hyprland session and shoot the app's window only.
 //!
 //! Each tick is one target call (`Watch::poll`, through `Target::run_bounded`) that prints the session's one Hyprland instance, the target's clock, the app's first present stamp in this run's log, and `hyprctl -j clients`. The `atl.*` clients of each tick go to `observe.jsonl`; a shot needs the one mapped, visible one (`matched`).

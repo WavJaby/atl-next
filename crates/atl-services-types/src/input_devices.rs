@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The desktop's input devices as Android sees them: ids and sources shared by the `input` service's device list and the composer's MotionEvents (an event's device id must name a listed device, InputManagerGlobal.getInputDevice).
 //! Static rows: the ideal is rows from the platform's seat capabilities with hot-plug; not built (no GDK seat-enumeration seam yet; Configuration.touchscreen / keyboard would derive from it).
 

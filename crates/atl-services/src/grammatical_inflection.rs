@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `grammatical_inflection` service (Context.GRAMMATICAL_INFLECTION_SERVICE): AOSP's GrammaticalInflectionService.GrammaticalInflectionBinderService. SystemServer starts it on every device; GrammaticalInflectionManager is null in an app without it,
 //! and Settings.System.getConfiguration (adjustConfigurationForUser :4749) dereferences it for the system gender, so gms's MinuteMaidActivity died with an NPE on its main thread.
 //! The flag `android.app.system_terms_of_address_enabled` is ENABLED in every pinned release config (the client reads the same flag), so each method runs AOSP's enabled branch.

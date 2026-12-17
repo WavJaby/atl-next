@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.view.WindowRelayoutResult (frameworks/base/core/java/android/view/WindowRelayoutResult.java writeToParcel:112-119, readFromParcel:101-110): the out parameter of
 //! IWindowSession.relayout. Order: frames, mergedConfiguration, surfaceControl, insetsState, activeControls, syncSeqId, activityWindowInfo (writeTypedObject).
 //! Every field is modelled; the SurfaceControl and the activity window info are modelled as the codecs of those types model them.

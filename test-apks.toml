@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # The test APKs `xtask run-apk <row>` runs: pinned official builds, never built here. A url row's file is downloaded once into <workspace>/cache/test-apks/<sha256>.apk; a google-play row's files are fetched by apkeep (`xtask fetch --test-apks --play --play-email <addr> --execute`) into the same cache, one file per sha256. Every use re-verifies the files, so a damaged or swapped file is refused by name, never run.
 #
 # Row key: the name `xtask run-apk` takes (lowercase letters, digits, `-`).

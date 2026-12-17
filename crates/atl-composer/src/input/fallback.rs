@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The dispatcher's fallback keys: a key the window finished unhandled -> the fallback its device's key map names (KeyCharacterMap::getFallbackAction), published to the same window with FLAG_FALLBACK.
 //! AOSP: InputDispatcher::afterKeyEventLockedInterruptable + its policy InputManagerService.dispatchUnhandledKey (the Java fallback table). Pure: the key map lookup is a function argument.
 //! * A fallback key never gets a fallback (dispatchUnhandledKey returns null for FLAG_FALLBACK; the dispatcher only drops its entry).

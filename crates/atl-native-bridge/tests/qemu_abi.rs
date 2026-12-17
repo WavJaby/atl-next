@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Q6-1 gate, harness-less (QEMU bridge plan Q6-1): the engine ABI in both directions. The trap side: a guest host call's integer lanes, FP lanes and stack words reach the host, and the host's FP answer returns in the guest's v0. The call side: `call_ex` puts the host's lanes in the guest's registers and stack words, and returns the callee's FP result.
 //! The fixture (`xtask-harness/testdata/qemu-abi/fixture.c`, static) raises BOOT with a table of three entries, which the host calls: `qa_run` (checks x, v, k, r), `qa_sum` (d), `qa_edge` (e).
 //! Env (xtask qemu_abi.rs sets it; unset prints SKIP): ATL_ENGINE_SO (the engine `.so`), ATL_QEMU_ABI_FIXTURE (fixture.c, built static).

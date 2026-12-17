@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `mapper.atl.so`: the stable-C IMapper v5 provider AOSP libui loads for graphics buffers (`Gralloc5.cpp`: `AServiceManager_openDeclaredPassthroughHal("mapper", suffix)` -> `dlsym("AIMapper_loadIMapper")`), over the buffers our allocator service (atl-gralloc-service) hands out.
 //!
 //! - `exports`: `AIMapper_loadIMapper` and the 15 functions behind the `AIMapperV5` table, whose entry shells build.rs generates from IMapper.h (atl-bridgegen): header signatures, panic shield, `AIMapperV5::shells()`.

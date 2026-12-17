@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! System libraries for `providers.toml` rows `system:<deps.toml row>`: `xtask native` resolves the row's pkg-config module into the `Provided` entry crate and upstream rows produce (artifact, include dirs, defines; bp2ninja `-provided`), before the converter runs.
 //! Nothing is built: the library is linked as installed, from the build machine or, on a cross host, from the target sysroot (deps.toml names the package).
 

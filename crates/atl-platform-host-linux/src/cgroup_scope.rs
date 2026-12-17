@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! A cgroup subtree of this process's own, the systemd way (systemd.io CGROUP_DELEGATION: a program that makes cgroups below its own runs in a unit with `Delegate=yes`; nothing else may write there).
 //! Already in a delegated unit (a service with `Delegate=yes`, a `systemd-run --user --scope -p Delegate=yes` scope): kept. Otherwise the user manager moves this process into a transient scope of its own with
 //! `Delegate=true` (`StartTransientUnit` with `PIDs`, as podman's rootless `RunUnderSystemdScope` does): no unit file, no root, no host config. Its children started later inherit the scope.

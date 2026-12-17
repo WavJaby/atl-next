@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- SPDX-License-Identifier: MIT -->
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 <!-- `xtask test composer`: the composer gate's package. It has no activity: its class runs as a plain app process (atld's run-class option), the way a shell command does, so the gate drives libgui without a window. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.example.atlcomposer"

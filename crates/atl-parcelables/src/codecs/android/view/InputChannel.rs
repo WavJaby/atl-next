@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.view.InputChannel (frameworks/base/core/java/android/view/InputChannel.java writeToParcel / readFromParcel, native side
 //! frameworks/base/core/jni/android_view_InputChannel.cpp nativeWriteToParcel:198-215 / nativeReadFromParcel:180-195): the reply's client end of an input channel pair.
 //! Layout: int32 isInitialized (0: no native channel, nothing follows), then android.os.InputChannelCore, an AIDL C++ parcelable: its int32 size (the whole parcelable, the size field

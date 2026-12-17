@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Writes the Parcel form of a key character map: `atl-kcm-parcel <Virtual.kcm> <out>`.
 //! The map loads under its file name, so the bytes do not depend on the directory it sits in. The parcel gate hands the bytes to its Java driver; the input service loads the same file itself.
 

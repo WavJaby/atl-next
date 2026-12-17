@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The players of the `audio` service (PlaybackActivityMonitor's mPlayers): trackPlayer hands out a new id (piid) per player, every later player call names it, releasePlayer ends it.
 //! AOSP takes the id from AudioSystem.newAudioPlayerId; the service numbers its own, counting up from 1 and never reusing one. PLAYER_PIID_INVALID (-1) is what runs out, never an id.
 //! Each live player keeps what the duck policy reads (AudioPlaybackConfiguration): the tracking uid (checkConfigurationCaller: another uid's call is refused, root (0) passes), the player type, the content type, the state and the player's handle `P` (its IPlayer).

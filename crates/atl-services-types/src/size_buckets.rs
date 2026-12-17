@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The size buckets an app reports and the filter that reads them: SizeConfigurationBuckets.filterDiff (SizeConfigurationBuckets.java:108-140) with its crosses* helpers (:141-222).
 //! A size change counts as a configuration change only when it crosses a threshold: a resize inside one bucket is no change. An app with no size-qualified resources has no thresholds, so its resizes never count.
 //! Plain Rust, so the default test step runs it. The parcelable form (atl-parcelables SizeConfigurationBuckets) builds only under the converter and converts to [`SizeBuckets`] where the services read it.

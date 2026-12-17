@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The window allocator (phase 4 plan D8 obstacle 2): fresh host memory the guest can address, for everything the host hands a guest to dereference (images, stacks, TCB, auxv, vdso, copies).
 //! It is QEMU's own guest mmap (`target_mmap`, anonymous, no hint), not a second allocator: under `-B 0` a 64-bit guest gets any host address; a 32-bit guest gets a host hole below `guest_addr_max` (4 GiB) found in `/proc/self/maps` and taken with MAP_FIXED_NOREPLACE (patch 0006 `mmap_find_vma_narrow`), so it coexists with low mappings QEMU did not make (ART's low-4G heap). The pages come back marked for the guest with `prot` (target_mmap's own page_set_flags). `MAP_32BIT` is not used: x86_64-only and 2 GiB.
 //! Given back with QEMU's own guest munmap (`target_munmap`): host unmap + page marks cleared under the mmap lock, so no QEMU page record outlives its host mapping.

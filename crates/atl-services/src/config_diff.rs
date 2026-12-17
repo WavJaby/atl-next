@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Configuration.diff (Configuration.java:1919-2030) and ActivityRecord.getConfigurationChanges (ActivityRecord.java:8716-8729) over the fields the services model. ActivityRecord.shouldRelaunchLocked (:8629) is reduced to `changes & !declared`: the resources-unused, VR and desk special cases are not modelled.
 //! `Config` is the plain form of the parcelable Configuration; activity.rs converts, so the default test step runs this port.
 //! Undefined values are AOSP's: 0, except grammaticalGender (-1) and fontWeightAdjustment (Integer.MAX_VALUE).

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! JNI shim of `xtask test native-load`: lets NativeLoad.java call libandroid_runtime's registration entry points, and plays a library loaded after ART that installs its own SIGSEGV handler (stage 5); built by xtask with cargo at test time, never shipped.
 //! `startReg` is `android::AndroidRuntime::startReg(JNIEnv*)`, a static member; the register_* functions are free `int f(JNIEnv*)`.
 //! Itanium C++ ABI: both take and return exactly as a C function would -> callable as `extern "C"`, no C++ needed. Only the mangled name is C++.

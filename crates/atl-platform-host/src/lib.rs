@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The platform layer's host-side facade (atld, xtask, the system services): the `atl-platform-host-api` trait plus the implementation the target OS selects at compile time, under neutral names.
 //! Core crates depend on this crate only, so the choice of OS is made here and nowhere else (plan S1); `deny.toml` keeps GTK out of every other crate.
 #![forbid(unsafe_code)]

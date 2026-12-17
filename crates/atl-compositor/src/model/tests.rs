@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Model tests. Expected values are derived from the rules in the module docs (BBQ's accounting, SurfaceFlinger's z-order and release semantics), not from the model's own output.
 
 use super::*;

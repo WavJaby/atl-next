@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Declared waits: one function runs a wait, bounds it and prints its record.
 //!
 //! The record judges nothing. `bound` is the limit the call site gives. `need` is derived from the machine's need ledger (gate_need.rs): unset until a wait has 20 quiet passes.

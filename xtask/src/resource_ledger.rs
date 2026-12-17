@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The resource ledger: one machine-wide store of measured inputs that admission decides on (gate_need.rs reads the gate kind, test_run.rs the test kind).
 //! One file, `<workspace>/out/pool/resource-ledger.tsv`, one tab-separated line per record:
 //! - gate wait: `gate name wait run took_ms stall` (`stall` = host stall share, percent, `-` unknown);

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The host's memory as a native Linux program reads it: /proc/meminfo's `MemTotal` and `MemAvailable` (fs/proc/meminfo.c, kB units). `MemTotal` equals sysinfo(2)'s totalram * mem_unit (both are totalram_pages).
 
 use atl_platform_host_api::{HostMemory, MemoryError, MemorySource};

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test task-bind`: the task-copy namespace (tree.rs) gives javac and ninja the paths a plain build sees. Each check has a control that must fail:
 //! - javac: a source under a `--patch-module=java.base` directory compiles when the directory is a bind mount; the control, the same directory reached through a symlink (the removed link farm's shape), fails with "package exists in another module".
 //! - verify: run inside a namespace with the right copy bound passes; the wrong copy bound, and no namespace at all, both fail.

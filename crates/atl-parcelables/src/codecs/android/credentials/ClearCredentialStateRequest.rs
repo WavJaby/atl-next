@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.credentials.ClearCredentialStateRequest (core/java/android/credentials/ClearCredentialStateRequest.java writeToParcel): the data Bundle.
 
 use crate::codecs::android::os::Bundle::{Bundle, r_bundle, w_bundle};

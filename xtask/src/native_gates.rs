@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Native's gates: what `xtask native` judges its outputs by, each a [`Failure`] naming it. native.rs keeps the order of work (convert, ninja, packages) and calls [`run`] once after ninja, [`table`] at each exit.
 //! Apart from native.rs so the build record can name the gate code a build passed (build_state.rs `GATE_CODE` hashes this file and the modules it judges with). A gate called from native.rs directly is outside that hash.
 

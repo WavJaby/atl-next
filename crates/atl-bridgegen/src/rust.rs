@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Rust backends for one host arch. A header change that moves a field or changes a signature fails the
 //! build, not a run.
 //! - `host_module`: `#[repr(C)]` types, each with compile-time asserts that rustc's layout equals clang's.

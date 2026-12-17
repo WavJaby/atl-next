@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // The signing gate's repo module (xtask test signing): converted from src/aosp/vendor/atl like any tree module, signed with the default certificate role (testkey), installed at system/app.
 android_app {
     name: "AtlSigningFixture",

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.media.PlayerBase.PlayerIdCard (media/java/android/media/PlayerBase.java writeToParcel:476-481, PlayerIdCard(Parcel):498-504): what a player hands IAudioService.trackPlayer (PlayerBase.baseRegisterPlayer).
 //! Written inline, as its writeToParcel does, with no presence flag: the player type, the AudioAttributes (AudioAttributes.rs), the IPlayer binder (writeStrongBinder, null when absent), the session id.
 //! The IPlayer is a binder, so the bytes carry an object: the byte-equal check of `xtask test parcel` does not cover it; its own case goes through a Java Parcel (ParcelTruth `PlayerBase.PlayerIdCard:binder`).

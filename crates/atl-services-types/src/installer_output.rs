@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The installer's output (plan item 4b): upstream parcels in frames, on its stdout. A frame is `u32 kind`, `u32 length` (little-endian), then `length` bytes of a marshalled Parcel:
 //! - [`Kind::Package`], once: `PackageInfo.writeToParcel` of PackageInfoCommonUtils.generate's PackageInfo, the installer's ABI choice set on its ApplicationInfo (primaryCpuAbi, nativeLibraryDir), as PMS's
 //!   PackageInfoUtils sets them from the package setting.

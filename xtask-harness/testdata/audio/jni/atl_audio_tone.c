@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // The audio gate's native tones (xtask-harness/src/audio_app.rs SLES_*, AAUDIO_*): a sine played through OpenSL ES (wilhelm, the simple buffer queue Alto's and other NDK games use) and through AAudio (data callback, FMOD's route), each blocking until its frames were handed out; then a silent AAudio stream whose buffer an adaptive tuner grows on xruns. The gate checks the recording of the sink and the counters, never these return strings alone.
 // ATL_TONE_SILENT (audio_app.rs `--break-tone`): both tones are zero amplitude, so their runs must be absent from the recording.
 #include <dlfcn.h>

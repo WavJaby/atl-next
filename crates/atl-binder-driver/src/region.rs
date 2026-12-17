@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The process's binder region: anonymous memory this crate maps and alone writes (binderd's copies and fd numbers); libbinder reads delivered buffers from it.
 
 use core::ffi::c_void;

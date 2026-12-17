@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Initial bounds of a freeform task on the desktop display: AOSP's DesktopModeBoundsCalculator.calculateInitialBounds (`:133-225`) and its centerInScreen (`:324-334`), for our display. Pure: no binder, no I/O.
 //! Maintainer decision 2026-11-08 (aspect option A): the display is modelled as AOSP's "ignores orientation requests" mode (DisplayContent.getIgnoreOrientationRequest, DisplayContent.java:6647-6654). The desired aspect is then the display's own (DesktopAppCompatAspectRatioPolicy.getDesiredAspectRatio branch (c)), not the freeform default 1.01 (branch (a), off in that mode). Unresizeable apps are maximised within the ideal size, keeping their aspect.
 //! Not modelled: caption height (`:85-87`; maximise runs with 0), user min-aspect and compat-change overrides (DesktopAppCompatAspectRatioPolicy.getMinAspectRatio), fullscreen and windowLayout overrides, ActivityOptions launch bounds, and per-app universal resizability (ActivityRecord.isUniversalResizeable, ActivityRecord.java:3113-3126).

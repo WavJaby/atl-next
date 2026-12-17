@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Generates `OUT_DIR/jni.rs` with atl-bridgegen from libnativehelper's jni.h, for the target cargo builds for, twice and failing unless byte-identical: the JNIEnv function table and the records the zygote natives use (`zygote`), with clang's layout asserted, so a header change fails the build, not a run.
 
 use std::path::PathBuf;

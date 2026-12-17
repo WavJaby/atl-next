@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The location service (LocationManagerService, frameworks/base/services/core/java/com/android/server/location): the passive provider is the only provider and never receives locations;
 //! the GNSS manager and geocoder are absent. SystemServer starts this binder on every device.
 

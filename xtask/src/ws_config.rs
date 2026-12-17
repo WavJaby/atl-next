@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Per-machine build limits: the optional, untracked `<workspace>/workspace.toml`. The only reader of that file.
 //! An absent file or key takes its default; an unknown table or key, or an invalid value, is refused naming the file and the key, never ignored.
 //!

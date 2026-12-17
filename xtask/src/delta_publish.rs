@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Publishing a ram build dir (delta.rs) as a base: the overlay's merged view materialised on the pool without mounting it = a reflink copy of the lower with the upper applied on top ([`apply`]).
 //! Upper semantics (kernel overlayfs, as mounted by delta::mount_options: `userxattr`, which forces `redirect_dir=nofollow` and no metacopy; probed on 6.6 2026-11-22): a char device 0:0 is a whiteout (the lower entry is gone); a dir with `user.overlay.opaque=y` hides the lower dir under it (replaced, not merged); any other dir merges; files and symlinks replace the lower entry whole (copy-up copies the full file).
 //! `x` as the opaque value (kernel >= 6.7) only marks a dir holding xattr whiteouts: a regular file with `overlay.whiteout`. Both forms are honoured. A redirect or metacopy xattr means a mount this code does not model: refused, never guessed, so a wrong base is never published.

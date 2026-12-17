@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `pthread_gettid_np` where glibc lacks it (< 2.42): the kernel thread id of a `pthread_t`. glibc's
 //! `pthread_t` is the address of its thread descriptor, whose `tid` field glibc publishes for debuggers:
 //! libc.so exports `_thread_db_pthread_tid` (GLIBC_PRIVATE; nptl `db_info.c`

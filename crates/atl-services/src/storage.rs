@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `mount` service (`ServiceManager.getService("mount")`, StorageManager.java:326): ATL's one storage volume, the emulated primary, at [`atl_android_paths::SHARED_STORAGE`].
 //! StorageManager.getVolumeList (its PropertyInvalidatedCache query, StorageManager.java:322-331) asks for a user's volumes. ATL has one user, the system user (user.rs): it gets the primary, other users none.
 //! The flags (FLAG_FOR_WRITE, FLAG_REAL_STATE, ...) are not modelled: the primary is always mounted and writable. Environment.getExternalDirs builds every external path from these volumes (Environment.java:186-194).

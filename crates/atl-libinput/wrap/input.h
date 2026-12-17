@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Adapters from the cxx bridge (src/ffi.rs) to AOSP libinput's public C++ API. Each function converts scalars and slices to AOSP types and forwards one call; no logic (project CLAUDE.md, C++ exception).
 #pragma once
 

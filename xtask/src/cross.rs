@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `cargo xtask cross --arch <name> [--execute] -- <cargo args>`: runs cargo for another arch of arches.toml.
 //! The Rust target, the ISA flags (`rustc -C target-feature`), the link driver (the `clang` deps row's binary)
 //! and the sysroot (a `sysroot_debs` row, fetched by `xtask deps --fetch`) all come from that arch's

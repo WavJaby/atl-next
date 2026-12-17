@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 /*
  * Q5-8 crossing counter fixture (crates/atl-native-bridge/tests/qemu_crossing.rs). A PIE on libc.so, built with -fno-builtin so each call stays a call.
  * cx_run makes CX_CALLS calls of each of four bindings: memcpy, memset, memcmp (counted shims under the feature) and time (glibc through the stub libc). Call i of each sized binding takes cx_sizes[i % CX_NSIZES].

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test nb-identity`: the identity native-bridge gates g1-g5 (the x86_64 engine, no QEMU), with the env they read taken from this checkout's out dir instead of set by hand.
 //!
 //! Needs `<out>/nb/x86_64` (the x86_64 NB build) and what `xtask test app` stages: `<out>/app/root/system/lib64/x86_64` (the guest's libc++.so) and `<out>/app/jni-fixture/android-21` (the test libraries). A missing dir fails the run by name.

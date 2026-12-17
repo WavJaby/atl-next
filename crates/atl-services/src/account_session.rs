@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! AccountManagerService.Session (:5003-5450): one call an authenticator answers. The authenticator is bound as the system (bindServiceAsUser, BIND_AUTO_CREATE,
 //! :5444-5470); onServiceConnected (:5249) gives its IAccountAuthenticator, called with our IAccountAuthenticatorResponse. onResult (:5314) is checked (checkKeyIntent
 //! :5090-5171: a KEY_INTENT must resolve to an activity signed like the authenticator, see `check_key_intent`) and handed to `done`. onError (:5418) and a disconnect (:5262) end the session with

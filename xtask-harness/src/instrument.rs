@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test instrument`: the device-side path of the CTS runner (maintainer decision 2026-11-03: our own `xtask test cts` drives AOSP's `am instrument`, not Tradefed). A JUnit3 test APK
 //! (xtask-harness/testdata/instrument: its own instrumentation target, `android.test.InstrumentationTestRunner` from frameworks/base/test-runner) is installed by atld next to the shared libraries
 //! android.test.{runner,base,mock}; AOSP's `am` (frameworks/base/cmds/am, built by the converter) runs as the shell uid and calls ActivityManager.startInstrumentation; the services start the

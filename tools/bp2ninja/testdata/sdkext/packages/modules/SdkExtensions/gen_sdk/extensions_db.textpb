@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Synthetic stand-in in extensions_db.textpb's shape (requirements cumulative per version), for sdkext_test.go. Not AOSP's data.
 versions {
   version: 1

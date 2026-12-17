@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test qemu-gl`: GLES2 proxy calls from an arm64 guest under QEMU (QEMU bridge plan Q7-4). fp arguments (glClearColor, glUniform4f, glDepthRangef, glTexParameterf, glVertexAttrib4f), 9-argument calls with the ninth on the guest stack (glTexImage2D, glTexSubImage2D), an 8-argument exact fit (glCompressedTexImage2D) and the fp result (glGetPathLengthNV) reach a host recorder bit for bit, each bound by its row in the QEMU binding table. Then each break must turn its run red.
 //!
 //! Library: the engine `.so` (`qemu_spike::engine_so_file`). Fixture: `xtask-harness/testdata/qemu-gl/fixture.c`, static (NDK clang, the NDK's GLES2 headers for the PFN types). No guest linker or NB images: the gate calls the fixture's entries directly, as `qemu-abi` does.

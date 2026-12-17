@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.net.NetworkRequest (Connectivity framework/src/android/net/NetworkRequest.java writeToParcel / CREATOR): the capabilities in place, legacyType, requestId, and the Type enum by name.
 //! ConnectivityManager keys its callbacks by NetworkRequest.equals (capabilities, legacyType, requestId, type), so the copy a callback message carries must equal the one requestNetwork returned.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.os.UserHandle (core/java/android/os/UserHandle.java writeToParcel): the user id as one int.
 
 use crate::parcel::*;

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The system features and shared libraries SystemConfig reads (frameworks/base/services/core/java/com/android/server/SystemConfig.java): PackageManagerService answers `hasSystemFeature` / `getSystemAvailableFeatures` from the features, and resolves each `<uses-library>` against the libraries; and the implicit-broadcast allow list (`allow-implicit-broadcast`), which BroadcastController reads to add INCLUDE_BACKGROUND.
 //! Source: every `*.xml` in `<partition>/etc/{sysconfig,permissions}/` of [`PARTITIONS`] (readAllPermissionsFromXml :684-777); each partition's flags allow features, so all count alike. The masked table is allow-implicit-broadcast: only [`IMPLICIT_BROADCAST_PARTITIONS`] keep its rows.
 //! Per file (readPermissionsFromXml): the root is `<permissions>` or `<config>` (else the file is refused); `<feature name version>` adds the feature, a repeat keeps the higher version (addFeature :1850);

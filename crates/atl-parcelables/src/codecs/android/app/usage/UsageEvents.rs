@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.app.usage.UsageEvents (UsageEvents.java writeUsageEventsToParcelWithParceledList; flag use_parceled_list): the reply of IUsageStatsManager.queryEvents*.
 //! Wire: event count, read index 0, writeParcelable of a ParcelableUsageEventList (ParcelableUsageEventList.java writeToParcel): its class name, the count again, then int 1 and each event while
 //! the parcel is below the IPC limit, else int 0 and a binder the reader asks for the rest (as ParceledListSlice).

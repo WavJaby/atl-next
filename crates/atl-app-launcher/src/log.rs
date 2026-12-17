@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The sink of this process's log records (atl-services-types `logcat`): stderr for now (journald later, only through the platform layer).
 
 use std::io::Write;

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! installd's size measure for StorageStatsService (InstalldNativeService getAppSize / getUserSize, manual mode: no quota) over `apps/<package>/`, and the data root filesystem's size.
 //! ATL has no per-package profile or dalvik-cache dirs outside the code dir, so those of installd's terms are empty; shared storage outside the package dirs is the user's own files, not counted.
 

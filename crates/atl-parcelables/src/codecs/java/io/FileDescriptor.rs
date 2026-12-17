@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! java.io.FileDescriptor, the Java-only builtin (`in FileDescriptor` in framework AIDL): os/Parcel.java writeRawFileDescriptor / readRawFileDescriptor, Parcel.cpp writeDupFileDescriptor: one fd object in the parcel, no null flag and no leading int.
 //! Write: the object is a ParcelFileDescriptor's (NDK AParcel_writeParcelFileDescriptor: int32 1 for non-null, then Parcel.cpp writeParcelFileDescriptor: int32 0, then the fd object) with those 8 leading bytes left out; AParcel_appendFrom copies the object's table entry and dups the fd.
 //! Read: the same object, read through a scratch parcel that gets the 8 leading bytes and a window of the input (AParcel_appendFrom again), so ParcelFileDescriptor's own read does the work. The input then advances by the object's length as that read consumed it (24 bytes with 64-bit IPC, 16 with 32-bit): derived, not assumed.

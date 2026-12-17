@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! libclang front end: one source parsed once per target -> that arch's view. Every size, alignment,
 //! offset and constant value is clang's, never computed here.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The desktop's time zone as a native Linux program resolves it (`TZ`, else `/etc/localtime`); the pure rule is `atl_platform_host_api::zone_id_from`.
 
 use std::path::Path;

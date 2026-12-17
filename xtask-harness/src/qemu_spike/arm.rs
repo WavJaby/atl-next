@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test qemu-spike --arch arm`: the arm32 engine spike (phase 4 P1) on the arm-linux-user PIC build: tests/spike_arm.rs against fixture_arm.c, then its breaks.
 //! Library and harness as for aarch64 (the parent module): the same link, the same libsigchain object, its own cargo target dir (`cargo-arm`: the layouts differ by target).
 //! Breaks, each a text edit of one patched file compiled by the build's own command (one variable each): `no-p6` restores the 4 GiB reservation under `-B 0` (patch 0006 removed): the boot ends "address space that is in use" against the ART stand-in, before gate (e); `arm-only-decode` reads every svc immediate as an Arm imm24 (patch 0005's Thumb branch removed): the Thumb caller of gate (a) misses the hook; `blind-probe` makes 0006's hole search ignore the host's map (MAP_FIXED, no maps read): a window lands on gate (w)'s late host mapping.

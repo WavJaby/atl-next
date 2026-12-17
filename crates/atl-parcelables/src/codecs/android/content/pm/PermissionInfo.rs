@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.content.pm.PermissionInfo: content/pm/PermissionInfo.java writeToParcel (:737) / PermissionInfo(Parcel) (:798), after PackageItemInfo.
 //! nonLocalizedDescription: TextUtils.writeToParcel (plain text, `w_char_sequence`); knownCerts: Parcelling.BuiltIn.ForStringSet.
 

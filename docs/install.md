@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: MIT -->
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 # Running apps (from source; no package yet)
 
 ATL-next has no package, install tree, `atl` command or desktop entry yet. The one way to run an app today is to build from source and start it with the developer harness, `cargo xtask run-apk`. This guide covers that path and lists, at the end, what a normal install would need that does not exist yet.

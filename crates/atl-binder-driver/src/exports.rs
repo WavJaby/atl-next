@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The C ABI of `BinderDriver.h` (signatures checked by `crate::generated`): each shell turns its raw arguments into safe values at once and calls `crate::process`. Failures return -1 (MAP_FAILED for mmap) with errno set, as the system calls they replace.
 
 use core::ffi::{CStr, c_char, c_int, c_ulong, c_void};

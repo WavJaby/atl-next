@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Step `libcxx` of `xtask check`: device compiles define `__ANDROID__` (bp2ninja `androidDefine`) against the distro's libc++ headers, while its shared library was built without it.
 //! That is sound only while libc++'s `__ANDROID__` sites change no ABI: libc++ 19 keys ABI-shaping config (ctype masks, regex word class) on `__BIONIC__` / `__GLIBC__`, and `__ANDROID__` only selects `locale_base_api/android.h`, which needs the `xlocale.h` shim (bp2ninja `libcxxShim`).
 //! A libc++ bump could make `__ANDROID__` ABI-relevant, so this compiles one probe unit twice -- with and without `-D__ANDROID__` -- and fails when the `-dM` macro sets differ beyond `ALLOWED` or the objects differ in any byte.

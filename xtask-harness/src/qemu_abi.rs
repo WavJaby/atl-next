@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test qemu-abi`: the engine ABI (QEMU bridge plan Q6-1), both directions. A guest host call's integer lanes, FP lanes and stack words reach the host, and the host's FP answer returns in the guest's v0; `call_ex` puts the host's lanes in the guest's registers and stack words, and returns the callee's FP result. Then each break must turn its run red.
 //!
 //! Library: the engine `.so` (`qemu_spike::engine_so_file`), as `qemu-jni` uses it. The engine breaks (`ENGINE_BREAKS`) each get their own `.so` (`qemu_spike::engine_so_break`). Fixture: `xtask-harness/testdata/qemu-abi/fixture.c`, static, built as `qemu-linker`'s boot executable. No guest linker or NB images: the gate calls the fixture's entries directly.

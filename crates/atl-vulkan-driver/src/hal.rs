@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The HAL entry: `HMI` (libhardware's `HAL_MODULE_INFO_SYM_AS_STR`) and the `vk0` device libvulkan opens from it.
 //! The device's three entries are the chosen ICD's own (`icd::choose`), so libvulkan calls the host driver with no frame of ours in between; the ICD is chosen once per process, at the first open.
 

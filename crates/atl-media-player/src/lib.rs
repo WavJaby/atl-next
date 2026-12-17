@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The media player service an app process serves in-process (audio P1a): AOSP's `MediaPlayerService`, as `media.player`.
 //! MediaPlayer's native calls find it through `IMediaDeathNotifier::getMediaPlayerService` (waitForService), which the process's view answers; on Android mediaserver registers it.
 //! Constructed as instantiate() does, minus addService: the real servicemanager never sees the name. Made at the first lookup ([`atl_service_view::serve_lazy`]), so a process that never plays media never constructs it.

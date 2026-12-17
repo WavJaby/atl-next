@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.content.pm.ConfigurationInfo (frameworks/base/core/java/android/content/pm/ConfigurationInfo.java writeToParcel / ConfigurationInfo(Parcel)): five int32s, touchscreen,
 //! keyboard type, navigation, input features, GL ES version. IActivityTaskManager.getDeviceConfigurationInfo returns it.
 

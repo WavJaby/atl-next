@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.content.pm.verify.domain.DomainVerificationInfo (DomainVerificationInfo.java writeToParcel :333-341 / DomainVerificationInfo(Parcel) :349-370): the id (Parcelling.ForUUID: its String16 text), the package name, the host -> state map (DomainVerificationUtils.writeHostMap).
 
 use crate::parcel::*;

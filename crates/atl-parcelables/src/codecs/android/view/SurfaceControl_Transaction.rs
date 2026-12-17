@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.view.SurfaceControl.Transaction (SurfaceControl.java:5276-5296 writeToParcel / readFromParcel): an int (0 = no native transaction), then libgui's
 //! `SurfaceComposerClient::Transaction::writeToParcel` bytes (SurfaceComposerClient.cpp:903). Kept as those bytes and their objects, never decoded here: the window service forwards them
 //! to the app's composer, which decodes them (atl-libgui-parcel), as WMS hands a post-draw Transaction on to SurfaceFlinger.

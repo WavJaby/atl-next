@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `jobscheduler` service (Context.JOB_SCHEDULER_SERVICE): IJobScheduler-lite after JobSchedulerService (apex/jobscheduler/service/.../job/JobSchedulerService.java).
 //! Without it SystemServiceRegistry answers null (JobSchedulerFrameworkInitializer registers a static service over `jobscheduler`), and androidx JobIntentService.enqueueWork NPEs on `JobScheduler.enqueue`.
 //! Jobs and their work items are kept per (uid, namespace, jobId), as JobStore keys them; schedule / enqueue / cancel / the pending-job queries follow JobSchedulerService.

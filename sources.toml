@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # The upstream manifest: where each upstream comes from and the commit it is pinned to. Fetch only:
 # build order comes from the converter's ninja graph and providers.toml, never from here. Patches are
 # not listed; they are whatever patches/<upstream>/ holds.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Libraries stored inside an APK, named `<zip>!/<entry>`: what ART passes for an app installed with extractNativeLibs=false.
 //! The guest bionic linker opens such a path itself (linker.cpp `open_library_in_zipfile`: mmaps the entry at its offset); the host side reads the entry only to classify it, and checks bionic's mapping conditions first so a refusal is named instead of the guest's generic "not found".
 

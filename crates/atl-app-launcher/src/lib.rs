@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! atl-app-launcher: starts an app process's runtime -- the one launch path (the broker will run it inside the sandbox; xtask and test harnesses run it now).
 //! dalvikvm's start (art/dalvikvm/dalvikvm.cc) through the standard seams only: the JNI invocation API, liblog's logger API, bionic's API. Steps:
 //! 0. the signal mask a zygote child inherits: ART's `BlockSignals` set blocked before any thread exists, so `kill -QUIT` reaches the SignalCatcher, which dumps every thread's stack to the app log (`ffi::block_runtime_signals`).

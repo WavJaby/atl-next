@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! btrfs metadata headroom: what a metadata write can still take, from btrfs's own counters.
 //! statfs counts data space only. 2026-11-16: the build pool showed 6-7 GB free while metadata was full and unallocated was 0, so every build failed (ENOSPC, then read-only).
 //! Headroom = metadata free inside its allocated chunks + unallocated raw bytes at the metadata profile's ratio (a new metadata chunk is cut from unallocated space: DUP takes 2 raw bytes per logical byte).

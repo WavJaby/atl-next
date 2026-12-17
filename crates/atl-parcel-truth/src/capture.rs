@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Golden of ScreenCaptureResults' wire form, both directions: the codec in gui_aidl_types_rs (patch 0007) against libgui's own writeToParcel / readFromParcel,
 //! reached through wrap/capture.{h,cpp} (adapters, no logic). Test-only.
 //! Expected words come from the wire order (ScreenCaptureResults.cpp:25-52) and the header defaults (ScreenCaptureResults.h:29-43), never from the codec.

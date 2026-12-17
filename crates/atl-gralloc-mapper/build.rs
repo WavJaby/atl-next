@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Generates with atl-bridgegen, from AOSP's stable-C IMapper header (`IMapper.h`, hardware/interfaces/graphics/mapper), `OUT_DIR/imapper.rs`:
 //! the layout of every record the interface passes (`AIMapper`, `AIMapperV5` with its function-pointer table, `AIMapper_MetadataType`, `AIMapper_MetadataTypeDescription`, `ARect`, `native_handle_t`) with clang's sizes and offsets asserted,
 //! the enumerators and constants, the check that `crate::exports::AIMapper_loadIMapper` has the header's signature, and the entry shells of the `AIMapperV5` table (`Table`): one `unsafe extern "C"` function per field with the header's exact signature, panic-shielded, calling `crate::exports::<field>`, and `AIMapperV5::shells()` (bridge controls 1 and 2).

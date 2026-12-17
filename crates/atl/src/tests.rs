@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The golden (the run-apk user launch's argv, captured before the table), the break (a missing table entry names itself) and the install root (a tree laid out by the table gives the install argv).
 
 use std::ffi::OsString;

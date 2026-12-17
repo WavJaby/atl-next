@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! libasync_safe's exports called as C calls them: variadic arguments and a `va_list` through the
 //! platform calling convention. Expected strings are bionic's tests/async_safe_test.cpp cases; byte
 //! counts are those of bionic's logd-less path, `tag: msg\n` to stderr.

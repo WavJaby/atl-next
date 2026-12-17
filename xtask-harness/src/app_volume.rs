@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test audio-app --volume`: STREAM_MUSIC on the app's own host stream through AudioManager (AudioService's absolute-volume device, atl-audioflinger dispatcher.rs), driven from both
 //! ends while the fixture plays silence into the gate's null sink.
 //! Write: the fixture calls setStreamVolume(STREAM_MUSIC, [`WRITE_INDEX`]) (the index reaches it as asset [`ASSET`]); the node's `channelVolumes` must read cube([`WRITE_INDEX`]). Observe: the

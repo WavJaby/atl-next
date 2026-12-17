@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `restrictions` service (Context.RESTRICTIONS_SERVICE): AOSP's RestrictionsManagerService.RestrictionsManagerImpl. SystemServer starts it on every device; RestrictionsManager.getApplicationRestrictions returns null for an app when the service is missing, and gms's account code dereferences that Bundle.
 //! Application restrictions are the UserManager's (user.rs `application_restrictions`: nothing stored, so the empty set); the impl asks IUserManager from inside the system process, so the caller identity is the app's, as here: the shared function takes the calling uid, no second binder hop.
 //! The restrictions provider is a device policy owner's (DevicePolicyManagerService.getRestrictionsProvider): ATL has no admin (device_policy.rs), so there is none, and each provider-dependent call answers AOSP's no-provider outcome.

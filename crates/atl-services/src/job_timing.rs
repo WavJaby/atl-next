@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! When a job may run: JobStatus.createFromJobInfo, TimeController, and JobSchedulerService.getRescheduleJobForFailureLocked / getRescheduleJobForPeriodic, at their default constants.
 //! All times are boot-clock ms (SystemClock.elapsedRealtime), passed in, so the rules are tested on hand-computed times.
 

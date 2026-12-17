@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `telephony.registry` service (ITelephonyRegistry): TelephonyRegistryManager reaches it for TelephonyManager.registerTelephonyCallback / listen and SubscriptionManager's subscription listeners. Without it
 //! `sRegistry` is null and the first registration NPEs (WeChat's mars PlatformComm.init, then System.exit(1)). SystemServer adds it on every device, telephony or not (SystemServer.java:1606-1609).
 //! Behaviour = TelephonyRegistry on a device with no modem (a Wi-Fi tablet; `android.hardware.telephony` undeclared): getActiveModemCount() is 0, so validatePhoneId is false for every phone and

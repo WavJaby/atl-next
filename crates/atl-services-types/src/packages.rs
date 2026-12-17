@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Package-side plain types shared by atld, the services and xtask: SystemConfig's shared libraries, PermissionDecl, and the ActivityInfo.screenOrientation values the services name.
 //! The installed packages themselves are the services' (atl-services `packages`: the installer's PackageInfo); framework-res (package `android`) is one of them, scanned from /system/framework.
 

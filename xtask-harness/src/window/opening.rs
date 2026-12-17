@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Stage `opening`: the window opens at its Task's dp size at its first commit. One output at scale 1.6 ([`OUTPUT`]; `--output` changes its mode) as Hyprland shows it to a sandboxed app: zxdg_output_manager_v1 withheld (move_output.rs `WITHHELD`), so GDK guesses scale 2 until the window maps,
 //! and the window kept at its first buffer commit's geometry (wayland_proxy.rs `FloatAtMap::Pin`), `preferred_scale` after the map only, no `configure_bounds`. A compositor that does not resize a floating window after its map keeps a wrong first commit for good.
 //! The expected content is dp = px / 1.6: the declared display's dp (`--declare-display`), else 3/4 of the output ([`super::opening_size_i32`]). On [`OUTPUT`] GDK's monitor is 1440x900 logical (2880x1800 at its guess of 2), under a declared height of 914: GTK's clamp to it must not cut the window.

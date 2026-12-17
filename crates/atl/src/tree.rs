@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! [`Tree`]: the host paths of every [`Input`], resolved. Two sources: an install root ([`Tree::at_root`]) and a build dir's mapping ([`Tree::from_sources`], the harness).
 //! A missing entry is [`Error::Missing`] naming the input and its place in the install root.
 

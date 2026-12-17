@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Loading a library in a linker namespace: the one place every namespaced load goes through --
 //! `android_dlopen_ext`, and through it libvndksupport's SP-HAL loads (its `android_load_sphal_library`
 //! calls `android_dlopen_ext` as AOSP's does) -- and the namespace graph libdl_android's API builds

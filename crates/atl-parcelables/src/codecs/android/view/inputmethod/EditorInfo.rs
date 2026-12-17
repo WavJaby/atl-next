@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.view.inputmethod.EditorInfo (view/inputmethod/EditorInfo.java writeToParcel:1349-1384 / CREATOR:1389-1425): the focused editor's attributes, which
 //! IInputMethodManager.startInputOrWindowGainedFocusAsync carries on every window focus gain (InputMethodManager.startInputInner). Every field is modelled; text fields are plain
 //! CharSequences (Spanned text is refused by `r_char_sequence`). Nested forms: autofillId is writeParcelable (class name String16, -1 for null, then AutofillId.writeToParcel:300-311),

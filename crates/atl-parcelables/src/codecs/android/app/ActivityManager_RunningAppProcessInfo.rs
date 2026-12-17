@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.app.ActivityManager.RunningAppProcessInfo (ActivityManager.java, writeToParcel / readFromParcel): IActivityManager.getRunningAppProcesses' list element, read by SDK
 //! "am I the main process" checks (pid / processName against the caller's own).
 

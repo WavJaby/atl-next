@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.view.inputmethod.ImeTracker.Token (ImeTracker.java writeToParcel:838-841): a strong binder and a tag (writeString8). IInputMethodManager.showSoftInput / hideSoftInput carry one.
 
 use binder::SpIBinder;

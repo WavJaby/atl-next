@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The display's values, one struct for every reader: DisplayInfo (display.rs, IDisplayManager.getDisplayInfo) and the global Configuration (activity.rs). atld passes it to the services
 //! The services own it as [`DisplayModel::of`] of two inputs: the monitor (atld `--monitor` in the [`DisplayModel::parse_arg`] form, else [`DisplayModel::from_monitor`] of the desktop's first monitor; then each window's report, registry REPORT_MONITOR) and the declaration (`--declare-display`, [`Declaration`]; none by default).
 //! tasks.rs `Tasks::display` holds it; the app's compositor keeps the copy its REPORT_MONITOR reply carries (atl-composer `Composer::set_display`).

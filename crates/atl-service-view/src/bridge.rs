@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The cxx bridge to wrap/view.h: raw AIBinder pointers cross, libbinder_rs owns them on the Rust side.
 
 #[cxx::bridge(namespace = "atl::view")]

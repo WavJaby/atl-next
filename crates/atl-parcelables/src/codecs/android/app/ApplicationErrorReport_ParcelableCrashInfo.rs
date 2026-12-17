@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.app.ApplicationErrorReport.ParcelableCrashInfo (ApplicationErrorReport.java:491, which inherits CrashInfo.writeToParcel :447-457 and reads back through CrashInfo(Parcel) :432-442):
 //! the crash report an app's process sends as it dies (RuntimeInit's KillApplicationHandler, through IActivityManager.handleApplicationCrash). Nine Parcel.writeString fields (String16, null as -1)
 //! and one int32, in this order; no nested parcelable.

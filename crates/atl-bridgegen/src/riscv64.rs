@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! riscv64 down shells of the QEMU engine (Q6-4; interface: down.rs). Host calling convention: RISC-V psABI LP64D -- integer arguments in a0..a7, float/double in fa0..fa7, the rest on the stack from the caller's sp (no return address on the stack: `ra` holds it), results in a0 / fa0; s0 and ra callee-saved; t0, t1 free scratch.
 //! The shell template is assembled with `.option norvc`, so its code is exactly four 4-byte instructions whatever the target's C extension, and the literals land at +16 / +24; `.option push` / `pop` restore the assembler state for the rest of the crate.
 

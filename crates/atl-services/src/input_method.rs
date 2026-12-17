@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `input_method` service (Context.INPUT_METHOD_SERVICE, Context.java:5471): the converter's IInputMethodManager stub. InputMethodManager.createRealInstance throws without it (InputMethodManager.java:1638-1641; the lookup is IInputMethodManagerGlobalInvoker.java:96).
 //! Each app process serves its own input method (atl-ime, IME plan route R1), found through the app's UI agent (INPUT_METHOD); IMMS-lite binds it as IMMS binds an IME, by the state machine in ime_bind.rs:
 //! - addClient (InputMethodManager.java:1652, the startup call; InputMethodManagerService.java:1791-1805): the client is kept per app process (ui_agents.rs AppProcess: uid + binder calling pid), as

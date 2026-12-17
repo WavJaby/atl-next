@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.content.pm.PackageInfo: content/pm/PackageInfo.java writeToParcel (:581) / PackageInfo(Parcel) (:659), squashing allowed around the whole value: every component's ApplicationInfo
 //! after the first copy is a back-reference (`crate::squash`).
 //! Component, permission and signature arrays: writeTypedArray (-1 = null, else the count and each element as writeTypedObject). Not modelled, null only: configPreferences,

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `deviceidle` service (DeviceIdleController.BinderService, apex/jobscheduler/service/java/com/android/server/DeviceIdleController.java :2130): PowerExemptionManager's constructor (:529-531)
 //! and DeviceIdleManager wrap it. SystemServer starts the controller unconditionally (:2011-2013); its onStart publishes the binder (:2696).
 //! At boot, `allow-in-power-save(-except-idle)` resolves from scanned system packages once (:2639-2673, `MATCH_ANY_USER | MATCH_SYSTEM_ONLY`); full entries also enter except-idle.

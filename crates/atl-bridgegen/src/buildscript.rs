@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! What a consuming crate's `build.rs` needs around the generator: the checkout it builds in, the upstream sources as that checkout resolves them, and the arches.toml row of the target cargo is building for. Generation always targets cargo's `TARGET`; one checked target per `cargo check --target` run.
 
 use std::path::{Path, PathBuf};

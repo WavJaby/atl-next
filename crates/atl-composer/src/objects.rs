@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The binders the compositor has met, named by keys. The core identifies a binder by a number (`BinderKey::Local(cookie)`); the front-end keeps the other direction: which real binder a key stands for,
 //! to call a listener back or recognise a layer handle in a transaction. Generic over the binder type `B` so the bookkeeping is tested without libbinder; the front-end uses `WpIBinder`
 //! (weak: a layer handle's last strong reference lives in the client and its end is how the compositor learns the layer is gone, and a listener that died simply fails to promote).

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.content.pm.PackageManager.Property (PackageManager.java, writeToParcel / CREATOR.createFromParcel): one manifest `<property>`, as IPackageManager.queryProperty returns them and the installer's
 //! PackageFields frame carries them. Wire: name, type (int), packageName, className (writeString each), then the value by type. CREATOR returns null for an unknown type; here it is refused.
 

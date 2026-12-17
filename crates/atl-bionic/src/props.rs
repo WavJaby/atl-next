@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Reader of bionic's property-area format (`bionic/libc/system_properties/prop_area.cpp`,
 //! `system_properties.cpp`), over the area's words. Every offset comes from the generated layout.
 //!

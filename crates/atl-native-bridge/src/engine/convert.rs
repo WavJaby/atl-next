@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! ILP32 record and word converters (phase4-32bit P4b s3): one interpreter over the field tables bridgegen derives from the guest and host views (`atl_bridgegen::ilp32::converters`, emitted per ILP32 table as `C_<record>` consts, each const-asserted [`Conv::ordered`] on both sides). No offset is written by hand: a table is the upstream header's layout as clang computed it per target.
 //! Guest memory is host-addressable at the guest's own addresses (QEMU user mode, guest base 0; a 32-bit guest lives below 4 GiB), so a guest pointer zero-extended is a host pointer; a host pointer at or above 4 GiB cannot reach a 32-bit guest and is refused (written as NULL; `false` back, so the caller reports and counts it with its row and lane, ndk.rs `call_mapped`).
 

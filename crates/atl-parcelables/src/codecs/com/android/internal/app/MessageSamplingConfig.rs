@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! com.android.internal.app.MessageSamplingConfig (MessageSamplingConfig.java writeToParcel:119-126, DataClass-generated): IAppOpsService.reportRuntimeAppOpAccessMessageAndGetConfig's answer,
 //! which AppOpsManager stores as its sConfig (a null one makes its next isCollectingStackTraces throw). Layout: sampled op code, acceptable left distance, expiration (long).
 

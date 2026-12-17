@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The web engine's module (webview plan S2.3): `libatl_webview_linux.so`, loaded `RTLD_NOW | RTLD_LOCAL` on the first [`PlatformWebEngine`] call, from any thread; a failure is kept and every later call gets the same text. Identity check as the UI module's.
 
 use std::ffi::c_void;

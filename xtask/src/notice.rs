@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Which licence a source file carries: its SPDX tag, else its notice read by fixed phrase rules.
 //! No similarity matching: GPL-2 and GPL-3 notices differ by one digit, and a wrong answer is worse
 //! than none. Anything the rules do not recognise is reported, never guessed.

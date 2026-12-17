@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.content.IntentFilter: content/IntentFilter.java writeToParcel (:2952) / IntentFilter(Parcel) (:3084).
 //! Wire: the actions as a String array (the ArraySet's iteration order, kept as read), then for categories, data schemes, static data types, data types and MIME groups an int presence flag and a String list
 //! (count, strings), the scheme-specific parts / authorities / paths as a count and entries, priority, the two partial-type flags, autoVerify, the instant-app visibility, order, an extras presence flag + PersistableBundle,

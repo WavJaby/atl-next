@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Java `android.os.Parcel` primitives over libbinder_rs's parcel (AOSP's C++ Parcel underneath), byte for byte as Parcel.java / Parcel.cpp write them.
 //! - int / long / float: native-endian, 4-byte aligned (Parcel.cpp writeInt32 / writeInt64 / writeFloat); Java's writeBoolean is writeInt(0|1), readBoolean `!= 0`.
 //! - String16 (Java writeString / writeString16): libbinder_rs `Option<String>` (AParcel_writeString -> Parcel::writeString16): int32 UTF-16 length or -1, the units, a 0 unit, padded to 4.

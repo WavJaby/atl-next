@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! [`EditorText`]: the input method's copy of the editor's text around its selection, kept on the display thread so GTK's `retrieve-surrounding` is answered synchronously from it, as a native GTK
 //! text widget answers from its own buffer. GTK 4.18 gtkimcontextwayland.c `text_input_done` runs the delete-surrounding and commit handlers, then `notify_im_change` emits retrieve-surrounding
 //! and sends the result in the same `done`: an answer that has to come back from the editor (a binder round trip on the outbox) is always one edit late there.

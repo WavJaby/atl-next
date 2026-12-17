@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test vk-driver`: the Vulkan HAL module (crate atl-vulkan-driver, `vulkan.atl.so`) loaded as AOSP's libvulkan loads it, driving this host's ICD: instance -> physical devices -> device -> queue, every handle's dispatch slot judged as libvulkan judges it (atl-vulkan-driver-probe's module doc).
 //! Runs on this host's own ICDs: lavapipe on WSL, the GPU's ICD on a desktop. No native build and no slot: the driver and the probe are plain cargo outputs (in --out).
 //! Runs, each judged: plain (PASS with exactly 1 physical device exposed; the driver's `vulkan.atl: icd ...` line names the ICD, device, tier and gralloc node); control `magic` (the probe expects another slot value: every slot red); environment break `node` (gralloc's node is /dev/null, chosen by the display: no device may be exposed, the refusal names both sides); environment break `no-icd` (VK_DRIVER_FILES names an empty dir, atld's form of the empty set, so discovery finds no manifest: the named refusal, open -ENODEV).

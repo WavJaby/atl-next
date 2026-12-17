@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! ES1 contexts: ANGLE's GLES1 frontend embedded in the driver, its GL backend running on this driver (gl-honesty S2, M74 D1). ES2/ES3 contexts stay the host's.
 //! One ANGLE display per process, made over this driver (`EGL_PLATFORM_ANGLE_EGL_HANDLE_ANGLE` = the driver's own dlopen handle; ANGLE resolves every egl* through it). An ES1 context = a host "carrier" context of the app's config + an ANGLE ES1 context in external-context mode, which adopts the carrier, + an ANGLE external surface sized as the draw surface.
 //! libEGL's ES1 table points at ANGLE's libGLESv1_CM (placed as `libGLESv1_CM_atl.so`), which draws on ANGLE's current context; ANGLE's framebuffer 0 is the native one, so on a window surface it lands in the fbo0 wrapper -> the surface FBO.

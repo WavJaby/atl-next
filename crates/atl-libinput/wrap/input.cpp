@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Adapters from the cxx bridge to AOSP libinput's public C++ API (see input.h).
 
 #include "wrap/input.h"

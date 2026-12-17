@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `cargo xtask remote play`: Google Play from the host's install slot, on the host's persistent Google data root (`<project dir>/data/atl-gapps`, plan remote-install I5/D3), shown over VNC (view.rs ladder).
 //! Nothing here provisions or composes on its own: first use runs the installed `atl-launch google-apps setup` on a terminal (a person types the consent and names the package they downloaded), every use runs the installed `atl run`, whose argv is `atl::atld_argv`'s.
 //! The Google account lives in the data root on the target: no log or file of the run comes back to this host.

@@ -1,10 +1,10 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # JNI shim of `xtask test native-load`: a cargo package (not a workspace member) only for the `libc` crate's per-arch `struct sigaction`; built by xtask at test time, never shipped.
 [package]
 name = "nlt-shim"
 version = "0.0.0"
 edition = "2024"
-license = "MIT"
+license = "AGPL-3.0-or-later"
 publish = false
 
 [lib]

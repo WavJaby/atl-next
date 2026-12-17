@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The default-permission exception files DefaultPermissionGrantPolicy reads (frameworks/base/services/core/java/com/android/server/pm/permission/DefaultPermissionGrantPolicy.java):
 //! `<partition>/etc/default-permissions/*.xml` of system, vendor, odm, product, system_ext, oem (getDefaultPermissionFiles :1480-1509), each file `<exceptions><exception package [cert]><permission name [fixed] [whitelisted]/>`
 //! (parse :1558-1670). A package named in several exceptions keeps its first `cert` and collects every row in file order (outGrantExceptions); a non-xml file is skipped; other tags are skipped (AOSP logs them).

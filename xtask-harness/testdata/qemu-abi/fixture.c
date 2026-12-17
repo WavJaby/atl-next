@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Guest side of the Q6-1 ABI gate (xtask `test qemu-abi`): a static executable. main hands the host a table of three entries through BOOT; the host calls them.
 //  qa_run:  one host call (svc #CALL) with x0..x7, v0..v7 and two stack words set; returns the bits of the v0 the host answered.
 //  qa_sum:  host->guest callee with 9 int and 9 double arguments (the 9th of each on the stack).

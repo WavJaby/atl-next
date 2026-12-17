@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The gates' one starvation rule: a miss is `undecided` (exit 4, neither pass nor fail) only when the host provably took the margin its bound assumed.
 //! Every other miss is judged: the default is red. Two supplies, one outcome:
 //! - CPU ([`Budget`]): a measured span and its bound (a declared wait's `Miss::Late`, a fired timer, a composer frame loop, a window's slow cadence, a spawn->window span). Starved when the span ran out its bound (`elapsed >= bound`) and `elapsed(span) - stalled(span) < need`: what the host left of the span was less than a quiet run needs; a wait or timer has `elapsed` = its bound, so it counts as out. A span inside its bound is judged on any host: one rule for every CPU budget.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! aarch64 thunk words against the ARM ARM encodings. Expected values are literals, checked with clang-19's `llvm-mc -show-encoding`, never derived from the emitter under test.
 
 use atl_bridgegen::aarch64::{PLACEHOLDER, constants_rust, place_words, pool_asm, pool_rust};

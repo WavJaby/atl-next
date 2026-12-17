@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The ES1 scene of `xtask test app`'s guest GLES1 fixture, read from `xtask-harness/testdata/gl-probe/es1-scene.toml`.
 //! [`Scene::program`] gives its steps; jni_fixture.rs turns them into the fixture's C calls on libGLESv1_CM.so.
 //! [`Scene::judge`] compares a probe readback with [`Scene::expect`], a reference model written from ES 1.1 and the scene's own numbers, never from driver output.

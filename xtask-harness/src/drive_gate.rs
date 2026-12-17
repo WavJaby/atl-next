@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test drive`: `run-apk --drive` on fixtures, the drive engine's own gate.
 //! Stage 1, xtask-harness/testdata/window: the PNG shots' pixels are the fixture's quadrants at the opening size and after a `resize` (pixel-exact, judged here). Stage 2, xtask-harness/testdata/widgets: the script's own checkpoints
 //! (`expect-same` before a tap on the Button: nothing else moves the picture; `expect-changed` after it).

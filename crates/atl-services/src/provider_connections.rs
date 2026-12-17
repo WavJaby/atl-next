@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! ContentProviderConnection: what one client process holds of one provider, as stable and unstable reference counts behind a binder token the client names it by
 //! (ContentProviderHelper incProviderCountLocked / decProviderCountLocked, refContentProvider; ContentProviderConnection.adjustCounts).
 //! A stable reference means the client cannot outlive the provider, an unstable one that it can. A provider with a live connection holds its process.

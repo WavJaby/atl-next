@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `cargo xtask remote install|update|uninstall|status`: a dist tree (`cargo xtask dist`, `install.manifest`) on a host, in a slot (plan remote-install I3/I4).
 //! A slot is the tree at one directory of the host's project dir ([`project_dir`]): `install/` (landed builds, what the maintainer plays from) or `run/<checkout>-<arch>/` (one per checkout, what its gates run from); user data lives beside them in `data/`, never inside a slot.
 //! The arch is probed on the target, never named: `uname -m` picks the arches.toml rows of that machine, what the target reports of its extensions (`riscv_hwprobe` where the kernel has it, plus the `isa` line of `/proc/cpuinfo`: [`known_extensions`]) must contain the row's ISA closure, and the most capable row wins ([`choose`]); `--arch` only asserts.

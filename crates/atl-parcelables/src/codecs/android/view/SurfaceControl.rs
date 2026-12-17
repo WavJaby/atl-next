@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.view.SurfaceControl (frameworks/base/core/java/android/view/SurfaceControl.java writeToParcel:1560-1573, readFromParcel:1538-1552): the name (String8), width, height, then a presence int.
 //! Java reads any non-zero presence as present and then calls libgui's SurfaceControl::readFromParcel, whose writer is SurfaceControl::writeToParcel (frameworks/native/libs/gui/SurfaceControl.cpp:238-249):
 //! client binder, handle binder, layer id, layer name (String16), transform hint, width, height, format. Absent: the SurfaceControl has no native layer. Present: the window path's layer (M3 slice 5).

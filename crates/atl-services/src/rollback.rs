@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `rollback` service (RollbackManagerServiceImpl, frameworks/base/services/core) on a device that has no rollbacks: AOSP starts it on every device, and apps throw without it.
 //! Nothing here enables a rollback (an install never asks for one), so the lists are empty, a commit fails as unavailable and the test-only calls have nothing to drop; permission and caller checks are AOSP's.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! libselinux's kernel half, answered by ATL in the kernel's place (service-access plan D3; providers.toml row `libselinux`, `srcs`): the six libselinux files that read selinuxfs or procattr are
 //! replaced by this crate, the rest of libselinux (avc, checkAccess, labels, android.c) is AOSP's, unpatched. What each replaced file's functions answer here:
 //! - `enabled.c`, `getenforce.c`, `sestatus.c`: SELinux enabled, MLS, enforcing; a status page that never changes (no policy reload, no setenforce); unknown classes / permissions denied.

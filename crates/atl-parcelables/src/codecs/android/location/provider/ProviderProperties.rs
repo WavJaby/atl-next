@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.location.provider.ProviderProperties (frameworks/base/location/java/android/location/provider/ProviderProperties.java writeToParcel): seven booleans, power usage, accuracy.
 
 use crate::parcel::*;

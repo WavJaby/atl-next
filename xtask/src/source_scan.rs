@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Check step `source-scan`: one walk of the tree the next commit can contain (spdx.rs `Tree`, each file read once), then every source rule over it ([`RULES`]).
 //! Each rule keeps its own judgement and prints its own verdict line under its old step name (`spdx: ...`, `env-reads: FAILED: ...`); the step fails naming every failed rule, the first one leading.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `sources.toml`: the upstream manifest (fetch pins only). Column meanings live in that file's header.
 
 use std::collections::BTreeMap;

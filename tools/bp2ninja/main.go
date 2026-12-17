@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 
 // Command bp2ninja converts the Android.bp modules some goals need into one ninja file that builds them
 // for a Linux glibc host (plan D7-2; M2). Runtime libraries come from each module's android source set,

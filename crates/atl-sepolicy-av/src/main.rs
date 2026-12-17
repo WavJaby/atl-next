@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Writes the service access table (crate atl-sepolicy) from a compiled binary policy: libsepol's `sepol_compute_av` for every source domain (atl-sepolicy `domains::SPAWNED` plus every
 //! `domain=` of the seapp contexts) x every type the service contexts files name x each class of `atl_sepolicy::CLASSES`. Run at build time by the converter goal `atl-sepolicy` (tools/bp2ninja
 //! sepolicy.go); the output is a deterministic function of its inputs (sorted rows, no paths or times in it). Fails on a context type or a class / permission the policy lacks, so a typo in

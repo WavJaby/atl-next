@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The none gate, part of `xtask native`'s table check: a providers.toml `none` row drops every edge to its
 //! module, which is valid only while the modules naming it need nothing from it (bionic modules whose API
 //! glibc covers) or are compiled out too. A dependent still built that fails to find a header the

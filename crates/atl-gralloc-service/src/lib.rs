@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The graphics allocator HAL service (AIDL `android.hardware.graphics.allocator.IAllocator`, instance `default`) AOSP libui's Gralloc5 allocates through.
 //!
 //! - `policy`: the modifier set per usage, from atld's probe lists.

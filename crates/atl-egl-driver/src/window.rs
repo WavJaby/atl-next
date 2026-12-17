@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `ANativeWindow` / `ANativeWindowBuffer` a window surface draws into, behind safe types: the calls `system/window.h`'s inline helpers make (what Mesa's platform_android uses too), on the generated layout.
 //! A window is held with `incRef` for the surface's life; a dequeued buffer with `incRef` until queued or cancelled (window.h: the producer owns a dequeued buffer until it gives it back).
 

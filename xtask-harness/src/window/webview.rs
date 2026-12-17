@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Stage `webview` of `xtask test window` (webview plan S7 W3a): a WebView whose page is one colour, a native View over part of it (xtask-harness/testdata/webview, Main.java), UI mode on the nested labwc.
 //! The picture is worked out here from the fixture's spec (its colours, and the rectangles it logs after layout), never from the code under test: the window colour everywhere, the page's colour in
 //! the WebView's rectangle (the carrier SurfaceView's hole, drawn by the platform at the carrier layer's depth), the overlay above it.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The process's guest and the libraries ART asked it to load (NativeBridgeCallbacks `loadLibrary` / `unloadLibrary` / trampolines, and the v3+ namespace entries, which forward to the guest linker: linker-namespaces LN5).
 //! The guest starts on the first `loadLibrary`, not at `initialize`: a process without bridged libraries maps nothing (bridge1-step4-plan section 1).
 //! Libraries go into the guest linker's default namespace, whose search path is the guest's own libraries plus the directory of every library loaded so far (`__loader_android_update_LD_LIBRARY_PATH`): an APK's `lib/<abi>/` holds the library's `DT_NEEDED` siblings (`libc++_shared.so`) and what it `dlopen`s by name.

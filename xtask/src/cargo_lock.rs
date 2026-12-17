@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! cargo's blocking file locks, read from its stderr. cargo prints `Blocking waiting for file lock on <what>` before it blocks, so that line starts a wait; the next output, or cargo's exit, ends it. A wait past [`ANNOUNCE_AFTER`] is announced once with its holder (pid and command line, found in `/proc/locks` by the lock file's device and inode). `unit_use::run` is the only user; the totals go to `timing`.
 
 use std::os::unix::fs::MetadataExt;

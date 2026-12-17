@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `ro.hw_timeout_multiplier`: AOSP's scale of the framework's timeouts on hardware slower than a phone (Build.HW_TIMEOUT_MULTIPLIER, Build.java:1744-1745).
 //! Plumbing: atld reads the property from its props (the bundled build.prop, then the host's /etc/atl/vendor.prop, atld's host_props: the later set wins) and passes the multiplier to atl-system-services as `--hw-timeout-multiplier`; each timer is `scale(BASE)`.
 //! Scaled: process start, broadcast FG/BG, cold-start abandon. Not scaled: the FGS timers (ActivityManagerConstants.java:245, :318, :320), removeTask's kill, or SERVICE_TIMEOUT (ActivityManagerConstants.java:327). No BIND_APPLICATION_TIMEOUT timer (ActivityManagerService.java:571): the services never bind a process before its UI agent registers, however long that takes.

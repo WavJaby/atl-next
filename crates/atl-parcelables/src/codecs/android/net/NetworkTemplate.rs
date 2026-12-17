@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.net.NetworkTemplate (Connectivity framework-t/src/android/net/NetworkTemplate.java writeToParcel / NetworkTemplate(Parcel)): the match rule, subscriber ids, Wi-Fi network keys and the four filters.
 
 use crate::parcel::*;

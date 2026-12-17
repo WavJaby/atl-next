@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The C side: glibc's loader and signal API, the JNI invocation API, liblog and bionic's API, each function typed by the header that declares it (build.rs).
 //! Each entry converts to safe values at once; the launcher's logic (`main`, `args`, `log`) stays safe.
 

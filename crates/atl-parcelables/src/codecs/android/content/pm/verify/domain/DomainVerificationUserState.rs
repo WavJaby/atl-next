@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.content.pm.verify.domain.DomainVerificationUserState (DomainVerificationUserState.java writeToParcel :304-316 / DomainVerificationUserState(Parcel) :324-355): a flag byte written as an int (0x8 = link handling allowed), the id (its UUID text String16), the package name, the UserHandle as a typed object, the host -> state map.
 
 use crate::codecs::android::os::UserHandle::UserHandle;

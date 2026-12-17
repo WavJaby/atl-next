@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The volume-change seam (A23 slice 5): AudioService (atl-services, the system side) tells an app process's policy (atl-audioflinger) about each committed stream change, over the guest Binder seam.
 //! `IAudioVolumeListener` (descriptor `atl.IAudioVolumeListener`) is the app's binder: VOLUME_COMMITTED (oneway) carries the written stream and the change's flags, the setStreamVolume / adjustStreamVolume flags as given.
 //! `IAudioVolumeRegistry` (descriptor `atl.IAudioVolumeRegistry`, registered as `atl.audio_volume`: atl-services volume_listeners) is AudioService's: REGISTER hands in the calling process's listener; the calling (uid, pid) keys it.

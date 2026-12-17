@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `cargo xtask` -- the single build/check driver of this repo, the bootstrap tool: links only definition crates (no product crate, no build script reading fetched trees), so it builds in a fresh checkout. Read-only or dry-run by default. The binary (main.rs) only calls `cli::main`.
 //! The runtime gates (`test`, `run-apk`, `remote`) live in xtask-harness, which links this library and the product; `cli` passes those commands through to it.
 #![forbid(unsafe_code)]

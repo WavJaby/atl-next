@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test sepolicy`: the service access table the converter goal `atl-sepolicy` derived from the compiled pinned policy (tools/bp2ninja sepolicy.go, crate atl-sepolicy-av) answers as the policy's sources say.
 //! - cited rows: each expected value is read from the pinned system/sepolicy source named beside it, never computed by the table code;
 //! - registrations: every name atl-system-services registers (services.toml rows) is add-allowed for system_server, and every name a HAL / daemon atld starts registers is add-allowed for that daemon's

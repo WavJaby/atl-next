@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The window's presentation samples from `wp_presentation` feedback, bound on GDK's own Wayland connection (the only one the window's `wl_surface` exists on): GdkFrameTimings carries the time and
 //! period but drops the feedback's `kind` flags and `clock_id`, and those decide whether a time is a display vsync ([`PresentSource`]).
 //! A second feedback object on a commit GDK also asks feedback for is legal (wp_presentation: every feedback object of a commit gets the event) and leaves GDK's own untouched.

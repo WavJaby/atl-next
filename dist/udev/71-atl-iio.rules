@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # ATL buffered accelerometer tier (design §5.2, §5.4): the seat user may open the display accelerometer's char device, and its kernel buffer is on from device add.
 # Matches by sensor name (`accel_3d` = the HID sensor hub's display accelerometer), not by machine or user. Sorts before systemd's 73-seat-late.rules, which the uaccess tag needs.
 # udev writes sysfs as root at add; ATL never writes it (iio/buffer.rs). enable is written last (Documentation/iio/iio_devbuf.rst:30-33).

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The linker namespace probe of `qemu_dlopen` (xtask `test qemu-linker --namespace`, linker-namespaces plan LN4b): the pinned guest linker's own namespace entries, called through the typed crossing on the identity or QEMU engine.
 //!
 //! Env: ATL_NB_NS = `scoped` (a provider namespace and an isolated app namespace; loads through `__loader_android_dlopen_ext`) or `default` (the red baseline: the fixture dirs in the default namespace's search path, loads through `__loader_dlopen`). ATL_NB_DLLIBS holds the fixture dirs [`DIRS`] (ns_lib.c roles).

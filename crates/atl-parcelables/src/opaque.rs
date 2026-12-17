@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Refusals: a parcelable (or a part of one) without a codec refuses to encode or decode, counted per Java name so a run shows what it met.
 //! The impls expand libbinder_rs's impl_(de)serialize_for_unstructured_parcelable, which name `Option` / `StatusCode` unqualified: hence the imports in each `const _` block, and the
 //! generator's `_` suffix on a Java class of such a name (bp2ninja aidlcrates.go rustName).

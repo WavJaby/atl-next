@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The client of `xtask test platform-ui` (M3 slice 6): a window through the `atl-platform-ui` facade, driven only by its frame clock, as the launcher's process drives it. The module runs the window on its own display thread; this program's threads are app threads.
 //! Threads (display-thread plan D2/D3): the main thread drives the phases, reaching the window only by `call` ([`on_display`]; the window lives in [`WINDOW`] on the display thread) and waiting on what the window's callbacks (run on the display thread) record; [`AppThread`] is the app's UI thread, a `poll(2)` loop ([`TestLooper`]) that drains the liveness poster ([`TestPoster`]), so the ping hold is seen apart from the display thread.
 //! The module's log records go to stderr (`display: ping hold armed`, the `pings_held` / `pings_answered` counts), where the harness reads them.

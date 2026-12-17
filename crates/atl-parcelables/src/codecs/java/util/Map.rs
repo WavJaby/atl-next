@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! java.util.Map as framework AIDL's raw `Map` carries it (IApplicationThread.bindApplication's `services`): the aidl Java backend writes Parcel.writeMap -> writeMapInternal (Parcel.java:1448):
 //! size (null: -1), then writeValue(key), writeValue(value) per entry; its Stub reads readHashMap (readMapInternal, N < 0 -> null). Each value is an int32 VAL_* tag and the value.
 //! Modelled tags: VAL_NULL, VAL_STRING (writeString), VAL_INTEGER, VAL_IBINDER (writeStrongBinder) -- what AMS.getCommonServicesLocked's name -> binder map holds, and the account service's

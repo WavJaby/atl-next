@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- SPDX-License-Identifier: MIT -->
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 <!-- `xtask test window`, stage landscape (declare-display 411x914): the window fixture (java/ links to it), resizeable, fixed landscape in the manifest, NO configChanges:
      a rotation after the launch would relaunch the activity, so the instances sub-gate (1 onCreate) proves the display turned before the process bound
      (rotation_checks, xtask-harness/src/window/rotation.rs). targetSdk 35: AOSP's API 36 large-screen rule is not modelled (sw >= 600 only). -->

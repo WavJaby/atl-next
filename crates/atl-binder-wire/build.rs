@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Generates the binder uapi (`OUT_DIR/binder.rs`) for the target cargo builds for, from bionic's pinned
 //! copy of the kernel header, with atl-bridgegen. Generates twice and fails unless both are
 //! byte-identical (the determinism gate runs on every build and every target).

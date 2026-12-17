@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The bring-up and end of a run's own display on the target ([`Display`] with `--view`'s server), one for the gate runs (remote.rs `Plan::script`) and `remote play` (play.rs).
 //! Scratch files are `$BASE/out/<scratch>/<name>`; what a failed start sends back is the caller's (`logs`).
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test app-data`: an app's data outlives a run-apk launch (AOSP: until uninstall or `pm clear`). Three `run-apk` launches of the fixture (xtask-harness/testdata/app-data) on the gate's own data root (`<out>/app-data/data-root`, never the user's), made empty at the gate's start and passed to every launch as `--reuse-data-root` (the explicit not-a-clean-run opt-in this gate exists to prove):
 //! 1. on empty data the app writes `save.txt` under its files dir (and its device-protected and external files dirs): `AtlData: data: wrote`;
 //! 2. the next launch reads it back: `AtlData: data: read save-v1`, and the file is on the host under each of `apps/<package>/{data,data_de,external}`;

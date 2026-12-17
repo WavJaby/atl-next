@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Bindings of the pinned libselinux public headers (`external/selinux/libselinux/include/selinux/{selinux,avc}.h`) for the symbols this crate defines in place of libselinux's kernel-interface files:
 //! `struct av_decision`, the id types and every replaced function's declaration, from the header (src/lib.rs checks each export's signature against its declaration), never hand-copied.
 //! Parsed in the host's pinned sysroot (arches.toml `[<arch>.host] sysroot`), so no build machine header decides a layout.

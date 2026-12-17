@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Stage `suspended` of `xtask test window` (window lifecycle S0): the probe injects xdg-shell states into the window's configures, through the proxy: `maximized` (the control, so the notify path is shown to respond), then `suspended`, each cleared by the next configure.
 //! The platform layer logs each change of the toplevel's state (`atl-platform-ui: state maximized=M suspended=S`, crates/atl-platform-ui-linux/src/window.rs). Pass: every configure is acked, and the logged states after the marker hold [`WANT`] in order (other states may sit between).
 //! `--break-suspended` never sends the suspended configure: the states check must then fail. The stage proves what GTK maps; what the window does when suspended is S2's.

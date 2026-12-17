@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Resolver check shared by guest fixtures (qemu-thread fixture.c check r, qemu-linker main_exe.c check n): getaddrinfo / getnameinfo / gethostbyname / gethostbyaddr on localhost through the host side, every field read in the guest's own bionic layout (LP64 or ILP32). No network: /etc/hosts and numeric forms only.
 #ifndef ATL_TESTDATA_RESOLVER_H
 #define ATL_TESTDATA_RESOLVER_H

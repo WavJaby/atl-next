@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #![forbid(unsafe_code)]
 //! The data root's layout (`--data-root`, default `$XDG_DATA_HOME/atl`, kept across runs) and the one-time move of the old single device tree into it.
 //! - `apps/<package>/`: one host root per package (maintainer layout 2026-10-29): `apk` (code, ro at `/data/app/<package>`), `data` (`/data/user/0/<package>`, its `cache`/`code_cache` inside as on AOSP),

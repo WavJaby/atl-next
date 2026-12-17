@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The client side's stream rewriting (atl-binder-driver), safe over byte buffers: what a process sends and receives instead of the kernel's pointer-based ioctl.
 //!
 //! Outgoing (`outgoing`): `BC_TRANSACTION` / `BC_REPLY` name their data and offsets by user pointer; their bytes are copied into the request's payload and the two fields become payload offsets. `BC_FREE_BUFFER` names a buffer by its address in the region; it becomes the region offset. `BINDER_TYPE_FD` objects' fds are collected in stream and object order (they travel by `SCM_RIGHTS`).

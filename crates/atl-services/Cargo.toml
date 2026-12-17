@@ -1,11 +1,11 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 [package]
 name = "atl-services"
 version = "0.0.0"
 edition.workspace = true
 rust-version.workspace = true
 # activity.rs, package.rs translate AOSP's Java system services (Apache-2.0, attribution in each file); the rest is ours
-license = "MIT AND Apache-2.0"
+license = "AGPL-3.0-or-later AND Apache-2.0"
 publish.workspace = true
 
 # The M2 system services in Rust (maintainer 2026-11-03): ActivityManager (+ the ActivityTaskManager launch path and IActivityClientController), PackageManager.

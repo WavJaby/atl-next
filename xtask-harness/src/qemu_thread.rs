@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test qemu-thread`: guest threads under the QEMU crossing on the real arm64 NB images (QEMU bridge plan Q5-6). A guest `pthread_create` attaches its own engine CPU, the provider's foreach reaches a guest callback, a guest key destructor runs at thread exit through a crossing. Then each break must turn its run red.
 //!
 //! Library: the engine `.so` (`qemu_spike::engine_so_file`), as `qemu-linker` uses it. Fixture: `xtask-harness/testdata/qemu-thread/fixture.c` (PIE, NDK clang, DT_NEEDED libc.so). Boot: the engine boot executable (`qemu::boot_exe`, crates/atl-qemu-boot).

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! [`GtkTextInput`]: a window's `TextInput` on a `GtkIMMulticontext` whose client widget is the window's `SceneView`. GTK picks the IM module (Wayland: text-input v3; X11/IBus: its own), so this file speaks GtkIMContext only.
 //! Every call runs on the display thread, whose own main loop flushes the IM module's Wayland requests (a new registry at the first focus_in, text-input state) in GLib's prepare.
 //! Units pass through as GTK has them (UTF-8 + byte indices for surrounding, chars for preedit cursor and delete); converting to Android's is atl-ime's.

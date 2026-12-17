@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `arches.toml`: the only list of architectures. Column meanings live in that file's header.
 
 use std::collections::{BTreeMap, BTreeSet};

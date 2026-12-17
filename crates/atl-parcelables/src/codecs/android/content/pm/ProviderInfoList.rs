@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.content.pm.ProviderInfoList: content/pm/ProviderInfoList.java writeToParcel (writeTypedList with squashing allowed) / ProviderInfoList(Parcel) (readTypedList).
 //! The providers' ApplicationInfo copies squash (`crate::squash`). A null list reads as empty, as readTypedList leaves the list empty.
 

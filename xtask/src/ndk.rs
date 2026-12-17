@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The NDK's clang, as an app's CMake / ndk-build drives it: what the JNI fixtures (xtask-harness) and the QEMU gate's guest programs (qemu.rs) compile with.
 
 use std::path::{Path, PathBuf};

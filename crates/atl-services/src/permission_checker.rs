@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `permission_checker` service (Context.PERMISSION_CHECKER_SERVICE; PermissionManagerService.PermissionCheckerService, services/core/java/com/android/server/pm/permission/
 //! PermissionManagerService.java :1001-1744 at the pin). PermissionCheckerManager fetches it with getServiceOrThrow, so without it every PermissionChecker call NPEs (Play Store at startup).
 //! Rules follow AOSP over an attribution chain (AttributionSourceState and its `next[0]`, node 0 = the source asked about):

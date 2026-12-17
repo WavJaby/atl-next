@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `cargo xtask dist --host <h>`: writes the install tree `<out>/dist/<h>/` (plan remote-install RI2a): the product's executables, the runtime's libraries, ART and the data, laid out as the install table says (`atl::Input::rel`), plus `install.manifest` (`atl::Manifest`).
 //! The tree is composed by the harness's [`Runtime`] ([`Runtime::tree`], the user-launch configuration of `run-apk`), so the files an install holds are the files a run uses.
 //! Every file is copied (a link to a file is resolved, so the tree holds no path of the build dir); a link to a directory stays a relative link inside the tree, the sandbox-only absolute links of `atl::ABSOLUTE_LINKS` stay as they are, any other link fails.

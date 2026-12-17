@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `android.ui.ISurfaceComposer` ("SurfaceFlinger"): hand-written C++ in libgui (ISurfaceComposer.cpp), not AIDL, so the interface is declared here with libgui's descriptor and transaction code.
 //! `setTransactionState` is the one call BLASTBufferQueue and SurfaceControl.Transaction make through it: the interface token, then a `TransactionState`, decoded by the core's codec.
 //! `getSchedulingPolicy` (the other code in BnSurfaceComposer::onTransact) is counted like any call this service does not serve.

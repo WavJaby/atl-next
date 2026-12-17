@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The account store: AccountManagerService's two databases (AccountsDb.java) with AOSP's schema, through AOSP's own rusqlite (device/librusqlite).
 //! `accounts_ce.db` (credential-encrypted: accounts with their password, authtokens, extras; AccountsDb.CeDatabaseHelper :200-248, version 10) is attached as `ceDb` to `accounts_de.db`
 //! (device-encrypted: accounts, meta, grants, shared_accounts, debug_table, visibility; DeDatabaseHelper :525-600, version 3), as AccountsDb does, so one transaction spans both.

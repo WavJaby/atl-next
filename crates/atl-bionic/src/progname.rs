@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `setprogname` (BSD; bionic's is OpenBSD's `gen/setprogname.c`): the program name becomes the part of the given path after its last `/`, pointing into the caller's string, not copied.
 //! bionic keeps it in `__progname`; glibc keeps the same quantity in `program_invocation_short_name` (alias `__progname`), which its `err()` / `warn()` / `error()` print, so `ffi` stores it there, one program name per process as on bionic.
 

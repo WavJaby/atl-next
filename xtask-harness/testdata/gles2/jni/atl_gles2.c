@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // GLES2 fixture library: stands in for a game's native renderer (Cut the Rope's libctro: GL calls from libGLESv2 only, no EGL; the context comes from Java's GLSurfaceView).
 // Imports only libGLESv2, liblog, libc (+ libdl, which NDK clang always links); xtask-harness/src/gles2_fixture.rs gates the NEEDED set and the gl* import list against this file.
 //

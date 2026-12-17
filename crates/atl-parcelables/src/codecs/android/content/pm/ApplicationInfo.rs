@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.content.pm.ApplicationInfo: content/pm/ApplicationInfo.java writeToParcel / ApplicationInfo(Parcel), behind Parcel.maybeWriteSquashed / readSquashed.
 //! Squashing: inside a value that allows it (PackageInfo, ProviderInfoList), a later copy is a back-reference offset (`crate::squash`). Not modelled, null only: optionalSharedLibraryInfos.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #![forbid(unsafe_code)]
 //! The product launcher's library (plan remote-install RI1): [`Input`] is the install table (every host path atld reads, its place in an install root, its [`Component`]), [`Tree`] holds the resolved paths, [`atld_argv`] composes atld's command from a tree and a [`Session`], and [`run`] is `atl run`.
 //! The harness (`xtask-harness` atld_run.rs) calls [`atld_argv`] on a tree of the build dir and appends only its test knobs; `cargo xtask dist` writes an install root from the same table. No second closure of atld's inputs exists.

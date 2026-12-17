@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `libatl_native_bridge.so`: the NativeBridge core (plan S11 NB, bridge-1 plan section 2). ART loads it with `-XX:NativeBridge=` and asks it about every app `.so` glibc's `dlopen` refused (libnativeloader `ART_TARGET_LINUX` branch: `NativeBridgeIsSupported(path)` -> `NativeBridgeLoadLibrary(path)`).
 //!
 //! - `exports`: `NativeBridgeItf` and the functions behind its entries, whose shells build.rs generates from native_bridge.h (atl-bridgegen). `initialize` selects the process's engine from ART's ISA.

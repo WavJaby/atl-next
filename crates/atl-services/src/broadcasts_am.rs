@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The broadcast half of the activity service (child module of activity.rs): BroadcastController's send path and BroadcastQueueImpl's wiring. Every broadcast is one record of the
 //! dispatcher (broadcast_dispatch.rs); this module builds its receiver list, runs the dispatch-time policy (BroadcastSkipPolicy: start mode, disallowBackgroundStart), performs the
 //! dispatcher's actions (sends through broadcast_queue.rs, cold starts through start_headless_locked, timers through am_handler, resultTo) and feeds it the process and binder events.

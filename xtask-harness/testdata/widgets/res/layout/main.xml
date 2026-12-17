@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- SPDX-License-Identifier: MIT -->
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 <!-- Expected geometry (xtask-harness/src/window.rs widget_layout_check): every child starts at the 16dp padding, stacked in this order;
      the list is 200dp tall. No cursor, no scrollbars: blink and fade would keep the picture from settling for the readback. -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"

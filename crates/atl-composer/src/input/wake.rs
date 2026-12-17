@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The input loop's wake-up. Messages from any thread queue on an mpsc channel; one byte on a socket pair wakes the loop when the queue goes from idle to busy, and the loop polls the socket's read end with every window's channel ([`InputReceiver::wait`], no timeout in production), so it sleeps without a timer.
 //! Protocol: a send pushes its message, then swaps `armed` to true and writes the byte only if it was false. The loop waits, drains the socket, swaps `armed` back to false ([`InputReceiver::ack`]), and only then takes the queue.
 //! A send that swapped false is covered by its own byte. A send that swapped true is covered by the next ack, which clears `armed` only after that send's push. No counter: a count the loop decrements per message races the send that increments it.

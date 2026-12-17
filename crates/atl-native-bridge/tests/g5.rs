@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #![cfg(atl_nb_identity)]
 //! Gate g5: the signal entry's last-chance report fires when it finds no host thread pointer (`no_host_fs` -> `fault_report`).
 //! Child (`g5 --child`): SIGUSR1 goes through the engine's signal entry while FS points at a zeroed fake TCB (not a glibc TCB, no guest-state slot, no bootstrap record) -> the entry must

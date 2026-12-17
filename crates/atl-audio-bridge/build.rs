@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! With feature `converter` (`xtask native` turns it on): compiles the cxx glue of src/bridge.rs and the adapters in wrap/ with the C++ argv of the three AOSP modules they include (libaudioclient, libaudioprocessing_base, libaudioutils: graph.json `cxx`), so the adapters see AOSP's class layouts.
 //! Without the feature nothing: the crate is empty.
 

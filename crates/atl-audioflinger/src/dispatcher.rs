@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The app volume's link to AudioService: this process's host stream is STREAM_MUSIC's absolute-volume device (AOSP: AudioDeviceVolumeManager.setDeviceAbsoluteVolumeBehavior, the controller of
 //! an HDMI / AVRCP device). [`register`] names the device with the controller's current index (registerDeviceVolumeDispatcherForAbsoluteVolume, behaviour ABSOLUTE, adjustments left to
 //! AudioService); AudioService's dispatchDeviceVolumeChanged sets the app volume, which the output's thread writes to the stream. Host changes go back as setStreamVolume /

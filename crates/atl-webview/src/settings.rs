@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The WebSettings values of one WebView (webview plan S4.1: the core owns the defaults). One table row per property: AOSP's default, the WebSettings.java line it comes from, and the engine setting it maps to. A mapped setting is pushed to the view when it is set and when the view is made; the rest are stored and returned, and their engine effect is listed in docs/plan/atl-next/state/webview-w4a.md.
 
 use atl_platform_ui::webview::{SettingValue, WebSetting};

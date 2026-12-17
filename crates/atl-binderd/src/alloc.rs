@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Per-process buffer region allocator: binderd hands out offsets, the process holds the bytes. Rules
 //! from the kernel's `binder_alloc.c` (v6.12): sizes padded by `sanitized_size` (data and offsets each
 //! aligned to the pointer size, empty buffers padded to one pointer, `:532-551`), best fit over free

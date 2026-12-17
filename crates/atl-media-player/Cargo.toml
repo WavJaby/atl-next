@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # The media player service an app process serves in-process (audio P1a): AOSP's MediaPlayerService (frameworks/av/media/libmediaplayerservice, built as-is by the converter), constructed as instantiate() does minus addService, as `media.player`.
 # C++ is cxx glue (src/bridge.rs) plus wrap/player.{h,cpp}: the construction and the AIBinder conversion, nothing else. No logic (project CLAUDE.md, C++ exception).
 [package]

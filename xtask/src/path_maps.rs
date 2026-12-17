@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The build-path prefix maps of every compile that ends up in a shipped binary (`cargo xtask dist`): one table, rendered for the converter's C/C++ and Rust compiles (bp2ninja `-path-map`), for cargo's rustc and for cc-rs build scripts.
 //! Strings the compilers embed (`__FILE__`, assert and panic locations, DWARF) would otherwise name the build machine's home; the dist gate (xtask-harness dist_gate.rs) fails on any file that does.
 //! Soong needs none: it compiles from the tree root with relative paths and maps only `/proc/self/cwd`. This build names absolute paths, so the prefixes are mapped instead.

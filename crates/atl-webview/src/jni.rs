@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The JNI exports: `JNI_OnLoad` and one `Java_*` per native method of the forwarders, each converting at once to safe values and calling safe code.
 //! Symbol names are JNI's short form (class + method; no native overloads in these classes). Provider natives run on the WebView's thread (WebView.checkThread: the thread whose Looper is
 //! getWebViewLooper(), any Looper thread); the engine runs on the display thread and its events and results arrive there, and are posted to the WebView's Looper ([`view_poster`], display-thread

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Fixture DSOs of the linker namespace probe (xtask `test qemu-linker --namespace`), one role per build (-DNS_<ROLE>), each -nostdlib: DT_NEEDED is only what the role names.
 // private (provider dir only); public (provider dir, needs private); sibling (app default dir); own (app LD dir, needs sibling, holds the constructor marker); permitted (permitted dir); needs (app LD dir, needs own + private, its constructor sets own's marker).
 // The returned numbers are the probe's expected values.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The ELF facts `cargo xtask dist` reads from each file of an install tree (what it links against, what it is called, its run path, the newest glibc it needs) and its one in-place edit: replacing a build-dir run path.
 
 use anyhow::{Context, Result, bail, ensure};

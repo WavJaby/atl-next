@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- SPDX-License-Identifier: MIT -->
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 <!-- `xtask test broadcast`: the install rows' visible observer (targetSdk 25, so not restricted for implicit package broadcasts): it gets each package's ADDED/REMOVED/REPLACED. No activity: its process starts only for a broadcast. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.example.atlpkgobs"

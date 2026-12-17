@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! atl-specialize after a real fork (prefork plan P0): each case runs this binary as a zygote-like parent under atl-sandbox (the zygote's plan) -- own user namespace with every capability, own pid namespace, the host's network,
 //! the host root read-only, a tmpfs /tmp -- which mounts its own `/proc` with `hidepid=invisible` (as the plan's zygote profile does), forks, and the child specializes and checks what it can reach.
 //! Gate = no arguments: every case, one `<case>: pass|FAIL ...` line each. `-- --bench N`: N sequential forks of a 40-bind plan, prints median / p90 / max specialize µs.

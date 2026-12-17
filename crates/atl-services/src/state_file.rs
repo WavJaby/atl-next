@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The one file envelope for state the services persist in their state dir (atld `--system-dir`): JSON `{"version": N, ...state}`, written temp + fsync + rename so a reader sees the old file or the new
 //! one, never a torn one. A missing file is the default state; an unreadable one (I/O, JSON, another version) is the default state too, counted (`refused <diag> load: unreadable file, default state`)
 //! and logged, never a start failure -- the next save replaces it. Nothing reads AOSP's XML forms of these files, so the formats are ours.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.credentials.PrepareGetCredentialResponseInternal (core/java/android/credentials/PrepareGetCredentialResponseInternal.java writeToParcel): a boolean, `writeArraySet` of the result types, two booleans, the PendingIntent as a typed object.
 //! The one result-type set modelled is the empty one (count 0; the Java constructor makes a null set empty): what a service without a provider sends.
 

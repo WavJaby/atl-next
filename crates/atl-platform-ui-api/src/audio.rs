@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The PCM output of the platform layer (plan A0): one stream of interleaved F32 samples that the audio server pulls from a callback on its realtime thread.
 //! [`AudioHost`] is the connection to the server, [`PcmOutput`] one stream on it. One implementation (PipeWire, atl-platform-ui-linux), so the shape is that implementation's call sites: open, spec, set_active, rt_fallbacks, underruns.
 //! No server type appears here. The server is named by its socket path, [`AudioHost::connect`]'s first parameter; device choice is the server's (the default sink), not a parameter.

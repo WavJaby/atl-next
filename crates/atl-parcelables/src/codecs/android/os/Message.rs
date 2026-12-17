@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.os.Message (os/Message.java writeToParcel / readFromParcel): what, arg1, arg2, obj behind an int flag (a writeParcelable), when, data (writeBundle), replyTo (writeMessengerOrNullToParcel: a strong binder, null allowed),
 //! sendingUid, workSourceUid. Not modelled, null only: obj (an arbitrary Parcelable).
 

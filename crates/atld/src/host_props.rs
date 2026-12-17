@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `/etc/atl/vendor.prop`: this host's own vendor properties, build.prop syntax, applied after the bundled props so its values win.
 //! AOSP's device states what only the device knows in its vendor build.prop; here the host states it in its system config (Linux convention).
 //! Only the keys of [`HOST_KEYS`] are taken. A missing file changes nothing; a refused line costs that line only, and atld logs it.

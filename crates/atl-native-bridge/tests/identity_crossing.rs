@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #![cfg(atl_nb_identity)]
 //! Q5-8b gate (QEMU bridge plan section 5), harness-less: the crossing counter on the identity side (feature `crossing-count`; the counted shells of `atl-bridgegen` `x86::entries_asm`). A stand-in guest loop, run as g4 runs its own (stand-in guest TCB, no TLS), calls the host thunk pool and the JNI stub pool; each call crosses to a host function.
 //! Expected values are the loop counts this file passes, never the counter's: each host function also counts its own calls, so the counter is checked against a record it does not write.

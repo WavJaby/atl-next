@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Always: the `ASensorEvent` layout (`OUT_DIR/sensor_event.rs`) the sensor service and the injector write into an event channel, as clang lays it out from the pinned NDK header in bionic's view of the host arch (atl-bridgegen probe constants, as atl-bionic's timespec), so a header change fails the build.
 //! With feature `converter` (`xtask native` turns it on): links the converter's libbinder_rs and libatl_parcelables (Cargo.toml `[package.metadata.atl]`).
 

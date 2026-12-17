@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `device_policy` service (DevicePolicyManagerService, frameworks/base services/devicepolicy): SystemServer starts it on every device ("Always start the Device Policy Manager", SystemServer.java
 //! :2014-2018), and DevicePolicyManager comes from getServiceOrThrow (SystemServiceRegistry), so without it getSystemService(DevicePolicyManager) is null.
 //! State = a device without FEATURE_DEVICE_ADMIN (`android.software.device_admin`; no ATL permission file declares it), as DPMS's `mHasFeature` = Injector.hasFeature (:1723-1725): no device or profile

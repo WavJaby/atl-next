@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Accelerometers from Linux IIO (kernel Documentation/ABI/testing/sysfs-bus-iio) plus their udev properties, std and rustix only: no D-Bus, no toolkit.
 //! Two tiers behind one [`SampleStream`]: the kernel buffer (`buffer.rs`, char device `/dev/iio:deviceN`) where the environment enabled it, else sysfs reads ([`PolledStream`]). The tier is probed from the kernel's state, never named by machine; the first failing probe step is the fallback label.
 //! iio-sensor-proxy is not used: it publishes only orientation labels, no raw values. Its rules are followed exactly, so a machine its hwdb quirks fix reads right here too (iio-sensor-proxy ca0d5b0).

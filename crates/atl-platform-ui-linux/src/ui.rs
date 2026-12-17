@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The toolkit session: GTK started on the module's own display thread (`atl-display`), which runs GLib's default main loop for the process's life.
 //!
 //! Thread model (maintainer 2026-11-20, display-thread plan D2): the display thread owns GLib's default context, GTK and GDK's Wayland connection, and waits on no app thread (rule B1); app threads reach it only through [`GtkInvoker`] (`invoke`, `call`). Android's UI thread runs its own Looper apart from it.

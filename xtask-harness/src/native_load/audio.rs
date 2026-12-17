@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Stage 9 of `xtask test native-load` (audio M1): three game clips decoded through the NDK extractor and codec in the app process (the shim's `decode`), checked against values read from each container, never from the decoder.
 //! Clips come from the game APKs under the workspace's `apk/` (`--apks` overrides): third-party assets, never in the repo; each run extracts them into the stage's work dir.
 //! Oracle: Ogg Vorbis frames = the last page's granule position (PCM samples per channel up to the stream's end), channels and rate from the identification header. WAV: the fmt and data chunks, and raw PCM output equals the data chunk byte for byte.

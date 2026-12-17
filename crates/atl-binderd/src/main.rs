@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! atl-binderd: binderd as its own process, for tests until atld hosts it. Its stdin is the admin connection (a SOCK_SEQPACKET socket): the harness registers each process there (`server::encode_register` + the process's control connection as fd).
 //! Exits when stdin closes, printing on stderr one `binderd: <counter> <n>` line per nonzero counter (core rejections, protocol faults), then `binderd: exit (<n> nonzero counters)`.
 #![forbid(unsafe_code)]

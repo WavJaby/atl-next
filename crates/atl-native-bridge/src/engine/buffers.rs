@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! ILP32 read-only host buffers (build.rs `ILP32_PROXY_SHIMS`): a pointer result into data a host object owns, which a 32-bit guest cannot address above 4 GiB. Answered with a window copy attached to the object's handle (handles.rs `attach`): made on the first call, the same address on later ones, given back when the call ending the object frees the handle (`AAsset_close`, `ADisplayLutsEntry_destroy`: build.rs `HANDLE_RELEASES`), which matches the headers' lifetime ("valid for the lifetime of the entry"). The data never changes in that lifetime, so one copy stays exact.
 
 use super::{bindings, handles};

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! atl-vulkan-driver-probe: loads `vulkan.atl.so` as AOSP's libvulkan does (driver.cpp `LoadDriver` + `Hal::Open`: `dlopen(RTLD_LOCAL | RTLD_NOW)`, `HMI`, id `vulkan`, `open("vk0")`) and drives the device it returns: instance -> every physical device -> a device with one queue.
 //! Judge: libvulkan's own acceptance test of a driver's handles (driver.h `SetDataInternal`): the first pointer of the VkInstance, each VkPhysicalDevice, the VkDevice and its VkQueue holds `HWVULKAN_DISPATCH_MAGIC` before libvulkan writes its table there. Prints `vk-driver: PASS ...` or `vk-driver: FAIL ...`, exit status to match.
 //! `--break magic`: the judge expects another value, so every slot must be reported red (the check discriminates).

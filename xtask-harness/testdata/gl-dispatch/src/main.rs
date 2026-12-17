@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! GL dispatch probe: AOSP libEGL's `setGlThreadSpecific` stores a thread's hooks table, libGLESv2's `glGetError` (USE_SLOW_BINDING: `getGlThreadSpecific()` -> `__get_tls()`) must dispatch through the table its own thread stored.
 //! Two threads, two fake tables (every entry one function returning the thread's marker), so the check needs no entry index; the size is gl_hooks_t's in pointers (xtask derives it from entries.in).
 //!

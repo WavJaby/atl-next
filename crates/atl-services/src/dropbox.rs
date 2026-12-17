@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `dropbox` service: DropBoxManagerService's binder for a device whose every tag is disabled (`Settings.Global dropbox:<tag>` = "disabled"). SystemServer always starts the service; without it DropBoxManager is null in every app.
 //! This build keeps no log store: crash, ANR and wtf reports stay in the app's logcat and ATL's own diagnostics, and nothing is sent anywhere. So `addData` / `addFile` run AOSP's argument checks and then drop the entry as `addEntry` does for a disabled tag, `isTagEnabled` is false for every tag (the answer the drop rests on), and `getNextEntry` has nothing to return after its permission checks.
 //! Left out: the enabled-tag store (quota, trimming, entry files, the ACTION_DROPBOX_ENTRY_ADDED broadcast) and the dump / shell command.

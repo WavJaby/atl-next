@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.safetycenter.SafetyCenterData (framework-s/java/android/safetycenter/SafetyCenterData.java writeToParcel, SDK >= U): the status as a typed object, four typed lists (issues, entries or groups, static entry groups, dismissed issues), the extras Bundle.
 //! The status is SafetyCenterStatus.writeToParcel: title and summary as CharSequences, the severity and the refresh status ints.
 //! What a disabled Safety Center answers has no issue and no entry: only empty (or null) lists are read, a list with an element is refused and counted.

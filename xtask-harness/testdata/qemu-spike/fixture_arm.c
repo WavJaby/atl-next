@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Guest side of the arm32 engine spike (xtask `test qemu-spike --arch arm`, phase 4 P1): a static bionic armv7 executable QEMU's own main loads and runs.
 // main hands the host the gate table through the BOOT trap; the host then calls the fx_* functions through the engine. Every expected value is in the table below, from this source, never from the engine.
 // Trap immediates, as crates/atl-qemu-engine/src/trap.rs for arm (they fit a Thumb svc's 8 bits): 0x10 CALL (r0 = host answer), 0x11 RET (a host call returns), 0x12 REPORT (r0 = value), 0x13 BOOT (r0 = table, r1 = return stub; never returns: the host parks the boot thread).

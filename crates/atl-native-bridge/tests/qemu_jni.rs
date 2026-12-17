@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Q6-2 / Q6-3 gate (QEMU bridge plan Q6-2, Q6-3), harness-less: guest JNI calls under QEMU on the real arm64 guest linker. The main executable (`xtask-harness/testdata/qemu-jni/fixture.c`, PIE on libc.so) is started; the host calls its `qj_run` with the guest env of a fake host JNIEnv (this file), and each JNI call the fixture makes crosses to the fake.
 //! The fake records what each call got and answers with spec values: GetVersion gives JNI_VERSION_1_6 (jni.h), CallStaticIntMethod(a, b) gives a * 10 + b, so a swapped pair shows as 32, not 23. Each `...` call reaches its `...A` slot (the route the engine places by the method's shorty): the fake checks every jvalue against fixture.c's argument list and answers its EXPECT value.
 //! Driver: run without `ATL_QJ_CASE`, it first runs each refusal case in a child process (QEMU starts once per process), then the plain case in this process. A refusal case must abort by name: SIGABRT and its message on stderr.

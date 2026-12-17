@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The runtime harness (crate xtask-harness) as a process: `cargo xtask test|run-apk|remote` and check step `gates` run its binary.
 //! It links the product crates, whose build scripts read fetched trees (bionic headers, native_bridge.h), so it builds only after `xtask fetch`; this tool must not link it.
 

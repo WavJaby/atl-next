@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! With feature `converter` (`xtask native` turns it on): links the converter's libbinder_rs, atl-aidl's stubs and AOSP's allocator crate (Cargo.toml `[package.metadata.atl]`).
 //! Without it nothing: the binder front end is not built.
 

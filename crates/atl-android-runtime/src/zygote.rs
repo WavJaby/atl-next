@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The natives of `com.android.internal.os.Zygote`, `ZygoteCommandBuffer` and `ZygoteInit` (AOSP com_android_internal_os_Zygote.cpp, _ZygoteCommandBuffer.cpp, _ZygoteInit.cpp), replaced in Rust (providers.toml `libandroid_runtime` `srcs`):
 //! AOSP's specialization is SELinux, storage mounts, setresuid and its own seccomp in the device's one namespace set; ATL's child builds its sandbox in-process with atl-specialize from a plan atld sends.
 //! AOSP's Java (ZygoteInit.main, ZygoteServer, ZygoteConnection, ZygoteArguments) runs as-is above these.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test installer`, slice M3: the installer's full parse (ParsingPackageUtils + PackageInfoCommonUtils.generate) against oracles read here, independently of it.
 //! - `aapt2 dump badging`: package, versionCode, versionName, minSdkVersion, targetSdkVersion, launchable-activity (the first enabled `<activity>`; badging ignores aliases, so an alias launcher is checked by name only), `uses-permission` / `uses-permission-sdk-23` (with AOSP's request filter: a permission whose
 //!   `maxSdkVersion` is below the device's resource SDK, or the sdk-23 form below 23, is dropped, ParsingPackageUtils.parseUsesPermission:1459-1462).

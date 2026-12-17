@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Source rule `seam` (check step source-scan, source_scan.rs): a static scan of libbinder's sources (patches/aosp/frameworks/native 0002) -- every driver call goes through `BinderDriver.h`. Text only; the runtime side is `xtask test binder` (binder.rs).
 
 use std::path::Path;

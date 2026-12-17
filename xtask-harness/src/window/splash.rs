@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Stage `splash` (splash plan slice 1a): the app's window opens before ART boots and shows the starting window, `ro.atl.splash`'s background, until the app's first present replaces it.
 //! The gate sets the property itself ([`Runtime::with_vendor_property`](crate::atld_run::Runtime::with_vendor_property): test-environment setup until the installer writes it, slice 1b). Sub-gates:
 //! `order` -- the launcher logs `splash: shown after=N` (its first paint, ms from the launcher's start) and later `splash: replaced after=M` (the app's first present), N < M, both printed: time-to-splash and time-to-first-app-frame;

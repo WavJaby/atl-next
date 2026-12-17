@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- SPDX-License-Identifier: MIT -->
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 <!-- The fixture's sync adapter (AtlSync): SyncAdaptersCache reads this root, sync-adapter, through the service's android.content.SyncAdapter meta-data. The type is the G6a authenticator's; the authority is synthetic and local. -->
 <sync-adapter xmlns:android="http://schemas.android.com/apk/res/android"
     android:contentAuthority="org.atl.fixture.sync"

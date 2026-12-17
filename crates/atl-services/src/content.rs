@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `content` service (ContentResolver.CONTENT_SERVICE_NAME, ContentResolver.java:3925): the converter's IContentService stub over ContentService.java's observer registry. Which observers
 //! hear a notification is observer_rules.rs; this keeps the registrations and dispatches. Dispatch is one onChangeEtc per observer, as ContentService.ObserverCollector.dispatch does, but at once:
 //! AOSP delays it for background processes, and ATL has no process states. Sync is not kept (the SyncManager does not run): NOTIFY_SYNC_TO_NETWORK is counted, the three requests (requestSync, sync,

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.graphics.drawable.Icon (graphics/java/android/graphics/drawable/Icon.java writeToParcel :1092-1126 / Icon(Parcel) :1050-1090): the int32 type, the payload of that type, a tint presence int and its ColorStateList (ColorStateList.java :773-801), the BlendMode value.
 //! Modelled: TYPE_RESOURCE (package String16, resource id, monochrome flag, inset scale), TYPE_URI and TYPE_URI_ADAPTIVE_BITMAP (the URI String16), and TYPE_BITMAP / TYPE_ADAPTIVE_BITMAP, whose Bitmap is read past (parts.rs: pixels are not kept), so such an icon decodes but its encode is refused and counted.
 //! TYPE_DATA (a raw byte blob) is refused both ways, counted.

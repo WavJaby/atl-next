@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `netstats` service (INetworkStatsService): every app process's ActivityThread.handleBindApplication calls TrafficStats.init (ActivityThread.java:7749), which takes this binder through
 //! NetworkStatsManager; without it every later TrafficStats getter throws IllegalStateException "TrafficStats not initialized" (TrafficStats.java:233-239; WeChat died on it).
 //! Behaviour = NetworkStatsService (packages/modules/Connectivity service-t) on a device whose per-uid and per-interface counters cannot be read: its native reads return null and the

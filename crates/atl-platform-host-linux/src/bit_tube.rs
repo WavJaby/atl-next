@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The sensor event channel on Linux (atl-platform-host-api `BitTube`): AOSP's BitTube is a SOCK_SEQPACKET socket pair, non-blocking and close-on-exec, its two directions sized separately (BitTube.cpp `init` :68-85).
 //! Waits are `poll(2)` on the server end: a hang-up, an error or an invalid fd all report as `hangup`; an interrupted wait reports nothing.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.hardware.OverlayProperties (frameworks/base/core/java/android/hardware/OverlayProperties.java writeToParcel / CREATOR), the record IDisplayManager.getOverlaySupport returns.
 //! Java writes int 1 then the native gui::OverlayProperties (android_hardware_OverlayProperties.cpp nWriteOverlayPropertiesToParcel -> writeToParcel), a structured AIDL parcelable
 //! (frameworks/native/libs/gui/aidl/android/gui/OverlayProperties.aidl): int32 size header, `SupportedBufferCombinations[] combinations` (count, then per element the non-null flag 1 and

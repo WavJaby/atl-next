@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! atl-installer-dump: the installer's output (frames of upstream parcels on stdin) decoded by `atl_services::installed::decode`, printed as `key value` lines for `xtask test installer`, which compares them
 //! with its oracles. Test-only. A decode error goes to stderr with its name, exit 1, and nothing on stdout.
 //! Lines: `package`, `version-code` (getLongVersionCode), `version-name`, `min-sdk`, `target-sdk`, `app-class`, `app-flags`, `extract-native-libs`, `has-code`, `app-process`, `app-theme`, `uses-permission`*,

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `cts.toml`: the test modules `xtask test cts` runs, one row per `android_test` module. Column meanings live in that file's header.
 //! `load` parses and checks what the file alone decides; `check` (step `tables` of `xtask check`) checks the rows against their real source: the module index of the pinned AOSP tree (`xtask aosp --index`) and the module's own sources.
 //! The instrumentation (runner) is not stored: it is the one `<instrumentation>` of the built APK's manifest that targets the APK itself (cts.rs), the part of the row `xtask test cts` verifies at run time.

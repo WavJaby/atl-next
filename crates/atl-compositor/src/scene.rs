@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The compositor's output for one frame: z-ordered quads (textured or solid colour) with final geometry. One plain struct; the platform layer (M3 slice 6) maps each quad to a window texture.
 //! No parcel type crosses this seam: buffers and fences are [`SceneBuffer`] / [`SceneFd`], opaque descriptors the compositor's front-end owns and the platform's `-<os>` crate resolves.
 

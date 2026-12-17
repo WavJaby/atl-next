@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! A compositor `Scene` as one GSK render node tree, in physical pixels of the window content.
 //! A colour quad is one colour node over its visible rectangle, the layer alpha as the colour's alpha (GSK colours are straight, like the layer's).
 //! Per buffer quad, bottom first: scissor (`clip` cut with the destination) -> opacity (layer alpha) -> buffer-to-screen transform (crop, flips, rotation, scale: `geometry`) -> crop to `src` -> the buffer as a `GdkDmabufTexture` (`dmabuf`; read without alpha when the layer is flagged opaque).

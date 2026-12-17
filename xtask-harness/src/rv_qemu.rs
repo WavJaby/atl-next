@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test rv-qemu --host riscv64`: the riscv64 host's CPU-side checks under qemu-user in this build machine, once per CPU model: the host row's baseline and V models standing in for RVA23 cores (no V hardware is available; sifive's P550 has no V).
 //!
 //! Models: `baseline` is derived from the host row's `isa` (arches.toml) as QEMU's bare `rv64i` plus exactly the row's extensions, so nothing past the row is on (QEMU's `rv64` default adds zbs, zbc, zicboz, zfa, ...). `--model` adds QEMU `-cpu` strings; default [`V_MODELS`].

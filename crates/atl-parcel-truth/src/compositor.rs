@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The Rust half of `xtask test compositor` (xtask-harness/testdata/compositor/java/CompositorTruth.java): atl-compositor's codecs against libgui's C++ on host ART. Test-only, never shipped.
 //! Java marshals SurfaceControl.Transactions with libgui's own writer; `checkTransaction` decodes those bytes (every one consumed), compares every value Java set, and re-encodes them byte-equal.
 //! `rustTransaction` / `rustCompleted` / `rustRelease` go the other way: atl-compositor's bytes, replayed by Java into a real Parcel, are read by libgui's C++ readers.

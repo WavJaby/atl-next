@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `atl_bionic_mallopt` as the guest's bionic caller sees it, through the exported C symbol. Expected values: scudo's `mallopt` (`wrappers_c.inc`) and bionic's malloc.h option numbers (`M_DECAY_TIME` -100, `M_PURGE` -101, `M_PURGE_ALL` -104, `M_LOG_STATS` -205), never this crate's. The option table itself is the unit test in `mallopt.rs`; this one proves the export and that a purge leaves live blocks intact.
 #![allow(unsafe_code, reason = "calls the exported C symbol")]
 

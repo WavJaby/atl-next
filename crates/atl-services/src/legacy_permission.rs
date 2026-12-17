@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `legacy_permission` service: LegacyPermissionManagerService, which SystemServer always starts. Its two access checks (device identifiers, phone number) are the one answer both this binder and `device_identifiers` (TelephonyPermissions reaches it through `LegacyPermissionManager`) give.
 //! The device / profile owner step is absent: this build has no device owner or profile owner, so `DevicePolicyManager.hasDeviceIdentifierAccess` is false for every package.
 //! The default-permission grants (carrier apps, IMS, telephony data, LUI, carrier service) are for the system or the phone process only; any other caller gets AOSP's SecurityException, and a permitted caller's grant is counted unimplemented (no telephony exists to ask).

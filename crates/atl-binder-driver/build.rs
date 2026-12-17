@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Generates with atl-bridgegen, from libbinder's `BinderDriver.h` (patches/aosp/frameworks/native 0002), `OUT_DIR/driver.rs`: the check that each `binder_driver_*` export of `crate::exports` has the header's signature (bridge control 1 + 2: shells from the header, layouts from the header).
 //! No header is installed: libbinder includes its own.
 

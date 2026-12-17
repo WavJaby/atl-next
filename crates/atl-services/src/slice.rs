@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `slice` service (SliceManagerService, frameworks/base services/core): SystemServer starts it on every device without FEATURE_SLICES_DISABLED (SystemServer.java :2867-2871), and SliceManager's
 //! constructor throws without it, so getSystemService(SliceManager) is null.
 //! State = a device where nothing pinned a slice and nobody was granted one: pinSlice, grantSlicePermission, revokeSlicePermission, grantPermissionFromUser and the backup pair are not implemented (counted,

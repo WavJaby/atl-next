@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The system CA store Conscrypt reads, from the distro's trust bundle: one PEM file per certificate named `<subject_hash_old>.<n>`.
 //! Conscrypt's TrustedCertificateStore reads `/apex/com.android.conscrypt/cacerts` when the target SDK >= 34 and that dir is non-empty, else `$ANDROID_ROOT/etc/security/cacerts`. Here the APEX dir does not
 //! exist, so every app reads the second; the staged ART root (ANDROID_ROOT) links its `etc/security/cacerts` to `/system/etc/security/cacerts`, written here at every atld start (the runtime root is made fresh).

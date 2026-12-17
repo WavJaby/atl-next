@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test compositor`: atl-compositor's wire codecs against libgui's own C++ on host ART (framework.jar from --java-out; the converter's ART and libgui in --out).
 //! CompositorTruth.java (xtask-harness/testdata/compositor) drives libandroid_runtime's SurfaceControl JNI over libgui in both directions, libatl_parcel_truth.so (crate atl-parcel-truth, compositor.rs) decodes and encodes with atl-compositor:
 //! 1. writer: a `SurfaceControl.Transaction` built with real setters is marshalled by libgui's C++ writer (`TransactionState::writeToParcel`, the bytes `setTransactionState` sends); Rust decodes it, every value Java set must come back, and Rust's re-encoding must equal libgui's bytes and object table.

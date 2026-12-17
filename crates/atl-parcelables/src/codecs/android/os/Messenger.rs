@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.os.Messenger (os/Messenger.java writeToParcel / CREATOR): one strong binder, its IMessenger's. The CREATOR reads a null binder as a null Messenger, which the writer never sends for a non-null one, so it is refused.
 //! Messenger.equals compares that binder: the binder is the identity a service keys a client's callbacks by.
 

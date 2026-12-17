@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Source rule `diag-shape` (check step source-scan, source_scan.rs): no crate writes a free-text refusal or unimplemented line; an API outcome is counted through atl-diag (plan diagnostics-f4 D3), whose `diag:` lines the run summary ranks.
 //! A shape = a log macro (`eprintln!`, `writeln!`, tracing's `warn!` ...) whose string literals hold the word `refused` or `unimplemented`, in a crate's `src/` before its `#[cfg(test)]` module.
 //! Lines of another subject (driver faults, capability tiers: plan "Out of this family by subject") are listed in [`OTHER_SUBJECT`] with their reason; an entry no line matches fails, so the list cannot rot.

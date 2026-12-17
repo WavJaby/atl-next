@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Maps an ELF's `PT_LOAD` segments the way the kernel's ELF loader does for an `ET_DYN` image (fs/binfmt_elf.c `load_elf_binary` / `elf_map`): one reservation spanning all segments at a kernel-chosen base, each segment mapped from the file at `bias + p_vaddr` page-rounded, the tail past `p_filesz` zeroed, then the segment's own protections.
 //! Segments stay writable until `seal`: the engine edits the NB vdso's dynamic symbols in between (vdso.rs).
 //! ELFCLASS32 (arm guest) and ELFCLASS64 both parse; the class fixes the guest word (`Image::word`): Elf32 fields are 4 bytes, Elf64's 8. The reservation comes from the engine (`Active::reserve`), so a 32-bit guest's image lies below 4 GiB.

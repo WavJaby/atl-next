@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! com.android.internal.inputmethod.InputConnectionCommandHeader (InputConnectionCommandHeader.java writeToParcel:65-67): the session id every IRemoteInputConnection call carries.
 //! The app's RemoteInputConnectionImpl drops a call whose id differs from its current one (RemoteInputConnectionImpl.java:496); the id starts at 0 and moves with invalidateInput.
 

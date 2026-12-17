@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.view.DisplayInfo (frameworks/base/core/java/android/view/DisplayInfo.java writeToParcel:683-756 / readFromParcel:600-680), the record IDisplayManager.getDisplayInfo returns.
 //! The write order is the Java order; every field is modelled. Not modelled, null only: the nested parcelables DisplayAddress, DeviceProductInfo, DisplayCutout, FrameRateCategoryRate,
 //! Display.HdrCapabilities, RoundedCorners, DisplayShape and SurfaceControl.RefreshRateRange (a non-null one is refused: its layout is not written here), and the thermal

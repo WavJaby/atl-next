@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The compositor's frame clock, one thread in UI and headless mode alike (SurfaceFlinger's main thread: `commit` latches each vsync whatever the display's toolkit is doing).
 //! Ticks sit on a grid of one refresh interval from an origin on CLOCK_MONOTONIC, the clock Choreographer reads vsync times on; after an idle stretch the clock resumes on the next grid point.
 //! Where the grid's phase comes from is a capability tier ([`VsyncSource`]), chosen from the presentation samples themselves: a host that declares its presentation times display vsyncs puts the grid on

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! atl-gralloc-probe: the two-process client of `xtask test gralloc`, AOSP libui through the NDK `AHardwareBuffer` API (libnativewindow -> GraphicBuffer -> Gralloc5 -> our IAllocator + mapper.atl.so).
 //!
 //! `writer --sock N`: allocates a 64x64 RGBA_8888 buffer (CPU read + write), checks what libui reports of it (`describe`, `getId`, `lockPlanes`: libui decodes our standard metadata with AOSP's own reader), locks for write, fills the analytic pattern, unlocks, sends the handle over unix socket N followed by its id, waits for the reader, then locks again and expects the reader's write-back.

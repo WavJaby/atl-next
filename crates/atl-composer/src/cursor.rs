@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Android pointer icon types (PointerIcon.TYPE_*, values from libs/input PointerIconType.aidl) as platform cursor shapes: the Android side of the cursor seam.
 
 use atl_platform_ui::CursorShape;

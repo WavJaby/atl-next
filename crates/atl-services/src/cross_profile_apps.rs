@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `crossprofileapps` service: AOSP's CrossProfileAppsServiceImpl for a device whose one user (0) has no profile. Without the service CrossProfileApps is null in every app, which Play services do not survive.
 //! With no profile there is no target user: the list is empty, every "can ... across profiles" answer is false, and a start in another user is AOSP's SecurityException.
 //! Not built, and counted as unimplemented: startActivityAsUserByIntent into the caller's own user (AOSP starts the activity), and setting the INTERACT_ACROSS_PROFILES app-op to a mode other than allowed (ignored by AOSP here) or default (already so).

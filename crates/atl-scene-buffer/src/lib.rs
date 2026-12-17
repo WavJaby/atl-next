@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! A Scene buffer as an importer sees it ([`DmabufView`]: the window's dmabuf texture) and as the CPU reads it ([`read_pixels`]: the headless sink's readback, the CPU reference of tests); the acquire-fence poll the compositor latches by ([`fence_signalled`]).
 //! The only `unsafe` is borrowing a quad's descriptor; mapping and the dma-buf CPU-access bracket are atl-gralloc-dmabuf's.
 //! A quad's buffer is a gralloc handle (`atl-gralloc` `handle`): fd 0 is the dma-buf (or, in tests and for software producers, any mappable file such as a memfd) holding linear RGBA_8888, RGBX_8888 or RGB_565 rows of `stride` pixels.

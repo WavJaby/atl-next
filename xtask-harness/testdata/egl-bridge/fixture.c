@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 /*
  * GS2.2 G1 identity gate fixture (`xtask test egl-bridge`, tests/egl_bridge.rs): NDK x86_64, DT_NEEDED libEGL.so and libGLESv2.so (the guest proxies).
  * Each entry asks eglGetProcAddress for a name and calls the answer; the test reads the globals and the recorder's last call.

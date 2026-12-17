@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! A roundtrip on the window surface's own event queue: `Window::on_placed`'s answer to the first commit. GDK reads its `wl_surface` and xdg objects' events into a queue of its own, not the default one
 //! (WAYLAND_DEBUG shows them untagged), so `gdk_display_sync` (a default-queue roundtrip) returned with the surface's `enter` read but not yet dispatched. A sync on the surface's queue is ordered with
 //! that queue's events: its `done` is dispatched after every event the compositor sent before it, the enter of a commit it handled first included.

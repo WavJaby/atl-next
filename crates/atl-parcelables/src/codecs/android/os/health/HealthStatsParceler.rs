@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.os.health.HealthStatsParceler (os/health/HealthStatsParceler.java writeToParcel :66-73 -> HealthStatsWriter.flattenToParcel :165-221; HealthStats(Parcel) :131-183): the data type name, then
 //! five counts (timer fields, measurement fields, stats, timers, measurements) each followed by that many entries. Only a stats object with no field set is modelled
 //! (what BatteryStatsService.getHealthStatsForUidLocked builds for a uid with no battery data: a bare HealthStatsWriter); a reply with entries is refused.

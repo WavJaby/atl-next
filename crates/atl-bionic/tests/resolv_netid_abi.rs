@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `android_getaddrinfofornet` as libandroid_net calls it, compiled against the host libc. Expected values: bionic's contract
 //! (getaddrinfo.c: `getaddrinfo` is this function with `NETID_UNSET`, `MARK_UNSET`; single network here, so every netid is that
 //! network), the host's `getaddrinfo` as the oracle, and constants from glibc's `<netdb.h>` / `<sys/socket.h>` and POSIX.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Links the converter's rlibs (libbinder_rs, the codecs, the AIDL stubs) when feature `converter` is on; without it only the plain-Rust modules build.
 
 use std::path::PathBuf;

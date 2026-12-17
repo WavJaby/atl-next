@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! packages.xml's role (AOSP Settings.writeLPr: `<version>` Settings.java:2838, `<shared-user>` :2875, `<updated-package>` :3166): per package name its appId, code path, longVersionCode, flags,
 //! private flags, signer digests; per shared user name its appId. One file, `system/packages.json` in the data root (the services' `--system-dir`), version 1, written through [`state_file::save`] after every publish.
 //! `updated`: the hidden copy of an updated system package (SP4-2). `fingerprint`: `<version fingerprint>`, the partitions' fingerprint ([`partitions_fingerprint`]) of the run that wrote the file.

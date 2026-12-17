@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The ordinary audio focus stack: AOSP MediaFocusControl's one stack with multi-audio-focus off (its default), FocusRequester's loss table and its callbacks.
 //! Pure state. audio.rs runs the eligibility checks and links the death recipient, then calls [`Stack::request`]; each owner's dispatch is a oneway IAudioFocusDispatcher call, made under the caller's stack lock in mutation order.
 //! Top removal (abandon, death) restores the next owner (AOSP notifyTopOfAudioFocusStack): GAIN when its loss was notified, and its players are restored; buried removal is silent.

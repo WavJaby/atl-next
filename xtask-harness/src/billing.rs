@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test billing`: the billing-unavailable desktop adaptation (M62 D1). Fixture xtask-harness/testdata/billing, a Play Billing client's first steps: it sees the store's billing service only
 //! through its `<queries><intent>` (the responder has no forceQueryable), binds it with the implicit Intent + setPackage, and asks isBillingSupported / isBillingSupportedExtraParams.
 //! - default (setting on, `Runtime::with_billing_unavailable`): the query finds the one service, the bind connects to it, both calls answer 3 (BILLING_UNAVAILABLE), an unlisted code is unanswered;

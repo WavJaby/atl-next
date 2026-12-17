@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The notification channels apps create, as NotificationManagerService keeps them for an app caller: PreferencesHelper.createNotificationChannel (:1076-1225, fromTargetApp, no DND access),
 //! getConversationNotificationChannel (no conversation id) and getNotificationChannels (:1490-1515). Per (uid, package), in the ArrayMap order getNotificationChannels lists them: by the id's Java hashCode,
 //! equal hashes in insertion order. Nothing is displayed (D4: toasts only); the store answers what an app reads back.

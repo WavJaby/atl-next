@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: MIT
-//! SPDX gate (source rule `spdx`, source_scan.rs): every file we author carries `SPDX-License-Identifier: MIT` near the top.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! SPDX gate (source rule `spdx`, source_scan.rs): every file we author carries `SPDX-License-Identifier: AGPL-3.0-or-later` near the top.
 //! Exception: a file translated from AOSP's Apache-2.0 sources (the Rust system services) is a derivative work: `Apache-2.0`, accepted only with an attribution line [`DERIVED`] naming the AOSP files right after the tag.
 //! Also the home of the tree the next commit can contain ([`candidate_files`], [`Tree`]): every source rule reads it.
 
@@ -65,8 +65,8 @@ impl Tree {
 }
 
 const TAG: &str = "SPDX-License-Identifier:";
-const OUR_LICENSE: &str = "MIT";
-/// AOSP's licence: the one a derivative file of ours may carry instead of MIT.
+const OUR_LICENSE: &str = "AGPL-3.0-or-later";
+/// AOSP's licence: the one a derivative file of ours may carry instead of AGPL-3.0-or-later.
 const AOSP_LICENSE: &str = "Apache-2.0";
 /// The attribution an `Apache-2.0` file carries on the line after its tag: `Derived from the Android Open Source Project: <tree path>[, <tree path>...]`.
 const DERIVED: &str = "Derived from the Android Open Source Project:";

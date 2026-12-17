@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test gles2-fixture`: the GLES2 test APK (xtask-harness/testdata/gles2), shaped like Cut the Rope's draw path: an Activity with a Java `GLSurfaceView` (EGL14 from the framework), its renderer calling an NDK-built `.so` that draws with GLES2 only and reads back pixels.
 //! The library stands in for a game's native renderer (libctro imports ~39 `gl*` from libGLESv2, no `egl*`); built with NDK clang as jni_fixture.rs builds its fixture, arch from arches.toml.
 //! Static gate, then the runtime use (`xtask test window --stage gles2`, GS2.5: [`apk_libs`] builds the library it puts in the APK):

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The byte-level half of turning a libbinder Parcel into the core's [`WireParcel`](crate::parcel::WireParcel): finding the objects in the data, and naming a binder object by a key.
 //! libbinder does not export its object table (`Parcel::ipcObjects` is private), only the data and the object count (patches/aosp/frameworks/native, `AParcel_getDataWithObjects`), so the offsets are found by their type words, as
 //! atl-parcel-truth's compositor.rs does for the same parcels, and checked against the count.

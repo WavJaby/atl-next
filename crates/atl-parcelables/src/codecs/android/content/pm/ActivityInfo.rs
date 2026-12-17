@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.content.pm.ActivityInfo: content/pm/ActivityInfo.java writeToParcel / ActivityInfo(Parcel), after ComponentInfo. windowLayout (`<layout>`) is ActivityInfo.WindowLayout's writeToParcel behind a presence int.
 
 use crate::parcel::*;

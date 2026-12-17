@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.view.InsetsSourceControl.Array (frameworks/base/core/java/android/view/InsetsSourceControl.java writeToParcel:377-380, readFromParcel:371-375): the controls of a window's
 //! insets (a writeTypedArray) then their sequence number. The controls are not modelled: null (-1) or empty (0) only; a non-empty array is refused. The count is kept as
 //! written so the bytes come back as they were.

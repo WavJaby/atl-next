@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The property-area file, mapped read-only and shared for the rest of the process.
 
 use std::io;

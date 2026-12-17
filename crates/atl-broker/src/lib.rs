@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! atl-broker: the one launcher of sandboxed processes (plan Q5), binderd included: [`Broker::start`] runs it in [`Profile::BinderDaemon`] and holds its admin connection; every [`Broker::spawn`] gets its binderd control connection, registered tagged {uid, host pid}.
 //! Every sandbox is an atl-sandbox launch (atl_specialize::exec) of a plan built here ([`plan_of`]): a user namespace mapping the process's uid and gid, a pid namespace, a minimal root ([`APP_ROOT_DIRS`] read-only, a private `/tmp`),
 //! the caller's mounts over it (`/system`, `/data`, ...), a fresh `/dev` holding the property area at bionic's default path, Landlock over exactly those paths, the profile's [`seccomp`] program last.

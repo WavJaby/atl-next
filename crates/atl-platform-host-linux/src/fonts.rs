@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The desktop's fonts through fontconfig (crate `fontconfig`, linked: fontconfig is a required system library). The config is the one fontconfig itself picks (`FONTCONFIG_FILE`, else the system's `fonts.conf`), read once at [`Fontconfig::new`].
 //! Named instances of a variable font come back as extra patterns with the instance number in the index's high 16 bits; they are folded into their face (the file's own `fvar` describes them).
 //! Languages are matched by listing with `lang=` (FcFontList keeps faces whose langset holds it), never by `Pattern::lang_set`: crate 0.11.0 does not destroy the FcStrSet that call creates.

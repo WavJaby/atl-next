@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! com.android.internal.inputmethod.InputBindResult (InputBindResult.java writeToParcel:283-307): result int, the IME session's strong interface, the accessibility sessions
 //! (-1 = null map), the InputChannel (presence int), id (writeString = String16), sequence, isInputMethodSuppressingSpellChecker. IMMS-lite sends it through
 //! IInputMethodClient.onStartInputResult. Modelled: the no-session results (InputBindResult.error: null session map, no channel); a non-null map or a channel is refused.

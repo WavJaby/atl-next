@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Bit-fields and C++ references against clang's own record layout: the expected values come from
 //! `clang++ -Xclang -fdump-record-layouts-complete` run on the same header, never from bridgegen.
 //! One LP64 and one ILP32 target, so the pointer width really varies.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `host load:` line a test gate prints last, and its reader: the row line takes its stall share and peak from here.
 //! `host load: tier=scope unit=<unit> span=<s>s stalled=<ms>ms own=<ms>ms foreign=<ms>ms late_max=<ms>ms io=<%> mem=<%> peak=<MiB>MiB`; `... unknown (<why>)` in place of the measures when the samples cannot answer; `host load: tier=unscoped unknown (<why>)` without a scope.
 

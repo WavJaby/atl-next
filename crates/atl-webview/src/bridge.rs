@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `addJavascriptInterface` over an engine with no synchronous bridge (webview plan S4.1, W2).
 //! Android's bridge is synchronous (`var r = Android.f(1)` returns the value) and runs the Java method on a background thread (Chromium's "JavaBridge" thread). WebKit offers only async messages, so each
 //! injected method calls the page's `prompt` (captured at injection, so a page override cannot break it) with [`MARKER`] + a JSON call; JavaScript blocks until the provider answers the dialog,

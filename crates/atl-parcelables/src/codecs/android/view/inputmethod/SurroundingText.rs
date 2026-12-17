@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.view.inputmethod.SurroundingText (view/inputmethod/SurroundingText.java writeToParcel:128-133): text (TextUtils.writeToParcel), selection start / end, offset.
 //! Indices are UTF-16 code units into `text`; `offset` is where `text` starts in the editor (-1 unknown). Carried inline by EditorInfo.initialSurroundingText and as the
 //! IRemoteInputConnection.getSurroundingText result (AndroidFuture.rs).

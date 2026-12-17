@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.os.WorkSource (os/WorkSource.java writeToParcel :1162 / WorkSource(Parcel) :125) and its nested WorkChain (writeToParcel :1090 / WorkChain(Parcel) :976).
 //! WorkSource: mNum, mUids (int[], createIntArray null -> empty), mNames (String[] or null), the chain count (-1 = mChains null) and, for a count >= 0, writeParcelableList: the count again, then each chain as a class name (String16) + WorkChain.
 //! A second count that differs from the first is never written by Java and is refused.

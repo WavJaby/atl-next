@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Starting the compositor of an app process: its two service objects are served under AOSP's names by the process's service view (atl-service-view; libgui looks them up there), and its UI agent (ui_agent.rs)
 //! goes to the registry in the system process (atl_services_types::compositor_registry has the protocol). The display comes from the registry (GET_DISPLAY) before the compositor is made; the rest of
 //! the process's environment from its own property area, as atld wrote it.

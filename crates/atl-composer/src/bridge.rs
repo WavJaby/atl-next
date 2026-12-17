@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! libbinder Parcel <-> the core's `WireParcel`, through libbinder_rs's safe accessors only (patches/aosp/frameworks/native: `Parcel::data_with_objects`).
 //! In: the data with the binder objects renamed to keys ([`read_parcel`]; [`atl_libgui_parcel::wire`] for the byte work). Out: a `WireParcel`'s words written after the interface token `prepare_transact` already wrote,
 //! each binder object as the real binder its key stands for ([`write_body`]). File descriptors are taken in (duplicated, kept by the compositor); none goes out yet (a callback never carries one without buffers).

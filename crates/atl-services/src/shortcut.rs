@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `shortcut` service (Context.SHORTCUT_SERVICE, IShortcutService): ShortcutManager's constructor needs it (SystemServiceRegistry getServiceOrThrow), else getSystemService(ShortcutManager.class)
 //! is null (LINE's SplashActivity died on removeAllDynamicShortcuts). SystemServer starts ShortcutService on every device.
 //! Behaviour = ShortcutService (services/core/java/com/android/server/pm/ShortcutService.java + ShortcutPackage.java) for the caller's own dynamic shortcuts, on a device with no launcher that pins or caches

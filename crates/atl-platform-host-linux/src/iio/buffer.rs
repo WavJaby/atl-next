@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The buffered tier: the IIO char device `/dev/iio:deviceN` read as a stream of scans (kernel Documentation/iio/iio_devbuf.rst), where the environment enabled the buffer (udev rule 71). Nothing here writes sysfs.
 //! [`probe`] reads the buffer's state in the design's order (layout, trigger, enabled, clock, node); the first failing step is the fallback label. [`Stream::open`] adds the fresh-data wait (P6).
 //! Scans are decoded by the layout the kernel announces in `scan_elements`, never by a fixed offset. Stamps are kernel clock values mapped to CLOCK_BOOTTIME per read (`ts - (named_now - boottime_mid)`, see [`Stream::stamp`]): no root write, one path for all four clocks.

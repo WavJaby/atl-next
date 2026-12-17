@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Installer slices M3-M4a: the full package parse on AOSP's install path, `ParsingPackageUtils.parsePackage` over the package dir (the cluster branch, as InstallPackageHelper.java:1513 reaches it through PackageParser2),
 //! then `PackageInfoCommonUtils.generate` (AOSP's ParsedPackage -> PackageInfo outside PMS state), returned as upstream parcels in the frames of atl-services-types `installer_output`.
 //! The ParsingPackageUtils.Callback is the api-impl forwarder `org.atl.installer.ParseCallback` (on the VM's class path); every answer it gives is decided here ([`Device`]).

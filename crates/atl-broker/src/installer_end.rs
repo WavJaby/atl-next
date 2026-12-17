@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! How an installer run ended, as a scan and a session take it. The installer (atl-app-launcher installer.rs) exits 0 with its frames when the package parses, and exits 1 with a verdict on stderr when it does not: the parser's `parse error <code>: <message>`, or the native-code choice's `native error <code>: <name>` (PMS's PackageManagerException, e.g. -113 no matching ABI, -131 multi-arch mismatch). Any other end has no verdict: a signal death (a seccomp kill is SIGSYS, named with its audit record by `death`) or an exit without one. PMS skips only a package that fails to parse (InstallPackageHelper "Failed to parse"); a killed installer is AOSP's "Unexpected exception occurred while parsing", which fails the start.
 
 use std::os::unix::process::ExitStatusExt as _;

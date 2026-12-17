@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The per-user package state PMS keeps beside the install (AOSP PackageUserState): today the component enabled overrides of user 0, set by IPackageManager.setComponentEnabledSetting and read by
 //! every resolution through [`is_enabled`] (Packages::enabled).
 //! Persisted as one file the services own, `package-state.json` in the services' state dir (atld `--system-dir`), in [`state_file`]'s envelope (versioned, temp-then-rename, missing/unreadable =

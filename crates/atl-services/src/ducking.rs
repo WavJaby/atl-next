@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The framework duck of the `audio` service: PlaybackActivityMonitor.duckPlayers and its DuckingManager / DuckedApp (PlaybackActivityMonitor.java:815-879, :1190-1312), the policy AOSP runs in system_server.
 //! A ducked uid's started players get the duck VolumeShaper through their IPlayer; restoring the uid reverses it. The gain itself is computed in the player's process by AOSP's VolumeHandler (atl-audioflinger), never here, and never on the host volume.
 //! Plain Rust over [`Players`]: the shaper goes out through a caller's `apply`, which returns whether the player took the call (AOSP's `applyVolumeShaper` not throwing).

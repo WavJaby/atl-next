@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The default user agent (webview plan S5): the CDD 3.4.1 format CTS checks (WebSettingsTest.checkUserAgentStringHelper), every token from a real source.
 //! `Mozilla/5.0 (Linux; Android <release>; <model> Build/<id>; wv) AppleWebKit/<M.m> (KHTML, like Gecko) Version/4.0 Chrome/<a.b.c.d>[ Mobile] Safari/<M.m>`
 //! - release, model, id: `android.os.Build` (VERSION.RELEASE, MODEL, ID), the app's own view of the device.

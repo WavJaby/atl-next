@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `display` service (Context.DISPLAY_SERVICE): the converter's IDisplayManager stub answering for display 0 from the display the Tasks own (tasks.rs `Tasks::display`: computed from atld's `--monitor` and `--declare-display` at start, then from each window's monitor via registry REPORT_MONITOR); registered callbacks hear each change ([`DisplayCallbacks`]).
 //! getStableDisplaySize is its natural size; getDisplayInfo is display 0's record (DisplayManagerService.getDisplayInfo: null for any other id) and getDisplayIds lists display 0; getOverlaySupport is AOSP's no-HWC default; getWifiDisplayStatus is AOSP's status without a WifiDisplayAdapter.
 //! Every other method keeps the stub's default body, so each call is counted by the reply hook (atl-diag) and answered UNKNOWN_TRANSACTION.

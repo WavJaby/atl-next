@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.content.pm.PackageInstaller.SessionInfo (content/pm/PackageInstaller.java writeToParcel :4594 / SessionInfo(Parcel) :3938): a session as getSessionInfo and the session lists answer it.
 //! Field order is Java's. appIcon is read past (the Bitmap codec refuses to encode, so the services answer null).
 

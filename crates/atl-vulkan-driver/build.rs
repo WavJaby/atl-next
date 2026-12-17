@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Generates with atl-bridgegen (bridge controls 1 and 2) `OUT_DIR/hal.rs`: the hwvulkan HAL records (`hwvulkan.h` over libhardware's `hardware.h`) and the Vulkan records the probe passes, with clang's layout asserted.
 
 use atl_bridgegen::buildscript::{HeaderImport, import_headers};

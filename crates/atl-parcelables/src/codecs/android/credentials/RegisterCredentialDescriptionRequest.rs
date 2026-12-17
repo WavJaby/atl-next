@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.credentials.RegisterCredentialDescriptionRequest (core/java/android/credentials/RegisterCredentialDescriptionRequest.java writeToParcel): a typed list of CredentialDescriptions.
 //! One CredentialDescription (CredentialDescription.java writeToParcel): type String8, the element keys as a String list, the CredentialEntries as a typed list. An entry carries a Slice, which has no codec: only a description without entries is read.
 

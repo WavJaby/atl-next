@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #![cfg(atl_nb_identity)]
 //! Spike gate g2 (bridge-1 route N): the guest linker `dlopen`s an NDK-built app library and its native functions run, the host thread intact after each call.
 //! Library: `libatl-jni-test.so` built by NDK r29 for android-29 (native ELF TLS: `__thread` through the guest's `__tls_get_addr`), linked against guest `libc++_shared.so`; it dlopens `libatl-jni-sibling.so` itself.

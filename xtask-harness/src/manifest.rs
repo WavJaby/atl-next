@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! A package's manifest as the gates' oracle reads it, from the APK with AOSP's own `aapt2 dump xmltree --file AndroidManifest.xml` (maintainer D3, 2026-11-03: aapt2 is a build and test time tool). The
 //! product never sees it: the services answer from the installer's parse (atl-services `packages`); gates use it for what to expect and whom to start. No second binary-XML decoder is written
 //! here: this reads aapt2's text.

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # cargo-deny policy for every crate we link. Crate licences only; the licence gate for upstream C/C++
 # sources is a separate xtask step.
 
@@ -14,7 +14,8 @@ ignore = []
 # exception anywhere.
 # Zlib: already on licenses.toml's runtime list (maintainer, 2026-10-31); cxx >= 1.0.190 links it into atl-services through foldhash.
 # ISC: already on licenses.toml's runtime list (maintainer, 2026-10-31); fontconfig's sys crate links libloading (ISC) through dlib, without its dlopen feature too.
-allow = ["MIT", "Apache-2.0", "Unicode-3.0", "Zlib", "ISC"]
+# AGPL-3.0-or-later: our own workspace crates (maintainer 2026-12-17); no third-party crate may use it.
+allow = ["AGPL-3.0-or-later", "MIT", "Apache-2.0", "Unicode-3.0", "Zlib", "ISC"]
 confidence-threshold = 0.93
 # A licence outside `allow` for one crate that is never linked into an artifact: gtk4-rs's build scripts (system-deps -> cfg-expr -> target-lexicon) run at build time only. `Apache-2.0 WITH LLVM-exception` is Apache-2.0 plus a permission to omit its notices from compiled output, and is GPL-3-compatible, so it would be safe in the runtime too; it stays out of `allow` (and out of licenses.toml's runtime list) until a linked crate needs it.
 exceptions = [

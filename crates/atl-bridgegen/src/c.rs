@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Backend: a C header declaring a chosen part of an interface for code built against another C library
 //! (bionic-only API for glibc builds). Prints the functions and constants asked for, the interface's
 //! typedefs and forward declarations they use, and the standard headers their other types come from --

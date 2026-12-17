@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! A buffer's dma-buf layout: what the mapper answers for `PIXEL_FORMAT_FOURCC`, `PIXEL_FORMAT_MODIFIER`, `PLANE_LAYOUTS` and `STRIDE`, and what an importer (GTK's dmabuf texture, an EGL image, the CPU reader) needs.
 //! One definition: the metadata encoder and every importer read it from here, so the two cannot disagree.
 

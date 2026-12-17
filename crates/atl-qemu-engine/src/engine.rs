@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Library load, QEMU's `main`, and guest calls on the CPU state P1's hook hands over.
 
 #[cfg(atl_qe_ret_stub_local)]

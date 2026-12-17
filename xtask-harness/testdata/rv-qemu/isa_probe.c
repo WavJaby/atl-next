@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // rv-qemu model probe (rv_qemu.rs): what a riscv64 process sees of its CPU, through the two probes a tier may use (AT_HWCAP letters, riscv_hwprobe IMA_EXT_0 names), then one V instruction.
 // Lines: `hwcap <letters>`, `hwprobe <names>`, flushed before `vlenb <n>`; on a core without V the vsetvli raises SIGILL after the first two lines (the red control: the model matters).
 // Compiled at the host row's -march: the V instructions alone are enabled, by `.option arch` around them.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask-harness`: the runtime gates (`test`, `run-apk`, `remote`) and the check steps that need product logic. `cargo xtask test|run-apk|remote ...` runs this binary (xtask harness.rs); run it through that alias, not directly.
 //! Links the bootstrap library (xtask) for everything that is not a runtime gate: layout, build dirs, build records, native goals, verdict lines. Its modules reach that code as `crate::<module>` through the imports below.
 #![forbid(unsafe_code)]

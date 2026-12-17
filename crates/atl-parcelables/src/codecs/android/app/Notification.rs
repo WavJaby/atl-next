@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.app.Notification (app/Notification.java Notification(Parcel) :2823-2829 -> readFromParcelImpl :2831-2950; writeToParcel :3454-3504 -> writeToParcelImpl :3506-3680).
 //! Wire: writeToParcelImpl's fields, then the allPendingIntents ArraySet (writeArraySet: int32 count, -1 = null, each writeValue = VAL_PARCELABLE, int32 length, class name, the PendingIntent).
 //! There is no length prefix, so the reader walks every field to find the end; the range it walked is kept as a sub-Parcel (bytes + binder/fd objects, Bundle's `Body`) and written back verbatim:

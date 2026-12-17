@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! arm32 engine spike gates (phase 4 P1), harness-less, on an arm-linux-user PIC build: `start` boots QEMU on its helper thread, whose BOOT trap runs gates (a)-(e) there and parks; the main thread then runs (f). Exit 0 when every gate is ok.
 //! Env (xtask qemu_spike.rs `--arch arm` sets it; without it the run prints SKIP): `ATL_QEMU_SPIKE_SO` = the spike library, `ATL_QEMU_SPIKE_FIXTURE` = the static armv7 guest program (fixture_arm.c), `ATL_QEMU_SIGCHAIN_OBJ` = AOSP libsigchain's object (build.rs links it, cfg `atl_qe_sigchain`).
 //! Expected values come from the fixture's table (fixture_arm.c), never from the engine. One line per gate: `spike-arm: (x) ok` or `spike-arm: (x) FAIL <why>`.

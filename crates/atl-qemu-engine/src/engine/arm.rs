@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! arm-linux-user (arm32 guests, phase 4): the guest registers, AAPCS32 guest calls and the command line of the engine `.so`, core registers only.
 //! Lanes (engine ABI 4.0): r0..r3 = `regs[0..4]` (zero-extended), the stack arguments = `stack[0..16]`, one 32-bit word each at sp + 4i; answer r0 / r1 in `ret` (a 64-bit result's pair). No fp lane: Android armeabi-v7a is softfp, FP values travel in core registers.
 

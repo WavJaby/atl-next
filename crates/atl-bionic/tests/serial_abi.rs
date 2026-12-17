@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `__system_property_serial` of a `prop_info` outside the area, as libcutils trace-dev.inc passes one: a zeroed 96-byte,
 //! 8-aligned stand-in (`empty_pi`). Expected values from bionic `SystemProperties::Serial`, which reads `pi->serial`
 //! (prop_info.h: the first field, an `atomic_uint_least32_t`) whether or not an area is mapped: 0 for the stand-in, what

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test zygote` (prefork plan P1): AOSP's ZygoteInit under atl-app-launcher `--zygote` on the converter's ART forks app children through ATL's Zygote natives (atl-android-runtime zygote.rs);
 //! each child specializes with atl-specialize from the plan this gate sends on the plan channel, runs AOSP's child path (ZygoteConnection.handleChildProc -> ZygoteInit.zygoteInit) and reaches the fixture's main.
 //! The zygote runs as atld starts it (plan S3 zygote profile), under atl-sandbox ([`zygote_plan`]): its own user namespace with the caller's uid mapped to SYSTEM_UID (so the caller is a system_server peer) and every capability, its own pid namespace, the host root read-only, its work dir writable;

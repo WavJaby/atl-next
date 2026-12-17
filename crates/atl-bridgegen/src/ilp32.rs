@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! ILP32 row classes (phase4-32bit P4b): a prototype seen by a guest bionic view and the host view, each parameter and the result put in one [`Kind`] -- what a crossing between the two data models must do to that value. Every layout fact comes from the two views (sizes, offsets, pointer widths as clang computed them), never from a typed-in list; the one named input is the caller's handle-typedef set (an opaque handle spelled as a data pointer, e.g. `EGLDisplay`), each name checked to exist in the guest view and to be used.
 //! A difference no rule names fails with the function and position: there is no default kind.
 //! Equal data models (arm64 guest, LP64 host) classify every position [`Kind::Same`] or fail: the identity rule `report::abi_identical` held, in classifier form.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Gate `sles-bridge` (opensl-es plan slice O1): an NDK x86_64 fixture (`xtask-harness/testdata/sles-bridge/fixture.c`, `libsles-fixture.so`, DT_NEEDED libOpenSLES.so) calls OpenSL ES through the guest proxy `libOpenSLES.so` and the identity engine into the host recorder (`examples/sles_recorder.rs`), which must be the process's `/system/lib64/libOpenSLES.so` (the harness's sandbox root; `xtask test sles-bridge`).
 //! Env: tests/common/mod.rs plus `ATL_NB_TESTLIB` (fixture dir + NDK sysroot lib dir); SKIP without them. The guest proxy's dir `<ATL_NB>/libnative_bridge_guest_libOpenSLES` joins the guest search path here.
 //! Checks (line `sles-bridge: (<c>) ok`; expected values from fixture.c and OpenSLES.h, never from the bridge):

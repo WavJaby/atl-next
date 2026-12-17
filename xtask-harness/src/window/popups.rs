@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Stage `popups` of `xtask test window`: which window of one Task takes a click (xtask-harness/testdata/popups, Main.java), UI mode at scale 1.
 //! The fixture runs one scene at a time: it shows the scene's windows, logs `popups ready <scene> <x> <y>`, logs each window's events as `popups <scene>: <window> <event>` and ends the scene.
 //! `popups scroll <kind> <x> <y>` asks for a scroll there ([`scroll_actions`]).

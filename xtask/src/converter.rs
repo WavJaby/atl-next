@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The Blueprint -> ninja converter `tools/bp2ninja` as Go sees it: one go.work naming this checkout's converter and the pinned Go modules it compiles (`MODULES`; their paths differ per checkout and task copy), offline.
 //! `xtask native` builds it from here; `xtask check` step `converter` gofmt-checks, builds, vets and tests it, so a converter that does not compile fails before any native run.
 

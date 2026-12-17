@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test cts`: the progress metric of the CTS port (maintainer decision 2026-11-03: our own runner drives AOSP's `am instrument`, not Tradefed). One row of cts.toml = one `android_test` module: the converter builds its APK (and the apps it names),
 //! atld installs them next to the android.test.* shared libraries and runs `am instrument -w -r [-e class ..] [-e package ..] <package>/<runner>` as the shell user (instrument.rs: the same run the `test instrument` gate checks),
 //! the INSTRUMENTATION_* text is parsed and classified (cts_report.rs), and `<out>/cts/report.json` holds every module's state and every test's outcome. The summary on stdout is the one-screen version: per module pass/fail/error/ignored/total, then the services' most-hit

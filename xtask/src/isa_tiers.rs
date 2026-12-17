@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `isa-tiers.toml`: run-time ISA tiers of a cross host (route B). A source of a module is compiled with the host row's isa plus one extension, because upstream runs it only behind a run-time CPU check.
 //! Readers: the `tables` check step (`check`), `native` (the converter's input `isa-tiers.json` by `write_converter_file`; the probe `probe` before ninja, gate a), `isa_gate` (`object_row`, `product_row`, `closure`: gate b).
 //! The converter (tools/bp2ninja isatier.go) checks each row's module, src and gate against the tree at the pin, and applies the march to the source.

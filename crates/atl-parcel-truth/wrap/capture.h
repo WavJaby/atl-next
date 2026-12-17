@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Adapters from the cxx bridge (src/capture.rs) to libgui's ScreenCaptureResults. Each converts scalars to AOSP's types and forwards calls to AOSP's own parcel code; no logic (project CLAUDE.md, C++ exception).
 #pragma once
 

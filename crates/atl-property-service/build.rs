@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Generates `OUT_DIR/abis.rs`: the board of the host cargo builds for (every ABI it could run, its ISA and pointer width), from arches.toml through src/abilist.rs (AOSP's board_config.mk rule; its citations live there).
 
 #[path = "src/abilist.rs"]

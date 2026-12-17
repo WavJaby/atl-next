@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! What an app process reads from the desktop, so the broker can show exactly that in the app sandbox.
 //! - the compositor's socket, for the UI side (atl-platform-ui-linux: GTK 4 on Wayland): `WAYLAND_DISPLAY` absolute, else under `XDG_RUNTIME_DIR`, `wayland-0` when unset (libwayland wl_display_connect); the broker forwards both variables (atl-broker app_env::APP_ENV), so the same path resolves inside.
 //! - the PipeWire server's socket, for audio (every app, UI or not): atld names it to the launcher (`--pipewire-socket`), which connects to that path and reads no environment for it.

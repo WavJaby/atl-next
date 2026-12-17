@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The C-ABI IR: one view per arch, every size/align/offset as clang computed it for that arch.
 
 use std::collections::{BTreeMap, BTreeSet};

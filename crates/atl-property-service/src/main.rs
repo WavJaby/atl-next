@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Writes the default property area (crate docs: the set and its sources) to --out, then prints `ATL_PROP_AREA=<--out>` on stdout: the variable an app process maps its area from (atl-android-paths `PROPERTY_AREA_ENV`), for the caller to put in that process's environment.
 //! The file is written beside --out and renamed over it, so a process mapping --out never sees a partial area.
 //! `--dump <area>` instead prints an area file's properties as `getprop` does (`[name]: [value]`, sorted), for a diff against a device's `adb shell getprop`. Read-only.

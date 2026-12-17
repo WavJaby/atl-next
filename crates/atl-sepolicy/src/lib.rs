@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The SELinux decisions ATL makes in the kernel's place (service-access plan D1-D3): the service access table the build derives from the compiled pinned policy (converter goal `atl-sepolicy`,
 //! tool `atl-sepolicy-av`), read here; the context files' format; the AOSP domains ATL's spawns run in.
 //! A decision is on the type fields of the two contexts only: AOSP's MLS policy (`private/mls`) constrains none of the classes the table holds, so the level never changes an answer.

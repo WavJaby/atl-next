@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Bindings of libsepol's access-vector query (`sepol/sepol.h`, `sepol/policydb/services.h`), generated from the installed headers: struct sepol_av_decision and the id types are taken from the
 //! header, not hand-copied. Linked dynamically; build time only (deps.toml row libsepol): nothing of libsepol reaches a shipped binary.
 use std::path::PathBuf;

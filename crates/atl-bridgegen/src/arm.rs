@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! arm (A32) guest thunks for the QEMU engine (phase 4 P4a), aarch64.rs's twin. A binding thunk is two A32 words, `svc #(BIND | id)` then `bx lr`: the svc imm24 carries the binding id, which atl-qemu-engine's trap decode reads (patch 0005 reads the Arm imm24 from the insn). A32, not Thumb: the NB placeholders the thunks replace are Arm-mode code (`target("arm")` stubs, vdso_arm.S), and a caller of either mode reaches a slot through `blx`, returning by `bx lr`.
 //! Emitted forms as for aarch64: [`pool_rust`] for the host pool, [`constants_rust`] for the host constants.
 

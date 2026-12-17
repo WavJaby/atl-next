@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Which physical device the process sees: exactly the one on gralloc's node (atl_gralloc::node), so allocation and rendering agree on one GPU (vulkan plan S2 ideal 2, tier table row "device").
 //! Tiers, probed per device: `drm` -- the device has `VK_EXT_physical_device_drm` and its render node is gralloc's st_rdev; `cpu-device` -- no device is on the node, gralloc chose its node by trial (a node with no rendering device behind it, e.g. vgem, only allocates) and the device is a CPU device: the software renderer, as the GL driver does on that tier.
 //! Anything else -> no device: instances still create, enumeration returns 0 devices, and the refusal names gralloc's node and every device's.

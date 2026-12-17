@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Checkout stamps: the exact mtimes of the land checkout a base was built against, given back to a new build dir's checkout where the content is the same.
 //!
 //! Cargo and ninja key freshness on mtimes: cargo compares a package's max source mtime by equality (`PrecalculatedComponents`) and each source against its dep-info (`ChangedFile`), ninja's glob rechecks compare dir mtimes.

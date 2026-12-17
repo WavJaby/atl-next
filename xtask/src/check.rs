@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask check`: the static + unit test tiers.
 
 use std::path::{Path, PathBuf};

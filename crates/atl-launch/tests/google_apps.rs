@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `google-apps` (plan U1b): the binary's refusals and its wording. A genuinely signed import is gated end to end by xtask-harness (system-scan row `import`).
 #![expect(
     clippy::disallowed_types,

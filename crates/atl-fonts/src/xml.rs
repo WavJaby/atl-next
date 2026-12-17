@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The model as FontListParser's XML (frameworks/base/graphics/java/android/graphics/FontListParser.java).
 //! font_fallback.xml takes a variable family in the shapes SystemFonts.resolveVarFamilyType accepts (one font wght[,ital], or upright + italic fonts wght): `supportedAxes` (readFont 397-407), weight from the axis at draw time.
 //! Every other variable face, and every variable face in the legacy fonts.xml (whose readers know no supportedAxes), becomes static instances at each multiple of 100 inside its wght range ([`Font::styles`]), each with a fixed `<axis tag="wght" stylevalue>` (readAxis 460-469), as AOSP's own fonts.xml lays out Roboto.

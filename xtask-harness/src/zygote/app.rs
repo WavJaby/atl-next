@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test zygote` stage `broker_spawn_app_uses_the_zygote` (prefork plan P3a-2): the system services (binderd, AOSP servicemanager, atl-system-services) start the launcher activity of an installed test package, the harness in atld's place;
 //! its Start answer is `Broker::spawn_app`, so the process is a fork of `Broker::start_zygote`'s zygote. Passes when the package's Application.onCreate runs (inside ActivityThread.handleBindApplication, reached only through a binder connection binderd registered for the child)
 //! with ZygoteInit.main as the bottom frame, the package's uid, and the pid the zygote replied. Measured: spawn_app -> onCreate and spawn_app's own time, the zygote booted before.

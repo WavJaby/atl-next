@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # The Codec2 store an app process serves in-process (audio M1 step 2): AOSP's aidl ComponentStore over the platform store, as IComponentStore/default.
 # C++ is cxx glue (src/bridge.rs) plus wrap/store.{h,cpp}: the construction AOSP's default service does in hal/services/vendor.cpp, with the platform store where that file has its StoreImpl stub. No logic (project CLAUDE.md, C++ exception).
 [package]

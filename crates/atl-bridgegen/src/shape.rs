@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Backend: include wrappers giving the host libc's headers bionic's header shape -- what `#include <h>`
 //! brings in besides `h`'s own declarations. AOSP code built against glibc relies on bionic's includes
 //! (`<stdint.h>` -> `size_t`, `<unistd.h>` -> `ioctl`); a wrapper `h` on the include path does

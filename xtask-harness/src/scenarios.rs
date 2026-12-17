@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Tracked APK scenarios: `xtask-harness/scenarios/<row>.drive`, `<row>` a test-apks.toml key (presence derived from the file, no table column), a drive script (drive.rs) with scenario headers.
 //! `run-apk <row> --scenario` runs one (run_apk.rs `scenario`); `xtask test scenarios` runs every row's as its own run-apk process, sequentially, and collects the `scenario:` lines as check_gates does.
 //! `check` step `tables` runs [`check`] (static: no run): the file names a row, parses, declares a known `control` and its `network`, every `unreachable` carries a reason, every fixed `wait` follows a condition and is under [`FIXED_WAIT_MAX_MS`].

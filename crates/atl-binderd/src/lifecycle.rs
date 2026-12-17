@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Reference counting (nodes and refs), death notifications, thread and process exit. Kernel:
 //! `binder_inc_node_nilocked` binder.c:815, `binder_dec_node_nilocked` :876, refs :1000-1240,
 //! BC_* refcount commands :4065-4209, death commands :4304-4470, `binder_thread_release` :5253,

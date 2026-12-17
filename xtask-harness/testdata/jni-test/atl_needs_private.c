@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // LN3 row 3 fixture: DT_NEEDED libcutils.so (a private platform library; jni_fixture.rs links it --no-as-needed against an empty stub), no bundled copy. AOSP refuses it before initialisation,
 // so the constructor's marker line must stay absent; a load that reaches the constructor logs it (app.rs NEEDS_PRIVATE_MARKER).
 #include <android/log.h>

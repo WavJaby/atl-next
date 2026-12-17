@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- SPDX-License-Identifier: MIT -->
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 <!-- `xtask test window`, stage popups: which window of one Task takes a click. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.example.atlpopups"

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The cxx bridge to wrap/input.h. Scalars and flat slices cross; the adapters build AOSP's PointerProperties, PointerCoords and ui::Transform, and fill a `Message` that Rust reads through accessors.
 //! Shared structs are not used: a C++ adapter cannot name a record the bridge defines, so every record is spelled out as arguments.
 

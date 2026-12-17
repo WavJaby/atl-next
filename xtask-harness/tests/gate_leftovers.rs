@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! A gate that leaves a process running ends in the leftover verdict (main.rs, atl-host-load `Gate::leftovers`); one that leaves none does not. Needs a user systemd that makes scopes.
 #![expect(
     clippy::disallowed_types,

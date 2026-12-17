@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `permission` service (IPermissionController): AOSP's ActivityManagerService.PermissionController (ActivityManagerService.java:6045-6055), registered as "permission" (:1972).
 //! checkPermission(permission, pid, uid) answers from `Permissions::check`, the grants permissionmgr answers from: a null name is denied (ActivityManagerService.java:6195-6196; the AIDL String arrives as Option),
 //! root and system hold every permission (ActivityManager.java:5228-5231), any other uid holds what its granted state holds.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `notification` service (Context.NOTIFICATION_SERVICE): INotificationManager-lite, toasts only (maintainer 2026-11-05, D4 option A). Mirrors NotificationManagerService's toast queue
 //! (enqueueToast:3969-4135, showNextToastLocked, cancelToastLocked:10367, finishToken:4192): one queue for all apps, the head shown; each shown toast hides after its duration
 //! (LONG_DELAY 3.5 s / SHORT_DELAY 2 s, :461-462), and its window token is removed when the app calls finishToken, else after FINISH_TOKEN_TIMEOUT (11 s, :465).

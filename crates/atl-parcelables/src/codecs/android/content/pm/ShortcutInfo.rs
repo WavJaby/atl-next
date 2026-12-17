@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.content.pm.ShortcutInfo (content/pm/ShortcutInfo.java writeToParcel :2415-2470 / ShortcutInfo(Parcel) :2353-2412): the key fields (user, id, package, activity, flags, icon res id, timestamp,
 //! disabled reason), then an int 0 (key fields only: FLAG_KEY_FIELDS_ONLY) or 1 and the rest: icon, title/text/disabled message (CharSequence + res id each), intents and their persistable extras
 //! (writeParcelableArray), rank, extras, bitmap path, four res names, categories (count + String8s, 0 = null), persons, locus id, icon uri, starting theme, excluded surfaces, capability bindings (writeMap).

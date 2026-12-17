@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `lock_settings` service (Context "lock_settings": LockSettingsService) for a device with no lock-screen credential and no recoverable keys.
 //! RecoveryController.getInstance and LockPatternUtils.getLockSettings look the binder up with ServiceManager.getService, so without it gms's KeySyncIntentOperation died on `ILockSettings.setServerParams` of a null.
 //! [`credential_type`] / [`is_secure`] are the one no-credential fact every lock-screen question shares (auth, trust): setLockCredential is not built, so no user ever has a credential.

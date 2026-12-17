@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Step `tables` of `xtask check`: `atl_services_types::app_ops::OPS` and `NUM_OP` equal AppOpsManager.sAppOpInfos at the pin, row by row (default mode, switch op, permission) and in length (`_NUM_OP`).
 //! The pinned Java is read with `git show` at the commit `sources.toml` pins, never the checkout's working tree. Parsing is textual, like `service_mirrors`: comments go first, and each `new AppOpInfo.Builder(...)` chain is read as a sequence of calls, so a call split over lines and two calls on one line parse alike.
 //! A flag-gated permission `Flags.f() ? A : B` takes B: the flag is assumed off, because aconfig values are read only by the converter (atl-parcelables/src/aconfig.rs). The flag names come back so the step prints them.

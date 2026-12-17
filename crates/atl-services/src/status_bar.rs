@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `statusbar` service: StatusBarManagerService's binder for a device with no Android status bar. SystemServer always starts it; without it StatusBarManager's service is null and `requestTileServiceListeningState` (Play services' tile listeners) dereferences it.
 //! The desktop shows no SystemUI bar, so no `IStatusBar` ever registers: every method answers as AOSP does while `mBar` is null. Each method first runs its own checks (permission, `enforceCallingOrSelfPermission(.., "StatusBarManagerService")`; the argument and package checks of the tile requests), then the rest of its body is the `mBar != null` branch, which is skipped.
 //! - requestTileServiceListeningState: the package / user checks for an app targeting past S_V2, then nothing (no bar to ask).

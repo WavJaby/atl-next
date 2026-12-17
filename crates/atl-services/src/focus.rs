@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The process whose window has input focus, as the services learn it.
 //! AOSP: a focus gain of a window that may use an input method reaches the input method service from that window's process (ViewRootImpl.handleWindowFocusChanged -> InputMethodManager onPostWindowGainedFocus): startInputOrWindowGainedFocusAsync when it starts input, else the synchronous startInputOrWindowGainedFocus (WINDOW_FOCUS_GAIN_REPORT_ONLY), which ZeroJankProxy answers null and drops.
 //! Ours, not AOSP (its focus owner is WMS's and InputDispatcher's): every focus gain of a window reaches here by one of those two calls, whose calling pid names the owner; the report-only one counts too. No call reports a loss: the last owner stays until another process gains focus, including while the desktop's focus is outside every app window.

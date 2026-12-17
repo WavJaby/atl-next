@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The EGL / GLES ABI, generated with atl-bridgegen from AOSP's Khronos headers (`OUT_DIR/egl.rs`, `gles.rs`): per function its fn-pointer type, the constants used.
 //! One typing for every host call in the process: this crate's function table and atl-egl-driver (its exports are checked against the same aliases) both use it.
 

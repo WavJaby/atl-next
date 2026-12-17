@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! fdsan (bionic `fdsan.cpp`): a process-wide table fd -> owner tag, checked where an owner exchanges or
 //! closes its descriptor, and the error level deciding what a failed check does.
 //!

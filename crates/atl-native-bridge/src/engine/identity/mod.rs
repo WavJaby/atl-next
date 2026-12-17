@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! x86_64 crossing. Thread pointer = FS base for glibc and bionic alike; FSGSBASE instructions (Linux 5.9+, `HWCAP2_FSGSBASE`) switch it without a syscall.
 //! The engine never writes GS: ART owns it on every thread (`Thread*`, art thread_x86_64.cc `arch_prctl(ARCH_SET_GS)`), and host code -- JIT/nterp Java reached by an up call included -- reads `%gs:` for it.
 //! The thread's `HostThread` is found: host side (FS = host) from host TLS (thread.rs `attach_current`); guest->host and signal entries (FS = guest) from the guest TCB's `TLS_SLOT_NATIVE_BRIDGE_GUEST_STATE` (bionic tls_defines.h, x86_64 slot 10: reserved by bionic for the native bridge, unused by guest bionic itself), written by `init_tcb`; across a crossing's own call, from callee-saved `%rbx` (caller's value kept in the shadow frame).

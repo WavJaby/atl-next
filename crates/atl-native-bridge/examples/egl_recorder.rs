@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Recorder EGL / GLES library for the GS2.2 G1 gates (`egl-bridge`, and the fallback checks of `qemu-gl`): a host stand-in for `libEGL.so` and `libGLESv2.so`, staged as both names (one file). Test-only: a cargo example (cdylib), never staged by `xtask native`; the harness copies it to `/system/lib64/` in its sandbox root.
 //! `eglGetProcAddress` answers three names with a function of this library and NULL for every other: `glGetPathLengthNV` (a GL prototype the bridge describes; QEMU's fallback check, the gate registers no row for it), `eglQueryDevicesEXT` (a prototype with no row in either engine: identity's dedup check) and `glAtlNoDescriptor` (no prototype: the bridge must trap it). The GL functions record their argument words; `rec_take` returns the last call's words.
 #![allow(

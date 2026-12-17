@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The desktop's notification service over the session bus: the freedesktop Desktop Notifications 1.3 service (`org.freedesktop.Notifications`), the baseline tier (notifications plan N1).
 //! One shared connection; each key's desktop id is kept, so a re-post passes it as `replaces_id` and a withdraw closes it. The app's identity travels per call (`app_name`, hint `desktop-entry`).
 //! Tier probe: at connect the name has an owner or is activatable (a desktop that starts its daemon on demand); after that every call re-decides: a call refused because nobody owns the name

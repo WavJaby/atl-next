@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # temple-run 1.43.0 (Google Play, Unity il2cpp, arm64 only -> native bridge). Positions read at 562x900 content.
 # Fresh root: intro flight -> "Thanks! ... 500 Coins" popup over the menu (every fresh root) -> two event popups + a challenge-screen visit while a Global Challenge runs -> menu with idol + PLAY -> run; the tutorial does not wait for a swipe (the runner dies at the first corner and the run restarts by itself).
 size 562 900

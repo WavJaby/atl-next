@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Check step `bootstrap`: a fresh checkout builds `xtask` without product crates or fetched trees.
 //!
 //! Two halves. Structural: every member in xtask's build closure (cargo metadata, non-dev edges) is a definition crate -- no build script, and only definition crates below it; derived from metadata, no hand list.

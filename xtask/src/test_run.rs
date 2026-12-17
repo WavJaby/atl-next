@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The run half of check step `test`: the built test binaries, each admitted by its learned demand (build_pool.rs `acquire_demand`) and run in a managed scope (xtask-harness `test-binary`); the doc tests run under Cargo admission. Compile is the step's own phase (check.rs), listing runs under Cargo admission too.
 //! Args, cwd and environment of each binary are cargo's own: [`record`] stands in as cargo's target runner (<https://doc.rust-lang.org/cargo/reference/config.html#targettriplerunner>) and writes down what cargo gave it instead of running the binary. The recorded set must equal the test executables cargo's messages name, so no binary is lost on the way.
 

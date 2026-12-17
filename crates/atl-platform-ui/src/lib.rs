@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The platform layer's app-process facade: the `atl-platform-ui-api` traits and types, plus the implementation for the target OS as [`PlatformUi`], [`PlatformWindow`], [`PlatformTextInput`], [`PlatformAudioHost`] and [`PlatformPcmOutput`].
 //! Core crates depend on this crate only, so the choice of OS is made here and nowhere else (plan S1); `deny.toml` keeps GTK out of every other crate.
 //! On Linux the implementation is the platform module `libatl_platform_ui_linux.so` (launcher-ui-module plan S2/S3): `module` loads it `RTLD_NOW | RTLD_LOCAL` by file name from the runtime library path on first use, and the `Platform*` types are proxies over its `abi` vtable, so GTK, GLib and PipeWire never join the process's global symbol scope. A missing module or one of another build is `UiError::Unavailable` naming the file: the process runs without UI, as with no display.

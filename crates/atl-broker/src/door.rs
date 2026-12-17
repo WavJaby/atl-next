@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The binder door of adbd's sandbox (plan adbd S3): `adb shell` children are not registered with binderd (adbd is not, and its shell is whatever it forks), so each opens a binder connection of its own through a socket at [`DOOR`]
 //! (`atl-binder-driver`'s `connect()` when it inherits no `ATL_BINDER_FD`). The BROKER listens, not binderd: binderd sits in a pid namespace of its own, where SO_PEERCRED reads 0 for the adb sandbox's processes; the broker, in the host's, reads their host pid.
 //! A connection is accepted, its peer checked to live in adbd's pid namespace, and registered with binderd as `{uid, host pid, sandboxed, shell context}` over the admin connection with the accepted fd as the control connection; the peer's queued Hello is answered once it is registered.

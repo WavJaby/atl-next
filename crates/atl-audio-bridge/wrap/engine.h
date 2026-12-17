@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! AOSP's audio policy engine (libaudiopolicyenginedefault, EngineInterface) with its default config, behind the cxx bridge in src/bridge.rs.
 //! The five IAudioPolicyService queries policy.rs serves: each function forwards to the engine, with AOSP's conversions, and the engine decides the answer. No table, no matcher. The service rules are policy.rs's.
 //! Errors are AOSP's status_t, unchanged. Attributes come in as the AudioAttributes parcelable's bytes; a list goes out as an AIDL parcel: int32 count, then each parcelable (Parcel::writeParcelable).

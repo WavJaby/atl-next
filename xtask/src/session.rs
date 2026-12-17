@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! An interactive run-apk session's wire protocol and its client (`cargo xtask session DIR <command>`). The server is the harness's (xtask-harness drive.rs `serve`), started by `run-apk --interactive DIR`
 //! or `remote run-apk --interactive DIR`; it answers on `DIR/control.sock` ([`CONTROL`]). The client is here, not in the harness: it runs outside the build namespace, which a running session's
 //! checkout holds (delta.rs mount lock), and it needs nothing the product build makes.

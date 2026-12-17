@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The registry's table of app UI: each app process's UI agent (the IUiAgent binder REGISTER hands in, compositor_registry.rs; the interface is atl-services-wire `ui_agent`) and its compositor.
 //!
 //! Keyed per process, never per uid: every process of an app runs its own compositor (launcher step 5b'), and a uid's processes (`android:process`, e.g. `:push`) register each their own. AOSP keys

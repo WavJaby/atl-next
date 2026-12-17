@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test qemu`: the pinned QEMU's `qemu-<target>` (qemu.rs) against ground truth (QEMU bridge plan Q1).
 //!
 //! Hello: `xtask-harness/testdata/qemu/hello.c`, static bionic for the arch, built by the NDK clang; runs under the executable and must print `hello_expected`, which its C source computes. The version check (qemu::execute) runs ahead of it.

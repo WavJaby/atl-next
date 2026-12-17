@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The result side of `xtask test cts`: one `am instrument` session -> a module's state and per-test outcomes, the run's report (`report.json`), its one-screen summary and the comparison with a saved report.
 //! Pure functions over the parsed INSTRUMENTATION_* text (instrument.rs `Session`), so every rule is unit-tested without a runtime.
 //!

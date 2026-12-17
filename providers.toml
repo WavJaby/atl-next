@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Android.bp modules of the host build that are not built from AOSP source as their Android.bp says: who provides them instead, or (`rust_os`) the OS a device Rust crate is built for, or (`defines`) the macros a patched module is compiled with. Unlisted modules are built from AOSP source by the converter.
 # Guest-side libraries (guest bionic, thunks) are the bridge's concern, not this table's.
 #

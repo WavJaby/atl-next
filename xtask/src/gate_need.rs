@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The gate rows' need inputs: each wait's newest quiet passes, the input of its `need` (gate-starved-red-design 2.2).
 //! Kept in the resource ledger (resource_ledger.rs, kind `gate`): one record per (row, wait, attempt) = the attempt's largest took, of a quiet passing attempt. Only a deciding pass enters, so a row adds at most one run per check step.
 //! `attempt` = the check run's name, `.rerun` suffixed for a rerun ([`attempt`]).

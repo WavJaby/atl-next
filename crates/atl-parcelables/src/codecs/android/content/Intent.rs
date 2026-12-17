@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.content.Intent: content/Intent.java writeToParcel / readFromParcel.
 //! The creator-token block exists only while aconfig flag android.security.prevent_intent_redirect is on (`preventIntentRedirect()`): is_fixed_read_only, so framework.jar compiles
 //! the release's value in; the codec takes the same value from aconfig's evaluation of the release (crate::aconfig). `xtask test parcel` fails if framework.jar's value differs.

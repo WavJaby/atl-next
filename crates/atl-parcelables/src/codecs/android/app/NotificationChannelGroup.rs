@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.app.NotificationChannelGroup (app/NotificationChannelGroup.java writeToParcel :128-155, NotificationChannelGroup(Parcel) :94-120), field for field. `writeByte` is writeInt (presence words).
 //! The channel list is `writeParcelable(new ParceledListSlice<>(mChannels))`: the class name, then the slice, so a group carries a nested slice of [`NotificationChannel`]s.
 //! Reading trims id, name and description to MAX_TEXT_LENGTH as the Java reader does; an absent name reads as "" (Java's `mName = ""`).

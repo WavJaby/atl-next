@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.content.pm.ProviderInfo: content/pm/ProviderInfo.java writeToParcel (:163) / ProviderInfo(Parcel) (:193), after ComponentInfo. uriPermissionPatterns and pathPermissions are writeTypedArrays
 //! (generate makes them non-null, PackageInfoCommonUtils.java:441-442).
 

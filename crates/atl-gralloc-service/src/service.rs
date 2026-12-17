@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `IAllocator` on AOSP's own Rust stub (`android.hardware.graphics.allocator-V2-rust`): `allocate2`, `isSupported`, `getIMapperLibrarySuffix`.
 //! The deprecated `allocate(byte[] descriptor, ...)` takes a HIDL-encoded `BufferDescriptorInfo` for mapper 4 ("As of allocator-V2 in combination with AIMAPPER_VERSION_5 this is deprecated & replaced with allocate2", IAllocator.aidl); Gralloc5 never calls it, so it is refused, counted and printed.
 

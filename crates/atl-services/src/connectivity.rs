@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `connectivity` service (Context.CONNECTIVITY_SERVICE): ConnectivityFrameworkInitializer.registerServiceWrappers builds ConnectivityManager only from this binder; without it
 //! getSystemService returns null and apps that never null-check it throw (Cut the Rope's ZSystemInfo.isNetworkAvailable from a native call).
 //! The host's default network is the one network agent while it exists. Its netId: NetIdManager.reserveNetId hands out 100, 101, ... (NetIdManager.java:82-89), so a regained network is a new one to the app.

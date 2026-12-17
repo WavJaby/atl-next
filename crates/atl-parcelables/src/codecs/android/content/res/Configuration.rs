@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.content.res.Configuration: content/res/Configuration.java writeToParcel / readFromParcel; the LocaleList as writeTypedObject of os/LocaleList.java (its language tags, a String8).
 
 use crate::parcel::*;

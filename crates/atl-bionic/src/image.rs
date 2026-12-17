@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Builds property-area files in bionic's format, as bionic's own writer lays them out
 //! (`prop_area.cpp` `add` / `allocate_obj`, `prop_info.cpp`, `SystemProperties::Add`): the same
 //! allocation order and alignment, so guest bionic and `props::Area` read the result. An image is

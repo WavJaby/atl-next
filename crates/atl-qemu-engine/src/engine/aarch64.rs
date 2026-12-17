@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! aarch64-linux-user: the guest registers, AAPCS64 guest calls and the command line of the engine `.so`.
 
 use atl_engine_api::{AtlLanes, LANE_STACK};

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `modules.toml`: architecture modules, checked for equality against the real crate graph. Column
 //! meanings live in that file's header.
 

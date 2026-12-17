@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.view.WindowManager.LayoutParams (frameworks/base/core/java/android/view/WindowManager.java writeToParcel:5302-5365, LayoutParams(Parcel):5379-5441): the window attributes
 //! IWindowSession.addToDisplayAsUser and relayout take. The write order is the Java order, read in the same order (struct literal fields evaluate in the order written).
 //! Not modelled, empty or null only: providedInsets and paramsForRotation (writeTypedArray), kept as their count (-1 null, 0 empty) so the bytes come back as they were.

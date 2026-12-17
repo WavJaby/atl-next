@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # The named Android font families and the desktop font each one follows (plan C7): atld asks the platform layer's FontSource (fontconfig on Linux) and writes /system/etc/font_fallback.xml + the legacy /system/etc/fonts.xml (crate atl-fonts).
 # One row per named family of AOSP's fonts.xml (frameworks/base/data/fonts/fonts.xml `<family name>`); `cargo xtask check` step `tables` fails when the two sets differ, and on a row naming a missing row.
 #

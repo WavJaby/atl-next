@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The kill-default seccomp filters (installer, binderd) against the substituted-call table (atl_broker::seccomp_newer) and the stat family, plus the seccomp death report.
 //! Each probe re-runs this test binary as a child with MODE_ENV set: a filter binds the thread that applies it, and the harness must stay unfiltered. A probe prints one `probe:` line; a kill ends
 //! the child before it. Raw syscalls need `unsafe`, which atl-broker's own crate forbids: hence an integration test, applying the exact bytes the plan carries (atl_broker::seccomp_filter).

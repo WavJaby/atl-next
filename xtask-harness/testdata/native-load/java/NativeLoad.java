@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Test driver of `xtask test native-load` (xtask-harness/src/native_load.rs), run on host ART; never shipped.
 // Every result is one stdout line `nlt <key> <value>`, flushed at once: a register_* call may abort the process, and the lines before it are the measurement.
 // Modes: load <lib> | startreg <lib> <shim> | walk <lib> <shim> <startReg vaddr> <gRegJNI slot vaddr>... | call <lib> <shim> <startReg vaddr> <function vaddr>...; vaddrs in hex, from the library's .symtab.

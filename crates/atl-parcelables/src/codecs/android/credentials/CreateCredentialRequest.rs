@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.credentials.CreateCredentialRequest (core/java/android/credentials/CreateCredentialRequest.java writeToParcel / CreateCredentialRequest(Parcel)): type String8, two Bundles, two booleans, the origin String8.
 
 use crate::codecs::android::os::Bundle::{Bundle, r_bundle, w_bundle};

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Lane descriptors of a JNI function table (Q6-3). Per slot: the lane class of each fixed parameter and of the result, and the variadic flag. A class is the argument as the guest's ABI sees it: its bank (integers and pointers the int bank, floats and doubles the fp bank, each counted in declaration order on 64-bit ABIs) and its width, which a 32-bit ABI places by (AAPCS32: a 64-bit value takes an even register pair) and which converts a value between a 32-bit guest and a 64-bit host (sign- or zero-extension by `signed`; a pointer by the window rules). One class set serves both, so placement and conversion read the same description. The descriptors come from the IR that `jni_tables` reads (build.rs `jni_interface`), so a slot's lanes and its table position share one description.
 //! A `va_list` parameter (the `...V` variants) has its own class: its argument is a pointer to a platform struct, not a lane value, so a route can refuse it by name.
 

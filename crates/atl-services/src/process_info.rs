@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `processinfo` service (ActivityManagerService's ProcessInfoService): media's resource manager asks it for a client process's state and OOM score (frameworks/av media/utils ProcessInfo.cpp `getPriority` / `isPidTrusted`, both `waitForService("processinfo")` -> blocks forever when absent).
 //! Reference: ActivityManagerService.getProcessStatesAndOomScoresForPIDs (AMS :5979-6039). Each pid is the caller's own process as running_processes::state_of_pid numbers it; its state is the process's uid_state::process_state.
 //! A pid that is no attached process of the caller's sandbox answers NONEXISTENT with INVALID_ADJ (AMS :6024-6028; libmedia then consults its override map). Scores: no OomAdjuster numbers yet (plan P1), so every found process answers FOREGROUND_APP_ADJ.

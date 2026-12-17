@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `mallopt` as bionic's allocator answers it (scudo, `wrappers_c.inc` `mallopt`), over glibc's heap, which has none of bionic's options.
 //! `M_PURGE` / `M_PURGE_ALL` release free memory to the OS (`trim`) and answer 1; `M_DECAY_TIME` takes bionic's -1, 0 and 1 (answer 1, after a purge as scudo does before it changes the interval); `M_LOG_STATS` answers 1 (nothing is logged: glibc has no allocator statistics log).
 //! Every other option answers 0, as scudo's `default:` does for what it does not tune, so glibc's own option numbers (`M_ARENA_MAX` -8 ...) never reach glibc.

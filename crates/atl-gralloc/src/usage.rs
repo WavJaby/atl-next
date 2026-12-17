@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `android.hardware.graphics.common.BufferUsage` bits (BufferUsage.aidl) and which of them the allocator honours.
 
 /// `CPU_READ_MASK`, `CPU_WRITE_MASK`: the values 0 (never), 2 (rarely), 3 (often) in the low nibble / its shift by 4.

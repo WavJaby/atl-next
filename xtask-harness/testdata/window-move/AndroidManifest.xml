@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- SPDX-License-Identifier: MIT -->
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 <!-- `xtask test window`, stage move: the window fixture (java/ links to it) with the watch process. The first instance starts Watch (meta-data atl.watchProcess), a second process with no
      window that runs before the move and must hear it with its own SurfaceFlinger already on the moved display (xtask-harness/src/window/move_output.rs watch). The relaunch for the move
      starts Moved as in the window fixture. -->

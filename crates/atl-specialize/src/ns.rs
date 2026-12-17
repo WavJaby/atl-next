@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The namespaces: user + mount, net without INTERNET, ipc + uts + cgroup when isolated, pid in the exec shape. `uid` mapped onto the caller's own uid and gid (an unprivileged single-line map),
 //! or by the launching side while the launcher blocks ([`crate::IdMap::External`]).
 //! After unshare the process holds every capability in its new user namespace, until confine drops them; no exec happens, so nothing resets them earlier.

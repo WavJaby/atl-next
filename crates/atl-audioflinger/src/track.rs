@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! A track's shared memory and its IAudioTrack (AOSP AudioFlinger's TrackBase and TrackHandle, Tracks.cpp / AudioFlinger.cpp).
 //! The region is a memfd: the control block (`audio_track_cblk_t`) followed by the streaming buffer, the layout AOSP's TrackBase allocates (Tracks.cpp, ALLOC_CBLK). The client maps it through getCblk and writes into it; the server maps the same region (atl-audio-bridge), and the output's mixer reads it. A static track's buffer is the client's own (its sharedBuffer fd), mapped by createTrack.
 //! start/pause/stop/flush drive the track in the mixer (output.rs, atl-audio-bridge `Control`) as AOSP's Track does for a normal mixed track: stop lets a streaming track play out what the client wrote before it, flush discards unread frames.

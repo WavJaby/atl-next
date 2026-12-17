@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- SPDX-License-Identifier: MIT -->
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 <!-- `xtask test window`, stage widgets: the widget gate's app. Real resources (res/): a LinearLayout with a TextView, a Button, an EditText and a ListView, under the stock Material theme, no action bar.
      Software drawing (hardwareAccelerated off), so the window path needs no GPU; the gate checks layout, pixels, clicks, focus and the list's scroll. -->
 

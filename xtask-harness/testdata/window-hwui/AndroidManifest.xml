@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- SPDX-License-Identifier: MIT -->
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 <!-- `xtask test window`, stage hwui: the window fixture (java/ links to window's) hardware accelerated. No hardwareAccelerated attribute: targetSdk >= 14 defaults it on (ActivityInfo.FLAG_HARDWARE_ACCELERATED), so ViewRootImpl draws through hwui's RenderThread and EGL. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.example.atlwindow"

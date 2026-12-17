@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `__system_properties_init` as bionic defines it (system_property_api.cpp, `SystemProperties::Init`):
 //! 0 once the area is mapped, -1 when it cannot be, a failure not kept (a later call retries), a success
 //! kept (later calls return 0), errno untouched. Own binary: the store is mapped once per process.

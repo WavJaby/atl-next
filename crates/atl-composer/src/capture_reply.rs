@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The reply of `captureDisplay` / `captureDisplayById` (AOSP ISurfaceComposer, both oneway): the arguments are checked (capture.rs), the window's picture is read back on the display thread, written into a
 //! gralloc buffer the allocator service makes, and answered on the listener as ScreenCaptureResults. The picture is the window content as the toolkit renders it (`Window::capture`), so the buffer is the window's size.
 //! A refusal, or a failed readback or allocation, is answered the same way, in the reply's fence status: a oneway call has no caller to return an error to (SurfaceFlinger does the same).

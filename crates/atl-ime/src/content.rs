@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! A field's EditorInfo.inputType as the toolkit's content purpose and hints (IME study §5). Constants: core/java/android/text/InputType.java at the pin.
 //! No toolkit purpose for dates and times (GTK has none): they stay free-form. Multi-line has no GTK hint either.
 

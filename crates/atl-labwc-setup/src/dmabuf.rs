@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Does the compositor import a client dmabuf: one gbm buffer from a render node, sent through `zwp_linux_buffer_params_v1.create` (linux-dmabuf-unstable-v1.xml), whose refusal is the `failed` event,
 //! not the protocol error `create_immed` raises (a GTK toplevel's first frame through Mesa's EGL, which ends the client: Gdk Error 71). A remote run asks this before atld starts (remote.rs `dmabuf_probe_sh`).
 //! Capability, not identity: wlroots 0.17.1 labwc on PowerVR AXM advertises AR24 / XR24 and refuses every buffer (measured 2026-11-28, `Failed to import DMA-BUF FD: Invalid argument`); wlroots 0.19 on BXM imports.

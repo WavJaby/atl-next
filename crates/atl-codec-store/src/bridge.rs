@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The cxx bridge to wrap/store.h: the store's AIBinder crosses as a +1 raw pointer; libbinder_rs owns it on the Rust side.
 
 #[cxx::bridge(namespace = "atl::codec")]

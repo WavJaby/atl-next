@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Framebuffer 0 = the window surface's FBO. hwui and GL apps draw to the window by binding framebuffer 0 and read the binding back to tell "the window" from their own FBOs (hwui SkiaOpenGLPipeline: `fFBOID = 0`, GL_FRAMEBUFFER_BINDING);
 //! on the host that name is the surfaceless context's empty default framebuffer. So eglGetProcAddress answers these entries with wrappers that translate between 0 and the FBO while a window surface is current on the thread, and the host's own entries otherwise:
 //! bind 0, binding queries, invalidate / discard naming GL_COLOR / GL_DEPTH / GL_STENCIL, GL_BACK in draw / read buffers, delete / isFramebuffer of the FBO's name. Every other GL entry is the host's directly.

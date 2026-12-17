@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `aosp-prune.toml`: directories of the AOSP tree the converter must not scan, and the marker that hides
 //! them. `xtask native` places the markers before every round. Column meanings live in that file's header.
 

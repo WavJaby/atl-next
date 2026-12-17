@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.content.ComponentName as a Parcelable (content/ComponentName.java writeToParcel / ComponentName(Parcel)): two String16s, package then class; both are non-null (the reading constructor checks).
 //! The type is `parts::ComponentName`, which Intent and the launch items already use through the static `writeToParcel(ComponentName, Parcel)` helper (a null name is a null package); AIDL parcelable
 //! arguments (IActivityManager.startInstrumentation's className, IPackageManager.getInstrumentationInfoAsUser's) take this form, with the null flag libbinder_rs adds.

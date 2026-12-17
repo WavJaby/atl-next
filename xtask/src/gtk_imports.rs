@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The UI module cdylibs import no GTK/GDK/GSK name outside the GTK 4.14 baseline (gtk-baseline.toml). One check ([`check_staged`]) on the files the harness staged (gate_build.rs), two callers:
 //! check's gates row gtk-imports (xtask-harness ui_module.rs `gtk_imports`, on the prebuild's staging), and a runtime run's staging (atld_run.rs, `stage_module` + `stage_webview`), so a cross host's
 //! modules (riscv64, built only when a remote run stages them) are gated too and the run refuses a module importing a newer name.

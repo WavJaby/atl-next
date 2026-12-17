@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Run dirs: regenerable run data (app data roots, bulky one-off outputs) of a checkout, kept apart from its evidence (logs, screenshots: `out/<task>/`, out_tasks.rs) and never cited by a report.
 //!
 //! Run dir: one per checkout, keyed by the build dir's id (out.rs `checkout_id`), made on first use by `out show --run` or an app run's [`fresh_root`]. Two capability tiers of one interface (the dir path a command prints), chosen when the dir is made and never re-decided while it exists:

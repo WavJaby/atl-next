@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Scripted BC -> BR streams for simulated processes. Expected streams are written out from the uapi
 //! and the kernel's behaviour (binder.c v6.12, cited per test), never produced by binderd itself.
 

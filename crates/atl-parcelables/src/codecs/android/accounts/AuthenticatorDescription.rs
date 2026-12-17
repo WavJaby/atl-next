@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.accounts.AuthenticatorDescription (accounts/AuthenticatorDescription.java writeToParcel :127-134 / the Parcel ctor :94-101): type and packageName as String16, labelId, iconId,
 //! smallIconId, accountPreferencesId as int32, customTokens as a byte (Parcel.writeByte: an int32 on the wire, read back as `== 1`). The account service sends them (getAuthenticatorTypes);
 //! the installer reads them from each package's `<account-authenticator>` (atl-app-launcher `package.rs`). Both strings may be null on the wire; AOSP's equals/hashCode then fail, so no check here.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.content.pm.Checksum (content/pm/Checksum.java, writeToParcel / Parcel constructor): IPackageInstallerSession.setChecksums' array elements.
 
 use crate::parcel::*;

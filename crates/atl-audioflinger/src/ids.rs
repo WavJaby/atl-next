@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! AudioFlinger's unique ids, as AOSP's `AudioFlinger::nextUniqueId` makes them (AudioFlinger.cpp:3933): base | use, the base stepping by AUDIO_UNIQUE_ID_USE_MAX per id of one use, so the low bits name the use.
 //! AOSP's counters start at USE_MAX, so every id is nonzero (AUDIO_SESSION_ALLOCATE and AUDIO_IO_HANDLE_NONE are 0).
 

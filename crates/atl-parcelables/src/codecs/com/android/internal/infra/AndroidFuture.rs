@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! com.android.internal.infra.AndroidFuture (core/java/com/android/internal/infra/AndroidFuture.java writeToParcel:513-546, AndroidFuture(Parcel):92-108): a future that crosses binder.
 //! Wire: bool done; not done -> strong binder of an IAndroidFuture the receiver completes (oneway complete(AndroidFuture done-form)); done -> bool failed; failed -> writeThrowable (:560-589);
 //! else Parcel.writeValue(result): int32 type, and for VAL_PARCELABLE an int32 length prefix, the class name String16 (writeParcelable) and the parcelable's writeToParcel.

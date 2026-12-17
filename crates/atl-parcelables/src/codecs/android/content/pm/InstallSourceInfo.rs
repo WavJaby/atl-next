@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.content.pm.InstallSourceInfo (InstallSourceInfo.java, writeToParcel / Parcel constructor): IPackageManager.getInstallSourceInfo's answer.
 //! The initiating package's SigningInfo (writeParcelable) is modelled only as null: ATL records no installer, so the services never send one; a non-null one is refused and counted.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The process's property store: one area, mapped by `__system_properties_init` or on first use.
 //!
 //! bionic maps the area in `__libc_init_common` (`SystemProperties::Init`); a process here has no such

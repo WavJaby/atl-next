@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The new root: a tmpfs on the stage dir; a fresh procfs, tmpfs dirs, devpts instances and the plan's binds from the zygote's view, ancestors before descendants ([`ordered`]; binds recursive: the zygote's mounts are locked in the new user namespace, and a locked tree binds only whole);
 //! then `pivot_root` and the old root detached.
 //! A read-only bind is remounted with the source's locked flags kept (nosuid, nodev, noexec, atime): a remount that clears one is refused (EPERM) in a user namespace.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The sampler: one thread reads the system PSI, the gate's scope and the busy CPU of the gate's allowed set every [`SAMPLE_PERIOD`]; [`Samples`] answers over a [`Span`].
 //! Stamps: `at_ns` CLOCK_MONOTONIC (the clock frame times are on), `wall_ns` CLOCK_REALTIME, both the midpoint of a clock bracket around the gate's reads (`read_with`).
 

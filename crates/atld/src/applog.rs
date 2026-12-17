@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Bounded capture of an app process's stdout + stderr (liblog's stderr sink among them) into its `log/<name>.log`. An app's output is not ours to trust: a warning stack logged in a loop
 //! (Doodle Jump's BillingClient) wrote 9.5 GB in 90 s and filled the disk. Mirrors systemd-journald (journald.conf(5)), the Linux convention (maintainer decision 3):
 //! - `RateLimitIntervalSec=` / `RateLimitBurst=`: at most `burst` lines per `interval` per process; the rest of the window is dropped, and when the window ends one line records it,

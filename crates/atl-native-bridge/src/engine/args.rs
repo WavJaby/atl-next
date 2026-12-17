@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The kernel argument block the guest linker reads (bionic `KernelArgumentBlock`): `argc`, argv pointers, NULL, envp pointers, NULL, auxv pairs, AT_NULL -- the layout fs/binfmt_elf.c `create_elf_tables` puts at the initial stack pointer, every entry one `elf_addr_t`: the guest word (4 bytes for a 32-bit process, 8 for a 64-bit one).
 //! auxv = the kernel's for this guest (`Active::kernel_auxv`: hwcaps, page size, clock tick, ids, AT_SECURE, AT_RANDOM, AT_MINSIGSTKSZ as the kernel -- or QEMU, for an emulated guest -- gave them) with the entries that describe the image replaced as the kernel sets them for a directly run interpreter: AT_PHDR/AT_PHNUM/AT_PHENT = the linker's, AT_BASE = 0, AT_ENTRY = the linker's entry, AT_EXECFN = its path; AT_SYSINFO_EHDR = the NB vdso.
 //! One allocation from the engine (`Active::reserve`): the words, then the argv/envp strings, so a 32-bit guest can address all of it. Never freed: bionic keeps pointers into it for the process's life (`environ`, `__libc_shared_globals()->auxv`).

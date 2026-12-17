@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The ping hold (display-thread plan D3): a compositor's `xdg_wm_base.ping` is answered only after the app's main Looper ran a liveness token, so a blocked main thread answers none and the desktop shows its own "not responding" dialog, whatever thread the toolkit runs on.
 //! GDK pongs inside its own ping listener and has no API to defer it (GTK 4.14.5 and 4.18.6 `gdk/wayland/gdkdisplay-wayland.c` `xdg_wm_base_ping`). So this module exports libwayland-client's `wl_proxy_add_listener` (public ABI, not variadic): libgtk's call binds here, because the module precedes libwayland-client in its RTLD_LOCAL group and libwayland-client is not in the process's global scope.
 //! Every call is forwarded to the real function (`dlsym(RTLD_NEXT)`); for the first `xdg_wm_base` proxy only, GDK's listener and data are kept and a one-entry listener installed whose `ping` holds the serial.

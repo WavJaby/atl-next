@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The activity service's delayed messages: AOSP's Handler.sendMessageAtTime / removeMessages on uptime (ActivityTaskSupervisor's KILL_TASK_PROCESSES_TIMEOUT_MSG is one), run by one thread instead of a sleeper thread per timeout.
 //! [`DelayQueue`] is the rule and reads no clock: deadline order, FIFO at an equal deadline (MessageQueue.enqueueMessage), due when `at <= now` (MessageQueue.next).
 //! [`AmHandler`] is the thread: it pops each message when due and calls `dispatch` with no lock of its own held, so the dispatch may take the service's state lock.

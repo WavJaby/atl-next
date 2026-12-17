@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.credentials.UnregisterCredentialDescriptionRequest (core/java/android/credentials/UnregisterCredentialDescriptionRequest.java writeToParcel): the same wire as the register request.
 
 use crate::codecs::android::credentials::RegisterCredentialDescriptionRequest::CredentialDescription;

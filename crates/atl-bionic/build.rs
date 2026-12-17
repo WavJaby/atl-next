@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Generates, with atl-bridgegen from bionic's pinned sources, for the target cargo builds for:
 //! - `OUT_DIR/capi/include/<header>`: C declarations of the bionic-only API this crate implements, for
 //!   AOSP code built against glibc (cargo-c installs them; the converter puts them on device compiles).

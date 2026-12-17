@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Free space of the Windows drive that holds this WSL distro's virtual disk (ext4.vhdx): one of the disks `disk_floor` checks before `native`.
 //!
 //! WSL cannot see the vhdx's own headroom: the ext4 inside reports the vhdx's virtual size, while the file grows on the host drive and a full host drive fails writes in

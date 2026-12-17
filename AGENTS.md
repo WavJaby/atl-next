@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: MIT -->
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 # AGENTS.md -- coding conventions
 
 Applies to every agent and worker working in this repo. Tools enforce; this file only explains. **Definition of done for any change: `cargo xtask check` passes** (`cargo xtask check --help` lists its steps). Every worker runs it before handing back, except a stop at its context cap: that hands back a state note, and the continuation worker runs it.
@@ -37,16 +37,17 @@ Applies to every agent and worker working in this repo. Tools enforce; this file
 
 ## Licence
 
-Goal: our code is MIT; third-party components keep their own licences; copyleft is confined, not banned. `licenses.toml` holds the detail.
+Goal: our code is AGPL-3.0-or-later, also offered under a commercial licence by the copyright holder (dual licensing); third-party components keep their own licences; copyleft is confined, not banned. `licenses.toml` holds the detail.
 
-- No GPL-3 code linked into the runtime (ART process, `atld`, our libraries) unless it carries a listed exception: `<id> WITH <exception>` in `licenses.toml` (e.g. GCC Runtime Library Exception, Bison exception).
-- The one named exception is the QEMU bridge: a separate `dlopen`ed `.so`, distributed as GPL-3.0-or-later. Every licence in a process that loads it must be GPL-3-compatible; `licenses.toml` keeps the runtime allow list a subset of the bridge's. That is why OpenSSL-licensed BoringSSL and dng_sdk (field-of-use patent grant) are not shipped; wolfSSL is out (Conscrypt/BoringSSL instead).
+- No third-party GPL-3 code linked into the runtime (ART process, `atld`, our libraries) unless it carries a listed exception: `<id> WITH <exception>` in `licenses.toml` (e.g. GCC Runtime Library Exception, Bison exception).
+- `AGPL-3.0-or-later` is our own code's licence and the only AGPL id the runtime allows; the gate reads only the SPDX id, so a third-party AGPL file would pass it: none may be added (it would block the commercial licence). Copyright holder: WavJaby, sole author at the relicensing (2026-12-17); contributions from others need a licence grant that keeps the commercial offer possible (open: CONTRIBUTING).
+- The one named exception is the QEMU bridge: a separate `dlopen`ed `.so`, distributed as GPL-3.0-or-later. Every licence in a process that loads it must be GPL-3-compatible (our AGPL-3.0-or-later code combines with it through section 13 of both licences); `licenses.toml` keeps the runtime allow list a subset of the bridge's. That is why OpenSSL-licensed BoringSSL and dng_sdk (field-of-use patent grant) are not shipped; wolfSSL is out (Conscrypt/BoringSSL instead).
 - No GPL-2.0-only code without a linking exception anywhere in a process. `GPL-2.0-only WITH Classpath-exception-2.0` (libcore `ojluni`, libjdwp) is allowed: the exception permits linking with independent modules of any licence.
 - Optional user-system libraries loaded at runtime via `dlopen` behind a seam (e.g. distro ffmpeg, GPL-3) are allowed.
 - Before any binary with GPL code (QEMU bridge, libcore) is distributed, its corresponding source must be obtainable: the repo public, or a source archive of pins and patches.
 - Build-time licence gate: fails on a GPL-2.0-only file without a linking exception in the compiled set, and on any undeclared licence. The checked set is what reaches a shipped binary: linked objects (by symbol), headers pulled in through depfiles, Java sources, resources, guest code. A file's licence is its SPDX tag, else its notice identified by deterministic phrase rules, else an explicit per-path entry in `licenses.toml`. An unrecognised notice fails; no similarity guessing (askalono-style matching confuses GPL-2 and GPL-3 notices).
 - Patches carry the licence of the file they patch: AOSP Apache-2.0; QEMU `GPL-2.0-or-later`. Never the deprecated SPDX id `GPL-2.0`, which means GPL-2.0-only.
-- A file translated from AOSP source stays Apache-2.0 and names its source. Its crate sets `license = "MIT AND Apache-2.0"`.
+- A file translated from AOSP source stays Apache-2.0 and names its source. Its crate sets `license = "AGPL-3.0-or-later AND Apache-2.0"`.
 
 ## Tables
 
@@ -92,7 +93,7 @@ Goal: our code is MIT; third-party components keep their own licences; copyleft 
 - No Python of our own (maintainer, 2026-10-29).
 - Upstream build tools run as-is, never extended or wrapped: meson (QEMU; Mesa, whose only supported build is meson), CMake (upstream BoringSSL; llvm-project runtimes libcxx, libcxxabi, libunwind, compiler-rt builtins for the bionic targets), AOSP genrule scripts (Python, run by upstream's build).
 - Soong is retired (2026-11-04, `a84d9b6`): never run it. The converter reads Soong's Go sources as the reference for build behaviour only.
-- Every file carries an SPDX header; our code is `MIT`.
+- Every file carries an SPDX header; our code is `AGPL-3.0-or-later`.
 
 ## Format
 

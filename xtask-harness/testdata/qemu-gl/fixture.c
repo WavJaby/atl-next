@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Guest side of the Q7-4 GL lanes gate (xtask `test qemu-gl`): a static executable. main hands the host a table of entries through BOOT; the host calls each with x0 = the pool address of one GL proxy binding, and the entry calls it through the NDK header's PFN type, so the arguments sit where NDK clang puts them for that GL prototype (fp in s-registers, the ninth integer on the stack).
 // The host's recorder checks every argument bit for bit against the literals in tests/qemu_gl.rs (which repeat them). Each entry returns 0, except qg_path_length: the bits of the float the binding answered.
 #include <GLES2/gl2.h>

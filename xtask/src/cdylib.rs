@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Workspace libraries a runtime process `dlopen`s by file name through LD_LIBRARY_PATH (`mapper.atl.so`, `libatl_native_bridge.so`): built by plain cargo, no converter link.
 
 use std::path::{Path, PathBuf};

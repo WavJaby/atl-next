@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `Readback` tier counter: frames copied, plus the cost of each copy, one line per >= 1 s of readback activity (never per frame) and one at the first frame, so a run shows the tier ran before its first period ends.
 //! Line: `readback_frames=<total> ms=<period> frames=<n> sync_us=<mean>/<max> read_us=<mean>/<max>`; `read` = `glReadPixels` into the buffer's CPU mapping (returns once the GPU finished: GPU wait + transfer + the CPU write), `sync` = the dma-buf SYNC_START + SYNC_END pair around it.
 

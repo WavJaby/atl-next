@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- SPDX-License-Identifier: MIT -->
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 <!-- `xtask test app`: the cross-package start's callee (app.rs XPKG rows), a second package the fixture app starts activities of. No launcher: it only starts as a callee, in a process of its own
      without a Task, or (PeerTask, a process of its own) by a NEW_TASK start of the app's launch intent. Software rendering: the visible activity's window is refused before any frame. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"

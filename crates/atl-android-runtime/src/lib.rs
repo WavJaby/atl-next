@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `register_*` functions of the `libandroid_runtime` sources ATL does not build (providers.toml row `libandroid_runtime`, `srcs`), which `AndroidRuntime.cpp` calls from its `gRegJNI` table, failing start-up on a negative result.
 //!
 //! - `android_hardware_camera2_DngCreator.cpp`: links Adobe's dng_sdk, whose patent licence covers DNG use only (field of use), which the GPL-3 QEMU bridge in the same process cannot accept.

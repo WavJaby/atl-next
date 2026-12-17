@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The licence gate over `xtask native`'s build (CLAUDE.md licence rules): every file that reaches a shipped artifact carries a licence licenses.toml allows in it.
 //! It is one edge of build.ninja (bp2ninja -licence-gate), so ninja alone decides when it runs: `xtask licence-gate` (hidden, `run_edge`) reads the edge's inputs from its rspfile, writes the report (`$out`, JSON) and,
 //! as its depfile, every file it read or reached plus its own binary and tables, so a changed artifact, reached file, licence header, licenses.toml row or gate build reruns it and nothing else does.

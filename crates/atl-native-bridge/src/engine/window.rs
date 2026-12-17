@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! ILP32 software rendering: `ANativeWindow_lock` / `ANativeWindow_unlockAndPost` (build.rs `ILP32_PROXY_SHIMS`). The host's locked buffer (`bits`) is host memory above 4 GiB the guest cannot address, so the guest draws into a window copy: lock copies the host buffer in (native_window.h: the buffer keeps the previous frame's pixels outside the dirty region, so a partial redraw needs them), unlockAndPost copies it back out, then posts.
 //! Why a copy and not the host buffer mapped below 4 GiB: between lock and post the buffer is dequeued, owned by this producer alone, so the copy is never read concurrently; mapping it low would need every host allocator (gralloc, dmabuf heaps, Surface's own) to place its CPU mapping below 4 GiB, a change across the host stack. Cost: two frame-sized copies per locked frame.
 //! One window per host ANativeWindow, grown as the buffer grows, kept for the next frame (a frame-rate lock reuses it). Never given back: the window object is reference-counted on the host, so no call says it ended.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! atl-egl-probe (P0a of the system-EGL adapter): can the host's EGL render into a gralloc dma-buf that we read back ourselves?
 //! Per (allocating DRM node, rendering EGL device) pair: allocate RGBA_8888 through gralloc's GBM backend, pre-fill it on the CPU with [`POISON`] (so a render that never lands reads as a mismatch),
 //! import it as an EGLImage, bind it to a texture + FBO, draw [`FILLS`] as scissored clears, export a native fence, round-trip it (EGL import -> GPU wait -> CPU wait), poll it as a sync_file,

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test jni-fixture`: the bridge-1 JNI fixture (xtask-harness/testdata/jni-test), a stand-in for third-party app native code, built with the NDK's clang against bionic + libc++_shared exactly as an app's CMake/ndk-build would.
 //! Two variants, because the TLS model depends on minSdk: [`EMULATED_TLS_API`] compiles `__thread` to emulated TLS (`__emutls_get_address` import, no PT_TLS), [`ELF_TLS_API`] (the first level with ELF TLS in bionic) to native TLS (`__tls_get_addr`, PT_TLS).
 //! The M2 test APK (`xtask test app --fixture-api`) packages either variant into `lib/<abi>/`, its API level as the APK's minSdk.

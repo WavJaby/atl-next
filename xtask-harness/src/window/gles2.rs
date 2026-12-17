@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Stage `gles2` of `xtask test window` (GS2.5): the GLES2 fixture (xtask-harness/testdata/gles2, Main.java) in UI mode on the gate's compositor, its `.so` a guest library through the native bridge, so every GL call crosses it and the frame reaches the window's picture ([`capture::Probe`]).
 //! Sub-gates ([`checks`]): `probe` (the window acked, the fixture read back, the picture settled), `readback` (the app's glReadPixels at each probe is the expectation), `composed` (the picture at each probe is the expectation), `present` (no failed present), `balance` (the fixture worker's exit, and the bridge's exit accounting; break `--break-no-detach`).
 //! The expectation is [`gles2_fixture::PROBES`], worked out from the scene in Main.java. GL's window origin is bottom-left, the picture's top-left: probe (x, y) is in the picture at row `height - 1 - y`, `height` the window's opening height (the picture's size, checked).

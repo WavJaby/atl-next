@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `uimode` service (Context.UI_MODE_SERVICE): UiModeManager's constructor needs it (getServiceOrThrow), else getSystemService returns null (Angry Birds 2's vungle getDeviceBody casts it unchecked and dies).
 //! Behaviour = UiModeManagerService.mService with nothing ever changing: the mode type and night mode are read from the global configuration's uiMode ([`activity::GLOBAL_UI_MODE`], the one source),
 //! as AOSP's service is what writes that uiMode. Locks off (config_lockUiMode / config_lockDayNightMode default false), contrast 0 (Secure.CONTRAST_LEVEL default), force invert off.

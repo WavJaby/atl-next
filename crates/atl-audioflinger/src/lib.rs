@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! AudioFlinger and AudioPolicyService in the app process (game audio A1a, A1b, A2): the two binders AOSP's audio clients look up by name. They answer the calls that give ids, the output's rate, frame count and latency, and the routing to the output; createTrack hands out a track (`track.rs`) with its control block and an IAudioTrack; the tracks are mixed into one PCM output (`output.rs`), whose granted rate and quantum the served profile is.
 //! The interfaces are AOSP's AIDL (libaudioclient `aidl/`), compiled by the converter into `atl_audioflinger_stubs`. Calls not answered here stay UNKNOWN_TRANSACTION and are counted (atl-services counters).
 //! Served by [`serve`] at launch, after `atl_service_view::install` (atl-app-launcher). The PCM output opens on its first use, so an unreachable audio server fails tracks, never the launch. Core crate: `unsafe` nowhere.

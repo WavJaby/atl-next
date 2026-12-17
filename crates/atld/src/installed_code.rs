@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Which installed package an install session would reinstall unchanged. The data root keeps each package's code (`apps/<package>/apk`, atl-data-root) across runs; it is the install record, and
 //! the only one: a session whose APKs equal one package's installed APKs byte for byte is that package, already installed. AOSP never re-extracts an installed package's native libraries at boot
 //! (PackageManagerService parses /data/app in place and keeps the install's ABI; NativeLibraryHelper copies at install only), so atld parses such a session in place (installer `--installed`)

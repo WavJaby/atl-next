@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.app.ServiceStartArgs: app/ServiceStartArgs.java writeToParcel (:58-68) / ServiceStartArgs(Parcel) (:75-84). Wire: int32 taskRemoved (0/1), int32 startId, int32 flags,
 //! int32 hasIntent, then the Intent body (Intent.writeToParcel with flags 0) when hasIntent is non-zero. Carried as the elements of a ParceledListSlice (scheduleServiceArgs).
 

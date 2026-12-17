@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Reads the `diag:` lines (crate docs) back out of a log: the one parser xtask's gates and atld's end-of-run summary use.
 
 /// One key's count: `exact` when an orderly exit wrote its total, else the last power-of-two line's count, a lower bound within 2x.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! x86-64 encodings against the Intel SDM Vol. 2 forms (MOVABS REX.W B8+rd io, JMP FF /4 with REX.B, CALL E8 cd, INT3 CC), checked with GNU as 2.44 + objdump. Expected values are literals, never the emitter's output.
 
 use atl_bridgegen::x86::{constants_rust, down_stub, entries_asm, jump};

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #![cfg(atl_nb_identity)]
 //! Spike gate g3 (bridge-1 route N): a SIGSEGV raised in guest code reaches a host handler installed through the engine (`engine::install_signal`) on the host thread pointer, and the guest resumes on its own.
 //! Stages:

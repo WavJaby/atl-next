@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `google-apps setup` (req:16): the guided step of ATL's install flow for user-supplied Google apps (uncertified); one call a future installer makes. Also the one data root of every `google-apps` subcommand ([`data_root`]).
 //! Order ([`setup`]): what works / what will not -> the terms + consent -> which ABIs this install runs and where the package comes from (project name and page; the user downloads it) -> the file path -> signer and ABI check + import
 //! ([`atl_system_import::import`]: core apps signed by the trusted set; other APKs not verified as Google-signed are skipped and listed; native code for none of the install's ABIs refused) -> how to start Play Store, read the GSF android_id and register it. Every refusal comes before any write, names the cause and the fix.

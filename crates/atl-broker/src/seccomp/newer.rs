@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The syscalls newer glibc, Rust std or kernels issue in place of (or beside) a call the measured allow-lists already hold, with each kill-default profile's answer as a field.
 //! Condition defended: arch.rs's lists are measured on one host (WSL Debian 13, glibc 2.41, kernel 6.6); a newer host reaches calls that measurement never saw, and an unlisted call kills the process
 //! (laptop 2026-11-18, Arch glibc 2.44 kernel 7.2: atl-installer SIGSYS on statx, every install failed). Each row is decided once here, never by a re-measurement on the next host.

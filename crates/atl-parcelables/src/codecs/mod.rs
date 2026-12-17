@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Hand-written codecs, one file per Java class at its Java path: the converter's generated parcelables.rs re-exports each instead of an opaque type (bp2ninja aidlcrates.go).
 //! Modules keep the Java class names, so `codecs::<java path>::<Name>::<Name>` is derived from the class alone.
 #![allow(non_snake_case)]

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The C6 log record of an Android log message, its one-line text form, and logd's write socket: the app launcher writes its own liblog's and the native-bridge guest's records with it, atld a
 //! daemon's kernel log lines (servicemanager's), so atl-diag reads one line shape. Never filters: liblog applied `__android_log_is_loggable` before sending (`logger_write.cpp`
 //! `__android_log_buf_write`), so every record handed over is written.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.os.LocaleList (os/LocaleList.java writeToParcel :143 / CREATOR :264): one String8, mStringRepresentation (the comma-joined language tags; "" for the empty list, never null).
 //! The CREATOR reads it back through forLanguageTags, which maps null and "" to the empty list: a null String8 reads as "". The tags are kept as sent; forLanguageTags' re-normalisation (case, `_`) is not modelled.
 

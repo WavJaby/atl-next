@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! SIGSEGV and SIGBUS: guest faults through a special handler, everything else through the process's user action.
 //! [`special`] is a sigchain special handler (AOSP art/sigchainlib `SigchainAction`). In an ART process ART registers it: NativeBridge `getSignalHandler` (native_bridge.h, interface >= 2) answers the bridge's forwarder to this engine's `fault` entry, and `InitializeNativeBridge` (art/runtime/native_bridge_art_interface.cc) adds it with a full `sc_mask` and `SIGCHAIN_ALLOW_NORETURN`, behind ART's FaultManager (fault_handler.cc). The spike harness registers it the same way.
 //! Sigchain's `Handler` (sigchain.cc) runs the specials in order, then the user action. A guest fault: [`special`] runs QEMU's handler and claims it. Anything else: declined, so the user action runs.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! PCM output on PipeWire (plan A0): [`PipeWireHost`] is the connection, [`PipeWireOutput`] one stream on it.
 //! The connection's thread loop runs the client side. Each stream's callbacks run on the server's data thread (`RT_PROCESS`), so `fill` is realtime.
 //! Every call into a stream or the core holds the thread loop's lock. Waits (negotiation, start) run after the lock is released: the loop's callbacks need it to change the state being waited for.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! CPU access to a gralloc buffer's dma-buf: mapping it into the process and the bracket the kernel requires around the access (`DMA_BUF_IOCTL_SYNC`, linux/dma-buf.h). Users: the mapper (IMapper lock/unlock) and the Scene reader.
 //! The bracket makes CPU caches coherent; it does not wait for GPU rendering (WSL software drivers return before the render lands) -- the producer must finish or fence before queueBuffer, and a reader waits on the acquire fence first.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Guest program of the QEMU gate (xtask-harness/src/qemu_gate.rs): static bionic, built by the NDK clang.
 // The gate expects exactly the line printed here; the sum is 1..=100 = 5050.
 // The arch word is the compiler's (QEMU's target name), so a binary built for the wrong arch fails the line.
