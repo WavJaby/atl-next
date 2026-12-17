@@ -158,10 +158,10 @@ impl Server {
 }
 
 /// The `--view` check ([`super::Host::check_view`]), read only: the user's runtime dir, then each server of the ladder that the target has, in ladder order. wayvnc and x0vncserver count when on PATH; Xvnc only when its `-help` lists
-/// `-rfbunixpath` (TigerVNC's: an Xvnc without it, such as TightVNC's, cannot serve the socket the run needs). One line, `<dir> <binary>...`.
+/// the `rfbunixpath` parameter (TigerVNC's: an Xvnc without it, such as TightVNC's, cannot serve the socket the run needs). TigerVNC 1.16 prints it as `  rfbunixpath    - ...`, older ones as `-rfbunixpath`: match the name, not the dash (the dash match sent ademo, TigerVNC 1.16.1, to the whole-desktop tier). One line, `<dir> <binary>...`.
 pub(super) fn view_probe_script() -> String {
     format!(
-        "printf '%s' {SESSION_DIR}\ncommand -v wayvnc >/dev/null 2>&1 && printf ' %s' wayvnc\nif command -v Xvnc >/dev/null 2>&1 && Xvnc -help 2>&1 | grep -q -- -rfbunixpath; then printf ' %s' Xvnc; fi\ncommand -v x0vncserver >/dev/null 2>&1 && printf ' %s' x0vncserver\necho\n"
+        "printf '%s' {SESSION_DIR}\ncommand -v wayvnc >/dev/null 2>&1 && printf ' %s' wayvnc\nif command -v Xvnc >/dev/null 2>&1 && Xvnc -help 2>&1 | grep -q rfbunixpath; then printf ' %s' Xvnc; fi\ncommand -v x0vncserver >/dev/null 2>&1 && printf ' %s' x0vncserver\necho\n"
     )
 }
 

@@ -4616,6 +4616,12 @@ esac
         assert_eq!(ask(Display::NestedHeadless).unwrap(), xvnc);
         assert_eq!(ask(Display::NestedX11).unwrap(), xvnc);
         assert_eq!(xvnc.display(), Display::NestedXvnc);
+        // TigerVNC 1.16 (ademo, measured) lists the parameter without a dash: still a tier-2 server
+        atl_exec_fixture::write_exe(
+            &bin.join("Xvnc"),
+            "#!/bin/sh\necho '  rfbunixpath    - Unix socket to listen for RFB protocol' >&2\nexit 1\n",
+        );
+        assert_eq!(ask(Display::NestedX11).unwrap(), xvnc);
         // x0vncserver exports the live desktop: the isolated Xvnc wins over it, on an X11 session too
         atl_exec_fixture::write_exe(&bin.join("x0vncserver"), "#!/bin/sh\nexit 0\n");
         assert_eq!(ask(Display::NestedHeadless).unwrap(), xvnc);
