@@ -539,6 +539,12 @@ mirrors = [
     "frameworks/base/services/core/java/com/android/server/timezonedetector/TimeZoneDetectorService.java#enforceManageTimeZoneDetectorPermission",
 ]
 
+[remote_provisioning]
+src = ["crates/atl-services/src/remote_provisioning.rs"]
+mirrors = [
+    "frameworks/base/services/core/java/com/android/server/security/rkp/RemoteProvisioningService.java#getRegistration",
+]
+
 [uimode]
 src = ["crates/atl-services/src/uimode.rs"]
 mirrors = [

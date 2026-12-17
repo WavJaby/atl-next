@@ -173,6 +173,8 @@ mod provider_connections;
 #[cfg(feature = "converter")]
 pub mod registry_service;
 #[cfg(feature = "converter")]
+pub mod remote_provisioning;
+#[cfg(feature = "converter")]
 pub mod restrictions;
 #[cfg(feature = "converter")]
 pub mod rollback;

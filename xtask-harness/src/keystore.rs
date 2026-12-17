@@ -54,6 +54,9 @@ pub struct Args {
     /// Red control: the image's service access table grants every permission to every domain on every type (servicemanager then allows everything); the HAL checks must fail.
     #[arg(long)]
     break_allow_all: bool,
+    /// Red control: these services (`remote_provisioning`) are not registered (atld `--omit-service`, as the app gate's); the service-miss row must fail.
+    #[arg(long)]
+    omit_service: Vec<String>,
 }
 
 /// [`Args::break_allow_all`]'s table: `table` with every permission of every class granted from each of its domains to each of its targets.
@@ -130,6 +133,10 @@ const CUTTLEFISH_IMEI: &str = "867400022047199";
 const HAL_LOOKUPS: u64 = 3;
 /// The KeyMint HAL's service_contexts type (`private/service_contexts` `android.hardware.security.keymint.IKeyMintDevice/default`).
 const HAL_TYPE: &str = "hal_keymint_service";
+
+/// keystore2's rkpd_client looks this name up for an attestation key; the servicemanager miss counter's api is `<name> uid=<uid> (<why>)`.
+const RKP_SERVICE: &str = "remote_provisioning";
+const RKP_NAME: &str = "remote_provisioning uid=";
 
 /// The lines the probe must print (Probe.java), each with what it shows.
 fn checks() -> [(&'static str, String); 18] {
@@ -251,6 +258,10 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     .with_gl_driver(root)?;
     let work = rt.out.join("keystore");
     std::fs::create_dir_all(&work).with_context(|| work.display().to_string())?;
+    let rt = args
+        .omit_service
+        .iter()
+        .fold(rt, |rt, s| rt.without_service(s));
     let rt = if args.break_allow_all {
         let built = rt.out.join("gen/sepolicy/service_access");
         let text = std::fs::read_to_string(&built).with_context(|| built.display().to_string())?;
@@ -368,6 +379,21 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         "keystore: {} servicemanager's log: one avc denial of find {HAL_TYPE} per probe lookup, counted by atl-diag ({denials} of {HAL_LOOKUPS})",
         if ok { "pass" } else { "FAIL" }
     );
+    // keystore2 asks for an attestation key from `remote_provisioning` (rkpd_client: a blocking getService, which libbinder polls for 5 s on a miss); AOSP's system_server always publishes the name,
+    // so servicemanager's log (patch 0013, counted by atl-diag) holds no null lookup of it. keystore2 may look it up more than once, so the row is "none", not a count.
+    let rkp_misses: u64 = atl_diag::summary::totals(&atl_diag::summary::events(&sm_log))
+        .into_iter()
+        .filter(|c| c.outcome == atl_diag::SERVICE_MISS && c.api.starts_with(RKP_NAME))
+        .map(|c| c.count)
+        .sum();
+    let ok = rkp_misses == 0;
+    println!(
+        "keystore: {} servicemanager's log: no null lookup of {RKP_SERVICE} ({rkp_misses} counted)",
+        if ok { "pass" } else { "FAIL" }
+    );
+    if !ok {
+        failed.push(format!("null lookups of {RKP_SERVICE}"));
+    }
     let avc_lines: Vec<String> = sm_log
         .lines()
         .filter(|l| l.contains("avc:"))

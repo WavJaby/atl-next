@@ -173,6 +173,8 @@ types = [
     "android.safetycenter.ISafetyCenterManager", # the safety_center service (safety_center.rs)
     "android.os.INetworkManagementService", # the network_management service (network_management.rs)
     "android.app.timezonedetector.ITimeZoneDetectorService", # the time_zone_detector service (time_zone_detector.rs)
+    "android.security.rkp.IRemoteProvisioning", # the remote_provisioning service (remote_provisioning.rs)
+    "android.security.rkp.IGetRegistrationCallback", # its callback
     "android.content.rollback.IRollbackManager", # the rollback service (rollback.rs)
     # the sec_key_att_app_id_provider service (key_attestation.rs): keystore2's attestation application id
     "android.security.keystore.IKeyAttestationApplicationIdProvider",

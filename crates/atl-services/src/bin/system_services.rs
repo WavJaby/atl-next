@@ -146,7 +146,7 @@ struct Args {
     #[arg(long)]
     no_sensor_service: bool,
     /// Test only: these services (`account`, `appops`, `appwidget`, `batterystats` (with `batteryproperties`), `connectivity`, `deviceidle`, `jobscheduler`, `locale`, `location`,
-    /// `netstats`, `network_management`, `permissionmgr`, `power`, `rollback`, `shortcut`, `storagestats`, `telephony.registry`, `thermalservice`, `time_zone_detector`, `uimode`, `webviewupdate`) are not registered (repeat).
+    /// `netstats`, `network_management`, `permissionmgr`, `power`, `remote_provisioning`, `rollback`, `shortcut`, `storagestats`, `telephony.registry`, `thermalservice`, `time_zone_detector`, `uimode`, `webviewupdate`) are not registered (repeat).
     /// This deliberately breaks the app gate's line for a service (its manager is then null).
     #[arg(long)]
     omit_service: Vec<String>,
@@ -252,6 +252,8 @@ const CREDENTIAL: &str = "credential";
 const CROSS_PROFILE_APPS: &str = "crossprofileapps";
 /// Context.SAFETY_CENTER_SERVICE: SafetyCenterService publishes its binder unconditionally (onStart), enabled or not.
 const SAFETY_CENTER: &str = "safety_center";
+/// Context.REMOTE_PROVISIONING_SERVICE: RemoteProvisioningService publishes its binder unconditionally (onStart); keystore2's rkpd_client looks it up with a blocking getService (5 s poll on a miss).
+const REMOTE_PROVISIONING: &str = "remote_provisioning";
 /// Context.ROLLBACK_SERVICE: SystemServer always starts RollbackManagerService.
 const ROLLBACK: &str = "rollback";
 /// Context.DEVICE_IDENTIFIERS_SERVICE: SystemServer always starts DeviceIdentifiersPolicyService.
@@ -951,6 +953,13 @@ fn main() -> Result<()> {
             ),
         )
         .context("addService crossprofileapps")?;
+    }
+    if !a.omit_service.iter().any(|s| s == REMOTE_PROVISIONING) {
+        binder::add_service(
+            REMOTE_PROVISIONING,
+            atl_services::remote_provisioning::new_binder(),
+        )
+        .context("addService remote_provisioning")?;
     }
     if !a.omit_service.iter().any(|s| s == SAFETY_CENTER) {
         binder::add_service(
