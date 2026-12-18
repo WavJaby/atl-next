@@ -5,7 +5,8 @@
 //!   AOSP keeps one ClientState per client binder with its uid and pid; its input method is that process's UI agent's.
 //! - startInputOrWindowGainedFocusAsync (every start of input, a window focus gain's included, ViewRootImpl.handleWindowFocusChanged -> InputMethodManager.startInputInner:3560): ime_bind.rs; every call gets its onStartInputResult (ZeroJankProxy.java:466-476).
 //! - startInputOrWindowGainedFocus (a window focus gain that starts no input, WINDOW_FOCUS_GAIN_REPORT_ONLY): null, as ZeroJankProxy; only our focus owner moves (focus.rs).
-//! - showSoftInput / hideSoftInput (ImeTracker.Token decoded): false (the desktop input method shows its own UI; no soft keyboard window). getImeTrackerService: null (the client's no-tracker path).
+//! - a window focus gain (either start call) makes that window the IME input target: it shows the input method while it requests ime() (window.rs, the IME insets source).
+//! - showSoftInput / hideSoftInput (ImeTracker.Token decoded): false (the desktop input method shows its own UI; no soft keyboard window; the client requests the IME through its InsetsController, IWindowSession.updateRequestedVisibleTypes). getImeTrackerService: null (the client's no-tracker path).
 //!   getInputMethodList / getEnabledInputMethodList: the empty InputMethodInfoSafeList (the in-app method is no installed InputMethodInfo).
 //!
 //! Every other method stays counted and answered UNKNOWN_TRANSACTION.
@@ -42,6 +43,7 @@ use binder::{
 use crate::focus::FocusedProcess;
 use crate::ime_bind::{self, Bind, ClientBind, Peer};
 use crate::packages::Permissions;
+use crate::tasks::Tasks;
 use crate::ui_agents::{AppProcess, UiAgents};
 use atl_services_wire::ui_agent::IUiAgent;
 use std::sync::Arc;
@@ -79,6 +81,8 @@ struct State {
     death_link: bool,
     /// Every startInputOrWindowGainedFocus and ...Async names its caller the focus owner (focus.rs).
     focus: Arc<FocusedProcess>,
+    /// The windows, to which the same calls name the IME input target.
+    tasks: Arc<Tasks<SpIBinder>>,
 }
 
 impl State {
@@ -105,9 +109,17 @@ impl State {
 }
 
 impl State {
-    /// A focus gain of a window of `pid` that started no input: the pid owns the focus, the answer is null and no client's state changes.
-    fn report_only_focus(&self, pid: i32) -> Option<InputBindResult> {
+    /// The window `window` of the process `pid` gained focus: the pid owns the focus and the window is the IME input target, whose ime() request the IME insets source follows.
+    fn focus_gained(&self, pid: i32, window: Option<&SpIBinder>) {
         self.focus.gained(pid);
+        if let Some(window) = window {
+            crate::window::notify_insets(&self.tasks, self.tasks.set_ime_target(window.clone()));
+        }
+    }
+
+    /// A focus gain that started no input: the focus moves, the answer is null and no client's state changes.
+    fn report_only_focus(&self, pid: i32, window: Option<&SpIBinder>) -> Option<InputBindResult> {
+        self.focus_gained(pid, window);
         None
     }
 
@@ -377,7 +389,7 @@ impl IInputMethodManager for InputMethodManager {
         &self,
         _start_input_reason: i32,
         client: Option<&Strong<dyn IInputMethodClient>>,
-        _window_token: Option<&SpIBinder>,
+        window_token: Option<&SpIBinder>,
         start_input_flags: i32,
         _soft_input_mode: i32,
         _window_flags: i32,
@@ -394,7 +406,8 @@ impl IInputMethodManager for InputMethodManager {
         _use_async_show_hide_method: bool,
     ) -> binder::Result<()> {
         // a window of the caller has focus, editor or not, client or not
-        self.state.focus.gained(ThreadState::get_calling_pid());
+        self.state
+            .focus_gained(ThreadState::get_calling_pid(), window_token);
         let Some(client) = client else {
             atl_diag::answered(
                 INTERFACE,
@@ -431,7 +444,7 @@ impl IInputMethodManager for InputMethodManager {
         &self,
         _start_input_reason: i32,
         _client: Option<&Strong<dyn IInputMethodClient>>,
-        _window_token: Option<&SpIBinder>,
+        window_token: Option<&SpIBinder>,
         _start_input_flags: i32,
         _soft_input_mode: i32,
         _window_flags: i32,
@@ -449,7 +462,9 @@ impl IInputMethodManager for InputMethodManager {
             INTERFACE,
             "startInputOrWindowGainedFocus (null: ZeroJankProxy)",
         );
-        Ok(self.state.report_only_focus(ThreadState::get_calling_pid()))
+        Ok(self
+            .state
+            .report_only_focus(ThreadState::get_calling_pid(), window_token))
     }
 
     /// showSoftInput: no IME window to show -> false (IMMS answers false when there is no current method).
@@ -523,12 +538,14 @@ pub fn new_binder(
     agents: Arc<UiAgents>,
     death_link: bool,
     focus: Arc<FocusedProcess>,
+    tasks: Arc<Tasks<SpIBinder>>,
 ) -> SpIBinder {
     let state = Arc::new(State {
         agents,
         clients: Mutex::new(HashMap::new()),
         death_link,
         focus,
+        tasks,
     });
     BnInputMethodManager::new_binder(
         InputMethodManager { permissions, state },
@@ -550,9 +567,17 @@ mod tests {
             clients: Mutex::new(HashMap::new()),
             death_link: true,
             focus: Arc::clone(&focus),
+            tasks: Arc::new(
+                Tasks::new(
+                    atl_services_types::display_model::DisplayModel::default(),
+                    None,
+                    None,
+                )
+                .expect("the default display"),
+            ),
         };
         assert!(!focus.is(7));
-        assert!(state.report_only_focus(7).is_none());
+        assert!(state.report_only_focus(7, None).is_none());
         assert!(focus.is(7));
         assert!(state.clients().is_empty());
     }

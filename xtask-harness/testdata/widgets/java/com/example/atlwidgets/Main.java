@@ -126,6 +126,20 @@ public class Main extends Activity {
         button = (Button) findViewById(R.id.button);
         input = (EditText) findViewById(R.id.input);
         list = (ListView) findViewById(R.id.list);
+        // the ime stage: what the app sees of the input method, on every change of it
+        getWindow().getDecorView().setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+            private boolean imeVisible;
+
+            @Override
+            public android.view.WindowInsets onApplyWindowInsets(View v, android.view.WindowInsets insets) {
+                boolean visible = insets.isVisible(android.view.WindowInsets.Type.ime());
+                if (visible != imeVisible) {
+                    imeVisible = visible;
+                    Log.i(TAG, "ime visible=" + visible + " bottom=" + insets.getInsets(android.view.WindowInsets.Type.ime()).bottom);
+                }
+                return v.onApplyWindowInsets(insets);
+            }
+        });
         // setText from code: the EditText must render it
         input.setText("typed from code");
         // every edit after that, with its composing span (the ime stage: the in-app input method's preedit and commit land here)
@@ -140,6 +154,16 @@ public class Main extends Activity {
             public void afterTextChanged(android.text.Editable s) {
                 Log.i(TAG, "text input=" + s + " composing=" + android.view.inputmethod.BaseInputConnection.getComposingSpanStart(s)
                         + "," + android.view.inputmethod.BaseInputConnection.getComposingSpanEnd(s));
+                // the ime stage's first edit, its preedit: ask for the input method (the stage's tap cannot: the focus starts the second window before the tap ends, so the EditText asks for nothing)
+                if (s.toString().equals("typed from code\u304b\u306a")) {
+                    Log.i(TAG, "ime show");
+                    getSystemService(android.view.inputmethod.InputMethodManager.class).showSoftInput(input, 0);
+                }
+                // the stage's last edit, the delete of the committed text's last char: hide, as a submit does
+                if (s.toString().equals("typed from code\u4eee")) {
+                    Log.i(TAG, "ime hide");
+                    getSystemService(android.view.inputmethod.InputMethodManager.class).hideSoftInputFromWindow(input.getWindowToken(), 0);
+                }
             }
         });
         String[] items = new String[50];

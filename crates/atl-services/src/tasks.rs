@@ -114,6 +114,8 @@ struct WindowEntry<C> {
     /// its WindowToken: an activity's or a toast's; a sub-window's is its parent window's client
     token: C,
     shown: WindowState,
+    /// WindowState.mRequestedVisibleTypes' ime() bit: the client asks for the input method
+    ime_requested: bool,
 }
 
 /// What a window's last relayout and setInsets left: what its place in the order and its input targeting need beyond its Placement.
@@ -158,6 +160,8 @@ struct State<C> {
     /// WindowToken -> Task (an activity token: ActivityRecord.task; a toast token: the caller's Task). A token is an identity: compared by equality.
     tokens: Vec<(C, TaskId)>,
     windows: Vec<WindowEntry<C>>,
+    /// DisplayContent.mImeInputTarget: the window of the last focus gain the input method service heard of; a window not in `windows` shows none
+    ime_target: Option<C>,
     /// pid -> the Task whose configuration the process carries (WindowProcessController.mConfigActivityRecord's Task); a process not listed carries the global configuration.
     process_tasks: Vec<(i32, TaskId)>,
     /// The last `ClientWindowFrames.seq` handed out, global across windows.
@@ -180,6 +184,7 @@ impl<C> State<C> {
             last_id: 0,
             tokens: Vec::new(),
             windows: Vec::new(),
+            ime_target: None,
             process_tasks: Vec::new(),
             seq: 0,
             in_touch_mode: DEFAULT_IN_TOUCH_MODE,
@@ -679,6 +684,7 @@ impl<C: Clone + PartialEq> Tasks<C> {
                 input,
                 pid,
                 placement,
+                ime_requested: false,
             });
         }
     }
@@ -863,9 +869,55 @@ impl<C: Clone + PartialEq> Tasks<C> {
 
     /// The next frame sequence number: each `resized` carries a new one.
     pub fn next_seq(&self) -> i32 {
+        self.lock().next_seq()
+    }
+
+    /// The window `client` asks for the input method, or no longer does (the ime() bit of its requested visible types). Returns the windows whose IME insets source changed visibility.
+    pub fn set_ime_requested(&self, client: &C, requested: bool) -> Vec<C> {
+        self.change_ime(|st| {
+            if let Some(w) = st.windows.iter_mut().find(|w| w.client == *client) {
+                w.ime_requested = requested;
+            }
+        })
+    }
+
+    /// `window` gained the input method's focus. Returns the windows whose IME insets source changed visibility.
+    pub fn set_ime_target(&self, window: C) -> Vec<C> {
+        self.change_ime(|st| st.ime_target = Some(window))
+    }
+
+    /// Whether the window `client` shows the input method, and the `InsetsState.seq` of that answer: both under one lock, so a later seq never carries an older answer (the client drops a lower one).
+    pub fn ime_state(&self, client: &C) -> (bool, i32) {
         let mut st = self.lock();
-        st.seq = st.seq.wrapping_add(1);
-        st.seq
+        let shown = st.ime_shown().as_ref() == Some(client);
+        (shown, st.next_seq())
+    }
+
+    fn change_ime(&self, change: impl FnOnce(&mut State<C>)) -> Vec<C> {
+        let mut st = self.lock();
+        let before = st.ime_shown();
+        change(&mut st);
+        let after = st.ime_shown();
+        if before == after {
+            return Vec::new();
+        }
+        before.into_iter().chain(after).collect()
+    }
+}
+
+impl<C: Clone + PartialEq> State<C> {
+    fn next_seq(&mut self) -> i32 {
+        self.seq = self.seq.wrapping_add(1);
+        self.seq
+    }
+
+    /// The window the input method is shown for: the IME input target, while it asks for ime().
+    fn ime_shown(&self) -> Option<C> {
+        let target = self.ime_target.as_ref()?;
+        self.windows
+            .iter()
+            .any(|w| w.client == *target && w.ime_requested)
+            .then(|| target.clone())
     }
 }
 
