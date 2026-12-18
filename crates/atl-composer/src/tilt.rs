@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Key tilt (atld `--tilt-keys`, delivered as `ro.atl.tilt`): on a desktop (with or without an accelerometer: the request wins over a real one), held Left / Right (or A / D) tilt the device for accelerometer games. The keys still go to the app; the tilt is injected as accelerometer data through AOSP's own path
+//! Key tilt (atld `--tilt-keys`, on by default, delivered as `ro.atl.tilt`): on a desktop (with or without an accelerometer: it wins over a real one), held Left / Right (or A / D) tilt the device for accelerometer games. The keys still go to the app; the tilt is injected as accelerometer data through AOSP's own path
 //! (sensorservice HAL bypass data injection, atl-services sensor_wire `Injector`), never a channel of ours.
 //! * Angle: a held key moves it towards +-max at max/ramp per ms, release (or both keys) back to level at the same rate. Left = left edge down = theta > 0.
 //! * Values (Android device frame, SensorEvent docs: x right, y up, z out of the screen; a device at rest reads +g against gravity): screen frame x = g sin theta, y = 0, z = g cos theta, so left edge down gives x > 0 (the up direction leans to +x).

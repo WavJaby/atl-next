@@ -10,7 +10,7 @@
 //!
 //! Data injection: only HAL_BYPASS_REPLAY_DATA_INJECTION (SensorService.h Mode 4), the one mode that needs no HAL: injected events go to every app with the sensor enabled (SensorDevice::injectSensorData queues them, poll() plays them back, SensorDevice.cpp :370, :799).
 //! - set at start, as AOSP's `dumpsys sensorservice hal_bypass_replay_data_injection <package>` sets it (changeOperatingMode :2430): global, one allow-listed package matched by `contains` (isAllowListedPackage :2538)
-//! - requested = on, also while the platform lists a real accelerometer (a laptop on a desk cannot be tilted): bypass mode's poll() reads only the injected queue, so the real ones are neither listed nor polled (logged + [`OVERRIDE_COUNTER`]). Scope: every app of this services instance (one per atld session), for its lifetime; host programs reading IIO are untouched. Not requested: NORMAL, the real sensors as AOSP
+//! - requested (atld `--tilt-keys`, on by default) = on, also while the platform lists a real accelerometer (a laptop on a desk cannot be tilted): bypass mode's poll() reads only the injected queue, so the real ones are neither listed nor polled (logged + [`OVERRIDE_COUNTER`]). Scope: every app of this services instance (one per atld session), for its lifetime; host programs reading IIO are untouched. Not requested (`--tilt-keys false`): NORMAL, the real sensors as AOSP
 //! - the "HAL" here lists no sensor without a device, so the mode lists one accelerometer of its own ([`INJECTED_NAME`], the only one) for injected events to land on; it has no source thread
 //! - ours, not AOSP (AOSP checks only the name): an event is accepted only from the process owning the focused window ([`FocusedProcess`]: the last caller of either input method focus-gain call, the report-only one AOSP drops included), checked per event; the name check alone lets any process that claims the allow-listed name (the op package is the caller's own string) steer every app's accelerometer
 
@@ -361,7 +361,7 @@ impl SensorHub {
         let injection = match injection {
             Some(package) => {
                 if !sensors.is_empty() {
-                    // explicit request wins over a real sensor (maintainer 2026-11-18, behaviour decision 2): bypass mode delivers only injected events, so the real ones are not listed or polled
+                    // the request wins over a real sensor; the key tilt is on by default, off = exact AOSP (maintainer 2026-12-19, behaviour decision 2): bypass mode delivers only injected events, so the real ones are not listed or polled
                     log(&format!(
                         "injection on: overrides {} real accelerometer(s) (tilt keys requested; every app of this services instance)",
                         sensors.len()
@@ -829,7 +829,7 @@ mod tests {
         assert_eq!(hub.enable(1, &ch, 1, 20_000_000), BAD_VALUE);
     }
 
-    /// The three states of the decision (maintainer 2026-11-18: an explicit tilt-keys request wins; not requested = exact AOSP): (no real sensor, requested) and (real sensor, requested) list only the injected sensor; (real, not requested) lists the real one, NORMAL mode.
+    /// The three states of the decision (maintainer 2026-12-19: key tilt on by default, its injection wins over a real sensor; explicitly off = exact AOSP): (no real sensor, requested) and (real sensor, requested) list only the injected sensor; (real, not requested) lists the real one, NORMAL mode.
     #[test]
     fn requested_injection_wins_over_a_real_sensor_and_off_keeps_it() {
         let names = |h: &SensorHub| -> Vec<String> {

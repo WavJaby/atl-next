@@ -528,6 +528,16 @@ mirrors = [
     "packages/modules/Connectivity/staticlibs/framework/com/android/net/module/util/PermissionUtils.java#enforceAnyPermissionOf",
 ]
 
+[time_detector]
+src = ["crates/atl-services/src/time_detector.rs"]
+mirrors = [
+    "frameworks/base/services/core/java/com/android/server/timedetector/TimeDetectorService.java#getCapabilitiesAndConfig",
+    "frameworks/base/services/core/java/com/android/server/timedetector/TimeDetectorService.java#addListener",
+    "frameworks/base/services/core/java/com/android/server/timedetector/TimeDetectorService.java#removeListener",
+    "frameworks/base/services/core/java/com/android/server/timedetector/TimeDetectorService.java#getTimeState",
+    "frameworks/base/services/core/java/com/android/server/timedetector/TimeDetectorService.java#enforceManageTimeDetectorPermission",
+]
+
 [time_zone_detector]
 src = ["crates/atl-services/src/time_zone_detector.rs"]
 mirrors = [

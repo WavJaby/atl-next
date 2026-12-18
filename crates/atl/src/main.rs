@@ -28,6 +28,10 @@ enum Command {
         /// `when-available` (desktop adaptation for kernels built without it or with it off at boot) enforces it where the kernel has it and otherwise starts without it.
         #[arg(long, default_value = "required")]
         landlock: Landlock,
+        /// Desktop adaptation: held Left / Right (or A / D) tilt the device for accelerometer games, injected as accelerometer data. On by default; while on it wins over a real accelerometer.
+        /// `--tilt-keys false` is exact AOSP: no emulation, the real accelerometers as the host lists them.
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        tilt_keys: bool,
         /// A package name, or the base APK file.
         target: String,
         /// The base APK's split APKs.
@@ -40,12 +44,13 @@ fn main() -> Result<()> {
         Command::Run {
             data_root,
             landlock,
+            tilt_keys,
             target,
             splits,
         } => {
             let target = Target::parse(&target, &splits)?;
             let data_root = atl_data_root::resolve(data_root.as_deref())?;
-            let (atld, argv) = plan(&install_root()?, &data_root, &target, landlock)?;
+            let (atld, argv) = plan(&install_root()?, &data_root, &target, landlock, tilt_keys)?;
             Err(exec(&atld, argv)).with_context(|| format!("starting {}", atld.display()))
         }
     }
@@ -95,5 +100,18 @@ mod tests {
                 "{bad}: {err}"
             );
         }
+    }
+
+    /// `atl run --tilt-keys`: on by default, `false` turns it off.
+    #[test]
+    fn tilt_keys_are_on_unless_turned_off() {
+        let tilt = |args: &[&str]| {
+            let args = Args::try_parse_from(["atl", "run"].iter().chain(args)).expect("parses");
+            let Command::Run { tilt_keys, .. } = args.command;
+            tilt_keys
+        };
+        assert!(tilt(&["org.example.app"]));
+        assert!(tilt(&["--tilt-keys", "true", "org.example.app"]));
+        assert!(!tilt(&["--tilt-keys", "false", "org.example.app"]));
     }
 }

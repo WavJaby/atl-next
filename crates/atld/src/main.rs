@@ -285,8 +285,9 @@ struct Args {
     /// Test only: passed to the services (`--omit-service <name>`, repeat), the deliberate break of the app gate's line for that service.
     #[arg(long)]
     omit_service: Vec<String>,
-    /// Desktop tilt for accelerometer games: while an app window has focus, held Left / Right (or A / D) tilt the device, injected as accelerometer data (sensorservice HAL bypass injection); the keys still reach the app. Off: no emulation, a real accelerometer is delivered as AOSP. On a machine with a real accelerometer this wins: every app of this atld session sees only the injected one.
-    #[arg(long)]
+    /// Desktop adaptation: while an app window has focus, held Left / Right (or A / D) tilt the device for accelerometer games, injected as accelerometer data (sensorservice HAL bypass injection); the keys still reach the app.
+    /// On by default; `--tilt-keys false` is exact AOSP: no emulation, the real accelerometers as the host lists them. While on, the injected one wins on a machine with a real accelerometer: every app of this atld session sees only the injected one.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     tilt_keys: bool,
     /// Desktop adaptation: the left mouse button is one finger, its press / drag / release reach the app as touchscreen events (hover and the other buttons stay the mouse's). AOSP has no such conversion and touch-only games ignore the mouse.
     /// On by default, so touch-only apps are usable with a mouse; `--mouse-touch false` is exact AOSP input.
@@ -335,16 +336,16 @@ struct Args {
     #[arg(long = "autostart", value_name = "PACKAGE")]
     autostart: Vec<String>,
     /// With `--tilt-keys`: the angle a held key reaches, degrees (default: atl-services `TiltConfig::default`).
-    #[arg(long, requires = "tilt_keys")]
+    #[arg(long)]
     tilt_max_deg: Option<f32>,
     /// With `--tilt-keys`: ms from level to the full angle and back.
-    #[arg(long, requires = "tilt_keys")]
+    #[arg(long)]
     tilt_ramp_ms: Option<u32>,
     /// With `--tilt-keys`: the injected events' period, ms.
-    #[arg(long, requires = "tilt_keys")]
+    #[arg(long)]
     tilt_period_ms: Option<u32>,
     /// Test only, with `--tilt-keys`: each app's tilt injects a 90 deg probe reading until its first focus (atl-services `TiltConfig::probe_unfocused`), the misbehaving injector of the sensors gate's focus sub-gate.
-    #[arg(long, requires = "tilt_keys")]
+    #[arg(long)]
     tilt_probe_unfocused: bool,
     /// Test only: passed to the services (`--no-sensor-focus-check`), the deliberate break of the sensors gate's focus sub-gate.
     #[arg(long)]
@@ -2934,8 +2935,31 @@ fn wait_ready(
     }
 }
 
+/// The run's key tilt; None with `--tilt-keys false`, which refuses the tilt's knobs (clap's `requires` cannot say it: the default-on flag does not count as given).
+fn tilt_config(a: &Args) -> Result<Option<compositor_registry::TiltConfig>> {
+    if !a.tilt_keys {
+        ensure!(
+            a.tilt_max_deg.is_none()
+                && a.tilt_ramp_ms.is_none()
+                && a.tilt_period_ms.is_none()
+                && !a.tilt_probe_unfocused,
+            "--tilt-max-deg, --tilt-ramp-ms, --tilt-period-ms and --tilt-probe-unfocused set the key tilt: not with --tilt-keys false"
+        );
+        return Ok(None);
+    }
+    let d = compositor_registry::TiltConfig::default();
+    Ok(Some(compositor_registry::TiltConfig {
+        max_deg: a.tilt_max_deg.unwrap_or(d.max_deg),
+        ramp_ms: a.tilt_ramp_ms.unwrap_or(d.ramp_ms),
+        period_ms: a.tilt_period_ms.unwrap_or(d.period_ms),
+        probe_unfocused: a.tilt_probe_unfocused,
+    }))
+}
+
 fn run(a: &Args) -> Result<ExitCode> {
     let started_ms = wall_ms();
+    // a usage error: before anything is made or locked
+    let tilt = tilt_config(a)?;
     // first, before any thread or child: they share the subtree the app processes' cgroup leaves go in (atl_broker AppGroup)
     match atl_platform_host::cgroup_scope::ensure_delegated()
         .context("a delegated cgroup for the app processes' leaves")?
@@ -3737,15 +3761,7 @@ fn run(a: &Args) -> Result<ExitCode> {
     let desktop_input = compositor_registry::DesktopInput {
         mouse_touch: a.mouse_touch,
         esc_back: a.esc_back,
-        tilt: a.tilt_keys.then(|| {
-            let d = compositor_registry::TiltConfig::default();
-            compositor_registry::TiltConfig {
-                max_deg: a.tilt_max_deg.unwrap_or(d.max_deg),
-                ramp_ms: a.tilt_ramp_ms.unwrap_or(d.ramp_ms),
-                period_ms: a.tilt_period_ms.unwrap_or(d.period_ms),
-                probe_unfocused: a.tilt_probe_unfocused,
-            }
-        }),
+        tilt,
     };
     // the run's area, one for every process started from here (AOSP: one property service): the defaults with what the probes above added (ActivityTaskManagerService reads ro.opengles.version),
     // and the run's settings the app processes read: the input script (`--headless-pointer`), the UI mode, the desktop input, the GPU node and how it was chosen. The display is not here: the
@@ -4826,6 +4842,46 @@ mod tests {
                 want,
                 "ending {ending}, exit_with_last_app {exit_with_last_app}, finished {finished}"
             );
+        }
+    }
+
+    /// `extra` after every argument atld requires.
+    fn parse(extra: &[&str]) -> Args {
+        use clap::CommandFactory as _;
+        let mut argv = vec!["atld".to_owned()];
+        for arg in Args::command().get_arguments() {
+            if arg.is_required_set() {
+                let long = arg.get_long().expect("a long name");
+                argv.extend([format!("--{long}"), "x=y".to_owned()]);
+            }
+        }
+        argv.extend(extra.iter().map(|a| (*a).to_owned()));
+        Args::try_parse_from(argv).expect("parses")
+    }
+
+    /// The key tilt is on unless `--tilt-keys false`; its knobs set the default-on tilt and are refused with it off. Defaults: 30 deg, 250 ms, 20 ms (TiltConfig).
+    #[test]
+    fn key_tilt_is_on_by_default_and_off_refuses_its_knobs() {
+        let tilt = |extra: &[&str]| {
+            tilt_config(&parse(extra))
+                .map(|t| t.map(|t| (t.max_deg, t.ramp_ms, t.period_ms, t.probe_unfocused)))
+        };
+        let default = Some((30.0, 250, 20, false));
+        assert_eq!(tilt(&[]).unwrap(), default);
+        assert_eq!(tilt(&["--tilt-keys", "true"]).unwrap(), default);
+        assert_eq!(tilt(&["--tilt-keys", "false"]).unwrap(), None);
+        assert_eq!(
+            tilt(&["--tilt-max-deg", "45", "--tilt-ramp-ms", "100"]).unwrap(),
+            Some((45.0, 100, 20, false))
+        );
+        for knob in [
+            &["--tilt-max-deg", "45"][..],
+            &["--tilt-ramp-ms", "100"],
+            &["--tilt-period-ms", "10"],
+            &["--tilt-probe-unfocused"],
+        ] {
+            let off = [&["--tilt-keys", "false"][..], knob].concat();
+            assert!(tilt(&off).is_err(), "{knob:?}");
         }
     }
 }

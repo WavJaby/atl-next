@@ -138,8 +138,8 @@ pub struct Args {
     /// atld `--declare-display WxH` (dp): the apps see a display of this size whatever the monitor (display_model.rs `Declaration`). Omitted: the monitor is the display.
     #[arg(long, value_name = "WxH", value_parser = Declaration::parse_arg)]
     declare_display: Option<Declaration>,
-    /// atld `--tilt-keys`: held left / right (or a / d) tilt the device for accelerometer games, at atld's default angle, ramp and rate.
-    #[arg(long)]
+    /// atld `--tilt-keys`: held left / right (or a / d) tilt the device for accelerometer games, at atld's default angle, ramp and rate. atld's default, on; `false` is exact AOSP sensors.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     tilt_keys: bool,
     /// atld `--landlock`: `required` (atld's default) or `when-available`, for a target whose kernel has no Landlock.
     #[arg(long, default_value = "required")]
@@ -222,7 +222,7 @@ pub struct RemoteArgs {
     #[arg(long, value_name = "WxH", value_parser = Declaration::parse_arg)]
     declare_display: Option<Declaration>,
     /// atld `--tilt-keys`, as for `run-apk`.
-    #[arg(long)]
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     tilt_keys: bool,
     /// atld `--landlock`, as for `run-apk`: `when-available` for a target whose kernel has no Landlock.
     #[arg(long, default_value = "required")]

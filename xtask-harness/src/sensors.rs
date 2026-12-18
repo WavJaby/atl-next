@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `xtask test sensors`: the sensor service gate. The fixture APK (xtask-harness/testdata/sensors) uses SensorManager in onCreate under atld, as `test app` runs its app; atld runs in a private user + mount namespace with a fake `/sys/bus` and `/run/udev/data` the gate writes (atld_run.rs `with_fake_devices`), so the product reads its fixed IIO and udev paths.
+//! `xtask test sensors`: the sensor service gate. The fixture APK (xtask-harness/testdata/sensors) uses SensorManager in onCreate under atld, as `test app` runs its app; atld runs in a private user + mount namespace with a fake `/sys/bus` and `/run/udev/data` the gate writes (atld_run.rs `with_fake_devices`), so the product reads its fixed IIO and udev paths. The key tilt is on by default in the product: stages `tilt` and `tilt-real` run `--tilt-keys true`, every other stage `--tilt-keys false` (exact AOSP).
 //! Stage `empty`: no IIO device. Pass = the lookup (getSystemService + getDefaultSensor) within [`LOOKUP_LIMIT`], 0 sensors, default accelerometer null, registerListener false, no fault. Break `unregistered`: the services skip `sensorservice`, so SensorManager waits for it (60 tries, SensorManager.cpp `waitForSensorService`) and the lookup limit fails.
 //! Stage `iio`: two fake accelerometers, the maintainer's laptop's display one (its upright reading, its hwdb mount matrix as the udev property `ACCEL_MOUNT_MATRIX`, a decoy sysfs `in_accel_mount_matrix` the property must beat, `ACCEL_LOCATION=display`) and a base one
 //! (`ACCEL_LOCATION=base`). Pass = only the display one listed, as android.sensor.accelerometer, >= [`MIN_EVENTS`] events, each with the values derived below, timestamps increasing on the elapsedRealtimeNanos base, and the services' poll stopped after unregisterListener.
@@ -7,9 +7,9 @@
 //! Stage `buffer`: the iio stage's display accelerometer with its kernel buffer on (the laptop's layout and trigger, realtime stamps, 10 Hz). A FIFO at `/dev/iio:device0` in atld's namespace stands in for the char device; a writer thread fills it with scans while `buffer/enable` reads 1, and holds them for [`HOLD_FOR`] after the app registers (the silent path: re-emits, then samples again). Pass = the iio checks, and the tier counters say buffered with no ts-fallback.
 //! Breaks: `offset` (stamp at byte 12) and `node-denied` (FIFO mode 000) and `enable-off` select the polled tier (`no-data`, `node-denied`, `not-enabled`); `clock` (stamps 1 s ahead) selects the polled tier (`clock`); `order` (y and z indices swapped) fails the values.
 //! Stage `tilt`: no IIO device, atld `--tilt-keys` with [`TILT_ARGS`] (incl. the unfocused probe: 90 deg readings until the first focus), the headless script [`TILT_SCRIPT`] (unfocused, focus in, hold Left, hold Right, then hold Left and lose focus). Pass = the injected accelerometer listed, every event of magnitude g with y = 0, level first,
-//! the Left plateau x = +g sin(max) before the Right plateau x = -g sin(max), no |x| beyond it, level last (the focus loss), the services' injection-on line and their count of the refused probe. Breaks: `off` (no `--tilt-keys`: nothing listed),
+//! the Left plateau x = +g sin(max) before the Right plateau x = -g sin(max), no |x| beyond it, level last (the focus loss), the services' injection-on line and their count of the refused probe. Breaks: `off` (`--tilt-keys false`: nothing listed),
 //! `focus` (services `--no-sensor-focus-check`: the probe reaches the app). Each must fail.
-//! Stage `tilt-real`: stage tilt with the iio stage's devices present (one listed: the display one). Pass = the tilt checks (only the injected sensor listed: an explicit `--tilt-keys` wins over a real accelerometer) and the services' override line for 1 real accelerometer.
+//! Stage `tilt-real`: stage tilt with the iio stage's devices present (one listed: the display one). Pass = the tilt checks (only the injected sensor listed: the key tilt wins over a real accelerometer) and the services' override line for 1 real accelerometer.
 //! Expected values, computed here independently: axis = raw x scale (offset 0, kernel sysfs-bus-iio), m/s²; canonical r = mount-matrix row r . sensor vector (iio-sensor-proxy `apply_mount_matrix`); Android = (-x, -y, z) of canonical (iio.rs `to_android` derives it).
 
 use std::path::{Path, PathBuf};
@@ -47,7 +47,7 @@ pub enum Break {
     Frame,
     /// stage iio: doubled scale written, real values expected
     Scale,
-    /// stage tilt: atld runs without `--tilt-keys`
+    /// stage tilt: atld runs with `--tilt-keys false`
     Off,
     /// stage tilt: the services accept injection from a process without the focused window
     Focus,
