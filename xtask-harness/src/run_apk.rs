@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `xtask run-apk <ROW|PATH>`: a test APK row of test-apks.toml, or an APK file given by path (unpinned), started by atld the way an app is (its launcher activity), in UI mode: the app's window is a GTK window of this desktop with --hold, else of the gate's headless compositor (nested_wayland.rs).
+//! `xtask run-apk <ROW|PATH>...`: a test APK row of test-apks.toml, or APK files given by path (the base, then its splits; unpinned), started by atld the way an app is (its launcher activity), in UI mode: the app's window is a GTK window of this desktop with --hold, else of the gate's headless compositor (nested_wayland.rs).
 //! Staging is the window gate's runtime setup (Runtime::new, gralloc, the display) under run-apk's own key (`<out>/run-apk`, `run-apk-art`, `run-apk-fonts`): the APK copied into the run's work dir, the package file from the APK's real manifest (manifest::read).
 //! Every run starts from a clean install (maintainer 2026-11-22): a fresh, empty data root `<run dir>/<name>` (xtask out_run.rs `fresh_root`, `cargo xtask out show --run`; name = the row, or `apk-<file stem>`), emptied at the run's start, the APK installed into it. Nothing is carried from an earlier run.
 //! `--package NAME --reuse-data-root DIR` (or `--user-data`) starts a package already installed on that root (e.g. Play Store imported by `atl-launch google-apps import`): no APK is read or installed, atld `--launch NAME`; atld refuses a name the root does not hold. A fresh root is refused.
@@ -16,6 +16,7 @@
 //! `--scenario`: the row's tracked script (scenarios.rs) the same way, on a fresh data root of its own, with a `scenario:` verdict; `--controls` adds a run under each declared break that must fail at a checkpoint.
 //! `remote run-apk` ([`remote`]): the same run on a target's desktop. The bundle goes there and is checked, atld runs there for `--hold`, and the logs come back when the run ends; the verdict is read from them, against the target's end record.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, ExitStatus};
 use std::time::{Duration, Instant};
@@ -55,13 +56,14 @@ pub(crate) const TRANSFER_MARGIN: Duration = Duration::from_secs(60);
 pub struct Args {
     /// A row of test-apks.toml (lowercase letters, digits, `-`): its pinned APK is downloaded and verified into `<workspace>/cache/test-apks` on first use.
     /// Any other argument is a file path (it holds `.`, `/` or `\`), relative to the current directory: that APK runs unpinned, no row checks it.
+    /// Several paths: one package, installed together as a row's `files`: the first is the base APK, the others its splits (`base.apk split_config.arm64_v8a.apk ...`); no row among them.
     /// Omitted with --package: nothing is installed or read, the package already on the --reuse-data-root / --user-data root is started.
     #[arg(
         value_name = "ROW|PATH",
         required_unless_present = "package",
         conflicts_with = "package"
     )]
-    target: Option<String>,
+    targets: Vec<String>,
     /// The host arch (an arches.toml row with `[host]`): the default --out.
     #[arg(long)]
     host: String,
@@ -186,9 +188,9 @@ pub struct Args {
 /// or on the run's own headless labwc when the target has no session (`--view`); `--scenario` drives it on the session.
 #[derive(clap::Args)]
 pub struct RemoteArgs {
-    /// A row of test-apks.toml, or an APK file path, as for `run-apk`.
-    #[arg(value_name = "ROW|PATH")]
-    target: String,
+    /// A row of test-apks.toml, or APK file paths (the base first, then its splits), as for `run-apk`.
+    #[arg(value_name = "ROW|PATH", required = true)]
+    targets: Vec<String>,
     /// The target's arch, as for `remote test app`: the run's out dir is the build dir's (a cross host's under it) unless `--out`.
     #[command(flatten)]
     target_arch: crate::remote::TargetArch,
@@ -322,7 +324,7 @@ impl Args {
         break_input: bool,
     ) -> Self {
         Self {
-            target: Some(apk.display().to_string()),
+            targets: vec![apk.display().to_string()],
             host: host.to_owned(),
             out,
             java_out,
@@ -362,9 +364,9 @@ impl Args {
         }
     }
 
-    /// The ROW|PATH of the run; empty under --package, which reads no APK (run() takes that form before any reader of it).
+    /// The run's ROW, or its base APK's PATH; empty under --package, which reads no APK (run() takes that form before any reader of it).
     fn row_or_path(&self) -> &str {
-        self.target.as_deref().unwrap_or_default()
+        self.targets.first().map_or("", String::as_str)
     }
 
     /// The same scenario run under control `name` (`CONTROLS`): the break's own flag set.
@@ -467,7 +469,7 @@ fn data_root(root: &Path, args: &Args) -> Result<(PathBuf, Option<xtask::build_p
 fn sources(root: &Path, args: &Args) -> Result<(Option<test_apks::Row>, Vec<PackageFile>)> {
     match args.package {
         Some(_) => Ok((None, Vec::new())),
-        None => source(root, args.row_or_path()),
+        None => source(root, &args.targets),
     }
 }
 
@@ -537,7 +539,7 @@ pub(crate) fn session_dir(dir: &Path) -> Result<PathBuf> {
 /// `--scenario` (`--controls`): the row's scenario, then one run under each control; the exit code is the `scenario:` verdict's.
 fn scenario(root: &Path, args: &Args) -> Result<ExitCode> {
     ensure!(
-        test_apks::names_row(args.row_or_path()),
+        args.targets.len() == 1 && test_apks::names_row(args.row_or_path()),
         "--scenario takes a row of {}, not a path",
         test_apks::FILE
     );
@@ -592,7 +594,7 @@ fn scenario_run(
     control: Option<&str>,
 ) -> Result<ScenarioVerdict> {
     let started = Instant::now();
-    let (pin, files) = source(root, args.row_or_path())?;
+    let (pin, files) = source(root, &args.targets)?;
     let (data_root, _held) = data_root(root, args)?;
     let (rt, foreign) = runtime(root, args, &files, Some(&data_root))?;
     let _admitted = xtask::out_run::admit_run(root, &data_root)?;
@@ -1079,7 +1081,7 @@ pub fn remote(root: &Path, a: &RemoteArgs) -> Result<ExitCode> {
         "--view {}: a port of 1024 or more (wayvnc runs unprivileged)",
         a.view.unwrap_or_default()
     );
-    let (pin, files) = source(root, &a.target)?;
+    let (pin, files) = source(root, &a.targets)?;
     let args = a.run_args(root)?;
     // no `--monitor`: atld reads the target's own monitor, as on the product's host (host_display); this host's monitor is not the target's
     let (rt, foreign) = runtime(root, &args, &files, None)?;
@@ -1094,7 +1096,7 @@ pub fn remote(root: &Path, a: &RemoteArgs) -> Result<ExitCode> {
     .for_user_launch();
     let work = rt.out.join("run-apk");
     std::fs::create_dir_all(&work)?;
-    let m = package(&rt, &files, pin.as_ref(), &a.target)?;
+    let m = package(&rt, &files, pin.as_ref(), a.target())?;
     let run = run_of(&work, files, &m.name, &args.log_tags);
     // atld_run `fresh_data_root`: beside the target's copy of the run root, removed with it at the start
     println!(
@@ -1104,7 +1106,7 @@ pub fn remote(root: &Path, a: &RemoteArgs) -> Result<ExitCode> {
     // the record first: the bundle is what the run reads (remote.rs `Target::of`)
     rt.record_inputs(&run)?;
     let target = remote::Target::of(root, &rt.out, "run-apk", &a.host, a.brk)?;
-    let row_logs = remote_row_logs(&rt.out, &target.log_dir(), &a.target);
+    let row_logs = remote_row_logs(&rt.out, &target.log_dir(), a.target());
     let script = Duration::from_millis(a.pointer.as_deref().map_or(0, script_wait_ms));
     let limit = window::LIMIT + Duration::from_secs(hold) + script;
     if !a.apply {
@@ -1352,10 +1354,15 @@ fn remote_route(dir: &Path, sink: Option<&str>) -> Result<String, String> {
 }
 
 impl RemoteArgs {
+    /// The run's ROW, or its base APK's PATH (clap requires one).
+    fn target(&self) -> &str {
+        &self.targets[0]
+    }
+
     /// The run's `run-apk` arguments: the target's arch as `--host`, the remote run's toggles, `--hold` or `--scenario`.
     fn run_args(&self, root: &Path) -> Result<Args> {
         Ok(Args {
-            target: Some(self.target.clone()),
+            targets: self.targets.clone(),
             host: self.target_arch.resolve(root)?,
             out: self.out.clone(),
             java_out: None,
@@ -1415,22 +1422,22 @@ struct ScenarioRecord {
 /// `remote run-apk <row> --scenario` (`--controls`): [`with_controls`] over [`remote_scenario_run`]. Dry run without `--apply`.
 fn remote_scenario(root: &Path, a: &RemoteArgs) -> Result<ExitCode> {
     ensure!(
-        test_apks::names_row(&a.target),
+        a.targets.len() == 1 && test_apks::names_row(a.target()),
         "--scenario takes a row of {}, not a path",
         test_apks::FILE
     );
-    let script = scenarios::load(root, &a.target)?;
+    let script = scenarios::load(root, a.target())?;
     // a record step encodes on the run's host after its span, unbounded: no limit covers it on a target ([`drive::Script::bound`])
     ensure!(
         !script.records(),
         "remote run-apk --scenario: {}'s scenario records; record steps run locally only",
-        a.target
+        a.target()
     );
     let args = a.run_args(root)?;
     if !a.apply {
         println!(
             "dry run: pushes {}'s bundle to {}, then runs its scenario there ({} checkpoints, atld's limit {} s){}; --apply runs it",
-            a.target,
+            a.target(),
             a.host,
             script.checkpoints(),
             (window::LIMIT + script.bound()).as_secs(),
@@ -1454,7 +1461,7 @@ fn remote_session(root: &Path, a: &RemoteArgs, dir: &Path, limit: Duration) -> R
     if !a.apply {
         println!(
             "dry run: pushes {}'s bundle to {}, then serves an interactive session there for at most {} s through {}; --apply runs it",
-            a.target,
+            a.target(),
             a.host,
             limit.as_secs(),
             dir.join(xtask::session::CONTROL).display()
@@ -1495,7 +1502,7 @@ fn remote_scenario_run(
 ) -> Result<ScenarioVerdict> {
     use crate::remote::{AGENT_LOG, AGENT_RC, AGENT_SHOTS, Agent, LIVE_JSON};
     let started = Instant::now();
-    let (pin, files) = source(root, args.row_or_path())?;
+    let (pin, files) = source(root, &args.targets)?;
     let cadence_fps = pin.as_ref().and_then(|row| row.cadence_fps);
     let (rt, foreign) = runtime(root, args, &files, None)?;
     ensure!(
@@ -2613,6 +2620,14 @@ fn window_fps(line: &str) -> Option<f64> {
 /// `files` copied into `dir` under their own names: the copies are the run's inputs, so a remote run's bundle takes them.
 fn bundled(dir: &Path, files: Vec<PackageFile>) -> Result<Vec<PackageFile>> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let mut names = BTreeSet::new();
+    for f in &files {
+        ensure!(
+            names.insert(f.path.file_name()),
+            "{}: another APK of the package has this file name; the bundle holds them in one dir",
+            f.path.display()
+        );
+    }
     files
         .into_iter()
         .map(|f| {
@@ -2625,9 +2640,11 @@ fn bundled(dir: &Path, files: Vec<PackageFile>) -> Result<Vec<PackageFile>> {
         .collect()
 }
 
-/// The package to run, base first: a row's pinned files (verified by `test_apks::ensure`), or the one base APK a path names, which no row pins.
-fn source(root: &Path, target: &str) -> Result<(Option<test_apks::Row>, Vec<PackageFile>)> {
-    if test_apks::names_row(target) {
+/// The package to run, base first: a row's pinned files (verified by `test_apks::ensure`), or the APKs the paths name (the base, then its splits), which no row pins.
+fn source(root: &Path, targets: &[String]) -> Result<(Option<test_apks::Row>, Vec<PackageFile>)> {
+    if let [target] = targets
+        && test_apks::names_row(target)
+    {
         let (row, files) = test_apks::ensure(root, target)?;
         let files = files
             .into_iter()
@@ -2635,12 +2652,26 @@ fn source(root: &Path, target: &str) -> Result<(Option<test_apks::Row>, Vec<Pack
             .collect();
         return Ok((Some(row), files));
     }
-    let path = PathBuf::from(target);
-    ensure!(
-        path.is_file(),
-        "{target}: not a file (an argument holding `.`, `/` or `\\` is a path)"
-    );
-    Ok((None, vec![PackageFile { path }]))
+    Ok((None, path_files(targets)?))
+}
+
+/// The package files the paths name, in the order given (the first is the base).
+fn path_files(targets: &[String]) -> Result<Vec<PackageFile>> {
+    targets
+        .iter()
+        .map(|target| {
+            ensure!(
+                !test_apks::names_row(target),
+                "{target}: a row is the whole package and takes no further argument; splits are given as paths, after the base's"
+            );
+            let path = PathBuf::from(target);
+            ensure!(
+                path.is_file(),
+                "{target}: not a file (an argument holding `.`, `/` or `\\` is a path)"
+            );
+            Ok(PackageFile { path })
+        })
+        .collect()
 }
 
 /// The script's `wait:MS` items summed: how long it runs after the first present (a bad item is the app's to refuse, counted 0 here).
@@ -2909,6 +2940,25 @@ mod tests {
         assert!(a.package.is_none() && check_package(&a).is_ok());
     }
 
+    /// Several paths are one package in the order given; each must be a file, and a row joins none.
+    #[test]
+    fn paths_are_the_base_then_its_splits() {
+        // any three files: only their order and existence are read here
+        let given = ["Cargo.toml", "src/remote.rs", "src/main.rs"]
+            .map(|f| format!("{}/{f}", env!("CARGO_MANIFEST_DIR")));
+        let a = parse(&given.each_ref().map(String::as_str)).unwrap();
+        assert_eq!(a.row_or_path(), given[0]);
+        let got = path_files(&a.targets).unwrap();
+        assert!(
+            got.iter()
+                .map(|f| f.path.display().to_string())
+                .eq(given.clone())
+        );
+        assert!(path_files(&[given[0].clone(), "fossify-notes".to_owned()]).is_err());
+        assert!(path_files(&["fossify-notes".to_owned(), given[0].clone()]).is_err());
+        assert!(path_files(&[given[0].clone(), "./absent.apk".to_owned()]).is_err());
+    }
+
     /// `--package` takes no positional: the row is required without it, refused with it.
     #[test]
     fn package_and_row_or_path_exclude_each_other() {
@@ -2922,7 +2972,7 @@ mod tests {
         assert!(both.is_err());
         let alone = parse(&["--package", "com.android.vending", "--user-data"]).unwrap();
         assert_eq!(alone.package.as_deref(), Some("com.android.vending"));
-        assert!(alone.target.is_none());
+        assert!(alone.targets.is_empty());
     }
 
     /// `--package` is no scenario: a scenario is a row's script on a fresh root.
