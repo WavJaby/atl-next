@@ -40,6 +40,8 @@ pub(crate) type MmapLockFn = unsafe extern "C" fn();
 pub(crate) type CpuRestoreStateFn = unsafe extern "C" fn(*mut u8, usize) -> bool;
 /// `MMUAccessType adjust_signal_pc(uintptr_t *pc, bool is_write)` (accel/tcg/user-exec.c): QEMU's choice of the pc for a host fault. Its access-type result is not needed.
 pub(crate) type AdjustSignalPcFn = unsafe extern "C" fn(*mut usize, bool) -> c_int;
+/// `int host_to_target_signal(int)` / `int target_to_host_signal(int)` (linux-user/signal.c): QEMU's signal number tables (the guest's rt signals sit above the host's glibc-reserved ones, SIGABRT has its own host number).
+pub(crate) type SignalMapFn = unsafe extern "C" fn(c_int) -> c_int;
 
 /// QEMU's user-mode page flags (include/exec/page-protection.h:12-16), the `set` argument of [`Guest::map_pages`].
 pub mod page {
@@ -85,6 +87,10 @@ pub(crate) struct Lib {
         )
     )]
     pub(crate) adjust_signal_pc: AdjustSignalPcFn,
+    /// `host_to_target_signal` (linux-user/signal.c): a signal number as the guest sees it (ptrace.rs: wait statuses carry these, QEMU translates them).
+    pub(crate) host_to_target_signal: SignalMapFn,
+    /// `target_to_host_signal` (linux-user/signal.c): the inverse, for a signal the guest hands the kernel (ptrace.rs).
+    pub(crate) target_to_host_signal: SignalMapFn,
     /// What a host-attached CPU needs from linux-user (attach.rs).
     pub(crate) thread: crate::attach::Api,
     /// Handle of the QEMU library (the spike's, or this engine `.so`): `helper_retaddr` and `thread_cpu` are dlsym'd on it later.
@@ -182,6 +188,8 @@ mod linked_syms {
         pub(super) fn target_munmap();
         pub(super) fn cpu_restore_state();
         pub(super) fn adjust_signal_pc();
+        pub(super) fn host_to_target_signal();
+        pub(super) fn target_to_host_signal();
         pub(super) static tcg_splitwx_diff: isize;
         pub(super) static guest_base: usize;
         pub(super) static guest_addr_max: usize;
@@ -217,6 +225,8 @@ fn linked(name: &[u8]) -> Option<*mut c_void> {
         b"target_munmap" => s::target_munmap as *const (),
         b"cpu_restore_state" => s::cpu_restore_state as *const (),
         b"adjust_signal_pc" => s::adjust_signal_pc as *const (),
+        b"host_to_target_signal" => s::host_to_target_signal as *const (),
+        b"target_to_host_signal" => s::target_to_host_signal as *const (),
         b"tcg_splitwx_diff" => return Some(&raw const s::tcg_splitwx_diff as *mut c_void),
         b"guest_base" => return Some(&raw const s::guest_base as *mut c_void),
         b"guest_addr_max" => return Some(&raw const s::guest_addr_max as *mut c_void),
@@ -481,6 +491,8 @@ fn run_main(handle: usize, args: &[CString], on_trap: OnTrap) -> Result<i32, Str
     let mmap_unlock = sym(handle, c"mmap_unlock")?;
     let cpu_restore_state = sym(handle, c"cpu_restore_state")?;
     let adjust_signal_pc = sym(handle, c"adjust_signal_pc")?;
+    let host_to_target_signal = sym(handle, c"host_to_target_signal")?;
+    let target_to_host_signal = sym(handle, c"target_to_host_signal")?;
     let lib = Lib {
         // SAFETY: cpu_loop is `void cpu_loop(CPUArchState *)` (include/user/cpu_loop.h with P1).
         cpu_loop: unsafe { std::mem::transmute::<*mut c_void, CpuLoopFn>(cpu_loop) },
@@ -513,6 +525,14 @@ fn run_main(handle: usize, args: &[CString], on_trap: OnTrap) -> Result<i32, Str
         // SAFETY: `MMUAccessType adjust_signal_pc(uintptr_t *, bool)` (accel/tcg/user-exec.c).
         adjust_signal_pc: unsafe {
             std::mem::transmute::<*mut c_void, AdjustSignalPcFn>(adjust_signal_pc)
+        },
+        // SAFETY: `int host_to_target_signal(int)` (linux-user/signal.c).
+        host_to_target_signal: unsafe {
+            std::mem::transmute::<*mut c_void, SignalMapFn>(host_to_target_signal)
+        },
+        // SAFETY: `int target_to_host_signal(int)` (linux-user/signal.c).
+        target_to_host_signal: unsafe {
+            std::mem::transmute::<*mut c_void, SignalMapFn>(target_to_host_signal)
         },
         thread: crate::attach::Api::resolve(handle)?,
         handle,

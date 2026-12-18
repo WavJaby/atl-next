@@ -111,6 +111,20 @@ fn dispatch(g: Guest, imm: u32) -> c_int {
                 args: g.trap_args(),
             },
         ),
-        _ => NOT_OURS,
+        _ => syscall(&g),
     }
+}
+
+/// A plain guest syscall (any immediate that is not ours): the two QEMU linux-user cannot answer for an app's own process tree, ptrace and PR_SET_PTRACER (ptrace.rs). Everything else is QEMU's.
+fn syscall(g: &Guest) -> c_int {
+    use crate::ptrace;
+    let answer = match g.sysno() {
+        Guest::SYS_PTRACE => ptrace::ptrace(&ptrace::Live, g.arg(0), g.arg(1), g.arg(2), g.arg(3)),
+        Guest::SYS_PRCTL if g.arg(0) == ptrace::PR_SET_PTRACER => {
+            ptrace::set_ptracer(&ptrace::Live, g.arg(1))
+        }
+        _ => return NOT_OURS,
+    };
+    g.set_ret(answer as u64);
+    HANDLED
 }

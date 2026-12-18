@@ -37,6 +37,15 @@ const ARG_REGS: usize = 4;
 const STACK_SLOTS: usize = LANE_STACK;
 
 impl Guest {
+    /// The Linux syscall numbers of this ABI that [`crate::trap`] answers itself.
+    pub const SYS_PTRACE: u64 = 26;
+    pub const SYS_PRCTL: u64 = 172;
+
+    /// The number of the syscall the interrupted `svc` makes.
+    pub fn sysno(&self) -> u64 {
+        u64::from(self.r(7))
+    }
+
     fn reg32(&self, offset: usize) -> u32 {
         // SAFETY: env is the live CPUArchState (hook contract); offset is a u32 field from its clang layout.
         unsafe { self.env.add(offset).cast::<u32>().read() }

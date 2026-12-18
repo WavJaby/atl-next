@@ -57,6 +57,15 @@ const _: () = assert!(ZREGS + 32 * ZREG_SIZE <= Env::SIZE);
 const STACK_SLOTS: usize = LANE_STACK;
 
 impl Guest {
+    /// The Linux syscall numbers of this ABI that [`crate::trap`] answers itself.
+    pub const SYS_PTRACE: u64 = 117;
+    pub const SYS_PRCTL: u64 = 167;
+
+    /// The number of the syscall the interrupted `svc` makes.
+    pub fn sysno(&self) -> u64 {
+        self.x(8)
+    }
+
     /// x<i> (0..=30), or sp for 31.
     pub fn x(&self, i: usize) -> u64 {
         assert!(i < 32, "x{i}");

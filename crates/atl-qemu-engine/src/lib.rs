@@ -51,6 +51,8 @@ mod engine;
     )
 )]
 mod host_riscv64;
+#[doc(hidden)]
+pub mod ptrace;
 #[cfg(feature = "qemu")]
 pub mod signal;
 #[cfg(feature = "qemu")]

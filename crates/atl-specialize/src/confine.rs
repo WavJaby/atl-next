@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Confinement after the root exists, in an order where each step still has the rights it needs:
-//! no_new_privs; not dumpable (every app uid maps onto one host uid, so hidepid's ptrace check passes between apps on uid alone; a non-dumpable target needs CAP_SYS_PTRACE in the zygote's namespace, which no app has);
+//! no_new_privs; not dumpable (defense in depth: every app uid maps onto one host uid, so the uid test of ptrace_may_access passes between apps; what stops a sibling app is the kernel's capability test, CAP_SYS_PTRACE in the target's own user namespace, which no app has because each unshares a user namespace and drops its capabilities; a non-dumpable target also needs that capability from same-namespace peers);
 //! RLIMIT_NICE; Landlock over exactly the plan's paths (the plan's rights); capabilities dropped but the kept ones (bounding, then the sets, then ambient); seccomp last, so the steps above are not filtered.
 
 use landlock::{
