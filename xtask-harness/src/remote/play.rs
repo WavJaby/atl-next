@@ -46,6 +46,9 @@ pub struct PlayArgs {
     /// `atl run --landlock`: `required` (default) refuses a target whose kernel has no Landlock; `when-available` runs the sandboxes without that layer there.
     #[arg(long, default_value = "required")]
     pub landlock: atl_broker::Landlock,
+    /// `atl run --tilt-keys`: held Left / Right (or A / D) tilt the device. On by default; `false` is exact AOSP sensors.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub tilt_keys: bool,
     /// Runs it. Without it: prints the plan (read only on the target).
     #[arg(long)]
     pub apply: bool,
@@ -171,13 +174,15 @@ fn setup_sh(project: &str) -> String {
     )
 }
 
-/// The launch, `atl run` of the install slot under the absolute project dir `abs` (a shell expression), with the Landlock setting passed through.
-fn launch_words(abs: &str, landlock: atl_broker::Landlock) -> [String; 7] {
+/// The launch, `atl run` of the install slot under the absolute project dir `abs` (a shell expression), with the Landlock and key tilt settings passed through.
+fn launch_words(abs: &str, landlock: atl_broker::Landlock, tilt_keys: bool) -> [String; 9] {
     [
         format!("\"{abs}/{INSTALL_DIR}/bin/atl\""),
         "run".to_owned(),
         "--landlock".to_owned(),
         landlock.to_string(),
+        "--tilt-keys".to_owned(),
+        tilt_keys.to_string(),
         "--data-root".to_owned(),
         format!("\"{abs}/{}\"", data_rel()),
         PLAY_STORE.to_owned(),
@@ -235,6 +240,7 @@ fn play_script(
     view: &View,
     hold: Option<u64>,
     landlock: atl_broker::Landlock,
+    tilt_keys: bool,
 ) -> String {
     let nest = Nest {
         tag: "play",
@@ -255,7 +261,7 @@ fn play_script(
     };
     let (start, _) = nest.start();
     let cfg = labwc_dir(SCRATCH);
-    let argv = launch_words("$ABS", landlock).join(" ");
+    let argv = launch_words("$ABS", landlock, tilt_keys).join(" ");
     let limit = hold.unwrap_or(0);
     format!(
         "# xtask remote play: written by remote/play.rs, do not edit\n{{\ncd {} || exit 2\nABS=$(pwd)\ncd {RUN_DIR}/{PLAY_DIR} || exit 2\nset -u\nBASE=$(pwd)\nexec 7<&0\n{}rm -rf \"$BASE/out/{SCRATCH}\"\nmkdir -p \"$BASE/out/{cfg}\"\ncat > \"$BASE/out/{cfg}/rc.xml\" <<'ATL_EOF'\n{}\nATL_EOF\n{start}env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=\"$HOME\" LANG=\"${{LANG:-C.UTF-8}}\" XDG_RUNTIME_DIR=\"/run/user/$(id -u)\" DBUS_SESSION_BUS_ADDRESS=\"unix:path=/run/user/$(id -u)/bus\" WAYLAND_DISPLAY=\"$WL\" setsid timeout --foreground -k {STOP_GRACE} {limit} {argv} < /dev/null 7<&- > \"$BASE/atl.log\" 2>&1 &\npid=$!\n( cat <&7 > /dev/null 2>&1; kill -TERM \"$pid\" 2>/dev/null ) > /dev/null 2>&1 &\nWD=$!\necho \"remote play: Play Store is starting; close its window or press Ctrl-C to end. atld's log stays on the target: $BASE/atl.log\" >&2\nwait \"$pid\"\nrc=$?\nkill \"$WD\" 2>/dev/null || true\nkill -KILL -- \"-$pid\" 2>/dev/null || true\n{}exit \"$rc\"\n}}\n",
@@ -377,7 +383,7 @@ pub(super) fn play(root: &Path, a: &PlayArgs) -> Result<ExitCode> {
     }
     println!(
         "remote play: runs {} {}",
-        launch_words(&project, a.landlock)
+        launch_words(&project, a.landlock, a.tilt_keys)
             .join(" ")
             .replace('"', ""),
         a.hold.map_or_else(
@@ -414,7 +420,10 @@ pub(super) fn play(root: &Path, a: &PlayArgs) -> Result<ExitCode> {
     if matches!(view, View::Wayvnc { .. }) {
         push_helper(root, &ctx.host, &project, &manifest.arch)?;
     }
-    let status = run_held(&ctx.host, &play_script(&project, &view, a.hold, a.landlock))?;
+    let status = run_held(
+        &ctx.host,
+        &play_script(&project, &view, a.hold, a.landlock, a.tilt_keys),
+    )?;
     let held = a.hold.is_some() && status.code() == Some(TIMED_OUT);
     if status.success() || held {
         println!(

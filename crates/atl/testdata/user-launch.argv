@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# atld arguments of the run-apk user launch (--host x86_64 fossify-math) as captured before the install table (2026-12-16): one per line, $OUT the build dir, $SRC the AOSP tree, $DATA the data root; lines starting with # are not arguments
+# atld arguments of the run-apk user launch (--host x86_64 fossify-math) as captured before the install table (2026-12-16), plus the product flags added since: one per line, $OUT the build dir, $SRC the AOSP tree, $DATA the data root; lines starting with # are not arguments
 --mouse-touch
 true
 --esc-back
@@ -7,6 +7,8 @@ true
 --exit-with-last-app
 true
 --network-as-wifi
+true
+--tilt-keys
 true
 --file
 $OUT/egl/libEGL_atl.so=/vendor/lib64/egl/libEGL_atl.so

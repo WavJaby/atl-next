@@ -48,7 +48,7 @@ cargo xtask run-apk path/to/app.apk --host x86_64 --hold 600
 
 > Not yet: split APKs given as files. A path names one APK; apps delivered as a base plus splits run only through a `test-apks.toml` row that lists every split.
 
-Desktop adaptations (`--mouse-touch false` and the like give exact Android behaviour; `--tilt-keys` is off unless given):
+Desktop adaptations (`--mouse-touch false` and the like give exact Android behaviour):
 
 | Switch | Default | Effect |
 |---|---|---|
@@ -57,7 +57,7 @@ Desktop adaptations (`--mouse-touch false` and the like give exact Android behav
 | `--billing-unavailable` | on | Apps that use Play Billing get "billing unavailable" instead of finding no service. |
 | `--skip-setup-wizard` | on | A phone's setup wizard (from an imported GApps set) is not shown; the device counts as set up. |
 | `--partial-multi-arch` | on | An app that ships native libraries for only some of the device's ABIs (an arm64 GApps set imported on an x86_64 host) installs with those; Android 15+ refuses it (`INSTALL_FAILED_MULTI_ARCH_NOT_MATCH_ALL_NATIVE_ABIS`, -131). |
-| `--tilt-keys` | off | Held Left / Right (or A / D) tilt the device, for accelerometer games. |
+| `--tilt-keys` | on | Held Left / Right (or A / D) tilt the device, for accelerometer games. Also on a machine with a real accelerometer: apps then see only the emulated one. |
 
 Network: an app that declares the `INTERNET` permission uses the host's network; an app without it cannot open internet sockets.
 
