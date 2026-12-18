@@ -13,6 +13,8 @@ use crate::{Error, Grant, Plan, Step};
 
 /// Where the old root sits between `pivot_root` and its detach.
 const OLD_ROOT: &str = ".old-root";
+/// Where a [`Plan::files`] content sits when a bind already shows a file at its path.
+const ASIDE: &str = ".atl-files";
 /// Where [`Plan::proc`] mounts its procfs.
 pub(crate) const PROC: &str = "/proc";
 
@@ -167,10 +169,25 @@ fn bind(stage: &Path, m: &crate::Mount) -> Result<(), Error> {
     Ok(())
 }
 
-/// The plan's files and links, written on the root tmpfs.
+/// The plan's files and links, written on the root tmpfs. A file a bind already shows (the host's `/etc/passwd` under a bound `/etc`) cannot be written there: the content sits in [`ASIDE`] and is bound over it.
 fn files_and_links(plan: &Plan, stage: &Path) -> Result<(), Error> {
-    for (at, content) in &plan.files {
+    for (i, (at, content)) in plan.files.iter().enumerate() {
         let target = inside(stage, at);
+        if fs::symlink_metadata(&target).is_ok_and(|m| m.is_file()) {
+            let dir = stage.join(ASIDE);
+            fs::create_dir_all(&dir).step("file aside dir")?;
+            let host = dir.join(i.to_string());
+            fs::write(&host, content).step("file aside")?;
+            bind(
+                stage,
+                &crate::Mount {
+                    host,
+                    at: at.clone(),
+                    grant: Grant::Ro,
+                },
+            )?;
+            continue;
+        }
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).step("file parent")?;
         }

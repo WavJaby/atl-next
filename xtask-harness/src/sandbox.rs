@@ -491,6 +491,13 @@ fn judge(line: &str, internet: bool) -> Vec<String> {
         "socket-unix",
         "an AF_UNIX socket is refused: no rule covers it",
     ));
+    // bionic's pw_dir for an app uid (grp_pwd.cpp app_id_to_passwd)
+    let home = got("home-lookup");
+    if home != DATA {
+        fails.push(format!(
+            "home-lookup={home}: the app uid has no passwd entry with bionic's home /data (p11-kit then loads no CA roots)"
+        ));
+    }
     fails
 }
 

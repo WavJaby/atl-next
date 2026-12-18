@@ -379,9 +379,28 @@ pub(crate) struct Sources<'a> {
     pub area: Option<&'a Path>,
 }
 
+const PASSWD: &str = "/etc/passwd";
+
+/// An app process's `/etc/passwd`, in place of the host's accounts: its own entry as bionic's getpwuid answers for an app uid (grp_pwd.cpp app_id_to_passwd, print_app_name_from_uid: `u<user>_a<n>` / `_i<n>`, home `/data`, `/bin/sh`); None below the app ids.
+/// Host libraries resolve the home through it, HOME being unset as on a device (init clears its environment): p11-kit fails its whole module load without one, so an Arch GnuTLS holds no CA roots and every HTTPS load fails.
+fn app_passwd(uid: u32) -> Option<String> {
+    // android_filesystem_config.h
+    const AID_USER_OFFSET: u32 = 100_000;
+    const AID_APP_START: u32 = 10_000;
+    const AID_ISOLATED_START: u32 = 90_000;
+    let (user, app) = (uid / AID_USER_OFFSET, uid % AID_USER_OFFSET);
+    let (kind, n) = if app >= AID_ISOLATED_START {
+        ('i', app - AID_ISOLATED_START)
+    } else {
+        ('a', app.checked_sub(AID_APP_START)?)
+    };
+    let home = atl_android_paths::DATA;
+    Some(format!("u{user}_{kind}{n}:x:{uid}:{uid}::{home}:/bin/sh\n"))
+}
+
 /// The plan of `spawn` (its mounts completed) in `profile` ([`Profile::App`], [`Profile::Installer`], [`Profile::WebProcess`]) over `root`: the shared view ([`zygote::view`]), its own pid namespace and fresh /proc,
 /// `seccomp` installed last, Landlock over exactly the plan's paths, no capabilities, no user namespaces below its own. App: the context file, the host's network (INTERNET is the seccomp rule's),
-/// init's `/dev/socket`, a private `/tmp`. Installer: the context file, loopback only, a new session, no hwbinder node, no `/tmp` (it writes nowhere but its output dir).
+/// init's `/dev/socket`, a private `/tmp`; an app uid in any profile: its own `/etc/passwd` ([`app_passwd`]). Installer: the context file, loopback only, a new session, no hwbinder node, no `/tmp` (it writes nowhere but its output dir).
 /// Web process (flatpak-spawn `--sandbox --no-network`): no Android process, so no context file, `/dev/socket` or hwbinder; `/.flatpak-info` (WebKit's route switch, [`webspawn::FLATPAK_INFO`]),
 /// loopback only, its own ipc, uts and cgroup namespaces and session, a private `/tmp`.
 fn plan_of(
@@ -416,6 +435,8 @@ fn plan_of(
             format!("{}\n", spawn.context),
         )
     };
+    let mut files = vec![file];
+    files.extend(app_passwd(spawn.uid).map(|line| (PathBuf::from(PASSWD), line)));
     atl_specialize::Plan {
         uid: spawn.uid,
         id_map: atl_specialize::IdMap::Single,
@@ -424,7 +445,7 @@ fn plan_of(
         tmpfs: tmpfs.iter().map(PathBuf::from).collect(),
         devpts: vec!["/dev/pts".into()],
         links,
-        files: vec![file],
+        files,
         net: !installer && !web,
         isolate: web,
         new_session: installer || web,
@@ -1859,10 +1880,16 @@ mod tests {
         assert_eq!(p.devpts, [Path::new("/dev/pts")]);
         assert_eq!(
             p.files,
-            [(
-                PathBuf::from(atl_android_paths::SELINUX_CONTEXT),
-                "u:r:untrusted_app:s0:c123,c256,c512,c768\n".to_owned()
-            )]
+            [
+                (
+                    PathBuf::from(atl_android_paths::SELINUX_CONTEXT),
+                    "u:r:untrusted_app:s0:c123,c256,c512,c768\n".to_owned()
+                ),
+                (
+                    PathBuf::from("/etc/passwd"),
+                    "u0_a123:x:10123:10123::/data:/bin/sh\n".to_owned()
+                ),
+            ]
         );
         assert_eq!((p.uid, p.stage.as_path()), (10_123, Path::new("/s")));
         assert!(
@@ -2102,7 +2129,13 @@ mod tests {
         );
         assert_eq!(
             p.files,
-            [(PathBuf::from(webspawn::FLATPAK_INFO), String::new())]
+            [
+                (PathBuf::from(webspawn::FLATPAK_INFO), String::new()),
+                (
+                    PathBuf::from("/etc/passwd"),
+                    "u0_a123:x:10123:10123::/data:/bin/sh\n".to_owned()
+                ),
+            ]
         );
         assert_eq!(p.uid, 10_123);
         assert!(p.proc && !p.net && p.isolate && p.new_session && !p.nested_userns);

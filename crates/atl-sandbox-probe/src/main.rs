@@ -305,6 +305,12 @@ fn main() -> ExitCode {
         ("drm-sysfs", read(p(sysfs))),
         ("sys-other", read(p(sys_other))),
         ("resolv", nameserver(p(resolv))),
+        // HOME else getpwuid_r, the order p11-kit expands `~` in (common/path.c expand_homedir)
+        (
+            "home-lookup",
+            std::env::home_dir()
+                .map_or_else(|| "none".to_owned(), |h| h.to_string_lossy().into_owned()),
+        ),
     ];
     let mut line: Vec<String> = checks.iter().map(|(k, v)| format!("{k}={v}")).collect();
     let mut names: Vec<String> = std::env::vars_os()

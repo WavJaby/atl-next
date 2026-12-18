@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The environment a sandboxed process starts with: [`APP_ENV`] names copied verbatim from the launcher's (atld's) own environment, then the spawn's explicit entries; nothing else of the host's.
 //! Forwarding, not a switch: no code here reads a value. A variable the runtime itself decides (LD_LIBRARY_PATH, ANDROID_*, a harness's debug or break variable) is an explicit `Spawn::env` entry, never a name here.
-//! Left out on purpose: HOME, USER, PATH (the sandbox shows no home; glibc's exec falls back to its default path), DBUS_SESSION_BUS_ADDRESS (no bus socket is shown; desktop access is portals), PIPEWIRE_REMOTE / PIPEWIRE_RUNTIME_DIR (the launcher gets the socket as `--pipewire-socket`),
+//! Left out on purpose: HOME, USER, PATH (the sandbox shows no host home, and a device's apps have no HOME either: a library that needs one asks getpwuid, which the sandbox's /etc/passwd answers; glibc's exec falls back to its default path), DBUS_SESSION_BUS_ADDRESS (no bus socket is shown; desktop access is portals), PIPEWIRE_REMOTE / PIPEWIRE_RUNTIME_DIR (the launcher gets the socket as `--pipewire-socket`),
 //! GTK_IM_MODULE (a desktop IM module such as ibus would bypass the app's text-input v3 path to the IME), GDK_BACKEND (GTK picks Wayland from the shown socket).
 
 use std::ffi::OsString;
