@@ -171,7 +171,7 @@ fn refusal_verdict(refused: &Run) -> Vec<String> {
     )]
 }
 
-/// atl-system-services `host` as the broker's [`atl_broker::Spawn`] (uid system, domain system_server): the device ABIs `abis` (`<abi>=<isa>`), the keyboard maps read from `keychars` (shown read-only at its own path) and `extra` arguments (`--session`, `--launch`).
+/// atl-system-services `host` as the broker's [`atl_broker::Spawn`] (uid system, domain system_server): the device ABIs `abis` (`<abi>=<isa>`), the keyboard maps and Generic.kl read from `keychars` (shown read-only at its own path) and `extra` arguments (`--session`, `--launch`).
 pub(crate) fn system_services_spawn(
     host: &Path,
     abis: &[String],
@@ -185,6 +185,9 @@ pub(crate) fn system_services_spawn(
     }
     cmd.arg("--keychars")
         .arg(keychars)
+        // AOSP's keyboards dir holds the layout too
+        .arg("--keylayout")
+        .arg(keychars.join("Generic.kl"))
         .args(extra)
         .envs(env.iter().cloned());
     let mut s = binder::spawn_of(&cmd, AID_SYSTEM, atl_sepolicy::domains::SYSTEM_SERVER)?;

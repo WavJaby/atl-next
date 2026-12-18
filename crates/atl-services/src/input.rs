@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The `input` service (Context.INPUT_SERVICE): the converter's IInputManager stub, serving the desktop's device list (ids: input_devices.rs): the virtual keyboard (id -1, KeyCharacterMap.VIRTUAL_KEYBOARD), the mouse, the physical keyboard, the touchscreen and the touchpad. Without this service InputManagerGlobal.getInstance() returns null and KeyCharacterMap.load NPEs at KeyCharacterMap.java:367 on the first options-panel prepare (PhoneWindow.java:843). KeyCharacterMap.load(deviceId) (:365-376) takes a device's native map from getInputDevice(deviceId): the virtual keyboard carries Virtual.kcm, the physical keyboard Generic.kcm (KeyMap::load's fallback for a keyboard with no own map; KeyEvent.getUnicodeChar of its keys reads it), both in Parcel form, loaded by AOSP's own libinput through atl-libinput (the environment supplies the files, rung 2). Devices without keys carry Virtual.kcm, as Android gives every device some map. Non-US layouts (AOSP overlay KCMs picked by the desktop's xkb layout) are not built: decided with the IME item. Read and not kept: device change listeners (no hot-plug yet). Every other method stays counted and answered UNKNOWN_TRANSACTION (the trait default).
+//! The `input` service (Context.INPUT_SERVICE): the converter's IInputManager stub, serving the desktop's device list (ids: input_devices.rs): the virtual keyboard (id -1, KeyCharacterMap.VIRTUAL_KEYBOARD), the mouse, the physical keyboard, the touchscreen and the touchpad. Without this service InputManagerGlobal.getInstance() returns null and KeyCharacterMap.load NPEs at KeyCharacterMap.java:367 on the first options-panel prepare (PhoneWindow.java:843). KeyCharacterMap.load(deviceId) (:365-376) takes a device's native map from getInputDevice(deviceId): the virtual keyboard carries Virtual.kcm, the physical keyboard Generic.kcm (KeyMap::load's fallback for a keyboard with no own map; KeyEvent.getUnicodeChar of its keys reads it), both in Parcel form, loaded by AOSP's own libinput through atl-libinput (the environment supplies the files, rung 2). Devices without keys carry Virtual.kcm, as Android gives every device some map. Non-US layouts (AOSP overlay KCMs picked by the desktop's xkb layout) are not built: decided with the IME item. hasKeys answers from the key layout of the physical keyboard (Generic.kl, see [`keyboard_keys`]). Read and not kept: device change listeners (no hot-plug yet). Every other method stays counted and answered UNKNOWN_TRANSACTION (the trait default).
 
 use atl_aidl::aidl::android::hardware::input::IInputManager::{
     BnInputManager, EnforcePermission, IInputManager,
@@ -7,6 +7,7 @@ use atl_aidl::aidl::android::hardware::input::IInputManager::{
 use atl_parcelables::android::view::{InputDevice, PointerIcon};
 use atl_parcelables::codecs::android::view::InputDevice::set_key_character_map;
 use binder::{BinderFeatures, ExceptionCode, Interface, SpIBinder, Status, ThreadState};
+use std::collections::BTreeSet;
 
 use crate::packages::Permissions;
 use crate::tasks::Tasks;
@@ -26,10 +27,16 @@ const KEYBOARD_TYPE_ALPHABETIC: i32 = 2;
 const INVALID_DISPLAY: i32 = -1;
 /// PointerIcon.TYPE_ARROW (TYPE_DEFAULT): what a custom icon shows until the image cursor lands.
 const TYPE_ARROW: i32 = 1000;
+/// android/input.h AINPUT_SOURCE_CLASS_MASK.
+const SOURCE_CLASS_MASK: i32 = 0xff;
+/// linux/input-event-codes.h BTN_MISC: first button scan code.
+const BTN_MISC: i32 = 0x100;
 
 struct InputManager {
     permissions: Arc<Permissions>,
     devices: Vec<InputDevice>,
+    /// The physical keyboard's keycodes ([`keyboard_keys`]).
+    keys: BTreeSet<i32>,
     /// The app processes' UI agents: setPointerIcon goes to the calling process's.
     agents: Arc<UiAgents>,
     /// The windows' Tasks: setPointerIcon's input token names the window, so the Task whose window shows the icon.
@@ -66,6 +73,15 @@ impl KeyMaps {
             _ => None,
         }
     }
+}
+
+/// The keycodes a desktop keyboard has: what `layout` (AOSP Generic.kl) maps the scan codes below BTN_MISC to. Wayland exposes no key capabilities, and a PC keyboard must not claim gamepad
+/// buttons (BTN_*, from 0x100), so the few keys above that range (some media keys) read as absent.
+fn keyboard_keys(layout: &atl_libinput::KeyLayoutMap) -> BTreeSet<i32> {
+    (0..BTN_MISC)
+        .filter_map(|scan| layout.map_key(scan))
+        .map(|(key_code, _)| key_code)
+        .collect()
 }
 
 /// The desktop's devices with their key maps (see the module doc and [`KeyMaps::of`]).
@@ -173,6 +189,41 @@ impl IInputManager for InputManager {
         Ok(())
     }
 
+    /// InputManagerService.hasKeys, then InputReader::markSupportedKeyCodesLocked: `key_exists` (at least as long as `key_codes`) marks the codes a matched keyboard has; true when one matched.
+    /// Only the physical keyboard has keys (AOSP's virtual keyboard has no scan codes); a negative id asks every device.
+    fn r#hasKeys(
+        &self,
+        device_id: i32,
+        source_mask: i32,
+        key_codes: Option<&[i32]>,
+        key_exists: &mut Option<Vec<bool>>,
+    ) -> binder::Result<bool> {
+        let (Some(codes), Some(exists)) = (key_codes, key_exists.as_mut()) else {
+            return Err(Status::new_exception_str(
+                ExceptionCode::NULL_POINTER,
+                Some("keyCodes and keyExists must not be null"),
+            ));
+        };
+        if exists.len() < codes.len() {
+            return Err(Status::new_exception_str(
+                ExceptionCode::ILLEGAL_ARGUMENT,
+                Some("keyExists must be at least as large as keyCodes"),
+            ));
+        }
+        exists.fill(false);
+        let matched = self.devices.iter().any(|d| {
+            d.id == KEYBOARD
+                && (device_id < 0 || device_id == d.id)
+                && d.sources & source_mask & !SOURCE_CLASS_MASK != 0
+        });
+        if matched {
+            for (code, has) in codes.iter().zip(exists) {
+                *has = self.keys.contains(code);
+            }
+        }
+        Ok(matched)
+    }
+
     /// ViewRootImpl.updatePointerIcon calls this when the icon resolved for a mouse event changed. Relayed (oneway) to the calling process's UI agent, which shows it on its window; true once relayed (InputManager.setPointerIcon: whether the icon was set).
     /// `input_token` (ViewRootImpl.getInputToken: the window's input channel token) names the window, so its Task. A caller with no agent (headless), no icon or a token of no window -> false, counted
     /// (PointerChoreographer refuses an icon for a window it does not know).
@@ -229,9 +280,10 @@ pub fn keyboard_map(
     Ok(map.parcel_bytes())
 }
 
-/// A new input service binder serving `maps` in its devices, relaying pointer icons to `agents` for the Task of the window in `tasks` and checking @EnforcePermission against `permissions`. Fails when the virtual map is not a Parcel-form blob.
+/// A new input service binder serving `maps` in its devices and the keys of `layout` (the physical keyboard's Generic.kl) to hasKeys, relaying pointer icons to `agents` for the Task of the window in `tasks` and checking @EnforcePermission against `permissions`. Fails when the virtual map is not a Parcel-form blob.
 pub fn new_binder(
     maps: &KeyMaps,
+    layout: &atl_libinput::KeyLayoutMap,
     agents: Arc<UiAgents>,
     tasks: Arc<Tasks<SpIBinder>>,
     permissions: Arc<Permissions>,
@@ -240,6 +292,7 @@ pub fn new_binder(
     set_key_character_map(&maps.virtual_map).map_err(str::to_owned)?;
     let service = InputManager {
         devices: devices(maps),
+        keys: keyboard_keys(layout),
         agents,
         tasks,
         permissions,
@@ -250,6 +303,61 @@ pub fn new_binder(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use atl_services_types::display_model::DisplayModel;
+
+    /// android/keycodes.h AKEYCODE_A, AKEYCODE_BUTTON_A; android/input.h AINPUT_SOURCE_ANY.
+    const A: i32 = 29;
+    const BUTTON_A: i32 = 96;
+    const SOURCE_ANY: i32 = 0xffff_ff00_u32 as i32;
+
+    /// The service with the keys of a layout holding a keyboard key and a gamepad button (Generic.kl's `key 30 A`, `key 304 BUTTON_A`).
+    fn service() -> InputManager {
+        let path = std::env::temp_dir().join(format!("atl-input-{}.kl", std::process::id()));
+        std::fs::write(&path, "key 30 A\nkey 304 BUTTON_A\n").expect("fixture writes");
+        let layout = atl_libinput::KeyLayoutMap::load(path.to_str().expect("utf-8 temp dir"))
+            .expect("layout loads");
+        std::fs::remove_file(&path).expect("fixture removed");
+        let maps = KeyMaps::new(Vec::new(), vec![0; 4]).expect("word-sized map");
+        InputManager {
+            permissions: Arc::new(Permissions::new(&crate::packages::Packages::new(
+                Vec::new(),
+                Default::default(),
+            ))),
+            devices: devices(&maps),
+            keys: keyboard_keys(&layout),
+            agents: Arc::default(),
+            tasks: Arc::new(
+                Tasks::new(DisplayModel::default(), None, None).expect("the default display"),
+            ),
+        }
+    }
+
+    /// InputManagerGlobal.deviceHasKeys' call: every device, any source. The keyboard key exists, the gamepad button does not; the array keeps the caller's length, stale values cleared.
+    #[test]
+    fn has_keys_marks_the_keyboard_keys() {
+        let mut exists = Some(vec![false, true, true]);
+        let matched = service().r#hasKeys(-1, SOURCE_ANY, Some(&[A, BUTTON_A]), &mut exists);
+        assert!(matched.expect("answered"));
+        assert_eq!(exists, Some(vec![true, false, false]));
+    }
+
+    /// A mask of no keyboard source, or a device that is not the keyboard, matches nothing; a short array is refused.
+    #[test]
+    fn has_keys_without_a_matching_keyboard() {
+        let service = service();
+        for (device, mask) in [(-1, SOURCE_MOUSE), (POINTER, SOURCE_ANY)] {
+            let mut exists = Some(vec![true]);
+            let matched = service.r#hasKeys(device, mask, Some(&[A]), &mut exists);
+            assert!(!matched.expect("answered"));
+            assert_eq!(exists, Some(vec![false]));
+        }
+        let refused = service.r#hasKeys(-1, SOURCE_ANY, Some(&[A]), &mut Some(Vec::new()));
+        assert_eq!(
+            refused.expect_err("short array").exception_code(),
+            ExceptionCode::ILLEGAL_ARGUMENT
+        );
+    }
 
     /// android/keycodes.h; android/input.h AMETA_ALT_ON, AMETA_CTRL_ON.
     const ESCAPE: i32 = 111;

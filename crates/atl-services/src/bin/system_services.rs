@@ -82,6 +82,9 @@ struct Args {
     /// AOSP's keychars directory (/system/usr/keychars): Virtual.kcm (the virtual keyboard's map, also carried by the pointer devices) and Generic.kcm (the physical keyboard's), loaded through libinput at start.
     #[arg(long)]
     keychars: PathBuf,
+    /// AOSP's Generic.kl (/system/usr/keylayout/Generic.kl), the physical keyboard's key layout: the keys IInputManager.hasKeys reports.
+    #[arg(long)]
+    keylayout: PathBuf,
     /// Test only: input method clients get no death link, the deliberate break of the ime gate's death sub-gate (a dead app's client then stays in the table).
     #[arg(long)]
     no_ime_death_link: bool,
@@ -1198,8 +1201,16 @@ fn main() -> Result<()> {
         )
         .map_err(anyhow::Error::msg)?,
     );
+    let layout = a
+        .keylayout
+        .to_str()
+        .context("--keylayout is not UTF-8")
+        .and_then(|path| {
+            atl_libinput::KeyLayoutMap::load(path).with_context(|| format!("loading {path}"))
+        })?;
     let input = atl_services::input::new_binder(
         &key_maps,
+        &layout,
         Arc::clone(&agents),
         Arc::clone(&tasks),
         Arc::clone(&permissions),
