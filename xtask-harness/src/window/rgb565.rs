@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Stage `rgb565` of `xtask test window` (egl-config-choose): the RGB565 fixture (xtask-harness/testdata/rgb565, Main.java), a Java-only ES 2 GLSurfaceView whose config request is exact 5/6/5/0 (cocos2d-x's `setEGLConfigChooser(5, 6, 5, 0, 16, 0)`), so the window's buffers are RGB_565.
-//! Sub-gates ([`checks`]): `probe` (the window acked, the fixture read back, the picture settled), `config` (the chosen config is 5/6/5/0: a device lists RGB565 window configs, so the chooser finds one), `readback` (the app's glReadPixels at each probe is the expectation), `composed` (the picture at each probe: the 565 buffer reached the window, through GDK's dmabuf import where the display lists RG16, else the presenter's memory tier), `present` (no failed present).
+//! Sub-gates ([`checks`]): `probe` (the window acked, the fixture read back, the picture settled), `config` (the chosen config is 5/6/5/0: a device lists RGB565 window configs, so the chooser finds one), `readback` (the app's glReadPixels at each probe is the expectation), `composed` (the picture at each probe: the 565 buffer reached the window, by the first of the presenter's tiers that takes RG16: GDK's dmabuf import, the GL import, the memory tier), `present` (no failed present).
 //! The expectation is Main.java's PROBES, parsed from the fixture source: one copy. Every probe colour is exact in RGB565, so no tier's rounding shows.
 
 use std::path::Path;

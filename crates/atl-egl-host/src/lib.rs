@@ -5,7 +5,10 @@
 //! GPU completion crosses as a sync_file (`EGL_ANDROID_native_fence_sync`), the fence AOSP's queueBuffer / dequeueBuffer carry.
 //! Displays are never terminated: EGL hands out one handle per device, so a terminate would pull it from every user in the process.
 
+mod external;
 pub mod ffi;
+
+pub use external::{ExternalSampler, Sampled};
 
 use std::ffi::{CStr, c_void};
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
@@ -70,6 +73,23 @@ impl Host {
     pub fn client_extensions(&self) -> String {
         // SAFETY: EGL_NO_DISPLAY + EGL_EXTENSIONS is the client-extension query (EGL_EXT_client_extensions); the result is null or a static string.
         cstr(unsafe { (self.fns.eglQueryString)(std::ptr::null_mut(), EGL_EXTENSIONS) })
+    }
+
+    /// The display of the context current on this thread, made by someone else (a toolkit's): dma-bufs are imported on it and its own GL context does the drawing.
+    pub fn current_display(self: &Arc<Self>) -> Result<Display> {
+        // SAFETY: no arguments; EGL_NO_DISPLAY (null) when no context is current.
+        let raw = unsafe { (self.fns.eglGetCurrentDisplay)() };
+        ensure!(!raw.is_null(), "no EGL context is current on this thread");
+        // SAFETY: the display of a current context is initialised; each result is a string EGL owns.
+        let q = |name| cstr(unsafe { (self.fns.eglQueryString)(raw, name) });
+        Ok(Display {
+            host: self.clone(),
+            raw,
+            // the version is what eglInitialize returned to whoever made the display: not asked again
+            version: (0, 0),
+            vendor: q(EGL_VENDOR),
+            extensions: q(EGL_EXTENSIONS),
+        })
     }
 
     /// Every EGL device the host lists.
@@ -354,6 +374,22 @@ impl Display {
             }
         }
         Err(self.host.egl_fail("eglCreateContext(GLES 3 / 2)"))
+    }
+
+    /// The GL calls of the context current on this thread, which must be one of this display's (made current by its owner).
+    pub fn current_gl(&self) -> Result<Gl<'_>> {
+        let f = &self.host.fns;
+        // SAFETY: no arguments; both are null when no context is current.
+        let (display, context) =
+            unsafe { ((f.eglGetCurrentDisplay)(), (f.eglGetCurrentContext)()) };
+        ensure!(
+            display == self.raw && !context.is_null(),
+            "no context of this display is current on this thread"
+        );
+        Ok(Gl {
+            fns: f,
+            _thread: std::marker::PhantomData,
+        })
     }
 
     /// Imports one dma-buf plane as an EGLImage. EGL dups the fd; the caller keeps its own.
