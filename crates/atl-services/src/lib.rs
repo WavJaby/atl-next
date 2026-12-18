@@ -104,6 +104,8 @@ pub mod display;
 pub mod domain_verification;
 #[cfg(feature = "converter")]
 pub mod dropbox;
+#[cfg(feature = "converter")]
+mod enforce;
 pub mod file_bridge;
 #[cfg(feature = "converter")]
 pub mod grammatical_inflection;
@@ -200,6 +202,8 @@ pub mod storage_stats;
 pub mod system_config;
 #[cfg(feature = "converter")]
 pub mod telephony_registry;
+#[cfg(feature = "converter")]
+pub mod time_detector;
 #[cfg(feature = "converter")]
 pub mod time_zone_detector;
 #[cfg(feature = "converter")]

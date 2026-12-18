@@ -1312,6 +1312,7 @@ public class Main extends Activity {
         Log.i("AtlTest", "shortcut: " + shortcuts());
         Log.i("AtlTest", "netmgmt: " + networkManagement());
         Log.i("AtlTest", "tzdetector: " + timeZoneDetector());
+        Log.i("AtlTest", "timedetector: " + timeDetector());
         Log.i("AtlTest", "keyguard: " + keyguard());
         Log.i("AtlTest", "credential: " + credential());
         Log.i("AtlTest", "crossprofileapps: " + crossProfile());
@@ -2634,6 +2635,18 @@ public class Main extends Activity {
                 return "absent";
             }
             return "manager=yes capabilities=" + rawCall("time_zone_detector", "android.app.timezonedetector.ITimeZoneDetectorService", 1);
+        } catch (Throwable t) {
+            return "threw " + t;
+        }
+    }
+
+    /** time_detector: the manager SystemServiceRegistry builds (null without the service) and getCapabilitiesAndConfig, which enforces MANAGE_TIME_AND_ZONE_DETECTION. */
+    private String timeDetector() {
+        try {
+            if (getSystemService("time_detector") == null) {
+                return "absent";
+            }
+            return "manager=yes capabilities=" + rawCall("time_detector", "android.app.timedetector.ITimeDetectorService", 1);
         } catch (Throwable t) {
             return "threw " + t;
         }
