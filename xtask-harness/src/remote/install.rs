@@ -20,9 +20,9 @@ use super::{
 use crate::arches::{self, Arches};
 use crate::{dist, out, verdict};
 
-/// Home-relative project dir of hosts that differ from [`DEFAULT_PROJECT_DIR`]: the laptop keeps everything of this project in `~/Projects/atl-next/` (D1).
-const PROJECT_DIRS: [(&str, &str); 1] = [("laptop", "Projects/atl-next")];
-const DEFAULT_PROJECT_DIR: &str = "atl-next";
+/// Run in an ssh target's home: prints its project dir, home-relative. The host that keeps this project in `~/Projects/atl-next/` (D1: the laptop) has that dir, so every alias of it gets the same answer.
+const PROJECT_DIR_SH: &str =
+    "if [ -d \"$HOME/Projects/atl-next\" ]; then echo Projects/atl-next; else echo atl-next; fi\n";
 pub(super) const INSTALL_DIR: &str = "install";
 pub(super) const RUN_DIR: &str = "run";
 /// Data roots, one dir each (D3: the persistent Play root is `data/atl-gapps`).
@@ -137,15 +137,14 @@ impl Report {
     }
 }
 
-/// The project dir of `host`: home-relative over ssh ([`PROJECT_DIRS`]), the directory itself for `local:`.
-pub(super) fn project_dir(host: &Host) -> String {
+/// The project dir of `host`: home-relative over ssh, as the target answers ([`PROJECT_DIR_SH`]); the directory itself for `local:`.
+pub(super) fn project_dir(host: &Host) -> Result<String> {
     match host {
-        Host::Ssh(alias) => PROJECT_DIRS
-            .iter()
-            .find(|(a, _)| a == alias)
-            .map_or(DEFAULT_PROJECT_DIR, |(_, dir)| dir)
-            .to_owned(),
-        Host::Local(dir) => dir.display().to_string(),
+        Host::Ssh(_) => {
+            host.reach()?;
+            Ok(host.run_script(PROJECT_DIR_SH)?.trim().to_owned())
+        }
+        Host::Local(dir) => Ok(dir.display().to_string()),
     }
 }
 
@@ -172,13 +171,14 @@ pub struct Ctx<'a> {
 }
 
 impl<'a> Ctx<'a> {
-    pub fn new(host: Host, arches: &'a Arches) -> Ctx<'a> {
-        let project = project_dir(&host);
-        Ctx {
+    /// Reaches an ssh host: its project dir is asked of it.
+    pub fn new(host: Host, arches: &'a Arches) -> Result<Ctx<'a>> {
+        let project = project_dir(&host)?;
+        Ok(Ctx {
             host,
             arches,
             project,
-        }
+        })
     }
 
     /// `host:<project dir>/<rel>`, as the reports name a place.
@@ -1122,7 +1122,7 @@ fn finish(cmd: &str, report: &Report) -> ExitCode {
 
 pub fn copy_cmd(root: &Path, a: &CopyArgs, update: bool) -> Result<ExitCode> {
     let arches = arches::load(root)?;
-    let ctx = Ctx::new(Host::parse(&a.target.host)?, &arches);
+    let ctx = Ctx::new(Host::parse(&a.target.host)?, &arches)?;
     let mode = if update { Mode::Update } else { Mode::Install };
     ctx.host.reach()?;
     let facts = ctx.facts()?;
@@ -1143,7 +1143,7 @@ fn slot_of(root: &Path, ctx: &Ctx, target: &TargetArgs) -> Result<String> {
 
 pub fn status_cmd(root: &Path, a: &StatusArgs) -> Result<ExitCode> {
     let arches = arches::load(root)?;
-    let ctx = Ctx::new(Host::parse(&a.target.host)?, &arches);
+    let ctx = Ctx::new(Host::parse(&a.target.host)?, &arches)?;
     let rel = slot_of(root, &ctx, &a.target)?;
     let built = |installed: &Manifest| match (&a.source.tree, a.build) {
         (Some(dir), _) => Manifest::read(dir).ok(),
@@ -1162,7 +1162,7 @@ pub fn status_cmd(root: &Path, a: &StatusArgs) -> Result<ExitCode> {
 
 pub fn uninstall_cmd(root: &Path, a: &UninstallArgs) -> Result<ExitCode> {
     let arches = arches::load(root)?;
-    let ctx = Ctx::new(Host::parse(&a.target.host)?, &arches);
+    let ctx = Ctx::new(Host::parse(&a.target.host)?, &arches)?;
     let rel = slot_of(root, &ctx, &a.target)?;
     let report = ctx.uninstall(a.target.slot, &rel, a.execute, a.purge_data)?;
     Ok(finish("uninstall", &report))

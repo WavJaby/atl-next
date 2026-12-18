@@ -97,7 +97,7 @@ fn install_update_status_uninstall_keep_data_and_purge_removes_it() {
     let a = arches();
     let project = d.0.join("proj");
     let (src, slot) = (d.0.join("src"), project.join("install"));
-    let ctx = Ctx::new(Host::Local(project.clone()), &a);
+    let ctx = Ctx::new(Host::Local(project.clone()), &a).unwrap();
     let m1 = tree(&src, &V1, &[]);
 
     let r = ctx
@@ -181,7 +181,7 @@ fn a_corrupted_file_turns_status_red() {
     let d = Dir::new("corrupt");
     let a = arches();
     let project = d.0.join("proj");
-    let ctx = Ctx::new(Host::Local(project.clone()), &a);
+    let ctx = Ctx::new(Host::Local(project.clone()), &a).unwrap();
     let src = d.0.join("src");
     let m = tree(&src, &V1, &[]);
     ctx.copy(Mode::Install, &src, &m, "install", true, false)
@@ -200,7 +200,7 @@ fn a_rebuild_with_the_same_size_and_mtime_is_caught_and_repaired_by_checksum() {
     let d = Dir::new("quick");
     let a = arches();
     let project = d.0.join("proj");
-    let ctx = Ctx::new(Host::Local(project.clone()), &a);
+    let ctx = Ctx::new(Host::Local(project.clone()), &a).unwrap();
     let src = d.0.join("src");
     let m1 = tree(&src, &V1, &[]);
     ctx.copy(Mode::Install, &src, &m1, "install", true, false)
@@ -248,7 +248,7 @@ fn update_is_refused_while_a_process_runs_from_the_slot() {
     let d = Dir::new("live");
     let a = arches();
     let project = d.0.join("proj");
-    let ctx = Ctx::new(Host::Local(project.clone()), &a);
+    let ctx = Ctx::new(Host::Local(project.clone()), &a).unwrap();
     let src = d.0.join("src");
     let m1 = tree(&src, &V1, &[]);
     ctx.copy(Mode::Install, &src, &m1, "install", true, false)
@@ -284,7 +284,7 @@ fn a_library_the_target_lacks_is_named_and_the_tree_is_still_installed() {
     let d = Dir::new("gap");
     let a = arches();
     let project = d.0.join("proj");
-    let ctx = Ctx::new(Host::Local(project.clone()), &a);
+    let ctx = Ctx::new(Host::Local(project.clone()), &a).unwrap();
     let src = d.0.join("src");
     let m = tree(&src, &V1, &["libc.so.6", "libatl-no-such-9.so"]);
     let r = ctx
@@ -300,7 +300,7 @@ fn a_purge_waits_for_a_data_root_in_use() {
     let d = Dir::new("lock");
     let a = arches();
     let project = d.0.join("proj");
-    let ctx = Ctx::new(Host::Local(project.clone()), &a);
+    let ctx = Ctx::new(Host::Local(project.clone()), &a).unwrap();
     let root = project.join("data/atl-gapps");
     std::fs::create_dir_all(&root).unwrap();
     let lock = root.join(DATA_LOCK);
@@ -590,7 +590,7 @@ fn a_purge_removes_a_data_root_with_read_only_dirs() {
     let d = Dir::new("purge-ro");
     let a = arches();
     let project = d.0.join("proj");
-    let ctx = Ctx::new(Host::Local(project.clone()), &a);
+    let ctx = Ctx::new(Host::Local(project.clone()), &a).unwrap();
     let ce = project.join("data/atl-gapps/device/data/misc_ce");
     std::fs::create_dir_all(ce.join("0/com.example")).unwrap();
     std::fs::write(ce.join("0/com.example/state"), "x").unwrap();
@@ -601,13 +601,26 @@ fn a_purge_removes_a_data_root_with_read_only_dirs() {
 }
 
 #[test]
-fn the_host_dir_table_names_the_project_dir() {
+fn the_target_names_its_project_dir() {
+    let home = std::env::temp_dir().join(format!("atl-project-dir-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let asked = || {
+        let out = Command::new("sh")
+            .args(["-c", PROJECT_DIR_SH])
+            .env("HOME", &home)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    assert_eq!(asked(), "atl-next");
+    std::fs::create_dir_all(home.join("Projects/atl-next")).unwrap();
+    assert_eq!(asked(), "Projects/atl-next");
+    std::fs::remove_dir_all(&home).unwrap();
     assert_eq!(
-        project_dir(&Host::Ssh("laptop".into())),
-        "Projects/atl-next"
+        project_dir(&Host::Local(PathBuf::from("/t/p"))).unwrap(),
+        "/t/p"
     );
-    assert_eq!(project_dir(&Host::Ssh("k3".into())), "atl-next");
-    assert_eq!(project_dir(&Host::Local(PathBuf::from("/t/p"))), "/t/p");
     assert_eq!(
         slot_rel(SlotKind::Install, "repo", "x86_64").unwrap(),
         "install"
