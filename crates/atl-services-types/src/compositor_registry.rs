@@ -138,7 +138,7 @@ pub struct TiltConfig {
     pub max_deg: f32,
     /// How long a held key takes from level to `max_deg`, and a released one back, ms.
     pub ramp_ms: u32,
-    /// The injected events' period, ms.
+    /// The injector's step period while the angle moves or is held, ms (idle: no steps; an app's own sampling period is the sensor service's).
     pub period_ms: u32,
     /// Test only (atld `--tilt-probe-unfocused`): while no window of the process has focus, inject the 90 deg probe reading anyway, the misbehaving injector the services' focus check must refuse.
     pub probe_unfocused: bool,

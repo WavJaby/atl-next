@@ -500,7 +500,7 @@ fn prepare_start(host: Arc<dyn VmHost>) -> Result<StartParts, String> {
     };
     let tilt = desktop_input
         .tilt
-        .map(|config| Arc::new(std::sync::Mutex::new(crate::tilt::Tilt::new(config))));
+        .map(|config| Arc::new(crate::tilt::SharedTilt::new(config)));
     let input_tx = input::spawn(
         script,
         wake_enabled,

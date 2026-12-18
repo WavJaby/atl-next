@@ -11,17 +11,18 @@
 //! Data injection: only HAL_BYPASS_REPLAY_DATA_INJECTION (SensorService.h Mode 4), the one mode that needs no HAL: injected events go to every app with the sensor enabled (SensorDevice::injectSensorData queues them, poll() plays them back, SensorDevice.cpp :370, :799).
 //! - set at start, as AOSP's `dumpsys sensorservice hal_bypass_replay_data_injection <package>` sets it (changeOperatingMode :2430): global, one allow-listed package matched by `contains` (isAllowListedPackage :2538)
 //! - requested (atld `--tilt-keys`, on by default) = on, also while the platform lists a real accelerometer (a laptop on a desk cannot be tilted): bypass mode's poll() reads only the injected queue, so the real ones are neither listed nor polled (logged + [`OVERRIDE_COUNTER`]). Scope: every app of this services instance (one per atld session), for its lifetime; host programs reading IIO are untouched. Not requested (`--tilt-keys false`): NORMAL, the real sensors as AOSP
-//! - the "HAL" here lists no sensor without a device, so the mode lists one accelerometer of its own ([`INJECTED_NAME`], the only one) for injected events to land on; it has no source thread
+//! - the "HAL" here lists no sensor without a device, so the mode lists one accelerometer of its own ([`INJECTED_NAME`], the only one) for injected events to land on; it is polled like a device: a poll thread per enabled sensor at the shortest asked period, none while nothing is registered, replaying the newest injected sample (level, flat on a table, before the first) with fresh stamps ([`InjectedStream`]). So an injector sends on change only, and the service's enable / setEventRate / disable drive the work
 //! - ours, not AOSP (AOSP checks only the name): an event is accepted only from the process owning the focused window ([`FocusedProcess`]: the last caller of either input method focus-gain call, the report-only one AOSP drops included), checked per event; the name check alone lets any process that claims the allow-listed name (the op package is the caller's own string) steer every app's accelerometer
 
 use std::collections::{BTreeMap, VecDeque};
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use atl_platform_host::{
-    Accelerometer, BitTube, BitTubeError, PlatformBitTube, SampleStream, Sensors,
+    Accelerometer, BitTube, BitTubeError, PlatformBitTube, Sample, SampleStream, SensorError,
+    Sensors, Tier,
 };
 
 use crate::focus::FocusedProcess;
@@ -77,8 +78,88 @@ const INJECTED_MIN_PERIOD: Duration = Duration::from_millis(5);
 enum Source {
     /// A platform device (its id), polled.
     Platform(String),
-    /// Injected by a client (HAL bypass mode); no thread.
+    /// Injected by a client (HAL bypass mode), polled from [`InjectedSlot`].
     Injected,
+}
+
+/// SensorManager.GRAVITY_EARTH: the injected sensor's level reading, a device flat on a table (x = y = 0, +g up out of the screen), before anything is injected.
+const LEVEL: [f32; 3] = [0.0, 0.0, 9.806_65];
+
+/// The newest sample an injecting client wrote ([`SensorHub::inject`]), what the injected sensor's poll thread replays.
+struct InjectedSlot {
+    /// None until the first injection: [`LEVEL`].
+    latest: Mutex<InjectedLatest>,
+    /// An injection arrived: wakes the poll thread's wait.
+    arrived: Condvar,
+}
+
+struct InjectedLatest {
+    sample: Option<Sample>,
+    /// Not yet read by the poll thread.
+    fresh: bool,
+}
+
+impl InjectedSlot {
+    fn new() -> InjectedSlot {
+        InjectedSlot {
+            latest: Mutex::new(InjectedLatest {
+                sample: None,
+                fresh: false,
+            }),
+            arrived: Condvar::new(),
+        }
+    }
+
+    fn put(&self, sample: Sample) {
+        let mut l = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        l.sample = Some(sample);
+        l.fresh = true;
+        self.arrived.notify_all();
+    }
+}
+
+/// The injected sensor's [`SampleStream`] (the poll loop's one source interface): the first call returns the current value stamped now, then each call the newest injection not returned before, or `None` after `timeout` (the loop repeats the last one at the asked rate).
+/// Several injections within one period collapse to the newest, as a device sampled at the asked rate.
+struct InjectedStream {
+    slot: Arc<InjectedSlot>,
+    opened: bool,
+}
+
+impl SampleStream for InjectedStream {
+    /// Not a kernel buffer; the poll loop names no tier for this source.
+    fn tier(&self) -> Tier {
+        Tier::Buffered
+    }
+
+    fn ts_fallbacks(&self) -> u64 {
+        0
+    }
+
+    fn next(&mut self, timeout: Duration) -> Result<Option<Sample>, SensorError> {
+        let mut l = self.slot.latest.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.opened {
+            self.opened = true;
+            l.fresh = false;
+            let values = l.sample.map_or(LEVEL, |s| s.values);
+            return Ok(Some(Sample {
+                boottime_ns: boottime_ns(),
+                values,
+            }));
+        }
+        if !l.fresh {
+            l = self
+                .slot
+                .arrived
+                .wait_timeout_while(l, timeout, |l| !l.fresh)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        if !l.fresh {
+            return Ok(None);
+        }
+        l.fresh = false;
+        Ok(l.sample)
+    }
 }
 
 /// One sensor as the list reports it (libsensor `Sensor` fields).
@@ -339,6 +420,8 @@ pub struct SensorHub {
     injection: Option<String>,
     /// The focus owner an injected event must come from; None: no focus check (test only, the tilt gate's `focus` break).
     focus: Option<Arc<FocusedProcess>>,
+    /// What the injected sensor replays.
+    injected: Arc<InjectedSlot>,
 }
 
 impl SensorHub {
@@ -387,6 +470,7 @@ impl SensorHub {
             next_connection: AtomicU64::new(1),
             injection,
             focus,
+            injected: Arc::new(InjectedSlot::new()),
         })
     }
 
@@ -402,7 +486,7 @@ impl SensorHub {
             .is_some_and(|allowed| package.contains(allowed))
     }
 
-    /// One record an injecting client wrote (SensorEventConnection::handleEvent -> SensorDevice::injectSensorData, HAL bypass: queued, then fanned out as a HAL event).
+    /// One record an injecting client wrote (SensorEventConnection::handleEvent -> SensorDevice::injectSensorData, HAL bypass: queued for the poll that plays it back as a HAL event: here the injected sensor's slot, replayed by its poll thread while the sensor is enabled).
     /// Dropped (counted) outside the mode, for a package not allow-listed, from a `pid` (the connection's creator) not owning the focused window, or for an unknown handle (AOSP: getSensorInterfaceFromHandle null).
     pub fn inject(&self, package: &str, pid: i32, record: &[u8; EVENT_SIZE]) {
         if !self.is_allow_listed(package) {
@@ -418,29 +502,23 @@ impl SensorHub {
             i32::from_ne_bytes(record[off..off + 4].try_into().unwrap_or_default())
         };
         let handle = word(layout::ASENSOR_EVENT_SENSOR);
-        let Some(s) = self.sensor(handle) else {
+        // handleEvent sets `sensor_event.type` from the sensor; the event is rebuilt from handle and values on the poll side
+        if self
+            .sensor(handle)
+            .is_none_or(|s| s.source != Source::Injected)
+        {
             atl_diag::refused(INTERFACE, "injected event: unknown handle");
             return;
-        };
-        let mut event = *record;
-        // handleEvent: `sensor_event.type = si->getSensor().getType()`
-        let off = layout::ASENSOR_EVENT_TYPE as usize;
-        event[off..off + 4].copy_from_slice(&s.sensor_type.to_ne_bytes());
-        let channels: Vec<(u64, Arc<Channel>)> = {
-            let st = self.lock();
-            let Some(a) = st.active.get(&handle) else {
-                return;
-            };
-            a.subscribers
-                .iter()
-                .filter_map(|(c, (_, w))| w.upgrade().map(|ch| (*c, ch)))
-                .collect()
-        };
-        for (c, ch) in &channels {
-            if ch.dead.load(Ordering::Relaxed) || !ch.send(&event) {
-                self.disable(*c, handle);
-            }
         }
+        let value = |i: u64| {
+            let off = (layout::ASENSOR_EVENT_DATA + 4 * i) as usize;
+            f32::from_ne_bytes(record[off..off + 4].try_into().unwrap_or_default())
+        };
+        let ts = layout::ASENSOR_EVENT_TIMESTAMP as usize;
+        self.injected.put(Sample {
+            boottime_ns: i64::from_ne_bytes(record[ts..ts + 8].try_into().unwrap_or_default()),
+            values: [value(0), value(1), value(2)],
+        });
     }
 
     /// A poisoned lock still holds consistent maps (every update is one insert or remove).
@@ -495,12 +573,10 @@ impl SensorHub {
             .insert(connection, (period, Arc::downgrade(channel)));
         if start {
             log(&format!("{} (handle {handle}) started", s.name));
-            if let Source::Platform(id) = &s.source {
-                let stop = Arc::clone(&a.stop);
-                let hub = Arc::clone(self);
-                let (s, id) = (s.clone(), id.clone());
-                std::thread::spawn(move || hub.poll(s, id, stop));
-            }
+            let stop = Arc::clone(&a.stop);
+            let hub = Arc::clone(self);
+            let s = s.clone();
+            std::thread::spawn(move || hub.poll(s, stop));
         }
         OK
     }
@@ -540,12 +616,6 @@ impl SensorHub {
         if a.subscribers.is_empty() {
             a.stop.store(true, Ordering::Relaxed);
             st.active.remove(&handle);
-            if self
-                .sensor(handle)
-                .is_some_and(|s| s.source == Source::Injected)
-            {
-                log(&format!("{INJECTED_NAME} (handle {handle}) stopped"));
-            }
         }
         OK
     }
@@ -577,7 +647,7 @@ impl SensorHub {
 
     /// The poll loop of one enabled sensor: one `next` per period, each sample to every subscriber. A silent source repeats the last sample with a fresh stamp, so the events keep the asked rate (Android's accelerometer reports continuously).
     /// The stream opens on the first pass and is reopened after a failure; the loop paces itself to the shortest asked period.
-    fn poll(&self, s: SensorInfo, id: String, stop: Arc<AtomicBool>) {
+    fn poll(&self, s: SensorInfo, stop: Arc<AtomicBool>) {
         let mut stream: Option<Box<dyn SampleStream>> = None;
         let mut last: Option<[f32; 3]> = None;
         // stamp of the last event sent on this stream: each event is stamped past it (Android needs non-decreasing stamps)
@@ -606,12 +676,21 @@ impl SensorHub {
             let wait = Duration::from_nanos(u64::try_from(period).unwrap_or(0));
             let started = Instant::now();
             if stream.is_none() {
-                match self.source.open(&id) {
+                let opened = match &s.source {
+                    Source::Platform(id) => self.source.open(id),
+                    Source::Injected => Ok(Box::new(InjectedStream {
+                        slot: Arc::clone(&self.injected),
+                        opened: false,
+                    }) as Box<dyn SampleStream>),
+                };
+                match opened {
                     Ok(st) => {
-                        atl_diag::answered(
-                            INTERFACE,
-                            &format!("accelerometer tier: {}", st.tier()),
-                        );
+                        if matches!(s.source, Source::Platform(_)) {
+                            atl_diag::answered(
+                                INTERFACE,
+                                &format!("accelerometer tier: {}", st.tier()),
+                            );
+                        }
                         stream = Some(st);
                         ts_seen = 0;
                     }
@@ -851,6 +930,26 @@ mod tests {
         assert_eq!(names(&real_off), ["fake accel"]);
     }
 
+    /// The values of one event record.
+    fn values_of(e: &[u8; EVENT_SIZE]) -> [f32; 3] {
+        let at = |i: usize| f32::from_ne_bytes(e[24 + 4 * i..28 + 4 * i].try_into().unwrap());
+        [at(0), at(1), at(2)]
+    }
+
+    /// Every event waiting at the client end now.
+    fn drain_now(fd: &OwnedFd) -> Vec<[f32; 3]> {
+        let mut buf = vec![0u8; MAX_RECEIVE_BUFFER_EVENT_COUNT * EVENT_SIZE];
+        let mut out = Vec::new();
+        while let Ok(n) = read_client(fd, &mut buf) {
+            out.extend(
+                buf[..n]
+                    .chunks(EVENT_SIZE)
+                    .map(|e| values_of(e.try_into().unwrap())),
+            );
+        }
+        out
+    }
+
     /// The injected sensor is listed and an allow-listed client's records reach the subscribers with the type set, others' are dropped;
     /// so are the allow-listed name's from a process without the focused window (pid 5 focused, 6 not).
     #[test]
@@ -864,16 +963,81 @@ mod tests {
         let ch = Arc::new(Channel::open().unwrap());
         let rx = ch.take_receive().unwrap();
         assert_eq!(hub.enable(3, &ch, 1, 20_000_000), OK);
-        // type 0 on the wire: the service sets the sensor's
-        let record = encode_event(1, 0, 42, &[0.5, 0.0, 9.0]);
-        hub.inject("com.example:atl.tilt", 5, &record);
         let e = recv_event(&ch, &rx);
         assert_eq!(&e[8..12], &1i32.to_ne_bytes());
-        assert_eq!(&e[16..24], &42i64.to_ne_bytes());
-        hub.inject("other", 5, &record);
-        hub.inject("com.example:atl.tilt", 6, &record);
-        let mut buf = [0u8; EVENT_SIZE];
-        assert!(read_client(&rx, &mut buf).is_err());
+        assert_eq!(values_of(&e), LEVEL, "nothing injected yet: level");
+        // type 0 on the wire: the service sets the sensor's
+        hub.inject(
+            "com.example:atl.tilt",
+            5,
+            &encode_event(1, 0, 42, &[0.5, 0.0, 9.0]),
+        );
+        let mut e = recv_event(&ch, &rx);
+        while values_of(&e) == LEVEL {
+            e = recv_event(&ch, &rx);
+        }
+        assert_eq!(&e[8..12], &1i32.to_ne_bytes());
+        assert_eq!(values_of(&e), [0.5, 0.0, 9.0]);
+        let other = encode_event(1, 0, 43, &[-1.0, 0.0, 9.0]);
+        hub.inject("other", 5, &other);
+        hub.inject("com.example:atl.tilt", 6, &other);
+        std::thread::sleep(Duration::from_millis(60));
+        let seen = drain_now(&rx);
+        assert!(!seen.is_empty());
+        assert!(
+            seen.iter().all(|v| *v == [0.5, 0.0, 9.0]),
+            "refused records never reach the app: {seen:?}"
+        );
+        hub.drop_connection(3);
+    }
+
+    /// The injected sensor is driven by the connection like a device (enable / setEventRate / disable): nothing runs without a registration (an injection only fills the slot); a registration gets the newest value at its asked period, repeated; the last disable ends it.
+    #[test]
+    fn injected_sensor_runs_only_while_registered_at_the_asked_period() {
+        let hub = SensorHub::new(Arc::new(Nothing), Some("atl.tilt"), None);
+        let record = |v: [f32; 3]| encode_event(1, 0, 1, &v);
+        hub.inject("atl.tilt", 1, &record([0.5, 0.0, 9.0]));
+        assert!(
+            hub.state.lock().unwrap().active.is_empty(),
+            "no poll thread without a listener"
+        );
+        let ch = Arc::new(Channel::open().unwrap());
+        let rx = ch.take_receive().unwrap();
+        let started = Instant::now();
+        assert_eq!(hub.enable(1, &ch, 1, 50_000_000), OK);
+        let first = recv_event(&ch, &rx);
+        assert_eq!(
+            values_of(&first),
+            [0.5, 0.0, 9.0],
+            "the injection made before the registration"
+        );
+        // four events at 50 ms: the first at once, the others one period apart
+        let mut stamps = vec![i64::from_ne_bytes(first[16..24].try_into().unwrap())];
+        for _ in 0..3 {
+            let e = recv_event(&ch, &rx);
+            assert_eq!(values_of(&e), [0.5, 0.0, 9.0], "replayed");
+            stamps.push(i64::from_ne_bytes(e[16..24].try_into().unwrap()));
+        }
+        assert!(
+            started.elapsed() >= Duration::from_millis(150),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(stamps.windows(2).all(|w| w[1] > w[0]), "{stamps:?}");
+        // a new injection reaches the listener within a period and is then the replayed one
+        hub.inject("atl.tilt", 1, &record([-0.5, 0.0, 9.0]));
+        let mut e = recv_event(&ch, &rx);
+        while values_of(&e) != [-0.5, 0.0, 9.0] {
+            e = recv_event(&ch, &rx);
+        }
+        assert_eq!(values_of(&recv_event(&ch, &rx)), [-0.5, 0.0, 9.0]);
+        // the last disable stops it: the channel stays quiet for several periods
+        assert_eq!(hub.disable(1, 1), OK);
+        assert!(hub.state.lock().unwrap().active.is_empty());
+        std::thread::sleep(Duration::from_millis(120));
+        drain_now(&rx);
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(drain_now(&rx).is_empty(), "events after the last disable");
     }
 
     #[test]

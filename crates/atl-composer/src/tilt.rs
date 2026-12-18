@@ -6,8 +6,10 @@
 //!   Rotated into the device frame by the display rotation (SensorManager.remapCoordinateSystem's inverse: ROTATION_90 -> device (x, y) = (-sy, sx)).
 //! * Focus: any change (a window of this process gains or loses it) releases the keys and levels the device at once. Only a process with a focused window injects, so two apps' composers never interleave events (injected events go to every app).
 //! * The service decides whether injection runs at all (the services start without it unless atld asked); a process whose service says no logs it once and injects nothing.
+//! * Work: the injector sends only a changed reading (a ramping or held angle every [`TiltConfig::period_ms`], a level one at a focus change) and sleeps otherwise ([`Tilt::next_wake`], [`drive`]). The repeating at an apps sampling period is the sensor services, per registration (atl-services sensor.rs: the injected sensor is polled while enabled, at the asked period), so an app with no accelerometer listener costs no periodic work here.
 
-use std::time::Duration;
+use std::sync::{Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use atl_services_types::compositor_registry::TiltConfig;
 
@@ -38,7 +40,7 @@ pub struct Tilt {
     focused: bool,
     /// A window of this process had focus once: ends the probe ([`TiltConfig::probe_unfocused`]).
     was_focused: bool,
-    /// A level event is owed after losing focus (the last one this process sends).
+    /// A level reading is owed after a focus change: the service holds the last injected reading for every app, so a window gaining focus overwrites what the previous holder (maybe another process) left, and one losing it is the last this process sends.
     owe_level: bool,
 }
 
@@ -72,11 +74,11 @@ impl Tilt {
         }
     }
 
-    /// The focus changed: keys released, level at once; `focused` = a window of this process has focus now.
+    /// The focus changed: keys released, level at once; `focused` = a window of this process has focus now. Owes the level reading unless this process neither had nor gets the focus.
     pub fn focus(&mut self, focused: bool) {
         self.held.clear();
         self.theta_deg = 0.0;
-        self.owe_level = self.focused && !focused;
+        self.owe_level = focused || self.focused;
         self.focused = focused;
         self.was_focused |= focused;
     }
@@ -87,6 +89,13 @@ impl Tilt {
         sum.signum() * if sum == 0.0 { 0.0 } else { self.config.max_deg }
     }
 
+    /// Whether a step is due every [`Tilt::period`]: the angle moves or is held off level (the device rotation can still change its reading), a level reading is owed, or the unfocused probe runs. None = idle: nothing to inject until a key or focus change.
+    pub fn next_wake(&self) -> Option<Duration> {
+        let probing = self.config.probe_unfocused && !self.was_focused;
+        let tilting = self.focused && (self.theta_deg != 0.0 || self.target() != 0.0);
+        (probing || self.owe_level || tilting).then(|| self.period())
+    }
+
     /// Advances the angle by `dt`; the values to inject, None when this process injects nothing now. Before the first focus with the probe on: [`PROBE`], every step.
     pub fn step(&mut self, dt: Duration, rotation: i32) -> Option<[f32; 3]> {
         if self.config.probe_unfocused && !self.was_focused {
@@ -95,6 +104,7 @@ impl Tilt {
         if !self.focused {
             return std::mem::take(&mut self.owe_level).then(|| self.values(rotation));
         }
+        self.owe_level = false;
         let target = self.target();
         let rate = if self.config.ramp_ms == 0 {
             f32::INFINITY
@@ -121,10 +131,79 @@ impl Tilt {
     }
 }
 
-/// The injector thread: connects as [`atl_services_wire::sensor::TILT_INJECTOR_PACKAGE`], then every period steps the tilt at `rotation()` (the display's now) and injects. Ends (logged) when the service is not in injection mode or the connection fails.
+/// The tilt shared by the input thread (keys, focus: [`SharedTilt::update`]) and the injector thread ([`drive`]), with the wake the injector sleeps on while the tilt is idle.
+pub struct SharedTilt {
+    state: Mutex<Tilt>,
+    changed: Condvar,
+    /// Test only: the injector's turns, to show an idle tilt takes none.
+    #[cfg(test)]
+    turns: std::sync::atomic::AtomicU64,
+}
+
+impl SharedTilt {
+    pub fn new(config: TiltConfig) -> SharedTilt {
+        SharedTilt {
+            state: Mutex::new(Tilt::new(config)),
+            changed: Condvar::new(),
+            #[cfg(test)]
+            turns: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Tilt> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Runs `f` on the tilt; wakes the injector only when it turned from idle to due (an active injector re-reads the state at its next step).
+    pub fn update(&self, f: impl FnOnce(&mut Tilt)) {
+        let mut t = self.lock();
+        let was_idle = t.next_wake().is_none();
+        f(&mut t);
+        if was_idle && t.next_wake().is_some() {
+            self.changed.notify_one();
+        }
+    }
+}
+
+/// The injector's loop (never returns): sleeps while the tilt is idle, else steps it every [`Tilt::period`] at `rotation()` (the display's now) and hands each reading to `inject`. The wait is on [`SharedTilt`]'s wake, so an idle tilt costs no wakeups.
+pub fn drive(tilt: &SharedTilt, rotation: impl Fn() -> i32, mut inject: impl FnMut([f32; 3])) -> ! {
+    // when the tilt last stepped, or turned due from idle
+    let mut last: Option<Instant> = None;
+    loop {
+        #[cfg(test)]
+        tilt.turns
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let state = tilt.lock();
+        let Some(period) = state.next_wake() else {
+            last = None;
+            drop(tilt.changed.wait(state).unwrap_or_else(|e| e.into_inner()));
+            continue;
+        };
+        let from = *last.get_or_insert_with(Instant::now);
+        let left = (from + period).saturating_duration_since(Instant::now());
+        if !left.is_zero() {
+            drop(
+                tilt.changed
+                    .wait_timeout(state, left)
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+            continue;
+        }
+        drop(state);
+        let rotation = rotation();
+        let now = Instant::now();
+        let values = tilt.lock().step(now - from, rotation);
+        last = Some(now);
+        if let Some(v) = values {
+            inject(v);
+        }
+    }
+}
+
+/// The injector thread: connects as [`atl_services_wire::sensor::TILT_INJECTOR_PACKAGE`], then [`drive`]s the tilt into the service. Ends (logged) when the service is not in injection mode or the connection fails.
 #[cfg(feature = "converter")]
 pub fn spawn(
-    tilt: std::sync::Arc<std::sync::Mutex<Tilt>>,
+    tilt: std::sync::Arc<SharedTilt>,
     rotation: impl Fn() -> i32 + Send + 'static,
 ) -> Result<(), String> {
     use atl_services_wire::sensor_wire::Injector;
@@ -141,23 +220,12 @@ pub fn spawn(
             }
         };
         tracing::info!("tilt: injecting");
-        let mut last = std::time::Instant::now();
-        loop {
-            let period = tilt.lock().unwrap_or_else(|e| e.into_inner()).period();
-            std::thread::sleep(period);
-            let now = std::time::Instant::now();
-            let rotation = rotation();
-            let values = tilt
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .step(now - last, rotation);
-            last = now;
-            let Some(v) = values else { continue };
+        drive(&tilt, rotation, |v| {
             let ts = atl_platform_ui::boottime_ns();
             if let Err(e) = injector.inject(ts, &v) {
                 tracing::warn!("tilt: {e}");
             }
-        }
+        })
     };
     std::thread::Builder::new()
         .name("atl-tilt".to_owned())
@@ -168,6 +236,8 @@ pub fn spawn(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     fn cfg() -> TiltConfig {
@@ -194,6 +264,87 @@ mod tests {
             t.step(MS(20), 0),
             None,
             "after a focus: as without the probe"
+        );
+    }
+
+    /// What a driver thread injected: each reading with its instant.
+    type Sent = Arc<Mutex<Vec<([f32; 3], Instant)>>>;
+
+    /// A driver thread over a fresh tilt.
+    fn rig(config: TiltConfig) -> (Arc<SharedTilt>, Sent) {
+        let tilt = Arc::new(SharedTilt::new(config));
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let (t, s) = (Arc::clone(&tilt), Arc::clone(&sent));
+        std::thread::spawn(move || {
+            drive(&t, || 0, |v| s.lock().unwrap().push((v, Instant::now())))
+        });
+        (tilt, sent)
+    }
+
+    fn turns(t: &SharedTilt) -> u64 {
+        t.turns.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// No keys: the injector takes no turns and sends nothing, however long it runs (the app may have no accelerometer listener; the services replay at the listeners period is its own).
+    #[test]
+    fn an_idle_tilt_takes_no_wakeups_and_injects_nothing() {
+        let (tilt, sent) = rig(cfg());
+        std::thread::sleep(MS(100));
+        assert_eq!(
+            sent.lock().unwrap().len(),
+            0,
+            "unfocused, no probe: nothing"
+        );
+        let turns0 = turns(&tilt);
+        // a focus gain owes one level reading, then the tilt is idle again
+        tilt.update(|t| t.focus(true));
+        std::thread::sleep(MS(100));
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        assert!(close(sent.lock().unwrap()[0].0, [0.0, 0.0, GRAVITY]));
+        let (turns1, sent1) = (turns(&tilt), sent.lock().unwrap().len());
+        assert!(
+            turns1 > turns0 && turns1 - turns0 <= 4,
+            "{turns0} -> {turns1}"
+        );
+        // a key the tilt ignores wakes nothing
+        tilt.update(|t| t.key(62, true));
+        std::thread::sleep(MS(400));
+        assert_eq!(turns(&tilt), turns1, "wakeups while idle");
+        assert_eq!(sent.lock().unwrap().len(), sent1);
+    }
+
+    /// A held key injects at the period while the angle moves or is held, and stops once released and level again.
+    #[test]
+    fn keys_inject_at_the_period_and_stop_at_level() {
+        let (tilt, sent) = rig(TiltConfig {
+            ramp_ms: 100,
+            ..cfg()
+        });
+        tilt.update(|t| t.focus(true));
+        std::thread::sleep(MS(60));
+        tilt.update(|t| t.key(KEYCODE_DPAD_LEFT, true));
+        std::thread::sleep(MS(500));
+        let held: Vec<_> = sent.lock().unwrap().clone();
+        // level at the focus, then ~25 steps in 500 ms: at least 20 ms apart (the period), none missing by half
+        let steps: Vec<_> = held[1..].iter().collect();
+        assert!((15..=26).contains(&steps.len()), "{} steps", steps.len());
+        assert!(steps.windows(2).all(|w| w[1].1 - w[0].1 >= MS(18)));
+        assert!(
+            close(steps.last().unwrap().0, [4.903_325, 0.0, 8.492_829]),
+            "held at max"
+        );
+        tilt.update(|t| t.key(KEYCODE_DPAD_LEFT, false));
+        std::thread::sleep(MS(300));
+        assert!(
+            close(sent.lock().unwrap().last().unwrap().0, [0.0, 0.0, GRAVITY]),
+            "back to level"
+        );
+        let (n, t0) = (sent.lock().unwrap().len(), turns(&tilt));
+        std::thread::sleep(MS(300));
+        assert_eq!(
+            (sent.lock().unwrap().len(), turns(&tilt)),
+            (n, t0),
+            "level again: idle"
         );
     }
 
@@ -252,6 +403,51 @@ mod tests {
         assert!(
             close(t.step(MS(20), 0).unwrap(), [0.0, 0.0, GRAVITY]),
             "the key was released by the change"
+        );
+    }
+
+    #[test]
+    fn next_wake_is_due_only_while_something_is_to_inject() {
+        let mut t = Tilt::new(cfg());
+        assert_eq!(t.next_wake(), None, "unfocused, nothing owed");
+        t.focus(true);
+        assert_eq!(
+            t.next_wake(),
+            Some(MS(20)),
+            "the focus owes a level reading"
+        );
+        t.step(MS(20), 0);
+        assert_eq!(t.next_wake(), None, "level, no keys");
+        t.key(KEYCODE_DPAD_LEFT, true);
+        assert_eq!(t.next_wake(), Some(MS(20)));
+        t.step(MS(1000), 0);
+        assert_eq!(
+            t.next_wake(),
+            Some(MS(20)),
+            "held at max: the rotation can still change the reading"
+        );
+        t.key(KEYCODE_DPAD_LEFT, false);
+        t.step(MS(1000), 0);
+        assert_eq!(t.next_wake(), None, "level again");
+        t.key(KEYCODE_A, true);
+        t.key(KEYCODE_D, true);
+        assert_eq!(t.next_wake(), None, "both cancel");
+        t.focus(false);
+        assert_eq!(
+            t.next_wake(),
+            Some(MS(20)),
+            "the loss owes one level reading"
+        );
+        t.step(MS(20), 0);
+        assert_eq!(t.next_wake(), None);
+        let probe = Tilt::new(TiltConfig {
+            probe_unfocused: true,
+            ..cfg()
+        });
+        assert_eq!(
+            probe.next_wake(),
+            Some(MS(20)),
+            "the probe runs until the first focus"
         );
     }
 

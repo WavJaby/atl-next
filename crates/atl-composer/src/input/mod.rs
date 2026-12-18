@@ -489,10 +489,10 @@ pub use publish::spawn;
 mod publish {
     use std::cell::{Cell, RefCell};
     use std::collections::{BTreeMap, HashMap};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use std::thread;
 
-    use crate::tilt::Tilt;
+    use crate::tilt::{SharedTilt, Tilt};
     use atl_libinput::{KeyCharacterMap, KeyEvent, KeyLayoutMap, MotionEvent, Pointer, Publisher};
     use atl_platform_ui::{InputEvent, PointerEvent, PointerPhase, TouchPhase};
     use binder::SpIBinder;
@@ -594,8 +594,8 @@ mod publish {
         keys: RefCell<key::Keys>,
         layout: Option<KeyLayoutMap>,
         seq: Cell<u32>,
-        /// The key tilt (`ro.atl.tilt`), shared with its injector thread; None: off.
-        tilt: Option<Arc<Mutex<Tilt>>>,
+        /// The key tilt (`ro.atl.tilt`), shared with its injector thread, which it wakes when the tilt turns due; None: off.
+        tilt: Option<Arc<SharedTilt>>,
         /// The left button is one finger (`ro.atl.desktop-input` mouse-touch); false: the mouse is only a mouse.
         mouse_touch: bool,
         /// The dispatcher's fallback keys for keys a window finished unhandled.
@@ -661,7 +661,7 @@ mod publish {
     /// Runs `f` on the tilt, when on.
     fn with_tilt(state: &State, f: impl FnOnce(&mut Tilt)) {
         if let Some(t) = &state.tilt {
-            f(&mut t.lock().unwrap_or_else(|e| e.into_inner()));
+            t.update(f);
         }
     }
 
@@ -1023,7 +1023,7 @@ mod publish {
         rx: InputReceiver<Message>,
         tx: InputSender<Message>,
         mut script: Vec<Step>,
-        tilt: Option<Arc<Mutex<Tilt>>>,
+        tilt: Option<Arc<SharedTilt>>,
         mouse_touch: bool,
     ) {
         let layout = KeyLayoutMap::load(KEY_LAYOUT)
@@ -1147,7 +1147,7 @@ mod publish {
     pub fn spawn(
         script: Vec<Step>,
         wake_enabled: bool,
-        tilt: Option<Arc<Mutex<Tilt>>>,
+        tilt: Option<Arc<SharedTilt>>,
         mouse_touch: bool,
     ) -> Result<InputSender<Message>, String> {
         let (tx, rx) = wake::channel(wake_enabled).map_err(|e| format!("input wake pair: {e}"))?;
