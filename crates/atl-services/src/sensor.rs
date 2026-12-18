@@ -260,6 +260,33 @@ fn log(msg: &str) {
     let _ = writeln!(std::io::stderr(), "sensor: {msg}");
 }
 
+/// Samples the source delivered per second, counted over windows of [`RATE_WINDOW`]: the diag line shows what the tier really gives (the polled tier's 3 round trips per sample run at ~3 Hz, the buffered tier at the device's rate).
+#[derive(Debug)]
+struct RateMeter {
+    since: Instant,
+    n: u64,
+}
+
+const RATE_WINDOW: Duration = Duration::from_secs(1);
+
+impl RateMeter {
+    fn new(now: Instant) -> Self {
+        RateMeter { since: now, n: 0 }
+    }
+
+    /// Counts `fresh` (a sample the source produced, not a repeat of the last) at `now`; once a window has passed, its rate (rounded, per second) and a new window.
+    fn tick(&mut self, now: Instant, fresh: bool) -> Option<u64> {
+        self.n += u64::from(fresh);
+        let span = now.saturating_duration_since(self.since);
+        if span < RATE_WINDOW {
+            return None;
+        }
+        let rate = (self.n as f64 / span.as_secs_f64()).round() as u64;
+        *self = RateMeter::new(now);
+        Some(rate)
+    }
+}
+
 /// The boot clock, ns: atld's read (`atl_platform_host::now`); the app process reads its own through `atl_platform_ui::boottime_ns`.
 fn boottime_ns() -> i64 {
     atl_platform_host::now().boottime_ns
@@ -654,6 +681,7 @@ impl SensorHub {
         let mut last_ts = i64::MIN;
         // the open stream's ts-fallbacks already counted
         let mut ts_seen = 0u64;
+        let mut meter = RateMeter::new(Instant::now());
         while !stop.load(Ordering::Relaxed) {
             let (period, channels): (i64, Vec<(u64, Arc<Channel>)>) = {
                 let st = self.lock();
@@ -693,6 +721,7 @@ impl SensorHub {
                         }
                         stream = Some(st);
                         ts_seen = 0;
+                        meter = RateMeter::new(Instant::now());
                     }
                     Err(e) => {
                         atl_diag::answered(INTERFACE, &format!("source open failed: {e}"));
@@ -705,6 +734,14 @@ impl SensorHub {
                     atl_diag::answered(INTERFACE, "accelerometer ts-fallback");
                 }
                 ts_seen = st.ts_fallbacks();
+                if let Some(rate) = meter.tick(Instant::now(), matches!(outcome, Some(Ok(Some(_)))))
+                {
+                    // a key per distinct rate and tier: the diag prints its first hit and each power of two, so a steady rate is one line
+                    atl_diag::answered(
+                        INTERFACE,
+                        &format!("accelerometer rate: {rate}/s ({})", st.tier()),
+                    );
+                }
             }
             let sample = match outcome {
                 Some(Ok(Some(sm))) => {
@@ -1203,5 +1240,26 @@ mod tests {
         let s = &hub.sensor_list()[0];
         assert_eq!(SensorHub::clamp(s, 1), 5_000_000);
         assert_eq!(SensorHub::clamp(s, 20_000_000), 20_000_000);
+    }
+
+    /// The diag rate: fresh samples over the window only, rounded to per second, then a new window.
+    #[test]
+    fn rate_meter_reports_fresh_samples_per_second() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut m = RateMeter::new(t0);
+        // polled: one sample per 330 ms; a repeat (not fresh) is not counted
+        assert_eq!(m.tick(at(330), true), None);
+        assert_eq!(m.tick(at(500), false), None);
+        assert_eq!(m.tick(at(660), true), None);
+        assert_eq!(m.tick(at(990), true), None);
+        assert_eq!(m.tick(at(1320), true), Some(3));
+        // the window restarted at 1320: 10 samples in the next second
+        for i in 1..10 {
+            assert_eq!(m.tick(at(1320 + 100 * i), true), None);
+        }
+        assert_eq!(m.tick(at(2320), true), Some(10));
+        // a stalled stream still reports, as 0
+        assert_eq!(m.tick(at(3400), false), Some(0));
     }
 }

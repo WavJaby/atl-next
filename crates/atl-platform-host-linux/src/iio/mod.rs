@@ -158,7 +158,7 @@ fn parse_label(text: &str) -> Option<Location> {
 
 impl IioSensors {
     /// What [`Sensors`] reads, as host paths a sandbox shows read-only at their own place: the device list dir (listed, so it is shown whole: a sandbox that shows only its entries cannot list it),
-    /// every device's udev database entry, and each listed accelerometer's real dir (a kernel entry is a relative link into `/sys/devices`, which then resolves). Unlisted devices' links dangle there and are skipped as non-accelerometers.
+    /// every device's udev database entry, and each listed accelerometer's real dir and the real dir of its current trigger (kernel entries are relative links into `/sys/devices`, which then resolve; the buffered tier's probe reads both, and the buffer, scan and clock files lie in the device dir). Unlisted devices' links dangle there and are skipped as non-accelerometers.
     /// A device plugged in later is not covered: the sandbox's view is fixed at its start. Empty when there is no list dir.
     pub fn read_paths(&self) -> Vec<PathBuf> {
         if !self.root.is_dir() {
@@ -182,10 +182,15 @@ impl IioSensors {
         }
         for a in self.accelerometers() {
             let dir = self.device(&a.id);
-            if let Ok(real) = std::fs::canonicalize(&dir)
-                && !real.starts_with(&self.root)
-            {
-                v.push(real);
+            // the trigger the buffered probe reads (`triggerN/name`) is a link to a sibling dir of the device's, not inside it
+            let trigger = buffer::trigger_entry(&self.root, &dir);
+            for link in std::iter::once(dir).chain(trigger) {
+                if let Ok(real) = std::fs::canonicalize(&link)
+                    && !real.starts_with(&self.root)
+                    && !v.contains(&real)
+                {
+                    v.push(real);
+                }
             }
         }
         v

@@ -4,7 +4,7 @@
 //! Scans are decoded by the layout the kernel announces in `scan_elements`, never by a fixed offset. Stamps are kernel clock values mapped to CLOCK_BOOTTIME per read (`ts - (named_now - boottime_mid)`, see [`Stream::stamp`]): no root write, one path for all four clocks.
 
 use std::os::fd::OwnedFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use atl_platform_host_api::{Fallback, Sample, SampleStream, SensorError, Tier};
@@ -188,18 +188,15 @@ pub(super) fn clock_ns(clock: ClockId) -> i64 {
     t.tv_sec.saturating_mul(NS_PER_S).saturating_add(t.tv_nsec)
 }
 
-/// P2: `trigger/current_trigger` names a trigger in the list (`triggerN/name`).
-fn trigger_present(root: &Path, dir: &Path) -> bool {
-    let Some(current) = read_text(&dir.join("trigger/current_trigger")) else {
-        return false;
-    };
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return false;
-    };
-    entries
+/// P2: the list entry (`root/triggerN`) whose `name` is the one `trigger/current_trigger` names, None when there is none. The kernel's entry is a relative link into `/sys/devices`: a sandbox must show its real dir for `name` to read ([`super::IioSensors::read_paths`]).
+pub(super) fn trigger_entry(root: &Path, dir: &Path) -> Option<PathBuf> {
+    let current = read_text(&dir.join("trigger/current_trigger"))?;
+    std::fs::read_dir(root)
+        .ok()?
         .filter_map(Result::ok)
         .filter(|e| e.file_name().to_string_lossy().starts_with("trigger"))
-        .any(|e| read_text(&e.path().join("name")).as_deref() == Some(current.as_str()))
+        .map(|e| e.path())
+        .find(|p| read_text(&p.join("name")).as_deref() == Some(current.as_str()))
 }
 
 /// What the stream decodes with: the scan layout and the clock its stamps are in.
@@ -212,7 +209,7 @@ pub(super) struct Setup {
 /// P1-P4: the buffer's state, read only. The first failing step names the fallback.
 pub(super) fn probe(root: &Path, dir: &Path) -> Result<Setup, Fallback> {
     let layout = layout_from(|rel| read_text(&dir.join(rel))).ok_or(Fallback::Layout)?;
-    if !trigger_present(root, dir) {
+    if trigger_entry(root, dir).is_none() {
         return Err(Fallback::Trigger);
     }
     if read_text(&dir.join("buffer/enable")).as_deref() != Some("1") {
@@ -437,6 +434,7 @@ mod tests {
     use atl_platform_host_api::Sensors;
 
     use super::*;
+    use crate::iio::IioSensors;
     use crate::iio::tests::{Fake, LAPTOP_CASES, RAW, close};
 
     /// The maintainer's laptop, `scan_elements` as read 2026-11-08 (`run`): x, y, z `le:s32/32>>0` at indices 0-2, the timestamp `le:s64/64>>0` at index 3.
@@ -662,6 +660,79 @@ mod tests {
             reason(&files(&[("current_timestamp_clock", "tai2")], &[])),
             Some(Fallback::Clock)
         );
+    }
+
+    /// The kernel's topology under `base` (`sys/bus/iio/devices` lists `iio:device0` and `trigger0` by relative links into `sys/devices/.../HID-SENSOR-*.auto/`, where the trigger is the device dir's sibling), the laptop's buffer files, a char device at `dev/iio:device0`.
+    fn kernel_tree(base: &Path) -> IioSensors {
+        let hid = base.join("sys/devices/pci0000:00/HID-SENSOR-200073.15.auto");
+        let list = base.join("sys/bus/iio/devices");
+        std::fs::create_dir_all(hid.join("trigger0")).unwrap();
+        std::fs::write(hid.join("trigger0/name"), "accel_3d-dev0\n").unwrap();
+        std::fs::create_dir_all(&list).unwrap();
+        for (f, t) in files(&[], &[]) {
+            let path = hid.join("iio:device0").join(f);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, format!("{t}\n")).unwrap();
+        }
+        let rel = "../../../devices/pci0000:00/HID-SENSOR-200073.15.auto";
+        for n in ["iio:device0", "trigger0"] {
+            std::os::unix::fs::symlink(format!("{rel}/{n}"), list.join(n)).unwrap();
+        }
+        std::fs::create_dir_all(base.join("dev")).unwrap();
+        make_fifo(&base.join("dev/iio:device0"));
+        IioSensors {
+            root: list,
+            udev: base.join("run/udev/data"),
+            dev: base.join("dev"),
+        }
+    }
+
+    /// What a sandbox that shows exactly `paths` (each at its own place, as the services' read-only mounts do; links kept as they are) and binds the char devices `nodes` has under `view`.
+    fn sandbox_view(base: &Path, view: &Path, paths: &[PathBuf], nodes: &[PathBuf]) {
+        fn copy(src: &Path, dst: &Path) {
+            std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+            let meta = std::fs::symlink_metadata(src).unwrap();
+            if meta.file_type().is_symlink() {
+                std::os::unix::fs::symlink(std::fs::read_link(src).unwrap(), dst).unwrap();
+            } else if meta.is_dir() {
+                std::fs::create_dir_all(dst).unwrap();
+                for e in std::fs::read_dir(src).unwrap() {
+                    let e = e.unwrap();
+                    copy(&e.path(), &dst.join(e.file_name()));
+                }
+            } else {
+                std::fs::copy(src, dst).unwrap();
+            }
+        }
+        for p in paths {
+            copy(p, &view.join(p.strip_prefix(base).unwrap()));
+        }
+        for n in nodes {
+            let at = view.join(n.strip_prefix(base).unwrap());
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            make_fifo(&at);
+        }
+    }
+
+    /// G3: the services sandbox shows only [`IioSensors::read_paths`] and the bound nodes; in the kernel's topology (the trigger's real dir outside the device dir) the buffered tier's probe passes there as on the host. Existing tests used flat fake trees and missed it.
+    #[test]
+    fn buffered_probe_passes_in_a_sandbox_showing_only_read_paths() {
+        let base = std::env::temp_dir().join(format!("atl-iio-kernel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let host = kernel_tree(&base.join("host"));
+        let view = base.join("view");
+        let host_base = base.join("host");
+        sandbox_view(&host_base, &view, &host.read_paths(), &host.device_paths());
+        let sandbox = IioSensors {
+            root: view.join("sys/bus/iio/devices"),
+            udev: view.join("run/udev/data"),
+            dev: view.join("dev"),
+        };
+        let host_tier: Vec<Tier> = host.accelerometers().iter().map(|a| a.tier).collect();
+        let sandbox_tier: Vec<Tier> = sandbox.accelerometers().iter().map(|a| a.tier).collect();
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(host_tier, [Tier::Buffered]);
+        assert_eq!(sandbox_tier, [Tier::Buffered]);
     }
 
     /// G3: a node the process may not open is `node-denied` (mode 000; the test runs as an ordinary user).
