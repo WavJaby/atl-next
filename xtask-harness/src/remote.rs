@@ -161,17 +161,17 @@ pub enum Remote {
     ///
     /// Dry run by default: prints each dir with its size and the total `--execute` would remove. `--execute` removes the orphans no run or check holds (`.run.lock`), one dir at a time; a held one is skipped.
     Prune(PruneArgs),
-    /// Copies a dist tree (`cargo xtask dist`) into the host's slot: the install slot (`<project dir>/install`, default) or this checkout's test slot (`--slot run`). The host's arch is probed, never named.
+    /// Copies a dist tree (`cargo xtask dist`) into the host's install slot (`<project dir>/install`). The host's arch is probed, never named.
     ///
     /// Dry run by default; `--apply` copies into `<slot>.new` (unchanged files hard-linked), verifies it on the target against `install.manifest` and swaps it in. Refused: a tree whose ISA or glibc the target lacks, a slot that already holds a tree (use `update`), a slot with a process running from it. A library the target lacks is reported, never installed.
     Install(install::CopyArgs),
-    /// [`Remote::Install`] into a slot that already holds a tree: replaces it whole, refused while a process runs from the slot or its lock is held.
+    /// [`Remote::Install`] into an install slot that already holds a tree: replaces it whole, refused while a process runs from the slot or its lock is held.
     Update(install::CopyArgs),
-    /// Removes a slot's tree. User data (`<project dir>/data`) stays.
+    /// Removes the install slot's tree. User data (`<project dir>/data`) stays.
     ///
-    /// Dry run by default; `--execute` removes. `--purge-data` (needs `--execute`, install slot) also removes every data root, printed with its size first, and is refused while an atld holds a root's lock.
+    /// Dry run by default; `--execute` removes. `--purge-data` (needs `--execute`) also removes every data root, printed with its size first, and is refused while an atld holds a root's lock.
     Uninstall(install::UninstallArgs),
-    /// A slot's tree id, ISA tier and components; the tree verified on the target (`sha256sum -c` of `install.manifest`); whether an atld runs from it; whether the build dir's dist is the same tree; the host libraries it lacks.
+    /// The install slot's tree id, ISA tier and components; the tree verified on the target (`sha256sum -c` of `install.manifest`); whether an atld runs from it; whether the build dir's dist is the same tree; the host libraries it lacks.
     Status(install::StatusArgs),
     /// Google Play from the install slot on the host's persistent Google data root (`data/atl-gapps`), shown over VNC: first use runs the installed `google-apps setup` on this terminal, then `atl run`.
     Play(play::PlayArgs),

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `cargo xtask remote install|update|uninstall|status`: a dist tree (`cargo xtask dist`, `install.manifest`) on a host, in a slot (plan remote-install I3/I4).
-//! A slot is the tree at one directory of the host's project dir ([`project_dir`]): `install/` (landed builds, what the maintainer plays from) or `run/<checkout>-<arch>/` (one per checkout, what its gates run from); user data lives beside them in `data/`, never inside a slot.
+//! `cargo xtask remote install|update|uninstall|status`: a dist tree (`cargo xtask dist`, `install.manifest`) on a host, in its install slot (plan remote-install I3/I4).
+//! The install slot is the tree at `install/` of the host's project dir ([`project_dir`]): landed builds, what the maintainer plays from. User data lives beside it in `data/`, never inside the slot.
 //! The arch is probed on the target, never named: `uname -m` picks the arches.toml rows of that machine, what the target reports of its extensions (`riscv_hwprobe` where the kernel has it, plus the `isa` line of `/proc/cpuinfo`: [`known_extensions`]) must contain the row's ISA closure, and the most capable row wins ([`choose`]); `--arch` only asserts.
 //! A tree whose ISA or glibc the target lacks is refused ([`runnable`]); a library the target lacks is reported, never installed ([`gaps`]).
 //! Copy = rsync into `<slot>.new` hard-linking unchanged files against the old tree, the manifest verified on the target (`sha256sum -c`) while the live tree stays untouched, then a rename swap under the slot's [`RUN_LOCK`]:
@@ -18,7 +18,7 @@ use super::{
     Host, REMOVE_TREE_SH, RUN_LOCK, push_lock_sh, sh_quote, size_label, ssh_opts_sh, valid_name,
 };
 use crate::arches::{self, Arches};
-use crate::{dist, out, verdict};
+use crate::{dist, verdict};
 
 /// Run in an ssh target's home: prints its project dir, home-relative. The host that keeps this project in `~/Projects/atl-next/` (D1: the laptop) has that dir, so every alias of it gets the same answer.
 const PROJECT_DIR_SH: &str =
@@ -33,25 +33,11 @@ const RETIRED: &str = ".old";
 /// The lock file of a data root (atl-data-root `lock`): held by the atld that runs on it.
 pub(super) const DATA_LOCK: &str = ".lock";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
-pub enum SlotKind {
-    /// `<project dir>/install`: landed builds only, replaced only by `remote update`.
-    Install,
-    /// `<project dir>/run/<checkout>-<arch>`: this checkout's test slot.
-    Run,
-}
-
 #[derive(clap::Args)]
 pub struct TargetArgs {
     /// ssh alias from WSL `~/.ssh/config`, or `local:<absolute dir>` (the dir is the project dir).
     #[arg(long)]
     pub host: String,
-    /// Which slot of the host.
-    #[arg(long, value_enum, default_value_t = SlotKind::Install)]
-    pub slot: SlotKind,
-    /// Asserts the tree's arch (an arches.toml `[host]` row or variant): refused when the target cannot run it. Default: the most capable row the probed target runs.
-    #[arg(long)]
-    pub arch: Option<String>,
 }
 
 #[derive(clap::Args)]
@@ -72,6 +58,9 @@ pub struct CopyArgs {
     pub target: TargetArgs,
     #[command(flatten)]
     pub source: SourceArgs,
+    /// Asserts the tree's arch (an arches.toml `[host]` row or variant): refused when the target cannot run it. Default: the most capable row the probed target runs.
+    #[arg(long)]
+    pub arch: Option<String>,
     /// Copies. Without it: prints the plan.
     #[arg(long)]
     pub apply: bool,
@@ -98,7 +87,7 @@ pub struct UninstallArgs {
     /// Removes. Without it: prints what would go and what stays.
     #[arg(long)]
     pub execute: bool,
-    /// Also removes every data root of the host (`<project dir>/data/*`: the persistent Google root included); needs `--execute` and the install slot. Refused while an atld holds a root's lock.
+    /// Also removes every data root of the host (`<project dir>/data/*`: the persistent Google root included); needs `--execute`. Refused while an atld holds a root's lock.
     #[arg(long)]
     pub purge_data: bool,
 }
@@ -146,21 +135,6 @@ pub(super) fn project_dir(host: &Host) -> Result<String> {
         }
         Host::Local(dir) => Ok(dir.display().to_string()),
     }
-}
-
-/// The slot's dir under the project dir.
-fn slot_rel(kind: SlotKind, checkout: &str, arch: &str) -> Result<String> {
-    Ok(match kind {
-        SlotKind::Install => INSTALL_DIR.to_owned(),
-        SlotKind::Run => {
-            let name = format!("{checkout}-{arch}");
-            ensure!(
-                valid_name(&name),
-                "run slot name `{name}` is not a dir name"
-            );
-            format!("{RUN_DIR}/{name}")
-        }
-    })
 }
 
 /// A host and the arches table its trees are chosen from.
@@ -444,14 +418,10 @@ impl<'a> Ctx<'a> {
     }
 
     /// Removes the slot's tree (data is kept); with `purge` also every data root. Dry run unless `execute`.
-    fn uninstall(&self, kind: SlotKind, rel: &str, execute: bool, purge: bool) -> Result<Report> {
+    fn uninstall(&self, rel: &str, execute: bool, purge: bool) -> Result<Report> {
         ensure!(
             !purge || execute,
             "--purge-data removes user data: it needs --execute"
-        );
-        ensure!(
-            !purge || kind == SlotKind::Install,
-            "--purge-data goes with the install slot (the data roots belong to the host, not to a test slot)"
         );
         self.host.reach()?;
         let place = self.place(rel);
@@ -1074,15 +1044,15 @@ fn resolve_tree(
     root: &Path,
     ctx: &Ctx,
     facts: &Facts,
-    target: &TargetArgs,
+    asked: Option<&str>,
     source: &SourceArgs,
     mode: Mode,
 ) -> Result<(PathBuf, Manifest)> {
     let (tree, manifest) = if let Some(dir) = &source.tree {
         let m = Manifest::read(dir).map_err(|e| anyhow!("--tree: {e}"))?;
-        if let Some(asked) = &target.arch {
+        if let Some(asked) = asked {
             ensure!(
-                *asked == m.arch,
+                asked == m.arch,
                 "--arch {asked}: the tree {} is for `{}`",
                 dir.display(),
                 m.arch
@@ -1090,15 +1060,14 @@ fn resolve_tree(
         }
         (dir.clone(), m)
     } else {
-        let row = choose(ctx.arches, facts, target.arch.as_deref())?;
+        let row = choose(ctx.arches, facts, asked)?;
         let mut with = source.with.clone();
         if mode == Mode::Update {
-            let rel = slot_rel(target.slot, &out::checkout_id(root)?, &row)?;
             // a slot without a tree is `copy`'s refusal to name
-            if ctx.state(&rel)?.manifest {
+            if ctx.state(INSTALL_DIR)?.manifest {
                 let installed = ctx
-                    .installed(&rel)?
-                    .map_err(|e| anyhow!("{}: {e}", ctx.place(&rel)))?;
+                    .installed(INSTALL_DIR)?
+                    .map_err(|e| anyhow!("{}: {e}", ctx.place(INSTALL_DIR)))?;
                 with = components_for(ctx.arches, &source.with, &installed)?;
             }
         }
@@ -1126,25 +1095,14 @@ pub fn copy_cmd(root: &Path, a: &CopyArgs, update: bool) -> Result<ExitCode> {
     let mode = if update { Mode::Update } else { Mode::Install };
     ctx.host.reach()?;
     let facts = ctx.facts()?;
-    let (tree, manifest) = resolve_tree(root, &ctx, &facts, &a.target, &a.source, mode)?;
-    let rel = slot_rel(a.target.slot, &out::checkout_id(root)?, &manifest.arch)?;
-    let report = ctx.copy(mode, &tree, &manifest, &rel, a.apply, a.checksum)?;
+    let (tree, manifest) = resolve_tree(root, &ctx, &facts, a.arch.as_deref(), &a.source, mode)?;
+    let report = ctx.copy(mode, &tree, &manifest, INSTALL_DIR, a.apply, a.checksum)?;
     Ok(finish(mode.name(), &report))
-}
-
-/// The slot dir of a command that has no tree: the install slot needs no arch, a run slot takes the asked one or the probed one.
-fn slot_of(root: &Path, ctx: &Ctx, target: &TargetArgs) -> Result<String> {
-    if target.slot == SlotKind::Install {
-        return slot_rel(SlotKind::Install, "", "");
-    }
-    let arch = choose(ctx.arches, &ctx.facts()?, target.arch.as_deref())?;
-    slot_rel(SlotKind::Run, &out::checkout_id(root)?, &arch)
 }
 
 pub fn status_cmd(root: &Path, a: &StatusArgs) -> Result<ExitCode> {
     let arches = arches::load(root)?;
     let ctx = Ctx::new(Host::parse(&a.target.host)?, &arches)?;
-    let rel = slot_of(root, &ctx, &a.target)?;
     let built = |installed: &Manifest| match (&a.source.tree, a.build) {
         (Some(dir), _) => Manifest::read(dir).ok(),
         (None, true) => components_for(&arches, &a.source.with, installed)
@@ -1153,18 +1111,15 @@ pub fn status_cmd(root: &Path, a: &StatusArgs) -> Result<ExitCode> {
             .map(|(_, m)| m),
         (None, false) => None,
     };
-    let mut report = ctx.status(&rel, &built)?;
-    if a.target.slot == SlotKind::Install {
-        report.lines.extend(super::play::status_lines(&ctx)?);
-    }
+    let mut report = ctx.status(INSTALL_DIR, &built)?;
+    report.lines.extend(super::play::status_lines(&ctx)?);
     Ok(finish("status", &report))
 }
 
 pub fn uninstall_cmd(root: &Path, a: &UninstallArgs) -> Result<ExitCode> {
     let arches = arches::load(root)?;
     let ctx = Ctx::new(Host::parse(&a.target.host)?, &arches)?;
-    let rel = slot_of(root, &ctx, &a.target)?;
-    let report = ctx.uninstall(a.target.slot, &rel, a.execute, a.purge_data)?;
+    let report = ctx.uninstall(INSTALL_DIR, a.execute, a.purge_data)?;
     Ok(finish("uninstall", &report))
 }
 

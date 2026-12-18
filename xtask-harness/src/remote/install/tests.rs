@@ -156,20 +156,14 @@ fn install_update_status_uninstall_keep_data_and_purge_removes_it() {
     // uninstall keeps data
     std::fs::create_dir_all(project.join("data/atl-gapps")).unwrap();
     std::fs::write(project.join("data/atl-gapps/token"), "x").unwrap();
-    let r = ctx
-        .uninstall(SlotKind::Install, "install", false, false)
-        .unwrap();
+    let r = ctx.uninstall("install", false, false).unwrap();
     assert!(slot.exists() && r.lines.iter().any(|l| l.contains("would remove")));
-    ctx.uninstall(SlotKind::Install, "install", true, false)
-        .unwrap();
+    ctx.uninstall("install", true, false).unwrap();
     assert!(!slot.exists());
     assert!(project.join("data/atl-gapps/token").exists(), "data stays");
-    let err = ctx
-        .uninstall(SlotKind::Install, "install", false, true)
-        .unwrap_err();
+    let err = ctx.uninstall("install", false, true).unwrap_err();
     assert!(err.to_string().contains("--execute"), "{err}");
-    ctx.uninstall(SlotKind::Install, "install", true, true)
-        .unwrap();
+    ctx.uninstall("install", true, true).unwrap();
     assert!(
         !project.join("data/atl-gapps").exists(),
         "--purge-data removes it"
@@ -268,9 +262,7 @@ fn update_is_refused_while_a_process_runs_from_the_slot() {
     let pid = child.0.id().to_string();
     assert!(err.to_string().contains(&format!("pid {pid}")), "{err}");
     assert_eq!(read(&project.join("install/bin/atl")), "v1");
-    let err = ctx
-        .uninstall(SlotKind::Install, "install", true, false)
-        .unwrap_err();
+    let err = ctx.uninstall("install", true, false).unwrap_err();
     assert!(err.to_string().contains("refused"), "{err}");
     child.0.kill().unwrap();
     child.0.wait().unwrap();
@@ -316,9 +308,7 @@ fn a_purge_waits_for_a_data_root_in_use() {
         std::thread::yield_now();
     }
     std::thread::sleep(Duration::from_millis(300));
-    let err = ctx
-        .uninstall(SlotKind::Install, "install", true, true)
-        .unwrap_err();
+    let err = ctx.uninstall("install", true, true).unwrap_err();
     assert!(err.to_string().contains("holds its lock"), "{err}");
     assert!(root.exists());
 }
@@ -595,8 +585,7 @@ fn a_purge_removes_a_data_root_with_read_only_dirs() {
     std::fs::create_dir_all(ce.join("0/com.example")).unwrap();
     std::fs::write(ce.join("0/com.example/state"), "x").unwrap();
     std::fs::set_permissions(&ce, std::fs::Permissions::from_mode(0o551)).unwrap();
-    ctx.uninstall(SlotKind::Install, "install", true, true)
-        .unwrap();
+    ctx.uninstall("install", true, true).unwrap();
     assert!(!project.join("data/atl-gapps").exists());
 }
 
@@ -620,14 +609,6 @@ fn the_target_names_its_project_dir() {
     assert_eq!(
         project_dir(&Host::Local(PathBuf::from("/t/p"))).unwrap(),
         "/t/p"
-    );
-    assert_eq!(
-        slot_rel(SlotKind::Install, "repo", "x86_64").unwrap(),
-        "install"
-    );
-    assert_eq!(
-        slot_rel(SlotKind::Run, "repo", "riscv64-gc").unwrap(),
-        "run/repo-riscv64-gc"
     );
 }
 
