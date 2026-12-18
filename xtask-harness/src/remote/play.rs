@@ -336,7 +336,7 @@ fn push_helper(root: &Path, host: &Host, project: &str, row: &str) -> Result<()>
 
 pub(super) fn play(root: &Path, a: &PlayArgs) -> Result<ExitCode> {
     let arches = arches::load(root)?;
-    let ctx = Ctx::new(Host::parse(&a.host)?, &arches);
+    let ctx = Ctx::new(Host::parse(&a.host)?, &arches)?;
     ctx.host.reach()?;
     let host = ctx.host.label();
     let project = ctx.project.clone();

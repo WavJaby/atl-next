@@ -114,6 +114,17 @@ typed!(g:
     GL_UNSIGNED_BYTE: GLenum,
     GL_SCISSOR_TEST: GLenum,
     GL_COLOR_BUFFER_BIT: GLbitfield,
+    GL_RGBA8: GLint,
+    GL_TEXTURE_EXTERNAL_OES: GLenum,
+    GL_TEXTURE_WRAP_S: GLenum,
+    GL_TEXTURE_WRAP_T: GLenum,
+    GL_CLAMP_TO_EDGE: GLint,
+    GL_VERTEX_SHADER: GLenum,
+    GL_FRAGMENT_SHADER: GLenum,
+    GL_COMPILE_STATUS: GLenum,
+    GL_LINK_STATUS: GLenum,
+    GL_TRIANGLES: GLenum,
+    GL_SYNC_GPU_COMMANDS_COMPLETE: GLenum,
 );
 
 /// Declares the function table: one field per entry, typed by its generated alias, all resolved at load; a missing one is a load error naming it.
@@ -142,6 +153,6 @@ macro_rules! table {
 }
 
 table! {
-    e: eglGetError, eglQueryDevicesEXT, eglQueryDeviceStringEXT, eglGetPlatformDisplayEXT, eglQueryDisplayAttribEXT, eglInitialize, eglTerminate, eglQueryString, eglBindAPI, eglChooseConfig, eglCreateContext, eglDestroyContext, eglMakeCurrent, eglCreateImageKHR, eglDestroyImageKHR, eglQueryDmaBufModifiersEXT, eglCreateSyncKHR, eglDestroySyncKHR, eglClientWaitSyncKHR, eglWaitSyncKHR, eglDupNativeFenceFDANDROID;
-    g: glGetError, glGetString, glGenTextures, glDeleteTextures, glBindTexture, glTexParameteri, glEGLImageTargetTexture2DOES, glEGLImageTargetRenderbufferStorageOES, glGenRenderbuffers, glDeleteRenderbuffers, glBindRenderbuffer, glFramebufferRenderbuffer, glGenFramebuffers, glDeleteFramebuffers, glBindFramebuffer, glFramebufferTexture2D, glCheckFramebufferStatus, glViewport, glEnable, glDisable, glScissor, glClearColor, glClear, glReadPixels, glFlush, glFinish;
+    e: eglGetError, eglQueryDevicesEXT, eglQueryDeviceStringEXT, eglGetPlatformDisplayEXT, eglQueryDisplayAttribEXT, eglInitialize, eglTerminate, eglQueryString, eglBindAPI, eglChooseConfig, eglCreateContext, eglDestroyContext, eglMakeCurrent, eglCreateImageKHR, eglDestroyImageKHR, eglQueryDmaBufModifiersEXT, eglCreateSyncKHR, eglDestroySyncKHR, eglClientWaitSyncKHR, eglWaitSyncKHR, eglDupNativeFenceFDANDROID, eglGetCurrentDisplay, eglGetCurrentContext;
+    g: glGetError, glGetString, glGenTextures, glDeleteTextures, glBindTexture, glTexParameteri, glEGLImageTargetTexture2DOES, glEGLImageTargetRenderbufferStorageOES, glGenRenderbuffers, glDeleteRenderbuffers, glBindRenderbuffer, glFramebufferRenderbuffer, glGenFramebuffers, glDeleteFramebuffers, glBindFramebuffer, glFramebufferTexture2D, glCheckFramebufferStatus, glViewport, glEnable, glDisable, glScissor, glClearColor, glClear, glReadPixels, glFlush, glFinish, glCreateShader, glShaderSource, glCompileShader, glGetShaderiv, glGetShaderInfoLog, glDeleteShader, glCreateProgram, glAttachShader, glLinkProgram, glGetProgramiv, glGetProgramInfoLog, glUseProgram, glDeleteProgram, glGetUniformLocation, glUniform1i, glDrawArrays, glTexImage2D, glFenceSync, glDeleteSync;
 }

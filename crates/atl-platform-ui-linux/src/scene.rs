@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! A compositor `Scene` as one GSK render node tree, in physical pixels of the window content.
 //! A colour quad is one colour node over its visible rectangle, the layer alpha as the colour's alpha (GSK colours are straight, like the layer's).
-//! Per buffer quad, bottom first: scissor (`clip` cut with the destination) -> opacity (layer alpha) -> buffer-to-screen transform (crop, flips, rotation, scale: `geometry`) -> crop to `src` -> the buffer as a `GdkDmabufTexture` (`dmabuf`; read without alpha when the layer is flagged opaque).
+//! Per buffer quad, bottom first: scissor (`clip` cut with the destination) -> opacity (layer alpha) -> buffer-to-screen transform (crop, flips, rotation, scale: `geometry`) -> crop to `src` -> the buffer as a texture (`dmabuf`: by the first tier that takes it; read without alpha when the layer is flagged opaque).
 //! The widget scales the whole tree by 1 / scale into toolkit logical units when it draws; capture renders it as it is.
 
 use std::os::fd::OwnedFd;
@@ -29,7 +29,7 @@ pub struct Shown {
     pub buffer_key: u64,
     /// A dup of its first plane's dma-buf: the read fence is exported from it.
     pub dmabuf: OwnedFd,
-    /// What the texture was built from: the next present reuses `texture` for the same (buffer, frame, opaque). A new `GdkDmabufTexture` of unchanged content is a GSK cache miss, which on a host that
+    /// What the texture was built from: the next present reuses `texture` for the same (buffer, frame, opaque). A new texture of unchanged content is a GSK cache miss (and, on the GL import tier, another draw), which on a host that
     /// cannot import costs a full mmap download + upload on the display thread per present (WSLg d3d12: one per unchanged layer per frame). Same frame number = not queued again; a buffer still shown is not
     /// released, so its producer cannot have written it.
     pub frame_number: u64,
