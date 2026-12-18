@@ -138,7 +138,7 @@ impl Report {
 }
 
 /// The project dir of `host`: home-relative over ssh ([`PROJECT_DIRS`]), the directory itself for `local:`.
-fn project_dir(host: &Host) -> String {
+pub(super) fn project_dir(host: &Host) -> String {
     match host {
         Host::Ssh(alias) => PROJECT_DIRS
             .iter()

@@ -5,7 +5,7 @@
 //! `push` bundles that record, mapped to `out/`, `java/` and `src/aosp/` names, plus `lib/`: Debian's LLVM 19 runtimes (a labelled patch until our pinned runtimes ship in an install tree, plan L1 / D1).
 //! A directory is replicated with its symlinks kept as links and never followed (the ART tree's `com.android.art -> .` would loop); files are hard links, copies across filesystems.
 //! Every name of one source file stays one file on the target (staged as hard links, synced with `rsync -H`): a library reached by two names (an `app-art/lib64` link and its `device/` file) would otherwise load twice with separate state -- ANGLE's EGL loader opens `libGLESv2_angle.so` beside itself while DT_NEEDED finds the other copy, so its EGL current context and its GL entries part.
-//! Dry run by default. `--apply` stages the bundle under `<out>/remote/bundle/<gate>` (with a manifest of sha256 + size, or the link target) and runs `rsync -aH --delete` to `<name>/` under the host's run root (`~/atl-next-run/`; the laptop's is `~/Projects/atl-next/run/`).
+//! Dry run by default. `--apply` stages the bundle under `<out>/remote/bundle/<gate>` (with a manifest of sha256 + size, or the link target) and runs `rsync -aH --delete` to `<name>/` under the host's run root ([`remote_root`]: `~/atl-next/run/`, the laptop's `~/Projects/atl-next/run/`).
 //! `test` runs the prerequisite check on the target first: `ldd` over every ELF of the bundle, with the bundle's directories on `LD_LIBRARY_PATH`. Each `not found` soname is named with the file that needs it, a file the push did not deliver is named, a login whose user manager makes no scope is named (atld's cgroup delegation needs that manager: [`user_scope_sh`]), and any of them is red. Then the runtime half ([`runtime_half`]): `gl` runs here, each of its atld runs runs on the target from the bundle ([`RemoteRun::spawn`]), and its judge reads the logs the target returns.
 //! Host: an ssh alias from the operator's WSL `~/.ssh/config`. The alias is the only handle: no address, user or key goes into the repo or a flag. `local:<absolute dir>` is a directory standing in for the target (the local gate).
 //! Limit: `ldd` here also searches this host's own libraries, so on WSL a missing bundle copy still resolves. The `drop-libunwind` break is red only on a host without its own `libunwind.so.1`.
@@ -144,7 +144,7 @@ const MIB: f64 = 1024.0 * 1024.0;
 pub enum Remote {
     /// Bundles a gate's runtime inputs (its last run's record in the build dir) and `lib/`, and copies them to an ssh alias or a local dir.
     ///
-    /// Dry run by default: prints the bundle summary (`--list`: every entry) and the rsync it would run. `--apply` stages the bundle under `<out>/remote/bundle/<gate>` with a manifest, then runs `rsync -a --delete` to `<name>/` under the host's run root (`~/atl-next-run/`; the laptop's is `~/Projects/atl-next/run/`).
+    /// Dry run by default: prints the bundle summary (`--list`: every entry) and the rsync it would run. `--apply` stages the bundle under `<out>/remote/bundle/<gate>` with a manifest, then runs `rsync -a --delete` to `<name>/` under the host's run root (`~/atl-next/run/`; the laptop's is `~/Projects/atl-next/run/`).
     /// The record is written by a gate's run in the build dir (`xtask test <gate>`); without it this names that command.
     Push(PushArgs),
     /// The prerequisite check on the target: `ldd` over the bundle, every `not found` named with the file that needs it. Then the gate's runtime half: its atld runs execute on the target (`gl`, `app`).
@@ -157,7 +157,7 @@ pub enum Remote {
     ///
     /// Dry run by default: prints the bundle and the plan. `--apply` pushes, checks and runs. The window is on the target's Wayland session, or on the run's own headless labwc when the target has no session (`--view` serves it); the logs come back when the run ends.
     RunApk(crate::run_apk::RemoteArgs),
-    /// Lists the target's run dirs (the host's run root: `~/atl-next-run/`, the laptop's `~/Projects/atl-next/run/`) and classifies each: `live` (a checkout of this repository, or `<id>-<arch>` for a host arch), `orphan` (its checkout is gone), `unknown` (not a checkout's name: never touched).
+    /// Lists the target's run dirs (the host's run root: `~/atl-next/run/`, the laptop's `~/Projects/atl-next/run/`) and classifies each: `live` (a checkout of this repository, or `<id>-<arch>` for a host arch), `orphan` (its checkout is gone), `unknown` (not a checkout's name: never touched).
     ///
     /// Dry run by default: prints each dir with its size and the total `--execute` would remove. `--execute` removes the orphans no run or check holds (`.run.lock`), one dir at a time; a held one is skipped.
     Prune(PruneArgs),
@@ -1617,17 +1617,10 @@ fn utf8(s: &std::ffi::OsStr) -> Result<String> {
         .with_context(|| format!("{s:?} is not UTF-8"))
 }
 
-/// Run root of an ssh host that [`REMOTE_ROOTS`] does not list: `~/atl-next-run/`.
-const DEFAULT_REMOTE_ROOT: &str = "atl-next-run";
-/// Run roots (home-relative) that differ from [`DEFAULT_REMOTE_ROOT`], per ssh alias. The laptop keeps everything of this project in `~/Projects/atl-next/` (manager 2026-12-10).
-const REMOTE_ROOTS: [(&str, &str); 1] = [("laptop", "Projects/atl-next/run")];
-
-/// The run root of ssh alias `alias`: each bundle's dir is `<root>/<name>/` under the host's home dir.
-fn remote_root(alias: &str) -> &'static str {
-    REMOTE_ROOTS
-        .iter()
-        .find(|(a, _)| *a == alias)
-        .map_or(DEFAULT_REMOTE_ROOT, |(_, root)| *root)
+/// The run root of ssh alias `alias`, home-relative: `run/` in its project dir ([`install::project_dir`]). Each bundle's dir is `<root>/<name>/`.
+fn remote_root(alias: &str) -> String {
+    let project = install::project_dir(&Host::Ssh(alias.to_owned()));
+    format!("{project}/{}", install::RUN_DIR)
 }
 
 /// The host a bundle goes to.
@@ -2887,7 +2880,7 @@ fn prune(root: &Path, a: &PruneArgs) -> Result<ExitCode> {
     host.reach()?;
     let live = out::live_ids_of(root)?;
     let host_arches = host_arch_names(root)?;
-    let failed = prune_dirs(&host, remote_root(&alias), &live, &host_arches, a.execute)?;
+    let failed = prune_dirs(&host, &remote_root(&alias), &live, &host_arches, a.execute)?;
     Ok(if failed == 0 {
         ExitCode::SUCCESS
     } else {
@@ -3116,13 +3109,13 @@ mod tests {
     #[test]
     fn prereq_script_quotes_and_orders_the_check() {
         let s = prereq_script(
-            "atl-next-run/x9",
+            "atl-next/run/x9",
             &["lib/libc++.so.1".to_owned(), "out/device/x.so".to_owned()],
             &["lib".to_owned(), "out/device".to_owned()],
         )
         .unwrap();
         let want = concat!(
-            "cd 'atl-next-run/x9' || exit 2\n",
+            "cd 'atl-next/run/x9' || exit 2\n",
             "exec 9>>.run.lock\n",
             "flock -n 9 || { echo \"remote check: busy, another run, check or prune holds $(pwd)\" >&2; exit 6; }\n",
             "LD_LIBRARY_PATH=\"$PWD\"/'lib':\"$PWD\"/'out/device'\n",
@@ -3687,7 +3680,7 @@ mod tests {
         let want = concat!(
             "# xtask remote run gl/run: written by remote.rs, do not edit\n",
             "{\n",
-            "cd 'atl-next-run/x9' || exit 2\n",
+            "cd 'atl-next/run/x9' || exit 2\n",
             "set -u\n",
             "BASE=$(pwd)\n",
             "exec 7<&0\n",
@@ -3720,7 +3713,7 @@ mod tests {
         );
         // no TZ row in env: the zone probe runs without TZ, as atld does
         assert_eq!(
-            plan.script("atl-next-run/x9"),
+            plan.script("atl-next/run/x9"),
             want.replace("@ZONE_SH@", &sh_quote(ZONE_SH))
         );
     }
@@ -3888,7 +3881,7 @@ mod tests {
             view: None,
             agent: None,
         };
-        let s = plan.script("atl-next-run/x3");
+        let s = plan.script("atl-next/run/x3");
         let launcher = s.find("is not an executable").expect("launcher check");
         let discover = s.find("WL_DIR=\"/run/user/$(id -u)\"").expect("discovery");
         let env_line = s.find("env -i PATH=").expect("env line");
@@ -3930,7 +3923,7 @@ mod tests {
             view: None,
             agent: None,
         };
-        let s = plan.script("atl-next-run/x4-riscv64");
+        let s = plan.script("atl-next/run/x4-riscv64");
         let at = |needle: &str| {
             s.find(needle)
                 .unwrap_or_else(|| panic!("{needle:?} in\n{s}"))
@@ -4190,7 +4183,7 @@ esac
                 proxy: true,
             }),
         };
-        let s = plan.script("atl-next-run/x5");
+        let s = plan.script("atl-next/run/x5");
         let at = |needle: &str| {
             s.find(needle)
                 .unwrap_or_else(|| panic!("{needle:?} in\n{s}"))
@@ -4324,7 +4317,7 @@ esac
             view: None,
             agent: None,
         };
-        let s = plan.script("atl-next-run/x");
+        let s = plan.script("atl-next/run/x");
         let at = |needle: &str| {
             s.find(needle)
                 .unwrap_or_else(|| panic!("{needle:?} in\n{s}"))
@@ -4366,7 +4359,7 @@ esac
             ..plan
         };
         assert!(
-            cross.script("atl-next-run/x").contains(
+            cross.script("atl-next/run/x").contains(
                 "\"$BASE/out/cargo/riscv64gc-unknown-linux-gnu/release/atl-labwc-setup\" \"$WL\" >> "
             ),
             "the helper is not beside the cross host's atld"
@@ -4396,7 +4389,7 @@ esac
             view: None,
             agent: None,
         };
-        let s = plan.script("atl-next-run/x");
+        let s = plan.script("atl-next/run/x");
         let at = |needle: &str| {
             s.find(needle)
                 .unwrap_or_else(|| panic!("{needle:?} in\n{s}"))
@@ -4414,7 +4407,7 @@ esac
             render_node: None,
             ..plan
         };
-        assert!(!trusted.script("atl-next-run/x").contains("--dmabuf"));
+        assert!(!trusted.script("atl-next/run/x").contains("--dmabuf"));
 
         let dir = temp("dmabuf");
         std::fs::create_dir_all(&dir).unwrap();
@@ -4483,7 +4476,7 @@ esac
             view,
             agent: None,
         };
-        let s = plan(Some(View::Wayvnc { port: 5900 })).script("atl-next-run/x");
+        let s = plan(Some(View::Wayvnc { port: 5900 })).script("atl-next/run/x");
         let at = |needle: &str| {
             s.find(needle)
                 .unwrap_or_else(|| panic!("{needle:?} in\n{s}"))
@@ -4506,7 +4499,7 @@ esac
             "{s}"
         );
         assert!(s.contains(" 'app/scratch/wayvnc.log'"), "{s}");
-        let none = plan(None).script("atl-next-run/x");
+        let none = plan(None).script("atl-next/run/x");
         assert!(!none.contains("wayvnc") && !none.contains("$VN"), "{none}");
     }
 
@@ -4538,7 +4531,7 @@ esac
             port: 5901,
             sock: sock.to_owned(),
         }))
-        .script("atl-next-run/x");
+        .script("atl-next/run/x");
         let at = |needle: &str| {
             s.find(needle)
                 .unwrap_or_else(|| panic!("{needle:?} in\n{s}"))
@@ -4563,7 +4556,7 @@ esac
             "{s}"
         );
         assert!(s.contains(" 'app/scratch/x0vncserver.log'"), "{s}");
-        let none = plan(None).script("atl-next-run/x");
+        let none = plan(None).script("atl-next/run/x");
         assert!(
             !none.contains("x0vncserver") && !none.contains("$XV"),
             "{none}"
@@ -4681,7 +4674,7 @@ esac
             port: 5901,
             sock: sock.to_owned(),
         }))
-        .script("atl-next-run/x");
+        .script("atl-next/run/x");
         let at = |needle: &str| {
             s.find(needle)
                 .unwrap_or_else(|| panic!("{needle:?} in\n{s}"))
@@ -4726,7 +4719,7 @@ esac
         );
         let none = plan(None);
         assert!(
-            std::panic::catch_unwind(|| none.script("atl-next-run/x")).is_err(),
+            std::panic::catch_unwind(|| none.script("atl-next/run/x")).is_err(),
             "an Xvnc nest without its view is a bug, not a script"
         );
     }
@@ -4976,7 +4969,7 @@ esac
             view: None,
             agent: None,
         };
-        let s = plan.script("atl-next-run/x");
+        let s = plan.script("atl-next/run/x");
         let at = |needle: &str| {
             s.find(needle)
                 .unwrap_or_else(|| panic!("{needle:?} in\n{s}"))
@@ -5537,15 +5530,15 @@ esac
     #[test]
     fn run_root_is_per_host() {
         assert_eq!(remote_root("laptop"), "Projects/atl-next/run");
-        assert_eq!(remote_root("sifive"), "atl-next-run");
-        assert_eq!(remote_root("rvvm"), "atl-next-run");
+        assert_eq!(remote_root("sifive"), "atl-next/run");
+        assert_eq!(remote_root("rvvm"), "atl-next/run");
         let laptop = Host::Ssh("laptop".to_owned());
         assert_eq!(laptop.base("x9"), "Projects/atl-next/run/x9");
         assert_eq!(laptop.target("x9"), "laptop:Projects/atl-next/run/x9/");
         let sifive = Host::Ssh("sifive".to_owned());
-        assert_eq!(sifive.base("x9"), "atl-next-run/x9");
-        assert_eq!(sifive.target("x9"), "sifive:atl-next-run/x9/");
-        let s = remove_script(remote_root("laptop"), &["slot-2".to_owned()]).expect("script");
+        assert_eq!(sifive.base("x9"), "atl-next/run/x9");
+        assert_eq!(sifive.target("x9"), "sifive:atl-next/run/x9/");
+        let s = remove_script(&remote_root("laptop"), &["slot-2".to_owned()]).expect("script");
         assert!(
             s.starts_with("cd 'Projects/atl-next/run' || exit 2\n"),
             "{s}"
@@ -5556,12 +5549,12 @@ esac
     fn remove_script_takes_run_dir_names_only() {
         for bad in ["../x", "a/b", ".cache", "a b", ""] {
             assert!(
-                remove_script("atl-next-run", &[bad.to_owned()]).is_err(),
+                remove_script("atl-next/run", &[bad.to_owned()]).is_err(),
                 "{bad:?} is refused"
             );
         }
-        let s = remove_script("atl-next-run", &["slot-2".to_owned()]).expect("script");
-        assert!(s.starts_with("cd 'atl-next-run' || exit 2\n"), "{s}");
+        let s = remove_script("atl-next/run", &["slot-2".to_owned()]).expect("script");
+        assert!(s.starts_with("cd 'atl-next/run' || exit 2\n"), "{s}");
         assert!(
             s.contains(
                 "if flock -n -E 75 'slot-2/.run.lock' sh -c 'chmod -R u+rwX -- \"$1\" 2>/dev/null; rm -rf -- \"$1\"' sh 'slot-2'; then"
