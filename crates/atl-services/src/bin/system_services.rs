@@ -642,6 +642,7 @@ fn main() -> Result<()> {
             Arc::clone(&agents),
             !a.no_ime_death_link,
             Arc::clone(&focus),
+            Arc::clone(&tasks),
         ),
     )
     .context("addService input_method")?;

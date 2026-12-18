@@ -4,7 +4,7 @@
 //! preedit, a commit and a delete-surrounding; the fixture logs each edit (`text input=<text> composing=<start>,<end>`, its TextWatcher).
 //! Sub-gates: activate (the IME was activated), preedit (the text holds the preedit as a composing span), commit (the commit replaced it, no composing span left), surrounding (after the commit the IME
 //! holds the editor's text with the cursor at its end, in text-input v3 bytes: GTK reads it inside the commit's `done`, from the display thread's copy of the editor's text), delete (the last char of
-//! the commit is gone: GTK turns the IME's byte count into chars against that surrounding), copy (the editor's getSurroundingText answers confirm that copy, one per edit batch, none diverges; the
+//! the commit is gone: GTK turns the IME's byte count into chars against that surrounding), insets (the fixture hides the input method at that delete: `isVisible(ime())` was true before the hide and is false after it, the bottom inset 0 both times), copy (the editor's getSurroundingText answers confirm that copy, one per edit batch, none diverges; the
 //! probe waits for each batch's answer before its next edit). `--break-ime-copy` keeps the copy's text through the edits: the copy sub-gate must fail.
 //! `--break-ime-commit` leaves the commit_string out: the commit sub-gate must fail. `--break-ime-delete` sends the delete's byte count as after_length (after the cursor, where nothing is): the delete
 //! sub-gate must fail.
@@ -53,6 +53,9 @@ const FOCUS_LINE_MARKS: [&str; 4] = [
 /// atl-ime's lines for a start of the decor (no connection) and of an editor.
 const START_NO_CONNECTION: &str = "atl-ime: start without a connection";
 const START_EDITOR: &str = "atl-ime: start input_type=";
+/// The fixture's line on each change of `WindowInsets.isVisible(ime())`, and before it hides the input method (Main.java).
+const IME_VISIBLE_LINE: &str = "AtlWindow: ime visible=";
+const IME_HIDE_LINE: &str = "AtlWindow: ime hide";
 /// Most such lines a red dump prints, the newest when the log holds more. A break run stopped at the commit logged 17 (2026-11-23, `--break-ime-commit`); the cap bounds a runaway log (a line per frame), not a normal one.
 const IME_DUMP_LINES: usize = 400;
 /// How long the desktop input method may take to activate after the focus, and each edit to reach the fixture.
@@ -421,6 +424,18 @@ fn steps(
     ime.commit().map_err(|e| e.to_string())?;
     confirm_text(app_log, ime, "delete", &after_delete())?;
     confirm_answers(app_log, ime, "delete", EDIT_BATCHES)?;
+    let mut absent = Vec::new();
+    // not a probe stop: judged by the insets sub-gate, with its absence's budget
+    absent_or_seen(
+        &Wait::log(
+            "ime-hidden",
+            "the app never saw the input method hidden after its hide",
+            IME_WAIT,
+            app_log,
+            &|t: &str| insets_check(t).is_ok(),
+        ),
+        &mut absent,
+    );
     // the composer sub-checks judge this process's last counters: let its paints catch up first
     wait_settled(app_log);
     // mid-session, input bound: SIGKILL the app (no Java-side teardown, so only the binder death can tell the services), then give the death notification time to arrive
@@ -434,7 +449,6 @@ fn steps(
             .status();
     }
     // not a probe stop: a missing death is judged by the death sub-gate (services log), with its absence's budget
-    let mut absent = Vec::new();
     absent_or_seen(
         &Wait::log(
             "death",
@@ -530,7 +544,8 @@ fn tap_relaunched(proxy: &Proxy, app_log: &Path, absent: &mut Vec<Budget>) -> Re
 }
 
 /// The absence sub-gates, each with the declared wait whose absence it judges (its budget: [`absent_or_seen`]).
-const ABSENT_SUBS: [(&str, &str); 3] = [
+const ABSENT_SUBS: [(&str, &str); 4] = [
+    ("insets", "ime-hidden"),
     ("death", "death"),
     ("relaunch", "rebound"),
     ("refocus", "refocus"),
@@ -581,6 +596,7 @@ pub fn checks(app: &str, services: &str, probe: &Result<Liveness, String>, app_u
             "delete",
             edit(after_delete(), &|c| c == "-1,-1", "no composing span"),
         ),
+        ("insets", insets_check(first_process(app))),
         ("death", death_verdict(probe_killed(), services, app_uid)),
         ("relaunch", relaunch_check(services)),
         ("refocus", refocus_check(relaunched(app))),
@@ -687,6 +703,26 @@ fn on_outbox(app: &str, marker: &str, what: &str) -> Result<String, String> {
             elsewhere.len()
         )),
     }
+}
+
+/// What the app saw of the input method (`WindowInsets.isVisible(ime())`): visible up to its hide, hidden after it, the bottom inset 0 both times (the desktop input method covers nothing).
+fn insets_check(app: &str) -> Result<String, String> {
+    let (before, after) = app
+        .split_once(IME_HIDE_LINE)
+        .ok_or_else(|| format!("the fixture logged no `{IME_HIDE_LINE}`"))?;
+    let last = |part: &str| {
+        part.lines()
+            .filter_map(|l| l.split_once(IME_VISIBLE_LINE).map(|(_, rest)| rest.trim()))
+            .next_back()
+            .map(str::to_owned)
+    };
+    let (shown, hidden) = (last(before), last(after));
+    if shown.as_deref() == Some("true bottom=0") && hidden.as_deref() == Some("false bottom=0") {
+        return Ok("visible while shown, hidden after the hide, bottom inset 0".to_owned());
+    }
+    Err(format!(
+        "want `{IME_VISIBLE_LINE}true bottom=0` before the hide and `{IME_VISIBLE_LINE}false bottom=0` after it; got {shown:?}, {hidden:?}"
+    ))
 }
 
 /// After the death line: the relaunched process added a fresh client (addClient 2) and was bound again (onBindMethod 2), in that order.
@@ -820,6 +856,8 @@ fn ime_lines(app: &str) -> Vec<&str> {
         .filter(|l| {
             l.contains(IME_LINE_MARK)
                 || l.contains(TEXT_LINE)
+                || l.contains(IME_VISIBLE_LINE)
+                || l.contains(IME_HIDE_LINE)
                 || FOCUS_LINE_MARKS.iter().any(|m| l.contains(m))
         })
         .collect()
@@ -1120,6 +1158,7 @@ mod tests {
                 "delete: not reached",
                 "outbox: not reached",
                 "copy: not reached",
+                "insets: not reached",
                 "death: not reached",
                 "relaunch: not reached",
                 "refocus: not reached",
@@ -1249,6 +1288,25 @@ mod tests {
     }
 
     /// Each absence sub-gate takes its own wait's budget and no other; every check here fails (no fixture log), so each budget is kept.
+    /// Visible before the hide and hidden after it, both with no bottom inset; a source that stays visible, one never visible and a fixture that never hid are red.
+    #[test]
+    fn the_input_method_is_seen_shown_then_hidden() {
+        let line = |v: &str| format!("{IME_VISIBLE_LINE}{v}\n");
+        let hide = format!("{IME_HIDE_LINE}\n");
+        let shown = line("true bottom=0");
+        let hidden = line("false bottom=0");
+        assert!(insets_check(&format!("{shown}{hide}{hidden}")).is_ok());
+        for red in [
+            format!("{shown}{hide}"),
+            format!("{hide}{hidden}"),
+            format!("{shown}{hidden}{hide}"),
+            format!("{}{hide}{hidden}", line("true bottom=300")),
+            format!("{shown}{hidden}"),
+        ] {
+            assert!(insets_check(&red).is_err(), "{red}");
+        }
+    }
+
     #[test]
     fn each_absence_keeps_its_own_budget() {
         let budget = |wait: &str| Budget {
@@ -1271,21 +1329,29 @@ mod tests {
                 .map(|t| (t.sub.0, t.cpu.is_some()))
                 .collect()
         };
+        // insets, death, relaunch, refocus
+        let weighed = |a: [bool; 4]| {
+            ["insets", "death", "relaunch", "refocus"]
+                .into_iter()
+                .zip(a)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(timed(vec![]), weighed([false, false, false, false]));
         assert_eq!(
-            timed(vec![]),
-            [("death", false), ("relaunch", false), ("refocus", false)]
+            timed(vec![budget("ime-hidden")]),
+            weighed([true, false, false, false])
         );
         assert_eq!(
             timed(vec![budget("death")]),
-            [("death", true), ("relaunch", false), ("refocus", false)]
+            weighed([false, true, false, false])
         );
         assert_eq!(
             timed(vec![budget("rebound")]),
-            [("death", false), ("relaunch", true), ("refocus", false)]
+            weighed([false, false, true, false])
         );
         assert_eq!(
             timed(vec![budget("refocus")]),
-            [("death", false), ("relaunch", false), ("refocus", true)]
+            weighed([false, false, false, true])
         );
     }
 }

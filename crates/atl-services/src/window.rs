@@ -9,6 +9,7 @@
 //! relayout (WindowManagerService.relayoutWindow: the client frames, the merged configuration, the SurfaceControl the window's UI agent gives, the insets), remove (the window goes:
 //! its input channel's server end stays with the app: no close signal yet, a known gap). The frames come from one place, [`client_frames`] (relayout and `resized` alike): display and parent frame are the Task's bounds
 //! (freeform: WindowLayout.computeFrames sets the display frame from the window bounds), no insets (the desktop shows no system bars).
+//! IME insets: every window's InsetsState has the IME source, visible while the window is the IME input target (input_method.rs) and requests ime() (updateRequestedVisibleTypes).
 //! finishDrawing: the post-draw SurfaceControl.Transaction goes unchanged to the app's composer (Session::finishDrawing; what is not modelled is listed there).
 //! Every other method keeps the stub's default body: counted by the reply hook (atl-diag) and answered UNKNOWN_TRANSACTION.
 
@@ -22,6 +23,7 @@ use atl_aidl::aidl::android::view::IWindowSession::{BnWindowSession, IWindowSess
 use atl_libgui_parcel::transaction::Transaction;
 use atl_parcelables::android::graphics::Rect;
 use atl_parcelables::android::util::MergedConfiguration;
+use atl_parcelables::android::view::inputmethod::ImeTracker_Token;
 use atl_parcelables::android::view::{
     InputChannel, InsetsSourceControl_Array, InsetsState, SurfaceControl,
     SurfaceControl_Transaction, WindowManager_LayoutParams, WindowRelayoutResult,
@@ -29,6 +31,7 @@ use atl_parcelables::android::view::{
 use atl_parcelables::android::window::{ClientWindowFrames, OnBackInvokedCallbackInfo};
 use atl_parcelables::codecs::android::view::InputChannel::InputChannelCore;
 use atl_parcelables::codecs::android::view::SurfaceControl_Transaction as SurfaceControl_Transaction_codec;
+use atl_parcelables::parts::InsetsSource;
 use binder::{
     BinderFeatures, ExceptionCode, Interface, SpIBinder, Status, StatusCode, Strong, ThreadState,
 };
@@ -46,6 +49,12 @@ use crate::window_order::Touchable;
 const WINDOW_MANAGER: &str = "IWindowManager";
 const WINDOW_SESSION: &str = "IWindowSession";
 
+/// InsetsSource.ID_IME = createId(null, 0, ime()) (InsetsSource.java:71): owner 0, index 0, type index of ime() 3.
+const ID_IME: i32 = 3;
+/// WindowInsets.Type.ime() (WindowInsets.java Type.IME).
+const TYPE_IME: i32 = 1 << 3;
+/// InsetsSource.SIDE_NONE (InsetsSource.java:63): a source that insets no side.
+const SIDE_NONE: i32 = 0;
 /// WindowManagerGlobal.ADD_OKAY (WindowManagerGlobal.java:126).
 const ADD_OKAY: i32 = 0;
 /// WindowManagerGlobal.ADD_FLAG_IN_TOUCH_MODE / ADD_FLAG_APP_VISIBLE / ADD_FLAG_ALWAYS_CONSUME_SYSTEM_BARS (WindowManagerGlobal.java:117-124): bits addWindow ORs into ADD_OKAY.
@@ -424,7 +433,7 @@ fn initial_display_density<C: Clone + PartialEq>(tasks: &Tasks<C>, display_id: i
 }
 
 /// The display's bounds: the insets' display frame (InsetsState is the display's, DisplayContent).
-fn display_rect(tasks: &Tasks<SpIBinder>) -> Rect {
+fn display_rect<C: Clone + PartialEq>(tasks: &Tasks<C>) -> Rect {
     let display = tasks.display();
     rect(0, 0, display.width, display.height)
 }
@@ -451,13 +460,67 @@ fn task_rect(tasks: &Tasks<SpIBinder>, task: TaskId, call: &str) -> binder::Resu
     Ok(rect(0, 0, size.width, size.height))
 }
 
-/// The insets a window of the display sees: none (no system bars, no cutout), the display frame.
-fn display_insets(tasks: &Tasks<SpIBinder>) -> InsetsState {
+/// The display's insets, without a window: none (no system bars, no cutout), the display frame.
+fn display_insets<C: Clone + PartialEq>(tasks: &Tasks<C>) -> InsetsState {
     InsetsState {
         display_frame: display_rect(tasks),
         rounded_corner_frame: display_rect(tasks),
         seq: 0,
         sources: Vec::new(),
+    }
+}
+
+/// The insets the window `client` sees: the display's, plus the IME source, visible while the input method is shown for this window.
+/// The desktop input method covers nothing of the window, so it is AOSP's floating IME: a zero frame (InsetsPolicy.adjustVisibilityForIme's "pretending we're in floating mode"), which lays nothing out.
+/// No InsetsSourceControl goes with it: without one the client takes the source's visibility as is (InsetsSourceConsumer.applyLocalVisibilityOverride).
+fn window_insets<C: Clone + PartialEq>(tasks: &Tasks<C>, client: &C) -> InsetsState {
+    let (visible, seq) = tasks.ime_state(client);
+    let mut state = display_insets(tasks);
+    state.seq = seq;
+    state.sources = vec![InsetsSource {
+        id: ID_IME,
+        r#type: TYPE_IME,
+        frame: rect(0, 0, 0, 0),
+        visible_frame: None,
+        visible,
+        flags: 0,
+        side_hint: SIDE_NONE,
+        bounding_rects: None,
+    }];
+    state
+}
+
+/// The null InsetsSourceControl.Array (mControls null, its sequence 0): no source has a control.
+fn no_controls() -> InsetsSourceControl_Array {
+    InsetsSourceControl_Array {
+        controls_count: -1,
+        seq: 0,
+    }
+}
+
+/// Each window in `clients` gets `IWindow.insetsControlChanged` (oneway) with its insets as they are now (WindowState.notifyInsetsControlChanged).
+pub(crate) fn notify_insets(tasks: &Tasks<SpIBinder>, clients: Vec<SpIBinder>) {
+    for client in clients {
+        let window = match client
+            .clone()
+            .into_interface::<dyn atl_aidl::mangled::_7_android_4_view_7_IWindow>()
+        {
+            Ok(window) => window,
+            Err(e) => {
+                atl_diag::answered(
+                    WINDOW_SESSION,
+                    &format!("insetsControlChanged: client is not an IWindow: {e:?}"),
+                );
+                continue;
+            }
+        };
+        let state = window_insets(tasks, &client);
+        if let Err(e) = window.r#insetsControlChanged(Some(&state), Some(&no_controls())) {
+            atl_diag::answered(
+                WINDOW_SESSION,
+                &format!("insetsControlChanged: IWindow refused: {e:?}"),
+            );
+        }
     }
 }
 
@@ -537,7 +600,7 @@ impl IWindowSession for Session {
         _view_visibility: i32,
         _layer_stack_id: i32,
         _user_id: i32,
-        _requested_visible_types: i32,
+        requested_visible_types: i32,
         out_input_channel: &mut Option<InputChannel>,
         insets_state: &mut Option<InsetsState>,
         active_controls: &mut Option<InsetsSourceControl_Array>,
@@ -629,7 +692,9 @@ impl IWindowSession for Session {
             input,
         });
         *out_input_channel = Some(channel);
-        *insets_state = Some(display_insets(&self.tasks));
+        self.tasks
+            .set_ime_requested(&window.as_binder(), requested_visible_types & TYPE_IME != 0);
+        *insets_state = Some(window_insets(&self.tasks, &window.as_binder()));
         *active_controls = None;
         *attached_frame = Some(Rect::default());
         *size_compat_scale = Some(vec![COMPAT_SCALE_NONE]);
@@ -785,12 +850,8 @@ impl IWindowSession for Session {
                 merged: activity::task_configuration(&display, self.tasks.locale(), size),
             },
             surface_control: surface.unwrap_or_default(),
-            insets_state: display_insets(&self.tasks),
-            // no controls: the null array (InsetsSourceControl.Array with mControls null, its sequence 0)
-            active_controls: InsetsSourceControl_Array {
-                controls_count: -1,
-                seq: 0,
-            },
+            insets_state: window_insets(&self.tasks, &client),
+            active_controls: no_controls(),
             sync_seq_id: 0,
             activity_window_info: None,
         });
@@ -830,6 +891,29 @@ impl IWindowSession for Session {
             &mut None,
         )
         .map(|_| ())
+    }
+
+    /// Session.updateRequestedVisibleTypes (Session.java:696-715) -> InsetsStateController.onRequestedVisibleTypesChanged: of the types only ime() has a source here. While the window is the IME input
+    /// target, the source takes its requested visibility (InsetsSourceProvider.updateClientVisibility) and the window is told. A window this session does not hold is ignored, counted.
+    fn r#updateRequestedVisibleTypes(
+        &self,
+        window: Option<&Strong<dyn atl_aidl::mangled::_7_android_4_view_7_IWindow>>,
+        requested_visible_types: i32,
+        _ime_stats_token: Option<&ImeTracker_Token>,
+    ) -> binder::Result<()> {
+        let client = window.map(|w| w.as_binder());
+        let Some(client) = client.filter(|c| self.lock().iter().any(|w| w.client == *c)) else {
+            atl_diag::answered(
+                WINDOW_SESSION,
+                "updateRequestedVisibleTypes: not this session's window",
+            );
+            return Ok(());
+        };
+        let ime = requested_visible_types & TYPE_IME != 0;
+        // one line per request: what the input method's visibility follows
+        activity::log(format_args!("window requested ime {ime}"));
+        notify_insets(&self.tasks, self.tasks.set_ime_requested(&client, ime));
+        Ok(())
     }
 
     /// Session.setInsets -> WindowManagerService.setInsetsWindow: of the given insets only the touchable region has a consumer (no window's content or visible insets lay anything out here).
@@ -1023,7 +1107,7 @@ pub fn notify_resized(tasks: &Tasks<SpIBinder>, task: TaskId) -> usize {
             rect(0, 0, size.width, size.height),
             tasks.next_seq(),
         );
-        let insets = display_insets(tasks);
+        let insets = window_insets(tasks, client);
         if let Err(e) = window.r#resized(
             Some(&frames),
             false,
@@ -1102,6 +1186,44 @@ mod tests {
         assert_eq!(add_result(false, tasks.in_touch_mode(), true) & 0x1, 0);
         tasks.set_in_touch_mode(true);
         assert_eq!(add_result(false, tasks.in_touch_mode(), true) & 0x1, 0x1);
+    }
+
+    /// A window's IME source is visible only while the window is the IME input target and requests ime(): not before either, not after a hide, a focus move or its removal. A floating IME's zero frame; each state has a later seq.
+    #[test]
+    fn a_windows_ime_source_is_visible_while_the_input_method_is_shown_for_it() {
+        let tasks =
+            Tasks::<u32>::new(DisplayModel::default(), None, None).expect("the default display");
+        let task = TaskId::from_raw(1).expect("a positive TaskId");
+        tasks.add_window(task, 10, None, 40, Placement::default(), 1);
+        tasks.add_window(task, 20, None, 40, Placement::default(), 1);
+        let visible = |client: u32| {
+            let state = window_insets(&tasks, &client);
+            let [source] = state.sources.as_slice() else {
+                panic!("one source, the IME's: {:?}", state.sources);
+            };
+            // InsetsSource.ID_IME, WindowInsets.Type.ime()
+            assert_eq!((source.id, source.r#type), (3, 8));
+            assert_eq!(source.frame, rect(0, 0, 0, 0));
+            source.visible
+        };
+        assert!(!visible(10));
+        assert!(
+            tasks.set_ime_requested(&10, true).is_empty(),
+            "no target yet"
+        );
+        assert!(!visible(10));
+        assert_eq!(tasks.set_ime_target(10), [10]);
+        assert!(visible(10) && !visible(20));
+        assert_eq!(tasks.set_ime_requested(&10, false), [10], "hide");
+        assert!(!visible(10));
+        assert_eq!(tasks.set_ime_requested(&10, true), [10]);
+        assert_eq!(tasks.set_ime_target(20), [10], "focus moved");
+        assert!(!visible(10) && !visible(20));
+        assert_eq!(tasks.set_ime_target(10), [10]);
+        tasks.remove_window(&10);
+        assert!(!visible(10));
+        let before = window_insets(&tasks, &20).seq;
+        assert!(window_insets(&tasks, &20).seq > before);
     }
 
     /// The one display answers the density it was built with (a display model at 320 dpi -> 320, not a constant); any other display id answers -1 (WindowManagerService.java:6170).
