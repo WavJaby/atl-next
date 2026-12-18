@@ -2633,7 +2633,16 @@ fn bundled(dir: &Path, files: Vec<PackageFile>) -> Result<Vec<PackageFile>> {
         .map(|f| {
             let name = f.path.file_name().context("an APK without a file name")?;
             let to = dir.join(name);
-            std::fs::copy(&f.path, &to)
+            // a copy keeps the source's mode: overwriting a read-only copy of an earlier run fails, so write beside it and rename over (`f.path` may be `to`)
+            let new = dir.join(format!("{}.new", name.display()));
+            match std::fs::remove_file(&new) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(e).with_context(|| format!("removing {}", new.display()));
+                }
+                _ => {}
+            }
+            std::fs::copy(&f.path, &new)
+                .and_then(|_| std::fs::rename(&new, &to))
                 .with_context(|| format!("copying {} to {}", f.path.display(), to.display()))?;
             Ok(PackageFile { path: to })
         })
@@ -2923,6 +2932,25 @@ mod tests {
     struct Cli {
         #[command(flatten)]
         args: Args,
+    }
+
+    #[test]
+    fn a_read_only_apk_is_bundled_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("atl-bundled-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("a.apk");
+        std::fs::write(&source, "apk").unwrap();
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let package = dir.join("package");
+        let files = |path: &Path| vec![PackageFile { path: path.into() }];
+        bundled(&package, files(&source)).unwrap();
+        // again over the read-only copy, then from the copy itself
+        let copy = bundled(&package, files(&source)).unwrap().remove(0).path;
+        bundled(&package, files(&copy)).unwrap();
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "apk");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// `run-apk` arguments as the CLI parses them (`--host x86_64` added).
