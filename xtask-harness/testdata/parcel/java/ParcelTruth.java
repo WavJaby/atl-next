@@ -499,8 +499,21 @@ public class ParcelTruth {
         check("AttributionSource:chain", source, android.content.AttributionSourceState.CREATOR);
         // IDisplayManager.getWifiDisplayStatus's reply (atl-services display.rs): DisplayManagerService's status without a WifiDisplayAdapter
         check("WifiDisplayStatus", new WifiDisplayStatus(), WifiDisplayStatus.CREATOR);
-        // the mount service's volume as StorageService builds it (StorageVolume.Builder: internal path = path; owner = user 0)
-        check("StorageVolume", new StorageVolume.Builder("emulated", new File("/storage/emulated/0"), "Internal shared storage", UserHandle.SYSTEM, "mounted").setPrimary(true).setEmulated(true).build(), StorageVolume.CREATOR);
+        // the mount service's volume as StorageService builds it (StorageVolume.Builder: internal path = path; owner = user 0), without and with its storage UUID (UUID_DEFAULT parcels as a null string)
+        check("StorageVolume", new StorageVolume.Builder("emulated;0", new File("/storage/emulated/0"), "Internal shared storage", UserHandle.SYSTEM, "mounted").setPrimary(true).setEmulated(true).build(), StorageVolume.CREATOR);
+        check("StorageVolume:default-uuid", new StorageVolume.Builder("emulated;0", new File("/storage/emulated/0"), "Internal shared storage", UserHandle.SYSTEM, "mounted").setPrimary(true).setEmulated(true).setStorageUuid(android.os.storage.StorageManager.UUID_DEFAULT).build(), StorageVolume.CREATOR);
+        // IStorageManager.getVolumes' elements: the internal and the emulated volume, no disk
+        android.os.storage.VolumeInfo internal = new android.os.storage.VolumeInfo("private", android.os.storage.VolumeInfo.TYPE_PRIVATE, null, null);
+        internal.state = android.os.storage.VolumeInfo.STATE_MOUNTED;
+        internal.path = "/data";
+        check("storage.VolumeInfo:private", internal, android.os.storage.VolumeInfo.CREATOR);
+        android.os.storage.VolumeInfo shared = new android.os.storage.VolumeInfo("emulated;0", android.os.storage.VolumeInfo.TYPE_EMULATED, null, null);
+        shared.mountFlags = android.os.storage.VolumeInfo.MOUNT_FLAG_PRIMARY | android.os.storage.VolumeInfo.MOUNT_FLAG_VISIBLE_FOR_WRITE;
+        shared.mountUserId = 0;
+        shared.state = android.os.storage.VolumeInfo.STATE_MOUNTED;
+        shared.path = "/storage/emulated";
+        shared.internalPath = "/storage/emulated";
+        check("storage.VolumeInfo:emulated", shared, android.os.storage.VolumeInfo.CREATOR);
         // the locale service's replies (atl-services locale.rs): getSystemLocales (several tags, one tag) and getApplicationLocales with no per-app locales (the empty list)
         check("LocaleList", LocaleList.forLanguageTags("zh-TW,en-US"), LocaleList.CREATOR);
         check("LocaleList:one", LocaleList.forLanguageTags("en-US"), LocaleList.CREATOR);
