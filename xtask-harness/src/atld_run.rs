@@ -651,7 +651,7 @@ pub struct Runtime {
     sensor_service: bool,
     /// Services left unregistered (`--omit-service`, the app gate's per-service breaks).
     omitted_services: Vec<String>,
-    /// atld `--tilt-keys` plus these extra atld args (`--tilt-max-deg` ...), when set.
+    /// atld `--tilt-keys true` plus these extra atld args (`--tilt-max-deg` ...). Off unless a run asks, as `mouse_touch`: a gate asserts AOSP's sensors by default.
     tilt_keys: Option<Vec<String>>,
     /// atld `--landlock`; `required` (atld's default) unless a run asks.
     landlock: atl_broker::Landlock,
@@ -1967,7 +1967,7 @@ impl Runtime {
         self
     }
 
-    /// atld `--tilt-keys` (the desktop key tilt) with `extra` atld args, e.g. `--tilt-max-deg 30`.
+    /// atld `--tilt-keys true` (the desktop key tilt, atld's default) with `extra` atld args, e.g. `--tilt-max-deg 30`.
     pub fn with_tilt_keys(mut self, extra: &[String]) -> Self {
         self.tilt_keys = Some(extra.to_vec());
         self
@@ -2567,6 +2567,7 @@ impl Runtime {
         session.esc_back = self.esc_back;
         session.exit_with_last_app = self.exit_with_last_app;
         session.network_as_wifi = self.network_as_wifi;
+        session.tilt_keys = self.tilt_keys.is_some();
         session.flatpak_spawn = self.webspawn;
         // a remote target has no libc++ of its own: the bundle's `lib/` (relocated from `llvm_lib`) joins the runtime's library path there
         if matches!(self.site, remote::Site::Remote(_)) {
@@ -2604,7 +2605,7 @@ impl Runtime {
         session.launch.clone_from(&run.launch);
         cmd.args(atl::atld_argv(&tree, &session)?);
         if let Some(extra) = &self.tilt_keys {
-            cmd.arg("--tilt-keys").args(extra);
+            cmd.args(extra);
         }
         if !self.sensor_service {
             cmd.arg("--no-sensor-service");

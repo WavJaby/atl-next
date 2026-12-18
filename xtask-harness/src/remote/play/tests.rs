@@ -7,12 +7,14 @@ use super::*;
 #[test]
 fn the_launch_is_atl_run_on_the_project_data_root() {
     assert_eq!(
-        launch_words("/h/atl-next", Landlock::Required),
+        launch_words("/h/atl-next", Landlock::Required, true),
         [
             "\"/h/atl-next/install/bin/atl\"",
             "run",
             "--landlock",
             "required",
+            "--tilt-keys",
+            "true",
             "--data-root",
             "\"/h/atl-next/data/atl-gapps\"",
             "com.android.vending",
@@ -113,14 +115,14 @@ fn the_script_serves_the_view_around_the_launch() {
         (View::X0vnc { port: 25900, sock }, "x0vncserver"),
     ];
     for (view, server) in tiers {
-        let script = play_script("atl-next", &view, Some(30), Landlock::Required);
+        let script = play_script("atl-next", &view, Some(30), Landlock::Required, true);
         let at = |needle: &str| {
             script
                 .find(needle)
                 .unwrap_or_else(|| panic!("{needle:?} not in:\n{script}"))
         };
         let launch = at(
-            "setsid timeout --foreground -k 10 30 \"$ABS/install/bin/atl\" run --landlock required --data-root \"$ABS/data/atl-gapps\" com.android.vending",
+            "setsid timeout --foreground -k 10 30 \"$ABS/install/bin/atl\" run --landlock required --tilt-keys true --data-root \"$ABS/data/atl-gapps\" com.android.vending",
         );
         assert!(at(server) < launch);
         assert!(at("wait \"$pid\"") > launch);
@@ -138,6 +140,7 @@ fn the_script_serves_the_view_around_the_launch() {
         &View::Wayvnc { port: 25900 },
         None,
         Landlock::Required,
+        true,
     );
     assert!(endless.contains("setsid timeout --foreground -k 10 0 "));
 }
@@ -204,13 +207,45 @@ fn status_shows_the_landlock_state_and_the_flag_it_needs() {
 /// The option reaches the launch: the other setting says `when-available` in the words and in the script.
 #[test]
 fn the_landlock_option_reaches_the_launch() {
-    let words = launch_words("/h/atl-next", Landlock::WhenAvailable);
+    let words = launch_words("/h/atl-next", Landlock::WhenAvailable, true);
     assert_eq!(&words[1..4], ["run", "--landlock", "when-available"]);
     let script = play_script(
         "atl-next",
         &View::Wayvnc { port: 25900 },
         None,
         Landlock::WhenAvailable,
+        true,
     );
-    assert!(script.contains("install/bin/atl\" run --landlock when-available --data-root"));
+    assert!(
+        script.contains(
+            "install/bin/atl\" run --landlock when-available --tilt-keys true --data-root"
+        )
+    );
+}
+
+/// `remote play --tilt-keys`: on by default, and `false` reaches the target's `atl run`, as the words and the script.
+#[test]
+fn the_tilt_keys_option_reaches_the_launch() {
+    #[derive(clap::Parser)]
+    struct Cli {
+        #[command(flatten)]
+        play: PlayArgs,
+    }
+    let tilt = |args: &[&str]| {
+        use clap::Parser as _;
+        let argv = ["play", "--host", "k3"].iter().chain(args);
+        Cli::try_parse_from(argv).expect("parses").play.tilt_keys
+    };
+    assert!(tilt(&[]));
+    assert!(!tilt(&["--tilt-keys", "false"]));
+    let words = launch_words("/h/atl-next", Landlock::Required, false);
+    assert_eq!(&words[4..6], ["--tilt-keys", "false"]);
+    let script = play_script(
+        "atl-next",
+        &View::Wayvnc { port: 25900 },
+        None,
+        Landlock::Required,
+        false,
+    );
+    assert!(script.contains(" --tilt-keys false --data-root "));
 }

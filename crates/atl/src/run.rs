@@ -79,12 +79,13 @@ struct PackageFile {
     path: PathBuf,
 }
 
-/// atld's program and arguments for `target` on the install root `install` with `data_root` and the Landlock layer `landlock` (`atl run --landlock`): stamps the data root, writes the package file, composes the command.
+/// atld's program and arguments for `target` on the install root `install` with `data_root`, the Landlock layer `landlock` (`atl run --landlock`) and the key tilt `tilt_keys` (`atl run --tilt-keys`): stamps the data root, writes the package file, composes the command.
 pub fn plan(
     install: &Path,
     data_root: &Path,
     target: &Target,
     landlock: Landlock,
+    tilt_keys: bool,
 ) -> Result<(PathBuf, Vec<std::ffi::OsString>)> {
     let tree = Tree::at_root(install)?;
     atl_data_root::stamp(data_root)?;
@@ -92,6 +93,7 @@ pub fn plan(
     std::fs::create_dir_all(&run_dir).with_context(|| format!("creating {}", run_dir.display()))?;
     let mut session = Session::product(run_dir.join("root"), data_root.to_path_buf());
     session.landlock = landlock;
+    session.tilt_keys = tilt_keys;
     session.launch = Some(target.package().to_owned());
     if let Target::Apk { files, .. } = target {
         let file = run_dir.join("package-0.json");
