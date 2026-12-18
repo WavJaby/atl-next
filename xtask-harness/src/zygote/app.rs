@@ -565,6 +565,8 @@ pub fn run(
     }
     cmd.arg("--keychars")
         .arg(&keychars)
+        .arg("--keylayout")
+        .arg(keychars.join("Generic.kl"))
         .args(["--launch", APP])
         .envs(lib_env.iter().cloned());
     let mut services = binder::spawn_of(&cmd, AID_SYSTEM, atl_sepolicy::domains::SYSTEM_SERVER)?;

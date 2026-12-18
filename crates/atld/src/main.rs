@@ -4044,10 +4044,12 @@ fn run(a: &Args) -> Result<ExitCode> {
     }
     // the same adaptations the app processes get (`ro.atl.desktop-input`): the input service serves the keyboard map they select
     services_args.extend(["--desktop-input".into(), desktop_input.to_arg().into()]);
-    // the key maps are /system files (`--file`, usr/keychars); the services read them where they lie in the root
+    // the key maps and layout are /system files (`--file`, usr/keychars, usr/keylayout); the services read them where they lie in the root
     services_args.extend([
         "--keychars".into(),
         r.system().join("usr/keychars").into_os_string(),
+        "--keylayout".into(),
+        r.system().join("usr/keylayout/Generic.kl").into_os_string(),
     ]);
     // SystemConfig's permission files lie in the root's partitions: system (mounted for every process) and vendor (HOST_FEATURES_FILE and `--file` placements), by host path
     services_args.extend(["--partitions".into(), r.root.clone().into_os_string()]);
