@@ -556,6 +556,9 @@ fn round_trip(class: &str, input: &[u8], mode: i32) -> Result<Vec<u8>, String> {
             round_trip_as::<InputMethodInfoSafeList>(input, mode)
         }
         "android.os.storage.StorageVolume" => round_trip_as::<StorageVolume>(input, mode),
+        "android.os.storage.VolumeInfo" => {
+            round_trip_as::<atl_parcelables::android::os::storage::VolumeInfo>(input, mode)
+        }
         "android.os.LocaleList" => round_trip_as::<LocaleList>(input, mode),
         "android.os.WorkSource" => round_trip_as::<WorkSource>(input, mode),
         "android.accounts.Account" => round_trip_as::<Account>(input, mode),

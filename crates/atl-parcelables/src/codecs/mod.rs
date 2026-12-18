@@ -141,6 +141,7 @@ pub mod android {
         }
         pub mod storage {
             pub mod StorageVolume;
+            pub mod VolumeInfo;
         }
     }
     pub mod safetycenter {

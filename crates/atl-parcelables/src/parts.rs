@@ -327,7 +327,7 @@ impl Part for Rect {
 }
 
 /// android.os.storage.StorageVolume (os/storage/StorageVolume.java writeToParcel:546-565, StorageVolume(Parcel):158-175), field for field.
-/// `owner` is a UserHandle written by writeParcelable: class name (String16), then the int handle; null is String16 -1. `uuid` is StorageManager.convert's string behind an int flag, kept as read.
+/// `owner` is a UserHandle written by writeParcelable: class name (String16), then the int handle; null is String16 -1. `uuid` is StorageManager.convert's string behind an int flag, kept as read: `Some(None)` (flag set, null string) is UUID_DEFAULT, convert(UUID_DEFAULT) = UUID_PRIVATE_INTERNAL = null.
 /// The paths are non-null: `new File(null)` throws on the Java side, so a null path is refused and counted.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StorageVolume {
@@ -342,7 +342,7 @@ pub struct StorageVolume {
     pub allow_mass_storage: bool,
     pub max_file_size: i64,
     pub owner: Option<i32>,
-    pub uuid: Option<String>,
+    pub uuid: Option<Option<String>>,
     pub fs_uuid: Option<String>,
     pub state: Option<String>,
 }
@@ -371,7 +371,7 @@ impl Part for StorageVolume {
             None => w_bool(p, false)?,
             Some(uuid) => {
                 w_bool(p, true)?;
-                w_str8(p, &Some(uuid.clone()))?;
+                w_str8(p, uuid)?;
             }
         }
         w_str8(p, &self.fs_uuid)?;
@@ -394,11 +394,7 @@ impl Part for StorageVolume {
             Some(class) if class == USER_HANDLE => Some(r_i32(p)?),
             Some(_) => return Err(crate::refuse("StorageVolume.owner: not a UserHandle")),
         };
-        let uuid = if r_bool(p)? {
-            Some(r_str8(p)?.ok_or_else(|| crate::refuse("StorageVolume.uuid: null"))?)
-        } else {
-            None
-        };
+        let uuid = if r_bool(p)? { Some(r_str8(p)?) } else { None };
         let fs_uuid = r_str8(p)?;
         let state = r_str8(p)?;
         Ok(StorageVolume {
