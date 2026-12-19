@@ -843,12 +843,17 @@ pub fn scan(
                 ),
                 None => (flags, private_flags),
             };
-        // a refused parse ("Failed to parse") or a duplicate name (assertPackageIsValid :4669-4673 DUPLICATE_PACKAGE, "Failed to scan"; reached by a /data copy whose store row is lost)
+        // a refused parse ("Failed to parse") or a duplicate name ("Failed to scan"; also reached by a /data copy whose store row is lost). A name is taken by a recorded package
+        // (assertPackageIsValid :4669-4673 DUPLICATE_PACKAGE) and, for a system dir, by a hidden system copy: AOSP keeps that one off mPackages and skips a later system dir of it by its
+        // disabled setting (addForInitLI "ignored: updated version .. better than this"). The /data dir of a hidden name is its update, no duplicate.
+        // First system dir wins, hidden as recorded; AOSP would enable a later one versioned above the /data copy, not modelled.
         let accepted = match control.scan(&dir)? {
             ScanReply::Staged(frames) => {
                 let parsed = Parsed::read(&frames)
                     .with_context(|| format!("scan {dir}: installer output"))?;
-                if records.iter().any(|r| r.name() == parsed.name) {
+                if records.iter().any(|r| r.name() == parsed.name)
+                    || (!uniform && identity.disabled.contains_key(&parsed.name))
+                {
                     Err(format!("package {} already scanned", parsed.name))
                 } else {
                     Ok(parsed)
@@ -1301,6 +1306,65 @@ mod tests {
         )
         .expect("frame");
         std::fs::write(path, out).expect("frames");
+    }
+
+    /// Two system dirs of one name over its /data update (both settings rows stored): the first is the hidden copy, the second is skipped as already scanned -> atld gets one system commit, then the update's.
+    #[test]
+    fn a_second_system_dir_of_a_hidden_package_is_skipped() {
+        const NAME: &str = "com.example.app";
+        let tmp = std::env::temp_dir().join(format!("atl-install-dup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let data_dir = format!("{DATA_APP}/{NAME}");
+        let [first, second] =
+            ["First", "Second"].map(|d| format!("{}/priv-app/{d}", atl_android_paths::PRODUCT));
+        let dirs = [
+            (first.as_str(), 1),
+            (second.as_str(), 1),
+            (data_dir.as_str(), 2),
+        ];
+        let mut frames = BTreeMap::new();
+        for (i, (dir, version)) in dirs.iter().enumerate() {
+            std::fs::create_dir_all(tmp.join(dir.trim_start_matches('/'))).expect("dir");
+            let path = tmp.join(format!("{i}.frames"));
+            frames_file(&path, NAME, *version, dir);
+            frames.insert((*dir).to_owned(), path.to_string_lossy().into_owned());
+        }
+        let commits = Arc::new(Mutex::new(Vec::new()));
+        let committed = Arc::clone(&commits);
+        let (control, server) = fake_atld(move |r| match r {
+            Request::Scan { dir } => Response::Staged {
+                frames: frames[&dir].clone(),
+            },
+            Request::ScanCommit { dir, .. } => {
+                committed.lock().expect("commits").push(dir);
+                Response::Committed
+            }
+            other => Response::Error {
+                message: format!("unexpected {other:?}"),
+            },
+        });
+        let mut identity = Identity::fresh();
+        stored(&mut identity, NAME, 10_001, 2);
+        let mut system = identity.settings.packages[NAME].clone();
+        system.code_path = dirs[0].0.to_owned();
+        system.long_version_code = 1;
+        system.flags = i64::from(FLAG_SYSTEM);
+        identity.settings.updated.insert(NAME.to_owned(), system);
+        let records = scan(
+            &control,
+            Some(&tmp),
+            &[NAME.to_owned()],
+            &mut identity,
+            &test_config(),
+            &BTreeMap::new(),
+        )
+        .expect("a duplicate system dir does not fail the scan");
+        drop(control);
+        server.join().expect("server");
+        assert_eq!(*commits.lock().expect("commits"), [dirs[0].0, dirs[2].0]);
+        assert_eq!(records.len(), 1);
+        assert_eq!(identity.disabled.len(), 1);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     /// A boot session at version 1 over the recorded 2: that session alone is refused (INSTALL_FAILED_VERSION_DOWNGRADE, both versionCodes, carried to atld on `Abandon` for its user line),
