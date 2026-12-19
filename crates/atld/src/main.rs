@@ -1010,6 +1010,8 @@ const FEATURE_OPENGLES_AEP: (&str, i32) = ("android.hardware.opengles.aep", 0);
 const FEATURE_WEBVIEW: (&str, i32) = ("android.software.webview", 0);
 /// PackageManager.FEATURE_WIFI (frameworks/native/data/etc/android.hardware.wifi.xml): `--network-as-wifi`. The services start `wifi` and present the network as Wi-Fi from it alone.
 const FEATURE_WIFI: (&str, i32) = ("android.hardware.wifi", 0);
+/// PackageManager.FEATURE_SENSOR_ACCELEROMETER (frameworks/native/data/etc/android.hardware.sensor.accelerometer.xml): declared exactly when the run has an accelerometer ([`accelerometer_source`]: the host's or the key tilt's), so hasSystemFeature and <uses-feature> filtering agree with what SensorManager lists.
+const FEATURE_SENSOR_ACCELEROMETER: (&str, i32) = ("android.hardware.sensor.accelerometer", 0);
 /// atld's first argument that makes it the web engine probe instead of a run: load the module (atl_platform_ui::probe_web_engine), say why on stderr, exit 0 when it loaded. atld starts it through
 /// the broker with the apps' library path, so the module resolves as an app's first WebView call resolves it, and GTK never loads into atld.
 const PROBE_WEB_ENGINE: &str = "--probe-web-engine";
@@ -2950,6 +2952,14 @@ fn accelerometer_source(a: &Args) -> compositor_registry::AccelerometerSource {
     source
 }
 
+/// The sensor-hardware feature of `source`: declared for a real or injected accelerometer, absent for none.
+fn accelerometer_feature(
+    source: compositor_registry::AccelerometerSource,
+) -> Option<(&'static str, i32)> {
+    (source != compositor_registry::AccelerometerSource::None)
+        .then_some(FEATURE_SENSOR_ACCELEROMETER)
+}
+
 /// The run's key tilt: Some where `source` is the key tilt. The knobs are refused by the setting, not by the host: with `--tilt-keys off` (a usage error that does not depend on the machine's sensors; clap's `requires` cannot say it: the default does not count as given), while `auto` on a host with an accelerometer takes and ignores them.
 fn tilt_config(
     a: &Args,
@@ -3478,6 +3488,7 @@ fn run(a: &Args) -> Result<ExitCode> {
     if a.network_as_wifi {
         host_features.push(FEATURE_WIFI);
     }
+    host_features.extend(accelerometer_feature(accelerometer));
     // whether the apps' GPUs import a gralloc buffer, as the probe of the path that runs reports it (node::IMPORT_LINE): gralloc's allocator tier
     let mut imports = None;
     if let (Some((n, ..)), Some(probe)) = (&planned, &a.gpu_probe) {
@@ -4882,6 +4893,31 @@ mod tests {
         }
         argv.extend(extra.iter().map(|a| (*a).to_owned()));
         Args::try_parse_from(argv)
+    }
+
+    /// The accelerometer feature (name from AOSP's android.hardware.sensor.accelerometer.xml) is declared for a real and for the injected accelerometer, never for none; and through `--tilt-keys` x host listing, it is there exactly when a sensor is.
+    #[test]
+    fn accelerometer_feature_follows_the_source() {
+        use compositor_registry::AccelerometerSource::{Keys, None as NoSource, Real};
+        let name = ("android.hardware.sensor.accelerometer", 0);
+        assert_eq!(accelerometer_feature(Real), Some(name));
+        assert_eq!(accelerometer_feature(Keys), Some(name));
+        assert_eq!(accelerometer_feature(NoSource), None);
+        for (mode, real, want) in [
+            ("auto", false, true),
+            ("auto", true, true),
+            ("on", false, true),
+            ("on", true, true),
+            ("off", false, false),
+            ("off", true, true),
+        ] {
+            let a = parse(&["--tilt-keys", mode]);
+            assert_eq!(
+                accelerometer_feature(a.tilt_keys.source(real)).is_some(),
+                want,
+                "--tilt-keys {mode} real={real}"
+            );
+        }
     }
 
     /// The key tilt follows `--tilt-keys` (default `auto`) and whether the host lists an accelerometer; its knobs are refused by `off`, whatever the host has. Defaults: 30 deg, 250 ms, 20 ms (TiltConfig).

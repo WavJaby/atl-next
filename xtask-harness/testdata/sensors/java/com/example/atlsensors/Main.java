@@ -2,6 +2,7 @@
 package com.example.atlsensors;
 
 import android.app.Activity;
+import android.content.pm.PackageManager;
 import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
@@ -15,6 +16,7 @@ import android.util.Log;
 /**
  * The sensors gate's app (xtask-harness/src/sensors.rs reads its `AtlSensors` lines).
  * onCreate: "start" (the gate times the lookup from it), "lookup ms=" how long getSystemService + getDefaultSensor(TYPE_ACCELEROMETER) took, then "list n=" the sensor count.
+ * Then "feature accelerometer=<hasSystemFeature(FEATURE_SENSOR_ACCELEROMETER)>".
  * No accelerometer: "default null register=<registerListener result>", then "done".
  * One: "default name=... type=... stringType=... minDelay=...", registerListener(GAME), one "event ts=<timestamp> now=<elapsedRealtimeNanos> v=<x>,<y>,<z>" line per event up to EVENTS, then unregisterListener and "done events=<n>".
  * The key tilt's injected accelerometer (INJECTED): every event for TILT_WAIT_MS, so the gate sees the keys its script holds.
@@ -44,6 +46,7 @@ public class Main extends Activity implements SensorEventListener {
         Sensor accel = manager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
         Log.i(TAG, "lookup ms=" + (SystemClock.elapsedRealtime() - t0));
         Log.i(TAG, "list n=" + manager.getSensorList(Sensor.TYPE_ALL).size());
+        Log.i(TAG, "feature accelerometer=" + getPackageManager().hasSystemFeature(PackageManager.FEATURE_SENSOR_ACCELEROMETER));
         if (accel == null) {
             Log.i(TAG, "default null register=" + manager.registerListener(this, null, SensorManager.SENSOR_DELAY_GAME));
             Log.i(TAG, "done");

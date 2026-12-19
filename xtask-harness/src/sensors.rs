@@ -483,6 +483,11 @@ fn check(stage: Stage, msgs: &[String], services: &str, want: [f64; 3]) -> Vec<S
     let n = find("list ")
         .and_then(|m| field(m, "n"))
         .and_then(|v| v.parse::<usize>().ok());
+    // PackageManager declares the accelerometer feature exactly when a sensor is listed: no device and no key tilt (stage empty) -> absent, a real or injected one -> present
+    let feature = format!("feature accelerometer={}", stage != Stage::Empty);
+    if find("feature ").is_none_or(|m| *m != feature) {
+        whys.push(format!("want `{feature}`, got {:?}", find("feature ")));
+    }
     match stage {
         Stage::Empty => {
             if n != Some(0) {
@@ -815,6 +820,7 @@ mod tests {
         let empty_ok: Vec<String> = [
             "lookup ms=12",
             "list n=0",
+            "feature accelerometer=false",
             "default null register=false",
             "done",
         ]
@@ -833,6 +839,7 @@ mod tests {
         let mut iio: Vec<String> = vec![
             "lookup ms=5".into(),
             "list n=1".into(),
+            "feature accelerometer=true".into(),
             format!(
                 "default name={DEVICE_NAME} type=1 stringType=android.sensor.accelerometer minDelay=10000"
             ),
@@ -850,6 +857,13 @@ mod tests {
         // the canonical (unconverted) values
         iio[4] = ev(100, "-0.06,-8.71,3.74");
         assert!(!check(Stage::Iio, &iio, &stopped, want).is_empty());
+        // a sensor listed but the feature absent (and the reverse, for no sensor)
+        iio[4] = ev(100, "0.06,8.71,3.74");
+        iio[2] = "feature accelerometer=false".into();
+        assert!(!check(Stage::Iio, &iio, &stopped, want).is_empty());
+        let mut empty = empty_ok.clone();
+        empty[2] = "feature accelerometer=true".into();
+        assert!(!check(Stage::Empty, &empty, "", want).is_empty());
     }
 
     #[test]
