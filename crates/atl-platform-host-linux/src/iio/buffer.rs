@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The buffered tier: the IIO char device `/dev/iio:deviceN` read as a stream of scans (kernel Documentation/iio/iio_devbuf.rst), where the environment enabled the buffer (udev rule 71). Nothing here writes sysfs.
 //! [`probe`] reads the buffer's state in the design's order (layout, trigger, enabled, clock, node); the first failing step is the fallback label. [`Stream::open`] adds the fresh-data wait (P6).
+//! An open stream also reads one raw channel at intervals ([`keep_alive`]): some firmware sends scans only after such a read.
 //! Scans are decoded by the layout the kernel announces in `scan_elements`, never by a fixed offset. Stamps are kernel clock values mapped to CLOCK_BOOTTIME per read (`ts - (named_now - boottime_mid)`, see [`Stream::stamp`]): no root write, one path for all four clocks.
 
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 use atl_platform_host_api::{Fallback, Sample, SampleStream, SensorError, Tier};
@@ -25,6 +27,27 @@ const FRESH_WAIT: Duration = Duration::from_millis(500);
 const FRESH_INTERVALS: u32 = 3;
 /// Bytes per read. A scan split across reads waits in `partial` for its rest.
 const READ_CHUNK: usize = 4096;
+/// The maintainer's laptop (ISH `accel_3d`, measured 2026-12-19): the firmware sends scans only after host activity, one `in_accel_x_raw` read bringing ~0.5 s of them at the sampling rate, then silence.
+const BURST_MS: u64 = 500;
+/// Raw reads while a stream lives, start to start: half a burst, so a slow read (107-121 ms there) and a late wake still land the next one before the burst ends.
+const KEEPALIVE: Duration = Duration::from_millis(BURST_MS / 2);
+
+/// Reads `raw` every [`KEEPALIVE`] from its own thread (a read takes ~110 ms, which on the stream's thread would hold back the scans it asks for), until the returned sender drops.
+/// The value is unused and so is a failure: a driver that refuses raw reads while buffered (EBUSY) streams by itself.
+fn keep_alive(raw: PathBuf) -> Sender<()> {
+    let (alive, dropped) = channel::<()>();
+    std::thread::spawn(move || {
+        loop {
+            let started = Instant::now();
+            let _ = std::fs::read(&raw);
+            let rest = KEEPALIVE.saturating_sub(started.elapsed());
+            if dropped.recv_timeout(rest) != Err(RecvTimeoutError::Timeout) {
+                break;
+            }
+        }
+    });
+    alive
+}
 
 /// `v` rounded up to a multiple of `to` (a storage size: 1, 2, 4 or 8 bytes).
 fn align(v: usize, to: usize) -> usize {
@@ -246,6 +269,8 @@ pub(super) struct Stream {
     partial: Vec<u8>,
     /// Scans not fresh (stale, or stamped ahead of arrival); each took the arrival time (ts-fallback).
     ts_fallbacks: u64,
+    /// Keeps the device sending ([`keep_alive`]) as long as this stream lives, that is while the sensor has a listener.
+    _keep_alive: Sender<()>,
 }
 
 /// One drained batch's newest scan, stamped.
@@ -263,7 +288,7 @@ enum Freshness {
 }
 
 impl Stream {
-    /// P1-P6: the buffered stream, or the first failing step. P6 waits for a fresh scan; stale ring scans are skipped, never returned.
+    /// P1-P6: the buffered stream, or the first failing step. P6 waits for a fresh scan, the first keep-alive read already under way; stale ring scans are skipped, never returned.
     pub(super) fn open(
         root: &Path,
         dir: &Path,
@@ -281,6 +306,7 @@ impl Stream {
             pending: None,
             partial: Vec::new(),
             ts_fallbacks: 0,
+            _keep_alive: keep_alive(dir.join(format!("in_accel_{}_raw", AXES[0]))),
         };
         stream.first_fresh(FRESH_WAIT.max(interval * FRESH_INTERVALS))?;
         Ok(stream)
@@ -430,6 +456,9 @@ mod tests {
     use std::collections::HashMap;
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::thread::JoinHandle;
 
     use atl_platform_host_api::Sensors;
 
@@ -761,6 +790,57 @@ mod tests {
             started.elapsed() >= FRESH_WAIT,
             "waits the open-time window"
         );
+    }
+
+    /// The laptop's firmware: scans only after a raw read. `in_accel_x_raw` is a FIFO, so this thread sees each read of it and answers with the value, then one fresh scan. Returns the count of reads served and the stop flag.
+    fn read_driven_device(f: &Fake) -> (Arc<AtomicUsize>, Arc<AtomicBool>, JoinHandle<()>) {
+        let raw = f.dir(0).join("in_accel_x_raw");
+        std::fs::remove_file(&raw).expect("regular raw file");
+        make_fifo(&raw);
+        let mut scans = writer(&f.node(0));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (served, stopped) = (Arc::clone(&reads), Arc::clone(&stop));
+        let device = std::thread::spawn(move || {
+            while !stopped.load(Ordering::SeqCst) {
+                // opens only while a reader is in open (else ENXIO)
+                let open = rustix::fs::open(&raw, OFlags::WRONLY | OFlags::NONBLOCK, Mode::empty());
+                if let Ok(fd) = open {
+                    served.fetch_add(1, Ordering::SeqCst);
+                    std::fs::File::from(fd).write_all(b"100\n").expect("value");
+                    scans
+                        .write_all(&scan(100, clock_ns(ClockId::Realtime)))
+                        .expect("scan");
+                }
+                // past the reader's end-of-file and close, so one read is served once
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        (reads, stop, device)
+    }
+
+    /// A device that sends scans only after a raw read (the laptop): the open's wait asks for them, so the tier stays buffered; reads go on while the stream lives, each bringing the next scan, and end with it.
+    #[test]
+    fn raw_reads_keep_a_read_driven_buffer_streaming() {
+        let f = Fake::new("keepalive", &[(&files(&[], &[]), None)]);
+        let node = f.node(0);
+        let _reader = hold_fifo(&node);
+        let (reads, stop, device) = read_driven_device(&f);
+        let mut s = f.sensors().open("iio:device0").expect("opens");
+        assert_eq!(s.tier(), Tier::Buffered);
+        // one scan per read: each of these needs a read of its own
+        for n in 0..4 {
+            let got = s.next(Duration::from_secs(2)).expect("reads");
+            assert!(got.is_some(), "sample {n}");
+        }
+        drop(s);
+        // a read in flight at the drop still ends; then none for two intervals (250 ms each)
+        std::thread::sleep(Duration::from_millis(100));
+        let at_drop = reads.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(reads.load(Ordering::SeqCst), at_drop, "reads after drop");
+        stop.store(true, Ordering::SeqCst);
+        device.join().expect("fake device");
     }
 
     /// G4: newest scan wins; the end of a writer's stream is an error. The writer writes and closes before the stream opens, so the open-time wait reads all three.
