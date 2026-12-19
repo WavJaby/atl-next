@@ -9,6 +9,16 @@ literal = "/storage/emulated/0"
 reason = "test's expected value, from StorageManager's emulated primary path, independent of the constant under test"
 
 [[allow]]
+file = "crates/atl-services/src/storage.rs"
+literal = "/data"
+reason = "test's expected value: AOSP VolumeInfo path of the private internal volume (StorageManagerService), independent of the constant under test"
+
+[[allow]]
+file = "crates/atl-services/src/storage.rs"
+literal = "/storage/emulated"
+reason = "test's expected value: AOSP VolumeInfo path of the emulated volume (EmulatedVolume), independent of the constant under test"
+
+[[allow]]
 file = "crates/atl-bionic/src/progname.rs"
 literal = "/system/bin/app_process64"
 reason = "test input of the basename parser: any absolute path serves; no layout owns app_process"
