@@ -305,15 +305,18 @@ impl Sessions {
                 self.notify(&mut state, &s, |c| c.r#onSessionActiveChanged(id, true));
             }
         }
-        let owner = s.installer_uid;
+        let binder = SessionBinder {
+            sessions: Arc::clone(self),
+            id,
+            owner: s.installer_uid,
+            is_multi_package: s.params.is_multi_package,
+            is_staged: s.params.is_staged,
+            install_flags: s.params.install_flags,
+        };
         state.sessions.insert(id, s);
         prepared.map_err(|e| io_failed(&e))?;
         Ok(BnPackageInstallerSession::new_binder(
-            SessionBinder {
-                sessions: Arc::clone(self),
-                owner,
-                id,
-            },
+            binder,
             BinderFeatures::default(),
         ))
     }
@@ -537,6 +540,10 @@ struct SessionBinder {
     id: i32,
     /// the session's installer uid, kept past the session's table row: the owner check of its binder
     owner: u32,
+    /// SessionParams.isMultiPackage / isStaged / installFlags, fixed at create: their getters take no check in AOSP and answer after destroy
+    is_multi_package: bool,
+    is_staged: bool,
+    install_flags: i32,
 }
 
 impl Interface for SessionBinder {}
@@ -842,9 +849,7 @@ impl IPackageInstallerSession for SessionBinder {
     }
 
     fn r#isMultiPackage(&self) -> binder::Result<bool> {
-        self.sessions.owned(self.id, "isMultiPackage", false, |s| {
-            Ok(s.params.is_multi_package)
-        })
+        Ok(self.is_multi_package)
     }
 
     fn r#getChildSessionIds(&self) -> binder::Result<Option<Vec<i32>>> {
@@ -856,14 +861,11 @@ impl IPackageInstallerSession for SessionBinder {
     }
 
     fn r#isStaged(&self) -> binder::Result<bool> {
-        self.sessions
-            .owned(self.id, "isStaged", false, |s| Ok(s.params.is_staged))
+        Ok(self.is_staged)
     }
 
     fn r#getInstallFlags(&self) -> binder::Result<i32> {
-        self.sessions.owned(self.id, "getInstallFlags", false, |s| {
-            Ok(s.params.install_flags)
-        })
+        Ok(self.install_flags)
     }
 }
 
@@ -895,6 +897,7 @@ pub type SessionTable = BTreeMap<i32, Session>;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::packages::{PackageTable, Packages, Permissions};
 
     /// sAddedApkFilter leaves app.metadata alone; a checksum's digests are staged under its APK's commit name, and a checksum naming no staged file fails the commit.
     #[test]
@@ -955,5 +958,27 @@ mod tests {
         std::fs::write(dir.join("base"), "x").expect("write");
         assert!(suffix_apks(&dir).is_err());
         std::fs::remove_dir_all(&dir).expect("remove");
+    }
+
+    /// AOSP's isMultiPackage / isStaged / getInstallFlags answer from `params` with no check: a destroyed session (none in the table) still answers, and no caller uid is read (no binder driver here: reading one aborts).
+    #[test]
+    fn param_getters_outlive_the_session() {
+        let table = Arc::new(PackageTable::new(Packages::new(
+            Vec::new(),
+            BTreeMap::new(),
+        )));
+        let permissions = Arc::new(Permissions::new(&table.snapshot()));
+        let (queue, _commits) = mpsc::channel();
+        let binder = SessionBinder {
+            sessions: Arc::new(Sessions::empty(table, permissions, queue)),
+            id: 1,
+            owner: 10_000,
+            is_multi_package: true,
+            is_staged: true,
+            install_flags: 6,
+        };
+        assert_eq!(binder.r#isMultiPackage(), Ok(true));
+        assert_eq!(binder.r#isStaged(), Ok(true));
+        assert_eq!(binder.r#getInstallFlags(), Ok(6));
     }
 }

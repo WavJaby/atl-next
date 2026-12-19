@@ -238,6 +238,21 @@ fn new_id(sessions: &SessionTable, reserved: i32) -> i32 {
 }
 
 impl Sessions {
+    /// No session, no engine; opens no binder, so unit tests build one too.
+    pub fn empty(
+        packages: Arc<PackageTable>,
+        permissions: Arc<Permissions>,
+        queue: mpsc::Sender<i32>,
+    ) -> Self {
+        Self {
+            packages,
+            permissions,
+            state: Mutex::default(),
+            engine: OnceLock::new(),
+            queue,
+        }
+    }
+
     pub fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -738,13 +753,7 @@ pub(crate) fn new(
     permissions: Arc<Permissions>,
 ) -> (Arc<Sessions>, Strong<dyn IPackageInstaller>) {
     let (queue, commits) = mpsc::channel();
-    let sessions = Arc::new(Sessions {
-        packages,
-        permissions,
-        state: Mutex::default(),
-        engine: OnceLock::new(),
-        queue,
-    });
+    let sessions = Arc::new(Sessions::empty(packages, permissions, queue));
     // no thread: the commits are refused ("install thread gone"), the rest of the services run
     if let Err(e) = install_thread(Arc::clone(&sessions), commits) {
         crate::activity::log(format_args!("package install thread: {e}"));
