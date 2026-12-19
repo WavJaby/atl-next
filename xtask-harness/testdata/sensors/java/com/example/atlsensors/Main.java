@@ -18,14 +18,12 @@ import android.util.Log;
  * onCreate: "start" (the gate times the lookup from it), "lookup ms=" how long getSystemService + getDefaultSensor(TYPE_ACCELEROMETER) took, then "list n=" the sensor count.
  * Then "feature accelerometer=<hasSystemFeature(FEATURE_SENSOR_ACCELEROMETER)>".
  * No accelerometer: "default null register=<registerListener result>", then "done".
- * One: "default name=... type=... stringType=... minDelay=...", registerListener(GAME), one "event ts=<timestamp> now=<elapsedRealtimeNanos> v=<x>,<y>,<z>" line per event up to EVENTS, then unregisterListener and "done events=<n>".
- * The key tilt's injected accelerometer (INJECTED): every event for TILT_WAIT_MS, so the gate sees the keys its script holds.
+ * One: "default name=... type=... stringType=... minDelay=...", registerListener(GAME), one "event ts=<timestamp> now=<elapsedRealtimeNanos> v=<x>,<y>,<z>" line per event of the wait, then unregisterListener and "done events=<n>".
+ * The wait is WAIT_MS, or TILT_WAIT_MS for the key tilt's injected accelerometer (INJECTED), so the gate sees the keys its script holds.
  */
 public class Main extends Activity implements SensorEventListener {
     private static final String TAG = "AtlSensors";
-    /** Events logged before the listener is removed. */
-    private static final int EVENTS = 5;
-    /** How long to wait for them (the gate's limit is longer). */
+    /** Two of the services' 1 s rate windows (sensor.rs RATE_WINDOW) and a margin, the second wholly past the ~0.5 s of scans one raw read brings from the maintainer's laptop (iio/buffer.rs BURST_MS). A stalled stream shows in their `accelerometer rate:` lines (fresh samples), not in the event count: the services repeat the last sample. */
     private static final long WAIT_MS = 3000;
     /** atl-services sensor.rs INJECTED_NAME. */
     private static final String INJECTED = "ATL injected accelerometer";
@@ -34,8 +32,6 @@ public class Main extends Activity implements SensorEventListener {
 
     private SensorManager manager;
     private int events;
-    private boolean finished;
-    private boolean tilt;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -53,37 +49,23 @@ public class Main extends Activity implements SensorEventListener {
             return;
         }
         Log.i(TAG, "default name=" + accel.getName() + " type=" + accel.getType() + " stringType=" + accel.getStringType() + " minDelay=" + accel.getMinDelay());
-        tilt = INJECTED.equals(accel.getName());
         Log.i(TAG, "register=" + manager.registerListener(this, accel, SensorManager.SENSOR_DELAY_GAME));
         // no lambda: the boot classpath has no LambdaMetafactory for javac
         new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
             @Override
             public void run() {
-                finish_();
+                manager.unregisterListener(Main.this);
+                Log.i(TAG, "done events=" + events);
             }
-        }, tilt ? TILT_WAIT_MS : WAIT_MS);
+        }, INJECTED.equals(accel.getName()) ? TILT_WAIT_MS : WAIT_MS);
     }
 
     @Override
     public void onSensorChanged(SensorEvent e) {
-        if (finished) {
-            return;
-        }
+        events++;
         Log.i(TAG, "event ts=" + e.timestamp + " now=" + SystemClock.elapsedRealtimeNanos() + " v=" + e.values[0] + "," + e.values[1] + "," + e.values[2]);
-        if (++events >= EVENTS && !tilt) {
-            finish_();
-        }
     }
 
     @Override
     public void onAccuracyChanged(Sensor sensor, int accuracy) {}
-
-    private void finish_() {
-        if (finished) {
-            return;
-        }
-        finished = true;
-        manager.unregisterListener(this);
-        Log.i(TAG, "done events=" + events);
-    }
 }

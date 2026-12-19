@@ -96,7 +96,7 @@ const LIMIT: Duration = Duration::from_secs(180);
 const LOOKUP_LIMIT_MS: u64 = 10_000;
 /// How long the gate waits for `done` after the lookup line (the fixture's own wait is 3 s).
 const AFTER_LOOKUP: Duration = Duration::from_secs(30);
-/// The fixture logs 5 events (Main.EVENTS); fewer within its 3 s wait fails.
+/// The fixture logs every event of its 3 s wait (Main.WAIT_MS); fewer than this fails.
 const MIN_EVENTS: usize = 5;
 /// float32 rounding of the Java log's decimal form.
 const TOLERANCE: f64 = 1e-4;
