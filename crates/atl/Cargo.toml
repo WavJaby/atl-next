@@ -19,6 +19,7 @@ anyhow.workspace = true
 atl-android-paths = { path = "../atl-android-paths" }
 atl-apk-sig = { path = "../atl-apk-sig" }
 atl-data-root = { path = "../atl-data-root" }
+atl-services-types = { path = "../atl-services-types" }
 atl-specialize = { path = "../atl-specialize" }
 clap.workspace = true
 serde.workspace = true

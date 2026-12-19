@@ -63,7 +63,7 @@ use atl_platform_host::{
     DesktopNotification, Notifications, PlatformNotifications, Posted, Urgency,
 };
 use atl_property_service::{LinearTier, Property};
-use atl_services_types::compositor_registry;
+use atl_services_types::compositor_registry::{self, TiltKeys};
 use atl_services_types::display_model::{Declaration, DisplayModel};
 use atl_services_types::native_libs::LIB_DIR_NAME;
 use atl_services_types::permission::SYSTEM_PROCESS;
@@ -286,9 +286,10 @@ struct Args {
     #[arg(long)]
     omit_service: Vec<String>,
     /// Desktop adaptation: while an app window has focus, held Left / Right (or A / D) tilt the device for accelerometer games, injected as accelerometer data (sensorservice HAL bypass injection); the keys still reach the app.
-    /// On by default; `--tilt-keys false` is exact AOSP: no emulation, the real accelerometers as the host lists them. While on, the injected one wins on a machine with a real accelerometer: every app of this atld session sees only the injected one.
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-    tilt_keys: bool,
+    /// `auto` (default): the host's real accelerometer when it lists one (a laptop's display accelerometer), the key tilt only on a host without; `on`: the key tilt always, the injected accelerometer then replaces a real one for every app of this atld session; `off`: exact AOSP, no emulation, the real accelerometers as the host lists them.
+    /// The value is required: `--tilt-keys on`, not a bare flag; the old `true` / `false` are refused.
+    #[arg(long, value_name = "auto|on|off", default_value_t = TiltKeys::Auto)]
+    tilt_keys: TiltKeys,
     /// Desktop adaptation: the left mouse button is one finger, its press / drag / release reach the app as touchscreen events (hover and the other buttons stay the mouse's). AOSP has no such conversion and touch-only games ignore the mouse.
     /// On by default, so touch-only apps are usable with a mouse; `--mouse-touch false` is exact AOSP input.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -335,16 +336,16 @@ struct Args {
     /// opted out for this run. Passed to the services.
     #[arg(long = "autostart", value_name = "PACKAGE")]
     autostart: Vec<String>,
-    /// With `--tilt-keys`: the angle a held key reaches, degrees (default: atl-services `TiltConfig::default`).
+    /// Key tilt knob (refused with `--tilt-keys off`): the angle a held key reaches, degrees (default: atl-services `TiltConfig::default`).
     #[arg(long)]
     tilt_max_deg: Option<f32>,
-    /// With `--tilt-keys`: ms from level to the full angle and back.
+    /// Key tilt knob (refused with `--tilt-keys off`): ms from level to the full angle and back.
     #[arg(long)]
     tilt_ramp_ms: Option<u32>,
-    /// With `--tilt-keys`: the injected events' period, ms.
+    /// Key tilt knob (refused with `--tilt-keys off`): the injected events' period, ms.
     #[arg(long)]
     tilt_period_ms: Option<u32>,
-    /// Test only, with `--tilt-keys`: each app's tilt injects a 90 deg probe reading until its first focus (atl-services `TiltConfig::probe_unfocused`), the misbehaving injector of the sensors gate's focus sub-gate.
+    /// Test only, key tilt knob (refused with `--tilt-keys off`): each app's tilt injects a 90 deg probe reading until its first focus (atl-services `TiltConfig::probe_unfocused`), the misbehaving injector of the sensors gate's focus sub-gate.
     #[arg(long)]
     tilt_probe_unfocused: bool,
     /// Test only: passed to the services (`--no-sensor-focus-check`), the deliberate break of the sensors gate's focus sub-gate.
@@ -2935,16 +2936,35 @@ fn wait_ready(
     }
 }
 
-/// The run's key tilt; None with `--tilt-keys false`, which refuses the tilt's knobs (clap's `requires` cannot say it: the default-on flag does not count as given).
-fn tilt_config(a: &Args) -> Result<Option<compositor_registry::TiltConfig>> {
-    if !a.tilt_keys {
+/// The accelerometer the run's apps get: `--tilt-keys` and whether the host lists one now (the same listing the services' sensor source reads, [`atl_platform_host::PlatformSensors`]). The one place that decides; the injection, the tilt property and the sensor-hardware feature read its answer.
+fn accelerometer_source(a: &Args) -> compositor_registry::AccelerometerSource {
+    use atl_platform_host::Sensors as _;
+    let real = atl_platform_host::PlatformSensors::default()
+        .accelerometers()
+        .len();
+    let source = a.tilt_keys.source(real > 0);
+    log(format_args!(
+        "sensors: accelerometer {source:?} (--tilt-keys {}, host lists {real})",
+        a.tilt_keys
+    ));
+    source
+}
+
+/// The run's key tilt: Some where `source` is the key tilt. The knobs are refused by the setting, not by the host: with `--tilt-keys off` (a usage error that does not depend on the machine's sensors; clap's `requires` cannot say it: the default does not count as given), while `auto` on a host with an accelerometer takes and ignores them.
+fn tilt_config(
+    a: &Args,
+    source: compositor_registry::AccelerometerSource,
+) -> Result<Option<compositor_registry::TiltConfig>> {
+    if a.tilt_keys == TiltKeys::Off {
         ensure!(
             a.tilt_max_deg.is_none()
                 && a.tilt_ramp_ms.is_none()
                 && a.tilt_period_ms.is_none()
                 && !a.tilt_probe_unfocused,
-            "--tilt-max-deg, --tilt-ramp-ms, --tilt-period-ms and --tilt-probe-unfocused set the key tilt: not with --tilt-keys false"
+            "--tilt-max-deg, --tilt-ramp-ms, --tilt-period-ms and --tilt-probe-unfocused set the key tilt: not with --tilt-keys off"
         );
+    }
+    if source != compositor_registry::AccelerometerSource::Keys {
         return Ok(None);
     }
     let d = compositor_registry::TiltConfig::default();
@@ -2959,7 +2979,8 @@ fn tilt_config(a: &Args) -> Result<Option<compositor_registry::TiltConfig>> {
 fn run(a: &Args) -> Result<ExitCode> {
     let started_ms = wall_ms();
     // a usage error: before anything is made or locked
-    let tilt = tilt_config(a)?;
+    let accelerometer = accelerometer_source(a);
+    let tilt = tilt_config(a, accelerometer)?;
     // first, before any thread or child: they share the subtree the app processes' cgroup leaves go in (atl_broker AppGroup)
     match atl_platform_host::cgroup_scope::ensure_delegated()
         .context("a delegated cgroup for the app processes' leaves")?
@@ -4049,7 +4070,7 @@ fn run(a: &Args) -> Result<ExitCode> {
     for s in &a.omit_service {
         services_args.extend(["--omit-service".into(), s.into()]);
     }
-    if a.tilt_keys {
+    if accelerometer == compositor_registry::AccelerometerSource::Keys {
         services_args.extend([
             "--sensor-injection".into(),
             atl_services_wire::sensor::TILT_INJECTOR_PACKAGE.into(),
@@ -4847,6 +4868,10 @@ mod tests {
 
     /// `extra` after every argument atld requires.
     fn parse(extra: &[&str]) -> Args {
+        try_parse(extra).expect("parses")
+    }
+
+    fn try_parse(extra: &[&str]) -> Result<Args, clap::Error> {
         use clap::CommandFactory as _;
         let mut argv = vec!["atld".to_owned()];
         for arg in Args::command().get_arguments() {
@@ -4856,32 +4881,53 @@ mod tests {
             }
         }
         argv.extend(extra.iter().map(|a| (*a).to_owned()));
-        Args::try_parse_from(argv).expect("parses")
+        Args::try_parse_from(argv)
     }
 
-    /// The key tilt is on unless `--tilt-keys false`; its knobs set the default-on tilt and are refused with it off. Defaults: 30 deg, 250 ms, 20 ms (TiltConfig).
+    /// The key tilt follows `--tilt-keys` (default `auto`) and whether the host lists an accelerometer; its knobs are refused by `off`, whatever the host has. Defaults: 30 deg, 250 ms, 20 ms (TiltConfig).
     #[test]
-    fn key_tilt_is_on_by_default_and_off_refuses_its_knobs() {
-        let tilt = |extra: &[&str]| {
-            tilt_config(&parse(extra))
+    fn key_tilt_follows_the_setting_and_the_host_sensor() {
+        // (argv, host lists an accelerometer) -> the tilt the run gets
+        let tilt = |extra: &[&str], real: bool| {
+            let a = parse(extra);
+            tilt_config(&a, a.tilt_keys.source(real))
                 .map(|t| t.map(|t| (t.max_deg, t.ramp_ms, t.period_ms, t.probe_unfocused)))
         };
         let default = Some((30.0, 250, 20, false));
-        assert_eq!(tilt(&[]).unwrap(), default);
-        assert_eq!(tilt(&["--tilt-keys", "true"]).unwrap(), default);
-        assert_eq!(tilt(&["--tilt-keys", "false"]).unwrap(), None);
+        // the default is auto: keys only without a real sensor
+        assert_eq!(parse(&[]).tilt_keys, TiltKeys::Auto);
+        for (mode, real, want) in [
+            (&[][..], false, default),
+            (&[], true, None),
+            (&["--tilt-keys", "auto"], false, default),
+            (&["--tilt-keys", "auto"], true, None),
+            (&["--tilt-keys", "on"], false, default),
+            (&["--tilt-keys", "on"], true, default),
+            (&["--tilt-keys", "off"], false, None),
+            (&["--tilt-keys", "off"], true, None),
+        ] {
+            assert_eq!(tilt(mode, real).unwrap(), want, "{mode:?} real={real}");
+        }
         assert_eq!(
-            tilt(&["--tilt-max-deg", "45", "--tilt-ramp-ms", "100"]).unwrap(),
+            tilt(&["--tilt-max-deg", "45", "--tilt-ramp-ms", "100"], false).unwrap(),
             Some((45.0, 100, 20, false))
         );
+        // auto with a real sensor takes the knobs and ignores them: the setting decides the error, not the machine
+        assert_eq!(tilt(&["--tilt-max-deg", "45"], true).unwrap(), None);
         for knob in [
             &["--tilt-max-deg", "45"][..],
             &["--tilt-ramp-ms", "100"],
             &["--tilt-period-ms", "10"],
             &["--tilt-probe-unfocused"],
         ] {
-            let off = [&["--tilt-keys", "false"][..], knob].concat();
-            assert!(tilt(&off).is_err(), "{knob:?}");
+            let off = [&["--tilt-keys", "off"][..], knob].concat();
+            for real in [false, true] {
+                assert!(tilt(&off, real).is_err(), "{knob:?} real={real}");
+            }
+        }
+        // the old boolean spelling is refused
+        for old in ["true", "false"] {
+            assert!(try_parse(&["--tilt-keys", old]).is_err(), "{old}");
         }
     }
 }

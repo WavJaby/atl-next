@@ -6,6 +6,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
+use atl_services_types::compositor_registry::TiltKeys;
 use atl_specialize::Landlock;
 use serde::Serialize;
 
@@ -85,7 +86,7 @@ pub fn plan(
     data_root: &Path,
     target: &Target,
     landlock: Landlock,
-    tilt_keys: bool,
+    tilt_keys: TiltKeys,
 ) -> Result<(PathBuf, Vec<std::ffi::OsString>)> {
     let tree = Tree::at_root(install)?;
     atl_data_root::stamp(data_root)?;

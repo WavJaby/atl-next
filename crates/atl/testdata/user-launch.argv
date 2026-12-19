@@ -9,7 +9,7 @@ true
 --network-as-wifi
 true
 --tilt-keys
-true
+auto
 --file
 $OUT/egl/libEGL_atl.so=/vendor/lib64/egl/libEGL_atl.so
 --file

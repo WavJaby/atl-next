@@ -29,6 +29,7 @@ use crate::atld_run::{
 use crate::audio_pcm::{RouteSampler, Routing, RunClients, route_verdict, stream_routes};
 use crate::manifest::Manifest;
 use atl_android_paths::DATA_APP;
+use atl_services_types::compositor_registry::TiltKeys;
 use atl_services_types::display_model::Declaration;
 use atl_services_types::native_libs::{LIB_DIR_NAME, SupportedAbi};
 
@@ -138,9 +139,9 @@ pub struct Args {
     /// atld `--declare-display WxH` (dp): the apps see a display of this size whatever the monitor (display_model.rs `Declaration`). Omitted: the monitor is the display.
     #[arg(long, value_name = "WxH", value_parser = Declaration::parse_arg)]
     declare_display: Option<Declaration>,
-    /// atld `--tilt-keys`: held left / right (or a / d) tilt the device for accelerometer games, at atld's default angle, ramp and rate. atld's default, on; `false` is exact AOSP sensors.
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-    tilt_keys: bool,
+    /// atld `--tilt-keys`: held left / right (or a / d) tilt the device for accelerometer games, at atld's default angle, ramp and rate. `auto` (atld's default): only where the host has no accelerometer; `on`: always; `off`: exact AOSP sensors. The value is required.
+    #[arg(long, value_name = "auto|on|off", default_value_t = TiltKeys::Auto)]
+    tilt_keys: TiltKeys,
     /// atld `--landlock`: `required` (atld's default) or `when-available`, for a target whose kernel has no Landlock.
     #[arg(long, default_value = "required")]
     landlock: atl_broker::Landlock,
@@ -222,8 +223,8 @@ pub struct RemoteArgs {
     #[arg(long, value_name = "WxH", value_parser = Declaration::parse_arg)]
     declare_display: Option<Declaration>,
     /// atld `--tilt-keys`, as for `run-apk`.
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-    tilt_keys: bool,
+    #[arg(long, value_name = "auto|on|off", default_value_t = TiltKeys::Auto)]
+    tilt_keys: TiltKeys,
     /// atld `--landlock`, as for `run-apk`: `when-available` for a target whose kernel has no Landlock.
     #[arg(long, default_value = "required")]
     landlock: atl_broker::Landlock,
@@ -343,7 +344,7 @@ impl Args {
             break_blank_capture,
             break_input,
             break_route: false,
-            tilt_keys: false,
+            tilt_keys: TiltKeys::Off,
             landlock: atl_broker::Landlock::Required,
             mouse_touch: false,
             esc_back: false,
@@ -2120,11 +2121,7 @@ pub(crate) fn configure(
         Some(script) => rt.with_headless_pointer(script),
         None => rt,
     };
-    let rt = if args.tilt_keys {
-        rt.with_tilt_keys(&[])
-    } else {
-        rt
-    };
+    let rt = rt.with_tilt_keys(args.tilt_keys, &[]);
     let rt = if args.mouse_touch {
         rt.with_mouse_touch()
     } else {

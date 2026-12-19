@@ -4,6 +4,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use atl_services_types::compositor_registry::TiltKeys;
 use atl_specialize::Landlock;
 
 use super::*;
@@ -311,7 +312,8 @@ fn atl_run_plans_the_product_launch() {
     let root = install_root("run");
     let data = scratch("run-data");
     let target = run::Target::parse("org.example.app", &[]).unwrap();
-    let (atld, argv) = run::plan(&root, &data, &target, Landlock::Required, true).unwrap();
+    let (atld, argv) =
+        run::plan(&root, &data, &target, Landlock::Required, TiltKeys::Auto).unwrap();
     assert_eq!(atld, root.join(Input::Atld.rel()));
     let argv = strings(argv);
     for (flag, want) in [
@@ -319,7 +321,7 @@ fn atl_run_plans_the_product_launch() {
         ("--esc-back", "true"),
         ("--exit-with-last-app", "true"),
         ("--network-as-wifi", "true"),
-        ("--tilt-keys", "true"),
+        ("--tilt-keys", "auto"),
         ("--ui", "gtk"),
         ("--landlock", "required"),
         ("--launch", "org.example.app"),
@@ -328,9 +330,11 @@ fn atl_run_plans_the_product_launch() {
         assert_eq!(values(&argv, flag), [want], "{flag}");
     }
     assert!(values(&argv, "--package").is_empty());
-    // `atl run --tilt-keys false` reaches atld as its own value
-    let off = run::plan(&root, &data, &target, Landlock::Required, false).unwrap();
-    assert_eq!(values(&strings(off.1), "--tilt-keys"), ["false"]);
+    // `atl run --tilt-keys on|off` reaches atld as its own value
+    for mode in [TiltKeys::On, TiltKeys::Off] {
+        let (_, argv) = run::plan(&root, &data, &target, Landlock::Required, mode).unwrap();
+        assert_eq!(values(&strings(argv), "--tilt-keys"), [mode.to_string()]);
+    }
     assert_eq!(
         std::fs::read_to_string(data.join(".format")).unwrap(),
         "1\n"
@@ -339,7 +343,7 @@ fn atl_run_plans_the_product_launch() {
     std::fs::write(data.join(".format"), "2\n").unwrap();
     let err = format!(
         "{:#}",
-        run::plan(&root, &data, &target, Landlock::Required, true).unwrap_err()
+        run::plan(&root, &data, &target, Landlock::Required, TiltKeys::Auto).unwrap_err()
     );
     assert!(err.contains("format 2"), "{err}");
     assert!(run::Target::parse("not a package", &[]).is_err());
@@ -354,7 +358,13 @@ fn the_landlock_setting_reaches_atld_through_the_one_composer() {
     let root = install_root("landlock");
     let data = scratch("landlock-data");
     let target = run::Target::parse("org.example.app", &[]).unwrap();
-    let argv_of = |mode| strings(run::plan(&root, &data, &target, mode, true).unwrap().1);
+    let argv_of = |mode| {
+        strings(
+            run::plan(&root, &data, &target, mode, TiltKeys::Auto)
+                .unwrap()
+                .1,
+        )
+    };
     let required = argv_of(Landlock::Required);
     let when_available = argv_of(Landlock::WhenAvailable);
     assert_eq!(values(&required, "--landlock"), ["required"]);

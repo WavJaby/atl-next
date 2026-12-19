@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use atl::run::{Target, install_root, plan};
+use atl_services_types::compositor_registry::TiltKeys;
 use atl_specialize::Landlock;
 use clap::{Parser, Subcommand};
 
@@ -28,10 +29,10 @@ enum Command {
         /// `when-available` (desktop adaptation for kernels built without it or with it off at boot) enforces it where the kernel has it and otherwise starts without it.
         #[arg(long, default_value = "required")]
         landlock: Landlock,
-        /// Desktop adaptation: held Left / Right (or A / D) tilt the device for accelerometer games, injected as accelerometer data. On by default; while on it wins over a real accelerometer.
-        /// `--tilt-keys false` is exact AOSP: no emulation, the real accelerometers as the host lists them.
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-        tilt_keys: bool,
+        /// Desktop adaptation: held Left / Right (or A / D) tilt the device for accelerometer games, injected as accelerometer data. `auto` (default): the host's real accelerometer when it has one, the key tilt only on a host without;
+        /// `on`: the key tilt always, replacing a real accelerometer; `off`: exact AOSP, no emulation, the real accelerometers as the host lists them. The value is required (`--tilt-keys on`); the old `true` / `false` are refused.
+        #[arg(long, value_name = "auto|on|off", default_value_t = TiltKeys::Auto)]
+        tilt_keys: TiltKeys,
         /// A package name, or the base APK file.
         target: String,
         /// The base APK's split APKs.
@@ -102,16 +103,28 @@ mod tests {
         }
     }
 
-    /// `atl run --tilt-keys`: on by default, `false` turns it off.
+    /// `atl run --tilt-keys`: `auto` by default, `on` and `off` by name; the old booleans are refused.
     #[test]
-    fn tilt_keys_are_on_unless_turned_off() {
+    fn tilt_keys_default_to_auto() {
         let tilt = |args: &[&str]| {
-            let args = Args::try_parse_from(["atl", "run"].iter().chain(args)).expect("parses");
+            let args = Args::try_parse_from(["atl", "run"].iter().chain(args))?;
             let Command::Run { tilt_keys, .. } = args.command;
-            tilt_keys
+            Ok::<_, clap::Error>(tilt_keys)
         };
-        assert!(tilt(&["org.example.app"]));
-        assert!(tilt(&["--tilt-keys", "true", "org.example.app"]));
-        assert!(!tilt(&["--tilt-keys", "false", "org.example.app"]));
+        assert_eq!(tilt(&["org.example.app"]).unwrap(), TiltKeys::Auto);
+        assert_eq!(
+            tilt(&["--tilt-keys", "auto", "org.example.app"]).unwrap(),
+            TiltKeys::Auto
+        );
+        assert_eq!(
+            tilt(&["--tilt-keys", "on", "org.example.app"]).unwrap(),
+            TiltKeys::On
+        );
+        assert_eq!(
+            tilt(&["--tilt-keys", "off", "org.example.app"]).unwrap(),
+            TiltKeys::Off
+        );
+        assert!(tilt(&["--tilt-keys", "true", "org.example.app"]).is_err());
+        assert!(tilt(&["--tilt-keys", "false", "org.example.app"]).is_err());
     }
 }

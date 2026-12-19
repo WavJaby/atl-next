@@ -8,6 +8,7 @@ use std::path::Path;
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
 
 use anyhow::{Context, Result, bail, ensure};
+use atl_services_types::compositor_registry::TiltKeys;
 
 use super::install::{Ctx, DATA_DIR, DATA_LOCK, INSTALL_DIR, RUN_DIR};
 use super::nest::Nest;
@@ -46,9 +47,9 @@ pub struct PlayArgs {
     /// `atl run --landlock`: `required` (default) refuses a target whose kernel has no Landlock; `when-available` runs the sandboxes without that layer there.
     #[arg(long, default_value = "required")]
     pub landlock: atl_broker::Landlock,
-    /// `atl run --tilt-keys`: held Left / Right (or A / D) tilt the device. On by default; `false` is exact AOSP sensors.
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-    pub tilt_keys: bool,
+    /// `atl run --tilt-keys`: held Left / Right (or A / D) tilt the device. `auto` (default): only where the target has no accelerometer; `on`: always; `off`: exact AOSP sensors. The value is required.
+    #[arg(long, value_name = "auto|on|off", default_value_t = TiltKeys::Auto)]
+    pub tilt_keys: TiltKeys,
     /// Runs it. Without it: prints the plan (read only on the target).
     #[arg(long)]
     pub apply: bool,
@@ -175,7 +176,7 @@ fn setup_sh(project: &str) -> String {
 }
 
 /// The launch, `atl run` of the install slot under the absolute project dir `abs` (a shell expression), with the Landlock and key tilt settings passed through.
-fn launch_words(abs: &str, landlock: atl_broker::Landlock, tilt_keys: bool) -> [String; 9] {
+fn launch_words(abs: &str, landlock: atl_broker::Landlock, tilt_keys: TiltKeys) -> [String; 9] {
     [
         format!("\"{abs}/{INSTALL_DIR}/bin/atl\""),
         "run".to_owned(),
@@ -240,7 +241,7 @@ fn play_script(
     view: &View,
     hold: Option<u64>,
     landlock: atl_broker::Landlock,
-    tilt_keys: bool,
+    tilt_keys: TiltKeys,
 ) -> String {
     let nest = Nest {
         tag: "play",

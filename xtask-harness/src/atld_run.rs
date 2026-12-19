@@ -14,6 +14,7 @@ use anyhow::{Context, Result, bail, ensure};
 use atl::Input;
 use atl_layout::Layout;
 use atl_property_service::abilist;
+use atl_services_types::compositor_registry::TiltKeys;
 use atl_services_types::display_model::DisplayModel;
 use atl_services_types::native_libs::SupportedAbi;
 use serde::Serialize;
@@ -651,8 +652,9 @@ pub struct Runtime {
     sensor_service: bool,
     /// Services left unregistered (`--omit-service`, the app gate's per-service breaks).
     omitted_services: Vec<String>,
-    /// atld `--tilt-keys true` plus these extra atld args (`--tilt-max-deg` ...). Off unless a run asks, as `mouse_touch`: a gate asserts AOSP's sensors by default.
-    tilt_keys: Option<Vec<String>>,
+    /// atld `--tilt-keys` plus these extra atld args (`--tilt-max-deg` ...). Off unless a run asks, as `mouse_touch`: a gate asserts AOSP's sensors by default (atld's own default, auto, would inject without a host sensor).
+    tilt_keys: TiltKeys,
+    tilt_args: Vec<String>,
     /// atld `--landlock`; `required` (atld's default) unless a run asks.
     landlock: atl_broker::Landlock,
     /// atld `--mouse-touch`: the left button is one finger. Off unless a run asks: a gate asserts exact AOSP input by default.
@@ -1300,7 +1302,8 @@ impl Runtime {
             orientation_unresizeable: false,
             sensor_service: true,
             omitted_services: Vec::new(),
-            tilt_keys: None,
+            tilt_keys: TiltKeys::Off,
+            tilt_args: Vec::new(),
             landlock: atl_broker::Landlock::Required,
             mouse_touch: false,
             esc_back: false,
@@ -1967,9 +1970,10 @@ impl Runtime {
         self
     }
 
-    /// atld `--tilt-keys true` (the desktop key tilt, atld's default) with `extra` atld args, e.g. `--tilt-max-deg 30`.
-    pub fn with_tilt_keys(mut self, extra: &[String]) -> Self {
-        self.tilt_keys = Some(extra.to_vec());
+    /// atld `--tilt-keys mode` with `extra` atld args, e.g. `--tilt-max-deg 30` (atld refuses them with `off`).
+    pub fn with_tilt_keys(mut self, mode: TiltKeys, extra: &[String]) -> Self {
+        self.tilt_keys = mode;
+        self.tilt_args = extra.to_vec();
         self
     }
 
@@ -2567,7 +2571,7 @@ impl Runtime {
         session.esc_back = self.esc_back;
         session.exit_with_last_app = self.exit_with_last_app;
         session.network_as_wifi = self.network_as_wifi;
-        session.tilt_keys = self.tilt_keys.is_some();
+        session.tilt_keys = self.tilt_keys;
         session.flatpak_spawn = self.webspawn;
         // a remote target has no libc++ of its own: the bundle's `lib/` (relocated from `llvm_lib`) joins the runtime's library path there
         if matches!(self.site, remote::Site::Remote(_)) {
@@ -2604,9 +2608,7 @@ impl Runtime {
         }
         session.launch.clone_from(&run.launch);
         cmd.args(atl::atld_argv(&tree, &session)?);
-        if let Some(extra) = &self.tilt_keys {
-            cmd.args(extra);
-        }
+        cmd.args(&self.tilt_args);
         if !self.sensor_service {
             cmd.arg("--no-sensor-service");
         }

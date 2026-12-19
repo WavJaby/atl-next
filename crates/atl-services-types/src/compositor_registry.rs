@@ -192,6 +192,71 @@ impl TiltConfig {
         Ok(c)
     }
 }
+
+/// The key tilt setting (atld `--tilt-keys`, passed on by `atl run` and the harness): the desktop adaptation's switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TiltKeys {
+    /// The default: the host's real accelerometer when it has one, the key tilt only without.
+    #[default]
+    Auto,
+    /// The key tilt always, also while the host lists a real accelerometer (the injected one then replaces it).
+    On,
+    /// Exact AOSP: no emulation, the real accelerometers as the host lists them (none: no sensor).
+    Off,
+}
+
+impl TiltKeys {
+    /// The setting's values, in help order.
+    pub const VALUES: &'static str = "auto|on|off";
+
+    /// The one decision of which accelerometer apps get, from the setting and whether the host lists a real one: everything that depends on it (the injection, the tilt property, the declared hardware feature) reads this.
+    pub fn source(self, real_present: bool) -> AccelerometerSource {
+        match (self, real_present) {
+            (TiltKeys::On, _) | (TiltKeys::Auto, false) => AccelerometerSource::Keys,
+            (_, true) => AccelerometerSource::Real,
+            (TiltKeys::Off, false) => AccelerometerSource::None,
+        }
+    }
+}
+
+impl std::str::FromStr for TiltKeys {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "auto" => Ok(TiltKeys::Auto),
+            "on" => Ok(TiltKeys::On),
+            "off" => Ok(TiltKeys::Off),
+            _ => Err(format!(
+                "{s:?}: the key tilt is {} (not true / false)",
+                TiltKeys::VALUES
+            )),
+        }
+    }
+}
+
+/// The setting's value as [`FromStr`](std::str::FromStr) reads it.
+impl std::fmt::Display for TiltKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            TiltKeys::Auto => "auto",
+            TiltKeys::On => "on",
+            TiltKeys::Off => "off",
+        })
+    }
+}
+
+/// Which accelerometer the apps of a run get ([`TiltKeys::source`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccelerometerSource {
+    /// The host's own accelerometers, as AOSP lists them.
+    Real,
+    /// The one the key tilt injects (a real one, if listed, is replaced).
+    Keys,
+    /// No accelerometer: none listed by the host, no key tilt.
+    None,
+}
+
 /// AOSP's service names, libgui's lookups (SurfaceComposerClient.cpp ComposerService / ComposerServiceAIDL), served in-process.
 pub const SURFACE_FLINGER: &str = "SurfaceFlinger";
 pub const SURFACE_FLINGER_AIDL: &str = "SurfaceFlingerAIDL";
@@ -218,6 +283,27 @@ mod tests {
         assert!(DesktopInput::parse_arg("mouse-touch;mouse-touch").is_err());
         assert!(DesktopInput::parse_arg("esc-back;esc-back").is_err());
         assert!(DesktopInput::parse_arg("hover").is_err());
+    }
+
+    /// The three settings x a real accelerometer listed or not: the source, and the setting's words round trip (the old `true` / `false` are refused).
+    #[test]
+    fn tilt_keys_pick_the_accelerometer() {
+        use AccelerometerSource::{Keys, None as NoSensor, Real};
+        for (mode, real, want) in [
+            (TiltKeys::Auto, false, Keys),
+            (TiltKeys::Auto, true, Real),
+            (TiltKeys::On, false, Keys),
+            (TiltKeys::On, true, Keys),
+            (TiltKeys::Off, false, NoSensor),
+            (TiltKeys::Off, true, Real),
+        ] {
+            assert_eq!(mode.source(real), want, "{mode} real={real}");
+            assert_eq!(mode.to_string().parse(), Ok(mode));
+        }
+        assert_eq!(TiltKeys::default(), TiltKeys::Auto);
+        for bad in ["true", "false", "", "Auto"] {
+            assert!(bad.parse::<TiltKeys>().is_err(), "{bad:?}");
+        }
     }
 
     /// The colour int's hex digits are its bytes A, R, G, B in order; the form is strict.

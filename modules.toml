@@ -312,11 +312,11 @@ exports = ["xtask"]
 uses = ["layout", "services-types", "android-paths", "fonts-table", "exec-fixture", "apk-sig", "flock"]
 
 # the product launcher (plan remote-install RI1): the install table (every host path atld reads, with its place in an install root and its component), the one composer of atld's command line (`atld_argv`: `atl run` and the test harness both call it) and `atl run`; atl-launch (GPU choice, `.desktop`) stays its own module
-# android-paths: the keyboard files' Android paths; apk-sig: the package name of an APK; broker: atl-specialize's `Landlock`, the one type of atld's `--landlock` setting (`Session`, `atl run --landlock`); data-root: the data root `atl run` stamps and resolves
+# android-paths: the keyboard files' Android paths; apk-sig: the package name of an APK; broker: atl-specialize's `Landlock`, the one type of atld's `--landlock` setting (`Session`, `atl run --landlock`); data-root: the data root `atl run` stamps and resolves; services-types: `TiltKeys`, the one type of atld's `--tilt-keys` setting (`Session`, `atl run --tilt-keys`)
 [atl]
 crates = ["atl"]
 exports = ["atl"]
-uses = ["android-paths", "apk-sig", "broker", "data-root"]
+uses = ["android-paths", "apk-sig", "broker", "data-root", "services-types"]
 
 # the runtime harness: `cargo xtask test|run-apk|remote` and the check steps that need product logic (gl-proxies), run by xtask as a process
 [xtask-harness]
