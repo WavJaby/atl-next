@@ -229,6 +229,16 @@ impl<E> Gate<E> {
     fn len(&self) -> usize {
         self.held.len()
     }
+
+    /// The held non-motion events as `class@ns` (trace only: [`on_gate`], [`replay`]).
+    pub fn held_summary(&self) -> String {
+        self.held
+            .iter()
+            .filter(|h| h.class() != "motion")
+            .map(|h| format!("{}@{}", h.class(), h.ns))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
 }
 
 /// A registered widget, its gate and its reports (UiVtable::sideband_attach).
@@ -396,14 +406,18 @@ pub fn unhandled_key(event: Option<&gdk::Event>) -> bool {
     true
 }
 
-/// The stamp the window's controllers published the event at `address` with, now for one they did not publish.
-fn stamp_of(address: usize) -> i64 {
+/// The stamp the window's controllers published the event at `address` with, None for one they did not publish (or whose stamp the bound evicted).
+fn stamped(address: usize) -> Option<i64> {
     lock(&STAMPS)
         .iter()
         .rev()
         .find(|(x, _, _)| *x == address)
         .map(|(_, _, ns)| *ns)
-        .unwrap_or_else(crate::window::monotonic_ns)
+}
+
+/// [`stamped`], or now for an event the window's controllers did not publish.
+fn stamp_of(address: usize) -> i64 {
+    stamped(address).unwrap_or_else(crate::window::monotonic_ns)
 }
 
 fn kind(t: gdk::EventType) -> Option<(bool, bool, bool)> {
@@ -453,7 +467,8 @@ fn on_gate(key: i32, event: &gdk::Event) -> glib::Propagation {
     let Some(e) = entry(key) else {
         return glib::Propagation::Proceed;
     };
-    let ns = stamp_of(a);
+    let published = stamped(a);
+    let ns = published.unwrap_or_else(crate::window::monotonic_ns);
     let h = Held {
         event: event.clone(),
         ns,
@@ -461,8 +476,18 @@ fn on_gate(key: i32, event: &gdk::Event) -> glib::Propagation {
         press,
         release,
     };
-    crate::count::hit(&format!("sideband.held.{}", h.class()));
+    let class = h.class();
+    crate::count::hit(&format!("sideband.held.{class}"));
     let dropped = e.gate.borrow_mut().hold(h);
+    // the order trace of a click (ad-click-order): `stamped=false` is the fallback stamp, taken now instead of the publish's
+    if class != "motion" {
+        tracing::debug!(
+            "atl-platform-ui: sideband {key} hold {class} ns={ns} stamped={} now={} held=[{}] dropped={dropped:?}",
+            published.is_some(),
+            crate::window::monotonic_ns(),
+            e.gate.borrow().held_summary(),
+        );
+    }
     count_dropped(&dropped);
     glib::Propagation::Stop
 }
@@ -483,6 +508,19 @@ pub fn claim(key: i32, claim: InputClaim, t: i64) -> ClaimReply {
     if mouse_press {
         crate::count::hit("sideband.claim.mouse-press");
     }
+    // Android's side of the order trace: the kind, the event's own time and the delay since it was stamped, on the thread the View ran on
+    if matches!(
+        claim,
+        InputClaim::Down | InputClaim::Up | InputClaim::Cancel
+    ) {
+        let now = crate::window::monotonic_ns();
+        let thread = std::thread::current();
+        tracing::debug!(
+            "atl-platform-ui: sideband {key} claim {claim:?} t={t} now={now} behind_us={} thread={}",
+            (now - t) / 1000,
+            thread.name().unwrap_or("?"),
+        );
+    }
     glib::MainContext::default().invoke(move || replay(key, claim, t));
     ClaimReply { mouse_press }
 }
@@ -493,7 +531,26 @@ fn replay(key: i32, claim: InputClaim, t: i64) {
         crate::count::hit("sideband.claim.no-widget");
         return;
     };
+    let before = tracing::enabled!(tracing::Level::DEBUG).then(|| e.gate.borrow().held_summary());
     let claimed = e.gate.borrow_mut().claim(claim, t);
+    if let Some(before) = before
+        && (matches!(
+            claim,
+            InputClaim::Down | InputClaim::Up | InputClaim::Cancel
+        ) || claimed
+            .classes
+            .iter()
+            .chain(&claimed.dropped)
+            .any(|c| *c != "motion"))
+    {
+        tracing::debug!(
+            "atl-platform-ui: sideband {key} replay {claim:?} t={t} now={} held_before=[{before}] replayed={:?} dropped={:?} held_after=[{}]",
+            crate::window::monotonic_ns(),
+            claimed.classes,
+            claimed.dropped,
+            e.gate.borrow().held_summary(),
+        );
+    }
     count_dropped(&claimed.dropped);
     for c in &claimed.classes {
         crate::count::hit(&format!("sideband.replayed.{c}"));

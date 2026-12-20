@@ -57,6 +57,7 @@ mod suspended;
 mod tasks;
 mod ui_block;
 mod webview;
+mod webview_ad;
 mod webview_overlay;
 mod widgets;
 
@@ -319,6 +320,9 @@ enum Stage {
     /// UI mode: an in-game survey's arrangement, a full-window WebView added at runtime over an animating focused GLSurfaceView; resize, click and three Escs on the real GTK path (xtask-harness/src/window/webview_overlay.rs).
     #[value(name = "webview-overlay")]
     WebViewOverlay,
+    /// UI mode, the mouse-as-one-finger adaptation on: a game's rewarded ad (A8's UnityAds), a second activity of the task with a full-window WebView; real mouse clicks must reach its page as mousedown, mouseup, click (xtask-harness/src/window/webview_ad.rs).
+    #[value(name = "webview-ad")]
+    WebViewAd,
     /// UI mode: a SurfaceView's thread keeps posting while the UI thread sleeps 2 s; the window keeps committing at its own idle rate and the producer tracks it (xtask-harness/src/window/ui_block.rs; display-thread S5d).
     UiBlock,
     /// UI mode, the ui-block fixture: the proxy answers the window's frame callbacks at 1/4 of the output rate; the SurfaceView producer must be held to that slow display, none of its frames replaced
@@ -382,6 +386,7 @@ impl Stage {
             Stage::SurfaceView => "surface-view",
             Stage::WebView => "webview",
             Stage::WebViewOverlay => "webview-overlay",
+            Stage::WebViewAd => "webview-ad",
             Stage::UiBlock => "ui-block",
             Stage::SlowDisplay => "slow-display",
             Stage::Hwui => "hwui",
@@ -432,6 +437,7 @@ impl Stage {
             // the webview stage's picture, then four inputs each waiting for the page's answer
             Stage::Widgets | Stage::Ime | Stage::MouseTouch | Stage::WebView => WIDGETS_WINDOW_MS,
             Stage::WebViewOverlay => WEBVIEW_OVERLAY_WINDOW_MS,
+            Stage::WebViewAd => WEBVIEW_AD_WINDOW_MS,
             Stage::Resize
             | Stage::Relaunch
             | Stage::Declared
@@ -456,6 +462,7 @@ fn probe_bounds_watch(stage: Stage) -> bool {
             | Stage::Tiled
             | Stage::Ime
             | Stage::WebViewOverlay
+            | Stage::WebViewAd
             | Stage::WebView
             | Stage::Tasks
             | Stage::Popups
@@ -604,6 +611,8 @@ const POPUPS_WINDOW_MS: u64 = 120_000;
 const WIDGETS_WINDOW_MS: u64 = 12_000;
 /// The webview-overlay stage's watch after the marker: the WebView's late add and load (~5 s measured on a quiet host), paint settle 2 s, resize settle 2 s, then a click and three Escs, each up to its 5 s INPUT_WAIT (webview_overlay.rs; an AOSP-map Esc ends at its decision line): ~29 s at worst.
 const WEBVIEW_OVERLAY_WINDOW_MS: u64 = 30_000;
+/// The webview-ad stage's watch after the marker: the ad's start (0.5 s after the game's first frame) and load (~5 s on a quiet host), paint settle 2 s, then four clicks, each up to its 3 s wait (webview_ad.rs): ~25 s at worst.
+const WEBVIEW_AD_WINDOW_MS: u64 = 25_000;
 /// The resize stage's watch after the marker: the first draw, then each configure (acked within PONG_WAIT) with RESIZE_SETTLE for the relayout, the presents and the readback.
 const RESIZE_WINDOW_MS: u64 = 18_000;
 const RESIZE_SETTLE: Duration = Duration::from_millis(2_000);
@@ -712,6 +721,7 @@ fn marker(stage: Stage) -> &'static str {
         Stage::SurfaceView => surface_view::MARKER,
         Stage::WebView => webview::MARKER,
         Stage::WebViewOverlay => webview_overlay::MARKER,
+        Stage::WebViewAd => webview_ad::MARKER,
         Stage::Dialog => dialog::MARKER,
         Stage::Popups => popups::MARKER,
         Stage::Gles2 => gles2::MARKER,
@@ -2992,6 +3002,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         | Stage::SurfaceView
         | Stage::WebView
         | Stage::WebViewOverlay
+        | Stage::WebViewAd
         | Stage::UiBlock
         | Stage::SlowDisplay
         | Stage::Dialog
@@ -3219,10 +3230,16 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let overlay_finger = matches!(args.stage, Stage::WebViewOverlay)
         && args.tap_origin == webview_overlay::TapOrigin::MouseFinger;
     let rt = if (matches!(args.stage, Stage::MouseTouch) && !args.break_mouse_touch)
-        || matches!(args.stage, Stage::Popups)
+        || matches!(args.stage, Stage::Popups | Stage::WebViewAd)
         || overlay_finger
     {
         rt.with_mouse_touch()
+    } else {
+        rt
+    };
+    // the ad's gate trace (sideband.rs hold / claim / replay) is debug-level records of the platform module
+    let rt = if matches!(args.stage, Stage::WebViewAd) {
+        rt.with_app_env(&[webview_ad::APP_LOG.to_owned()])
     } else {
         rt
     };
@@ -3599,6 +3616,7 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
                 None => Err(Miss::Wrong("no capture probe".to_owned())),
             },
             (Stage::WebViewOverlay, _, _) => webview_overlay::drive(p, &log, tap_origin),
+            (Stage::WebViewAd, _, _) => webview_ad::drive(p, &log),
             (Stage::UiBlock, _, _) => ui_block::drive(p, &log),
             // local only: the nested compositor's output is the gate output, whose rate the checks judge against too
             (Stage::SlowDisplay, _, _) => {
@@ -3939,6 +3957,11 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
                 args.tap_origin.focuses() != args.break_tap_origin,
                 &liveness,
             );
+            timed = c.timed;
+            c.subs
+        }
+        (Stage::WebViewAd, Some(_)) => {
+            let c = webview_ad::checks(&app);
             timed = c.timed;
             c.subs
         }
@@ -4372,6 +4395,7 @@ fn fixture(stage: Stage, declared: bool, opener_stays: bool) -> &'static str {
         Stage::SurfaceView => surface_view::FIXTURE,
         Stage::WebView => webview::FIXTURE,
         Stage::WebViewOverlay => webview_overlay::FIXTURE,
+        Stage::WebViewAd => webview_ad::FIXTURE,
         Stage::UiBlock => ui_block::FIXTURE,
         Stage::SlowDisplay => slow_display::FIXTURE,
         Stage::Hwui => HWUI_FIXTURE,

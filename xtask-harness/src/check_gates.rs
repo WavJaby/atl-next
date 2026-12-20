@@ -209,6 +209,8 @@ pub const ROWS: &[Row] = &[
         true,
         true,
     ),
+    // a rewarded ad (second activity, full-window WebView) clicked through the mouse-as-one-finger path: every click reaches the page as mousedown, mouseup, click in that order
+    Row::new(&["window", "--stage", "webview-ad"], true, true),
     // block-time bounds
     Row::new(&["window", "--stage", "ui-block"], true, true).serial(),
     // a tiling compositor's first configure differs from the requested size: the app must lay out at the configured one
