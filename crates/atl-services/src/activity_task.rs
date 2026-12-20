@@ -1550,6 +1550,7 @@ impl ActivityTasks {
             Some(size) => Config::from(&task_configuration(
                 &self.tasks.display(),
                 self.tasks.locale(),
+                self.tasks.night(),
                 size,
             )),
             None => Config::from(&self.global_configuration()),
@@ -1558,7 +1559,11 @@ impl ActivityTasks {
 
     /// ActivityTaskManagerService.getGlobalConfiguration (a caller's own is process_configuration).
     fn global_configuration(&self) -> Configuration {
-        global_configuration(&self.tasks.display(), self.tasks.locale())
+        global_configuration(
+            &self.tasks.display(),
+            self.tasks.locale(),
+            self.tasks.night(),
+        )
     }
 
     /// The records of `task` with their owners, bottom -> top, that a configuration change of the Task is delivered to: not finishing (ActivityRecord.java:8441-8445 ensureActivityConfiguration
@@ -1834,7 +1839,12 @@ impl ActivityTasks {
                 label: top.task_label.clone(),
                 ..Default::default()
             }),
-            configuration: task_configuration(&self.tasks.display(), self.tasks.locale(), size),
+            configuration: task_configuration(
+                &self.tasks.display(),
+                self.tasks.locale(),
+                self.tasks.night(),
+                size,
+            ),
             token: Some(token),
             is_visible: visible,
             is_visible_requested: visible,

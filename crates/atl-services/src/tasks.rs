@@ -10,6 +10,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use crate::desktop_bounds::{ActivityInput, Rect, initial_bounds};
 use crate::display_rotation;
+use crate::night::Night;
 use crate::window_order::{self, Touchable};
 use atl_services_types::display_model::{DENSITY_DEFAULT, Declaration, DisplayModel, ROTATION_0};
 
@@ -216,6 +217,8 @@ pub struct Tasks<C> {
     state: Mutex<State<C>>,
     /// The host's UI language tag (BCP-47), fixed at start; every service's global configuration reads it here, none keeps a copy.
     locale: Option<String>,
+    /// Where the global configuration's night bits come from (uimode.rs), fixed at start; every service reads it here, none keeps a copy.
+    night: Night,
     /// by pid, each app process's window list receiver (lock order: this, then `state`)
     sinks: Mutex<Vec<(i32, WindowSink<C>)>>,
 }
@@ -266,6 +269,7 @@ impl<C: Clone + PartialEq> Tasks<C> {
         Ok(Tasks {
             state: Mutex::new(State::new(declared, display)),
             locale,
+            night: Night::default(),
             sinks: Mutex::default(),
         })
     }
@@ -302,6 +306,17 @@ impl<C: Clone + PartialEq> Tasks<C> {
     /// The host's UI language tag, None when the host gives none (the global configuration then takes `DEFAULT_LOCALE`).
     pub fn locale(&self) -> Option<&str> {
         self.locale.as_deref()
+    }
+
+    /// The run's night state: [`Night::No`] unless [`Tasks::with_night`] set it.
+    pub fn night(&self) -> Night {
+        self.night
+    }
+
+    /// The tasks with `night` as their night state (the start value; atld's `--desktop-night`).
+    pub fn with_night(mut self, night: Night) -> Self {
+        self.night = night;
+        self
     }
 
     fn lock(&self) -> MutexGuard<'_, State<C>> {

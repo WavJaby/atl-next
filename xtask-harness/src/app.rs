@@ -96,6 +96,9 @@ pub struct Args {
     /// On (default): the wifi, connectivity, features and null-services rows judge the on mode (one connected, redacted Wi-Fi).
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     network_as_wifi: bool,
+    /// The follow-the-desktop run (atld `--follow-desktop-theme`): atld reads the fake portal (colour scheme dark), so the uimode row judges night on. Off (default) = AOSP NIGHT_NO whatever the portal says.
+    #[arg(long)]
+    follow_desktop_theme: bool,
     /// The routing break: the legacy fixture is linked without DT_NEEDED `libc.so`, so the NativeBridge core refuses it, glibc's dlerror surfaces and the legacy rows must go red.
     #[arg(long)]
     legacy_no_libc: bool,
@@ -202,6 +205,7 @@ pub fn remote(root: &Path, a: &crate::remote::TestArgs) -> Result<ExitCode> {
         invalidate_break: false,
         grant_notifications: true,
         network_as_wifi: true,
+        follow_desktop_theme: false,
         legacy_no_libc: false,
         priority_break: false,
         cpuinfo_break: false,
@@ -253,7 +257,7 @@ const NULL_SERVICES: &str = "adb advanced_protection ambient_context app_functio
 /// (VISIBILITY_NO_OVERRIDE, -1000); the channel list holds it alone; an unknown id reads null; re-creating it at IMPORTANCE_HIGH keeps 2 (an app may only lower an existing channel's importance).
 /// power: Main.power: a desktop session is interactive with battery saver off; PARTIAL is a supported level; a PARTIAL wake lock is held after acquire and not after release
 /// (WAKE_LOCK is requested + NORMAL -> granted; a refused acquire or release throws SecurityException and the line reads `threw ...`).
-/// uimode: Main.uiMode: UI_MODE_TYPE_NORMAL (1), MODE_NIGHT_NO (1), and the Configuration's uiMode TYPE_NORMAL | NIGHT_NO = 0x11 = 17 (UiModeManagerService's default for a normal device).
+/// uimode: Main.uiMode: UI_MODE_TYPE_NORMAL (1), MODE_NIGHT_NO (1), and the Configuration's uiMode TYPE_NORMAL | NIGHT_NO = 0x11 = 17 (UiModeManagerService's default for a normal device). With `--follow-desktop-theme` and the fake portal saying dark: night = MODE_NIGHT_AUTO (0), uiMode 0x21 = 33 (the night bits come from the desktop, as AOSP's computed night).
 /// locale: Main.locales: no per-app locale is stored, so the fixture's own are LocaleManagerService.getApplicationLocales' empty list (:450-460, "[]"); getSystemLocales (:534-554) is the global
 /// configuration's list, the same the app's Configuration holds (`config`); `android` is not the caller's package and the fixture lacks READ_APP_SPECIFIC_LOCALES -> SecurityException; an unknown package
 /// fails isPackageOwnedByCaller (:363) -> IllegalArgumentException.
@@ -1671,8 +1675,15 @@ const LOG_LINES: [Line; 42] = [
 /// appops' `{post}` = POST_NOTIFICATION's mode, which the run's switch decides (granted -> MODE_ALLOWED 0, denied -> MODE_IGNORED 1).
 /// notification's `{enabled}` / `{importance}`: areNotificationsEnabled and getPackageImportance from the same grant (NMS :4313-4331, :4420-4428: true / IMPORTANCE_DEFAULT 3, else false / NONE 0).
 /// nullservices: with `--network-as-wifi` the `wifi` name is served, so it leaves the null list.
-fn service_want(service: &str, fixed: Option<&str>, grant: bool, wifi: bool) -> String {
+fn service_want(
+    service: &str,
+    fixed: Option<&str>,
+    grant: bool,
+    wifi: bool,
+    follow_theme: bool,
+) -> String {
     match (fixed, service) {
+        (Some(f), "uimode") if follow_theme => f.replace("night=1 config=17", "night=0 config=33"),
         (Some(f), "nullservices") if wifi => f
             .split(' ')
             .filter(|name| *name != "wifi")
@@ -3243,6 +3254,11 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     } else {
         rt.without_network_as_wifi()
     };
+    let rt = if args.follow_desktop_theme {
+        rt.with_follow_desktop_theme()
+    } else {
+        rt
+    };
     let rt = if args.result_break {
         rt.without_activity_result()
     } else {
@@ -3527,6 +3543,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
                 desktop: None,
                 grant_notifications: args.grant_notifications,
                 network_as_wifi: args.network_as_wifi,
+                follow_desktop_theme: args.follow_desktop_theme,
             })?;
             println!("remote test app: transcript {}", log.display());
             return Ok(code);
@@ -3547,6 +3564,8 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     // the notification rows' desktop: a private bus with the fake freedesktop service (session_bus.rs); atld finds it through its environment only
     let bus = crate::session_bus::PrivateBus::start(&work.join("bus"))?;
     let fake = crate::session_bus::FakeNotifications::serve(&bus)?;
+    // the colour-scheme read: the fake settings portal says prefer-dark, so only `--follow-desktop-theme` makes the uimode row night
+    let _portal = crate::session_bus::FakePortal::serve(&bus, 1)?;
     let mut rt =
         rt.with_desktop_env(&[("DBUS_SESSION_BUS_ADDRESS".to_owned(), bus.address.clone())]);
     let mut atld_child = rt.start_atld(&run)?;
@@ -3700,6 +3719,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         desktop: Some(fake.calls()),
         grant_notifications: args.grant_notifications,
         network_as_wifi: args.network_as_wifi,
+        follow_desktop_theme: args.follow_desktop_theme,
     })?;
     if !account_restarts(&mut rt, &work, &account_apks, &m.name, &args.log_tags)? {
         return Ok(ExitCode::FAILURE);
@@ -5012,6 +5032,8 @@ struct AppJudge<'a> {
     grant_notifications: bool,
     /// The run's switch (`--network-as-wifi`): the wifi, connectivity, features and null-services wants ([`service_want`], [`features_why`]).
     network_as_wifi: bool,
+    /// The run's switch (`--follow-desktop-theme`): the uimode want ([`service_want`]).
+    follow_desktop_theme: bool,
 }
 
 /// The checks a remote UI run (app.rs `remote` with a target display) does not claim, each with why (printed as `app: SKIP`); every other row of the local gate is judged from the logs that came back.
@@ -5178,6 +5200,7 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
         ref desktop,
         grant_notifications,
         network_as_wifi,
+        follow_desktop_theme,
     } = *j;
     let read = atl_diag::logfiles::read;
     let app = read(&run.log(app_name));
@@ -5297,7 +5320,13 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
         .iter()
         .filter(|(_, _, w)| !remote || w.is_some())
     {
-        let want = service_want(service, *want, grant_notifications, network_as_wifi);
+        let want = service_want(
+            service,
+            *want,
+            grant_notifications,
+            network_as_wifi,
+            follow_desktop_theme,
+        );
         let got = app
             .lines()
             .find_map(|l| l.split_once(prefix).map(|(_, r)| r.to_owned()));
@@ -5645,7 +5674,13 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
         {
             println!(
                 "app: pass {service} {}",
-                service_want(service, *want, grant_notifications, network_as_wifi)
+                service_want(
+                    service,
+                    *want,
+                    grant_notifications,
+                    network_as_wifi,
+                    follow_desktop_theme,
+                )
             );
         }
         println!("app: pass processes {PROCESSES_WANT}");

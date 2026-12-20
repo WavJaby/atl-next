@@ -661,6 +661,8 @@ pub struct Runtime {
     mouse_touch: bool,
     /// atld `--esc-back`: an unhandled Esc falls back to Back (the keyboard map's overlay). Off unless a run asks, as `mouse_touch`.
     esc_back: bool,
+    /// atld `--follow-desktop-theme`: the night bits follow the desktop's colour scheme. Off unless a run asks, as `mouse_touch`: a gate asserts AOSP's default, UI_MODE_NIGHT_NO.
+    follow_desktop_theme: bool,
     /// atld `--exit-with-last-app`: the run ends with the last app. Off unless a run asks: a gate ends its run itself (`stop`), and an app's death mid-gate is an event, not the end.
     exit_with_last_app: bool,
     /// Sensors gate kernel fakes: atld runs in a private user + mount namespace (`unshare -Urm`) that shows these as the fixed paths the product reads.
@@ -1330,6 +1332,7 @@ impl Runtime {
             landlock: atl_broker::Landlock::Required,
             mouse_touch: false,
             esc_back: false,
+            follow_desktop_theme: false,
             exit_with_last_app: false,
             fake_devices: None,
             offline: false,
@@ -1994,6 +1997,12 @@ impl Runtime {
         self
     }
 
+    /// atld `--follow-desktop-theme true`: uiMode's night bits are the desktop's colour scheme, read from the settings portal on the run's session bus (atld's default; a run without this asserts AOSP's night NO).
+    pub fn with_follow_desktop_theme(mut self) -> Self {
+        self.follow_desktop_theme = true;
+        self
+    }
+
     /// atld `--exit-with-last-app true`: the run ends once the last app ended (atld's default with `--ui`; a run without this keeps atld until `stop`).
     pub fn with_exit_with_last_app(mut self) -> Self {
         self.exit_with_last_app = true;
@@ -2601,6 +2610,7 @@ impl Runtime {
         session.desktop_home = Some(run.scratch.join("desktop-home").into_os_string());
         session.mouse_touch = self.mouse_touch;
         session.esc_back = self.esc_back;
+        session.follow_desktop_theme = self.follow_desktop_theme;
         session.exit_with_last_app = self.exit_with_last_app;
         session.network_as_wifi = self.network_as_wifi;
         session.tilt_keys = self.tilt_keys;

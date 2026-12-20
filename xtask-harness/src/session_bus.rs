@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! A private D-Bus session bus for a gate, and a fake freedesktop notification service on it (notifications plan Gates): atld is pointed at the bus by its environment
 //! (`DBUS_SESSION_BUS_ADDRESS`), so a test never reaches the user's own session. The bus reads its own config: no service directories (nothing on the host is ever activated), any name may be owned.
+//! A fake settings portal ([`FakePortal`]) answers the colour-scheme read the same way.
 //! The fake service records every call; it leaves the bus when it closes its first notification, so the next post finds no service (the gate's tier-none row).
 //! Needs `dbus-daemon` on PATH (deps.toml `dbus-daemon`).
 
@@ -17,6 +18,11 @@ use crate::nested_wayland::dying_with_parent;
 /// The freedesktop notification service's bus name, object path and interface (Desktop Notifications 1.3).
 const NAME: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
+/// The settings portal's bus name and object path, and the one setting the gate serves (namespace, key).
+const PORTAL_NAME: &str = "org.freedesktop.portal.Desktop";
+const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
+const APPEARANCE: &str = "org.freedesktop.appearance";
+const COLOR_SCHEME: &str = "color-scheme";
 /// How long the bus may take to make its socket.
 const BUS_START: Duration = Duration::from_secs(10);
 
@@ -215,6 +221,49 @@ impl FakeNotifications {
     /// The calls so far.
     pub fn calls(&self) -> Vec<Call> {
         self.calls.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+struct Portal {
+    /// the portal's colour-scheme value: 0 no preference, 1 prefer dark, 2 prefer light
+    scheme: u32,
+}
+
+#[zbus::interface(name = "org.freedesktop.portal.Settings")]
+impl Portal {
+    /// `ReadOne` (Settings v2): the colour scheme is the one setting served; any other is an error, as a portal without it.
+    fn read_one(
+        &self,
+        namespace: String,
+        key: String,
+    ) -> zbus::fdo::Result<zbus::Variant<'static>> {
+        if namespace == APPEARANCE && key == COLOR_SCHEME {
+            Ok(zbus::Variant::U32(self.scheme))
+        } else {
+            Err(zbus::fdo::Error::Failed(format!(
+                "no setting {namespace} {key}"
+            )))
+        }
+    }
+}
+
+/// The fake settings portal, connected to `bus` with a fixed colour scheme. Dropping it ends its connection.
+pub struct FakePortal {
+    _conn: zbus::Connection,
+}
+
+impl FakePortal {
+    /// Serves `scheme` (the portal's value: 1 = prefer dark, 2 = prefer light) on `bus`.
+    pub fn serve(bus: &PrivateBus, scheme: u32) -> Result<FakePortal> {
+        let conn = zbus::block_on(async {
+            zbus::connection::Builder::address(bus.address.as_str())
+                .serve_at(PORTAL_PATH, Portal { scheme })
+                .name(PORTAL_NAME)
+                .build()
+                .await
+        })
+        .context("the fake settings portal on the private bus")?;
+        Ok(FakePortal { _conn: conn })
     }
 }
 

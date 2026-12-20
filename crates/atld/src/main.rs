@@ -305,6 +305,11 @@ struct Args {
     /// On by default, so touch-only apps are usable with a mouse; `--mouse-touch false` is exact AOSP input.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     mouse_touch: bool,
+    /// Desktop adaptation: an app whose theme follows the system (DayNight / MODE_NIGHT_FOLLOW_SYSTEM) is dark when the desktop prefers dark: the global configuration's night bits are the desktop's colour scheme
+    /// (the settings portal's `org.freedesktop.appearance` `color-scheme`), as read at atld's start; none or an unreachable portal reads as light. AOSP's UiModeManager then answers MODE_NIGHT_AUTO.
+    /// On by default; `--follow-desktop-theme false` is exact AOSP's default, a configuration that is always UI_MODE_NIGHT_NO.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    follow_desktop_theme: bool,
     /// Desktop adaptation: an Esc the app leaves unhandled falls back to Back (the keyboard's key map gains ESCAPE `base: fallback BACK`; KeyCharacterMap.getFallbackAction), as a desktop keyboard has no Back key. Pinned AOSP maps plain Esc to nothing.
     /// On by default; `--esc-back false` is exact AOSP's map. Passed to the services, which serve the map.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -483,6 +488,24 @@ fn host_monitor() -> DisplayModel {
             DisplayModel::default()
         }
     }
+}
+
+/// The services' `--desktop-night` arguments for `--follow-desktop-theme`: none when off (the services keep AOSP's night, and the portal is not asked), else the desktop's colour scheme from `read`.
+/// A portal that is not there, or answers nothing usable, is no preference = light (AOSP's default), said once here; there is no retry.
+fn desktop_night_args(
+    follow: bool,
+    read: impl FnOnce() -> Result<atl_platform_host::ColorScheme, atl_platform_host::ColorSchemeError>,
+) -> Vec<OsString> {
+    if !follow {
+        return Vec::new();
+    }
+    let scheme = read().unwrap_or_else(|e| {
+        log(format_args!("color scheme: {e}; no preference, light"));
+        atl_platform_host::ColorScheme::NoPreference
+    });
+    log(format_args!("color scheme: {scheme:?}"));
+    let value = if scheme.is_dark() { "dark" } else { "light" };
+    vec!["--desktop-night".into(), value.into()]
 }
 
 /// The host's default network, read here (outside every sandbox, as a native program reads it: GIO reaches NetworkManager) for the system services' `Request::Network`: at their start and on each change they see.
@@ -4120,6 +4143,13 @@ fn run(a: &Args) -> Result<ExitCode> {
     if let Some(tag) = &locale {
         services_args.extend(["--locale".into(), tag.into()]);
     }
+    // the desktop's colour scheme, read here (outside every sandbox: the session bus's settings portal) before the services start, so the first configuration is right
+    {
+        use atl_platform_host::ColorSchemeSource;
+        services_args.extend(desktop_night_args(a.follow_desktop_theme, || {
+            atl_platform_host::PlatformColorScheme.color_scheme()
+        }));
+    }
     if a.no_ime_death_link {
         services_args.push("--no-ime-death-link".into());
     }
@@ -5023,6 +5053,40 @@ mod tests {
                 "--tilt-keys {mode} real={real}"
             );
         }
+    }
+
+    /// `--follow-desktop-theme` (default on) hands the services the desktop's colour scheme: dark only for "prefer dark" (portal value 1), light for no preference, prefer light and an unreachable portal; off hands nothing and never asks the portal.
+    #[test]
+    fn desktop_night_follows_the_setting_and_the_portal() {
+        use atl_platform_host::{ColorScheme, ColorSchemeError};
+        assert!(parse(&[]).follow_desktop_theme);
+        assert!(
+            !parse(&["--follow-desktop-theme", "false"]).follow_desktop_theme,
+            "the value is required and `false` clears it"
+        );
+        let night = |follow, read: Result<ColorScheme, ColorSchemeError>| {
+            desktop_night_args(follow, || read)
+                .iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            night(true, Ok(ColorScheme::PreferDark)),
+            ["--desktop-night", "dark"]
+        );
+        for light in [ColorScheme::NoPreference, ColorScheme::PreferLight] {
+            assert_eq!(night(true, Ok(light)), ["--desktop-night", "light"]);
+        }
+        assert_eq!(
+            night(true, Err(ColorSchemeError("no portal".into()))),
+            ["--desktop-night", "light"]
+        );
+        assert!(
+            desktop_night_args(false, || -> Result<ColorScheme, ColorSchemeError> {
+                panic!("the portal is not asked when the setting is off")
+            })
+            .is_empty()
+        );
     }
 
     /// The key tilt follows `--tilt-keys` (default `auto`) and whether the host lists an accelerometer; its knobs are refused by `off`, whatever the host has. Defaults: 30 deg, 250 ms, 20 ms (TiltConfig).

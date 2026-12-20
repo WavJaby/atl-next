@@ -88,7 +88,11 @@ impl ILocaleManager for LocaleService {
 
     fn r#getSystemLocales(&self) -> binder::Result<Option<LocaleList>> {
         atl_diag::answered(LOCALE_MANAGER, "getSystemLocales");
-        let config = global_configuration(&self.tasks.display(), self.tasks.locale());
+        let config = global_configuration(
+            &self.tasks.display(),
+            self.tasks.locale(),
+            self.tasks.night(),
+        );
         Ok(Some(LocaleList {
             tags: config.locale_list.unwrap_or_default(),
         }))

@@ -8,6 +8,8 @@ true
 true
 --network-as-wifi
 true
+--follow-desktop-theme
+true
 --tilt-keys
 auto
 --debug-overlay

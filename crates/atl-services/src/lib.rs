@@ -38,6 +38,7 @@ pub mod ducking;
 pub mod focus;
 pub mod ime_bind;
 pub mod memory_levels;
+pub mod night;
 pub mod observer_rules;
 pub mod package_settings;
 pub mod package_state;

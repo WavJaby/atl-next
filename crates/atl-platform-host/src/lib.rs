@@ -23,6 +23,8 @@ pub use atl_platform_host_linux::HostMemoryInfo as PlatformMemory;
 pub use atl_platform_host_linux::HostNetwork as PlatformNetwork;
 #[cfg(target_os = "linux")]
 pub use atl_platform_host_linux::IioSensors as PlatformSensors;
+#[cfg(target_os = "linux")]
+pub use atl_platform_host_linux::PortalColorScheme as PlatformColorScheme;
 /// What an app process's UI side reads from the desktop, as host paths the broker shows read-only at their own place: `wayland_socket()` (the compositor's) and `fontconfig_paths()` (config file + font dirs).
 #[cfg(target_os = "linux")]
 pub use atl_platform_host_linux::app_access;
@@ -85,6 +87,8 @@ fn implements_the_api() {
     launcher_entries::<PlatformLauncherEntries>();
     fn bit_tubes<T: BitTube>() {}
     bit_tubes::<PlatformBitTube>();
+    fn color_scheme<T: ColorSchemeSource>() {}
+    color_scheme::<PlatformColorScheme>();
 }
 
 /// The first monitor, from a connection let go at once; `None` where the desktop lists none. `Err`: no desktop answers.

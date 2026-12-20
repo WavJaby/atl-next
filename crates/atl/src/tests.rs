@@ -329,6 +329,7 @@ fn atl_run_plans_the_product_launch() {
         ("--esc-back", "true"),
         ("--exit-with-last-app", "true"),
         ("--network-as-wifi", "true"),
+        ("--follow-desktop-theme", "true"),
         ("--tilt-keys", "auto"),
         ("--debug-overlay", "off"),
         ("--ui", "gtk"),

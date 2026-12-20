@@ -74,6 +74,10 @@ struct Args {
     /// The desktop's UI language as a BCP-47 tag (atld: atl_platform_host::ui_locale). Omitted: none, and the global configuration takes activity.rs DEFAULT_LOCALE.
     #[arg(long)]
     locale: Option<String>,
+    /// Desktop adaptation: the global configuration's night bits follow the desktop's colour scheme (atld `--follow-desktop-theme`: its reading at start, `dark` or `light`); uimode.rs `Night::Desktop`.
+    /// Omitted: AOSP's default, UI_MODE_NIGHT_NO (`Night::No`).
+    #[arg(long, value_parser = ["light", "dark"])]
+    desktop_night: Option<String>,
     /// The directory holding the partitions (`system/`, `vendor/`, ...) as this process sees them: SystemConfig's system features are read from their `etc/{sysconfig,permissions}/*.xml`
     /// (atl_services_types::system_config), and the preinstalled packages scanned from their `priv-app/`, `app/` (atl_services_types::system_packages). Omitted: no feature, hasSystemFeature false for
     /// every name, no system package.
@@ -472,7 +476,13 @@ fn main() -> Result<()> {
     // the Tasks of the display: each app's window size (tasks.rs), read by the window service and the registry; the activity service creates each launch's Task here
     let tasks = Arc::new(
         atl_services::tasks::Tasks::new(monitor, a.declare_display, a.locale)
-            .map_err(anyhow::Error::msg)?,
+            .map_err(anyhow::Error::msg)?
+            .with_night(match a.desktop_night.as_deref() {
+                Some(scheme) => atl_services::night::Night::Desktop {
+                    dark: scheme == "dark",
+                },
+                None => atl_services::night::Night::No,
+            }),
     );
     // the display listeners of the apps (IDisplayManager.registerCallback): the display service takes them, the registry tells them of a change
     let display_callbacks = Arc::new(atl_services::display::DisplayCallbacks::default());
@@ -799,7 +809,7 @@ fn main() -> Result<()> {
     if !a.omit_service.iter().any(|s| s == UI_MODE) {
         binder::add_service(
             UI_MODE,
-            atl_services::uimode::new_binder(Arc::clone(&permissions)),
+            atl_services::uimode::new_binder(Arc::clone(&permissions), Arc::clone(&tasks)),
         )
         .context("addService uimode")?;
     }

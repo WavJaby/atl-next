@@ -73,6 +73,7 @@ pub use crate::desktop_bounds::OrientationReshape;
 use crate::desktop_bounds::{self, ActivityInput, reshaped_size};
 use crate::display::DisplayCallbacks;
 use crate::memory_levels;
+use crate::night::Night;
 use crate::package;
 use crate::packages::{PackageRecord, PackageTable, Packages, Permissions};
 use crate::pattern_matcher;
@@ -161,15 +162,15 @@ const ORIENTATION_PORTRAIT: i32 = 1;
 const ORIENTATION_LANDSCAPE: i32 = 2;
 const DENSITY_DEFAULT: f32 = 160.0;
 
-/// The global configuration's uiMode, the one source the `uimode` service answers from (uimode.rs): UI_MODE_TYPE_NORMAL (1) | UI_MODE_NIGHT_NO (0x10), what UiModeManagerService.updateConfigurationLocked
-/// writes for a normal device with the default night mode (config_defaultNightMode = MODE_NIGHT_NO). Following the desktop's dark appearance is a later setting.
-pub(crate) const GLOBAL_UI_MODE: i32 = 0x11;
-
 /// The global configuration a started app gets (ActivityTaskManagerService's `getGlobalConfiguration`), from the display model: font scale 1 (the `font_scale` setting's default), the locale (`locale`, the host's UI language tag; None: DEFAULT_LOCALE),
-/// and the display's density and size. The size is DisplayContent.computeScreenAppConfiguration:2462-2468 for the one display: dp = px / (dpi / 160), rounded; portrait when width <= height.
+/// the uiMode of `night` (uimode.rs, the one source the `uimode` service answers from too: UI_MODE_TYPE_NORMAL | the night bits), and the display's density and size. The size is DisplayContent.computeScreenAppConfiguration:2462-2468 for the one display: dp = px / (dpi / 160), rounded; portrait when width <= height.
 /// screenLayout: the AOSP rule from that dp, from the reset start (DisplayContent.java:2469-2471; screen_layout.rs), LAYOUTDIR of the locale (Configuration.setLayoutDirection:2419-2424; atl_fonts::is_right_to_left) and ROUND_NO (DisplayContent.java:2493-2496: no ATL display is round).
 /// The input fields stay undefined (0) until the platform layer supplies input. Shared with window.rs (the MergedConfiguration of a relayout).
-pub(crate) fn global_configuration(display: &DisplayModel, locale: Option<&str>) -> Configuration {
+pub(crate) fn global_configuration(
+    display: &DisplayModel,
+    locale: Option<&str>,
+    night: Night,
+) -> Configuration {
     let (width_dp, height_dp) = display_dp(display);
     let locale = locale.unwrap_or(DEFAULT_LOCALE);
     Configuration {
@@ -187,7 +188,7 @@ pub(crate) fn global_configuration(display: &DisplayModel, locale: Option<&str>)
         } else {
             ORIENTATION_LANDSCAPE
         },
-        ui_mode: GLOBAL_UI_MODE,
+        ui_mode: night.ui_mode(),
         // DisplayContent.computeScreenConfiguration:2486-2488: bounds = maxBounds = the display; computeScreenAppConfiguration:2458-2460: appBounds = the non-decor frame (no decor here
         // = the display) and the display's rotation as both. A process's resources (application context) carry this: ViewConfiguration's drawing-cache limit is 4 x maxBounds area
         // (ViewConfiguration.java:485), so empty maxBounds -> limit 0 -> every software-layer view "not displayed" (AB2's settings WebView).
@@ -284,10 +285,11 @@ pub(crate) fn sent_task_override<C: Clone + PartialEq>(
 pub(crate) fn task_configuration(
     display: &DisplayModel,
     locale: Option<&str>,
+    night: Night,
     size: TaskSize,
 ) -> Configuration {
     let over = task_override(display, size);
-    let mut config = global_configuration(display, locale);
+    let mut config = global_configuration(display, locale, night);
     config.screen_width_dp = over.screen_width_dp;
     config.screen_height_dp = over.screen_height_dp;
     config.smallest_screen_width_dp = over.smallest_screen_width_dp;
@@ -317,8 +319,8 @@ pub(crate) fn process_configuration<C: Clone + PartialEq>(
 ) -> Configuration {
     let display = tasks.display();
     match tasks.process_task(pid).and_then(|t| tasks.size(t)) {
-        Some(size) => task_configuration(&display, tasks.locale(), size),
-        None => global_configuration(&display, tasks.locale()),
+        Some(size) => task_configuration(&display, tasks.locale(), tasks.night(), size),
+        None => global_configuration(&display, tasks.locale(), tasks.night()),
     }
 }
 
@@ -1758,7 +1760,12 @@ impl Inner {
         }
         let display = self.tasks.display();
         let over = sent_task_override(&self.tasks, &display, task, size);
-        let new = Config::from(&task_configuration(&display, self.tasks.locale(), size));
+        let new = Config::from(&task_configuration(
+            &display,
+            self.tasks.locale(),
+            self.tasks.night(),
+            size,
+        ));
         let task_rect = || Rect {
             left: 0,
             top: 0,
@@ -1819,7 +1826,12 @@ impl Inner {
                                     // ActivityRecord.getProcessGlobalConfiguration:8617: the process's
                                     global: process_configuration(&self.tasks, entry.pid),
                                     override_config: over.clone(),
-                                    merged: task_configuration(&display, self.tasks.locale(), size),
+                                    merged: task_configuration(
+                                        &display,
+                                        self.tasks.locale(),
+                                        self.tasks.night(),
+                                        size,
+                                    ),
                                 }),
                                 activity_window_info: window_info(),
                                 config_changes: changes as i32,
@@ -6919,9 +6931,9 @@ mod tests {
     #[test]
     fn global_configuration_locale_is_the_host_tag_or_the_default() {
         let display = DisplayModel::default();
-        let config = global_configuration(&display, Some("zh-TW"));
+        let config = global_configuration(&display, Some("zh-TW"), Night::No);
         assert_eq!(config.locale_list.as_deref(), Some("zh-TW"));
-        let config = global_configuration(&display, None);
+        let config = global_configuration(&display, None, Night::No);
         assert_eq!(config.locale_list.as_deref(), Some("en-US"));
     }
 
@@ -6936,7 +6948,7 @@ mod tests {
             ..DisplayModel::default()
         };
         assert_eq!(
-            global_configuration(&phone, None).screen_layout,
+            global_configuration(&phone, None, Night::No).screen_layout,
             0x1000_0162
         );
         let tablet = DisplayModel {
@@ -6946,7 +6958,7 @@ mod tests {
             ..DisplayModel::default()
         };
         assert_eq!(
-            global_configuration(&tablet, None).screen_layout,
+            global_configuration(&tablet, None, Night::No).screen_layout,
             0x1000_0154
         );
         let task = TaskSize {
@@ -6954,7 +6966,10 @@ mod tests {
             height: 1000,
         };
         assert_eq!(task_override(&phone, task).screen_layout, 0x11);
-        assert_eq!(task_configuration(&phone, None, task).screen_layout, 0x151);
+        assert_eq!(
+            task_configuration(&phone, None, Night::No, task).screen_layout,
+            0x151
+        );
     }
 
     /// LAYOUTDIR from the locale (TextUtils.getLayoutDirectionFromLocale, TextUtils.java:2131-2138; Configuration.setLayoutDirection, Configuration.java:2419-2424) and ROUND_NO (DisplayContent.java:2493-2496), by hand: en-US is LTR (0x40); ar, he and fa are RTL (0x80) with the phone's SIZE and LONG; a Task of the display keeps the locale's bit and ROUND_NO: 0x11 | 0x80 | 0x100 = 0x191.
@@ -6967,12 +6982,12 @@ mod tests {
             ..DisplayModel::default()
         };
         assert_eq!(
-            global_configuration(&phone, Some("en-US")).screen_layout,
+            global_configuration(&phone, Some("en-US"), Night::No).screen_layout,
             0x1000_0162
         );
         for tag in ["ar", "he", "fa"] {
             assert_eq!(
-                global_configuration(&phone, Some(tag)).screen_layout,
+                global_configuration(&phone, Some(tag), Night::No).screen_layout,
                 0x1000_01A2,
                 "{tag}"
             );
@@ -6982,7 +6997,7 @@ mod tests {
             height: 1000,
         };
         assert_eq!(
-            task_configuration(&phone, Some("ar"), task).screen_layout,
+            task_configuration(&phone, Some("ar"), Night::No, task).screen_layout,
             0x191
         );
     }
@@ -7003,7 +7018,7 @@ mod tests {
             let display =
                 DisplayModel::of(monitor, Some(declared)).expect("411x914 dp is in bounds");
             assert_eq!((display.width, display.height), px);
-            let config = global_configuration(&display, None);
+            let config = global_configuration(&display, None, Night::No);
             assert_eq!(config.density_dpi, dpi);
             assert_eq!(
                 (config.screen_width_dp, config.screen_height_dp),
@@ -7021,7 +7036,7 @@ mod tests {
             height: 900,
             ..DisplayModel::default()
         };
-        let w = global_configuration(&display, None).window_configuration;
+        let w = global_configuration(&display, None, Night::No).window_configuration;
         let want = Rect {
             left: 0,
             top: 0,
@@ -7032,6 +7047,28 @@ mod tests {
             (w.bounds, w.app_bounds, w.max_bounds),
             (want.clone(), Some(want.clone()), want)
         );
+    }
+
+    /// Configuration.java: uiMode = TYPE_NORMAL 0x01 | NIGHT_NO 0x10 (AOSP's default, 0x11) or NIGHT_YES 0x20 (0x21). The global configuration and a Task's merged one carry the night state's bits; following a light desktop equals the default.
+    #[test]
+    fn ui_mode_of_the_configuration_is_the_night_states() {
+        let display = DisplayModel::default();
+        let size = TaskSize {
+            width: 800,
+            height: 600,
+        };
+        for (night, want) in [
+            (Night::No, 0x11),
+            (Night::Desktop { dark: false }, 0x11),
+            (Night::Desktop { dark: true }, 0x21),
+        ] {
+            assert_eq!(global_configuration(&display, None, night).ui_mode, want);
+            assert_eq!(
+                task_configuration(&display, None, night, size).ui_mode,
+                want,
+                "a Task's configuration keeps the global uiMode"
+            );
+        }
     }
 
     /// Counts requestFinish calls; `fail` answers each with DEAD_OBJECT (the app died before the oneway call landed).

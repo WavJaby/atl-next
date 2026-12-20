@@ -847,7 +847,12 @@ impl IWindowSession for Session {
                 // WindowState.getProcessGlobalConfiguration: the session's process configuration (ViewRootImpl hands a differing global to the process)
                 global: activity::process_configuration(&self.tasks, self.agent.process.pid),
                 override_config: activity::sent_task_override(&self.tasks, &display, task, size),
-                merged: activity::task_configuration(&display, self.tasks.locale(), size),
+                merged: activity::task_configuration(
+                    &display,
+                    self.tasks.locale(),
+                    self.tasks.night(),
+                    size,
+                ),
             },
             surface_control: surface.unwrap_or_default(),
             insets_state: window_insets(&self.tasks, &client),
@@ -1081,12 +1086,12 @@ pub fn notify_resized(tasks: &Tasks<SpIBinder>, task: TaskId) -> usize {
         // global = the window's process configuration (WindowState.getProcessGlobalConfiguration); ViewRootImpl hands a differing one to the process
         let global = match tasks.window_pid(client) {
             Some(pid) => activity::process_configuration(tasks, pid),
-            None => activity::global_configuration(&display, tasks.locale()),
+            None => activity::global_configuration(&display, tasks.locale(), tasks.night()),
         };
         let merged = MergedConfiguration {
             global,
             override_config: activity::sent_task_override(tasks, &display, task, size),
-            merged: activity::task_configuration(&display, tasks.locale(), size),
+            merged: activity::task_configuration(&display, tasks.locale(), tasks.night(), size),
         };
         let window = match client
             .clone()
