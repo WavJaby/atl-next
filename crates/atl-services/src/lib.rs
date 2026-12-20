@@ -129,6 +129,8 @@ mod job_timing;
 #[cfg(feature = "converter")]
 pub mod key_attestation;
 #[cfg(feature = "converter")]
+pub mod launcher_entries;
+#[cfg(feature = "converter")]
 pub mod legacy_permission;
 #[cfg(feature = "converter")]
 pub mod locale;

@@ -77,6 +77,7 @@ mod app_sizes;
 mod applog;
 mod cacerts;
 mod code_swap;
+mod desktop;
 mod host_props;
 mod inherit;
 mod installed_code;
@@ -95,6 +96,12 @@ struct Args {
     /// At start, package dirs of the old single tree (`device/data/{app,user/0,user_de/0}/<package>`, `device/external/<package>`) are renamed into `apps/<package>/`; a package present in both is not started.
     #[arg(long, value_name = "DIR")]
     data_root: Option<PathBuf>,
+    /// Where the installed apps' launcher entries and icons go, in place of the desktop's data home (`$XDG_DATA_HOME`, else `~/.local/share`); `none`: no entries are written.
+    #[arg(long, value_name = "DIR|none")]
+    desktop_home: Option<OsString>,
+    /// The boot's `LauncherSync` removes nothing: the deliberate-failure check of the desktop-entry gate (test only).
+    #[arg(long)]
+    no_desktop_sync: bool,
     /// atl-binderd executable.
     #[arg(long)]
     binderd: PathBuf,
@@ -1161,11 +1168,12 @@ struct Staged {
     in_place: Option<String>,
 }
 
-/// One committed package: its uid, and whether its code lies in a partition (a system scan) rather than /data/app.
-#[derive(Clone, Copy)]
+/// One committed package: its uid, whether its code lies in a partition (a system scan) rather than /data/app, and that code dir's Android path.
+#[derive(Clone)]
 struct Committed {
     uid: u32,
     system: bool,
+    code: String,
 }
 
 /// PackageInstallerSession's uniform naming in `dir`: each staged `.apk` file renamed to its `names` entry. Every staged APK is named exactly once and every target is `base.apk` or
@@ -1366,6 +1374,8 @@ impl Host {
         let i = &self.installd;
         let lib = LIB_DIR_NAME;
         {
+            // parsed in place: the installed code's own path, so its stamp is the one its entries carry
+            let icons = self.icon_option(&at.to_string_lossy(), host_dir, !installed)?;
             std::fs::create_dir_all(host_dir.join(lib))?;
             let install_dir = self.root.root.join("install");
             let frames = install_dir.join(format!("{session}.frames"));
@@ -1404,6 +1414,7 @@ impl Host {
                 args: installed
                     .then(|| OsString::from("--installed"))
                     .into_iter()
+                    .chain(icons)
                     .chain(i.options.iter().cloned())
                     .chain([at.as_os_str().to_owned(), at.join(lib).into_os_string()])
                     .collect(),
@@ -1508,7 +1519,7 @@ impl Host {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(package)
-                .copied();
+                .cloned();
             // an update: the same package at the same uid, a system package's included (its scan committed it; install.rs `update` checks the signer)
             ensure!(
                 installed.is_none_or(|c| c.uid == uid),
@@ -1566,7 +1577,14 @@ impl Host {
         i.committed
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(package.to_owned(), Committed { uid, system: false });
+            .insert(
+                package.to_owned(),
+                Committed {
+                    uid,
+                    system: false,
+                    code: format!("{DATA_APP}/{package}"),
+                },
+            );
         log(format_args!("installed {package}: uid {uid}"));
         Ok(())
     }
@@ -1607,6 +1625,7 @@ impl Host {
                         .collect(),
                     [OsString::from("--installed")]
                         .into_iter()
+                        .chain(self.icon_option(dir, &host_dir, false)?)
                         .chain(i.options.iter().cloned())
                         .chain([OsString::from(dir), lib.into_os_string()])
                         .collect(),
@@ -1624,9 +1643,9 @@ impl Host {
                 (
                     index.to_string(),
                     i.mounts.iter().chain(&i.scan_mounts).cloned().collect(),
-                    i.options
-                        .iter()
-                        .cloned()
+                    self.icon_option(dir, &self.code_dir(dir), false)?
+                        .into_iter()
+                        .chain(i.options.iter().cloned())
                         .chain([OsString::from(dir)])
                         .collect(),
                 )
@@ -1705,9 +1724,12 @@ impl Host {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(package)
-            .copied();
+            .cloned();
         // a /data copy may replace the system copy of its name at the same uid: the update the boot scan kept (install.rs `scan`); anything else is a duplicate
-        let updates_system = on_data && scanned_as.is_some_and(|c| c.system && c.uid == uid);
+        let updates_system = on_data
+            && scanned_as
+                .as_ref()
+                .is_some_and(|c| c.system && c.uid == uid);
         ensure!(
             scanned_as.is_none() || updates_system,
             "{package}: already installed"
@@ -1735,6 +1757,7 @@ impl Host {
                 Committed {
                     uid,
                     system: !on_data,
+                    code: dir.to_owned(),
                 },
             );
         log(format_args!("scanned {package}: uid {uid}, code {dir}"));
@@ -2023,6 +2046,10 @@ struct Host {
     app_logs: Mutex<Vec<std::thread::JoinHandle<()>>>,
     /// The desktop's notification service: the services' `Notify` / `Withdraw` requests land here (notifications plan N2: the sandboxed services have no session bus).
     notifications: PlatformNotifications,
+    /// The desktop's launcher entries of this data root's apps.
+    desktop: desktop::Desktop,
+    /// test only: false = `LauncherSync` removes nothing
+    desktop_sync: bool,
     /// Packages whose post found no notification service, logged once each.
     unshown: Mutex<BTreeSet<String>>,
     /// Packages [`atl_data_root::migrate`] refused (data in both trees): never started this run.
@@ -2448,13 +2475,13 @@ impl Host {
 
     /// The services' start request: ProcessList.startProcessLocked's Process.start, as a fork of the zygote.
     fn start_app(self: &Arc<Self>, req: &StartRequest) -> Result<i32> {
-        let Committed { uid, system } = self
+        let Committed { uid, system, .. } = self
             .installd
             .committed
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&req.package)
-            .copied()
+            .cloned()
             .with_context(|| format!("{}: not an installed package", req.package))?;
         ensure!(
             uid == req.uid,
@@ -2614,7 +2641,7 @@ impl Host {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .get(&pid)
-                        .copied();
+                        .cloned();
                     if seen.is_some() || Instant::now() >= deadline {
                         break seen;
                     }
@@ -2821,6 +2848,56 @@ impl Host {
         })
     }
 
+    /// The host dir of package code at Android path `code`: /data/app's is the data root's, a partition's lies in the runtime root.
+    fn code_dir(&self, code: &str) -> PathBuf {
+        match code
+            .strip_prefix(DATA_APP)
+            .and_then(|n| n.strip_prefix('/'))
+        {
+            Some(name) => self.root.package(name, atl_data_root::Item::Apk),
+            None => self.root.root.join(code.trim_start_matches('/')),
+        }
+    }
+
+    /// Control `LauncherEntries`: the entry carries the installed code's stamp, what a later start compares to skip the icons' render.
+    fn launcher_entries(
+        &self,
+        package: &str,
+        app: (i32, i32),
+        entries: Vec<control::LauncherActivityEntry>,
+    ) -> Result<()> {
+        let code = self
+            .installd
+            .committed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(package)
+            .map(|c| c.code.clone())
+            .with_context(|| format!("{package}: not an installed package"))?;
+        let stamp = installed_code::stamp(&code, &self.code_dir(&code))?;
+        self.desktop.publish(
+            &atl_data_root::system_dir(&self.root.data_root),
+            package,
+            stamp,
+            app,
+            entries,
+        )
+    }
+
+    /// The installer's `--launcher-icons` argument for the code at Android path `code`, when its icons are not installed (`fresh`: new code, always drawn).
+    fn icon_option(&self, code: &str, host_dir: &Path, fresh: bool) -> Result<Option<OsString>> {
+        let draw = if fresh {
+            self.desktop.enabled()
+        } else {
+            self.desktop
+                .needs_icons(&installed_code::stamp(code, host_dir)?)
+        };
+        Ok(draw.then(|| {
+            log(format_args!("desktop: render icons: {code}"));
+            format!("--launcher-icons={}", desktop::ICON_PX).into()
+        }))
+    }
+
     /// Withdraws notification `key`; whether one of it was shown.
     fn withdraw(&self, key: &str) -> Result<bool> {
         Ok(self.notifications.withdraw(key)?)
@@ -2877,6 +2954,20 @@ fn answerer(host: Arc<Host>) -> impl FnMut(Request) -> Response + Send + 'static
             Request::Withdraw { key } => host
                 .withdraw(&key)
                 .map(|shown| Response::Withdrawn { shown }),
+            Request::LauncherEntries {
+                package,
+                category,
+                flags,
+                entries,
+            } => host
+                .launcher_entries(&package, (category, flags), entries)
+                .map(|()| Response::Noted),
+            Request::LauncherSync { packages } => if host.desktop_sync {
+                host.desktop.sync(&packages)
+            } else {
+                Ok(())
+            }
+            .map(|()| Response::Noted),
             Request::LastAppEnded { pid, finished } => {
                 host.last_app_ended(pid, finished);
                 Ok(Response::Noted)
@@ -3933,6 +4024,12 @@ fn run(a: &Args) -> Result<ExitCode> {
             log(format_args!("notification: tier {}", n.tier().label()));
             n
         },
+        desktop: desktop::Desktop::new(
+            a.desktop_home.as_deref(),
+            &r.data_root,
+            atl::client_beside(&std::env::current_exe().context("atld's own path")?),
+        )?,
+        desktop_sync: !a.no_desktop_sync,
         unshown: Mutex::new(BTreeSet::new()),
         unmigrated,
         installd: Installd {

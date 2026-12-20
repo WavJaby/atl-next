@@ -312,8 +312,15 @@ fn atl_run_plans_the_product_launch() {
     let root = install_root("run");
     let data = scratch("run-data");
     let target = run::Target::parse("org.example.app", &[]).unwrap();
-    let (atld, argv) =
-        run::plan(&root, &data, &target, Landlock::Required, TiltKeys::Auto).unwrap();
+    let (atld, argv) = run::plan(
+        &root,
+        &data,
+        None,
+        &target,
+        Landlock::Required,
+        TiltKeys::Auto,
+    )
+    .unwrap();
     assert_eq!(atld, root.join(Input::Atld.rel()));
     let argv = strings(argv);
     for (flag, want) in [
@@ -332,7 +339,7 @@ fn atl_run_plans_the_product_launch() {
     assert!(values(&argv, "--package").is_empty());
     // `atl run --tilt-keys on|off` reaches atld as its own value
     for mode in [TiltKeys::On, TiltKeys::Off] {
-        let (_, argv) = run::plan(&root, &data, &target, Landlock::Required, mode).unwrap();
+        let (_, argv) = run::plan(&root, &data, None, &target, Landlock::Required, mode).unwrap();
         assert_eq!(values(&strings(argv), "--tilt-keys"), [mode.to_string()]);
     }
     assert_eq!(
@@ -343,7 +350,15 @@ fn atl_run_plans_the_product_launch() {
     std::fs::write(data.join(".format"), "2\n").unwrap();
     let err = format!(
         "{:#}",
-        run::plan(&root, &data, &target, Landlock::Required, TiltKeys::Auto).unwrap_err()
+        run::plan(
+            &root,
+            &data,
+            None,
+            &target,
+            Landlock::Required,
+            TiltKeys::Auto
+        )
+        .unwrap_err()
     );
     assert!(err.contains("format 2"), "{err}");
     assert!(run::Target::parse("not a package", &[]).is_err());
@@ -360,7 +375,7 @@ fn the_landlock_setting_reaches_atld_through_the_one_composer() {
     let target = run::Target::parse("org.example.app", &[]).unwrap();
     let argv_of = |mode| {
         strings(
-            run::plan(&root, &data, &target, mode, TiltKeys::Auto)
+            run::plan(&root, &data, None, &target, mode, TiltKeys::Auto)
                 .unwrap()
                 .1,
         )

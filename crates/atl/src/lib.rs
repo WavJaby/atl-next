@@ -13,7 +13,7 @@ pub use argv::{Session, atld_argv, keyboard_rows};
 pub use manifest::{Entry, Manifest};
 pub use table::{
     ABSOLUTE_LINKS, BOOT_DIR, Component, FILES_DIR, Input, KEYBOARD_FILES, Kind, MANIFEST,
-    PRODUCT_BINS, keyboard_path,
+    PRODUCT_BINS, client_beside, keyboard_path,
 };
 pub use tree::{Abi, Error, Tree};
 

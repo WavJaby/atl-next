@@ -1404,6 +1404,8 @@ struct Pending {
 /// The PackageManager's side of setEnabledSettings: the events sink, PMS's start time (the broadcast delay) and the pending broadcasts.
 struct ComponentChanges {
     events: Option<Arc<dyn PackageEvents>>,
+    /// where a package's changed launcher activities go (PACKAGE_CHANGED)
+    launcher: Option<Arc<crate::install::Installer>>,
     /// registerPackageMonitorCallback's callbacks: they hear each PACKAGE_CHANGED too
     monitors: Arc<PackageMonitors>,
     started: Instant,
@@ -1414,6 +1416,7 @@ impl Default for ComponentChanges {
     fn default() -> Self {
         ComponentChanges {
             events: None,
+            launcher: None,
             monitors: Arc::default(),
             started: Instant::now(),
             pending: Arc::default(),
@@ -1492,12 +1495,13 @@ impl PackageManager {
     /// Where an app's PackageInstaller session goes: the install path, the activity manager for the broadcasts and the status, `stages` = /data/app's host dir, `reserved` = the highest
     /// `--package` session id.
     pub fn with_installer(
-        self,
+        mut self,
         installer: Arc<crate::install::Installer>,
         activity: crate::activity::ActivityManager,
         stages: std::path::PathBuf,
         reserved: i32,
     ) -> Self {
+        self.changes.launcher = Some(Arc::clone(&installer));
         // set once: the first engine stands
         let _ = self
             .sessions
@@ -1629,6 +1633,7 @@ impl PackageManager {
             self.changes.pending().packages.remove(&c.package);
             send_package_changed(
                 self.changes.events.as_deref(),
+                self.changes.launcher.as_deref(),
                 &self.changes.monitors,
                 &packages,
                 p,
@@ -1646,6 +1651,7 @@ impl PackageManager {
 /// flags or target, to the registrants that may see `p` (getVisibilityAllowLists); then [`package_changed_sends`] through `events` and the force stop AMS does on a broadcast without DONT_KILL_APP.
 fn send_package_changed(
     events: Option<&dyn PackageEvents>,
+    launcher: Option<&crate::install::Installer>,
     monitors: &PackageMonitors,
     packages: &Packages,
     p: &PackageRecord,
@@ -1655,6 +1661,9 @@ fn send_package_changed(
     let mut monitor = package_changed_intent(p, components.to_vec(), dont_kill, None);
     monitor.flags = 0;
     monitors.notify(&monitor, |uid| packages.visible(uid, p.name()).is_some());
+    if let Some(launcher) = launcher {
+        launcher.launcher_changed(p.name());
+    }
     let Some(events) = events else {
         return;
     };
@@ -1695,6 +1704,7 @@ impl ComponentChanges {
         };
         let (pending, packages) = (Arc::clone(&self.pending), Arc::clone(packages));
         let monitors = Arc::clone(&self.monitors);
+        let launcher = self.launcher.clone();
         let spawned = std::thread::Builder::new()
             .name("pm-pending-broadcast".into())
             .spawn(move || {
@@ -1711,6 +1721,7 @@ impl ComponentChanges {
                     if let Some(p) = packages.by_name(&name) {
                         send_package_changed(
                             Some(events.as_ref()),
+                            launcher.as_deref(),
                             &monitors,
                             &packages,
                             p,

@@ -55,6 +55,8 @@ pub fn run(root: &Path, built: &Built) -> Result<Verdict> {
     cmd.arg("run")
         .arg("--data-root")
         .arg(&data_root)
+        .arg("--desktop-home")
+        .arg(scratch.join("desktop-home"))
         .args(&apks)
         .env("WAYLAND_DISPLAY", &nested.socket)
         .env("DBUS_SESSION_BUS_ADDRESS", session_bus::no_bus(&scratch));

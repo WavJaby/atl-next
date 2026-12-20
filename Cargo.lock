@@ -953,6 +953,7 @@ name = "atld"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "atl",
  "atl-android-paths",
  "atl-apk-sig",
  "atl-binderd",

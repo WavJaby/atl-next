@@ -106,12 +106,16 @@ pub struct LauncherPrefs {
 /// The desktop's launcher entries for the apps of one data root. A root's files are told apart by the entry's `X-ATL-DataRoot`; calls never touch another root's.
 pub trait LauncherEntries: Send + Sync {
     /// Writes `app`'s record, icons (when given) and entries; an app with no entries is [`Self::remove`]. `prefs.enabled == false` writes the record and icons only.
+    /// True: a file was written or removed. A file that already holds what would be written is left alone (no desktop rescan on a repeated publish).
     fn publish(
         &self,
         root: &Path,
         app: &LauncherApp,
         prefs: LauncherPrefs,
-    ) -> Result<(), LauncherError>;
+    ) -> Result<bool, LauncherError>;
+
+    /// Does a record of `root` carry `stamp` with every entry's icon installed: the code of that stamp needs no new icon render.
+    fn rendered(&self, root: &Path, stamp: &str) -> Result<bool, LauncherError>;
 
     /// Re-renders `package`'s entries from its record under `prefs`; false when the root holds no record of it.
     fn apply(

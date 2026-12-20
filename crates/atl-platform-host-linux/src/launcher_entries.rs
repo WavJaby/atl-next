@@ -313,8 +313,11 @@ fn exec_arg(arg: &str) -> Result<String> {
     Ok(out)
 }
 
-/// Writes `bytes` to `path` through a temp file in the same directory and a rename.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+/// Writes `bytes` to `path` through a temp file in the same directory and a rename, unless `path` already holds them. True: written.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<bool> {
+    if std::fs::read(path).is_ok_and(|old| old == bytes) {
+        return Ok(false);
+    }
     let dir = path.parent().unwrap_or(Path::new("."));
     io("creating", dir, std::fs::create_dir_all(dir))?;
     let name = path
@@ -325,13 +328,16 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     io("writing", &tmp, std::fs::write(&tmp, bytes))?;
     io("renaming to", path, std::fs::rename(&tmp, path)).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
-    })
+    })?;
+    Ok(true)
 }
 
-fn remove_if_exists(path: &Path) -> Result<()> {
+/// True: a file was there and is gone.
+fn remove_if_exists(path: &Path) -> Result<bool> {
     match std::fs::remove_file(path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => io("removing", path, Err(e)),
-        _ => Ok(()),
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => io("removing", path, Err(e)),
     }
 }
 
@@ -365,11 +371,11 @@ impl FdoLauncherEntries {
     }
 
     /// Removes `file_id`'s entry when it is `root`'s (a foreign or other root's file stays).
-    fn remove_entry(&self, file_id: &str, root: &Path) -> Result<()> {
+    fn remove_entry(&self, file_id: &str, root: &Path) -> Result<bool> {
         if self.owned(file_id, root)? == Some(true) {
-            remove_if_exists(&self.entry_path(file_id))?;
+            return remove_if_exists(&self.entry_path(file_id));
         }
-        Ok(())
+        Ok(false)
     }
 
     /// `root`'s entries on disk: (file id, package) of every `atl.*.desktop` carrying this root's `X-ATL-DataRoot`.
@@ -416,21 +422,22 @@ impl FdoLauncherEntries {
             })
     }
 
-    /// Writes (`enabled`) or removes every entry of `app`.
-    fn render(&self, root: &Path, app: &LauncherApp, prefs: LauncherPrefs) -> Result<()> {
+    /// Writes (`enabled`) or removes every entry of `app`; true: a file changed.
+    fn render(&self, root: &Path, app: &LauncherApp, prefs: LauncherPrefs) -> Result<bool> {
+        let mut changed = false;
         for index in 0..app.entries.len() {
             let id = file_id(&app.app_id, index);
-            if prefs.enabled {
+            changed |= if prefs.enabled {
                 let text = desktop_entry(app, index, root, prefs)?;
-                write_atomic(&self.entry_path(&id), text.as_bytes())?;
+                write_atomic(&self.entry_path(&id), text.as_bytes())?
             } else {
-                self.remove_entry(&id, root)?;
-            }
+                self.remove_entry(&id, root)?
+            };
         }
-        Ok(())
+        Ok(changed)
     }
 
-    fn publish_inner(&self, root: &Path, app: &LauncherApp, prefs: LauncherPrefs) -> Result<()> {
+    fn publish_inner(&self, root: &Path, app: &LauncherApp, prefs: LauncherPrefs) -> Result<bool> {
         check_name(&app.package)?;
         check_name(&app.app_id)?;
         utf8_path(&app.atl)?;
@@ -452,17 +459,18 @@ impl FdoLauncherEntries {
                 return Err(DesktopError::Foreign(path, other));
             }
         }
+        let mut changed = false;
         for (index, entry) in app.entries.iter().enumerate() {
             if let Some(png) = &entry.icon_png {
-                write_atomic(&self.icon_path(&file_id(&app.app_id, index)), png)?;
+                changed |= write_atomic(&self.icon_path(&file_id(&app.app_id, index)), png)?;
             }
         }
         // entries the previous record had beyond the new list
         if let Some(old) = self.read_record(root, &app.package)? {
             for index in app.entries.len()..old.entries.len() {
                 let id = file_id(&old.app_id, index);
-                self.remove_entry(&id, root)?;
-                remove_if_exists(&self.icon_path(&id))?;
+                changed |= self.remove_entry(&id, root)?;
+                changed |= remove_if_exists(&self.icon_path(&id))?;
             }
         }
         let record = toml::to_string(app).map_err(|e| DesktopError::Io {
@@ -470,11 +478,12 @@ impl FdoLauncherEntries {
             path: record_path(root, &app.package),
             source: std::io::Error::other(e),
         })?;
-        write_atomic(&record_path(root, &app.package), record.as_bytes())?;
-        self.render(root, app, prefs)
+        changed |= write_atomic(&record_path(root, &app.package), record.as_bytes())?;
+        changed |= self.render(root, app, prefs)?;
+        Ok(changed)
     }
 
-    fn remove_inner(&self, root: &Path, package: &str) -> Result<()> {
+    fn remove_inner(&self, root: &Path, package: &str) -> Result<bool> {
         check_name(package)?;
         let mut ids: Vec<String> = self
             .entries_of(root)?
@@ -490,13 +499,42 @@ impl FdoLauncherEntries {
                 }
             }
         }
+        let mut changed = false;
         for id in &ids {
-            self.remove_entry(id, root)?;
+            changed |= self.remove_entry(id, root)?;
         }
         for id in &ids {
-            remove_if_exists(&self.icon_path(id))?;
+            changed |= remove_if_exists(&self.icon_path(id))?;
         }
-        remove_if_exists(&record_path(root, package))
+        changed |= remove_if_exists(&record_path(root, package))?;
+        Ok(changed)
+    }
+
+    fn rendered_inner(&self, root: &Path, stamp: &str) -> Result<bool> {
+        let dir = root.join("desktop");
+        let read = match std::fs::read_dir(&dir) {
+            Ok(r) => r,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return io("reading", &dir, Err(e)),
+        };
+        for item in read.flatten() {
+            let name = item.file_name();
+            let Some(package) = name
+                .to_string_lossy()
+                .strip_suffix(".toml")
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            // an unreadable record renders anew and is rewritten
+            if let Ok(Some(app)) = self.read_record(root, &package)
+                && app.stamp == stamp
+            {
+                return Ok((0..app.entries.len())
+                    .all(|i| self.icon_path(&file_id(&app.app_id, i)).is_file()));
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -506,8 +544,12 @@ impl LauncherEntries for FdoLauncherEntries {
         root: &Path,
         app: &LauncherApp,
         prefs: LauncherPrefs,
-    ) -> std::result::Result<(), LauncherError> {
+    ) -> std::result::Result<bool, LauncherError> {
         Ok(self.publish_inner(root, app, prefs)?)
+    }
+
+    fn rendered(&self, root: &Path, stamp: &str) -> std::result::Result<bool, LauncherError> {
+        Ok(self.rendered_inner(root, stamp)?)
     }
 
     fn apply(
@@ -525,7 +567,8 @@ impl LauncherEntries for FdoLauncherEntries {
     }
 
     fn remove(&self, root: &Path, package: &str) -> std::result::Result<(), LauncherError> {
-        Ok(self.remove_inner(root, package)?)
+        self.remove_inner(root, package)?;
+        Ok(())
     }
 
     fn retain(

@@ -38,6 +38,56 @@ pub fn data_packages(data_root: &Path) -> Vec<String> {
     packages
 }
 
+/// The identity of the code dir `host_dir` at Android path `code`, the launcher entries' `X-ATL-Stamp`: each APK's name, length and mtime (links followed: a partition's files are links to the
+/// runtime's), so no APK is read at a start. An install renames a new staged dir into place; a copy that loses the mtimes costs one icon render.
+pub fn stamp(code: &str, host_dir: &Path) -> Result<String> {
+    let mut files = apks_followed(host_dir)?;
+    files.sort();
+    // FNV-1a 64: stable across toolchains (std's hasher is not promised to be)
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut eat = |bytes: &[u8]| {
+        for b in bytes.iter().chain(&[0]) {
+            hash = (hash ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    eat(code.as_bytes());
+    for (name, len, mtime, nanos) in files {
+        eat(name.as_bytes());
+        for n in [len.cast_signed(), mtime, nanos] {
+            eat(&n.to_le_bytes());
+        }
+    }
+    Ok(format!("{hash:016x}"))
+}
+
+/// (name, length, mtime s, mtime ns) of every `.apk` in `code`, or of `code` itself when it is one (framework-res, package `android`), links followed.
+fn apks_followed(code: &Path) -> Result<Vec<(String, u64, i64, i64)>> {
+    let reading = |p: &Path| format!("reading {}", p.display());
+    let paths = if std::fs::metadata(code)
+        .with_context(|| reading(code))?
+        .is_dir()
+    {
+        std::fs::read_dir(code)
+            .with_context(|| reading(code))?
+            .map(|e| e.map(|e| e.path()))
+            .collect::<std::io::Result<Vec<_>>>()?
+    } else {
+        vec![code.to_owned()]
+    };
+    let mut out = Vec::new();
+    for path in paths {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if name.ends_with(".apk") {
+            let m = std::fs::metadata(&path).with_context(|| reading(&path))?;
+            out.push((name, m.len(), m.mtime(), m.mtime_nsec()));
+        }
+    }
+    Ok(out)
+}
+
 /// The installed package under `data_root` whose code dir holds exactly `files` (the session's APKs), each once, by content; None when no package does. Packages are tried in name order.
 pub fn unchanged(data_root: &Path, files: &[PathBuf]) -> Result<Option<String>> {
     let Ok(entries) = std::fs::read_dir(data_root.join("apps")) else {
@@ -215,6 +265,20 @@ mod tests {
             put(&d.join("src/b.apk"), b"same"),
         ];
         assert_eq!(unchanged(&d, &files).expect("once"), None);
+    }
+
+    /// The same files give the same stamp; another content length, name or Android dir another one.
+    #[test]
+    fn a_stamp_names_the_dir_and_its_apks() {
+        let d = scratch("stamp");
+        let base = put(&d.join("code/base.apk"), b"base");
+        let one = stamp("dir-a", &d.join("code")).expect("stamp");
+        assert_eq!(one, stamp("dir-a", &d.join("code")).expect("stamp"));
+        assert_ne!(one, stamp("dir-b", &d.join("code")).expect("stamp"));
+        let file = stamp("file", &base).expect("one file");
+        assert_eq!(file, stamp("file", &base).expect("one file"));
+        std::fs::write(&base, b"longer").expect("write");
+        assert_ne!(one, stamp("dir-a", &d.join("code")).expect("stamp"));
     }
 
     /// No apps dir (a fresh data root), and a package with data but no code -> None.

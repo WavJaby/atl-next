@@ -80,10 +80,11 @@ struct PackageFile {
     path: PathBuf,
 }
 
-/// atld's program and arguments for `target` on the install root `install` with `data_root`, the Landlock layer `landlock` (`atl run --landlock`) and the key tilt `tilt_keys` (`atl run --tilt-keys`): stamps the data root, writes the package file, composes the command.
+/// atld's program and arguments for `target` on the install root `install` with `data_root`, the desktop home `desktop_home` (`atl run --desktop-home`), the Landlock layer `landlock` (`atl run --landlock`) and the key tilt `tilt_keys` (`atl run --tilt-keys`): stamps the data root, writes the package file, composes the command.
 pub fn plan(
     install: &Path,
     data_root: &Path,
+    desktop_home: Option<std::ffi::OsString>,
     target: &Target,
     landlock: Landlock,
     tilt_keys: TiltKeys,
@@ -93,6 +94,7 @@ pub fn plan(
     let run_dir = data_root.join("run");
     std::fs::create_dir_all(&run_dir).with_context(|| format!("creating {}", run_dir.display()))?;
     let mut session = Session::product(run_dir.join("root"), data_root.to_path_buf());
+    session.desktop_home = desktop_home;
     session.landlock = landlock;
     session.tilt_keys = tilt_keys;
     session.launch = Some(target.package().to_owned());

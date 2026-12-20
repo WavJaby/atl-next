@@ -233,3 +233,16 @@ pub const KEYBOARD_FILES: [(&str, &str); 3] = [
 pub fn keyboard_path(file: &str, dir: &str) -> String {
     format!("{}/{dir}/{file}", atl_android_paths::SYSTEM)
 }
+
+/// The `atl` client that goes with the atld at `atld`: `<root>/bin/atl` when atld sits at its place in an install root, else the one beside it (a build dir).
+pub fn client_beside(atld: &std::path::Path) -> std::path::PathBuf {
+    let place = std::path::Path::new(Input::Atld.rel());
+    match atld
+        .ends_with(place)
+        .then(|| atld.ancestors().nth(place.components().count()))
+        .flatten()
+    {
+        Some(root) => root.join(PRODUCT_BINS[0].1),
+        None => atld.with_file_name(PRODUCT_BINS[0].0),
+    }
+}

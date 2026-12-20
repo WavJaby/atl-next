@@ -185,6 +185,42 @@ impl crate::notification::DesktopNotifications for ControlSocket {
     }
 }
 
+/// The control socket's launcher half: what atld writes the desktop's entries from (launcher_entries.rs). A refusal is logged, never a failure of the install or the call that changed the list.
+#[cfg(feature = "converter")]
+impl ControlSocket {
+    /// `p`'s launcher activities are `entries` now.
+    pub fn launcher_entries(
+        &self,
+        p: &crate::packages::PackageRecord,
+        entries: Vec<control::LauncherActivityEntry>,
+    ) {
+        self.noted(
+            "launcher entries",
+            &Request::LauncherEntries {
+                package: p.name().to_owned(),
+                category: p.app().category,
+                flags: p.app().flags,
+                entries,
+            },
+        );
+    }
+
+    /// `packages` are all that have entries.
+    pub fn launcher_sync(&self, packages: Vec<String>) {
+        self.noted("launcher sync", &Request::LauncherSync { packages });
+    }
+
+    fn noted(&self, what: &str, request: &Request) {
+        let failed = match self.call(request) {
+            Ok(Response::Noted) => return,
+            Ok(Response::Error { message }) => message,
+            Ok(other) => format!("answered {other:?}"),
+            Err(e) => e.to_string(),
+        };
+        crate::activity::log(format_args!("{what}: {failed}"));
+    }
+}
+
 /// The control socket to atld. Calls overlap: `control::Client` routes each reply to the call that asked for it, so a slow install does not hold up a start.
 pub struct ControlSocket {
     client: control::Client,

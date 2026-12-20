@@ -22,6 +22,8 @@ pub struct Session {
     /// The runtime root atld builds (`--root`).
     pub root: PathBuf,
     pub data_root: PathBuf,
+    /// atld `--desktop-home`, `DIR` or `none`; None: atld's default, the user's data home.
+    pub desktop_home: Option<OsString>,
     /// Hand atld the `flatpak-spawn` shim (the apps' web-process channel); always for a product launch.
     pub flatpak_spawn: bool,
     /// Library dirs after the tree's own on every process's library path (a remote test bundle's libc++).
@@ -59,6 +61,7 @@ impl Session {
             tilt_keys: TiltKeys::Auto,
             root,
             data_root,
+            desktop_home: None,
             flatpak_spawn: true,
             extra_lib_dirs: Vec::new(),
             log_tags: "*:i".to_owned(),
@@ -149,6 +152,10 @@ pub fn atld_argv(tree: &Tree, session: &Session) -> Result<Vec<OsString>, Error>
     a.push(tree.path(Input::Sandbox)?.into());
     a.push("--data-root".into());
     a.push(session.data_root.clone().into());
+    if let Some(home) = &session.desktop_home {
+        a.push("--desktop-home".into());
+        a.push(home.clone());
+    }
     if session.flatpak_spawn {
         a.push("--flatpak-spawn".into());
         a.push(tree.path(Input::FlatpakSpawn)?.into());

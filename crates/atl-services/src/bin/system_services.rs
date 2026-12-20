@@ -383,6 +383,10 @@ fn main() -> Result<()> {
     // the package list: the system packages are scanned now through the host's file work (atl_services::install); the boot's sessions are installed once the table exists (Installer::boot), before any service answers
     let config = install::Config {
         abis: a.abis.clone(),
+        icon_dir: a
+            .system_dir
+            .as_ref()
+            .map(|d| d.join(atl_broker::control::LAUNCHER_ICON_DIR)),
     };
     // the runtime's permission files, read before the scan as PMS reads SystemConfig; their <library> rows are the shared library registry (system_config.rs)
     let system = match &a.partitions {
@@ -522,6 +526,7 @@ fn main() -> Result<()> {
     }
     state.set_autostart(&a.autostart);
     state.prune(|name| table.snapshot().by_name(name).is_some());
+    installer.launcher_sync();
     if let Some(dir) = &a.system_dir {
         // a failed save is logged, not a start failure (package_state.rs: the state never fails a start); the next save replaces the file
         if let Err(e) = state.save() {

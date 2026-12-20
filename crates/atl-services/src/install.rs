@@ -22,6 +22,7 @@ use crate::activity::log;
 use crate::app_id::AppIds;
 use crate::install_status;
 use crate::installed::{Installed as Decoded, UsesLibrary, VERSION_CODES_R};
+use crate::launcher_entries;
 use crate::package::same_signers;
 use crate::package_settings::{Entry, PackageSettings};
 use crate::package_state::PackageUserStates;
@@ -38,6 +39,8 @@ const DIAG: &str = "IPackageManager";
 pub struct Config {
     /// The device's ABIs, preferred first: primaryCpuAbi -> instruction set.
     pub abis: Vec<SupportedAbi>,
+    /// The launcher icon store (launcher_entries.rs); None: icons are dropped.
+    pub icon_dir: Option<PathBuf>,
 }
 
 /// The install lock's state, as AOSP's Settings holds the appId map with the packages it was rebuilt from: the id pool, the stored package settings, and their file (None: memory only).
@@ -237,7 +240,37 @@ impl Installer {
         let mut identity = self.identity.lock().unwrap_or_else(|e| e.into_inner());
         let accepted =
             self.install_one(&mut identity, session, Origin::Session, inherit, &[], stage)?;
-        Ok(self.publish(&mut identity, vec![accepted]))
+        let published = self.publish(&mut identity, vec![accepted]);
+        for r in &published.reports {
+            self.launcher_changed(&r.package);
+        }
+        Ok(published)
+    }
+
+    /// `package`'s launcher entries changed (a publish, PACKAGE_CHANGED): atld gets its list as it is now.
+    pub fn launcher_changed(&self, package: &str) {
+        let packages = self.table.snapshot();
+        if let Some(p) = packages.by_name(package) {
+            self.control
+                .launcher_entries(p, launcher_entries::entries(&packages, p));
+        }
+    }
+
+    /// The boot's end: every package with launcher entries, then the list of them (atld drops the data root's entries of any other).
+    pub fn launcher_sync(&self) {
+        let packages = self.table.snapshot();
+        let mut with_entries = Vec::new();
+        for p in packages.all() {
+            let entries = launcher_entries::entries(&packages, p);
+            if !entries.is_empty() {
+                self.control.launcher_entries(p, entries);
+                with_entries.push(p.name().to_owned());
+            }
+        }
+        self.control.launcher_sync(with_entries);
+        if let Some(dir) = &self.config.icon_dir {
+            launcher_entries::prune_icons(dir, &packages);
+        }
     }
 
     /// One session up to its commit: control `inherit` (an inheriting session), control `install`, then `check` (the refusals), the freeze, control `commit`. A refusal drops the staged session (control `abandon`); a failed
@@ -307,7 +340,8 @@ impl Installer {
             return Err(failure(INTERNAL, e));
         }
         let code_dir = format!("{DATA_APP}/{name}");
-        let record = parsed.record(uid, &code_dir, true, flags, &self.config);
+        let mut record = parsed.record(uid, &code_dir, true, flags, &self.config);
+        launcher_entries::store_icons(self.config.icon_dir.as_deref(), &name, &mut record.launcher);
         Ok(Installed {
             record,
             reported: Reported {
@@ -893,7 +927,8 @@ pub fn scan(
             .with_context(|| format!("committing scanned {}", parsed.name))?;
         let version = long_version(&parsed.info);
         let name = parsed.name.clone();
-        let record = parsed.record(uid, &dir, uniform, (flags, private_flags), c);
+        let mut record = parsed.record(uid, &dir, uniform, (flags, private_flags), c);
+        launcher_entries::store_icons(c.icon_dir.as_deref(), &name, &mut record.launcher);
         if !uniform
             && system_copy_decision(identity, control, &record, &dir, version, &mut removed)?
         {
@@ -1129,6 +1164,7 @@ impl Parsed {
             },
             properties: installed.properties,
             authenticators: installed.authenticators,
+            launcher: installed.launcher,
             uid,
             instruction_set: isa,
         }
@@ -1501,6 +1537,7 @@ mod tests {
     /// The device's ABI for the tests: x86_64.
     fn test_config() -> Config {
         Config {
+            icon_dir: None,
             abis: vec![SupportedAbi {
                 abi: "x86_64".into(),
                 isa: "x86_64".into(),
@@ -2305,6 +2342,7 @@ mod tests {
         });
         let control = ControlSocket::new(ours);
         let config = Config {
+            icon_dir: None,
             abis: vec![SupportedAbi {
                 abi: "x86_64".into(),
                 isa: "x86_64".into(),

@@ -172,6 +172,9 @@ pub struct Args {
     /// Other packages' data, the installed code and the system state stay.
     #[arg(long, requires = "reuse_data_root")]
     clear_data: bool,
+    /// The desktop-entry gate's atld: its environment (XDG_CONFIG_HOME for apps.toml) and whether the boot's sync is skipped (its break).
+    #[arg(skip)]
+    desktop_gate: (Vec<(String, String)>, bool),
     /// NOT a clean run: launches on the data root DIR (atld `--data-root`: `apps/<package>/`, `device/`) and keeps it across launches, for a human relaunching on one device state.
     /// Default: a fresh, empty root in this checkout's run dir, the APK installed into it (every test run). The run's line says `data root: reused` unless DIR is new or empty.
     #[arg(long, value_name = "DIR")]
@@ -354,6 +357,7 @@ impl Args {
             partial_multi_arch: true,
             app_env: Vec::new(),
             clear_data: false,
+            desktop_gate: Default::default(),
             reuse_data_root: None,
             user_data: false,
             package: None,
@@ -383,6 +387,12 @@ impl Args {
     /// The same run with `--clear-data` set to `clear` (the gates that launch an app twice and check its data).
     pub(crate) fn with_clear_data(mut self, clear: bool) -> Self {
         self.clear_data = clear;
+        self
+    }
+
+    /// The desktop-entry gate's atld environment `env`; `skip_sync`: its break (`--no-desktop-sync`).
+    pub(crate) fn with_desktop_gate(mut self, env: &[(String, String)], skip_sync: bool) -> Self {
+        self.desktop_gate = (env.to_vec(), skip_sync);
         self
     }
 
@@ -1392,6 +1402,7 @@ impl RemoteArgs {
             partial_multi_arch: self.partial_multi_arch,
             app_env: self.app_env.clone(),
             clear_data: false,
+            desktop_gate: Default::default(),
             reuse_data_root: None,
             user_data: false,
             package: None,
@@ -2122,6 +2133,11 @@ pub(crate) fn configure(
         None => rt,
     };
     let rt = rt.with_tilt_keys(args.tilt_keys, &[]);
+    let rt = match &args.desktop_gate {
+        (env, _) if env.is_empty() => rt,
+        (env, false) => rt.with_desktop_env(env),
+        (env, true) => rt.with_desktop_env(env).without_desktop_sync(),
+    };
     let rt = if args.mouse_touch {
         rt.with_mouse_touch()
     } else {

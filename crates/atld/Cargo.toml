@@ -11,6 +11,7 @@ publish.workspace = true
 anyhow.workspace = true
 atl-apk-sig = { path = "../atl-apk-sig" }
 atl-binderd = { path = "../atl-binderd" }
+atl = { path = "../atl" }
 atl-android-paths = { path = "../atl-android-paths" }
 atl-broker = { path = "../atl-broker" }
 atl-data-root = { path = "../atl-data-root" }

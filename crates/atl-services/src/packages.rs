@@ -65,6 +65,8 @@ pub struct PackageRecord {
     pub properties: Vec<crate::installed::Declared>,
     /// the `<account-authenticator>`s read from this package's services (AccountAuthenticatorCache): the account service's types and managed types
     pub authenticators: Vec<crate::installed::Authenticator>,
+    /// the MAIN/LAUNCHER candidates' labels (the installer's launcher frames, icons moved to the icon store: launcher_entries.rs)
+    pub launcher: Vec<crate::installed::LauncherActivity>,
     pub uid: u32,
     /// The instruction set the process runs (arches.toml row key): primaryCpuAbi's, else the device's first (InstructionSets.getPrimaryInstructionSet); zygote's `--instruction-set`.
     pub instruction_set: String,
@@ -292,15 +294,20 @@ impl Packages {
         true
     }
 
-    /// The launcher entry of `p`: the first enabled activity or alias, in manifest order, with a MAIN + LAUNCHER filter (PMS queryIntentActivities' order for the launcher's query; a disabled
-    /// component matches no query). The caller starts its `targetActivity` when set (an alias), keeping the alias as the component name.
-    pub fn launcher<'a>(&self, p: &'a PackageRecord) -> Option<&'a ActivityInfo> {
+    /// LauncherApps' activity list of `p`: the enabled activities and aliases with a MAIN + LAUNCHER filter, in manifest order (PMS queryIntentActivities' order for the launcher's query;
+    /// a disabled component matches no query).
+    pub fn launchers<'a>(&self, p: &'a PackageRecord) -> impl Iterator<Item = &'a ActivityInfo> {
         p.activities()
             .filter(|a| self.enabled(&a.component, 0))
-            .find(|a| {
+            .filter(|a| {
                 let name = a.component.item.name.as_deref().unwrap_or_default();
                 p.intents(Kind::ActivityIntents, name).iter().any(launches)
             })
+    }
+
+    /// The launcher entry of `p`: the first of [`Packages::launchers`]. The caller starts its `targetActivity` when set (an alias), keeping the alias as the component name.
+    pub fn launcher<'a>(&self, p: &'a PackageRecord) -> Option<&'a ActivityInfo> {
+        self.launchers(p).next()
     }
 
     /// Whether `class` of `p` is an enabled activity or alias with a MAIN + LAUNCHER filter (ShortcutService.injectIsMainActivity's query).
@@ -1472,6 +1479,7 @@ pub mod fixture {
             protected_broadcasts: Vec::new(),
             properties: Vec::new(),
             authenticators: Vec::new(),
+            launcher: Vec::new(),
             uid: 10_001,
             instruction_set: "x86_64".to_owned(),
         }

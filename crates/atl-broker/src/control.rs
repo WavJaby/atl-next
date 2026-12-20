@@ -3,11 +3,13 @@
 //! Every message is an [`Envelope`] carrying the id of its call, so calls may overlap and replies may overtake each other: [`Client`] matches replies to calls, [`serve_lanes`] answers them.
 //! `Start` is where ProcessList.startProcessLocked ends (Process.start's arguments reduced to what the broker's sandbox needs); `Kill` is Process.killProcess of a process it started. The server refuses to kill pids it did not start.
 //! `Notify` / `Withdraw` carry the notification service's display requests: the services have no session bus, so atld shows them on the desktop.
+//! `LauncherEntries` / `LauncherSync` carry the installed apps' launcher activities the same way: atld alone writes the desktop's entries.
 //! Only the services hold the client end (the broker passes it as their stdin, [`crate::Spawn::stdin`]): an app has no way to ask for a start or a kill.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread;
@@ -151,6 +153,19 @@ pub enum Request {
     Withdraw {
         key: String,
     },
+    /// `package`'s launcher activities now (LauncherApps' activity list: MAIN + LAUNCHER, enabled, in resolve order; empty = no entry). atld writes the desktop entries from them;
+    /// their icons it reads from the services' icon store ([`launcher_icon_file`]). Answered [`Response::Noted`].
+    LauncherEntries {
+        package: String,
+        /// ApplicationInfo.category and .flags: the entry's menu category (FLAG_IS_GAME)
+        category: i32,
+        flags: i32,
+        entries: Vec<LauncherActivityEntry>,
+    },
+    /// Every package with launcher entries, after the boot's [`Request::LauncherEntries`]: the data root's entries of any other package go. Answered [`Response::Noted`].
+    LauncherSync {
+        packages: Vec<String>,
+    },
     /// The death of app process `pid` left no activity in any Task, and the process had a Task (a launched app; system packages' processes have none). `finished`: it held no activity
     /// that was not finishing (its Task was removed or it finished its last activity); false: it died with a live one (a crash, or its own exit). The host decides whether the run ends
     /// (atld `--exit-with-last-app`). Answered [`Response::Noted`].
@@ -168,6 +183,28 @@ pub enum Request {
     },
     /// installd getUserSize: every package dir of the data root. Answered [`Response::Sizes`].
     UserSize,
+}
+
+/// One launcher activity of a [`Request::LauncherEntries`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LauncherActivityEntry {
+    /// the activity's (or alias's) class name
+    pub activity: String,
+    /// the label in the default configuration
+    pub label: String,
+    /// BCP-47 tag -> label, the locales whose label differs from `label`
+    pub labels: BTreeMap<String, String>,
+}
+
+/// The services' icon store below their `--system-dir`: `<package>/<activity>.png`, written by the services from the installer's frames, read by atld.
+pub const LAUNCHER_ICON_DIR: &str = "launcher_icons";
+
+/// The store's file of `activity` of `package`, below [`LAUNCHER_ICON_DIR`]. None for names that are no file name: both come from an APK, and atld reads this path outside the services' sandbox.
+pub fn launcher_icon_file(package: &str, activity: &str) -> Option<PathBuf> {
+    let plain =
+        !activity.is_empty() && !activity.starts_with('.') && !activity.contains(['/', '\0']);
+    (atl_android_paths::valid_package_name(package) && plain)
+        .then(|| PathBuf::from(package).join(format!("{activity}.png")))
 }
 
 /// One package of an [`Request::AppSize`].
@@ -214,6 +251,8 @@ impl Request {
             | Request::ProgramPid { .. }
             | Request::Notify { .. }
             | Request::Withdraw { .. }
+            | Request::LauncherEntries { .. }
+            | Request::LauncherSync { .. }
             | Request::LastAppEnded { .. }
             | Request::Network
             | Request::DiskSpace => false,

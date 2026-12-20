@@ -26,6 +26,7 @@ mod compositor;
 mod crossing;
 mod cts;
 mod cts_report;
+mod desktop_entry;
 mod dist;
 mod dist_elf;
 mod dist_gate;
@@ -245,6 +246,8 @@ enum Test {
     Provider(provider::Args),
     /// An app's data outlives a run-apk launch (xtask-harness/testdata/app-data): three launches on one device; the second reads what the first wrote, `--clear-data` (`pm clear`) starts the third from empty data. `--break-keep` must turn it red.
     AppData(app_data::Args),
+    /// The installed apps' launcher entries: entry + icon on install, kept unchanged, removed with the app, none with the setting off (desktop_entry.rs). `--break-sync` turns it red.
+    DesktopEntry(desktop_entry::Args),
     /// A preinstalled package (xtask-harness/testdata/system-scan) placed in /product under atld: scanned at start, FLAG_SYSTEM and its /product sourceDir via PackageManager, readable from its sandbox, a write there EROFS.
     SystemScan(system_scan::Args),
     /// The billing-unavailable adaptation (xtask-harness/testdata/billing): a Play Billing client sees, binds and asks the responder com.android.vending (answer 3); `--off` = no package, AOSP without Play.
@@ -492,6 +495,9 @@ fn main() -> Result<ExitCode> {
             test: Test::AppData(args),
         } => app_data::run(&root, &args),
         Command::Test {
+            test: Test::DesktopEntry(args),
+        } => desktop_entry::run(&root, &args),
+        Command::Test {
             test: Test::SystemScan(args),
         } => system_scan::run(&root, &args),
         Command::Test {
@@ -718,6 +724,7 @@ fn verdict_name(command: &Command) -> Option<&'static str> {
             Test::Parcel(_) => "parcel",
             Test::Provider(_) => "provider",
             Test::AppData(_) => "app-data",
+            Test::DesktopEntry(_) => "desktop-entry",
             Test::SystemScan(_) => "system-scan",
             Test::Billing(_) => "billing",
             Test::Compositor(_) => "compositor",

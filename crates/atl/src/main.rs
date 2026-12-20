@@ -2,6 +2,7 @@
 //! atl: run Android apps (crate docs in lib.rs).
 #![forbid(unsafe_code)]
 
+use std::ffi::OsString;
 use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
 
@@ -25,6 +26,9 @@ enum Command {
         /// The data root (default `$XDG_DATA_HOME/atl`): the installed apps and their data; the same root keeps them across runs.
         #[arg(long)]
         data_root: Option<PathBuf>,
+        /// Where the installed apps' launcher entries and icons go, in place of the desktop's data home (`$XDG_DATA_HOME`, else `~/.local/share`); `none`: no entries are written.
+        #[arg(long, value_name = "DIR|none")]
+        desktop_home: Option<OsString>,
         /// The sandboxes' Landlock layer (file-access confinement; namespaces and seccomp are on in every mode): `required` fails a start on a kernel without Landlock;
         /// `when-available` (desktop adaptation for kernels built without it or with it off at boot) enforces it where the kernel has it and otherwise starts without it.
         #[arg(long, default_value = "required")]
@@ -44,6 +48,7 @@ fn main() -> Result<()> {
     match Args::parse().command {
         Command::Run {
             data_root,
+            desktop_home,
             landlock,
             tilt_keys,
             target,
@@ -51,7 +56,14 @@ fn main() -> Result<()> {
         } => {
             let target = Target::parse(&target, &splits)?;
             let data_root = atl_data_root::resolve(data_root.as_deref())?;
-            let (atld, argv) = plan(&install_root()?, &data_root, &target, landlock, tilt_keys)?;
+            let (atld, argv) = plan(
+                &install_root()?,
+                &data_root,
+                desktop_home,
+                &target,
+                landlock,
+                tilt_keys,
+            )?;
             Err(exec(&atld, argv)).with_context(|| format!("starting {}", atld.display()))
         }
     }

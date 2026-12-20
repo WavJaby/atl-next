@@ -331,6 +331,32 @@ fn publish_writes_icon_record_and_entry_without_temp_files() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A publish says whether anything changed; the stamp is rendered only while a record carries it with every entry's icon installed.
+#[test]
+fn a_repeated_publish_changes_nothing_and_the_stamp_is_rendered_with_its_icons() {
+    let dir = scratch("repeat");
+    let home = dir.join("home");
+    let root = dir.join("root");
+    let w = FdoLauncherEntries::new(home.clone());
+    let mut a = app();
+    assert!(!w.rendered(&root, "abc123").unwrap());
+    assert!(w.publish(&root, &a, ON).unwrap());
+    assert!(w.rendered(&root, "abc123").unwrap());
+    assert!(!w.rendered(&root, "def456").unwrap());
+    assert!(!w.publish(&root, &a, ON).unwrap());
+    // no icon handed over (none rendered): the installed one stays, nothing changes
+    a.entries[0].icon_png = None;
+    assert!(!w.publish(&root, &a, ON).unwrap());
+    std::fs::remove_file(home.join("icons/hicolor/256x256/apps/atl.com.example.game.png")).unwrap();
+    assert!(!w.rendered(&root, "abc123").unwrap());
+    a.stamp = "def456".to_owned();
+    assert!(w.publish(&root, &a, ON).unwrap());
+    a.entries.clear();
+    assert!(w.publish(&root, &a, ON).unwrap());
+    assert!(!w.publish(&root, &a, ON).unwrap());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// The icon is written before the entry: an entry write that fails leaves the icon, never an entry without one.
 #[test]
 fn icon_is_written_before_the_entry() {

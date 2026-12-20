@@ -681,6 +681,8 @@ pub struct Runtime {
     site: remote::Site,
     /// The caller's data root (atld `--data-root`) when [`Runtime::with_data_root`] set it: not removed by the run (run-apk: a fresh run-dir root it emptied, or `--reuse-data-root` / `--user-data`). Unset: a fresh one beside the run's root ([`fresh_data_root`], the gates, remote runs), never atld's default (the user's own).
     data_root: Option<PathBuf>,
+    /// test only: false = atld `--no-desktop-sync` (the desktop-entry gate's break)
+    desktop_sync: bool,
     /// The record lists this harness binary ([`Runtime::with_agent_binary`]): a remote agent runs as it.
     agent_binary: bool,
 }
@@ -1314,6 +1316,7 @@ impl Runtime {
             default_route: true,
             site: remote::Site::Host,
             data_root: None,
+            desktop_sync: true,
             agent_binary: false,
         };
         // every app process's code meets the guest linker (app classloaders are bridged), so every run places the host ISA's guest; it exists only on an identity host (arches.toml `identity`), elsewhere guests are foreign
@@ -1643,6 +1646,12 @@ impl Runtime {
         std::fs::copy(release.join(crate::launcher_closure::RUNTIME), &at)
             .with_context(|| format!("placing the faulted {}", at.display()))?;
         Ok(self)
+    }
+
+    /// atld starts with `--no-desktop-sync` (desktop_entry.rs `--break-sync`, test only).
+    pub fn without_desktop_sync(mut self) -> Self {
+        self.desktop_sync = false;
+        self
     }
 
     /// Apps start with `--no-audio-service`: they serve neither AudioFlinger nor AudioPolicyService (audio_app.rs `--break-serve`, test only).
@@ -2567,6 +2576,8 @@ impl Runtime {
                 .clone()
                 .unwrap_or_else(|| fresh_data_root(&run.root)),
         );
+        // no gate writes the developer's desktop; kept across the starts of one work dir
+        session.desktop_home = Some(run.scratch.join("desktop-home").into_os_string());
         session.mouse_touch = self.mouse_touch;
         session.esc_back = self.esc_back;
         session.exit_with_last_app = self.exit_with_last_app;
@@ -2629,6 +2640,9 @@ impl Runtime {
             crate::session_bus::no_bus(&run.scratch),
         );
         cmd.envs(self.desktop_env.iter().map(|(k, v)| (k, v)));
+        if !self.desktop_sync {
+            cmd.arg("--no-desktop-sync");
+        }
         if !self.audio_service {
             cmd.arg("--no-audio-service");
         }
