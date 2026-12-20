@@ -43,7 +43,7 @@ use atl_aidl::aidl::android::content::IIntentSender::IIntentSender;
 /// Intent.EXTENDED_FLAG_FILTER_MISMATCH (Intent.java:7748): set by the system, cleared from an intent an app sends (startActivityIntentSender :1326).
 const EXTENDED_FLAG_FILTER_MISMATCH: i32 = 1 << 0;
 use crate::activity_stack::{Cancelled, Push};
-use crate::activity_stack::{Command, Machine, ResultTo, Step};
+use crate::activity_stack::{Command, Machine, ResultTo, SameProcess, Step};
 use crate::activity_start::{
     self, Background, Call, NEW_TASK, Rec, Refusal, Source, Standing, Target, TaskView, Then, Where,
 };
@@ -126,6 +126,12 @@ pub(crate) struct Owner {
     pub orientation: i32,
     /// the manifest's resize mode and aspect limits as the initial-bounds rule reads them (packages::bounds_input); read through [`Owner::bounds_input`], which takes the orientation from `orientation`
     pub bounds: ActivityInput,
+}
+
+impl SameProcess for Owner {
+    fn same_process(&self, other: &Self) -> bool {
+        self.pid == other.pid
+    }
 }
 
 impl Owner {
@@ -571,7 +577,6 @@ impl ActivityTasks {
         })
     }
 
-    /// One transaction per command, in the order the machine decided. Called under the machine lock.
     /// An activity was launched into, or finished by, the process `pid` now ([`AttachedProc::activity_at`]).
     fn stamp_activity(&self, pid: i32) {
         if let Some(p) = self.procs().iter_mut().find(|p| p.pid == pid) {
@@ -592,6 +597,7 @@ impl ActivityTasks {
             .map(|at| at.elapsed())
     }
 
+    /// One transaction per command, in the order the machine decided. Called under the machine lock.
     fn send(&self, m: &Lifecycle, commands: Vec<Cmd>) {
         for (pid, thread) in self.follow_process_tops(m) {
             // ActivityTaskSupervisor.java:838-846: a launch carries the process configuration (curConfig), the change is not sent apart

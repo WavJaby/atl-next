@@ -969,7 +969,7 @@ pub(crate) fn run_on(
         }
         // the app's end is the run's end here, as when atld ended with it
         if run.app_ended() {
-            println!("run-apk: the app's first process ended: stopping atld");
+            println!("run-apk: the app ended: stopping atld");
             ended = Some(run.stop(&mut atld)?);
             break;
         }

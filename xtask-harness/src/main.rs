@@ -244,7 +244,7 @@ enum Test {
     Broadcast(broadcast::Args),
     /// An app's ContentProviders (xtask-harness/testdata/provider) under atld: initOrder before Application.onCreate, disabled and other-process ones skipped, PackageManager lookups, a call to its own provider.
     Provider(provider::Args),
-    /// An app's data outlives a run-apk launch (xtask-harness/testdata/app-data): three launches on one device; the second reads what the first wrote, `--clear-data` (`pm clear`) starts the third from empty data. `--break-keep` must turn it red.
+    /// An app's data outlives a run-apk launch (xtask-harness/testdata/app-data): launches on one device: the second reads what the first wrote, `--clear-data` (`pm clear`) starts the third from empty data, the last restarts itself from onPause into a new process. `--break-keep` must turn it red.
     AppData(app_data::Args),
     /// The installed apps' launcher entries: entry + icon on install, kept unchanged, removed with the app, none with the setting off (desktop_entry.rs). `--break-sync` turns it red.
     DesktopEntry(desktop_entry::Args),

@@ -783,14 +783,18 @@ impl Run {
         )
     }
 
-    /// Whether the first process of the app the run drives has ended (atld's `started ... (package <p>): ... host pid <n>`, then `process <n> ended`): the run goes on without it, so a gate that ends
-    /// with the app reads it here. That app is the `--launch` package; without one, the first package started that is not the boot's home ([`BOOT_HOME_PACKAGE`]).
+    /// Whether the app the run drives has ended (atld's `started <process> (package <p>): ... host pid <n>`, then `process <n> ended`): the run goes on without it, so a gate that ends
+    /// with the app reads it here. That app is the `--launch` package; without one, the first package started that is not the boot's home ([`BOOT_HOME_PACKAGE`]). Its process is the newest one
+    /// started under its first process's name: an app that restarts itself goes on in the new one. An attached process counts once the services logged its death.
     /// A process the services killed to replace its package (an update, [`replaced`]) is not the app's end: AOSP kills it and everything else goes on.
     pub fn app_ended(&self) -> bool {
         // atld's log first: the services write their kill line before they ask atld for the kill
-        let atld_log = std::fs::read_to_string(self.atld_log()).unwrap_or_default();
+        let atld_log = || std::fs::read_to_string(self.atld_log()).unwrap_or_default();
+        let before = atld_log();
         let services = atl_diag::logfiles::read(&self.log("services"));
-        first_app_ended(&atld_log, &services, self.launch.as_deref())
+        let ended = |atld: &str| app_process_ended(atld, &services, self.launch.as_deref());
+        // atld's log again, newer than the services': they start a successor before they log the death
+        ended(&before) && ended(&atld_log())
     }
 }
 
@@ -904,20 +908,37 @@ fn system_deaths(atld_log: &str) -> Vec<&str> {
         .collect()
 }
 
-/// [`Run::app_ended`] over atld's log text.
-fn first_app_ended(atld_log: &str, services_log: &str, launch: Option<&str>) -> bool {
+/// [`Run::app_ended`] over atld's and the services' log texts.
+fn app_process_ended(atld_log: &str, services_log: &str, launch: Option<&str>) -> bool {
     let of_app = |l: &str| match launch {
         Some(p) => l.contains(&format!("(package {p})")),
         None => !l.contains(&format!("(package {BOOT_HOME_PACKAGE})")),
     };
-    let first = atld_log
-        .lines()
-        .filter(|l| l.contains("started ") && l.contains("(package ") && of_app(l))
-        .find_map(|l| l.rsplit("host pid ").next()?.trim().parse::<i32>().ok());
-    first.is_some_and(|pid| {
-        let ended = format!("process {pid} ended");
-        !replaced(services_log, pid) && atld_log.lines().any(|l| l.contains(&ended))
-    })
+    // (process name, host pid) of each process atld started for the app
+    let mut started = atld_log.lines().filter(|l| of_app(l)).filter_map(|l| {
+        let (head, tail) = l.split_once(" (package ")?;
+        let name = head.rsplit_once("started ")?.1;
+        let pid = tail
+            .rsplit_once("host pid ")?
+            .1
+            .trim()
+            .parse::<i32>()
+            .ok()?;
+        Some((name, pid))
+    });
+    let Some((name, first)) = started.next() else {
+        return false;
+    };
+    let pid = started
+        .filter(|(n, _)| *n == name)
+        .map(|(_, p)| p)
+        .next_back()
+        .unwrap_or(first);
+    // a process that never attached leaves no death line, and nothing restarts it
+    let handled = !services_log.contains(&format!("(pid {pid}) attached"))
+        || services_log.contains(&format!("(pid {pid}) died"));
+    let ended = format!("process {pid} ended");
+    handled && !replaced(services_log, pid) && atld_log.lines().any(|l| l.contains(&ended))
 }
 
 /// Whether the services killed `pid` to replace its package (atl-services activity.rs `freeze_package`: `Killing <pid>:<process>/<uid>: stop <package> due to installPackageLI`).
@@ -3227,30 +3248,36 @@ mod tests {
         assert!(counter_lines("nothing\n").is_empty());
     }
 
-    /// Only the first started app's end counts (atld main.rs start_app / reap lines); another pid's end, or none, is not it.
+    /// The app's end is that of the newest process under its first process's name (atld main.rs start_app / reap lines): another app's or process name's end, or an older pid's, is not it.
     #[test]
-    fn first_app_ended_follows_the_first_started_pid() {
-        let started = "atld: services ready\natld: started com.android.provision (package com.android.provision): uid 10003, host pid 7\natld: started org.x (package org.x): uid 10123, host pid 41\natld: started org.x (package org.x): uid 10123, host pid 57\n";
+    fn the_apps_end_follows_its_newest_main_process() {
+        let started = "atld: services ready\natld: started com.android.provision (package com.android.provision): uid 10003, host pid 7\natld: started org.x (package org.x): uid 10123, host pid 41\natld: started org.x:task (package org.x): uid 10123, host pid 57\n";
+        let end = |atld: &str, pid: i32| format!("{atld}atld: process {pid} ended: signal: 9\n");
         for launch in [Some("org.x"), None] {
-            assert!(!first_app_ended(started, "", launch));
-            for other in [7, 57] {
-                assert!(!first_app_ended(
-                    &format!("{started}atld: process {other} ended: signal: 9\n"),
-                    "",
-                    launch
-                ));
-            }
-            assert!(first_app_ended(
-                &format!("{started}atld: process 41 ended: exit status: 0\n"),
-                "",
-                launch
-            ));
-            assert!(!first_app_ended(
-                "atld: process 41 ended: exit status: 0\n",
-                "",
-                launch
-            ));
+            let ended = |atld: &str| app_process_ended(atld, "", launch);
+            assert!(!ended(started));
+            assert!(!ended(&end(started, 7)));
+            assert!(!ended(&end(started, 57)));
+            assert!(ended(&end(started, 41)));
+            assert!(!ended("atld: process 41 ended: exit status: 0\n"));
+            // restarted: the old process's end is not the app's, the new one's is
+            let restarted = format!(
+                "{}atld: started org.x (package org.x): uid 10123, host pid 63\n",
+                end(started, 41)
+            );
+            assert!(!ended(&restarted));
+            assert!(ended(&end(&restarted, 63)));
         }
+    }
+
+    /// An attached process's end counts once the services logged its death (they start a successor first).
+    #[test]
+    fn an_attached_processs_end_waits_for_the_services_death_line() {
+        let atld = "atld: started org.x (package org.x): uid 10123, host pid 41\natld: process 41 ended: signal: 9\n";
+        let attached = "services: process org.x (pid 41) attached took=1\n";
+        let died = format!("{attached}services: process org.x (pid 41) died at=2\n");
+        assert!(!app_process_ended(atld, attached, Some("org.x")));
+        assert!(app_process_ended(atld, &died, Some("org.x")));
     }
 
     /// pc-run44: the store updated itself, the services killed its processes (pids 41, 57) for the replace; the run goes on. A kill of another pid, or for another reason, is still the app's end.
@@ -3260,17 +3287,17 @@ mod tests {
         let killed = |pid, reason| {
             format!("services: Killing {pid}:org.x/10123: stop org.x due to {reason}\n")
         };
-        assert!(!first_app_ended(
+        assert!(!app_process_ended(
             atld,
             &killed(41, "installPackageLI"),
             Some("org.x")
         ));
-        assert!(first_app_ended(
+        assert!(app_process_ended(
             atld,
             &killed(4, "installPackageLI"),
             Some("org.x")
         ));
-        assert!(first_app_ended(
+        assert!(app_process_ended(
             atld,
             &killed(41, "forceStop"),
             Some("org.x")
