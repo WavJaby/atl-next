@@ -12,7 +12,7 @@
 //!    size-fixed window (maximized / tiled: `Window::is_size_fixed`) `SIZE-FIXED <granted>`, and after each request `FIXED-AFTER <size>` instead of a wait no configure would end.
 //! 3. refusals + release: a handle whose pitch is shorter than a row and one with a fourcc the table does not have are refused (never a CPU fallback); a scene that replaces the frame buffer releases it at the next paint, with a read fence (`RELEASES`).
 //! 4. `call` (`CALL`): a closure posted to [`AppThread`] runs there, inside its poll (`posted-on-app`); its `call` returns the window's size read on the display thread (`app-on-toolkit`, `app-size`); a call made on the display thread itself runs inline (`inline`), which the module logs as `display: call on display`.
-//! 5. `READY`, then commands on stdin, read by the main thread: `block <ms>` sleeps the app's UI thread ([`AppThread`]) that long, printing `BLOCKING` when it starts (the harness's ping probe; the display thread keeps running); `ime-focus <text> <cursor-byte>` sets the window's `TextInput` content type, surrounding text and cursor rect, then focuses it (`IME-FOCUSED`), and every `TextInputEvent` is printed as an `IME-*` line; `quit` (or the end of stdin) ends.
+//! 5. READY, then stdin commands read on the main thread: block <ms> sleeps the app UI thread for that long and prints BLOCKING for the ping probe while the display thread runs; ime-focus <text> <cursor-byte> sets the text input content type, surrounding text and cursor rect, then focuses it (IME-FOCUSED), and each TextInputEvent prints an IME-* line; overlay-base paints a stable empty scene; overlay-on draws one test row and reports Android capture equality after paint; quit or EOF ends.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
@@ -34,9 +34,9 @@ use atl_gralloc_dmabuf::{Mapping, SYNC_WRITE, begin_cpu_access, end_cpu_access};
 use atl_gralloc_service::backend::Backend;
 use atl_libgui_parcel::state::FloatRect;
 use atl_platform_ui::{
-    ContentHints, ContentPurpose, FrameClock, LooperPoster, PhysRect, PhysSize, PlatformInvoker,
-    PlatformUi, PlatformWindow, PresentError, PresentTiming, Scale, Surrounding, TextInput,
-    TextInputEvent, Ui, Window, WindowAttributes,
+    ContentHints, ContentPurpose, FrameClock, LooperPoster, OverlayRow, PhysRect, PhysSize,
+    PlatformInvoker, PlatformUi, PlatformWindow, PresentError, PresentTiming, Scale, Surrounding,
+    TextInput, TextInputEvent, Ui, Window, WindowAttributes,
 };
 
 /// What `ime-focus` declares the field to be; the harness checks the input method sees it (as text-input v3 `content_type`).
@@ -92,6 +92,7 @@ const STRIDE_PAD_PIXELS: u32 = 16;
 const PAD_BYTE: u8 = 0xEE;
 /// One wait step: a `poll` of the app thread with nothing ready, or one look at what the display thread recorded.
 const PASS: Duration = Duration::from_millis(20);
+const OVERLAY_WAIT: Duration = Duration::from_secs(10);
 /// Phase 2b on a size-fixed window: ticks after each size request before the size is read. GTK applies set_default_size at the next layout (one tick); a second covers the commit the compositor would answer with a configure.
 const FIXED_TICKS: u32 = 2;
 /// Pattern frame numbers of the composite scene's five buffers (distinct from the frame series).
@@ -514,6 +515,44 @@ fn on_display<R: Send + 'static>(
     .context("the display thread ended")?
 }
 
+fn present_overlay_scene(invoker: &PlatformInvoker, rows: Option<Vec<OverlayRow>>) -> Result<()> {
+    let (painted_tx, painted_rx) = std::sync::mpsc::sync_channel(1);
+    on_display(invoker, move |window| {
+        window.on_painted(move |_| {
+            let _ = painted_tx.try_send(());
+        });
+        window.set_overlay(rows.as_deref());
+        window.present(&Scene::default())?;
+        Ok(())
+    })?;
+    painted_rx
+        .recv_timeout(OVERLAY_WAIT)
+        .context("the overlay test scene was not painted")?;
+    Ok(())
+}
+
+fn overlay_base(invoker: &PlatformInvoker) -> Result<()> {
+    present_overlay_scene(invoker, None)?;
+    emit(format_args!("OVERLAY-BASE"));
+    Ok(())
+}
+
+fn overlay_on(invoker: &PlatformInvoker) -> Result<()> {
+    let before = on_display(invoker, |window| Ok(window.capture(None)?))?;
+    let rows = vec![OverlayRow {
+        label: "S1".into(),
+        text: "on".into(),
+    }];
+    present_overlay_scene(invoker, Some(rows))?;
+    let after = on_display(invoker, |window| Ok(window.capture(None)?))?;
+    let equal = before.size == after.size && before.rgba == after.rgba;
+    emit(format_args!(
+        "OVERLAY capture_equal={equal} size={}x{}",
+        after.size.width, after.size.height
+    ));
+    Ok(())
+}
+
 /// Shared between the display thread's callbacks and this program's threads.
 fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -873,6 +912,8 @@ fn main() -> Result<()> {
                 })?;
                 emit(format_args!("IME-FOCUSED"));
             }
+            ["overlay-base"] => overlay_base(&invoker)?,
+            ["overlay-on"] => overlay_on(&invoker)?,
             ["quit"] => break,
             other => emit(format_args!("UNKNOWN-COMMAND {other:?}")),
         }

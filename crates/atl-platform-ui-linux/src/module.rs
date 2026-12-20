@@ -7,8 +7,8 @@ use std::path::Path;
 
 use atl_platform_ui_api::abi::{
     self, AudioHandle, BytesOut, Callback, FillCallback, HandleView, InvokerHandle, MonitorView,
-    PaintedView, PcmHandle, PosterAbi, RequesterHandle, SceneView, SendCallback, Status, Str,
-    StreamIdentityView, Task, TextInputEventView, TextInputHandle, UiHandle, UiVtable,
+    OverlayRowView, PaintedView, PcmHandle, PosterAbi, RequesterHandle, SceneView, SendCallback,
+    Status, Str, StreamIdentityView, Task, TextInputEventView, TextInputHandle, UiHandle, UiVtable,
     WindowAttributesView, WindowHandle,
 };
 use atl_platform_ui_api::audio::{AudioHost, PcmOutput, PcmSpec, StreamIdentity, StreamVolume};
@@ -50,6 +50,7 @@ static VTABLE: UiVtable = UiVtable {
     window_present,
     window_on_painted,
     window_capture,
+    window_set_overlay,
     window_on_resize,
     window_on_close_requested,
     window_on_placed,
@@ -332,6 +333,25 @@ unsafe extern "C" fn window_capture(
         // SAFETY: the caller's sink.
         Err(e) => unsafe { fail(err, abi::ui_error_parts(&e)) },
     }
+}
+
+unsafe extern "C" fn window_set_overlay(
+    w: *mut WindowHandle,
+    rows: *const OverlayRowView,
+    len: usize,
+) {
+    let rows = if len == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: the caller lends live row views for this call.
+        unsafe { std::slice::from_raw_parts(rows, len) }
+            .iter()
+            // SAFETY: the caller keeps both strings alive for this call.
+            .map(|row| unsafe { row.get() })
+            .collect()
+    };
+    // SAFETY: a live window; the implementation copies rows before this call ends.
+    unsafe { win(w) }.set_overlay(Some(&rows));
 }
 
 unsafe extern "C" fn window_on_resize(w: *mut WindowHandle, mut f: Callback<PhysSize>) {

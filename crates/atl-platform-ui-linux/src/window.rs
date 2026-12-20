@@ -7,9 +7,9 @@ use std::rc::Rc;
 
 use atl_gralloc_dmabuf::{SYNC_WRITE, export_sync_file};
 use atl_platform_ui_api::{
-    Capture, CursorShape, FrameClock, FrameTick, InputEvent, InputSource, Locks, Monitor, Painted,
-    PhysSize, PointerPhase, PresentError, PresentTiming, QuadRelease, Scale, Scene, TouchPhase,
-    UiError, Window, WindowAttributes,
+    Capture, CursorShape, FrameClock, FrameTick, InputEvent, InputSource, Locks, Monitor,
+    OverlayRow, Painted, PhysSize, PointerPhase, PresentError, PresentTiming, QuadRelease, Scale,
+    Scene, TouchPhase, UiError, Window, WindowAttributes,
 };
 use gtk4::glib::translate::ToGlibPtr;
 use gtk4::prelude::*;
@@ -1027,6 +1027,10 @@ impl Window for GtkWindow {
             .flat_map(|y| bytes[y * stride..y * stride + row].iter().copied())
             .collect();
         Ok(Capture { size, rgba })
+    }
+
+    fn set_overlay(&self, rows: Option<&[OverlayRow]>) {
+        self.view.set_overlay(rows.unwrap_or(&[]).to_vec());
     }
 
     fn on_resize<F: FnMut(PhysSize) + 'static>(&self, on_resize: F) {

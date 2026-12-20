@@ -184,6 +184,42 @@ impl Str {
     }
 }
 
+/// A row of the desktop-only overlay for one call.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct OverlayRowView {
+    label: Str,
+    text: Str,
+}
+
+impl OverlayRowView {
+    /// Borrows one row.
+    pub fn of(row: &crate::OverlayRow) -> Self {
+        Self {
+            label: Str::of(&row.label),
+            text: Str::of(&row.text),
+        }
+    }
+
+    /// Copies the row.
+    ///
+    /// # Safety
+    /// Both strings this view was made from are still alive.
+    pub unsafe fn get(&self) -> crate::OverlayRow {
+        // SAFETY: the caller's contract.
+        crate::OverlayRow {
+            label: {
+                // SAFETY: the caller keeps the source strings alive for this call.
+                unsafe { self.label.get() }.into_owned()
+            },
+            text: {
+                // SAFETY: the caller keeps the source strings alive for this call.
+                unsafe { self.text.get() }.into_owned()
+            },
+        }
+    }
+}
+
 unsafe extern "C" fn call_box<T, F: FnMut(&T)>(data: *mut c_void, value: *const T) {
     // SAFETY: `data` is the Box<F> `Callback::new` leaked, alive until `drop_box`; `value` is the `&T` `Callback::call` was given, alive for this call.
     unsafe { (*data.cast::<F>())(&*value) }
@@ -1064,7 +1100,10 @@ pub struct UiVtable {
         pixels: *mut BytesOut,
         err: *mut BytesOut,
     ) -> Status,
-    /// `Window::on_resize`.
+    /// Window::set_overlay rows are borrowed for this call; null with zero length clears it.
+    pub window_set_overlay:
+        unsafe extern "C" fn(window: *mut WindowHandle, rows: *const OverlayRowView, len: usize),
+    /// Window::on_resize.
     pub window_on_resize: unsafe extern "C" fn(window: *mut WindowHandle, f: Callback<PhysSize>),
     /// `Window::on_close_requested`; the callback's argument is unit.
     pub window_on_close_requested: unsafe extern "C" fn(window: *mut WindowHandle, f: Callback<()>),

@@ -192,6 +192,15 @@ pub struct WindowAttributes {
     pub parent: Option<String>,
 }
 
+/// One line of a desktop-only debug overlay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OverlayRow {
+    /// The metric name.
+    pub label: String,
+    /// The metric value.
+    pub text: String,
+}
+
 /// A toplevel window whose content is the compositor's [`Scene`]. The window chrome is the toolkit's; `size` always means the content area inside it.
 pub trait Window: FrameClock + InputSource + Sized {
     /// The session this window lives in.
@@ -247,6 +256,9 @@ pub trait Window: FrameClock + InputSource + Sized {
     /// The window content as the toolkit's renderer draws it, read back offscreen: `scene` (the caller's copy, read within the call), or None: the picture now shown (the platform's screenshot: `UiAutomation.takeScreenshot`, tests).
     /// Renders offscreen only: presents, shows and releases nothing, so the shown scene and its buffers stay as they were.
     fn capture(&self, scene: Option<&Scene>) -> Result<Capture, UiError>;
+
+    /// Replaces the desktop-only overlay rows; None or an empty slice hides it. The rows are excluded from capture.
+    fn set_overlay(&self, rows: Option<&[OverlayRow]>);
 
     /// Calls `on_resize` with the content's size in physical pixels once it has one, then on each change. A tiling compositor resizes every window: the content follows the window, and the caller re-lays out and presents at the new size.
     fn on_resize<F: FnMut(PhysSize) + 'static>(&self, on_resize: F);

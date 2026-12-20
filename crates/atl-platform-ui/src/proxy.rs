@@ -7,18 +7,18 @@ use std::path::Path;
 
 use atl_platform_ui_api::abi::{
     self, AudioHandle, BytesOut, Callback, FillCallback, HandleView, InvokerHandle, MonitorView,
-    PaintedView, PcmHandle, PosterAbi, QuadView, RequesterHandle, SceneView, SendCallback, Str,
-    StreamIdentityView, Task, TextInputEventView, TextInputHandle, UiHandle, UiVtable,
-    WindowAttributesView, WindowHandle,
+    OverlayRowView, PaintedView, PcmHandle, PosterAbi, QuadView, RequesterHandle, SceneView,
+    SendCallback, Str, StreamIdentityView, Task, TextInputEventView, TextInputHandle, UiHandle,
+    UiVtable, WindowAttributesView, WindowHandle,
 };
 use atl_platform_ui_api::audio::{
     AudioError, AudioHost, PcmOutput, PcmSpec, StreamIdentity, StreamVolume,
 };
 use atl_platform_ui_api::{
     Capture, ContentHints, ContentPurpose, CursorShape, DeviceNumber, DisplayInvoker, FrameClock,
-    FrameRequester, FrameTick, InputEvent, InputSource, LooperPoster, Monitor, Painted, PhysRect,
-    PhysSize, PresentError, PresentTiming, Scale, Scene, Surrounding, TextInput, TextInputEvent,
-    Ui, UiError, Window, WindowAttributes,
+    FrameRequester, FrameTick, InputEvent, InputSource, LooperPoster, Monitor, OverlayRow, Painted,
+    PhysRect, PhysSize, PresentError, PresentTiming, Scale, Scene, Surrounding, TextInput,
+    TextInputEvent, Ui, UiError, Window, WindowAttributes,
 };
 
 use crate::module::module;
@@ -262,6 +262,17 @@ impl Window for PlatformWindow {
             return Err(abi::ui_error(status, err));
         }
         Ok(Capture { size, rgba })
+    }
+
+    fn set_overlay(&self, rows: Option<&[OverlayRow]>) {
+        let views: Vec<_> = rows.unwrap_or(&[]).iter().map(OverlayRowView::of).collect();
+        let ptr = if views.is_empty() {
+            std::ptr::null()
+        } else {
+            views.as_ptr()
+        };
+        // SAFETY: the row views borrow live rows for this call and a live window handle.
+        unsafe { (self.vt.window_set_overlay)(self.h, ptr, views.len()) }
     }
 
     fn on_resize<F: FnMut(PhysSize) + 'static>(&self, mut on_resize: F) {

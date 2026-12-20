@@ -29,6 +29,7 @@ use atl_host_load::{Samples, Span};
 
 use crate::gdk_dmabuf;
 use crate::nested_wayland::{Arg, GATE_OUTPUT, Ime, NestedCompositor, Output, im_op};
+use crate::screencopy::{self, Image};
 use crate::starvation::{self, Budget};
 use crate::unit_use::{self, Echo, Units};
 use crate::verdict::{Failure, Verdict};
@@ -97,6 +98,7 @@ const IME_WIRE_PURPOSE: u32 = 6;
 const IME_WIRE_HINT: u32 = 0x8;
 /// How long one ime check waits: GTK answers within a main-loop pass; this bounds a hang.
 const IME_WAIT: Duration = Duration::from_secs(10);
+const OVERLAY_WAIT: Duration = Duration::from_secs(10);
 
 /// Gate 5: binds a fake input method on the gate's labwc, has the client focus its `TextInput`, and checks both directions (spec in the module doc).
 fn ime_gate(
@@ -618,6 +620,60 @@ fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
         .find_map(|w| w.strip_prefix(key).and_then(|v| v.strip_prefix('=')))
 }
 
+type OverlayPixelBounds = (u32, u32, u32, u32);
+type OverlayOutputDiff = (usize, Option<OverlayPixelBounds>, usize);
+
+fn overlay_output_diff(before: &Image, after: &Image) -> Result<OverlayOutputDiff> {
+    ensure!(
+        (before.width, before.height) == (after.width, after.height),
+        "overlay screenshots changed size"
+    );
+    let byte_count = before.width as usize * before.height as usize * 4;
+    ensure!(
+        before.rgba.len() == byte_count && after.rgba.len() == byte_count,
+        "overlay screenshot byte count does not match its size"
+    );
+
+    let mut changed = 0;
+    let mut edges: Option<OverlayPixelBounds> = None;
+    for y in 0..before.height {
+        for x in 0..before.width {
+            let at = ((y * before.width + x) as usize) * 4;
+            if before.rgba[at..at + 4] == after.rgba[at..at + 4] {
+                continue;
+            }
+            changed += 1;
+            edges = Some(match edges {
+                Some((left, top, right, bottom)) => {
+                    (left.min(x), top.min(y), right.max(x + 1), bottom.max(y + 1))
+                }
+                None => (x, y, x + 1, y + 1),
+            });
+        }
+    }
+
+    let Some((left, top, right, bottom)) = edges else {
+        return Ok((changed, None, 0));
+    };
+    let mut outside = 0;
+    for y in 0..before.height {
+        for x in 0..before.width {
+            if x >= left && x < right && y >= top && y < bottom {
+                continue;
+            }
+            let at = ((y * before.width + x) as usize) * 4;
+            if before.rgba[at..at + 4] != after.rgba[at..at + 4] {
+                outside += 1;
+            }
+        }
+    }
+    Ok((
+        changed,
+        Some((left, top, right - left, bottom - top)),
+        outside,
+    ))
+}
+
 pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let breaks: &[&str] = if args.break_ping_hold {
         &["atl-platform-ui-linux/break-ping-hold"]
@@ -931,6 +987,37 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             false,
             "composite readback size",
             &format!("{len} bytes ({composite_size:?})"),
+        );
+    }
+
+    // gate S1: desktop overlay changes only a compact panel; Android capture excludes it
+    if let Some(nested) = &nested {
+        client.command("overlay-base")?;
+        client.expect_line("OVERLAY-BASE", OVERLAY_WAIT)?;
+        let before = screencopy::capture(nested)?;
+        client.command("overlay-on")?;
+        let line = client.expect_line("OVERLAY ", OVERLAY_WAIT)?;
+        let after = screencopy::capture(nested)?;
+        let capture_equal = field(&line, "capture_equal") == Some("true");
+        report.check(
+            capture_equal,
+            "Window::capture is byte-equal with the desktop overlay enabled",
+            &line,
+        );
+        let window_size = field(&line, "size").and_then(|size| {
+            let (width, height) = size.split_once('x')?;
+            Some((width.parse::<u32>().ok()?, height.parse::<u32>().ok()?))
+        });
+        let (changed, bounds, outside) = overlay_output_diff(&before, &after)?;
+        let panel_is_compact = window_size.is_some_and(|(width, height)| {
+            bounds.is_some_and(|(_, _, panel_width, panel_height)| {
+                panel_width <= width / 2 && panel_height <= height / 2
+            })
+        });
+        report.check(
+            changed > 0 && outside == 0 && panel_is_compact,
+            "screencopy changes in a compact panel rectangle and is byte-equal outside it",
+            &format!("{changed} changed pixels, bounds {bounds:?}, {outside} outside"),
         );
     }
 

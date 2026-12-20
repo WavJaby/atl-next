@@ -20,7 +20,7 @@ use atl_compositor::scene::{Content, Quad};
 use atl_libgui_parcel::state::FloatRect;
 use atl_platform_ui::audio::AudioHost;
 use atl_platform_ui::{
-    DisplayInvoker, FrameClock, LooperPoster, PhysSize, PlatformAudioHost, PlatformUi,
+    DisplayInvoker, FrameClock, LooperPoster, OverlayRow, PhysSize, PlatformAudioHost, PlatformUi,
     PlatformWindow, Scale, Scene, Ui, UiError, Window, WindowAttributes, abi,
 };
 use clap::Parser;
@@ -176,6 +176,10 @@ fn paint_window(ui: &Arc<PlatformUi>, timeout: Duration) -> Result<u64> {
                 parent: None,
             },
         )?);
+        window.set_overlay(Some(&[OverlayRow {
+            label: "fixture".into(),
+            text: "module seam".into(),
+        }]));
         window.raise();
         // the colour the harness may look for in a capture; any opaque colour shows a paint
         let scene = color_scene(width, height, [0.2, 0.6, 0.9]);

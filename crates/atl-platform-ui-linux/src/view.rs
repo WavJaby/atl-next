@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `SceneView`: the one widget of a window, drawing the presented scene's pieces. No per-widget GTK peers (plan S3): Android renders every pixel of the app, GTK draws only these nodes and its own chrome.
+//! SceneView draws the app scene then a desktop-only overlay. The overlay is part of the GTK window, not an app surface or input target.
 //! The one exception is a sideband quad's content (webview plan S2.2 amended): a toolkit widget registered under its stream (`sideband`; WebKit's view), made a child of the view whose scene shows it,
 //! allocated at the quad's place and drawn by `snapshot_child` at the quad's depth under its scissor and alpha, so GTK's picking finds it there.
 
@@ -55,6 +55,8 @@ mod imp {
     pub struct SceneView {
         /// The presented scene in physical pixels, bottom first; empty before the first present.
         pub pieces: RefCell<Vec<Piece>>,
+        /// Desktop-only rows, empty until enabled; drawn after the scene by GTK only.
+        pub overlay: RefCell<Vec<atl_platform_ui_api::OverlayRow>>,
         /// The sideband widgets of the presented scene (children of this view) and where each lands, physical pixels.
         pub placed: RefCell<Vec<(gtk4::Widget, FloatRect)>>,
         /// The natural size in logical pixels (what the window asked for, converted once), 0 x 0 until set. The minimum is always 0, so the user can shrink the window.
@@ -125,6 +127,7 @@ mod imp {
         fn snapshot(&self, snapshot: &gtk4::Snapshot) {
             let start = crate::window::monotonic_ns();
             self.snapshot_scene(snapshot, &self.pieces.borrow());
+            self.snapshot_overlay(snapshot);
             self.snapshot_ns
                 .set(Some(crate::window::monotonic_ns() - start));
         }
@@ -132,6 +135,7 @@ mod imp {
 
     impl SceneView {
         pub(super) fn snapshot_scene(&self, snapshot: &gtk4::Snapshot, pieces: &[Piece]) {
+            // Capture reuses this scene-only path; the desktop overlay belongs in snapshot.
             let widget = self.obj();
             // an Android display shows black where no layer covers it
             snapshot.append_color(
@@ -173,6 +177,50 @@ mod imp {
                 }
             }
         }
+
+        fn snapshot_overlay(&self, snapshot: &gtk4::Snapshot) {
+            let rows = self.overlay.borrow();
+            if rows.is_empty() {
+                return;
+            }
+            let widget = self.obj();
+            if widget.width() <= 0 || widget.height() <= 0 {
+                return;
+            }
+
+            const MARGIN: f32 = 8.0;
+            const PADDING: f32 = 6.0;
+            let content = rows
+                .iter()
+                .map(|row| format!("{}: {}", row.label, row.text))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let layout = widget.create_pango_layout(Some(&content));
+            let mut font = gtk4::pango::FontDescription::new();
+            font.set_family("monospace");
+            layout.set_font_description(Some(&font));
+            layout.set_wrap(gtk4::pango::WrapMode::WordChar);
+            let available_width = (widget.width() as f32 - 2.0 * (MARGIN + PADDING)).max(1.0);
+            let (natural_width, _) = layout.pixel_size();
+            if natural_width as f32 > available_width {
+                layout.set_width((available_width * gtk4::pango::SCALE as f32) as i32);
+            }
+            let (text_width, text_height) = layout.pixel_size();
+            let panel_width = (text_width as f32 + 2.0 * PADDING)
+                .min(widget.width() as f32 - 2.0 * MARGIN)
+                .max(0.0);
+            let panel_height = (text_height as f32 + 2.0 * PADDING)
+                .min(widget.height() as f32 - 2.0 * MARGIN)
+                .max(0.0);
+            let panel = graphene::Rect::new(MARGIN, MARGIN, panel_width, panel_height);
+            snapshot.append_color(&gdk::RGBA::new(0.0, 0.0, 0.0, 0.72), &panel);
+            snapshot.push_clip(&panel);
+            snapshot.save();
+            snapshot.translate(&graphene::Point::new(MARGIN + PADDING, MARGIN + PADDING));
+            snapshot.append_layout(&layout, &gdk::RGBA::new(1.0, 1.0, 1.0, 0.96));
+            snapshot.restore();
+            snapshot.pop();
+        }
     }
 }
 
@@ -186,6 +234,15 @@ glib::wrapper! {
 impl SceneView {
     pub fn new() -> Self {
         glib::Object::new()
+    }
+
+    /// Replaces the desktop-only rows; an empty list hides the overlay.
+    pub fn set_overlay(&self, rows: Vec<atl_platform_ui_api::OverlayRow>) {
+        if self.imp().overlay.borrow().as_slice() == rows.as_slice() {
+            return;
+        }
+        *self.imp().overlay.borrow_mut() = rows;
+        self.queue_draw();
     }
 
     /// Replaces the scene shown at the next frame. Each sideband piece naming a registered widget makes it a child of this view (taken from another view first) placed at the piece;
