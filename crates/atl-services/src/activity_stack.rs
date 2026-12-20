@@ -126,6 +126,11 @@ impl<K: Clone, O: Clone, L, I, R> Record<K, O, L, I, R> {
     }
 }
 
+/// What the machine reads of an owner: which records run in one process (the pause hold, [`Machine::advance`]).
+pub trait SameProcess: Clone {
+    fn same_process(&self, other: &Self) -> bool;
+}
+
 /// A record found by its token, with its Task.
 type Found<'a, R> = Option<(TaskId, &'a R)>;
 type FoundMut<'a, R> = Option<(TaskId, &'a mut R)>;
@@ -155,7 +160,7 @@ impl<K, O, L, I, R> Default for Machine<K, O, L, I, R> {
     }
 }
 
-impl<K: Clone + PartialEq, O: Clone, L, I, R: Cancelled<K>> Machine<K, O, L, I, R> {
+impl<K: Clone + PartialEq, O: SameProcess, L, I, R: Cancelled<K>> Machine<K, O, L, I, R> {
     pub fn new() -> Self {
         Self::default()
     }
@@ -297,7 +302,7 @@ impl<K: Clone + PartialEq, O: Clone, L, I, R: Cancelled<K>> Machine<K, O, L, I, 
         self.advance(task)
     }
 
-    /// The app acknowledged a pause (`activityPaused`).
+    /// The app acknowledged a pause (`activityPaused`): its Task advances, then the other Tasks of its process, whose launch or resume it held.
     pub fn paused(&mut self, token: &K) -> Vec<Command<K, O, L, I, R>> {
         let Some((task, record)) = self.find_mut(token) else {
             return Vec::new();
@@ -305,7 +310,18 @@ impl<K: Clone + PartialEq, O: Clone, L, I, R: Cancelled<K>> Machine<K, O, L, I, 
         if record.phase == Phase::Pausing {
             record.phase = Phase::Paused;
         }
-        self.advance(task)
+        let owner = record.owner.clone();
+        let mut out = self.advance(task);
+        let held: Vec<TaskId> = self
+            .tasks
+            .iter()
+            .filter(|(t, records)| {
+                **t != task && records.iter().any(|r| r.owner.same_process(&owner))
+            })
+            .map(|(t, _)| *t)
+            .collect();
+        out.extend(held.into_iter().flat_map(|t| self.advance(t)));
+        out
     }
 
     /// The app acknowledged a stop (`activityStopped`).
@@ -343,6 +359,11 @@ impl<K: Clone + PartialEq, O: Clone, L, I, R: Cancelled<K>> Machine<K, O, L, I, 
 
     pub fn phase(&self, token: &K) -> Option<Phase> {
         self.find(token).map(|(_, r)| r.phase)
+    }
+
+    /// The launch payload of a record not launched yet; None once launched.
+    pub fn launch(&self, token: &K) -> Option<&L> {
+        self.find(token).and_then(|(_, r)| r.launch.as_ref())
     }
 
     pub fn owner(&self, token: &K) -> Option<&O> {
@@ -425,6 +446,26 @@ impl<K: Clone + PartialEq, O: Clone, L, I, R: Cancelled<K>> Machine<K, O, L, I, 
             .values()
             .flatten()
             .any(|r| r.phase == Phase::Waiting && of(&r.owner))
+    }
+
+    /// The records of the owners `of` matches that were never launched and are not finishing go back to [`Phase::Waiting`], `unbind` taking their process from them; their tokens. Call before
+    /// [`Machine::drop_owned`] for a dead process: a record is bound to its process only by its launch (ActivityTaskSupervisor.realStartActivityLocked :846 r.setProcess), so a process's death
+    /// (WindowProcessController.handleAppDied reads only the launched ones) leaves an unlaunched one in place, to be started in a new process.
+    pub fn release_unlaunched(
+        &mut self,
+        of: impl Fn(&O) -> bool,
+        unbind: impl Fn(&mut O),
+    ) -> Vec<K> {
+        self.tasks
+            .values_mut()
+            .flatten()
+            .filter(|r| r.phase == Phase::Created && !r.finishing && of(&r.owner))
+            .map(|r| {
+                r.phase = Phase::Waiting;
+                unbind(&mut r.owner);
+                r.token.clone()
+            })
+            .collect()
     }
 
     /// The owner process died (ActivityManagerService.handleAppDiedLocked): its records leave the stack at once, nothing is sent to them. The result each owed to a caller that lives is answered
@@ -525,12 +566,14 @@ impl<K: Clone + PartialEq, O: Clone, L, I, R: Cancelled<K>> Machine<K, O, L, I, 
             .any(|r| !r.finishing && of(&r.owner))
     }
 
-    /// The best state among the non-finishing records of the owners `of` matches ([`Activity`]); None: they hold none.
+    /// The best state among the records of the owners `of` matches ([`Activity`]); None: they hold none. A finishing record counts while it is on screen, as in AOSP
+    /// (WindowProcessController.computeProcessActivityState has no finishing filter: a finishing activity not yet stopped keeps its process visible, and lets its uid start activities); once
+    /// stopping it counts for nothing (AOSP ranks a process of only finishing stopping ones as cached).
     pub fn visibility(&self, of: impl Fn(&O) -> bool) -> Option<Activity> {
         self.tasks
             .values()
             .flatten()
-            .filter(|r| !r.finishing && of(&r.owner))
+            .filter(|r| !(r.finishing && r.phase == Phase::Stopping) && of(&r.owner))
             .map(|r| match r.phase {
                 Phase::Stopping => Activity::Stopping,
                 Phase::Stopped => Activity::Stopped,
@@ -637,6 +680,14 @@ impl<K: Clone + PartialEq, O: Clone, L, I, R: Cancelled<K>> Machine<K, O, L, I, 
         let mut out = Vec::new();
         let hidden = !self.is_visible(task);
         let user_leaving = self.user_leaving;
+        let pausing_elsewhere: Vec<O> = self
+            .tasks
+            .iter()
+            .filter(|(t, _)| **t != task)
+            .flat_map(|(_, records)| records)
+            .filter(|r| r.phase == Phase::Pausing)
+            .map(|r| r.owner.clone())
+            .collect();
         let Some(records) = self.tasks.get_mut(&task) else {
             return out;
         };
@@ -654,9 +705,20 @@ impl<K: Clone + PartialEq, O: Clone, L, I, R: Cancelled<K>> Machine<K, O, L, I, 
         }
         // a record of the Task is Pausing (just paused above, or its ack is still to come): D is not launched, restarted or resumed before its ack (TaskFragment.resumeTopActivity :1500-1529
         // returns once startPausing started a pause, completePause :2008 resumes next); a Waiting D waits for its process as well
-        let pausing = records.iter().any(|r| r.phase == Phase::Pausing);
+        // And D is not launched or resumed while its process has a record Pausing in any Task: the launch would bind the record to a process still inside onPause, which may end itself there (an
+        // app restarting itself) and take the record with it. AOSP holds every launch and resume while anything pauses (:1432 allPausedActivitiesComplete) and forces the pause after PAUSE_TIMEOUT
+        // (500 ms); here other processes are not held and there is no timeout: what the pausing app itself observes is the same, and a launch into it could not run before onPause returns anyway.
+        let process_pausing = top.is_some_and(|i| {
+            let here = records.iter().filter(|r| r.phase == Phase::Pausing);
+            here.map(|r| &r.owner)
+                .chain(&pausing_elsewhere)
+                .any(|o| o.same_process(&records[i].owner))
+        });
+        let pausing = process_pausing || records.iter().any(|r| r.phase == Phase::Pausing);
         // (2) a hidden Task's created D is launched stopped: Launch, then Stop, so it never resumes unseen (its stop ack comes back as any other).
-        if let Some(i) = top.filter(|&i| hidden && records[i].phase == Phase::Created) {
+        if let Some(i) =
+            top.filter(|&i| hidden && !process_pausing && records[i].phase == Phase::Created)
+        {
             let r = &mut records[i];
             let launch = r
                 .launch
@@ -758,6 +820,13 @@ mod tests {
     use super::*;
 
     type Machine = super::Machine<u32, &'static str, &'static str, &'static str, &'static str>;
+
+    /// The tests' owner is the process's name.
+    impl super::SameProcess for &'static str {
+        fn same_process(&self, other: &Self) -> bool {
+            self == other
+        }
+    }
     type Command = super::Command<u32, &'static str, &'static str, &'static str, &'static str>;
     type Step = super::Step<&'static str, &'static str, &'static str>;
 
@@ -1319,6 +1388,65 @@ mod tests {
         assert!(m.finish(&UNKNOWN, |_| "ok").is_none());
         assert_eq!(m.phase(&UNKNOWN), None);
         assert_eq!(m.is_finishing(&SPLASH), Some(false));
+    }
+
+    /// A finishing record pausing is still on screen (visible); its successor in a new Task (an app restarting itself from onPause) is not launched behind the pause, survives the process's
+    /// death and is launched in the next one.
+    #[test]
+    fn an_unlaunched_record_survives_its_owners_death() {
+        const NONE: &str = "";
+        let mut m = Machine::new();
+        m.push(task(1), MAIN, APP, "main");
+        m.resumed(&MAIN);
+        m.finish(&MAIN, |_| "ok").expect("MAIN is there");
+        assert_eq!(m.visibility(|o| *o == APP), Some(Activity::Visible));
+        assert!(m.push(task(2), OTHER, APP, "other").is_empty());
+        assert_eq!(m.phase(&OTHER), Some(Phase::Created));
+
+        assert_eq!(
+            m.release_unlaunched(|o| *o == APP, |o| *o = NONE),
+            vec![OTHER]
+        );
+        assert!(m.drop_owned(|o| *o == APP).is_empty());
+        assert_eq!(m.phase(&MAIN), None);
+        assert_eq!(m.phase(&OTHER), Some(Phase::Waiting));
+        assert_eq!(
+            sent(&m.attach(|o| *o == NONE, |o| *o = APP)),
+            vec![(OTHER, vec![Step::Launch("other"), Step::Resume])]
+        );
+    }
+
+    /// A pause holds its own process's launches in every Task, not another process's; its ack releases them.
+    #[test]
+    fn a_pause_holds_its_processes_launches_in_every_task() {
+        let mut m = Machine::new();
+        m.push(task(1), MAIN, APP, "main");
+        m.resumed(&MAIN);
+        m.finish(&MAIN, |_| "ok").expect("MAIN is there");
+        assert!(m.push(task(2), OTHER, APP, "other").is_empty());
+        assert_eq!(
+            sent(&m.push(task(3), SPLASH, "peer", "splash")),
+            vec![(SPLASH, vec![Step::Launch("splash"), Step::Resume])]
+        );
+        assert_eq!(
+            sent(&m.paused(&MAIN)),
+            vec![
+                (MAIN, vec![Step::Stop]),
+                (OTHER, vec![Step::Launch("other"), Step::Resume])
+            ]
+        );
+    }
+
+    /// A finishing record stopping is off screen: it counts for no visibility.
+    #[test]
+    fn a_finishing_stopping_record_is_not_visible() {
+        let mut m = Machine::new();
+        m.push(task(1), MAIN, APP, "main");
+        m.resumed(&MAIN);
+        m.finish(&MAIN, |_| "ok").expect("MAIN is there");
+        m.paused(&MAIN);
+        assert_eq!(m.phase(&MAIN), Some(Phase::Stopping));
+        assert_eq!(m.visibility(|o| *o == APP), None);
     }
 
     /// A Task starts shown; hiding one leaves another Task's resumed top resumed.

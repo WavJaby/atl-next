@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use atl_platform_host::{
@@ -437,11 +438,17 @@ struct State {
     active: BTreeMap<i32, Active>,
 }
 
+/// One sensor's poll thread, locked while that sensor starts or stops.
+type Worker = Mutex<Option<JoinHandle<()>>>;
+
 /// The sensors and their enabled state, shared by all connections.
 pub struct SensorHub {
     sensors: Vec<SensorInfo>,
     source: Arc<dyn Sensors>,
     state: Mutex<State>,
+    /// Handle -> the sensor's poll thread: one owner of its source at a time. The device node admits one open fd (iio/buffer.rs `claim`), so a stream opened while the previous thread still holds it falls to the polled tier for its whole life; `disable` joins the stopping thread and `enable` the one of an earlier stop before either opens.
+    /// Lock order: a worker, then `state`. The poll thread takes `state` only.
+    workers: BTreeMap<i32, Worker>,
     next_connection: AtomicU64,
     /// The allow-listed package while in HAL bypass injection mode (SensorService mAllowListedPackage); None: NORMAL.
     injection: Option<String>,
@@ -488,12 +495,17 @@ impl SensorHub {
             }
             None => None,
         };
+        let workers = sensors
+            .iter()
+            .map(|s| (s.handle, Mutex::new(None)))
+            .collect();
         Arc::new(SensorHub {
             sensors,
             source,
             state: Mutex::new(State {
                 active: BTreeMap::new(),
             }),
+            workers,
             next_connection: AtomicU64::new(1),
             injection,
             focus,
@@ -578,7 +590,17 @@ impl SensorHub {
         p.max(s.min_delay_ns())
     }
 
+    /// The sensor's poll-thread slot, held from the check "is it running" to the end of the start or stop it decides. `handle` is one of the listed ones.
+    fn worker(&self, handle: i32) -> std::sync::MutexGuard<'_, Option<JoinHandle<()>>> {
+        self.workers
+            .get(&handle)
+            .expect("every listed sensor has a worker slot")
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     /// SensorService::enable for one connection: subscribes it and starts the source when it is the first. BAD_VALUE for a handle not in the list.
+    /// A start first waits for the previous poll thread of the sensor to end (it was told to stop by the last disable, or stopped itself on a dead channel), so the source it held is free.
     pub fn enable(
         self: &Arc<Self>,
         connection: u64,
@@ -590,8 +612,13 @@ impl SensorHub {
             return BAD_VALUE;
         };
         let period = Self::clamp(s, period_ns);
+        let mut worker = self.worker(handle);
+        // only an enable inserts an entry and enables of this sensor are serialised by `worker`: the answer holds until the insert below
+        let start = !self.lock().active.contains_key(&handle);
+        if start && let Some(previous) = worker.take() {
+            let _ = previous.join();
+        }
         let mut st = self.lock();
-        let start = !st.active.contains_key(&handle);
         let a = st.active.entry(handle).or_insert_with(|| Active {
             subscribers: BTreeMap::new(),
             stop: Arc::new(AtomicBool::new(false)),
@@ -603,7 +630,7 @@ impl SensorHub {
             let stop = Arc::clone(&a.stop);
             let hub = Arc::clone(self);
             let s = s.clone();
-            std::thread::spawn(move || hub.poll(s, stop));
+            *worker = Some(std::thread::spawn(move || hub.poll(s, stop)));
         }
         OK
     }
@@ -631,20 +658,38 @@ impl SensorHub {
         }
     }
 
-    /// SensorService::disable: unsubscribes; the last one stops the source. BAD_VALUE when it was not enabled (SensorService.cpp `disable` :2185 -> cleanupWithoutDisableLocked finds no record).
+    /// SensorService::disable: unsubscribes; the last one stops the source, and the call returns once it is stopped (the HAL's activate(false) is synchronous): the poll thread is woken and joined, which closes its stream, so the next enable opens a free source. The wait is the thread's one `next` call, at most the sensor's period (the thread's own pace); no lock but the sensor's worker is held meanwhile.
+    /// BAD_VALUE when it was not enabled (SensorService.cpp `disable` :2185 -> cleanupWithoutDisableLocked finds no record).
     pub fn disable(&self, connection: u64, handle: i32) -> i32 {
+        if self.sensor(handle).is_none() {
+            return BAD_VALUE;
+        }
+        let mut worker = self.worker(handle);
+        match self.unsubscribe(connection, handle) {
+            None => BAD_VALUE,
+            Some(false) => OK,
+            Some(true) => {
+                if let Some(thread) = worker.take() {
+                    thread.thread().unpark();
+                    let _ = thread.join();
+                }
+                OK
+            }
+        }
+    }
+
+    /// Takes `connection` off the sensor; None when it was not enabled, Some(true) when it was the last (the poll thread is told to stop and the entry goes), Some(false) otherwise.
+    /// Takes `state` only, so the poll thread can call it for a dead channel while a joiner holds the worker waiting for that thread.
+    fn unsubscribe(&self, connection: u64, handle: i32) -> Option<bool> {
         let mut st = self.lock();
-        let Some(a) = st.active.get_mut(&handle) else {
-            return BAD_VALUE;
-        };
-        if a.subscribers.remove(&connection).is_none() {
-            return BAD_VALUE;
+        let a = st.active.get_mut(&handle)?;
+        a.subscribers.remove(&connection)?;
+        if !a.subscribers.is_empty() {
+            return Some(false);
         }
-        if a.subscribers.is_empty() {
-            a.stop.store(true, Ordering::Relaxed);
-            st.active.remove(&handle);
-        }
-        OK
+        a.stop.store(true, Ordering::Relaxed);
+        st.active.remove(&handle);
+        Some(true)
     }
 
     /// The connection is gone (DESTROY or its binder object dropped): every sensor it enabled is disabled.
@@ -763,11 +808,19 @@ impl SensorHub {
                 let event = encode_event(s.handle, s.sensor_type, ts, &v);
                 for (c, ch) in &channels {
                     if ch.dead.load(Ordering::Relaxed) || !ch.send(&event) {
-                        self.disable(*c, s.handle);
+                        // not `disable`: a joiner may hold the worker, waiting for this thread
+                        let _ = self.unsubscribe(*c, s.handle);
                     }
                 }
             }
-            std::thread::sleep(wait.saturating_sub(started.elapsed()));
+            // the pace; `disable` unparks it, so a stop is seen after the read, not after the period
+            while !stop.load(Ordering::Relaxed) {
+                let left = wait.saturating_sub(started.elapsed());
+                if left.is_zero() {
+                    break;
+                }
+                std::thread::park_timeout(left);
+            }
         }
         log(&format!("{} (handle {}) stopped", s.name, s.handle));
     }
@@ -1232,6 +1285,127 @@ mod tests {
             &got[..in_socket],
             &(0..in_socket as i64).collect::<Vec<_>>()[..]
         );
+    }
+
+    /// The kernel's one open fd per IIO node: a stream opened while another still lives is the polled tier (node-busy), and a live one frees the node when it drops. Its `next` waits its whole timeout (a slow device), returns a sample and reports it entered.
+    struct Exclusive {
+        held: Arc<AtomicBool>,
+        /// The tier of each stream opened, in order.
+        opened: Mutex<Vec<Tier>>,
+        entered: Mutex<std::sync::mpsc::Sender<()>>,
+    }
+
+    struct ExclusiveStream {
+        tier: Tier,
+        /// The node's flag when this stream holds it.
+        held: Option<Arc<AtomicBool>>,
+        entered: std::sync::mpsc::Sender<()>,
+    }
+
+    impl Drop for ExclusiveStream {
+        fn drop(&mut self) {
+            if let Some(held) = &self.held {
+                held.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+
+    impl SampleStream for ExclusiveStream {
+        fn tier(&self) -> Tier {
+            self.tier
+        }
+        fn ts_fallbacks(&self) -> u64 {
+            0
+        }
+        fn next(&mut self, timeout: Duration) -> Result<Option<Sample>, SensorError> {
+            let _ = self.entered.send(());
+            std::thread::sleep(timeout);
+            Ok(Some(Sample {
+                boottime_ns: boottime_ns(),
+                values: [0.0; 3],
+            }))
+        }
+    }
+
+    impl Sensors for Exclusive {
+        fn accelerometers(&self) -> Vec<Accelerometer> {
+            Fixed.accelerometers()
+        }
+        fn open(&self, _: &str) -> Result<Box<dyn SampleStream>, SensorError> {
+            let busy = self.held.swap(true, Ordering::SeqCst);
+            let tier = if busy {
+                Tier::Polled(atl_platform_host::Fallback::NodeBusy)
+            } else {
+                Tier::Buffered
+            };
+            self.opened.lock().unwrap().push(tier);
+            Ok(Box::new(ExclusiveStream {
+                tier,
+                held: (!busy).then(|| Arc::clone(&self.held)),
+                entered: self.entered.lock().unwrap().clone(),
+            }))
+        }
+    }
+
+    fn exclusive() -> (Arc<Exclusive>, std::sync::mpsc::Receiver<()>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let source = Arc::new(Exclusive {
+            held: Arc::new(AtomicBool::new(false)),
+            opened: Mutex::new(Vec::new()),
+            entered: Mutex::new(tx),
+        });
+        (source, rx)
+    }
+
+    /// An app that pauses and resumes (the activity's onPause -> onResume) disables and enables its listener back to back: the second stream must get the node, not find the first one still holding it and stay polled (node-busy: 2-3 samples/s instead of the device's rate) for its whole life.
+    #[test]
+    fn a_quick_re_enable_gets_the_node_the_stopped_stream_held() {
+        let (source, entered) = exclusive();
+        let hub = SensorHub::new(source.clone(), None, None);
+        let ch = Arc::new(Channel::open().unwrap());
+        let period_ns = 100_000_000;
+        assert_eq!(hub.enable(1, &ch, 1, period_ns), OK);
+        // the first stream is inside `next`, holding the node for its whole pause
+        entered.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(source.held.load(Ordering::SeqCst));
+        assert_eq!(hub.disable(1, 1), OK);
+        assert!(
+            !source.held.load(Ordering::SeqCst),
+            "disable returns with the stream closed"
+        );
+        assert_eq!(hub.enable(1, &ch, 1, period_ns), OK);
+        entered.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            *source.opened.lock().unwrap(),
+            [Tier::Buffered, Tier::Buffered]
+        );
+        hub.drop_connection(1);
+        assert!(!source.held.load(Ordering::SeqCst));
+    }
+
+    /// The thread that stopped itself (its channel is dead: the client closed it without a disable) also frees the node before the next start opens, and that stop does not wait on the joiner of the worker.
+    #[test]
+    fn a_start_after_a_dead_channel_stop_gets_the_node() {
+        let (source, entered) = exclusive();
+        let hub = SensorHub::new(source.clone(), None, None);
+        let ch = Arc::new(Channel::open().unwrap());
+        assert_eq!(hub.enable(1, &ch, 1, 20_000_000), OK);
+        entered.recv_timeout(Duration::from_secs(2)).unwrap();
+        // the poll thread sees the flag at its next send and takes the connection off itself
+        ch.dead.store(true, Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !hub.enabled(1).is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(hub.enabled(1).is_empty(), "the poll thread dropped it");
+        let fresh = Arc::new(Channel::open().unwrap());
+        assert_eq!(hub.enable(2, &fresh, 1, 20_000_000), OK);
+        entered.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            *source.opened.lock().unwrap(),
+            [Tier::Buffered, Tier::Buffered]
+        );
+        hub.drop_connection(2);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `xtask test app-data`: an app's data outlives a run-apk launch (AOSP: until uninstall or `pm clear`). Three `run-apk` launches of the fixture (xtask-harness/testdata/app-data) on the gate's own data root (`<out>/app-data/data-root`, never the user's), made empty at the gate's start and passed to every launch as `--reuse-data-root` (the explicit not-a-clean-run opt-in this gate exists to prove):
+//! `xtask test app-data`: an app's data outlives a run-apk launch (AOSP: until uninstall or `pm clear`). Five `run-apk` launches of the fixture (xtask-harness/testdata/app-data) on the gate's own data root (`<out>/app-data/data-root`, never the user's), made empty at the gate's start and passed to every launch as `--reuse-data-root` (the explicit not-a-clean-run opt-in this gate exists to prove):
 //! 1. on empty data the app writes `save.txt` under its files dir (and its device-protected and external files dirs): `AtlData: data: wrote`;
 //! 2. the next launch reads it back: `AtlData: data: read save-v1`, and the file is on the host under each of `apps/<package>/{data,data_de,external}`;
 //! 3. `--clear-data` (`pm clear`) empties the package's data first, so the app writes again: `AtlData: data: wrote`.
@@ -14,6 +14,9 @@
 //! The code is installed once (AOSP: NativeLibraryHelper extracts native libraries at install, never at launch): the fixture's APK carries `lib/<abi>/libatldata.so` (extracted, never loaded).
 //! Launches 2 and 3 run the unchanged APK: 0 bytes written under `apps/<package>/apk/lib` (every file keeps its inode and ctime) and atld logs `install skipped: unchanged`.
 //! 4. control: the APK rebuilt with that library's bytes changed (same size: only AOSP's CRC check tells), `--clear-data`: the library is rewritten with the new bytes, and no `install skipped`.
+//!
+//! 5. self-restart (a game applying a setting): the gate writes `restart` under the files dir; the app finishes, and from onPause starts its own launch intent and kills its process. A new process
+//!    must resume it (`AtlData: resumed pid=` with another pid than `restart: asking pid=`): the background-start rules allow the start, and the not yet launched record survives the death.
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
@@ -52,6 +55,12 @@ const DATA_LINE: &str = "AtlData: data: ";
 const PATHS_LINE: &str = "AtlData: paths ";
 /// The fixture's log line before the dynamic shortcut ids it found at start (`-` for none; DataMain.shortcut).
 const SHORTCUT_LINE: &str = "AtlData: shortcut: ";
+/// The fixture's marker under its files dir that asks for one self-restart, and the two lines of it, each before a pid (DataMain.onResume).
+const RESTART_MARKER: &str = "restart";
+const ASKING_LINE: &str = "AtlData: restart: asking pid=";
+const RESUMED_LINE: &str = "AtlData: resumed pid=";
+/// The launch that restarts itself.
+const RESTART_LAUNCH: u32 = 5;
 /// The fixture's native library: no ELF, never loaded; only its extraction into the code dir is observed.
 const LIB: &str = "libatldata.so";
 /// Its bytes in the APK of launches 1-3 and of launch 4: one length, so only the content (AOSP isFileDifferent's CRC) differs.
@@ -161,10 +170,21 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             "changed APK, --clear-data",
             Code::Rewritten(LIB_V2),
         ),
+        (
+            RESTART_LAUNCH,
+            false,
+            format!("read {VALUE}"),
+            "keep",
+            "self-restart",
+            Code::Kept,
+        ),
     ];
     for (n, clear, want, want_shortcut, what, want_code) in launches {
         if let Code::Rewritten(lib) = want_code {
             apk = build(lib)?;
+        }
+        if n == RESTART_LAUNCH {
+            std::fs::write(data.join("files").join(RESTART_MARKER), "")?;
         }
         let libs_before = lib_files(&code_dir)?;
         let launch = run_apk::Args::driven(
@@ -237,6 +257,18 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             others.0,
             others.1.len()
         );
+        if n == RESTART_LAUNCH {
+            let asked = line_after(&text, ASKING_LINE);
+            let resumed = line_after(&text, RESUMED_LINE);
+            println!(
+                "app-data: launch {n} ({what}): asked by pid {asked:?}, resumed in pid {resumed:?}"
+            );
+            if asked.is_none() || resumed.is_none() || asked == resumed {
+                whys.push(format!(
+                    "launch {n} ({what}): asked by pid {asked:?}, resumed in pid {resumed:?}, want a new process"
+                ));
+            }
+        }
         if code != ExitCode::SUCCESS {
             whys.push(format!("launch {n}: run-apk's verdict failed"));
         }
@@ -270,7 +302,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     }
     if whys.is_empty() {
         println!(
-            "app-data: pass (4 launches: empty data, kept, --clear-data, changed APK; AOSP paths; own host dirs; code installed once, libs rewritten only for a changed APK)"
+            "app-data: pass (5 launches: empty data, kept, --clear-data, changed APK, self-restart; AOSP paths; own host dirs; code installed once, libs rewritten only for a changed APK)"
         );
         return Ok(ExitCode::SUCCESS);
     }

@@ -3,6 +3,7 @@ package com.example.atldata;
 
 import android.app.Activity;
 import android.os.Bundle;
+import android.os.Process;
 import android.util.Log;
 import android.widget.TextView;
 
@@ -15,10 +16,36 @@ import java.io.IOException;
 /**
  * `xtask test app-data` (xtask-harness/src/app_data.rs reads the AtlData lines): the first launch writes one file under the files dir (and the same file under the device-protected and external
  * files dirs, so the gate finds each on the host), the next one reads it back. The `paths` line names the dirs as the app sees them.
+ * With the file `restart` in the files dir, the app restarts itself once the way a game applying a setting does: finish(), then from onPause start its own launch intent and kill its process.
  */
 public class DataMain extends Activity {
     static final String FILE = "save.txt";
     static final String VALUE = "save-v1";
+    static final String RESTART = "restart";
+
+    private boolean restarting;
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // removed before the restart: the new process resumes and stays
+        if (new File(getFilesDir(), RESTART).delete()) {
+            restarting = true;
+            Log.i("AtlData", "restart: asking pid=" + Process.myPid());
+            finish();
+        } else {
+            Log.i("AtlData", "resumed pid=" + Process.myPid());
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        if (restarting && isFinishing()) {
+            startActivity(getPackageManager().getLaunchIntentForPackage(getPackageName()));
+            Process.killProcess(Process.myPid());
+        }
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {

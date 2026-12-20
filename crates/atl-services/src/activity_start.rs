@@ -13,6 +13,8 @@
 //! into a Task of the caller's own uid it is started but the Task is not brought to front.
 //! Refused, not modelled: a chooser tie (no ResolverActivity), NEW_DOCUMENT, LAUNCH_ADJACENT with NEW_TASK, task reset.
 
+use std::time::Duration;
+
 use atl_services_types::permission::SYSTEM_UID;
 
 /// UserHandle.PER_USER_RANGE: a uid is `user * 100000 + appId`.
@@ -23,14 +25,20 @@ const NFC_UID: u32 = 1027;
 pub const START_ACTIVITIES_FROM_BACKGROUND: &str =
     "android.permission.START_ACTIVITIES_FROM_BACKGROUND";
 
+/// ActivityTaskManagerService.ACTIVITY_BG_START_GRACE_PERIOD_MS (:326).
+pub const BG_START_GRACE_PERIOD: Duration = Duration::from_secs(10);
+
 /// What a uid's background-activity-start check reads of it: BackgroundActivityStartController's BalState for the calling uid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Standing {
     pub uid: u32,
-    /// The uid has an activity that is visible: launching, resumed or paused, in any of its processes (BalState.mCallingUidHasVisibleActivity; the same fact as ProcessState::Top).
+    /// The uid has an activity on screen: launching, resumed or paused, finishing or not, in any of its processes (BalState.mCallingUidHasVisibleActivity; the same fact as ProcessState::Top).
     pub visible: bool,
     /// The uid holds START_ACTIVITIES_FROM_BACKGROUND.
     pub permission: bool,
+    /// How long ago the youngest launch or finish of an activity in a live process of the uid was. None: none, or the uid is not the one of the process making the call
+    /// (checkProcessAllowsBal needs a caller process: a PendingIntent's creator has none, BalState :425).
+    pub since_launch_or_finish: Option<Duration>,
 }
 
 /// BackgroundActivityStartController's verdict for a start: the rule that allows it, or blocked.
@@ -43,8 +51,9 @@ pub enum Background {
 impl Background {
     /// checkBackgroundActivityStartAllowedByCaller (:991-1015, no PendingIntent): the first rule of the chain that allows, in AOSP's order. Rules read are mCheckCallerVisible (the uid's activity is visible;
     /// the app-switch state is always allowed here), mCheckCallerIsAllowlistedUid (root, system, NFC), mCheckCallerHasBackgroundPermission. mCheckCallerProcessAllowsForeground
-    /// (hasActivityInVisibleTask) is the visible rule again here: a Task is visible when an activity of it is. Not modelled: the 10 s grace after a launch or finish, bound by a foreground uid,
-    /// background-start tokens, SYSTEM_ALERT_WINDOW, the home app, the IME, persistent apps, recents, device owner, companion apps.
+    /// (hasActivityInVisibleTask) is the visible rule again here: a Task is visible when an activity of it is. Last, the grace period after a launch or finish
+    /// (BackgroundLaunchProcessController.areBackgroundActivityStartsAllowed; its stopAppSwitches condition never cuts it short: no app switches are stopped here). Not modelled: bound by a
+    /// foreground uid, background-start tokens, SYSTEM_ALERT_WINDOW, the home app, the IME, persistent apps, recents, device owner, companion apps.
     pub fn of(standing: Standing) -> Self {
         if standing.visible {
             Background::Allowed("callingUid has visible window")
@@ -53,6 +62,11 @@ impl Background {
             Background::Allowed("important callingUid")
         } else if standing.permission {
             Background::Allowed("START_ACTIVITIES_FROM_BACKGROUND permission granted")
+        } else if standing
+            .since_launch_or_finish
+            .is_some_and(|since| since < BG_START_GRACE_PERIOD)
+        {
+            Background::Allowed("within the grace period of a launch or finish")
         } else {
             Background::Blocked
         }
@@ -1415,33 +1429,48 @@ mod tests {
         );
     }
 
-    /// BackgroundActivityStartController's chain, in AOSP's order (:1000-1015): a visible activity, the important uids (root, system, NFC, in any user), the permission; else blocked.
+    /// BackgroundActivityStartController's chain, in AOSP's order (:1000-1015): a visible activity, the important uids (root, system, NFC, in any user), the permission, the grace period; else blocked.
     #[test]
-    fn background_rules_allow_by_visibility_uid_or_permission() {
-        let of = |uid, visible, permission| {
+    fn background_rules_allow_by_visibility_uid_permission_or_grace() {
+        let ms = |ms| Some(Duration::from_millis(ms));
+        let of = |uid, visible, permission, since_launch_or_finish| {
             Background::of(Standing {
                 uid,
                 visible,
                 permission,
+                since_launch_or_finish,
             })
         };
-        assert_eq!(
-            of(UID, true, false),
-            Background::Allowed("callingUid has visible window")
-        );
-        for uid in [0, 1000, 1027, 101_000, 101_027] {
+        let visible = Background::Allowed("callingUid has visible window");
+        let important = Background::Allowed("important callingUid");
+        let permitted = Background::Allowed("START_ACTIVITIES_FROM_BACKGROUND permission granted");
+        let grace = Background::Allowed("within the grace period of a launch or finish");
+        // (uid, visible, permission, since a launch or finish, verdict)
+        let table = [
+            (UID, true, false, None, visible),
+            // the visible rule comes before the grace period
+            (UID, true, true, ms(0), visible),
+            (0, false, false, None, important),
+            (1000, false, false, None, important),
+            (1027, false, false, None, important),
+            (101_000, false, false, None, important),
+            (101_027, false, false, None, important),
+            (UID, false, true, ms(0), permitted),
+            (UID, false, false, ms(0), grace),
+            (UID, false, false, ms(9_999), grace),
+            // `timeSinceLastStartOrFinish < gracePeriod`: 10 s itself is over
+            (UID, false, false, ms(10_000), Background::Blocked),
+            (UID, false, false, None, Background::Blocked),
+        ];
+        for (uid, is_visible, permission, since, verdict) in table {
             assert_eq!(
-                of(uid, false, false),
-                Background::Allowed("important callingUid")
+                of(uid, is_visible, permission, since),
+                verdict,
+                "uid {uid} visible {is_visible} permission {permission} since {since:?}"
             );
         }
-        assert_eq!(
-            of(UID, false, true),
-            Background::Allowed("START_ACTIVITIES_FROM_BACKGROUND permission granted")
-        );
-        assert_eq!(of(UID, false, false), Background::Blocked);
         // the shell uid has no exemption of its own here (it holds the permission)
-        assert_eq!(of(SHELL_UID, false, false), Background::Blocked);
+        assert_eq!(of(SHELL_UID, false, false, None), Background::Blocked);
         // a PendingIntent's start: the creator or the sender allowing is enough
         assert_eq!(
             Background::Blocked.or(Background::Allowed("x")),
