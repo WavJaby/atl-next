@@ -23,7 +23,7 @@ use crate::qemu::{self, Build, GUEST_API};
 use crate::sources;
 use crate::unit_use::{self, Echo, Units};
 use crate::verdict::{Failure, Verdict};
-use crate::{cross, deps};
+use crate::{build_state, cross, deps};
 
 mod arm;
 
@@ -782,7 +782,7 @@ fn sigchain(root: &Path, dir: &Path) -> Result<PathBuf> {
 }
 
 /// The engine `.so` (QEMU bridge plan Q5-1a): atl-qemu-engine's `engine-so` build (the C ABI, as a staticlib) linked with the PIC build's objects into `libatl_engine_<arch>.so`, the version script keeping `atl_engine` and the TLS exports.
-/// Gates: the defined dynamic symbols are exactly those names; `sigaction` and `sigprocmask` are undefined references ([`sigaction_gate`]); the C ABI boots the Q4-4 boot executable, its AT_ENTRY equals llvm-readelf's e_entry, and BOOT maps and attaches (D9); the guest's hwcaps are the profile of the tier this build calls for ([`cpu_tier`]) with [`QEMU_ENV_PROBE`] set (spike gate (z)). Breaks: a TLS export dropped (exports gate red); the table at major + 1 (the host refuses it: boot gate red); the boot env published after BOOT, or create returning before BOOT (boot gate red); no `-cpu` (`cpu-max`: (z) red); the tier predicate inverted (`cpu-tier`: (z) red for this build's tier, green for the other, so every host pins both tiers); the pin's `main.c` linked in ([`ENV_OPTIONS`]: QEMU reads `QEMU_CPU=help` and exits before BOOT, boot gate red); the boot executable without its BOOT svc (`qemu::SKIP_BOOT`: boot gate red, its error printed).
+/// Gates: the defined dynamic symbols are exactly those names; `sigaction` and `sigprocmask` are undefined references ([`sigaction_gate`]); the C ABI boots the Q4-4 boot executable, its AT_ENTRY equals llvm-readelf's e_entry, and BOOT maps and attaches (D9); the guest's hwcaps are the profile of the tier this build calls for ([`cpu_tier`]) with [`QEMU_ENV_PROBE`] set (spike gate (z)). Breaks: a TLS export dropped (exports gate red); the table at major + 1 (the host refuses it: boot gate red); the boot env published after BOOT, or create returning before BOOT (boot gate red); no `-cpu` (`cpu-max`: (z) red); the tier predicate inverted (`cpu-tier`: (z) red for this build's tier, green for the other, so every host pins both tiers); the pin's `main.c` linked in ([`ENV_OPTIONS`]: QEMU reads `QEMU_CPU=help` and exits before BOOT, boot gate red); the boot executable without its BOOT svc (`qemu::SKIP_BOOT`: boot gate red, its error printed); the engine built in the dev profile (`profile-dev`: [`profile_gate`] red, its error printed). Every engine build runs [`profile_gate`], so no gate ships or tests a dev engine.
 fn engine_so(
     root: &Path,
     b: &Build,
@@ -917,6 +917,20 @@ fn engine_so(
             "the boot gate is green with attach skipping the copy's queued work".to_owned(),
         ));
     }
+    // the engine built in cargo's dev profile: the profile gate must refuse it by the profile, not by some other build failure
+    match engine_staticlib_dev(root, b, &out) {
+        Ok(_) => fails.push(Failure::step(
+            "engine-so break profile-dev",
+            "the profile gate is green with the engine built in the dev profile".to_owned(),
+        )),
+        Err(e) if format!("{e:#}").contains(PROFILE_REFUSED) => {
+            println!("qemu-spike: break profile-dev red: {e:#}");
+        }
+        Err(e) => fails.push(Failure::step(
+            "engine-so break profile-dev",
+            format!("the dev build failed, not the profile gate: {e:#}"),
+        )),
+    }
     // the plain engine with a boot executable that never traps BOOT: the host never attaches
     let skip = qemu::boot_exe_break(root, b, &out.join("skip-boot"), Some(qemu::SKIP_BOOT))?;
     match boot_gate(root, b, &out, "skip-boot", &so, &skip, llvm_entry(&skip)?) {
@@ -1041,12 +1055,48 @@ pub(crate) fn engine_so_break(root: &Path, b: &Build, out: &Path, brk: &str) -> 
 }
 
 /// The engine's staticlib (`libatl_qemu_engine.a`) built with feature `engine-so`; `brk` selects a break's cfg. Copied to `out` under `tag`, so later builds do not overwrite it.
+/// Built with the product profile every shipped crate uses ([`build_state::NATIVE_PROFILE`]): the dev build ran the guest->host trap path unoptimised, 1.2-2x slower fps and 12-19 % longer loads on k3 (measured A/B, engine crate at opt-level 3).
 fn engine_staticlib(
     root: &Path,
     b: &Build,
     out: &Path,
     tag: &str,
     brk: Option<&str>,
+) -> Result<PathBuf> {
+    engine_staticlib_in(root, b, out, tag, brk, build_state::NATIVE_PROFILE)
+}
+
+/// The `profile-dev` break's staticlib: [`engine_staticlib`] under cargo's `dev` profile, which [`profile_gate`] must refuse. Nothing else builds the engine in another profile.
+fn engine_staticlib_dev(root: &Path, b: &Build, out: &Path) -> Result<PathBuf> {
+    engine_staticlib_in(root, b, out, "profile-dev", None, "dev")
+}
+
+/// The gate: cargo's last line of the engine build `log` names profile `want` (`Finished \`release\` profile [optimized] ...`). The profile of the build is recorded by cargo itself; a dev build (`Finished \`dev\` profile [unoptimized + debuginfo]`) or a changed line format is red.
+fn profile_gate(log: &str, want: &str) -> Result<()> {
+    let finished = log
+        .lines()
+        .rev()
+        .find_map(|l| l.trim_start().strip_prefix("Finished "))
+        .context("no `Finished` line in the engine build's log")?;
+    let prefix = format!("`{want}` profile ");
+    ensure!(
+        finished.starts_with(&prefix),
+        "cargo's last line is `Finished {finished}`: the engine was built {PROFILE_REFUSED} (`{want}`)"
+    );
+    Ok(())
+}
+
+/// What [`profile_gate`] says it refused: the dev break's red must carry it, so a build failure is not read as the gate.
+const PROFILE_REFUSED: &str = "not with the profile every shipped crate uses";
+
+/// [`engine_staticlib`] with cargo profile `profile`: cargo names the output dir `debug` for `dev` and `release` for `release`, and [`profile_gate`] judges the log against [`build_state::NATIVE_PROFILE`] either way.
+fn engine_staticlib_in(
+    root: &Path,
+    b: &Build,
+    out: &Path,
+    tag: &str,
+    brk: Option<&str>,
+    profile: &str,
 ) -> Result<PathBuf> {
     let target = out.join("cargo-so");
     // a cross PIC build links Rust compiled for its host: `--target` puts the output under `<target>/<triple>/`
@@ -1055,6 +1105,8 @@ fn engine_staticlib(
     cmd.args([
         "rustc",
         "--locked",
+        "--profile",
+        profile,
         "-p",
         PACKAGE,
         "--features",
@@ -1086,12 +1138,19 @@ fn engine_staticlib(
         "engine staticlib ({tag}) failed, log {}",
         log.display()
     );
+    profile_gate(
+        &String::from_utf8_lossy(&o.stderr),
+        build_state::NATIVE_PROFILE,
+    )
+    .with_context(|| format!("engine staticlib ({tag}), log {}", log.display()))?;
     let kept = out.join(format!("libatl_qemu_engine-{tag}.a"));
     let built = match rust_target {
         Some(t) => target.join(t),
         None => target,
     };
-    std::fs::copy(built.join("debug/libatl_qemu_engine.a"), &kept)
+    // cargo's output dir for the dev profile is `debug`, for any other the profile's name
+    let dir = if profile == "dev" { "debug" } else { profile };
+    std::fs::copy(built.join(dir).join("libatl_qemu_engine.a"), &kept)
         .with_context(|| format!("keeping {}", kept.display()))?;
     Ok(kept)
 }
@@ -1411,7 +1470,18 @@ fn break_red(stdout: &str, g: char, exit_ok: bool) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{break_red, killed_at_limit};
+    use super::{break_red, killed_at_limit, profile_gate};
+
+    /// Cargo's own `Finished` line names the profile; only the product profile passes, and a log without the line is red.
+    #[test]
+    fn profile_gate_reads_cargos_finished_line() {
+        let release =
+            "   Compiling x v0.0.0\n    Finished `release` profile [optimized] target(s) in 3.1s\n";
+        let dev = "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.4s\n";
+        assert!(profile_gate(release, "release").is_ok());
+        assert!(profile_gate(dev, "release").is_err());
+        assert!(profile_gate("warning: x\n", "release").is_err());
+    }
 
     /// Red needs gate (e)'s own FAIL line: a boot crash printing nothing for (e) is not a red (e).
     #[test]
