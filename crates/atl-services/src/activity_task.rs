@@ -3272,6 +3272,7 @@ mod tests {
         let atm = shell_atm();
         let (thread, _scheduled) = app_thread();
         atm.attached(AttachedProc {
+            activity_at: None,
             pid: PID,
             uid: UID,
             process: PACKAGE.to_owned(),
