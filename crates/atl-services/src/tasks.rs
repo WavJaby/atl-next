@@ -368,6 +368,17 @@ impl<C: Clone + PartialEq> Tasks<C> {
         }
     }
 
+    /// The host of `task` died and the Task stays: it is shown by no process until the next [`Tasks::set_host`], which may open its window anew (its handle and starting window reset).
+    pub fn unhost(&self, task: TaskId) {
+        let mut st = self.lock();
+        let starting_window = st.display_enabled;
+        if let Some(t) = st.tasks.get_mut(&task) {
+            t.host = None;
+            t.handle = None;
+            t.starting_window = starting_window;
+        }
+    }
+
     /// The Tasks the process `pid` shows, oldest first: the first is its launch Task while that lives.
     pub fn hosted_by(&self, pid: i32) -> Vec<TaskId> {
         self.lock()

@@ -6,6 +6,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use atl_aidl::aidl::android::app::IActivityClientController::IActivityClientController;
 use atl_aidl::aidl::android::app::IActivityTaskManager::{
@@ -49,7 +50,7 @@ use crate::activity_start::{
 use crate::config_diff::Config;
 use crate::desktop_bounds::{ActivityInput, ActivityOrientation};
 use crate::package::USER_SYSTEM;
-use crate::packages::{PackageTable, Packages, Permissions, real_config_changes};
+use crate::packages::{PackageRecord, PackageTable, Packages, Permissions, real_config_changes};
 use crate::permission_request;
 use crate::tasks::{TaskId, Tasks};
 use crate::token;
@@ -219,6 +220,26 @@ pub(crate) struct AttachedProc {
     pub uid: u32,
     pub process: String,
     pub thread: Strong<dyn IApplicationThread>,
+    /// the latest launch into, or finish by the app of an activity of, this process (WindowProcessController.mLastActivityLaunchTime / mLastActivityFinishTime, of which only the maximum
+    /// is read): the background-start grace period runs from it
+    pub activity_at: Option<Instant>,
+}
+
+/// What a process's death left ([`ActivityTasks::process_died`]).
+pub(crate) struct Died {
+    /// it held no launched activity that was not finishing: the app ended itself or its Task was removed; false when it died with a live one
+    pub finished: bool,
+    /// the never-launched records that survive it, each waiting for a new process
+    pub restart: Vec<WaitingStart>,
+}
+
+/// ActivityInfo.processName as the parse fills it: the component's, else the package's.
+fn process_name(decl: &ActivityInfo, package: Option<&PackageRecord>) -> String {
+    decl.component
+        .process_name
+        .clone()
+        .or_else(|| package.map(|p| p.process_name().to_owned()))
+        .unwrap_or_default()
 }
 
 /// What a destroy ack ended: the record's Task and whether the Task has nothing left (its window goes), the record's process and whether it has no activity record left anywhere (it ends, M29).
@@ -551,6 +572,26 @@ impl ActivityTasks {
     }
 
     /// One transaction per command, in the order the machine decided. Called under the machine lock.
+    /// An activity was launched into, or finished by, the process `pid` now ([`AttachedProc::activity_at`]).
+    fn stamp_activity(&self, pid: i32) {
+        if let Some(p) = self.procs().iter_mut().find(|p| p.pid == pid) {
+            p.activity_at = Some(Instant::now());
+        }
+    }
+
+    /// Time since the latest launch or finish of an activity in any attached process of `uid`, for a call from the process `caller` (BackgroundActivityStartController.checkProcessAllowsBal
+    /// :1253: the caller's process, else any other of its uid). None: `caller` is no attached app process, or none of them had one.
+    fn since_activity(&self, caller: i32, uid: u32) -> Option<Duration> {
+        let procs = self.procs();
+        procs.iter().any(|p| p.pid == caller).then_some(())?;
+        procs
+            .iter()
+            .filter(|p| p.uid == uid)
+            .filter_map(|p| p.activity_at)
+            .max()
+            .map(|at| at.elapsed())
+    }
+
     fn send(&self, m: &Lifecycle, commands: Vec<Cmd>) {
         for (pid, thread) in self.follow_process_tops(m) {
             // ActivityTaskSupervisor.java:838-846: a launch carries the process configuration (curConfig), the change is not sent apart
@@ -592,6 +633,9 @@ impl ActivityTasks {
                 ));
             }
             let pid = command.owner.pid;
+            if command.steps.iter().any(|s| matches!(s, Step::Launch(_))) {
+                self.stamp_activity(pid);
+            }
             // a record that waits for its process has no thread and is never commanded (Machine::advance launches only a Created record)
             let Some(thread) = command.owner.thread.as_ref() else {
                 log(format_args!(
@@ -967,6 +1011,9 @@ impl ActivityTasks {
                         permission: self
                             .permissions
                             .check(uid, Some(activity_start::START_ACTIVITIES_FROM_BACKGROUND)),
+                        since_launch_or_finish: (uid == real_calling_uid)
+                            .then(|| self.since_activity(calling_pid, uid))
+                            .flatten(),
                     })
                 })
                 .fold(Background::Blocked, Background::or),
@@ -1036,12 +1083,7 @@ impl ActivityTasks {
         // else it waits for the process the caller starts (Started::waiting); the caller's own process is attached, so a same-process start never waits
         let target_package = component.map_or(calling_package, |(p, _)| p);
         let target_uid = package.map_or(calling_uid, |p| p.uid);
-        let process = decl
-            .component
-            .process_name
-            .clone()
-            .or_else(|| package.map(|p| p.process_name().to_owned()))
-            .unwrap_or_default();
+        let process = process_name(decl, package);
         let proc = self
             .procs()
             .iter()
@@ -1409,6 +1451,13 @@ impl ActivityTasks {
             "activity finish {component} code={code} at={}",
             atl_diag::wall_stamp()
         ));
+        // ActivityClientController.finishActivity :503 stamps the process before the finish, and only while it has an activity in a visible Task (setLastActivityFinishTimeIfNeeded)
+        if let Some(pid) = m.owner(token).map(|o| o.pid)
+            && m.stack()
+                .any(|(task, _, o, _)| o.pid == pid && m.is_visible(task))
+        {
+            self.stamp_activity(pid);
+        }
         match m.finish(token, result) {
             Some(commands) => {
                 self.note_settle(&m);
@@ -1597,17 +1646,46 @@ impl ActivityTasks {
         self.machine().visibility(|o| o.pid == pid)
     }
 
-    /// The process `pid` died, attached or not: its records leave the stack (Machine::drop_owned), the results they owed are answered RESULT_CANCELED and the callers resume. Some when that
-    /// left no record anywhere: true when it held none that was not finishing (Machine::holds_live), the app ended itself or its Task was removed; false when it died with a live activity.
-    pub(crate) fn process_died(&self, pid: i32) -> Option<bool> {
+    /// The process `pid` died, attached or not: its launched records leave the stack (Machine::drop_owned), the results they owed are answered RESULT_CANCELED and the callers resume. With
+    /// `restart`, a record never launched into it survives, unbound, for the caller to start a process for (Machine::release_unlaunched); without it (a force stop, which finishes every
+    /// activity of the package; a process that never attached, whose pending starts AOSP finishes: onProcessRemoved) those leave too.
+    pub(crate) fn process_died(&self, pid: i32, restart: bool) -> Died {
+        let packages = self.packages.snapshot();
         let mut m = self.machine();
         self.procs().retain(|p| p.pid != pid);
         let of = |o: &Owner| o.pid == pid;
+        let kept = if restart {
+            m.release_unlaunched(of, |o| {
+                o.pid = 0;
+                o.thread = None;
+            })
+        } else {
+            Vec::new()
+        };
+        let restart = kept
+            .into_iter()
+            .filter_map(|token| {
+                let o = m.owner(&token)?;
+                let launch = m.launch(&token)?;
+                Some(WaitingStart {
+                    uid: o.uid,
+                    package: o.package.clone(),
+                    process: process_name(&launch.decl, packages.by_name(&o.package)),
+                    class: o.component.clone(),
+                    token,
+                })
+            })
+            .collect();
         let finished = !m.holds_live(of);
         let commands = m.drop_owned(of);
         self.note_settle(&m);
         self.send(&m, commands);
-        m.is_empty().then_some(finished)
+        Died { finished, restart }
+    }
+
+    /// No activity record is left in any Task.
+    pub(crate) fn no_records(&self) -> bool {
+        self.machine().is_empty()
     }
 
     /// RunningTasks.java:141 considers leaf tasks with a non-finishing activity and the caller's effective UID.
@@ -2195,6 +2273,7 @@ mod tests {
     ) -> SpIBinder {
         let root = atm.push_root(PID, UID, PACKAGE, CATEGORY_LAUNCHER, &decl(LAUNCHER), task);
         atm.attached(AttachedProc {
+            activity_at: None,
             pid: PID,
             uid: UID,
             process: PACKAGE.to_owned(),
@@ -2822,6 +2901,7 @@ mod tests {
         atm.bind_waiting(&waiting.token, 4321);
         assert!(atm.waits(4321));
         atm.attached(AttachedProc {
+            activity_at: None,
             pid: 4321,
             uid: UID + 1,
             process: OTHER.to_owned(),
@@ -2864,7 +2944,7 @@ mod tests {
         atm.paused(&source);
         atm.bind_waiting(&waiting.token, 4321);
         scheduled.lock().expect("transactions lock").clear();
-        atm.process_died(4321);
+        atm.process_died(4321, true);
         let results: Vec<_> = scheduled
             .lock()
             .expect("transactions lock")

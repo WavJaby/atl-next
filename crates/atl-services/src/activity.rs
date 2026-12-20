@@ -467,6 +467,16 @@ struct LostWaiter {
 struct Effects {
     pids: Vec<i32>,
     lost: Vec<LostWaiter>,
+    bound: Vec<Bound>,
+}
+
+/// The windows a waiting record bound to its process asks for, once the state lock is released (Inner::show_bound).
+#[derive(Default)]
+struct Bound {
+    /// a new Task whose host is a process that was already starting: it is told to open the Task's window
+    adopted: Option<TaskId>,
+    /// (Task, pid): the process shows the Task as a child toplevel
+    viewer: Option<(TaskId, i32)>,
 }
 
 /// The Settings app, the exception to a system provider's noReleaseNeeded (ContentProviderRecord.java:76).
@@ -2233,12 +2243,17 @@ impl Inner {
     }
 
     /// The process `pid` ended: every Task it showed goes with its window ([`Self::task_gone_locked`], then out of `Tasks`, so toasts and captures never pick a dead one).
-    fn hosted_gone_locked(&self, st: &mut State, pid: i32) {
+    fn hosted_gone_locked(&self, st: &mut State, pid: i32, kept: &[TaskId]) {
         // a viewer's death closes its child windows; a host's death leaves its viewers' windows to the desktop (xdg-foreign unparents them)
         self.tasks.drop_viewer(pid);
         for task in self.tasks.hosted_by(pid) {
-            self.task_gone_locked(st, task);
-            self.tasks.remove(task);
+            // a Task holding a record that survives the death stays, hostless: the process started for the record becomes its host
+            if kept.contains(&task) {
+                self.tasks.unhost(task);
+            } else {
+                self.task_gone_locked(st, task);
+                self.tasks.remove(task);
+            }
         }
     }
 
@@ -2517,6 +2532,7 @@ impl Inner {
             return;
         };
         self.atm.attached(AttachedProc {
+            activity_at: None,
             pid: rec.pid,
             uid: rec.uid,
             process: rec.process_name.clone(),
@@ -2527,8 +2543,14 @@ impl Inner {
     /// A start pushed a record for a process that is not attached (activity_task::Started::waiting): the process of (uid, name) is found or started for it, without a Task (it shows none: a
     /// visible callee is W1), and the record is bound to it; launched once it has attached. A start that fails drops the record: its owed result is answered RESULT_CANCELED.
     pub(crate) fn bind_waiting_start(&self, w: WaitingStart) {
-        let packages = self.packages.snapshot();
         let mut st = self.state();
+        let bound = self.bind_waiting_start_locked(&mut st, w);
+        drop(st);
+        self.show_bound(bound);
+    }
+
+    fn bind_waiting_start_locked(&self, st: &mut State, w: WaitingStart) -> Bound {
+        let packages = self.packages.snapshot();
         let find = |st: &State| {
             st.processes
                 .iter()
@@ -2543,21 +2565,15 @@ impl Inner {
             class: w.class.clone(),
         });
         let mut running = false;
-        let pid = match find(&st) {
+        let pid = match find(st) {
             Some(pid) => {
                 running = true;
                 Some(pid)
             }
             None => match packages.by_name(&w.package) {
                 Some(p) => {
-                    match self.start_process_locked(
-                        &mut st,
-                        p,
-                        Some(&w.process),
-                        root.as_ref(),
-                        None,
-                    ) {
-                        Ok(()) => find(&st),
+                    match self.start_process_locked(st, p, Some(&w.process), root.as_ref(), None) {
+                        Ok(()) => find(st),
                         Err(e) => {
                             log(format_args!(
                                 "start of process {} for {} failed: {e}",
@@ -2580,12 +2596,9 @@ impl Inner {
                 // a process that is not the Task's host shows the Task as a child toplevel: registered before the record can launch (state -> machine -> tasks), so its first window is admitted
                 let viewer = task.filter(|&t| self.tasks.add_viewer(t, pid));
                 self.atm.bind_waiting(&w.token, pid);
-                drop(st);
-                if let Some(task) = adopted {
-                    self.send_open_task(task, None);
-                }
-                if let Some(task) = viewer {
-                    self.show_viewer(task, pid);
+                Bound {
+                    adopted,
+                    viewer: viewer.map(|task| (task, pid)),
                 }
             }
             None => {
@@ -2593,9 +2606,10 @@ impl Inner {
                 self.atm.start_failed(&w.token);
                 // the new Task goes with its only record: no process will show it
                 if let Some(task) = hostless {
-                    self.task_gone_locked(&mut st, task);
+                    self.task_gone_locked(st, task);
                     self.tasks.remove(task);
                 }
+                Bound::default()
             }
         }
     }
@@ -2806,7 +2820,19 @@ impl Inner {
 
     /// The effects of a state change, once the state lock is released: the lost providers' waiters are told (ContentProviderRecord.java:217-219), then the processes are killed
     /// (AMS handleProcessStartOrKillTimeoutLocked: the provider cleanup comes before killLocked).
+    fn show_bound(&self, bound: Bound) {
+        if let Some(task) = bound.adopted {
+            self.send_open_task(task, None);
+        }
+        if let Some((task, pid)) = bound.viewer {
+            self.show_viewer(task, pid);
+        }
+    }
+
     fn deliver(&self, fx: Effects) {
+        for bound in fx.bound {
+            self.show_bound(bound);
+        }
         for w in fx.lost {
             if let Err(e) = w.thread.r#notifyContentProviderPublishStatus(
                 Some(&w.holder),
@@ -3093,13 +3119,14 @@ impl Inner {
             // forceStopPackageInternalLocked: killPackageProcessesLSP(allowRestart false) (AMS :4360-4361) -> cleanUpApplicationRecordLocked -> killServicesLocked(app, false):
             // every hosted service is brought down, STICKY ones included (ActiveServices :7343-7345); none is restarted. No LastAppEnded: the user did not close the app
             if rec.attach.is_attached() {
-                let (lost, _) = self.process_out_locked(st, &rec, false);
-                fx.lost.extend(lost);
+                // a force stop finishes every activity of the package (AOSP onForceStopPackage): none is started again
+                let (out, _) = self.process_out_locked(st, &rec, false, false);
+                fx.lost.extend(out.lost);
             } else {
                 // no binder death comes for an unattached process: its end is the one shared with the start timeout (unattached_ended_locked), whose providers are the unpublished ones only
                 fx.lost.extend(self.unattached_ended_locked(st, &rec));
                 self.services_died(st, rec.pid, &rec.package, false);
-                self.hosted_gone_locked(st, rec.pid);
+                self.hosted_gone_locked(st, rec.pid, &[]);
                 self.uid_gone_locked(st, rec.uid);
                 self.touch_all_locked(st);
             }
@@ -3163,26 +3190,44 @@ impl Inner {
         self.force_stop_package_locked(st, &package)
     }
 
-    /// The death of an attached process, from its record's removal to the end of its providers, in app_died's order: its launch Task, its activities, its broadcasts, its services (`allow_restart`: STICKY restarts, false for a force stop), the grace of the processes left, and the providers it published (their waiters returned, told after the lock). A force stop runs it too (forceStopPackageInternalLocked = a death with no restart). Not for an unattached process: unattached_ended_locked.
+    /// The death of an attached process, from its record's removal to the end of its providers, in app_died's order: its launch Task, its activities, its broadcasts, its services (`allow_restart`: STICKY restarts, false for a force stop), the grace of the processes left, and the providers it published (their waiters returned, told after the lock). A force stop runs it too (forceStopPackageInternalLocked = a death with no restart). `relaunch`: the records never launched into the process survive it and get a new process (activity_task::process_died). The Some of the second value: this death ends the last app. Not for an unattached process: unattached_ended_locked.
     fn process_out_locked(
         &self,
         st: &mut State,
         rec: &ProcessRecord,
         allow_restart: bool,
-    ) -> (Vec<LostWaiter>, Option<bool>) {
+        relaunch: bool,
+    ) -> (Effects, Option<bool>) {
         // WindowProcessController.destroy: its configuration listener goes
         self.tasks.set_process_task(rec.pid, None);
         // Some(finished): this death left no activity anywhere and the process showed a Task (a launched app; SettingsProvider, WebView and other no-Task processes never count)
         let showed_task = !self.tasks.hosted_by(rec.pid).is_empty();
-        let last_app = self.atm.process_died(rec.pid).filter(|_| showed_task);
-        self.hosted_gone_locked(st, rec.pid);
+        let died = self.atm.process_died(rec.pid, relaunch);
+        let kept: Vec<TaskId> = died
+            .restart
+            .iter()
+            .filter_map(|w| self.tasks.task_of_token(Some(&w.token)))
+            .collect();
+        self.hosted_gone_locked(st, rec.pid, &kept);
         self.broadcasts_died_locked(st, rec);
         self.services_died(st, rec.pid, &rec.package, allow_restart);
         self.uid_gone_locked(st, rec.uid);
         st.provider_connections.client_gone(rec.pid);
         self.touch_all_locked(st);
         let lost = Self::remove_providers_of_process(st, &rec.package, &rec.process_name, |_| true);
-        (lost, last_app)
+        // after the dead process is gone from every table, so the new one starts from a clean state; a start that fails drops its record, and the app may then have ended after all
+        let bound = died
+            .restart
+            .into_iter()
+            .map(|w| self.bind_waiting_start_locked(st, w))
+            .collect();
+        let last_app = (showed_task && self.atm.no_records()).then_some(died.finished);
+        let fx = Effects {
+            pids: Vec::new(),
+            lost,
+            bound,
+        };
+        (fx, last_app)
     }
 
     /// AppErrors.handleAppCrashLSPB (:888-1000) for the attached process `pid`: its services count the crash (incServiceCrashCountLocked -> tryAgain), then the process's crash
@@ -3214,7 +3259,7 @@ impl Inner {
         drop(st);
         self.deliver(Effects {
             pids: vec![pid],
-            lost: Vec::new(),
+            ..Effects::default()
         });
     }
 
@@ -3235,13 +3280,20 @@ impl Inner {
                 Some(KillReason::Bad { try_again }) => try_again,
                 Some(KillReason::EmptyHeadless) | None => true,
             };
-            let (lost, finished) = self.process_out_locked(&mut st, &rec, allow_restart);
+            // instrumentation's death force-stops its package below, and a stopping daemon starts nothing
+            let relaunch = rec.instr.is_none() && !self.stopping.load(Ordering::SeqCst);
+            let (out, finished) = self.process_out_locked(&mut st, &rec, allow_restart, relaunch);
             // cleanUpApplicationRecordLocked (ActivityManagerService.java:13578-13592): a persistent process that dies comes back, unless ATL ended it (window close, empty rule),
             // it ran instrumentation (its report ends it), its package is frozen, or the daemon stops. A force stop or freeze never gets here: its record left the table before.
             // Decided before the death line is logged: the harness reads that line as the end of the death (system_scan.rs persistent arms).
             if rec.kill_reason.is_none()
                 && rec.instr.is_none()
                 && self.persistent_main(&rec.package, &rec.process_name)
+                // a surviving activity record may have started it already
+                && !st
+                    .processes
+                    .iter()
+                    .any(|r| r.package == rec.package && r.process_name == rec.process_name)
                 && !self.stopping.load(Ordering::SeqCst)
                 && !st.frozen.contains_key(&rec.package)
             {
@@ -3277,7 +3329,8 @@ impl Inner {
                 }
                 None => Effects::default(),
             };
-            fx.lost.extend(lost);
+            fx.lost.extend(out.lost);
+            fx.bound.extend(out.bound);
             (fx, finished)
         };
         self.deliver(fx);
@@ -6235,6 +6288,7 @@ mod tests {
             task,
         );
         am.activity_tasks().attached(AttachedProc {
+            activity_at: None,
             pid,
             uid: PROVIDER_UID,
             process: PROVIDER_PACKAGE.to_owned(),

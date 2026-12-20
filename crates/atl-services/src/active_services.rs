@@ -782,12 +782,13 @@ impl Inner {
             atl_diag::wall_stamp()
         ));
         let lost = self.unattached_ended_locked(&mut st, &rec);
-        self.hosted_gone_locked(&mut st, rec.pid);
+        self.hosted_gone_locked(&mut st, rec.pid, &[]);
         self.touch_all_locked(&mut st);
         drop(st);
         self.deliver(Effects {
             pids: vec![rec.pid],
             lost,
+            ..Effects::default()
         });
     }
 
@@ -801,7 +802,7 @@ impl Inner {
         rec: &ProcessRecord,
     ) -> Vec<LostWaiter> {
         // the records waiting for the process drop, their owed results are answered RESULT_CANCELED and their callers resume
-        self.atm.process_died(rec.pid);
+        self.atm.process_died(rec.pid, false);
         let mut calls = Vec::new();
         st.services
             .start_failed(&rec.process_name, rec.uid, &mut calls);
