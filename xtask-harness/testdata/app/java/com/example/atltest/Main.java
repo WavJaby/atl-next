@@ -1307,6 +1307,7 @@ public class Main extends Activity {
         Log.i("AtlTest", "authtypes: " + authTypes());
         Log.i("AtlTest", "deviceidle: " + deviceIdle());
         Log.i("AtlTest", "location: " + location());
+        lastUiMode = getResources().getConfiguration().uiMode;
         Log.i("AtlTest", "uimode: " + uiMode());
         Log.i("AtlTest", "locale: " + locales());
         Log.i("AtlTest", "shortcut: " + shortcuts());
@@ -2575,6 +2576,22 @@ public class Main extends Activity {
             return "threw " + t;
         }
     }
+
+    /**
+     * The global configuration changed while Main runs (the manifest declares configChanges=uiMode, so the activity is told, not relaunched): the live uiMode line app.rs judges when the desktop's colour scheme flips.
+     * Only a uiMode change is logged, so other changes (display) add no line.
+     */
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (newConfig.uiMode != lastUiMode) {
+            lastUiMode = newConfig.uiMode;
+            Log.i("AtlTest", "uimode-live: " + uiMode());
+        }
+    }
+
+    /** The uiMode of the Configuration Main last saw (onCreate's, then each change [onConfigurationChanged] logged). */
+    private int lastUiMode = 0;
 
     /** UiModeManager's mode type and night mode, and the uiMode of the app's Configuration they must agree with; "absent" when getSystemService returns null; else what it threw. */
     private String uiMode() {

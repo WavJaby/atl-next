@@ -1465,6 +1465,14 @@ impl ActivityManager {
         self.inner.display_changed(change);
     }
 
+    /// The desktop's colour scheme changed (atld's `NightChange`): the global configuration's night bits become `night` (UiModeManagerService.updateConfigurationLocked -> ActivityTaskManagerService.updateConfiguration),
+    /// every attached process gets its configuration again and each Task's activities the change (relaunched or told, by their configChanges). Nothing happens for the state it already has.
+    pub fn night_changed(&self, night: Night) {
+        if let Some(tasks) = self.inner.tasks.set_night(night) {
+            self.inner.night_changed(night, tasks);
+        }
+    }
+
     /// A process registered its UI agent in the compositor registry.
     pub(crate) fn ui_registered(&self, process: AppProcess) {
         self.inner.ui_registered(process);
@@ -1904,6 +1912,19 @@ impl Inner {
                     self.task_changed(task);
                 }
             }
+        }
+    }
+
+    /// The night state changed ([`Tasks::set_night`] listed `tasks`): the global configuration to every attached process, then each Task's activities ([`Inner::task_resized`]: the new configuration against the one each reported).
+    /// No display event and no window resize: nothing about the display changed. Takes the state lock: never called with it held.
+    fn night_changed(&self, night: Night, tasks: Vec<TaskId>) {
+        let processes = self.global_configuration_changed();
+        log(format_args!(
+            "night change to {night:?} told {processes} processes, {} tasks",
+            tasks.len()
+        ));
+        for task in tasks {
+            self.task_resized(task);
         }
     }
 

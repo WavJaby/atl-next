@@ -56,6 +56,7 @@ Desktop adaptations (`--mouse-touch false` and the like give exact Android behav
 | `--esc-back` | on | Esc that the app does not handle acts as Back. |
 | `--billing-unavailable` | on | Apps that use Play Billing get "billing unavailable" instead of finding no service. |
 | `--skip-setup-wizard` | on | A phone's setup wizard (from an imported GApps set) is not shown; the device counts as set up. |
+| `--follow-desktop-theme` | on | Apps whose theme follows the system ("System default") use the desktop's dark or light appearance (the xdg-desktop-portal colour scheme), also when it changes while they run. Without a portal the apps get light. Off: Android's light default. |
 | `--partial-multi-arch` | on | An app that ships native libraries for only some of the device's ABIs (an arm64 GApps set imported on an x86_64 host) installs with those; Android 15+ refuses it (`INSTALL_FAILED_MULTI_ARCH_NOT_MATCH_ALL_NATIVE_ABIS`, -131). |
 | `--tilt-keys auto\|on\|off` | auto | Held Left / Right (or A / D) tilt the device, for accelerometer games. `auto`: only on a machine without an accelerometer (with one, apps get the real sensor); `on`: always, apps then see only the emulated one; `off`: never. |
 

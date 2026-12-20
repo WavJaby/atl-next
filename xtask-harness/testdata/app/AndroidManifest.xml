@@ -41,7 +41,8 @@
         <uses-library android:name="com.android.location.provider" android:required="false" />
         <!-- app.rs SYSANSWERS_WANT props / actprops: IPackageManager.queryProperty finds these through the installer's PackageFields frame -->
         <property android:name="atl.test.prop" android:value="v1" />
-        <activity android:name=".Main" android:exported="true" android:launchMode="singleTop">
+        <!-- configChanges=uiMode: a flip of the desktop's colour scheme reaches Main.onConfigurationChanged (app.rs `uimode-live`), not a relaunch -->
+        <activity android:name=".Main" android:exported="true" android:launchMode="singleTop" android:configChanges="uiMode">
             <property android:name="atl.test.prop" android:value="7" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

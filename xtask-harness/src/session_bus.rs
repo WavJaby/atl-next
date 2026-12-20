@@ -245,11 +245,20 @@ impl Portal {
             )))
         }
     }
+
+    /// `SettingChanged` (Settings v2): a setting changed; a client watching the colour scheme matches this signal.
+    #[zbus(signal)]
+    async fn setting_changed(
+        emitter: &zbus::object_server::SignalEmitter<'_>,
+        namespace: &str,
+        key: &str,
+        value: zbus::Variant<'_>,
+    ) -> zbus::Result<()>;
 }
 
-/// The fake settings portal, connected to `bus` with a fixed colour scheme. Dropping it ends its connection.
+/// The fake settings portal, connected to `bus` with a colour scheme the gate may change ([`FakePortal::set`]). Dropping it ends its connection.
 pub struct FakePortal {
-    _conn: zbus::Connection,
+    conn: zbus::Connection,
 }
 
 impl FakePortal {
@@ -263,7 +272,27 @@ impl FakePortal {
                 .await
         })
         .context("the fake settings portal on the private bus")?;
-        Ok(FakePortal { _conn: conn })
+        Ok(FakePortal { conn })
+    }
+
+    /// The user changes the colour scheme to `scheme` (the portal's value): later reads answer it and `SettingChanged` goes out, as the desktop does when its appearance setting flips.
+    pub fn set(&self, scheme: u32) -> Result<()> {
+        zbus::block_on(async {
+            let portal = self
+                .conn
+                .object_server()
+                .interface::<_, Portal>(PORTAL_PATH)
+                .await?;
+            portal.get_mut().await.scheme = scheme;
+            Portal::setting_changed(
+                portal.signal_emitter(),
+                APPEARANCE,
+                COLOR_SCHEME,
+                zbus::Variant::U32(scheme),
+            )
+            .await
+        })
+        .context("the fake settings portal's SettingChanged")
     }
 }
 

@@ -96,7 +96,7 @@ pub struct Args {
     /// On (default): the wifi, connectivity, features and null-services rows judge the on mode (one connected, redacted Wi-Fi).
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     network_as_wifi: bool,
-    /// The follow-the-desktop run (atld `--follow-desktop-theme`): atld reads the fake portal (colour scheme dark), so the uimode row judges night on. Off (default) = AOSP NIGHT_NO whatever the portal says.
+    /// The follow-the-desktop run (atld `--follow-desktop-theme`): atld reads the fake portal (colour scheme dark), so the uimode row judges night on; after the marker the gate flips the portal to light and the app must see the live uiMode ([`LIVE_NIGHT`]). Off (default) = AOSP NIGHT_NO whatever the portal says.
     #[arg(long)]
     follow_desktop_theme: bool,
     /// The routing break: the legacy fixture is linked without DT_NEEDED `libc.so`, so the NativeBridge core refuses it, glibc's dlerror surfaces and the legacy rows must go red.
@@ -2007,14 +2007,24 @@ const PERMISSION_GRANTED_BY_DEFAULT: &str =
 /// host is not cut off by the watch (the sticky restart's bound is 1 s + PROC_START_TIMEOUT x m + 1 s: 32 s at x3, past 30 s).
 const RESULT_STALL_BASE_MS: u64 = 30 * 1000;
 
-/// The awaited lines the log holds, of how many: the round trip's last line ([`PERMISSION_REQUEST`]) and every Async row of [`judged_lines`].
-fn awaited_logged(log: &str) -> (usize, usize) {
+/// Main.onConfigurationChanged's line for the live colour scheme (`--follow-desktop-theme` run only): after the marker the gate flips the fake portal from dark to light, so atld's watch reports it, the services change the
+/// global configuration's night bits (UiModeManagerService.updateConfigurationLocked -> ActivityTaskManagerService.updateConfiguration) and the activity, declaring configChanges=uiMode, is told, not relaunched:
+/// night mode stays AUTO (0), uiMode TYPE_NORMAL | NIGHT_NO = 0x11 = 17. Exactly one line: a relaunch or a second change would add one.
+const LIVE_NIGHT: &str = "AtlTest: uimode-live: ";
+const LIVE_NIGHT_WANT: &str = "type=1 night=0 config=17";
+/// The fake portal's values (settings portal spec): 1 prefer dark (the run's start), 2 prefer light (the flip).
+const PORTAL_DARK: u32 = 1;
+const PORTAL_LIGHT: u32 = 2;
+
+/// The awaited lines the log holds, of how many: the round trip's last line ([`PERMISSION_REQUEST`]), every Async row of [`judged_lines`], and with `live` (the run flips the fake portal) [`LIVE_NIGHT`].
+fn awaited_logged(log: &str, live: bool) -> (usize, usize) {
     std::iter::once(PERMISSION_REQUEST)
         .chain(
             judged_lines()
                 .filter(|l| l.timing == Timing::Async)
                 .map(|l| l.prefix),
         )
+        .chain(live.then_some(LIVE_NIGHT))
         .fold((0, 0), |(got, all), p| {
             (got + usize::from(log.contains(p)), all + 1)
         })
@@ -3565,7 +3575,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let bus = crate::session_bus::PrivateBus::start(&work.join("bus"))?;
     let fake = crate::session_bus::FakeNotifications::serve(&bus)?;
     // the colour-scheme read: the fake settings portal says prefer-dark, so only `--follow-desktop-theme` makes the uimode row night
-    let _portal = crate::session_bus::FakePortal::serve(&bus, 1)?;
+    let portal = crate::session_bus::FakePortal::serve(&bus, PORTAL_DARK)?;
     let mut rt =
         rt.with_desktop_env(&[("DBUS_SESSION_BUS_ADDRESS".to_owned(), bus.address.clone())]);
     let mut atld_child = rt.start_atld(&run)?;
@@ -3614,6 +3624,10 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let sticky = RefCell::new(StickyCase::default());
     let foreground = RefCell::new(ForegroundCase::default());
     if passed && ended.is_none() {
+        // the user flips the desktop to light while the app runs (the marker is logged: the activity exists): atld's watch -> the services' night-watch -> the app's `uimode-live` line
+        if args.follow_desktop_theme {
+            portal.set(PORTAL_LIGHT)?;
+        }
         let watch = Instant::now();
         let (seen, progress) = (Cell::new(0), Cell::new(watch));
         // one watch step: both rows poll, the awaited lines count. Returns (missing, timed)
@@ -3624,7 +3638,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             let crashes =
                 crash_restarts(&atl_diag::logfiles::read(&run.log("services")), &m.name).len();
             let steps = sticky.borrow().steps() + foreground.borrow().steps() + crashes;
-            let (got, all) = awaited_logged(&read(&app_log));
+            let (got, all) = awaited_logged(&read(&app_log), args.follow_desktop_theme);
             if got + steps > seen.get() {
                 seen.set(got + steps);
                 progress.set(Instant::now());
@@ -5472,6 +5486,12 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
             }
         }
     }
+    if passed
+        && follow_desktop_theme
+        && let Some(why) = once_why(&app, LIVE_NIGHT, LIVE_NIGHT_WANT)
+    {
+        whys.push(format!("uimode-live: {why}"));
+    }
     let features = app
         .lines()
         .find_map(|l| l.split_once(FEATURES).map(|(_, r)| r.trim_end().to_owned()));
@@ -7143,16 +7163,20 @@ mod tests {
     fn awaited_lines_are_the_round_trip_and_every_async_row() {
         let asyncs = judged_lines().filter(|l| l.timing == Timing::Async).count();
         // nothing logged -> none of the round trip's last line + the Async rows
-        assert_eq!(awaited_logged(""), (0, 1 + asyncs));
+        assert_eq!(awaited_logged("", false), (0, 1 + asyncs));
         // a flags chain advancing: each logged row counts once
         let one = format!("{}x\n", FLAG_LINES[0].prefix);
         let two = format!("{one}{}y\n", FLAG_LINES[1].prefix);
-        assert_eq!(awaited_logged(&one).0, 1);
-        assert_eq!(awaited_logged(&two).0, 2);
+        assert_eq!(awaited_logged(&one, false).0, 1);
+        assert_eq!(awaited_logged(&two, false).0, 2);
         let all: String = std::iter::once(PERMISSION_REQUEST)
             .chain(judged_lines().map(|l| l.prefix))
             .map(|p| format!("{p}v\n"))
             .collect();
-        assert_eq!(awaited_logged(&all), (1 + asyncs, 1 + asyncs));
+        assert_eq!(awaited_logged(&all, false), (1 + asyncs, 1 + asyncs));
+        // the live night line counts only in the run that flips the portal
+        assert_eq!(awaited_logged("", true), (0, 2 + asyncs));
+        assert_eq!(awaited_logged(&format!("{LIVE_NIGHT}x\n"), true).0, 1);
+        assert_eq!(awaited_logged(&format!("{LIVE_NIGHT}x\n"), false).0, 0);
     }
 }

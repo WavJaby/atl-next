@@ -564,6 +564,7 @@ mirrors = [
     "frameworks/base/services/core/java/com/android/server/UiModeManagerService.java#isNightModeLocked",
     "frameworks/base/services/core/java/com/android/server/UiModeManagerService.java#getContrast",
     "frameworks/base/services/core/java/com/android/server/UiModeManagerService.java#getForceInvertState",
+    "frameworks/base/services/core/java/com/android/server/UiModeManagerService.java#updateConfigurationLocked",
 ]
 
 [locale]

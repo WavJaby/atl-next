@@ -175,6 +175,11 @@ pub enum Request {
     },
     /// The host's default network now, read outside the sandbox (GIO's verdict needs the host's main context). Answered [`Response::Network`]. The services ask once at start, after their watch starts, and again on each watch burst.
     Network,
+    /// The desktop's colour scheme once it is not `seen_dark` (dark or light; no preference is light): answered [`Response::Night`] when atld sees a change from `seen_dark`, at once when it already differs.
+    /// Blocks until then, on its own lane ([`Lane::Night`]); the services keep one call in flight. An error answer ends the watch: the run is ending, or the desktop's scheme is not followed.
+    NightChange {
+        seen_dark: bool,
+    },
     /// The data root filesystem size and free space (statvfs; StorageStatsManager getTotalBytes / getFreeBytes). Answered [`Response::DiskSpace`].
     DiskSpace,
     /// installd getAppSize over `packages`, summed. Answered [`Response::Sizes`].
@@ -230,11 +235,23 @@ pub struct AppSizes {
     pub dm: u64,
 }
 
+/// The thread a request is answered on ([`serve_lanes`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lane {
+    /// the serving thread itself, in arrival order
+    Inline,
+    /// the installer lane
+    Installer,
+    /// the night lane: the one request that blocks for as long as the desktop's scheme stays as it was
+    Night,
+}
+
 impl Request {
-    /// installd's file work (staging, the installer run, renames, data dirs): atld answers these on its installer lane, one at a time in arrival order ([`serve_lanes`]).
+    /// Where atld answers this request. An installer op (installd's file work: staging, the installer run, renames, data dirs) goes to the installer lane, one at a time in arrival order.
     /// One lane is the bound: AOSP commits install sessions on one installer thread (PackageInstallerService.mInstallThread); boot scans are not measured for width (P7 decides).
+    /// [`Request::NightChange`] waits on its own lane so that neither the other requests nor the installer queue wait for a desktop change.
     /// Exhaustive on purpose: a new request chooses its lane here.
-    pub fn is_installer_op(&self) -> bool {
+    pub fn lane(&self) -> Lane {
         match self {
             Request::Install { .. }
             | Request::Inherit { .. }
@@ -245,7 +262,8 @@ impl Request {
             | Request::ClearCodeCache { .. }
             | Request::AppSize { .. }
             | Request::UserSize
-            | Request::Abandon { .. } => true,
+            | Request::Abandon { .. } => Lane::Installer,
+            Request::NightChange { .. } => Lane::Night,
             Request::Start(_)
             | Request::Kill { .. }
             | Request::ProgramPid { .. }
@@ -255,7 +273,7 @@ impl Request {
             | Request::LauncherSync { .. }
             | Request::LastAppEnded { .. }
             | Request::Network
-            | Request::DiskSpace => false,
+            | Request::DiskSpace => Lane::Inline,
         }
     }
 }
@@ -343,6 +361,10 @@ pub enum Response {
     /// The host's default network as `DefaultNetwork::to_arg` writes it (one JSON object); None = no default route.
     Network {
         network: Option<String>,
+    },
+    /// The desktop prefers dark now ([`Request::NightChange`]).
+    Night {
+        dark: bool,
     },
     /// Bytes of the data root filesystem: its size, and what an unprivileged writer can still use.
     DiskSpace {
@@ -528,32 +550,24 @@ fn route_replies(fd: &OwnedFd, waiting: &Mutex<Waiting>) {
     };
 }
 
-/// Answers the connection until the client ends it. An installer op ([`Request::is_installer_op`]) goes to `installer`, one request at a time on one lane thread, in arrival order.
-/// Every other request goes to `inline`, on this thread, in arrival order. Each answer carries its request's id, so answers may overtake one another.
-/// The connection ends with this function, on any exit (an error or a panic on either thread included), before the lane is joined: every waiter fails at once, not after the installer's current item.
-/// The lane stops at its first failed reply, so the queue is dropped once the connection has ended: nobody reads those replies. Returns the first error: the lane's (a panic or a failed send), else the serving side's.
-/// The lane's queue is unbounded: each queued request is one a services thread is blocked on ([`Client::call`] waits for its reply), so the queue holds at most the services' concurrent callers.
+/// Answers the connection until the client ends it. A request goes by its [`Request::lane`]: an installer op to `installer` and [`Request::NightChange`] to `night`, each on one lane thread, one request at a time in arrival order;
+/// every other request to `inline`, on this thread, in arrival order. Each answer carries its request's id, so answers may overtake one another.
+/// The connection ends with this function, on any exit (an error or a panic on either thread included), before the lanes are joined: every waiter fails at once, not after a lane's current item.
+/// A lane stops at its first failed reply, so its queue is dropped once the connection has ended: nobody reads those replies. Returns the first error: a lane's (a panic or a failed send), else the serving side's.
+/// A lane's queue is unbounded: each queued request is one a services thread is blocked on ([`Client::call`] waits for its reply), so a queue holds at most the services' concurrent callers.
 pub fn serve_lanes(
     fd: OwnedFd,
     mut inline: impl FnMut(Request) -> Response,
-    mut installer: impl FnMut(Request) -> Response + Send,
+    installer: impl FnMut(Request) -> Response + Send,
+    night: impl FnMut(Request) -> Response + Send,
 ) -> io::Result<()> {
     let fd = Arc::new(fd);
-    let (lane_tx, lane_rx) = mpsc::channel::<(u64, Request)>();
-    // scoped: the lane borrows what the installer closure borrows, and the same closure may serve both lanes
+    let (installer_tx, installer_rx) = mpsc::channel::<(u64, Request)>();
+    let (night_tx, night_rx) = mpsc::channel::<(u64, Request)>();
+    // scoped: a lane borrows what its closure borrows, and the same closure may serve several lanes
     thread::scope(|s| {
-        let lane = {
-            let fd = Arc::clone(&fd);
-            thread::Builder::new()
-                .name("control-installer".into())
-                .spawn_scoped(s, move || -> io::Result<()> {
-                    let _end = EndConnection(Arc::clone(&fd));
-                    for (id, request) in lane_rx {
-                        reply(&*fd, id, &installer(request))?;
-                    }
-                    Ok(())
-                })?
-        };
+        let installer_lane = lane_thread(s, "control-installer", &fd, installer_rx, installer)?;
+        let night_lane = lane_thread(s, "control-night", &fd, night_rx, night)?;
         let result = {
             let _end = EndConnection(Arc::clone(&fd));
             loop {
@@ -562,21 +576,51 @@ pub fn serve_lanes(
                     Ok(None) => break Ok(()),
                     Err(e) => break Err(e),
                 };
-                if request.is_installer_op() {
-                    if lane_tx.send((id, request)).is_err() {
-                        break Err(io::Error::other("installer lane stopped"));
+                let lane = match request.lane() {
+                    Lane::Inline => {
+                        if let Err(e) = reply(&*fd, id, &inline(request)) {
+                            break Err(e);
+                        }
+                        continue;
                     }
-                } else if let Err(e) = reply(&*fd, id, &inline(request)) {
-                    break Err(e);
+                    Lane::Installer => &installer_tx,
+                    Lane::Night => &night_tx,
+                };
+                if lane.send((id, request)).is_err() {
+                    break Err(io::Error::other("a lane stopped"));
                 }
             }
         };
-        drop(lane_tx);
-        let lane = lane
-            .join()
-            .unwrap_or_else(|_| Err(io::Error::other("installer lane panicked")));
-        lane.and(result)
+        drop(installer_tx);
+        drop(night_tx);
+        let join = |lane: thread::ScopedJoinHandle<'_, io::Result<()>>| {
+            lane.join()
+                .unwrap_or_else(|_| Err(io::Error::other("a lane panicked")))
+        };
+        let installer = join(installer_lane);
+        let night = join(night_lane);
+        installer.and(night).and(result)
     })
+}
+
+/// One lane of [`serve_lanes`]: `answer` for each queued request, in order, until the queue closes or a reply fails. The connection ends with the lane, on any exit.
+fn lane_thread<'scope, 'env>(
+    s: &'scope thread::Scope<'scope, 'env>,
+    name: &str,
+    fd: &Arc<OwnedFd>,
+    queue: mpsc::Receiver<(u64, Request)>,
+    mut answer: impl FnMut(Request) -> Response + Send + 'scope,
+) -> io::Result<thread::ScopedJoinHandle<'scope, io::Result<()>>> {
+    let fd = Arc::clone(fd);
+    thread::Builder::new()
+        .name(name.into())
+        .spawn_scoped(s, move || -> io::Result<()> {
+            let _end = EndConnection(Arc::clone(&fd));
+            for (id, request) in queue {
+                reply(&*fd, id, &answer(request))?;
+            }
+            Ok(())
+        })
 }
 
 /// Shuts the connection down when dropped: the client sees the end and fails its waiters.
@@ -656,6 +700,7 @@ mod tests {
                     }
                 },
                 |_| Response::Noted,
+                |_| panic!("night bug"),
             )
             .expect("serve_lanes");
         });
@@ -876,7 +921,12 @@ mod tests {
     fn installer_panic_ends_connection() {
         let (client, server) = pair();
         let server = thread::spawn(move || {
-            serve_lanes(server, |_| Response::Noted, |_| panic!("installer bug"))
+            serve_lanes(
+                server,
+                |_| Response::Noted,
+                |_| panic!("installer bug"),
+                |_| panic!("night bug"),
+            )
         });
         let client = Arc::new(Client::new(client).expect("client"));
         let install = call_within(&client, Request::Install { session: 1 });
@@ -913,6 +963,7 @@ mod tests {
                     }
                     Response::Noted
                 },
+                |_| panic!("night bug"),
             )
             .expect("serve_lanes");
         });
@@ -974,6 +1025,7 @@ mod tests {
                     lane_ran.lock().expect("ran").push((r, "lane"));
                     Response::Noted
                 },
+                |_| panic!("night bug"),
             )
             .expect("serve_lanes");
         });
@@ -1026,6 +1078,7 @@ mod tests {
                 |_| Response::Error {
                     message: "x".repeat(MAX_MESSAGE),
                 },
+                |_| panic!("night bug"),
             )
         });
         let client = Arc::new(Client::new(client).expect("client"));
@@ -1046,6 +1099,7 @@ mod tests {
                     message: "x".repeat(MAX_MESSAGE),
                 },
                 |_| Response::Noted,
+                |_| panic!("night bug"),
             )
         });
         let client = Arc::new(Client::new(client).expect("client"));
@@ -1073,6 +1127,7 @@ mod tests {
                     held.recv().expect("released");
                     Response::Noted
                 },
+                |_| panic!("night bug"),
             )
         });
         let client = Arc::new(Client::new(client).expect("client"));
@@ -1108,6 +1163,7 @@ mod tests {
                     held.recv().expect("released");
                     Response::Noted
                 },
+                |_| panic!("night bug"),
             )
         });
         let client = Arc::new(Client::new(client).expect("client"));
@@ -1154,6 +1210,7 @@ mod tests {
                     thread::sleep(OVERTAKE);
                     Response::Noted
                 },
+                |_| panic!("night bug"),
             )
             .expect("serve_lanes");
         });
@@ -1192,6 +1249,44 @@ mod tests {
             vec!["start", "kill", "network"]
         );
         assert_eq!(*lane_order.lock().expect("order"), vec!["install"]);
+    }
+
+    /// A night wait holds only its own lane: the inline and installer requests answer while it waits, and it is answered once the desktop changes.
+    #[test]
+    fn a_night_wait_does_not_block_the_other_lanes() {
+        let (client, server) = pair();
+        let (entered, waiting) = channel();
+        let (change, held) = channel::<bool>();
+        let server = thread::spawn(move || {
+            serve_lanes(
+                server,
+                |_| Response::Network { network: None },
+                |_| Response::Noted,
+                move |r| {
+                    assert_eq!(r, Request::NightChange { seen_dark: false });
+                    entered.send(()).expect("entered");
+                    Response::Night {
+                        dark: held.recv().expect("a change"),
+                    }
+                },
+            )
+        });
+        let client = Arc::new(Client::new(client).expect("client"));
+        let night = call_async(&client, Request::NightChange { seen_dark: false });
+        waiting.recv_timeout(WAIT).expect("the night lane waits");
+        let network = call_within(&client, Request::Network);
+        assert_eq!(
+            network.expect("network"),
+            Response::Network { network: None }
+        );
+        let install = call_within(&client, Request::Install { session: 1 });
+        assert_eq!(install.expect("install"), Response::Noted);
+        assert!(night.try_recv().is_err(), "the night wait is still open");
+        change.send(true).expect("change");
+        let answered = night.recv_timeout(WAIT).expect("the night call returned");
+        assert_eq!(answered.expect("night"), Response::Night { dark: true });
+        drop(client);
+        server.join().expect("server thread").expect("serve_lanes");
     }
 
     /// A reader that panics fails every waiter: the drop guard drains them with the reason, so none waits on a reader that is gone.

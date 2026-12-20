@@ -514,6 +514,30 @@ fn main() -> Result<()> {
         implicit_broadcasts,
         Arc::clone(&power_save),
     );
+    // the desktop's colour scheme while apps run: atld answers each wait at the next change (control `NightChange`, its own lane), and the activity manager tells the apps as the global configuration changes (UiModeManagerService)
+    // a failed wait ends the watch (atld does not follow the scheme, or the run is ending), said once
+    if let Some(scheme) = a.desktop_night.as_deref() {
+        let host_control = Arc::clone(&network_control);
+        let activity = activity.clone();
+        let mut seen = scheme == "dark";
+        std::thread::Builder::new()
+            .name("night-watch".into())
+            .spawn(move || {
+                loop {
+                    match host_control.night_change(seen) {
+                        Ok(dark) => {
+                            seen = dark;
+                            activity.night_changed(atl_services::night::Night::Desktop { dark });
+                        }
+                        Err(e) => {
+                            let _ = writeln!(std::io::stderr(), "services: night watch ends: {e}");
+                            break;
+                        }
+                    }
+                }
+            })
+            .context("night-watch thread")?;
+    }
     // the boot's sessions: one batch, published once (Installer::publish); the permissions and the table are the ones the services already hold
     let installer = Arc::new(install::Installer::new(
         control,

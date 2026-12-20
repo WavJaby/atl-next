@@ -84,6 +84,16 @@ impl ControlSocket {
         }
     }
 
+    /// Blocks until the desktop prefers a scheme other than `seen_dark` (dark or light), then returns the new one ([`Request::NightChange`]).
+    /// Holds one lane thread of atld's serving side, so the caller keeps this one call in flight; an error ends the watch.
+    pub fn night_change(&self, seen_dark: bool) -> io::Result<bool> {
+        match self.call(&Request::NightChange { seen_dark })? {
+            Response::Night { dark } => Ok(dark),
+            Response::Error { message } => Err(io::Error::other(message)),
+            other => Err(io::Error::other(format!("night answered {other:?}"))),
+        }
+    }
+
     /// Renames session `session`'s files to `names`, moves it to `/data/app/<package>` and creates its data dirs.
     pub fn commit(
         &self,
@@ -355,7 +365,8 @@ mod tests {
                     message: format!("unexpected {other:?}"),
                 },
             };
-            control::serve_lanes(theirs, answer, answer).expect("serve_lanes");
+            control::serve_lanes(theirs, answer, answer, |_| panic!("night lane"))
+                .expect("serve_lanes");
         });
         let pc = ControlSocket::new(ours);
         assert_eq!(pc.start(&request()).expect("start"), 77);
@@ -435,6 +446,7 @@ mod tests {
                 theirs,
                 |r| fake_atld(&inline_fake, r),
                 move |r| fake_atld(&fake, r),
+                |_| panic!("no night request here"),
             )
             .expect("serve_lanes");
         });

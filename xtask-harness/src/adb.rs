@@ -571,7 +571,7 @@ fn start_services(
     std::thread::Builder::new()
         .name("services-control".into())
         .spawn(move || {
-            let _ = control::serve_lanes(ours, refuse, refuse);
+            let _ = control::serve_lanes(ours, refuse, refuse, refuse);
         })?;
     let mut services = b.spawn(s).context("starting atl-system-services")?;
     let start = Instant::now();

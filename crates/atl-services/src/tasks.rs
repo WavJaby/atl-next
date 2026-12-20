@@ -169,6 +169,8 @@ struct State<C> {
     seq: i32,
     /// The display's touch mode (DisplayContent.mInTouchMode): starts at config_defaultInTouchMode, changed only by IWindowManager.setInTouchMode.
     in_touch_mode: bool,
+    /// Where the global configuration's night bits come from (night.rs): the start value, then each [`Tasks::set_night`].
+    night: Night,
 }
 
 /// core/res config.xml config_defaultInTouchMode (true in AOSP's default config): the touch mode a display starts in (DisplayContent constructor :1252).
@@ -189,6 +191,7 @@ impl<C> State<C> {
             process_tasks: Vec::new(),
             seq: 0,
             in_touch_mode: DEFAULT_IN_TOUCH_MODE,
+            night: Night::default(),
         }
     }
 
@@ -217,8 +220,6 @@ pub struct Tasks<C> {
     state: Mutex<State<C>>,
     /// The host's UI language tag (BCP-47), fixed at start; every service's global configuration reads it here, none keeps a copy.
     locale: Option<String>,
-    /// Where the global configuration's night bits come from (uimode.rs), fixed at start; every service reads it here, none keeps a copy.
-    night: Night,
     /// by pid, each app process's window list receiver (lock order: this, then `state`)
     sinks: Mutex<Vec<(i32, WindowSink<C>)>>,
 }
@@ -269,7 +270,6 @@ impl<C: Clone + PartialEq> Tasks<C> {
         Ok(Tasks {
             state: Mutex::new(State::new(declared, display)),
             locale,
-            night: Night::default(),
             sinks: Mutex::default(),
         })
     }
@@ -308,15 +308,25 @@ impl<C: Clone + PartialEq> Tasks<C> {
         self.locale.as_deref()
     }
 
-    /// The run's night state: [`Night::No`] unless [`Tasks::with_night`] set it.
+    /// The run's night state: [`Night::No`] unless [`Tasks::with_night`] or [`Tasks::set_night`] set it. Every service's configuration reads it here, none keeps a copy.
     pub fn night(&self) -> Night {
-        self.night
+        self.lock().night
     }
 
     /// The tasks with `night` as their night state (the start value; atld's `--desktop-night`).
-    pub fn with_night(mut self, night: Night) -> Self {
-        self.night = night;
+    pub fn with_night(self, night: Night) -> Self {
+        self.lock().night = night;
         self
+    }
+
+    /// The desktop's scheme changed: the night state becomes `night`. Lists every Task (each one's configuration carries the global uiMode); None when it is the state already.
+    pub fn set_night(&self, night: Night) -> Option<Vec<TaskId>> {
+        let mut st = self.lock();
+        if st.night == night {
+            return None;
+        }
+        st.night = night;
+        Some(st.tasks.keys().copied().collect())
     }
 
     fn lock(&self) -> MutexGuard<'_, State<C>> {
@@ -1078,6 +1088,20 @@ mod tests {
         assert!(t.set_size(task, three_quarters()));
         assert_eq!(t.size(task), Some(three_quarters()));
         assert!(!t.set_size(task, three_quarters()));
+    }
+
+    /// A new night state lists every Task; the state it already has lists none.
+    #[test]
+    fn set_night_lists_every_task_on_a_change_only() {
+        let t = tasks();
+        let first = t.new_task(7, "com.example.a", HOST, three_quarters());
+        let second = t.new_task(8, "com.example.b", HOST, three_quarters());
+        assert_eq!(t.night(), Night::No);
+        let dark = Night::Desktop { dark: true };
+        assert_eq!(t.set_night(dark), Some(vec![first, second]));
+        assert_eq!(t.night(), dark);
+        assert_eq!(t.set_night(dark), None);
+        assert_eq!(t.set_night(Night::No), Some(vec![first, second]));
     }
 
     /// One number per size: 0 before the first change, up by one at each change, not at a size it already has; none for no Task.

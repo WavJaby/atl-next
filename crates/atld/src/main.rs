@@ -490,22 +490,106 @@ fn host_monitor() -> DisplayModel {
     }
 }
 
-/// The services' `--desktop-night` arguments for `--follow-desktop-theme`: none when off (the services keep AOSP's night, and the portal is not asked), else the desktop's colour scheme from `read`.
-/// A portal that is not there, or answers nothing usable, is no preference = light (AOSP's default), said once here; there is no retry.
-fn desktop_night_args(
-    follow: bool,
-    read: impl FnOnce() -> Result<atl_platform_host::ColorScheme, atl_platform_host::ColorSchemeError>,
-) -> Vec<OsString> {
-    if !follow {
-        return Vec::new();
+/// The desktop's dark/light preference as the services see it: the value now and the wait for its next change ([`Request::NightChange`], one blocked lane thread per waiting services call).
+struct DesktopNight {
+    state: Mutex<NightState>,
+    changed: std::sync::Condvar,
+}
+
+struct NightState {
+    dark: bool,
+    /// the run is ending: no waiter waits any more
+    closed: bool,
+}
+
+impl DesktopNight {
+    fn new(dark: bool) -> Self {
+        DesktopNight {
+            state: Mutex::new(NightState {
+                dark,
+                closed: false,
+            }),
+            changed: std::sync::Condvar::new(),
+        }
     }
-    let scheme = read().unwrap_or_else(|e| {
-        log(format_args!("color scheme: {e}; no preference, light"));
-        atl_platform_host::ColorScheme::NoPreference
-    });
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, NightState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The desktop now prefers `dark`.
+    fn set(&self, dark: bool) {
+        self.lock().dark = dark;
+        self.changed.notify_all();
+    }
+
+    /// The run is ending: every wait returns `None`, so the control connection's lane ends with it instead of holding the teardown for its grace.
+    fn close(&self) {
+        self.lock().closed = true;
+        self.changed.notify_all();
+    }
+
+    /// Blocks until the preference differs from `seen`, then returns it; `None` once the run is ending.
+    fn wait_change(&self, seen: bool) -> Option<bool> {
+        let mut state = self.lock();
+        while !state.closed && state.dark == seen {
+            state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        (!state.closed).then_some(state.dark)
+    }
+}
+
+/// `--follow-desktop-theme`: the services' `--desktop-night` arguments (none when off: the services keep AOSP's night and the portal is not asked) and the live preference when the later changes can be followed.
+/// The watch starts before the read that seeds the value (a change in between would be missed); a pump thread feeds each change to the returned [`DesktopNight`].
+/// A portal that is not there or answers nothing usable is no preference = light (AOSP's default) without live changes, said once here; there is no retry.
+fn desktop_night(
+    follow: bool,
+    source: &impl atl_platform_host::ColorSchemeSource,
+) -> (Vec<OsString>, Option<Arc<DesktopNight>>) {
+    if !follow {
+        return (Vec::new(), None);
+    }
+    let (changes_tx, changes) = channel();
+    let watched = source.watch(changes_tx);
+    let scheme = match source.color_scheme() {
+        Ok(scheme) => scheme,
+        Err(e) => {
+            log(format_args!("color scheme: {e}; no preference, light"));
+            return (night_args(false), None);
+        }
+    };
     log(format_args!("color scheme: {scheme:?}"));
-    let value = if scheme.is_dark() { "dark" } else { "light" };
-    vec!["--desktop-night".into(), value.into()]
+    let night = Arc::new(DesktopNight::new(scheme.is_dark()));
+    let live = match watched {
+        Ok(()) => {
+            let pump = Arc::clone(&night);
+            std::thread::Builder::new()
+                .name("color-scheme-pump".into())
+                .spawn(move || {
+                    for scheme in changes {
+                        log(format_args!("color scheme: {scheme:?}"));
+                        pump.set(scheme.is_dark());
+                    }
+                })
+                .map_err(|e| log(format_args!("color scheme: no watch thread: {e}")))
+                .is_ok()
+        }
+        Err(e) => {
+            log(format_args!(
+                "color scheme: {e}; later changes are not followed"
+            ));
+            false
+        }
+    };
+    (night_args(scheme.is_dark()), live.then_some(night))
+}
+
+/// The services' `--desktop-night` arguments.
+fn night_args(dark: bool) -> Vec<OsString> {
+    vec![
+        "--desktop-night".into(),
+        if dark { "dark" } else { "light" }.into(),
+    ]
 }
 
 /// The host's default network, read here (outside every sandbox, as a native program reads it: GIO reaches NetworkManager) for the system services' `Request::Network`: at their start and on each change they see.
@@ -2048,6 +2132,8 @@ struct Host {
     done: Sender<End>,
     /// set once the run's `End` is taken (main, before `kill_apps`): from then an app's death is atld's own teardown, not a last-app judgement ([`last_app_rule`])
     ending: AtomicBool,
+    /// the desktop's dark/light preference the services follow while apps run (`--follow-desktop-theme` and a portal that watches); None = the lane answers an error
+    night: Option<Arc<DesktopNight>>,
     /// atl-am (`--am`): what the control command `start` runs
     am: Option<PathBuf>,
     /// atl-screencap (`--screencap`): what the control command `capture` runs
@@ -2931,9 +3017,14 @@ impl Host {
     }
 }
 
-/// The control connection's server: installer requests (installd's file work) run on the installer lane, every other request on this thread, in arrival order.
+/// The control connection's server: installer requests (installd's file work) run on the installer lane, the night wait on its own, every other request on this thread, in arrival order.
 fn serve_control(host: Arc<Host>, fd: std::os::fd::OwnedFd) {
-    let result = control::serve_lanes(fd, answerer(Arc::clone(&host)), answerer(host));
+    let result = control::serve_lanes(
+        fd,
+        answerer(Arc::clone(&host)),
+        answerer(Arc::clone(&host)),
+        answerer(host),
+    );
     if let Err(e) = result {
         log(format_args!("process control ended: {e}"));
     }
@@ -3002,6 +3093,18 @@ fn answerer(host: Arc<Host>) -> impl FnMut(Request) -> Response + Send + 'static
             Request::Network => Ok(Response::Network {
                 network: host_network().map(|n| n.to_arg()),
             }),
+            Request::NightChange { seen_dark } => match &host.night {
+                Some(night) => Ok(night.wait_change(seen_dark).map_or_else(
+                    // the run is ending: not a failure to log
+                    || Response::Error {
+                        message: "the run is ending".into(),
+                    },
+                    |dark| Response::Night { dark },
+                )),
+                None => Err(anyhow::anyhow!(
+                    "the desktop's colour scheme is not followed"
+                )),
+            },
             Request::DiskSpace => app_sizes::disk_space(&host.root.data_root)
                 .map(|(total, free)| Response::DiskSpace { total, free }),
             Request::AppSize { packages } => app_sizes::app_size(&host.root.data_root, &packages)
@@ -4020,6 +4123,11 @@ fn run(a: &Args) -> Result<ExitCode> {
         rustix::process::Pid::from_raw(zygote.process.host_pid).context("the zygote's pid")?,
         rustix::process::PidfdFlags::empty(),
     )?;
+    // the desktop's colour scheme, read here (outside every sandbox: the session bus's settings portal) before the services start, so the first configuration is right; the control server below answers its changes
+    let (night_arguments, night) = desktop_night(
+        a.follow_desktop_theme,
+        &atl_platform_host::PlatformColorScheme,
+    );
     let host = Arc::new(Host {
         seapp: load_seapp(&placed)?,
         app_env,
@@ -4043,6 +4151,7 @@ fn run(a: &Args) -> Result<ExitCode> {
         exit_with_last_app: a.exit_with_last_app.unwrap_or(a.ui.is_some()),
         done: done_tx,
         ending: AtomicBool::new(false),
+        night,
         am: a.am.clone(),
         screencap: a.screencap.clone(),
         wayland,
@@ -4143,13 +4252,7 @@ fn run(a: &Args) -> Result<ExitCode> {
     if let Some(tag) = &locale {
         services_args.extend(["--locale".into(), tag.into()]);
     }
-    // the desktop's colour scheme, read here (outside every sandbox: the session bus's settings portal) before the services start, so the first configuration is right
-    {
-        use atl_platform_host::ColorSchemeSource;
-        services_args.extend(desktop_night_args(a.follow_desktop_theme, || {
-            atl_platform_host::PlatformColorScheme.color_scheme()
-        }));
-    }
+    services_args.extend(night_arguments);
     if a.no_ime_death_link {
         services_args.push("--no-ime-death-link".into());
     }
@@ -4343,6 +4446,10 @@ fn run(a: &Args) -> Result<ExitCode> {
     };
     // the run's end has begun: from here an app's death is the teardown's (kill_apps below), not a last-app judgement ([`last_app_rule`])
     host.ending.store(true, Ordering::Release);
+    // the services' night wait holds a control lane: end it, else the teardown waits the whole grace for the connection
+    if let Some(night) = &host.night {
+        night.close();
+    }
     // why the run ends, one line on every exit path (an error's is main's): run-apk forwards it
     log(format_args!("{RUN_ENDS}{}", end.reason()));
     // a daemon that died after the last poll still gets its verdict, and is not stopped below
@@ -5065,28 +5172,126 @@ mod tests {
             "the value is required and `false` clears it"
         );
         let night = |follow, read: Result<ColorScheme, ColorSchemeError>| {
-            desktop_night_args(follow, || read)
+            let (args, live) = desktop_night(follow, &FakeScheme::new(read));
+            let args = args
                 .iter()
                 .map(|s| s.to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (args, live.is_some())
         };
         assert_eq!(
             night(true, Ok(ColorScheme::PreferDark)),
-            ["--desktop-night", "dark"]
+            (vec!["--desktop-night".into(), "dark".into()], true)
         );
         for light in [ColorScheme::NoPreference, ColorScheme::PreferLight] {
-            assert_eq!(night(true, Ok(light)), ["--desktop-night", "light"]);
+            assert_eq!(
+                night(true, Ok(light)),
+                (vec!["--desktop-night".into(), "light".into()], true)
+            );
         }
+        // an unreachable portal: light, and no live lane
         assert_eq!(
             night(true, Err(ColorSchemeError("no portal".into()))),
-            ["--desktop-night", "light"]
+            (vec!["--desktop-night".into(), "light".into()], false)
         );
+        let (off, live) = desktop_night(false, &PanicScheme);
         assert!(
-            desktop_night_args(false, || -> Result<ColorScheme, ColorSchemeError> {
-                panic!("the portal is not asked when the setting is off")
-            })
-            .is_empty()
+            off.is_empty() && live.is_none(),
+            "the portal is not asked when the setting is off"
         );
+    }
+
+    /// A source that reads `read` and keeps the watch's sender, so a test sends the changes.
+    struct FakeScheme {
+        read: Result<atl_platform_host::ColorScheme, String>,
+        watch_fails: bool,
+        sender: Mutex<Option<Sender<atl_platform_host::ColorScheme>>>,
+    }
+
+    impl FakeScheme {
+        fn new(
+            read: Result<atl_platform_host::ColorScheme, atl_platform_host::ColorSchemeError>,
+        ) -> Self {
+            FakeScheme {
+                read: read.map_err(|e| e.0),
+                watch_fails: false,
+                sender: Mutex::new(None),
+            }
+        }
+    }
+
+    impl atl_platform_host::ColorSchemeSource for FakeScheme {
+        fn color_scheme(
+            &self,
+        ) -> Result<atl_platform_host::ColorScheme, atl_platform_host::ColorSchemeError> {
+            self.read
+                .clone()
+                .map_err(atl_platform_host::ColorSchemeError)
+        }
+
+        fn watch(
+            &self,
+            changed: Sender<atl_platform_host::ColorScheme>,
+        ) -> Result<(), atl_platform_host::ColorSchemeError> {
+            if self.watch_fails {
+                return Err(atl_platform_host::ColorSchemeError("no watch".into()));
+            }
+            *self.sender.lock().expect("sender") = Some(changed);
+            Ok(())
+        }
+    }
+
+    struct PanicScheme;
+
+    impl atl_platform_host::ColorSchemeSource for PanicScheme {
+        fn color_scheme(
+            &self,
+        ) -> Result<atl_platform_host::ColorScheme, atl_platform_host::ColorSchemeError> {
+            panic!("asked")
+        }
+
+        fn watch(
+            &self,
+            _: Sender<atl_platform_host::ColorScheme>,
+        ) -> Result<(), atl_platform_host::ColorSchemeError> {
+            panic!("asked")
+        }
+    }
+
+    /// A portal change reaches the waiting services call: a wait returns the new value (at once when it already differs), and the run's end releases a wait with none.
+    #[test]
+    fn a_portal_change_answers_the_night_wait_and_the_end_releases_it() {
+        use atl_platform_host::ColorScheme;
+        let source = FakeScheme::new(Ok(ColorScheme::NoPreference));
+        let (_, night) = desktop_night(true, &source);
+        let night = night.expect("the watch runs");
+        let waiter = {
+            let night = Arc::clone(&night);
+            std::thread::spawn(move || night.wait_change(false))
+        };
+        let sender = source
+            .sender
+            .lock()
+            .expect("sender")
+            .clone()
+            .expect("watched");
+        sender.send(ColorScheme::PreferDark).expect("change");
+        assert_eq!(waiter.join().expect("waiter"), Some(true));
+        // a wait on a value the desktop has already left returns at once
+        assert_eq!(night.wait_change(false), Some(true));
+        let waiter = {
+            let night = Arc::clone(&night);
+            std::thread::spawn(move || night.wait_change(true))
+        };
+        night.close();
+        assert_eq!(waiter.join().expect("waiter"), None);
+        assert_eq!(night.wait_change(false), None, "closed stays closed");
+        // a watch that cannot start: the scheme is read, no lane
+        let mut no_watch = FakeScheme::new(Ok(ColorScheme::PreferDark));
+        no_watch.watch_fails = true;
+        let (args, live) = desktop_night(true, &no_watch);
+        assert_eq!(args, ["--desktop-night", "dark"]);
+        assert!(live.is_none());
     }
 
     /// The key tilt follows `--tilt-keys` (default `auto`) and whether the host lists an accelerometer; its knobs are refused by `off`, whatever the host has. Defaults: 30 deg, 250 ms, 20 ms (TiltConfig).
