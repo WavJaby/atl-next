@@ -57,7 +57,6 @@ use binder::{
     ThreadState,
 };
 
-use crate::activity_start::{self, Refusal};
 use crate::activity_task::{
     self, ActivityTasks, AttachedProc, Back, INVALID_TASK_ID, TaskOpen, WaitingStart,
 };
@@ -512,7 +511,7 @@ struct ActiveInstrumentation {
 
 /// The root activity a process start launches into a Task of its own.
 enum Root {
-    /// The package's launcher ([`ActivityManager::start_launcher`], a shell start)
+    /// The package's launcher ([`ActivityManager::start_launcher`])
     Launcher,
     /// The HOME activity [`ActivityManager::start_home`] resolved, by class
     Home(String),
@@ -1307,8 +1306,6 @@ impl ActivityManager {
             .map_err(|e| format!("starting {package}: {e}"))
     }
 
-    /// startActivity with no caller app thread (`am start`, a home screen): checked by activity_start::check_shell; accepted -> the package's process is started through the
-    /// control and its launcher launched on attach (ActivityTaskManagerService.startProcessAsync, then realStartActivityLocked from attachApplication). Ok: the START code.
     /// The services' own bind (the job runner: JobServiceContext.executeRunnableJob's bindServiceAsUser): bindServiceLocked as the system uid. bindService's code: 1 bound, 0 no such service, -1 denied.
     pub fn bind_service_as_system(
         &self,
@@ -1325,45 +1322,6 @@ impl ActivityManager {
     pub fn unbind_service_as_system(&self, conn: Strong<dyn IServiceConnection>) -> bool {
         let mut st = self.inner.state();
         self.inner.unbind_service_locked(&mut st, conn)
-    }
-
-    pub(crate) fn start_without_caller(
-        &self,
-        calling_uid: u32,
-        flags: i32,
-        component: Option<(&str, &str)>,
-    ) -> Result<i32, Status> {
-        // state lock first, record read after it (see start_launcher): check_shell sees the launcher class of the record the lock-holder published
-        let mut st = self.inner.state();
-        let packages = self.inner.packages.snapshot();
-        let p = component.and_then(|(package, _)| packages.by_name(package));
-        let launcher = p
-            .and_then(|p| packages.launcher(p))
-            .and_then(|a| a.component.item.name.as_deref());
-        let running = p.is_some_and(|p| st.processes.iter().any(|r| r.package == p.name()));
-        match activity_start::check_shell(calling_uid, flags, component, launcher, running) {
-            Ok(()) => {}
-            Err(Refusal::Code { code, .. }) => return Ok(code),
-            Err(Refusal::Security(msg)) => return Err(security(msg)),
-            // an aborted start reads as success outside (getExternalResult); a shell start has no background check, so none arises here
-            Err(Refusal::Aborted(_)) => return Ok(activity_start::START_SUCCESS),
-        }
-        let Some(p) = p else {
-            return Ok(activity_start::START_CLASS_NOT_FOUND);
-        };
-        self.inner
-            .start_process_locked(&mut st, p, None, Some(&Root::Launcher), None)
-            .map_err(|e| {
-                Status::new_exception_str(
-                    ExceptionCode::ILLEGAL_STATE,
-                    Some(format!("starting {}: {e}", p.name())),
-                )
-            })?;
-        log(format_args!(
-            "activity start of {} from uid {calling_uid} (no caller app): process started",
-            p.name()
-        ));
-        Ok(activity_start::START_SUCCESS)
     }
 
     /// The lifecycle the activity_task service (IActivityTaskManager) is built on.

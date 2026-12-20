@@ -46,6 +46,10 @@ pub(crate) use atl_services_types::system_packages::{
 /// AndroidManifest.xml sharedUserId android.uid.shell = SHELL_UID; `am start` (atl-am) names it as its calling package (ActivityManagerShellCommand SHELL_PACKAGE_NAME).
 const PLATFORM_PACKAGES: [(&str, u32); 1] = [("com.android.shell", permission::SHELL_UID)];
 
+/// What com.android.shell's manifest holds (frameworks/base/packages/Shell/AndroidManifest.xml `<uses-permission>`) that a service here asks of it: no APK, so no grant state answers.
+/// One row per consumer: the background-start check of an `am start` ([`crate::activity_start::Background::of`]).
+const SHELL_GRANTS: [&str; 1] = [crate::activity_start::START_ACTIVITIES_FROM_BACKGROUND];
+
 /// One installed package.
 #[derive(Debug, Clone)]
 pub struct PackageRecord {
@@ -1033,9 +1037,10 @@ impl Permissions {
             .cloned()
     }
 
-    /// UidPermissionState.isPermissionGranted for `uid`'s app id.
+    /// UidPermissionState.isPermissionGranted for `uid`'s app id; the shell uid holds [`SHELL_GRANTS`].
     pub fn granted(&self, uid: u32, p: &str) -> bool {
-        self.state(uid, p).is_some_and(|s| s.granted)
+        uid == permission::SHELL_UID && SHELL_GRANTS.contains(&p)
+            || self.state(uid, p).is_some_and(|s| s.granted)
     }
 
     /// The names `uid` holds now (the broker's sandbox rights read them at process start).

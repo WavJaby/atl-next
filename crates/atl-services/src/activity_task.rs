@@ -59,7 +59,7 @@ use atl_parcelables::android::content::pm::{ActivityInfo, ConfigurationInfo};
 use atl_parcelables::android::content::res::Configuration;
 use atl_parcelables::codecs::android::content::pm::ResolveInfo::Resolved;
 use atl_services_types::packages::SCREEN_ORIENTATION_UNSPECIFIED;
-use atl_services_types::permission::{ROOT_UID, SYSTEM_UID};
+use atl_services_types::permission::{ROOT_UID, SHELL_UID, SYSTEM_UID};
 
 const ATM: &str = "IActivityTaskManager";
 /// AOSP ActivityTaskManager.INVALID_TASK_ID (ActivityTaskManager.java:63 at the pin).
@@ -159,6 +159,8 @@ pub(crate) enum Back {
 /// Intent.ACTION_MAIN / CATEGORY_LAUNCHER: how the launcher starts an app.
 pub(crate) const ACTION_MAIN: &str = "android.intent.action.MAIN";
 pub(crate) const CATEGORY_LAUNCHER: &str = "android.intent.category.LAUNCHER";
+/// Intent.CATEGORY_INFO: a package's front door when it is not a launcher entry ([`launch_intent`]).
+const CATEGORY_INFO: &str = "android.intent.category.INFO";
 /// Intent.CATEGORY_HOME: the boot's start of the home activity (ActivityTaskManagerService.getHomeIntent).
 pub(crate) const CATEGORY_HOME: &str = "android.intent.category.HOME";
 
@@ -277,6 +279,8 @@ pub(crate) struct StartAs<'a> {
     /// callingUid / callingPackage: what the permission, export and resolution checks run as, and the new Task's owner
     pub calling_uid: u32,
     pub calling_package: &'a str,
+    /// The start has no caller app ([`StartAs::without_caller`]): [`Call::from_home`].
+    pub from_home: bool,
 }
 
 impl<'a> StartAs<'a> {
@@ -293,8 +297,56 @@ impl<'a> StartAs<'a> {
             uid,
             calling_uid: uid,
             calling_package: package,
+            from_home: false,
         }
     }
+
+    /// A start with no caller app thread (ActivityTaskManagerService.startActivityAsUser with caller null: `am start`, a desktop entry). Only the system and shell uids may make one
+    /// (fail-closed; what they may then start is decided as for any caller): any other uid is a SecurityException.
+    pub fn without_caller(pid: i32, uid: u32, package: &'a str) -> Result<Self, Status> {
+        if uid != SYSTEM_UID && uid != SHELL_UID {
+            return Err(security("startActivity: no caller app thread"));
+        }
+        Ok(StartAs {
+            thread: None,
+            pid,
+            uid,
+            calling_uid: uid,
+            calling_package: package,
+            from_home: true,
+        })
+    }
+}
+
+/// ActivityRecord.isMainIntent (:2836): the intent of a launcher's tap.
+fn is_main_intent(intent: &Intent) -> bool {
+    intent.action.as_deref() == Some(ACTION_MAIN)
+        && intent.categories.len() == 1
+        && intent.categories[0].as_deref() == Some(CATEGORY_LAUNCHER)
+        && intent.data.is_none()
+        && intent.r#type.is_none()
+}
+
+/// ApplicationPackageManager.getLaunchIntentForPackage (:310-339), what a launcher's "open" sends: the package's MAIN + CATEGORY_INFO activity, else its MAIN + CATEGORY_LAUNCHER one
+/// (`first`: the first of queryIntentActivities), as an intent pinned to the package with that component and NEW_TASK. None: neither, or the package is not installed.
+pub fn launch_intent<E>(
+    package: &str,
+    mut first: impl FnMut(&Intent) -> Result<Option<ComponentName>, E>,
+) -> Result<Option<Intent>, E> {
+    for category in [CATEGORY_INFO, CATEGORY_LAUNCHER] {
+        let mut intent = Intent {
+            action: Some(ACTION_MAIN.into()),
+            categories: vec![Some(category.into())],
+            package: Some(package.to_owned()),
+            ..Default::default()
+        };
+        if let Some(component) = first(&intent)? {
+            intent.component = Some(component);
+            intent.flags = NEW_TASK;
+            return Ok(Some(intent));
+        }
+    }
+    Ok(None)
 }
 
 /// Answers the result `owed` as cancelled (RESULT_CANCELED, no data), as every cancelled start does (ActivityStarter.java:1222, 2470, 2846); nothing when none is owed.
@@ -791,6 +843,7 @@ impl ActivityTasks {
             uid: real_calling_uid,
             calling_uid,
             calling_package,
+            from_home,
         } = who;
         let packages = self.packages.snapshot();
         let StartArgs {
@@ -845,6 +898,7 @@ impl ActivityTasks {
             flags,
             component,
             source: source_view,
+            from_home,
         };
         // the result the start owes its caller: the source's record, when a result was asked and the source is not finishing (Call::result_requested); with FORWARD_RESULT the source's own,
         // taken from it before the start is decided (ActivityStarter.java:1130-1136; a refused start then answers it cancelled, :1222); none with `results` off
@@ -1193,7 +1247,8 @@ impl ActivityTasks {
             reported: self.launch_config(task),
             declared: package.map_or(0, |_| real_config_changes(decl)),
             relaunching: false,
-            entry: false,
+            // the root a launcher's tap made (LAUNCH_SOURCE_TYPE_HOME with a main intent): Back moves its Task to the back instead of finishing it
+            entry: from_home && plan.task == Where::New && is_main_intent(intent),
             task_label: None,
             orientation: decl.screen_orientation,
             bounds: crate::packages::bounds_input(decl),
@@ -1707,7 +1762,7 @@ impl ActivityTasks {
 /// IActivityTaskManager's activity lifecycle, configuration and caller-owned task queries.
 pub struct ActivityTaskService {
     atm: Arc<ActivityTasks>,
-    /// the processes: a start with no caller app starts one (ActivityManager::start_without_caller)
+    /// the processes: opens a start's Task window and starts the process a record waits for
     am: ActivityManager,
     /// StartArgs::reuse
     reuse: bool,
@@ -1883,15 +1938,10 @@ impl IActivityTaskManager for ActivityTaskService {
             calling_uid,
             calling_package,
         )?;
-        let Some(caller) = caller else {
-            let component = intent
-                .and_then(|i| i.component.as_ref())
-                .map(|c| (c.package.as_str(), c.class.as_str()));
-            return self.am.start_without_caller(
-                calling_uid,
-                intent.map_or(0, |i| i.flags),
-                component,
-            );
+        let pid = ThreadState::get_calling_pid();
+        let who = match caller {
+            Some(caller) => StartAs::own(caller, pid, calling_uid, calling_package),
+            None => StartAs::without_caller(pid, calling_uid, calling_package)?,
         };
         let args = StartArgs {
             intent,
@@ -1902,15 +1952,7 @@ impl IActivityTaskManager for ActivityTaskService {
             result_who,
             resolved_type,
         };
-        self.start_and_open(
-            StartAs::own(
-                caller,
-                ThreadState::get_calling_pid(),
-                calling_uid,
-                calling_package,
-            ),
-            args,
-        )
+        self.start_and_open(who, args)
     }
 
     /// ActivityTaskManagerService.startActivityIntentSender (:1319-1355) -> PendingIntentRecord.sendInner (PendingIntentRecord.java:465-720) for an activity record: the start runs as the record's
@@ -2016,6 +2058,7 @@ impl IActivityTaskManager for ActivityTaskService {
             uid: sender_uid,
             calling_uid: send.uid,
             calling_package: &send.package,
+            from_home: false,
         };
         match self.start_and_open(who, args) {
             Ok(code) => Ok(code),
@@ -2992,6 +3035,232 @@ mod tests {
             m.task_of(&child),
             m.task_of(&launcher),
             "the launcher's Task"
+        );
+    }
+
+    const SETTINGS: &str = "com.example.player.Settings";
+    const SHELL: &str = "com.android.shell";
+
+    /// The player: an exported launcher (MAIN + LAUNCHER), an exported activity that views (VIEW + DEFAULT) and a non-exported one.
+    fn shell_atm() -> ActivityTasks {
+        use crate::packages::fixture::filter;
+        let mut record = crate::packages::fixture::record(PACKAGE);
+        record.uid = UID;
+        let exported = |class| {
+            let mut a = decl(class);
+            a.component.exported = true;
+            Some(a)
+        };
+        record.info.activities = Some(vec![
+            exported(LAUNCHER),
+            exported(SETTINGS),
+            Some(decl(VIDEO)),
+        ]);
+        for (class, filter) in [
+            (LAUNCHER, filter(&[ACTION_MAIN], &[CATEGORY_LAUNCHER])),
+            (SETTINGS, filter(&[ACTION_VIEW], &[CATEGORY_DEFAULT])),
+        ] {
+            record.intents.push(crate::installed::ComponentIntents {
+                kind: atl_services_types::installer_output::Kind::ActivityIntents,
+                name: class.to_owned(),
+                intents: vec![filter],
+            });
+        }
+        let packages = Arc::new(PackageTable::new(Packages::new(
+            vec![record],
+            BTreeMap::new(),
+        )));
+        ActivityTasks::new(
+            Arc::clone(&packages),
+            Arc::new(Permissions::new(&packages.snapshot())),
+            Arc::new(Tasks::new(DisplayModel::default(), None, None).expect("the default display")),
+            token::new(),
+        )
+    }
+
+    /// [`launch_intent`] as atl-am asks it: queryIntentActivities as the shell uid, flags 0.
+    fn launch_of(atm: &ActivityTasks, package: &str) -> Option<Intent> {
+        let packages = atm.packages.snapshot();
+        launch_intent(package, |i| {
+            let found = crate::package::query_intent(
+                &packages,
+                SHELL_UID,
+                i,
+                None,
+                0,
+                USER_SYSTEM,
+                crate::package::Component::Activity,
+            );
+            Ok::<_, ()>(found.into_iter().next().and_then(|(_, r)| match r.info {
+                Resolved::Activity(a) => Some(ComponentName {
+                    package: a.component.item.package_name?,
+                    class: a.component.item.name?,
+                }),
+                _ => None,
+            }))
+        })
+        .expect("query")
+    }
+
+    fn shell_start(atm: &ActivityTasks, intent: &Intent) -> Result<Started, Status> {
+        atm.start_as(
+            StartAs::without_caller(999, SHELL_UID, SHELL).expect("the shell may"),
+            StartArgs {
+                intent: Some(intent),
+                reuse: true,
+                results: true,
+                request_code: -1,
+                result_to: None,
+                result_who: None,
+                resolved_type: None,
+            },
+        )
+    }
+
+    fn explicit(class: &str) -> Intent {
+        Intent {
+            component: Some(ComponentName {
+                package: PACKAGE.to_owned(),
+                class: class.to_owned(),
+            }),
+            flags: NEW_TASK,
+            ..Default::default()
+        }
+    }
+
+    /// The classes of every record, bottom first per Task, the newest Task last.
+    fn classes(atm: &ActivityTasks) -> Vec<Vec<String>> {
+        let m = atm.machine();
+        m.task_ids()
+            .map(|t| m.records(t).map(|(_, o)| o.component.clone()).collect())
+            .collect()
+    }
+
+    /// Not running: the launcher's tap makes a Task and a record waiting for the process, and that root is the launcher's entry (Back moves the Task to the back).
+    #[test]
+    fn shell_start_of_a_stopped_package_waits_for_its_process() {
+        let atm = shell_atm();
+        let intent = launch_of(&atm, PACKAGE).expect("a launcher");
+        let started = shell_start(&atm, &intent).expect("start");
+        assert_eq!(started.code, activity_start::START_SUCCESS);
+        assert!(started.open.expect("a Task to show").new);
+        let waiting = started.waiting.expect("waits for the process");
+        assert_eq!(
+            (
+                waiting.uid,
+                waiting.process.as_str(),
+                waiting.class.as_str()
+            ),
+            (UID, PACKAGE, LAUNCHER)
+        );
+        assert!(matches!(
+            atm.back(&waiting.token),
+            Some(Back::TaskToBack { uid: UID, .. })
+        ));
+    }
+
+    /// The running package's Task is reused: START_TASK_TO_FRONT (ActivityManager.java START_TASK_TO_FRONT = 2), its window raised even when it is the newest Task, no record.
+    #[test]
+    fn shell_start_of_a_running_package_brings_its_task_to_front() {
+        let atm = shell_atm();
+        let (thread, _scheduled) = app_thread();
+        let (task, _) = attach_launcher_with_task(&atm, &thread);
+        let intent = launch_of(&atm, PACKAGE).expect("a launcher");
+        let started = shell_start(&atm, &intent).expect("start");
+        assert_eq!(started.code, 2);
+        assert_eq!(
+            started.open,
+            Some(TaskOpen {
+                task,
+                opener: None,
+                new: false
+            })
+        );
+        assert_eq!(started.waiting, None);
+        assert_eq!(classes(&atm), [[LAUNCHER]]);
+    }
+
+    /// The process lives with no Task (a service keeps it): a new Task in it, nothing to wait for.
+    #[test]
+    fn shell_start_of_a_process_without_a_task_makes_one_in_it() {
+        let atm = shell_atm();
+        let (thread, _scheduled) = app_thread();
+        atm.attached(AttachedProc {
+            pid: PID,
+            uid: UID,
+            process: PACKAGE.to_owned(),
+            thread: thread.clone(),
+        });
+        let intent = launch_of(&atm, PACKAGE).expect("a launcher");
+        let started = shell_start(&atm, &intent).expect("start");
+        assert_eq!(started.code, activity_start::START_SUCCESS);
+        assert!(started.open.expect("a Task to show").new);
+        assert_eq!(started.waiting, None);
+        assert_eq!(classes(&atm), [[LAUNCHER]]);
+    }
+
+    /// Any class the shell may start, not only the launcher: an exported one is pushed on the running Task; a non-exported one is refused as for any other uid (the shell holds no START_ANY_ACTIVITY).
+    #[test]
+    fn shell_start_of_another_class_needs_it_exported() {
+        let atm = shell_atm();
+        let (thread, _scheduled) = app_thread();
+        attach_launcher(&atm, &thread);
+        let e = shell_start(&atm, &explicit(VIDEO)).unwrap_err();
+        assert_eq!(e.exception_code(), binder::ExceptionCode::SECURITY);
+        let started = shell_start(&atm, &explicit(SETTINGS)).expect("start");
+        assert_eq!(started.code, activity_start::START_SUCCESS);
+        assert_eq!(classes(&atm), [[LAUNCHER, SETTINGS]]);
+    }
+
+    #[test]
+    fn only_the_shell_and_the_system_start_without_a_caller() {
+        for uid in [SHELL_UID, SYSTEM_UID] {
+            assert!(StartAs::without_caller(1, uid, SHELL).is_ok());
+        }
+        for uid in [UID, 0] {
+            let e = StartAs::without_caller(1, uid, PACKAGE)
+                .err()
+                .expect("refused");
+            assert_eq!(e.exception_code(), binder::ExceptionCode::SECURITY);
+        }
+    }
+
+    #[test]
+    fn shell_start_of_a_pinned_implicit_intent_resolves_it() {
+        let atm = shell_atm();
+        let intent = Intent {
+            action: Some(ACTION_VIEW.into()),
+            package: Some(PACKAGE.into()),
+            flags: NEW_TASK,
+            ..Default::default()
+        };
+        let started = shell_start(&atm, &intent).expect("start");
+        assert_eq!(started.code, activity_start::START_SUCCESS);
+        assert_eq!(classes(&atm), [[SETTINGS]]);
+    }
+
+    /// getLaunchIntentForPackage: INFO before LAUNCHER, pinned, NEW_TASK (0x10000000); neither, or no such package: None.
+    #[test]
+    fn launch_intent_is_info_else_launcher_pinned() {
+        let intent = launch_of(&shell_atm(), PACKAGE).expect("a launcher");
+        assert_eq!(intent.categories, vec![Some(CATEGORY_LAUNCHER.to_owned())]);
+        assert_eq!(intent.package.as_deref(), Some(PACKAGE));
+        assert_eq!(intent.flags, 0x1000_0000);
+        assert_eq!(intent.component.expect("component").class, LAUNCHER);
+        assert!(launch_of(&shell_atm(), "com.example.absent").is_none());
+        let mut asked = Vec::new();
+        let none = launch_intent(PACKAGE, |i| {
+            asked.push(i.categories.clone());
+            Ok::<_, ()>(None)
+        });
+        assert!(matches!(none, Ok(None)));
+        let category = |c: &str| vec![Some(c.to_owned())];
+        assert_eq!(
+            asked,
+            [
+                category("android.intent.category.INFO"),
+                category(CATEGORY_LAUNCHER)
+            ]
         );
     }
 }

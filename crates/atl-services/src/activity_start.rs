@@ -5,15 +5,15 @@
 //! (setInitialState, computeLaunchingTaskFlags), the explicit NEW_TASK's result cancel, the Task (resolveReusableTask: findTask / findActivity over every Task, else computeTargetTask:
 //! the source's Task or a new one, [`Where`]), then in an existing Task complyActivityFlags (NEW_TASK|CLEAR_TASK, CLEAR_TOP / singleTask / singleInstance(PerTask), REORDER_TO_FRONT, the root's
 //! class), deliverToCurrentTopIfNeeded, else a push ([`Plan`]).
-//! A shell / home start (no caller app) of a package's launcher whose process is not running is [`check_shell`].
+//! A start with no caller app (`am start`, a desktop entry's launcher tap: [`Call::from_home`]) is decided like any other; which uids may make one is checked before (activity_task: StartAs::without_caller).
 //! Every other call is refused: a SecurityException when the caller does not own the activity it names (fail-closed; counted `exception:SECURITY` by the reply hook, not here), otherwise the START code
 //! AOSP returns for the case (ActivityManager.java:162 FIRST_START_FATAL = -100), counted by `atl_diag::refused` under its reason. Refusals are never silent: the app sees the code, the log sees the count.
 //! A start by a uid with no visible activity is a background start ([`Background`], BackgroundActivityStartController.checkBackgroundActivityStart). Blocked, into a new Task or a Task holding no activity of the caller's uid it is aborted
 //! (isAllowedToStart: START_ABORTED, which getExternalResult makes START_SUCCESS: the app sees no error, nothing starts, an owed result is answered RESULT_CANCELED; [`Refusal::Aborted`], counted and logged here);
 //! into a Task of the caller's own uid it is started but the Task is not brought to front.
-//! Refused, not modelled: implicit intents of the shell path, a chooser tie (no ResolverActivity), NEW_DOCUMENT, LAUNCH_ADJACENT with NEW_TASK, task reset, bringing a running app's task to front from the shell.
+//! Refused, not modelled: a chooser tie (no ResolverActivity), NEW_DOCUMENT, LAUNCH_ADJACENT with NEW_TASK, task reset.
 
-use atl_services_types::permission::{SHELL_UID, SYSTEM_UID};
+use atl_services_types::permission::SYSTEM_UID;
 
 /// UserHandle.PER_USER_RANGE: a uid is `user * 100000 + appId`.
 const PER_USER_RANGE: u32 = 100_000;
@@ -229,6 +229,9 @@ pub struct Call<'a> {
     /// resultTo's activity, when the caller's thread runs it. None: resultTo is null (a start from a non-activity Context) or names no record, e.g. a finished activity's token
     /// (ActivityRecord.isInAnyTask null, ActivityStarter.java:1106-1107): not an error, the start has no source and owes no result.
     pub source: Option<Source<'a>>,
+    /// The call has no caller app (`am start`, a desktop entry): it comes from outside every Task, as a tap on the home screen does, so the Task it goes into is not in front and comes to front
+    /// (its window is raised; a no-op when it already is: the services do not know which desktop window the user looks at).
+    pub from_home: bool,
 }
 
 impl Call<'_> {
@@ -613,7 +616,7 @@ pub fn decide<'a>(call: &Call<'_>, target: Target<'a>) -> Result<(&'a Declared, 
     plan.no_history = flags & NO_HISTORY != 0 || decl.no_history;
     plan.user_leaving = flags & NO_USER_ACTION == 0;
     if let Where::Existing(t) = task {
-        plan.to_front = Some(t) != front;
+        plan.to_front = call.from_home || Some(t) != front;
         // :1964-1973: a singleInstance put into its source's Task removes the instance in another Task
         if single_instance && source_at.is_some_and(|(s, _)| s == t) {
             plan.destroy_elsewhere = target.tasks.iter().enumerate().find_map(|(o, view)| {
@@ -724,61 +727,10 @@ fn comply(
     }
 }
 
-/// A start with no caller app thread (ActivityTaskManagerService.startActivityAsUser with caller null: `am start`, a home screen). The uid must hold START_ANY_ACTIVITY, which only
-/// the system and shell uids are given here (ActivityTaskSupervisor.checkStartAnyActivityPermission; fail-closed: any other uid is a SecurityException). Accepted: the explicit
-/// launcher activity of an installed package whose process is not running, with NEW_TASK (ContextImpl.startActivity requires it outside an activity): its process is started and the
-/// activity launched on attach (ActivityTaskManagerService.startProcessAsync -> realStartActivityLocked), in a new task. Refused: a running process (bringing its task to front is not
-/// modelled), another class, flags other than NEW_TASK.
-pub fn check_shell(
-    calling_uid: u32,
-    flags: i32,
-    component: Option<(&str, &str)>,
-    launcher: Option<&str>,
-    running: bool,
-) -> Result<(), Refusal> {
-    if calling_uid != SYSTEM_UID && calling_uid != SHELL_UID {
-        return Err(Refusal::Security("startActivity: no caller app thread"));
-    }
-    let Some((_, class)) = component else {
-        return Err(refused(
-            START_INTENT_NOT_RESOLVED,
-            "implicit intent (intent filters are not modelled)",
-            0,
-        ));
-    };
-    let Some(launcher) = launcher else {
-        return Err(refused(
-            START_CLASS_NOT_FOUND,
-            "package not installed or without launcher",
-            0,
-        ));
-    };
-    if class != launcher {
-        return Err(refused(
-            START_CANCELED,
-            "shell start of a class other than the launcher",
-            0,
-        ));
-    }
-    if flags != NEW_TASK {
-        return Err(refused(
-            START_CANCELED,
-            "shell start without NEW_TASK alone",
-            flags & !NEW_TASK,
-        ));
-    }
-    if running {
-        return Err(refused(
-            START_CANCELED,
-            "shell start of a running process (task to front not modelled)",
-            0,
-        ));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
+    use atl_services_types::permission::SHELL_UID;
+
     use super::*;
 
     const PACKAGE: &str = "org.example.app";
@@ -820,6 +772,7 @@ mod tests {
             flags: 0,
             component: Some((PACKAGE, MAIN)),
             source: Some(source()),
+            from_home: false,
         }
     }
 
@@ -915,39 +868,6 @@ mod tests {
         assert_eq!(accepted.name, MAIN);
         assert_eq!(plan, push());
         assert_eq!(plan.code(), START_SUCCESS);
-    }
-
-    /// The shell start: system / shell uid only, the launcher only, NEW_TASK alone, a process not running.
-    #[test]
-    fn shell_starts_only_a_dead_packages_launcher() {
-        let ok = |uid, flags, class, running| {
-            check_shell(uid, flags, Some((PACKAGE, class)), Some(MAIN), running)
-        };
-        let canceled_code = |r: Result<(), Refusal>| {
-            matches!(
-                r,
-                Err(Refusal::Code {
-                    code: START_CANCELED,
-                    ..
-                })
-            )
-        };
-        assert_eq!(ok(SHELL_UID, NEW_TASK, MAIN, false), Ok(()));
-        assert_eq!(ok(SYSTEM_UID, NEW_TASK, MAIN, false), Ok(()));
-        assert!(matches!(
-            ok(UID, NEW_TASK, MAIN, false),
-            Err(Refusal::Security(_))
-        ));
-        assert!(canceled_code(ok(SHELL_UID, NEW_TASK, MAIN, true)));
-        assert!(canceled_code(ok(SHELL_UID, NEW_TASK, SPLASH, false)));
-        assert!(canceled_code(ok(SHELL_UID, 0, MAIN, false)));
-        assert!(matches!(
-            check_shell(SHELL_UID, NEW_TASK, Some((PACKAGE, MAIN)), None, false),
-            Err(Refusal::Code {
-                code: START_CLASS_NOT_FOUND,
-                ..
-            })
-        ));
     }
 
     #[test]

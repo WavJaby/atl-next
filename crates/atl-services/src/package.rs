@@ -246,7 +246,7 @@ pub(crate) fn query_intent_receivers(
 
 /// Which component table a query reads (ComputerEngine's per-kind IntentResolver).
 #[derive(Clone, Copy)]
-enum Component {
+pub(crate) enum Component {
     Activity,
     Receiver,
     Service,
@@ -301,7 +301,7 @@ impl Component {
 
 /// queryIntent{Activities,Services}InternalBody for one component kind, sorted by RESOLVE_PRIORITY_SORTER; each result paired with ResolveInfo.isDefault (not parcelled; the sort and
 /// chooseBestActivity read it). The rules: [`query_intent_services`].
-fn query_intent(
+pub(crate) fn query_intent(
     packages: &Packages,
     caller: u32,
     intent: &Intent,

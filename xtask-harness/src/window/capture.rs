@@ -70,6 +70,8 @@ const KEY_F11: u32 = 87;
 /// The fixture's line when F11 armed the delay, and the line its delayed onDestroy logs first (`ms=` the delay, Main.java DESTROY_DELAY_MS).
 const ARMED_LINE: &str = "destroy delay armed";
 const DELAYED_LINE: &str = "onDestroy delayed ms=";
+/// The composer's line when it brought a Task's open window to front (atl-composer ui_window.rs `raise_existing`), after `atl-composer: ui: task <n>`.
+const TO_FRONT_LINE: &str = " to front";
 /// How long the relaunched fixture may take to draw: a cold start under load (ime.rs `RELAUNCH_WAIT`: 8 s on a loaded host, 2026-11-21).
 const DRAW_AFTER_START_WAIT: Duration = Duration::from_secs(20);
 /// How long the close waits for the services' line: one GTK dispatch plus one binder transaction; generous for a loaded host.
@@ -539,6 +541,27 @@ fn ended_judged(services: &str, still: Option<Vec<i32>>) -> Result<String, Strin
     ))
 }
 
+/// `am start` of the running fixture reuses its Task: START_TASK_TO_FRONT (2), the composer brings the window to front, no new Task and no second record.
+fn reused(
+    start: &impl Fn() -> Result<String, String>,
+    app_log: &Path,
+    services_log: &Path,
+) -> Result<(), String> {
+    let app_at = len_of(app_log);
+    let services_at = len_of(services_log);
+    let reply = start()?;
+    if !reply.ends_with("-> 2") {
+        return Err(format!("a second start of the running fixture: {reply}"));
+    }
+    if !wait_line_after(app_log, app_at, TO_FRONT_LINE, DRAW_AFTER_START_WAIT) {
+        return Err("a second start: the composer brought no window to front".to_owned());
+    }
+    if text_after(services_log, services_at).contains("activity start makes task") {
+        return Err("a second start made another Task".to_owned());
+    }
+    Ok(())
+}
+
 /// Sub-gate (d) timeout: the fixture starts again through atld's control `start` (ime.rs relaunch does the same), F11 arms its delayed onDestroy, then the window closes. Only the lines after
 /// that close are judged ([`timeout_judged`]): the services' timer must end the new Task's process before the delayed destroy.
 /// `absent` keeps only [`TIMEOUT_ABSENCES`]: the timer's own lines and the killed pids are the sub-gate's subject (KILL_TASK_PROCESSES_TIMEOUT), never excused.
@@ -550,14 +573,21 @@ fn timed_close(
     absent: &mut Vec<Budget>,
 ) -> Result<String, String> {
     let app_start = len_of(app_log);
-    let reply = crate::atld_run::control_at(&probe.root, &format!("start {}", probe.component))
-        .map_err(|e| format!("relaunch: {e:#}"))?;
-    if !reply.starts_with("ok") {
-        return Err(format!("relaunch refused: {reply}"));
-    }
+    // `am start <package>`, a launcher's tap: once on the stopped fixture, then on the running one
+    let package = probe.component.split('/').next().unwrap_or_default();
+    let start = || {
+        let reply = crate::atld_run::control_at(&probe.root, &format!("start {package}"))
+            .map_err(|e| format!("relaunch: {e:#}"))?;
+        if !reply.starts_with("ok") {
+            return Err(format!("relaunch refused: {reply}"));
+        }
+        Ok(reply)
+    };
+    start()?;
     if !wait_line_after(app_log, app_start, DRAW_LINE, DRAW_AFTER_START_WAIT) {
         return Err("the relaunched fixture never drew".to_owned());
     }
+    reused(&start, app_log, services_log)?;
     std::thread::sleep(INPUT_SETTLE);
     arm_delayed_destroy(proxy, app_log, absent)?;
     let app_close = len_of(app_log);
