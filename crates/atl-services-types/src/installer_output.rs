@@ -13,6 +13,10 @@
 //! - [`Kind::Authenticators`], one per `<account-authenticator>` the installer read (AccountAuthenticatorCache, per package service with the AccountAuthenticator action and a readable meta-data
 //!   resource): writeString of the service's class name, then the AuthenticatorDescription parcel (writeToParcel, no presence flag). Unreadable ones are skipped as AOSP skips them.
 //!
+//! - [`Kind::LauncherActivity`], one per activity (aliases included, disabled ones too) with a MAIN + LAUNCHER intent filter: writeString of the class name, writeBoolean of the manifest `enabled`, writeInt n, then n times
+//!   writeString of a locale (BCP-47 tag; the first is empty, the default configuration) and writeString of the label under it (ComponentInfo.loadLabel).
+//! - [`Kind::LauncherIcon`], only with the installer's `--launcher-icons=<px>`, one per LauncherActivity frame: writeString of the class name, writeByteArray of its icon as a `px` x `px` PNG (LauncherActivityInfo.getIcon).
+//!
 //! The frame layer only splits; atl-services decodes the parcels (`installed`).
 
 use std::fmt;
@@ -28,10 +32,12 @@ pub enum Kind {
     ProviderIntents = 5,
     PackageFields = 6,
     Authenticators = 7,
+    LauncherActivity = 8,
+    LauncherIcon = 9,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 7] = [
+    pub const ALL: [Kind; 9] = [
         Kind::Package,
         Kind::ActivityIntents,
         Kind::ReceiverIntents,
@@ -39,6 +45,8 @@ impl Kind {
         Kind::ProviderIntents,
         Kind::PackageFields,
         Kind::Authenticators,
+        Kind::LauncherActivity,
+        Kind::LauncherIcon,
     ];
 
     fn from_u32(v: u32) -> Option<Kind> {
@@ -198,11 +206,11 @@ mod tests {
     #[test]
     fn unknown_kind_is_refused_by_name() {
         let mut data = two_frames();
-        // 8: the first kind past Authenticators (7)
-        data[0..4].copy_from_slice(&8u32.to_le_bytes());
+        // 10: the first kind past LauncherIcon (9)
+        data[0..4].copy_from_slice(&10u32.to_le_bytes());
         assert_eq!(
             frames(&data),
-            Err(FrameError::UnknownKind { at: 0, kind: 8 })
+            Err(FrameError::UnknownKind { at: 0, kind: 10 })
         );
     }
 }

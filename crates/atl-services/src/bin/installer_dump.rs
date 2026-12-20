@@ -2,7 +2,8 @@
 //! atl-installer-dump: the installer's output (frames of upstream parcels on stdin) decoded by `atl_services::installed::decode`, printed as `key value` lines for `xtask test installer`, which compares them
 //! with its oracles. Test-only. A decode error goes to stderr with its name, exit 1, and nothing on stdout.
 //! Lines: `package`, `version-code` (getLongVersionCode), `version-name`, `min-sdk`, `target-sdk`, `app-class`, `app-flags`, `extract-native-libs`, `has-code`, `app-process`, `app-theme`, `uses-permission`*,
-//! `permission <name> protection-level=`*, `activity`/`receiver`/`service`/`provider <name> key=value...`*, `filter <kind> <component> actions= categories= schemes= types=`*, `uses-library <name> required=`*, `uses-native-library <name> required=`*, `instrumentation <name> target=`*, `split`*, `primary-abi`, `lib-dir`.
+//! `permission <name> protection-level=`*, `activity`/`receiver`/`service`/`provider <name> key=value...`*, `filter <kind> <component> actions= categories= schemes= types=`*, `uses-library <name> required=`*, `uses-native-library <name> required=`*, `instrumentation <name> target=`*, `split`*, `primary-abi`, `lib-dir`,
+//! `launcher <name> enabled=`*, `launcher-label <name> <locale|default> "<label>"`*, `launcher-icon <name> <PNG hex>`*.
 
 extern crate atl_parcelables;
 extern crate binder;
@@ -117,7 +118,11 @@ fn lines(installed: &Installed) -> Result<Vec<String>> {
             Kind::ReceiverIntents => "receiver",
             Kind::ServiceIntents => "service",
             Kind::ProviderIntents => "provider",
-            Kind::Package | Kind::PackageFields | Kind::Authenticators => continue,
+            Kind::Package
+            | Kind::PackageFields
+            | Kind::Authenticators
+            | Kind::LauncherActivity
+            | Kind::LauncherIcon => continue,
         };
         for i in &c.intents {
             let f = i
@@ -160,6 +165,17 @@ fn lines(installed: &Installed) -> Result<Vec<String>> {
         "secondary-lib-dir {}",
         or_none(&app.secondary_native_library_dir)
     ));
+    for a in &installed.launcher {
+        out.push(format!("launcher {} enabled={}", a.name, a.enabled));
+        for (locale, label) in &a.labels {
+            let locale = if locale.is_empty() { "default" } else { locale };
+            out.push(format!("launcher-label {} {locale} {label:?}", a.name));
+        }
+        if let Some(png) = &a.icon {
+            let hex: String = png.iter().map(|b| format!("{b:02x}")).collect();
+            out.push(format!("launcher-icon {} {hex}", a.name));
+        }
+    }
     Ok(out)
 }
 

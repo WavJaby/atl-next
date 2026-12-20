@@ -26,7 +26,9 @@
 //!
 //! 10. `*engine*`: an arm64-only package on a device without the arm64 engine (its lists: the CPU ABI alone) and with it: refused `-113` without (multiArch under `--partial-multi-arch`: installs with no ABI, as AOSP), arm64-v8a with; break `no-engine-board`.
 //!
-//! Measured:the installer's VM start, lite parse, full parse and natives times (its stderr `time-ms` line) and the process wall time of each run.
+//! 11. `launcher*` (installer/launcher.rs): the launcher frames' candidates, labels per locale and icon PNGs, and none of the icons on a boot-scan run; break `launcher-icons-boot`.
+//!
+//! Measured:the installer's VM start, lite parse, full parse, natives, launcher frames and icon drawing times (its stderr `time-ms` line) and the process wall time of each run.
 //! Breaks:`--break drop-split` (check 1's dir without its split: splits, primary ABI and libraries must turn red); `--break abi-x86_64` (the device's ABI lists are x86_64 only, so the row's arm64 libraries match nothing: AOSP's no-match, `native error -113`, must turn check 1 red);
 //! `--break feature` (check 6's installer is told the device has android.hardware.camera: the forwarder's hasFeature answers true, uses-permission must turn red);
 //! `--break libraries` (check 8's installer parses a variant with the optional library required and no instrumentation, against the original's oracle: uses-library and instrumentation must both turn red);
@@ -53,6 +55,8 @@ use crate::atld_run::ApkTools;
 use crate::host_art::{ArtRun, HostArt};
 use crate::installer_parse::{Full, compare, oracle};
 use crate::{binder, out, packages, test_apks, verdict};
+
+mod launcher;
 
 const CMD: &str = "installer";
 /// The package that builds both loaders, and the installer's executable.
@@ -138,7 +142,7 @@ pub struct Args {
     /// `multi-arch` (check 9's use32bitAbi case is installed without use32bitAbi; the oracle expects the swap),
     /// `partial-multi-arch` (check 9's adaptation case runs without the switch; the oracle expects the install),
     /// `no-engine-board` (check 10's device without the engine lists the whole board; the refusal must not come).
-    #[arg(long, value_parser = ["drop-split", "abi-x86_64", "feature", BREAK_LIBRARIES, BREAK_MULTI_ARCH, BREAK_PARTIAL, BREAK_READ_OUTSIDE, BREAK_WRITE_OUTSIDE, BREAK_NO_FRAMEWORK, BREAK_NET, BREAK_NO_ENGINE])]
+    #[arg(long, value_parser = ["drop-split", "abi-x86_64", "feature", BREAK_LIBRARIES, BREAK_MULTI_ARCH, BREAK_PARTIAL, BREAK_READ_OUTSIDE, BREAK_WRITE_OUTSIDE, BREAK_NO_FRAMEWORK, BREAK_NET, BREAK_NO_ENGINE, launcher::BREAK_ICONS_BOOT])]
     r#break: Option<String>,
     /// Print each installer command and its output.
     #[arg(long)]
@@ -179,7 +183,7 @@ fn badging(aapt2: &Path, apk: &Path) -> Result<Badging> {
 }
 
 /// What the installer returned, from its decoded output (atl-installer-dump: `package`, `version-code`, `split`*, `primary-abi`, `lib-dir`, `secondary-abi`, `secondary-lib-dir`; the full parse's other lines are installer_parse.rs's) and its stderr
-/// (`time-ms vm <n> lite <n> parse <n> natives <n>`).
+/// (`time-ms vm <n> lite <n> parse <n> natives <n> launcher <n> icons <n>`).
 #[derive(Debug, Default)]
 struct Parsed {
     package: String,
@@ -193,6 +197,8 @@ struct Parsed {
     lite_ms: u64,
     parse_ms: u64,
     natives_ms: u64,
+    launcher_ms: u64,
+    icons_ms: u64,
 }
 
 /// The installer's `none` for an absent value.
@@ -216,17 +222,21 @@ fn parse_output(decoded: &str, stderr: &str) -> Result<Parsed> {
             "time-ms" => {
                 let f: Vec<&str> = value.split(' ').collect();
                 ensure!(
-                    f.len() == 8
+                    f.len() == 12
                         && f[0] == "vm"
                         && f[2] == "lite"
                         && f[4] == "parse"
-                        && f[6] == "natives",
+                        && f[6] == "natives"
+                        && f[8] == "launcher"
+                        && f[10] == "icons",
                     "time-ms line {line:?}"
                 );
                 p.vm_ms = f[1].parse()?;
                 p.lite_ms = f[3].parse()?;
                 p.parse_ms = f[5].parse()?;
                 p.natives_ms = f[7].parse()?;
+                p.launcher_ms = f[9].parse()?;
+                p.icons_ms = f[11].parse()?;
             }
             _ => {}
         }
@@ -1831,6 +1841,13 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let (_, engine) = device_area(&host, &work.join("device-engine"), &[cpu, ARM64], None)?;
     gate.engines(&tools, &bare, &engine)?;
 
+    // 11. launcher frames: what a desktop entry is made of
+    gate.launcher(
+        &tools,
+        &area,
+        args.r#break.as_deref() == Some(launcher::BREAK_ICONS_BOOT),
+    )?;
+
     if let Some(probe) = &probe {
         gate.net_break(probe)?;
     }
@@ -1873,7 +1890,7 @@ mod tests {
     fn reads_the_installer_lines() {
         let p = parse_output(
             "package a.b\nversion-code 7\nsplit x\nsplit y\nprimary-abi x86_64\nlib-dir /o/lib/x86_64\n",
-            "W/art: noise\ntime-ms vm 10 lite 2 parse 3 natives 5\n",
+            "W/art: noise\ntime-ms vm 10 lite 2 parse 3 natives 5 launcher 4 icons 2\n",
         )
         .unwrap();
         assert_eq!(
@@ -1902,7 +1919,7 @@ mod tests {
         );
         let none = parse_output(
             "package a.b\nprimary-abi none\nlib-dir none\n",
-            "time-ms vm 1 lite 1 parse 1 natives 0\n",
+            "time-ms vm 1 lite 1 parse 1 natives 0 launcher 0 icons 0\n",
         )
         .unwrap();
         assert_eq!((none.primary_abi, none.lib_dir), (None, None));

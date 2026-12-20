@@ -1342,6 +1342,24 @@ impl Vm {
         Ok(value)
     }
 
+    /// The `int` value of `field` in `obj`.
+    pub(crate) fn int_field(&self, obj: JObject, field: JField) -> Result<i32> {
+        ensure!(!obj.is_null(), "field read on null");
+        // SAFETY: as `object_field`; the caller resolved `field` with type `I`
+        let value = unsafe { jni_call!(self.env, GetIntField, obj, field) };
+        self.check("int field")?;
+        Ok(value)
+    }
+
+    /// The `boolean` value of `field` in `obj`.
+    pub(crate) fn bool_field(&self, obj: JObject, field: JField) -> Result<bool> {
+        ensure!(!obj.is_null(), "field read on null");
+        // SAFETY: as `object_field`; the caller resolved `field` with type `Z`
+        let value = unsafe { jni_call!(self.env, GetBooleanField, obj, field) };
+        self.check("boolean field")?;
+        Ok(value != 0)
+    }
+
     /// Sets the object `field` of `obj` to `value`.
     pub(crate) fn set_object_field(
         &self,

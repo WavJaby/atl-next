@@ -122,6 +122,9 @@ pub fn program(profile: Profile, app_inet: bool) -> io::Result<BpfProgram> {
 
 /// socket(domain, type, protocol) and socketpair(domain, type, protocol, sv): the domain is the first argument.
 const DOMAIN_ARG: u8 = 0;
+/// setsockopt(fd, level, optname, optval, optlen)
+const LEVEL_ARG: u8 = 1;
+const OPTNAME_ARG: u8 = 2;
 
 /// binderd's filter: an allow-list ([`arch::BINDERD_SYSCALLS`], measured), socketpair only for AF_UNIX, anything else kills the process (SECCOMP_RET_KILL_PROCESS: the run then fails on "binderd ended", never on a half-working daemon).
 fn binderd_program() -> io::Result<BpfProgram> {
@@ -129,15 +132,32 @@ fn binderd_program() -> io::Result<BpfProgram> {
         arch::BINDERD_SYSCALLS,
         |r| r.binderd,
         &[libc::SYS_socketpair],
+        [],
     )
 }
 
-/// The installer's filter: an allow-list ([`arch::INSTALLER_SYSCALLS`], measured the same way), socket only for AF_UNIX (its namespace has no network to reach anyway), anything else kills the process.
+/// The installer's filter: an allow-list ([`arch::INSTALLER_SYSCALLS`], measured the same way), socket only for AF_UNIX (its namespace has no network to reach anyway), setsockopt only for SOL_SOCKET SO_SNDBUF
+/// (`--launcher-icons`: the first `Resources.getDrawableForDensity` sizes an AF_UNIX socket's buffer, measured x86_64 2026-12-17), anything else kills the process.
 fn installer_program() -> io::Result<BpfProgram> {
+    let option = |arg, value: i32| {
+        SeccompCondition::new(
+            arg,
+            SeccompCmpArgLen::Dword,
+            SeccompCmpOp::Eq,
+            u64::from(value.unsigned_abs()),
+        )
+        .map_err(io::Error::other)
+    };
+    let sndbuf = SeccompRule::new(vec![
+        option(LEVEL_ARG, libc::SOL_SOCKET)?,
+        option(OPTNAME_ARG, libc::SO_SNDBUF)?,
+    ])
+    .map_err(io::Error::other)?;
     allow_list(
         arch::INSTALLER_SYSCALLS,
         |r| r.installer,
         &[libc::SYS_socket],
+        [(libc::SYS_setsockopt, vec![sndbuf])],
     )
 }
 
@@ -166,11 +186,12 @@ fn enosys_prefix(calls: &[i64]) -> io::Result<BpfProgram> {
     Ok(p)
 }
 
-/// An allow-list program: `calls` and the newer.rs rows `answer` allows run with any arguments, each of `unix_only` only when its domain is AF_UNIX, the rows it answers ENOSYS get ENOSYS, every other call kills the process.
+/// An allow-list program: `calls` and the newer.rs rows `answer` allows run with any arguments, each of `unix_only` only when its domain is AF_UNIX, each of `narrowed` only under its rules, the rows it answers ENOSYS get ENOSYS, every other call kills the process.
 fn allow_list(
     calls: &[i64],
     answer: fn(&newer::Row) -> newer::Answer,
     unix_only: &[i64],
+    narrowed: impl IntoIterator<Item = (i64, Vec<SeccompRule>)>,
 ) -> io::Result<BpfProgram> {
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> = calls
         .iter()
@@ -191,6 +212,7 @@ fn allow_list(
             vec![SeccompRule::new(vec![unix]).map_err(io::Error::other)?],
         );
     }
+    rules.extend(narrowed);
     let filter = SeccompFilter::new(
         rules,
         SeccompAction::KillProcess,

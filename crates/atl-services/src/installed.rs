@@ -147,6 +147,21 @@ pub struct Installed {
     pub properties: Vec<Declared>,
     /// the `<account-authenticator>`s the installer read, in service order (AccountAuthenticatorCache)
     pub authenticators: Vec<Authenticator>,
+    /// the MAIN/LAUNCHER candidate activities in PackageInfo order, enabled or not
+    pub launcher: Vec<LauncherActivity>,
+}
+
+/// One launcher candidate: what a launcher shows of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LauncherActivity {
+    /// the class name, an activity of the PackageInfo
+    pub name: String,
+    /// the manifest's `enabled`: the component's state until setComponentEnabledSetting changes it
+    pub enabled: bool,
+    /// (BCP-47 locale, label): the default configuration's first, its locale empty, then one per locale of the APKs
+    pub labels: Vec<(String, String)>,
+    /// PNG; None when the installer ran without `--launcher-icons`
+    pub icon: Option<Vec<u8>>,
 }
 
 /// One authenticator: the service that declares it and the description read from its XML.
@@ -229,6 +244,17 @@ pub enum DecodeError {
         kind: Kind,
         name: String,
     },
+    /// a launcher frame without a class name, with a negative label count, no default label first or a null locale or label
+    BadLauncher {
+        frame: usize,
+        kind: Kind,
+    },
+    /// a second LauncherActivity or LauncherIcon frame of one class
+    SecondLauncher {
+        frame: usize,
+        kind: Kind,
+        name: String,
+    },
 }
 
 impl fmt::Display for DecodeError {
@@ -294,6 +320,14 @@ impl fmt::Display for DecodeError {
                     "installer output: frame {frame}: no {kind:?} component {name}"
                 )
             }
+            DecodeError::BadLauncher { frame, kind } => write!(
+                f,
+                "installer output: frame {frame}: {kind:?} with a null or missing value"
+            ),
+            DecodeError::SecondLauncher { frame, kind, name } => write!(
+                f,
+                "installer output: frame {frame}: a second {kind:?} of {name}"
+            ),
         }
     }
 }
@@ -307,6 +341,8 @@ pub fn decode(data: &[u8]) -> Result<Installed, DecodeError> {
     let mut fields = None;
     let mut intents = Vec::new();
     let mut authenticators = Vec::new();
+    let mut launcher: Vec<(usize, LauncherActivity)> = Vec::new();
+    let mut icons = Vec::new();
     for (frame, f) in frames.iter().enumerate() {
         let parcel = |status| parcel_error(frame, f.kind, status, Vec::new());
         let p = Parcel::unmarshal(f.parcel).map_err(parcel)?;
@@ -382,6 +418,43 @@ pub fn decode(data: &[u8]) -> Result<Installed, DecodeError> {
                     },
                 ));
             }
+            Value::Launcher(name, enabled, labels) => {
+                let bad = || DecodeError::BadLauncher {
+                    frame,
+                    kind: f.kind,
+                };
+                let name = name.ok_or_else(bad)?;
+                let labels = labels
+                    .ok_or_else(bad)?
+                    .into_iter()
+                    .map(|(tag, label)| Some((tag?, label?)))
+                    .collect::<Option<Vec<_>>>()
+                    .filter(|l| l.first().is_some_and(|(tag, _)| tag.is_empty()))
+                    .ok_or_else(bad)?;
+                if launcher.iter().any(|(_, a)| a.name == name) {
+                    return Err(DecodeError::SecondLauncher {
+                        frame,
+                        kind: f.kind,
+                        name,
+                    });
+                }
+                launcher.push((
+                    frame,
+                    LauncherActivity {
+                        name,
+                        enabled,
+                        labels,
+                        icon: None,
+                    },
+                ));
+            }
+            Value::Icon(name, png) => {
+                let bad = || DecodeError::BadLauncher {
+                    frame,
+                    kind: f.kind,
+                };
+                icons.push((frame, name.ok_or_else(bad)?, png.ok_or_else(bad)?));
+            }
             Value::Intents(name, list) => {
                 let name = name.ok_or(DecodeError::NullInIntents { frame })?;
                 let list = list
@@ -430,6 +503,36 @@ pub fn decode(data: &[u8]) -> Result<Installed, DecodeError> {
             }
         })
         .collect::<Result<_, _>>()?;
+    for (frame, name, png) in icons {
+        let Some((_, activity)) = launcher.iter_mut().find(|(_, a)| a.name == name) else {
+            return Err(DecodeError::UnknownComponent {
+                frame,
+                kind: Kind::LauncherIcon,
+                name,
+            });
+        };
+        if activity.icon.replace(png).is_some() {
+            return Err(DecodeError::SecondLauncher {
+                frame,
+                kind: Kind::LauncherIcon,
+                name,
+            });
+        }
+    }
+    let launcher = launcher
+        .into_iter()
+        .map(|(frame, a)| {
+            if component_names(&package, Kind::ActivityIntents).any(|n| n == a.name) {
+                Ok(a)
+            } else {
+                Err(DecodeError::UnknownComponent {
+                    frame,
+                    kind: Kind::LauncherActivity,
+                    name: a.name,
+                })
+            }
+        })
+        .collect::<Result<_, _>>()?;
     Ok(Installed {
         package,
         intents,
@@ -440,6 +543,7 @@ pub fn decode(data: &[u8]) -> Result<Installed, DecodeError> {
         protected_broadcasts,
         properties,
         authenticators,
+        launcher,
     })
 }
 
@@ -487,6 +591,13 @@ enum Value {
     Intents(Option<String>, Vec<Option<ParsedIntentInfo>>),
     Fields(Box<Fields>),
     Authenticator(Option<String>, Box<AuthenticatorDescription>),
+    /// class name, enabled, (locale, label) pairs (None: a negative count)
+    Launcher(
+        Option<String>,
+        bool,
+        Option<Vec<(Option<String>, Option<String>)>>,
+    ),
+    Icon(Option<String>, Option<Vec<u8>>),
 }
 
 fn read(p: &Parcel, kind: Kind) -> Result<Value, StatusCode> {
@@ -517,6 +628,22 @@ fn read(p: &Parcel, kind: Kind) -> Result<Value, StatusCode> {
             let service: Option<String> = b.read()?;
             Value::Authenticator(service, Box::new(AuthenticatorDescription::read(b)?))
         }
+        Kind::LauncherActivity => {
+            let name = b.read()?;
+            let enabled = b.read()?;
+            let count: i32 = b.read()?;
+            // a negative count is None; a count past the parcel's end fails at the first missing string
+            let labels = match u32::try_from(count) {
+                Ok(n) => Some(
+                    (0..n)
+                        .map(|_| Ok((b.read()?, b.read()?)))
+                        .collect::<Result<Vec<_>, StatusCode>>()?,
+                ),
+                Err(_) => None,
+            };
+            Value::Launcher(name, enabled, labels)
+        }
+        Kind::LauncherIcon => Value::Icon(b.read()?, b.read()?),
         _ => {
             let name: Option<String> = b.read()?;
             let list = r_typed_list(b)?.ok_or(StatusCode::UNEXPECTED_NULL)?;
@@ -583,7 +710,11 @@ pub fn component_names(package: &PackageInfo, kind: Kind) -> Box<dyn Iterator<It
         Kind::ReceiverIntents => names(&package.receivers, |c| &c.component.item.name),
         Kind::ServiceIntents => names(&package.services, |c| &c.component.item.name),
         Kind::ProviderIntents => names(&package.providers, |c| &c.component.item.name),
-        Kind::Package | Kind::PackageFields | Kind::Authenticators => Box::new(std::iter::empty()),
+        Kind::Package
+        | Kind::PackageFields
+        | Kind::Authenticators
+        | Kind::LauncherActivity
+        | Kind::LauncherIcon => Box::new(std::iter::empty()),
     }
 }
 
@@ -842,6 +973,90 @@ mod tests {
         write_frame(&mut out, Kind::Package, package).expect("frame");
         write_frame(&mut out, Kind::PackageFields, &libraries_bytes(&[], &[])).expect("frame");
         out
+    }
+
+    /// A LauncherActivity frame as the installer writes it (installer_output): name, enabled, then (locale, label) pairs.
+    fn launcher_frame(out: &mut Vec<u8>, name: &str, enabled: bool, labels: &[(&str, &str)]) {
+        let mut p = Parcel::new();
+        p.write(name).expect("name");
+        p.write(&enabled).expect("enabled");
+        p.write(&i32::try_from(labels.len()).expect("count"))
+            .expect("count");
+        for (locale, label) in labels {
+            p.write(*locale).expect("locale");
+            p.write(*label).expect("label");
+        }
+        write_frame(out, Kind::LauncherActivity, &p.marshal().expect("marshal")).expect("frame");
+    }
+
+    fn icon_frame(out: &mut Vec<u8>, name: &str, png: &[u8]) {
+        let mut p = Parcel::new();
+        p.write(name).expect("name");
+        p.write(&png.to_vec()).expect("png");
+        write_frame(out, Kind::LauncherIcon, &p.marshal().expect("marshal")).expect("frame");
+    }
+
+    #[test]
+    fn decodes_launcher_frames() {
+        const MAIN: &str = "com.example.app.Main";
+        let labels = [("", "App"), ("de", "Anwendung")];
+        let mut out = output(&package_bytes());
+        launcher_frame(&mut out, MAIN, false, &labels);
+        let got = decode(&out).expect("without icon");
+        assert_eq!(
+            got.launcher,
+            [LauncherActivity {
+                name: MAIN.into(),
+                enabled: false,
+                labels: vec![
+                    (String::new(), "App".into()),
+                    ("de".into(), "Anwendung".into())
+                ],
+                icon: None,
+            }]
+        );
+        // 5 bytes: the byte array's padding to 4 must be consumed with it
+        icon_frame(&mut out, MAIN, &[1, 2, 3, 4, 5]);
+        let got = decode(&out).expect("with icon");
+        assert_eq!(got.launcher[0].icon.as_deref(), Some(&[1, 2, 3, 4, 5][..]));
+        icon_frame(&mut out, MAIN, &[1]);
+        assert!(matches!(
+            decode(&out),
+            Err(DecodeError::SecondLauncher { frame: 4, .. })
+        ));
+    }
+
+    #[test]
+    fn inconsistent_launcher_frames_are_refused() {
+        let with = |f: &dyn Fn(&mut Vec<u8>)| {
+            let mut out = output(&package_bytes());
+            f(&mut out);
+            decode(&out).map(|_| ()).map_err(|e| e.to_string())
+        };
+        let refused = |r: Result<(), String>, want: &str| {
+            let e = r.expect_err(want);
+            assert!(e.contains(want), "{e}");
+        };
+        let one = [("", "App")];
+        refused(
+            with(&|o| icon_frame(o, "com.example.app.Main", &[1])),
+            "no LauncherIcon component",
+        );
+        refused(
+            with(&|o| launcher_frame(o, "com.example.app.Other", true, &one)),
+            "no LauncherActivity component",
+        );
+        refused(
+            with(&|o| {
+                launcher_frame(o, "com.example.app.Main", true, &one);
+                launcher_frame(o, "com.example.app.Main", true, &one);
+            }),
+            "a second LauncherActivity",
+        );
+        refused(
+            with(&|o| launcher_frame(o, "com.example.app.Main", true, &[("de", "App")])),
+            "null or missing value",
+        );
     }
 
     #[test]

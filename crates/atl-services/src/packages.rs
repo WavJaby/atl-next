@@ -661,7 +661,11 @@ fn exported(p: &PackageRecord, kind: Kind, name: &str) -> bool {
         Kind::ReceiverIntents => p.receiver(name).is_some_and(|a| a.component.exported),
         Kind::ServiceIntents => p.service(name).is_some_and(|s| s.component.exported),
         Kind::ProviderIntents => p.provider(name).is_some_and(|x| x.component.exported),
-        Kind::Package | Kind::PackageFields | Kind::Authenticators => false,
+        Kind::Package
+        | Kind::PackageFields
+        | Kind::Authenticators
+        | Kind::LauncherActivity
+        | Kind::LauncherIcon => false,
     }
 }
 
