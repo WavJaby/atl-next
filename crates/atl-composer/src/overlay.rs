@@ -13,7 +13,7 @@ use atl_services_types::display_model::DENSITY_DEFAULT;
 
 use crate::frame_rate::{PERIOD_NS, Second};
 
-/// The chord's key: F12 (`KEY_F12`, input-event-codes.h). Swallowed: its press, repeats and release never reach the app.
+/// The chord's key: F12 (`KEY_F12`, input-event-codes.h). With the modifier its press, repeats and release are swallowed; without it F12 is the app's (capture.rs's foreign probe presses it).
 /// MangoHud's default toggle is Shift_R+F12 [recall], so the keys a Linux player knows (manager D1, 2026-12-20).
 pub const CHORD_KEY: u32 = 88;
 /// The chord's modifier: Right Shift (`KEY_RIGHTSHIFT`), so typing with the left Shift never toggles it. Passes to the app.
@@ -22,22 +22,34 @@ pub const CHORD_MODIFIER: u32 = 54;
 /// Windows without a frame before the fps row says `idle`.
 const IDLE_WINDOWS: u32 = 2;
 
+/// The diag api and outcomes of the window calls (ui_window.rs): the window stage's `first <outcome> overlay` lines (`PAINTED` = set_overlay(Some), `CLEARED` = set_overlay(None)).
+pub const OVERLAY_API: &str = "overlay";
+pub const PAINTED: &str = "painted";
+pub const CLEARED: &str = "cleared";
+
 /// What the chord does with one key event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
-    /// Not the chord: the key goes on.
+    /// Not the chord: the key goes on (F12 without the modifier, too).
     Pass,
-    /// The chord's key without the toggle (no modifier, a repeat or a release): dropped.
+    /// The chord's key held as the chord: its repeats and release, dropped.
     Swallow,
     /// The chord's key pressed with the modifier: toggles the overlay, and is dropped.
     Toggle,
 }
 
-/// The chord's state: the modifier and the key down. A repeat of the key is no second toggle.
+/// How the held F12 press was taken: as the chord (swallowed through its release) or as the app's key (passed through).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    Chord,
+    Plain,
+}
+
+/// The chord's state: the modifier and the held F12 press (None: key up). A repeat of the key is no second toggle.
 #[derive(Debug, Default)]
 pub struct Chord {
     modifier: bool,
-    key: bool,
+    held: Option<Held>,
 }
 
 impl Chord {
@@ -49,12 +61,20 @@ impl Chord {
                 Action::Pass
             }
             CHORD_KEY => {
-                let first_press = down && !self.key;
-                self.key = down;
-                if first_press && self.modifier {
-                    Action::Toggle
-                } else {
-                    Action::Swallow
+                // the first press of a key-up F12 takes the press: the chord iff the modifier is down
+                let press = down && self.held.is_none();
+                if press {
+                    self.held = Some(if self.modifier {
+                        Held::Chord
+                    } else {
+                        Held::Plain
+                    });
+                }
+                // repeats read the held press, the release ends it
+                match (press, if down { self.held } else { self.held.take() }) {
+                    (true, Some(Held::Chord)) => Action::Toggle,
+                    (_, Some(Held::Chord)) => Action::Swallow,
+                    _ => Action::Pass,
                 }
             }
             _ => Action::Pass,
@@ -184,18 +204,45 @@ mod tests {
         assert_eq!(c.filter(true, CHORD_KEY), Action::Swallow, "repeat");
         assert_eq!(c.filter(false, CHORD_KEY), Action::Swallow, "release");
         assert_eq!(c.filter(false, CHORD_MODIFIER), Action::Pass);
-        assert_eq!(c.filter(true, CHORD_KEY), Action::Swallow, "no modifier");
-        assert_eq!(c.filter(false, CHORD_KEY), Action::Swallow);
+        assert_eq!(
+            c.filter(true, CHORD_KEY),
+            Action::Pass,
+            "no modifier: the app's F12"
+        );
+        assert_eq!(c.filter(false, CHORD_KEY), Action::Pass);
         assert_eq!(c.filter(true, CHORD_MODIFIER), Action::Pass);
         assert_eq!(c.filter(true, CHORD_KEY), Action::Toggle, "second press");
     }
 
-    /// The left Shift is not the chord's modifier: F12 under it is swallowed, not toggled.
+    /// The left Shift is not the chord's modifier: F12 under it passes to the app, not toggled.
     #[test]
     fn left_shift_is_not_the_modifier() {
         let mut c = Chord::default();
         assert_eq!(c.filter(true, 42), Action::Pass, "left shift");
-        assert_eq!(c.filter(true, CHORD_KEY), Action::Swallow);
+        assert_eq!(c.filter(true, CHORD_KEY), Action::Pass);
+    }
+
+    /// The modifier released before F12: the release still ends the chord's press, and a plain press held past the modifier stays the app's.
+    #[test]
+    fn the_held_press_keeps_its_kind() {
+        let mut c = Chord::default();
+        assert_eq!(c.filter(true, CHORD_MODIFIER), Action::Pass);
+        assert_eq!(c.filter(true, CHORD_KEY), Action::Toggle);
+        assert_eq!(c.filter(false, CHORD_MODIFIER), Action::Pass);
+        assert_eq!(
+            c.filter(false, CHORD_KEY),
+            Action::Swallow,
+            "release of the chord"
+        );
+        assert_eq!(c.filter(true, CHORD_KEY), Action::Pass, "plain press");
+        assert_eq!(c.filter(true, CHORD_MODIFIER), Action::Pass);
+        assert_eq!(
+            c.filter(true, CHORD_KEY),
+            Action::Pass,
+            "repeat of the app's key"
+        );
+        assert_eq!(c.filter(false, CHORD_KEY), Action::Pass, "its release");
+        assert_eq!(c.filter(false, CHORD_KEY), Action::Pass, "a stray release");
     }
 
     /// Fixed numbers from input-event-codes.h: F12 = 88, Right Shift = 54.

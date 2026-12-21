@@ -194,8 +194,16 @@ public class Main extends Activity {
     }
 
     /** F12 is the capture stage's trigger for the foreign-close probe; no other stage presses it, so no other stage sends the probe. F11 arms the timeout sub-gate's delayed onDestroy (armDestroyDelay). */
+    /** Every key the app receives, for the overlay chord gate (xtask-harness window/overlay.rs): the chord's F12 must never appear here. */
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        Log.i(TAG, "key " + keyCode + " down");
+        return super.onKeyDown(keyCode, event);
+    }
+
     @Override
     public boolean onKeyUp(int keyCode, KeyEvent event) {
+        Log.i(TAG, "key " + keyCode + " up");
         if (keyCode == KeyEvent.KEYCODE_F12) {
             removeForeignTask();
             return true;

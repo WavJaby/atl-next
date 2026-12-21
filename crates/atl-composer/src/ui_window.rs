@@ -102,6 +102,7 @@ fn set_overlay_shown(task: i32, window: &PlatformWindow, show: bool) {
     if show {
         paint_overlay(task, window);
     } else {
+        atl_diag::count(overlay::CLEARED, overlay::OVERLAY_API, None);
         window.set_overlay(None);
     }
 }
@@ -111,6 +112,7 @@ fn paint_overlay(task: i32, window: &PlatformWindow) {
     let scale = window.scale().get();
     let rows = OVERLAYS.with_borrow(|o| o.get(&task).and_then(|s| s.rows(Instant::now(), scale)));
     if let Some(rows) = rows {
+        atl_diag::count(overlay::PAINTED, overlay::OVERLAY_API, None);
         window.set_overlay(Some(&rows));
     }
 }
