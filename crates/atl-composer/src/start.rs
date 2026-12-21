@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use atl_services_types::compositor_registry::{
-    DESCRIPTOR, DESKTOP_INPUT_PROPERTY, DesktopInput, GET_DISPLAY, KEY_MAP, POINTER_PROPERTY,
-    REGISTER, SERVICE, SPLASH_PROPERTY, SURFACE_FLINGER, SURFACE_FLINGER_AIDL, Splash, TASK_HANDLE,
-    TASK_INFO,
+    DESCRIPTOR, DESKTOP_INPUT_PROPERTY, DesktopInput, GET_DISPLAY, KEY_MAP, OVERLAY_PROPERTY,
+    OverlayMode, POINTER_PROPERTY, REGISTER, SERVICE, SPLASH_PROPERTY, SURFACE_FLINGER,
+    SURFACE_FLINGER_AIDL, Splash, TASK_HANDLE, TASK_INFO,
 };
 use atl_services_types::display_model::{DENSITY_DEFAULT, DisplayModel};
 use binder::binder_impl::{Binder, BorrowedParcel, IBinderInternal, TransactionCode};
@@ -498,6 +498,11 @@ fn prepare_start(host: Arc<dyn VmHost>) -> Result<StartParts, String> {
         Some(arg) => DesktopInput::parse_arg(&arg)?,
         None => DesktopInput::default(),
     };
+    let overlay = match optional_property(OVERLAY_PROPERTY)? {
+        Some(arg) => arg.parse::<OverlayMode>()?,
+        None => OverlayMode::default(),
+    };
+    crate::overlay::init(overlay);
     let tilt = desktop_input
         .tilt
         .map(|config| Arc::new(crate::tilt::SharedTilt::new(config)));

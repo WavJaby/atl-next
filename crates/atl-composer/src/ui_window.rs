@@ -9,6 +9,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -19,12 +20,13 @@ use atl_platform_ui::{
     PlatformUi, PlatformWindow, Ui, UiError, Window, WindowAttributes,
 };
 
-use atl_services_types::compositor_registry::Splash;
+use atl_services_types::compositor_registry::{OverlayMode, Splash};
 use atl_services_types::display_model::DisplayModel;
 
-use crate::frame_rate::{FrameRate, largest_buffer};
+use crate::frame_rate::{FrameRate, PERIOD_NS, largest_buffer};
 use crate::input::Message;
 use crate::mailbox::Mailbox;
+use crate::overlay::{self, Overlay};
 use crate::start::Process;
 use crate::task_reports::TaskReports;
 
@@ -61,6 +63,8 @@ thread_local! {
     static AWAITED: RefCell<BTreeMap<i32, i32>> = const { RefCell::new(BTreeMap::new()) };
     /// The Tasks whose window was opened as a child of another process's window and has not presented yet: its first present reports whether the desktop applied the parent.
     static CHILDREN: RefCell<BTreeSet<i32>> = const { RefCell::new(BTreeSet::new()) };
+    /// Each Task's debug overlay (overlay.rs), by Task; its entry goes with the window ([`close_now`]), which ends its refresh thread.
+    static OVERLAYS: RefCell<BTreeMap<i32, Overlay>> = const { RefCell::new(BTreeMap::new()) };
 }
 
 /// Runs `f` on the display thread with Task `task`'s wired window, from any thread; nothing when the toolkit is not attached or the Task has no window (headless mode has none).
@@ -75,6 +79,52 @@ fn with_window(task: i32, f: impl FnOnce(&PlatformWindow) + Send + 'static) {
             }
         });
     }));
+}
+
+/// Shows or hides Task `task`'s debug overlay (the chord, input thread); from any thread.
+pub fn toggle_overlay(task: i32) {
+    with_window(task, move |window| {
+        let show = !OVERLAYS.with_borrow(|o| o.get(&task).is_some_and(Overlay::visible));
+        set_overlay_shown(task, window, show);
+    });
+}
+
+/// Shows or hides Task `task`'s overlay on its window `window`, on the display thread. Hidden: the window is told to clear the rows.
+fn set_overlay_shown(task: i32, window: &PlatformWindow, show: bool) {
+    OVERLAYS.with_borrow_mut(|o| {
+        let state = o.entry(task).or_default();
+        if show {
+            state.show(|| spawn_refresh(task));
+        } else {
+            state.hide();
+        }
+    });
+    if show {
+        paint_overlay(task, window);
+    } else {
+        window.set_overlay(None);
+    }
+}
+
+/// The overlay's rows now, on the window; nothing while hidden (no call, B6 of the plan: hidden costs nothing). On the display thread.
+fn paint_overlay(task: i32, window: &PlatformWindow) {
+    let scale = window.scale().get();
+    let rows = OVERLAYS.with_borrow(|o| o.get(&task).and_then(|s| s.rows(Instant::now(), scale)));
+    if let Some(rows) = rows {
+        window.set_overlay(Some(&rows));
+    }
+}
+
+/// The refresh thread of a shown overlay: each window period it asks the display thread to repaint the rows (the idle row needs time, not a frame). Dropping the sender ends it.
+fn spawn_refresh(task: i32) -> mpsc::Sender<()> {
+    let (tx, rx) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        while let Err(RecvTimeoutError::Timeout) = rx.recv_timeout(Duration::from_nanos(PERIOD_NS))
+        {
+            with_window(task, move |window| paint_overlay(task, window));
+        }
+    });
+    tx
 }
 
 /// The display thread's invoker, set at install: other threads' calls into the window go through it.
@@ -198,6 +248,7 @@ fn close_now(task: i32) {
         opened.window.destroy();
     }
     let session = SESSIONS.with_borrow_mut(|s| s.remove(&task));
+    OVERLAYS.with_borrow_mut(|o| o.remove(&task));
     if let Some(session) = session {
         // its buffers go back in this call through on_painted (wire), with their read fences
         if let Some(window) = &session.window {
@@ -684,6 +735,8 @@ fn wire(
                 let first = sizes.is_some() && rate.total() == 0;
                 if let Some(second) = rate.record(time_ns, mailbox.stats().taken, sizes) {
                     tracing::info!("{}", second.line());
+                    OVERLAYS.with_borrow_mut(|o| o.entry(task).or_default().record(second, Instant::now()));
+                    paint_overlay(task, &shown);
                 }
                 if first {
                     if let Some(started) = splash_started {
@@ -751,6 +804,10 @@ fn wire(
         window.request_frame();
         // the in-app input method's desktop side: the newest window's TextInput (its calls on the editor's connection go to the outbox, atl-ime field.rs)
         atl_ime::attach(Rc::clone(&window));
+        // `ro.atl.overlay=on` (overlay.rs): shown from the window's start; the chord toggles it either way
+        if overlay::mode() == OverlayMode::On {
+            set_overlay_shown(task, &window, true);
+        }
         session.window = Some(window);
     });
     if let Some(request) = first_content {

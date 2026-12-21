@@ -6,7 +6,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
-use atl_services_types::compositor_registry::TiltKeys;
+use atl_services_types::compositor_registry::{OverlayMode, TiltKeys};
 use atl_specialize::Landlock;
 use serde::Serialize;
 
@@ -80,7 +80,7 @@ struct PackageFile {
     path: PathBuf,
 }
 
-/// atld's program and arguments for `target` on the install root `install` with `data_root`, the desktop home `desktop_home` (`atl run --desktop-home`), the Landlock layer `landlock` (`atl run --landlock`) and the key tilt `tilt_keys` (`atl run --tilt-keys`): stamps the data root, writes the package file, composes the command.
+/// atld's program and arguments for `target` on the install root `install` with `data_root`, the desktop home `desktop_home` (`atl run --desktop-home`), the Landlock layer `landlock` (`atl run --landlock`), the key tilt `tilt_keys` (`atl run --tilt-keys`) and the debug overlay's start state `debug_overlay` (`atl run --debug-overlay`): stamps the data root, writes the package file, composes the command.
 pub fn plan(
     install: &Path,
     data_root: &Path,
@@ -88,6 +88,7 @@ pub fn plan(
     target: &Target,
     landlock: Landlock,
     tilt_keys: TiltKeys,
+    debug_overlay: OverlayMode,
 ) -> Result<(PathBuf, Vec<std::ffi::OsString>)> {
     let tree = Tree::at_root(install)?;
     atl_data_root::stamp(data_root)?;
@@ -97,6 +98,7 @@ pub fn plan(
     session.desktop_home = desktop_home;
     session.landlock = landlock;
     session.tilt_keys = tilt_keys;
+    session.debug_overlay = debug_overlay;
     session.launch = Some(target.package().to_owned());
     if let Target::Apk { files, .. } = target {
         let file = run_dir.join("package-0.json");

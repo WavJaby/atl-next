@@ -63,7 +63,7 @@ use atl_platform_host::{
     DesktopNotification, Notifications, PlatformNotifications, Posted, Urgency,
 };
 use atl_property_service::{LinearTier, Property};
-use atl_services_types::compositor_registry::{self, TiltKeys};
+use atl_services_types::compositor_registry::{self, OverlayMode, TiltKeys};
 use atl_services_types::display_model::{Declaration, DisplayModel};
 use atl_services_types::native_libs::LIB_DIR_NAME;
 use atl_services_types::permission::SYSTEM_PROCESS;
@@ -297,6 +297,10 @@ struct Args {
     /// The value is required: `--tilt-keys on`, not a bare flag; the old `true` / `false` are refused.
     #[arg(long, value_name = "auto|on|off", default_value_t = TiltKeys::Auto)]
     tilt_keys: TiltKeys,
+    /// Desktop adaptation: the debug overlay's start state in every app's window (atl-composer `overlay`: fps, render size, scale), drawn outside the app's surfaces. `on` shows it from the start; `off` (default) starts hidden; the chord Right Shift + F12 toggles it either way.
+    /// Passed as `ro.atl.overlay`; the value is required (`--debug-overlay on`).
+    #[arg(long, value_name = "off|on", default_value_t = OverlayMode::Off)]
+    debug_overlay: OverlayMode,
     /// Desktop adaptation: the left mouse button is one finger, its press / drag / release reach the app as touchscreen events (hover and the other buttons stay the mouse's). AOSP has no such conversion and touch-only games ignore the mouse.
     /// On by default, so touch-only apps are usable with a mouse; `--mouse-touch false` is exact AOSP input.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -3900,6 +3904,10 @@ fn run(a: &Args) -> Result<ExitCode> {
             .chain([(
                 compositor_registry::DESKTOP_INPUT_PROPERTY.to_owned(),
                 desktop_input.to_arg(),
+            )])
+            .chain([(
+                compositor_registry::OVERLAY_PROPERTY.to_owned(),
+                a.debug_overlay.to_string(),
             )])
             .chain(gpu.iter().flat_map(|(n, source): &(String, NodeSource)| {
                 [

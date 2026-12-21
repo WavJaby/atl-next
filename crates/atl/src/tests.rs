@@ -4,7 +4,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use atl_services_types::compositor_registry::TiltKeys;
+use atl_services_types::compositor_registry::{OverlayMode, TiltKeys};
 use atl_specialize::Landlock;
 
 use super::*;
@@ -319,6 +319,7 @@ fn atl_run_plans_the_product_launch() {
         &target,
         Landlock::Required,
         TiltKeys::Auto,
+        OverlayMode::Off,
     )
     .unwrap();
     assert_eq!(atld, root.join(Input::Atld.rel()));
@@ -329,6 +330,7 @@ fn atl_run_plans_the_product_launch() {
         ("--exit-with-last-app", "true"),
         ("--network-as-wifi", "true"),
         ("--tilt-keys", "auto"),
+        ("--debug-overlay", "off"),
         ("--ui", "gtk"),
         ("--landlock", "required"),
         ("--launch", "org.example.app"),
@@ -339,8 +341,31 @@ fn atl_run_plans_the_product_launch() {
     assert!(values(&argv, "--package").is_empty());
     // `atl run --tilt-keys on|off` reaches atld as its own value
     for mode in [TiltKeys::On, TiltKeys::Off] {
-        let (_, argv) = run::plan(&root, &data, None, &target, Landlock::Required, mode).unwrap();
+        let (_, argv) = run::plan(
+            &root,
+            &data,
+            None,
+            &target,
+            Landlock::Required,
+            mode,
+            OverlayMode::Off,
+        )
+        .unwrap();
         assert_eq!(values(&strings(argv), "--tilt-keys"), [mode.to_string()]);
+    }
+    // `atl run --debug-overlay on|off` reaches atld as its own value, apart from the tilt
+    for mode in [OverlayMode::On, OverlayMode::Off] {
+        let (_, argv) = run::plan(
+            &root,
+            &data,
+            None,
+            &target,
+            Landlock::Required,
+            TiltKeys::Auto,
+            mode,
+        )
+        .unwrap();
+        assert_eq!(values(&strings(argv), "--debug-overlay"), [mode.to_string()]);
     }
     assert_eq!(
         std::fs::read_to_string(data.join(".format")).unwrap(),
@@ -356,7 +381,8 @@ fn atl_run_plans_the_product_launch() {
             None,
             &target,
             Landlock::Required,
-            TiltKeys::Auto
+            TiltKeys::Auto,
+            OverlayMode::Off,
         )
         .unwrap_err()
     );
@@ -375,8 +401,16 @@ fn the_landlock_setting_reaches_atld_through_the_one_composer() {
     let target = run::Target::parse("org.example.app", &[]).unwrap();
     let argv_of = |mode| {
         strings(
-            run::plan(&root, &data, None, &target, mode, TiltKeys::Auto)
-                .unwrap()
+            run::plan(
+                &root,
+                &data,
+                None,
+                &target,
+                mode,
+                TiltKeys::Auto,
+                OverlayMode::Off,
+            )
+            .unwrap()
                 .1,
         )
     };

@@ -4,7 +4,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use atl_services_types::compositor_registry::TiltKeys;
+use atl_services_types::compositor_registry::{OverlayMode, TiltKeys};
 use atl_specialize::Landlock;
 
 use crate::table::{Input, KEYBOARD_FILES, keyboard_path};
@@ -19,6 +19,8 @@ pub struct Session {
     pub exit_with_last_app: bool,
     pub network_as_wifi: bool,
     pub tilt_keys: TiltKeys,
+    /// The debug overlay's start state (`--debug-overlay`); the chord toggles it at run time either way.
+    pub debug_overlay: OverlayMode,
     /// The runtime root atld builds (`--root`).
     pub root: PathBuf,
     pub data_root: PathBuf,
@@ -59,6 +61,7 @@ impl Session {
             exit_with_last_app: true,
             network_as_wifi: true,
             tilt_keys: TiltKeys::Auto,
+            debug_overlay: OverlayMode::Off,
             root,
             data_root,
             desktop_home: None,
@@ -102,6 +105,8 @@ pub fn atld_argv(tree: &Tree, session: &Session) -> Result<Vec<OsString>, Error>
         os(flag(session.network_as_wifi)),
         os("--tilt-keys"),
         os(&session.tilt_keys.to_string()),
+        os("--debug-overlay"),
+        os(&session.debug_overlay.to_string()),
     ]);
     for (host, at) in &tree.placed {
         a.push("--file".into());

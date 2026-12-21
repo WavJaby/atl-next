@@ -33,6 +33,7 @@ pub mod frame_rate;
 pub mod input;
 pub mod mailbox;
 pub mod objects;
+pub mod overlay;
 pub mod sink;
 pub mod tilt;
 pub mod vsync;

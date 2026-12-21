@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use atl::run::{Target, install_root, plan};
-use atl_services_types::compositor_registry::TiltKeys;
+use atl_services_types::compositor_registry::{OverlayMode, TiltKeys};
 use atl_specialize::Landlock;
 use clap::{Parser, Subcommand};
 
@@ -37,6 +37,10 @@ enum Command {
         /// `on`: the key tilt always, replacing a real accelerometer; `off`: exact AOSP, no emulation, the real accelerometers as the host lists them. The value is required (`--tilt-keys on`); the old `true` / `false` are refused.
         #[arg(long, value_name = "auto|on|off", default_value_t = TiltKeys::Auto)]
         tilt_keys: TiltKeys,
+        /// Desktop adaptation: a floating debug overlay (fps, render size, the window's scale) drawn by the desktop window outside the app's surfaces; the app does not see it.
+        /// `on` shows it from the start; `off` (default) starts hidden. Right Shift + F12 toggles it in either case; F12 is swallowed by the desktop, so the app never gets it. The value is required (`--debug-overlay on`).
+        #[arg(long, value_name = "off|on", default_value_t = OverlayMode::Off)]
+        debug_overlay: OverlayMode,
         /// A package name, or the base APK file.
         target: String,
         /// The base APK's split APKs.
@@ -51,6 +55,7 @@ fn main() -> Result<()> {
             desktop_home,
             landlock,
             tilt_keys,
+            debug_overlay,
             target,
             splits,
         } => {
@@ -63,6 +68,7 @@ fn main() -> Result<()> {
                 &target,
                 landlock,
                 tilt_keys,
+                debug_overlay,
             )?;
             Err(exec(&atld, argv)).with_context(|| format!("starting {}", atld.display()))
         }
@@ -138,5 +144,26 @@ mod tests {
         );
         assert!(tilt(&["--tilt-keys", "true", "org.example.app"]).is_err());
         assert!(tilt(&["--tilt-keys", "false", "org.example.app"]).is_err());
+    }
+
+    /// `atl run --debug-overlay`: `off` by default, `on` by name; a bare flag or a boolean is refused.
+    #[test]
+    fn debug_overlay_defaults_to_off() {
+        let overlay = |args: &[&str]| {
+            let args = Args::try_parse_from(["atl", "run"].iter().chain(args))?;
+            let Command::Run { debug_overlay, .. } = args.command;
+            Ok::<_, clap::Error>(debug_overlay)
+        };
+        assert_eq!(overlay(&["org.example.app"]).unwrap(), OverlayMode::Off);
+        assert_eq!(
+            overlay(&["--debug-overlay", "off", "org.example.app"]).unwrap(),
+            OverlayMode::Off
+        );
+        assert_eq!(
+            overlay(&["--debug-overlay", "on", "org.example.app"]).unwrap(),
+            OverlayMode::On
+        );
+        assert!(overlay(&["--debug-overlay", "true", "org.example.app"]).is_err());
+        assert!(overlay(&["--debug-overlay", "org.example.app"]).is_err());
     }
 }

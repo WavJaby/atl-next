@@ -492,6 +492,7 @@ mod publish {
     use std::sync::Arc;
     use std::thread;
 
+    use crate::overlay::{self, Action};
     use crate::tilt::{SharedTilt, Tilt};
     use atl_libinput::{KeyCharacterMap, KeyEvent, KeyLayoutMap, MotionEvent, Pointer, Publisher};
     use atl_platform_ui::{InputEvent, PointerEvent, PointerPhase, TouchPhase};
@@ -602,6 +603,8 @@ mod publish {
         fallbacks: RefCell<Fallbacks<SpIBinder>>,
         /// Each device's key map, as the input service serves it (None: not served; that device's keys get no fallback), fetched at its first unhandled key.
         maps: RefCell<HashMap<i32, Option<KeyCharacterMap>>>,
+        /// The debug overlay's chord (overlay.rs): its keys are recognised and swallowed before the keyboard's translation.
+        chord: RefCell<overlay::Chord>,
     }
 
     /// Device `device_id`'s key map from the services (compositor registry KEY_MAP: the input service's map, Parcel form): the map the app's `KeyEvent.getKeyCharacterMap()` reads, so both of AOSP's fallback points see one map, desktop overlay included.
@@ -704,6 +707,15 @@ mod publish {
             return;
         }
         if let InputEvent::Key(e) = event {
+            // the chord is the desktop's, not the app's: its F12 never reaches the keyboard state or the app; Right Shift + F12 toggles the focused window's overlay
+            match state.chord.borrow_mut().filter(e.down, e.scan_code) {
+                Action::Pass => {}
+                Action::Swallow => return,
+                Action::Toggle => {
+                    crate::ui_window::toggle_overlay(task);
+                    return;
+                }
+            }
             let Some(layout) = &state.layout else {
                 atl_diag::count(atl_diag::REFUSED, KEY_API, Some("no key layout"));
                 return;

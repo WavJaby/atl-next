@@ -40,6 +40,8 @@ pub const UI_PROPERTY: &str = "ro.atl.ui";
 pub const DESKTOP_INPUT_PROPERTY: &str = "ro.atl.desktop-input";
 /// The system property holding the app's starting window ([`Splash::to_arg`]): what its window shows from its opening, before ART boots, until the app's first frame (AOSP's splash screen, StartingSurfaceController). Unset: the window opens empty (atl-composer `ui_window`).
 pub const SPLASH_PROPERTY: &str = "ro.atl.splash";
+/// The system property holding the debug overlay setting ([`OverlayMode`]), read by atl-composer's overlay. Unset: off.
+pub const OVERLAY_PROPERTY: &str = "ro.atl.overlay";
 
 /// The starting window's content, from the launcher activity's theme (`windowSplashScreenBackground`, else `windowBackground`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -246,6 +248,47 @@ impl std::fmt::Display for TiltKeys {
     }
 }
 
+/// The debug overlay setting (atld `--debug-overlay`, passed on by `atl run`): a floating window of fps, render size and scale, drawn outside the app's surfaces (atl-composer `overlay`).
+/// `on` shows it from the window's start; `off` (default) starts hidden. The chord (Right Shift + F12) toggles it in either case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverlayMode {
+    /// The default: hidden until the chord shows it.
+    #[default]
+    Off,
+    /// Shown from the window's start.
+    On,
+}
+
+impl OverlayMode {
+    /// The setting's values, in help order.
+    pub const VALUES: &'static str = "off|on";
+}
+
+impl std::str::FromStr for OverlayMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "off" => Ok(OverlayMode::Off),
+            "on" => Ok(OverlayMode::On),
+            _ => Err(format!(
+                "{s:?}: the debug overlay is {} (not true / false)",
+                OverlayMode::VALUES
+            )),
+        }
+    }
+}
+
+/// The setting's value as [`FromStr`](std::str::FromStr) reads it.
+impl std::fmt::Display for OverlayMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            OverlayMode::Off => "off",
+            OverlayMode::On => "on",
+        })
+    }
+}
+
 /// Which accelerometer the apps of a run get ([`TiltKeys::source`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccelerometerSource {
@@ -303,6 +346,19 @@ mod tests {
         assert_eq!(TiltKeys::default(), TiltKeys::Auto);
         for bad in ["true", "false", "", "Auto"] {
             assert!(bad.parse::<TiltKeys>().is_err(), "{bad:?}");
+        }
+    }
+
+    /// The overlay setting's words round trip, default off; the old booleans are refused.
+    #[test]
+    fn overlay_mode_round_trips() {
+        assert_eq!(OverlayMode::default(), OverlayMode::Off);
+        assert_eq!("off".parse(), Ok(OverlayMode::Off));
+        assert_eq!("on".parse(), Ok(OverlayMode::On));
+        assert_eq!(OverlayMode::On.to_string(), "on");
+        assert_eq!(OverlayMode::Off.to_string(), "off");
+        for bad in ["true", "false", "", "ON"] {
+            assert!(bad.parse::<OverlayMode>().is_err(), "{bad:?}");
         }
     }
 
