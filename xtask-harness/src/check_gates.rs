@@ -183,6 +183,8 @@ pub const ROWS: &[Row] = &[
     Row::new(&["window", "--stage", "capture"], true, true),
     // idle inhibit: a driven window holds the compositor's idle notification off for 3x its timeout; the control idles before the window
     Row::new(&["window", "--stage", "idle-inhibit"], true, true),
+    // overlay: the debug overlay chord (Right Shift + F12) toggles the window's rows; a plain F12 reaches the app, the chord does not
+    Row::new(&["window", "--stage", "overlay"], true, true),
     // dialog: a dimming dialog and a popup over a window that resizes live (Main's configChanges: no relaunch, the stage names one)
     Row::new(&["window", "--stage", "dialog"], true, true),
     // popups: which window of one Task takes a click (modality, sub-windows below dialogs, ACTION_OUTSIDE, invisible windows, the touchable region, a resize under a dialog, a press the desktop takes over)
