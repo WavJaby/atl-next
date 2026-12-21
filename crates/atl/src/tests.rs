@@ -365,7 +365,10 @@ fn atl_run_plans_the_product_launch() {
             mode,
         )
         .unwrap();
-        assert_eq!(values(&strings(argv), "--debug-overlay"), [mode.to_string()]);
+        assert_eq!(
+            values(&strings(argv), "--debug-overlay"),
+            [mode.to_string()]
+        );
     }
     assert_eq!(
         std::fs::read_to_string(data.join(".format")).unwrap(),
@@ -411,7 +414,7 @@ fn the_landlock_setting_reaches_atld_through_the_one_composer() {
                 OverlayMode::Off,
             )
             .unwrap()
-                .1,
+            .1,
         )
     };
     let required = argv_of(Landlock::Required);

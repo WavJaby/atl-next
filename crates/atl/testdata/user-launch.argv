@@ -10,6 +10,8 @@ true
 true
 --tilt-keys
 auto
+--debug-overlay
+off
 --file
 $OUT/egl/libEGL_atl.so=/vendor/lib64/egl/libEGL_atl.so
 --file

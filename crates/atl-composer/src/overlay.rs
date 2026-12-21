@@ -199,7 +199,13 @@ mod tests {
         assert_eq!(CHORD_MODIFIER, 54);
     }
 
-    fn second(presented: u64, taken: u64, buffer: (u32, u32), window: (u32, u32), elapsed_ns: u64) -> Second {
+    fn second(
+        presented: u64,
+        taken: u64,
+        buffer: (u32, u32),
+        window: (u32, u32),
+        elapsed_ns: u64,
+    ) -> Second {
         Second {
             presented,
             taken,
@@ -229,10 +235,7 @@ mod tests {
         assert_eq!(text(&rows, "fps"), "60 fps");
         assert_eq!(text(&rows, "refused"), "1 of 31");
         // 480 / 447 = 1.0738: two decimals
-        assert_eq!(
-            text(&rows, "render"),
-            "447x745 -> window 480x800 (1.07x)"
-        );
+        assert_eq!(text(&rows, "render"), "447x745 -> window 480x800 (1.07x)");
         assert_eq!(text(&rows, "scale"), "1.00x");
     }
 

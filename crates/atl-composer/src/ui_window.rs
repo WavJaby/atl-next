@@ -735,7 +735,9 @@ fn wire(
                 let first = sizes.is_some() && rate.total() == 0;
                 if let Some(second) = rate.record(time_ns, mailbox.stats().taken, sizes) {
                     tracing::info!("{}", second.line());
-                    OVERLAYS.with_borrow_mut(|o| o.entry(task).or_default().record(second, Instant::now()));
+                    OVERLAYS.with_borrow_mut(|o| {
+                        o.entry(task).or_default().record(second, Instant::now())
+                    });
                     paint_overlay(task, &shown);
                 }
                 if first {
