@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use atl_platform_ui::OverlayRow;
 use atl_services_types::compositor_registry::OverlayMode;
+use atl_services_types::display_model::DENSITY_DEFAULT;
 
 use crate::frame_rate::{PERIOD_NS, Second};
 
@@ -69,6 +70,7 @@ pub struct Closed {
 }
 
 /// The rows at `now` for a window of content scale `scale`, from the last closed window (None: none closed yet).
+/// The scale is dpi / DENSITY_DEFAULT (start.rs `window_scale`), so the dpi row is the scale back in dpi.
 pub fn rows_at(last: Option<&Closed>, now: Instant, scale: f64) -> Vec<OverlayRow> {
     let Some(closed) = last else {
         return vec![row("fps", "waiting for frames".to_owned())];
@@ -95,6 +97,10 @@ pub fn rows_at(last: Option<&Closed>, now: Instant, scale: f64) -> Vec<OverlayRo
         row("refused", format!("{refused} of {}", s.taken)),
         row("render", render),
         row("scale", format!("{scale:.2}x")),
+        row(
+            "dpi",
+            format!("{:.0} dpi", scale * f64::from(DENSITY_DEFAULT)),
+        ),
     ]
 }
 
@@ -237,6 +243,7 @@ mod tests {
         // 480 / 447 = 1.0738: two decimals
         assert_eq!(text(&rows, "render"), "447x745 -> window 480x800 (1.07x)");
         assert_eq!(text(&rows, "scale"), "1.00x");
+        assert_eq!(text(&rows, "dpi"), "160 dpi");
     }
 
     /// `idle` from two windows' age on: 1.9 s is still the last rate, 2.0 s is idle; the other rows keep the last window.
@@ -253,6 +260,7 @@ mod tests {
         assert_eq!(text(&old, "fps"), "idle");
         assert_eq!(text(&old, "render"), "1280x720 -> window 1280x720 (1.00x)");
         assert_eq!(text(&old, "scale"), "2.00x");
+        assert_eq!(text(&old, "dpi"), "320 dpi");
     }
 
     /// Before any window closed the overlay says so, and an overlay shows only while visible.
