@@ -46,6 +46,7 @@ mod idle_inhibit;
 mod ime;
 mod move_output;
 mod opening;
+mod overlay;
 mod popups;
 mod rgb565;
 mod rotation;
@@ -364,6 +365,8 @@ enum Stage {
     Splash,
     /// UI mode, the gtk fixture, driven through the proxy's idle inhibitor: a labwc idle notification before the window fires (control), and none fires while the window's inhibitor holds (xtask-harness/src/window/idle_inhibit.rs; brief idle-inhibit).
     IdleInhibit,
+    /// UI mode, the gtk fixture: Right Shift + F12 (the debug overlay's chord) paints the window's overlay, a second chord clears it; the app never gets the chord's F12 (xtask-harness/src/window/overlay.rs).
+    Overlay,
 }
 
 impl Stage {
@@ -406,6 +409,7 @@ impl Stage {
             Stage::Capture => "capture",
             Stage::Splash => "splash",
             Stage::IdleInhibit => "idle-inhibit",
+            Stage::Overlay => "overlay",
         }
     }
 
@@ -429,7 +433,8 @@ impl Stage {
             | Stage::Title
             | Stage::Opening
             | Stage::Splash
-            | Stage::IdleInhibit => GTK_WINDOW_MS,
+            | Stage::IdleInhibit
+            | Stage::Overlay => GTK_WINDOW_MS,
             Stage::Dialog => DIALOG_WINDOW_MS,
             Stage::Popups => POPUPS_WINDOW_MS,
             Stage::SlowDisplay => slow_display::WINDOW_MS,
@@ -717,6 +722,7 @@ fn marker(stage: Stage) -> &'static str {
         | Stage::SlowDisplay
         | Stage::Suspended
         | Stage::AuxProcess
+        | Stage::Overlay
         | Stage::MouseTouch => "AtlWindow: onResume reached",
         Stage::SurfaceView => surface_view::MARKER,
         Stage::WebView => webview::MARKER,
@@ -3012,6 +3018,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         | Stage::Rgb565
         | Stage::Suspended
         | Stage::AuxProcess
+        | Stage::Overlay
         | Stage::MouseTouch => {
             // a hold has no proxy: the compositor sees the window alone, so its border and size are the maintainer's drags
             if args.hold.is_some() {
@@ -3659,6 +3666,7 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
                 None => Err(Miss::Wrong("no capture probe".to_owned())),
             },
             (Stage::AppId, _, _) => drive_app_id(p, &log, &seen),
+            (Stage::Overlay, _, _) => overlay::drive(p, &log),
             (Stage::Title, _, _) => drive_title(p, &log, &titles_seen),
             (Stage::AuxProcess, _, _) => aux_process::drive(p, &log),
             (Stage::Splash, _, _) => splash::drive(p, &log),
@@ -4174,6 +4182,7 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
             c.subs
         }
         (Stage::IdleInhibit, Some(_)) => idle_inhibit::checks(&idle_seen),
+        (Stage::Overlay, Some(_)) => overlay::checks(&app),
         (Stage::Splash, Some(_)) => {
             let mut sub = splash::checks(&app, splash_shot.take(), opening_size(display));
             sub.push((
