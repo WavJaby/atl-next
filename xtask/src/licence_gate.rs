@@ -54,8 +54,28 @@ impl Places {
         })
     }
 
+    /// `system` holds canonical dirs, so the traced path is canonicalised too: a symlinked prefix (`~/atl-next/cache` -> the pool) must not hide a sysroot file.
     fn is_system(&self, path: &Path) -> bool {
+        let path = canonical_prefix(path);
         self.system.iter().any(|d| path.starts_with(d))
+    }
+}
+
+/// `path` with its deepest existing ancestor canonicalised; the missing tail is kept as written.
+fn canonical_prefix(path: &Path) -> PathBuf {
+    let mut tail = Vec::new();
+    let mut dir = path;
+    loop {
+        if let Ok(c) = std::fs::canonicalize(dir) {
+            return tail.iter().rev().fold(c, |p, n| p.join(n));
+        }
+        match (dir.parent(), dir.file_name()) {
+            (Some(parent), Some(name)) => {
+                tail.push(name);
+                dir = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
     }
 }
 
@@ -1348,6 +1368,27 @@ mod tests {
             place(Path::new("/cache/sysroot/other/a.o"), &places, out),
             Place::Unknown
         );
+    }
+
+    /// A sysroot reached through a symlinked dir (the cache moved to the pool) is system: the traced path is compared canonical to canonical. Break: drop the canonicalisation in `is_system` -> red.
+    #[test]
+    fn a_sysroot_behind_a_symlinked_dir_is_system() {
+        let tmp =
+            std::env::temp_dir().join(format!("xtask-licence-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let real = tmp.join("pool/cache/sysroot/s");
+        std::fs::create_dir_all(real.join("root/usr/lib")).unwrap();
+        std::os::unix::fs::symlink(tmp.join("pool/cache"), tmp.join("cache")).unwrap();
+        let places = Places {
+            roots: Vec::new(),
+            system: vec![std::fs::canonicalize(real.join("root")).unwrap()],
+        };
+        let traced = tmp.join("cache/sysroot/s/root/usr/lib/libc_nonshared.a");
+        assert!(places.is_system(&traced));
+        // a file the dir does not hold yet, and a sibling dir, resolve the same way
+        assert!(places.is_system(&tmp.join("cache/sysroot/s/root/usr/lib/new.o")));
+        assert!(!places.is_system(&tmp.join("cache/sysroot/other/a.o")));
+        std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     /// Places::of: SYSTEM_DIRS plus the root of every fetched deps.toml sysroot row and the rustc sysroot, canonical. Break: dropping the sysroot rows leaves only SYSTEM_DIRS + rustc's.
