@@ -319,14 +319,23 @@ impl<C: Clone + PartialEq> Tasks<C> {
         self
     }
 
-    /// The desktop's scheme changed: the night state becomes `night`. Lists every Task (each one's configuration carries the global uiMode); None when it is the state already.
+    /// The desktop's scheme changed: the night state becomes `night`. Lists every Task, each renumbered (its configuration carries the global uiMode); None when it is the state already.
     pub fn set_night(&self, night: Night) -> Option<Vec<TaskId>> {
         let mut st = self.lock();
         if st.night == night {
             return None;
         }
         st.night = night;
-        Some(st.tasks.keys().copied().collect())
+        // each Task's configuration is a new one (the global uiMode is part of it): renumbered, else the app drops the activity's change item as no newer than the override it holds (ActivityThread.handleActivityConfigurationChanged)
+        Some(
+            st.tasks
+                .iter_mut()
+                .map(|(id, record)| {
+                    record.config_seq = next_config_seq(record.config_seq);
+                    *id
+                })
+                .collect(),
+        )
     }
 
     fn lock(&self) -> MutexGuard<'_, State<C>> {
@@ -1090,7 +1099,7 @@ mod tests {
         assert!(!t.set_size(task, three_quarters()));
     }
 
-    /// A new night state lists every Task; the state it already has lists none.
+    /// A new night state lists every Task and renumbers its configuration; the state it already has lists none.
     #[test]
     fn set_night_lists_every_task_on_a_change_only() {
         let t = tasks();
@@ -1100,8 +1109,11 @@ mod tests {
         let dark = Night::Desktop { dark: true };
         assert_eq!(t.set_night(dark), Some(vec![first, second]));
         assert_eq!(t.night(), dark);
+        assert_eq!(t.config_seq(first), 1);
         assert_eq!(t.set_night(dark), None);
+        assert_eq!(t.config_seq(first), 1);
         assert_eq!(t.set_night(Night::No), Some(vec![first, second]));
+        assert_eq!(t.config_seq(second), 2);
     }
 
     /// One number per size: 0 before the first change, up by one at each change, not at a size it already has; none for no Task.
