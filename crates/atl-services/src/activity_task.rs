@@ -43,7 +43,7 @@ use atl_aidl::aidl::android::content::IIntentSender::IIntentSender;
 /// Intent.EXTENDED_FLAG_FILTER_MISMATCH (Intent.java:7748): set by the system, cleared from an intent an app sends (startActivityIntentSender :1326).
 const EXTENDED_FLAG_FILTER_MISMATCH: i32 = 1 << 0;
 use crate::activity_stack::{Cancelled, Push};
-use crate::activity_stack::{Command, Machine, ResultTo, SameProcess, Step};
+use crate::activity_stack::{Command, Machine, Phase, ResultTo, SameProcess, Step};
 use crate::activity_start::{
     self, Background, Call, NEW_TASK, Rec, Refusal, Source, Standing, Target, TaskView, Then, Where,
 };
@@ -1568,10 +1568,23 @@ impl ActivityTasks {
 
     /// The records of `task` with their owners, bottom -> top, that a configuration change of the Task is delivered to: not finishing (ActivityRecord.java:8441-8445 ensureActivityConfiguration
     /// skips a finishing activity; relaunching one re-ran a splash's onCreate, which started its next activity again). A destroyed record is not on the stack, so not listed.
+    /// A record not launched yet ([`Phase::Created`]: pushed, its LaunchActivityItem not built) is not listed either: the app has no client record, so a relaunch would fail there (ensureActivityConfiguration skips
+    /// an activity with no app). Its launch is built with the configuration of that moment, so its `reported` takes the current one here.
     pub(crate) fn config_records(&self, task: TaskId) -> Vec<(SpIBinder, Owner)> {
-        let m = self.machine();
+        let mut m = self.machine();
+        let current = self.launch_config(task);
+        let created: Vec<SpIBinder> = m
+            .records(task)
+            .filter(|(k, _)| m.phase(k) == Some(Phase::Created))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in &created {
+            if let Some(o) = m.owner_mut(k) {
+                o.reported = current.clone();
+            }
+        }
         m.records(task)
-            .filter(|(k, _)| m.is_finishing(k) == Some(false))
+            .filter(|(k, _)| m.is_finishing(k) == Some(false) && !created.contains(k))
             .map(|(k, o)| (k.clone(), o.clone()))
             .collect()
     }
