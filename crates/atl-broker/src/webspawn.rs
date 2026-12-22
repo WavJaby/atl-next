@@ -494,7 +494,7 @@ mod tests {
         )
     }
 
-    /// The web process is admitted wherever the distro's WebKitGTK keeps its libexec dir: Debian multiarch, a plain libexec name, ademo's `libwebkitgtk-6_0-0`.
+    /// The web process is admitted wherever the distro's WebKitGTK keeps its libexec dir: Debian multiarch, a plain libexec name, QiLai's `libwebkitgtk-6_0-0`.
     #[test]
     fn web_process_in_any_system_libexec_dir_is_admitted() {
         for p in [

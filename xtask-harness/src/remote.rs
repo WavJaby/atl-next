@@ -4608,7 +4608,7 @@ esac
         assert_eq!(ask(Display::NestedHeadless).unwrap(), xvnc);
         assert_eq!(ask(Display::NestedX11).unwrap(), xvnc);
         assert_eq!(xvnc.display(), Display::NestedXvnc);
-        // TigerVNC 1.16 (ademo, measured) lists the parameter without a dash: still a tier-2 server
+        // TigerVNC 1.16 (QiLai, measured) lists the parameter without a dash: still a tier-2 server
         atl_exec_fixture::write_exe(
             &bin.join("Xvnc"),
             "#!/bin/sh\necho '  rfbunixpath    - Unix socket to listen for RFB protocol' >&2\nexit 1\n",
@@ -4762,9 +4762,9 @@ esac
             port: 5901,
             sock: "/run/user/1000/atl-view-42.sock".to_owned(),
         }
-        .lines("run-apk", "ademo");
+        .lines("run-apk", "qilai");
         assert!(
-            serve.ends_with("ssh -N -L 5901:/run/user/1000/atl-view-42.sock ademo"),
+            serve.ends_with("ssh -N -L 5901:/run/user/1000/atl-view-42.sock qilai"),
             "{serve}"
         );
         assert!(connect.contains("localhost:5901"), "{connect}");
@@ -4776,9 +4776,9 @@ esac
             port: 5902,
             sock: "/run/user/1000/atl-view-43.sock".to_owned(),
         }
-        .lines("run-apk", "ademo");
+        .lines("run-apk", "qilai");
         assert!(
-            serve.ends_with("ssh -N -L 5902:/run/user/1000/atl-view-43.sock ademo"),
+            serve.ends_with("ssh -N -L 5902:/run/user/1000/atl-view-43.sock qilai"),
             "{serve}"
         );
         assert!(serve.contains("tier 2, Xvnc started by the run"), "{serve}");

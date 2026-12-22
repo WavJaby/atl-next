@@ -4553,7 +4553,7 @@ mod tests {
         assert_eq!(off.last().expect("options"), "-Djava.class.path=/api.dex");
     }
 
-    /// ademo's Xvnc display (measured): llvmpipe -> cairo; a GPU display, a display never probed and WSL's d3d12 (GPU, no node) -> GTK's choice; the harness's own GSK_RENDERER wins on both.
+    /// QiLai's Xvnc display (measured): llvmpipe -> cairo; a GPU display, a display never probed and WSL's d3d12 (GPU, no node) -> GTK's choice; the harness's own GSK_RENDERER wins on both.
     #[test]
     fn gtk_renderer_follows_the_display_and_the_harness_wins() {
         let ngl = [("GSK_RENDERER".into(), "ngl".into())];

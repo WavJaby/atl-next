@@ -241,7 +241,7 @@ mod tests {
         decode(insn, || panic!("an RVC insn reads no second halfword"))
     }
 
-    // encodings: the measured ademo host dump (`sd s3,0(s2)` = 3023 0139) and GNU objdump forms of common prologue / frame insns
+    // encodings: the measured QiLai host dump (`sd s3,0(s2)` = 3023 0139) and GNU objdump forms of common prologue / frame insns
     #[test]
     fn decodes_the_scalar_forms() {
         let sd = Access {

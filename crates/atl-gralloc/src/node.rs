@@ -624,7 +624,7 @@ mod tests {
         assert_eq!(names, ["AB24", "XB24", "RG16"]);
     }
 
-    /// The strings are what Mesa reports: ademo's Xvnc display (measured), Mesa's other CPU drivers, zink over lavapipe; the GPUs include WSL's d3d12.
+    /// The strings are what Mesa reports: QiLai's Xvnc display (measured), Mesa's other CPU drivers, zink over lavapipe; the GPUs include WSL's d3d12.
     #[test]
     fn software_renderers_are_the_mesa_cpu_rasterizers_only() {
         for cpu in [

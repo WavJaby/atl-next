@@ -198,13 +198,13 @@ fn required_refuses_a_kernel_without_landlock() {
 /// `remote status` names the state, and on a kernel without Landlock the start command carries the flag the manager needs.
 #[test]
 fn status_shows_the_landlock_state_and_the_flag_it_needs() {
-    let lines = root_lines("ademo", "atl-next", &Found::default(), Kernel::Lacks).join("\n");
+    let lines = root_lines("qilai", "atl-next", &Found::default(), Kernel::Lacks).join("\n");
     assert!(lines.contains("play: Landlock: the target's kernel has none"));
     assert!(lines.ends_with(
-        "play: start: cargo xtask remote play --host ademo --landlock when-available --apply"
+        "play: start: cargo xtask remote play --host qilai --landlock when-available --apply"
     ));
     assert!(
-        lines.contains("remote play --host ademo --landlock when-available --apply` in a terminal")
+        lines.contains("remote play --host qilai --landlock when-available --apply` in a terminal")
     );
     let lines = root_lines("k3", "atl-next", &Found::default(), Kernel::Has(Some(4))).join("\n");
     assert!(lines.contains("play: Landlock: the target's kernel has it (ABI 4)"));

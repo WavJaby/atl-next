@@ -2341,7 +2341,7 @@ impl Inner {
     }
 
     /// The attach step after the checks and the death link: publish Pending (process `i` of the table), and bind at once when REGISTER already won the race.
-    /// Only a registered UI agent releases a pending process, and no timer does: a bind before REGISTER leaves every IWindowSession call failing "no UI agent registered" for good, however late REGISTER comes (a slow display: GTK's first frame took 37 s on ademo).
+    /// Only a registered UI agent releases a pending process, and no timer does: a bind before REGISTER leaves every IWindowSession call failing "no UI agent registered" for good, however late REGISTER comes (a slow display: GTK's first frame took 37 s on QiLai).
     /// A process that dies leaves by its death link ([`Inner::app_died`]); AOSP's BIND_APPLICATION_TIMEOUT (ActivityManagerService.java:4786) is armed after bindApplication is sent and times the app's completion, not a wait before it.
     fn publish_attach(&self, st: &mut State, i: usize, attached: Attached) -> binder::Result<()> {
         let process = AppProcess {
@@ -5873,7 +5873,7 @@ mod tests {
         );
     }
 
-    /// A slow display delays REGISTER past every timer (ademo: GTK's first frame took 37 s): the test clock fires everything the attach armed, the process stays unbound with no agent, and the late
+    /// A slow display delays REGISTER past every timer (QiLai: GTK's first frame took 37 s): the test clock fires everything the attach armed, the process stays unbound with no agent, and the late
     /// REGISTER binds it, so its window session finds the agent. A timer that bound it blind would leave addToDisplay failing "no UI agent registered" for good.
     #[test]
     fn register_after_every_timer_fired_still_binds() {

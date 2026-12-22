@@ -412,8 +412,8 @@ fn the_isa_line_expands_g_and_implied_extensions() {
 }
 
 // Real reports, read 2026-12-16 from /proc/cpuinfo and riscv_hwprobe (keys 3 and 4) on the test hosts.
-/// ademo, kernel 6.1.47: the `isa` line lists single letters only; riscv_hwprobe fails ENOSYS (before 6.4).
-const ADEMO_ISA: &str = "rv64imafdc";
+/// QiLai, kernel 6.1.47: the `isa` line lists single letters only; riscv_hwprobe fails ENOSYS (before 6.4).
+const QILAI_ISA: &str = "rv64imafdc";
 /// sifive, kernel 6.12.33: `isa` line, and hwprobe `ext0` (FD, C, ZBA, ZBB; bits above 5 are not read).
 const SIFIVE_ISA: &str = "rv64imafdch_zicsr_zifencei_zca_zcd_zba_zbb_sscofpmf";
 const SIFIVE_HWPROBE: Hwprobe = Hwprobe {
@@ -438,7 +438,7 @@ fn probed(isa: Option<&str>, hwprobe: Option<Hwprobe>) -> Facts {
 #[test]
 fn a_kernel_isa_line_that_predates_the_z_listing_still_fits_the_gc_row() {
     // zicsr and zifencei follow from `i` (the kernel needs both), so the 6.1 line `rv64imafdc` holds the rv64gc closure
-    let set = host_extensions(ADEMO_ISA).unwrap();
+    let set = host_extensions(QILAI_ISA).unwrap();
     for e in ["i", "m", "a", "f", "d", "c", "zicsr", "zifencei"] {
         assert!(set.contains(e), "{e} in {set:?}");
     }
@@ -446,7 +446,7 @@ fn a_kernel_isa_line_that_predates_the_z_listing_still_fits_the_gc_row() {
     assert!(!set.contains("zba") && !set.contains("zbb"), "{set:?}");
 
     let a = arches();
-    let facts = probed(Some(ADEMO_ISA), None);
+    let facts = probed(Some(QILAI_ISA), None);
     assert_eq!(choose(&a, &facts, None).unwrap(), "riscv64-gc");
     assert_eq!(
         choose(&a, &facts, Some("riscv64-gc")).unwrap(),
@@ -523,7 +523,7 @@ fn hwprobe_decides_where_the_isa_line_is_silent() {
         assert!(k3.contains(e), "{e} in {k3:?}");
     }
     // a line without Zba (6.1 style) plus a hwprobe that has it: hwprobe adds
-    let facts = probed(Some(ADEMO_ISA), Some(SIFIVE_HWPROBE));
+    let facts = probed(Some(QILAI_ISA), Some(SIFIVE_HWPROBE));
     assert_eq!(choose(&a, &facts, None).unwrap(), "riscv64");
     // a kernel that reports neither proves nothing
     let err = choose(&a, &probed(None, None), None)
