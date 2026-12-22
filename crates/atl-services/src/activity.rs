@@ -268,7 +268,10 @@ pub(crate) fn task_override(display: &DisplayModel, size: TaskSize) -> Configura
     }
 }
 
-/// `task`'s override as sent to its activities and windows (launch, relayout, resized, configuration change): task_override at `size`, stamped with the Task's configuration seq.
+/// `task`'s merged override as sent to its activities and windows (launch, relayout, resized, configuration change), stamped with the Task's configuration seq: the default display's override
+/// is the global configuration (RootWindowContainer.dispatchConfigurationToChild:611-614), the Task's override on top (ConfigurationContainer.onMergedOverrideConfigurationChanged:382-394)
+/// = [`task_configuration`]. The global part must be in it: a relayout's reply reaches the activity before its queued change item (ViewRootImpl.performConfigurationChange -> handleActivityConfigurationChanged
+/// against the not yet applied process configuration), takes the seq, and the item is then dropped as not newer -> an override without the night bits lost the uiMode change.
 pub(crate) fn sent_task_override<C: Clone + PartialEq>(
     tasks: &Tasks<C>,
     display: &DisplayModel,
@@ -277,7 +280,7 @@ pub(crate) fn sent_task_override<C: Clone + PartialEq>(
 ) -> Configuration {
     Configuration {
         seq: tasks.config_seq(task),
-        ..task_override(display, size)
+        ..task_configuration(display, tasks.locale(), tasks.night(), size)
     }
 }
 
@@ -6991,6 +6994,28 @@ mod tests {
             task_configuration(&phone, None, Night::No, task).screen_layout,
             0x151
         );
+    }
+
+    /// The sent override is the merged one (the default display's override = the global configuration, RootWindowContainer.dispatchConfigurationToChild:611-614), so it carries the night bits:
+    /// a relayout reply that takes the new seq before the change item still changes the activity's uiMode. By hand: TYPE_NORMAL 0x1 | NIGHT_YES 0x20 = 0x21, | NIGHT_NO 0x10 = 0x11 (Configuration.java); seq 1 after one change.
+    #[test]
+    fn sent_override_carries_the_global_night() {
+        let display = DisplayModel::default();
+        let tasks: Tasks<()> = Tasks::new(display, None, None)
+            .expect("the default display")
+            .with_night(Night::Desktop { dark: true });
+        let size = TaskSize {
+            width: 800,
+            height: 600,
+        };
+        let task = tasks.new_task(10_003, "com.example", 4242, size);
+        assert_eq!(
+            sent_task_override(&tasks, &display, task, size).ui_mode,
+            0x21
+        );
+        tasks.set_night(Night::Desktop { dark: false });
+        let over = sent_task_override(&tasks, &display, task, size);
+        assert_eq!((over.ui_mode, over.seq), (0x11, 1));
     }
 
     /// LAYOUTDIR from the locale (TextUtils.getLayoutDirectionFromLocale, TextUtils.java:2131-2138; Configuration.setLayoutDirection, Configuration.java:2419-2424) and ROUND_NO (DisplayContent.java:2493-2496), by hand: en-US is LTR (0x40); ar, he and fa are RTL (0x80) with the phone's SIZE and LONG; a Task of the display keeps the locale's bit and ROUND_NO: 0x11 | 0x80 | 0x100 = 0x191.
