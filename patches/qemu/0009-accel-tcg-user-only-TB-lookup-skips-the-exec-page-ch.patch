@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Tue, 22 Dec 2026 12:05:37 +0800
+Subject: [PATCH] accel/tcg: user-only TB lookup skips the exec-page check
+
+tb_htable_lookup called get_page_addr_code on every jump-cache miss:
+in user-only it returns the address itself and only checks PAGE_EXEC,
+through page_get_flags (RCU read lock, interval-tree walk over every
+guest mapping, TLS lookups of the RCU reader). It was 12-15 % of a
+game thread's host time.
+
+A TB is in the QHT only while its pages are executable: page_set_flags
+invalidates the TBs of a page that loses PAGE_EXEC, gains PAGE_WRITE
+or is mapped anew, and tb_gen_code still checks the page. A pc on a
+non-executable page thus finds no TB and faults in tb_gen_code as
+before. A jump-cache hit already relies on the same invariant. The
+second-page comparison of tb_lookup_cmp drops the same check.
+
+Upstream-Status: Pending
+Patch-Reason: the cost is in QEMU's own lookup code, which no launcher, loader or environment can change; the engine runs thousands of guest mappings.
+---
+SPDX-License-Identifier: LGPL-2.1-or-later
+ accel/tcg/cpu-exec.c | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index b2f4c80b55f2f3960456a3c2cad7f90adfbd5d3e..0f4b41dd7b6386dd1b703f4feb73e03531d34e31 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -186,7 +186,15 @@ static bool tb_lookup_cmp(const void *p, const void *d)
+              * here by the faulting lookup is not premature.
+              */
+             virt_page1 = TARGET_PAGE_ALIGN(desc->s.pc);
++#ifdef CONFIG_USER_ONLY
++            /*
++             * Virtual == physical, and a TB in the QHT is already known to
++             * have an executable second page (see tb_htable_lookup).
++             */
++            phys_page1 = virt_page1;
++#else
+             phys_page1 = get_page_addr_code(desc->env, virt_page1);
++#endif
+             if (tb_phys_page1 == phys_page1) {
+                 return true;
+             }
+@@ -203,10 +211,23 @@ static TranslationBlock *tb_htable_lookup(CPUState *cpu, TCGTBCPUState s)
+ 
+     desc.s = s;
+     desc.env = cpu_env(cpu);
++#ifdef CONFIG_USER_ONLY
++    /*
++     * Virtual == physical.  Skip the PAGE_EXEC check (page_get_flags walks
++     * the mapping tree under the RCU lock on every miss of the jump cache):
++     * a TB is in the QHT only while its pages are executable, because
++     * page_set_flags invalidates the TBs of a page that loses PAGE_EXEC,
++     * gains PAGE_WRITE or is mapped anew.  tb_gen_code still checks, so
++     * a pc on a non-executable page finds no TB here and then faults
++     * there.  A jump-cache hit already relies on the same invariant.
++     */
++    phys_pc = s.pc;
++#else
+     phys_pc = get_page_addr_code(desc.env, s.pc);
+     if (phys_pc == -1) {
+         return NULL;
+     }
++#endif
+     desc.page_addr0 = phys_pc;
+     h = tb_hash_func(phys_pc, (s.cflags & CF_PCREL ? 0 : s.pc),
+                      s.flags, s.cs_base, s.cflags);
