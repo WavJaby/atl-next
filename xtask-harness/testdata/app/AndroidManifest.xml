@@ -41,7 +41,7 @@
         <uses-library android:name="com.android.location.provider" android:required="false" />
         <!-- app.rs SYSANSWERS_WANT props / actprops: IPackageManager.queryProperty finds these through the installer's PackageFields frame -->
         <property android:name="atl.test.prop" android:value="v1" />
-        <!-- configChanges=uiMode: a flip of the desktop's colour scheme reaches Main.onConfigurationChanged (app.rs `uimode-live`), not a relaunch -->
+        <!-- every activity declares configChanges=uiMode: the desktop's colour scheme flip (app.rs `uimode-live`) reaches Main.onConfigurationChanged and relaunches none of the activities the rows have in flight -->
         <activity android:name=".Main" android:exported="true" android:launchMode="singleTop" android:configChanges="uiMode">
             <property android:name="atl.test.prop" android:value="7" />
             <intent-filter>
@@ -50,33 +50,33 @@
             </intent-filter>
         </activity>
         <!-- Main's startActivityForResult child (app.rs RESULT_CHILD), started by the implicit action its filter names (app.rs CALLING) -->
-        <activity android:name=".ResultChild" android:exported="false">
+        <activity android:name=".ResultChild" android:configChanges="uiMode" android:exported="false">
             <intent-filter>
                 <action android:name="atl.test.RESULT_CHILD" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
         <!-- Main.noSourceStarts' child: started with no source activity (app.rs LOG_LINES start-app-context, start-stale-result-to) -->
-        <activity android:name=".NoSourceChild" android:exported="false" />
+        <activity android:name=".NoSourceChild" android:configChanges="uiMode" android:exported="false" />
         <!-- Flags' launch-flag scenarios (app.rs FLAG_LINES): standard activities A, B, C -->
-        <activity android:name=".Flags$A" android:exported="false" />
-        <activity android:name=".Flags$B" android:exported="false" />
-        <activity android:name=".Flags$C" android:exported="false" />
+        <activity android:name=".Flags$A" android:configChanges="uiMode" android:exported="false" />
+        <activity android:name=".Flags$B" android:configChanges="uiMode" android:exported="false" />
+        <activity android:name=".Flags$C" android:configChanges="uiMode" android:exported="false" />
         <!-- Gate 1 task-selection rows (app.rs TASK_LINES); each task mode is explicit in its fixture declaration. -->
-        <activity android:name=".Tasks$SingleOpener" android:exported="false" />
-        <activity android:name=".Tasks$SingleInstance" android:launchMode="singleInstance" android:exported="false" />
-        <activity android:name=".Tasks$SingleAgain" android:launchMode="singleInstance" android:exported="false" />
-        <activity android:name=".Tasks$SingleResult" android:launchMode="singleInstance" android:exported="false" />
-        <activity android:name=".Tasks$SingleSource" android:launchMode="singleInstance" android:exported="false" />
-        <activity android:name=".Tasks$StandardFromSingle" android:exported="false" />
-        <activity android:name=".Tasks$EmptyA" android:taskAffinity="" android:exported="false" />
-        <activity android:name=".Tasks$EmptyB" android:taskAffinity="" android:exported="false" />
-        <activity android:name=".Tasks$Multiple" android:exported="false" />
-        <activity android:name=".Tasks$PerTask" android:launchMode="singleInstancePerTask" android:exported="false" />
+        <activity android:name=".Tasks$SingleOpener" android:configChanges="uiMode" android:exported="false" />
+        <activity android:name=".Tasks$SingleInstance" android:configChanges="uiMode" android:launchMode="singleInstance" android:exported="false" />
+        <activity android:name=".Tasks$SingleAgain" android:configChanges="uiMode" android:launchMode="singleInstance" android:exported="false" />
+        <activity android:name=".Tasks$SingleResult" android:configChanges="uiMode" android:launchMode="singleInstance" android:exported="false" />
+        <activity android:name=".Tasks$SingleSource" android:configChanges="uiMode" android:launchMode="singleInstance" android:exported="false" />
+        <activity android:name=".Tasks$StandardFromSingle" android:configChanges="uiMode" android:exported="false" />
+        <activity android:name=".Tasks$EmptyA" android:configChanges="uiMode" android:taskAffinity="" android:exported="false" />
+        <activity android:name=".Tasks$EmptyB" android:configChanges="uiMode" android:taskAffinity="" android:exported="false" />
+        <activity android:name=".Tasks$Multiple" android:configChanges="uiMode" android:exported="false" />
+        <activity android:name=".Tasks$PerTask" android:configChanges="uiMode" android:launchMode="singleInstancePerTask" android:exported="false" />
         <!-- Xpkg's cross-package start scenarios (app.rs XPKG_LINES): the caller of the second fixture package's activities -->
-        <activity android:name=".Xpkg$Caller" android:exported="false" />
+        <activity android:name=".Xpkg$Caller" android:configChanges="uiMode" android:exported="false" />
         <!-- the activity of the PendingIntent the peer starts (startActivityIntentSender): not exported, so only a start made as this package (the PendingIntent's creator) may start it -->
-        <activity android:name=".Xpkg$Third" android:exported="false" android:theme="@android:style/Theme.NoDisplay" />
+        <activity android:name=".Xpkg$Third" android:configChanges="uiMode" android:exported="false" android:theme="@android:style/Theme.NoDisplay" />
         <!-- Main.jobs' and Main.jobRun's job service (app.rs SERVICE_LINES jobscheduler, ASYNC_LINES jobrun) -->
         <service android:name=".AtlJob" android:permission="android.permission.BIND_JOB_SERVICE" android:exported="false" />
         <!-- Main.bound's bound service (app.rs ASYNC_LINES bindservice, bound, unbind); its filter is what Main.queryServices resolves (app.rs SERVICE_LINES queryservices) -->
