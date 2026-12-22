@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 
 /// What an upper entry does to the lower.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -195,11 +195,11 @@ pub fn apply(upper: &Path, dst: &Path, classify: &Classify<'_>) -> Result<Applie
     Ok(done)
 }
 
-/// Publishes lower + upper as the absent dir `dst`: a copy of `lower` (out::copy_tree: reflink where the pool allows, top-level `skip` left out) under a temp name, `upper` applied ([`classify`]: `skip` and the build dir's `.base` left out), `finish` run on it (the caller's extra files), its mtime set to now (out::bases ranks bases by it), renamed into place last.
-/// `lower` None: no copy, the temp dir starts empty (the upper alone: its whiteouts delete nothing). `upper` None: the lower alone (a pool dir's subtree, no delta). Returns the copy's tier, None without a lower.
+/// Publishes lowers + upper as the absent dir `dst`: a copy of `lowers[0]` (out::copy_tree: reflink where the pool allows, top-level `skip` left out) under a temp name, each further lower's top-level entries copied beside it (delta.rs lays parts as extra lowers with disjoint trees: an entry already there fails the copy, nothing published), `upper` applied ([`classify`]: `skip` and the build dir's `.base` left out), `finish` run on it (the caller's extra files), its mtime set to now (out::bases ranks bases by it), renamed into place last.
+/// No lowers: no copy, the temp dir starts empty (the upper alone: its whiteouts delete nothing). `upper` None: the lower alone (a pool dir's subtree, no delta). Returns the first copy's tier, None without a lower.
 /// So an interrupted publish leaves only a `.`-prefixed temp dir, which out::bases never takes for a base, and a `dst` that appeared meanwhile is never overwritten (rename onto a non-empty dir fails).
 pub fn publish(
-    lower: Option<&Path>,
+    lowers: &[&Path],
     upper: Option<&Path>,
     dst: &Path,
     skip: &[&str],
@@ -215,13 +215,33 @@ pub fn publish(
     let mut leave_out = skip.to_vec();
     leave_out.push(crate::out::BASE_FILE);
     let made = (|| {
-        let tier = match lower {
+        let tier = match lowers.first() {
             Some(lower) => Some(crate::out::copy_tree(lower, &tmp, None, skip)?),
             None => {
                 std::fs::create_dir(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
                 None
             }
         };
+        for extra in lowers.iter().skip(1) {
+            for e in
+                std::fs::read_dir(extra).with_context(|| format!("reading {}", extra.display()))?
+            {
+                let e = e?;
+                let to = tmp.join(e.file_name());
+                ensure!(
+                    std::fs::symlink_metadata(&to).is_err(),
+                    "{} is in two lowers: overlay would merge them, a copy cannot",
+                    to.display()
+                );
+                // copy_tree takes dirs; a part's commit dir holds only its arch dir
+                ensure!(
+                    e.file_type()?.is_dir(),
+                    "{}: only dirs are laid as extra lowers",
+                    e.path().display()
+                );
+                crate::out::copy_tree(&e.path(), &to, None, &[])?;
+            }
+        }
         let done = match upper {
             Some(upper) => apply(upper, &tmp, &classify(&leave_out))?,
             None => Applied::default(),
@@ -329,15 +349,15 @@ fn apply_dir(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::process::Command;
 
     /// One line per entry below `.`: dirs `path d mode mtime`, others `path type mode mtime size target`, then a checksum per regular file. mtime to the nanosecond (`%T@`); a dir's size is filesystem-specific and left out; the root is the caller's.
-    const LIST: &str = "cd \"$1\" && { find . -mindepth 1 \\( -type d -printf '%P d %m %T@\\n' \\) -o -printf '%P %y %m %T@ %s %l\\n'; find . -type f -exec cksum {} +; } | LC_ALL=C sort > \"$2\"";
+    pub(crate) const LIST: &str = "cd \"$1\" && { find . -mindepth 1 \\( -type d -printf '%P d %m %T@\\n' \\) -o -printf '%P %y %m %T@ %s %l\\n'; find . -type f -exec cksum {} +; } | LC_ALL=C sort > \"$2\"";
 
     /// What a build does to a base, each change an overlay case: append + old mtime (copy-up), chmod, delete a file and a dir (whiteouts), rename a file (copy-up + whiteout) and a dir (redirect_dir=nofollow: mv copies, then whiteout), replace a dir and a nested dir (opaque), a file by a dir and a dir by a file, retarget a symlink, modify one name of a lower hard-link pair, new dirs with an upper hard link, an old dir mtime set after its children.
-    const BUILD: &str = "set -e; cd \"$1\"
+    pub(crate) const BUILD: &str = "set -e; cd \"$1\"
 echo more >> a; touch -d 2001-02-03T04:05:06.123456789 a
 chmod 700 keep
 rm d/x; echo n > d/new; mv d/y d/z
@@ -354,7 +374,7 @@ mkfifo newdir/pipe
 touch -d 2003-01-01 newdir
 ";
 
-    fn sh(script: &str, args: &[&Path]) {
+    pub(crate) fn sh(script: &str, args: &[&Path]) {
         let ok = Command::new("sh")
             .arg("-c")
             .arg(script)
@@ -367,7 +387,7 @@ touch -d 2003-01-01 newdir
     }
 
     /// Runs `script` with `args` as uid 0 of a fresh user + mount namespace (the delta.rs stage-mount setup).
-    fn in_userns(script: &str, args: &[&Path]) {
+    pub(crate) fn in_userns(script: &str, args: &[&Path]) {
         let ok = Command::new("unshare")
             .args([
                 "--user",
@@ -398,7 +418,7 @@ touch -d 2003-01-01 newdir
     }
 
     /// Removes `d` whole: overlay leaves its work dir mode 000.
-    fn clear(d: &Path) {
+    pub(crate) fn clear(d: &Path) {
         if d.exists() {
             let _ = Command::new("chmod").args(["-R", "u+rwx"]).arg(d).status();
             let _ = std::fs::remove_dir_all(d);
@@ -488,7 +508,7 @@ touch -d 2003-01-01 newdir
             b"y"
         );
         let dst = f.root.join("published");
-        let (_, done) = publish(Some(&f.lower), Some(&f.upper), &dst, &[], &|_| Ok(())).unwrap();
+        let (_, done) = publish(&[&f.lower], Some(&f.upper), &dst, &[], &|_| Ok(())).unwrap();
         // whiteouts: d/x, d/y (mv), gone, mvd (mv of a dir); opaque: rep, d/sub, f2d; links: newdir/hl
         assert!(
             done.whiteouts >= 4 && done.opaque >= 3 && done.links == 1,
@@ -543,7 +563,7 @@ touch -d 2003-01-01 newdir
         let want = ro_listing(&f);
         assert!(want.contains("newdir/sock s "), "{want}");
         let dst = f.root.join("published");
-        let (_, done) = publish(Some(&f.lower), Some(&f.upper), &dst, &[], &|_| Ok(())).unwrap();
+        let (_, done) = publish(&[&f.lower], Some(&f.upper), &dst, &[], &|_| Ok(())).unwrap();
         assert_eq!(done.nodes, 2, "the fifo and the socket: {done:?}");
         assert_eq!(listing(&f, &dst, "published.list"), want);
     }
@@ -558,7 +578,7 @@ touch -d 2003-01-01 newdir
         let want = ro_listing_over(&f, &empty);
         assert!(!want.contains("gone") && want.contains("rep/n"), "{want}");
         let dst = f.root.join("published");
-        let (tier, done) = publish(None, Some(&f.upper), &dst, &[], &|_| Ok(())).unwrap();
+        let (tier, done) = publish(&[], Some(&f.upper), &dst, &[], &|_| Ok(())).unwrap();
         assert_eq!(tier, None, "no copy without a lower");
         assert!(
             done.whiteouts >= 1 && done.opaque >= 1 && done.links == 1,
@@ -655,7 +675,7 @@ touch -d 2003-01-01 newdir
         put(upper.join("kept/ro/second"), "second");
         mode(upper.join("kept/ro"), 0o551);
 
-        publish(Some(&lower), Some(&upper), &dst, &[], &|_| Ok(())).unwrap();
+        publish(&[&lower], Some(&upper), &dst, &[], &|_| Ok(())).unwrap();
 
         let read = |p: &str| std::fs::read_to_string(dst.join(p)).unwrap();
         assert_eq!(read("app/root.data/new"), "new");

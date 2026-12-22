@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Build-dir delta store: where a checkout's writes on top of its base go. One interface, two capability tiers, chosen by probing (never by host name):
 //! `ram` = overlayfs, lower `base/<commit>` on the pool, upper + work in `<delta.ram_store>/<id>/` when that store is RAM-backed (zram block device or tmpfs) and the build class fits it; `pool` = the reflinked/copied dir of out.rs, the baseline that works everywhere.
-//! Every checkout may use `ram`, main and land included: land publishes a ram dir without mounting it (lower reflinked + upper applied, delta_publish.rs) and lays its dir again after each publish or reset (out::relay_land). A dir made before keeps its tier. The decision is recorded once: a ram dir's mount point `out/pool/ws/<id>` holds only [`RECORD`]; a pool dir has none.
+//! Every checkout may use `ram`, main and land included: land publishes a ram dir without mounting it (lower reflinked + upper applied, delta_publish.rs) and lays its dir again after each publish or reset (out::relay_land). A dir made before keeps its tier. The decision is recorded once: a ram dir's mount point `out/pool/ws/<id>` holds only [`RECORD`]; a pool dir has none. `out tier pool` moves a ram dir to the pool with its outputs ([`spill`]).
 //! Every outer build command prints `out: delta ram|pool (<reason>)` and counts `pool/delta-<outcome>.count`.
 //!
 //! Mount (unprivileged; plan ram-delta D4): the outer command re-executes xtask in one tree::Stage whose first mount is the overlay at the real dir path (uid 0 of the stage's userns), then, for a build command, the build namespace's binds (tree.rs), whose bind of the dir over `out/build` shows the overlay; xtask runs as the caller's uid again (stage `in`).
@@ -1170,6 +1170,99 @@ fn remove_ram(ws: &Path, id: &str, rec: &Record) -> Result<()> {
     out::remove_tree(&out::dir_of(ws, id))
 }
 
+/// What [`spill`] did.
+#[derive(Debug)]
+pub enum Spilled {
+    /// `ws/<id>` is a pool dir now; the summary line.
+    Moved(String),
+    /// The upper, base or a part under the upper is gone ([`lost`]): nothing to keep, nothing moved; the caller drops and remakes.
+    Lost(String),
+}
+
+/// Moves ram dir `ws/<id>` to an ordinary pool dir holding its merged view (base + laid parts + upper; delta_publish.rs): the outputs and `built-from` of its last build stay, no new tier. Back to RAM with `out tier ram`.
+/// Both locks held to the end: the dir lock (no make, drop or prune of it) and the mount lock (an upper is stable only unmounted; a running command keeps its dir).
+/// Steps, each crash leaves both copies or one complete: publish to `ws/.<id>.spill` (a leftover is removed by the next spill or prune) -> swap it with the mount point (RENAME_EXCHANGE: `ws/<id>` is never absent, so no command meanwhile makes a fresh dir) -> remove the old mount point -> the store dir last (a leftover beside a pool dir: `enter` takes the pool dir, out::store_keep lets prune remove it).
+/// Refused when the pool would fall under `floor` bytes after the upper's raw bytes are written (out::part_space; raw, not pool-compressed: the pool's compression is not probed): nothing moved.
+pub fn spill(ws: &Path, id: &str, floor: u64) -> Result<Spilled> {
+    let dir = out::dir_of(ws, id);
+    let Some(_dir_lock) = build_pool::try_lock_dir(ws, id)? else {
+        bail!("ws/{id} is held by a running command: not spilled");
+    };
+    let Some(_mounted) = try_mount_lock(ws, id)? else {
+        bail!("ws/{id}: its ram delta is mounted by a running command: not spilled");
+    };
+    let rec = record(&dir)?.with_context(|| format!("ws/{id} is no ram dir: nothing to spill"))?;
+    if let Some(why) = lost(ws, id, &rec)? {
+        return Ok(Spilled::Lost(why));
+    }
+    let sd = rec.dir(id);
+    let upper = sd.join("upper");
+    let raw = own_bytes(&upper, Class::Small, None, &[])?;
+    out::part_space(out::free_bytes(&out::pool(ws))?, raw, floor)
+        .with_context(|| format!("ws/{id} not spilled"))?;
+    let stage = dir.with_file_name(format!(".{id}.spill"));
+    out::remove_tree(&stage)?;
+    let base = out::base_of(ws, &rec.base);
+    // the lowers mount_options lays; a part gone with no `upper/<arch>` is not laid at the next mount either (lay_part drops it)
+    let parts: Vec<PathBuf> = rec
+        .parts
+        .iter()
+        .map(|(arch, commit)| out::part_root(ws, arch).join(commit))
+        .filter(|p| p.is_dir())
+        .collect();
+    let mut lowers = vec![base.as_path()];
+    lowers.extend(parts.iter().map(PathBuf::as_path));
+    let fresh = sd.join(FRESH).exists();
+    let mark = upper.join(out::BASE_FILE);
+    let finish = |tmp: &Path| -> Result<()> {
+        // the merged view's `.base` is the upper's (lay_ram), which publish leaves out; mode and mtime kept
+        let to = tmp.join(out::BASE_FILE);
+        match std::fs::metadata(&mark) {
+            Ok(m) => {
+                std::fs::copy(&mark, &to).with_context(|| format!("copying {}", mark.display()))?;
+                std::fs::File::options()
+                    .write(true)
+                    .open(&to)
+                    .and_then(|f| f.set_modified(m.modified()?))
+                    .with_context(|| format!("setting the mtime of {}", to.display()))?;
+            }
+            Err(_) => std::fs::write(&to, format!("{}\n", rec.base))
+                .with_context(|| format!("writing {}", to.display()))?,
+        }
+        // never mounted yet: the forget pass a pool dir makes at once (out::make) has not run
+        if fresh {
+            out::forget_runs_reading(tmp, &out::foreign_paths(ws, id, false))?;
+        }
+        Ok(())
+    };
+    let started = std::time::Instant::now();
+    let (tier, done) = crate::delta_publish::publish(&lowers, Some(&upper), &stage, &[], &finish)?;
+    rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        &stage,
+        rustix::fs::CWD,
+        &dir,
+        rustix::fs::RenameFlags::EXCHANGE,
+    )
+    .with_context(|| format!("swapping {} with {}", stage.display(), dir.display()))?;
+    out::remove_tree(&stage)?;
+    out::remove_tree(&sd)?;
+    out::count(ws, "delta-spill");
+    Ok(Spilled::Moved(format!(
+        "out: spill ws/{id} to the pool: base/{} ({}){} + ram upper {:.2} GiB raw in {:.1} s: {}",
+        rec.base,
+        tier.map_or("none", |t| t.name()),
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!(" + {} part(s)", parts.len())
+        },
+        gib(raw),
+        started.elapsed().as_secs_f64(),
+        done.line()
+    )))
+}
+
 /// Whether store dir `sd` names workspace `ws` as its owner ([`OWNER`]).
 fn owned(sd: &Path, ws: &Path) -> bool {
     std::fs::read_to_string(sd.join(OWNER)).is_ok_and(|t| Path::new(t.trim()) == ws)
@@ -1406,6 +1499,18 @@ pub fn enter(
             out::count(&ws, "delta-wait");
             Flock::take(open_lock(&lock_path)?, Mode::Exclusive)?
         }
+    };
+    // read again under the lock: a spill that held it meanwhile left a pool dir, which `lost` would take for a lost delta and remove
+    let rec = match rec {
+        Some(_) => match record(&dir)? {
+            None if out::present(&dir)? => {
+                drop(lock);
+                drop(reservation);
+                return pool(&format!("ws/{id} is a pool dir (spilled meanwhile)"));
+            }
+            now => now,
+        },
+        None => None,
     };
     match rec {
         Some(r) => {
@@ -3925,5 +4030,140 @@ mod tests {
             Class::Run.peak(&d),
             796.5_f64.max(796.6).ceil() as u64 * MIB
         );
+    }
+
+    /// A scratch workspace `ws` with checkout `c`'s ram dir over base `b` + part `riscv64@p` (store on /dev/shm: overlay's userxattr needs user xattrs), built in a mount by delta_publish's BUILD script plus a `built-from` record and a write into the part's arch dir. Returns the merged view's listing, taken in the mount.
+    struct SpillWs {
+        ws: PathBuf,
+        store: PathBuf,
+    }
+
+    impl Drop for SpillWs {
+        fn drop(&mut self) {
+            crate::delta_publish::tests::clear(&self.ws);
+            crate::delta_publish::tests::clear(&self.store);
+        }
+    }
+
+    fn spill_ws(tag: &str) -> (SpillWs, Record, String) {
+        use crate::delta_publish::tests::{BUILD, LIST, clear, in_userns, sh};
+        let pid = std::process::id();
+        let ws = std::env::temp_dir().join(format!("xtask-delta-spill-{tag}-{pid}"));
+        let store = Path::new("/dev/shm").join(format!("xtask-delta-spill-{tag}-{pid}"));
+        clear(&ws);
+        clear(&store);
+        let base = out::base_of(&ws, "b");
+        let part = out::part_root(&ws, "riscv64").join("p");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::create_dir_all(part.join("riscv64")).unwrap();
+        sh(
+            "set -e; cd \"$1\"; mkdir -p d/sub rep gone/deep d2f mvd; echo a > a; echo k > keep; echo x > d/x; echo y > d/y; echo s > d/sub/s; echo r > rep/r; echo g > gone/deep/g; echo f > f2d; echo i > d2f/i; echo m > mvd/m; ln -s old-target s; echo h > h1; ln h1 h2; touch -d 1999-12-31T23:59:59.5 a d/sub/s d rep; cd \"$2\"; echo lib > riscv64/lib.a; echo stamp > riscv64/.part; touch -d 2002-02-02 riscv64/lib.a riscv64",
+            &[&base, &part],
+        );
+        let rec = Record {
+            base: "b".into(),
+            store: store.clone(),
+            parts: BTreeMap::from([("riscv64".to_owned(), "p".to_owned())]),
+        };
+        let sd = rec.dir("c");
+        std::fs::create_dir_all(sd.join("upper")).unwrap();
+        std::fs::create_dir_all(sd.join("work")).unwrap();
+        std::fs::write(sd.join(OWNER), format!("{}\n", ws.display())).unwrap();
+        std::fs::write(sd.join("upper").join(out::BASE_FILE), "b\n").unwrap();
+        let dir = out::dir_of(&ws, "c");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(RECORD), rec.text()).unwrap();
+        let (build, lister, list) = (ws.join("build.sh"), ws.join("list.sh"), ws.join("merged"));
+        atl_exec_fixture::write_exe(
+            &build,
+            &format!(
+                "{BUILD}echo aaaa > built-from\necho more >> riscv64/lib.a\necho new > riscv64/new.o\n"
+            ),
+        );
+        atl_exec_fixture::write_exe(&lister, LIST);
+        in_userns(
+            "set -e; mount -t overlay overlay -o \"$1\" \"$2\"; sh \"$4\" \"$2\"; sh \"$5\" \"$2\" \"$3\"",
+            &[
+                Path::new(&mount_options(&ws, "c", &rec).unwrap()),
+                &dir,
+                &list,
+                &build,
+                &lister,
+            ],
+        );
+        let merged = std::fs::read_to_string(&list).unwrap();
+        (SpillWs { ws, store }, rec, merged)
+    }
+
+    /// Gate: a spill leaves `ws/c` an ordinary pool dir equal to the merged view its last build saw (type, mode, ns mtime, size, link target, content; whiteouts, opaque dirs, hard links, the laid part, `built-from`); the store dir and record gone; a crashed spill's leftover stage does not stop it; the leftover store dir of a crash before the last step is a stray for prune.
+    /// Break: publish without the upper -> `built-from` and every change missing -> red; without the parts -> riscv64/ missing -> red.
+    #[test]
+    fn spill_moves_the_merged_view_to_the_pool() {
+        let (s, rec, merged) = spill_ws("gate");
+        for want in [
+            "built-from ",
+            "riscv64/new.o ",
+            "riscv64/.part ",
+            "newdir/hl ",
+        ] {
+            assert!(merged.contains(want), "fixture lacks {want}: {merged}");
+        }
+        // a crashed spill's stage
+        let stage = out::dir_of(&s.ws, ".c.spill");
+        std::fs::create_dir_all(stage.join("junk")).unwrap();
+        let line = match spill(&s.ws, "c", 0).unwrap() {
+            Spilled::Moved(line) => line,
+            Spilled::Lost(why) => panic!("lost: {why}"),
+        };
+        assert!(line.contains("+ 1 part(s)"), "{line}");
+        let dir = out::dir_of(&s.ws, "c");
+        let got = s.ws.join("spilled");
+        crate::delta_publish::tests::sh(crate::delta_publish::tests::LIST, &[&dir, &got]);
+        assert_eq!(std::fs::read_to_string(&got).unwrap(), merged);
+        assert!(record(&dir).unwrap().is_none(), "a pool dir has no record");
+        assert!(!rec.dir("c").exists(), "the store dir goes last");
+        assert!(!stage.exists());
+        assert_eq!(count_of(&s.ws, "delta-spill"), 1);
+        // a crash before the last step: the store dir stays beside the pool dir -> a stray for prune, the live checkout's pool dir kept
+        std::fs::create_dir_all(rec.dir("c").join("upper")).unwrap();
+        std::fs::write(rec.dir("c").join(OWNER), format!("{}\n", s.ws.display())).unwrap();
+        let keep =
+            out::store_keep(&s.ws, &std::collections::BTreeSet::from(["c".to_owned()])).unwrap();
+        assert!(!keep.contains("c"), "{keep:?}");
+        assert_eq!(orphan_store_dirs(&s.store, &s.ws, &keep).len(), 1);
+    }
+
+    /// Gate: a mounted delta (its mount lock held by a running command) is never spilled: refused, upper and record intact.
+    /// Break: spill without the mount lock -> moved -> red.
+    #[test]
+    fn spill_refuses_a_mounted_delta() {
+        let (s, rec, _) = spill_ws("mounted");
+        let held = try_mount_lock(&s.ws, "c").unwrap().expect("mount lock");
+        let err = format!("{:#}", spill(&s.ws, "c", 0).expect_err("mounted"));
+        assert!(err.contains("mounted by a running command"), "{err}");
+        assert!(rec.dir("c").join("upper/built-from").is_file());
+        assert!(record(&out::dir_of(&s.ws, "c")).unwrap().is_some());
+        drop(held);
+        // a ram store dir with a record is kept by prune
+        assert!(
+            out::store_keep(&s.ws, &Default::default())
+                .unwrap()
+                .contains("c")
+        );
+    }
+
+    /// Gate: a pool that would fall under `disk.pool_min_free` after the copy refuses the spill: nothing moved, no stage left.
+    #[test]
+    fn spill_under_the_pool_floor_moves_nothing() {
+        let (s, rec, _) = spill_ws("floor");
+        let err = format!("{:#}", spill(&s.ws, "c", u64::MAX).expect_err("floor"));
+        assert!(
+            err.contains("not spilled") && err.contains("floor"),
+            "{err}"
+        );
+        assert!(rec.dir("c").join("upper/built-from").is_file());
+        assert!(record(&out::dir_of(&s.ws, "c")).unwrap().is_some());
+        assert!(!out::dir_of(&s.ws, ".c.spill").exists());
+        assert_eq!(count_of(&s.ws, "delta-spill"), 0);
     }
 }

@@ -1203,7 +1203,7 @@ fn publish_ram(ws: &Path, rec: &crate::delta::Record, dst: &Path, stamps: &str) 
     let started = std::time::Instant::now();
     let file = crate::checkout_stamps::FILE;
     let (tier, done) =
-        crate::delta_publish::publish(Some(&lower), Some(&upper), dst, &[BOOTSTRAP_DIR], &|tmp| {
+        crate::delta_publish::publish(&[&lower], Some(&upper), dst, &[BOOTSTRAP_DIR], &|tmp| {
             std::fs::write(tmp.join(file), stamps)
                 .with_context(|| format!("writing {}", tmp.join(file).display()))
         })?;
@@ -1415,11 +1415,11 @@ fn base_has_arch(ws: &Path, lower: &str, arch: &str) -> bool {
 }
 
 /// The pool's free bytes after a publish's writes must stay at or above the floor (`disk.pool_min_free`, GiB). A reflink writes metadata only (`writes` 0); a ram upper's copies write their bytes.
-fn part_space(free: u64, writes: u64, floor: u64) -> Result<()> {
+pub(crate) fn part_space(free: u64, writes: u64, floor: u64) -> Result<()> {
     let left = free.saturating_sub(writes);
     ensure!(
         left >= floor,
-        "refused: the build-dir pool has {:.2} GiB free, the part writes {:.2} GiB: {:.2} GiB left, under the {:.2} GiB floor (workspace.toml [disk] pool_min_free)",
+        "refused: the build-dir pool has {:.2} GiB free, the copy writes {:.2} GiB: {:.2} GiB left, under the {:.2} GiB floor (workspace.toml [disk] pool_min_free)",
         gib(free),
         gib(writes),
         gib(left),
@@ -1542,9 +1542,15 @@ fn part(root: &Path, ws: &Path, arch: &str, execute: bool) -> Result<ExitCode> {
             };
             // a laid part is the lower; none is laid yet (slice 3 lays one): the upper is the whole arch subtree
             let lower = r.parts.get(arch).map(|c| part_of(ws, arch, c));
-            crate::delta_publish::publish(lower.as_deref(), Some(&src), &dst, &[], &finish)?
+            crate::delta_publish::publish(
+                lower.as_deref().as_slice(),
+                Some(&src),
+                &dst,
+                &[],
+                &finish,
+            )?
         }
-        None => crate::delta_publish::publish(Some(&src), None, &dst, &[], &finish)?,
+        None => crate::delta_publish::publish(&[&src], None, &dst, &[], &finish)?,
     };
     if let Some(tier) = tier {
         count_tier(ws, tier);
@@ -1865,7 +1871,7 @@ pub fn prepare(root: &Path) -> Result<PathBuf> {
 }
 
 /// Free bytes for unprivileged writes on the filesystem holding `path`.
-fn free_bytes(path: &Path) -> Result<u64> {
+pub(crate) fn free_bytes(path: &Path) -> Result<u64> {
     let st = rustix::fs::statvfs(path).with_context(|| format!("statvfs {}", path.display()))?;
     Ok(st.f_bavail * st.f_frsize)
 }
@@ -2297,11 +2303,31 @@ fn set_tier(root: &Path, ws: &Path, ram: bool, execute: bool) -> Result<ExitCode
         println!("out tier: ws/{id} is on tier {want} already");
         return Ok(ExitCode::SUCCESS);
     }
+    // ram -> pool moves the dir (delta::spill): the outputs and `built-from` of its last build stay
+    let spill = rec.is_some() && !ram;
     if !execute {
-        println!(
-            "out tier: would drop ws/{id} ({now}) and make it on tier {want} (dry run; add --execute)"
-        );
+        if spill {
+            println!(
+                "out tier: would spill ws/{id} (ram) to the pool: its merged view copied, outputs kept (dry run; add --execute)"
+            );
+        } else {
+            println!(
+                "out tier: would drop ws/{id} ({now}) and make it on tier {want} (dry run; add --execute)"
+            );
+        }
         return Ok(ExitCode::SUCCESS);
+    }
+    if spill {
+        match crate::delta::spill(ws, &id, cfg.disk.pool_min_free.value << 30)? {
+            crate::delta::Spilled::Moved(line) => {
+                println!("{line}");
+                println!("out tier: ws/{id} now on tier pool");
+                return Ok(ExitCode::SUCCESS);
+            }
+            crate::delta::Spilled::Lost(why) => println!(
+                "out tier: ws/{id}'s ram delta is lost ({why}): nothing to keep, dropped and made again"
+            ),
+        }
     }
     {
         let Some(_lock) = build_pool::try_lock_dir(ws, &id)? else {
@@ -2326,6 +2352,22 @@ fn set_tier(root: &Path, ws: &Path, ram: bool, execute: bool) -> Result<ExitCode
     }
     println!("out tier: ws/{id} now on tier {want}");
     Ok(ExitCode::SUCCESS)
+}
+
+/// The ids whose ram store dir prune keeps: a build dir holding a ram record, or a live checkout with no build dir yet (make_ram lays the store dir before the mount point). Stray: a checkout gone with no ram dir (a crash between dropping the mount point and the store dir, a checkout removed by hand), and a pool dir's leftover (delta::spill crashed before its last step).
+pub(crate) fn store_keep(ws: &Path, live: &BTreeSet<String>) -> Result<BTreeSet<String>> {
+    let mut keep: BTreeSet<String> = live
+        .iter()
+        .filter(|id| !dir_of(ws, id).exists())
+        .cloned()
+        .collect();
+    for (id, path) in build_dirs(ws)? {
+        // an unreadable record keeps its store dir: no upper is removed on a guess
+        if !matches!(crate::delta::record(&path), Ok(None)) {
+            keep.insert(id);
+        }
+    }
+    Ok(keep)
 }
 
 /// `out prune` without a flag: build dirs whose checkout is not in `live`, bases beyond the keep rule, and each live checkout's kept gate logs past [`red_logs::KEEP_RUNS`] (red_logs::prune); lists them, `execute` removes them. Returns what was removed and how many removals failed (a busy dir is skipped, not failed).
@@ -2432,9 +2474,7 @@ pub fn prune_dirs(ws: &Path, live: &BTreeSet<String>, execute: bool) -> Result<P
             }
         }
     }
-    // ram store dirs with neither a live checkout nor a build dir (a crash between dropping the mount point and the store dir, a checkout removed by hand)
-    let mut keep = live.clone();
-    keep.extend(build_dirs(ws)?.into_iter().map(|(id, _)| id));
+    let keep = store_keep(ws, live)?;
     // an unset store has no dirs to sweep: a store removed from workspace.toml keeps its strays until the line is back
     let strays = store
         .as_deref()
