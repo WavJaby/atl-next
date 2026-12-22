@@ -2,6 +2,7 @@
 //! `xtask test qemu`: the pinned QEMU's `qemu-<target>` (qemu.rs) against ground truth (QEMU bridge plan Q1).
 //!
 //! Hello: `xtask-harness/testdata/qemu/hello.c`, static bionic for the arch, built by the NDK clang; runs under the executable and must print `hello_expected`, which its C source computes. The version check (qemu::execute) runs ahead of it.
+//! tbinval (aarch64): `xtask-harness/testdata/qemu/tbinval.c` against the same executable; translated code must follow mprotect/munmap/remap/rewrites of its pages (QEMU patch 0009 relies on it).
 //! tcg smoke: the `TCG` programs of the arch's `qemu_target`, each by its `run-<name>` rule in QEMU's `tests/tcg/<target>-linux-user/Makefile`, with that rule's pass criterion (exit status, plus the `.ref` diff where the rule has one).
 //! Output: `<out>/qemu/<target>-linux-user/gate/`, one make log per tcg program.
 //! Break, by hand and reverted: an arches.toml `qemu_target` naming another target turns this gate red.
@@ -17,6 +18,9 @@ use crate::verdict::{Failure, Verdict};
 
 /// The hello program: a repo fixture, a stand-in for an NDK-built app executable (CLAUDE.md, C/C++ test fixtures).
 const HELLO_SRC: &str = "xtask-harness/testdata/qemu/hello.c";
+/// The translation-cache fixture (aarch64): mprotect, munmap, remap and rewrite of code pages.
+const TBINVAL_SRC: &str = "xtask-harness/testdata/qemu/tbinval.c";
+const TBINVAL_OK: &str = "tbinval: ok\n";
 /// Its stdout for `target`: the printf of hello.c (which prints the compiler's arch macro), with sum(1..=100) = 5050 (Gauss's formula, not the program's output).
 fn hello_expected(target: &str) -> String {
     format!("hello from static {target}: sum=5050\n")
@@ -46,6 +50,7 @@ struct Tcg {
 }
 
 /// aarch64 `fcvt`, `fcvt-fprcvt`: FP16 flag lines differ from `fcvt.ref`, same with gcc and clang hosts; cleared when the guest toolchain explains it (bionic fenv suspected, not verified). `gcsstr`: guest SIGSEGV; cleared when it passes.
+/// aarch64 `test-mmap`..`vma-pthread`: the multiarch mmap/mprotect/signal programs that guard QEMU patch 0009's invalidation invariant (`signals` and `tb-link` do not link: no `-lrt`/`-lpthread` in bionic).
 /// arm: the arm-specific programs of tests/tcg/arm/Makefile.target that build with the NDK clang; the 32-bit guest exercises patch 0006 (no reservation at -B 0, narrow mmap holes).
 const TCG: &[Tcg] = &[
     Tcg {
@@ -65,6 +70,13 @@ const TCG: &[Tcg] = &[
             "sve-ioctls",
             "pauth-1",
             "mte-1",
+            "test-mmap",
+            "prot-none",
+            "segfault",
+            "sigbus",
+            "sigreturn-sigmask",
+            "munmap-pthread",
+            "vma-pthread",
         ],
         known_red: &["fcvt", "fcvt-fprcvt", "gcsstr"],
     },
@@ -103,10 +115,14 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let gate = b.dir.join("gate");
     std::fs::create_dir_all(&gate).with_context(|| format!("creating {}", gate.display()))?;
     let mut fails = Vec::new();
-    // the version check (qemu::execute), the hello program, and each smoke program
-    let checks = 2 + tcg_set.smoke.len();
+    // the version check (qemu::execute), the hello program, tbinval where the target has it, and each smoke program
+    let tbinval = b.target == "aarch64";
+    let checks = 2 + usize::from(tbinval) + tcg_set.smoke.len();
     if let Err(e) = hello(root, &b, &exe, &gate) {
         fails.push(Failure::step("hello", format!("{e:#}")));
+    }
+    if tbinval && let Err(e) = tbinval_run(root, &b, &exe, &gate) {
+        fails.push(Failure::step("tbinval", format!("{e:#}")));
     }
     for name in tcg_set.smoke {
         if let Err(e) = tcg(&b, &gate, name) {
@@ -129,9 +145,28 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
 
 /// Builds the hello program for the arch's bionic and checks what `exe` prints for it.
 fn hello(root: &Path, b: &Build, exe: &Path, gate: &Path) -> Result<()> {
+    let want = hello_expected(&b.target);
+    guest_program(root, b, exe, gate, HELLO_SRC, "hello", &want)
+}
+
+/// Guest page-permission and code-change checks (`TBINVAL_SRC`): cached translations must follow mprotect, munmap, remap and rewrites; the guest prints `TBINVAL_OK` itself.
+fn tbinval_run(root: &Path, b: &Build, exe: &Path, gate: &Path) -> Result<()> {
+    guest_program(root, b, exe, gate, TBINVAL_SRC, "tbinval", TBINVAL_OK)
+}
+
+/// Builds `src` (a repo fixture) static for the arch's bionic as `gate/<name>` and checks that `exe` runs it to exit 0 printing exactly `want`.
+fn guest_program(
+    root: &Path,
+    b: &Build,
+    exe: &Path,
+    gate: &Path,
+    src: &str,
+    name: &str,
+    want: &str,
+) -> Result<()> {
     let ndk = crate::ndk::default_ndk(root)?;
-    let bin = gate.join("hello");
-    let src = root.join(HELLO_SRC);
+    let bin = gate.join(name);
+    let src = root.join(src);
     let status = NdkTarget::new(root, &ndk, &b.arch, GUEST_API)?
         .cmd("clang")
         .args(["-static", "-O2", "-Wall", "-Werror", "-o"])
@@ -145,14 +180,13 @@ fn hello(root: &Path, b: &Build, exe: &Path, gate: &Path) -> Result<()> {
         .arg(&bin)
         .output()
         .with_context(|| format!("running {}", exe.display()))?;
+    let got = String::from_utf8_lossy(&out.stdout);
     ensure!(
         out.status.success(),
-        "{} exited {}",
+        "{} exited {}, stdout {got:?}",
         exe.display(),
         out.status
     );
-    let got = String::from_utf8_lossy(&out.stdout);
-    let want = hello_expected(&b.target);
     ensure!(got == want, "stdout {got:?}, expected {want:?}");
     Ok(())
 }
