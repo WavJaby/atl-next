@@ -793,7 +793,7 @@ pub fn forward_socket(host: &str, local: &Path, remote: &str) -> Result<Option<C
     }
 }
 
-/// The Wayland display a test run on target `host` gets, and why ([`test_probe_script`], read only): the run's own headless labwc wherever the target has labwc, whatever the session has (decision 2026-11-23); else the session's one socket; else headless.
+/// The Wayland display a test run (and `run-apk --headless`) on target `host` gets, and why ([`test_probe_script`], read only): the run's own headless labwc wherever the target has labwc, whatever the session has (decision 2026-11-23); else the session's one socket; else headless.
 pub fn probe_test_display(host: &str) -> Result<(Display, String)> {
     parse_probe(&Host::parse(host)?.run_script(&test_probe_script(SESSION_DIR))?)
 }

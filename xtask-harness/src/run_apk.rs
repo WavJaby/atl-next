@@ -290,9 +290,25 @@ pub struct RemoteArgs {
     /// Refused on a session's own Wayland display, and by name when none of them is there. Installs nothing.
     #[arg(long, value_name = "PORT", num_args = 0..=1, default_missing_value = "5900")]
     view: Option<u16>,
+    /// The window on the run's own headless labwc whatever session the target has, as test runs get it: for a measurement, since a session's blanked or occluded output takes about one frame a second. Refused where the target has no labwc.
+    #[arg(long, conflicts_with_all = ["scenario", "interactive"])]
+    headless: bool,
     /// labwc's render node on the run's own headless labwc (`WLR_RENDER_DRM_DEVICE`): `/dev/dri/renderD<n>`, e.g. sifive's on-chip PowerVR `renderD128` (its GTX 1050 is `renderD129`). Refused where the window is on the session's or an X11 nest's labwc, which the run does not start.
     #[arg(long, value_name = "NODE", value_parser = remote::parse_render_node, conflicts_with = "scenario")]
     render_node: Option<Box<str>>,
+}
+
+/// The probed display can show the window, and is the run's own labwc when `--headless` asked for it.
+fn check_display(headless: bool, display: remote::Display, why: &str) -> Result<()> {
+    ensure!(
+        display != remote::Display::Headless,
+        "remote run-apk: the target has no display for the window: {why}"
+    );
+    ensure!(
+        !headless || display == remote::Display::NestedHeadless,
+        "remote run-apk --headless: the target has no labwc for the run's own display, only {why}"
+    );
+    Ok(())
 }
 
 /// A control's name and the run-apk flag it sets.
@@ -1156,11 +1172,12 @@ pub fn remote(root: &Path, a: &RemoteArgs) -> Result<ExitCode> {
     }
     let _ = std::fs::remove_dir_all(run.scratch.join(remote::PW_SAMPLES));
     // the window needs a display: the session's, the run's own headless labwc, or labwc nested in its X11 session (remote.rs Display)
-    let (display, why) = remote::probe_display(&a.host)?;
-    ensure!(
-        display != remote::Display::Headless,
-        "remote run-apk: the target has no display for the window: {why}"
-    );
+    let (display, why) = if a.headless {
+        remote::probe_test_display(&a.host)?
+    } else {
+        remote::probe_display(&a.host)?
+    };
+    check_display(a.headless, display, &why)?;
     println!("remote run-apk: display: {why}");
     // the viewing ladder (remote.rs View): wayvnc on the run's headless labwc, else a run-owned Xvnc, else x0vncserver on the X session; the chosen server's display replaces the probed one
     let view = a
@@ -2566,7 +2583,7 @@ fn finish(
     {
         println!("run-apk: {line}");
     }
-    for line in fps_summary(app) {
+    for line in fps_summary(app).into_iter().chain(shown_summary(app)) {
         println!("run-apk: {line}");
     }
     println!("run-apk: logs {}", xtask::out::host(log_dir).display());
@@ -2617,6 +2634,46 @@ fn fps_summary(app: &str) -> Vec<String> {
             )
         })
         .collect()
+}
+
+/// Frames the app produced against frames its window showed, from the `composer: counters` totals: `fps shown=<f> produced=<f> frames shown=<n> of <n> [flag]`. None: no scene reached a window.
+/// Produced = scenes published to a window (taken + dropped), not buffers: a scene may latch buffers of several layers.
+/// Rates cover the intervals between counters lines in which a scene was published, so an idle app's quiet time counts in neither.
+///
+/// Flag: more scenes dropped than shown. The composer holds its latch while a scene is untaken and publishes over it only past `BACKPRESSURE_BOUND_NS` (atl-composer host.rs), so a window that takes drops next to none at any app speed.
+/// With the majority dropped the typical frame was never seen: the shown rate is the display's (blanked, occluded), not the app's.
+fn shown_summary(app: &str) -> Option<String> {
+    // (stamp ms, shown, produced) per counters line
+    let totals: Vec<(u64, u64, u64)> = app
+        .lines()
+        .filter(|l| l.contains("composer: counters "))
+        .filter_map(|l| {
+            let count = |key| crate::composer::field(l, key);
+            let produced = count("scenes_taken")? + count("scenes_dropped")?;
+            Some((stamp_of(l)?, presented_of(l), produced))
+        })
+        .collect();
+    let &(_, shown, produced) = totals.last().filter(|t| t.2 > 0)?;
+    let (mut ms, mut shown_in, mut produced_in) = (0, 0, 0);
+    for w in totals.windows(2).filter(|w| w[1].2 > w[0].2) {
+        ms += w[1].0.saturating_sub(w[0].0);
+        shown_in += w[1].1.saturating_sub(w[0].1);
+        produced_in += w[1].2 - w[0].2;
+    }
+    let rate = |frames: u64| match ms {
+        0 => "?".to_owned(),
+        ms => format!("{:.1}", frames as f64 * MS_PER_S as f64 / ms as f64),
+    };
+    let flag = if produced - shown > shown {
+        " SHOWN FAR BELOW PRODUCED: the display dropped most frames, the shown fps is not the app's speed"
+    } else {
+        ""
+    };
+    Some(format!(
+        "fps shown={} produced={} frames shown={shown} of {produced}{flag}",
+        rate(shown_in),
+        rate(produced_in)
+    ))
 }
 
 /// Microseconds per second: the unit of the fps line's `elapsed_us`.
@@ -3311,6 +3368,69 @@ mod tests {
         );
         // the five rated windows: (45 + 44 + 9 + 23 + 8) / 5
         assert!((fps_mean(app).expect("rated") - 25.8).abs() < 1e-9);
+    }
+
+    /// Counters 10 s apart. QiLai's blanked desktop: 66 scenes, 10 taken -> 1.0 shown, 6.6 produced, flagged. sifive: 80 of 81 taken -> 8.0 and 8.1, no flag.
+    /// Half dropped is not a majority: no flag; a refused take was not shown and tips it. An interval without a new scene (100 s idle) is in neither rate.
+    #[test]
+    fn shown_summary_flags_a_display_that_drops_most_frames() {
+        let line = |s: u64, taken: u64, dropped: u64, refused: u64| {
+            format!(
+                "{s}.000 INFO composer: counters ticks=9 scenes={} scenes_taken={taken} scenes_dropped={dropped} presents_refused={refused}\n",
+                taken + dropped
+            )
+        };
+        let run = |rows: &[(u64, u64, u64, u64)]| {
+            let app: String = rows.iter().map(|&(s, t, d, r)| line(s, t, d, r)).collect();
+            shown_summary(&app)
+        };
+        let blanked = run(&[(100, 0, 0, 0), (110, 10, 56, 0)]).unwrap();
+        assert!(
+            blanked.starts_with(
+                "fps shown=1.0 produced=6.6 frames shown=10 of 66 SHOWN FAR BELOW PRODUCED"
+            ),
+            "{blanked}"
+        );
+        assert_eq!(
+            run(&[(100, 0, 0, 0), (110, 80, 1, 0)]).unwrap(),
+            "fps shown=8.0 produced=8.1 frames shown=80 of 81"
+        );
+        assert_eq!(
+            run(&[(100, 0, 0, 0), (110, 40, 40, 0)]).unwrap(),
+            "fps shown=4.0 produced=8.0 frames shown=40 of 80"
+        );
+        assert!(
+            run(&[(100, 0, 0, 0), (110, 40, 40, 1)])
+                .unwrap()
+                .contains("shown=39 of 80 SHOWN FAR BELOW")
+        );
+        assert_eq!(
+            run(&[
+                (100, 0, 0, 0),
+                (110, 80, 0, 0),
+                (210, 80, 0, 0),
+                (220, 160, 0, 0)
+            ])
+            .unwrap(),
+            "fps shown=8.0 produced=8.0 frames shown=160 of 160"
+        );
+        // no window took or dropped a scene (headless), and no counters at all
+        assert_eq!(run(&[(100, 0, 0, 0), (110, 0, 0, 0)]), None);
+        assert_eq!(shown_summary(""), None);
+    }
+
+    /// `--headless` takes only the run's own labwc: a target without one is refused, never put on the session; without the flag every display that shows the window is fine.
+    #[test]
+    fn headless_run_apk_refuses_another_display() {
+        use remote::Display;
+        assert!(check_display(true, Display::NestedHeadless, "").is_ok());
+        let err = check_display(true, Display::Session, "the session").unwrap_err();
+        assert!(
+            format!("{err}").contains("no labwc") && format!("{err}").contains("the session"),
+            "{err}"
+        );
+        assert!(check_display(false, Display::NestedX11, "").is_ok());
+        assert!(check_display(false, Display::Headless, "").is_err());
     }
 
     /// The sifive case: 3 frames at 0, 499, 998 ms close at 1497 ms; the old line said `presented=3`. fps = 3 / 1.497 s = 1000 / 499.
