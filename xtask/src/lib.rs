@@ -42,6 +42,7 @@ pub mod gtk_imports;
 pub mod harness;
 pub mod host_art;
 pub mod host_disk;
+pub mod host_lock;
 pub mod isa_gate;
 pub mod isa_tiers;
 pub mod keepset;

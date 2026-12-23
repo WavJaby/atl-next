@@ -59,6 +59,14 @@ pub fn holder_of(what: &str, target: Option<&Path>) -> Option<String> {
 
 /// Who holds an exclusive flock on `file`: `pid <n> <command line>`, from `/proc/locks` (matched by device and inode) and `/proc/<n>/cmdline`.
 pub fn holder(file: &Path) -> Option<String> {
+    let pid = holder_pid_of(file)?;
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let command = String::from_utf8_lossy(&cmdline).replace('\0', " ");
+    Some(format!("pid {pid} {}", command.trim()))
+}
+
+/// The pid that took the exclusive flock on `file`, from `/proc/locks`; it may be gone while a child keeps the lock.
+pub(crate) fn holder_pid_of(file: &Path) -> Option<u32> {
     let meta = std::fs::metadata(file).ok()?;
     let key = format!(
         "{:02x}:{:02x}:{}",
@@ -66,10 +74,7 @@ pub fn holder(file: &Path) -> Option<String> {
         rustix::fs::minor(meta.dev()),
         meta.ino()
     );
-    let pid = holder_pid(&std::fs::read_to_string("/proc/locks").ok()?, &key)?;
-    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    let command = String::from_utf8_lossy(&cmdline).replace('\0', " ");
-    Some(format!("pid {pid} {}", command.trim()))
+    holder_pid(&std::fs::read_to_string("/proc/locks").ok()?, &key)
 }
 
 /// The pid of the exclusive holder of `key` (`maj:min:inode`) in `/proc/locks` text: `3: FLOCK  ADVISORY  WRITE 3553140 00:57:17161404 0 EOF`.
