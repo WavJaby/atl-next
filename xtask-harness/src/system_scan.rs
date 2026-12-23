@@ -1476,7 +1476,8 @@ fn install_session_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode
     )
     .is_ok();
     // the store was on screen when its update stopped it: the desktop default starts it again, with no `control start`
-    let updated = |t: &str| t.contains("AtlSession: updated version=2");
+    // its last line: the run stops right after, and the rows below read the version line before it too
+    let updated = |t: &str| t.contains("AtlSession: updated storage");
     outcome &= until_child(
         &Wait::log(
             "system-scan-install-session-relaunch",
