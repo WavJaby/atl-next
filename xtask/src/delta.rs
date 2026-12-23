@@ -725,7 +725,7 @@ fn may_bypass(class: Class, head_payload: Option<&str>) -> bool {
 /// Waiting: one FIFO [`crate::ticket`] per waiter in [`queue_dir`], judged only at the head ([`may_bypass`] excepted, counter `delta-bypass`). Wait always queues; Refuse and Held queue only for an existing ram dir (`keep`; a new dir takes the pool). NeverFits never waits.
 /// A process inside land's queue ([`inside_land_queue`]) and the land checkout never join the FIFO: the land queue waits for them, and a FIFO head waiting on land's hold would wait for them in turn. They poll a Wait (others' reservations end without them); inside the queue Refuse and Held return at once.
 /// Nothing is held while waiting (admit gate released between polls, no reservation, no mount lock: `enter` takes the lock after admission), so land's own admission and the land queue's commands in this checkout proceed. No timeout: an endless wait shows in `atl-job status`. A line per state change (`out: delta ws/<id>: waiting ...`, naming the store's holders from `store`), counter `delta-wait` once per wait.
-/// Eviction ([`evict_for`]): a FIFO participant's or land's Wait/Refuse/Held short of room evicts idle checkouts' uppers before it waits on them. Land evicts first: it is not queued, so it judges at its own poll rather than behind the FIFO, and it takes victims in the same order (longest idle first). A process inside land's queue that is not land never evicts (it carries no ticket, and the queue waits for its commands).
+/// Eviction ([`evict_for`]): a FIFO participant's or land's Wait/Refuse/Held short of room evicts idle checkouts' uppers (none a living job pins, [`victims`]) before it waits on them. Land evicts first: it is not queued, so it judges at its own poll rather than behind the FIFO, and it takes victims in the same order (longest idle first). A process inside land's queue that is not land never evicts (it carries no ticket, and the queue waits for its commands).
 #[allow(clippy::too_many_arguments)]
 fn admit_keeping(
     ws: &Path,
@@ -921,14 +921,19 @@ struct Victim {
     idle: std::time::Duration,
 }
 
-/// The ram dirs of `store` an admission by `me` may evict, longest idle first. Eligible: owned by `ws`; its record names `store`; its `used` stamp holds a size (written at each command's end; no stamp = unknown size = not eligible); its mount lock free (no command runs in it); not in `skip` (queued, reserving), not `me`, not land, not a dot name (`.run`, `.evict-` leftovers).
+/// The ram dirs of `store` an admission by `me` may evict, longest idle first. Eligible: owned by `ws`; its record names `store`; its `used` stamp holds a size (written at each command's end; no stamp = unknown size = not eligible); its mount lock free (no command runs in it); not pinned by a living job ([`pinned`]) other than the caller's; land's only while land is inactive; not in `skip` (queued, reserving), not `me`, not a dot name (`.run`, `.evict-` leftovers).
+/// The caller's own job's pin does not count: that job is the one waiting on the store, so nothing releases an upper it holds until it is admitted.
 fn victims(ws: &Path, store: &Path, me: &str, skip: &HashSet<String>) -> Result<Vec<Victim>> {
     let rd = std::fs::read_dir(store).with_context(|| format!("reading {}", store.display()))?;
+    let my_job = Lease::mine().map(|l| l.sid);
     let mut found = Vec::new();
     for e in rd.flatten() {
         let id = e.file_name().to_string_lossy().into_owned();
         let sd = e.path();
-        if id.starts_with('.') || id == me || id == out::LAND_ID || skip.contains(&id) {
+        if id.starts_with('.') || id == me || skip.contains(&id) {
+            continue;
+        }
+        if id == out::LAND_ID && land_active(ws)? {
             continue;
         }
         if !sd.join("upper").is_dir() || !owned(&sd, ws) {
@@ -942,14 +947,17 @@ fn victims(ws: &Path, store: &Path, me: &str, skip: &HashSet<String>) -> Result<
         {
             continue;
         }
-        let stamp = sd.join(USED);
-        let Some(raw) = std::fs::read_to_string(&stamp)
-            .ok()
-            .and_then(|t| t.trim().parse::<u64>().ok())
-        else {
+        let used = read_used(&sd);
+        let Some(raw) = used.raw else {
             continue;
         };
-        let Some(idle) = std::fs::metadata(&stamp)
+        if used
+            .lease
+            .is_some_and(|l| Some(l.sid) != my_job && pinned(l))
+        {
+            continue;
+        }
+        let Some(idle) = std::fs::metadata(sd.join(USED))
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.elapsed().ok())
@@ -1039,7 +1047,7 @@ fn evict_for(
     }))
 }
 
-/// The store's deltas other than `me`, largest first: `<id> <GiB> GiB running|idle <min> min` (running = its mount lock is held; idle since its `used` stamp, [`USED`]). What the PM acts on while a build waits.
+/// The store's deltas other than `me`, largest first: `<id> <GiB> GiB queued|running|idle <min> min|pinned by session <sid> (<cmd>), idle <min> min` (running = its mount lock is held; idle since its `used` stamp, [`USED`]; pinned = its job lives, [`pinned`]). What the PM acts on while a build waits.
 fn held_by(ws: &Path, store: &Path, me: &str) -> String {
     let Ok(rd) = std::fs::read_dir(store) else {
         return format!("{} unreadable", store.display());
@@ -1068,7 +1076,14 @@ fn held_by(ws: &Path, store: &Path, me: &str) -> String {
                 .ok()
                 .and_then(|t| t.elapsed().ok())
                 .map_or_else(|| "?".to_owned(), |d| (d.as_secs() / 60).to_string());
-            format!("idle {mins} min")
+            match read_used(&e.path()).lease.filter(|l| pinned(*l)) {
+                Some(l) => format!(
+                    "pinned by session {} ({}), idle {mins} min",
+                    l.sid,
+                    job_cmd(l.sid)
+                ),
+                None => format!("idle {mins} min"),
+            }
         };
         rows.push((size, format!("{id} {:.1} GiB {state}", gib(size))));
     }
@@ -1082,8 +1097,110 @@ fn held_by(ws: &Path, store: &Path, me: &str) -> String {
         .join(", ")
 }
 
-/// Stamp in a store dir (`<store>/<id>/used`), touched at the end of every ram command: a delta's idle time in the wait line ([`held_by`]).
+/// Stamp in a store dir (`<store>/<id>/used`, [`stamp_used`]): line 1 the whole upper's bytes (`?` = not known yet), line 2 `sid=<sid> start=<ticks>`, the job's lease (absent = none). A build command writes it at its start (lease) and every ram command at its end (size); its mtime is the delta's idle time.
 const USED: &str = "used";
+
+/// The job an upper belongs to, the last one that built in it: a POSIX session (atl-job setsids each job; a `w` call and the land queue's job are their own), with its leader's start time, since a later process may reuse the pid.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Lease {
+    sid: u32,
+    start: u64,
+}
+
+impl Lease {
+    /// This process's job. None when the leader is already gone: no lease then.
+    fn mine() -> Option<Lease> {
+        let sid = rustix::process::getsid(None).ok()?.as_raw_nonzero().get();
+        let sid = u32::try_from(sid).ok()?;
+        Some(Lease {
+            sid,
+            start: proc_stat(sid)?.start,
+        })
+    }
+}
+
+/// The fields of `/proc/<pid>/stat` a lease reads.
+struct ProcStat {
+    zombie: bool,
+    sid: u32,
+    /// Clock ticks after boot.
+    start: u64,
+}
+
+fn proc_stat(pid: u32) -> Option<ProcStat> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // field 2, the command name, is in parentheses and may hold spaces or `)`: count from the last `)`
+    let mut f = text.get(text.rfind(')')? + 2..)?.split_whitespace();
+    let zombie = f.next()? == "Z"; // field 3
+    let sid = f.nth(2)?.parse().ok()?; // field 6
+    let start = f.nth(15)?.parse().ok()?; // field 22
+    Some(ProcStat { zombie, sid, start })
+}
+
+/// The live (not zombie) processes of session `sid`.
+fn session_members(sid: u32) -> impl Iterator<Item = u32> {
+    std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+        .filter(move |pid| proc_stat(*pid).is_some_and(|s| s.sid == sid && !s.zombie))
+}
+
+/// Whether the job of `lease` lives: its leader, or with the leader gone any process left in the session (the kernel reuses no pid that is still a session id). A leader pid with another start time is a reused pid: not this job.
+fn pinned(lease: Lease) -> bool {
+    match proc_stat(lease.sid) {
+        Some(s) if s.start != lease.start => false,
+        Some(s) if !s.zombie => true,
+        _ => session_members(lease.sid).next().is_some(),
+    }
+}
+
+/// What names the job of session `sid` in a wait line: its oldest-pid member below the leader (atl-job's leader is a generic wrapper, its child names the job), else the leader.
+fn job_cmd(sid: u32) -> String {
+    const WIDTH: usize = 80;
+    let pid = session_members(sid)
+        .filter(|p| *p != sid)
+        .min()
+        .unwrap_or(sid);
+    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    let cmd = String::from_utf8_lossy(&raw).replace('\0', " ");
+    cmd.trim().chars().take(WIDTH).collect()
+}
+
+#[derive(Default)]
+struct Used {
+    raw: Option<u64>,
+    lease: Option<Lease>,
+}
+
+/// The stamp of store dir `sd` ([`USED`]); empty when there is none.
+fn read_used(sd: &Path) -> Used {
+    let text = std::fs::read_to_string(sd.join(USED)).unwrap_or_default();
+    let mut lines = text.lines();
+    let raw = lines.next().and_then(|l| l.trim().parse().ok());
+    let lease = lines.next().and_then(|l| {
+        let (sid, start) = l.strip_prefix("sid=")?.split_once(" start=")?;
+        Some(Lease {
+            sid: sid.parse().ok()?,
+            start: start.parse().ok()?,
+        })
+    });
+    Used { raw, lease }
+}
+
+/// Rewrites the stamp of `sd`, a None keeping what it holds: a command that grows nothing ends with no lease of its own, so a status read between a job's steps leaves the job's pin.
+fn stamp_used(sd: &Path, raw: Option<u64>, lease: Option<Lease>) -> std::io::Result<()> {
+    let old = read_used(sd);
+    let mut text = raw
+        .or(old.raw)
+        .map_or_else(|| "?".to_owned(), |r| r.to_string());
+    text.push('\n');
+    if let Some(l) = lease.or(old.lease) {
+        text.push_str(&format!("sid={} start={}\n", l.sid, l.start));
+    }
+    std::fs::write(sd.join(USED), text)
+}
 
 /// Whether this process inherited `out/land.lock`: the queue's fd reaches every process it starts, and the lock lives while any of them does. The queue waits for such a process, so it must not wait for the queue. No lock file: no land yet.
 fn inside_land_queue(ws: &Path) -> Result<bool> {
@@ -1566,6 +1683,9 @@ pub fn enter(
     } else {
         cmd.env(ENV, "in");
     }
+    // the job takes the upper before its build runs: from here to the job's end no admission of another job evicts it (a command that grows nothing takes none)
+    let lease = class.and_then(|_| Lease::mine());
+    let _ = stamp_used(&store.join(&id), None, lease);
     // the growth sample: own part of the upper before and after, the reservation still held (a build only)
     let before = class
         .map(|c| own_bytes(&upper, c, cross_host, &dirs))
@@ -1578,7 +1698,7 @@ pub fn enter(
         .transpose()?;
     // the whole upper's size at this command's end, under the mount lock: the `used` stamp (idle time in the wait lines, sizes for eviction, the re-walk signal of own_at); a lost stamp only shows the upper's mtime
     let total = own_bytes(&upper, Class::Small, None, &[])?;
-    let _ = std::fs::write(store.join(&id).join(USED), format!("{total}\n"));
+    let _ = stamp_used(&store.join(&id), Some(total), lease);
     if let (Some(before), Some(after)) = (before, after) {
         let (line, over) = growth(&id, before, after, need.raw);
         println!("{line}");
@@ -3217,6 +3337,164 @@ mod tests {
         assert!(why.starts_with("evicted: for ws/a native build"), "{why}");
         std::fs::remove_dir_all(&ws).unwrap();
         std::fs::remove_dir_all(&store_dir).unwrap();
+    }
+
+    /// A job of its own: `setsid sleep 300`, a session leader alive until the guard drops.
+    fn job() -> (Sleeper, Lease) {
+        let c = Sleeper(
+            Command::new("setsid")
+                .args(["sleep", "300"])
+                .spawn()
+                .unwrap(),
+        );
+        // exec of `sleep` comes after setsid: from then the session is the child's own. No timeout: the exec always follows.
+        let cmdline = format!("/proc/{}/cmdline", c.id());
+        while !std::fs::read(&cmdline).unwrap().starts_with(b"sleep\0") {
+            std::thread::yield_now();
+        }
+        let lease = lease_of(c.id());
+        (c, lease)
+    }
+
+    fn lease_of(pid: u32) -> Lease {
+        let s = proc_stat(pid).expect("a live process");
+        assert_eq!(s.sid, pid, "fixture: not a session leader");
+        Lease {
+            sid: pid,
+            start: s.start,
+        }
+    }
+
+    /// Ids [`victims`] offers an admission by checkout `a`.
+    fn evictable(ws: &Path, store: &Path) -> Vec<String> {
+        victims(ws, store, "a", &HashSet::new())
+            .unwrap()
+            .into_iter()
+            .map(|v| v.id)
+            .collect()
+    }
+
+    /// The upper of a job that lives between its steps (no command, no ticket) is never offered, and the wait line names the job. Break (`pinned` always false): red.
+    #[test]
+    fn a_living_jobs_upper_is_not_evicted() {
+        let ws = fresh_ws("pinned");
+        let store_dir = fresh_store("pinned");
+        idle_ram_dir(&ws, &store_dir, "v", 8 * GIB, 60);
+        idle_ram_dir(&ws, &store_dir, "free", 8 * GIB, 1);
+        let (_job, lease) = job();
+        stamp_used(&store_dir.join("v"), None, Some(lease)).unwrap();
+        assert_eq!(evictable(&ws, &store_dir), ["free"]);
+        let line = held_by(&ws, &store_dir, "a");
+        let want = format!("pinned by session {} (sleep 300), idle 0 min", lease.sid);
+        assert!(line.contains(&format!("v 0.0 GiB {want}")), "{line}");
+        std::fs::remove_dir_all(&ws).unwrap();
+        std::fs::remove_dir_all(&store_dir).unwrap();
+    }
+
+    /// A finished job pins nothing; nor does a later process on its pid (the start time differs). Break (pid alive = pinned): the reused-pid row is red.
+    #[test]
+    fn a_dead_or_reused_session_is_evicted() {
+        let ws = fresh_ws("dead-job");
+        let store_dir = fresh_store("dead-job");
+        idle_ram_dir(&ws, &store_dir, "dead", 8 * GIB, 60);
+        idle_ram_dir(&ws, &store_dir, "reused", 8 * GIB, 1);
+        let (mut done, dead) = job();
+        done.kill().unwrap();
+        done.wait().unwrap();
+        stamp_used(&store_dir.join("dead"), None, Some(dead)).unwrap();
+        let (_live, lease) = job();
+        let earlier = Lease {
+            start: lease.start - 1,
+            ..lease
+        };
+        stamp_used(&store_dir.join("reused"), None, Some(earlier)).unwrap();
+        let mut got = evictable(&ws, &store_dir);
+        got.sort();
+        assert_eq!(got, ["dead", "reused"]);
+        std::fs::remove_dir_all(&ws).unwrap();
+        std::fs::remove_dir_all(&store_dir).unwrap();
+    }
+
+    /// A job whose leader exited lives as long as a process stays in its session. Break (leader only): red.
+    #[test]
+    fn a_job_outlives_its_session_leader() {
+        struct Member(rustix::process::Pid);
+        impl Drop for Member {
+            fn drop(&mut self) {
+                let _ = rustix::process::kill_process(self.0, rustix::process::Signal::KILL);
+            }
+        }
+        let mut leader = Sleeper(
+            Command::new("setsid")
+                .args(["sh", "-c", "sleep 300 >/dev/null 2>&1 & echo $!; read _"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut line = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(leader.stdout.take().unwrap()),
+            &mut line,
+        )
+        .unwrap();
+        let pid = line.trim().parse().expect("the member's pid");
+        let member = Member(rustix::process::Pid::from_raw(pid).expect("a pid"));
+        let lease = lease_of(leader.id());
+        drop(leader.stdin.take());
+        leader.wait().unwrap();
+        assert!(pinned(lease), "a member is left");
+        drop(member);
+        // SIGKILL is asynchronous; a zombie already counts as gone. No timeout: a killed sleep ends.
+        while pinned(lease) {
+            std::thread::yield_now();
+        }
+    }
+
+    /// The job that asks is itself waiting on the store: its own pin holds nothing back, or a job over two checkouts would wait for itself. Break (own pin counts): red.
+    #[test]
+    fn the_callers_own_pin_does_not_count() {
+        let ws = fresh_ws("own-job");
+        let store_dir = fresh_store("own-job");
+        idle_ram_dir(&ws, &store_dir, "mine", 8 * GIB, 60);
+        let mine = Lease::mine().expect("this process's session leader lives");
+        stamp_used(&store_dir.join("mine"), None, Some(mine)).unwrap();
+        assert!(pinned(mine));
+        assert_eq!(evictable(&ws, &store_dir), ["mine"]);
+        std::fs::remove_dir_all(&ws).unwrap();
+        std::fs::remove_dir_all(&store_dir).unwrap();
+    }
+
+    /// Land's upper is a victim between lands only. Break (land never, or always): red.
+    #[test]
+    fn lands_upper_is_evictable_only_while_land_is_inactive() {
+        let ws = fresh_ws("land-upper");
+        let store_dir = fresh_store("land-upper");
+        idle_ram_dir(&ws, &store_dir, out::LAND_ID, 8 * GIB, 60);
+        std::fs::create_dir_all(ws.join("out")).unwrap();
+        assert_eq!(evictable(&ws, &store_dir), [out::LAND_ID]);
+        let queue = hold_land_lock(&ws);
+        assert!(evictable(&ws, &store_dir).is_empty());
+        drop(queue);
+        std::fs::remove_dir_all(&ws).unwrap();
+        std::fs::remove_dir_all(&store_dir).unwrap();
+    }
+
+    /// The stamp's two facts are written apart: a command's start knows no size, one that grows nothing takes no lease, and neither erases the other's. Break (rewrite both): red.
+    #[test]
+    fn the_stamp_keeps_what_a_write_does_not_know() {
+        let sd = fresh_store("stamp");
+        let text = || std::fs::read_to_string(sd.join(USED)).unwrap();
+        let lease = Some(Lease { sid: 7, start: 11 });
+        stamp_used(&sd, None, lease).unwrap();
+        assert_eq!(text(), "?\nsid=7 start=11\n");
+        assert_eq!(read_used(&sd).raw, None);
+        stamp_used(&sd, Some(5), None).unwrap();
+        assert_eq!(text(), "5\nsid=7 start=11\n");
+        stamp_used(&sd, None, Some(Lease { sid: 8, start: 12 })).unwrap();
+        assert_eq!(text(), "5\nsid=8 start=12\n");
+        assert_eq!(read_used(&sd).lease, Some(Lease { sid: 8, start: 12 }));
+        std::fs::remove_dir_all(&sd).unwrap();
     }
 
     /// A shortfall the idle total does not cover waits as before: p and q (2.05 GiB RAM each, 4.1 < 4.6) stay. Break (evicts anyway): red.
