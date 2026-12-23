@@ -35,7 +35,6 @@ use atl_parcelables::android::app::SyncNotedAppOp;
 use atl_parcelables::android::app::servertransaction::ClientTransaction;
 use atl_parcelables::android::app::usage::{StorageStats, UsageEvents, UsageEventsQuery};
 use atl_parcelables::android::app::{Notification, NotificationChannel, NotificationChannelGroup};
-use atl_parcelables::notification_parts::{Notification_BubbleMetadata, RemoteInput};
 use atl_parcelables::android::content::pm::{
     ActivityInfo, ApplicationInfo, Checksum, ConfigurationInfo, InstallSourceInfo,
     InstrumentationInfo, PackageInfo, PackageInstaller_SessionInfo, PackageInstaller_SessionParams,
@@ -84,6 +83,7 @@ use atl_parcelables::com::android::internal::inputmethod::{
 use atl_parcelables::java::io::FileDescriptor;
 use atl_parcelables::java::lang::CharSequence;
 use atl_parcelables::java::util::{List, Map, TypedMap};
+use atl_parcelables::notification_parts::{Notification_BubbleMetadata, RemoteInput};
 use atl_parcelables::parts::{ParsedIntentInfo, Part};
 use atl_parcelables::usage_stats::UsageStats;
 use binder::binder_impl::{BorrowedParcel, Parcel, UnstructuredParcelable};
@@ -280,7 +280,9 @@ fn copy_class(
         "android.app.PendingIntent" => copy_as::<PendingIntent>(src, dst),
         "android.content.IntentSender" => copy_as::<IntentSender>(src, dst),
         "android.app.Notification" => copy_as::<Notification>(src, dst),
-        "android.app.Notification$BubbleMetadata" => copy_as::<Notification_BubbleMetadata>(src, dst),
+        "android.app.Notification$BubbleMetadata" => {
+            copy_as::<Notification_BubbleMetadata>(src, dst)
+        }
         "android.app.RemoteInput" => copy_as::<RemoteInput>(src, dst),
         "android.view.InputChannel" => copy_as::<InputChannel>(src, dst),
         "android.view.PointerIcon" => copy_as::<PointerIcon>(src, dst),
@@ -496,7 +498,9 @@ fn round_trip(class: &str, input: &[u8], mode: i32) -> Result<Vec<u8>, String> {
         "android.app.ContentProviderHolder" => round_trip_as::<ContentProviderHolder>(input, mode),
         "android.app.PendingIntent" => round_trip_as::<PendingIntent>(input, mode),
         "android.app.Notification" => round_trip_as::<Notification>(input, mode),
-        "android.app.Notification$BubbleMetadata" => round_trip_as::<Notification_BubbleMetadata>(input, mode),
+        "android.app.Notification$BubbleMetadata" => {
+            round_trip_as::<Notification_BubbleMetadata>(input, mode)
+        }
         "android.app.RemoteInput" => round_trip_as::<RemoteInput>(input, mode),
         "android.app.SyncNotedAppOp" => round_trip_as::<SyncNotedAppOp>(input, mode),
         "android.app.usage.StorageStats" => round_trip_as::<StorageStats>(input, mode),

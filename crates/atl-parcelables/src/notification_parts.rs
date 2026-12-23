@@ -88,7 +88,10 @@ fn r_char_sequences(p: &In<'_>) -> Result<Option<Vec<Option<String>>>> {
     if n < 0 {
         return Ok(None);
     }
-    (0..n).map(|_| r_char_sequence(p)).collect::<Result<_>>().map(Some)
+    (0..n)
+        .map(|_| r_char_sequence(p))
+        .collect::<Result<_>>()
+        .map(Some)
 }
 
 /// Parcel.writeArraySet of Strings: -1 null, else the count and each as writeValue.
@@ -113,9 +116,12 @@ fn r_string_array_set(p: &In<'_>) -> Result<Option<Vec<String>>> {
     (0..n)
         .map(|_| {
             if r_i32(p)? != VAL_STRING {
-                return Err(crate::refuse("android.app.RemoteInput.allowedDataTypes (value type)"));
+                return Err(crate::refuse(
+                    "android.app.RemoteInput.allowedDataTypes (value type)",
+                ));
             }
-            r_str16(p)?.ok_or_else(|| crate::refuse("android.app.RemoteInput.allowedDataTypes (null)"))
+            r_str16(p)?
+                .ok_or_else(|| crate::refuse("android.app.RemoteInput.allowedDataTypes (null)"))
         })
         .collect::<Result<_>>()
         .map(Some)
