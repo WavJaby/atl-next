@@ -4,12 +4,15 @@
 //! There is no length prefix, so the reader walks every field to find the end; the range it walked is kept as a sub-Parcel (bytes + binder/fd objects, Bundle's `Body`) and written back verbatim:
 //! byte- and object-exact without a writer per nested type. The class cookies (allowlist token, PendingIntent cookie) are Java-side state only; the token itself is the strong binder in the range.
 //! Nested types without a codec are refused (counted) when present, since the end of the parcel cannot be found past them: RemoteViews (tickerView, contentView, bigContentView, headsUpContentView),
-//! BubbleMetadata, Action.RemoteInput, Icon's ColorStateList tint. A Notification.Builder notification for targetSdk >= N carries none of them (Builder.build makes RemoteViews only below N).
+//! Icon's ColorStateList tint. A Notification.Builder notification for targetSdk >= N carries none of them (Builder.build makes RemoteViews only below N).
+//! BubbleMetadata and Action.RemoteInput are read by their codecs and kept in the raw range; nothing here reads FLAG_BUBBLE, so a bubble posts as a plain notification.
 
 use binder::ParcelFileDescriptor;
 use binder::binder_impl::Parcel;
 
+use crate::codecs::android::app::Notification_BubbleMetadata::Notification_BubbleMetadata;
 use crate::codecs::android::app::PendingIntent::PendingIntent;
+use crate::codecs::android::app::RemoteInput::RemoteInput;
 use crate::codecs::android::media::AudioAttributes::AudioAttributes;
 use crate::codecs::android::net::Uri::Uri;
 use crate::codecs::android::os::Bundle::{Body, Bundle, r_bundle};
@@ -114,9 +117,7 @@ fn skip_action(p: &In<'_>) -> Result<()> {
     // createTypedArray(RemoteInput.CREATOR): -1 null, else count + a presence word each
     let n = r_i32(p)?;
     for _ in 0..n.max(0) {
-        if present(p)? {
-            return Err(crate::refuse("android.app.RemoteInput"));
-        }
+        r_typed::<RemoteInput>(p)?;
     }
     r_i32(p)?; // mAllowGeneratedReplies
     r_i32(p)?; // mSemanticAction
@@ -202,9 +203,7 @@ fn read_fields(p: &In<'_>) -> Result<Notification> {
         r_char_sequence(p)?; // mSettingsText
     }
     r_i32(p)?; // mGroupAlertBehavior
-    if present(p)? {
-        return Err(crate::refuse("android.app.Notification$BubbleMetadata"));
-    }
+    r_typed::<Notification_BubbleMetadata>(p)?; // mBubbleMetadata: read to find the end, kept in raw
     r_i32(p)?; // mAllowSystemGeneratedContextualActions (writeBoolean)
     r_i32(p)?; // mFgsDeferBehavior
     let pending = r_i32(p)?;

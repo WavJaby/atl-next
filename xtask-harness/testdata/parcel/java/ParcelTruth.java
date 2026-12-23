@@ -452,6 +452,11 @@ public class ParcelTruth {
         // INotificationManager.enqueueNotificationWithTag (atl-services notification.rs): a notification without binders byte-equal, and one with a contentIntent and an Action through Java Parcels
         check("Notification", notification(null), Notification.CREATOR);
         checkNotificationIntents("Notification:pending-intents", echo);
+        checkNotificationReply("Notification:reply-bubble", echo);
+        check("BubbleMetadata", bubble(new PendingIntent(IIntentSender.Stub.asInterface(echo)), null), Notification.BubbleMetadata.CREATOR);
+        check("BubbleMetadata:shortcut", bubble(null, "atl-shortcut"), Notification.BubbleMetadata.CREATOR);
+        check("RemoteInput", remoteInput(), android.app.RemoteInput.CREATOR);
+        check("RemoteInput:bare", new android.app.RemoteInput.Builder("bare").build(), android.app.RemoteInput.CREATOR);
 
         // the window path (M3 slice 5): the LayoutParams IWindowSession receives, and the replies it sends (addToDisplayAsUser, relayout), each field off its default
         check("WindowManager.LayoutParams", layoutParams(), WindowManager.LayoutParams.CREATOR);
@@ -947,6 +952,68 @@ public class ParcelTruth {
         boolean ok = consumed && sent.equals(back.contentIntent) && back.actions != null && back.actions.length == 1 && sent.equals(back.actions[0].actionIntent)
                 && "atl.test".equals(back.getChannelId()) && usable(back.contentIntent.getTarget().asBinder());
         result(ok, name, ok ? "contentIntent and Action intent survived java -> rust -> java: equal PendingIntents, channel kept, binder answers" : "consumed " + consumed + ", back " + back);
+        in.recycle();
+        out.recycle();
+    }
+
+    /// BubbleMetadata as an app builds one: a resource icon, the PendingIntent, desired height, delete intent and flags; `shortcut` non-null builds the shortcut-id form instead (no intent, no icon).
+    static Notification.BubbleMetadata bubble(PendingIntent intent, String shortcut) {
+        if (shortcut != null) {
+            return new Notification.BubbleMetadata.Builder(shortcut).setDesiredHeight(480).build();
+        }
+        return new Notification.BubbleMetadata.Builder(intent, android.graphics.drawable.Icon.createWithResource("android", android.R.drawable.ic_dialog_info))
+                .setDesiredHeight(480)
+                .setDeleteIntent(intent)
+                .setAutoExpandBubble(true)
+                .setSuppressNotification(true)
+                .build();
+    }
+
+    /// RemoteInput as a chat app's reply action builds one: result key, label, choices, free-form text, a MIME type, the edit-before-sending flag and extras.
+    static android.app.RemoteInput remoteInput() {
+        Bundle extras = new Bundle();
+        extras.putString("atl.hint", "reply");
+        return new android.app.RemoteInput.Builder("reply")
+                .setLabel("Reply")
+                .setChoices(new CharSequence[] {"Yes", "No"})
+                .setAllowFreeFormInput(true)
+                .setAllowDataType("text/plain", true)
+                .setEditChoicesBeforeSending(android.app.RemoteInput.EDIT_CHOICES_BEFORE_SENDING_ENABLED)
+                .addExtras(extras)
+                .build();
+    }
+
+    /// A reply notification: an Action with a RemoteInput and a BubbleMetadata (set on mBubbleMetadata, the field Builder fills). Java parcel -> codec -> Java parcel, every byte consumed,
+    /// the reply's key and the bubble's intent back.
+    static void checkNotificationReply(String name, Binder echo) {
+        PendingIntent sent = new PendingIntent(IIntentSender.Stub.asInterface(echo));
+        Notification n = notification(sent);
+        n.actions = new Notification.Action[] {new Notification.Action.Builder(
+                android.graphics.drawable.Icon.createWithResource("android", android.R.drawable.ic_dialog_info), "Reply", sent)
+                .addRemoteInput(remoteInput())
+                .build()};
+        try {
+            Field f = Notification.class.getDeclaredField("mBubbleMetadata");
+            f.setAccessible(true);
+            f.set(n, bubble(sent, null));
+        } catch (ReflectiveOperationException e) {
+            throw new RuntimeException(e);
+        }
+        Parcel in = written(n);
+        Parcel out = Parcel.obtain();
+        if (roundTripParcel("android.app.Notification", in, out) != 0) {
+            result(false, name, "rust: " + lastError());
+            in.recycle();
+            out.recycle();
+            return;
+        }
+        boolean consumed = out.dataSize() == in.dataSize();
+        out.setDataPosition(0);
+        Notification back = Notification.CREATOR.createFromParcel(out);
+        android.app.RemoteInput[] inputs = back.actions == null || back.actions.length != 1 ? null : back.actions[0].getRemoteInputs();
+        boolean ok = consumed && inputs != null && inputs.length == 1 && "reply".equals(inputs[0].getResultKey())
+                && back.getBubbleMetadata() != null && sent.equals(back.getBubbleMetadata().getIntent());
+        result(ok, name, ok ? "reply Action and bubble survived java -> rust -> java: RemoteInput key, bubble intent equal" : "consumed " + consumed + ", back " + back);
         in.recycle();
         out.recycle();
     }

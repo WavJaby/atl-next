@@ -18,9 +18,11 @@ pub mod android {
         pub mod ApplicationErrorReport_ParcelableCrashInfo;
         pub mod ContentProviderHolder;
         pub mod Notification;
+        pub mod Notification_BubbleMetadata;
         pub mod NotificationChannel;
         pub mod NotificationChannelGroup;
         pub mod PendingIntent;
+        pub mod RemoteInput;
         pub mod ServiceStartArgs;
         pub mod SyncNotedAppOp;
         pub mod usage {
