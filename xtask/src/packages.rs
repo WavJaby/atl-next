@@ -427,7 +427,7 @@ pub fn workspace_packages(root: &Path) -> Result<Vec<Package>> {
     parse_packages(&workspace_metadata(root)?)
 }
 
-/// The AIDL crates of checkout `root`'s packages and their goals (`aidl_crates`).
+/// The AIDL crates of checkout `root`'s packages and their goals (`aidl_crates`), their dirs at the fixed checkout path the converted graph names (`out::canonical`).
 pub fn workspace_aidl_crates(root: &Path) -> Result<(BTreeMap<String, AidlCrate>, Vec<String>)> {
     let json = workspace_metadata(root)?;
     let toml_path = root.join("Cargo.toml");
@@ -435,10 +435,11 @@ pub fn workspace_aidl_crates(root: &Path) -> Result<(BTreeMap<String, AidlCrate>
         &std::fs::read_to_string(&toml_path)
             .with_context(|| format!("reading {}", toml_path.display()))?,
     )?;
-    aidl_crates(
-        &parse_packages(&json)?,
-        &parse_rust_libraries(&json, &lints)?,
-    )
+    let mut libraries = parse_rust_libraries(&json, &lints)?;
+    for l in &mut libraries {
+        l.dir = crate::out::canonical(&l.dir);
+    }
+    aidl_crates(&parse_packages(&json)?, &libraries)
 }
 
 /// The cargo target dir of the converter's builds (`Selection::cargo`), read back by parcel.rs, compositor.rs.

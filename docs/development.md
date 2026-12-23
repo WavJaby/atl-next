@@ -15,7 +15,7 @@ All checkouts, upstream sources and build output sit under one workspace directo
 | `<workspace>/wt/<task>/` | one git worktree per task branch |
 | `<workspace>/src/<upstream>/` | AOSP and other upstreams at the pins in `sources.toml`, plus the patches in `patches/<upstream>/`; made by `cargo xtask fetch --execute` and shared by every checkout |
 | `<workspace>/src-wt/<task>/<upstream>/` | task copies of upstreams a task branch patches (`cargo xtask patch --edit`) |
-| `<workspace>/out/pool/ws/<id>/` | each checkout's build dir (`<id>` = `repo` or the worktree name), seen by every build at `<workspace>/out/build`; `cargo xtask out show` prints the real path |
+| `<workspace>/out/pool/ws/<id>/` | each checkout's build dir (`<id>` = `repo` or the worktree name), seen by every build at `<workspace>/out/build`; `cargo xtask out show` prints the real path. The checkout itself is seen at `<workspace>/out/checkout`: a path below it in a build log is the same file in your checkout |
 | `<workspace>/out/pool/run/<id>/` | the checkout's run dir: each app run's fresh data root |
 | `<workspace>/cache/` | compiler cache, downloads, test APKs |
 

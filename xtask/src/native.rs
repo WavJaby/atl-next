@@ -510,7 +510,11 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
                 "-release",
                 &release,
                 "-licence-gate",
-                &licence_gate_command(root, &graph_out)?,
+                &licence_gate_command(
+                    &crate::out::canonical(root),
+                    &crate::out::canonical(&std::env::current_exe().context("the xtask binary")?),
+                    &graph_out,
+                ),
             ]
             .map(str::to_owned),
         );
@@ -693,6 +697,8 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let prefixes = [
         format!("{}/", graph_out.display()),
         format!("{}/", tree.display()),
+        // our crates' error lines read relative to the checkout
+        format!("{}/", crate::out::canonical(root).display()),
     ];
     let failures = triage::failures(&text, &prefixes.each_ref().map(String::as_str));
     if failures.is_empty() {
@@ -855,7 +861,9 @@ fn native_bridge_flags(
         "-clang-rt-include".to_owned(),
         runtimes::rt_include(root)?.display().to_string(),
         "-bionic-static-rust".to_owned(),
-        root.join(GUEST_DLSYM).display().to_string(),
+        crate::out::canonical(&root.join(GUEST_DLSYM))
+            .display()
+            .to_string(),
     ]);
     Ok(NbSide {
         flags,
@@ -1947,16 +1955,16 @@ pub(crate) const LICENCE_REPORT: &str = "licence-gate.json";
 /// The directory probe check edges' lists and results in the out dir (tools/bp2ninja globs.go globDir).
 pub(crate) const GLOB_DIR: &str = "globs";
 
-/// The command of build.ninja's licence gate edge (bp2ninja -licence-gate): this xtask binary's hidden `licence-gate`, run from the checkout (xtask finds its root from the working directory).
-fn licence_gate_command(root: &Path, out: &Path) -> Result<String> {
-    let exe = crate::out::canonical(&std::env::current_exe().context("the xtask binary")?);
+/// The command of build.ninja's licence gate edge (bp2ninja -licence-gate): this xtask binary's hidden `licence-gate`, run from the checkout (xtask finds its root from the working directory); both at the fixed checkout path, so the edge is equal in every checkout.
+/// `checkout`, `exe`, `out`: as `out::canonical` shows them.
+pub(crate) fn licence_gate_command(checkout: &Path, exe: &Path, out: &Path) -> String {
     let quote = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
-    Ok(format!(
+    format!(
         "cd {} && {} licence-gate --out {} --artifacts $out.rsp --report $out --depfile $out.d",
-        quote(root),
-        quote(&exe),
+        quote(checkout),
+        quote(exe),
         quote(out)
-    ))
+    )
 }
 
 /// One converter round's output files.

@@ -13,38 +13,29 @@ use atl_layout::Layout;
 const WORKSPACE_TO: &str = "/atl";
 /// What cargo's home (registry sources) maps to.
 const CARGO_TO: &str = "/cargo";
-/// What the checkout maps to: the main checkout and every worktree look the same in the binary.
-const CHECKOUT_TO: &str = "/atl/repo";
 
-/// One prefix map; `c` = also applied to C/C++/assembler compiles.
-/// The C side never carries the checkout map: it differs per task, so a per-checkout flag would make every compiler-cache key differ between checkouts, and the C sources (AOSP, upstreams, the generated tree, registry crates) lie under the workspace's shared dirs or cargo's home.
+/// One prefix map, of every C/C++/assembler and Rust compile.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Map {
     pub from: PathBuf,
     pub to: &'static str,
-    pub c: bool,
 }
 
-/// The table, general first and specific last: clang and rustc let the last matching pair win, so the checkout (inside the workspace) overrides the workspace map.
-pub fn table(workspace: &Path, cargo_home: Option<&Path>, checkout: &Path) -> Result<Vec<Map>> {
+/// The table, general first and specific last: clang and rustc let the last matching pair win.
+/// ! No row names the checkout: flags enter every cargo fingerprint and compiler-cache key, so a per-checkout one recompiles every unit of a base in each new checkout. The workspace row covers the checkouts below it:
+/// the converter's edges name `out::CHECKOUT` (one string in every checkout), cargo compiles our crates by relative paths, and what is left (cc-rs C++, debug info's directory) reads `/atl/wt/<task>`, no build machine path either.
+pub fn table(workspace: &Path, cargo_home: Option<&Path>) -> Result<Vec<Map>> {
     let mut maps = vec![Map {
         from: workspace.to_owned(),
         to: WORKSPACE_TO,
-        c: true,
     }];
     if let Some(home) = cargo_home {
-        // C too: cc-rs build scripts compile registry C++ (cxx's cxx.cc), whose `__FILE__` names it; one path per machine, so the cache keys stay equal across checkouts
+        // C too: cc-rs build scripts compile registry C++ (cxx's cxx.cc), whose `__FILE__` names it
         maps.push(Map {
             from: home.to_owned(),
             to: CARGO_TO,
-            c: true,
         });
     }
-    maps.push(Map {
-        from: checkout.to_owned(),
-        to: CHECKOUT_TO,
-        c: false,
-    });
     // flags are whitespace-split lists (RUSTFLAGS, CFLAGS): a path with a space would reach the compiler as two arguments
     for m in &maps {
         ensure!(
@@ -56,44 +47,39 @@ pub fn table(workspace: &Path, cargo_home: Option<&Path>, checkout: &Path) -> Re
     Ok(maps)
 }
 
-/// The table of the checkout at `root`.
+/// The table of the workspace of the checkout at `root`.
 pub fn of(root: &Path) -> Result<Vec<Map>> {
     let layout = Layout::of(root)?;
     table(
         layout.workspace(),
         crate::cargo_lock::cargo_home().as_deref(),
-        root,
     )
 }
 
-fn pair(m: &Map) -> String {
-    format!("{}={}", m.from.display(), m.to)
-}
-
-/// The converter's `-path-map FROM=TO` arguments (bp2ninja pathmap.go): the C-side maps, which its Rust compiles take too (AOSP's Rust modules); never the checkout's.
-pub fn converter_args(root: &Path) -> Result<Vec<String>> {
+/// The table's `FROM=TO` pairs, each after `flag`.
+fn flags(root: &Path, flag: &str) -> Result<Vec<String>> {
     Ok(of(root)?
         .iter()
-        .filter(|m| m.c)
-        .flat_map(|m| ["-path-map".to_owned(), pair(m)])
+        .map(|m| format!("{flag}{}={}", m.from.display(), m.to))
+        .collect())
+}
+
+/// The converter's `-path-map FROM=TO` arguments (bp2ninja pathmap.go), for its C/C++ and Rust compiles.
+pub fn converter_args(root: &Path) -> Result<Vec<String>> {
+    Ok(flags(root, "")?
+        .into_iter()
+        .flat_map(|p| ["-path-map".to_owned(), p])
         .collect())
 }
 
 /// `-ffile-prefix-map` flags of a C/C++ compile outside the converter (cc-rs build scripts, CMake, meson).
 pub fn clang_flags(root: &Path) -> Result<Vec<String>> {
-    Ok(of(root)?
-        .iter()
-        .filter(|m| m.c)
-        .map(|m| format!("-ffile-prefix-map={}", pair(m)))
-        .collect())
+    flags(root, "-ffile-prefix-map=")
 }
 
-/// `--remap-path-prefix` flags of a rustc compile: the whole table.
+/// `--remap-path-prefix` flags of a cargo rustc compile.
 pub fn rust_flags(root: &Path) -> Result<Vec<String>> {
-    Ok(of(root)?
-        .iter()
-        .map(|m| format!("--remap-path-prefix={}", pair(m)))
-        .collect())
+    flags(root, "--remap-path-prefix=")
 }
 
 /// The environment of a cargo build of shipped code: `CARGO_BUILD_RUSTFLAGS` (cargo's lowest-precedence rustflags: a target's own `RUSTFLAGS` / `target.<triple>.rustflags` replaces it, so those carry [`rust_flags`] themselves: cross.rs, packages.rs) and the cc-rs / cmake-rs flags of build scripts.
@@ -116,50 +102,38 @@ pub fn apply(cmd: &mut Command, root: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn sample() -> Vec<Map> {
-        table(
-            Path::new("/h/atl-next"),
-            Some(Path::new("/h/.cargo")),
-            Path::new("/h/atl-next/wt/task"),
-        )
-        .expect("a table")
-    }
-
-    /// Order is the contract: the last matching pair wins in both compilers, so the checkout (inside the workspace) comes after it.
+    /// Order is the contract: the last matching pair wins in both compilers.
     #[test]
     fn table_is_general_first() {
-        let from: Vec<_> = sample().iter().map(|m| m.from.clone()).collect();
+        let maps = table(Path::new("/h/atl-next"), Some(Path::new("/h/.cargo"))).expect("a table");
+        let rows: Vec<_> = maps.iter().map(|m| (m.from.as_path(), m.to)).collect();
         assert_eq!(
-            from,
+            rows,
             [
-                Path::new("/h/atl-next"),
-                Path::new("/h/.cargo"),
-                Path::new("/h/atl-next/wt/task")
+                (Path::new("/h/atl-next"), "/atl"),
+                (Path::new("/h/.cargo"), "/cargo"),
             ]
         );
     }
 
-    /// The C side carries the maps every checkout shares (compiler-cache keys stay equal across checkouts), never the checkout's; Rust carries all three.
+    /// Every rendered flag is equal in two checkouts of one workspace: a flag naming the checkout makes each cargo unit and cache key its own.
     #[test]
-    fn c_side_has_no_checkout_map() {
-        let maps = sample();
-        let c: Vec<_> = maps.iter().filter(|m| m.c).map(pair).collect();
-        assert_eq!(c, ["/h/atl-next=/atl", "/h/.cargo=/cargo"]);
-        let rust: Vec<_> = maps.iter().map(pair).collect();
+    fn flags_are_equal_in_every_checkout() {
+        let (main, wt) = crate::tests::repo_and_worktree("path-maps");
         assert_eq!(
-            rust,
-            [
-                "/h/atl-next=/atl",
-                "/h/.cargo=/cargo",
-                "/h/atl-next/wt/task=/atl/repo"
-            ]
+            cargo_env(&main).expect("main"),
+            cargo_env(&wt).expect("worktree")
         );
+        assert_eq!(
+            converter_args(&main).expect("main"),
+            converter_args(&wt).expect("worktree")
+        );
+        std::fs::remove_dir_all(main.parent().expect("the test's dir")).expect("cleanup");
     }
 
     #[test]
     fn whitespace_in_a_source_is_refused() {
-        let err = table(Path::new("/h/my work"), None, Path::new("/h/my work/repo"))
-            .expect_err("whitespace");
+        let err = table(Path::new("/h/my work"), None).expect_err("whitespace");
         assert!(err.to_string().contains("whitespace"), "{err}");
     }
 }

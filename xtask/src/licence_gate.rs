@@ -155,9 +155,12 @@ pub fn run_edge(root: &Path, args: &EdgeArgs) -> Result<std::process::ExitCode> 
         .map(PathBuf::from)
         .collect();
     let mut inputs = Inputs::new();
-    inputs.extend(TABLES.iter().map(|t| root.join(t)));
+    // checkout paths as the edge's command names them: the record is read in other checkouts too (a base's), where the tables and the gate's binary are theirs
+    inputs.extend(TABLES.iter().map(|t| crate::out::canonical(&root.join(t))));
     inputs.extend(licenses.aosp_index.file.clone());
-    inputs.insert(std::env::current_exe().context("the gate's own binary")?);
+    inputs.insert(crate::out::canonical(
+        &std::env::current_exe().context("the gate's own binary")?,
+    ));
     let report = check(&out, artifacts, &places, &licenses, &test_only, &mut inputs)?;
     std::fs::write(&args.report, serde_json::to_string_pretty(&report)?)
         .with_context(|| format!("writing {}", args.report.display()))?;
@@ -681,7 +684,7 @@ fn judge(
             Place::System => report.system += 1,
             Place::Unknown => report.unresolved.push(format!(
                 "{}: in no checkout, the build dir or a system dir (in {name})",
-                file.display()
+                crate::out::real(&file).display()
             )),
         }
     }

@@ -19,7 +19,7 @@ use crate::out;
 use crate::out_prune;
 
 /// Top-level `out/` entries that are no task's: never listed as removable. Explicit names only, never a pattern: an entry not here is judged as a task dir or left unknown.
-pub const KEEP: [(&str, &str); 14] = [
+pub const KEEP: [(&str, &str); 15] = [
     (
         "land-seq",
         "land-seq.sh (host scripts/.agent/runtime) logs: the last laptop prune",
@@ -31,6 +31,10 @@ pub const KEEP: [(&str, &str); 14] = [
     (
         "build",
         "canonical build path (atl_layout::BUILD): empty on the host, sandboxed builds hold fds into it",
+    ),
+    (
+        "checkout",
+        "fixed checkout path (out.rs CHECKOUT): empty on the host, a mount point of every build",
     ),
     (
         "gles2-fixture",
@@ -537,6 +541,7 @@ mod tests {
             "stray",
             "pool",
             "build",
+            "checkout",
             "land.lock",
         ] {
             dir_with(&out, n, 10);
@@ -556,7 +561,7 @@ mod tests {
         // a lock file not named in KEEP is never removable, only unknown
         assert!(matches!(class(&e, "other.lock"), Class::Unknown(_)));
         assert!(matches!(class(&e, "br-link"), Class::Unknown(_)));
-        for keep in ["pool", "build", "land.lock"] {
+        for keep in ["pool", "build", "checkout", "land.lock"] {
             assert!(matches!(class(&e, keep), Class::Keep(_)), "{keep}");
         }
         // sized: 10 bytes of content, one inode

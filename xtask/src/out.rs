@@ -592,38 +592,82 @@ pub fn build_path(root: &Path) -> Result<crate::tree::Overlay> {
     })
 }
 
-/// The bound build dir and its workspace; None outside a namespace.
-fn bound() -> Option<(PathBuf, PathBuf)> {
+/// The one path every build sees the repo checkout at (workspace-relative), bound as [`CANONICAL`] is: what a build output records of the checkout (build.ninja's rustc edges and licence gate edge, their depfiles, the strings rustc embeds) is then equal in every checkout, so a base's graph and outputs are current in a fresh one.
+/// Only for paths handed to the converter's graph; cargo keeps the real checkout (its units do not key on the path). Outside every namespace an empty dir, mode 0555: printed paths go through [`real`].
+/// ! Never run git here: git records the path it was last run at in `.git/worktrees/<id>/gitdir` (once a day), and `git worktree prune` outside the namespace would then take the worktree for gone.
+pub const CHECKOUT: &str = "out/checkout";
+
+/// The build namespace's bind of the checkout at `root` over [`CHECKOUT`].
+pub fn checkout_bind(root: &Path) -> Result<crate::tree::Overlay> {
+    Ok(crate::tree::Overlay {
+        project: CHECKOUT.into(),
+        copy: root.to_owned(),
+        target: Layout::of(root)?.workspace().join(CHECKOUT),
+    })
+}
+
+/// The dirs the build namespace shows at fixed paths.
+struct Bound {
+    ws: PathBuf,
+    /// Shown at [`CANONICAL`].
+    dir: PathBuf,
+    /// Shown at [`CHECKOUT`].
+    checkout: PathBuf,
+}
+
+/// This process's namespace; None outside.
+fn bound() -> Option<Bound> {
     let dir = crate::tree::bound(CANONICAL)?;
+    let checkout = crate::tree::bound(CHECKOUT)?;
     let ws = workspace_of(&dir)?.to_owned();
-    Some((ws, dir))
+    Some(Bound { ws, dir, checkout })
 }
 
-/// `path` below the bound build dir (as bound, or resolved: the `target` link and `/proc/self/exe` name the resolved path) shown at the canonical path instead, for paths a build output records. Other paths, and any path outside a namespace, unchanged.
+impl Bound {
+    /// First the checkout's `target`: `/proc/self/exe` names what that link resolves to, a dir of the build dir or `pool/boot/<id>` by the dir's tier, and one recorded path must stand for both.
+    fn canonical(&self, path: &Path) -> PathBuf {
+        let resolved = |p: PathBuf| std::fs::canonicalize(&p).unwrap_or(p);
+        let shown = self.ws.join(CHECKOUT);
+        [
+            (resolved(self.checkout.join(TARGET)), shown.join(TARGET)),
+            (self.dir.clone(), self.ws.join(CANONICAL)),
+            (resolved(self.dir.clone()), self.ws.join(CANONICAL)),
+            (self.checkout.clone(), shown),
+        ]
+        .iter()
+        .find_map(|(from, to)| path.strip_prefix(from).ok().map(|rest| below(to, rest)))
+        .unwrap_or_else(|| path.to_owned())
+    }
+
+    fn real(&self, path: &Path) -> PathBuf {
+        [(CANONICAL, &self.dir), (CHECKOUT, &self.checkout)]
+            .into_iter()
+            .find_map(|(shown, to)| {
+                path.strip_prefix(self.ws.join(shown))
+                    .ok()
+                    .map(|rest| below(to, rest))
+            })
+            .unwrap_or_else(|| path.to_owned())
+    }
+}
+
+/// `dir/rest`, without the trailing slash `join` gives an empty `rest`.
+fn below(dir: &Path, rest: &Path) -> PathBuf {
+    if rest.as_os_str().is_empty() {
+        dir.to_owned()
+    } else {
+        dir.join(rest)
+    }
+}
+
+/// `path` below the bound build dir or checkout (as bound, or resolved) shown at the fixed path instead ([`CANONICAL`], [`CHECKOUT`]), for paths a build output records. Other paths, and any path outside a namespace, unchanged.
 pub fn canonical(path: &Path) -> PathBuf {
-    let Some((ws, dir)) = bound() else {
-        return path.to_owned();
-    };
-    let resolved = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
-    match path
-        .strip_prefix(&dir)
-        .or_else(|_| path.strip_prefix(&resolved))
-    {
-        Ok(rest) => ws.join(CANONICAL).join(rest),
-        Err(_) => path.to_owned(),
-    }
+    bound().map_or_else(|| path.to_owned(), |b| b.canonical(path))
 }
 
-/// `dir` with the canonical prefix translated back to the bound build dir, for names that must differ per checkout outside the namespace (remote run dirs); other paths, and any path outside a namespace, unchanged.
-pub fn real(dir: &Path) -> PathBuf {
-    let Some((ws, bound)) = bound() else {
-        return dir.to_owned();
-    };
-    match dir.strip_prefix(ws.join(CANONICAL)) {
-        Ok(rest) if rest.as_os_str().is_empty() => bound,
-        Ok(rest) => bound.join(rest),
-        Err(_) => dir.to_owned(),
-    }
+/// `path` with a fixed prefix translated back to the bound build dir or checkout, for names that must differ per checkout outside the namespace (remote run dirs), for paths printed to the user and before running git; other paths, and any path outside a namespace, unchanged.
+pub fn real(path: &Path) -> PathBuf {
+    bound().map_or_else(|| path.to_owned(), |b| b.real(path))
 }
 
 /// `path` as a shell outside every namespace opens it, for paths printed to the user: [`real`], and in a ram dir (delta.rs: an overlay mounted at the bound dir, its empty mount point outside) the overlay's upper instead.
@@ -631,7 +675,7 @@ pub fn real(dir: &Path) -> PathBuf {
 pub fn host(path: &Path) -> PathBuf {
     let real = real(path);
     match (bound(), std::fs::read_to_string(crate::mountinfo::PATH)) {
-        (Some((_, dir)), Ok(info)) => host_in(&real, &dir, &info),
+        (Some(b), Ok(info)) => host_in(&real, &b.dir, &info),
         _ => real,
     }
 }
@@ -649,8 +693,7 @@ fn host_in(real: &Path, dir: &Path, mountinfo: &str) -> PathBuf {
 
 /// The first real build dir path (`<ws>/out/pool/...`) that `text` names, inside a namespace; None outside, or when `text` names only [`CANONICAL`]. A cache naming one was configured at that real path and would write there.
 pub fn foreign_build_dir(text: &str) -> Option<String> {
-    let (ws, _) = bound()?;
-    let out = format!("{}/out/", ws.display());
+    let out = format!("{}/out/", bound()?.ws.display());
     text.match_indices(&out).find_map(|(at, _)| {
         let rest = &text[at + out.len()..];
         let seg = rest.split(['/', ';', '\n', ' ', '"']).next()?;
@@ -4009,6 +4052,48 @@ mod tests {
             "#!/bin/sh\necho mine\n"
         );
         std::fs::remove_dir_all(&d).expect("cleanup");
+    }
+
+    /// What the graph records of a checkout is equal in two checkouts, whatever tier their build dirs have: one's `target` resolves into its pool build dir, the other's (ram) to its boot dir. And each reads its own back.
+    #[test]
+    fn graph_paths_are_equal_in_every_checkout() {
+        let ws = std::env::temp_dir().join(format!("xtask-out-fixed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).expect("scratch");
+        let ws = std::fs::canonicalize(&ws).expect("scratch");
+        let recorded = |id: &str, target: &str| {
+            let b = Bound {
+                ws: ws.clone(),
+                dir: ws.join("out/pool/ws").join(id),
+                checkout: ws.join("wt").join(id),
+            };
+            let target = ws.join(target);
+            for d in [&b.dir, &b.checkout, &target] {
+                std::fs::create_dir_all(d).expect("dir");
+            }
+            std::os::unix::fs::symlink(&target, b.checkout.join("target")).expect("link");
+            let source = b.checkout.join("crates/c/src/lib.rs");
+            let shown = b.canonical(&source);
+            assert_eq!(b.real(&shown), source);
+            let gate = crate::native::licence_gate_command(
+                &b.canonical(&b.checkout),
+                &b.canonical(&target.join("debug/xtask")),
+                &b.canonical(&b.dir),
+            );
+            (shown, gate)
+        };
+        let a = recorded("a", "out/pool/ws/a/target");
+        let b = recorded("b", "out/pool/boot/b");
+        assert_eq!(a, b);
+        assert_eq!(a.0, ws.join("out/checkout/crates/c/src/lib.rs"));
+        let w = ws.display();
+        assert_eq!(
+            a.1,
+            format!(
+                "cd '{w}/out/checkout' && '{w}/out/checkout/target/debug/xtask' licence-gate --out '{w}/out/build' --artifacts $out.rsp --report $out --depfile $out.d"
+            )
+        );
+        std::fs::remove_dir_all(&ws).expect("cleanup");
     }
 
     /// A ram dir's files open at its overlay's upper (the mount point is empty outside the namespace); a pool dir's, and paths outside the dir, stay as they are.

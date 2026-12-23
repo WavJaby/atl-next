@@ -5,6 +5,7 @@
 //! Why not a link farm (removed): javac checks `--patch-module` membership by canonical path (a farm's libcore resolved into `src-wt/` -> "package exists in another module: java.base"), and `#include "../.."` leaving an edited project resolved physically.
 //! Only AOSP task copies are bound: the other upstreams (llvm-project, qemu, boringssl …) are built by their own build systems from `Layout::locate`'s real directory, so no path is resolved through another tree.
 //! Plus one repo bind in every checkout: the repo's [`VENDOR_SRC`] at `src/aosp/`[`VENDOR_PROJECT`], AOSP's place for product code outside the platform tree, so our `Android.bp` modules are converted, signed and installed like the tree's. Its mount point is an empty dir xtask makes in the shared tree (no checkout holds `vendor/`, so the drift test never sees it); no build writes below it.
+//! And the checkout itself at `out::CHECKOUT`, the path the converted graph names it by.
 //! Remaining risk: `ninja` run by hand outside the namespace reads the unpatched `src/aosp`; `cargo xtask native --shell` opens a shell inside it.
 
 use std::ffi::{OsStr, OsString};
@@ -314,7 +315,7 @@ pub fn overlays_of(root: &Path) -> Result<Vec<Overlay>> {
     overlays(&layout, &crate::sources::load(root)?.checkouts(None))
 }
 
-/// Every bind of the build namespace ([`enter`], [`verify`]): the task copies, the repo bind, then the checkout's build dir at the canonical build path (`out::build_bind`, which makes the dir on first use). A pinned project at or below the repo bind's path is refused: the bind would hide it.
+/// Every bind of the build namespace ([`enter`], [`verify`]): the task copies, the repo bind, the checkout at its fixed path (`out::checkout_bind`), then its build dir at the canonical build path (`out::build_bind`, which makes the dir on first use). A pinned project at or below the repo bind's path is refused: the bind would hide it.
 pub fn binds_of(root: &Path) -> Result<Vec<Overlay>> {
     binds_with(root, crate::out::build_bind(root)?)
 }
@@ -331,6 +332,7 @@ fn binds_with(root: &Path, build: Overlay) -> Result<Vec<Overlay>> {
         bail!("{q} is a pinned project below the repo bind {VENDOR_PROJECT}");
     }
     out.push(vendor_overlay(&layout, root));
+    out.push(crate::out::checkout_bind(root)?);
     out.push(build);
     Ok(out)
 }
@@ -398,7 +400,7 @@ pub fn stage_exit_code(status: std::process::ExitStatus) -> Result<ExitCode> {
     Ok(exit_code(status))
 }
 
-/// Run the rest of this xtask invocation in the build namespace (task copies, repo bind, build dir; [`binds_of`]): Some(exit code) = re-executed there (pool tier: delta.rs entered none), the caller returns it;
+/// Run the rest of this xtask invocation in the build namespace (task copies, repo bind, checkout, build dir; [`binds_of`]): Some(exit code) = re-executed there (pool tier: delta.rs entered none), the caller returns it;
 /// None = already inside, every bind verified. `env` goes into the re-executed xtask's environment (`out::pending_target`).
 pub fn enter(root: &Path, env: &[(&'static str, OsString)]) -> Result<Option<ExitCode>> {
     if let Ok(had) = std::env::var(ENV) {
@@ -427,8 +429,10 @@ fn mount_points(overlays: &[Overlay]) -> Result<()> {
             std::fs::create_dir_all(&o.target)
                 .with_context(|| format!("making the mount point {}", o.target.display()))?;
         }
-        // the canonical build path's mount point: empty and read-only, so outside every namespace a write there fails
-        if o.project == crate::out::CANONICAL && !o.target.is_dir() {
+        // the fixed paths' mount points: empty and read-only, so outside every namespace a write there fails
+        if [crate::out::CANONICAL, crate::out::CHECKOUT].contains(&o.project.as_str())
+            && !o.target.is_dir()
+        {
             use std::os::unix::fs::PermissionsExt;
             std::fs::create_dir_all(&o.target)
                 .with_context(|| format!("making the mount point {}", o.target.display()))?;

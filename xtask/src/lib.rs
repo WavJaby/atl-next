@@ -127,9 +127,10 @@ pub fn grant_jobs(cmd: &mut std::process::Command) -> &mut std::process::Command
     cmd
 }
 
-/// The checkout the command runs in (main repo or worktree): the git toplevel of the cwd. Not the checkout that compiled the binary; a binary built in main also runs in worktrees.
+/// The checkout the command runs in (main repo or worktree): the git toplevel of the cwd. Not the checkout that compiled the binary; a binary built in main also runs in worktrees. The build namespace's fixed checkout path (the licence gate edge runs there) stands for the real one, before git sees it (out.rs CHECKOUT).
 pub fn checkout_root() -> Result<PathBuf> {
-    toplevel_in(&std::env::current_dir().context("reading the current directory")?)
+    let cwd = std::env::current_dir().context("reading the current directory")?;
+    toplevel_in(&out::real(&cwd))
 }
 
 /// Git toplevel of `dir`. Outside a checkout it is an error, never a fallback to a compiled-in path.
@@ -158,7 +159,7 @@ mod tests {
     use super::*;
 
     /// Repo `<tmp>/<name>/main` with worktree `<tmp>/<name>/wt` on branch `task`; canonical paths.
-    fn repo_and_worktree(name: &str) -> (PathBuf, PathBuf) {
+    pub(crate) fn repo_and_worktree(name: &str) -> (PathBuf, PathBuf) {
         let base = std::env::temp_dir().join(format!("xtask-root-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let (main, wt) = (base.join("main"), base.join("wt"));
