@@ -1791,6 +1791,25 @@ public class Main extends Activity {
                         .setContentTitle("ATL test")
                         .setContentText("updated")
                         .build());
+                // a reply notification (chat apps): an Action carrying a RemoteInput, and a BubbleMetadata; the desktop sees it as a plain post (app.rs notify_calls)
+                android.app.PendingIntent sent = android.app.PendingIntent.getActivity(this, 0, new Intent(this, Main.class),
+                        android.app.PendingIntent.FLAG_IMMUTABLE);
+                android.app.RemoteInput input = new android.app.RemoteInput.Builder("reply").setLabel("Reply").build();
+                android.app.Notification.Action action = new android.app.Notification.Action.Builder(
+                        android.graphics.drawable.Icon.createWithResource(this, android.R.drawable.ic_dialog_info), "Reply", sent)
+                        .addRemoteInput(input)
+                        .build();
+                android.app.Notification.BubbleMetadata bubble = new android.app.Notification.BubbleMetadata.Builder(sent,
+                        android.graphics.drawable.Icon.createWithResource(this, android.R.drawable.ic_dialog_info))
+                        .setDesiredHeight(480)
+                        .build();
+                nm.notify("atl.tag", 10, new android.app.Notification.Builder(this, "atl.test")
+                        .setSmallIcon(android.R.drawable.ic_dialog_info)
+                        .setContentTitle("ATL test")
+                        .setContentText("reply")
+                        .addAction(action)
+                        .setBubbleMetadata(bubble)
+                        .build());
                 posted = "ok";
             } catch (Throwable t) {
                 posted = t.getClass().getSimpleName();

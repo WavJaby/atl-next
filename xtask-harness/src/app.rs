@@ -596,7 +596,8 @@ const FIXTURE_PACKAGE: &str = "com.example.atltest";
 const FIXTURE_APP_ID: &str = "atl.com.example.atltest";
 /// The desktop calls of the notification rows, as the fake desktop service must receive them, local runs only (a remote run has no private bus):
 /// Main.channels' id 8 posted ("ATL test" / "posted") -> `Notify` with replaces_id 0, answered id 1 (the fake's first); re-posted ("updated") -> `Notify` replacing 1.
-/// The `fgs` row's notice (AtlFgs, after its startForeground) -> `Notify` answered id 2. Then AtlFgs cancels id 8 -> `CloseNotification(1)`: the fake leaves the bus, so its id 9 post sends nothing.
+/// Main.channels' id 10 reply post (RemoteInput action, BubbleMetadata; "ATL test" / "reply") -> `Notify` with replaces_id 0, answered id 2.
+/// The `fgs` row's notice (AtlFgs, after its startForeground) -> `Notify` answered id 3. Then AtlFgs cancels id 8 -> `CloseNotification(1)`: the fake leaves the bus, so its id 9 post sends nothing.
 /// Channel `atl.test` is IMPORTANCE_LOW (kept when raised: SERVICE_LINES): quiet, so urgency 0 and suppress-sound; `desktop-entry` the app id.
 /// Not ongoing: no `resident`, expire_timeout -1 (the server's default).
 /// The FGS notice is ongoing: AOSP fixNotification keeps FLAG_FOREGROUND_SERVICE (NotificationManagerService.java :8664-8681), a persistent notice: `resident` true, expire_timeout 0.
@@ -633,11 +634,21 @@ fn notify_calls(grant: bool) -> Vec<crate::session_bus::Call> {
         body: FGS_NOTICE_BODY.to_owned(),
         hints: fgs_hints,
         expire_timeout: 0,
+        id: 3,
+    };
+    let reply = Call::Notify {
+        app_name: FIXTURE_PACKAGE.to_owned(),
+        replaces_id: 0,
+        summary: "ATL test".to_owned(),
+        body: "reply".to_owned(),
+        hints: hints.clone(),
+        expire_timeout: -1,
         id: 2,
     };
     vec![
         notify(0, "posted"),
         notify(1, "updated"),
+        reply,
         fgs,
         Call::Close(1),
     ]
