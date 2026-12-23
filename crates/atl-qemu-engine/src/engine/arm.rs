@@ -4,7 +4,7 @@
 
 use atl_engine_api::{AtlLanes, LANE_STACK};
 
-use super::{Env, Guest, lib, page, ret_stub};
+use super::{Env, Guest, ret_stub};
 
 /// argv[0] of the engine `.so`'s QEMU command line.
 #[cfg(feature = "engine-so")]
@@ -29,8 +29,10 @@ const _: () = assert!(THUMB + 4 <= Env::SIZE && CONDEXEC + 4 <= Env::SIZE);
 const SP: usize = 13;
 const LR: usize = 14;
 const PC: usize = 15;
+/// One stack argument slot (AAPCS32).
+pub(super) type StackWord = u32;
 /// Bytes per stack word.
-const WORD: u64 = 4;
+const WORD: u64 = size_of::<StackWord>() as u64;
 /// AAPCS32 core argument registers r0..r3.
 const ARG_REGS: usize = 4;
 /// Stack slots of the lanes' window this target reads and writes: all of it (16 words = 64 bytes of stack arguments).
@@ -100,9 +102,7 @@ impl Guest {
     pub(crate) fn trap_lanes(&self, args: &[u64; 8]) -> AtlLanes {
         let mut l = AtlLanes::default();
         l.regs[..ARG_REGS].copy_from_slice(&args[..ARG_REGS]);
-        for i in 0..STACK_SLOTS {
-            l.stack[i] = self.stack_word(i).unwrap_or(0);
-        }
+        l.stack = self.stack_window();
         l
     }
 
@@ -119,19 +119,6 @@ impl Guest {
     /// Whether the CPU executes Thumb code (CPSR.T).
     pub fn thumb(&self) -> bool {
         self.reg32(THUMB) != 0
-    }
-
-    /// Stack word `i` (0..[`STACK_SLOTS`]): the 32-bit word at sp + 4i, where a call's fifth and later argument words sit. `None` when its address is not mapped for the guest. Identity: read at its host address.
-    pub fn stack_word(&self, i: usize) -> Option<u64> {
-        assert!(i < STACK_SLOTS, "stack word {i}");
-        let addr = self.sp() + WORD * i as u64;
-        if addr > *lib().guest_addr_max as u64 || self.page_flags(addr) & page::VALID == 0 {
-            return None;
-        }
-        // SAFETY: the page is mapped for the guest, so its host address is mapped (identity); an unaligned read is fine for any alignment.
-        Some(u64::from(unsafe {
-            (self.host_addr(addr) as *const u32).read_unaligned()
-        }))
     }
 
     /// The address of the svc's successor (r15 after the trap).

@@ -3,7 +3,7 @@
 
 use atl_engine_api::{AtlLanes, LANE_STACK};
 
-use super::{Env, Guest, lib, page, ret_stub};
+use super::{Env, Guest, ret_stub};
 
 /// argv[0] of the engine `.so`'s QEMU command line.
 #[cfg(feature = "engine-so")]
@@ -55,6 +55,8 @@ const ZREG_D: usize = crate::layout::ATL_OFFSET_ZREG_D as usize;
 const _: () = assert!(ZREGS + 32 * ZREG_SIZE <= Env::SIZE);
 /// Stack slots of the lanes' window this target reads and writes: the whole bank, sixteen 8-byte words (as arm.rs). Eight refused Candy Crush Saga's 17-integer JNI method (nine AAPCS64 stack words past x0..x7).
 const STACK_SLOTS: usize = LANE_STACK;
+/// One stack argument slot (AAPCS64).
+pub(super) type StackWord = u64;
 
 impl Guest {
     /// The Linux syscall numbers of this ABI that [`crate::trap`] answers itself.
@@ -127,9 +129,7 @@ impl Guest {
         for i in 0..8 {
             l.fp[i] = self.v(i);
         }
-        for i in 0..STACK_SLOTS {
-            l.stack[i] = self.stack_word(i).unwrap_or(0);
-        }
+        l.stack = self.stack_window();
         l
     }
 
@@ -141,17 +141,6 @@ impl Guest {
     pub(crate) fn answer_trap(&self, l: &AtlLanes) -> u64 {
         self.set_v(0, l.fp[0]);
         l.ret[0]
-    }
-
-    /// Stack word `i` (0..[`STACK_SLOTS`]) at the guest's sp: where a call's stack arguments sit. `None` when the word's address is not mapped for the guest (QEMU bridge plan R-5: the trap reads them all, and past a shallow thread's stack top they are refused, not read). Identity: a mapped word is read at its host address.
-    pub fn stack_word(&self, i: usize) -> Option<u64> {
-        assert!(i < STACK_SLOTS, "stack word {i}");
-        let addr = self.x(31) + 8 * i as u64;
-        if addr > *lib().guest_addr_max as u64 || self.page_flags(addr) & page::VALID == 0 {
-            return None;
-        }
-        // SAFETY: the page is mapped for the guest, so its host address is mapped (identity); an unaligned read is fine for any alignment.
-        Some(unsafe { (self.host_addr(addr) as *const u64).read_unaligned() })
     }
 
     pub fn pc(&self) -> u64 {

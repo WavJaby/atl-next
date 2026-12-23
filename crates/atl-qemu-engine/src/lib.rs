@@ -55,6 +55,14 @@ mod host_riscv64;
 pub mod ptrace;
 #[cfg(feature = "qemu")]
 pub mod signal;
+#[cfg_attr(
+    not(feature = "qemu"),
+    allow(
+        dead_code,
+        reason = "read by the trap path only; unit-tested without QEMU"
+    )
+)]
+mod stack_window;
 #[cfg(feature = "qemu")]
 pub mod trap;
 #[cfg(feature = "qemu")]

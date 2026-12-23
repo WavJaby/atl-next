@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
-use atl_engine_api::AtlLanes;
+use atl_engine_api::{AtlLanes, LANE_STACK};
 
 use crate::layout::CPUArchState as Env;
 
@@ -582,6 +582,22 @@ pub(crate) fn set_pages(start: usize, len: usize, set: i32, clear: i32) -> Resul
     Ok(())
 }
 
+/// The stack word at `p`, zero-extended. Aligned (every AAPCS sp) is one load: `read_unaligned` alone is byte loads on a host without fast unaligned access (riscv64).
+///
+/// # Safety
+/// `p` is readable for one word.
+unsafe fn load(p: *const target::StackWord) -> u64 {
+    // SAFETY: the caller's; the aligned read only where p is.
+    let w = unsafe {
+        if p.is_aligned() {
+            p.read()
+        } else {
+            p.read_unaligned()
+        }
+    };
+    w as u64
+}
+
 /// The guest CPU as P1's hook received it (`CPUArchState *`), valid while the hook runs.
 #[derive(Clone, Copy, Debug)]
 pub struct Guest {
@@ -632,6 +648,36 @@ impl Guest {
     pub fn page_flags(&self, addr: u64) -> i32 {
         // SAFETY: page_get_flags takes any guest address and answers 0 for one it does not track.
         unsafe { (lib().page_get_flags)(addr) }
+    }
+
+    /// The words at the guest's sp where a call's stack arguments sit: [`LANE_STACK`] of the target's stack word size, zero-extended. A word not wholly on pages mapped for the guest is 0: a trap reads the whole window, and past a shallow thread's stack top it is refused, not read.
+    #[cfg_attr(
+        not(feature = "engine-so"),
+        allow(dead_code, reason = "the C ABI's trap only")
+    )]
+    pub(crate) fn stack_window(&self) -> [u64; LANE_STACK] {
+        let mut words = [0; LANE_STACK];
+        let at = self.host_addr(self.sp()) as *const target::StackWord;
+        for i in self.stack_mapped() {
+            // SAFETY: stack_mapped's words lie on pages mapped for the guest, so their host addresses are mapped (identity).
+            words[i] = unsafe { load(at.wrapping_add(i)) };
+        }
+        words
+    }
+
+    /// Word `i` (0..[`LANE_STACK`]) of [`Guest::stack_window`]; `None` when it is not mapped for the guest.
+    pub fn stack_word(&self, i: usize) -> Option<u64> {
+        assert!(i < LANE_STACK, "stack word {i}");
+        let at = self.host_addr(self.sp()) as *const target::StackWord;
+        // SAFETY: as in stack_window.
+        (self.stack_mapped().contains(&i)).then(|| unsafe { load(at.wrapping_add(i)) })
+    }
+
+    /// The words of the stack window mapped for the guest.
+    fn stack_mapped(&self) -> std::ops::Range<usize> {
+        crate::stack_window::mapped_words(self.sp(), size_of::<target::StackWord>(), |addr| {
+            addr <= *lib().guest_addr_max as u64 && self.page_flags(addr) & page::VALID != 0
+        })
     }
 
     /// Marks the guest pages of `[start, start + len)` as mapped with `flags` (`page::*`, `VALID` added here), identity: guest address = host address (`guest_base` 0). Host memory outside this table is unmapped to the guest, so a fetch from a page not marked faults.
