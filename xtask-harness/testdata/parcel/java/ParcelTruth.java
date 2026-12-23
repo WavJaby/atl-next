@@ -453,7 +453,7 @@ public class ParcelTruth {
         check("Notification", notification(null), Notification.CREATOR);
         checkNotificationIntents("Notification:pending-intents", echo);
         checkNotificationReply("Notification:reply-bubble", echo);
-        check("BubbleMetadata", bubble(new PendingIntent(IIntentSender.Stub.asInterface(echo)), null), Notification.BubbleMetadata.CREATOR);
+        checkBubble("BubbleMetadata", echo);
         check("BubbleMetadata:shortcut", bubble(null, "atl-shortcut"), Notification.BubbleMetadata.CREATOR);
         check("RemoteInput", remoteInput(), android.app.RemoteInput.CREATOR);
         check("RemoteInput:bare", new android.app.RemoteInput.Builder("bare").build(), android.app.RemoteInput.CREATOR);
@@ -890,6 +890,27 @@ public class ParcelTruth {
         PendingIntent back = PendingIntent.CREATOR.createFromParcel(out);
         boolean ok = consumed && back != null && back.equals(sent) && usable(back.getTarget().asBinder());
         result(ok, name, ok ? "binder survived java -> rust -> java: equal to the sent PendingIntent, answers a transaction" : "consumed " + consumed + ", back " + back);
+        in.recycle();
+        out.recycle();
+    }
+
+    /// BubbleMetadata with an intent carries a binder, so Parcel.marshall refuses it: compare the intents after the round trip, as checkPendingIntent does.
+    static void checkBubble(String name, Binder echo) {
+        Notification.BubbleMetadata sent = bubble(new PendingIntent(IIntentSender.Stub.asInterface(echo)), null);
+        Parcel in = written(sent);
+        Parcel out = Parcel.obtain();
+        if (roundTripParcel("android.app.Notification$BubbleMetadata", in, out) != 0) {
+            result(false, name, "rust: " + lastError());
+            in.recycle();
+            out.recycle();
+            return;
+        }
+        boolean consumed = out.dataSize() == in.dataSize();
+        out.setDataPosition(0);
+        Notification.BubbleMetadata back = Notification.BubbleMetadata.CREATOR.createFromParcel(out);
+        boolean ok = consumed && back != null && back.getIntent().equals(sent.getIntent()) && back.getDeleteIntent().equals(sent.getDeleteIntent())
+                && usable(back.getIntent().getTarget().asBinder());
+        result(ok, name, ok ? "binder survived java -> rust -> java: intent and delete intent equal, answers a transaction" : "consumed " + consumed + ", back " + back);
         in.recycle();
         out.recycle();
     }
