@@ -18,8 +18,8 @@ use crate::git::git;
 use crate::out;
 use crate::out_prune;
 
-/// Top-level `out/` entries that are no task's: never listed as removable. Explicit names only, never a pattern: an entry not here is judged as a task dir or left unknown.
-pub const KEEP: [(&str, &str); 15] = [
+/// Top-level `out/` entries that are no task's, beside the test hosts' locks (host_lock.rs `HOSTS`): never listed as removable. Explicit names only, never a pattern: an entry not here is judged as a task dir or left unknown.
+pub const KEEP: [(&str, &str); 12] = [
     (
         "land-seq",
         "land-seq.sh (host scripts/.agent/runtime) logs: the last laptop prune",
@@ -55,9 +55,6 @@ pub const KEEP: [(&str, &str); 15] = [
     ("land-flow-test", "agent tool dir"),
     ("udev-fix", "agent tool dir"),
     ("laptop-sync", "agent tool dir"),
-    ("laptop.lock", "host lock: one laptop run at a time"),
-    ("sifive.lock", "host lock: one sifive run at a time"),
-    ("rvvm.lock", "host lock: one rvvm run at a time"),
     ("land.lock", "land lock: one land at a time"),
 ];
 
@@ -266,6 +263,9 @@ pub fn known_ids(ws: &Path) -> Result<BTreeSet<String>> {
 }
 
 fn keep_reason(name: &str) -> Option<&'static str> {
+    if crate::host_lock::is_known(name) {
+        return Some("host lock: one command at a time on that test host");
+    }
     KEEP.iter().find(|(n, _)| *n == name).map(|(_, r)| *r)
 }
 
@@ -543,6 +543,7 @@ mod tests {
             "build",
             "checkout",
             "land.lock",
+            "k3.lock",
         ] {
             dir_with(&out, n, 10);
         }
@@ -561,7 +562,7 @@ mod tests {
         // a lock file not named in KEEP is never removable, only unknown
         assert!(matches!(class(&e, "other.lock"), Class::Unknown(_)));
         assert!(matches!(class(&e, "br-link"), Class::Unknown(_)));
-        for keep in ["pool", "build", "checkout", "land.lock"] {
+        for keep in ["pool", "build", "checkout", "land.lock", "k3.lock"] {
             assert!(matches!(class(&e, keep), Class::Keep(_)), "{keep}");
         }
         // sized: 10 bytes of content, one inode

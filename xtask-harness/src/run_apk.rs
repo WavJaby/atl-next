@@ -200,7 +200,7 @@ pub struct RemoteArgs {
     target_arch: crate::remote::TargetArch,
     /// ssh alias from WSL `~/.ssh/config` (its `Host` name), or `local:<absolute dir>` (a directory standing in for the target).
     #[arg(long)]
-    host: String,
+    pub(crate) host: String,
     /// Keeps the app up this many seconds after its resume, its window open on the target's display: the session's, or with no session the run's own headless labwc (`--view` shows it).
     #[arg(long, value_name = "SECONDS", required_unless_present_any = ["scenario", "interactive"])]
     hold: Option<u64>,
@@ -263,7 +263,7 @@ pub struct RemoteArgs {
     out: Option<PathBuf>,
     /// Pushes the bundle, runs the check there, then the app. Without it: prints the plan.
     #[arg(long)]
-    apply: bool,
+    pub(crate) apply: bool,
     /// Deliberate break (`remote push`'s values): the bundle without the named file, which the check then names.
     #[arg(long = "break", value_enum)]
     brk: Option<remote::Break>,

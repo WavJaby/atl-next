@@ -8,7 +8,7 @@
 //! One mount per upper: two overlays on one upper are undefined (the kernel only warns with index=off), so the outer command holds an exclusive flock whose fd every process of the namespace inherits; a second command of the checkout waits (the line names the holders).
 //! A process still holding it when the command returns (a daemon a build spawned: sccache server, gradle, kotlin) may still use the overlay, so the outer command ends it ([`end_holders`]): the mount and everything using it end with the command.
 //! Only this process tree sees the dir: outside, `ws/<id>` is the empty mount point. Cargo's bootstrap of xtask (before xtask runs) stays on `pool/boot/<id>`, the checkout's `target` link; cargo runs inside get the dir's target as `CARGO_TARGET_DIR` (out::pending_target).
-//! Admission: the store's own accounting (zram mm_stat, statvfs) is the persistent term; a build reserves the growth it adds to its own upper for its run ([`Need::of`]: its class's peak less what its upper already holds, floored at `delta.regrow_gib`), and others' reservations count against the store ([`judge`]). Waiters queue FIFO ([`admit_keeping`]): a new dir waits out others' reservations and otherwise takes the pool; an existing ram dir also waits out a full store and land's hold, and is refused only when it never fits or inside land's queue ([`fall_to_pool`]): admission never drops a dir.
+//! Admission: the store's own accounting (zram mm_stat, statvfs) is the persistent term; a build reserves the growth it adds to its own upper for its run ([`Need::of`]: its class's peak less what its upper already holds, floored at `delta.regrow_gib`), and others' reservations count against the store ([`judge`]). Waiters queue FIFO ([`admit_keeping`]): a new dir waits out others' reservations and otherwise takes the pool; an existing ram dir also waits out a full store and land's hold, and is refused only when it never fits or under an outer lock ([`Outer`]: inside land's queue, or a test host's lock held) ([`fall_to_pool`]): admission never drops a dir.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
@@ -20,6 +20,7 @@ use anyhow::{Context, Result, bail, ensure};
 use atl_layout::Layout;
 
 use crate::build_pool;
+use crate::host_lock::{self, Outer};
 use crate::out;
 use crate::ws_config::DeltaConfig;
 use atl_flock::{Flock, Mode};
@@ -307,7 +308,7 @@ pub enum Verdict {
     Refuse(String),
     /// The class can never fit this store: pool tier.
     NeverFits(String),
-    /// Fits only without land's hold ([`Hold`], counted while land is queued or running). A new dir takes the pool; an existing ram dir queues ([`admit_keeping`]), or is refused inside land's queue.
+    /// Fits only without land's hold ([`Hold`], counted while land is queued or running). A new dir takes the pool; an existing ram dir queues ([`admit_keeping`]), or is refused under an outer lock ([`Outer`]).
     Held(String),
 }
 
@@ -468,7 +469,7 @@ fn lock_dir(ws: &Path) -> PathBuf {
     build_pool::dir(ws).join("delta")
 }
 
-fn open_lock(path: &Path) -> Result<std::fs::File> {
+pub(crate) fn open_lock(path: &Path) -> Result<std::fs::File> {
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p).with_context(|| format!("creating {}", p.display()))?;
     }
@@ -558,7 +559,7 @@ fn land_now(ws: &Path) -> Result<(u64, LandState)> {
 }
 
 /// `out/land.lock`: land-seq.sh's exclusive lock for its whole queue, inherited by every process the queue starts.
-fn land_lock_path(ws: &Path) -> PathBuf {
+pub(crate) fn land_lock_path(ws: &Path) -> PathBuf {
     ws.join("out").join("land.lock")
 }
 
@@ -779,9 +780,9 @@ fn store_quiet(ws: &Path, store: &Path) -> Result<bool> {
 
 /// Admits a build of `class` on store stats from `probe_now`; `own` is its upper's credit, read under the gate at each judgement (an absent upper reads 0, so its need grows). Ok(Ok(reservation)), or Ok(Err(verdict)) for a verdict that does not wait.
 /// Waiting: one FIFO [`crate::ticket`] per waiter in [`queue_dir`], judged only at the head ([`may_bypass`] excepted: a small build or a checkout holding an upper, counters `delta-bypass`, `delta-bypass-holds`). Wait always queues; Refuse and Held queue only for an existing ram dir (`keep`; a new dir takes the pool). NeverFits never waits.
-/// A process inside land's queue ([`inside_land_queue`]) and the land checkout never join the FIFO: the land queue waits for them, and a FIFO head waiting on land's hold would wait for them in turn. They poll a Wait (others' reservations end without them); inside the queue Refuse and Held return at once.
+/// A process under an outer lock ([`Outer`]) and the land checkout never join the FIFO: others wait for that lock, and the FIFO's head may wait for them. Under one, Refuse and Held return at once. A Wait is polled inside land's queue and by land (others' reservations end without them), and returns at once under a test host's lock: the reservation may be a `remote`'s that waits for that host.
 /// Nothing is held while waiting (admit gate released between polls, no reservation, no mount lock: `enter` takes the lock after admission), so land's own admission and the land queue's commands in this checkout proceed. No timeout: an endless wait shows in `atl-job status`. A line per state change (`out: delta ws/<id>: waiting ...`, naming the store's holders from `store`), counter `delta-wait` once per wait.
-/// Eviction ([`evict_for`]): a FIFO participant's or land's Wait/Refuse/Held short of room evicts idle checkouts' uppers (none a living job pins, [`victims`]) before it waits on them. A head short beyond those also preempts queued holders' uppers once the store is quiescent ([`Quiet`]): none of them can release it, each waits behind this head. Their commands stay queued and rebuild. Land evicts first: it is not queued, so it judges at its own poll rather than behind the FIFO, and it takes victims in the same order (longest idle first). A process inside land's queue that is not land never evicts (it carries no ticket, and the queue waits for its commands).
+/// Eviction ([`evict_for`]): a FIFO participant's or land's Wait/Refuse/Held short of room evicts idle checkouts' uppers (none a living job pins, [`victims`]) before it waits on them. A head short beyond those also preempts queued holders' uppers once the store is quiescent ([`Quiet`]): none of them can release it, each waits behind this head. Their commands stay queued and rebuild. Land evicts first: it is not queued, so it judges at its own poll rather than behind the FIFO, and it takes victims in the same order (longest idle first). A process under an outer lock that is not land never evicts (it carries no ticket, and others wait for its lock).
 #[allow(clippy::too_many_arguments)]
 fn admit_keeping(
     ws: &Path,
@@ -802,12 +803,12 @@ fn admit_keeping(
         keep,
         store,
         probe_now,
-        inside_land_queue(ws)?,
+        host_lock::outer(ws)?,
         Lease::mine(),
     )
 }
 
-/// [`admit_keeping`] with `inside` (this process inherited land's queue lock) and `job` (its lease, written into its ticket) given. Tests pass them: both are process-wide (threads of one test binary share fds and a session).
+/// [`admit_keeping`] with `outer` (the outer lock of this process) and `job` (its lease, written into its ticket) given. Tests pass them: both are process-wide (threads of one test binary share fds and a session).
 #[allow(clippy::too_many_arguments)]
 fn admit_in(
     ws: &Path,
@@ -818,12 +819,13 @@ fn admit_in(
     keep: bool,
     store: Option<&Path>,
     mut probe_now: impl FnMut() -> Result<std::result::Result<Stats, String>>,
-    inside: bool,
+    outer: Outer,
     job: Option<Lease>,
 ) -> Result<std::result::Result<Admitted, Verdict>> {
     // land's own builds never queue behind a waiter that may be waiting on land's hold (the pool's land tier, by checkout)
+    let inside = outer != Outer::None;
     let unqueued = inside || id == out::LAND_ID;
-    // who may evict ([`evict_for`]): a FIFO participant and land, never another process inside land's queue
+    // who may evict ([`evict_for`]): a FIFO participant and land, never another process under an outer lock
     let may_evict = id == out::LAND_ID || !inside;
     let queue = queue_dir(ws);
     std::fs::create_dir_all(&queue).with_context(|| format!("creating {}", queue.display()))?;
@@ -900,6 +902,7 @@ fn admit_in(
                 }
                 Verdict::NeverFits(_) => return Ok(Err(v)),
                 Verdict::Refuse(_) | Verdict::Held(_) if inside || !keep => return Ok(Err(v)),
+                Verdict::Wait(_) if outer == Outer::Host => return Ok(Err(v)),
                 _ => (state_of(&v), v.reason()),
             }
         } else {
@@ -1240,6 +1243,7 @@ struct ProcStat {
     sid: u32,
     /// Clock ticks after boot.
     start: u64,
+    parent: u32,
 }
 
 fn proc_stat(pid: u32) -> Option<ProcStat> {
@@ -1247,9 +1251,15 @@ fn proc_stat(pid: u32) -> Option<ProcStat> {
     // field 2, the command name, is in parentheses and may hold spaces or `)`: count from the last `)`
     let mut f = text.get(text.rfind(')')? + 2..)?.split_whitespace();
     let zombie = f.next()? == "Z"; // field 3
-    let sid = f.nth(2)?.parse().ok()?; // field 6
+    let parent = f.next()?.parse().ok()?; // field 4
+    let sid = f.nth(1)?.parse().ok()?; // field 6
     let start = f.nth(15)?.parse().ok()?; // field 22
-    Some(ProcStat { zombie, sid, start })
+    Some(ProcStat {
+        zombie,
+        sid,
+        start,
+        parent,
+    })
 }
 
 /// The live (not zombie) processes of session `sid`.
@@ -1312,13 +1322,22 @@ fn stamp_used(sd: &Path, raw: Option<u64>, lease: Option<Lease>) -> std::io::Res
     std::fs::write(sd.join(USED), text)
 }
 
-/// Whether this process inherited `out/land.lock`: the queue's fd reaches every process it starts, and the lock lives while any of them does. The queue waits for such a process, so it must not wait for the queue. No lock file: no land yet.
-fn inside_land_queue(ws: &Path) -> Result<bool> {
-    let p = land_lock_path(ws);
-    if !p.exists() {
+/// Whether this process tree holds the flock on `lock`: an fd this process inherited (land-seq.sh's `exec 9>`: the lock lives while any process it reached does), or an ancestor that took it and kept the fd (flock(1) `-o`, a harness over its rows). No file: not taken yet.
+/// Whoever waits for `lock` waits for such a process, so it must not wait for them.
+pub(crate) fn held_by_tree(lock: &Path) -> Result<bool> {
+    if !lock.exists() {
         return Ok(false);
     }
-    Ok(holders(&p, 0)?.iter().any(|h| h.pid == std::process::id()))
+    let me = std::process::id();
+    let meta = std::fs::metadata(lock).with_context(|| format!("stat {}", lock.display()))?;
+    if holds_flock(&Path::new("/proc").join(me.to_string()), &meta) {
+        return Ok(true);
+    }
+    let Some(taker) = crate::cargo_lock::holder_pid_of(lock) else {
+        return Ok(false);
+    };
+    let parent = |pid: &u32| proc_stat(*pid).map(|s| s.parent).filter(|p| *p != 0);
+    Ok(std::iter::successors(parent(&me), parent).any(|pid| pid == taker))
 }
 
 /// Makes ram dir `ws/<id>` over the newest base that is an ancestor of HEAD: record (under [`bases_lock`]), empty upper/work with `.base`, the fresh marker (land's too: on ram its `target` link does not reach the dir, out::foreign_paths), the checkout's mtimes restored from the base when `restore` (out::make's rule). Err when there is no base (a build from zero is the pool tier's).
@@ -1715,18 +1734,7 @@ pub fn enter(
     };
     // the mount lock, right after admission and before the upper is read or made: nothing is held while queued, and an upper exists only under its lock, so no eviction sees it idle
     let lock_path = mount_lock_path(&ws, &id);
-    let lock = match try_mount_lock(&ws, &id)? {
-        Some(l) => l,
-        None => {
-            let held_by = holders(&lock_path, std::process::id())?;
-            println!(
-                "out: ws/{id} ram delta in use by another command of this checkout ({}), waiting",
-                holders_text(&held_by)
-            );
-            out::count(&ws, "delta-wait");
-            Flock::take(open_lock(&lock_path)?, Mode::Exclusive)?
-        }
-    };
+    let lock = mount_lock(&ws, &id, host_lock::outer(&ws)?)?;
     // read again under the lock: a spill that held it meanwhile left a pool dir, which `lost` would take for a lost delta and remove
     let rec = match rec {
         Some(_) => match record(&dir)? {
@@ -1820,7 +1828,29 @@ pub fn enter(
     Ok(Some(crate::tree::stage_exit_code(status)?))
 }
 
-/// The verdict of a build that admission does not admit. A new dir takes the pool: nothing to keep, one line. An existing ram dir reaches here only on NeverFits, or on Refuse / Held inside land's queue ([`admit_keeping`] queues every other case). It is never dropped here: its upper holds the outputs and the `built-from` record of the checkout's last build, and a pool dir from base starts without them (check then refuses it as built from another source state). The build is refused (exit 1) and the dir stays, counted `delta-refused`; the line names the verdict and whether a running command holds the dir. Drops stay explicit: `out tier`, a lost store dir, a rebase's refresh.
+/// The mount lock of checkout `id`, waiting for its running command. Under a test host's lock it is refused instead: that command may be a `remote` that waits for the host.
+fn mount_lock(ws: &Path, id: &str, outer: Outer) -> Result<Flock> {
+    if let Some(l) = try_mount_lock(ws, id)? {
+        return Ok(l);
+    }
+    let path = mount_lock_path(ws, id);
+    let held_by = holders_text(&holders(&path, std::process::id())?);
+    ensure!(
+        outer != Outer::Host,
+        "ws/{id} ram delta in use by another command of this checkout ({held_by}): this command did not start ({HOST_REFUSAL})"
+    );
+    println!(
+        "out: ws/{id} ram delta in use by another command of this checkout ({held_by}), waiting"
+    );
+    out::count(ws, "delta-wait");
+    Flock::take(open_lock(&path)?, Mode::Exclusive)
+        .with_context(|| format!("flock {}", path.display()))
+}
+
+/// Why a command under [`Outer::Host`] does not wait, and what to run instead.
+const HOST_REFUSAL: &str = "it runs under a test host's lock (`flock out/<host>.lock`), which what it waits for may need; run it without that flock: `cargo xtask remote` takes the lock itself";
+
+/// The verdict of a build that admission does not admit. A new dir takes the pool: nothing to keep, one line. An existing ram dir reaches here only on NeverFits, or on Refuse / Held under an outer lock and Wait under a test host's ([`admit_keeping`] queues every other case). It is never dropped here: its upper holds the outputs and the `built-from` record of the checkout's last build, and a pool dir from base starts without them (check then refuses it as built from another source state). The build is refused (exit 1) and the dir stays, counted `delta-refused`; the line names the verdict and whether a running command holds the dir. Drops stay explicit: `out tier`, a lost store dir, a rebase's refresh.
 fn fall_to_pool(
     ws: &Path,
     id: &str,
@@ -1841,6 +1871,8 @@ fn fall_to_pool(
         "in use by a running command of this checkout; run it again when that command ends"
     } else if matches!(v, Verdict::NeverFits(_)) {
         "the class never fits this store, or the store is unavailable"
+    } else if host_lock::outer(ws)? == Outer::Host {
+        HOST_REFUSAL
     } else {
         "refused inside land's queue, which cannot wait for itself"
     };
@@ -1859,9 +1891,8 @@ pub struct Holder {
 
 /// Processes holding the flock on `lock` through its locked open file description: an fd on the file's inode whose fdinfo carries an exclusive FLOCK line.
 /// A process that merely opened the file (a failed `try_mount_lock` of another command) has its own description without the lock and is not one. `except` = the caller. Unreadable /proc entries (other users, exited) are skipped.
-fn holders(lock: &Path, except: u32) -> Result<Vec<Holder>> {
+pub(crate) fn holders(lock: &Path, except: u32) -> Result<Vec<Holder>> {
     let meta = std::fs::metadata(lock).with_context(|| format!("stat {}", lock.display()))?;
-    let (dev, ino) = (meta.dev(), meta.ino());
     let mut found = Vec::new();
     for e in std::fs::read_dir("/proc")
         .context("reading /proc")?
@@ -1873,20 +1904,7 @@ fn holders(lock: &Path, except: u32) -> Result<Vec<Holder>> {
         if pid == except {
             continue;
         }
-        let Ok(fds) = std::fs::read_dir(e.path().join("fd")) else {
-            continue;
-        };
-        let holds = fds.flatten().any(|fd| {
-            std::fs::metadata(fd.path()).is_ok_and(|m| m.dev() == dev && m.ino() == ino)
-                && std::fs::read_to_string(e.path().join("fdinfo").join(fd.file_name())).is_ok_and(
-                    |t| {
-                        t.lines().any(|l| {
-                            l.starts_with("lock:") && l.contains("FLOCK") && l.contains("WRITE")
-                        })
-                    },
-                )
-        });
-        if holds {
+        if holds_flock(&e.path(), &meta) {
             let cmd = std::fs::read(e.path().join("cmdline"))
                 .map(|b| {
                     String::from_utf8_lossy(&b)
@@ -1909,7 +1927,21 @@ fn holders(lock: &Path, except: u32) -> Result<Vec<Holder>> {
     Ok(found)
 }
 
-fn holders_text(h: &[Holder]) -> String {
+/// Whether the process of `/proc/<pid>` dir `proc` has an fd on file `lock` whose open file description carries an exclusive flock. An unreadable process: no.
+fn holds_flock(proc: &Path, lock: &std::fs::Metadata) -> bool {
+    let Ok(fds) = std::fs::read_dir(proc.join("fd")) else {
+        return false;
+    };
+    fds.flatten().any(|fd| {
+        std::fs::metadata(fd.path()).is_ok_and(|m| m.dev() == lock.dev() && m.ino() == lock.ino())
+            && std::fs::read_to_string(proc.join("fdinfo").join(fd.file_name())).is_ok_and(|t| {
+                t.lines()
+                    .any(|l| l.starts_with("lock:") && l.contains("FLOCK") && l.contains("WRITE"))
+            })
+    })
+}
+
+pub(crate) fn holders_text(h: &[Holder]) -> String {
     if h.is_empty() {
         return "no holder visible in /proc: another user's process, or it just ended".to_owned();
     }
@@ -3568,7 +3600,7 @@ mod tests {
                 true,
                 Some(&dir),
                 probe,
-                false,
+                Outer::None,
                 Some(job),
             )
             .unwrap();
@@ -4030,7 +4062,7 @@ mod tests {
             true,
             Some(&store_dir),
             || Ok(Ok(store.stats())),
-            true,
+            Outer::Land,
             None,
         )
         .unwrap();
@@ -4062,7 +4094,7 @@ mod tests {
             true,
             Some(&store_dir),
             || Ok(Ok(store.stats())),
-            true,
+            Outer::Land,
             None,
         )
         .unwrap();
@@ -4075,6 +4107,73 @@ mod tests {
             "an inside process evicted p"
         );
         assert_eq!(count_of(&ws, "delta-evict"), 0);
+        std::fs::remove_dir_all(&ws).unwrap();
+        std::fs::remove_dir_all(&store_dir).unwrap();
+    }
+
+    /// A process whose tree holds a test host's lock (`flock out/sifive.lock cargo xtask ...`) queues for nothing. Short store, room only without land's hold, room only without another's reservation (it may be a `remote`'s that waits for that host): each returns at once, no ticket, the idle upper kept, and the refusal names the flock. Nor does it wait for the checkout's mount lock.
+    /// Breaks: host locks not read by `outer` -> it queues, red by timeout; Wait polled -> the third is; mount lock waited for -> the last is.
+    #[test]
+    fn a_host_lock_holder_waits_for_nothing_the_store_holds() {
+        let ws = fresh_ws("host-lock");
+        let store_dir = fresh_store("host-lock");
+        let rec = ram_dir_fixture(&ws, &store_dir);
+        idle_ram_dir(&ws, &store_dir, "p", 10 * GIB, 30);
+        std::fs::create_dir_all(ws.join("out")).unwrap();
+        let _host = Flock::take(
+            open_lock(&ws.join("out").join("sifive.lock")).unwrap(),
+            Mode::Exclusive,
+        )
+        .unwrap();
+        let verdict = |used: f64| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (ws, dir) = (ws.clone(), store_dir.clone());
+            std::thread::spawn(move || {
+                let cfg = crate::ws_config::parse("", Path::new("/w/workspace.toml"))
+                    .unwrap()
+                    .delta;
+                let probe = || Ok(Ok(stats(10.0, used, 1950)));
+                let got = admit_keeping(
+                    &ws,
+                    "c",
+                    &cfg,
+                    Class::Check,
+                    || Ok(0),
+                    true,
+                    Some(&dir),
+                    probe,
+                );
+                let _ = tx.send(got.unwrap().err());
+            });
+            rx.recv_timeout(ADMITTED)
+                .expect("it waits under the host lock")
+                .expect("admitted: nothing to refuse")
+        };
+        let v = verdict(9.0);
+        assert!(matches!(v, Verdict::Refuse(_)), "{v:?}");
+        let msg = fall_to_pool(&ws, "c", Class::Check, Some(&rec), v).expect_err("kept");
+        assert!(format!("{msg:#}").contains("without that flock"), "{msg:#}");
+        let land = hold_land_lock(&ws);
+        let v = verdict(3.0);
+        assert!(matches!(v, Verdict::Held(_)), "{v:?}");
+        drop(land);
+        let remote = reserve(&ws, "r", 5 * GIB).unwrap();
+        let v = verdict(3.0);
+        assert!(matches!(v, Verdict::Wait(_)), "{v:?}");
+        drop(remote);
+        assert!(crate::ticket::live(&queue_dir(&ws)).unwrap().is_empty());
+        assert!(store_dir.join("p").join("upper").is_dir(), "it evicted p");
+        // the checkout's own running command
+        let (_running, _bystander) = lingering_holder(&ws, "c");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let at = ws.clone();
+        std::thread::spawn(move || {
+            let outer = host_lock::outer(&at).unwrap();
+            let _ = tx.send(mount_lock(&at, "c", outer).map(|_| ()));
+        });
+        let got = rx.recv_timeout(ADMITTED).expect("it waits for the mount");
+        let msg = format!("{:#}", got.expect_err("taken from its holder"));
+        assert!(msg.contains("in use by another command"), "{msg}");
         std::fs::remove_dir_all(&ws).unwrap();
         std::fs::remove_dir_all(&store_dir).unwrap();
     }
