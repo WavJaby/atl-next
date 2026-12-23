@@ -10,6 +10,7 @@
 //! Only this process tree sees the dir: outside, `ws/<id>` is the empty mount point. Cargo's bootstrap of xtask (before xtask runs) stays on `pool/boot/<id>`, the checkout's `target` link; cargo runs inside get the dir's target as `CARGO_TARGET_DIR` (out::pending_target).
 //! Admission: the store's own accounting (zram mm_stat, statvfs) is the persistent term; a build reserves the growth it adds to its own upper for its run ([`Need::of`]: its class's peak less what its upper already holds, floored at `delta.regrow_gib`), and others' reservations count against the store ([`judge`]). Waiters queue FIFO ([`admit_keeping`]): a new dir waits out others' reservations and otherwise takes the pool; an existing ram dir also waits out a full store and land's hold, and is refused only when it never fits or inside land's queue ([`fall_to_pool`]): admission never drops a dir.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -704,7 +705,7 @@ fn queue_dir(ws: &Path) -> PathBuf {
     lock_dir(ws).join("queue")
 }
 
-/// What a waiter is blocked by, written into its ticket after the class name: a later small build may pass a head blocked by capacity only ([`may_bypass`]).
+/// What a waiter is blocked by, written into its ticket after the class name: a later build may pass a head blocked by capacity only ([`may_bypass`]).
 fn state_of(v: &Verdict) -> &'static str {
     match v {
         Verdict::Refuse(_) => "refuse",
@@ -715,17 +716,72 @@ fn state_of(v: &Verdict) -> &'static str {
     }
 }
 
-/// Whether a build of `class` behind the queue head may be judged now: class small, and the head is blocked by the store's capacity (Refuse), never by reservations (Wait), land's hold or an unknown state. Mirrors the pool's light bypass (build_pool.rs `bypass_allowed`).
-fn may_bypass(class: Class, head_payload: Option<&str>) -> bool {
-    class == Class::Small
+/// Whether a build of `class` behind the queue head may be judged now: class small (as the pool's light bypass, build_pool.rs `bypass_allowed`) or `holds`, its checkout has an upper on the store, and the head is blocked by the store's capacity (Refuse), never by reservations (Wait), land's hold or an unknown state.
+/// A holder yields to nobody: the head may be waiting for that upper, which only the holder's job ending releases.
+fn may_bypass(class: Class, holds: bool, head_payload: Option<&str>) -> bool {
+    (class == Class::Small || holds)
         && head_payload.and_then(|p| p.split_whitespace().nth(1)) == Some("refuse")
 }
 
+/// A store ticket's payload, `<class> <state> <id>[ sid=<sid> start=<ticks>]`: the last part is the waiting job's lease ([`Lease::text`]), absent when unknown.
+struct Waiter {
+    id: String,
+    job: Option<Lease>,
+}
+
+/// The waiters of `tickets` ([`crate::ticket::live`]), in queue order.
+fn waiters(tickets: &[(String, String)]) -> Vec<Waiter> {
+    tickets
+        .iter()
+        .filter_map(|(_, p)| {
+            let mut f = p.splitn(4, ' ').skip(2);
+            Some(Waiter {
+                id: f.next()?.to_owned(),
+                job: f.next().and_then(Lease::parse),
+            })
+        })
+        .collect()
+}
+
+/// Quiescence, the gate of preemption: two head judgements >= 1 `POLL` apart, the store quiet at both and the same other tickets queued, so every one of them (a holder that may yield included) was judged in between.
+#[derive(Default)]
+struct Quiet(Option<(std::time::Instant, Vec<String>)>);
+
+impl Quiet {
+    /// `others`: the other waiters' ticket names, None when the store is not quiet. True = quiescent.
+    fn observe(&mut self, now: std::time::Instant, others: Option<Vec<String>>) -> bool {
+        match (&self.0, others) {
+            (Some((since, seen)), Some(others)) if *seen == others => {
+                now.duration_since(*since) >= build_pool::POLL
+            }
+            (_, others) => {
+                self.0 = others.map(|o| (now, o));
+                false
+            }
+        }
+    }
+}
+
+/// No store writer xtask knows of: no live reservation, and no mount lock held over a dir of `store`.
+fn store_quiet(ws: &Path, store: &Path) -> Result<bool> {
+    if !reserving_ids(ws)?.is_empty() {
+        return Ok(false);
+    }
+    let rd = std::fs::read_dir(store).with_context(|| format!("reading {}", store.display()))?;
+    for e in rd.flatten() {
+        let id = e.file_name().to_string_lossy().into_owned();
+        if !id.starts_with('.') && try_mount_lock(ws, &id)?.is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Admits a build of `class` on store stats from `probe_now`; `own` is its upper's credit, read under the gate at each judgement (an absent upper reads 0, so its need grows). Ok(Ok(reservation)), or Ok(Err(verdict)) for a verdict that does not wait.
-/// Waiting: one FIFO [`crate::ticket`] per waiter in [`queue_dir`], judged only at the head ([`may_bypass`] excepted, counter `delta-bypass`). Wait always queues; Refuse and Held queue only for an existing ram dir (`keep`; a new dir takes the pool). NeverFits never waits.
+/// Waiting: one FIFO [`crate::ticket`] per waiter in [`queue_dir`], judged only at the head ([`may_bypass`] excepted: a small build or a checkout holding an upper, counters `delta-bypass`, `delta-bypass-holds`). Wait always queues; Refuse and Held queue only for an existing ram dir (`keep`; a new dir takes the pool). NeverFits never waits.
 /// A process inside land's queue ([`inside_land_queue`]) and the land checkout never join the FIFO: the land queue waits for them, and a FIFO head waiting on land's hold would wait for them in turn. They poll a Wait (others' reservations end without them); inside the queue Refuse and Held return at once.
 /// Nothing is held while waiting (admit gate released between polls, no reservation, no mount lock: `enter` takes the lock after admission), so land's own admission and the land queue's commands in this checkout proceed. No timeout: an endless wait shows in `atl-job status`. A line per state change (`out: delta ws/<id>: waiting ...`, naming the store's holders from `store`), counter `delta-wait` once per wait.
-/// Eviction ([`evict_for`]): a FIFO participant's or land's Wait/Refuse/Held short of room evicts idle checkouts' uppers (none a living job pins, [`victims`]) before it waits on them. Land evicts first: it is not queued, so it judges at its own poll rather than behind the FIFO, and it takes victims in the same order (longest idle first). A process inside land's queue that is not land never evicts (it carries no ticket, and the queue waits for its commands).
+/// Eviction ([`evict_for`]): a FIFO participant's or land's Wait/Refuse/Held short of room evicts idle checkouts' uppers (none a living job pins, [`victims`]) before it waits on them. A head short beyond those also preempts queued holders' uppers once the store is quiescent ([`Quiet`]): none of them can release it, each waits behind this head. Their commands stay queued and rebuild. Land evicts first: it is not queued, so it judges at its own poll rather than behind the FIFO, and it takes victims in the same order (longest idle first). A process inside land's queue that is not land never evicts (it carries no ticket, and the queue waits for its commands).
 #[allow(clippy::too_many_arguments)]
 fn admit_keeping(
     ws: &Path,
@@ -747,10 +803,11 @@ fn admit_keeping(
         store,
         probe_now,
         inside_land_queue(ws)?,
+        Lease::mine(),
     )
 }
 
-/// [`admit_keeping`] with `inside` given: this process inherited land's queue lock. Tests pass it: the lock is process-wide (threads of one test binary share fds), so one test holding it would change every other test's waiter.
+/// [`admit_keeping`] with `inside` (this process inherited land's queue lock) and `job` (its lease, written into its ticket) given. Tests pass them: both are process-wide (threads of one test binary share fds and a session).
 #[allow(clippy::too_many_arguments)]
 fn admit_in(
     ws: &Path,
@@ -762,6 +819,7 @@ fn admit_in(
     store: Option<&Path>,
     mut probe_now: impl FnMut() -> Result<std::result::Result<Stats, String>>,
     inside: bool,
+    job: Option<Lease>,
 ) -> Result<std::result::Result<Admitted, Verdict>> {
     // land's own builds never queue behind a waiter that may be waiting on land's hold (the pool's land tier, by checkout)
     let unqueued = inside || id == out::LAND_ID;
@@ -771,6 +829,7 @@ fn admit_in(
     std::fs::create_dir_all(&queue).with_context(|| format!("creating {}", queue.display()))?;
     let mut ticket: Option<crate::ticket::Ticket> = None;
     let mut said: Option<(&'static str, usize)> = None;
+    let mut quiet = Quiet::default();
     let t0 = std::time::Instant::now();
     loop {
         let stats = match probe_now()? {
@@ -788,21 +847,31 @@ fn admit_in(
             Some(t) => crate::ticket::position(&tickets, &t.name),
             None => (tickets.len(), tickets.len() + 1),
         };
-        let bypass = ahead > 0 && may_bypass(class, tickets.first().map(|(_, p)| p.as_str()));
+        // the stamp's size, the one eviction takes it by
+        let holds = store.is_some_and(|s| read_used(&s.join(id)).raw.is_some_and(|raw| raw > 0));
+        let head = tickets.first().map(|(_, p)| p.as_str());
+        let bypass = ahead > 0 && may_bypass(class, holds, head);
         let (state, why) = if ahead == 0 || bypass {
             // read under the gate at every judgement: a changed or evicted upper shows here, not at the wait's start
             let own_now = own()?;
             let mut judged = stats;
             let mut v = judge_quiet(ws, id, cfg, class, own_now, &judged)?;
             // may_evict: the judgement holds only the gate and takes victims' locks without blocking, so it waits on nothing it holds (see evict_for)
-            if let Some(store) = store
-                && may_evict
-                && matches!(v, Verdict::Wait(_) | Verdict::Refuse(_) | Verdict::Held(_))
-                && let Some(credited) =
-                    evict_for(ws, id, cfg, store, class, own_now, &judged, &tickets)?
-            {
-                v = judge_quiet(ws, id, cfg, class, own_now, &credited)?;
-                judged = credited;
+            let short = matches!(v, Verdict::Wait(_) | Verdict::Refuse(_) | Verdict::Held(_));
+            if let Some(store) = store.filter(|_| may_evict && short) {
+                // only the queue's head preempts: it is the one every queued holder waits behind
+                let others = (!unqueued && ahead == 0 && store_quiet(ws, store)?).then(|| {
+                    let mine = ticket.as_ref().map(|t| &t.name);
+                    let names = tickets.iter().map(|(n, _)| n);
+                    names.filter(|n| Some(*n) != mine).cloned().collect()
+                });
+                let preempt = quiet.observe(std::time::Instant::now(), others);
+                if let Some(credited) =
+                    evict_for(ws, id, cfg, store, class, own_now, &judged, job, preempt)?
+                {
+                    v = judge_quiet(ws, id, cfg, class, own_now, &credited)?;
+                    judged = credited;
+                }
             }
             if matches!(v, Verdict::Held(_)) && said.is_none_or(|(s, _)| s != "held") {
                 out::count(ws, "delta-land-hold");
@@ -810,7 +879,14 @@ fn admit_in(
             match v {
                 Verdict::Admit { need } => {
                     if bypass {
-                        out::count(ws, "delta-bypass");
+                        out::count(
+                            ws,
+                            if class == Class::Small {
+                                "delta-bypass"
+                            } else {
+                                "delta-bypass-holds"
+                            },
+                        );
                     }
                     let r = reserve(ws, id, need.ram)?;
                     drop(ticket);
@@ -830,7 +906,8 @@ fn admit_in(
             ("queued", format!("{ahead} ahead in the store queue"))
         };
         if !unqueued {
-            let payload = format!("{} {state} {id}", class.name());
+            let lease = job.map_or_else(String::new, |l| format!(" {}", l.text()));
+            let payload = format!("{} {state} {id}{lease}", class.name());
             match &mut ticket {
                 Some(t) => t.set_payload(&payload)?,
                 None => {
@@ -885,15 +962,6 @@ fn admit_command(
     }
 }
 
-/// Checkout ids with a queued ticket: the payload's third field (`<class> <state> <id>`, [`admit_keeping`]).
-fn queued_ids(tickets: &[(String, String)]) -> HashSet<String> {
-    tickets
-        .iter()
-        .filter_map(|(_, p)| p.split_whitespace().nth(2))
-        .map(str::to_owned)
-        .collect()
-}
-
 /// Checkout ids with a live reservation (admitted, not yet mounted): a reservation file is `<id>-<pid>` and lives while its process does.
 fn reserving_ids(ws: &Path) -> Result<HashSet<String>> {
     let mut ids = HashSet::new();
@@ -919,18 +987,30 @@ struct Victim {
     /// Its whole upper, bytes: the `used` stamp.
     raw: u64,
     idle: std::time::Duration,
+    /// A queued holder's place in the queue (0 = the head): its upper is preempted only.
+    queued: Option<usize>,
 }
 
-/// The ram dirs of `store` an admission by `me` may evict, longest idle first. Eligible: owned by `ws`; its record names `store`; its `used` stamp holds a size (written at each command's end; no stamp = unknown size = not eligible); its mount lock free (no command runs in it); not pinned by a living job ([`pinned`]) other than the caller's; land's only while land is inactive; not in `skip` (queued, reserving), not `me`, not a dot name (`.run`, `.evict-` leftovers).
+/// The ram dirs of `store` an admission by `me` of job `my_job` may evict, in eviction order: idle ones longest idle first, then queued holders' ([`evict_for`] preempts), youngest ticket first. Eligible: owned by `ws`; its record names `store`; its `used` stamp holds a size (written at each command's end; no stamp = unknown size = not eligible); its mount lock free (no command runs in it); not pinned by a living job ([`pinned`]) that is neither the caller's nor queued in `queue`; land's only while land is inactive; not reserving, not `me`, not a dot name (`.run`, `.evict-` leftovers).
 /// The caller's own job's pin does not count: that job is the one waiting on the store, so nothing releases an upper it holds until it is admitted.
-fn victims(ws: &Path, store: &Path, me: &str, skip: &HashSet<String>) -> Result<Vec<Victim>> {
+/// A queued holder: its checkout has a ticket, or the job pinning it has one. A ticket with no lease (an older xtask wrote it) leaves its job unknown: its checkout is never offered, and it unpins nothing.
+fn victims(
+    ws: &Path,
+    store: &Path,
+    me: &str,
+    my_job: Option<Lease>,
+    queue: &[Waiter],
+) -> Result<Vec<Victim>> {
     let rd = std::fs::read_dir(store).with_context(|| format!("reading {}", store.display()))?;
-    let my_job = Lease::mine().map(|l| l.sid);
+    let reserving = reserving_ids(ws)?;
     let mut found = Vec::new();
     for e in rd.flatten() {
         let id = e.file_name().to_string_lossy().into_owned();
         let sd = e.path();
-        if id.starts_with('.') || id == me || skip.contains(&id) {
+        if id.starts_with('.') || id == me || reserving.contains(&id) {
+            continue;
+        }
+        if queue.iter().any(|w| w.id == id && w.job.is_none()) {
             continue;
         }
         if id == out::LAND_ID && land_active(ws)? {
@@ -951,12 +1031,15 @@ fn victims(ws: &Path, store: &Path, me: &str, skip: &HashSet<String>) -> Result<
         let Some(raw) = used.raw else {
             continue;
         };
-        if used
+        let pin = used
             .lease
-            .is_some_and(|l| Some(l.sid) != my_job && pinned(l))
-        {
+            .filter(|l| my_job.is_none_or(|m| m.sid != l.sid) && pinned(*l));
+        if pin.is_some() && !queue.iter().any(|w| w.job == pin) {
             continue;
         }
+        let queued = queue
+            .iter()
+            .position(|w| w.id == id || (pin.is_some() && w.job == pin));
         let Some(idle) = std::fs::metadata(sd.join(USED))
             .and_then(|m| m.modified())
             .ok()
@@ -967,9 +1050,18 @@ fn victims(ws: &Path, store: &Path, me: &str, skip: &HashSet<String>) -> Result<
         if try_mount_lock(ws, &id)?.is_none() {
             continue;
         }
-        found.push(Victim { id, raw, idle });
+        found.push(Victim {
+            id,
+            raw,
+            idle,
+            queued,
+        });
     }
-    found.sort_by(|a, b| b.idle.cmp(&a.idle).then_with(|| a.id.cmp(&b.id)));
+    // None (idle) sorts first, longest idle; then queued holders, the highest position first
+    found.sort_by(|a, b| {
+        let key = |v: &Victim| (v.queued.is_some(), Reverse(v.queued), Reverse(v.idle));
+        key(a).cmp(&key(b)).then_with(|| a.id.cmp(&b.id))
+    });
     Ok(found)
 }
 
@@ -990,8 +1082,8 @@ fn evict_one(ws: &Path, store: &Path, id: &str, lock: Flock, why: &str) -> Resul
     Ok(())
 }
 
-/// Evicts idle ram dirs for a FIFO participant's or land's judgement short of room (the caller holds the admit gate): longest idle first, and only when their stamped sizes cover the whole shortfall (else nothing: a wait that stays costs no warm upper). Returns `stats` credited with the bytes predicted from the stamps (zram frees late; the next poll re-probes), or None when nothing was evicted. One line and one `delta-evict` per eviction.
-/// No wait cycle: under the gate every lock is taken without blocking (`try_mount_lock`, `reserving_ids`, the ticket and land probes), so the judgement never waits on a lock another process holds. A queued checkout holds no mount lock, and queued checkouts are skipped as victims anyway.
+/// Evicts ram dirs for a FIFO participant's or land's judgement short of room (the caller holds the admit gate): idle ones, with `preempt` (a quiescent queue head) queued holders' after them ([`victims`], counted `delta-evict-queued` too), and only when their stamped sizes cover the whole shortfall (else nothing: a wait that stays costs no warm upper). Returns `stats` credited with the bytes predicted from the stamps (zram frees late; the next poll re-probes), or None when nothing was evicted. One line and one `delta-evict` per eviction.
+/// No wait cycle: under the gate every lock is taken without blocking (`try_mount_lock`, `reserving_ids`, the ticket and land probes), so the judgement never waits on a lock another process holds. A queued checkout holds no mount lock: preempting it takes nothing its waiter holds, and its next judgement reads an absent upper.
 #[allow(clippy::too_many_arguments)]
 fn evict_for(
     ws: &Path,
@@ -1001,7 +1093,8 @@ fn evict_for(
     class: Class,
     own: u64,
     stats: &Stats,
-    tickets: &[(String, String)],
+    job: Option<Lease>,
+    preempt: bool,
 ) -> Result<Option<Stats>> {
     let (others, hold) = inputs(ws, id, cfg, stats)?;
     let need = Need::of(class, cfg, stats, own);
@@ -1010,9 +1103,10 @@ fn evict_for(
     if short_raw == 0 && short_ram == 0 {
         return Ok(None);
     }
-    let mut skip = queued_ids(tickets);
-    skip.extend(reserving_ids(ws)?);
-    let cands = victims(ws, store, id, &skip)?;
+    // read here, not passed in: land carries no ticket but must see the queued ones
+    let queue = waiters(&crate::ticket::live(&queue_dir(ws))?);
+    let mut cands = victims(ws, store, id, job, &queue)?;
+    cands.retain(|c| preempt || c.queued.is_none());
     let ram_of = |raw: u64| raw * 1000 / stats.ratio_milli.max(1);
     let total_raw: u64 = cands.iter().map(|c| c.raw).sum();
     let total_ram: u64 = cands.iter().map(|c| ram_of(c.raw)).sum();
@@ -1028,14 +1122,18 @@ fn evict_for(
         let Some(lock) = try_mount_lock(ws, &c.id)? else {
             continue;
         };
+        let held = c.queued.map_or("", |_| "preempted from its queued job, ");
         let why = format!(
-            "for ws/{id} {} build, idle {} min, {:.2} GiB raw freed",
+            "for ws/{id} {} build, {held}idle {} min, {:.2} GiB raw freed",
             class.name(),
             c.idle.as_secs() / 60,
             gib(c.raw)
         );
         evict_one(ws, store, &c.id, lock, &why)?;
         out::count(ws, "delta-evict");
+        if c.queued.is_some() {
+            out::count(ws, "delta-evict-queued");
+        }
         println!("out: delta evict ws/{}: {why}", c.id);
         freed_raw += c.raw;
         freed_ram += ram_of(c.raw);
@@ -1053,7 +1151,7 @@ fn held_by(ws: &Path, store: &Path, me: &str) -> String {
         return format!("{} unreadable", store.display());
     };
     let mut rows: Vec<(u64, String)> = Vec::new();
-    let queued = queued_ids(&crate::ticket::live(&queue_dir(ws)).unwrap_or_default());
+    let queue = waiters(&crate::ticket::live(&queue_dir(ws)).unwrap_or_default());
     for e in rd.flatten() {
         let Some(id) = e.file_name().to_str().map(str::to_owned) else {
             continue;
@@ -1065,7 +1163,11 @@ fn held_by(ws: &Path, store: &Path, me: &str) -> String {
         // whole upper, every host dir: what the delta holds on the store
         let size = own_bytes(&upper, Class::Small, None, &[]).unwrap_or(0);
         let running = try_mount_lock(ws, &id).ok().flatten().is_none();
-        let state = if queued.contains(&id) {
+        let pin = read_used(&e.path()).lease.filter(|l| pinned(*l));
+        let queued = queue
+            .iter()
+            .any(|w| w.id == id || (pin.is_some() && w.job == pin));
+        let state = if queued {
             "queued".to_owned()
         } else if running {
             "running".to_owned()
@@ -1076,7 +1178,7 @@ fn held_by(ws: &Path, store: &Path, me: &str) -> String {
                 .ok()
                 .and_then(|t| t.elapsed().ok())
                 .map_or_else(|| "?".to_owned(), |d| (d.as_secs() / 60).to_string());
-            match read_used(&e.path()).lease.filter(|l| pinned(*l)) {
+            match pin {
                 Some(l) => format!(
                     "pinned by session {} ({}), idle {mins} min",
                     l.sid,
@@ -1090,7 +1192,7 @@ fn held_by(ws: &Path, store: &Path, me: &str) -> String {
     if rows.is_empty() {
         return "no other delta".to_owned();
     }
-    rows.sort_by_key(|a| std::cmp::Reverse(a.0));
+    rows.sort_by_key(|a| Reverse(a.0));
     rows.into_iter()
         .map(|(_, r)| r)
         .collect::<Vec<_>>()
@@ -1115,6 +1217,19 @@ impl Lease {
         Some(Lease {
             sid,
             start: proc_stat(sid)?.start,
+        })
+    }
+
+    /// The text form in the `used` stamp and in a store ticket.
+    fn text(self) -> String {
+        format!("sid={} start={}", self.sid, self.start)
+    }
+
+    fn parse(text: &str) -> Option<Lease> {
+        let (sid, start) = text.strip_prefix("sid=")?.split_once(" start=")?;
+        Some(Lease {
+            sid: sid.parse().ok()?,
+            start: start.parse().ok()?,
         })
     }
 }
@@ -1179,13 +1294,7 @@ fn read_used(sd: &Path) -> Used {
     let text = std::fs::read_to_string(sd.join(USED)).unwrap_or_default();
     let mut lines = text.lines();
     let raw = lines.next().and_then(|l| l.trim().parse().ok());
-    let lease = lines.next().and_then(|l| {
-        let (sid, start) = l.strip_prefix("sid=")?.split_once(" start=")?;
-        Some(Lease {
-            sid: sid.parse().ok()?,
-            start: start.parse().ok()?,
-        })
-    });
+    let lease = lines.next().and_then(Lease::parse);
     Used { raw, lease }
 }
 
@@ -1197,7 +1306,8 @@ fn stamp_used(sd: &Path, raw: Option<u64>, lease: Option<Lease>) -> std::io::Res
         .map_or_else(|| "?".to_owned(), |r| r.to_string());
     text.push('\n');
     if let Some(l) = lease.or(old.lease) {
-        text.push_str(&format!("sid={} start={}\n", l.sid, l.start));
+        text.push_str(&l.text());
+        text.push('\n');
     }
     std::fs::write(sd.join(USED), text)
 }
@@ -3240,57 +3350,6 @@ mod tests {
         std::fs::remove_dir_all(&ws).unwrap();
     }
 
-    /// Two waiters: the head `h` judges, `w` queues behind it with an idle upper that would cover `h`'s shortfall alone; `x` is idle but covers it with no one's help (4 GiB RAM 2.05 < 4.6). Nothing is evicted: queued uppers are never victims. Break (queued uppers not excluded): `w` goes, red.
-    #[test]
-    fn queued_uppers_are_never_evicted() {
-        let ws = fresh_ws("queued-kept");
-        let store_dir = fresh_store("queued-kept");
-        idle_ram_dir(&ws, &store_dir, "x", 4 * GIB, 1);
-        let store = Store::used(9);
-        let head = waiter_on(
-            &ws,
-            "h",
-            Class::Native,
-            &store,
-            Some(store_dir.clone()),
-            || Ok(0),
-        );
-        queued(&ws, 1);
-        idle_ram_dir(&ws, &store_dir, "w", 16 * GIB, 60);
-        let behind = waiter_on(
-            &ws,
-            "w",
-            Class::Check,
-            &store,
-            Some(store_dir.clone()),
-            || Ok(0),
-        );
-        queued(&ws, 2);
-        assert!(
-            head.recv_timeout(NOT_ADMITTED).is_err(),
-            "the head was admitted on a full store"
-        );
-        assert!(
-            store_dir.join("w").join("upper").is_dir(),
-            "a queued waiter's upper was evicted"
-        );
-        assert!(
-            store_dir.join("x").join("upper").is_dir(),
-            "x evicted though it alone does not cover the shortfall"
-        );
-        assert_eq!(count_of(&ws, "delta-evict"), 0);
-        store.set(0);
-        head.recv_timeout(ADMITTED)
-            .expect("head waiting")
-            .expect("head refused");
-        behind
-            .recv_timeout(ADMITTED)
-            .expect("behind waiting")
-            .expect("behind refused");
-        std::fs::remove_dir_all(&ws).unwrap();
-        std::fs::remove_dir_all(&store_dir).unwrap();
-    }
-
     /// Longest idle first, only until the shortfall is covered: native needs 4.6 GiB RAM beyond the 1 GiB free; p (30 min) and q (20 min) give 4.1 each, so both go, r (1 min) stays. The judgement credits the freed bytes and admits at once; one count per eviction; the evicted dir reads as lost, with its reason. Break (no eviction): red.
     #[test]
     fn short_judgement_evicts_longest_idle_until_covered() {
@@ -3367,7 +3426,7 @@ mod tests {
 
     /// Ids [`victims`] offers an admission by checkout `a`.
     fn evictable(ws: &Path, store: &Path) -> Vec<String> {
-        victims(ws, store, "a", &HashSet::new())
+        victims(ws, store, "a", Lease::mine(), &[])
             .unwrap()
             .into_iter()
             .map(|v| v.id)
@@ -3478,6 +3537,313 @@ mod tests {
         drop(queue);
         std::fs::remove_dir_all(&ws).unwrap();
         std::fs::remove_dir_all(&store_dir).unwrap();
+    }
+
+    /// A waiter thread of job `job` with eviction on `dir`, running `probed` before each judgement: the admission is sent with its reservation held, so the caller ends the step.
+    fn waiter_of(
+        ws: &Path,
+        id: &'static str,
+        class: Class,
+        store: &Store,
+        dir: &Path,
+        job: Lease,
+        mut probed: impl FnMut() + Send + 'static,
+    ) -> std::sync::mpsc::Receiver<std::result::Result<Admitted, String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (ws, store, dir) = (ws.to_owned(), store.clone(), dir.to_owned());
+        std::thread::spawn(move || {
+            let cfg = crate::ws_config::parse("", Path::new("/w/workspace.toml"))
+                .unwrap()
+                .delta;
+            let probe = || {
+                probed();
+                Ok(Ok(store.stats()))
+            };
+            let got = admit_in(
+                &ws,
+                id,
+                &cfg,
+                class,
+                || Ok(0),
+                true,
+                Some(&dir),
+                probe,
+                false,
+                Some(job),
+            )
+            .unwrap();
+            let _ = tx.send(got.map_err(|v| format!("{v:?}")));
+        });
+        rx
+    }
+
+    /// `rx`'s admission, the reservation to hold while the step runs.
+    fn admitted(rx: &std::sync::mpsc::Receiver<std::result::Result<Admitted, String>>) -> Admitted {
+        rx.recv_timeout(ADMITTED)
+            .expect("still waiting")
+            .expect("refused")
+    }
+
+    /// An idle ram dir whose upper `job` pins: 8 GiB raw unless `raw` says.
+    fn pinned_dir(ws: &Path, store: &Path, id: &str, raw: u64, job: Lease) {
+        idle_ram_dir(ws, store, id, raw, 1);
+        stamp_used(&store.join(id), None, Some(job)).unwrap();
+    }
+
+    /// Replays the incident "check head 17.99 < 18.00; holder run-apk queued, 70 min": the head is short by store accounting and the holder's job queues behind it. The holder passes, the head waits while the holder's step runs and between steps, and takes the upper when the job ends. Break (no `holds` in `may_bypass`): red.
+    #[test]
+    fn a_holder_behind_a_capacity_head_yields_then_the_head_follows() {
+        let ws = fresh_ws("yield");
+        let dir = fresh_store("yield");
+        let (_head_job, head_lease) = job();
+        let (mut holder_job, holder_lease) = job();
+        pinned_dir(&ws, &dir, "h", 8 * GIB, holder_lease);
+        let store = Store::used(6);
+        let head = waiter_of(&ws, "x", Class::Native, &store, &dir, head_lease, || {});
+        queued(&ws, 1);
+        let holder = waiter_of(&ws, "h", Class::Check, &store, &dir, holder_lease, || {});
+        let step = admitted(&holder);
+        assert_eq!(count_of(&ws, "delta-bypass-holds"), 1);
+        assert!(
+            head.recv_timeout(NOT_ADMITTED).is_err(),
+            "head passed a running step"
+        );
+        drop(step);
+        assert!(
+            head.recv_timeout(NOT_ADMITTED).is_err(),
+            "evicted between steps"
+        );
+        assert!(
+            dir.join("h").join("upper").is_dir(),
+            "a living job's upper evicted"
+        );
+        holder_job.kill().unwrap();
+        holder_job.wait().unwrap();
+        drop(admitted(&head));
+        assert!(
+            !dir.join("h").exists(),
+            "the finished job's upper not taken"
+        );
+        assert_eq!(count_of(&ws, "delta-evict-queued"), 0);
+        std::fs::remove_dir_all(&ws).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Replays "cross head 12.00 < 12.00; holder running, its next step queued, 44 min": the head arrives while the holder runs; the holder's next step queues behind it, passes, and keeps its warm upper. Break (no `holds`): red.
+    #[test]
+    fn a_running_holders_next_step_passes_the_head_queued_meanwhile() {
+        let ws = fresh_ws("next-step");
+        let dir = fresh_store("next-step");
+        let (_head_job, head_lease) = job();
+        let (mut holder_job, holder_lease) = job();
+        pinned_dir(&ws, &dir, "h", 8 * GIB, holder_lease);
+        let store = Store::used(6);
+        let running = (
+            reserve(&ws, "h", GIB).unwrap(),
+            try_mount_lock(&ws, "h").unwrap(),
+        );
+        let head = waiter_of(&ws, "x", Class::Native, &store, &dir, head_lease, || {});
+        queued(&ws, 1);
+        drop(running);
+        let next = waiter_of(&ws, "h", Class::Check, &store, &dir, holder_lease, || {});
+        let step = admitted(&next);
+        assert!(head.try_recv().is_err(), "head admitted first");
+        assert!(
+            dir.join("h").join("upper").is_dir(),
+            "the warm upper was lost"
+        );
+        drop(step);
+        holder_job.kill().unwrap();
+        holder_job.wait().unwrap();
+        drop(admitted(&head));
+        assert!(!dir.join("h").exists());
+        std::fs::remove_dir_all(&ws).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A head waiting on others' reservations keeps strict FIFO: a holder that would fit stays behind it.
+    #[test]
+    fn a_holder_does_not_pass_a_head_waiting_on_reservations() {
+        let ws = fresh_ws("holder-wait");
+        let dir = fresh_store("holder-wait");
+        let (_head_job, head_lease) = job();
+        let (_holder_job, holder_lease) = job();
+        pinned_dir(&ws, &dir, "h", 8 * GIB, holder_lease);
+        let store = Store::used(0);
+        let z = reserve(&ws, "z", 5 * GIB).unwrap();
+        let head = waiter_of(&ws, "x", Class::Native, &store, &dir, head_lease, || {});
+        queued(&ws, 1);
+        let holder = waiter_of(&ws, "h", Class::Check, &store, &dir, holder_lease, || {});
+        assert!(
+            holder.recv_timeout(NOT_ADMITTED).is_err(),
+            "passed a reservation head"
+        );
+        drop(z);
+        let step = admitted(&head);
+        drop(admitted(&holder));
+        drop(step);
+        assert_eq!(count_of(&ws, "delta-bypass-holds"), 0);
+        assert_eq!(count_of(&ws, "delta-evict"), 0);
+        std::fs::remove_dir_all(&ws).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A ticket as a queued holder's waiter leaves it, sorted behind every real one in `prefix` order.
+    fn holder_ticket(ws: &Path, prefix: &str, id: &str, job: Lease) -> crate::ticket::Ticket {
+        std::fs::create_dir_all(queue_dir(ws)).unwrap();
+        let payload = format!("check refuse {id} {}", job.text());
+        crate::ticket::Ticket::new(&queue_dir(ws), prefix, std::process::id(), &payload).unwrap()
+    }
+
+    /// Two holders that both do not fit: the head preempts the youngest only, at its third judgement (first not yet at the head, then two quiescent ones). Break (no quiescence: the second judgement evicts): red.
+    #[test]
+    fn the_youngest_queued_holder_is_preempted_after_quiescence() {
+        let ws = fresh_ws("preempt");
+        let dir = fresh_store("preempt");
+        let (_head_job, head_lease) = job();
+        let (_old_job, old) = job();
+        let (_young_job, young) = job();
+        idle_ram_dir(&ws, &dir, "a", 8 * GIB, 1);
+        pinned_dir(&ws, &dir, "old", 10 * GIB, old);
+        pinned_dir(&ws, &dir, "young", 10 * GIB, young);
+        let _old = holder_ticket(&ws, "y", "old", old);
+        let _young = holder_ticket(&ws, "z", "young", young);
+        let store = Store::used(9);
+        let last = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (seen, victim) = (last.clone(), dir.join("young"));
+        let mut n = 0;
+        let head = waiter_of(
+            &ws,
+            "a",
+            Class::Native,
+            &store,
+            &dir,
+            head_lease,
+            move || {
+                n += 1;
+                if victim.exists() {
+                    seen.store(n, std::sync::atomic::Ordering::SeqCst);
+                }
+            },
+        );
+        drop(admitted(&head));
+        assert_eq!(last.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert!(!dir.join("young").exists() && dir.join("old").join("upper").is_dir());
+        let why = std::fs::read_to_string(out::dir_of(&ws, "young").join(EVICTED)).unwrap();
+        assert!(why.contains("preempted from its queued job"), "{why}");
+        assert_eq!(count_of(&ws, "delta-evict-queued"), 1);
+        std::fs::remove_dir_all(&ws).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A store a command still writes (a mount lock held) is not quiescent: nothing is preempted however long the head is short. Break (reservations only): red.
+    #[test]
+    fn no_preemption_while_a_dir_is_mounted() {
+        let ws = fresh_ws("busy");
+        let dir = fresh_store("busy");
+        let (_head_job, head_lease) = job();
+        let (_holder_job, holder) = job();
+        pinned_dir(&ws, &dir, "h", 10 * GIB, holder);
+        std::fs::create_dir_all(dir.join("busy")).unwrap();
+        let busy = try_mount_lock(&ws, "busy").unwrap().expect("fixture");
+        let _ticket = holder_ticket(&ws, "z", "h", holder);
+        let store = Store::used(9);
+        let head = waiter_of(&ws, "a", Class::Native, &store, &dir, head_lease, || {});
+        assert!(
+            head.recv_timeout(NOT_ADMITTED).is_err(),
+            "preempted while mounted"
+        );
+        assert!(dir.join("h").join("upper").is_dir());
+        drop(busy);
+        drop(admitted(&head));
+        std::fs::remove_dir_all(&ws).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn quiescence_takes_two_quiet_judgements_a_poll_apart_over_the_same_queue() {
+        let (t0, poll) = (std::time::Instant::now(), build_pool::POLL);
+        let others = |n: &str| Some(vec![n.to_owned()]);
+        let mut q = Quiet::default();
+        assert!(!q.observe(t0, others("1")));
+        assert!(!q.observe(t0 + poll / 2, others("1")));
+        assert!(q.observe(t0 + poll, others("1")));
+        assert!(
+            !q.observe(t0 + poll * 2, others("2")),
+            "a new waiter not judged yet"
+        );
+        assert!(q.observe(t0 + poll * 3, others("2")));
+        assert!(!q.observe(t0 + poll * 4, None));
+        assert!(
+            !q.observe(t0 + poll * 5, others("2")),
+            "the store was busy between"
+        );
+    }
+
+    /// Two queued jobs each pinning a second checkout's upper: both count as queued holders (the tickets carry their lease), the younger ticket's is preempted, a job not queued stays pinned. Break (no lease in the ticket): red.
+    #[test]
+    fn a_queued_jobs_pin_on_another_checkout_is_preemptible() {
+        let ws = fresh_ws("job-queued");
+        let dir = fresh_store("job-queued");
+        let (_head_job, head_lease) = job();
+        let (_job1, one) = job();
+        let (_job2, two) = job();
+        let (_job3, three) = job();
+        pinned_dir(&ws, &dir, "u1", 10 * GIB, one);
+        pinned_dir(&ws, &dir, "u2", 10 * GIB, two);
+        pinned_dir(&ws, &dir, "u3", 10 * GIB, three);
+        let store = Store::used(9);
+        // not quiescent until every waiter has queued
+        let setup = reserve(&ws, "z", 0).unwrap();
+        let head = waiter_of(&ws, "a", Class::Native, &store, &dir, head_lease, || {});
+        queued(&ws, 1);
+        let c1 = waiter_of(&ws, "c1", Class::Check, &store, &dir, one, || {});
+        queued(&ws, 2);
+        let c2 = waiter_of(&ws, "c2", Class::Check, &store, &dir, two, || {});
+        queued(&ws, 3);
+        drop(setup);
+        let step = admitted(&head);
+        assert!(
+            !dir.join("u2").exists(),
+            "the younger queued job's upper stays"
+        );
+        assert!(dir.join("u1").join("upper").is_dir());
+        assert!(
+            dir.join("u3").join("upper").is_dir(),
+            "an unqueued job's pin ignored"
+        );
+        store.set(0);
+        drop(step);
+        drop(admitted(&c1));
+        drop(admitted(&c2));
+        std::fs::remove_dir_all(&ws).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A ticket with no lease (an older xtask wrote it): its job is unknown, so neither its checkout nor the upper that job pins is offered. The same job ticketed with its lease offers the upper as a queued holder's. Break (unknown = idle): red.
+    #[test]
+    fn a_ticket_without_a_lease_leaves_its_job_pinned() {
+        let ws = fresh_ws("old-ticket");
+        let dir = fresh_store("old-ticket");
+        let (_job, lease) = job();
+        idle_ram_dir(&ws, &dir, "o", 8 * GIB, 60);
+        pinned_dir(&ws, &dir, "p", 8 * GIB, lease);
+        let offered = |second: String| {
+            let tickets = [
+                ("1".to_owned(), "check refuse o".to_owned()),
+                ("2".to_owned(), second),
+            ];
+            let found = victims(&ws, &dir, "a", None, &waiters(&tickets)).unwrap();
+            found
+                .into_iter()
+                .map(|v| (v.id, v.queued))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(offered("check refuse c".to_owned()), []);
+        let with_lease = offered(format!("check refuse c {}", lease.text()));
+        assert_eq!(with_lease, [("p".to_owned(), Some(1))]);
+        std::fs::remove_dir_all(&ws).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The stamp's two facts are written apart: a command's start knows no size, one that grows nothing takes no lease, and neither erases the other's. Break (rewrite both): red.
@@ -3665,6 +4031,7 @@ mod tests {
             Some(&store_dir),
             || Ok(Ok(store.stats())),
             true,
+            None,
         )
         .unwrap();
         let (_reservation, _, need) =
@@ -3696,6 +4063,7 @@ mod tests {
             Some(&store_dir),
             || Ok(Ok(store.stats())),
             true,
+            None,
         )
         .unwrap();
         let Err(v) = got else {
