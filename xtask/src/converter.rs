@@ -106,6 +106,7 @@ pub fn go(root: &Path, go_work: &Path, args: &[&str]) -> Result<()> {
 }
 
 /// Builds the converter to `dest` with go's own cache deciding what to compile; `dest` keeps its file (and mtime) when the build is byte-identical, since `go build -o` rewrites it every time (measured) and the binary is an input of build.ninja's regeneration edge (tools/bp2ninja regen.go).
+/// `-trimpath`: without it the binary names the checkout's source paths, so each fresh checkout's differs from its base's and converts the whole graph again.
 pub fn build(root: &Path, go_work: &Path, dest: &Path) -> Result<()> {
     let mut fresh = dest.as_os_str().to_owned();
     fresh.push(".new");
@@ -113,7 +114,13 @@ pub fn build(root: &Path, go_work: &Path, dest: &Path) -> Result<()> {
     go(
         root,
         go_work,
-        &["build", "-o", &fresh.display().to_string(), "."],
+        &[
+            "build",
+            "-trimpath",
+            "-o",
+            &fresh.display().to_string(),
+            ".",
+        ],
     )?;
     if std::fs::read(dest).ok() == Some(std::fs::read(&fresh)?) {
         std::fs::remove_file(&fresh)?;
@@ -161,6 +168,32 @@ pub fn check(root: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The converter's bytes are equal in every checkout: the same module built from two roots.
+    #[test]
+    fn converter_binary_is_equal_in_every_checkout() {
+        let tmp = std::env::temp_dir().join(format!("xtask-converter-same-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let built = |id: &str| {
+            let root = tmp.join(id);
+            let module = root.join(DIR);
+            std::fs::create_dir_all(&module).unwrap();
+            std::fs::write(module.join("go.mod"), "module m\n\ngo 1.24\n").unwrap();
+            std::fs::write(
+                module.join("main.go"),
+                "package main\n\nfunc main() { panic(1) }\n",
+            )
+            .unwrap();
+            let work = root.join("go.work");
+            std::fs::write(&work, format!("go 1.24\n\nuse {}\n", module.display())).unwrap();
+            let bin = root.join("bin");
+            build(&root, &work, &bin).unwrap();
+            std::fs::read(bin).unwrap()
+        };
+        // not assert_eq: a failure would print both binaries
+        assert!(built("a") == built("b"), "the binary names its checkout");
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
 
     /// The defect the step exists for: a merge leaving a struct with two fields of one name. go build must fail on it, and pass the same package without it (the probe responds both ways).
     #[test]
