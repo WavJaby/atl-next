@@ -18,6 +18,8 @@ pub struct Goals {
     pub nb: BTreeSet<String>,
     /// Unexpanded until [`resolve`] adds [`crate::codec2_store::libraries`] to `host` and clears it.
     pub store: bool,
+    /// Unexpanded until [`resolve`] adds [`crate::host_art::public_library_modules`] to `host` and clears it.
+    pub public: bool,
 }
 
 impl Goals {
@@ -43,10 +45,19 @@ impl Goals {
         }
     }
 
+    /// The public list's libraries (host_art `public_library_modules`): what ART preloads from the staged root.
+    pub fn public_libraries() -> Goals {
+        Goals {
+            public: true,
+            ..Goals::default()
+        }
+    }
+
     pub fn with(mut self, other: Goals) -> Goals {
         self.host.extend(other.host);
         self.nb.extend(other.nb);
         self.store |= other.store;
+        self.public |= other.public;
         self
     }
 
@@ -373,14 +384,17 @@ pub const GATES: &[(&str, GoalsOf)] = &[
             .with(native_load())
             .with(nb_guest())
     }),
+    // ART preloads the public list at zygote start (libnativeloader): every row's module is built, or the preload aborts
     ("parcel", || {
-        native_load().with(Goals::host(&[
-            "libbinder_rs",
-            "libatl_parcelables",
-            "atl-aidl-stubs-rust",
-            // Conscrypt's JNI library (a boot-jar loadLibrary, bootjni-loads.txt): the java cases reach it; a build dir built `--for parcel` without it failed the gate
-            "libjavacrypto",
-        ]))
+        native_load()
+            .with(Goals::public_libraries())
+            .with(Goals::host(&[
+                "libbinder_rs",
+                "libatl_parcelables",
+                "atl-aidl-stubs-rust",
+                // Conscrypt's JNI library (a boot-jar loadLibrary, bootjni-loads.txt): the java cases reach it; a build dir built `--for parcel` without it failed the gate
+                "libjavacrypto",
+            ]))
     }),
     // the install tree is composed by the runtime run-apk runs (dist.rs)
     ("dist", || app().with(keystore_daemons()).with(adbd())),
@@ -453,10 +467,14 @@ pub fn union(root: &Path, names: &[String]) -> Result<Goals> {
     resolve(root, g)
 }
 
-/// `g` with its symbolic groups expanded: the store's libraries, from the store source of the checkout at `root` (tree::build_file).
+/// `g` with its symbolic groups expanded: the store's libraries, from the store source of the checkout at `root` (tree::build_file); the public list's modules, from the pinned list there.
 fn resolve(root: &Path, mut g: Goals) -> Result<Goals> {
     if std::mem::take(&mut g.store) {
         g.host.extend(crate::codec2_store::libraries(root)?);
+    }
+    if std::mem::take(&mut g.public) {
+        g.host
+            .extend(crate::host_art::public_library_modules(root)?);
     }
     Ok(g)
 }
@@ -565,6 +583,34 @@ mod tests {
             let g = of(&root, gate).expect(gate);
             assert!(!g.store, "{gate}: store not expanded");
             assert!(libs.iter().all(|m| g.host.contains(m)), "{gate}");
+        }
+    }
+
+    #[test]
+    fn public_libraries_reach_parcel_gate() {
+        // expectation: the pinned list's sonames minus the unprovided rows, parsed here (not via host_art)
+        let root = crate::test_root();
+        let path = crate::tree::build_file(&root, crate::host_art::PUBLIC_LIBRARIES.0)
+            .expect("public list");
+        let text = std::fs::read_to_string(&path).expect("read public list");
+        let unprovided: Vec<&str> = crate::host_art::PUBLIC_UNPROVIDED
+            .iter()
+            .map(|(n, _)| *n)
+            .collect();
+        // sysroot and libc++ rows are built by the runtimes, not device goals
+        let runtime_built = ["libc.so", "libm.so", "libdl.so", "libstdc++.so"];
+        let sonames: Vec<&str> = text
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(|l| l.split_whitespace().next())
+            .filter(|s| s.ends_with(".so") && !unprovided.contains(s) && !runtime_built.contains(s))
+            .collect();
+        assert!(sonames.len() > 10, "{} rows", sonames.len());
+        let g = of(&root, "parcel").expect("parcel");
+        assert!(!g.public, "public group not expanded");
+        for s in sonames {
+            let module = s.trim_end_matches(".so");
+            assert!(g.host.contains(module), "parcel gate lacks {module}");
         }
     }
 }

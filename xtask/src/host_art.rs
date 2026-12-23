@@ -9,7 +9,7 @@ use std::process::Command;
 use anyhow::{Context, Result, ensure};
 use atl_layout::Layout;
 
-use crate::{arches, packages, tree};
+use crate::{arches, packages, runtimes, tree};
 
 /// The boot classpath: the dex jars the Java pipeline's goal `platform-bootclasspath` built, one per line in BOOTCLASSPATH order (bp2ninja bootclasspath.go derives it as Soong's product config and derive_classpath do).
 const BOOTCLASSPATH: &str = "bootclasspath.txt";
@@ -654,6 +654,25 @@ pub fn staged_public_list(pinned: &str) -> String {
         })
         .map(|l| format!("{l}\n"))
         .collect()
+}
+
+/// The public list's `libstdc++.so` row: the shared libc++ runtime (runtimes `SHARED_LIBCXX`, pass 2) provides it, no device module does.
+const PUBLIC_RUNTIME_ROW: &str = "libstdc++";
+
+/// The modules behind the staged public list's rows (soname minus `.so`, module dir `device/<module>/<soname>`): what ART preloads, so a build dir that gates on ART builds them.
+/// Rows the runtimes build (`SYSROOT_MODULES`, [`PUBLIC_RUNTIME_ROW`]) are not device modules and are left out.
+pub fn public_library_modules(root: &Path) -> Result<Vec<String>> {
+    let path = tree::build_file(root, PUBLIC_LIBRARIES.0)?;
+    let pinned =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    Ok(staged_public_list(&pinned)
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.split_whitespace().next())
+        .filter_map(|s| s.strip_suffix(".so"))
+        .filter(|m| *m != PUBLIC_RUNTIME_ROW && !runtimes::SYSROOT_MODULES.contains(m))
+        .map(str::to_owned)
+        .collect())
 }
 
 /// Stages the converter's ART in `out` as an ART root at `art`, laid out as Android installs it and rebuilt every run (links only); returns its library dir.
