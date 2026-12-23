@@ -67,7 +67,7 @@ enum Step {
     Runtimes,
     /// clippy + unit tests on the packages that link converter modules (feature `converter`), against the native out dir's graph; skipped without one
     ConverterPackages,
-    /// clippy on atl-qemu-engine with features `qemu` and `engine-so` (the engine `.so`'s staticlib) against the build dir's `-fPIC` QEMU build of each `native_bridge` guest of the build machine's host row (`xtask native --for all-gates` builds them, so a land's base holds them); a guest without one is named and not checked
+    /// clippy on atl-qemu-engine with features `qemu` and `engine-so` (the engine `.so`'s staticlib) against the build dir's `-fPIC` QEMU build of each `native_bridge` guest of the build machine's host row (`xtask native --for all-gates` builds them, so a land's base holds them), brought current first (rebuilt when the base configured it for other sources); a guest without one is named and not checked
     EnginePackages,
     /// the runtime gates listed in xtask-harness check_gates.rs `ROWS` (deterministic on a build machine, each well under a minute), each as `cargo xtask test` runs it, on the native out dir: among them gl-proxies, drive-tap, host-fonts and gtk-imports; a row with nothing to check here is named on the step's skip line; skipped without a native out dir
     Gates,
@@ -122,18 +122,17 @@ impl Step {
         }
     }
 
-    /// The pool class the step's leaf work takes (build_pool.rs): cargo/go compiles and the test run `cargo`, runtime gates `harness`, the rest `light`. None: `gates`, whose rows each take their own grant (check_gates.rs), so the step holds none (a holder above them would refuse their nested admission).
+    /// The pool class the step's leaf work takes (build_pool.rs): cargo/go compiles and the test run `cargo`, runtime gates `harness`, the rest `light`. None: the step takes grants in its own phases, so it holds none (a holder above them would refuse their nested admission).
     fn class(self) -> Option<Class> {
         Some(match self {
-            // each of these takes its grants in its own phases (check_gates.rs rows, test_run.rs compile, binaries and doc tests)
-            Step::Gates | Step::Test => return None,
+            // each of these takes its grants in its own phases (check_gates.rs rows, test_run.rs compile, binaries and doc tests, engine_packages' QEMU build then its lint)
+            Step::Gates | Step::Test | Step::EnginePackages => return None,
             // tables: its scenario half builds the harness
             Step::Tables
             | Step::Clippy
             | Step::Bootstrap
             | Step::Converter
             | Step::ConverterPackages
-            | Step::EnginePackages
             | Step::CrossBionic => Class::Cargo,
             _ => Class::Light,
         })
@@ -621,53 +620,83 @@ const ENGINE_BUILDS: [(&str, &str); 2] = [("qemu", "--all-targets"), ("engine-so
 /// [`engine_packages`]' cargo target dir under the out dir (out_prune's roots): apart from `<out>/cargo`, as its build script reads `ATL_QEMU_BUILD`; guests alternate there, rerunning only atl-qemu-engine's.
 pub const ENGINE_TARGET_DIR: &str = "cargo-engine";
 
-/// clippy on atl-qemu-engine per [`ENGINE_BUILDS`] against each build-machine `native_bridge` guest's PIC QEMU build in `out` (native.rs `engine_pic`). A guest whose build `out` lacks (a base from before native built them) is named, not checked.
+/// clippy on atl-qemu-engine per [`ENGINE_BUILDS`] against each build-machine `native_bridge` guest's PIC QEMU build in `out` (native.rs `engine_pic`), brought current first ([`bring_held`]). A guest whose build `out` lacks (a base from before native built them) is named, not checked.
 fn engine_packages(root: &Path, out: &Path) -> Result<Option<String>> {
     let arches = arches::load(root)?;
     let (build, _) = arches::build_machine(root, &arches)?;
     let guests = arches::host(&arches, build)?.host.native_bridge.clone();
+    let builds = guests
+        .iter()
+        .map(|arch| crate::qemu::plan(root, arch, Some(out), true))
+        .collect::<Result<Vec<_>>>()?;
+    // before this step's grant: execute takes its own
+    let (held, absent) = bring_held(builds, |b| crate::qemu::execute(root, b).map(drop))?;
+    let skipped: Vec<String> = absent
+        .iter()
+        .map(|b| {
+            format!(
+                "{} (no {}: `{}`)",
+                b.arch,
+                b.dir.display(),
+                build_state::native_command(build, crate::gate_goals::ALL, None)
+            )
+        })
+        .collect();
     let target = out.join(ENGINE_TARGET_DIR);
     let target = target.to_str().context("engine target dir is not UTF-8")?;
-    let mut skipped = Vec::new();
-    for arch in &guests {
-        let b = crate::qemu::plan(root, arch, Some(out), true)?;
-        let dir = b.build_dir();
-        if !dir.join("compile_commands.json").is_file() {
-            skipped.push(format!(
-                "{arch} (no {}: `{}`)",
-                dir.display(),
-                build_state::native_command(build, crate::gate_goals::ALL, None)
-            ));
-            continue;
+    if !held.is_empty() {
+        let ws = Layout::of(root)?.workspace().to_owned();
+        let grant = build_pool::acquire(&ws, root, Class::Cargo)?;
+        eprintln!(
+            "check: engine-packages pool {} cpu {} of {}",
+            grant.class, grant.cpu, grant.cpu_of
+        );
+        for b in &held {
+            let arch = &b.arch;
+            let env = [(
+                "ATL_QEMU_BUILD".to_owned(),
+                b.build_dir().display().to_string(),
+            )];
+            for (features, targets) in ENGINE_BUILDS {
+                cargo_with(
+                    root,
+                    &[
+                        "clippy",
+                        "-p",
+                        "atl-qemu-engine",
+                        "--features",
+                        features,
+                        targets,
+                        "--locked",
+                        "--target-dir",
+                        target,
+                        "--",
+                        "-D",
+                        "warnings",
+                    ],
+                    Units::Recorded,
+                    &env,
+                )
+                .with_context(|| {
+                    format!("atl-qemu-engine --features {features} against {arch}'s PIC QEMU")
+                })?;
+            }
+            eprintln!("engine-packages: {arch} ok");
         }
-        let env = [("ATL_QEMU_BUILD".to_owned(), dir.display().to_string())];
-        for (features, targets) in ENGINE_BUILDS {
-            cargo_with(
-                root,
-                &[
-                    "clippy",
-                    "-p",
-                    "atl-qemu-engine",
-                    "--features",
-                    features,
-                    targets,
-                    "--locked",
-                    "--target-dir",
-                    target,
-                    "--",
-                    "-D",
-                    "warnings",
-                ],
-                Units::Recorded,
-                &env,
-            )
-            .with_context(|| {
-                format!("atl-qemu-engine --features {features} against {arch}'s PIC QEMU")
-            })?;
-        }
-        eprintln!("engine-packages: {arch} ok");
     }
     Ok((!skipped.is_empty()).then(|| format!("not checked: {}", skipped.join(", "))))
+}
+
+/// Splits `builds` into those the out dir holds, each brought to this checkout's configuration (`bring`), and those it lacks. Held is not current: a base keeps the source paths its publisher configured (a task copy, removed at its land), and a build dir current by its record runs no native.
+fn bring_held(
+    builds: Vec<crate::qemu::Build>,
+    bring: impl Fn(&crate::qemu::Build) -> Result<()>,
+) -> Result<(Vec<crate::qemu::Build>, Vec<crate::qemu::Build>)> {
+    let (held, absent): (Vec<_>, Vec<_>) = builds.into_iter().partition(|b| b.dir.is_dir());
+    for b in &held {
+        bring(b).with_context(|| format!("bringing {}'s PIC QEMU build current", b.arch))?;
+    }
+    Ok((held, absent))
 }
 
 /// A cargo step: its output shown live as before, and kept, so a failure's first error line can name the cause.
@@ -714,6 +743,38 @@ mod tests {
             ["a host GPU starved (render median 197 ms > 100 ms)"]
         );
         assert_eq!(named, ["b"]);
+    }
+
+    /// A held PIC build is brought current before it is read, also one an interrupted configure left without its compile database; an absent one is not built. The grant for it is execute's own.
+    #[test]
+    fn held_pic_builds_are_brought_current() {
+        let tmp = std::env::temp_dir().join(format!("xtask-check-pic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("held")).unwrap();
+        let build = |arch: &str| crate::qemu::Build {
+            arch: arch.to_owned(),
+            target: String::new(),
+            pic: true,
+            dir: tmp.join(arch),
+            src: PathBuf::new(),
+            version: String::new(),
+            guest_cc: PathBuf::new(),
+            cc: String::new(),
+            ninja: String::new(),
+            cross: None,
+            path_maps: Vec::new(),
+        };
+        let brought = std::cell::RefCell::new(Vec::new());
+        let (held, absent) = bring_held(vec![build("held"), build("absent")], |b| {
+            brought.borrow_mut().push(b.arch.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(brought.into_inner(), ["held"]);
+        assert_eq!(held.len(), 1);
+        assert_eq!(absent[0].arch, "absent");
+        assert!(Step::EnginePackages.class().is_none());
+        std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]
