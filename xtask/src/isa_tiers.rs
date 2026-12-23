@@ -181,7 +181,7 @@ pub fn product_row<'a>(tiers: &'a Tiers, rel: &str) -> Option<(&'a str, &'a Tier
     Some((module.as_str(), row))
 }
 
-/// Writes `<out>/isa-tiers.json` for the converter (`-isa-tiers`): module -> {src, march, gate}, the march being the cross host's isa with the extension.
+/// Writes `<out>/isa-tiers.json` for the converter (`-isa-tiers`): module -> {src, march, gate}, the march being the cross host's isa with the extension. An equal file keeps its mtime: it is an input of build.ninja's regeneration edge.
 pub fn write_converter_file(tiers: &Tiers, isa: &str, out: &Path) -> Result<PathBuf> {
     let mut rows = BTreeMap::new();
     for (module, row) in tiers {
@@ -195,8 +195,7 @@ pub fn write_converter_file(tiers: &Tiers, isa: &str, out: &Path) -> Result<Path
         );
     }
     let path = out.join(CONVERTER_FILE);
-    std::fs::write(&path, serde_json::to_string_pretty(&rows)?)
-        .with_context(|| format!("writing {}", path.display()))?;
+    crate::native::write_if_changed(&path, &serde_json::to_string_pretty(&rows)?)?;
     Ok(path)
 }
 
@@ -254,6 +253,21 @@ fn first_error(stderr: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A second run with the same table leaves the file alone: a new mtime converts the whole graph again.
+    #[test]
+    fn an_equal_converter_file_keeps_its_mtime() {
+        let out = std::env::temp_dir().join(format!("xtask-isa-tiers-{}", std::process::id()));
+        std::fs::create_dir_all(&out).unwrap();
+        let path = write_converter_file(&rows(), "rv64gc", &out).unwrap();
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(old).unwrap();
+        write_converter_file(&rows(), "rv64gc", &out).unwrap();
+        let kept = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::remove_dir_all(&out).unwrap();
+        assert_eq!(kept, old);
+    }
 
     fn rows() -> Tiers {
         toml::from_str(

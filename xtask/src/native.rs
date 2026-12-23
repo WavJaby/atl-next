@@ -1942,7 +1942,7 @@ impl Drop for Phases {
 }
 
 /// Writes `text` to `path` unless it already holds it: an unchanged input keeps its mtime, so the edges reading it stay clean.
-fn write_if_changed(path: &Path, text: &str) -> Result<()> {
+pub(crate) fn write_if_changed(path: &Path, text: &str) -> Result<()> {
     if std::fs::read(path).ok().as_deref() == Some(text.as_bytes()) {
         return Ok(());
     }
