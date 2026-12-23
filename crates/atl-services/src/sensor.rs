@@ -1373,6 +1373,7 @@ mod tests {
             !source.held.load(Ordering::SeqCst),
             "disable returns with the stream closed"
         );
+        while entered.try_recv().is_ok() {}
         assert_eq!(hub.enable(1, &ch, 1, period_ns), OK);
         entered.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(
@@ -1398,6 +1399,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(hub.enabled(1).is_empty(), "the poll thread dropped it");
+        // one signal per `next`: the first stream may have sent several, only the fresh stream's may count below
+        while entered.try_recv().is_ok() {}
         let fresh = Arc::new(Channel::open().unwrap());
         assert_eq!(hub.enable(2, &fresh, 1, 20_000_000), OK);
         entered.recv_timeout(Duration::from_secs(2)).unwrap();
