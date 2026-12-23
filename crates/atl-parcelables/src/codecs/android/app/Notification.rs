@@ -5,14 +5,13 @@
 //! byte- and object-exact without a writer per nested type. The class cookies (allowlist token, PendingIntent cookie) are Java-side state only; the token itself is the strong binder in the range.
 //! Nested types without a codec are refused (counted) when present, since the end of the parcel cannot be found past them: RemoteViews (tickerView, contentView, bigContentView, headsUpContentView),
 //! Icon's ColorStateList tint. A Notification.Builder notification for targetSdk >= N carries none of them (Builder.build makes RemoteViews only below N).
-//! BubbleMetadata and Action.RemoteInput are read by their codecs and kept in the raw range; nothing here reads FLAG_BUBBLE, so a bubble posts as a plain notification.
+//! BubbleMetadata and Action.RemoteInput are read by notification_parts' codecs and kept in the raw range; nothing here reads FLAG_BUBBLE, so a bubble posts as a plain notification.
 
 use binder::ParcelFileDescriptor;
 use binder::binder_impl::Parcel;
 
-use crate::codecs::android::app::Notification_BubbleMetadata::Notification_BubbleMetadata;
 use crate::codecs::android::app::PendingIntent::PendingIntent;
-use crate::codecs::android::app::RemoteInput::RemoteInput;
+use crate::notification_parts::{Notification_BubbleMetadata, RemoteInput};
 use crate::codecs::android::media::AudioAttributes::AudioAttributes;
 use crate::codecs::android::net::Uri::Uri;
 use crate::codecs::android::os::Bundle::{Body, Bundle, r_bundle};

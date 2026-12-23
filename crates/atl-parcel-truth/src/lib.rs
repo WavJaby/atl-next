@@ -35,8 +35,7 @@ use atl_parcelables::android::app::SyncNotedAppOp;
 use atl_parcelables::android::app::servertransaction::ClientTransaction;
 use atl_parcelables::android::app::usage::{StorageStats, UsageEvents, UsageEventsQuery};
 use atl_parcelables::android::app::{Notification, NotificationChannel, NotificationChannelGroup};
-use atl_parcelables::codecs::android::app::Notification_BubbleMetadata::Notification_BubbleMetadata;
-use atl_parcelables::codecs::android::app::RemoteInput::RemoteInput;
+use atl_parcelables::notification_parts::{Notification_BubbleMetadata, RemoteInput};
 use atl_parcelables::android::content::pm::{
     ActivityInfo, ApplicationInfo, Checksum, ConfigurationInfo, InstallSourceInfo,
     InstrumentationInfo, PackageInfo, PackageInstaller_SessionInfo, PackageInstaller_SessionParams,

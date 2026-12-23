@@ -17,6 +17,7 @@ pub mod aconfig;
 pub mod codecs;
 mod opaque;
 pub mod parcel;
+pub mod notification_parts;
 pub mod parts;
 pub mod squash;
 pub mod task_info;
