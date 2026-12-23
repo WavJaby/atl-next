@@ -2243,7 +2243,12 @@ mod tests {
         prune_land(&ws, NOW, true, false).expect("land prune");
         let base = ws.join("out/pool/base/c");
         fs::create_dir_all(base.parent().expect("parent")).expect("bases dir");
-        out::copy_base(&out::dir_of(&ws, out::LAND_ID), &base).expect("publish copy");
+        out::copy_base(
+            &out::dir_of(&ws, out::LAND_ID),
+            &base,
+            &[out::BOOTSTRAP_DIR],
+        )
+        .expect("publish copy");
         assert_eq!(fingerprints(&base.join("cargo/release")), LAND_KEPT);
         fs::remove_dir_all(&ws).expect("cleanup");
     }

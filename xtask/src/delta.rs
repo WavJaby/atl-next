@@ -1591,13 +1591,13 @@ pub fn own_bytes(
 }
 
 /// The cross host dirs of a build dir: every `[host]` row but the build machine's (`native::host_out` writes a cross host's outputs to `<out>/<host>`).
-fn cross_dirs(root: &Path) -> Result<Vec<String>> {
+pub(crate) fn cross_dirs(root: &Path) -> Result<Vec<String>> {
     let arches = crate::arches::load(root)?;
     let (build, _) = crate::arches::build_machine(root, &arches)?;
-    Ok(arches
-        .iter()
-        .filter(|(name, arch)| arch.host.is_some() && name.as_str() != build)
-        .map(|(name, _)| name.clone())
+    Ok(crate::arches::hosts(&arches)
+        .into_iter()
+        .map(|h| h.name)
+        .filter(|name| name != build)
         .collect())
 }
 
@@ -2014,7 +2014,7 @@ fn lost(ws: &Path, id: &str, rec: &Record) -> Result<Option<String>> {
 }
 
 /// Whether `upper/<host>` exists in any form (dir, whiteout, link): an arch dir there shadows a part laid under it.
-fn upper_host_exists(sd: &Path, host: &str) -> bool {
+pub(crate) fn upper_host_exists(sd: &Path, host: &str) -> bool {
     std::fs::symlink_metadata(sd.join("upper").join(host)).is_ok()
 }
 

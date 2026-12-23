@@ -4,6 +4,7 @@
 //! Main has no task copies, so `check` run on main sees `src/` alone. That is why the branch is checked before the push in a checkout on the branch, and why its copies go only after main and `src/` reached the new commit.
 //! That checkout is the land worktree [`LAND_WT`] (build dir `ws/land`), never the branch's own: one fixed path whose build dir holds the last landed tree, so Build compiles only the branch's diff (cargo outputs key on the checkout path too).
 //! It checks the branch out beside the branch's own worktree (`--ignore-other-worktrees`; land changes neither), so the task copies resolve by branch name as there. Green and pushed -> `ws/land` drops the cargo units no recorded build used for `out_prune::LAND_PRUNE_DAYS` (`--prune-units` child, inside its namespace) and is published as `base/<commit>`, which new build dirs start from (a pool dir copied; a ram dir as lower + upper, out::publish), then laid again over it.
+//! Then each cross host in use gets its part (`land HEAD --parts` there, [`parts_step`]); that step never fails a land.
 //! Failed before the push -> the land worktree goes back to origin/main and `ws/land` is laid again from the newest base (out::reset_land): no failed branch's outputs stay in the dir the next base comes from.
 //! Nothing reaches origin before the push. A task copy is a worktree of `src/` on `atl-patches-<branch>`: it leaves every other worktree's checkout alone.
 //! This process is main's xtask, so it never parses the branch's tables: a branch may change their schema. What they say comes from the branch's own xtask in its worktree (`--facts` child, `patch --edit`, `check`).
@@ -38,7 +39,7 @@ pub const LAND_WT: &str = "wt/land";
 pub struct Args {
     /// Task branch to land: checked out in a worktree, and a fast-forward of origin/main.
     branch: String,
-    /// Act: rebase the branch onto origin/main when behind (git replay: no checkout is left mid-rebase; a conflict changes nothing, names the files and exits 3), build and check in the land worktree, push, bring the main checkout and `src/` to the new commit, publish the land build dir as a base, clean up (record the task in `<workspace>/retired-tasks`, remove its worktree, branch and build dir, prune orphan build/driver dirs and old bases; a worktree holding uncommitted work, a later commit or a process stays whole and is named, `land-cleanup: kept`, and the land is still ok). Without it, prints the steps only.
+    /// Act: rebase the branch onto origin/main when behind (git replay: no checkout is left mid-rebase; a conflict changes nothing, names the files and exits 3), build and check in the land worktree, push, bring the main checkout and `src/` to the new commit, publish the land build dir as a base, clean up (record the task in `<workspace>/retired-tasks`, remove its worktree, branch and build dir, prune orphan build/driver dirs and old bases; a worktree holding uncommitted work, a later commit or a process stays whole and is named, `land-cleanup: kept`, and the land is still ok), then build the parts of the cross hosts in use (never fatal, `--parts`). Without it, prints the steps only.
     #[arg(long)]
     execute: bool,
     /// AOSP projects (`[aosp.projects]` paths) whose shared checkout the branch's `[aosp.sparse]` change can only reach by delete-and-clone: passed to the post-push `fetch --execute --recreate`. The preflight refuses a land that needs one not named here, before anything is pushed (deleting the checkout pulls files from under every reader of `src/`: the maintainer's call).
@@ -62,6 +63,9 @@ pub struct Args {
     /// Internal, with --prune-units: print what it would remove, delete nothing. Run it in the land worktree.
     #[arg(long, hide = true, requires = "prune_units")]
     plan_only: bool,
+    /// Land's part step, run in the land worktree with the branch argument not read (land does it itself after Cleanup): per cross host, `native --host <h> --for app` over the newest part, `out part --arch <h>`, then ws/land laid again (dry run unless --execute). Without HOSTs: those in use by a live checkout (its ram record names a part, or its upper holds `<h>/`). With HOSTs: exactly those, e.g. the first parts on an empty pool; by hand, hold `<workspace>/out/land.lock` (`flock`). A host that cannot be built is one `land-part-skip` line, exit 0.
+    #[arg(long, num_args = 0.., value_name = "HOST", conflicts_with_all = ["cleanup", "facts", "build_dir", "prune_units"])]
+    parts: Option<Vec<String>>,
 }
 
 /// What the branch's own tables say, as the branch's xtask reads them (`branch_facts`).
@@ -100,6 +104,8 @@ struct Runner<'a> {
     publish: &'a dyn Fn(&Path) -> Result<String>,
     /// The land worktree's build dir dropped and laid again over the newest ancestor base (`out::reset_land`); its line.
     reset: &'a dyn Fn(&Path) -> Result<String>,
+    /// The part step in the land worktree (`parts_child`); its summary line.
+    parts: &'a dyn Fn(&Path) -> Result<String>,
 }
 
 /// One step of a landing, in run order.
@@ -120,6 +126,8 @@ enum Stage {
     Publish,
     /// Task copies, the state note (kept in out/), the worktree and the branch, in a child (`cleanup_execute`): this process's binary predates the sync.
     Cleanup,
+    /// The parts of the cross hosts in use, built over the published base (`parts_step`). Last: nothing waits on it, and it never fails a land.
+    Parts,
 }
 
 impl Stage {
@@ -133,6 +141,7 @@ impl Stage {
             Stage::Sync => "sync",
             Stage::Publish => "publish",
             Stage::Cleanup => "cleanup",
+            Stage::Parts => "parts",
         }
     }
 
@@ -203,6 +212,9 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     if args.prune_units {
         return Ok(prune_units_step(root, args.plan_only));
     }
+    if let Some(hosts) = &args.parts {
+        return parts_step(root, hosts, args.execute);
+    }
     let started = Instant::now();
     verdict::step("land:preflight");
     let plan = match Plan::new(root, &args.branch, args.execute, &facts_child)
@@ -256,6 +268,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         stale: &build_dir_child,
         publish: &publish_execute,
         reset: &out::reset_land,
+        parts: &parts_child,
     };
     let line = plan.execute(&stages, &runner);
     println!("{line}");
@@ -417,7 +430,7 @@ impl Plan {
         if self.head != self.origin {
             stages.push(Stage::Push);
         }
-        stages.extend([Stage::Sync, Stage::Publish, Stage::Cleanup]);
+        stages.extend([Stage::Sync, Stage::Publish, Stage::Cleanup, Stage::Parts]);
         stages
     }
 
@@ -485,6 +498,11 @@ impl Plan {
                     crate::out_tasks::RETIRED
                 )
             }
+            Stage::Parts => format!(
+                "parts in {land}: per cross host a live checkout uses, native over the newest part, `out part` at base/{}, ws/{} laid again (never fatal: `land-part-skip`)",
+                short(&self.head),
+                out::LAND_ID
+            ),
         }
     }
 
@@ -545,6 +563,14 @@ impl Plan {
             Stage::Publish => self.publish(runner),
             Stage::Cleanup => (runner.cleanup)(&self.repo, &self.branch)
                 .context("pushed and checked, but cleanup failed: finish it by hand"),
+            Stage::Parts => Ok((runner.parts)(&self.land).unwrap_or_else(|e| {
+                // the land is done: a dead child is a skip, not a failure
+                match Layout::of(&self.land) {
+                    Ok(l) => out::count(l.workspace(), PART_SKIP),
+                    Err(e) => println!("land: parts: {PART_SKIP} not counted: {e:#}"),
+                }
+                format!("{PART_SKIP}: {e:#}")
+            })),
         }
     }
 
@@ -1078,6 +1104,136 @@ fn publish_execute(land: &Path) -> Result<String> {
     out::publish(land)
 }
 
+/// Prefix of the part step's summary line.
+const LAND_PARTS: &str = "land parts: ";
+
+/// Line prefix and counter of a part the step could not build.
+const PART_SKIP: &str = "land-part-skip";
+
+/// `cargo xtask land HEAD --parts --execute` in the land worktree, by its own xtask (the landed commit's). Its summary line; Err when it died before printing one.
+fn parts_child(land: &Path) -> Result<String> {
+    let mut cmd = crate::cargo_command();
+    cmd.args(["xtask", "land", "HEAD", "--parts", "--execute"])
+        .current_dir(land);
+    let run = unit_use::run(&mut cmd, Units::Plain, Echo::Both)
+        .with_context(|| format!("running cargo xtask land --parts in {}", land.display()))?;
+    match run
+        .stdout
+        .lines()
+        .rev()
+        .find_map(|l| l.strip_prefix(LAND_PARTS))
+    {
+        Some(line) if run.status.success() => Ok(line.to_owned()),
+        _ => bail!("{}: {}", run.status, last_error(&run.stderr)),
+    }
+}
+
+/// The `Error:` text of a failed child's stderr, else all of it.
+fn last_error(stderr: &str) -> &str {
+    stderr
+        .rfind("Error:")
+        .map_or(stderr, |at| &stderr[at..])
+        .trim_end()
+}
+
+/// The part step ([`Args::parts`]) in the land worktree `root`. Refusals are lines, the exit is 0; Err only for a wrong call (not the land worktree, a HOST that is no cross host).
+fn parts_step(root: &Path, named: &[String], execute: bool) -> Result<ExitCode> {
+    let ws = Layout::of(root)?.workspace().to_owned();
+    let id = out::checkout_id(root)?;
+    ensure!(
+        id == out::LAND_ID,
+        "parts are built in the land worktree {LAND_WT} only (this is {id})"
+    );
+    let cross = crate::delta::cross_dirs(root)?;
+    if let Some(h) = named.iter().find(|h| !cross.contains(h)) {
+        bail!("{h} is not a cross host ({})", cross.join(", "));
+    }
+    let hosts = if named.is_empty() {
+        out::demand_hosts(&ws, &out::live_ids_of(root)?, &cross)?
+    } else {
+        named.to_vec()
+    };
+    if hosts.is_empty() {
+        println!("{LAND_PARTS}no cross host in use, nothing built");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let head = git(Some(root), &["rev-parse", "HEAD"])?;
+    let line = build_parts(&ws, &hosts, &|host| {
+        one_part(root, &ws, &head, host, execute)
+    });
+    println!("{LAND_PARTS}{line}");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `one` per host; a failure is one `land-part-skip` line and count, the next host still runs. Returns the summary.
+fn build_parts(ws: &Path, hosts: &[String], one: &dyn Fn(&str) -> Result<String>) -> String {
+    hosts
+        .iter()
+        .map(|host| match one(host) {
+            Ok(note) => format!("{host}: {note}"),
+            Err(e) => {
+                let why = format!("{e:#}").replace('\n', " ");
+                println!("{PART_SKIP} {host}: {why}");
+                out::count(ws, PART_SKIP);
+                format!("{host}: skipped")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The part of `host` at `head`, the base ws/land lies over: native over the newest ancestor part (the ram admission lays it), `out part`, ws/land laid again whatever happened, so the host's outputs leave the store and never reach a base.
+fn one_part(root: &Path, ws: &Path, head: &str, host: &str, execute: bool) -> Result<String> {
+    ensure!(
+        out::bases(ws)?.iter().any(|b| b == head),
+        "HEAD {} is not a base in pool/base",
+        short(head)
+    );
+    if out::part_of(ws, host, head).join(out::PART_FILE).is_file() {
+        return Ok(format!("part at {} exists", short(head)));
+    }
+    let dir = out::dir_of(ws, out::LAND_ID);
+    // a part is laid under a ram dir only: a pool ws/land would build from zero beside the part it has
+    ensure!(
+        crate::delta::record(&dir)?.is_some() || out::pick_part(root, ws, host)?.is_none(),
+        "ws/{} is on tier pool, where no part is laid: not built from zero again",
+        out::LAND_ID
+    );
+    if !execute {
+        return Ok(format!(
+            "dry run, would build and publish at {}",
+            short(head)
+        ));
+    }
+    let built = xtask_in(root, &["native", "--host", host, "--for", PART_GOAL])
+        .and_then(|()| xtask_in(root, &["out", "part", "--arch", host, "--execute"]));
+    let relaid = out::relay_land(root, ws, false);
+    match &relaid {
+        Ok(line) => println!("land: parts: {line}"),
+        Err(e) => println!("land: parts: ws/{} not laid again: {e:#}", out::LAND_ID),
+    }
+    built.map(|()| format!("published at {}", short(head)))
+}
+
+/// `cargo xtask <args>` in `dir`, output echoed; a failure carries its `Error:` text.
+fn xtask_in(dir: &Path, args: &[&str]) -> Result<()> {
+    let mut cmd = crate::cargo_command();
+    cmd.arg("xtask").args(args).current_dir(dir);
+    let run = unit_use::run(&mut cmd, Units::Plain, Echo::Both)
+        .with_context(|| format!("running cargo xtask {} in {}", args[0], dir.display()))?;
+    ensure!(
+        run.status.success(),
+        "cargo xtask {} exited with {}: {}",
+        args.join(" "),
+        run.status,
+        last_error(&run.stderr)
+    );
+    Ok(())
+}
+
+/// The goals a part is built for: what a consumer runs (`native --host <h> --for app`).
+const PART_GOAL: &str = "app";
+
 /// Prefix of `out_prune::prune_land`'s summary line.
 const LAND_UNIT_PRUNE: &str = "land unit prune: ";
 
@@ -1506,6 +1662,7 @@ mod tests {
                 stale: &current,
                 publish: &no_publish,
                 reset: &no_reset,
+                parts: &no_parts,
             },
         );
         assert!(line.starts_with("land: ok"), "{line}");
@@ -1557,9 +1714,10 @@ mod tests {
                 stale: &current,
                 publish: &no_publish,
                 reset: &no_reset,
+                parts: &no_parts,
             },
         );
-        assert_eq!(line, "land: ok (7 steps)");
+        assert_eq!(line, "land: ok (8 steps)");
         // the child's output is what the parent plans from
         assert_eq!(
             parse_facts(
@@ -1584,6 +1742,63 @@ mod tests {
 
     fn no_reset(d: &Path) -> Result<String> {
         panic!("ws/land of {} reset after a green land", d.display())
+    }
+
+    fn no_parts(_: &Path) -> Result<String> {
+        Ok("no cross host in use, nothing built".to_owned())
+    }
+
+    /// The part step runs after cleanup; a child that died leaves the land ok, one skip counted.
+    #[test]
+    fn a_failed_part_step_does_not_fail_the_land() {
+        let env = Env::new("parts-dead");
+        let plan = Plan::new(&env.repo, "task", true, &in_process).unwrap();
+        let ws = Layout::of(&env.repo).unwrap().workspace().to_owned();
+        std::fs::create_dir_all(out::pool(&ws)).unwrap();
+        let check_fn = |_: &Path| -> Result<String> { Ok("check: ok (12 steps)".to_owned()) };
+        let fetch_fn = |_: &Path, _: &[String]| -> Result<()> { Ok(()) };
+        let cleanup_fn = |_: &Path, _: &str| -> Result<String> { Ok("cleaned".to_owned()) };
+        let ran = std::cell::Cell::new(false);
+        let parts_fn = |_: &Path| -> Result<String> {
+            ran.set(true);
+            bail!("exit status: 101")
+        };
+        let line = plan.execute(
+            &plan.stages(),
+            &Runner {
+                facts: &in_process,
+                edit: &no_edit,
+                check: &check_fn,
+                fetch: &fetch_fn,
+                cleanup: &cleanup_fn,
+                native: &no_native,
+                stale: &current,
+                publish: &no_publish,
+                reset: &no_reset,
+                parts: &parts_fn,
+            },
+        );
+        assert_eq!(line, "land: ok (8 steps)");
+        assert!(ran.get(), "the part step did not run");
+        let skips = std::fs::read_to_string(out::pool(&ws).join("land-part-skip.count")).unwrap();
+        assert_eq!(skips, "1\n");
+    }
+
+    #[test]
+    fn a_short_pool_is_one_skip_and_the_next_host_still_builds() {
+        let ws = std::env::temp_dir().join(format!("xtask-land-parts-{}", std::process::id()));
+        std::fs::create_dir_all(out::pool(&ws)).unwrap();
+        let hosts = ["riscv64".to_owned(), "riscv64-gc".to_owned()];
+        let line = build_parts(&ws, &hosts, &|host| {
+            if host == "riscv64" {
+                out::part_space(0, 1, 1)?;
+            }
+            Ok("published".to_owned())
+        });
+        assert_eq!(line, "riscv64: skipped, riscv64-gc: published");
+        let skips = std::fs::read_to_string(out::pool(&ws).join("land-part-skip.count")).unwrap();
+        assert_eq!(skips, "1\n");
+        std::fs::remove_dir_all(&ws).unwrap();
     }
 
     /// The worktree's build dir is current: Build runs nothing.
@@ -1659,6 +1874,7 @@ mod tests {
                     stale: &stale_fn,
                     publish: &publish_fn,
                     reset: &reset_fn,
+                    parts: &no_parts,
                 },
             )
         }
@@ -1670,7 +1886,7 @@ mod tests {
         let env = Env::new("stale");
         let plan = Plan::new(&env.repo, "task", true, &in_process).unwrap();
         let dir = BuildDir::before_rebase();
-        assert_eq!(dir.run(&plan, &plan.stages()), "land: ok (7 steps)");
+        assert_eq!(dir.run(&plan, &plan.stages()), "land: ok (8 steps)");
         let land = env.land.display();
         assert_eq!(
             *dir.calls.borrow(),
@@ -1697,7 +1913,7 @@ mod tests {
         let dir = BuildDir::before_rebase();
         let line = dir.run(&plan, &stages);
         assert!(
-            line.starts_with("land: FAILED 1 of 6 steps: verify;") && line.contains(STALE_MSG),
+            line.starts_with("land: FAILED 1 of 7 steps: verify;") && line.contains(STALE_MSG),
             "{line}"
         );
         assert_eq!(env.origin_main(), before);
@@ -1716,7 +1932,7 @@ mod tests {
         let plan = Plan::new(&env.repo, "task", true, &in_process).unwrap();
         let dir = BuildDir::before_rebase();
         *dir.built.borrow_mut() = REBASED;
-        assert_eq!(dir.run(&plan, &plan.stages()), "land: ok (7 steps)");
+        assert_eq!(dir.run(&plan, &plan.stages()), "land: ok (8 steps)");
         let land = env.land.display();
         assert_eq!(
             *dir.calls.borrow(),
@@ -1756,7 +1972,7 @@ mod tests {
         let first = git(Some(&env.wt), &["rev-parse", "HEAD"]).unwrap();
         let plan = Plan::new(&env.repo, "task", true, &in_process).unwrap();
         let dir = BuildDir::before_rebase();
-        assert_eq!(dir.run(&plan, &plan.stages()), "land: ok (7 steps)");
+        assert_eq!(dir.run(&plan, &plan.stages()), "land: ok (8 steps)");
         assert_eq!(env.land_head(), (None, first.clone()));
         // the mock cleanup left the branch's worktree: remove it as the real child would
         let wt_arg = env.wt.display().to_string();
@@ -1774,7 +1990,7 @@ mod tests {
         let second = git(Some(&wt2), &["rev-parse", "HEAD"]).unwrap();
         let plan = Plan::new(&env.repo, "task2", true, &in_process).unwrap();
         let dir = BuildDir::before_rebase();
-        assert_eq!(dir.run(&plan, &plan.stages()), "land: ok (7 steps)");
+        assert_eq!(dir.run(&plan, &plan.stages()), "land: ok (8 steps)");
         assert!(
             !dir.calls.borrow().iter().any(|c| c.starts_with("reset")),
             "a green land reset ws/land"
@@ -2011,7 +2227,7 @@ mod tests {
         assert_eq!(
             names,
             [
-                "enter", "build", "verify", "push", "sync", "publish", "cleanup"
+                "enter", "build", "verify", "push", "sync", "publish", "cleanup", "parts"
             ]
         );
         let lines = plan.describe(&stages);
@@ -2202,11 +2418,12 @@ mod tests {
                 stale: &current,
                 publish: &publish_fn,
                 reset: &reset_fn,
+                parts: &no_parts,
             },
         );
         assert!(
             line.starts_with(
-                "land: FAILED 1 of 7 steps: verify; first error (verify): \"nothing pushed"
+                "land: FAILED 1 of 8 steps: verify; first error (verify): \"nothing pushed"
             ),
             "{line}"
         );
@@ -2237,6 +2454,7 @@ mod tests {
                 stale: &current,
                 publish: &no_publish,
                 reset: &reset_fn,
+                parts: &no_parts,
             },
         )
     }
@@ -2257,7 +2475,7 @@ mod tests {
         let late = branch_tip(&env);
         assert_ne!(late, verified);
         assert!(
-            line.starts_with("land: FAILED 1 of 7 steps: push")
+            line.starts_with("land: FAILED 1 of 8 steps: push")
                 && line.contains("nothing pushed")
                 && line.contains(&late)
                 && line.contains(&verified),
@@ -2304,6 +2522,7 @@ mod tests {
                 stale: &current,
                 publish: &no_publish,
                 reset: &no_reset,
+                parts: &no_parts,
             },
         );
         (line, note.into_inner())
@@ -2327,7 +2546,7 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let before = env.origin_main();
             let (line, note) = land_with_cleanup(&env, &|wt: &Path| write(wt, file, "late\n"));
-            assert_eq!(line, "land: ok (7 steps)", "{name}");
+            assert_eq!(line, "land: ok (8 steps)", "{name}");
             assert_ne!(env.origin_main(), before, "{name}");
             assert!(
                 note.starts_with("kept ")
@@ -2356,7 +2575,7 @@ mod tests {
     fn the_state_note_alone_does_not_keep_the_worktree() {
         let env = Env::new("note-only");
         let (line, note) = land_with_cleanup(&env, &|wt: &Path| write(wt, STATE_NOTE, "done\n"));
-        assert_eq!(line, "land: ok (7 steps)");
+        assert_eq!(line, "land: ok (8 steps)");
         assert!(!note.starts_with("kept "), "{note}");
         assert!(!env.wt.exists());
         let kept = env.root.join("ws/out/task-state-note.md");
@@ -2381,7 +2600,7 @@ mod tests {
         let pid = child.id();
         child.kill().unwrap();
         child.wait().unwrap();
-        assert_eq!(line, "land: ok (7 steps)");
+        assert_eq!(line, "land: ok (8 steps)");
         assert!(
             note.starts_with("kept ") && note.contains(&format!("process {pid}")),
             "{note}"
@@ -2413,7 +2632,7 @@ mod tests {
         let during = |_: &Path| -> Result<String> { panic!("verified a moved branch") };
         let line = land_interrupted(&plan, &in_process, &during);
         assert!(
-            line.starts_with("land: FAILED 1 of 7 steps: enter"),
+            line.starts_with("land: FAILED 1 of 8 steps: enter"),
             "{line}"
         );
     }
@@ -2439,7 +2658,7 @@ mod tests {
         };
         let line = land_interrupted(&plan, &facts, &during);
         assert!(
-            line.starts_with("land: FAILED 1 of 7 steps: push") && line.contains("task copy"),
+            line.starts_with("land: FAILED 1 of 8 steps: push") && line.contains("task copy"),
             "{line}"
         );
         assert_eq!(env.origin_main(), before);
@@ -2487,9 +2706,10 @@ mod tests {
                 stale: &current,
                 publish: &no_publish,
                 reset: &no_reset,
+                parts: &no_parts,
             },
         );
-        assert_eq!(line, "land: ok (7 steps)");
+        assert_eq!(line, "land: ok (8 steps)");
         assert_eq!(*children.borrow(), [(env.repo.clone(), "task".to_owned())]);
         assert_eq!(env.origin_main(), head);
         assert_eq!(git(Some(&env.repo), &["rev-parse", "HEAD"]).unwrap(), head);

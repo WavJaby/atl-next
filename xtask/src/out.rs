@@ -35,7 +35,7 @@ pub const KEEP_BASES: usize = 2;
 /// Complete arch parts `out prune` keeps per arch: the newest, plus every part a ram dir's record names (out.rs `part`).
 pub const KEEP_PARTS: usize = 1;
 /// In an arch part's subtree (`<arch>/`): its record, `commit=`, `arch=`, `base=`; written before the rename, so a complete part has it.
-const PART_FILE: &str = ".part";
+pub(crate) const PART_FILE: &str = ".part";
 /// A checkout's cargo target dir: a link to its build dir's `target/`.
 const TARGET: &str = "target";
 /// In a build dir: the commit of the base it was copied from.
@@ -1123,12 +1123,12 @@ fn land_id(land: &Path) -> Result<()> {
 }
 
 /// What `publish` keeps of `ws/land`: all but the gate's target ([`BOOTSTRAP_DIR`]). Cargo reuses a target's outputs as fresh when the checkout's sources are older than them, and the unit key does not include the checkout path: a child would pass its gate on the land's artifacts. [`reset_land`] carries the land's own back.
-pub(crate) fn copy_base(src: &Path, dst: &Path) -> Result<Tier> {
-    copy_tree(src, dst, None, &[BOOTSTRAP_DIR])
+pub(crate) fn copy_base(src: &Path, dst: &Path, skip: &[&str]) -> Result<Tier> {
+    copy_tree(src, dst, None, skip)
 }
 
 /// Land's Publish: `ws/land` becomes `base/<HEAD of land>` under its exclusive lock (no build runs in it), through a temp name renamed into place; then the dir is laid again ([`relay_land`]). Returns the summary line.
-/// A pool dir is copied ([`copy_base`]). A ram dir (delta.rs) is published without mounting it: its lower reflinked, its upper applied (delta_publish.rs), so the data written to the pool is the upper's, the base's new content. Both leave out the gate state ([`BOOTSTRAP_DIR`]).
+/// A pool dir is copied ([`copy_base`]). A ram dir (delta.rs) is published without mounting it: its lower reflinked, its upper applied (delta_publish.rs), so the data written to the pool is the upper's, the base's new content. Both leave out the gate state ([`BOOTSTRAP_DIR`]) and every cross host dir: those are parts, and a base holding one refuses its part (`part_judge`), e.g. after a killed part build.
 pub fn publish(land: &Path) -> Result<String> {
     land_id(land)?;
     let ws = Layout::of(land)?.workspace().to_owned();
@@ -1154,15 +1154,18 @@ pub fn publish(land: &Path) -> Result<String> {
         let parent = dst.parent().context("base has no parent")?;
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
+        let cross = crate::delta::cross_dirs(land)?;
+        let mut skip = vec![BOOTSTRAP_DIR];
+        skip.extend(cross.iter().map(String::as_str));
         // the mtimes ws/land was built against, into the base: a child's new dir restores them (`checkout_stamps`)
         let stamps = crate::checkout_stamps::record(land)?;
         match crate::delta::record(&src)? {
-            Some(rec) => publish_ram(&ws, &rec, &dst, &stamps)?,
+            Some(rec) => publish_ram(&ws, &rec, &dst, &stamps, &skip)?,
             None => {
                 let file = src.join(crate::checkout_stamps::FILE);
                 std::fs::write(&file, stamps)
                     .with_context(|| format!("writing {}", file.display()))?;
-                let tier = copy_base(&src, &dst)?;
+                let tier = copy_base(&src, &dst, &skip)?;
                 count_tier(&ws, tier);
                 format!("out: base/{head} from ws/{id} ({})", tier.name())
             }
@@ -1176,7 +1179,13 @@ pub fn publish(land: &Path) -> Result<String> {
 }
 
 /// [`publish`] of ram dir `rec` of land as `dst`. Refused while the delta is mounted (an upper is stable only unmounted), or when its lower or upper is gone or the upper was laid over another base: a base is never made from a part.
-fn publish_ram(ws: &Path, rec: &crate::delta::Record, dst: &Path, stamps: &str) -> Result<String> {
+fn publish_ram(
+    ws: &Path,
+    rec: &crate::delta::Record,
+    dst: &Path,
+    stamps: &str,
+    skip: &[&str],
+) -> Result<String> {
     let id = LAND_ID;
     let Some(_mounted) = crate::delta::try_mount_lock(ws, id)? else {
         bail!("ws/{id}'s ram delta is mounted by a running command: not published");
@@ -1202,11 +1211,10 @@ fn publish_ram(ws: &Path, rec: &crate::delta::Record, dst: &Path, stamps: &str) 
     );
     let started = std::time::Instant::now();
     let file = crate::checkout_stamps::FILE;
-    let (tier, done) =
-        crate::delta_publish::publish(&[&lower], Some(&upper), dst, &[BOOTSTRAP_DIR], &|tmp| {
-            std::fs::write(tmp.join(file), stamps)
-                .with_context(|| format!("writing {}", tmp.join(file).display()))
-        })?;
+    let (tier, done) = crate::delta_publish::publish(&[&lower], Some(&upper), dst, skip, &|tmp| {
+        std::fs::write(tmp.join(file), stamps)
+            .with_context(|| format!("writing {}", tmp.join(file).display()))
+    })?;
     let tier = tier.context("a base's publish copies its lower")?;
     count_tier(ws, tier);
     count(ws, "publish-ram");
@@ -1283,6 +1291,32 @@ fn named_parts(ws: &Path) -> Result<BTreeSet<(String, String)>> {
         }
     }
     Ok(named)
+}
+
+/// The cross hosts among `hosts` whose part land builds: in use by a live checkout other than land's, i.e. its ram record names a part of the host or its upper holds `<host>/`. Derived, no demand file.
+pub(crate) fn demand_hosts(
+    ws: &Path,
+    live: &BTreeSet<String>,
+    hosts: &[String],
+) -> Result<Vec<String>> {
+    let mut records = Vec::new();
+    for (id, path) in build_dirs(ws)? {
+        if id != LAND_ID
+            && live.contains(&id)
+            && let Some(rec) = crate::delta::record(&path)?
+        {
+            records.push((id, rec));
+        }
+    }
+    Ok(hosts
+        .iter()
+        .filter(|h| {
+            records.iter().any(|(id, r)| {
+                r.parts.contains_key(*h) || crate::delta::upper_host_exists(&r.dir(id), h)
+            })
+        })
+        .cloned()
+        .collect())
 }
 
 /// The complete parts `out prune` deletes: per arch, every commit past the newest `keep` (`newest_first`) that no record names.
@@ -1540,7 +1574,7 @@ fn part(root: &Path, ws: &Path, arch: &str, execute: bool) -> Result<ExitCode> {
             let Some(_mounted) = crate::delta::try_mount_lock(ws, &id)? else {
                 bail!("ws/{id}'s ram delta is mounted by a running command: not published");
             };
-            // a laid part is the lower; none is laid yet (slice 3 lays one): the upper is the whole arch subtree
+            // a laid part is the lower; with none laid the upper is the whole arch subtree
             let lower = r.parts.get(arch).map(|c| part_of(ws, arch, c));
             crate::delta_publish::publish(
                 lower.as_deref().as_slice(),
@@ -2859,6 +2893,55 @@ mod tests {
         std::fs::remove_dir_all(&ws).expect("cleanup");
     }
 
+    /// Demand is derived: a live record (land's excluded) naming a part of the host, or its upper holding `<host>/`.
+    #[test]
+    fn demand_is_a_live_record_naming_a_part_or_an_upper_holding_the_host() {
+        let ws = scratch("demand");
+        let store = ws.join("store");
+        let ram = |id: &str, parts: &str, upper: &[&str]| {
+            let dir = dir_of(&ws, id);
+            std::fs::create_dir_all(&dir).expect("ws");
+            let text = format!("base=b\nstore={}\n{parts}", store.display());
+            std::fs::write(dir.join(crate::delta::RECORD), text).expect("record");
+            for host in upper {
+                std::fs::create_dir_all(store.join(id).join("upper").join(host)).expect("upper");
+            }
+        };
+        let live = BTreeSet::from(["idle", "land", "a", "b"].map(str::to_owned));
+        let hosts = ["riscv64".to_owned(), "riscv64-gc".to_owned()];
+        let demand = || demand_hosts(&ws, &live, &hosts).expect("demand");
+        ram("idle", "", &[]);
+        ram(LAND_ID, "part=riscv64@c\n", &["riscv64"]);
+        ram("gone", "part=riscv64@c\n", &["riscv64"]);
+        assert_eq!(demand(), [""; 0]);
+        ram("a", "part=riscv64-gc@c\n", &[]);
+        assert_eq!(demand(), ["riscv64-gc"]);
+        ram("b", "", &["riscv64"]);
+        assert_eq!(demand(), ["riscv64", "riscv64-gc"]);
+        std::fs::remove_dir_all(&ws).expect("cleanup");
+    }
+
+    /// A variant host (`<arch>-<v>`) is its own cross host: its out dir, its part, its own-bytes skip.
+    #[test]
+    fn a_variant_host_has_its_own_part() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("repo");
+        let gc = "riscv64-gc";
+        let cross = crate::delta::cross_dirs(root).expect("cross");
+        assert!(cross.iter().any(|h| h == gc), "{cross:?}");
+        let host = crate::native::cross_host_of(root, Path::new("ws/x/riscv64-gc"));
+        assert_eq!(host.expect("host").as_deref(), Some(gc));
+        let ws = scratch("variant-part");
+        let head = git(Some(root), &["rev-parse", "HEAD"]).expect("head");
+        let part = part_of(&ws, gc, &head);
+        std::fs::create_dir_all(&part).expect("part");
+        std::fs::write(part.join(PART_FILE), "commit=x\n").expect("stamp");
+        assert_eq!(pick_part(root, &ws, gc).expect("pick"), Some(head));
+        assert_eq!(pick_part(root, &ws, "riscv64").expect("pick"), None);
+        std::fs::remove_dir_all(&ws).expect("cleanup");
+    }
+
     /// A scratch workspace whose delta store is absent (pool tier): a test never reaches the host's store, which every workspace shares by id (2026-11-21 and 2026-11-22: scratch runs wrote and deleted store dirs of live ids).
     fn scratch(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("xtask-out-{}-{name}", std::process::id()));
@@ -3134,7 +3217,7 @@ mod tests {
         put(&d.join("ws/land/cargo/y"));
         put(&d.join("ws/land").join(BOOTSTRAP_DIR).join("z"));
         std::fs::create_dir_all(d.join("base")).expect("base");
-        copy_base(&d.join("ws/land"), &d.join("base/c")).expect("copy");
+        copy_base(&d.join("ws/land"), &d.join("base/c"), &[BOOTSTRAP_DIR]).expect("copy");
         assert!(d.join("base/c/target/x").is_file());
         assert!(d.join("base/c/cargo/y").is_file());
         assert!(!d.join("base/c").join(BOOTSTRAP_DIR).exists());
@@ -3255,6 +3338,9 @@ mod tests {
         };
         g(&repo, &["init", "-q", "-b", "main"]);
         put(&repo.join("f"));
+        // publish reads the cross hosts from the checkout's table
+        let arches = Path::new(env!("CARGO_MANIFEST_DIR")).join("../arches.toml");
+        std::fs::copy(arches, repo.join(crate::arches::FILE)).expect("arches.toml");
         let a = commit("a");
         let land = ws.join("wt").join("land");
         g(
@@ -3292,7 +3378,7 @@ mod tests {
         let merged = ws.join("merged.list");
         let list = "find . -mindepth 1 \\( -type d -printf '%P d %m %T@\\n' \\) -o -printf '%P %y %m %T@ %s\\n' | LC_ALL=C sort";
         let build = format!(
-            "set -e; mount -t overlay overlay -o \"$1\" \"$2\"; cd \"$2\"; echo more >> target/debug/own; touch -d 2001-01-01 target/debug/own; rm gone; rm -rf dir && mkdir dir && echo y > dir/y; mkdir -p bootstrap/debug && echo s > bootstrap/debug/state; {list} > \"$3\""
+            "set -e; mount -t overlay overlay -o \"$1\" \"$2\"; cd \"$2\"; echo more >> target/debug/own; touch -d 2001-01-01 target/debug/own; rm gone; rm -rf dir && mkdir dir && echo y > dir/y; mkdir -p bootstrap/debug && echo s > bootstrap/debug/state; mkdir riscv64-gc && echo p > riscv64-gc/out; {list} > \"$3\""
         );
         let ok = Command::new("unshare")
             .args([
@@ -3333,7 +3419,10 @@ mod tests {
         let strip = |text: &str, extra: &str| -> String {
             text.lines()
                 .filter(|l| {
-                    !l.starts_with("bootstrap") && !l.starts_with(".base ") && !l.starts_with(extra)
+                    !l.starts_with("bootstrap")
+                        && !l.starts_with("riscv64-gc")
+                        && !l.starts_with(".base ")
+                        && !l.starts_with(extra)
                 })
                 .map(|l| format!("{l}\n"))
                 .collect()
@@ -3354,6 +3443,7 @@ mod tests {
         assert!(
             base_b.join(crate::checkout_stamps::FILE).is_file()
                 && !base_b.join(BOOTSTRAP_DIR).exists()
+                && !base_b.join("riscv64-gc").exists()
                 && !base_b.join(BASE_FILE).exists()
         );
         // laid again: over base/B, gate state carried, nothing else of the old upper
@@ -3430,7 +3520,7 @@ mod tests {
         put(&dir.join(TARGET).join("debug/own"));
         // the base as publish copies it (copy_base, without publish's lock)
         std::fs::create_dir_all(pool(&ws).join("base")).expect("base dir");
-        copy_base(&dir, &base_of(&ws, &head)).expect("base");
+        copy_base(&dir, &base_of(&ws, &head), &[BOOTSTRAP_DIR]).expect("base");
         assert!(
             !base_of(&ws, &head).join(BOOTSTRAP_DIR).exists(),
             "the base carries the gate state"
