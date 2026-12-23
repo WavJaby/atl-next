@@ -8,6 +8,7 @@
 //! Dry run by default. `--apply` stages the bundle under `<out>/remote/bundle/<gate>` (with a manifest of sha256 + size, or the link target) and runs `rsync -aH --delete` to `<name>/` under the host's run root ([`remote_root`]: `~/atl-next/run/`, `~/Projects/atl-next/run/` on a host that has that project dir).
 //! `test` runs the prerequisite check on the target first: `ldd` over every ELF of the bundle, with the bundle's directories on `LD_LIBRARY_PATH`. Each `not found` soname is named with the file that needs it, a file the push did not deliver is named, a login whose user manager makes no scope is named (atld's cgroup delegation needs that manager: [`user_scope_sh`]), and any of them is red. Then the runtime half ([`runtime_half`]): `gl` runs here, each of its atld runs runs on the target from the bundle ([`RemoteRun::spawn`]), and its judge reads the logs the target returns.
 //! Host: an ssh alias from the operator's WSL `~/.ssh/config`. The alias is the only handle: no address, user or key goes into the repo or a flag. `local:<absolute dir>` is a directory standing in for the target (the local gate).
+//! One command at a time per ssh host: a command that changes or loads it holds the host's lock (xtask host_lock.rs) from its start to its end ([`Remote::locks`] names which), waiting for the holder first. Never wrap one in `flock out/<host>.lock`.
 //! Limit: `ldd` here also searches this host's own libraries, so on WSL a missing bundle copy still resolves. The `drop-libunwind` break is red only on a host without its own `libunwind.so.1`.
 //! `local:` runs the same script on this host, so it cannot show a bundle file naming a WSL path the target lacks: only a real target does.
 
@@ -140,6 +141,7 @@ fn ssh_opts_sh() -> String {
 }
 const MIB: f64 = 1024.0 * 1024.0;
 
+/// With `--apply` (`uninstall`: `--execute`) a command on an ssh host first takes that host's lock (`<workspace>/out/<host>.lock`, one command at a time) and prints who it waits for. Dry runs, `status`, `prune` and `local:` hosts take none.
 #[derive(clap::Subcommand)]
 pub enum Remote {
     /// Bundles a gate's runtime inputs (its last run's record in the build dir) and `lib/`, and copies them to an ssh alias or a local dir.
@@ -320,7 +322,30 @@ pub struct PruneArgs {
     execute: bool,
 }
 
+impl Remote {
+    /// The host whose lock this command takes: one it changes or loads. None: a dry run, `status` (reads), `prune` (each dir's [`RUN_LOCK`] guards it; land's queue runs it and must not wait for a host's run).
+    fn locks(&self) -> Option<&str> {
+        let (acts, host) = match self {
+            Remote::Push(a) => (a.apply, &a.host),
+            Remote::Test(a) => (a.apply, &a.host),
+            Remote::RunApk(a) => (a.apply, &a.host),
+            Remote::Install(a) | Remote::Update(a) => (a.apply, &a.target.host),
+            Remote::Uninstall(a) => (a.execute, &a.target.host),
+            Remote::Play(a) => (a.apply, &a.host),
+            Remote::Prune(_) | Remote::Status(_) => return None,
+        };
+        acts.then_some(host.as_str())
+    }
+}
+
 pub fn run(root: &Path, cmd: &Remote) -> Result<ExitCode> {
+    let _host = match cmd.locks().map(Host::parse).transpose()? {
+        Some(Host::Ssh(alias)) => {
+            let layout = atl_layout::Layout::of(root)?;
+            xtask::host_lock::take(layout.workspace(), &alias)?
+        }
+        Some(Host::Local(_)) | None => None,
+    };
     match cmd {
         Remote::Push(a) => push(root, a),
         Remote::Test(a) => test(root, a),
@@ -3031,6 +3056,40 @@ mod tests {
         assert!(Host::parse("host:path").is_err());
         assert!(Host::parse("-oProxyCommand=x").is_err());
         assert!(Host::parse("").is_err());
+    }
+
+    /// Which commands take their host's lock: every one that changes or loads the host, no dry run, no reader. Break (`locks` ignores `--apply`): the dry runs, red.
+    #[test]
+    fn commands_that_act_on_a_host_lock_it() {
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(subcommand)]
+            remote: Remote,
+        }
+        for (words, act) in [
+            ("push --gate gl", "--apply"),
+            ("test gl", "--apply"),
+            ("run-apk temple-run --hold 1", "--apply"),
+            ("install", "--apply"),
+            ("update", "--apply"),
+            ("uninstall", "--execute"),
+            ("play", "--apply"),
+            ("prune --execute", ""),
+            ("status", ""),
+        ] {
+            let locks = |act: &str| {
+                let line = format!("remote {words} --host sifive {act}");
+                let line = <Line as clap::Parser>::try_parse_from(line.split_whitespace());
+                line.unwrap_or_else(|e| panic!("{words}: {e}"))
+                    .remote
+                    .locks()
+                    .map(str::to_owned)
+            };
+            assert_eq!(locks(""), None, "{words}");
+            if !act.is_empty() {
+                assert_eq!(locks(act).as_deref(), Some("sifive"), "{words}");
+            }
+        }
     }
 
     #[test]

@@ -95,7 +95,7 @@ Hosts other than the build machine's arch (riscv64 today) are cross-built from t
 | `cargo xtask cross --arch riscv64 -- <cargo args>` | cargo for that arch (target, ISA flags, linker, sysroot); dry run without `--execute` |
 | `cargo xtask native --host riscv64` | the AOSP build for that host |
 | `cargo xtask isa-gate --arch riscv64` | static gate over the outputs: ISA extensions and GLIBC symbol versions within the row's limits, every `DT_NEEDED` resolved |
-| `cargo xtask remote <push\|test\|run-apk\|prune\|install\|update\|uninstall\|status\|play> --host <alias>` | runs built outputs on a target machine over ssh (`<alias>` from your ssh config) or in `local:<dir>`; read-only or dry run unless `--apply` |
+| `cargo xtask remote <push\|test\|run-apk\|prune\|install\|update\|uninstall\|status\|play> --host <alias>` | runs built outputs on a target machine over ssh (`<alias>` from your ssh config) or in `local:<dir>`; read-only or dry run unless `--apply` (`prune`, `uninstall`: `--execute`). One command at a time per host: a command that changes or loads it takes `<workspace>/out/<host>.lock` itself and names the holder it waits for. Do not wrap it in `flock`; a plain `ssh` to the host does take that file with `flock` |
 
 ## Google Play on a test host
 
