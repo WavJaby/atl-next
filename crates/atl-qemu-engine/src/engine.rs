@@ -588,7 +588,7 @@ pub(crate) fn set_pages(start: usize, len: usize, set: i32, clear: i32) -> Resul
 /// `p` is readable for one word.
 unsafe fn load(p: *const target::StackWord) -> u64 {
     // SAFETY: the caller's; the aligned read only where p is.
-    let w = unsafe {
+    let w: target::StackWord = unsafe {
         if p.is_aligned() {
             p.read()
         } else {
