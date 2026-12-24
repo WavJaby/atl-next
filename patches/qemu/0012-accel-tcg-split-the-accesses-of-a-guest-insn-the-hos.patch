@@ -1,0 +1,247 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Thu, 24 Dec 2026 21:09:25 +0800
+Subject: [PATCH] accel/tcg: split the accesses of a guest insn the host
+ refused
+
+Some hosts refuse a misaligned access to device memory, such as a GPU
+buffer behind PCIe on riscv64, although the guest may make it.  Generated
+code uses one host access for a guest access that is atomic only when it
+is aligned, so the refusal reached the guest as a SIGSEGV.
+
+Add tcg_split_refused for the embedder's signal handler.  It remembers the
+guest insn, drops the TBs that contain it and restarts it.  The translator
+then gives the accesses of that insn MO_ATOM_SUBALIGN: the backend tests
+the address, and the existing slow path helper uses aligned pieces.  Other
+insns are translated as before.
+
+The set of insns is guarded by mmap_lock.  An insn leaves it when its code
+is unmapped, loses PROT_EXEC or is written, in tb_invalidate_phys_range.
+
+MO_ATOM_WITHIN16_PAIR is converted too, because a backend that does not
+allow two operations emits it without an address test.  MO_ATOM_WITHIN16
+always has the test.
+
+Upstream-Status: Pending
+Patch-Reason: the translation block, the generated access and the restart of a guest insn are internal to QEMU, which no launcher, loader or environment can change.
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: GPL-2.0-or-later AND LGPL-2.1-or-later AND MIT
+ accel/tcg/tb-internal.h |  9 ++++++
+ accel/tcg/tb-maint.c    |  2 ++
+ accel/tcg/translator.c  |  3 ++
+ accel/tcg/user-exec.c   | 61 +++++++++++++++++++++++++++++++++++++++++
+ include/tcg/tcg.h       |  1 +
+ include/user/cpu_loop.h | 16 +++++++++++
+ tcg/tcg-op-ldst.c       | 19 +++++++++++--
+ 7 files changed, 108 insertions(+), 3 deletions(-)
+
+diff --git a/accel/tcg/tb-internal.h b/accel/tcg/tb-internal.h
+index 40439f03c3ac579ffcac022cc35c63ccb3f91b77..88285f42549c93da3f99b32eb7749ab9ca99430c 100644
+--- a/accel/tcg/tb-internal.h
++++ b/accel/tcg/tb-internal.h
+@@ -49,6 +49,15 @@ void tb_invalidate_phys_range_fast(CPUState *cpu, ram_addr_t ram_addr,
+                                    unsigned size, uintptr_t retaddr);
+ #endif /* CONFIG_SOFTMMU */
+ 
++#ifdef CONFIG_USER_ONLY
++/*
++ * Guest insns whose misaligned accesses the host refused, by pc.
++ * Called with mmap_lock held.
++ */
++bool split_site_test(vaddr pc);
++void split_site_drop(vaddr start, vaddr last);
++#endif
++
+ bool tb_invalidate_phys_page_unwind(CPUState *cpu, tb_page_addr_t addr,
+                                     uintptr_t pc);
+ 
+diff --git a/accel/tcg/tb-maint.c b/accel/tcg/tb-maint.c
+index 4313864d2c5d24e30dc1cfbcdf9a81eb7eb0e323..d3e8c386d834f1945b6155cfb436921bc6b43270 100644
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -1024,6 +1024,7 @@ void tb_invalidate_phys_range(CPUState *cpu, tb_page_addr_t start,
+     PageForEachNext n;
+ 
+     assert_memory_lock();
++    split_site_drop(start, last);
+ 
+     PAGE_FOR_EACH_TB(start, last, unused, tb, n) {
+         do_tb_phys_invalidate(tb, true);
+@@ -1073,6 +1074,7 @@ bool tb_invalidate_phys_page_unwind(CPUState *cpu, tb_page_addr_t addr,
+     last = addr | ~TARGET_PAGE_MASK;
+     addr &= TARGET_PAGE_MASK;
+     current_tb_modified = false;
++    split_site_drop(addr, last);
+ 
+     PAGE_FOR_EACH_TB(addr, last, unused, tb, n) {
+         if (current_tb == tb &&
+diff --git a/accel/tcg/translator.c b/accel/tcg/translator.c
+index 57daded60ffc4c15fde400f6eeb491b37107d190..05a195ec8d71837d5fbaee1c3dcf363249dbbdb1 100644
+--- a/accel/tcg/translator.c
++++ b/accel/tcg/translator.c
+@@ -175,6 +175,9 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
+          * done next -- either exiting this loop or locate the start of
+          * the next instruction.
+          */
++#ifdef CONFIG_USER_ONLY
++        tcg_ctx->ldst_subalign = split_site_test(db->pc_next);
++#endif
+         ops->translate_insn(db, cpu);
+ 
+         /*
+diff --git a/accel/tcg/user-exec.c b/accel/tcg/user-exec.c
+index a35aca78893bbea9405152395ff37f8745aee650..040ac2282b92300c7ac9408986421a245d25aaaa 100644
+--- a/accel/tcg/user-exec.c
++++ b/accel/tcg/user-exec.c
+@@ -160,6 +160,67 @@ bool handle_sigsegv_accerr_write(CPUState *cpu, sigset_t *old_set,
+     }
+ }
+ 
++/*
++ * The guest insns whose accesses are split, one single-pc interval each.
++ * Every access is under mmap_lock.  A site lives as long as the code it was
++ * found in: tb_invalidate_phys_range drops it.
++ */
++static IntervalTreeRoot split_root;
++
++bool split_site_test(vaddr pc)
++{
++    assert_memory_lock();
++    return interval_tree_iter_first(&split_root, pc, pc) != NULL;
++}
++
++void split_site_drop(vaddr start, vaddr last)
++{
++    IntervalTreeNode *n;
++
++    assert_memory_lock();
++    while ((n = interval_tree_iter_first(&split_root, start, last)) != NULL) {
++        interval_tree_remove(n, &split_root);
++        g_free(n);
++    }
++}
++
++bool tcg_split_refused(CPUState *cpu, sigset_t *old_set, uintptr_t host_pc)
++{
++    TranslationBlock *tb;
++    vaddr pc;
++
++    /* As for page_unprotect: safe, because the signal is synchronous. */
++    mmap_lock();
++
++    tb = tcg_tb_lookup(host_pc);
++    if (!tb) {
++        mmap_unlock();
++        return false;
++    }
++    cpu_restore_state_from_tb(cpu, tb, host_pc);
++    pc = cpu->cc->get_pc(cpu);
++
++    if (!split_site_test(pc)) {
++        IntervalTreeNode *n;
++
++        /* Every TB that contains the insn; this drops sites as well. */
++        tb_invalidate_phys_range(cpu, pc, pc);
++
++        n = g_new0(IntervalTreeNode, 1);
++        n->start = n->last = pc;
++        interval_tree_insert(n, &split_root);
++    } else if (!(tb_cflags(tb) & CF_INVALID)) {
++        /* Translated after the site was known: the split did not help. */
++        mmap_unlock();
++        return false;
++    }
++    /* Else another thread found the site while this one ran the old TB. */
++
++    mmap_unlock();
++    sigprocmask(SIG_SETMASK, old_set, NULL);
++    cpu_loop_exit_noexc(cpu);
++}
++
+ typedef struct PageFlagsNode {
+     struct rcu_head rcu;
+     IntervalTreeNode itree;
+diff --git a/include/tcg/tcg.h b/include/tcg/tcg.h
+index 7669dc1c2dbda1f17bb14a72cfa1e6a50a9cbe70..de2d11ee3615d9d5c39f8b49f3ddfa72e6fdfaa5 100644
+--- a/include/tcg/tcg.h
++++ b/include/tcg/tcg.h
+@@ -353,6 +353,7 @@ struct TCGContext {
+     int nb_ops;
+     TCGType addr_type;            /* TCG_TYPE_I32 or TCG_TYPE_I64 */
+     TCGBar guest_mo;
++    bool ldst_subalign;           /* split misaligned accesses by alignment */
+ 
+     TCGRegSet reserved_regs;
+     intptr_t current_frame_offset;
+diff --git a/include/user/cpu_loop.h b/include/user/cpu_loop.h
+index d2d9755d23812f75ed47cb4864951677c35e8915..89988b8f21991ca298650a6da4400fdeec30114d 100644
+--- a/include/user/cpu_loop.h
++++ b/include/user/cpu_loop.h
+@@ -46,6 +46,22 @@ MMUAccessType adjust_signal_pc(uintptr_t *pc, bool is_write);
+ bool handle_sigsegv_accerr_write(CPUState *cpu, sigset_t *old_set,
+                                  uintptr_t host_pc, vaddr guest_addr);
+ 
++/**
++ * tcg_split_refused:
++ * @cpu: the cpu context
++ * @old_set: the sigset_t from the signal ucontext_t
++ * @host_pc: the host pc, adjusted for the signal
++ *
++ * The host refused a misaligned access that generated code made at @host_pc,
++ * although the guest may make it: some hosts do so for device memory.
++ * Remember the guest insn, so that its accesses are translated with
++ * MO_ATOM_SUBALIGN from now on, and restart it.
++ *
++ * Return false if that cannot help: @host_pc is not in a TB, or the TB
++ * has the split accesses already.  Otherwise does not return.
++ */
++bool tcg_split_refused(CPUState *cpu, sigset_t *old_set, uintptr_t host_pc);
++
+ /**
+  * cpu_loop_exit_sigsegv:
+  * @cpu: the cpu context
+diff --git a/tcg/tcg-op-ldst.c b/tcg/tcg-op-ldst.c
+index 22211ccb452d8445843e3d160a19b58f7fd77aa6..a120adcd76b856cc9d2bfb48cf90c76402aa6841 100644
+--- a/tcg/tcg-op-ldst.c
++++ b/tcg/tcg-op-ldst.c
+@@ -45,6 +45,19 @@ static void check_max_alignment(unsigned a_bits)
+     }
+ }
+ 
++/*
++ * The host refuses misaligned accesses of the current guest insn.  With
++ * MO_ATOM_SUBALIGN the backend tests the address, and the slow path helper
++ * uses aligned pieces.  MO_ATOM_WITHIN16 has the test already.
++ */
++static MemOp maybe_subalign_memop(MemOp op)
++{
++    if (tcg_ctx->ldst_subalign && (op & MO_ATOM_MASK) != MO_ATOM_WITHIN16) {
++        op = (op & ~MO_ATOM_MASK) | MO_ATOM_SUBALIGN;
++    }
++    return op;
++}
++
+ static MemOp tcg_canonicalize_memop(MemOp op, bool is64, bool st)
+ {
+     unsigned a_bits = memop_alignment_bits(op);
+@@ -86,7 +99,7 @@ static MemOp tcg_canonicalize_memop(MemOp op, bool is64, bool st)
+         op |= MO_ATOM_NONE;
+     }
+ 
+-    return op;
++    return maybe_subalign_memop(op);
+ }
+ 
+ static void gen_ldst1(TCGOpcode opc, TCGType type, TCGTemp *v,
+@@ -513,8 +526,8 @@ static void canonicalize_memop_i128_as_i64(MemOp ret[2], MemOp orig)
+         mop_2 &= ~MO_BSWAP;
+     }
+ 
+-    ret[0] = mop_1;
+-    ret[1] = mop_2;
++    ret[0] = maybe_subalign_memop(mop_1);
++    ret[1] = maybe_subalign_memop(mop_2);
+ }
+ 
+ static TCGv_i64 maybe_extend_addr64(TCGTemp *addr)

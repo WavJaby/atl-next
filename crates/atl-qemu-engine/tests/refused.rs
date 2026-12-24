@@ -203,10 +203,8 @@ mod refused {
             unsafe {
                 let mut act: libc::sigaction = std::mem::zeroed();
                 act.sa_sigaction = on_fault as *const () as usize;
-                act.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK | libc::SA_NODEFER;
+                act.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
                 libc::sigfillset(&mut act.sa_mask);
-                // the engine completes a refused access inside its handler, on the refusing view itself: those pieces reach the model as nested faults
-                libc::sigdelset(&mut act.sa_mask, libc::SIGSEGV);
                 if libc::sigaction(libc::SIGSEGV, &act, std::ptr::null_mut()) != 0 {
                     return Err("sigaction failed".to_owned());
                 }
