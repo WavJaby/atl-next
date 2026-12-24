@@ -431,7 +431,7 @@ impl GuestCpu {
         let so = qemu_spike::engine_so_file(root, b, &out)?;
         let boot = qemu::boot_exe(root, b, &out)?;
         Ok(GuestCpu {
-            spike: qemu_spike::cross_spike_bin(root, b, cross)?,
+            spike: qemu_spike::cross_test_bin(root, b, cross, "spike")?,
             entry: qemu_spike::llvm_entry(&boot)?,
             so,
             boot,

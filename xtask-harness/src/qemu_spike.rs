@@ -23,7 +23,7 @@ use crate::qemu::{self, Build, GUEST_API};
 use crate::sources;
 use crate::unit_use::{self, Echo, Units};
 use crate::verdict::{Failure, Verdict};
-use crate::{build_state, cross, deps};
+use crate::{arches, build_state, cross, deps, rv_qemu};
 
 mod arm;
 
@@ -43,6 +43,8 @@ const MAIN_C: &str = "linux-user/main.c";
 /// The QEMU option variables the boot gate sets; the engine must ignore them (spike.rs gate (z) checks they are set). `QEMU_CPU=help` read by QEMU lists the models and exits before BOOT.
 pub(crate) const QEMU_ENV_PROBE: [(&str, &str); 2] = [("QEMU_CPU", "help"), ("QEMU_STRACE", "1")];
 const PACKAGE: &str = "atl-qemu-engine";
+/// Gates of tests/refused.rs.
+const REFUSED_GATES: [char; 2] = ['1', '3'];
 const GATES: [char; 24] = [
     'B', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 's', 't',
     'u', 'v', 'w', 'x', 'y',
@@ -943,7 +945,7 @@ fn engine_so(
     Ok(())
 }
 
-/// The engine `.so` of a cross PIC build (riscv64 plan v2 C0): linked as [`engine_so_file`] links it, then the static gates only -- exports, the sigaction route, the host's isa gate (`qemu::isa_gate_cross`) and the spike harness's cross build ([`cross_spike_bin`]); the boot gate runs that harness on the host.
+/// The engine `.so` of a cross PIC build (riscv64 plan v2 C0): linked as [`engine_so_file`] links it, then the static gates only -- exports, the sigaction route, the host's isa gate (`qemu::isa_gate_cross`) and the spike harness's cross build ([`cross_test_bin`]); the boot gate runs that harness on the host.
 fn cross_engine_so(root: &Path, b: &Build, c: &qemu::Cross) -> Result<ExitCode> {
     let out = b.dir.join("spike/engine");
     let so = engine_so_file(root, b, &out)?;
@@ -962,7 +964,7 @@ fn cross_engine_so(root: &Path, b: &Build, c: &qemu::Cross) -> Result<ExitCode> 
         fails.push(Failure::step("engine-so isa", format!("{e:#}")));
     }
     println!("qemu-spike: engine .so for {}: {}", c.host, so.display());
-    match cross_spike_bin(root, b, c) {
+    match cross_test_bin(root, b, c, "spike") {
         Ok(bin) => println!(
             "qemu-spike: spike harness for {}: {}",
             c.host,
@@ -970,9 +972,17 @@ fn cross_engine_so(root: &Path, b: &Build, c: &qemu::Cross) -> Result<ExitCode> 
         ),
         Err(e) => fails.push(Failure::step("spike harness build", format!("{e:#}"))),
     }
+    if let Err(e) = refused_gate(root, b, c, &so, None) {
+        fails.push(Failure::step("refused", format!("{e:#}")));
+    }
+    if let Err(e) = engine_so_break(root, b, &out, "no-refused")
+        .and_then(|so| refused_gate(root, b, c, &so, Some('1')))
+    {
+        fails.push(Failure::step("refused break no-refused", format!("{e:#}")));
+    }
     let verdict = Verdict {
         cmd: "qemu-spike",
-        total: Some((4, "gates")),
+        total: Some((6, "gates")),
         skipped: Vec::new(),
         failures: fails,
     };
@@ -984,8 +994,73 @@ fn cross_engine_so(root: &Path, b: &Build, c: &qemu::Cross) -> Result<ExitCode> 
     })
 }
 
-/// The spike harness (tests/spike.rs) compiled and linked for the cross host, not run: its `--engine-so` boot gate runs on that host. Returns the test executable.
-pub(crate) fn cross_spike_bin(root: &Path, b: &Build, c: &qemu::Cross) -> Result<PathBuf> {
+/// tests/refused.rs under qemu-user on the host row's baseline CPU, against `so`: a range that refuses misaligned accesses (testdata/qemu-spike/refused.c is the guest side). `red` names the gate that must fail.
+fn refused_gate(
+    root: &Path,
+    b: &Build,
+    c: &qemu::Cross,
+    so: &Path,
+    red: Option<char>,
+) -> Result<()> {
+    let dir = b.dir.join("spike");
+    let bin = cross_test_bin(root, b, c, "refused")?;
+    let ndk = crate::ndk::default_ndk(root)?;
+    let guest = dir.join("refused-guest");
+    let status = NdkTarget::new(root, &ndk, &b.arch, GUEST_API)?
+        .cmd("clang")
+        .args(["-static", "-nostdlib", "-O1", "-Wall", "-Werror", "-o"])
+        .arg(&guest)
+        .arg(root.join(FIXTURE_DIR).join("refused.c"))
+        .status()
+        .context("running the NDK clang")?;
+    ensure!(status.success(), "NDK clang failed on refused.c");
+    let [lib, multiarch] = cross::sysroot_lib_dirs(&c.sysroot, &c.clang);
+    let env = |k: &str, v: &Path| format!("{k}={}", v.display());
+    let o = Command::new("timeout")
+        .args(["-s", "KILL", &RUN_TIMEOUT_SECS.to_string()])
+        .arg(deps::binary(root, "qemu-user")?)
+        .args([
+            "-cpu",
+            &rv_qemu::baseline_cpu(&arches::isa_closure(&c.isa)?),
+        ])
+        .arg("-L")
+        .arg(lib.parent().context("sysroot lib dir")?)
+        .args(["-E", &env("LD_LIBRARY_PATH", &multiarch)])
+        .args(["-E", &env("ATL_ENGINE_SO", so)])
+        .args(["-E", &env("ATL_REFUSED_FIXTURE", &guest)])
+        .arg(bin)
+        .output()
+        .context("running the refused gate")?;
+    let log = dir.join(format!(
+        "refused-{}.log",
+        red.map_or("plain".to_owned(), String::from)
+    ));
+    std::fs::write(&log, [o.stdout.as_slice(), o.stderr.as_slice()].concat())?;
+    let text = String::from_utf8_lossy(&o.stdout);
+    let ok = |g: char| text.lines().any(|l| l == format!("refused: ({g}) ok"));
+    match red {
+        None => ensure!(
+            o.status.success() && REFUSED_GATES.into_iter().all(ok),
+            "not every gate ok ({}), log {}",
+            o.status,
+            log.display()
+        ),
+        Some(g) => ensure!(
+            !o.status.success() && !ok(g),
+            "break left gate ({g}) ok, log {}",
+            log.display()
+        ),
+    }
+    Ok(())
+}
+
+/// The engine harness tests/`test`.rs compiled and linked for the cross host, not run. Returns the test executable.
+pub(crate) fn cross_test_bin(
+    root: &Path,
+    b: &Build,
+    c: &qemu::Cross,
+    test: &str,
+) -> Result<PathBuf> {
     let target = cross::cargo_target(root, &c.host)?;
     let out = b.dir.join("spike");
     let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
@@ -1000,7 +1075,7 @@ pub(crate) fn cross_spike_bin(root: &Path, b: &Build, c: &qemu::Cross) -> Result
         "--features",
         "qemu",
         "--test",
-        "spike",
+        test,
         "--target-dir",
     ])
     .arg(out.join("cargo"))
@@ -1011,22 +1086,22 @@ pub(crate) fn cross_spike_bin(root: &Path, b: &Build, c: &qemu::Cross) -> Result
     .current_dir(root);
     let o = cmd
         .output()
-        .context("running cargo test --no-run (spike)")?;
-    let log = out.join("cross-spike.log");
+        .context("running cargo test --no-run (cross)")?;
+    let log = out.join(format!("cross-{test}.log"));
     std::fs::write(&log, [o.stdout.as_slice(), o.stderr.as_slice()].concat())?;
     ensure!(
         o.status.success(),
-        "spike build failed, log {}",
+        "{test} build failed, log {}",
         log.display()
     );
-    // cargo prints `Executable tests/spike.rs (<path>)` on stderr
+    // cargo prints `Executable tests/<test>.rs (<path>)` on stderr
     String::from_utf8_lossy(&o.stderr)
         .lines()
         .find_map(|l| {
-            let (_, rest) = l.split_once("Executable tests/spike.rs (")?;
+            let (_, rest) = l.split_once(&format!("Executable tests/{test}.rs ("))?;
             rest.strip_suffix(')').map(PathBuf::from)
         })
-        .with_context(|| format!("no spike executable named, log {}", log.display()))
+        .with_context(|| format!("no {test} executable named, log {}", log.display()))
 }
 
 /// The engine `.so` of build `b` in `out` (QEMU bridge plan Q5-1b): the plain staticlib linked with the PIC objects, exporting `atl_engine` and the TLS names. The file the core dlopens (`ATL_ENGINE_SO` in the gates).

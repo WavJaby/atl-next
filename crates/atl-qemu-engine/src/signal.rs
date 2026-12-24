@@ -380,7 +380,9 @@ pub extern "C" fn special(sig: c_int, info: *mut libc::siginfo_t, uc: *mut c_voi
         classify(info, uc)
     };
     if let Some(reason) = reason {
+        // break `no-refused` (refused gate 1): the refusal is delivered to the guest
         if matches!(reason, Reason::Code)
+            && !cfg!(atl_qe_no_refused)
             // SAFETY: this delivery's siginfo / ucontext; a Code fault's host pc is translated code.
             && unsafe { crate::host_riscv64::complete_refused(info, uc) }
         {

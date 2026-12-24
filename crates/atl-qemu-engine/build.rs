@@ -166,6 +166,8 @@ const BREAKS: &[(&str, &str)] = &[
     ("keep-cpu", "atl_qe_keep_cpu"),
     // gate (u): attach copies the oldest live attached CPU (a running parent) instead of the parked boot CPU, keeping its sp: the child's frames land on the parent's stack
     ("copy-caller", "atl_qe_copy_caller"),
+    // refused gate (1): a refused misaligned access goes to the guest as its fault (riscv64 hosts)
+    ("no-refused", "atl_qe_no_refused"),
     // gate (v): attach registers no guest alternate stack, so an SA_ONSTACK handler for a stack overflow has nowhere to run and QEMU kills the process
     ("no-altstack", "atl_qe_no_altstack"),
     // gate (v): every attached CPU registers the first CPU's alternate stack
