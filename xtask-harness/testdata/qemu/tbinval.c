@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
@@ -411,6 +412,118 @@ static void xpage_signal(void) {
     CHECK(alarms >= 20, "alarms counted");
 }
 
+// ---- the state an indirect branch compares before it enters a cached block: pc, flags, BTYPE, validity ----
+
+// more targets than the per-thread jump cache has slots, so some share one: each call must reach its own
+static void lookup_pc(void) {
+    enum { FNS = 8192 };
+    uint32_t(*code)[2] = map(NULL, FNS * sizeof *code, PROT_READ | PROT_WRITE);
+    CHECK(code, "map");
+    for (uint32_t i = 0; i < FNS; i++) {
+        code[i][0] = mov_w0(i);
+        code[i][1] = RET;
+    }
+    CHECK(!mprotect(code, FNS * sizeof *code, PROT_READ | PROT_EXEC), "rx");
+    for (int i = 0; i < 4 * FNS; i++) {
+        int r = ((fn_t)code[i % FNS])();
+        CHECK(r == i % FNS, "an indirect call reached its own target");
+    }
+    munmap(code, FNS * sizeof *code);
+}
+
+#define FNEG_D0 0x1e614000u  // fneg d0, d0
+#define FPCR_AH 2ul
+
+// one pc under two FPCR states: with FPCR.AH set (FEAT_AFP: the default cpu has it, QEMU does not report HWCAP2_AFP) fneg keeps a NaN's sign, so the block differs
+static void lookup_fpcr(void) {
+    char *p = map(NULL, pg, PROT_READ | PROT_WRITE);
+    CHECK(p, "map");
+    uint32_t w[2] = {FNEG_D0, RET};
+    emit(p, w, 2);
+    CHECK(!mprotect(p, pg, PROT_READ | PROT_EXEC), "rx");
+    const uint64_t nan = 0x7ff8000000000000u, neg = 0xfff8000000000000u;
+    for (int i = 0; i < 1000; i++) {
+        uint64_t old, r, ah = i % 2 ? FPCR_AH : 0;
+        __asm__ volatile(
+            "mrs %0, fpcr\n orr x9, %0, %2\n msr fpcr, x9\n"
+            "fmov d0, %3\n blr %4\n fmov %1, d0\n msr fpcr, %0\n"
+            : "=&r"(old), "=&r"(r)
+            : "r"(ah), "r"(nan), "r"(p)
+            : "x9", "x30", "d0", "memory");
+        CHECK(r == (ah ? nan : neg), "fneg of a NaN follows FPCR.AH");
+    }
+    munmap(p, pg);
+}
+
+// a guarded page without a landing pad: `ret` may enter it, `blr` may not, also when the block is cached from the `ret`
+static void lookup_btype(void) {
+    CHECK(getauxval(AT_HWCAP2) & (1ul << 17), "HWCAP2_BTI of the default cpu");
+    struct sigaction sa, old;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_segv;
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+    CHECK(!sigaction(SIGILL, &sa, &old), "sigaction");
+    char *p = map(NULL, pg, PROT_READ | PROT_WRITE);
+    CHECK(p, "map");
+    emit_ret_n(p, 9);
+    CHECK(!mprotect(p, pg, PROT_READ | PROT_EXEC | 0x10), "rx, PROT_BTI");
+    for (volatile int i = 0; i < 200; i++) {
+        int r = 0;
+        __asm__ volatile("adr x30, 1f\n ret %1\n 1: mov %w0, w0\n"
+                         : "=r"(r)
+                         : "r"(p)
+                         : "x0", "x30", "memory");
+        CHECK(r == 9, "ret into the guarded page");
+        CHECK(!try_call(p, &r), "blr into the guarded page faulted");
+        CHECK(fault_addr == (uintptr_t)p, "fault address of the target");
+    }
+    sigaction(SIGILL, &old, NULL);
+    munmap(p, pg);
+}
+
+struct rewrite {
+    fn_t f, g;
+    volatile uint32_t seq, stop, stale;
+};
+
+// f is looked up anew every round (g takes its slot), then called through the slot: never older code than `seq` said
+static void *rewrite_reader(void *p) {
+    struct rewrite *w = p;
+    while (!w->stop) {
+        w->f();
+        uint32_t s = __atomic_load_n(&w->seq, __ATOMIC_ACQUIRE);
+        if ((uint32_t)w->f() < s) w->stale++;
+        w->g();
+    }
+    return NULL;
+}
+
+// a block invalidated between a thread's lookup and its store into the jump cache must not run from there
+static void lookup_invalidated(void) {
+    char *p = map(NULL, 8 * pg, PROT_READ | PROT_WRITE | PROT_EXEC);
+    CHECK(p, "map");
+    // same slot as p + 64: accel/tcg/tb-hash.h, (pc ^ pc >> 12) & 0xfff; another hash only makes this case weaker
+    char *g = p + 4 * pg + (64 ^ (((uintptr_t)p >> 12 ^ (uintptr_t)(p + 4 * pg) >> 12) & 0xfff));
+    emit_ret_n(p + 64, 0);
+    emit_ret_n(g, 0);
+    struct rewrite w = {.f = (fn_t)(p + 64), .g = (fn_t)g};
+    pthread_t t;
+    CHECK(!pthread_create(&t, NULL, rewrite_reader, &w), "thread");
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (uint32_t n = 1; n < 65536 && !w.stale; n++) {
+        __atomic_store_n((uint32_t *)(p + 64), mov_w0(n), __ATOMIC_RELEASE);
+        __builtin___clear_cache(p + 64, p + 68);
+        __atomic_store_n(&w.seq, n, __ATOMIC_RELEASE);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        if (t1.tv_sec - t0.tv_sec >= 3) break;
+    }
+    w.stop = 1;
+    pthread_join(t, NULL);
+    CHECK(!w.stale, "no call ran an invalidated block");
+    munmap(p, 8 * pg);
+}
+
 static void xpage_removals(void) {
     for (int s = 0; s < SHAPES && !failed; s++) xpage_removal(s);
 }
@@ -431,6 +544,10 @@ static const struct {
     {"xpage-new-code", xpage_new_codes},
     {"xpage-other-thread", xpage_other_thread},
     {"xpage-signal", xpage_signal},
+    {"lookup-pc", lookup_pc},
+    {"lookup-fpcr", lookup_fpcr},
+    {"lookup-btype", lookup_btype},
+    {"lookup-invalidated", lookup_invalidated},
 };
 
 // no argument: every case, up to the first failure; else the named one alone
