@@ -467,7 +467,7 @@ fn bring(root: &Path, b: &Build, target: &str) -> Result<()> {
     Ok(())
 }
 
-/// patches/qemu's own unit test: float add, sub and mul on the host FPU against the soft path, bits and flags. Its ninja target.
+/// patches/qemu's own unit test: float add, sub and mul on the host FPU against the soft path, and the float32 functions over lanes against one call per lane, bits and flags. Its ninja target.
 const SOFTFLOAT_TEST: &str = "tests/unit/test-softfloat-hard";
 
 /// Builds [`SOFTFLOAT_TEST`] in `b`'s build dir; [`run_softfloat_test`] runs it. Guest-independent, so one guest's build serves.

@@ -1,0 +1,537 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Thu, 24 Dec 2026 17:05:19 +0800
+Subject: [PATCH] softfloat, target/arm: float32 AdvSIMD lanes on the host FPU
+ in one call
+
+The float32 helpers of fadd, fsub, fmul, fmul by element and fmla by
+element called float32_* once per lane, and each call checked the status,
+classified both operands and checked the result.
+
+Add float32_{add,sub,mul}_vec, float32_mul_scalar_vec and
+float32_muladd_scalar_vec. They check the status once and run the host
+operation on two lanes at a time, whose operands and results one integer
+check on a 64-bit word covers. A pair that may not keep the host's results
+(NaN, infinity, denormal, tiny or inexact zero) ends the loop, and the
+lanes left go through float32_* one by one, so the soft path and every
+flag stay where they were. The multiply-add uses fmaf and keeps its single
+rounding.
+
+tests/unit/test-softfloat-hard compares each function with one call per
+lane, bits and flags: one lane of every pair of operand classes in each
+position, random lanes of every exponent, d aliasing each source, with
+and without flushing, and in the states that rule the host FPU out.
+
+Upstream-Status: Pending
+Patch-Reason: the cost is in QEMU's own floating-point helpers, which no launcher, loader or environment can change.
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: GPL-2.0-or-later AND LGPL-2.1-or-later AND LicenseRef-SoftFloat-2a AND BSD-3-Clause AND GPL-2.0-or-later
+ fpu/softfloat.c                  | 144 ++++++++++++++++++++++++++
+ include/fpu/softfloat.h          |  17 ++++
+ target/arm/tcg/vec_helper.c      |  48 ++++++++-
+ tests/unit/test-softfloat-hard.c | 168 +++++++++++++++++++++++++++++++
+ 4 files changed, 372 insertions(+), 5 deletions(-)
+
+diff --git a/fpu/softfloat.c b/fpu/softfloat.c
+index 1e5a50a568050ebbad1bf6ac9f72b5e3588d58c5..d4e1e2f1fbfe4c03f3874f5c5e607a7ebab6a574 100644
+--- a/fpu/softfloat.c
++++ b/fpu/softfloat.c
+@@ -366,6 +366,92 @@ float32_gen2(float32 xa, float32 xb, float_status *s,
+     return soft(ua.s, ub.s, s);
+ }
+ 
++/* Two float32 lanes in one word, checked together with integer arithmetic. */
++typedef union {
++    uint64_t u;
++    float32 s[2];
++    float h[2];
++} F32Pair;
++
++/* Bit 31 of each lane: is its magnitude, sign clear in @mag, >= @min? */
++static inline uint64_t f32x2_ge(uint64_t mag, uint32_t min)
++{
++    return mag + (0x80000000u - min) * 0x0000000100000001ull;
++}
++
++/* Bit 31 of each lane: is it nonzero, but no larger than FLT_MIN? */
++static inline uint64_t f32x2_tiny(uint64_t mag)
++{
++    return f32x2_ge(mag, 1) & ~f32x2_ge(mag, 0x00800001);
++}
++
++/*
++ * May both lanes keep the host's @r, the result of an add, sub or mul of
++ * @a and @b (@c is 0) or of a * b + c? Never when an operand is denormal,
++ * nor when @r is infinite, NaN or nonzero up to FLT_MIN, which also covers
++ * the infinite and NaN operands. A zero @r is certainly exact when @a or @b
++ * is zero. A yes means that the operation raises at most float_flag_inexact.
++ * Operands of FLT_MIN get a no as well: one limit for all is cheaper.
++ */
++static inline bool f32x2_keep_hard(uint64_t a, uint64_t b, uint64_t c,
++                                   uint64_t r)
++{
++    const uint64_t sign = 0x8000000080000000ull;
++    uint64_t soft;
++
++    a &= ~sign;
++    b &= ~sign;
++    c &= ~sign;
++    r &= ~sign;
++    soft = f32x2_tiny(a) | f32x2_tiny(b) | f32x2_tiny(c) | f32x2_tiny(r);
++    soft |= f32x2_ge(r, 0x7f800000);
++    soft |= f32x2_ge(a, 1) & f32x2_ge(b, 1) & ~f32x2_ge(r, 1);
++    return likely(!(soft & sign));
++}
++
++/* d[i] = a[i] op b[i], or a[i] op b0 without @b, one lane at a time. */
++static void __attribute__((noinline))
++float32_lanes2(float32 *d, const float32 *a, const float32 *b, float32 b0,
++               size_t n, float_status *s, soft_f32_op2_fn op)
++{
++    for (size_t i = 0; i < n; i++) {
++        d[i] = op(a[i], b ? b[i] : b0, s);
++    }
++}
++
++/*
++ * float32_lanes2 with the same bits and flags, on the host FPU up to the
++ * first pair that may not keep its results. can_use_fpu() stays true once it
++ * is, since operations only add flags. The rest goes to @op, which flushes,
++ * raises flags and propagates NaNs: as a tail call, so that the loop needs
++ * no stack frame.
++ */
++static inline void
++float32_gen2_vec(float32 *d, const float32 *a, const float32 *b, float32 b0,
++                 bool b_scalar, size_t n, float_status *s,
++                 soft_f32_op2_fn op, hard_f32_op2_fn hard)
++{
++    const F32Pair b2 = { .s = { b0, b0 } };
++
++    if (likely(can_use_fpu(s))) {
++        for (; n; n -= 2, d += 2, a += 2, b += b_scalar ? 0 : 2) {
++            const F32Pair *pa = (const F32Pair *)a;
++            const F32Pair *pb = b_scalar ? &b2 : (const F32Pair *)b;
++            F32Pair r;
++
++            r.h[0] = hard(pa->h[0], pb->h[0]);
++            r.h[1] = hard(pa->h[1], pb->h[1]);
++            if (!f32x2_keep_hard(pa->u, pb->u, 0, r.u)) {
++                break;
++            }
++            ((F32Pair *)d)->u = r.u;
++        }
++    }
++    if (unlikely(n)) {
++        float32_lanes2(d, a, b, b0, n, s, op);
++    }
++}
++
+ static inline float64
+ float64_gen2(float64 xa, float64 xb, float_status *s,
+              hard_f64_op2_fn hard, soft_f64_op2_fn soft,
+@@ -1716,6 +1802,18 @@ float32_sub(float32 a, float32 b, float_status *s)
+     return float32_addsub(a, b, s, hard_f32_sub, soft_f32_sub);
+ }
+ 
++void float32_add_vec(float32 *d, const float32 *a, const float32 *b,
++                     size_t n, float_status *s)
++{
++    float32_gen2_vec(d, a, b, 0, false, n, s, float32_add, hard_f32_add);
++}
++
++void float32_sub_vec(float32 *d, const float32 *a, const float32 *b,
++                     size_t n, float_status *s)
++{
++    float32_gen2_vec(d, a, b, 0, false, n, s, float32_sub, hard_f32_sub);
++}
++
+ float64 QEMU_FLATTEN
+ float64_add(float64 a, float64 b, float_status *s)
+ {
+@@ -1882,6 +1980,18 @@ float32_mul(float32 a, float32 b, float_status *s)
+                         f32_is_zon2, f32_mul_post);
+ }
+ 
++void float32_mul_vec(float32 *d, const float32 *a, const float32 *b,
++                     size_t n, float_status *s)
++{
++    float32_gen2_vec(d, a, b, 0, false, n, s, float32_mul, hard_f32_mul);
++}
++
++void float32_mul_scalar_vec(float32 *d, const float32 *a, float32 b,
++                            size_t n, float_status *s)
++{
++    float32_gen2_vec(d, a, NULL, b, true, n, s, float32_mul, hard_f32_mul);
++}
++
+ float64 QEMU_FLATTEN
+ float64_mul(float64 a, float64 b, float_status *s)
+ {
+@@ -2077,6 +2187,40 @@ float32_muladd(float32 xa, float32 xb, float32 xc, int flags, float_status *s)
+     return float32_muladd_scalbn(ua.s, ub.s, uc.s, 0, flags, s);
+ }
+ 
++static void __attribute__((noinline))
++float32_muladd_lanes(float32 *d, const float32 *a, float32 b,
++                     const float32 *c, size_t n, float_status *s)
++{
++    for (size_t i = 0; i < n; i++) {
++        d[i] = float32_muladd(a[i], b, c[i], 0, s);
++    }
++}
++
++/* As float32_gen2_vec, with the single rounding of float32_muladd. */
++void float32_muladd_scalar_vec(float32 *d, const float32 *a, float32 b,
++                               const float32 *c, size_t n, float_status *s)
++{
++    const F32Pair b2 = { .s = { b, b } };
++
++    if (likely(can_use_fpu(s) && !force_soft_fma)) {
++        for (; n; n -= 2, d += 2, a += 2, c += 2) {
++            const F32Pair *pa = (const F32Pair *)a;
++            const F32Pair *pc = (const F32Pair *)c;
++            F32Pair r;
++
++            r.h[0] = fmaf(pa->h[0], b2.h[0], pc->h[0]);
++            r.h[1] = fmaf(pa->h[1], b2.h[1], pc->h[1]);
++            if (!f32x2_keep_hard(pa->u, b2.u, pc->u, r.u)) {
++                break;
++            }
++            ((F32Pair *)d)->u = r.u;
++        }
++    }
++    if (unlikely(n)) {
++        float32_muladd_lanes(d, a, b, c, n, s);
++    }
++}
++
+ float64 QEMU_FLATTEN
+ float64_muladd(float64 xa, float64 xb, float64 xc, int flags, float_status *s)
+ {
+diff --git a/include/fpu/softfloat.h b/include/fpu/softfloat.h
+index d48fc6b043759b60a9c11e9e22e6b0041d3e6f14..c260219aee6ba1cf017006cd0d731340d9c9a943 100644
+--- a/include/fpu/softfloat.h
++++ b/include/fpu/softfloat.h
+@@ -623,6 +623,23 @@ float32 float32_muladd(float32, float32, float32, int, float_status *status);
+ float32 float32_muladd_scalbn(float32, float32, float32,
+                               int, int, float_status *status);
+ float32 float32_sqrt(float32, float_status *status);
++
++/*
++ * The operations above on n lanes, n even: the bits and flags of n calls.
++ * The arrays are aligned to 8 bytes; d may be a source. The _scalar forms
++ * take one b for every lane.
++ */
++void float32_add_vec(float32 *d, const float32 *a, const float32 *b,
++                     size_t n, float_status *status);
++void float32_sub_vec(float32 *d, const float32 *a, const float32 *b,
++                     size_t n, float_status *status);
++void float32_mul_vec(float32 *d, const float32 *a, const float32 *b,
++                     size_t n, float_status *status);
++void float32_mul_scalar_vec(float32 *d, const float32 *a, float32 b,
++                            size_t n, float_status *status);
++void float32_muladd_scalar_vec(float32 *d, const float32 *a, float32 b,
++                               const float32 *c, size_t n,
++                               float_status *status);
+ float32 float32_exp2(float32, float_status *status);
+ float32 float32_log2(float32, float_status *status);
+ FloatRelation float32_compare(float32, float32, float_status *status);
+diff --git a/target/arm/tcg/vec_helper.c b/target/arm/tcg/vec_helper.c
+index 3c06e93e02d3f426f1c3170c4506e42507b45abe..d80dac8fe8afc6959655f91fe829629e36008e68 100644
+--- a/target/arm/tcg/vec_helper.c
++++ b/target/arm/tcg/vec_helper.c
+@@ -1456,21 +1456,31 @@ static float32 float32_rsqrts_nf(float32 op1, float32 op2, float_status *stat)
+     return float32_div(op1, float32_two, stat);
+ }
+ 
++/* FUNC takes every lane at once; d may be n or m. */
++#define DO_3OP_VEC(NAME, FUNC, TYPE) \
++void HELPER(NAME)(void *vd, void *vn, void *vm,                            \
++                  float_status *stat, uint32_t desc)                       \
++{                                                                          \
++    intptr_t oprsz = simd_oprsz(desc);                                     \
++    FUNC(vd, vn, vm, oprsz / sizeof(TYPE), stat);                          \
++    clear_tail(vd, oprsz, simd_maxsz(desc));                               \
++}
++
+ DO_3OP(gvec_fadd_b16, bfloat16_add, float16)
+ DO_3OP(gvec_fadd_h, float16_add, float16)
+-DO_3OP(gvec_fadd_s, float32_add, float32)
++DO_3OP_VEC(gvec_fadd_s, float32_add_vec, float32)
+ DO_3OP(gvec_fadd_d, float64_add, float64)
+ DO_3OP(gvec_bfadd, bfloat16_add, bfloat16)
+ 
+ DO_3OP(gvec_fsub_b16, bfloat16_sub, float16)
+ DO_3OP(gvec_fsub_h, float16_sub, float16)
+-DO_3OP(gvec_fsub_s, float32_sub, float32)
++DO_3OP_VEC(gvec_fsub_s, float32_sub_vec, float32)
+ DO_3OP(gvec_fsub_d, float64_sub, float64)
+ DO_3OP(gvec_bfsub, bfloat16_sub, bfloat16)
+ 
+ DO_3OP(gvec_fmul_b16, bfloat16_mul, float16)
+ DO_3OP(gvec_fmul_h, float16_mul, float16)
+-DO_3OP(gvec_fmul_s, float32_mul, float32)
++DO_3OP_VEC(gvec_fmul_s, float32_mul_vec, float32)
+ DO_3OP(gvec_fmul_d, float64_mul, float64)
+ 
+ DO_3OP(gvec_ftsmul_h, float16_ftsmul, float16)
+@@ -1716,11 +1726,25 @@ DO_MLA_IDX(gvec_mls_idx_d, uint64_t, -, H8)
+ 
+ DO_FMUL_IDX(gvec_fmul_idx_b16, nop, bfloat16_mul, float16, H2)
+ DO_FMUL_IDX(gvec_fmul_idx_h, nop, float16_mul, float16, H2)
+-DO_FMUL_IDX(gvec_fmul_idx_s, nop, float32_mul, float32, H4)
+ DO_FMUL_IDX(gvec_fmul_idx_d, nop, float64_mul, float64, H8)
+ 
+ #undef nop
+ 
++/* The index is read before d is written: d may be m. */
++void HELPER(gvec_fmul_idx_s)(void *vd, void *vn, void *vm,
++                             float_status *stat, uint32_t desc)
++{
++    intptr_t i, oprsz = simd_oprsz(desc);
++    intptr_t segment = MIN(16, oprsz) / sizeof(float32);
++    intptr_t idx = simd_data(desc);
++    float32 *d = vd, *n = vn, *m = vm;
++
++    for (i = 0; i < oprsz / sizeof(float32); i += segment) {
++        float32_mul_scalar_vec(d + i, n + i, m[H4(i + idx)], segment, stat);
++    }
++    clear_tail(d, oprsz, simd_maxsz(desc));
++}
++
+ /*
+  * Non-fused multiply-accumulate operations, for Neon. NB that unlike
+  * the fused ops below they assume accumulate both from and into Vd.
+@@ -1749,10 +1773,24 @@ void HELPER(NAME)(void *vd, void *vn, void *vm, void *va,                  \
+ }
+ 
+ DO_FMLA_IDX(gvec_fmla_idx_h, float16, H2, 0, 0)
+-DO_FMLA_IDX(gvec_fmla_idx_s, float32, H4, 0, 0)
+ DO_FMLA_IDX(gvec_fmla_idx_d, float64, H8, 0, 0)
+ DO_FMLA_IDX(gvec_bfmla_idx, bfloat16, H2, 0, 0)
+ 
++void HELPER(gvec_fmla_idx_s)(void *vd, void *vn, void *vm, void *va,
++                             float_status *stat, uint32_t desc)
++{
++    intptr_t i, oprsz = simd_oprsz(desc);
++    intptr_t segment = MIN(16, oprsz) / sizeof(float32);
++    intptr_t idx = simd_data(desc);
++    float32 *d = vd, *n = vn, *m = vm, *a = va;
++
++    for (i = 0; i < oprsz / sizeof(float32); i += segment) {
++        float32_muladd_scalar_vec(d + i, n + i, m[H4(i + idx)], a + i,
++                                  segment, stat);
++    }
++    clear_tail(d, oprsz, simd_maxsz(desc));
++}
++
+ DO_FMLA_IDX(gvec_fmls_idx_h, float16, H2, INT16_MIN, 0)
+ DO_FMLA_IDX(gvec_fmls_idx_s, float32, H4, INT32_MIN, 0)
+ DO_FMLA_IDX(gvec_fmls_idx_d, float64, H8, INT64_MIN, 0)
+diff --git a/tests/unit/test-softfloat-hard.c b/tests/unit/test-softfloat-hard.c
+index a1f0fe60fb7fc6fb5cad345e88f1be8009cd8ffb..a591549328d32bece3aa62fefee8a6a46ef755f1 100644
+--- a/tests/unit/test-softfloat-hard.c
++++ b/tests/unit/test-softfloat-hard.c
+@@ -8,6 +8,9 @@
+  * hard path starts with it. tests/fp clears the flags before every
+  * operation and so never reaches the hard path.
+  *
++ * The functions over lanes must give the bits and flags, inexact included,
++ * of one call per lane.
++ *
+  * SPDX-License-Identifier: GPL-2.0-or-later
+  */
+ 
+@@ -15,6 +18,8 @@
+ #include "fpu/softfloat.h"
+ 
+ #define RANDOM_PAIRS 5000000
++#define RANDOM_VECS 1000000
++#define MAX_LANES 8
+ 
+ typedef float32 (*op32_fn)(float32, float32, float_status *);
+ typedef float64 (*op64_fn)(float64, float64, float_status *);
+@@ -93,6 +98,8 @@ static float_status status(bool fz, int flags)
+     set_float_detect_tininess(float_tininess_before_rounding, &s);
+     set_float_ftz_detection(float_ftz_before_rounding, &s);
+     set_float_2nan_prop_rule(float_2nan_prop_s_ab, &s);
++    set_float_3nan_prop_rule(float_3nan_prop_s_cab, &s);
++    set_float_infzeronan_rule(float_infzeronan_dnan_if_qnan, &s);
+     set_float_default_nan_pattern(0b01000000, &s);
+     set_flush_to_zero(fz, &s);
+     set_flush_inputs_to_zero(fz, &s);
+@@ -183,6 +190,158 @@ static void test_random(gconstpointer data)
+     }
+ }
+ 
++static uint32_t signed_class32(int i)
++{
++    return class32[i / 2] | (uint32_t)(i & 1) << 31;
++}
++
++/* b by lane, or one b for every lane; c is muladd's addend. */
++typedef struct {
++    const char *name;
++    op32_fn lane;
++    void (*vec)(float32 *, const float32 *, const float32 *, size_t,
++                float_status *);
++    void (*scalar_vec)(float32 *, const float32 *, float32, size_t,
++                       float_status *);
++} VecOp;
++
++static const VecOp vec_ops[] = {
++    { "add-vec", float32_add, float32_add_vec },
++    { "sub-vec", float32_sub, float32_sub_vec },
++    { "mul-vec", float32_mul, float32_mul_vec },
++    { "mul-scalar-vec", float32_mul, NULL, float32_mul_scalar_vec },
++    { "muladd-scalar-vec" },
++};
++
++typedef struct {
++    float32 QEMU_ALIGNED(8) a[MAX_LANES];
++    float32 QEMU_ALIGNED(8) b[MAX_LANES];
++    float32 QEMU_ALIGNED(8) c[MAX_LANES];
++} Lanes;
++
++enum { D_APART, D_IS_A, D_IS_B, D_IS_C, D_KINDS };
++
++/* The scalar forms take b[idx], as an instruction's element of a register. */
++static void check_vec(const VecOp *op, const Lanes *in, int n, int idx,
++                      float_status s)
++{
++    float_status ls = s;
++    float32 want[MAX_LANES];
++
++    for (int i = 0; i < n; i++) {
++        float32 b = in->b[op->vec ? i : idx];
++
++        want[i] = op->lane ? op->lane(in->a[i], b, &ls)
++                           : float32_muladd(in->a[i], b, in->c[i], 0, &ls);
++    }
++    for (int kind = 0; kind < D_KINDS; kind++) {
++        float_status vs = s;
++        Lanes v = *in;
++        float32 QEMU_ALIGNED(8) apart[MAX_LANES];
++        float32 *d = kind == D_IS_A ? v.a : kind == D_IS_B ? v.b
++                     : kind == D_IS_C ? v.c : apart;
++
++        if (op->vec) {
++            op->vec(d, v.a, v.b, n, &vs);
++        } else if (op->scalar_vec) {
++            op->scalar_vec(d, v.a, v.b[idx], n, &vs);
++        } else {
++            float32_muladd_scalar_vec(d, v.a, v.b[idx], v.c, n, &vs);
++        }
++        for (int i = 0; i < n; i++) {
++            if (float32_val(d[i]) != float32_val(want[i])) {
++                g_error("%s n=%d idx=%d d=%d lane %d %08x %08x %08x: %08x, "
++                        "one lane %08x", op->name, n, idx, kind, i,
++                        float32_val(in->a[i]),
++                        float32_val(in->b[op->vec ? i : idx]),
++                        float32_val(in->c[i]), float32_val(d[i]),
++                        float32_val(want[i]));
++            }
++        }
++        if (get_float_exception_flags(&vs) != get_float_exception_flags(&ls)) {
++            g_error("%s n=%d idx=%d d=%d a[0]=%08x b[0]=%08x: flags %x, "
++                    "one lane at a time %x", op->name, n, idx, kind,
++                    float32_val(in->a[0]), float32_val(in->b[0]),
++                    get_float_exception_flags(&vs),
++                    get_float_exception_flags(&ls));
++        }
++    }
++}
++
++/* FZ, and the state that allows the host FPU or one of the two that do not. */
++static float_status vec_status(int i)
++{
++    float_status s = status(i & 1, i & 2 ? 0 : float_flag_inexact);
++
++    if (i & 4) {
++        set_float_rounding_mode(float_round_to_zero, &s);
++    }
++    return s;
++}
++
++/* A normal within 2^16 of one: no operation on two of them is special. */
++static float32 random_plain32(void)
++{
++    return make_float32((random_normal32() & 0x807fffff)
++                        | (uint32_t)(111 + rng() % 32) << 23);
++}
++
++static void random_plain_lanes(Lanes *in)
++{
++    for (int i = 0; i < MAX_LANES; i++) {
++        in->a[i] = random_plain32();
++        in->b[i] = random_plain32();
++        in->c[i] = random_plain32();
++    }
++}
++
++/* One lane of every pair of classes, in each position, the others plain. */
++static void test_vec_one_lane(gconstpointer data)
++{
++    const VecOp *op = data;
++    const int classes = 2 * ARRAY_SIZE(class32);
++
++    for (int i = 0; i < classes * classes; i++) {
++        for (int pos = 0; pos < 4; pos++) {
++            for (int st = 0; st < 8; st++) {
++                Lanes in;
++
++                random_plain_lanes(&in);
++                in.a[pos] = make_float32(signed_class32(i % classes));
++                in.b[pos] = make_float32(signed_class32(i / classes));
++                check_vec(op, &in, 4, pos, vec_status(st));
++                in.c[pos] = make_float32(signed_class32(i % classes));
++                in.a[pos] = random_plain32();
++                check_vec(op, &in, 4, pos, vec_status(st));
++            }
++        }
++    }
++}
++
++/* Every length; plain lanes, then normals of every exponent, then classes. */
++static void test_vec_random(gconstpointer data)
++{
++    const VecOp *op = data;
++
++    for (int i = 0; i < RANDOM_VECS; i++) {
++        int n = 2 + 2 * (rng() % (MAX_LANES / 2));
++        Lanes in;
++
++        random_plain_lanes(&in);
++        if (i % 3) {
++            for (int j = 0; j < 3 * n; j++) {
++                float32 *x = j % 3 == 0 ? in.a : j % 3 == 1 ? in.b : in.c;
++
++                x[j / 3] = make_float32(i % 3 == 1 || rng() % 4
++                                        ? random_normal32()
++                                        : signed_class32(rng() %
++                                            (2 * ARRAY_SIZE(class32))));
++            }
++        }
++        check_vec(op, &in, n, rng() % n, vec_status(rng() % 8));
++    }
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -198,5 +357,14 @@ int main(int argc, char **argv)
+         g_test_add_data_func(zero, &ops[i], test_zero_normal);
+         g_test_add_data_func(random, &ops[i], test_random);
+     }
++    for (int i = 0; i < ARRAY_SIZE(vec_ops); i++) {
++        g_autofree char *one = g_strdup_printf("/softfloat-hard/%s/one-lane",
++                                               vec_ops[i].name);
++        g_autofree char *random = g_strdup_printf("/softfloat-hard/%s/random",
++                                                  vec_ops[i].name);
++
++        g_test_add_data_func(one, &vec_ops[i], test_vec_one_lane);
++        g_test_add_data_func(random, &vec_ops[i], test_vec_random);
++    }
+     return g_test_run();
+ }
