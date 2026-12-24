@@ -36,7 +36,8 @@ atl-labwc-setup = { path = "../crates/atl-labwc-setup" }
 # the test environment's Wayland wire client: nested_wayland.rs, wayland_proxy.rs
 atl-wayland-wire = { path = "../crates/atl-wayland-wire" }
 clap.workspace = true
-object.workspace = true
+# `archive`: the thin archives among an engine link's inputs (qemu_spike.rs)
+object = { workspace = true, features = ["archive"] }
 png.workspace = true
 read-fonts.workspace = true
 roxmltree.workspace = true

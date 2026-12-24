@@ -9,18 +9,22 @@
 //! Output: `<out>/qemu/<target>-linux-user-pic/spike/`: the libraries, the fixture, one log per run.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
 use atl_bridgegen::{aarch64, engine_abi};
 use atl_layout::Layout;
+use object::read::archive::ArchiveFile;
 use object::{Object, ObjectSection, ObjectSymbol};
 
 use crate::git::git_raw;
 use crate::ndk::NdkTarget;
 use crate::qemu::{self, Build, GUEST_API};
 use crate::sources;
+use crate::test_apks::sha256_hex;
 use crate::unit_use::{self, Echo, Units};
 use crate::verdict::{Failure, Verdict};
 use crate::{arches, build_state, cross, deps, rv_qemu};
@@ -543,6 +547,17 @@ fn link_with(
     replace: Option<(&str, &Path)>,
     extra: &[String],
 ) -> Result<PathBuf> {
+    run_link(&mut link_command(b, so, replace, extra)?, so)?;
+    Ok(so.to_owned())
+}
+
+/// The command [`link_with`] runs, in the build dir.
+fn link_command(
+    b: &Build,
+    so: &Path,
+    replace: Option<(&str, &Path)>,
+    extra: &[String],
+) -> Result<Command> {
     let words = link_words(b)?;
     let mut cmd = Command::new(&words[0]);
     let mut it = words[1..].iter();
@@ -579,11 +594,132 @@ fn link_with(
     cmd.args(extra)
         .arg("-Wl,--defsym=atl_qemu_user_main=main")
         .current_dir(b.build_dir());
+    Ok(cmd)
+}
+
+/// Runs `cmd`, the link of `so`; its output goes to `<so>.link.log`.
+fn run_link(cmd: &mut Command, so: &Path) -> Result<()> {
     let log = so.with_extension("link.log");
     let out = cmd.output().context("linking the spike library")?;
     std::fs::write(&log, [out.stdout, out.stderr].concat())?;
     ensure!(out.status.success(), "link failed, log {}", log.display());
-    Ok(so.to_owned())
+    Ok(())
+}
+
+/// [`run_link`] unless `so` is what this same link left. Returns whether it linked.
+/// The stamp `<so>.inputs` holds the link's identity ([`link_identity`]), the sha256 of every file the linker read and of `so`. Contents, not mtimes: a base refresh or a copied build dir gives old files new times and other files old ones.
+/// Protocol of qemu.rs `configure`: removed before the work, written after it, so an interrupted link has no stamp; `so`'s own hash refuses a file another link wrote over it.
+/// `cmd` runs in `cwd`; `--dependency-file` (GNU ld and lld) names what was read, C runtime and system libraries included.
+fn link_if_changed(cmd: &mut Command, cwd: &Path, so: &Path) -> Result<bool> {
+    let dep = so.with_extension("link.d");
+    cmd.arg(format!("-Wl,--dependency-file={}", dep.display()))
+        .current_dir(cwd);
+    let identity = link_identity(cmd, cwd)?;
+    let stamp = so.with_extension("inputs");
+    if let Ok(old) = std::fs::read_to_string(&stamp)
+        // a listed file that is gone is a changed input
+        && link_stamp(&identity, &stamped_inputs(&old), cwd, so).is_ok_and(|now| now == old)
+    {
+        return Ok(false);
+    }
+    for f in [&stamp, &dep] {
+        match std::fs::remove_file(f) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).with_context(|| format!("removing {}", f.display()));
+            }
+            _ => {}
+        }
+    }
+    run_link(cmd, so)?;
+    let read = std::fs::read_to_string(&dep)
+        .with_context(|| format!("the linker wrote no {}", dep.display()))?;
+    let inputs = with_thin_members(dependencies(&read), cwd)?;
+    std::fs::write(&stamp, link_stamp(&identity, &inputs, cwd, so)?)
+        .with_context(|| format!("writing {}", stamp.display()))?;
+    Ok(true)
+}
+
+/// A link's command line, and the versions its compiler driver and the linker that driver picks print.
+fn link_identity(cmd: &Command, cwd: &Path) -> Result<String> {
+    let version = |args: &[&OsStr]| -> Result<String> {
+        let out = Command::new(cmd.get_program())
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .context("asking the link's tools for their versions")?;
+        ensure!(
+            out.status.success(),
+            "the link's --version failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let args: Vec<&OsStr> = cmd.get_args().collect();
+    // the linker answers --version and exits before it opens a file
+    let linker = [args.as_slice(), &[OsStr::new("-Wl,--version")]].concat();
+    Ok(format!(
+        "{:?} {args:?}\n{}{}",
+        cmd.get_program(),
+        version(&[OsStr::new("--version")])?,
+        version(&linker)?
+    ))
+}
+
+/// Starts a stamp's input line, `input <sha256> <path>`; its last line is `output <sha256>`, so a cut-off stamp never equals a whole one.
+const STAMP_INPUT: &str = "input ";
+
+/// The stamp of a link: `identity`, then `inputs` (relative ones from `cwd`) and `so` as they are now.
+fn link_stamp(identity: &str, inputs: &BTreeSet<String>, cwd: &Path, so: &Path) -> Result<String> {
+    let sha = |path: &Path| -> Result<String> {
+        let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        Ok(sha256_hex(&data))
+    };
+    let mut text = identity.to_owned();
+    for i in inputs {
+        text.push_str(&format!("{STAMP_INPUT}{} {i}\n", sha(&cwd.join(i))?));
+    }
+    text.push_str(&format!("output {}\n", sha(so)?));
+    Ok(text)
+}
+
+/// The input paths a stamp lists.
+fn stamped_inputs(stamp: &str) -> BTreeSet<String> {
+    stamp
+        .lines()
+        .filter_map(|l| l.strip_prefix(STAMP_INPUT)?.split_once(' '))
+        .map(|(_, path)| path.to_owned())
+        .collect()
+}
+
+/// The prerequisites of a linker's `--dependency-file`: its first rule, one per continued line (the rest are empty rules, one per file).
+fn dependencies(text: &str) -> BTreeSet<String> {
+    text.lines()
+        .skip(1)
+        .take_while(|l| !l.is_empty())
+        .map(|l| l.trim_end_matches('\\').trim().to_owned())
+        .collect()
+}
+
+/// `files` and the members of the thin archives among them: a thin archive holds only its members' names and symbols (QEMU's are thin), and the linkers report the archive alone.
+fn with_thin_members(mut files: BTreeSet<String>, cwd: &Path) -> Result<BTreeSet<String>> {
+    let mut members = Vec::new();
+    for f in &files {
+        let path = cwd.join(f);
+        let data = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        if !data.starts_with(&object::archive::THIN_MAGIC) {
+            continue;
+        }
+        let archive = ArchiveFile::parse(&*data).with_context(|| format!("parsing {f}"))?;
+        for m in archive.members() {
+            let m = m.with_context(|| format!("a member of {f}"))?;
+            let name = std::str::from_utf8(m.name()).with_context(|| format!("members of {f}"))?;
+            // named relative to the archive
+            let at = Path::new(f).with_file_name(name);
+            members.push(at.to_str().context("member path")?.to_owned());
+        }
+    }
+    files.extend(members);
+    Ok(files)
 }
 
 /// The library with `swap.file` compiled from the pin in place of the build's copy ([`swap_object`]).
@@ -1139,16 +1275,29 @@ pub(crate) fn cross_test_bin(
 }
 
 /// The engine `.so` of build `b` in `out` (QEMU bridge plan Q5-1b): the plain staticlib linked with the PIC objects, exporting `atl_engine` and the TLS names. The file the core dlopens (`ATL_ENGINE_SO` in the gates).
+/// Linked only when an input changed ([`link_if_changed`]): every run-apk of a translated app comes here, and the LTO link takes most of a minute.
 pub(crate) fn engine_so_file(root: &Path, b: &Build, out: &Path) -> Result<PathBuf> {
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
     let staticlib = engine_staticlib(root, b, out, "plain", None)?;
-    engine_link(
-        b,
-        &staticlib,
-        out,
-        &engine_name(&b.arch),
-        engine_abi::TLS_EXPORTS,
-    )
+    let name = engine_name(&b.arch);
+    let so = out.join(&name);
+    let extra = engine_words(&staticlib, out, &name, engine_abi::TLS_EXPORTS)?;
+    let started = Instant::now();
+    let linked = link_if_changed(
+        &mut link_command(b, &so, None, &extra)?,
+        &b.build_dir(),
+        &so,
+    )?;
+    println!(
+        "qemu: {name} {} ({:.1} s)",
+        if linked {
+            "linked"
+        } else {
+            "unchanged: not linked"
+        },
+        started.elapsed().as_secs_f64()
+    );
+    Ok(so)
 }
 
 /// The engine `.so` with break `brk` (atl-qemu-engine build.rs `BREAKS`) as `out/<brk>.so`, linked as [`engine_so_file`] links the plain one. Same `out` as the plain build: the cargo target dir is shared, so only the engine crate rebuilds.
@@ -1284,6 +1433,12 @@ fn engine_link_swapped(
     exports: &[&str],
     replace: Option<(&str, &Path)>,
 ) -> Result<PathBuf> {
+    let extra = engine_words(staticlib, out, name, exports)?;
+    link_with(b, &out.join(name), replace, &extra)
+}
+
+/// The words an engine link of `out/name` adds to QEMU's; writes the version script they name.
+fn engine_words(staticlib: &Path, out: &Path, name: &str, exports: &[&str]) -> Result<Vec<String>> {
     let map = out.join(format!("{name}.map"));
     std::fs::write(&map, engine_abi::version_script(exports))
         .with_context(|| format!("writing {}", map.display()))?;
@@ -1295,7 +1450,7 @@ fn engine_link_swapped(
     ];
     // the Rust standard library's native dependencies (`rustc --print native-static-libs` on linux-gnu)
     extra.extend(["-lgcc_s", "-lutil", "-lrt", "-lpthread", "-lm", "-ldl"].map(str::to_owned));
-    link_with(b, &out.join(name), replace, &extra)
+    Ok(extra)
 }
 
 /// The nm gate: the library's defined dynamic symbols are exactly `expected`.
@@ -1582,7 +1737,119 @@ fn break_red(stdout: &str, g: char, exit_ok: bool) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{break_red, killed_at_limit, profile_gate};
+    use std::path::Path;
+    use std::process::Command;
+
+    use super::{break_red, killed_at_limit, link_if_changed, profile_gate};
+
+    /// A real link of the engine link's shape: an object, a thin archive, a full archive and a version script, through a driver script. An unchanged second call does not link, an input rewritten with the same bytes neither; each input kind changed links, and so does an interrupted link's leftover.
+    #[test]
+    fn a_link_runs_only_when_an_input_changed() {
+        let dir = std::env::temp_dir().join(format!("xtask-relink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("thin.p")).unwrap();
+        let sh = |line: &str| {
+            let out = Command::new("sh")
+                .args(["-ec", line])
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{line}: {out:?}");
+        };
+        let compile = |name: &str, value: u32| {
+            sh(&format!(
+                "echo 'int {name}(void) {{ return {value}; }}' | cc -fPIC -x c -c -o thin.p/{name}.o -"
+            ));
+        };
+        // the driver logs each link it runs; `tail` is its last act
+        let driver = |version: &str, tail: &str| {
+            atl_exec_fixture::write_exe(
+                &dir.join("driver"),
+                &format!(
+                    "#!/bin/sh\ncase \"$*\" in\n--version) echo {version}; exit 0;;\n*-Wl,--version) exec cc \"$@\";;\nesac\necho link >> links\n{tail}\n"
+                ),
+            );
+        };
+        const LINKS: &str = "exec cc \"$@\"";
+        let so = dir.join("lib.so");
+        let try_link = |flag: &str| {
+            let mut cmd = Command::new(dir.join("driver"));
+            cmd.args(["-shared", "-o"]).arg(&so).args([
+                "obj.o",
+                "-Wl,-u,member",
+                "thin.a",
+                "-Wl,-u,full",
+                "full.a",
+                "-Wl,--version-script=v.map",
+                flag,
+            ]);
+            link_if_changed(&mut cmd, &dir, &so)
+        };
+        let link = |flag: &str| try_link(flag).unwrap();
+        for name in ["obj", "member", "full"] {
+            compile(name, 1);
+        }
+        sh("cp thin.p/obj.o obj.o; ar rcT thin.a thin.p/member.o; ar rc full.a thin.p/full.o");
+        std::fs::write(dir.join("v.map"), "{ global: obj; local: *; };").unwrap();
+        driver("one", LINKS);
+
+        let o1 = "-Wl,-O1";
+        assert!(link(o1), "never linked");
+        assert!(!link(o1), "unchanged");
+        // the same bytes with a new mtime, as a copied or refreshed build dir has
+        sh("cp obj.o t; mv t obj.o; touch obj.o thin.a full.a v.map");
+        assert!(!link(o1), "same contents");
+
+        // other bytes with the old mtime
+        compile("obj", 2);
+        sh("touch -r obj.o thin.p/obj.o; mv thin.p/obj.o obj.o");
+        assert!(link(o1), "object");
+        compile("member", 2);
+        assert!(
+            link(o1),
+            "a thin archive's member: the archive's bytes are the same"
+        );
+        compile("full", 2);
+        sh("ar rc full.a thin.p/full.o");
+        assert!(link(o1), "archive");
+        std::fs::write(dir.join("v.map"), "{ global: member; local: *; };").unwrap();
+        assert!(link(o1), "version script");
+        let o2 = "-Wl,-O2";
+        assert!(link(o2), "flag");
+        driver("two", LINKS);
+        assert!(link(o2), "driver version");
+        std::fs::remove_file(&so).unwrap();
+        assert!(link(o2), "output gone");
+        std::fs::write(&so, "another link's").unwrap();
+        assert!(link(o2), "output overwritten");
+        assert!(!link(o2), "unchanged after all of them");
+
+        // killed with a partial output on disk, then the good driver again
+        compile("obj", 3);
+        sh("mv thin.p/obj.o obj.o");
+        driver("two", "echo partial > lib.so; kill -9 $$");
+        assert!(try_link(o2).is_err());
+        assert_eq!(std::fs::read(&so).unwrap(), b"partial\n");
+        driver("two", LINKS);
+        assert!(link(o2), "interrupted");
+        // a stamp cut off in its writing
+        let stamp = dir.join("lib.inputs");
+        let text = std::fs::read_to_string(&stamp).unwrap();
+        for lines in [1, text.lines().count() / 2, text.lines().count() - 1] {
+            let cut: String = text.split_inclusive('\n').take(lines).collect();
+            std::fs::write(&stamp, cut).unwrap();
+            assert!(link(o2), "stamp cut to {lines} lines");
+        }
+        assert!(!link(o2));
+        // 1 first + 8 changes + the killed one + its redo + 3 cut stamps
+        let links = std::fs::read_to_string(dir.join("links")).unwrap();
+        assert_eq!(links.lines().count(), 14);
+        // the C runtime is an input too, though no word of the command names it
+        assert!(text.lines().any(|l| {
+            l.starts_with("input ") && Path::new(l).file_name().is_some_and(|n| n == "crti.o")
+        }));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// Cargo's own `Finished` line names the profile; only the product profile passes, and a log without the line is red.
     #[test]
