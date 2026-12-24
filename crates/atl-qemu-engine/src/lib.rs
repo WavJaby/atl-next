@@ -43,14 +43,6 @@ pub(crate) const SEGV_ACCERR: std::ffi::c_int = 2;
 mod attach;
 #[cfg(feature = "qemu")]
 mod engine;
-#[cfg_attr(
-    not(all(feature = "qemu", target_arch = "riscv64")),
-    allow(
-        dead_code,
-        reason = "decode / split / complete run only behind signal's riscv64 fault entry (other hosts get its stub); unit-tested on every host"
-    )
-)]
-mod host_riscv64;
 #[doc(hidden)]
 pub mod ptrace;
 #[cfg(feature = "qemu")]

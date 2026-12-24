@@ -37,5 +37,10 @@ harness = false
 name = "spike_arm"
 harness = false
 
+# refused misaligned accesses, on a riscv64 host; skips on any other
+[[test]]
+name = "refused"
+harness = false
+
 [lints]
 workspace = true
