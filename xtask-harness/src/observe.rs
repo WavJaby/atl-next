@@ -26,7 +26,7 @@ const CLASS_PREFIX: &str = "atl.";
 /// The first eight bytes of a PNG, which `grim` prints for a shot.
 const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
 
-/// The probe of one tick (sh on the target). `@BASE@`, `@APP@` and `@PRESENT@` are filled in by [`probe_script`]. The Hyprland instance is the one dir under the session's `hypr/` whose socket
+/// The probe of one tick (sh on the target). `@BASE@`, `@NOW_MS@`, `@APP@` and `@PRESENT@` are filled in by [`probe_script`]. The Hyprland instance is the one dir under the session's `hypr/` whose socket
 /// answers `hyprctl version`: Hyprland leaves a dir behind per past session (the laptop had 7, one live, 2026-11-18), which we neither count nor delete. Any other count of live ones is no session.
 const PROBE: &str = r#"cd @BASE@ || exit 2
 RT=/run/user/$(id -u)
@@ -43,7 +43,7 @@ for d in "$RT"/hypr/*/; do
 done
 [ "$n" -eq 1 ] || { echo "session none $n"; exit 0; }
 echo "session ok $sig"
-echo "t $(date +%s%3N)"
+echo "t $(@NOW_MS@)"
 stamp=$(grep -m1 '@PRESENT@' "$PWD/out/@APP@" 2>/dev/null)
 set -- $stamp
 echo "present ${1:-}"
@@ -248,6 +248,7 @@ fn no_session(n: &str) -> String {
 fn probe_script(plan: &Plan) -> String {
     PROBE
         .replace("@BASE@", &remote::sh_quote(&plan.base))
+        .replace("@NOW_MS@", remote::NOW_MS_SH)
         .replace("@APP@", &plan.app_log)
         .replace("@PRESENT@", run_apk::PRESENT_LINE)
 }
