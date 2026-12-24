@@ -19,10 +19,10 @@ SPDX-License-Identifier: GPL-2.0-or-later
  1 file changed, 10 insertions(+)
 
 diff --git a/linux-user/syscall.c b/linux-user/syscall.c
-index 9f454502cb6f6642a57c95f077a9f3d5c38826e2..cc965b06003e040d2cce86eaeafb405779d62488 100644
+index d2a6cfb4547a4633d1dde7ac15de7e7ba0a101c4..53f01490283e0cc0180a1f4dfa3dd9526852cae0 100644
 --- a/linux-user/syscall.c
 +++ b/linux-user/syscall.c
-@@ -8879,6 +8879,16 @@ static int maybe_do_fake_open(CPUArchState *cpu_env, int dirfd,
+@@ -8889,6 +8889,16 @@ static int maybe_do_fake_open(CPUArchState *cpu_env, int dirfd,
      }
  
      for (fake_open = fakes; fake_open->filename; fake_open++) {

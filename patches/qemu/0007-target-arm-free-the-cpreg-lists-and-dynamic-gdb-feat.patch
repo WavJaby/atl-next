@@ -21,10 +21,10 @@ SPDX-License-Identifier: GPL-2.0-or-later
  1 file changed, 16 insertions(+)
 
 diff --git a/target/arm/cpu.c b/target/arm/cpu.c
-index 787e4dc7ab23377fb9bc50e2532e841b193a1968..810508e2f22cf3381f05729c484f2b39ba107a9a 100644
+index dde03ffdd6fd78f389a8ca99dca5fc0e27c8b045..035541082b9841d43916213de26f686a5aae8b6f 100644
 --- a/target/arm/cpu.c
 +++ b/target/arm/cpu.c
-@@ -1718,6 +1718,14 @@ static void arm_cpu_post_init(Object *obj)
+@@ -1747,6 +1747,14 @@ static void arm_cpu_post_init(Object *obj)
      qdev_property_add_static(DEVICE(obj), &arm_cpu_cfgend_property);
  }
  
@@ -39,7 +39,7 @@ index 787e4dc7ab23377fb9bc50e2532e841b193a1968..810508e2f22cf3381f05729c484f2b39
  static void arm_cpu_finalizefn(Object *obj)
  {
      ARMCPU *cpu = ARM_CPU(obj);
-@@ -1725,6 +1733,14 @@ static void arm_cpu_finalizefn(Object *obj)
+@@ -1754,6 +1762,14 @@ static void arm_cpu_finalizefn(Object *obj)
      ARMCPRegMigTolerance *t, *n;
  
      g_hash_table_destroy(cpu->cp_regs);
@@ -52,5 +52,5 @@ index 787e4dc7ab23377fb9bc50e2532e841b193a1968..810508e2f22cf3381f05729c484f2b39
 +    arm_free_dynamic_gdb_feature(&cpu->dyn_m_secextreg_feature);
 +    arm_free_dynamic_gdb_feature(&cpu->dyn_tls_feature);
  
-     QLIST_FOREACH_SAFE(hook, &cpu->pre_el_change_hooks, node, next) {
-         QLIST_REMOVE(hook, node);
+     if (cpu->host_cpu_probe_err) {
+         error_free(cpu->host_cpu_probe_err);
