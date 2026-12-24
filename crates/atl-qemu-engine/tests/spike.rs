@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Spike gates (QEMU bridge plan Q2/Q3, Q5-2), harness-less: `start` boots QEMU on its helper thread, whose BOOT trap runs gates (a)-(l) there and parks; the host threads then run (n), (u), (m), (o), (p), (s), (t), (v) on their own guest CPUs, and the process exits 0 when every gate is ok.
-//! Env (xtask qemu_spike.rs sets it; without it the run prints SKIP): `ATL_QEMU_SPIKE_SO` = the spike library, `ATL_QEMU_SPIKE_FIXTURE` = the static guest program, `ATL_QEMU_SIGCHAIN_OBJ` = AOSP libsigchain's object (build.rs links it and sets cfg `atl_qe_sigchain`). Args: `--guest-base <n>` (QEMU's `-B`, default 0 = identity).
+//! Env (xtask qemu_spike.rs sets it; without it the run prints SKIP): `ATL_QEMU_SPIKE_SO` = the spike library, `ATL_QEMU_SPIKE_FIXTURE` = the static guest program, `ATL_QEMU_SIGCHAIN_OBJ` = AOSP libsigchain's object (build.rs links it and sets cfg `atl_qe_sigchain`). Args: `--guest-base <n>` (QEMU's `-B`, default 0 = identity); `--first <gate>` runs that gate before the other attached ones ((n) to (v)): a break also corrupts gates it does not aim at, and one of those must not end the process before the aimed one is judged.
 //! Expected values come from the fixture's table (fixture.c), never from the engine. One line per gate: `spike: (x) ok` or `spike: (x) FAIL <why>`.
 //! Gates: (B) the boot reaches the fixture's BOOT trap, (a) trap arguments, (b) nested host/guest calls, (c) host memory, (d) guest store fault, (e) host fault order behind sigchain, (h) implicit null check through sigchain, (f) write into translated code, (g) second guest thread, (i) fatal guest fault on one thread, (j) the same on a second thread (both end by SIGSEGV), (k) host fault with previous action SIG_IGN (ends by SIGSEGV), (l) binding thunks from the guest pool (bit 15 of the svc immediate, id = slot); (n) helper boot: `start` returned with the BOOT answer, the helper stays parked, the creator thread attaches and calls; (m) two host threads attach at once and call concurrently, each with its own thread pointer and syscalls; (o) a write(2) on host heap memory, accepted under identity mapping (access_ok patch 0002), (p) a write straddling a QEMU-mapped page into host memory QEMU does not map; (s) four attached threads fill their guest stacks across one barrier and find their own words intact; (t) a guest store into the guard page below an attached CPU's stack is a guest SIGSEGV at that address (forked child); (u) 50 host threads attach, call and detach while another attached thread's guest loop churns guest mmap/munmap, translation and host calls (deadline: a hang prints FAIL); (v) two attached threads, both alive, each overflow their guest stack into its guard: an SA_ONSTACK SIGSEGV handler runs on the thread's own alternate stack (32 KiB, disjoint from the other's), sees SS_ONSTACK and EPERM there, siglongjmps out (forked child: with no alternate stack QEMU kills it); (x) a guest SA_SIGINFO handler leaving by siglongjmp gets its si_addr through the engine's special handler, the host mask survives the no-return exit, and later host faults on that thread still reach the previous action and ART's special; (y) a host `sigaction(SIGSEGV)` after boot does not take guest faults; (w) a host `ud2` / `abort()` on a thread with no CPU ends by SIGILL / SIGABRT, and the guest's own SIGABRT (handled and unhandled) still works.
 //! Signals: the harness registers on the linked sigchain what ART does -- an ART FaultManager stand-in, then the engine's special (`signal::special`) with a full mask and `SIGCHAIN_ALLOW_NORETURN` -- and sets the pre-QEMU user action.
@@ -317,6 +317,10 @@ mod spike {
             .iter()
             .position(|a| a == "--guest-base")
             .map_or("0".to_owned(), |i| args[i + 1].clone());
+        let first = args
+            .iter()
+            .position(|a| a == "--first")
+            .and_then(|i| args[i + 1].chars().next());
         #[cfg(atl_qe_sigchain)]
         chain::register();
         // the handler the process had before QEMU: host faults reach it after the special handler (gate e)
@@ -348,9 +352,8 @@ mod spike {
         };
         // the BOOT answer: 0 = gates (a)-(l) ok on the boot thread
         let mut ok = booted.answer() == 0;
-        for (gate, f) in [
+        let mut attached = [
             ('n', gate_n as fn(&Booted) -> Result<(), String>),
-            // (u) before (m): break `copy-caller` also breaks (m) by a crash, and (u) must print its own check line first
             ('u', gate_u),
             ('m', gate_m),
             ('o', gate_o),
@@ -358,7 +361,10 @@ mod spike {
             ('s', gate_s),
             ('t', gate_t),
             ('v', gate_v),
-        ] {
+        ];
+        // stable: the other gates keep their order
+        attached.sort_by_key(|(gate, _)| Some(*gate) != first);
+        for (gate, f) in attached {
             run_marker(gate);
             // a panic (an engine assert on this thread) is the gate's failure, not the harness's
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&booted)))
