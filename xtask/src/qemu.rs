@@ -33,6 +33,8 @@ pub const DEFAULT_ARCH: &str = "arm64";
 pub const GUEST_API: u32 = 29;
 /// Out dir under the build out dir: `<out>/qemu/<target>-linux-user/`.
 const DIR: &str = "qemu";
+/// glibc's split-out libraries that `tests/tcg` links by name; bionic holds their functions in libc and the NDK ships no archive for them.
+const GUEST_LIBS: [&str; 2] = ["libpthread.a", "librt.a"];
 /// Written once configure succeeds: the arguments it ran with. Any other text wipes the build dir.
 const STAMP: &str = "configure.args";
 
@@ -67,7 +69,7 @@ pub struct Build {
     pub dir: PathBuf,
     /// The pinned checkout.
     pub src: PathBuf,
-    /// The pin's version: its tag without the `v` (`v11.1.3` -> `11.1.3`).
+    /// The pin's version: its tag without the `v` (`v11.2.0` -> `11.2.0`).
     pub version: String,
     /// The NDK clang wrapper of the arch's triple at `GUEST_API`.
     pub guest_cc: PathBuf,
@@ -135,6 +137,11 @@ impl Build {
         self.build_dir().join(self.exe_name())
     }
 
+    /// Empty [`GUEST_LIBS`] archives for the guest programs' link.
+    fn guest_lib(&self) -> PathBuf {
+        self.dir.join("guest-lib")
+    }
+
     /// QEMU configure arguments: one linux-user target, no system emulation, no docs, no tools (meson option `tools`).
     /// `--cross-cc-<target>` is what `tests/tcg` builds its guest programs with. Its `-static` flag: the programs run with no dynamic loader.
     pub fn configure_args(&self) -> Vec<String> {
@@ -144,8 +151,14 @@ impl Build {
             "--enable-linux-user".to_owned(),
             "--disable-docs".to_owned(),
             "-Dtools=disabled".to_owned(),
+            // else tests/tcg's meson.build runs a docker.io image at configure time wherever docker answers
+            "--disable-containers".to_owned(),
             format!("--cross-cc-{}={}", self.target, self.guest_cc.display()),
-            format!("--cross-cc-cflags-{}=-static", self.target),
+            format!(
+                "--cross-cc-cflags-{}=-static -L{}",
+                self.target,
+                self.guest_lib().display()
+            ),
         ];
         match &self.cross {
             None => args.push(format!("--cc={}", self.cc)),
@@ -367,6 +380,11 @@ fn configure(b: &Build) -> Result<()> {
         std::fs::remove_dir_all(&build).with_context(|| format!("removing {}", build.display()))?;
     }
     std::fs::create_dir_all(&build)?;
+    std::fs::create_dir_all(b.guest_lib())?;
+    for lib in GUEST_LIBS {
+        // the ar magic alone: an archive with no member
+        std::fs::write(b.guest_lib().join(lib), "!<arch>\n")?;
+    }
     let log = b.dir.join("configure.log");
     let status = Command::new(b.src.join("configure"))
         .args(&args)
@@ -710,7 +728,7 @@ mod tests {
             pic: false,
             dir: PathBuf::from("/out/qemu/aarch64-linux-user"),
             src: PathBuf::from("/src/qemu"),
-            version: "11.1.3".to_owned(),
+            version: "11.2.0".to_owned(),
             guest_cc: PathBuf::from("/ndk/aarch64-linux-android29-clang"),
             cc: "clang-19".to_owned(),
             ninja: "ninja".to_owned(),
@@ -735,9 +753,15 @@ mod tests {
         let args = build("aarch64").configure_args();
         assert_eq!(args[0], "--target-list=aarch64-linux-user");
         assert!(args.contains(&"--disable-system".to_owned()));
+        assert!(args.contains(&"--disable-containers".to_owned()));
         assert!(args.contains(&"--cc=clang-19".to_owned()));
         assert!(args.contains(&"--cross-cc-aarch64=/ndk/aarch64-linux-android29-clang".to_owned()));
-        assert!(args.contains(&"--cross-cc-cflags-aarch64=-static".to_owned()));
+        assert!(
+            args.contains(
+                &"--cross-cc-cflags-aarch64=-static -L/out/qemu/aarch64-linux-user/guest-lib"
+                    .to_owned()
+            )
+        );
         assert!(
             !args
                 .iter()
