@@ -194,10 +194,11 @@ pub(crate) fn probe(proxy: &HostProxy) -> std::io::Result<(Connectivity, IpAddr)
 fn ask(mut stream: TcpStream) -> std::io::Result<(Connectivity, IpAddr)> {
     stream.set_read_timeout(Some(PROBE_TIMEOUT))?;
     stream.set_write_timeout(Some(PROBE_TIMEOUT))?;
-    write!(
-        stream,
+    // one write: write! on the stream sends a segment per fragment, and a proxy may judge the first
+    let request = format!(
         "GET http://{PROBE_HOST}{PROBE_PATH} HTTP/1.1\r\nHost: {PROBE_HOST}\r\nConnection: close\r\n\r\n"
-    )?;
+    );
+    stream.write_all(request.as_bytes())?;
     let mut head = Vec::new();
     let mut buf = [0u8; 256];
     while !head.contains(&b'\n') && head.len() < STATUS_LINE_MAX {
@@ -229,7 +230,9 @@ fn verdict(status_line: &str) -> Option<Connectivity> {
 }
 
 /// Reports each change of the desktop's setting on `changed`, from a thread with its own main context (a GSettings object signals on the context it was made in). No schema: nothing to watch.
+/// Returns once the signals are armed, so a read after it misses no change.
 pub(crate) fn watch(changed: Sender<()>) -> Result<(), NetworkError> {
+    let (armed_tx, armed) = std::sync::mpsc::channel::<()>();
     std::thread::Builder::new()
         .name("proxy-watch".into())
         .spawn(move || {
@@ -250,14 +253,17 @@ pub(crate) fn watch(changed: Sender<()>) -> Result<(), NetworkError> {
                         let _ = s.value(&key);
                     }
                 }
+                let _ = armed_tx.send(());
                 glib::MainLoop::new(Some(&ctx), false).run();
             });
             if let Err(e) = ran {
                 tracing::warn!("proxy: the desktop's setting is not watched: {e}");
             }
         })
-        .map(drop)
-        .map_err(|e| NetworkError(format!("proxy-watch thread: {e}")))
+        .map_err(|e| NetworkError(format!("proxy-watch thread: {e}")))?;
+    // an error = the thread ended without a watch (no schema, or said so in the log)
+    let _ = armed.recv();
+    Ok(())
 }
 
 #[cfg(test)]

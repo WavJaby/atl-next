@@ -5347,7 +5347,6 @@ mod tests {
         }
     }
 
-    /// A portal change reaches the waiting services call: a wait returns the new value (at once when it already differs), and the run's end releases a wait with none.
     /// A host with no default route: `proxy` answers each proxy request in turn (None = refused), `route` is the default network.
     struct FakeNetwork {
         route: Option<atl_platform_host::DefaultNetwork>,
@@ -5419,6 +5418,7 @@ mod tests {
         );
     }
 
+    /// A portal change reaches the waiting services call: a wait returns the new value (at once when it already differs), and the run's end releases a wait with none.
     #[test]
     fn a_portal_change_answers_the_night_wait_and_the_end_releases_it() {
         use atl_platform_host::ColorScheme;

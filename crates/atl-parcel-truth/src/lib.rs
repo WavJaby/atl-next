@@ -54,7 +54,9 @@ use atl_parcelables::android::location::{GnssCapabilities, LastLocationRequest};
 use atl_parcelables::android::media::{
     AudioAttributes, AudioDeviceAttributes, PlayerBase_PlayerIdCard, VolumeInfo,
 };
-use atl_parcelables::android::net::{NetworkStats, NetworkStatsHistory, NetworkTemplate};
+use atl_parcelables::android::net::{
+    LinkProperties, NetworkStats, NetworkStatsHistory, NetworkTemplate, ProxyInfo,
+};
 use atl_parcelables::android::os::LocaleList;
 use atl_parcelables::android::os::storage::StorageVolume;
 use atl_parcelables::android::os::{BatteryProperty, Bundle, UserHandle, WorkSource};
@@ -467,6 +469,8 @@ fn round_trip(class: &str, input: &[u8], mode: i32) -> Result<Vec<u8>, String> {
         "android.net.NetworkStats" => round_trip_as::<NetworkStats>(input, mode),
         "android.net.NetworkStatsHistory" => round_trip_as::<NetworkStatsHistory>(input, mode),
         "android.net.NetworkTemplate" => round_trip_as::<NetworkTemplate>(input, mode),
+        "android.net.ProxyInfo" => round_trip_as::<ProxyInfo>(input, mode),
+        "android.net.LinkProperties" => round_trip_as::<LinkProperties>(input, mode),
         "android.net.wifi.WifiInfo" => {
             round_trip_as::<atl_parcelables::android::net::wifi::WifiInfo>(input, mode)
         }

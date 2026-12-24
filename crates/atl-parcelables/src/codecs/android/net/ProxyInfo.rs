@@ -22,7 +22,10 @@ impl Part for ProxyInfo {
         w_i32(p, self.port)?;
         // buildDirectProxy(host, port, list): the string is the list joined by commas
         w_str16(p, &Some(self.exclusions.join(",")))?;
-        w_str16_array(p, &Some(self.exclusions.iter().cloned().map(Some).collect()))
+        w_str16_array(
+            p,
+            &Some(self.exclusions.iter().cloned().map(Some).collect()),
+        )
     }
 
     fn read(p: &In<'_>) -> Result<Self> {

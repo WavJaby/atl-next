@@ -311,6 +311,7 @@ public class ParcelTruth {
         // IPackageInstallerSession.setChecksums' array element: a SHA-256 of 32 bytes (no padding) and a length that needs padding
         check("Checksum", new android.content.pm.Checksum(android.content.pm.Checksum.TYPE_WHOLE_SHA256, new byte[] {1, 2, 3, 4, 5}), android.content.pm.Checksum.CREATOR);
         networkStats();
+        linkProperties();
         wifiInfo();
         // IPackageManager.getInstallSourceInfo: every name set (String8 update owner included) and a package source; then the services' answer, all null (no installer of record)
         check("InstallSourceInfo", new android.content.pm.InstallSourceInfo("com.example.init", null, "com.example.orig", "com.example.inst", "com.example.owner", 3),
@@ -2287,6 +2288,24 @@ public class ParcelTruth {
                 .setWifiNetworkKeys(java.util.Set.of("atl-key"))
                 .setMeteredness(android.net.NetworkStats.METERED_YES)
                 .build(), android.net.NetworkTemplate.CREATOR);
+    }
+
+    /// IConnectivityManager.getLinkProperties with the fields the connectivity service sets: with a proxy that has direct hosts, and without one. The proxy alone, and PROXY_CHANGE's "no proxy" object.
+    static void linkProperties() {
+        android.net.ProxyInfo proxy = android.net.ProxyInfo.buildDirectProxy("proxy.example", 3128, java.util.List.of("localhost", "*.lan"));
+        check("ProxyInfo", proxy, android.net.ProxyInfo.CREATOR);
+        check("ProxyInfo:none", android.net.ProxyInfo.buildDirectProxy("", 0, java.util.List.of()), android.net.ProxyInfo.CREATOR);
+        android.net.LinkProperties link = new android.net.LinkProperties();
+        link.setInterfaceName("eth7");
+        link.addLinkAddress(new android.net.LinkAddress(android.net.InetAddresses.parseNumericAddress("192.0.2.10"), 24));
+        link.addDnsServer(android.net.InetAddresses.parseNumericAddress("192.0.2.53"));
+        link.addDnsServer(android.net.InetAddresses.parseNumericAddress("2001:db8::53"));
+        link.setDomains("example.net lan");
+        link.setMtu(1400);
+        link.addRoute(new android.net.RouteInfo((android.net.IpPrefix) null, android.net.InetAddresses.parseNumericAddress("192.0.2.1"), "eth7"));
+        check("LinkProperties", link, android.net.LinkProperties.CREATOR);
+        link.setHttpProxy(proxy);
+        check("LinkProperties:proxy", link, android.net.LinkProperties.CREATOR);
     }
 
     /// IWifiManager.getConnectionInfo's answer: a connection with an SSID, BSSID, network id and security type set (the SSID present path), and the same copied with every redaction

@@ -346,6 +346,8 @@ pub const GATES: &[(&str, GoalsOf)] = &[
         runtime_gralloc().with(Goals::host(&["AtlPlatformFixture", "AtlSigningFixture"]))
     }),
     ("billing", runtime),
+    // the WebView's activity renders through hwui
+    ("host-proxy", runtime_gralloc),
     ("composer", runtime_gralloc),
     ("compositor", || {
         Goals::host(&["servicemanager", "service", "libgui"]).with(native_load())

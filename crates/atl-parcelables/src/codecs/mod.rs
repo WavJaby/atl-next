@@ -122,6 +122,7 @@ pub mod android {
         pub mod NetworkStats;
         pub mod NetworkStatsHistory;
         pub mod NetworkTemplate;
+        pub mod ProxyInfo;
         pub mod Uri;
         pub mod wifi {
             pub mod WifiInfo;

@@ -557,7 +557,7 @@ fn route_replies(fd: &OwnedFd, waiting: &Mutex<Waiting>) {
     };
 }
 
-/// Answers the connection until the client ends it. A request goes by its [`Request::lane`]: an installer op to `installer` [`Request::NightChange`] to `night` and [`Request::NetworkChange`] to `network`, each on one lane thread, one request at a time in arrival order;
+/// Answers the connection until the client ends it. A request goes by its [`Request::lane`]: an installer op to `installer`, [`Request::NightChange`] to `night` and [`Request::NetworkChange`] to `network`, each on one lane thread, one request at a time in arrival order;
 /// every other request to `inline`, on this thread, in arrival order. Each answer carries its request's id, so answers may overtake one another.
 /// The connection ends with this function, on any exit (an error or a panic on either thread included), before the lanes are joined: every waiter fails at once, not after a lane's current item.
 /// A lane stops at its first failed reply, so its queue is dropped once the connection has ended: nobody reads those replies. Returns the first error: a lane's (a panic or a failed send), else the serving side's.
