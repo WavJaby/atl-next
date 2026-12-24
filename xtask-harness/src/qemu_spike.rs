@@ -8,7 +8,7 @@
 //! Breaks: `no-p1` relinks with the pin's unpatched `cpu_loop.c` (compiled with the build's own command: P1 removed, nothing else); `no-access-ok` relinks with the pin's `uaccess.c` and `qemu.h` (upstream access_ok: gate (o) red); `whole-range` relinks with access_ok as one range, before the page walk (gate (p) red);`guest-base` runs `-B` [`SHIFTED_BASE`]; `bind-id` links a pool whose slots carry id + 1 (a text edit of the emitted pool, `pool_text`); the rest are atl-qemu-engine build.rs `BREAKS`.
 //! Output: `<out>/qemu/<target>-linux-user-pic/spike/`: the libraries, the fixture, one log per run.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -44,7 +44,20 @@ const MAIN_C: &str = "linux-user/main.c";
 pub(crate) const QEMU_ENV_PROBE: [(&str, &str); 2] = [("QEMU_CPU", "help"), ("QEMU_STRACE", "1")];
 const PACKAGE: &str = "atl-qemu-engine";
 /// Gates of tests/refused.rs.
-const REFUSED_GATES: [char; 2] = ['1', '3'];
+const REFUSED_GATES: &str = "D123456789H";
+/// What must turn gates of tests/refused.rs red: the engine break (None: the plain engine with the range refusing aligned words too, so the split pieces are refused), the gate, a text the run must print.
+const REFUSED_BREAKS: [(Option<&str>, char, &str); 6] = [
+    (Some("no-refused"), '1', "differs from the image"),
+    (Some("split-no-mark"), '2', REFUSED_LOOP),
+    (Some("split-no-mark"), '5', REFUSED_LOOP),
+    (Some("split-no-mark"), '6', REFUSED_LOOP),
+    (Some("split-handled"), '4', REFUSED_LOOP),
+    (None, '3', "(3) FAIL row"),
+];
+/// Seconds one run of tests/refused.rs may take; it needs about 5.
+const REFUSED_TIMEOUT_SECS: u32 = 60;
+/// tests/refused.rs at its refusal cap.
+const REFUSED_LOOP: &str = "refusal cap reached";
 const GATES: [char; 24] = [
     'B', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 's', 't',
     'u', 'v', 'w', 'x', 'y',
@@ -972,17 +985,10 @@ fn cross_engine_so(root: &Path, b: &Build, c: &qemu::Cross) -> Result<ExitCode> 
         ),
         Err(e) => fails.push(Failure::step("spike harness build", format!("{e:#}"))),
     }
-    if let Err(e) = refused_gate(root, b, c, &so, None) {
-        fails.push(Failure::step("refused", format!("{e:#}")));
-    }
-    if let Err(e) = engine_so_break(root, b, &out, "no-refused")
-        .and_then(|so| refused_gate(root, b, c, &so, Some('1')))
-    {
-        fails.push(Failure::step("refused break no-refused", format!("{e:#}")));
-    }
+    fails.extend(refused_gates(root, b, c, &so, &out));
     let verdict = Verdict {
         cmd: "qemu-spike",
-        total: Some((6, "gates")),
+        total: Some((4 + 1 + REFUSED_BREAKS.len(), "gates")),
         skipped: Vec::new(),
         failures: fails,
     };
@@ -994,64 +1000,92 @@ fn cross_engine_so(root: &Path, b: &Build, c: &qemu::Cross) -> Result<ExitCode> 
     })
 }
 
-/// tests/refused.rs under qemu-user on the host row's baseline CPU, against `so`: a range that refuses misaligned accesses (testdata/qemu-spike/refused.c is the guest side). `red` names the gate that must fail.
-fn refused_gate(
-    root: &Path,
-    b: &Build,
-    c: &qemu::Cross,
-    so: &Path,
-    red: Option<char>,
-) -> Result<()> {
-    let dir = b.dir.join("spike");
-    let bin = cross_test_bin(root, b, c, "refused")?;
-    let ndk = crate::ndk::default_ndk(root)?;
-    let guest = dir.join("refused-guest");
-    let status = NdkTarget::new(root, &ndk, &b.arch, GUEST_API)?
-        .cmd("clang")
-        .args(["-static", "-nostdlib", "-O1", "-Wall", "-Werror", "-o"])
-        .arg(&guest)
-        .arg(root.join(FIXTURE_DIR).join("refused.c"))
-        .status()
-        .context("running the NDK clang")?;
-    ensure!(status.success(), "NDK clang failed on refused.c");
-    let [lib, multiarch] = cross::sysroot_lib_dirs(&c.sysroot, &c.clang);
-    let env = |k: &str, v: &Path| format!("{k}={}", v.display());
-    let o = Command::new("timeout")
-        .args(["-s", "KILL", &RUN_TIMEOUT_SECS.to_string()])
-        .arg(deps::binary(root, "qemu-user")?)
-        .args([
-            "-cpu",
-            &rv_qemu::baseline_cpu(&arches::isa_closure(&c.isa)?),
-        ])
-        .arg("-L")
-        .arg(lib.parent().context("sysroot lib dir")?)
-        .args(["-E", &env("LD_LIBRARY_PATH", &multiarch)])
-        .args(["-E", &env("ATL_ENGINE_SO", so)])
-        .args(["-E", &env("ATL_REFUSED_FIXTURE", &guest)])
-        .arg(bin)
-        .output()
-        .context("running the refused gate")?;
-    let log = dir.join(format!(
-        "refused-{}.log",
-        red.map_or("plain".to_owned(), String::from)
-    ));
-    std::fs::write(&log, [o.stdout.as_slice(), o.stderr.as_slice()].concat())?;
-    let text = String::from_utf8_lossy(&o.stdout);
-    let ok = |g: char| text.lines().any(|l| l == format!("refused: ({g}) ok"));
-    match red {
-        None => ensure!(
-            o.status.success() && REFUSED_GATES.into_iter().all(ok),
-            "not every gate ok ({}), log {}",
-            o.status,
-            log.display()
-        ),
-        Some(g) => ensure!(
-            !o.status.success() && !ok(g),
-            "break left gate ({g}) ok, log {}",
-            log.display()
-        ),
-    }
-    Ok(())
+/// tests/refused.rs under qemu-user on the host row's baseline CPU: a range that refuses misaligned accesses (testdata/qemu-spike/refused.c is the guest side), every gate on `so`, then each of [`REFUSED_BREAKS`]. The runs are independent processes and run side by side.
+fn refused_gates(root: &Path, b: &Build, c: &qemu::Cross, so: &Path, out: &Path) -> Vec<Failure> {
+    let run = || -> Result<Vec<Failure>> {
+        let dir = b.dir.join("spike");
+        let bin = cross_test_bin(root, b, c, "refused")?;
+        let guest = dir.join("refused-guest");
+        let ndk = crate::ndk::default_ndk(root)?;
+        let status = NdkTarget::new(root, &ndk, &b.arch, GUEST_API)?
+            .cmd("clang")
+            .args(["-static", "-nostdlib", "-O1", "-Wall", "-Werror", "-o"])
+            .arg(&guest)
+            .arg(root.join(FIXTURE_DIR).join("refused.c"))
+            .status()
+            .context("running the NDK clang")?;
+        ensure!(status.success(), "NDK clang failed on refused.c");
+        let mut engines: BTreeMap<&str, PathBuf> = BTreeMap::new();
+        for brk in REFUSED_BREAKS.iter().filter_map(|(brk, ..)| *brk) {
+            if !engines.contains_key(brk) {
+                engines.insert(brk, engine_so_break(root, b, out, brk)?);
+            }
+        }
+        let [lib, multiarch] = cross::sysroot_lib_dirs(&c.sysroot, &c.clang);
+        let qemu = deps::binary(root, "qemu-user")?;
+        let cpu = rv_qemu::baseline_cpu(&arches::isa_closure(&c.isa)?);
+        let sysroot = lib.parent().context("sysroot lib dir")?;
+        let command = |so: &Path| {
+            let env = |k: &str, v: &Path| format!("{k}={}", v.display());
+            let mut cmd = Command::new("timeout");
+            cmd.args(["-s", "KILL", &REFUSED_TIMEOUT_SECS.to_string()])
+                .arg(&qemu)
+                .args(["-cpu", &cpu])
+                .arg("-L")
+                .arg(sysroot)
+                .args(["-E", &env("LD_LIBRARY_PATH", &multiarch)])
+                .args(["-E", &env("ATL_ENGINE_SO", so)])
+                .args(["-E", &env("ATL_REFUSED_FIXTURE", &guest)]);
+            cmd
+        };
+        // the run's log text, and whether it exited 0
+        let finish = |mut cmd: Command, name: &str| -> Result<(String, bool, PathBuf)> {
+            let o = cmd.arg(&bin).output().context("running the refused gate")?;
+            let log = dir.join(format!("refused-{name}.log"));
+            std::fs::write(&log, [o.stdout.as_slice(), o.stderr.as_slice()].concat())?;
+            let text = String::from_utf8_lossy(&o.stdout).into_owned();
+            Ok((text, o.status.success(), log))
+        };
+        let ok = |text: &str, g: char| text.lines().any(|l| l == format!("refused: ({g}) ok"));
+        let plain = || -> Result<()> {
+            let (text, pass, log) = finish(command(so), "plain")?;
+            ensure!(
+                pass && REFUSED_GATES.chars().all(|g| ok(&text, g)),
+                "not every gate ok, log {}",
+                log.display()
+            );
+            Ok(())
+        };
+        let red = |(brk, gate, says): (Option<&str>, char, &str)| -> Result<()> {
+            let mut cmd = command(brk.map_or(so, |b| &engines[b]));
+            cmd.args(["-E", &format!("ATL_REFUSED_ONLY={gate}")]);
+            if brk.is_none() {
+                cmd.args(["-E", "ATL_REFUSED_WORD=1"]);
+            }
+            let (text, pass, log) = finish(cmd, &format!("{}-{gate}", brk.unwrap_or("word")))?;
+            ensure!(
+                !pass && !ok(&text, gate) && text.contains(says),
+                "break left gate ({gate}) ok, or red for another reason, log {}",
+                log.display()
+            );
+            Ok(())
+        };
+        Ok(std::thread::scope(|s| {
+            let (plain, red) = (&plain, &red);
+            let mut runs = vec![("refused".to_owned(), s.spawn(plain))];
+            for row in REFUSED_BREAKS {
+                let name = format!("refused break {} gate {}", row.0.unwrap_or("word"), row.1);
+                runs.push((name, s.spawn(move || red(row))));
+            }
+            runs.into_iter()
+                .filter_map(|(name, run)| {
+                    let e = run.join().expect("a gate thread panicked").err()?;
+                    Some(Failure::step(&name, format!("{e:#}")))
+                })
+                .collect()
+        }))
+    };
+    run().unwrap_or_else(|e| vec![Failure::step("refused", format!("{e:#}"))])
 }
 
 /// The engine harness tests/`test`.rs compiled and linked for the cross host, not run. Returns the test executable.

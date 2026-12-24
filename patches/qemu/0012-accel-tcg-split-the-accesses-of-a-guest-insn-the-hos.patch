@@ -30,11 +30,11 @@ SPDX-License-Identifier: GPL-2.0-or-later AND LGPL-2.1-or-later AND MIT
  accel/tcg/tb-internal.h |  9 ++++++
  accel/tcg/tb-maint.c    |  2 ++
  accel/tcg/translator.c  |  3 ++
- accel/tcg/user-exec.c   | 61 +++++++++++++++++++++++++++++++++++++++++
+ accel/tcg/user-exec.c   | 70 +++++++++++++++++++++++++++++++++++++++++
  include/tcg/tcg.h       |  1 +
- include/user/cpu_loop.h | 16 +++++++++++
- tcg/tcg-op-ldst.c       | 19 +++++++++++--
- 7 files changed, 108 insertions(+), 3 deletions(-)
+ include/user/cpu_loop.h | 16 ++++++++++
+ tcg/tcg-op-ldst.c       | 19 +++++++++--
+ 7 files changed, 117 insertions(+), 3 deletions(-)
 
 diff --git a/accel/tcg/tb-internal.h b/accel/tcg/tb-internal.h
 index 40439f03c3ac579ffcac022cc35c63ccb3f91b77..88285f42549c93da3f99b32eb7749ab9ca99430c 100644
@@ -91,7 +91,7 @@ index 57daded60ffc4c15fde400f6eeb491b37107d190..05a195ec8d71837d5fbaee1c3dcf3632
  
          /*
 diff --git a/accel/tcg/user-exec.c b/accel/tcg/user-exec.c
-index a35aca78893bbea9405152395ff37f8745aee650..040ac2282b92300c7ac9408986421a245d25aaaa 100644
+index a35aca78893bbea9405152395ff37f8745aee650..326da5272af67d2c58e60519ad309994a1f8ee78 100644
 --- a/accel/tcg/user-exec.c
 +++ b/accel/tcg/user-exec.c
 @@ -160,6 +160,67 @@ bool handle_sigsegv_accerr_write(CPUState *cpu, sigset_t *old_set,
@@ -162,6 +162,22 @@ index a35aca78893bbea9405152395ff37f8745aee650..040ac2282b92300c7ac9408986421a24
  typedef struct PageFlagsNode {
      struct rcu_head rcu;
      IntervalTreeNode itree;
+@@ -946,6 +1007,15 @@ static void *cpu_mmu_lookup(CPUState *cpu, vaddr addr,
+ 
+     ret = g2h_vaddr(cpu, addr);
+     set_helper_retaddr(ra);
++
++    /*
++     * The load helpers read the aligned words around a misaligned access.
++     * Read its first byte before, so that a fault reports @addr, as the
++     * single host access of an insn that is not split does.
++     */
++    if (type == MMU_DATA_LOAD && (mop & MO_ATOM_MASK) == MO_ATOM_SUBALIGN) {
++        (void)*(volatile uint8_t *)ret;
++    }
+     return ret;
+ }
+ 
 diff --git a/include/tcg/tcg.h b/include/tcg/tcg.h
 index 7669dc1c2dbda1f17bb14a72cfa1e6a50a9cbe70..de2d11ee3615d9d5c39f8b49f3ddfa72e6fdfaa5 100644
 --- a/include/tcg/tcg.h

@@ -119,3 +119,47 @@ fn decode16(c: u16) -> Option<Access> {
         _ => None,
     }
 }
+
+/// Checks the decoder on known encodings; Err names the first wrong one. The model trusts it for every access.
+pub(crate) fn self_check() -> Result<(), String> {
+    let a = |store, width, signed, reg, base, offset, len| {
+        Some(Access {
+            store,
+            width,
+            signed,
+            reg,
+            base,
+            offset,
+            len,
+        })
+    };
+    // encodings: a QiLai host dump (`sd s3,0(s2)`) and GNU objdump forms of common prologue / frame insns
+    let cases = [
+        (
+            0x0139_3023u32,
+            "sd s3,0(s2)",
+            a(true, 8, false, 19, 18, 0, 4),
+        ),
+        (
+            0xfef4_2623,
+            "sw a5,-20(s0)",
+            a(true, 4, false, 15, 8, -20, 4),
+        ),
+        (0xffc4_2783, "lw a5,-4(s0)", a(false, 4, true, 15, 8, -4, 4)),
+        (0x0081_3503, "ld a0,8(sp)", a(false, 8, true, 10, 2, 8, 4)),
+        (0xe406, "c.sdsp ra,8(sp)", a(true, 8, false, 1, 2, 8, 2)),
+        (0x60a2, "c.ldsp ra,8(sp)", a(false, 8, true, 1, 2, 8, 2)),
+        (0xe588, "c.sd a0,8(a1)", a(true, 8, false, 10, 11, 8, 2)),
+        (0xff01_0113, "addi sp,sp,-16", None),
+        (0x00b6_352f, "amoadd.d a0,a1,(a2)", None),
+        (0x00a1_3427, "fsd fa0,8(sp)", None),
+        (0x1141, "c.addi sp,-16", None),
+    ];
+    for (insn, text, want) in cases {
+        let got = decode(insn as u16, || (insn >> 16) as u16);
+        if got != want {
+            return Err(format!("{text}: {got:?}"));
+        }
+    }
+    Ok(())
+}
