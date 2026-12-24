@@ -1453,8 +1453,10 @@ mod tests {
                 );
                 answer
             };
-            control::serve_lanes(theirs, answer.clone(), answer.clone(), answer)
-                .expect("serve_lanes");
+            control::serve_lanes(theirs, answer.clone(), answer.clone(), answer, |_| {
+                panic!("no network wait here")
+            })
+            .expect("serve_lanes");
             std::sync::Arc::try_unwrap(seen)
                 .expect("serve_lanes dropped its handlers")
                 .into_inner()
@@ -1494,8 +1496,14 @@ mod tests {
         )
         .expect("socketpair");
         let server = std::thread::spawn(move || {
-            atl_broker::control::serve_lanes(theirs, answer.clone(), answer.clone(), answer)
-                .expect("serve_lanes");
+            atl_broker::control::serve_lanes(
+                theirs,
+                answer.clone(),
+                answer.clone(),
+                answer,
+                |_| panic!("no network wait here"),
+            )
+            .expect("serve_lanes");
         });
         (Arc::new(ControlSocket::new(ours)), server)
     }
@@ -1580,8 +1588,10 @@ mod tests {
                 record.lock().expect("seen").push(name);
                 answer(r)
             };
-            atl_broker::control::serve_lanes(theirs, serve.clone(), serve.clone(), serve)
-                .expect("serve_lanes");
+            atl_broker::control::serve_lanes(theirs, serve.clone(), serve.clone(), serve, |_| {
+                panic!("no network wait here")
+            })
+            .expect("serve_lanes");
             let names = seen.lock().expect("seen").clone();
             names
         });
@@ -2341,8 +2351,10 @@ mod tests {
                     message: format!("unexpected {other:?}"),
                 },
             };
-            control::serve_lanes(theirs, answer.clone(), answer.clone(), answer)
-                .expect("serve_lanes");
+            control::serve_lanes(theirs, answer.clone(), answer.clone(), answer, |_| {
+                panic!("no network wait here")
+            })
+            .expect("serve_lanes");
         });
         let control = ControlSocket::new(ours);
         let config = Config {

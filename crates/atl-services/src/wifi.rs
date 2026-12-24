@@ -418,6 +418,7 @@ mod tests {
             search: None,
             connectivity: Connectivity::Full,
             metered,
+            proxy: None,
         }
     }
 

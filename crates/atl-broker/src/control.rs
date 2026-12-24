@@ -173,8 +173,12 @@ pub enum Request {
         pid: i32,
         finished: bool,
     },
-    /// The host's default network now, read outside the sandbox (GIO's verdict needs the host's main context). Answered [`Response::Network`]. The services ask once at start, after their watch starts, and again on each watch burst.
+    /// The host's default network now, read outside the sandbox (atld watches it there: GIO's verdict, the kernel's events and the desktop's proxy setting need the host). Answered [`Response::Network`]. The services ask once at start, then wait on [`Request::NetworkChange`].
     Network,
+    /// The host's default network once it is not `seen` (a [`Response::Network`] value): answered [`Response::Network`], at once when it already differs. Blocks until then, on its own lane ([`Lane::Network`]); the services keep one call in flight. An error answer ends the watch: the run is ending.
+    NetworkChange {
+        seen: Option<String>,
+    },
     /// The desktop's colour scheme once it is not `seen_dark` (dark or light; no preference is light): answered [`Response::Night`] when atld sees a change from `seen_dark`, at once when it already differs.
     /// Blocks until then, on its own lane ([`Lane::Night`]); the services keep one call in flight. An error answer ends the watch: the run is ending, or the desktop's scheme is not followed.
     NightChange {
@@ -244,12 +248,14 @@ pub enum Lane {
     Installer,
     /// the night lane: the one request that blocks for as long as the desktop's scheme stays as it was
     Night,
+    /// the network lane: the one request that blocks for as long as the host's default network stays as it was
+    Network,
 }
 
 impl Request {
     /// Where atld answers this request. An installer op (installd's file work: staging, the installer run, renames, data dirs) goes to the installer lane, one at a time in arrival order.
     /// One lane is the bound: AOSP commits install sessions on one installer thread (PackageInstallerService.mInstallThread); boot scans are not measured for width (P7 decides).
-    /// [`Request::NightChange`] waits on its own lane so that neither the other requests nor the installer queue wait for a desktop change.
+    /// [`Request::NightChange`] and [`Request::NetworkChange`] wait on a lane each, so that neither the other requests nor the installer queue wait for a desktop or network change.
     /// Exhaustive on purpose: a new request chooses its lane here.
     pub fn lane(&self) -> Lane {
         match self {
@@ -264,6 +270,7 @@ impl Request {
             | Request::UserSize
             | Request::Abandon { .. } => Lane::Installer,
             Request::NightChange { .. } => Lane::Night,
+            Request::NetworkChange { .. } => Lane::Network,
             Request::Start(_)
             | Request::Kill { .. }
             | Request::ProgramPid { .. }
@@ -550,7 +557,7 @@ fn route_replies(fd: &OwnedFd, waiting: &Mutex<Waiting>) {
     };
 }
 
-/// Answers the connection until the client ends it. A request goes by its [`Request::lane`]: an installer op to `installer` and [`Request::NightChange`] to `night`, each on one lane thread, one request at a time in arrival order;
+/// Answers the connection until the client ends it. A request goes by its [`Request::lane`]: an installer op to `installer` [`Request::NightChange`] to `night` and [`Request::NetworkChange`] to `network`, each on one lane thread, one request at a time in arrival order;
 /// every other request to `inline`, on this thread, in arrival order. Each answer carries its request's id, so answers may overtake one another.
 /// The connection ends with this function, on any exit (an error or a panic on either thread included), before the lanes are joined: every waiter fails at once, not after a lane's current item.
 /// A lane stops at its first failed reply, so its queue is dropped once the connection has ended: nobody reads those replies. Returns the first error: a lane's (a panic or a failed send), else the serving side's.
@@ -560,14 +567,17 @@ pub fn serve_lanes(
     mut inline: impl FnMut(Request) -> Response,
     installer: impl FnMut(Request) -> Response + Send,
     night: impl FnMut(Request) -> Response + Send,
+    network: impl FnMut(Request) -> Response + Send,
 ) -> io::Result<()> {
     let fd = Arc::new(fd);
     let (installer_tx, installer_rx) = mpsc::channel::<(u64, Request)>();
     let (night_tx, night_rx) = mpsc::channel::<(u64, Request)>();
+    let (network_tx, network_rx) = mpsc::channel::<(u64, Request)>();
     // scoped: a lane borrows what its closure borrows, and the same closure may serve several lanes
     thread::scope(|s| {
         let installer_lane = lane_thread(s, "control-installer", &fd, installer_rx, installer)?;
         let night_lane = lane_thread(s, "control-night", &fd, night_rx, night)?;
+        let network_lane = lane_thread(s, "control-network", &fd, network_rx, network)?;
         let result = {
             let _end = EndConnection(Arc::clone(&fd));
             loop {
@@ -585,6 +595,7 @@ pub fn serve_lanes(
                     }
                     Lane::Installer => &installer_tx,
                     Lane::Night => &night_tx,
+                    Lane::Network => &network_tx,
                 };
                 if lane.send((id, request)).is_err() {
                     break Err(io::Error::other("a lane stopped"));
@@ -593,13 +604,15 @@ pub fn serve_lanes(
         };
         drop(installer_tx);
         drop(night_tx);
+        drop(network_tx);
         let join = |lane: thread::ScopedJoinHandle<'_, io::Result<()>>| {
             lane.join()
                 .unwrap_or_else(|_| Err(io::Error::other("a lane panicked")))
         };
         let installer = join(installer_lane);
         let night = join(night_lane);
-        installer.and(night).and(result)
+        let network = join(network_lane);
+        installer.and(night).and(network).and(result)
     })
 }
 
@@ -701,6 +714,7 @@ mod tests {
                 },
                 |_| Response::Noted,
                 |_| panic!("night bug"),
+                |_| panic!("no network wait here"),
             )
             .expect("serve_lanes");
         });
@@ -926,6 +940,7 @@ mod tests {
                 |_| Response::Noted,
                 |_| panic!("installer bug"),
                 |_| panic!("night bug"),
+                |_| panic!("no network wait here"),
             )
         });
         let client = Arc::new(Client::new(client).expect("client"));
@@ -964,6 +979,7 @@ mod tests {
                     Response::Noted
                 },
                 |_| panic!("night bug"),
+                |_| panic!("no network wait here"),
             )
             .expect("serve_lanes");
         });
@@ -1026,6 +1042,7 @@ mod tests {
                     Response::Noted
                 },
                 |_| panic!("night bug"),
+                |_| panic!("no network wait here"),
             )
             .expect("serve_lanes");
         });
@@ -1079,6 +1096,7 @@ mod tests {
                     message: "x".repeat(MAX_MESSAGE),
                 },
                 |_| panic!("night bug"),
+                |_| panic!("no network wait here"),
             )
         });
         let client = Arc::new(Client::new(client).expect("client"));
@@ -1100,6 +1118,7 @@ mod tests {
                 },
                 |_| Response::Noted,
                 |_| panic!("night bug"),
+                |_| panic!("no network wait here"),
             )
         });
         let client = Arc::new(Client::new(client).expect("client"));
@@ -1128,6 +1147,7 @@ mod tests {
                     Response::Noted
                 },
                 |_| panic!("night bug"),
+                |_| panic!("no network wait here"),
             )
         });
         let client = Arc::new(Client::new(client).expect("client"));
@@ -1164,6 +1184,7 @@ mod tests {
                     Response::Noted
                 },
                 |_| panic!("night bug"),
+                |_| panic!("no network wait here"),
             )
         });
         let client = Arc::new(Client::new(client).expect("client"));
@@ -1211,6 +1232,7 @@ mod tests {
                     Response::Noted
                 },
                 |_| panic!("night bug"),
+                |_| panic!("no network wait here"),
             )
             .expect("serve_lanes");
         });
@@ -1269,6 +1291,7 @@ mod tests {
                         dark: held.recv().expect("a change"),
                     }
                 },
+                |_| panic!("no network wait here"),
             )
         });
         let client = Arc::new(Client::new(client).expect("client"));

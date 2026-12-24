@@ -2,6 +2,7 @@
 //! The host's default network as a native Linux program sees it: the default route from the kernel's route tables (/proc/net/route, /proc/net/ipv6_route: lowest metric, IPv4 first), the link's address and MTU from sysfs,
 //! the resolver servers and search domains from /etc/resolv.conf (what glibc's stub resolver uses), and the Internet verdict and metered flag from GIO's GNetworkMonitor, which asks NetworkManager (or the portal in a sandbox) where present
 //! and otherwise answers "full" whenever a default route exists (its netlink base). GIO's LOCAL means no route to the Internet: no default network then, whatever the tables say.
+//! The desktop's HTTP proxy (proxy.rs) belongs to that network. Without a default route the host is online only through the proxy, and only once a request through it succeeded (`proxy_network`).
 //! Changes: `watch` reports rtnetlink link, address and route events as bursts. It says only that something changed; the caller re-reads `default_network`, which dispatches GIO's queued events before it reads GIO's verdict.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -9,12 +10,14 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
 use std::sync::mpsc::Sender;
 
-use atl_platform_host_api::{Connectivity, DefaultNetwork, NetworkError, NetworkSource};
+use atl_platform_host_api::{Connectivity, DefaultNetwork, HostProxy, NetworkError, NetworkSource};
 use gtk4::gio;
 use gtk4::gio::prelude::*;
 use nix::errno::Errno;
+use nix::ifaddrs::getifaddrs;
 use nix::sys::socket::{
-    AddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol, SockType, bind, recv, socket,
+    AddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol, SockType, SockaddrStorage, bind,
+    recv, socket,
 };
 
 const ROUTE_V4: &str = "/proc/net/route";
@@ -137,6 +140,36 @@ fn read_opt(path: &Path) -> Option<String> {
         .map(|s| s.trim().to_owned())
 }
 
+/// The network leaving through `interface`: its link from sysfs, the resolver from resolv.conf, metered from GIO.
+fn network_of(
+    interface: String,
+    gateways: Vec<IpAddr>,
+    connectivity: Connectivity,
+    proxy: Option<HostProxy>,
+) -> DefaultNetwork {
+    let sys = Path::new(SYS_NET).join(&interface);
+    let (dns, search) = resolver(&std::fs::read_to_string(RESOLV_CONF).unwrap_or_default());
+    DefaultNetwork {
+        // loopback's is all zero: none
+        hw_address: read_opt(&sys.join("address"))
+            .filter(|a| a.bytes().any(|b| b != b'0' && b != b':')),
+        mtu: read_opt(&sys.join("mtu")).and_then(|m| m.parse().ok()),
+        interface,
+        gateways,
+        dns,
+        search,
+        connectivity,
+        metered: gio::NetworkMonitor::default().is_network_metered(),
+        proxy,
+    }
+}
+
+fn ip_of(a: &SockaddrStorage) -> Option<IpAddr> {
+    a.as_sockaddr_in()
+        .map(|v4| IpAddr::V4(v4.ip()))
+        .or_else(|| a.as_sockaddr_in6().map(|v6| IpAddr::V6(v6.ip())))
+}
+
 impl NetworkSource for HostNetwork {
     fn default_network(&self) -> Result<Option<DefaultNetwork>, NetworkError> {
         // GIO's verdict moves only when the default main context dispatches its netlink source; atld runs no main loop. Dispatch what is queued first (measured: stale without it, ss-s10b-connectivity.md).
@@ -164,21 +197,37 @@ impl NetworkSource for HostNetwork {
             .filter(|r| r.interface == route.interface)
             .filter_map(|r| r.gateway)
             .collect();
-        let sys = Path::new(SYS_NET).join(&route.interface);
-        let (dns, search) = resolver(&std::fs::read_to_string(RESOLV_CONF).unwrap_or_default());
-        Ok(Some(DefaultNetwork {
-            hw_address: read_opt(&sys.join("address")).filter(|a| !a.is_empty()),
-            mtu: read_opt(&sys.join("mtu")).and_then(|m| m.parse().ok()),
-            interface: route.interface,
+        Ok(Some(network_of(
+            route.interface,
             gateways,
-            dns,
-            search,
             connectivity,
-            metered: monitor.is_network_metered(),
-        }))
+            crate::proxy::current(),
+        )))
+    }
+
+    fn proxy_network(&self) -> Result<Option<DefaultNetwork>, NetworkError> {
+        let Some(proxy) = crate::proxy::current() else {
+            return Ok(None);
+        };
+        let at = format!("proxy {}:{}", proxy.host, proxy.port);
+        let (connectivity, local) =
+            crate::proxy::probe(&proxy).map_err(|e| NetworkError(format!("{at}: {e}")))?;
+        // the link that carries the connection to the proxy (loopback for an ssh forward)
+        let interface = getifaddrs()
+            .map_err(|e| NetworkError(format!("getifaddrs: {e}")))?
+            .find(|i| i.address.as_ref().and_then(ip_of) == Some(local))
+            .map(|i| i.interface_name)
+            .ok_or_else(|| NetworkError(format!("{at}: no interface holds {local}")))?;
+        Ok(Some(network_of(
+            interface,
+            Vec::new(),
+            connectivity,
+            Some(proxy),
+        )))
     }
 
     fn watch(&self, changed: Sender<()>) -> Result<(), NetworkError> {
+        crate::proxy::watch(changed.clone())?;
         let sock = socket(
             AddressFamily::Netlink,
             SockType::Raw,

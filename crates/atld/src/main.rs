@@ -490,36 +490,44 @@ fn host_monitor() -> DisplayModel {
     }
 }
 
-/// The desktop's dark/light preference as the services see it: the value now and the wait for its next change ([`Request::NightChange`], one blocked lane thread per waiting services call).
-struct DesktopNight {
-    state: Mutex<NightState>,
+/// A host value the services follow: the value now and the wait for its next change (one blocked lane thread per waiting services call).
+struct Followed<T> {
+    state: Mutex<FollowedState<T>>,
     changed: std::sync::Condvar,
 }
 
-struct NightState {
-    dark: bool,
+struct FollowedState<T> {
+    value: T,
     /// the run is ending: no waiter waits any more
     closed: bool,
 }
 
-impl DesktopNight {
-    fn new(dark: bool) -> Self {
-        DesktopNight {
-            state: Mutex::new(NightState {
-                dark,
+/// The desktop's dark/light preference ([`Request::NightChange`]).
+type DesktopNight = Followed<bool>;
+/// The host's default network ([`Request::Network`], [`Request::NetworkChange`]).
+type FollowedNetwork = Followed<Option<atl_platform_host::DefaultNetwork>>;
+
+impl<T: Clone + PartialEq> Followed<T> {
+    fn new(value: T) -> Self {
+        Followed {
+            state: Mutex::new(FollowedState {
+                value,
                 closed: false,
             }),
             changed: std::sync::Condvar::new(),
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, NightState> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, FollowedState<T>> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The desktop now prefers `dark`.
-    fn set(&self, dark: bool) {
-        self.lock().dark = dark;
+    fn get(&self) -> T {
+        self.lock().value.clone()
+    }
+
+    fn set(&self, value: T) {
+        self.lock().value = value;
         self.changed.notify_all();
     }
 
@@ -529,13 +537,13 @@ impl DesktopNight {
         self.changed.notify_all();
     }
 
-    /// Blocks until the preference differs from `seen`, then returns it; `None` once the run is ending.
-    fn wait_change(&self, seen: bool) -> Option<bool> {
+    /// Blocks until the value differs from `seen`, then returns it; `None` once the run is ending.
+    fn wait_change(&self, seen: T) -> Option<T> {
         let mut state = self.lock();
-        while !state.closed && state.dark == seen {
+        while !state.closed && state.value == seen {
             state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
         }
-        (!state.closed).then_some(state.dark)
+        (!state.closed).then(|| state.value.clone())
     }
 }
 
@@ -592,16 +600,78 @@ fn night_args(dark: bool) -> Vec<OsString> {
     ]
 }
 
-/// The host's default network, read here (outside every sandbox, as a native program reads it: GIO reaches NetworkManager) for the system services' `Request::Network`: at their start and on each change they see.
-/// Unreadable = none, said so; the services log the network they got (`connectivity:`).
-fn host_network() -> Option<atl_platform_host::DefaultNetwork> {
-    use atl_platform_host::NetworkSource;
-    atl_platform_host::PlatformNetwork
-        .default_network()
-        .unwrap_or_else(|e| {
-            log(format_args!("network: {e}; no default network"));
-            None
-        })
+/// NetworkMonitor.INITIAL_REEVALUATE_DELAY_MS and MAX_REEVALUATE_DELAY_MS: the wait after a failed validation, doubled each time.
+const REEVALUATE_FIRST: Duration = Duration::from_secs(1);
+const REEVALUATE_MAX: Duration = Duration::from_secs(10 * 60);
+
+/// The host's default network, read here (outside every sandbox, as a native program reads it: GIO reaches NetworkManager) for the system services, and followed for the run.
+/// The first value is the default route's network, read before this returns. Without a route the host may still reach the Internet through its HTTP proxy: that network appears once a request through the proxy
+/// succeeded ([`follow_network`]), never from the setting alone. The watch starts before the first read, so no change is missed. Unreadable = none, said so.
+fn host_network(
+    source: impl atl_platform_host::NetworkSource + 'static,
+) -> std::io::Result<Arc<FollowedNetwork>> {
+    let (changed_tx, changed) = channel();
+    if let Err(e) = source.watch(changed_tx) {
+        log(format_args!("network: {e}; later changes are not followed"));
+    }
+    let network = Arc::new(FollowedNetwork::new(routed_network(&source)));
+    let followed = Arc::clone(&network);
+    std::thread::Builder::new()
+        .name("host-network".into())
+        .spawn(move || follow_network(&source, &changed, &followed, REEVALUATE_FIRST))?;
+    Ok(network)
+}
+
+fn routed_network(
+    source: &impl atl_platform_host::NetworkSource,
+) -> Option<atl_platform_host::DefaultNetwork> {
+    source.default_network().unwrap_or_else(|e| {
+        log(format_args!("network: {e}; no default network"));
+        None
+    })
+}
+
+/// Keeps `network` the host's: read again at each change. Without a default route the proxy is asked: a success stands until the next change (as a validated network's does in AOSP),
+/// a failure is no network and is tried again after `first`, doubled up to [`REEVALUATE_MAX`]. Ends when the watch ends, or with the process.
+fn follow_network(
+    source: &impl atl_platform_host::NetworkSource,
+    changed: &std::sync::mpsc::Receiver<()>,
+    network: &FollowedNetwork,
+    first: Duration,
+) {
+    use std::sync::mpsc::RecvTimeoutError;
+    let mut delay = first;
+    loop {
+        let mut retry = false;
+        let now = routed_network(source).or_else(|| {
+            source.proxy_network().unwrap_or_else(|e| {
+                log(format_args!(
+                    "network: {e}; no network, next try in {delay:?}"
+                ));
+                retry = true;
+                None
+            })
+        });
+        network.set(now);
+        let woken = if retry {
+            changed.recv_timeout(delay)
+        } else {
+            changed.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        };
+        match woken {
+            Ok(()) => {
+                delay = first;
+                while changed.try_recv().is_ok() {}
+            }
+            Err(RecvTimeoutError::Timeout) => delay = (delay * 2).min(REEVALUATE_MAX),
+            // no watch: a proxy may still come up
+            Err(RecvTimeoutError::Disconnected) if retry => {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(REEVALUATE_MAX);
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
 }
 
 /// A package to install, as xtask writes it: one install session.
@@ -2134,6 +2204,8 @@ struct Host {
     ending: AtomicBool,
     /// the desktop's dark/light preference the services follow while apps run (`--follow-desktop-theme` and a portal that watches); None = the lane answers an error
     night: Option<Arc<DesktopNight>>,
+    /// the host's default network, followed for the run
+    network: Arc<FollowedNetwork>,
     /// atl-am (`--am`): what the control command `start` runs
     am: Option<PathBuf>,
     /// atl-screencap (`--screencap`): what the control command `capture` runs
@@ -3017,10 +3089,11 @@ impl Host {
     }
 }
 
-/// The control connection's server: installer requests (installd's file work) run on the installer lane, the night wait on its own, every other request on this thread, in arrival order.
+/// The control connection's server: installer requests (installd's file work) run on the installer lane, the night and the network wait on a lane each, every other request on this thread, in arrival order.
 fn serve_control(host: Arc<Host>, fd: std::os::fd::OwnedFd) {
     let result = control::serve_lanes(
         fd,
+        answerer(Arc::clone(&host)),
         answerer(Arc::clone(&host)),
         answerer(Arc::clone(&host)),
         answerer(host),
@@ -3091,8 +3164,22 @@ fn answerer(host: Arc<Host>) -> impl FnMut(Request) -> Response + Send + 'static
                 Ok(Response::Noted)
             }
             Request::Network => Ok(Response::Network {
-                network: host_network().map(|n| n.to_arg()),
+                network: host.network.get().map(|n| n.to_arg()),
             }),
+            Request::NetworkChange { seen } => seen
+                .as_deref()
+                .map(atl_platform_host::DefaultNetwork::parse_arg)
+                .transpose()
+                .map(|seen| match host.network.wait_change(seen) {
+                    Some(now) => Response::Network {
+                        network: now.map(|n| n.to_arg()),
+                    },
+                    // the run is ending: not a failure to log
+                    None => Response::Error {
+                        message: "the run is ending".into(),
+                    },
+                })
+                .map_err(anyhow::Error::msg),
             Request::NightChange { seen_dark } => match &host.night {
                 Some(night) => Ok(night.wait_change(seen_dark).map_or_else(
                     // the run is ending: not a failure to log
@@ -4152,6 +4239,7 @@ fn run(a: &Args) -> Result<ExitCode> {
         done: done_tx,
         ending: AtomicBool::new(false),
         night,
+        network: host_network(atl_platform_host::PlatformNetwork).context("host-network thread")?,
         am: a.am.clone(),
         screencap: a.screencap.clone(),
         wayland,
@@ -4446,10 +4534,11 @@ fn run(a: &Args) -> Result<ExitCode> {
     };
     // the run's end has begun: from here an app's death is the teardown's (kill_apps below), not a last-app judgement ([`last_app_rule`])
     host.ending.store(true, Ordering::Release);
-    // the services' night wait holds a control lane: end it, else the teardown waits the whole grace for the connection
+    // the services' night and network waits hold a control lane each: end them, else the teardown waits the whole grace for the connection
     if let Some(night) = &host.night {
         night.close();
     }
+    host.network.close();
     // why the run ends, one line on every exit path (an error's is main's): run-apk forwards it
     log(format_args!("{RUN_ENDS}{}", end.reason()));
     // a daemon that died after the last poll still gets its verdict, and is not stopped below

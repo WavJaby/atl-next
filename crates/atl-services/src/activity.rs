@@ -1958,6 +1958,21 @@ impl Inner {
         }
     }
 
+    /// ProcessList.setAllHttpProxy: every attached process asks ConnectivityManager again and sets its `http.proxyHost` ... properties.
+    fn update_http_proxy(&self) {
+        let threads: Vec<_> = self
+            .state()
+            .processes
+            .iter()
+            .filter_map(|p| Some(p.attach.bound()?.thread.clone()))
+            .collect();
+        for thread in threads {
+            if let Err(e) = thread.r#updateHttpProxy() {
+                log(format_args!("updateHttpProxy: {e}"));
+            }
+        }
+    }
+
     /// The processes' global configuration after the display changed (ActivityTaskManagerService.updateGlobalConfigurationLocked:4807-4813): each attached process gets it again. Returns the processes told.
     fn global_configuration_changed(&self) -> usize {
         let pids: Vec<i32> = self

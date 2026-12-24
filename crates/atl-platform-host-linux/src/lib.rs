@@ -21,6 +21,7 @@ mod memory;
 mod network;
 mod notifications;
 pub mod pipewire_context;
+mod proxy;
 mod timezone;
 pub mod wayland_context;
 pub use alarm_timer::HostAlarmTimers;

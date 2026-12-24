@@ -784,12 +784,14 @@ fn main() -> Result<()> {
     );
     if !a.omit_service.iter().any(|s| s == CONNECTIVITY) {
         // the host's network comes from atld (control `Network`), never from GIO here: inside the sandbox GIO reaches no NetworkManager (DefaultNetwork doc)
-        let host_control = Arc::clone(&network_control);
+        let (host_control, change_control) =
+            (Arc::clone(&network_control), Arc::clone(&network_control));
         let sticky_activity = activity.clone();
         let (connectivity, network) = atl_services::connectivity::start(
             Arc::clone(&permissions),
             Arc::clone(&table),
             Arc::new(move || host_control.network()),
+            Box::new(move |seen| change_control.network_change(seen)),
             Arc::new(move |intent, max| {
                 sticky_activity.broadcast_as_system_max_api(intent, true, max);
             }),

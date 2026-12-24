@@ -84,6 +84,18 @@ impl ControlSocket {
         }
     }
 
+    /// Blocks until the host's default network is not `seen` (an answer of [`Self::network`] or of this), then returns it ([`Request::NetworkChange`]).
+    /// Holds one lane thread of atld's serving side, so the caller keeps this one call in flight; an error ends the watch.
+    pub fn network_change(&self, seen: Option<String>) -> io::Result<Option<String>> {
+        match self.call(&Request::NetworkChange { seen })? {
+            Response::Network { network } => Ok(network),
+            Response::Error { message } => Err(io::Error::other(message)),
+            other => Err(io::Error::other(format!(
+                "network change answered {other:?}"
+            ))),
+        }
+    }
+
     /// Blocks until the desktop prefers a scheme other than `seen_dark` (dark or light), then returns the new one ([`Request::NightChange`]).
     /// Holds one lane thread of atld's serving side, so the caller keeps this one call in flight; an error ends the watch.
     pub fn night_change(&self, seen_dark: bool) -> io::Result<bool> {
@@ -365,8 +377,14 @@ mod tests {
                     message: format!("unexpected {other:?}"),
                 },
             };
-            control::serve_lanes(theirs, answer, answer, |_| panic!("night lane"))
-                .expect("serve_lanes");
+            control::serve_lanes(
+                theirs,
+                answer,
+                answer,
+                |_| panic!("night lane"),
+                |_| panic!("no network wait here"),
+            )
+            .expect("serve_lanes");
         });
         let pc = ControlSocket::new(ours);
         assert_eq!(pc.start(&request()).expect("start"), 77);
@@ -447,6 +465,7 @@ mod tests {
                 |r| fake_atld(&inline_fake, r),
                 move |r| fake_atld(&fake, r),
                 |_| panic!("no night request here"),
+                |_| panic!("no network wait here"),
             )
             .expect("serve_lanes");
         });
