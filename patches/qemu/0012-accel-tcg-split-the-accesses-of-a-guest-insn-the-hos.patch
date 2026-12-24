@@ -77,10 +77,10 @@ index 4313864d2c5d24e30dc1cfbcdf9a81eb7eb0e323..d3e8c386d834f1945b6155cfb436921b
      PAGE_FOR_EACH_TB(addr, last, unused, tb, n) {
          if (current_tb == tb &&
 diff --git a/accel/tcg/translator.c b/accel/tcg/translator.c
-index 57daded60ffc4c15fde400f6eeb491b37107d190..05a195ec8d71837d5fbaee1c3dcf363249dbbdb1 100644
+index 2083f4285a280705bb511d4cc2df0c59886d34a1..784dbe411a962e104f8df70157b2661c21acff23 100644
 --- a/accel/tcg/translator.c
 +++ b/accel/tcg/translator.c
-@@ -175,6 +175,9 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
+@@ -213,6 +213,9 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
           * done next -- either exiting this loop or locate the start of
           * the next instruction.
           */
@@ -179,10 +179,10 @@ index a35aca78893bbea9405152395ff37f8745aee650..326da5272af67d2c58e60519ad309994
  }
  
 diff --git a/include/tcg/tcg.h b/include/tcg/tcg.h
-index 7669dc1c2dbda1f17bb14a72cfa1e6a50a9cbe70..de2d11ee3615d9d5c39f8b49f3ddfa72e6fdfaa5 100644
+index 3dc26b919d98caa9bade007d3166feab1cef2996..2092c4db31430facda7734eba65c2a8e7e89c083 100644
 --- a/include/tcg/tcg.h
 +++ b/include/tcg/tcg.h
-@@ -353,6 +353,7 @@ struct TCGContext {
+@@ -367,6 +367,7 @@ struct TCGContext {
      int nb_ops;
      TCGType addr_type;            /* TCG_TYPE_I32 or TCG_TYPE_I64 */
      TCGBar guest_mo;
@@ -218,7 +218,7 @@ index d2d9755d23812f75ed47cb4864951677c35e8915..89988b8f21991ca298650a6da4400fde
   * cpu_loop_exit_sigsegv:
   * @cpu: the cpu context
 diff --git a/tcg/tcg-op-ldst.c b/tcg/tcg-op-ldst.c
-index 22211ccb452d8445843e3d160a19b58f7fd77aa6..a120adcd76b856cc9d2bfb48cf90c76402aa6841 100644
+index 919d541574a565aaadc031968286b80b242b5bd1..4953af69d7d3dc1a034cb57c3dfb78aa42940c54 100644
 --- a/tcg/tcg-op-ldst.c
 +++ b/tcg/tcg-op-ldst.c
 @@ -45,6 +45,19 @@ static void check_max_alignment(unsigned a_bits)
@@ -250,7 +250,7 @@ index 22211ccb452d8445843e3d160a19b58f7fd77aa6..a120adcd76b856cc9d2bfb48cf90c764
  }
  
  static void gen_ldst1(TCGOpcode opc, TCGType type, TCGTemp *v,
-@@ -513,8 +526,8 @@ static void canonicalize_memop_i128_as_i64(MemOp ret[2], MemOp orig)
+@@ -401,8 +414,8 @@ static void canonicalize_memop_i128_as_i64(MemOp ret[2], MemOp orig)
          mop_2 &= ~MO_BSWAP;
      }
  
