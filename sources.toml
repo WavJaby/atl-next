@@ -342,5 +342,5 @@ sparse = [
 
 [qemu]
 git = "https://gitlab.com/qemu-project/qemu.git"
-tag = "v11.1.3"
-commit = "005c61c0ef6f6ae615283440b4bb7be51b2c6ddd"
+tag = "v11.2.0"
+commit = "88504569ca0b866453260fbc01f7990bbbf40b47"

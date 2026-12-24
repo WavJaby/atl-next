@@ -76,7 +76,7 @@ index bc244a44ffb018b45432de46cd96ab0974e9765c..1e5a50a568050ebbad1bf6ac9f72b5e3
  
  float64 float64r32_mul(float64 a, float64 b, float_status *status)
 diff --git a/tests/unit/meson.build b/tests/unit/meson.build
-index 885df4c0d686d6a7b2c0b543a9c06c376a004518..ed86e4bf676e4aada83fd241225da12c0decb910 100644
+index 37b561d4a716771bfbf952125ce6cc9dde774fbd..d22da6bdcf20fb10d3b09d8ddfa8eef64d64a9be 100644
 --- a/tests/unit/meson.build
 +++ b/tests/unit/meson.build
 @@ -50,6 +50,7 @@ tests = {

@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Thu, 24 Dec 2026 20:06:15 +0800
+Subject: [PATCH] linux-user: madvise identity
+
+Under identity mapping (guest_base == 0) guest pointers are host
+pointers, and the guest is handed memory the host process mapped.
+Since 7f246410 madvise() fails with ENOMEM for a range QEMU's page
+table does not list, which such memory never is, while the kernel
+accepts the advice. With guest_base == 0 keep the behaviour from before
+that commit: the advice is taken as a hint. Pages QEMU does list are
+handled as upstream does.
+
+Upstream-Status: Inappropriate [identity mapping is ATL-only]
+Patch-Reason: identity mapping makes host mappings guest memory; QEMU cannot register every host mapping
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: GPL-2.0-or-later
+ linux-user/mmap.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/linux-user/mmap.c b/linux-user/mmap.c
+index 100bccfae02498f3a3297d12a6a275924a22b264..4d366e1c216549ee03dd8014a1a1feec2bd9f434 100644
+--- a/linux-user/mmap.c
++++ b/linux-user/mmap.c
+@@ -1371,8 +1371,11 @@ abi_long target_madvise(abi_ulong start, abi_ulong len_in, int advice)
+     /*
+      * Whatever advice if the pages are not currently mapped, or are
+      * outside the address space of the process.
++     * With guest_base == 0 the guest also holds pointers to mappings the
++     * host process made, which QEMU's page table does not list: no answer
++     * from it there.
+      */
+-    if (!page_check_range(start, len, PAGE_VALID)) {
++    if (guest_base != 0 && !page_check_range(start, len, PAGE_VALID)) {
+         ret = -TARGET_ENOMEM;
+         goto unlock;
+     }

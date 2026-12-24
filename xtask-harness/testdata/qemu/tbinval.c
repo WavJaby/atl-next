@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Guest program of the QEMU gate (xtask-harness/src/qemu_gate.rs), aarch64 only: static bionic, built by the NDK clang.
-// Translated code must follow the guest's page permissions and contents: a page that lost exec, was unmapped or remapped, or was rewritten must not run from a cached translation (patch 0009 relies on page_set_flags invalidating the TBs of such a page).
+// Translated code must follow the guest's page permissions and contents: a page that lost exec, was unmapped or remapped, or was rewritten must not run from a cached translation (the lookup skips the exec check and direct jumps are chained across pages: both rely on page_set_flags invalidating the TBs of such a page).
 // Prints "tbinval: ok" or "tbinval: FAIL <step>" and exits 0 / 1.
 #define _GNU_SOURCE
+#include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #if !defined(__aarch64__)
@@ -161,21 +164,298 @@ static void two_page_block(void) {
     hot(p + pg - 8, 7, "two-page block restored");
 }
 
-int main(void) {
+// ---- direct jumps between two pages: A holds the jump, B its target. QEMU chains them, so nothing but the invalidation of B's blocks stops a stale jump ----
+
+// b / bl to a target `d` bytes ahead (d may be negative)
+static uint32_t b_to(long d) { return 0x14000000u | ((uint32_t)(d >> 2) & 0x3ffffffu); }
+static uint32_t bl_to(long d) { return 0x94000000u | ((uint32_t)(d >> 2) & 0x3ffffffu); }
+// b.ne, 19-bit word offset
+static uint32_t bne_to(long d) { return 0x54000001u | (((uint32_t)(d >> 2) & 0x7ffffu) << 5); }
+#define SAVE_LR 0xaa1e03e9u     // mov x9, x30
+#define RESTORE_LR 0xaa0903feu  // mov x30, x9
+#define SUBS_W1 0x71000421u     // subs w1, w1, #1
+#define MOV_W1_2 0x52800041u    // mov w1, #2
+#define LDR_W1_X0 0xb9400001u   // ldr w1, [x0]
+
+enum shape { JUMP, CALL, COND, FALL, SHAPES };
+static const char *const shape_name[SHAPES] = {"b", "bl", "b.ne", "fall-through"};
+
+// A's code for `s`; returns its entry. B is the page after A and begins with `mov w0, #n; ret`. COND leaves through both exits: taken to B + 64, which comes back, then not taken into B by falling off the end of A.
+static char *emit_a(char *a, enum shape s) {
+    char *b = a + pg;
+    switch (s) {
+    case JUMP: {
+        uint32_t w[1] = {b_to(b - a)};
+        emit(a, w, 1);
+        return a;
+    }
+    case CALL: {
+        uint32_t w[4] = {SAVE_LR, bl_to(b - (a + 4)), RESTORE_LR, RET};
+        emit(a, w, 4);
+        return a;
+    }
+    case COND: {
+        char *e = b - 12;
+        uint32_t w[3] = {MOV_W1_2, SUBS_W1, bne_to(b + 64 - (e + 8))};
+        emit(e, w, 3);
+        return e;
+    }
+    default: {
+        uint32_t w[1] = {NOP};
+        emit(b - 4, w, 1);
+        return b - 4;
+    }
+    }
+}
+
+// B's code: the result n at its start, and the way back for COND's taken exit
+static void emit_b(char *b, uint32_t n) {
+    uint32_t back[1] = {b_to((b - 8) - (b + 64))};
+    emit(b + 64, back, 1);
+    emit_ret_n(b, n);
+}
+
+// where a call with B gone must fault: COND enters B at + 64 first
+static uintptr_t entered(char *b, enum shape s) { return (uintptr_t)(s == COND ? b + 64 : b); }
+
+#define XCHECK(cond, step)                                                                    \
+    do {                                                                                      \
+        if (!(cond)) {                                                                        \
+            printf("tbinval: FAIL cross-page %s: %s (line %d)\n", shape_name[s], step, __LINE__); \
+            failed = 1;                                                                       \
+            return;                                                                           \
+        }                                                                                     \
+    } while (0)
+#define XHOT(want, step)                        \
+    do {                                        \
+        hot(entry, want, step);                 \
+        XCHECK(!failed, step);                  \
+    } while (0)
+
+// B loses exec or its mapping: the chained jump must fault at B
+static void xpage_removal(enum shape s) {
+    char *a = map(NULL, 2 * pg, PROT_READ | PROT_WRITE);
+    XCHECK(a, "map");
+    char *b = a + pg;
+    char *entry = emit_a(a, s);
+    emit_b(b, 11);
+    XCHECK(!mprotect(a, 2 * pg, PROT_READ | PROT_EXEC), "rx");
+    XHOT(11, "linked");
+    static const int prots[] = {PROT_NONE, PROT_READ};
+    for (int i = 0; i < 2; i++) {
+        int r = 0;
+        XCHECK(!mprotect(b, pg, prots[i]), "drop exec");
+        XCHECK(!try_call(entry, &r), "jump into a page without exec faulted");
+        XCHECK(fault_addr == entered(b, s), "fault address in the target page");
+        XCHECK(!mprotect(b, pg, PROT_READ | PROT_EXEC), "rx again");
+        XHOT(11, "linked again");
+    }
+    int r = 0;
+    XCHECK(!munmap(b, pg), "munmap");
+    XCHECK(!try_call(entry, &r), "jump into an unmapped page faulted");
+    XCHECK(fault_addr == entered(b, s), "fault address in the unmapped page");
+    munmap(a, pg);
+}
+
+// B gets other code: the chained jump must reach the new code
+static void xpage_new_code(enum shape s) {
+    int fd = (int)syscall(__NR_memfd_create, "tbinval", 0);
+    XCHECK(fd >= 0 && !ftruncate(fd, pg), "memfd");
+    char *a = map(NULL, 2 * pg, PROT_READ | PROT_WRITE);
+    XCHECK(a, "map");
+    char *b = a + pg;
+    char *entry = emit_a(a, s);
+    emit_b(b, 21);
+    XCHECK(!mprotect(a, 2 * pg, PROT_READ | PROT_EXEC), "rx");
+    XHOT(21, "first code");
+    // a new mapping at the same address
+    XCHECK(map(b, pg, PROT_READ | PROT_WRITE), "remap");
+    emit_b(b, 22);
+    XCHECK(!mprotect(b, pg, PROT_READ | PROT_EXEC), "rx");
+    XHOT(22, "remapped");
+    // RW, then RX
+    XCHECK(!mprotect(b, pg, PROT_READ | PROT_WRITE), "rw");
+    emit_b(b, 23);
+    XCHECK(!mprotect(b, pg, PROT_READ | PROT_EXEC), "rx");
+    XHOT(23, "rewritten under rw");
+    // in place
+    XCHECK(!mprotect(b, pg, PROT_READ | PROT_WRITE | PROT_EXEC), "rwx");
+    XHOT(23, "rwx");
+    emit_b(b, 24);
+    XHOT(24, "rewritten in place");
+    // through a second mapping of the same memory; the cache maintenance is on the executed address
+    char *w = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    XCHECK(w != MAP_FAILED, "second mapping");
+    XCHECK(mmap(b, pg, PROT_READ | PROT_EXEC, MAP_SHARED | MAP_FIXED, fd, 0) == b, "map shared");
+    uint32_t code[17] = {mov_w0(25), RET};
+    code[16] = b_to((b - 8) - (b + 64));
+    for (uint32_t n = 25; n < 27; n++) {
+        code[0] = mov_w0(n);
+        memcpy(w, code, sizeof code);
+        __builtin___clear_cache(b, b + sizeof code);
+        XHOT((int)n, "rewritten through a second mapping");
+    }
+    munmap(w, pg);
+    munmap(a, 2 * pg);
+    close(fd);
+}
+
+// B jumps back to A for as long as *flag is 0: entry(flag) leaves only through a fault, a signal or the flag
+static char *emit_loop(char *a) {
+    char *b = a + pg;
+    uint32_t wa[1] = {b_to(pg)};
+    // b: ldr w1, [x0]; cbnz w1, +8; b A; ret
+    uint32_t wb[4] = {LDR_W1_X0, 0x35000041u, b_to(a - (b + 8)), RET};
+    emit(a, wa, 1);
+    emit(b, wb, 4);
+    return a;
+}
+
+typedef void (*loop_t)(volatile uint32_t *);
+#define LIMIT_MS 5000
+
+struct looper {
+    char *entry;
+    volatile uint32_t stop, running, faulted;
+    volatile uintptr_t at;
+};
+static __thread struct looper *self;
+static __thread sigjmp_buf loop_env;
+
+static void on_loop_segv(int sig, siginfo_t *si, void *uc) {
+    if (!self) {
+        on_segv(sig, si, uc);
+    }
+    self->at = (uintptr_t)si->si_addr;
+    __atomic_store_n(&self->faulted, 1, __ATOMIC_RELEASE);
+    siglongjmp(loop_env, 1);
+}
+
+static void *loop_thread(void *p) {
+    self = p;
+    if (!sigsetjmp(loop_env, 1)) {
+        __atomic_store_n(&self->running, 1, __ATOMIC_RELEASE);
+        ((loop_t)self->entry)(&self->stop);
+    }
+    return NULL;
+}
+
+static int wait_flag(volatile uint32_t *f) {
+    for (int i = 0; i < LIMIT_MS; i++) {
+        if (__atomic_load_n(f, __ATOMIC_ACQUIRE)) return 1;
+        usleep(1000);
+    }
+    return 0;
+}
+
+// another thread runs the linked loop while this one takes exec from B
+static void xpage_other_thread(void) {
+    for (int round = 0; round < 50; round++) {
+        char *a = map(NULL, 2 * pg, PROT_READ | PROT_WRITE);
+        CHECK(a, "map");
+        struct looper l = {.entry = emit_loop(a)};
+        CHECK(!mprotect(a, 2 * pg, PROT_READ | PROT_EXEC), "rx");
+        pthread_t t;
+        CHECK(!pthread_create(&t, NULL, loop_thread, &l), "thread");
+        int ok = wait_flag(&l.running);
+        usleep(1000 + 100 * (round % 10));
+        int dropped = !mprotect(a + pg, pg, round % 2 ? PROT_READ : PROT_NONE);
+        int faulted = wait_flag(&l.faulted);
+        l.stop = 1;
+        pthread_join(t, NULL);
+        CHECK(ok && dropped, "loop started, exec dropped");
+        CHECK(faulted, "the running loop faulted within the limit");
+        CHECK(l.at == (uintptr_t)(a + pg), "the loop's fault address");
+        munmap(a, 2 * pg);
+    }
+}
+
+static volatile uint32_t alarm_stop;
+static volatile sig_atomic_t alarms;
+static void on_alarm(int sig) {
+    (void)sig;
+    if (++alarms == 20) alarm_stop = 1;
+}
+
+// ends the loop when the signals do not
+static void *watchdog(void *p) {
+    (void)p;
+    if (!wait_flag(&alarm_stop)) alarm_stop = 1;
+    return NULL;
+}
+
+// signals reach a thread inside the linked loop: the 20th ends it
+static void xpage_signal(void) {
+    char *a = map(NULL, 2 * pg, PROT_READ | PROT_WRITE);
+    CHECK(a, "map");
+    char *entry = emit_loop(a);
+    CHECK(!mprotect(a, 2 * pg, PROT_READ | PROT_EXEC), "rx");
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_alarm;
+    CHECK(!sigaction(SIGALRM, &sa, NULL), "sigaction");
+    // the watchdog keeps SIGALRM blocked: only this thread can take it
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGALRM);
+    pthread_sigmask(SIG_BLOCK, &set, NULL);
+    pthread_t t;
+    CHECK(!pthread_create(&t, NULL, watchdog, NULL), "thread");
+    pthread_sigmask(SIG_UNBLOCK, &set, NULL);
+    struct itimerval it = {{0, 10000}, {0, 10000}};
+    CHECK(!setitimer(ITIMER_REAL, &it, NULL), "timer");
+    ((loop_t)entry)(&alarm_stop);
+    struct itimerval off = {{0, 0}, {0, 0}};
+    setitimer(ITIMER_REAL, &off, NULL);
+    pthread_join(t, NULL);
+    CHECK(alarms >= 20, "alarms counted");
+}
+
+static void xpage_removals(void) {
+    for (int s = 0; s < SHAPES && !failed; s++) xpage_removal(s);
+}
+
+static void xpage_new_codes(void) {
+    for (int s = 0; s < SHAPES && !failed; s++) xpage_new_code(s);
+}
+
+static const struct {
+    const char *name;
+    void (*run)(void);
+} cases[] = {
+    {"exec-removal", exec_removal},
+    {"never-exec", never_exec},
+    {"same-address", same_address},
+    {"two-page-block", two_page_block},
+    {"xpage-removal", xpage_removals},
+    {"xpage-new-code", xpage_new_codes},
+    {"xpage-other-thread", xpage_other_thread},
+    {"xpage-signal", xpage_signal},
+};
+
+// no argument: every case, up to the first failure; else the named one alone
+int main(int argc, char **argv) {
     pg = sysconf(_SC_PAGESIZE);
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
-    sa.sa_sigaction = on_segv;
+    sa.sa_sigaction = on_loop_segv;
     sa.sa_flags = SA_SIGINFO | SA_NODEFER;
     sigemptyset(&sa.sa_mask);
     if (sigaction(SIGSEGV, &sa, NULL)) {
         printf("tbinval: FAIL sigaction\n");
         return 1;
     }
-    exec_removal();
-    if (!failed) never_exec();
-    if (!failed) same_address();
-    if (!failed) two_page_block();
+    int ran = 0;
+    for (size_t i = 0; i < sizeof cases / sizeof *cases && !failed; i++) {
+        if (argc < 2 || !strcmp(argv[1], cases[i].name)) {
+            cases[i].run();
+            ran++;
+        }
+    }
+    if (!ran) {
+        printf("tbinval: FAIL no such case\n");
+        return 1;
+    }
     if (failed) {
         return 1;
     }

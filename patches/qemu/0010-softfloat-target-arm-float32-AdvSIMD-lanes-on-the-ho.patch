@@ -238,7 +238,7 @@ index d48fc6b043759b60a9c11e9e22e6b0041d3e6f14..c260219aee6ba1cf017006cd0d731340
  float32 float32_log2(float32, float_status *status);
  FloatRelation float32_compare(float32, float32, float_status *status);
 diff --git a/target/arm/tcg/vec_helper.c b/target/arm/tcg/vec_helper.c
-index 3c06e93e02d3f426f1c3170c4506e42507b45abe..d80dac8fe8afc6959655f91fe829629e36008e68 100644
+index 8dd840e82910a9dc001d378023443f822d6696e2..4c6f4b1e9974e5e1b15fd2513d0fddab25627d3b 100644
 --- a/target/arm/tcg/vec_helper.c
 +++ b/target/arm/tcg/vec_helper.c
 @@ -1456,21 +1456,31 @@ static float32 float32_rsqrts_nf(float32 op1, float32 op2, float_status *stat)

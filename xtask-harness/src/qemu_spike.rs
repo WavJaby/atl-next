@@ -1508,6 +1508,9 @@ fn harness(
     .env("ATL_QEMU_SPIKE_FIXTURE", fixture)
     .env("ATL_QEMU_SIGCHAIN_OBJ", sigchain)
     .current_dir(root);
+    if let Some(g) = spec.red {
+        cmd.args(["--first", g.encode_utf8(&mut [0; 4])]);
+    }
     match spec.engine_break {
         Some(x) => cmd.env("ATL_QEMU_ENGINE_BREAK", x),
         None => cmd.env_remove("ATL_QEMU_ENGINE_BREAK"),

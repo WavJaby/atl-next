@@ -2,9 +2,10 @@
 //! `xtask test qemu`: the pinned QEMU's `qemu-<target>` (qemu.rs) against ground truth (QEMU bridge plan Q1).
 //!
 //! Hello: `xtask-harness/testdata/qemu/hello.c`, static bionic for the arch, built by the NDK clang; runs under the executable and must print `hello_expected`, which its C source computes. The version check (qemu::execute) runs ahead of it.
-//! tbinval (aarch64): `xtask-harness/testdata/qemu/tbinval.c` against the same executable; translated code must follow mprotect/munmap/remap/rewrites of its pages (QEMU patch 0009 relies on it).
-//! tcg smoke: the `TCG` programs of the arch's `qemu_target`, each by its `run-<name>` rule in QEMU's `tests/tcg/<target>-linux-user/Makefile`, with that rule's pass criterion (exit status, plus the `.ref` diff where the rule has one).
-//! Output: `<out>/qemu/<target>-linux-user/gate/`, one make log per tcg program.
+//! tbinval (aarch64): `xtask-harness/testdata/qemu/tbinval.c` against the same executable; translated code must follow mprotect/munmap/remap/rewrites of its pages (chained jumps and the lookup patch rely on it).
+//! madvise (aarch64): `xtask-harness/testdata/qemu/madvise.c` at `-B 0`: advice on a mapping QEMU did not make is accepted (patch `madvise identity`).
+//! tcg smoke: the `TCG` programs of the arch's `qemu_target`, each by its meson test `<target>-linux-user-<name>` (QEMU's `tests/tcg/<target>/meson.build`), with that test's pass criterion (exit status, plus the `.ref` diff where it has one); a skipped test is a failure.
+//! Output: `<out>/qemu/<target>-linux-user/gate/`, one meson log per tcg program.
 //! Break, by hand and reverted: an arches.toml `qemu_target` naming another target turns this gate red.
 
 use std::path::{Path, PathBuf};
@@ -21,6 +22,9 @@ const HELLO_SRC: &str = "xtask-harness/testdata/qemu/hello.c";
 /// The translation-cache fixture (aarch64): mprotect, munmap, remap and rewrite of code pages.
 const TBINVAL_SRC: &str = "xtask-harness/testdata/qemu/tbinval.c";
 const TBINVAL_OK: &str = "tbinval: ok\n";
+/// madvise on a host mapping under identity mapping.
+const MADVISE_SRC: &str = "xtask-harness/testdata/qemu/madvise.c";
+const MADVISE_OK: &str = "madvise: ok\n";
 /// Its stdout for `target`: the printf of hello.c (which prints the compiler's arch macro), with sum(1..=100) = 5050 (Gauss's formula, not the program's output).
 fn hello_expected(target: &str) -> String {
     format!("hello from static {target}: sum=5050\n")
@@ -42,16 +46,16 @@ pub(crate) fn small_pids_argv() -> Vec<std::ffi::OsString> {
     .to_vec()
 }
 
-/// Per `qemu_target`: QEMU's tests/tcg programs run here (each by its `run-<name>` rule; each passes on the pin with the NDK guest compiler), and those that fail on the pin, reported as skipped rather than run (each goes back into the run list when its condition clears).
+/// Per `qemu_target`: QEMU's tests/tcg programs run here (each by its meson test; each passes on the pin with the NDK guest compiler), and those that fail on the pin, reported as skipped rather than run (each goes back into the run list when its condition clears).
 struct Tcg {
     target: &'static str,
     smoke: &'static [&'static str],
     known_red: &'static [&'static str],
 }
 
-/// aarch64 `fcvt`, `fcvt-fprcvt`: FP16 flag lines differ from `fcvt.ref`, same with gcc and clang hosts; cleared when the guest toolchain explains it (bionic fenv suspected, not verified). `gcsstr`: guest SIGSEGV; cleared when it passes.
-/// aarch64 `test-mmap`..`vma-pthread`: the multiarch mmap/mprotect/signal programs that guard QEMU patch 0009's invalidation invariant (`signals` and `tb-link` do not link: no `-lrt`/`-lpthread` in bionic).
-/// arm: the arm-specific programs of tests/tcg/arm/Makefile.target that build with the NDK clang; the 32-bit guest exercises patch 0006 (no reservation at -B 0, narrow mmap holes).
+/// aarch64 `fcvt`: FP16 flag lines differ from `fcvt.ref`, same with gcc and clang hosts; cleared when the guest toolchain explains it (bionic fenv suspected, not verified). `gcsstr`: guest SIGSEGV; cleared when it passes.
+/// aarch64 `test-mmap`..`vma-pthread`: the multiarch mmap/mprotect/signal programs that guard the invalidation invariant of QEMU's user-mode lookup patch; `test-xpage-chain` is upstream's test of direct jumps chained across pages.
+/// arm: the arm-specific programs of tests/tcg/arm/meson.build that build with the NDK clang; the 32-bit guest exercises patch 0006 (no reservation at -B 0, narrow mmap holes).
 const TCG: &[Tcg] = &[
     Tcg {
         target: "aarch64",
@@ -77,8 +81,11 @@ const TCG: &[Tcg] = &[
             "sigreturn-sigmask",
             "munmap-pthread",
             "vma-pthread",
+            "test-xpage-chain",
+            "signals",
+            "tb-link",
         ],
-        known_red: &["fcvt", "fcvt-fprcvt", "gcsstr"],
+        known_red: &["fcvt", "gcsstr"],
     },
     Tcg {
         target: "arm",
@@ -115,14 +122,29 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let gate = b.dir.join("gate");
     std::fs::create_dir_all(&gate).with_context(|| format!("creating {}", gate.display()))?;
     let mut fails = Vec::new();
-    // the version check (qemu::execute), the hello program, tbinval where the target has it, and each smoke program
-    let tbinval = b.target == "aarch64";
-    let checks = 2 + usize::from(tbinval) + tcg_set.smoke.len();
+    // the version check (qemu::execute), the hello program, tbinval and madvise where the target has them, and each smoke program
+    let aarch64 = b.target == "aarch64";
+    let checks = 2 + 2 * usize::from(aarch64) + tcg_set.smoke.len();
     if let Err(e) = hello(root, &b, &exe, &gate) {
         fails.push(Failure::step("hello", format!("{e:#}")));
     }
-    if tbinval && let Err(e) = tbinval_run(root, &b, &exe, &gate) {
-        fails.push(Failure::step("tbinval", format!("{e:#}")));
+    if aarch64 {
+        if let Err(e) = tbinval_run(root, &b, &exe, &gate) {
+            fails.push(Failure::step("tbinval", format!("{e:#}")));
+        }
+        let identity = ["-B", "0"];
+        if let Err(e) = guest_program(
+            root,
+            &b,
+            &exe,
+            &identity,
+            &gate,
+            MADVISE_SRC,
+            "madvise",
+            MADVISE_OK,
+        ) {
+            fails.push(Failure::step("madvise", format!("{e:#}")));
+        }
     }
     for name in tcg_set.smoke {
         if let Err(e) = tcg(&b, &gate, name) {
@@ -146,19 +168,24 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
 /// Builds the hello program for the arch's bionic and checks what `exe` prints for it.
 fn hello(root: &Path, b: &Build, exe: &Path, gate: &Path) -> Result<()> {
     let want = hello_expected(&b.target);
-    guest_program(root, b, exe, gate, HELLO_SRC, "hello", &want)
+    guest_program(root, b, exe, &[], gate, HELLO_SRC, "hello", &want)
 }
 
 /// Guest page-permission and code-change checks (`TBINVAL_SRC`): cached translations must follow mprotect, munmap, remap and rewrites; the guest prints `TBINVAL_OK` itself.
 fn tbinval_run(root: &Path, b: &Build, exe: &Path, gate: &Path) -> Result<()> {
-    guest_program(root, b, exe, gate, TBINVAL_SRC, "tbinval", TBINVAL_OK)
+    guest_program(root, b, exe, &[], gate, TBINVAL_SRC, "tbinval", TBINVAL_OK)
 }
 
-/// Builds `src` (a repo fixture) static for the arch's bionic as `gate/<name>` and checks that `exe` runs it to exit 0 printing exactly `want`.
+/// Builds `src` (a repo fixture) static for the arch's bionic as `gate/<name>` and checks that `exe` with `qemu_args` runs it to exit 0 printing exactly `want`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one fixture's whole description; each caller names its own"
+)]
 fn guest_program(
     root: &Path,
     b: &Build,
     exe: &Path,
+    qemu_args: &[&str],
     gate: &Path,
     src: &str,
     name: &str,
@@ -177,6 +204,7 @@ fn guest_program(
     ensure!(status.success(), "NDK clang failed on {}", src.display());
     let out = small_pids()
         .arg(exe)
+        .args(qemu_args)
         .arg(&bin)
         .output()
         .with_context(|| format!("running {}", exe.display()))?;
@@ -199,23 +227,53 @@ fn small_pids() -> Command {
     cmd
 }
 
-/// Runs one tcg program by its `run-<name>` rule in the build's tests/tcg dir; the make output goes to `gate/tcg-<name>.log`.
+/// Runs one tcg program by its meson test (meson builds it first, with `b`'s ninja); the output goes to `gate/tcg-<name>.log`. meson exits 0 for a skipped test, so the count of passed ones decides.
 fn tcg(b: &Build, gate: &Path, name: &str) -> Result<()> {
-    let dir = b.build_dir().join("tests/tcg").join(b.name());
+    let test = format!("{}-{name}", b.name());
     let out = small_pids()
-        .current_dir(&dir)
-        .arg("make")
-        .arg(format!("run-{name}"))
+        .current_dir(b.build_dir())
+        .env("NINJA", &b.ninja)
+        .arg("pyvenv/bin/meson")
+        .args(["test", "--print-errorlogs", "--logbase"])
+        .arg(format!("tcg-{name}"))
+        .arg(&test)
         .output()
-        .with_context(|| format!("running make in {}", dir.display()))?;
+        .with_context(|| format!("running meson test in {}", b.build_dir().display()))?;
     let log = gate.join(format!("tcg-{name}.log"));
-    std::fs::write(&log, [out.stdout, out.stderr].concat())
-        .with_context(|| format!("writing {}", log.display()))?;
+    let text = [out.stdout, out.stderr].concat();
+    std::fs::write(&log, &text).with_context(|| format!("writing {}", log.display()))?;
     ensure!(
-        out.status.success(),
-        "make run-{name} exited {}, log {}",
+        out.status.success() && passed(&String::from_utf8_lossy(&text)) == Some(1),
+        "meson test {test}: {}, not one passed test, log {}",
         out.status,
         log.display()
     );
     Ok(())
+}
+
+/// The `Ok:` count of meson's test summary.
+fn passed(text: &str) -> Option<u32> {
+    text.lines()
+        .find_map(|l| l.trim().strip_prefix("Ok:"))?
+        .trim()
+        .parse()
+        .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::passed;
+
+    #[test]
+    fn a_skipped_test_is_not_a_passed_one() {
+        assert_eq!(
+            passed("1/1 x OK 0.1s\n\nOk:                1\nFail:              0\n"),
+            Some(1)
+        );
+        assert_eq!(
+            passed("Ok:                0\nSkipped:           1\n"),
+            Some(0)
+        );
+        assert_eq!(passed("Skipped:           1\n"), None);
+    }
 }
