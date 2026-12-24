@@ -435,7 +435,7 @@ impl GuestCpu {
             entry: qemu_spike::llvm_entry(&boot)?,
             so,
             boot,
-            tier: qemu_spike::cpu_tier(root, b)?,
+            tier: qemu_spike::cpu_tier(b)?,
         })
     }
 }

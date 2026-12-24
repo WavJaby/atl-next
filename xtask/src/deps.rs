@@ -166,11 +166,6 @@ pub fn binary(root: &Path, name: &str) -> Result<String> {
         .with_context(|| format!("{FILE}: row `{name}` names no binary"))
 }
 
-/// LLVM tool `name` (`nm`, `ranlib`) of the `llvm` row: the row names `llvm-ar-<major>`, its siblings share the suffix. The same major as the `clang` row's compiler, so it reads that compiler's bitcode.
-pub fn llvm_tool(root: &Path, name: &str) -> Result<String> {
-    Ok(binary(root, "llvm")?.replacen("llvm-ar", &format!("llvm-{name}"), 1))
-}
-
 /// The AOSP tree path row `name` declares (`aosp`).
 pub fn aosp_project(root: &Path, name: &str) -> Result<String> {
     row(root, name)?
