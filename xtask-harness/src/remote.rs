@@ -110,6 +110,9 @@ pub const HOST_FACTS: &str = "host.facts";
 /// The zone a program started from this shell runs in, as glibc `tzset` picks it (`TZ` when set, else the `/etc/localtime` link), read with the shell's own tools: line 1 the zone id (after `/zoneinfo/`, less a `posix/` / `right/` tree; empty = UTC),
 /// line 2 the zone file's TZif footer (RFC 8536 3.3: the POSIX TZ string of its current rule, from which app.rs takes the standard offset). An empty `TZ` reads as UTC with no file. Run locally by `sh -c` and on a target after the run.
 pub const ZONE_SH: &str = r#"if [ "${TZ+x}" ]; then z=${TZ#:}; f=$z; case $z in ''|/*) ;; *) f=/usr/share/zoneinfo/$z;; esac; else z=$(readlink /etc/localtime); f=/etc/localtime; fi; z=${z#*/zoneinfo/}; z=${z#posix/}; z=${z#right/}; printf '%s\n' "${z:-UTC}"; if [ -n "$f" ]; then tail -n 1 "$f"; else echo UTC0; fi"#;
+/// Prints the target's clock in ms since the epoch: `end.ms`, and the observation's tick (observe.rs `PROBE`).
+/// Not `%3N`: uutils `date` ignores the width -> 19 digits. `%N` is 9 zero-padded digits in GNU and uutils alike; 13 = 10 digits of seconds (until 2286) + 3 of ms.
+pub(crate) const NOW_MS_SH: &str = "date +%s%N | cut -c1-13";
 /// In a run's scratch on the target: its /proc/cpuinfo.
 pub const CPU_INFO: &str = "cpuinfo";
 /// The manifest file at the bundle's root: `sha256  size  name` per file, `link  target  name` per link.
@@ -1423,7 +1426,7 @@ mkdir -p {pw_dir}
             word(&out_path(&format!("{}/{ATLD_RC}", self.scratch)))
         ));
         s.push_str(&format!(
-            "date +%s%3N > {}\n",
+            "{NOW_MS_SH} > {}\n",
             word(&out_path(&format!("{}/end.ms", self.scratch)))
         ));
         s.push_str(&format!(
@@ -3030,6 +3033,41 @@ fn prune_dirs(
 mod tests {
     use super::*;
 
+    /// The clock line gives ms with the host's own `date` and with one that ignores `%N`'s width, as uutils' does (k3, uutils 0.8.0: `%3N` printed 9 digits).
+    #[test]
+    fn now_ms_is_milliseconds_under_gnu_and_uutils_date() {
+        let now_ms = |path: &str| {
+            let out = Command::new("sh")
+                .args(["-c", NOW_MS_SH])
+                .env("PATH", path)
+                .output()
+                .unwrap();
+            let text = String::from_utf8(out.stdout).unwrap();
+            text.trim().parse::<u128>().unwrap()
+        };
+        let path = std::env::var("PATH").unwrap();
+        let wall = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        };
+        let before = wall();
+        let got = now_ms(&path);
+        assert!((before..=wall()).contains(&got), "{got}, from {before}");
+
+        let bin = std::env::temp_dir().join(format!("xtask-now-ms-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&bin);
+        std::fs::create_dir_all(&bin).unwrap();
+        atl_exec_fixture::write_exe(
+            &bin.join("date"),
+            "#!/bin/sh\n[ \"$1\" = +%s%N ] || [ \"$1\" = +%s%3N ] || exit 1\necho 1798131208005000007\n",
+        );
+        let got = now_ms(&format!("{}:{path}", bin.display()));
+        std::fs::remove_dir_all(&bin).unwrap();
+        assert_eq!(got, 1_798_131_208_005);
+    }
+
     /// A plan's manifest hash where the run's stale check is not under test.
     const TEST_SHA: &str = "abc123";
 
@@ -3761,7 +3799,7 @@ mod tests {
             "kill \"$WD\" 2>/dev/null || true\n",
             "kill -KILL -- \"-$pid\" 2>/dev/null || true\n",
             "printf '%s\\n' \"$rc\" > \"$BASE/out/gl/run/scratch/atld.rc\"\n",
-            "date +%s%3N > \"$BASE/out/gl/run/scratch/end.ms\"\n",
+            "date +%s%N | cut -c1-13 > \"$BASE/out/gl/run/scratch/end.ms\"\n",
             "echo \"atld rc=$rc, remote run gl/run\" >&2\n",
             "{ cat /sys/devices/system/cpu/possible /sys/devices/system/cpu/online; nproc; env -i PATH=/usr/bin:/bin sh -c @ZONE_SH@; } > \"$BASE/out/gl/run/scratch/host.facts\"\n",
             "cat /proc/cpuinfo > \"$BASE/out/gl/run/scratch/cpuinfo\"\n",
