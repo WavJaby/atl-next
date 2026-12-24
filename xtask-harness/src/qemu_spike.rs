@@ -52,7 +52,7 @@ const REFUSED_BREAKS: [(Option<&str>, char, &str); 6] = [
     (Some("split-no-mark"), '5', REFUSED_LOOP),
     (Some("split-no-mark"), '6', REFUSED_LOOP),
     (Some("split-handled"), '4', REFUSED_LOOP),
-    (None, '3', "(3) FAIL row"),
+    (None, '3', "(3) FAIL row 1 split"),
 ];
 /// Seconds one run of tests/refused.rs may take; it needs about 5.
 const REFUSED_TIMEOUT_SECS: u32 = 60;

@@ -147,6 +147,7 @@ FN(fx_ret_stub, SVC_RET "\n b fx_ret_stub")
 #define STORE 0
 #define LOAD 1
 #define LOAD_SIGNED 2
+// Row 1 is an 8-byte access: the break that refuses its 4-byte pieces must fail there.
 // One accessor: `count` elements of `elem` bytes at an address that is a multiple of `step` (the instruction's own alignment rule); a load leaves each element extended to `out` bytes at x1/r1.
 #define ROW(fn, kind, elem, count, out, step) (word)(fn), kind, elem, count, out, step
 
@@ -154,7 +155,7 @@ const word table[] = {
     (word)fx_loop,
 #ifdef __aarch64__
     20,
-    ROW(st_h, STORE, 2, 1, 2, 1), ROW(st_w, STORE, 4, 1, 4, 1), ROW(st_x, STORE, 8, 1, 8, 1),
+    ROW(st_h, STORE, 2, 1, 2, 1), ROW(st_x, STORE, 8, 1, 8, 1), ROW(st_w, STORE, 4, 1, 4, 1),
     ROW(st_q, STORE, 8, 2, 8, 1), ROW(st_pw, STORE, 4, 2, 4, 1), ROW(st_px, STORE, 8, 2, 8, 1),
     ROW(st_pq, STORE, 8, 4, 8, 1), ROW(st_v8h, STORE, 2, 8, 2, 1), ROW(st_v4s, STORE, 4, 4, 4, 1),
     ROW(st_v2d, STORE, 8, 2, 8, 1), ROW(ld_h, LOAD, 2, 1, 8, 1), ROW(ld_sh, LOAD_SIGNED, 2, 1, 8, 1),
@@ -163,7 +164,7 @@ const word table[] = {
     ROW(ld_px, LOAD, 8, 2, 8, 1), ROW(ld_v4s, LOAD, 4, 4, 4, 1),
 #else
     15,
-    ROW(st_h, STORE, 2, 1, 2, 1), ROW(st_w, STORE, 4, 1, 4, 1), ROW(st_d, STORE, 4, 2, 4, 4),
+    ROW(st_h, STORE, 2, 1, 2, 1), ROW(st_d, STORE, 4, 2, 4, 4), ROW(st_w, STORE, 4, 1, 4, 1),
     ROW(st_m, STORE, 4, 2, 4, 4), ROW(st_vd, STORE, 8, 1, 8, 4), ROW(st_v16, STORE, 2, 8, 2, 1),
     ROW(st_v32, STORE, 4, 4, 4, 1), ROW(st_v64, STORE, 8, 2, 8, 1), ROW(ld_h, LOAD, 2, 1, 4, 1),
     ROW(ld_sh, LOAD_SIGNED, 2, 1, 4, 1), ROW(ld_w, LOAD, 4, 1, 4, 1), ROW(ld_d, LOAD, 4, 2, 4, 4),

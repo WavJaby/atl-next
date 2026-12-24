@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Refused misaligned accesses (riscv64 host), harness-less, on the engine `.so` through its C ABI: a memory range that refuses every misaligned access, as a hart does for device / PCIe memory, modelled in user space, so it needs no board and runs under `qemu-riscv64`.
 //! Model: one memfd mapped twice, the guest's view with no access rights and a hidden writable one. Every access of the view, translated code's and QEMU's helpers' alike, faults into [`on_fault`]: an aligned one is done on the hidden view and stepped over; a misaligned one is counted and handed to the engine as Linux reports a hart's access fault (SEGV_ACCERR, si_addr = the instruction's own address, arch/riscv/kernel/traps.c).
-//! Env (xtask qemu_spike.rs sets it; without it the run prints SKIP): `ATL_ENGINE_SO`, `ATL_REFUSED_FIXTURE` = the static guest program (testdata/qemu-spike/refused.c), whose table names the guest functions; `ATL_REFUSED_ONLY` = the gates to run, all when unset; `ATL_REFUSED_WORD` set = the range refuses aligned accesses of 4 and 8 bytes too, which must turn gate 3 red.
+//! Env (xtask qemu_spike.rs sets it; without it the run prints SKIP): `ATL_ENGINE_SO`, `ATL_REFUSED_FIXTURE` = the static guest program (testdata/qemu-spike/refused.c), whose table names the guest functions; `ATL_REFUSED_ONLY` = the gates to run, all when unset; `ATL_REFUSED_WORD` set = the range refuses aligned 4-byte accesses too, so the pieces of a split 8-byte access: gate 3 must turn red there.
 //! Gates, one line each, `refused: (x) ok` or `refused: (x) FAIL <why>`:
 //! (D) the model's decoder on known encodings; (1) the measured loop, 1000 `st1 {v.4s}` / `vst1.32` at a 12-byte stride: the range equals an independently computed image; (2) that loop was refused once;
 //! (3) every store and load shape at every offset the instruction allows: the right bytes, at most one refusal per instruction; (4) a range that refuses aligned accesses too: the guest gets its SIGSEGV after at most 2 refusals, in translated code and in QEMU's helper;
@@ -52,8 +52,8 @@ mod refused {
     static HIDDEN: AtomicUsize = AtomicUsize::new(0);
     static REFUSED: AtomicU64 = AtomicU64::new(0);
     static ALLOWED: AtomicU64 = AtomicU64::new(0);
-    /// The range refuses aligned accesses of at least this many bytes as well.
-    static REFUSED_WIDTH: AtomicUsize = AtomicUsize::new(usize::MAX);
+    /// Widths in bytes, or-ed, whose aligned accesses the range refuses as well.
+    static REFUSED_WIDTHS: AtomicUsize = AtomicUsize::new(0);
     /// Refusals of gate (1)'s loop.
     static LOOP_REFUSED: AtomicU64 = AtomicU64::new(0);
     /// Refused accesses of host code the engine declined.
@@ -130,7 +130,7 @@ mod refused {
             insn_len = u64::from(a.len);
             let ea = x[usize::from(a.base)].wrapping_add(a.offset as u64) as usize;
             if ea.is_multiple_of(usize::from(a.width))
-                && usize::from(a.width) < REFUSED_WIDTH.load(Ordering::Relaxed)
+                && usize::from(a.width) & REFUSED_WIDTHS.load(Ordering::Relaxed) == 0
             {
                 ALLOWED.fetch_add(1, Ordering::Relaxed);
                 // SAFETY: ea lies in the view (its fault address), aligned, so the whole access does; the hidden view maps the same bytes.
@@ -416,8 +416,13 @@ mod refused {
                     (field(0), field(1), field(2), field(3), field(4), field(5));
                 let len = elem * count;
                 let before = refusals();
-                for off in (0..16).step_by(step) {
-                    let at = format!("row {row} offset {off}");
+                for off in (0..16usize).step_by(step) {
+                    let how = if off.is_multiple_of(8) {
+                        "aligned"
+                    } else {
+                        "split"
+                    };
+                    let at = format!("row {row} {how} offset {off}");
                     if kind == 0 {
                         self.hidden()[..64].fill(0);
                         self.scratch().copy_from_slice(&pattern);
@@ -501,7 +506,7 @@ mod refused {
 
         /// (4)
         fn gate_4(&self) -> Result<String, String> {
-            REFUSED_WIDTH.store(4, Ordering::SeqCst);
+            REFUSED_WIDTHS.store(4 | 8, Ordering::SeqCst);
             let mut seen = Vec::new();
             // aligned on a fresh site, the same on the split site, then misaligned: refused in the helper
             for (off, most) in [(0, 2), (0, 1), (4, 1)] {
@@ -512,7 +517,7 @@ mod refused {
                     return Err(format!("offset {off}: {seen:?} refusals, want <= {most}"));
                 }
             }
-            REFUSED_WIDTH.store(usize::MAX, Ordering::SeqCst);
+            REFUSED_WIDTHS.store(0, Ordering::SeqCst);
             Ok(format!("{seen:?} refusals before the guest's SIGSEGV"))
         }
 
@@ -713,7 +718,7 @@ mod refused {
             }
         };
         if std::env::var_os("ATL_REFUSED_WORD").is_some() {
-            REFUSED_WIDTH.store(4, Ordering::SeqCst);
+            REFUSED_WIDTHS.store(4, Ordering::SeqCst);
         }
         let only = std::env::var("ATL_REFUSED_ONLY").ok();
         let gates: [(char, &dyn Fn() -> Result<String, String>); 11] = [
