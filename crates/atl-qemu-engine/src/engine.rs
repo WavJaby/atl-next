@@ -650,7 +650,7 @@ impl Guest {
         unsafe { (lib().page_get_flags)(addr) }
     }
 
-    /// The words at the guest's sp where a call's stack arguments sit: [`LANE_STACK`] of the target's stack word size, zero-extended. A word not wholly on pages mapped for the guest is 0: a trap reads the whole window, and past a shallow thread's stack top it is refused, not read.
+    /// The words at the guest's sp where a call's stack arguments sit: [`LANE_STACK`] of the target's stack word size, zero-extended. A word not wholly on pages the guest can read is 0: a trap reads the whole window, which may run past the stack's end or onto its guard.
     #[cfg_attr(
         not(feature = "engine-so"),
         allow(dead_code, reason = "the C ABI's trap only")
@@ -658,25 +658,25 @@ impl Guest {
     pub(crate) fn stack_window(&self) -> [u64; LANE_STACK] {
         let mut words = [0; LANE_STACK];
         let at = self.host_addr(self.sp()) as *const target::StackWord;
-        for i in self.stack_mapped() {
-            // SAFETY: stack_mapped's words lie on pages mapped for the guest, so their host addresses are mapped (identity).
+        for i in self.stack_readable() {
+            // SAFETY: stack_readable's words lie on pages the guest can read, so their host addresses are readable (identity).
             words[i] = unsafe { load(at.wrapping_add(i)) };
         }
         words
     }
 
-    /// Word `i` (0..[`LANE_STACK`]) of [`Guest::stack_window`]; `None` when it is not mapped for the guest.
+    /// Word `i` (0..[`LANE_STACK`]) of [`Guest::stack_window`]; `None` when the guest cannot read it.
     pub fn stack_word(&self, i: usize) -> Option<u64> {
         assert!(i < LANE_STACK, "stack word {i}");
         let at = self.host_addr(self.sp()) as *const target::StackWord;
         // SAFETY: as in stack_window.
-        (self.stack_mapped().contains(&i)).then(|| unsafe { load(at.wrapping_add(i)) })
+        (self.stack_readable().contains(&i)).then(|| unsafe { load(at.wrapping_add(i)) })
     }
 
-    /// The words of the stack window mapped for the guest.
-    fn stack_mapped(&self) -> std::ops::Range<usize> {
+    /// The words of the stack window the guest can read. READ, not VALID: a guest PROT_NONE mapping (a stack guard) is VALID, and a load from it is a host fault here, not the guest's.
+    fn stack_readable(&self) -> std::ops::Range<usize> {
         crate::stack_window::mapped_words(self.sp(), size_of::<target::StackWord>(), |addr| {
-            addr <= *lib().guest_addr_max as u64 && self.page_flags(addr) & page::VALID != 0
+            addr <= *lib().guest_addr_max as u64 && self.page_flags(addr) & page::READ != 0
         })
     }
 
