@@ -1,0 +1,170 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Fri, 25 Dec 2026 02:58:17 +0800
+Subject: [PATCH] target/arm: A64 indirect branches take a short TB lookup
+
+Upstream-Status: Pending
+Patch-Reason: every ret/br/blr of the guest runs this path inside the translator; nothing outside QEMU can shorten it
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: LGPL-2.1-or-later AND MIT
+ include/tcg/tcg-op-common.h      | 10 ++++++++
+ target/arm/tcg/helper-a64-defs.h |  4 +++-
+ target/arm/tcg/helper-a64.c      | 39 ++++++++++++++++++++++++++++++++
+ target/arm/tcg/translate-a64.c   | 18 +++++++++++++--
+ tcg/tcg-op.c                     |  8 ++++++-
+ 5 files changed, 75 insertions(+), 4 deletions(-)
+
+diff --git a/include/tcg/tcg-op-common.h b/include/tcg/tcg-op-common.h
+index f80a895685dd0db3fe06fdd62eeb6b967799bf37..1bc89936660b2483a6380335a78576870ec2f96c 100644
+--- a/include/tcg/tcg-op-common.h
++++ b/include/tcg/tcg-op-common.h
+@@ -100,6 +100,16 @@ void tcg_gen_goto_tb(unsigned idx);
+  */
+ void tcg_gen_lookup_and_goto_ptr(void);
+ 
++/**
++ * tcg_gen_lookup_and_goto_ptr_via() - as tcg_gen_lookup_and_goto_ptr()
++ * @gen_lookup: emits the call of the helper that looks the TB up
++ *
++ * The helper must return what helper_lookup_tb_ptr returns for the same
++ * CPU state.
++ */
++void tcg_gen_lookup_and_goto_ptr_via(void (*gen_lookup)(TCGv_ptr ret,
++                                                        TCGv_env env));
++
+ void tcg_gen_plugin_cb(unsigned from);
+ QEMU_ARG_NONNULL
+ void tcg_gen_plugin_mem_cb(TCGv_i64 addr, unsigned meminfo);
+diff --git a/target/arm/tcg/helper-a64-defs.h b/target/arm/tcg/helper-a64-defs.h
+index c1e5d86b2726b185390cdbabb208ed2366a70fb9..e32503e54cb05784c492c43c19a9171b3918cf61 100644
+--- a/target/arm/tcg/helper-a64-defs.h
++++ b/target/arm/tcg/helper-a64-defs.h
+@@ -156,6 +156,8 @@ DEF_HELPER_FLAGS_5(gvec_fscale_h, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, fpst, i3
+ DEF_HELPER_FLAGS_5(gvec_fscale_s, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, fpst, i32)
+ DEF_HELPER_FLAGS_5(gvec_fscale_d, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, fpst, i32)
+ 
+-#ifndef CONFIG_USER_ONLY
++#ifdef CONFIG_USER_ONLY
++DEF_HELPER_FLAGS_1(a64_lookup_tb_ptr, TCG_CALL_NO_WG_SE, cptr, env)
++#else
+ DEF_HELPER_2(exception_return, void, env, i64)
+ #endif
+diff --git a/target/arm/tcg/helper-a64.c b/target/arm/tcg/helper-a64.c
+index fdfa220574f228fe02cbfca6d2577b5037f371b5..d26147e9a0a0ed6e4f6b626115fe07b04fcd1e5f 100644
+--- a/target/arm/tcg/helper-a64.c
++++ b/target/arm/tcg/helper-a64.c
+@@ -44,6 +44,9 @@
+ #include "user/page-protection.h"
+ #endif
+ #include "vec_internal.h"
++#include "exec/helper-proto-common.h"
++#include "accel/tcg/internal-common.h"
++#include "accel/tcg/tb-hash.h"
+ 
+ #define HELPER_H "tcg/helper-a64-defs.h"
+ #include "exec/helper-info.c.inc"
+@@ -1772,3 +1775,39 @@ void HELPER(guarded_page_br)(CPUARMState *env, vaddr pc)
+      */
+     env->btype = is_guarded_page(env, pc, GETPC()) ? 3 : 1;
+ }
++
++#ifdef CONFIG_USER_ONLY
++/*
++ * The jump-cache hit of helper_lookup_tb_ptr for a block that ends in an
++ * A64 indirect branch.  Anything else goes there, so this only has to
++ * never accept a TB which that function would refuse.
++ *
++ * The state is that of arm_get_tb_cpu_state for A64.  It ignores btype
++ * on a CPU without BTI, where only a guest pstate write can set it: the
++ * compare then fails and the slow path decides.  PSTATE.SS needs
++ * MDSCR_EL1, which user mode cannot write; gdb's single-step is in cflags.
++ * User mode only: system mode also has can_do_io to set and can turn exec
++ * logging on after the block was translated.
++ */
++const void *HELPER(a64_lookup_tb_ptr)(CPUARMState *env)
++{
++    CPUState *cs = env_cpu(env);
++    CPUJumpCache *jc = cs->tb_jmp_cache;
++    CPUARMTBFlags flags = env->hflags;
++    vaddr pc = env->pc;
++    uint32_t hash = tb_jmp_cache_hash_func(pc);
++    TranslationBlock *tb = qatomic_read(&jc->array[hash].tb);
++
++    DP_TBFLAG_A64(flags, BTYPE, env->btype);
++
++    if (likely(tb &&
++               jc->array[hash].pc == pc &&
++               tb->cs_base == flags.flags2 &&
++               tb->flags == flags.flags &&
++               tb_cflags(tb) == curr_cflags(cs) &&
++               QTAILQ_EMPTY(&cs->breakpoints))) {
++        return tb->tc.ptr;
++    }
++    return helper_lookup_tb_ptr(env);
++}
++#endif
+diff --git a/target/arm/tcg/translate-a64.c b/target/arm/tcg/translate-a64.c
+index d2167d1c2804d076a47596a703da941056438003..f8b253be6b71b08a6d5cbe8b65a8cbb75760d544 100644
+--- a/target/arm/tcg/translate-a64.c
++++ b/target/arm/tcg/translate-a64.c
+@@ -11244,6 +11244,19 @@ static void aarch64_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
+     }
+ }
+ 
++/* The end of a block whose last insn is an indirect branch. */
++static void gen_a64_lookup_and_goto_ptr(void)
++{
++#ifdef CONFIG_USER_ONLY
++    /* Only the generic helper logs the blocks it enters. */
++    if (!qemu_loglevel_mask(CPU_LOG_TB_CPU | CPU_LOG_EXEC)) {
++        tcg_gen_lookup_and_goto_ptr_via(gen_helper_a64_lookup_tb_ptr);
++        return;
++    }
++#endif
++    tcg_gen_lookup_and_goto_ptr();
++}
++
+ static void aarch64_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
+ {
+     DisasContext *dc = container_of(dcbase, DisasContext, base);
+@@ -11280,10 +11293,11 @@ static void aarch64_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
+             break;
+         case DISAS_UPDATE_NOCHAIN:
+             gen_a64_update_pc(dc, 4);
+-            /* fall through */
+-        case DISAS_JUMP:
+             tcg_gen_lookup_and_goto_ptr();
+             break;
++        case DISAS_JUMP:
++            gen_a64_lookup_and_goto_ptr();
++            break;
+         case DISAS_NORETURN:
+         case DISAS_SWI:
+             break;
+diff --git a/tcg/tcg-op.c b/tcg/tcg-op.c
+index fced3811c2724b4dd7e5d2c3302bb78587f880af..8758cd3b9906440d19a5ebc1580655039b1d2d7d 100644
+--- a/tcg/tcg-op.c
++++ b/tcg/tcg-op.c
+@@ -1839,6 +1839,12 @@ void tcg_gen_goto_tb(unsigned idx)
+ }
+ 
+ void tcg_gen_lookup_and_goto_ptr(void)
++{
++    tcg_gen_lookup_and_goto_ptr_via(gen_helper_lookup_tb_ptr);
++}
++
++void tcg_gen_lookup_and_goto_ptr_via(void (*gen_lookup)(TCGv_ptr ret,
++                                                        TCGv_env env))
+ {
+     TCGv_ptr ptr;
+ 
+@@ -1849,7 +1855,7 @@ void tcg_gen_lookup_and_goto_ptr(void)
+ 
+     plugin_gen_disable_mem_helpers();
+     ptr = tcg_temp_ebb_new_ptr();
+-    gen_helper_lookup_tb_ptr(ptr, tcg_env);
++    gen_lookup(ptr, tcg_env);
+     tcg_gen_op1i(INDEX_op_goto_ptr, TCG_TYPE_PTR, tcgv_ptr_arg(ptr));
+     tcg_temp_free_ptr(ptr);
+ }
