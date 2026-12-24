@@ -524,6 +524,11 @@ static void lookup_invalidated(void) {
     munmap(p, 8 * pg);
 }
 
+// a race: one round misses a helper that skips the check in 3 of 10 runs, eight in about 1 of 15,000
+static void lookup_invalidated_rounds(void) {
+    for (int i = 0; i < 8 && !failed; i++) lookup_invalidated();
+}
+
 static void xpage_removals(void) {
     for (int s = 0; s < SHAPES && !failed; s++) xpage_removal(s);
 }
@@ -547,7 +552,7 @@ static const struct {
     {"lookup-pc", lookup_pc},
     {"lookup-fpcr", lookup_fpcr},
     {"lookup-btype", lookup_btype},
-    {"lookup-invalidated", lookup_invalidated},
+    {"lookup-invalidated", lookup_invalidated_rounds},
 };
 
 // no argument: every case, up to the first failure; else the named one alone
