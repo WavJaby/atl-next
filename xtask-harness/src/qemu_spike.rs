@@ -1556,18 +1556,49 @@ impl CpuTier {
     }
 }
 
-/// The tier build `b`'s engine must run: base where QEMU's compiled helper still holds the exit of an aligned 16-byte load ([`ATOM16_EXIT`]), lse2 where the compiler removed it. Read from the object, so not the engine's predicate asked twice.
+/// The tier build `b`'s engine must run: base where QEMU's compiled helper still holds the exit of an aligned 16-byte load ([`ATOM16_EXIT`]), lse2 where the compiler removed it. Read from the object the engine links, so not the engine's predicate asked twice.
+/// The PIC build's objects are LLVM bitcode (`--enable-lto`), so the build's own compiler first lowers this one to ELF: another LLVM major's tools may not read it (riscv64 compiles with a newer clang than the `llvm` row). `-O0`: lowering only, no pass that could drop a reference the bitcode holds.
+/// Not the linked `.so`: there the reference is inlined away and the event's variable stays defined on every tier.
 /// A host whose 16-byte atomics QEMU tests at run time (loongarch64) would keep the exit; none is a host row.
 pub(crate) fn cpu_tier(b: &Build) -> Result<CpuTier> {
     let path = b.build_dir().join(USER_EXEC_O);
-    let data = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-    let file =
-        object::File::parse(&*data).with_context(|| format!("parsing {}", path.display()))?;
-    let names: BTreeSet<&str> = file.symbols().filter_map(|s| s.name().ok()).collect();
+    let dir = b.dir.join("spike");
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let elf = dir.join("cpu-tier.o");
+    let mut cmd = match &b.cross {
+        None => Command::new(&b.cc),
+        Some(c) => {
+            let mut cmd = Command::new(&c.cc);
+            cmd.arg(format!("--target={}", c.clang))
+                .arg(format!("-march={}", c.isa));
+            cmd
+        }
+    };
+    let out = cmd
+        .args(["-O0", "-c", "-x", "ir"])
+        .arg(&path)
+        .arg("-o")
+        .arg(&elf)
+        .output()
+        .with_context(|| format!("lowering {}", path.display()))?;
+    ensure!(
+        out.status.success(),
+        "lowering {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    let data = std::fs::read(&elf).with_context(|| format!("reading {}", elf.display()))?;
+    let file = object::File::parse(&*data).with_context(|| format!("parsing {}", elf.display()))?;
+    tier_of(file.symbols().filter_map(|s| s.name().ok()))
+        .with_context(|| path.display().to_string())
+}
+
+/// [`cpu_tier`] of the helpers' symbol names.
+fn tier_of<'a>(symbols: impl Iterator<Item = &'a str>) -> Result<CpuTier> {
+    let names: BTreeSet<&str> = symbols.collect();
     ensure!(
         names.contains("helper_ld16_mmu"),
-        "{}: no helper_ld16_mmu: not the load/store helpers",
-        path.display()
+        "no helper_ld16_mmu: not the load/store helpers"
     );
     Ok(if names.contains(ATOM16_EXIT) {
         CpuTier::Base
@@ -1740,7 +1771,7 @@ mod tests {
     use std::path::Path;
     use std::process::Command;
 
-    use super::{break_red, killed_at_limit, link_if_changed, profile_gate};
+    use super::{break_red, killed_at_limit, link_if_changed, profile_gate, tier_of};
 
     /// A real link of the engine link's shape: an object, a thin archive, a full archive and a version script, through a driver script. An unchanged second call does not link, an input rewritten with the same bytes neither; each input kind changed links, and so does an interrupted link's leftover.
     #[test]
@@ -1860,6 +1891,20 @@ mod tests {
         assert!(profile_gate(release, "release").is_ok());
         assert!(profile_gate(dev, "release").is_err());
         assert!(profile_gate("warning: x\n", "release").is_err());
+    }
+
+    /// The names the x86_64 (lse2) and riscv64 (base) helpers hold; another file's symbols are no answer.
+    #[test]
+    fn tier_follows_the_16_byte_load_exit() {
+        let lse2 = ["_TRACE_STORE_ATOM16_FALLBACK_DSTATE", "helper_ld16_mmu"];
+        let base = [
+            "_TRACE_LOAD_ATOM16_OR_EXIT_FALLBACK_DSTATE",
+            "helper_ld16_mmu",
+        ];
+        assert_eq!(tier_of(lse2.into_iter()).unwrap().name(), "lse2");
+        assert_eq!(tier_of(base.into_iter()).unwrap().name(), "base");
+        assert!(tier_of(base[..1].iter().copied()).is_err());
+        assert!(tier_of(std::iter::empty()).is_err());
     }
 
     /// Red needs gate (e)'s own FAIL line: a boot crash printing nothing for (e) is not a red (e).
