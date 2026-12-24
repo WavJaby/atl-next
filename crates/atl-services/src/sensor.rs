@@ -1071,9 +1071,9 @@ mod tests {
         let other = encode_event(1, 0, 43, &[-1.0, 0.0, 9.0]);
         hub.inject("other", 5, &other);
         hub.inject("com.example:atl.tilt", 6, &other);
-        std::thread::sleep(Duration::from_millis(60));
-        let seen = drain_now(&rx);
-        assert!(!seen.is_empty());
+        // what was queued by now, then three more by waiting: the last two are sent after the refusals however late the poll thread runs
+        let mut seen = drain_now(&rx);
+        seen.extend((0..3).map(|_| values_of(&recv_event(&ch, &rx))));
         assert!(
             seen.iter().all(|v| *v == [0.5, 0.0, 9.0]),
             "refused records never reach the app: {seen:?}"
