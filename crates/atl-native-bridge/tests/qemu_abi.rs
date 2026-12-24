@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Q6-1 gate, harness-less (QEMU bridge plan Q6-1): the engine ABI in both directions. The trap side: a guest host call's integer lanes, FP lanes and stack words reach the host, and the host's FP answer returns in the guest's v0. The call side: `call_ex` puts the host's lanes in the guest's registers and stack words, and returns the callee's FP result.
-//! The fixture (`xtask-harness/testdata/qemu-abi/fixture.c`, static) raises BOOT with a table of three entries, which the host calls: `qa_run` (checks x, v, k, r), `qa_sum` (d), `qa_edge` (e).
+//! The fixture (`xtask-harness/testdata/qemu-abi/fixture.c`, static) raises BOOT with a table of three entries, which the host calls: `qa_run` (checks x, v, k, r), `qa_sum` (d), `qa_edge` (e, g).
 //! Env (xtask qemu_abi.rs sets it; unset prints SKIP): ATL_ENGINE_SO (the engine `.so`), ATL_QEMU_ABI_FIXTURE (fixture.c, built static).
-//! Expected values are the fixture's literals, written out here again (never read from the engine): x0..x7 = 0x101 + i, v0..v7 = 1.5 + i and the stack words s0, s1 (x, v, k); the answer 3.25 is no input lane, so `qa_run` returns its bits (r); `qa_sum` returns [`SUM_EXPECT`] (d); `qa_edge` stores [`EDGE_S0`], [`EDGE_S1`] and reads its last six stack words past the mapped page as 0 (e).
-//! Checks: (s) started (BOOT delivered, the thread attached); (x) integer lanes; (v) FP lanes; (k) stack words; (r) the value `qa_run` returned; (d) `call_ex` lanes into `qa_sum`; (e) stack words past the mapped page; (z) `attach_ex` stack size: default 1 MiB, a requested 256 KiB round-trips and holds the guest's sp; (f) after z's detach, a fork returns (QEMU's grace period ends).
+//! Expected values are the fixture's literals, written out here again (never read from the engine): x0..x7 = 0x101 + i, v0..v7 = 1.5 + i and the stack words s0, s1 (x, v, k); the answer 3.25 is no input lane, so `qa_run` returns its bits (r); `qa_sum` returns [`SUM_EXPECT`] (d); `qa_edge` stores [`EDGE_S0`], [`EDGE_S1`] and reads its last six stack words past the mapped page as 0 (e, g).
+//! Checks: (s) started (BOOT delivered, the thread attached); (x) integer lanes; (v) FP lanes; (k) stack words; (r) the value `qa_run` returned; (d) `call_ex` lanes into `qa_sum`; (e) stack words past the mapped page; (g) stack words on a guest PROT_NONE page; (z) `attach_ex` stack size: default 1 MiB, a requested 256 KiB round-trips and holds the guest's sp; (f) after z's detach, a fork returns (QEMU's grace period ends).
 //! Output: `qemu-abi: (x) ok` per check, `(x) FAIL <why>` otherwise, exit 0 when all pass.
 #![allow(clippy::print_stdout, reason = "test harness output is its verdict")]
 
@@ -30,7 +30,7 @@ const SUM_DOUBLES: [f64; 9] = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5];
 /// `qa_sum`'s result. Derivation: the ints read as decimal digits give 123456789; the doubles weighted 2^i give sum (i + 1) / 2 * 2^i over i = 0..=8 = (1/2) * sum k * 2^(k-1) for k = 1..=9 = 4097 / 2 = 2048.5. Total 123458837.5, exact in binary64, so the bits compare.
 const SUM_EXPECT: f64 = 123_458_837.5;
 
-/// Check e, fixture.c `qa_edge`: the two words it stores at its sp.
+/// Checks e and g, fixture.c `qa_edge`: the two words it stores at its sp.
 const EDGE_S0: u64 = 0x0f0e_0d0c_0b0a_0908;
 const EDGE_S1: u64 = 0x1716_1514_1312_1110;
 /// The host page the guest maps. The page after it is host memory the guest does not map.
@@ -50,7 +50,7 @@ const FORK_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// BOOT's payload: the address of the fixture's entry table (`qa_run`, `qa_sum`, `qa_edge`); identity, so the host reads it directly.
 static TABLE: AtomicU64 = AtomicU64::new(0);
-/// The lanes of the gate's last host call (checks x, v, k, e), as the host received them.
+/// The lanes of the gate's last host call (checks x, v, k, e, g), as the host received them.
 static LAST: Mutex<Option<AtlLanes>> = Mutex::new(None);
 
 fn check(letter: char, result: Result<(), String>) -> bool {
@@ -137,18 +137,33 @@ fn check_sum(sum: u64) -> Result<(), String> {
     same("qa_sum v0 bits", lanes.fp[0], SUM_EXPECT.to_bits())
 }
 
-/// Check e: `qa_edge` with its sp 16 bytes below the end of the first host page, only that page mapped. Words 0 and 1 are the stored pair; words 2..16 lie past the mapped page and must read 0, not [`MARKER`].
+/// Check e: the second page is host memory the guest does not map; its words must read 0, not [`MARKER`].
 fn check_edge(edge: u64) -> Result<(), String> {
+    edge_window(edge, two_pages()?)
+}
+
+/// Check g: the second page is what a guest `mmap(PROT_NONE)` makes (a stack guard): PROT_NONE on the host, tracked by QEMU without READ. A read of it is a host SIGSEGV in the engine, which ends the gate.
+fn check_guard(edge: u64) -> Result<(), String> {
     let base = two_pages()?;
+    let guard = base + PAGE;
+    // SAFETY: the second page of two_pages' mapping, which nothing else uses.
+    if unsafe { libc::mprotect(guard as *mut libc::c_void, PAGE, libc::PROT_NONE) } != 0 {
+        return Err(format!("mprotect: {}", std::io::Error::last_os_error()));
+    }
+    qemu::CROSSING.map(guard, PAGE, 0)?;
+    edge_window(edge, base)
+}
+
+/// `qa_edge` with its sp 16 bytes below the end of the page at `base`, which is mapped for the guest here. Words 0 and 1 are the stored pair; words 2..16 lie on the next page and must read 0.
+fn edge_window(edge: u64, base: usize) -> Result<(), String> {
     qemu::CROSSING.map(base, PAGE, PROT_READ | PROT_WRITE)?;
     let mut lanes = AtlLanes::default();
     lanes.regs[0] = (base + PAGE - 16) as u64;
     qemu::call_ex(edge, &mut lanes);
     let seen = LAST.lock().expect("last").take().unwrap_or_default().stack;
     same("stack words 0..2", [seen[0], seen[1]], [EDGE_S0, EDGE_S1])?;
-    // the aarch64 engine reads all sixteen words of the window; every one past the page reads 0
     same(
-        "stack words 2..16 past the mapped page",
+        "stack words 2..16 past the readable page",
         seen[2..].to_vec(),
         vec![0; atl_engine_api::LANE_STACK - 2],
     )
@@ -242,6 +257,7 @@ fn checks([run, sum, edge]: [u64; 3]) -> bool {
     ok &= check('r', same("qa_run returned", returned, ANSWER.to_bits()));
     ok &= check('d', check_sum(sum));
     ok &= check('e', check_edge(edge));
+    ok &= check('g', check_guard(edge));
     ok
 }
 
