@@ -171,6 +171,9 @@ impl Build {
             args.push("--extra-cflags=-fPIC".to_owned());
             // the PIC build is the shipped engine `.so`; the plain executable is a gate tool and keeps its configuration (and its cached build). `--extra-cflags` reaches meson's c_args and cpp_args (configure: EXTRA_CFLAGS, EXTRA_CXXFLAGS), one flag each as configure appends them
             args.extend(self.path_maps.iter().map(|m| format!("--extra-cflags={m}")));
+            // dispatch cost: the engine's per-thread state (`current_cpu`, the RCU reader, the jump cache) is read on every TB lookup. initial-exec TLS makes each access one load from the thread pointer instead of a `__tls_get_addr` call (the block is 384 B on riscv64; it comes out of glibc's 1664 B static-TLS surplus, shared with the GL driver, and a process loads one engine); LTO inlines the small cross-file helpers on the lookup path (`curr_cflags`, `get_ptr_rcu_reader`, `arm_get_tb_cpu_state`). The stack protector stays: without it no gain outside the run noise (sifive, Temple Run), and this library runs untrusted code
+            args.push("--extra-cflags=-ftls-model=initial-exec".to_owned());
+            args.push("--enable-lto".to_owned());
         }
         args
     }
@@ -752,6 +755,25 @@ mod tests {
         let args = b.configure_args();
         assert!(args.contains(&"--disable-pie".to_owned()));
         assert!(args.contains(&"--extra-cflags=-fPIC".to_owned()));
+    }
+
+    /// The shipped (PIC) engine takes the dispatch-cost flags; the plain gate executable keeps its configuration and cached build.
+    #[test]
+    fn only_the_pic_build_takes_the_dispatch_cost_flags() {
+        let flags = ["--extra-cflags=-ftls-model=initial-exec", "--enable-lto"];
+        let mut b = build("aarch64");
+        let plain = b.configure_args();
+        for f in flags {
+            assert!(!plain.contains(&f.to_owned()), "{f} in the plain build");
+        }
+        b.pic = true;
+        let pic = b.configure_args();
+        for f in flags {
+            assert!(
+                pic.contains(&f.to_owned()),
+                "{f} missing from the pic build"
+            );
+        }
     }
 
     /// The shipped (PIC) build maps the build machine's workspace out of its objects, one `--extra-cflags` per flag; the plain gate executable keeps its configuration.
