@@ -5348,6 +5348,77 @@ mod tests {
     }
 
     /// A portal change reaches the waiting services call: a wait returns the new value (at once when it already differs), and the run's end releases a wait with none.
+    /// A host with no default route: `proxy` answers each proxy request in turn (None = refused), `route` is the default network.
+    struct FakeNetwork {
+        route: Option<atl_platform_host::DefaultNetwork>,
+        proxy: Mutex<Vec<Option<atl_platform_host::DefaultNetwork>>>,
+    }
+
+    impl atl_platform_host::NetworkSource for FakeNetwork {
+        fn default_network(
+            &self,
+        ) -> Result<Option<atl_platform_host::DefaultNetwork>, atl_platform_host::NetworkError>
+        {
+            Ok(self.route.clone())
+        }
+        fn proxy_network(
+            &self,
+        ) -> Result<Option<atl_platform_host::DefaultNetwork>, atl_platform_host::NetworkError>
+        {
+            match self.proxy.lock().expect("unshared").pop() {
+                Some(Some(n)) => Ok(Some(n)),
+                Some(None) => Err(atl_platform_host::NetworkError("refused".into())),
+                None => panic!("asked once more than expected"),
+            }
+        }
+        fn watch(
+            &self,
+            _: std::sync::mpsc::Sender<()>,
+        ) -> Result<(), atl_platform_host::NetworkError> {
+            Ok(())
+        }
+    }
+
+    fn a_network(interface: &str) -> atl_platform_host::DefaultNetwork {
+        atl_platform_host::DefaultNetwork {
+            interface: interface.into(),
+            hw_address: None,
+            mtu: None,
+            gateways: Vec::new(),
+            dns: Vec::new(),
+            search: None,
+            connectivity: atl_platform_host::Connectivity::Full,
+            metered: false,
+            proxy: None,
+        }
+    }
+
+    /// Two refused requests are no network, the third's answer is one, and it stands without another request; a routed host never asks the proxy.
+    #[test]
+    fn a_proxy_only_host_is_online_after_a_request_succeeded() {
+        let follow = |source: FakeNetwork| {
+            let network = FollowedNetwork::new(routed_network(&source));
+            let first = network.get();
+            // no change ever comes; the closed channel ends the loop once nothing is left to retry
+            let (_, changed) = channel();
+            follow_network(&source, &changed, &network, Duration::from_millis(1));
+            (first, network.get())
+        };
+        let refused = FakeNetwork {
+            route: None,
+            proxy: Mutex::new(vec![Some(a_network("lo")), None, None]),
+        };
+        assert_eq!(follow(refused), (None, Some(a_network("lo"))));
+        let routed = FakeNetwork {
+            route: Some(a_network("eth0")),
+            proxy: Mutex::new(Vec::new()),
+        };
+        assert_eq!(
+            follow(routed),
+            (Some(a_network("eth0")), Some(a_network("eth0")))
+        );
+    }
+
     #[test]
     fn a_portal_change_answers_the_night_wait_and_the_end_releases_it() {
         use atl_platform_host::ColorScheme;

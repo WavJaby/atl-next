@@ -9,6 +9,7 @@ pub mod bridge;
 pub mod cookies;
 #[allow(unsafe_code)]
 mod jni;
+mod proxy;
 mod settings;
 pub mod ua;
 

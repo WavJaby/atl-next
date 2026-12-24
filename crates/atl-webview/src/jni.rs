@@ -17,7 +17,7 @@ use atl_looper::{LooperApi, Poster};
 
 use atl_platform_ui::webview::{
     ClaimReply, InputClaim, LoadError, NavigationRequest, PopupToken, PromptReply, SettingValue,
-    WebEngine as _, WebEvent, WebSetting, WebView as _,
+    WebEngine as _, WebEvent, WebProxy, WebSetting, WebView as _,
 };
 use atl_platform_ui::{PlatformWebEngine, PlatformWebView};
 
@@ -815,6 +815,7 @@ pub extern "C" fn Java_com_android_webview_chromium_WebViewChromiumFactoryProvid
     // CookieManager.setAcceptThirdPartyCookies javadoc: apps targeting KITKAT (19) or below allow them by default, LOLLIPOP (21) and later do not
     let third_party = app.target_sdk < 21;
     crate::cookies::start();
+    sync_proxy(env);
     // the defaults reach the engine before the page can load; the user agent is the device's string (S5)
     let settings = Settings::new(app);
     for (which, value) in settings.engine_values() {
@@ -886,6 +887,45 @@ pub extern "C" fn Java_com_android_webview_chromium_WebViewChromiumFactoryProvid
         .provider
         .set(jni_call!(env, NewWeakGlobalRef, obj) as usize);
     obj
+}
+
+/// Gives the engine the process's proxy properties when they changed since the last call ([`crate::proxy`]). Calls Java: no exception pending.
+fn sync_proxy(env: Env) {
+    static APPLIED: Mutex<Option<Option<WebProxy>>> = Mutex::new(None);
+    let property = |name: &CStr| -> Option<String> {
+        let c = jni_call!(env, FindClass, c"java/lang/System".as_ptr());
+        let get = jni_call!(
+            env,
+            GetStaticMethodID,
+            c,
+            c"getProperty".as_ptr(),
+            c"(Ljava/lang/String;)Ljava/lang/String;".as_ptr()
+        );
+        let key = jni_call!(env, NewStringUTF, name.as_ptr());
+        let value = jni_call!(env, CallStaticObjectMethodA, c, get, [l(key)].as_ptr());
+        let text = if value.is_null() {
+            None
+        } else {
+            string(env, value)
+        };
+        for o in [value, key, c] {
+            delete_local(env, o);
+        }
+        text
+    };
+    let now = crate::proxy::of_properties(
+        property(c"http.proxyHost").as_deref(),
+        property(c"http.proxyPort").as_deref(),
+        property(c"http.nonProxyHosts").as_deref(),
+    );
+    let mut applied = APPLIED.lock().unwrap_or_else(|p| p.into_inner());
+    if applied.as_ref() == Some(&now) {
+        return;
+    }
+    match PlatformWebEngine::set_proxy(now.as_ref()) {
+        Ok(()) => *applied = Some(now),
+        Err(e) => tracing::error!("webview: proxy not set: {e}"),
+    }
 }
 
 /// One engine event on the WebView's thread (posted there by the sink), to the app's clients in the engine's order (onPageStarted first; title/progress as they come).
@@ -1077,6 +1117,7 @@ fn on_event(shared: &Shared, ev: WebEvent) {
 /// WebViewClient.shouldOverrideUrlLoading(WebView, WebResourceRequest) for a navigation the page, the user or a redirect started: true = the app took the URL. The app's client, or the provider's
 /// default instance (WebView.getWebViewClient's "default client if not yet set", whose answer is false). An exception the client throws is raised on the UI thread after the answer: false.
 fn on_navigation(env: Env, shared: &Shared, r: &NavigationRequest) -> bool {
+    sync_proxy(env);
     let provider = jni_call!(env, NewLocalRef, shared.provider.get() as Obj);
     if provider.is_null() {
         return false; // the app's WebView was collected
@@ -1805,6 +1846,7 @@ provider_native!(Java_com_android_webview_chromium_WebViewProviderImpl_loadUrl, 
                 Some(script) => n.view.evaluate_javascript(&script, Box::new(|_| {})),
                 None => {
                     n.shared.mirror.borrow_mut().seed(&u);
+                    sync_proxy(env);
                     n.view.load_uri(&u)
                 }
             }
@@ -1818,6 +1860,7 @@ provider_native!(Java_com_android_webview_chromium_WebViewProviderImpl_loadData,
     let data = string(env, data).unwrap_or_default();
     let url = bridge::data_url(&data, string(env, mime).as_deref(), string(env, encoding).as_deref());
     n.shared.mirror.borrow_mut().seed(&url);
+    sync_proxy(env);
     n.view.load_uri(&url);
 });
 
@@ -1836,11 +1879,13 @@ provider_native!(Java_com_android_webview_chromium_WebViewProviderImpl_loadDataW
         Some(b) if b.starts_with("data:") => {
             let url = bridge::data_url(&data, mime.as_deref(), encoding.as_deref());
             n.shared.mirror.borrow_mut().seed(&url);
+            sync_proxy(env);
             n.view.load_uri(&url);
         }
         b => {
             let base = b.as_deref().unwrap_or("about:blank");
             n.shared.mirror.borrow_mut().seed(base);
+            sync_proxy(env);
             n.view.load_bytes(
                 data.as_bytes(),
                 mime.as_deref().filter(|m| !m.is_empty()).unwrap_or("text/html"),
@@ -1899,6 +1944,7 @@ provider_native!(Java_com_android_webview_chromium_WebViewProviderImpl_stopLoadi
 provider_native!(Java_com_android_webview_chromium_WebViewProviderImpl_reload, (env, n) -> () = (), {
     started(n);
     let _ = env;
+    sync_proxy(env);
     n.view.reload();
 });
 
@@ -1910,6 +1956,7 @@ provider_native!(Java_com_android_webview_chromium_WebViewProviderImpl_canGoBack
 provider_native!(Java_com_android_webview_chromium_WebViewProviderImpl_goBackOrForward, (env, n, steps: i32) -> () = (), {
     started(n);
     let _ = env;
+    sync_proxy(env);
     n.shared.mirror.borrow_mut().go(steps);
     n.view.go_back_or_forward(steps);
 });

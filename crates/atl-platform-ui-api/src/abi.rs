@@ -1490,4 +1490,6 @@ pub struct WebViewVtable {
         unsafe extern "C" fn(cookies: CookieList, done: SendCallback<bool>) -> bool,
     /// `WebEngine::set_cookie_policy`; as `cookies_watch`.
     pub cookies_policy: unsafe extern "C" fn(policy: CookiePolicy) -> bool,
+    /// `WebEngine::set_proxy`: `uri` empty = no proxy; `direct[..len]` lent for the call. As `cookies_policy`.
+    pub proxy_set: unsafe extern "C" fn(uri: Str, direct: *const Str, len: usize) -> bool,
 }
