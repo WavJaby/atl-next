@@ -855,7 +855,7 @@ fn engine_so(
             "the boot gate is green with QEMU's default CPU".to_owned(),
         ));
     }
-    let other = cpu_tier(b)?.other();
+    let other = cpu_tier(root, b)?.other();
     let inverted = engine_staticlib(root, b, &out, "cpu-tier", Some("cpu-tier"))?;
     let inverted = engine_link(b, &inverted, &out, "cpu-tier.so", engine_abi::TLS_EXPORTS)?;
     if boot_gate(root, b, &out, "cpu-tier", &inverted, &boot, entry).is_ok() {
@@ -1255,7 +1255,7 @@ fn boot_gate(
     boot: &Path,
     entry: u64,
 ) -> Result<()> {
-    let tier = cpu_tier(b)?;
+    let tier = cpu_tier(root, b)?;
     boot_gate_of(
         root,
         b,
@@ -1292,18 +1292,32 @@ impl CpuTier {
     }
 }
 
-/// The tier build `b`'s engine must run: base where QEMU's compiled helper still holds the exit of an aligned 16-byte load ([`ATOM16_EXIT`]), lse2 where the compiler removed it. Read from the object, so not the engine's predicate asked twice.
+/// The tier build `b`'s engine must run: base where QEMU's compiled helper still holds the exit of an aligned 16-byte load ([`ATOM16_EXIT`]), lse2 where the compiler removed it. Read from the object the engine links, so not the engine's predicate asked twice.
+/// The PIC build's objects are LLVM bitcode (`--enable-lto`), which no ELF reader parses: llvm-nm prints the symbols of either form. Not the linked `.so`: there the reference is inlined away and the event's variable stays defined on every tier.
 /// A host whose 16-byte atomics QEMU tests at run time (loongarch64) would keep the exit; none is a host row.
-pub(crate) fn cpu_tier(b: &Build) -> Result<CpuTier> {
+pub(crate) fn cpu_tier(root: &Path, b: &Build) -> Result<CpuTier> {
     let path = b.build_dir().join(USER_EXEC_O);
-    let data = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-    let file =
-        object::File::parse(&*data).with_context(|| format!("parsing {}", path.display()))?;
-    let names: BTreeSet<&str> = file.symbols().filter_map(|s| s.name().ok()).collect();
+    let nm = deps::llvm_tool(root, "nm")?;
+    let out = Command::new(&nm)
+        .arg("--format=just-symbols")
+        .arg(&path)
+        .output()
+        .with_context(|| format!("running {nm}"))?;
+    ensure!(
+        out.status.success(),
+        "{nm} {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    tier_of(&String::from_utf8(out.stdout)?).with_context(|| path.display().to_string())
+}
+
+/// [`cpu_tier`] of the helpers' symbol names, one per line.
+fn tier_of(symbols: &str) -> Result<CpuTier> {
+    let names: BTreeSet<&str> = symbols.lines().collect();
     ensure!(
         names.contains("helper_ld16_mmu"),
-        "{}: no helper_ld16_mmu: not the load/store helpers",
-        path.display()
+        "no helper_ld16_mmu: not the load/store helpers"
     );
     Ok(if names.contains(ATOM16_EXIT) {
         CpuTier::Base
@@ -1473,7 +1487,7 @@ fn break_red(stdout: &str, g: char, exit_ok: bool) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{break_red, killed_at_limit, profile_gate};
+    use super::{break_red, killed_at_limit, profile_gate, tier_of};
 
     /// Cargo's own `Finished` line names the profile; only the product profile passes, and a log without the line is red.
     #[test]
@@ -1484,6 +1498,17 @@ mod tests {
         assert!(profile_gate(release, "release").is_ok());
         assert!(profile_gate(dev, "release").is_err());
         assert!(profile_gate("warning: x\n", "release").is_err());
+    }
+
+    /// Names as llvm-nm prints them for the x86_64 (lse2) and riscv64 (base) helpers; another file's symbols are no answer.
+    #[test]
+    fn tier_follows_the_16_byte_load_exit() {
+        let lse2 = "_TRACE_STORE_ATOM16_FALLBACK_DSTATE\nhelper_ld16_mmu\n";
+        let base = "_TRACE_LOAD_ATOM16_OR_EXIT_FALLBACK_DSTATE\nhelper_ld16_mmu\n";
+        assert_eq!(tier_of(lse2).unwrap().name(), "lse2");
+        assert_eq!(tier_of(base).unwrap().name(), "base");
+        assert!(tier_of("_TRACE_LOAD_ATOM16_OR_EXIT_FALLBACK_DSTATE\n").is_err());
+        assert!(tier_of("").is_err());
     }
 
     /// Red needs gate (e)'s own FAIL line: a boot crash printing nothing for (e) is not a red (e).

@@ -259,9 +259,6 @@ fn cross_host(root: &Path, arches: &arches::Arches, host: &str) -> Result<Option
         "cross host {host}: {}",
         problems.join("; ")
     );
-    // the llvm row names llvm-ar-<major>; its siblings share the suffix
-    let ar = deps::binary(root, "llvm")?;
-    let tool = |name: &str| ar.replacen("llvm-ar", &format!("llvm-{name}"), 1);
     let tools = [
         ("AR", "ar"),
         ("NM", "nm"),
@@ -270,8 +267,8 @@ fn cross_host(root: &Path, arches: &arches::Arches, host: &str) -> Result<Option
         ("OBJCOPY", "objcopy"),
     ]
     .into_iter()
-    .map(|(var, name)| (var.to_owned(), tool(name)))
-    .collect();
+    .map(|(var, name)| Ok((var.to_owned(), deps::llvm_tool(root, name)?)))
+    .collect::<Result<_>>()?;
     Ok(Some(Cross {
         host: host.to_owned(),
         cpu: row.meson_cpu_family.clone(),
