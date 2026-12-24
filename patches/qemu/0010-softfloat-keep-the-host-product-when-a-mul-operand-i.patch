@@ -1,0 +1,297 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Thu, 24 Dec 2026 13:54:39 +0800
+Subject: [PATCH] softfloat: keep the host product when a mul operand is zero
+
+float32_mul and float64_mul shared the post check of add and sub: a
+result no larger than the smallest normal went to the soft path unless
+both operands were zero. A product with exactly one zero operand is
+zero, so it always took that path, though it is exact and raises no
+flag. A zero lane is routine in matrix math.
+
+Give mul its own check: only a tiny product of two normals may have
+underflowed. float32_muladd already handles a zero operand on the host.
+Add and sub keep the shared check.
+
+tests/unit/test-softfloat-hard compares the host path with the soft
+path, bits and flags, for add, sub and mul: every pair of operand
+classes, zeros against normals of every exponent, random normals, with
+and without flushing. tests/fp clears the flags before each operation,
+so it never reaches the host path.
+
+Upstream-Status: Pending
+Patch-Reason: the cost is in QEMU's own floating-point code, which no launcher, loader or environment can change.
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: GPL-2.0-or-later AND LicenseRef-SoftFloat-2a AND BSD-3-Clause AND GPL-2.0-or-later
+ fpu/softfloat.c                  |  24 +++-
+ tests/unit/meson.build           |   1 +
+ tests/unit/test-softfloat-hard.c | 202 +++++++++++++++++++++++++++++++
+ 3 files changed, 225 insertions(+), 2 deletions(-)
+ create mode 100644 tests/unit/test-softfloat-hard.c
+
+diff --git a/fpu/softfloat.c b/fpu/softfloat.c
+index bc244a44ffb018b45432de46cd96ab0974e9765c..1e5a50a568050ebbad1bf6ac9f72b5e3588d58c5 100644
+--- a/fpu/softfloat.c
++++ b/fpu/softfloat.c
+@@ -1855,18 +1855,38 @@ static double hard_f64_mul(double a, double b)
+     return a * b;
+ }
+ 
++/*
++ * The product of a zero and a zero or normal is an exact zero that raises
++ * no flag: only a tiny product of two normals can underflow.
++ */
++static bool f32_mul_post(union_float32 a, union_float32 b)
++{
++    if (QEMU_HARDFLOAT_2F32_USE_FP) {
++        return !(fpclassify(a.h) == FP_ZERO || fpclassify(b.h) == FP_ZERO);
++    }
++    return !(float32_is_zero(a.s) || float32_is_zero(b.s));
++}
++
++static bool f64_mul_post(union_float64 a, union_float64 b)
++{
++    if (QEMU_HARDFLOAT_2F64_USE_FP) {
++        return !(fpclassify(a.h) == FP_ZERO || fpclassify(b.h) == FP_ZERO);
++    }
++    return !(float64_is_zero(a.s) || float64_is_zero(b.s));
++}
++
+ float32 QEMU_FLATTEN
+ float32_mul(float32 a, float32 b, float_status *s)
+ {
+     return float32_gen2(a, b, s, hard_f32_mul, soft_f32_mul,
+-                        f32_is_zon2, f32_addsubmul_post);
++                        f32_is_zon2, f32_mul_post);
+ }
+ 
+ float64 QEMU_FLATTEN
+ float64_mul(float64 a, float64 b, float_status *s)
+ {
+     return float64_gen2(a, b, s, hard_f64_mul, soft_f64_mul,
+-                        f64_is_zon2, f64_addsubmul_post);
++                        f64_is_zon2, f64_mul_post);
+ }
+ 
+ float64 float64r32_mul(float64 a, float64 b, float_status *status)
+diff --git a/tests/unit/meson.build b/tests/unit/meson.build
+index 885df4c0d686d6a7b2c0b543a9c06c376a004518..ed86e4bf676e4aada83fd241225da12c0decb910 100644
+--- a/tests/unit/meson.build
++++ b/tests/unit/meson.build
+@@ -50,6 +50,7 @@ tests = {
+   'test-interval-tree': [],
+   'test-fifo': [],
+   'test-envlist': [],
++  'test-softfloat-hard': ['../../fpu/softfloat.c'],
+ }
+ 
+ if have_system or have_tools
+diff --git a/tests/unit/test-softfloat-hard.c b/tests/unit/test-softfloat-hard.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..a1f0fe60fb7fc6fb5cad345e88f1be8009cd8ffb
+--- /dev/null
++++ b/tests/unit/test-softfloat-hard.c
+@@ -0,0 +1,202 @@
++/*
++ * Hardfloat against softfloat: float32/float64 add, sub and mul must give
++ * the same bits and flags whether or not they may use the host FPU.
++ *
++ * softfloat.c uses the host FPU only while float_flag_inexact is already
++ * set. Each pair therefore runs twice, with that flag preset (hard path)
++ * and with no flag set (soft path). Inexact itself is not compared: the
++ * hard path starts with it. tests/fp clears the flags before every
++ * operation and so never reaches the hard path.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "fpu/softfloat.h"
++
++#define RANDOM_PAIRS 5000000
++
++typedef float32 (*op32_fn)(float32, float32, float_status *);
++typedef float64 (*op64_fn)(float64, float64, float_status *);
++
++typedef struct {
++    const char *name;
++    op32_fn f32;
++    op64_fn f64;
++} Op;
++
++static const Op ops[] = {
++    { "mul", float32_mul, float64_mul },
++    { "add", float32_add, float64_add },
++    { "sub", float32_sub, float64_sub },
++};
++
++/* Magnitudes; each is used with both signs. */
++static const uint32_t class32[] = {
++    0x00000000,             /* zero */
++    0x00000001, 0x007fffff, /* denormal: smallest, largest */
++    0x00800000, 0x00800001, /* normal: smallest, next */
++    0x1fffffff, 0x20000000, /* products around the smallest normal */
++    0x3f7fffff, 0x3f800000, 0x3f800001, /* around one */
++    0x5f7fffff, 0x5f800000, /* products around the largest normal */
++    0x7f7fffff,             /* largest normal */
++    0x7f800000,             /* infinity */
++    0x7fc00000, 0x7fc12345, /* quiet NaN */
++    0x7f800001, 0x7fa54321, /* signaling NaN */
++};
++
++static const uint64_t class64[] = {
++    0x0000000000000000ull,
++    0x0000000000000001ull, 0x000fffffffffffffull,
++    0x0010000000000000ull, 0x0010000000000001ull,
++    0x1fffffffffffffffull, 0x2000000000000000ull,
++    0x3fefffffffffffffull, 0x3ff0000000000000ull, 0x3ff0000000000001ull,
++    0x5fefffffffffffffull, 0x5ff0000000000000ull,
++    0x7fefffffffffffffull,
++    0x7ff0000000000000ull,
++    0x7ff8000000000000ull, 0x7ff8123456789abcull,
++    0x7ff0000000000001ull, 0x7ff4cba987654321ull,
++};
++
++/* Fixed seed: a failure repeats. */
++static uint64_t rng_state = 0x9e3779b97f4a7c15ull;
++
++static uint64_t rng(void)
++{
++    rng_state ^= rng_state << 13;
++    rng_state ^= rng_state >> 7;
++    rng_state ^= rng_state << 17;
++    return rng_state;
++}
++
++static uint32_t random_normal32(void)
++{
++    uint64_t r = rng();
++    uint32_t exp = 1 + (r >> 32) % 254;
++
++    return ((uint32_t)r & 0x807fffff) | exp << 23;
++}
++
++static uint64_t random_normal64(void)
++{
++    uint64_t exp = 1 + rng() % 2046;
++
++    return (rng() & 0x800fffffffffffffull) | exp << 52;
++}
++
++/* The Arm FPSR/FPCR behaviour, FZ as given. */
++static float_status status(bool fz, int flags)
++{
++    float_status s = { };
++
++    set_float_rounding_mode(float_round_nearest_even, &s);
++    set_float_detect_tininess(float_tininess_before_rounding, &s);
++    set_float_ftz_detection(float_ftz_before_rounding, &s);
++    set_float_2nan_prop_rule(float_2nan_prop_s_ab, &s);
++    set_float_default_nan_pattern(0b01000000, &s);
++    set_flush_to_zero(fz, &s);
++    set_flush_inputs_to_zero(fz, &s);
++    set_float_exception_flags(flags, &s);
++    return s;
++}
++
++static void check32(const Op *op, uint32_t a, uint32_t b, bool fz)
++{
++    float_status hs = status(fz, float_flag_inexact);
++    float_status ss = status(fz, 0);
++    uint32_t hard = float32_val(op->f32(make_float32(a), make_float32(b), &hs));
++    uint32_t soft = float32_val(op->f32(make_float32(a), make_float32(b), &ss));
++    int hf = get_float_exception_flags(&hs) & ~float_flag_inexact;
++    int sf = get_float_exception_flags(&ss) & ~float_flag_inexact;
++
++    if (hard != soft || hf != sf) {
++        g_error("f32 %s fz=%d %08x %08x: hard %08x flags %x, "
++                "soft %08x flags %x", op->name, fz, a, b, hard, hf, soft, sf);
++    }
++}
++
++static void check64(const Op *op, uint64_t a, uint64_t b, bool fz)
++{
++    float_status hs = status(fz, float_flag_inexact);
++    float_status ss = status(fz, 0);
++    uint64_t hard = float64_val(op->f64(make_float64(a), make_float64(b), &hs));
++    uint64_t soft = float64_val(op->f64(make_float64(a), make_float64(b), &ss));
++    int hf = get_float_exception_flags(&hs) & ~float_flag_inexact;
++    int sf = get_float_exception_flags(&ss) & ~float_flag_inexact;
++
++    if (hard != soft || hf != sf) {
++        g_error("f64 %s fz=%d %016" PRIx64 " %016" PRIx64
++                ": hard %016" PRIx64 " flags %x, soft %016" PRIx64 " flags %x",
++                op->name, fz, a, b, hard, hf, soft, sf);
++    }
++}
++
++/* Every pair of classes, both signs of each operand. */
++static void test_classes(gconstpointer data)
++{
++    const Op *op = data;
++
++    for (int fz = 0; fz < 2; fz++) {
++        for (int i = 0; i < 2 * ARRAY_SIZE(class32); i++) {
++            for (int j = 0; j < 2 * ARRAY_SIZE(class32); j++) {
++                check32(op, class32[i / 2] | (uint32_t)(i & 1) << 31,
++                        class32[j / 2] | (uint32_t)(j & 1) << 31, fz);
++            }
++        }
++        for (int i = 0; i < 2 * ARRAY_SIZE(class64); i++) {
++            for (int j = 0; j < 2 * ARRAY_SIZE(class64); j++) {
++                check64(op, class64[i / 2] | (uint64_t)(i & 1) << 63,
++                        class64[j / 2] | (uint64_t)(j & 1) << 63, fz);
++            }
++        }
++    }
++}
++
++/* A zero of either sign on either side of normals of every exponent. */
++static void test_zero_normal(gconstpointer data)
++{
++    const Op *op = data;
++
++    for (int i = 0; i < 1 << 20; i++) {
++        uint32_t z32 = (uint32_t)(i & 1) << 31;
++        uint64_t z64 = (uint64_t)(i & 1) << 63;
++        uint32_t n32 = (random_normal32() & 0x807fffff)
++                       | (uint32_t)(1 + (i >> 2) % 254) << 23;
++        uint64_t n64 = (random_normal64() & 0x800fffffffffffffull)
++                       | (uint64_t)(1 + (i >> 2) % 2046) << 52;
++        bool fz = i & 2;
++
++        check32(op, z32, n32, fz);
++        check32(op, n32, z32, fz);
++        check64(op, z64, n64, fz);
++        check64(op, n64, z64, fz);
++    }
++}
++
++static void test_random(gconstpointer data)
++{
++    const Op *op = data;
++
++    for (int i = 0; i < RANDOM_PAIRS; i++) {
++        check32(op, random_normal32(), random_normal32(), i & 1);
++        check64(op, random_normal64(), random_normal64(), i & 1);
++    }
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    for (int i = 0; i < ARRAY_SIZE(ops); i++) {
++        g_autofree char *classes = g_strdup_printf("/softfloat-hard/%s/classes",
++                                                   ops[i].name);
++        g_autofree char *zero = g_strdup_printf("/softfloat-hard/%s/zero-normal",
++                                                ops[i].name);
++        g_autofree char *random = g_strdup_printf("/softfloat-hard/%s/random",
++                                                  ops[i].name);
++
++        g_test_add_data_func(classes, &ops[i], test_classes);
++        g_test_add_data_func(zero, &ops[i], test_zero_normal);
++        g_test_add_data_func(random, &ops[i], test_random);
++    }
++    return g_test_run();
++}

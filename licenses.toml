@@ -841,3 +841,7 @@ reason = "enum header with no notice; its Android.bp names default_applicable_li
 # QEMU's LICENSE: "Source files with no licensing information are released under the GNU General
 # Public License, version 2 or (at your option) any later version."
 unlabelled = "GPL-2.0-or-later"
+
+[upstream.qemu.paths."fpu/softfloat.c"]
+licence = "LicenseRef-SoftFloat-2a AND BSD-3-Clause AND GPL-2.0-or-later"
+reason = "its header names three licences for its portions: John R. Hauser's SoftFloat release 2a notice (no SPDX id; derivative works allowed, also commercial, if they are marked and keep the notice), a BSD 3-clause text, GPL version 2 or later"

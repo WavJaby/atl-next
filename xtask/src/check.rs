@@ -67,7 +67,7 @@ enum Step {
     Runtimes,
     /// clippy + unit tests on the packages that link converter modules (feature `converter`), against the native out dir's graph; skipped without one
     ConverterPackages,
-    /// clippy on atl-qemu-engine with features `qemu` and `engine-so` (the engine `.so`'s staticlib) against the build dir's `-fPIC` QEMU build of each `native_bridge` guest of the build machine's host row (`xtask native --for all-gates` builds them, so a land's base holds them), brought current first (rebuilt when the base configured it for other sources); a guest without one is named and not checked
+    /// clippy on atl-qemu-engine with features `qemu` and `engine-so` (the engine `.so`'s staticlib) against the build dir's `-fPIC` QEMU build of each `native_bridge` guest of the build machine's host row (`xtask native --for all-gates` builds them, so a land's base holds them), brought current first (rebuilt when the base configured it for other sources), and patches/qemu's softfloat unit test (host FPU path against soft path) built and run in the first of them; a guest without one is named and not checked
     EnginePackages,
     /// the runtime gates listed in xtask-harness check_gates.rs `ROWS` (deterministic on a build machine, each well under a minute), each as `cargo xtask test` runs it, on the native out dir: among them gl-proxies, drive-tap, host-fonts and gtk-imports; a row with nothing to check here is named on the step's skip line; skipped without a native out dir
     Gates,
@@ -620,7 +620,7 @@ const ENGINE_BUILDS: [(&str, &str); 2] = [("qemu", "--all-targets"), ("engine-so
 /// [`engine_packages`]' cargo target dir under the out dir (out_prune's roots): apart from `<out>/cargo`, as its build script reads `ATL_QEMU_BUILD`; guests alternate there, rerunning only atl-qemu-engine's.
 pub const ENGINE_TARGET_DIR: &str = "cargo-engine";
 
-/// clippy on atl-qemu-engine per [`ENGINE_BUILDS`] against each build-machine `native_bridge` guest's PIC QEMU build in `out` (native.rs `engine_pic`), brought current first ([`bring_held`]). A guest whose build `out` lacks (a base from before native built them) is named, not checked.
+/// clippy on atl-qemu-engine per [`ENGINE_BUILDS`] against each build-machine `native_bridge` guest's PIC QEMU build in `out` (native.rs `engine_pic`), brought current first ([`bring_held`]); the first of them also builds and runs patches/qemu's softfloat test. A guest whose build `out` lacks (a base from before native built them) is named, not checked.
 fn engine_packages(root: &Path, out: &Path) -> Result<Option<String>> {
     let arches = arches::load(root)?;
     let (build, _) = arches::build_machine(root, &arches)?;
@@ -644,13 +644,16 @@ fn engine_packages(root: &Path, out: &Path) -> Result<Option<String>> {
         .collect();
     let target = out.join(ENGINE_TARGET_DIR);
     let target = target.to_str().context("engine target dir is not UTF-8")?;
-    if !held.is_empty() {
+    if let Some(first) = held.first() {
+        let softfloat = crate::qemu::build_softfloat_test(root, first)?;
         let ws = Layout::of(root)?.workspace().to_owned();
         let grant = build_pool::acquire(&ws, root, Class::Cargo)?;
         eprintln!(
             "check: engine-packages pool {} cpu {} of {}",
             grant.class, grant.cpu, grant.cpu_of
         );
+        crate::qemu::run_softfloat_test(&softfloat)?;
+        eprintln!("engine-packages: softfloat ok");
         for b in &held {
             let arch = &b.arch;
             let env = [(

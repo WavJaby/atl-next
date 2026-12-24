@@ -394,15 +394,15 @@ fn remove_if_present(path: &Path) -> Result<()> {
     }
 }
 
-/// Builds `qemu-<target>` (incremental) with ninja, `jobs` wide (the grant's CPU slots).
-fn ninja(b: &Build, jobs: u32) -> Result<()> {
+/// Builds `target` (incremental) with ninja, `jobs` wide (the grant's CPU slots).
+fn ninja(b: &Build, target: &str, jobs: u32) -> Result<()> {
     let log = b.dir.join("ninja.log");
     let status = Command::new(&b.ninja)
         .arg("-j")
         .arg(jobs.to_string())
         .arg("-C")
         .arg(b.build_dir())
-        .arg(b.exe_name())
+        .arg(target)
         .stdout(File::create(&log)?)
         .stderr(File::options().append(true).open(&log)?)
         .status()
@@ -442,33 +442,58 @@ fn check_version(b: &Build) -> Result<()> {
     Ok(())
 }
 
-/// Configures and builds under one grant when there is work, then checks the version. Returns the executable.
+/// Configures and builds `target` under one grant when there is work.
 /// Freshness is checked first without a grant (`ninja_work`), so an up-to-date engine (every run-apk launch of a built tree) never queues behind other checkouts' heavy builds: nothing to do takes no class; only always-stale edges (the version header, restat stops there) take `light`, which bypasses the queue for one free slot; real work in a configured graph is warm (native-incr), a (re)configure cold (native-full), as native.rs picks its class.
-pub fn execute(root: &Path, b: &Build) -> Result<PathBuf> {
+fn bring(root: &Path, b: &Build, target: &str) -> Result<()> {
     let ws = Layout::of(root)?.workspace().to_owned();
     let class = if !configured(b) {
         Some(build_pool::Class::NativeFull)
     } else {
-        match ninja_work(&b.ninja, &b.build_dir(), &b.exe_name())? {
+        match ninja_work(&b.ninja, &b.build_dir(), target)? {
             Work::None => None,
             Work::AlwaysStale => Some(build_pool::Class::Light),
             Work::Real => Some(build_pool::Class::NativeIncr),
         }
     };
     match class {
-        None => println!("qemu: {} up to date: no pool grant", b.exe_name()),
+        None => println!("qemu: {target} up to date: no pool grant"),
         Some(class) => {
             let grant = build_pool::acquire(&ws, root, class)?;
-            println!(
-                "qemu: {} pool {} cpu {}",
-                b.exe_name(),
-                class.name(),
-                grant.cpu
-            );
+            println!("qemu: {target} pool {} cpu {}", class.name(), grant.cpu);
             configure(b)?;
-            ninja(b, grant.cpu)?;
+            ninja(b, target, grant.cpu)?;
         }
     }
+    Ok(())
+}
+
+/// patches/qemu's own unit test: float add, sub and mul on the host FPU against the soft path, bits and flags. Its ninja target.
+const SOFTFLOAT_TEST: &str = "tests/unit/test-softfloat-hard";
+
+/// Builds [`SOFTFLOAT_TEST`] in `b`'s build dir; [`run_softfloat_test`] runs it. Guest-independent, so one guest's build serves.
+pub fn build_softfloat_test(root: &Path, b: &Build) -> Result<PathBuf> {
+    bring(root, b, SOFTFLOAT_TEST)?;
+    Ok(b.build_dir().join(SOFTFLOAT_TEST))
+}
+
+/// Runs `exe`; a failure carries the test's own line (operation, operands, both results).
+pub fn run_softfloat_test(exe: &Path) -> Result<()> {
+    let out = Command::new(exe)
+        .output()
+        .with_context(|| format!("running {}", exe.display()))?;
+    ensure!(
+        out.status.success(),
+        "{SOFTFLOAT_TEST} {}:\n{}{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}
+
+/// Builds `qemu-<target>` ([`bring`]), then checks the version. Returns the executable.
+pub fn execute(root: &Path, b: &Build) -> Result<PathBuf> {
+    bring(root, b, &b.exe_name())?;
     match &b.cross {
         None => check_version(b)?,
         Some(c) => isa_gate_cross(root, c, &b.exe(), "qemu")?,
