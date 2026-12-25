@@ -1110,7 +1110,10 @@ const START_STALE_RESULT_TO: Line = Line {
 /// holds C1's unwind until B1 is destroyed; C1's finish then resumes A1. reorder-to-front: A1 moves above B1 with onNewIntent (complyActivityFlags :2553-2570, Task.moveActivityToFront), B1 resumes
 /// after A1 finishes. forward-result: B1's FORWARD_RESULT start moves A1's request 3 to C1 (executeRequest :1123-1136), so getCallingActivity of C1 is A and A1 gets C1's RESULT_OK (-1), not B1's; B1 itself was started for A1's result, so its getCallingActivity is A too.
 /// refused-new-document (control, unchanged by the flags work): NEW_DOCUMENT needs a new Task, which ATL does not model: the start throws (START_CANCELED -96).
-const FLAG_LINES: [Line; 7] = [
+/// The see-through rows also log t onStop and S onRestart. see-through: T1's theme does not occlude (ActivityRecord.java:1901-1904), so A1 below it stays visible (EnsureActivitiesVisibleHelper.java:140-217)
+/// and is never stopped. see-through-covered: the opaque B1 on top stops both; B1's finish shows both again, A1 by a start without resume (ActivityRecord.makeActiveIfNeeded :6049-6060).
+/// convert: B1.setTranslucent(true) restarts the stopped A1 below it, setTranslucent(false) stops it again (ActivityRecord.setOccludesParent :3034-3053).
+const FLAG_LINES: [Line; 10] = [
     flag_line(
         "flags-clear-top",
         "AtlTest: flags-clear-top: ",
@@ -1145,6 +1148,21 @@ const FLAG_LINES: [Line; 7] = [
         "flags-refused-new-document",
         "AtlTest: flags-refused-new-document: ",
         "A1[c,r,x,d]",
+    ),
+    flag_line(
+        "flags-see-through",
+        "AtlTest: flags-see-through: ",
+        "A1[c,r,r,t,d] T1[c,r,t,d]",
+    ),
+    flag_line(
+        "flags-see-through-covered",
+        "AtlTest: flags-see-through-covered: ",
+        "A1[c,r,t,S,r,t,d] T1[c,r,t,S,r,t,d] B1[c,r,t,d]",
+    ),
+    flag_line(
+        "flags-convert",
+        "AtlTest: flags-convert: ",
+        "A1[c,r,t,S,t,S,r,t,d] B1[c,r,t,d]",
     ),
 ];
 

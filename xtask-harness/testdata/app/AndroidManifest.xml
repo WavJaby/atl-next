@@ -58,10 +58,11 @@
         </activity>
         <!-- Main.noSourceStarts' child: started with no source activity (app.rs LOG_LINES start-app-context, start-stale-result-to) -->
         <activity android:name=".NoSourceChild" android:configChanges="uiMode" android:exported="false" />
-        <!-- Flags' launch-flag scenarios (app.rs FLAG_LINES): standard activities A, B, C -->
+        <!-- Flags' launch-flag scenarios (app.rs FLAG_LINES): standard activities A, B, C, and T, see-through -->
         <activity android:name=".Flags$A" android:configChanges="uiMode" android:exported="false" />
         <activity android:name=".Flags$B" android:configChanges="uiMode" android:exported="false" />
         <activity android:name=".Flags$C" android:configChanges="uiMode" android:exported="false" />
+        <activity android:name=".Flags$T" android:configChanges="uiMode" android:exported="false" android:theme="@android:style/Theme.Translucent.NoTitleBar" />
         <!-- Gate 1 task-selection rows (app.rs TASK_LINES); each task mode is explicit in its fixture declaration. -->
         <activity android:name=".Tasks$SingleOpener" android:configChanges="uiMode" android:exported="false" />
         <activity android:name=".Tasks$SingleInstance" android:configChanges="uiMode" android:launchMode="singleInstance" android:exported="false" />
