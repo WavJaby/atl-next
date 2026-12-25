@@ -947,8 +947,6 @@ mod tests {
         out.resize(out.len().next_multiple_of(4), 0);
     }
 
-    /// A Notification.Builder-shaped extras map, written by hand from Parcel.writeValue's forms: a plain CharSequence (kind 1), a boolean, a length-prefixed Parcelable (8 opaque bytes),
-    /// a Spanned text without spans (kind 0, terminator 0), a String. Only the two texts and the String come back as text; the walk keeps every key in order.
     /// writeString16 per Parcel.cpp: UTF-16 unit count, the units, a NUL unit, padded to 4.
     fn string16(out: &mut Vec<u8>, s: &str) {
         let units: Vec<u16> = s.encode_utf16().collect();
@@ -1034,6 +1032,8 @@ mod tests {
         assert!(crate::parts::span_form(32).is_none());
     }
 
+    /// A Notification.Builder-shaped extras map, written by hand from Parcel.writeValue's forms: a plain CharSequence (kind 1), a boolean, a length-prefixed Parcelable (8 opaque bytes),
+    /// a Spanned text without spans (kind 0, terminator 0), a String. Only the two texts and the String come back as text; the walk keeps every key in order.
     #[test]
     fn texts_walks_past_other_values() {
         let mut body = Vec::new();
