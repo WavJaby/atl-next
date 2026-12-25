@@ -671,6 +671,22 @@ impl Bundle {
         )
     }
 
+    /// The values of a Bundle that holds exactly the boolean entries `keys`, in `keys`' order; a missing, further or non-boolean entry is refused as `what`.
+    pub fn bools<const N: usize>(&self, keys: [&str; N], what: &'static str) -> Result<[bool; N]> {
+        let entries = self.entries()?;
+        if entries.len() != N {
+            return Err(crate::refuse(what));
+        }
+        let mut values = [false; N];
+        for (value, key) in values.iter_mut().zip(keys) {
+            *value = match entries.iter().find(|(k, _)| k == key) {
+                Some((_, Value::Bool(b))) => *b,
+                _ => return Err(crate::refuse(what)),
+            };
+        }
+        Ok(values)
+    }
+
     /// Bundle.putAll: `other`'s entries replace this one's of the same key; mHasIntent stays this one's (BaseBundle.putAll copies only the map). Refuses (counted) a Bundle with a value kind
     /// outside [`Value`], or with binder or file descriptor objects; this one is then unchanged.
     pub fn put_all(&mut self, other: &Bundle) -> Result<()> {

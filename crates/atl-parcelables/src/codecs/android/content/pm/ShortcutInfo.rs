@@ -164,26 +164,6 @@ impl Part for Person {
     }
 }
 
-/// writeParcelable of `v` as class `class`.
-fn w_parcelable<T: Part>(p: &mut In<'_>, class: &str, v: &Option<T>) -> Result<()> {
-    match v {
-        None => w_str16(p, &None),
-        Some(v) => {
-            w_str16(p, &Some(class.to_owned()))?;
-            v.write(p)
-        }
-    }
-}
-
-/// readParcelable of class `class` (another class name is refused: its body is unknown).
-fn r_parcelable<T: Part>(p: &In<'_>, class: &str, what: &'static str) -> Result<Option<T>> {
-    match r_str16(p)? {
-        None => Ok(None),
-        Some(c) if c == class => T::read(p).map(Some),
-        Some(_) => Err(crate::refuse(what)),
-    }
-}
-
 /// writeParcelableArray: -1 null, else the count and each element writeParcelable'd.
 fn w_parcelable_array<T: Part>(
     p: &mut In<'_>,
@@ -194,7 +174,9 @@ fn w_parcelable_array<T: Part>(
         None => w_i32(p, -1),
         Some(items) => {
             w_i32(p, len_i32(items.len())?)?;
-            items.iter().try_for_each(|i| w_parcelable(p, class, i))
+            items
+                .iter()
+                .try_for_each(|i| w_parcelable(p, class, i.as_ref()))
         }
     }
 }
@@ -290,7 +272,11 @@ impl Part for ShortcutInfo {
         w_i32(p, self.user_id)?;
         w_str8(p, &self.id)?;
         w_str8(p, &self.package)?;
-        w_parcelable(p, COMPONENT_NAME, &self.activity.clone().map(Component))?;
+        w_parcelable(
+            p,
+            COMPONENT_NAME,
+            self.activity.clone().map(Component).as_ref(),
+        )?;
         w_i32(p, self.flags)?;
         w_i32(p, self.icon_res_id)?;
         w_i64(p, self.last_changed_timestamp)?;
@@ -299,7 +285,7 @@ impl Part for ShortcutInfo {
             return w_i32(p, 0);
         };
         w_i32(p, 1)?;
-        w_parcelable(p, ICON, &d.icon)?;
+        w_parcelable(p, ICON, d.icon.as_ref())?;
         w_char_sequence(p, &d.title)?;
         w_i32(p, d.title_res_id)?;
         w_char_sequence(p, &d.text)?;
@@ -309,7 +295,7 @@ impl Part for ShortcutInfo {
         w_parcelable_array(p, INTENT, &d.intents)?;
         w_parcelable_array(p, PERSISTABLE_BUNDLE, &d.intent_persistable_extras)?;
         w_i32(p, d.rank)?;
-        w_parcelable(p, PERSISTABLE_BUNDLE, &d.extras)?;
+        w_parcelable(p, PERSISTABLE_BUNDLE, d.extras.as_ref())?;
         w_str8(p, &d.bitmap_path)?;
         w_str8(p, &d.icon_res_name)?;
         w_str8(p, &d.title_res_name)?;
@@ -323,7 +309,7 @@ impl Part for ShortcutInfo {
             _ => w_i32(p, 0)?,
         }
         w_parcelable_array(p, PERSON, &d.persons)?;
-        w_parcelable(p, LOCUS_ID, &d.locus_id)?;
+        w_parcelable(p, LOCUS_ID, d.locus_id.as_ref())?;
         w_str8(p, &d.icon_uri)?;
         w_str8(p, &d.starting_theme_res_name)?;
         w_i32(p, d.excluded_surfaces)?;

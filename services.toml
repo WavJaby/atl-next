@@ -529,8 +529,17 @@ mirrors = [
 ]
 
 [time_detector]
-src = ["crates/atl-services/src/time_detector.rs"]
+src = [
+    "crates/atl-services/src/time_detector.rs",
+    "crates/atl-parcelables/src/codecs/android/app/time/TimeCapabilitiesAndConfig.rs",
+]
 mirrors = [
+    "frameworks/base/services/core/java/com/android/server/timedetector/ConfigurationInternal.java#createCapabilitiesAndConfig",
+    "frameworks/base/services/core/java/com/android/server/timedetector/ConfigurationInternal.java#timeCapabilities",
+    "frameworks/base/services/core/java/com/android/server/timedetector/ConfigurationInternal.java#timeConfiguration",
+    "frameworks/base/core/java/android/app/time/TimeCapabilitiesAndConfig.java#writeToParcel",
+    "frameworks/base/core/java/android/app/time/TimeCapabilities.java#writeToParcel",
+    "frameworks/base/core/java/android/app/time/TimeConfiguration.java#writeToParcel",
     "frameworks/base/services/core/java/com/android/server/timedetector/TimeDetectorService.java#getCapabilitiesAndConfig",
     "frameworks/base/services/core/java/com/android/server/timedetector/TimeDetectorService.java#addListener",
     "frameworks/base/services/core/java/com/android/server/timedetector/TimeDetectorService.java#removeListener",
@@ -539,8 +548,20 @@ mirrors = [
 ]
 
 [time_zone_detector]
-src = ["crates/atl-services/src/time_zone_detector.rs"]
+src = [
+    "crates/atl-services/src/time_zone_detector.rs",
+    "crates/atl-parcelables/src/codecs/android/app/time/TimeZoneCapabilitiesAndConfig.rs",
+]
 mirrors = [
+    "frameworks/base/services/core/java/com/android/server/timezonedetector/ConfigurationInternal.java#asCapabilities",
+    "frameworks/base/services/core/java/com/android/server/timezonedetector/ConfigurationInternal.java#asConfiguration",
+    "frameworks/base/services/core/java/com/android/server/timezonedetector/TimeZoneDetectorStrategyImpl.java#createTimeZoneDetectorStatus",
+    "frameworks/base/core/java/android/app/time/TimeZoneCapabilitiesAndConfig.java#writeToParcel",
+    "frameworks/base/core/java/android/app/time/TimeZoneDetectorStatus.java#writeToParcel",
+    "frameworks/base/core/java/android/app/time/TelephonyTimeZoneAlgorithmStatus.java#writeToParcel",
+    "frameworks/base/core/java/android/app/time/LocationTimeZoneAlgorithmStatus.java#writeToParcel",
+    "frameworks/base/core/java/android/app/time/TimeZoneCapabilities.java#writeToParcel",
+    "frameworks/base/core/java/android/app/time/TimeZoneConfiguration.java#writeToParcel",
     "frameworks/base/services/core/java/com/android/server/timezonedetector/TimeZoneDetectorService.java#getCapabilitiesAndConfig",
     "frameworks/base/services/core/java/com/android/server/timezonedetector/TimeZoneDetectorService.java#addListener",
     "frameworks/base/services/core/java/com/android/server/timezonedetector/TimeZoneDetectorService.java#removeListener",

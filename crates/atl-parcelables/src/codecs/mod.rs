@@ -23,6 +23,10 @@ pub mod android {
         pub mod PendingIntent;
         pub mod ServiceStartArgs;
         pub mod SyncNotedAppOp;
+        pub mod time {
+            pub mod TimeCapabilitiesAndConfig;
+            pub mod TimeZoneCapabilitiesAndConfig;
+        }
         pub mod usage {
             pub mod StorageStats;
             pub mod UsageEvents;

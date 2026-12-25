@@ -33,6 +33,9 @@ use atl_parcelables::android::app::ContentProviderHolder;
 use atl_parcelables::android::app::PendingIntent;
 use atl_parcelables::android::app::SyncNotedAppOp;
 use atl_parcelables::android::app::servertransaction::ClientTransaction;
+use atl_parcelables::android::app::time::{
+    TimeCapabilitiesAndConfig, TimeZoneCapabilitiesAndConfig,
+};
 use atl_parcelables::android::app::usage::{StorageStats, UsageEvents, UsageEventsQuery};
 use atl_parcelables::android::app::{Notification, NotificationChannel, NotificationChannelGroup};
 use atl_parcelables::android::content::pm::{
@@ -507,6 +510,12 @@ fn round_trip(class: &str, input: &[u8], mode: i32) -> Result<Vec<u8>, String> {
         }
         "android.app.RemoteInput" => round_trip_as::<RemoteInput>(input, mode),
         "android.app.SyncNotedAppOp" => round_trip_as::<SyncNotedAppOp>(input, mode),
+        "android.app.time.TimeCapabilitiesAndConfig" => {
+            round_trip_as::<TimeCapabilitiesAndConfig>(input, mode)
+        }
+        "android.app.time.TimeZoneCapabilitiesAndConfig" => {
+            round_trip_as::<TimeZoneCapabilitiesAndConfig>(input, mode)
+        }
         "android.app.usage.StorageStats" => round_trip_as::<StorageStats>(input, mode),
         "android.app.usage.UsageStats" => round_trip_part::<UsageStats>(input, mode),
         "android.app.usage.UsageEvents" => round_trip_as::<UsageEvents>(input, mode),

@@ -2,9 +2,16 @@
 //! Context.enforceCallingPermission for a service that answers the denial as the SecurityException AOSP's ContextImpl.enforce throws (selfToo = false: system_server never calls itself here, so the caller's grant decides).
 //! Shared by the time detector services (`time_detector.rs`, `time_zone_detector.rs`), which differ only in the permission and message each call names.
 
+use atl_services_types::permission;
 use binder::{ExceptionCode, Status, ThreadState};
 
 use crate::packages::Permissions;
+
+/// CallerIdentityInjector.getCallingUserId (UserHandle.getCallingUserId) of the binder caller.
+pub(crate) fn calling_user() -> i32 {
+    // a u32 uid / 100000 always fits
+    i32::try_from(permission::user_id(ThreadState::get_calling_uid())).unwrap_or(i32::MAX)
+}
 
 /// Context.enforceCallingPermission (ContextImpl.enforce, selfToo = false): `Ok` when `holds` says the caller `uid` holds `permission`, else the SecurityException text.
 pub(crate) fn enforce_calling(

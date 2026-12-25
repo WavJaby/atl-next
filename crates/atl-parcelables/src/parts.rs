@@ -38,6 +38,20 @@ pub fn r_typed<T: Part>(p: &In<'_>) -> Result<Option<T>> {
     }
 }
 
+/// Parcel.writeParcelable of `v` as class `class`: the class name and the body, or a null name alone.
+pub fn w_parcelable<T: Part>(p: &mut In<'_>, class: &str, v: Option<&T>) -> Result<()> {
+    w_class(p, v.map(|_| class))?;
+    v.map_or(Ok(()), |v| v.write(p))
+}
+/// Parcel.readParcelable of class `class`; another class is refused as `what` (its body is unknown).
+pub fn r_parcelable<T: Part>(p: &In<'_>, class: &str, what: &'static str) -> Result<Option<T>> {
+    r_class(p, class, what)?.map(|()| T::read(p)).transpose()
+}
+/// [`r_parcelable`] of a field Java never leaves null: null is refused too.
+pub fn r_parcelable_non_null<T: Part>(p: &In<'_>, class: &str, what: &'static str) -> Result<T> {
+    r_parcelable(p, class, what)?.ok_or_else(|| crate::refuse(what))
+}
+
 /// Parcel.writeTypedList: -1 for null, else the count and each element as writeTypedObject.
 pub fn w_typed_list<T: Part>(p: &mut In<'_>, v: &Option<Vec<Option<T>>>) -> Result<()> {
     match v {
