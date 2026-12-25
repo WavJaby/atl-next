@@ -67,9 +67,10 @@ impl Mode {
     }
 }
 
+/// The activity has an opaque theme: one without a theme gets no starting window (ActivityRecord#validateStartingWindowTheme), which `startup-order` needs.
 fn manifest() -> String {
     format!(
-        "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" package=\"{APP}\" android:versionCode=\"1\">\n  <uses-sdk android:minSdkVersion=\"34\" android:targetSdkVersion=\"34\"/>\n  <application android:hasCode=\"false\" android:name=\"{APPLICATION}\">\n    <activity android:name=\"{APP}.Main\" android:exported=\"true\">\n      <intent-filter>\n        <action android:name=\"android.intent.action.MAIN\"/>\n        <category android:name=\"android.intent.category.LAUNCHER\"/>\n      </intent-filter>\n    </activity>\n  </application>\n</manifest>\n"
+        "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" package=\"{APP}\" android:versionCode=\"1\">\n  <uses-sdk android:minSdkVersion=\"34\" android:targetSdkVersion=\"34\"/>\n  <application android:hasCode=\"false\" android:name=\"{APPLICATION}\">\n    <activity android:name=\"{APP}.Main\" android:exported=\"true\" android:theme=\"@android:style/Theme.DeviceDefault\">\n      <intent-filter>\n        <action android:name=\"android.intent.action.MAIN\"/>\n        <category android:name=\"android.intent.category.LAUNCHER\"/>\n      </intent-filter>\n    </activity>\n  </application>\n</manifest>\n"
     )
 }
 

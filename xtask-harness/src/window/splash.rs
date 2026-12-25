@@ -171,15 +171,15 @@ fn area(image: &Image, colours: &[u32]) -> Option<([u32; 4], usize)> {
     (count > 0).then_some((at, count))
 }
 
-/// The starting window in `image`: its content box is the background's, the icon's box has the icon's side and the same centre, within a pixel.
+/// The starting window in `image`: its content box is the background's (an icon alone is no starting window), the icon's box has the icon's side and the same centre, within a pixel.
 fn splash(image: &Image, background: u32, scale: f64) -> Result<[u32; 4], String> {
-    let (content, count) =
-        area(image, &[background, ICON]).ok_or("no pixel of the starting window")?;
-    let (icon, _) =
+    let (content, plain) =
+        area(image, &[background]).ok_or("no pixel of the starting window's background")?;
+    let (icon, drawn) =
         area(image, &[ICON]).ok_or(format!("no icon pixel in the content {content:?}"))?;
     let size = |b: [u32; 4]| (b[2] - b[0], b[3] - b[1]);
     let (w, h) = size(content);
-    let share = count as f64 / (f64::from(w) * f64::from(h));
+    let share = (plain + drawn) as f64 / (f64::from(w) * f64::from(h));
     if share < COVER {
         return Err(format!(
             "{share:.3} of the content {content:?} is the starting window's, under {COVER}"

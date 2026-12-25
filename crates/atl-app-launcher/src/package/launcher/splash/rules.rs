@@ -236,6 +236,10 @@ fn border_sum(chain: &[(f32, f32)]) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
+    use atl_bridgegen::buildscript::{self, Upstreams};
+
     use super::*;
 
     const WHITE: i32 = -1;
@@ -255,6 +259,35 @@ mod tests {
         assert!(!eligible(0, false, false));
         assert!(!eligible(0x7f01_0001, true, false));
         assert!(!eligible(0x7f01_0001, false, true));
+    }
+
+    /// What lets [`eligible`] leave windowNoDisplay out: every framework style that sets it is translucent as well.
+    #[test]
+    fn a_no_display_theme_is_translucent() {
+        let checkout = buildscript::checkout(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let values = Upstreams::of(&checkout)
+            .unwrap()
+            .aosp("frameworks/base/core/res/res/values");
+        let on =
+            |style: &str, attr: &str| style.contains(&format!("<item name=\"{attr}\">true</item>"));
+        let mut found = Vec::new();
+        for file in std::fs::read_dir(values).unwrap() {
+            let path = file.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if !name.starts_with("themes") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for style in text.split("<style name=\"").skip(1) {
+                let style = style.split("</style>").next().unwrap();
+                if on(style, "windowNoDisplay") {
+                    let name = style.split('"').next().unwrap().to_owned();
+                    assert!(on(style, "windowIsTranslucent"), "{name}");
+                    found.push(name);
+                }
+            }
+        }
+        assert!(found.iter().any(|n| n == "Theme.NoDisplay"), "{found:?}");
     }
 
     /// A drawable gives its most frequent colour; one opaque pixel short of half gives the system's.
