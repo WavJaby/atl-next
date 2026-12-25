@@ -1664,6 +1664,11 @@ fn install_session_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode
             "AtlSessionTarget: digests=40,40 metadata=true",
         ),
         (
+            "the installed app reads the store as its installer",
+            &target,
+            "AtlSessionTarget: installer=com.example.atlsessioninstaller installing=com.example.atlsessioninstaller initiating=com.example.atlsessioninstaller signers=1",
+        ),
+        (
             "update of an installed app",
             &store,
             "AtlSession: update target status=0",

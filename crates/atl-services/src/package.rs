@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Derived from the Android Open Source Project: frameworks/base/services/core/java/com/android/server/pm/ComputerEngine.java, frameworks/base/services/core/java/com/android/server/pm/PackageManagerService.java, frameworks/base/services/core/java/com/android/server/pm/IPackageManagerBase.java, frameworks/base/services/core/java/com/android/server/pm/parsing/PackageInfoUtils.java
 //! IPackageManager, subset: getApplicationInfo, getPackageInfo, getActivityInfo, getServiceInfo, getProviderInfo, resolveContentProvider, hasSystemFeature, getSystemAvailableFeatures, getSystemSharedLibraryNames, getPackagesForUid, notifyDexLoad,
-//! getInstrumentationInfoAsUser, queryInstrumentationAsUser, checkSignatures, queryIntentServices, queryIntentActivities, resolveIntent, requestPackageChecksums, getInstallerPackageName, getInstallSourceInfo,
+//! getInstrumentationInfoAsUser, queryInstrumentationAsUser, checkSignatures, queryIntentServices, queryIntentActivities, resolveIntent, requestPackageChecksums, getInstallerPackageName, setInstallerPackageName, getInstallSourceInfo,
 //! setComponentEnabledSetting, getComponentEnabledSetting, getApplicationEnabledSetting (user 0's state: crate::package_state), queryProperty, isDeviceUpgrading, getSetupWizardPackageName,
 //! getSdkSandboxPackageName, register/unregisterPackageMonitorCallback (crate::package_monitor). Every other method is counted unimplemented (counters).
 //! Every answer is a clone of the installer's PackageInfo (crate::packages) cut to the caller's flags: GET_META_DATA, MATCH_DISABLED_COMPONENTS, and getPackageInfo's GET_<component> / GET_PERMISSIONS.
@@ -22,7 +22,9 @@ use atl_parcelables::android::content::pm::{
     PackageInfo, PackageManager_Property, ParceledListSlice, ProviderInfo, ServiceInfo,
 };
 use atl_parcelables::android::content::{ComponentName, Intent};
-use atl_parcelables::codecs::android::content::pm::PackageInfo::{Signature, SigningDetails};
+use atl_parcelables::codecs::android::content::pm::PackageInfo::{
+    PublicKeyValue, Signature, SigningDetails,
+};
 use atl_parcelables::codecs::android::content::pm::ResolveInfo::{ResolveInfo, Resolved};
 use atl_services_types::installer_output::Kind;
 
@@ -30,6 +32,7 @@ use crate::activity::{filter_of, intent_key};
 use crate::broadcast::{
     self, FLAG_RECEIVER_REGISTERED_ONLY, FLAG_RECEIVER_REGISTERED_ONLY_BEFORE_BOOT,
 };
+use crate::install_source::Signing;
 use crate::package_monitor::PackageMonitors;
 use crate::packages::FLAG_SYSTEM;
 use atl_parcelables::parts::{ComponentInfo, SharedLibraryInfo};
@@ -45,6 +48,9 @@ use crate::packages::{GET_META_DATA, PackageRecord, PackageTable, Packages, Perm
 use crate::shell_command::run_package;
 use atl_services_types::packages::LibraryNode;
 
+const INSTALL_PACKAGES: &str = "android.permission.INSTALL_PACKAGES";
+/// Build.VERSION_CODES.Q
+const VERSION_CODES_Q: i32 = 29;
 /// The only user (UserHandle.USER_SYSTEM).
 pub(crate) const USER_SYSTEM: i32 = 0;
 /// SharedLibraryInfo.TYPE_BUILTIN and VERSION_UNDEFINED (SharedLibraryInfo.java:60, :92).
@@ -491,6 +497,104 @@ fn visible<'a>(
         return None;
     }
     packages.visible(caller, name?)
+}
+
+/// `name`, null when the caller cannot see that package or it is not installed.
+fn seen(packages: &Packages, caller: u32, name: &Option<String>) -> Option<String> {
+    name.clone()
+        .filter(|n| packages.visible(caller, n).is_some())
+}
+
+/// ComputerEngine.getInstallSourceInfo:5181-5263 for `p`: each package name the caller cannot see is nulled; an uninstalled initiating package is told to `p` itself only; the originating package needs
+/// INSTALL_PACKAGES (`privileged`); the initiating package's signing comes with its name. An adb install's com.android.shell is not installed here, so it reads null.
+fn install_source_info(
+    packages: &Packages,
+    caller: u32,
+    privileged: bool,
+    p: &PackageRecord,
+) -> InstallSourceInfo {
+    let s = &p.install_source;
+    let initiating = if s.initiating_uninstalled {
+        s.initiating
+            .clone()
+            .filter(|_| packages.is_same_app(p.name(), caller))
+    } else {
+        seen(packages, caller, &s.initiating)
+    };
+    InstallSourceInfo {
+        initiating_package_signing_info: initiating
+            .as_ref()
+            .and(s.initiating_signing.as_ref())
+            .and_then(parceled_signing),
+        initiating_package_name: initiating,
+        originating_package_name: seen(packages, caller, &s.originating).filter(|_| privileged),
+        installing_package_name: seen(packages, caller, &s.installer),
+        update_owner_package_name: seen(packages, caller, &s.update_owner),
+        package_source: s.package_source,
+    }
+}
+
+/// setInstallerPackageName's checks (PackageManagerService :6149-6243): the caller sees both packages and is signed as the new installer and as the present one; with none present it needs
+/// INSTALL_PACKAGES (`privileged`), and without it an app above Q is refused, an older one ignored (false).
+fn may_set_installer(
+    packages: &Packages,
+    caller: u32,
+    privileged: bool,
+    target: Option<&str>,
+    installer: Option<&str>,
+) -> binder::Result<bool> {
+    let unknown = |what: &str, name: Option<&str>| {
+        illegal_argument(format!(
+            "Unknown {what} package: {}",
+            name.unwrap_or("null")
+        ))
+    };
+    let security =
+        |message: String| Status::new_exception_str(ExceptionCode::SECURITY, Some(message));
+    let p = target
+        .and_then(|t| packages.visible(caller, t))
+        .ok_or_else(|| unknown("target", target))?;
+    let new = installer
+        .map(|i| {
+            packages
+                .visible(caller, i)
+                .ok_or_else(|| unknown("installer", installer))
+        })
+        .transpose()?;
+    let own = packages
+        .by_app_id(permission::app_id(caller))
+        .next()
+        .ok_or_else(|| security(format!("Unknown calling UID: {caller}")))?;
+    let signed_as_caller = |other: &PackageRecord| {
+        compare_signature_arrays(
+            own.info.signing_info.as_ref().and_then(signers),
+            other.info.signing_info.as_ref().and_then(signers),
+        ) == SIGNATURE_MATCH
+    };
+    if let Some(new) = new.filter(|n| !signed_as_caller(n)) {
+        return Err(security(format!(
+            "Caller does not have same cert as new installer package {}",
+            new.name()
+        )));
+    }
+    let present = p
+        .install_source
+        .installer
+        .as_deref()
+        .and_then(|i| packages.by_name(i));
+    match present {
+        Some(old) if !signed_as_caller(old) => Err(security(format!(
+            "Caller does not have same cert as old installer package {}",
+            old.name()
+        ))),
+        Some(_) => Ok(true),
+        None if privileged => Ok(true),
+        // THROW_EXCEPTION_ON_REQUIRE_INSTALL_PACKAGES_TO_ADD_INSTALLER_PACKAGE, enabled after Q
+        None if own.app().target_sdk_version > VERSION_CODES_Q => Err(security(format!(
+            "Neither user {caller} nor current process has {INSTALL_PACKAGES}"
+        ))),
+        None => Ok(false),
+    }
 }
 
 pub struct PackageManager {
@@ -1138,32 +1242,46 @@ impl IPackageManager for PackageManager {
     }
 
     /// ComputerEngine.getInstallerPackageName:5128 for the caller's own user (IPackageManagerBase: UserHandle.getCallingUserId): IllegalArgumentException for a package the caller may not see,
-    /// else the installer of record. ATL installs carry none (no installer app: the `adb install` case), so null; never a store name (no store certification is claimed).
+    /// else the installer of record, null when the caller cannot see it.
     fn r#getInstallerPackageName(&self, name: Option<&str>) -> binder::Result<Option<String>> {
         let uid = ThreadState::get_calling_uid();
         let user = i32::try_from(permission::user_id(uid)).unwrap_or(i32::MAX);
         let packages = self.packages.snapshot();
-        if visible(&packages, uid, name, user).is_none() {
-            return Err(Status::new_exception_str(
-                ExceptionCode::ILLEGAL_ARGUMENT,
-                Some(format!("Unknown package: {}", name.unwrap_or_default())),
-            ));
-        }
-        Ok(None)
+        let Some(p) = visible(&packages, uid, name, user) else {
+            return Err(illegal_argument(format!(
+                "Unknown package: {}",
+                name.unwrap_or_default()
+            )));
+        };
+        Ok(seen(&packages, uid, &p.install_source.installer))
     }
 
-    /// ComputerEngine.getInstallSourceInfo: null for a package the caller may not see, else the install source with each package name the caller cannot see nulled. ATL records no installer,
-    /// initiator, originator or update owner (an `adb install`'s initiator, com.android.shell, is not installed here, so it is filtered to null too) and PACKAGE_SOURCE_UNSPECIFIED (0).
+    /// PMS.setInstallerPackageName: [`may_set_installer`], checked again on the packages the change is made to.
+    fn r#setInstallerPackageName(
+        &self,
+        target: Option<&str>,
+        installer: Option<&str>,
+    ) -> binder::Result<()> {
+        let uid = ThreadState::get_calling_uid();
+        let privileged = self.sessions.permitted(uid, INSTALL_PACKAGES);
+        self.sessions.engine()?.installer.set_installer(
+            target.unwrap_or_default(),
+            installer,
+            |packages| may_set_installer(packages, uid, privileged, target, installer),
+        )
+    }
+
+    /// ComputerEngine.getInstallSourceInfo: null for a package the caller may not see, else [`install_source_info`].
     fn r#getInstallSourceInfo(
         &self,
         name: Option<&str>,
         user: i32,
     ) -> binder::Result<Option<InstallSourceInfo>> {
+        let uid = ThreadState::get_calling_uid();
         let packages = self.packages.snapshot();
-        Ok(
-            visible(&packages, ThreadState::get_calling_uid(), name, user)
-                .map(|_| InstallSourceInfo::default()),
-        )
+        let privileged = self.sessions.permitted(uid, INSTALL_PACKAGES);
+        Ok(visible(&packages, uid, name, user)
+            .map(|p| install_source_info(&packages, uid, privileged, p)))
     }
 
     /// PMS.requestChecksumsInternal:1372: NameNotFound for a package the caller may not see, else ApkChecksums.getChecksums over the APK files delivers through the (oneway) listener. Answered
@@ -1738,6 +1856,72 @@ impl ComponentChanges {
     }
 }
 
+/// `d` as an install source keeps it; None when unsigned or UNKNOWN.
+pub fn stored_signing(d: Option<&SigningDetails>) -> Option<Signing> {
+    let SigningDetails::Known {
+        signatures,
+        scheme_version,
+        public_keys,
+        past_signing_certificates,
+    } = d?
+    else {
+        return None;
+    };
+    let hex = |list: &Option<Vec<Option<Signature>>>| {
+        list.as_ref().map(|l| {
+            l.iter()
+                .flatten()
+                .filter_map(|s| s.bytes.as_deref())
+                .map(|b| b.iter().map(|b| format!("{b:02x}")).collect())
+                .collect()
+        })
+    };
+    Some(Signing {
+        certificates: hex(signatures),
+        scheme_version: *scheme_version,
+        public_keys: public_keys.as_ref().map(|keys| {
+            keys.iter()
+                .map(|k| match k {
+                    PublicKeyValue::Null => None,
+                    PublicKeyValue::Serializable(words) => Some(words.clone()),
+                })
+                .collect()
+        }),
+        past_certificates: hex(past_signing_certificates),
+    })
+}
+
+/// [`stored_signing`] back; None when a certificate is no hex (an edited file): no signing is told rather than a wrong one.
+fn parceled_signing(s: &Signing) -> Option<SigningDetails> {
+    let bytes = |hex: &String| -> Option<Option<Signature>> {
+        let digits = hex.as_bytes().chunks(2).map(|pair| {
+            let pair = std::str::from_utf8(pair).ok().filter(|p| p.len() == 2)?;
+            u8::from_str_radix(pair, 16).ok()
+        });
+        Some(Some(Signature {
+            bytes: Some(digits.collect::<Option<_>>()?),
+        }))
+    };
+    let list = |l: &Option<Vec<String>>| -> Option<Option<Vec<Option<Signature>>>> {
+        l.as_ref()
+            .map(|l| l.iter().map(bytes).collect::<Option<_>>())
+            .map_or(Some(None), |l| l.map(Some))
+    };
+    Some(SigningDetails::Known {
+        signatures: list(&s.certificates)?,
+        scheme_version: s.scheme_version,
+        public_keys: s.public_keys.as_ref().map(|keys| {
+            keys.iter()
+                .map(|k| match k {
+                    None => PublicKeyValue::Null,
+                    Some(words) => PublicKeyValue::Serializable(words.clone()),
+                })
+                .collect()
+        }),
+        past_signing_certificates: list(&s.past_certificates)?,
+    })
+}
+
 /// Lowercase hex SHA-256 of each current signer cert of `d`, in signer order (the set [`same_signers`] compares); empty when unsigned or UNKNOWN.
 pub fn signer_digests(d: Option<&SigningDetails>) -> Vec<String> {
     use sha2::{Digest, Sha256};
@@ -1858,6 +2042,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+    use crate::install_source::InstallSource;
     use crate::installed::UsesLibrary;
     use crate::package_state::COMPONENT_ENABLED_STATE_ENABLED;
     use crate::packages::MATCH_DISABLED_COMPONENTS;
@@ -1883,6 +2068,167 @@ mod tests {
         off.component.enabled = false;
         r.info.activities = Some(vec![Some(native), Some(activity("a", "a.Bare")), Some(off)]);
         Packages::new(vec![r], BTreeMap::new())
+    }
+
+    /// A targetSdk 36 package signed with the one-byte certificate `key`.
+    fn keyed(name: &str, uid: u32, key: u8) -> PackageRecord {
+        let mut r = record(name);
+        r.uid = uid;
+        r.info
+            .application_info
+            .as_mut()
+            .expect("app")
+            .target_sdk_version = 36;
+        r.info.signing_info = Some(SigningDetails::Known {
+            signatures: Some(vec![Some(Signature {
+                bytes: Some(vec![key]),
+            })]),
+            scheme_version: 3,
+            public_keys: Some(vec![
+                PublicKeyValue::Null,
+                PublicKeyValue::Serializable(vec![7, -1]),
+            ]),
+            past_signing_certificates: None,
+        });
+        r
+    }
+
+    const APP: u32 = 10_001;
+    const STORE: u32 = 10_002;
+    const OTHER: u32 = 10_003;
+
+    /// `app` installed by `store` for `asker`, beside an unrelated `other`.
+    fn store_install() -> Vec<PackageRecord> {
+        let (mut app, store) = (keyed("app", APP, 1), keyed("store", STORE, 0xab));
+        app.install_source = InstallSource {
+            initiating: Some("store".into()),
+            installer: Some("store".into()),
+            originating: Some("asker".into()),
+            package_source: 2,
+            ..InstallSource::default()
+        }
+        .committed(
+            None,
+            false,
+            stored_signing(store.info.signing_info.as_ref()),
+        );
+        vec![
+            app,
+            store,
+            keyed("other", OTHER, 3),
+            keyed("asker", 10_004, 4),
+        ]
+    }
+
+    /// ComputerEngine.getInstallSourceInfo: the app sees its installer with its signing, without `<queries>`; the system also sees the originating package.
+    #[test]
+    fn an_app_reads_its_installer() {
+        let packages = Packages::new(store_install(), BTreeMap::new());
+        let p = packages.by_name("app").expect("app");
+        let expected = InstallSourceInfo {
+            initiating_package_name: Some("store".into()),
+            initiating_package_signing_info: keyed("store", STORE, 0xab).info.signing_info,
+            originating_package_name: None,
+            installing_package_name: Some("store".into()),
+            update_owner_package_name: None,
+            package_source: 2,
+        };
+        assert_eq!(install_source_info(&packages, APP, false, p), expected);
+        assert_eq!(
+            install_source_info(&packages, permission::SYSTEM_UID, true, p),
+            InstallSourceInfo {
+                originating_package_name: Some("asker".into()),
+                ..expected
+            }
+        );
+    }
+
+    /// A caller that sees the app but not its store reads no names and no signing; the package source is told.
+    #[test]
+    fn an_unseen_installer_is_nulled() {
+        let mut list = store_install();
+        list[2].queries.packages = vec!["app".into()];
+        let packages = Packages::new(list, BTreeMap::new());
+        let p = visible(&packages, OTHER, Some("app"), 0).expect("queried");
+        assert_eq!(
+            install_source_info(&packages, OTHER, true, p),
+            InstallSourceInfo {
+                package_source: 2,
+                ..InstallSourceInfo::default()
+            }
+        );
+        assert_eq!(seen(&packages, OTHER, &p.install_source.installer), None);
+    }
+
+    /// An uninstalled initiating package is told, with its signing, to the installed app alone, not even to the system.
+    #[test]
+    fn an_uninstalled_initiator_is_told_to_the_app_itself() {
+        let mut list = store_install();
+        list.remove(1);
+        list[0].install_source.package_gone("store");
+        let packages = Packages::new(list, BTreeMap::new());
+        let p = packages.by_name("app").expect("app");
+        let own = install_source_info(&packages, APP, false, p);
+        assert_eq!(own.initiating_package_name.as_deref(), Some("store"));
+        assert!(own.initiating_package_signing_info.is_some());
+        assert_eq!(own.installing_package_name, None);
+        let system = install_source_info(&packages, permission::SYSTEM_UID, true, p);
+        assert_eq!(system.initiating_package_name, None);
+        assert_eq!(system.initiating_package_signing_info, None);
+    }
+
+    /// A file install reads as an adb install: no installer, and an initiating com.android.shell that is not installed.
+    #[test]
+    fn a_file_install_names_no_installer() {
+        let mut list = store_install();
+        list[0].install_source = InstallSource::adb().committed(None, false, None);
+        let packages = Packages::new(list, BTreeMap::new());
+        let p = packages.by_name("app").expect("app");
+        assert_eq!(
+            install_source_info(&packages, APP, false, p),
+            InstallSourceInfo {
+                package_source: 1,
+                ..InstallSourceInfo::default()
+            }
+        );
+    }
+
+    /// PMS.setInstallerPackageName's refusals: signers must match the new and the present installer; with none present INSTALL_PACKAGES decides, silently for an app of Q or older.
+    #[test]
+    fn set_installer_follows_the_signers() {
+        let code = |r: binder::Result<bool>| r.map_err(|e| e.exception_code());
+        let mut list = store_install();
+        list[1].queries.packages = vec!["app".into(), "other".into()];
+        list[2].queries.packages = vec!["app".into()];
+        let check = |list: &[PackageRecord], uid, privileged, installer| {
+            let packages = Packages::new(list.to_vec(), BTreeMap::new());
+            code(may_set_installer(
+                &packages,
+                uid,
+                privileged,
+                Some("app"),
+                installer,
+            ))
+        };
+        assert_eq!(check(&list, STORE, false, Some("store")), Ok(true));
+        assert_eq!(check(&list, STORE, false, None), Ok(true));
+        let security = Err(ExceptionCode::SECURITY);
+        assert_eq!(check(&list, STORE, true, Some("other")), security);
+        assert_eq!(check(&list, OTHER, true, Some("other")), security);
+        assert_eq!(
+            check(&list, OTHER, true, Some("store")),
+            Err(ExceptionCode::ILLEGAL_ARGUMENT)
+        );
+        list[0].install_source = InstallSource::adb();
+        assert_eq!(check(&list, OTHER, true, Some("other")), Ok(true));
+        assert_eq!(check(&list, OTHER, false, Some("other")), security);
+        list[2]
+            .info
+            .application_info
+            .as_mut()
+            .expect("app")
+            .target_sdk_version = 29;
+        assert_eq!(check(&list, OTHER, false, Some("other")), Ok(false));
     }
 
     /// SharedLibrariesImpl.java:757-761: a public native library is a builtin info, path = its soname, isNative. :508-510 adds every builtin path to sharedLibraryFiles.

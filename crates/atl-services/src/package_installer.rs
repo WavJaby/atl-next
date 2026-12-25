@@ -2,7 +2,7 @@
 //! IPackageInstaller, the binder IPackageManager.getPackageInstaller answers (PackageInstallerService; ApplicationPackageManager.getPackageInstaller wraps it in a PackageInstaller and NPEs on null).
 //! A session is created, listed and abandoned as createSessionInternal does it, and lives in this process only (AOSP keeps install_sessions.xml across boots).
 //! openSession answers the session binder (installer_session.rs), which writes, commits and installs.
-//! Not carried: the app icon (getSessionInfo answers none), InstallSource's originating package (no installer of record until a commit).
+//! Not carried: the app icon (getSessionInfo answers none).
 
 use std::collections::BTreeMap;
 use std::hash::{BuildHasher, Hasher, RandomState};
@@ -22,6 +22,7 @@ use atl_services_types::permission;
 use binder::{BinderFeatures, ExceptionCode, Interface, Status, Strong, ThreadState};
 
 use crate::file_bridge::FileBridge;
+use crate::install_source::{InstallSource, SHELL_PACKAGE};
 use crate::installer_session::{FileChecksums, SessionEngine, SessionTable, install_thread};
 use crate::packages::{PackageTable, Permissions};
 
@@ -42,7 +43,7 @@ const INSTALL_ENABLE_ROLLBACK: i32 = 0x0004_0000;
 const INSTALL_DISABLE_VERIFICATION: i32 = 0x0008_0000;
 const INSTALL_ALLOW_DOWNGRADE: i32 = 0x0010_0000;
 const INSTALL_BYPASS_LOW_TARGET_SDK_BLOCK: i32 = 0x0100_0000;
-const INSTALL_REQUEST_UPDATE_OWNERSHIP: i32 = 1 << 25;
+pub const INSTALL_REQUEST_UPDATE_OWNERSHIP: i32 = 1 << 25;
 const INSTALL_ARCHIVED: i32 = 1 << 27;
 const INSTALL_UNARCHIVE_DRAFT: i32 = 1 << 29;
 const INSTALL_UNARCHIVE: i32 = 1 << 30;
@@ -68,10 +69,8 @@ const SHELL_UID: u32 = 2000;
 pub struct Session {
     pub installer_uid: u32,
     user: i32,
-    /// InstallSource.mInstallerPackageName: the requested installer, None when no such package
-    pub installer: Option<String>,
-    /// InstallSource.mInitiatingPackageName: createSession's installer argument; None for root and shell (AOSP: com.android.shell, "installed by adb", which reads as the requested installer)
-    pub initiating: Option<String>,
+    /// mInstallSource: handed to the package at the commit
+    pub source: InstallSource,
     attribution: Option<String>,
     pub params: PackageInstaller_SessionParams,
     created_millis: i64,
@@ -188,7 +187,7 @@ fn session_info(id: i32, s: &Session, caller: u32) -> PackageInstaller_SessionIn
     PackageInstaller_SessionInfo {
         session_id: id,
         user_id: s.user,
-        installer_package_name: s.installer.clone(),
+        installer_package_name: s.source.installer.clone(),
         installer_attribution_tag: s.attribution.clone(),
         mode: p.mode,
         install_reason: p.install_reason,
@@ -299,14 +298,14 @@ impl Sessions {
         ))
     }
 
-    /// createSession:655 and createSessionInternal up to the new session: the checks in AOSP's order, the params and the requested installer as AOSP stores them.
+    /// createSession:655 and createSessionInternal up to the new session: the checks in AOSP's order, the params and the install source as AOSP stores them.
     fn admit(
         &self,
         uid: u32,
         mut params: PackageInstaller_SessionParams,
         installer: Option<&str>,
         user: i32,
-    ) -> binder::Result<(PackageInstaller_SessionParams, Option<String>)> {
+    ) -> binder::Result<(PackageInstaller_SessionParams, InstallSource)> {
         if params.data_loader_params.is_some()
             && !self.permitted(uid, "android.permission.USE_INSTALLER_V2")
         {
@@ -333,7 +332,7 @@ impl Sessions {
         params.installer_package_name = params
             .installer_package_name
             .filter(|n| valid_package_name(n));
-        let installer = installer
+        let mut installer = installer
             .filter(|n| valid_package_name(n))
             .map(str::to_owned);
         let mut requested = params
@@ -342,7 +341,8 @@ impl Sessions {
             .or_else(|| installer.clone());
         let root_or_shell = uid == 0 || uid == SHELL_UID;
         if root_or_shell {
-            // AOSP also makes com.android.shell the initiating package, which is not carried
+            // adb may name another installer, never another initiating package
+            installer = Some(SHELL_PACKAGE.to_owned());
             params.install_flags |= INSTALL_FROM_ADB;
         } else {
             if uid != permission::SYSTEM_UID {
@@ -431,7 +431,24 @@ impl Sessions {
         if !self.permitted(uid, "android.permission.ENFORCE_UPDATE_OWNERSHIP") {
             params.install_flags &= !INSTALL_REQUEST_UPDATE_OWNERSHIP;
         }
-        Ok((params, requested))
+        // a shared uid: an arbitrary representative
+        let originating = u32::try_from(params.originating_uid)
+            .ok()
+            .filter(|o| *o != uid)
+            .and_then(|o| {
+                let packages = self.packages.snapshot();
+                let names = packages.packages_for_uid(uid, o)?;
+                names.first().map(|n| (*n).to_owned())
+            });
+        let source = InstallSource {
+            initiating: installer,
+            originating,
+            update_owner: requested.clone(),
+            installer: requested,
+            package_source: params.package_source,
+            ..InstallSource::default()
+        };
+        Ok((params, source))
     }
 
     /// The rollback lifetime and impact level checks (createSessionInternal).
@@ -593,10 +610,7 @@ impl IPackageInstaller for PackageInstaller {
                 "params is null".to_owned(),
             ));
         };
-        let initiating = installer
-            .filter(|n| valid_package_name(n) && uid != 0 && uid != SHELL_UID)
-            .map(str::to_owned);
-        let (params, installer) = self.0.admit(uid, params.clone(), installer, user)?;
+        let (params, source) = self.0.admit(uid, params.clone(), installer, user)?;
         let max = if self.0.permitted(uid, "android.permission.INSTALL_PACKAGES") {
             MAX_SESSIONS_WITH_PERMISSION
         } else {
@@ -605,8 +619,7 @@ impl IPackageInstaller for PackageInstaller {
         let session = Session {
             installer_uid: uid,
             user,
-            installer,
-            initiating,
+            source,
             attribution: attribution.map(str::to_owned),
             params,
             created_millis: SystemTime::now()
@@ -704,7 +717,7 @@ impl IPackageInstaller for PackageInstaller {
         }
         atl_diag::answered(INTERFACE, "getMySessions");
         Ok(self.0.list(uid, |s| {
-            s.installer.as_deref() == installer
+            s.source.installer.as_deref() == installer
                 && s.user == user
                 && (uid == 0 || uid == s.installer_uid)
         }))

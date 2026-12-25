@@ -9,6 +9,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::install_source::InstallSource;
 use crate::state_file;
 
 /// The file's name in the services' state dir.
@@ -27,6 +28,9 @@ pub struct Entry {
     pub private_flags: i64,
     /// Lowercase hex SHA-256 of each current signer cert (packages.xml `<sigs>`; [`crate::package::signer_digests`]).
     pub signers: Vec<String>,
+    /// Who installed it (Settings.writePackageLPr :3265-3344); absent = InstallSource.EMPTY, as in a file from before the field.
+    #[serde(default, skip_serializing_if = "InstallSource::is_empty")]
+    pub install_source: InstallSource,
 }
 
 /// The stored identity of every package and shared user; `BTreeMap` keeps the file's order stable.
@@ -85,13 +89,30 @@ impl PackageSettings {
     /// /data entry not among them is dropped. atld lists them: the services' sandbox does not see `apps/`.
     pub fn load(file: &Path, data: &[String]) -> Self {
         let mut s: Self = state_file::load(file, VERSION, DIAG).unwrap_or_default();
-        s.packages.retain(
-            |name, e| match e.code_path.strip_prefix(atl_android_paths::DATA_APP) {
+        let mut gone = Vec::new();
+        s.packages.retain(|name, e| {
+            let kept = match e.code_path.strip_prefix(atl_android_paths::DATA_APP) {
                 Some(rest) if rest.starts_with('/') => data.contains(name),
                 _ => true,
-            },
-        );
+            };
+            if !kept {
+                gone.push(name.clone());
+            }
+            kept
+        });
+        // the hidden system copy of a dropped update stands again (install::scan): that package is still installed
+        gone.retain(|n| !s.updated.contains_key(n));
+        for name in &gone {
+            s.package_gone(name);
+        }
         s
+    }
+
+    /// Settings.removeInstallerPackageStatus: `name` is uninstalled, so no package keeps it as its installer.
+    pub fn package_gone(&mut self, name: &str) {
+        for e in self.packages.values_mut().chain(self.updated.values_mut()) {
+            e.install_source.package_gone(name);
+        }
     }
 
     pub fn save(&self, file: &Path) -> std::io::Result<()> {
@@ -160,6 +181,7 @@ mod tests {
             flags: 1,
             private_flags: 0,
             signers: vec!["00ff".to_owned()],
+            install_source: InstallSource::default(),
         }
     }
 
@@ -190,6 +212,58 @@ mod tests {
             PackageSettings::default()
         );
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A restart keeps a store's install source; once the store's code is gone the source names it as the uninstalled initiator only.
+    #[test]
+    fn install_source_survives_a_restart_and_its_installer() {
+        let d = scratch("source");
+        let store = Some("com.store".to_owned());
+        let source = InstallSource {
+            initiating: store.clone(),
+            initiating_signing: Some(crate::install_source::Signing {
+                certificates: Some(vec!["0aff".to_owned()]),
+                scheme_version: 3,
+                public_keys: Some(vec![None, Some(vec![1, -2])]),
+                past_certificates: None,
+            }),
+            originating: Some("com.sys".to_owned()),
+            installer: store,
+            package_source: 2,
+            ..InstallSource::default()
+        };
+        let mut s = PackageSettings::default();
+        let mut app = entry(10_002, &format!("{DATA_APP}/com.app"));
+        app.install_source = source.clone();
+        s.packages.insert("com.app".into(), app);
+        s.packages.insert(
+            "com.store".into(),
+            entry(10_001, &format!("{DATA_APP}/com.store")),
+        );
+        let file = d.join(FILE);
+        s.save(&file).expect("save");
+        let both = ["com.app".to_owned(), "com.store".to_owned()];
+        let back = PackageSettings::load(&file, &both);
+        assert_eq!(back.packages["com.app"].install_source, source);
+        let back = PackageSettings::load(&file, &both[..1]);
+        assert_eq!(
+            back.packages["com.app"].install_source,
+            InstallSource {
+                installer: None,
+                initiating_uninstalled: true,
+                ..source
+            }
+        );
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A row written before the field: no installer is claimed.
+    #[test]
+    fn a_row_without_a_source_is_empty() {
+        let row = r#"{"app_id":10001,"code_path":"/data/app/a","long_version_code":1,"flags":0,"private_flags":0,"signers":[]}"#;
+        let e: Entry = serde_json::from_str(row).expect("row");
+        assert!(e.install_source.is_empty());
+        assert_eq!(serde_json::to_string(&e).expect("json"), row);
     }
 
     /// The /data entry whose base APK is gone is dropped (its id is then free); the system entry stays.
