@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Fri, 25 Dec 2026 20:27:15 +0800
+Subject: [PATCH] linux-user: fork-type clone takes any termination signal
+
+clone(2) without CLONE_VM accepts any termination signal, 0 included.
+do_fork refused every one but SIGCHLD with EINVAL. Another signal now
+goes to the host kernel, so a plain wait answers ECHILD for the child
+and a __WCLONE wait reaps it, as on Linux.
+
+The raw clone runs no pthread_atfork handlers: the child can inherit a
+host allocator lock another thread held at that instant.
+
+Upstream-Status: Pending
+Patch-Reason: the syscall is answered inside QEMU's do_fork; the embedder's svc hook has no access to its fork_start / fork_end
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: GPL-2.0-or-later
+ linux-user/syscall.c | 21 +++++++++++++++------
+ 1 file changed, 15 insertions(+), 6 deletions(-)
+
+diff --git a/linux-user/syscall.c b/linux-user/syscall.c
+index 53f01490283e0cc0180a1f4dfa3dd9526852cae0..3bea4ee17aaee7eabccce57ded806807249e3b7c 100644
+--- a/linux-user/syscall.c
++++ b/linux-user/syscall.c
+@@ -7114,11 +7114,6 @@ static int do_fork(CPUArchState *env, unsigned int flags, abi_ulong newsp,
+             return -TARGET_EINVAL;
+         }
+ 
+-        /* We can't support custom termination signals */
+-        if ((flags & CSIGNAL) != TARGET_SIGCHLD) {
+-            return -TARGET_EINVAL;
+-        }
+-
+ #if !defined(__NR_pidfd_open) || !defined(TARGET_NR_pidfd_open)
+         if (flags & CLONE_PIDFD) {
+             return -TARGET_EINVAL;
+@@ -7135,7 +7130,21 @@ static int do_fork(CPUArchState *env, unsigned int flags, abi_ulong newsp,
+         }
+ 
+         fork_start();
+-        ret = fork();
++        if ((flags & CSIGNAL) == TARGET_SIGCHLD) {
++            ret = fork();
++        } else {
++            /*
++             * Any other termination signal, 0 included: only the kernel can
++             * set it, and wait4's __WCLONE / __WALL then see the child as the
++             * guest expects.  Like the guest's own raw clone, this runs no
++             * pthread_atfork handlers.
++             */
++            int csignal = flags & CSIGNAL;
++
++            ret = syscall(__NR_clone,
++                          csignal ? target_to_host_signal(csignal) : 0,
++                          0, 0, 0, 0);
++        }
+         if (ret == 0) {
+             /* Child Process.  */
+             cpu_clone_regs_child(env, newsp, flags);

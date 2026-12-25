@@ -3,13 +3,16 @@
 // The properties are the gate's: xtask writes `atl.qt.p.<i>` and `atl.qt.expect` into the area the provider maps (ATL_PROP_AREA). The guest cannot set properties (the provider's set is ENOENT until the property service lands), so qt_props_count counts the store and qt_props_expected reads the seeded count.
 // qt_routine adds QT_JOIN_OFFSET. Libc calls: the stub libc's intercepted stubs (pthread_*, __system_property_*) and, for the Q7-7 checks, guest bionic code (the setjmp family; sigprocmask through the guest's rt_sigprocmask syscall).
 #include <arpa/inet.h>
+#include <errno.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
+#include <sys/syscall.h>
 #include <sys/system_properties.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 // qt_routine returns its argument plus this
@@ -402,4 +405,25 @@ long qt_kill(void) {
 
 int main(void) {
     return 0;
+}
+
+// clone(2) without CLONE_VM and with exit signal 0 (no SIGCHLD): a fork whose child only a __WCLONE / __WALL wait sees. The raw syscall: bionic's clone() wants a stack. Failed steps as bits: 1 clone, 2 a plain wait does not answer ECHILD, 3 the __WCLONE wait does not answer the child, 4 its status.
+#define QT_CLONE_EXIT 7
+long qt_clone_signal(void) {
+    long pid = syscall(SYS_clone, 0L, 0L, 0L, 0L, 0L);
+    if (pid == 0) {
+        syscall(SYS_exit, QT_CLONE_EXIT);
+    }
+    if (pid < 0) {
+        return 1L << 1;
+    }
+    long bad = 0;
+    int st = 0;
+    if (waitpid((pid_t)pid, &st, 0) != -1 || errno != ECHILD) {
+        bad |= 1L << 2;
+    }
+    if (waitpid((pid_t)pid, &st, __WCLONE) != pid) {
+        return bad | 1L << 3;
+    }
+    return WIFEXITED(st) && WEXITSTATUS(st) == QT_CLONE_EXIT ? bad : bad | 1L << 4;
 }
