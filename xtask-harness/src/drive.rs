@@ -32,7 +32,7 @@ Input: `tap X Y` / `swipe X1 Y1 X2 Y2 MS` (the mouse) | `touch X Y MS` / `touch-
 Time: `wait MS` | `wait-frames N` (N presents from here, 120 s bound; only after something that redraws).
 Condition waits (checkpoints): `wait-log SOURCE TEXT MS` (a line holding TEXT since the last checkpoint) | `wait-changed REGION MS` (the region changes from its picture at this step) | `wait-stable REGION MS HOLD_MS` (no change for HOLD_MS).
 Marks (no checkpoint: they judge nothing): `mark NAME [REGION]` (keeps the content's picture).
-Checkpoints: `expect-changed NAME [REGION] [within MS]` / `expect-same NAME [REGION]` (now vs the mark; region default: the mark's, else the content; `within MS`: polled until changed, failing after MS) | `expect-varied [REGION]` (not one colour)
+Checkpoints: `expect-changed NAME [REGION] [within MS]` / `expect-same NAME [REGION]` (now vs the mark; region default: the mark's, else the content; `within MS`: polled until changed, failing after MS) | `expect-varied [REGION] [within MS]` (not one colour; `within MS`: polled until so, failing after MS)
  | `expect-log SOURCE TEXT` / `expect-no-log SOURCE TEXT` (since the last checkpoint) | `expect-frames N MS` (N presents within MS) | `expect-fps FLOOR tier=TIER over MS` (presents per second over MS >= FLOOR; judged only when the app logged buffer tier TIER, else skipped: counted apart in the verdict, never as passed; write one line per tier the scenario runs on)
  | `expect-audio MS` (an `audio-mix` line with audible > 0 in the app log within MS) | `expect-counter KEY OP N` (KEY = `<outcome> <api>` of the diag counters summed over the run's logs, quoted; OP one of >= <= == > <).
 Branch: `if-log SOURCE TEXT MS` ... `end` = the steps inside run only when the line comes within MS (an optional first-run dialog) | `if-same NAME [REGION]` ... `end` = only when the region is `same` as the mark now (an optional dialog that logs nothing); one level, no other control flow.
@@ -57,6 +57,7 @@ const WAIT_STABLE: &str = "drive-wait-stable";
 const EXPECT_FRAMES: &str = "drive-expect-frames";
 const EXPECT_AUDIO: &str = "drive-expect-audio";
 const EXPECT_CHANGED: &str = "drive-expect-changed";
+const EXPECT_VARIED: &str = "drive-expect-varied";
 const CONFIGURE_ACK: &str = "drive-configure-ack";
 const RESIZED: &str = "drive-resized";
 /// Per-channel difference above which a pixel counts as changed. Derivation (widgets fixture, `xtask test drive`, WSL readback 2026-11-20): two still captures 3 s apart differ by 0 in every channel,
@@ -197,7 +198,11 @@ pub enum Step {
         name: String,
         region: Option<Region>,
     },
-    ExpectVaried(Option<Region>),
+    ExpectVaried {
+        region: Option<Region>,
+        /// `within MS`: polled until not one colour (a declared wait); None: judged at once.
+        within: Option<u64>,
+    },
     ExpectLog {
         source: Source,
         text: String,
@@ -340,6 +345,9 @@ fn bound_of(steps: &[Step]) -> Duration {
                 | Step::ExpectAudio(ms)
                 | Step::ExpectChanged {
                     within: Some(ms), ..
+                }
+                | Step::ExpectVaried {
+                    within: Some(ms), ..
                 } => Duration::from_millis(*ms),
                 // the span only: the encode after it is unbounded, so a remote run refuses record steps (run_apk.rs `remote_scenario`)
                 Step::Record { ms, .. } => Duration::from_millis(*ms),
@@ -361,7 +369,7 @@ fn bound_of(steps: &[Step]) -> Duration {
                 | Step::Mark { .. }
                 | Step::ExpectChanged { .. }
                 | Step::ExpectSame { .. }
-                | Step::ExpectVaried(_)
+                | Step::ExpectVaried { .. }
                 | Step::ExpectLog { .. }
                 | Step::ExpectCounter { .. } => Duration::ZERO,
             };
@@ -645,7 +653,16 @@ fn parse_step(words: &[&str]) -> Result<Step> {
             name: (*name).to_owned(),
             region: opt_region(r)?,
         },
-        ["expect-varied", r @ ..] => Step::ExpectVaried(opt_region(r)?),
+        ["expect-varied", rest @ ..] => {
+            let (r, within) = match rest {
+                [r @ .., "within", ms] => (r, Some(num(ms)?)),
+                r => (r, None),
+            };
+            Step::ExpectVaried {
+                region: opt_region(r)?,
+                within,
+            }
+        }
         [which @ ("expect-log" | "expect-no-log"), s, text] => Step::ExpectLog {
             source: source(s)?,
             text: (*text).to_owned(),
@@ -735,7 +752,7 @@ pub struct Target<'a> {
     pub log_dir: &'a Path,
     /// False once the app died: a wait ends with it.
     pub alive: &'a dyn Fn() -> bool,
-    /// Deliberate failure: each shot is blanked before its check, which must then fail the run.
+    /// Deliberate failure: each shot and `expect-varied` picture is blanked before its check, which must then fail the run.
     pub break_blank: bool,
     pub shots: Shots,
 }
@@ -1042,7 +1059,7 @@ fn step_phase(step: &Step) -> &'static str {
         | Step::Mark { .. }
         | Step::ExpectChanged { .. }
         | Step::ExpectSame { .. }
-        | Step::ExpectVaried(_)
+        | Step::ExpectVaried { .. }
         | Step::ExpectLog { .. }
         | Step::ExpectFrames { .. }
         | Step::ExpectFps { .. }
@@ -1062,7 +1079,7 @@ pub fn is_expect(step: &Step) -> bool {
         step,
         Step::ExpectChanged { .. }
             | Step::ExpectSame { .. }
-            | Step::ExpectVaried(_)
+            | Step::ExpectVaried { .. }
             | Step::ExpectLog { .. }
             | Step::ExpectFrames { .. }
             | Step::ExpectFps { .. }
@@ -1334,6 +1351,15 @@ impl Driver<'_> {
         self.cut(&image, r)
     }
 
+    /// The picture `expect-varied` judges; blanked under `break_blank`, as a shot.
+    fn judged_picture(&mut self, r: Option<Region>) -> Result<Image> {
+        let mut image = self.region_now(r)?;
+        if self.t.break_blank {
+            image.rgba.fill(0);
+        }
+        Ok(image)
+    }
+
     fn press(&self, pressed: bool) -> Result<()> {
         self.t.proxy.inject_pointer(PointerAction::Button {
             button: BTN_LEFT,
@@ -1507,11 +1533,33 @@ impl Driver<'_> {
                     show_diff(&diff)
                 );
             }
-            Step::ExpectVaried(region) => {
-                let image = self.region_now(*region)?;
+            Step::ExpectVaried { region, within } => {
+                let (image, late) = match within {
+                    None => (self.judged_picture(*region)?, None),
+                    Some(ms) => {
+                        let (mut last, alive) = (None, self.t.alive);
+                        let waited = declared(
+                            EXPECT_VARIED,
+                            "picture of more than one colour",
+                            Duration::from_millis(*ms),
+                            VISUAL_POLL,
+                            alive,
+                            || {
+                                let image = self.judged_picture(*region)?;
+                                let varied = !image.is_blank();
+                                last = Some(image);
+                                Ok(varied)
+                            },
+                        )?;
+                        (last.context("no picture taken")?, waited.err())
+                    }
+                };
+                let within = within.map_or_else(String::new, |ms| format!(" within {ms} ms"));
+                // the step's cause, as expect-changed's
+                self.late = late.filter(|_| image.is_blank());
                 ensure!(
                     !image.is_blank(),
-                    "the {}x{} region is one colour",
+                    "the {}x{} region is one colour{within}",
                     image.width,
                     image.height
                 );
@@ -1990,6 +2038,32 @@ mod tests {
         assert!(parse("expect-changed d 1 2 3 within 500").is_err());
     }
 
+    #[test]
+    fn a_polled_varied_expectation_parses() {
+        let s = parse("expect-varied within 5000\nexpect-varied 1 2 3 4 within 500\n").unwrap();
+        assert_eq!(
+            s.steps,
+            vec![
+                Step::ExpectVaried {
+                    region: None,
+                    within: Some(5000)
+                },
+                Step::ExpectVaried {
+                    region: Some(Region {
+                        x: 1.0,
+                        y: 2.0,
+                        w: 3.0,
+                        h: 4.0
+                    }),
+                    within: Some(500)
+                },
+            ]
+        );
+        assert_eq!(s.bound(), Duration::from_millis(9500));
+        assert!(parse("expect-varied 1 2 3 within 500").is_err());
+        assert!(parse("expect-varied within").is_err());
+    }
+
     /// A condition that holds at the third poll: the wait passes there, it does not judge the first look.
     #[test]
     fn a_change_after_the_first_poll_passes() {
@@ -2159,8 +2233,14 @@ expect-log services resumed\nexpect-no-log app \"diag: refused\"\nexpect-frames 
                     name: "m".into(),
                     region: Some(small)
                 },
-                Step::ExpectVaried(None),
-                Step::ExpectVaried(Some(small)),
+                Step::ExpectVaried {
+                    region: None,
+                    within: None,
+                },
+                Step::ExpectVaried {
+                    region: Some(small),
+                    within: None,
+                },
                 Step::ExpectLog {
                     source: Source::Services,
                     text: "resumed".into(),
