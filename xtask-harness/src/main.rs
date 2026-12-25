@@ -169,6 +169,9 @@ enum Command {
     /// The proxy process of `test host-proxy` (host_proxy.rs `serve`), inside the run's network namespace; no checkout, no gate scope.
     #[command(hide = true)]
     HostProxyServe(host_proxy::ServeArgs),
+    /// The probe run of `test sandbox`'s CA row (sandbox.rs `ca_run`), inside the namespace with openSUSE's trust layout; no checkout, no gate scope.
+    #[command(hide = true)]
+    SandboxCaRun(sandbox::CaArgs),
     /// `test adb`'s run outside every namespace (adb.rs `host`): binderd and adbd from a staged run dir, started as a user service; no checkout.
     #[command(hide = true)]
     AdbHost(adb::HostArgs),
@@ -416,6 +419,7 @@ fn main() -> Result<ExitCode> {
         Command::ScenarioLive(args) => return run_apk::scenario_agent(args),
         Command::HostLoadChild(args) => return host_load::child(args),
         Command::HostProxyServe(args) => return host_proxy::serve(args),
+        Command::SandboxCaRun(args) => return sandbox::ca_run(args),
         Command::AdbHost(args) => return adb::host(args),
         Command::ScopeSupervise {
             record,
@@ -634,6 +638,7 @@ fn main() -> Result<ExitCode> {
         | Command::DisplayProbe
         | Command::HostLoadChild(_)
         | Command::HostProxyServe(_)
+        | Command::SandboxCaRun(_)
         | Command::AdbHost(_)
         | Command::ScopeSupervise { .. }
         | Command::ScopeEnter { .. }
@@ -794,6 +799,7 @@ fn verdict_name(command: &Command) -> Option<&'static str> {
         | Command::DisplayProbe
         | Command::HostLoadChild(_)
         | Command::HostProxyServe(_)
+        | Command::SandboxCaRun(_)
         | Command::AdbHost(_)
         | Command::ScopeSupervise { .. }
         | Command::ScopeEnter { .. }
