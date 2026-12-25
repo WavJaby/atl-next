@@ -164,8 +164,8 @@ pub(crate) enum Back {
 }
 
 /// Intent.ACTION_MAIN / CATEGORY_LAUNCHER: how the launcher starts an app.
-pub(crate) const ACTION_MAIN: &str = "android.intent.action.MAIN";
-pub(crate) const CATEGORY_LAUNCHER: &str = "android.intent.category.LAUNCHER";
+pub const ACTION_MAIN: &str = "android.intent.action.MAIN";
+pub const CATEGORY_LAUNCHER: &str = "android.intent.category.LAUNCHER";
 /// Intent.CATEGORY_INFO: a package's front door when it is not a launcher entry ([`launch_intent`]).
 const CATEGORY_INFO: &str = "android.intent.category.INFO";
 /// Intent.CATEGORY_HOME: the boot's start of the home activity (ActivityTaskManagerService.getHomeIntent).

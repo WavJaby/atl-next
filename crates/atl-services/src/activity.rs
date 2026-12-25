@@ -527,8 +527,8 @@ struct ActiveInstrumentation {
 
 /// The root activity a process start launches into a Task of its own.
 enum Root {
-    /// The package's launcher ([`ActivityManager::start_launcher`])
-    Launcher,
+    /// The package's launcher ([`ActivityManager::start_launcher`]): the launcher activity of this class, None: the first
+    Launcher(Option<String>),
     /// The HOME activity [`ActivityManager::start_home`] resolved, by class
     Home(String),
     /// The activity of an app's start into a new Task, whose process was not running: the Task and its record exist, the process becomes its host
@@ -538,7 +538,10 @@ enum Root {
 impl Root {
     fn activity<'a>(&self, packages: &Packages, p: &'a PackageRecord) -> Option<&'a ActivityInfo> {
         match self {
-            Root::Launcher => packages.launcher(p),
+            Root::Launcher(None) => packages.launcher(p),
+            Root::Launcher(Some(class)) => packages
+                .launchers(p)
+                .find(|a| a.component.item.name.as_ref() == Some(class)),
             Root::Home(class) | Root::Started { class, .. } => p.activity(class),
         }
     }
@@ -546,7 +549,7 @@ impl Root {
     /// The category of the start's intent filter.
     fn category(&self) -> &'static str {
         match self {
-            Root::Launcher => activity_task::CATEGORY_LAUNCHER,
+            Root::Launcher(_) => activity_task::CATEGORY_LAUNCHER,
             Root::Home(_) => activity_task::CATEGORY_HOME,
             // never read: its record carries the start's own intent
             Root::Started { .. } => "",
@@ -556,7 +559,10 @@ impl Root {
     /// The refusal when the record has no such activity.
     fn missing(&self, p: &PackageRecord) -> std::io::Error {
         std::io::Error::other(match self {
-            Root::Launcher => format!("{} has no launcher activity", p.name()),
+            Root::Launcher(None) => format!("{} has no launcher activity", p.name()),
+            Root::Launcher(Some(class)) => {
+                format!("{} has no launcher activity {class}", p.name())
+            }
             Root::Home(class) | Root::Started { class, .. } => {
                 format!("{} has no activity {class}", p.name())
             }
@@ -1090,7 +1096,7 @@ impl Drop for Frozen {
         let am = ActivityManager {
             inner: Arc::clone(&self.inner),
         };
-        if let Err(e) = am.start_launcher(package) {
+        if let Err(e) = am.start_launcher(package, None) {
             log(format_args!("relaunch of {package} failed: {e}"));
         }
     }
@@ -1316,7 +1322,8 @@ impl ActivityManager {
 
     /// Starts the process of `package`'s launcher activity, which launches once the process has attached: what ActivityTaskManager does for a MAIN / LAUNCHER start (startActivity is not
     /// implemented, so atl-system-services calls this for its `--launch` package, the stand-in for the home screen's tap).
-    pub fn start_launcher(&self, package: &str) -> Result<(), String> {
+    /// `class`: one of its launcher activities (LauncherAppsService.startMainActivity: only one with MAIN + LAUNCHER), None: the first.
+    pub fn start_launcher(&self, package: &str, class: Option<&str>) -> Result<(), String> {
         // state lock first, record read after it: a publish that waited for the lock is seen; start_process_locked refuses a record with no launcher
         let mut st = self.inner.state();
         let packages = self.inner.packages.snapshot();
@@ -1324,7 +1331,13 @@ impl ActivityManager {
             .by_name(package)
             .ok_or_else(|| format!("no package {package}"))?;
         self.inner
-            .start_process_locked(&mut st, p, None, Some(&Root::Launcher), None)
+            .start_process_locked(
+                &mut st,
+                p,
+                None,
+                Some(&Root::Launcher(class.map(str::to_owned))),
+                None,
+            )
             .map_err(|e| format!("starting {package}: {e}"))
     }
 
@@ -6686,7 +6699,7 @@ mod tests {
         let next = am.inner.packages.snapshot().with_records(vec![record]);
         am.inner.packages.publish(next);
         // the launcher's start puts its activity on the stack
-        am.start_launcher(PROVIDER_PACKAGE).expect("a start");
+        am.start_launcher(PROVIDER_PACKAGE, None).expect("a start");
         let first = am.freeze_package(PROVIDER_PACKAGE);
         let second = am.freeze_package(PROVIDER_PACKAGE);
         drop(first);
@@ -6934,7 +6947,13 @@ mod tests {
         let mut st = am.inner.state();
         assert!(
             am.inner
-                .start_process_locked(&mut st, stale_record, None, Some(&Root::Launcher), None)
+                .start_process_locked(
+                    &mut st,
+                    stale_record,
+                    None,
+                    Some(&Root::Launcher(None)),
+                    None
+                )
                 .is_err(),
             "a launch whose published package has no launcher is refused"
         );

@@ -1,23 +1,29 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The runtime half of `cargo xtask test dist` (plan remote-install RI2a): the install tree, copied to a place of its own, starts fossify-math through its own `bin/atl run` on a fresh data root.
 //! The copy proves the tree relocatable (no run reads the build dir through the manifest's files); the data root is `out_run::fresh_root`'s (a clean install, never kept).
-//! The app's window maps in a headless compositor of the gate. The run passes when the app reports resume, the services settle and the app presents a frame.
+//! The app's window maps in a headless compositor of the gate. The run passes when the app reports resume, the services settle and the app presents a frame,
+//! and a second `atl run` of another installed package on that data root joins the running atld.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
+use atl_data_root::holder::ENDING;
 use atl_diag::logfiles::read;
 
 use crate::atld_run::{Run, last_resumed, settled};
 use crate::dist::Built;
 use crate::nested_wayland::{NestedCompositor, dying_with_parent};
 use crate::run_apk::presented_after;
+use crate::window::capture::TO_FRONT_LINE;
 use crate::{session_bus, window};
 
 /// The row the tree runs: a small app with a Java UI and no audio.
 const APP: &str = "fossify-math";
+
+/// The row installed before it, then started by a second `atl run` while [`APP`] runs: its launcher activity is its Task's root for good (no splash that finishes), so a second start is AOSP's "to front".
+const OTHER: &str = "material-catalog";
 
 /// How the run ended.
 pub struct Verdict {
@@ -26,7 +32,7 @@ pub struct Verdict {
     pub line: String,
 }
 
-/// Copies the tree of `built` to `<run dir>/dist-extract` and runs [`APP`] from there.
+/// Copies the tree of `built` to `<run dir>/dist-extract` and runs it from there on one data root: [`OTHER`] first, only to have it installed, then [`APP`], which [`joined`] adds the other one to.
 pub fn run(root: &Path, built: &Built) -> Result<Verdict> {
     let (data_root, _held) = xtask::out_run::fresh_root(root, "dist-fossify-math")?;
     let run_dir = data_root.parent().context("the data root has no parent")?;
@@ -36,57 +42,211 @@ pub fn run(root: &Path, built: &Built) -> Result<Verdict> {
             .with_context(|| format!("removing {}", extract.display()))?;
     }
     copy_tree(&built.dest, &extract)?;
-    let (row, files) = xtask::test_apks::ensure(root, APP)?;
-    let apks: Vec<PathBuf> = files.into_iter().map(|(_, path)| path).collect();
-    ensure!(!apks.is_empty(), "{APP}: the row has no file");
     let scratch = run_dir.join("dist-run");
     std::fs::create_dir_all(&scratch)?;
-    // atld's runtime root is `atl run`'s own: `<data root>/run/root`
-    let run = Run {
-        root: data_root.join("run/root"),
-        scratch: scratch.clone(),
-        packages: Vec::new(),
-        launch: Some(row.package.clone()),
-        shell: None,
-        log_tags: String::new(),
-    };
     let nested = NestedCompositor::start(&scratch.join("nested"))?;
-    let mut cmd = Command::new(extract.join("bin/atl"));
-    cmd.arg("run")
-        .arg("--data-root")
-        .arg(&data_root)
-        .arg("--desktop-home")
-        .arg(scratch.join("desktop-home"))
-        .args(&apks)
-        .env("WAYLAND_DISPLAY", &nested.socket)
-        .env("DBUS_SESSION_BUS_ADDRESS", session_bus::no_bus(&scratch));
-    let log = std::fs::File::create(run.atld_log())?;
-    // `atl run` execs atld: the child is atld, ended with the harness (the broker's die-with-parent)
-    let mut atld = dying_with_parent(&cmd, "KILL")
-        .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log)
-        .spawn()
-        .with_context(|| format!("starting {}", extract.join("bin/atl").display()))?;
+    let site = Site {
+        atl: extract.join("bin/atl"),
+        data_root,
+        wayland: nested.socket.clone(),
+        scratch,
+    };
+    let (other, mut atld) = site.start(root, OTHER)?;
+    let verdict = shown(&other, &mut atld)?;
+    if atld.try_wait()?.is_none() {
+        other.stop(&mut atld)?;
+    }
+    if !verdict.ok {
+        return Ok(verdict);
+    }
+    let (run, mut atld) = site.start(root, APP)?;
+    let mut verdict = shown(&run, &mut atld)?;
+    if verdict.ok {
+        match joined(&site, &run, &mut atld, package_of(&other)?) {
+            Ok(line) => verdict.line = format!("{}; {line}", verdict.line),
+            Err(e) => {
+                verdict = Verdict {
+                    ok: false,
+                    line: format!("joining the running atld: {e:#}{}", tail(&run.atld_log())),
+                }
+            }
+        }
+    }
+    if atld.try_wait()?.is_none() {
+        run.stop(&mut atld)?;
+    }
+    Ok(verdict)
+}
+
+/// The copied tree's `atl` and what its runs share.
+struct Site {
+    atl: PathBuf,
+    data_root: PathBuf,
+    wayland: PathBuf,
+    scratch: PathBuf,
+}
+
+impl Site {
+    /// `atl run --data-root R`. The desktop's data home is the gate's in every run, also one that names no `--desktop-home`.
+    fn atl_run(&self) -> Command {
+        let mut cmd = Command::new(&self.atl);
+        cmd.arg("run")
+            .arg("--data-root")
+            .arg(&self.data_root)
+            .env("XDG_DATA_HOME", self.scratch.join("xdg-data"))
+            .env("WAYLAND_DISPLAY", &self.wayland)
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                session_bus::no_bus(&self.scratch),
+            );
+        cmd
+    }
+
+    /// `atl run` of the APKs of test-apks.toml's row `name`.
+    fn start(&self, root: &Path, name: &str) -> Result<(Run, Child)> {
+        let (row, files) = xtask::test_apks::ensure(root, name)?;
+        let apks: Vec<PathBuf> = files.into_iter().map(|(_, path)| path).collect();
+        ensure!(!apks.is_empty(), "{name}: the row has no file");
+        let scratch = self.scratch.join(name);
+        std::fs::create_dir_all(&scratch)?;
+        let run = Run {
+            root: atl_data_root::run_root(&self.data_root),
+            scratch,
+            packages: Vec::new(),
+            launch: Some(row.package.clone()),
+            shell: None,
+            log_tags: String::new(),
+        };
+        let mut cmd = self.atl_run();
+        cmd.arg("--desktop-home")
+            .arg(self.scratch.join("desktop-home"))
+            .args(&apks);
+        let log = std::fs::File::create(run.atld_log())?;
+        // `atl run` execs atld: the child is atld, ended with the harness (the broker's die-with-parent)
+        let atld = dying_with_parent(&cmd, "KILL")
+            .stdin(Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log)
+            .spawn()
+            .with_context(|| format!("starting {}", self.atl.display()))?;
+        Ok((run, atld))
+    }
+
+    /// A menu entry's click while an atld holds the root: `atl run --data-root R <target>` to its end. Its output line and how long it took.
+    fn click(&self, target: &str) -> Result<(String, Duration)> {
+        let mut cmd = self.atl_run();
+        cmd.arg(target);
+        let started = Instant::now();
+        let out = dying_with_parent(&cmd, "KILL")
+            .stdin(Stdio::null())
+            .output()
+            .context("running the second atl")?;
+        let took = started.elapsed();
+        ensure!(
+            out.status.success(),
+            "`atl run {target}` ended {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        Ok((String::from_utf8_lossy(&out.stdout).trim().to_owned(), took))
+    }
+}
+
+fn package_of(run: &Run) -> Result<&str> {
+    run.launch.as_deref().context("the run launches no package")
+}
+
+/// The clicks on the installed `package`'s entry while `run`'s atld holds the root: it starts there, then comes to front, by its package and by its launcher class (a second launcher entry's form); the lock stays the same atld's.
+/// Last, a start sent after `stop` is not taken.
+fn joined(site: &Site, run: &Run, atld: &mut Child, package: &str) -> Result<String> {
+    let holder = || atl_data_root::holder::holder(&site.data_root);
+    let before = holder()?.context("no atld holds the data root")?;
+    let (first, took) = site.click(package)?;
+    // atl-am's `am: start <package>/<class> -> <START code>`
+    let component = first
+        .strip_suffix(" -> 0")
+        .and_then(|l| l.rsplit_once(' '))
+        .map(|(_, c)| c.to_owned())
+        .with_context(|| format!("not a new start: {first}"))?;
+    let app_log = run.log(package);
+    let deadline = Instant::now() + window::LIMIT;
+    loop {
+        let services = read(&run.log("services"));
+        if last_resumed(&services).is_some_and(|r| r.class.contains(package))
+            && settled(&services)
+            && presented_after(&read(&app_log), 0)
+        {
+            break;
+        }
+        ensure!(
+            atld.try_wait()?.is_none(),
+            "atld ended while {package} started"
+        );
+        ensure!(
+            Instant::now() < deadline,
+            "{package} did not resume, settle and present within {:?}",
+            window::LIMIT
+        );
+        std::thread::sleep(window::POLL);
+    }
+    let mut again = Vec::new();
+    for target in [package, component.as_str()] {
+        let at = read(&app_log).len();
+        let (line, took) = site.click(target)?;
+        // ActivityManager.START_TASK_TO_FRONT
+        ensure!(line.ends_with(" -> 2"), "{target} again: {line}");
+        let deadline = Instant::now() + window::LIMIT;
+        while !read(&app_log)
+            .get(at..)
+            .is_some_and(|t| t.lines().any(|l| l.contains(TO_FRONT_LINE)))
+        {
+            ensure!(
+                Instant::now() < deadline,
+                "{target} again: its window was not brought to front"
+            );
+            std::thread::sleep(window::POLL);
+        }
+        again.push(took);
+    }
+    let after = holder()?;
+    ensure!(
+        after.as_deref() == Some(before.as_str()),
+        "the data root's atld changed: pid {before} -> {after:?}"
+    );
+    ensure!(run.control("stop")? == "ok", "atld refused `stop`");
+    // answered `ending`, or not at all when atld was gone first
+    let late = run.control(&format!("start {package}")).unwrap_or_default();
+    ensure!(
+        late.is_empty() || late == ENDING,
+        "a start after `stop`: {late}"
+    );
+    Ok(format!(
+        "{component} joined atld {before} in {took:.2?}, to front in {again:.2?}, after stop {late:?}"
+    ))
+}
+
+/// Waits until the package `run` launched is resumed, settled and presented, or cannot be.
+fn shown(run: &Run, atld: &mut Child) -> Result<Verdict> {
+    let package = package_of(run)?;
     let services_log = run.log("services");
-    let app_log = run.log(&row.package);
+    let app_log = run.log(package);
     let started = Instant::now();
-    let verdict = loop {
+    loop {
         let services = read(&services_log);
         if let Some(resumed) = last_resumed(&services)
             && settled(&services)
             && presented_after(&read(&app_log), 0)
         {
-            break Verdict {
+            return Ok(Verdict {
                 ok: true,
                 line: format!("{} resumed, settled, presented", resumed.class),
-            };
+            });
         }
         if let Some(status) = atld.try_wait()? {
-            break Verdict {
+            return Ok(Verdict {
                 ok: false,
                 line: format!("atld ended on its own: {status}{}", tail(&run.atld_log())),
-            };
+            });
         }
         if run.app_ended() {
             // the services name a crash before atld sees the process end
@@ -95,30 +255,26 @@ pub fn run(root: &Path, built: &Built) -> Result<Verdict> {
                 .find(|l| l.contains("crash report"))
                 .map(|l| format!(": {}", l.chars().take(400).collect::<String>()))
                 .unwrap_or_default();
-            break Verdict {
+            return Ok(Verdict {
                 ok: false,
                 line: format!(
                     "the app ended before it was presented{crash}{}",
                     tail(&run.atld_log())
                 ),
-            };
+            });
         }
         if started.elapsed() > window::LIMIT {
-            break Verdict {
+            return Ok(Verdict {
                 ok: false,
                 line: format!(
                     "no resumed, settled and presented app within {} s{}",
                     window::LIMIT.as_secs(),
                     tail(&run.atld_log())
                 ),
-            };
+            });
         }
         std::thread::sleep(window::POLL);
-    };
-    if atld.try_wait()?.is_none() {
-        run.stop(&mut atld)?;
     }
-    Ok(verdict)
 }
 
 /// `cp -a`: modes and links as they are.

@@ -60,7 +60,7 @@ struct Args {
     /// Omitted: that state is kept in memory only and starts empty.
     #[arg(long)]
     system_dir: Option<PathBuf>,
-    /// A package whose launcher activity starts once the services are up (the stand-in for a home screen tap at boot; later starts come as startActivity with no caller app, `atl-am`).
+    /// A package whose launcher activity (`<package>/<class>`: that one of its launcher activities) starts once the services are up (the stand-in for a home screen tap at boot; later starts come as startActivity with no caller app, `atl-am`).
     #[arg(long)]
     launch: Option<String>,
     /// The monitor the services start on (`WxH@hz,dpi,rotation`, display_model.rs), until a window reports its own. Omitted: the model's default.
@@ -585,7 +585,11 @@ fn main() -> Result<()> {
             a.autostart.len()
         )?;
     }
-    if let Some(package) = &a.launch
+    let launch = a.launch.as_deref().map(|l| match l.split_once('/') {
+        Some((package, class)) => (package, Some(class)),
+        None => (l, None),
+    });
+    if let Some((package, _)) = launch
         && table.snapshot().by_name(package).is_none()
     {
         bail!("--launch {package}: not an installed package");
@@ -1295,9 +1299,9 @@ fn main() -> Result<()> {
     // the start-time broadcasts: the install's package broadcasts, then the boot ones (UserController's order); processes are ready here, so no before-boot flag
     activity.package_broadcasts(&installed.reports, &installed.audience, &package_monitors);
     activity.boot_completed();
-    if let Some(package) = &a.launch {
+    if let Some((package, class)) = launch {
         activity
-            .start_launcher(package)
+            .start_launcher(package, class)
             .map_err(anyhow::Error::msg)?;
     }
     ProcessState::join_thread_pool();

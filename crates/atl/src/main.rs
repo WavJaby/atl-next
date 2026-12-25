@@ -3,14 +3,17 @@
 #![forbid(unsafe_code)]
 
 use std::ffi::OsString;
+use std::io::Write as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
+use atl::attach::{Attach, Waits, attach};
 use atl::run::{Target, install_root, plan};
 use atl_services_types::compositor_registry::{OverlayMode, TiltKeys};
 use atl_specialize::Landlock;
-use clap::{Parser, Subcommand};
+use clap::parser::ValueSource;
+use clap::{ArgMatches, CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
 
 #[derive(Parser)]
 #[command(version = atl::VERSION, about, long_about = None)]
@@ -21,7 +24,7 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Start an app: an installed PACKAGE, or an APK (installed or updated first, then launched).
+    /// Start an app: an installed PACKAGE, or an APK (installed or updated first, then launched). An installed one joins the apps already running on the data root, or comes to front there; an APK, and the settings below, need a data root nothing runs on.
     Run {
         /// The data root (default `$XDG_DATA_HOME/atl`): the installed apps and their data; the same root keeps them across runs.
         #[arg(long)]
@@ -41,15 +44,35 @@ enum Command {
         /// `on` shows it from the start; `off` (default) starts hidden. Right Shift + F12 toggles it in either case; F12 is swallowed by the desktop, so the app never gets it. The value is required (`--debug-overlay on`).
         #[arg(long, value_name = "off|on", default_value_t = OverlayMode::Off)]
         debug_overlay: OverlayMode,
-        /// A package name, or the base APK file.
+        /// A package name, `<package>/<class>` (one of its launcher activities), or the base APK file.
         target: String,
         /// The base APK's split APKs.
         splits: Vec<PathBuf>,
     },
 }
 
+/// The options that are atld's own, fixed at its start: a running one cannot take them.
+const START_SETTINGS: [&str; 4] = ["desktop_home", "landlock", "tilt_keys", "debug_overlay"];
+
+/// The [`START_SETTINGS`] named on the command line (a default does not count), as typed.
+fn given(run: &ArgMatches) -> Vec<String> {
+    START_SETTINGS
+        .iter()
+        .filter(|id| run.value_source(id) == Some(ValueSource::CommandLine))
+        .map(|id| format!("--{}", id.replace('_', "-")))
+        .collect()
+}
+
 fn main() -> Result<()> {
-    match Args::parse().command {
+    let matches = Args::command().get_matches();
+    let given = matches
+        .subcommand_matches("run")
+        .map(given)
+        .unwrap_or_default();
+    match Args::from_arg_matches(&matches)
+        .unwrap_or_else(|e| e.exit())
+        .command
+    {
         Command::Run {
             data_root,
             desktop_home,
@@ -61,6 +84,10 @@ fn main() -> Result<()> {
         } => {
             let target = Target::parse(&target, &splits)?;
             let data_root = atl_data_root::resolve(data_root.as_deref())?;
+            if let Attach::Started(reply) = attach(&data_root, &target, &given, Waits::ATLD)? {
+                writeln!(std::io::stdout(), "atl: joined the running atld: {reply}")?;
+                return Ok(());
+            }
             let (atld, argv) = plan(
                 &install_root()?,
                 &data_root,
@@ -119,6 +146,37 @@ mod tests {
                 "{bad}: {err}"
             );
         }
+    }
+
+    /// Only what the command line names counts as given: the entry's own command names nothing, a default is not a choice.
+    #[test]
+    fn given_names_the_start_settings_typed() {
+        let of = |args: &[&str]| {
+            let m = Args::command()
+                .try_get_matches_from(["atl", "run"].iter().chain(args))
+                .unwrap();
+            given(m.subcommand_matches("run").unwrap())
+        };
+        assert!(of(&["--data-root", "/r", "org.example.app"]).is_empty());
+        assert_eq!(
+            of(&[
+                "--debug-overlay",
+                "off",
+                "--tilt-keys",
+                "on",
+                "--landlock",
+                "required",
+                "--desktop-home",
+                "none",
+                "org.example.app"
+            ]),
+            [
+                "--desktop-home",
+                "--landlock",
+                "--tilt-keys",
+                "--debug-overlay"
+            ]
+        );
     }
 
     /// `atl run --tilt-keys`: `auto` by default, `on` and `off` by name; the old booleans are refused.
