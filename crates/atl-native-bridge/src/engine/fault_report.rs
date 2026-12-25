@@ -45,7 +45,8 @@ pub unsafe fn fault_report(
     let _ = writeln!(w, "\"");
     let left = w.len();
     raw_write_stderr(&line[..line.len() - left]);
-    emit_mappings(&[pc, addr]);
+    // addr - 1: the mapping an overrun left, whose end is the fault address
+    emit_mappings(&[pc, addr, addr.wrapping_sub(1)]);
     // stack words: the caller chain of frame-pointerless code; skipped when the fault is on the stack itself (overflow), where reading it would fault again inside the handler
     let span = STACK_WORDS * 8;
     if sp == 0 || (sp.saturating_sub(PAGE)..sp + span).contains(&addr) {
