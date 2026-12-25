@@ -47,6 +47,7 @@ static VTABLE: WebViewVtable = WebViewVtable {
     cookies_add,
     cookies_replace,
     cookies_policy,
+    proxy_set,
 };
 
 /// [`abi::WebViewEntry`]: the static vtable; starts nothing.
@@ -1226,6 +1227,32 @@ fn on_display(f: impl FnOnce() + Send + 'static) -> bool {
 /// The default network session's cookie store (every view uses that session: `WebView::new`). Display thread.
 fn cookie_manager() -> Option<webkit6::CookieManager> {
     webkit6::NetworkSession::default()?.cookie_manager()
+}
+
+unsafe extern "C" fn proxy_set(uri: Str, direct: *const Str, len: usize) -> bool {
+    // SAFETY: the caller lends `uri`, `direct[..len]` and their strings for this call.
+    let (uri, direct) = unsafe {
+        (
+            uri.get().into_owned(),
+            std::slice::from_raw_parts(direct, len)
+                .iter()
+                .map(|h| h.get().into_owned())
+                .collect::<Vec<_>>(),
+        )
+    };
+    on_display(move || {
+        let Some(session) = webkit6::NetworkSession::default() else {
+            return tracing::warn!("webview: no default network session; proxy not set");
+        };
+        if uri.is_empty() {
+            session.set_proxy_settings(webkit6::NetworkProxyMode::NoProxy, None);
+            return tracing::info!("webview: no proxy");
+        }
+        let direct: Vec<&str> = direct.iter().map(String::as_str).collect();
+        let settings = webkit6::NetworkProxySettings::new(Some(&uri), &direct);
+        session.set_proxy_settings(webkit6::NetworkProxyMode::Custom, Some(&settings));
+        tracing::info!("webview: proxy {uri}");
+    })
 }
 
 fn soup_cookie(c: &Cookie) -> webkit6::soup::Cookie {

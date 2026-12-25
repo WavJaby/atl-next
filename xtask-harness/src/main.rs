@@ -46,6 +46,7 @@ mod gles2_fixture;
 mod gralloc;
 mod host_fonts;
 mod host_load;
+mod host_proxy;
 mod installer;
 mod installer_parse;
 mod instrument;
@@ -165,6 +166,9 @@ enum Command {
     /// The worker and burner processes of `test host-load` (host_load.rs `child`); no checkout, no gate scope.
     #[command(hide = true)]
     HostLoadChild(host_load::ChildArgs),
+    /// The proxy process of `test host-proxy` (host_proxy.rs `serve`), inside the run's network namespace; no checkout, no gate scope.
+    #[command(hide = true)]
+    HostProxyServe(host_proxy::ServeArgs),
     /// `test adb`'s run outside every namespace (adb.rs `host`): binderd and adbd from a staged run dir, started as a user service; no checkout.
     #[command(hide = true)]
     AdbHost(adb::HostArgs),
@@ -252,6 +256,8 @@ enum Test {
     SystemScan(system_scan::Args),
     /// The billing-unavailable adaptation (xtask-harness/testdata/billing): a Play Billing client sees, binds and asks the responder com.android.vending (answer 3); `--off` = no package, AOSP without Play.
     Billing(billing::Args),
+    /// A host whose only way out is an HTTP proxy (xtask-harness/testdata/host-proxy): atld in a namespace with only `lo`, `http_proxy` in its environment and the gate's own proxy; the network appears after the validation, HttpURLConnection and the WebView load through it, and the desktop's setting moves it. `--break-no-proxy` must turn it red.
+    HostProxy(host_proxy::Args),
     /// The CTS instrumentation path: AOSP's `am instrument` runs a JUnit3 test APK (xtask-harness/testdata/instrument) through the services; its INSTRUMENTATION_* text is parsed and checked.
     ///
     /// Run 1: a passing, a failing and an erroring test: status codes 1/0, 1/-2, 1/-1, the final code -1, and the instrumented process killed once the run finished.
@@ -409,6 +415,7 @@ fn main() -> Result<ExitCode> {
         Command::DisplayProbe => return window::display_probe(),
         Command::ScenarioLive(args) => return run_apk::scenario_agent(args),
         Command::HostLoadChild(args) => return host_load::child(args),
+        Command::HostProxyServe(args) => return host_proxy::serve(args),
         Command::AdbHost(args) => return adb::host(args),
         Command::ScopeSupervise {
             record,
@@ -503,6 +510,9 @@ fn main() -> Result<ExitCode> {
         Command::Test {
             test: Test::Billing(args),
         } => billing::run(&root, &args),
+        Command::Test {
+            test: Test::HostProxy(args),
+        } => host_proxy::run(&root, &args),
         Command::Test {
             test: Test::Keystore(args),
         } => keystore::run(&root, &args),
@@ -623,6 +633,7 @@ fn main() -> Result<ExitCode> {
         | Command::ScenarioLive(_)
         | Command::DisplayProbe
         | Command::HostLoadChild(_)
+        | Command::HostProxyServe(_)
         | Command::AdbHost(_)
         | Command::ScopeSupervise { .. }
         | Command::ScopeEnter { .. }
@@ -727,6 +738,7 @@ fn verdict_name(command: &Command) -> Option<&'static str> {
             Test::DesktopEntry(_) => "desktop-entry",
             Test::SystemScan(_) => "system-scan",
             Test::Billing(_) => "billing",
+            Test::HostProxy(_) => "host-proxy",
             Test::Compositor(_) => "compositor",
             Test::Gralloc(_) => "gralloc",
             Test::Binder(_) => "binder",
@@ -781,6 +793,7 @@ fn verdict_name(command: &Command) -> Option<&'static str> {
         | Command::ScenarioLive(_)
         | Command::DisplayProbe
         | Command::HostLoadChild(_)
+        | Command::HostProxyServe(_)
         | Command::AdbHost(_)
         | Command::ScopeSupervise { .. }
         | Command::ScopeEnter { .. }

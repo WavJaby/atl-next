@@ -192,7 +192,7 @@ fn serve(stage: &Stage<'_>, control: OwnedFd, frames: &Path, started: Sender<Res
         },
     };
     // the services ending their end is how the loop stops
-    let _ = control::serve_lanes(control, handle, handle, handle);
+    let _ = control::serve_lanes(control, handle, handle, handle, handle);
 }
 
 /// What the Application's line must say.

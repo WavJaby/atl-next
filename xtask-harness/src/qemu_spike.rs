@@ -8,7 +8,7 @@
 //! Breaks: `no-p1` relinks with the pin's unpatched `cpu_loop.c` (compiled with the build's own command: P1 removed, nothing else); `no-access-ok` relinks with the pin's `uaccess.c` and `qemu.h` (upstream access_ok: gate (o) red); `whole-range` relinks with access_ok as one range, before the page walk (gate (p) red);`guest-base` runs `-B` [`SHIFTED_BASE`]; `bind-id` links a pool whose slots carry id + 1 (a text edit of the emitted pool, `pool_text`); the rest are atl-qemu-engine build.rs `BREAKS`.
 //! Output: `<out>/qemu/<target>-linux-user-pic/spike/`: the libraries, the fixture, one log per run.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -27,7 +27,7 @@ use crate::sources;
 use crate::test_apks::sha256_hex;
 use crate::unit_use::{self, Echo, Units};
 use crate::verdict::{Failure, Verdict};
-use crate::{build_state, cross, deps};
+use crate::{arches, build_state, cross, deps, rv_qemu};
 
 mod arm;
 
@@ -47,6 +47,21 @@ const MAIN_C: &str = "linux-user/main.c";
 /// The QEMU option variables the boot gate sets; the engine must ignore them (spike.rs gate (z) checks they are set). `QEMU_CPU=help` read by QEMU lists the models and exits before BOOT.
 pub(crate) const QEMU_ENV_PROBE: [(&str, &str); 2] = [("QEMU_CPU", "help"), ("QEMU_STRACE", "1")];
 const PACKAGE: &str = "atl-qemu-engine";
+/// Gates of tests/refused.rs.
+const REFUSED_GATES: &str = "D123456789H";
+/// What must turn gates of tests/refused.rs red: the engine break (None: the plain engine with the range refusing aligned words too, so the split pieces are refused), the gate, a text the run must print.
+const REFUSED_BREAKS: [(Option<&str>, char, &str); 6] = [
+    (Some("no-refused"), '1', "differs from the image"),
+    (Some("split-no-mark"), '2', REFUSED_LOOP),
+    (Some("split-no-mark"), '5', REFUSED_LOOP),
+    (Some("split-no-mark"), '6', REFUSED_LOOP),
+    (Some("split-handled"), '4', REFUSED_LOOP),
+    (None, '3', "(3) FAIL row 1 split"),
+];
+/// Seconds one run of tests/refused.rs may take; it needs about 5.
+const REFUSED_TIMEOUT_SECS: u32 = 60;
+/// tests/refused.rs at its refusal cap.
+const REFUSED_LOOP: &str = "refusal cap reached";
 const GATES: [char; 24] = [
     'B', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 's', 't',
     'u', 'v', 'w', 'x', 'y',
@@ -1079,7 +1094,7 @@ fn engine_so(
     Ok(())
 }
 
-/// The engine `.so` of a cross PIC build (riscv64 plan v2 C0): linked as [`engine_so_file`] links it, then the static gates only -- exports, the sigaction route, the host's isa gate (`qemu::isa_gate_cross`) and the spike harness's cross build ([`cross_spike_bin`]); the boot gate runs that harness on the host.
+/// The engine `.so` of a cross PIC build (riscv64 plan v2 C0): linked as [`engine_so_file`] links it, then the static gates only -- exports, the sigaction route, the host's isa gate (`qemu::isa_gate_cross`) and the spike harness's cross build ([`cross_test_bin`]); the boot gate runs that harness on the host.
 fn cross_engine_so(root: &Path, b: &Build, c: &qemu::Cross) -> Result<ExitCode> {
     let out = b.dir.join("spike/engine");
     let so = engine_so_file(root, b, &out)?;
@@ -1098,7 +1113,7 @@ fn cross_engine_so(root: &Path, b: &Build, c: &qemu::Cross) -> Result<ExitCode> 
         fails.push(Failure::step("engine-so isa", format!("{e:#}")));
     }
     println!("qemu-spike: engine .so for {}: {}", c.host, so.display());
-    match cross_spike_bin(root, b, c) {
+    match cross_test_bin(root, b, c, "spike") {
         Ok(bin) => println!(
             "qemu-spike: spike harness for {}: {}",
             c.host,
@@ -1106,9 +1121,10 @@ fn cross_engine_so(root: &Path, b: &Build, c: &qemu::Cross) -> Result<ExitCode> 
         ),
         Err(e) => fails.push(Failure::step("spike harness build", format!("{e:#}"))),
     }
+    fails.extend(refused_gates(root, b, c, &so, &out));
     let verdict = Verdict {
         cmd: "qemu-spike",
-        total: Some((4, "gates")),
+        total: Some((4 + 1 + REFUSED_BREAKS.len(), "gates")),
         skipped: Vec::new(),
         failures: fails,
     };
@@ -1120,8 +1136,101 @@ fn cross_engine_so(root: &Path, b: &Build, c: &qemu::Cross) -> Result<ExitCode> 
     })
 }
 
-/// The spike harness (tests/spike.rs) compiled and linked for the cross host, not run: its `--engine-so` boot gate runs on that host. Returns the test executable.
-pub(crate) fn cross_spike_bin(root: &Path, b: &Build, c: &qemu::Cross) -> Result<PathBuf> {
+/// tests/refused.rs under qemu-user on the host row's baseline CPU: a range that refuses misaligned accesses (testdata/qemu-spike/refused.c is the guest side), every gate on `so`, then each of [`REFUSED_BREAKS`]. The runs are independent processes and run side by side.
+fn refused_gates(root: &Path, b: &Build, c: &qemu::Cross, so: &Path, out: &Path) -> Vec<Failure> {
+    let run = || -> Result<Vec<Failure>> {
+        let dir = b.dir.join("spike");
+        let bin = cross_test_bin(root, b, c, "refused")?;
+        let guest = dir.join("refused-guest");
+        let ndk = crate::ndk::default_ndk(root)?;
+        let status = NdkTarget::new(root, &ndk, &b.arch, GUEST_API)?
+            .cmd("clang")
+            .args(["-static", "-nostdlib", "-O1", "-Wall", "-Werror", "-o"])
+            .arg(&guest)
+            .arg(root.join(FIXTURE_DIR).join("refused.c"))
+            .status()
+            .context("running the NDK clang")?;
+        ensure!(status.success(), "NDK clang failed on refused.c");
+        let mut engines: BTreeMap<&str, PathBuf> = BTreeMap::new();
+        for brk in REFUSED_BREAKS.iter().filter_map(|(brk, ..)| *brk) {
+            if !engines.contains_key(brk) {
+                engines.insert(brk, engine_so_break(root, b, out, brk)?);
+            }
+        }
+        let [lib, multiarch] = cross::sysroot_lib_dirs(&c.sysroot, &c.clang);
+        let qemu = deps::binary(root, "qemu-user")?;
+        let cpu = rv_qemu::baseline_cpu(&arches::isa_closure(&c.isa)?);
+        let sysroot = lib.parent().context("sysroot lib dir")?;
+        let command = |so: &Path| {
+            let env = |k: &str, v: &Path| format!("{k}={}", v.display());
+            let mut cmd = Command::new("timeout");
+            cmd.args(["-s", "KILL", &REFUSED_TIMEOUT_SECS.to_string()])
+                .arg(&qemu)
+                .args(["-cpu", &cpu])
+                .arg("-L")
+                .arg(sysroot)
+                .args(["-E", &env("LD_LIBRARY_PATH", &multiarch)])
+                .args(["-E", &env("ATL_ENGINE_SO", so)])
+                .args(["-E", &env("ATL_REFUSED_FIXTURE", &guest)]);
+            cmd
+        };
+        // the run's log text, and whether it exited 0
+        let finish = |mut cmd: Command, name: &str| -> Result<(String, bool, PathBuf)> {
+            let o = cmd.arg(&bin).output().context("running the refused gate")?;
+            let log = dir.join(format!("refused-{name}.log"));
+            std::fs::write(&log, [o.stdout.as_slice(), o.stderr.as_slice()].concat())?;
+            let text = String::from_utf8_lossy(&o.stdout).into_owned();
+            Ok((text, o.status.success(), log))
+        };
+        let ok = |text: &str, g: char| text.lines().any(|l| l == format!("refused: ({g}) ok"));
+        let plain = || -> Result<()> {
+            let (text, pass, log) = finish(command(so), "plain")?;
+            ensure!(
+                pass && REFUSED_GATES.chars().all(|g| ok(&text, g)),
+                "not every gate ok, log {}",
+                log.display()
+            );
+            Ok(())
+        };
+        let red = |(brk, gate, says): (Option<&str>, char, &str)| -> Result<()> {
+            let mut cmd = command(brk.map_or(so, |b| &engines[b]));
+            cmd.args(["-E", &format!("ATL_REFUSED_ONLY={gate}")]);
+            if brk.is_none() {
+                cmd.args(["-E", "ATL_REFUSED_WORD=1"]);
+            }
+            let (text, pass, log) = finish(cmd, &format!("{}-{gate}", brk.unwrap_or("word")))?;
+            ensure!(
+                !pass && !ok(&text, gate) && text.contains(says),
+                "break left gate ({gate}) ok, or red for another reason, log {}",
+                log.display()
+            );
+            Ok(())
+        };
+        Ok(std::thread::scope(|s| {
+            let (plain, red) = (&plain, &red);
+            let mut runs = vec![("refused".to_owned(), s.spawn(plain))];
+            for row in REFUSED_BREAKS {
+                let name = format!("refused break {} gate {}", row.0.unwrap_or("word"), row.1);
+                runs.push((name, s.spawn(move || red(row))));
+            }
+            runs.into_iter()
+                .filter_map(|(name, run)| {
+                    let e = run.join().expect("a gate thread panicked").err()?;
+                    Some(Failure::step(&name, format!("{e:#}")))
+                })
+                .collect()
+        }))
+    };
+    run().unwrap_or_else(|e| vec![Failure::step("refused", format!("{e:#}"))])
+}
+
+/// The engine harness tests/`test`.rs compiled and linked for the cross host, not run. Returns the test executable.
+pub(crate) fn cross_test_bin(
+    root: &Path,
+    b: &Build,
+    c: &qemu::Cross,
+    test: &str,
+) -> Result<PathBuf> {
     let target = cross::cargo_target(root, &c.host)?;
     let out = b.dir.join("spike");
     let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
@@ -1136,7 +1245,7 @@ pub(crate) fn cross_spike_bin(root: &Path, b: &Build, c: &qemu::Cross) -> Result
         "--features",
         "qemu",
         "--test",
-        "spike",
+        test,
         "--target-dir",
     ])
     .arg(out.join("cargo"))
@@ -1147,22 +1256,22 @@ pub(crate) fn cross_spike_bin(root: &Path, b: &Build, c: &qemu::Cross) -> Result
     .current_dir(root);
     let o = cmd
         .output()
-        .context("running cargo test --no-run (spike)")?;
-    let log = out.join("cross-spike.log");
+        .context("running cargo test --no-run (cross)")?;
+    let log = out.join(format!("cross-{test}.log"));
     std::fs::write(&log, [o.stdout.as_slice(), o.stderr.as_slice()].concat())?;
     ensure!(
         o.status.success(),
-        "spike build failed, log {}",
+        "{test} build failed, log {}",
         log.display()
     );
-    // cargo prints `Executable tests/spike.rs (<path>)` on stderr
+    // cargo prints `Executable tests/<test>.rs (<path>)` on stderr
     String::from_utf8_lossy(&o.stderr)
         .lines()
         .find_map(|l| {
-            let (_, rest) = l.split_once("Executable tests/spike.rs (")?;
+            let (_, rest) = l.split_once(&format!("Executable tests/{test}.rs ("))?;
             rest.strip_suffix(')').map(PathBuf::from)
         })
-        .with_context(|| format!("no spike executable named, log {}", log.display()))
+        .with_context(|| format!("no {test} executable named, log {}", log.display()))
 }
 
 /// The engine `.so` of build `b` in `out` (QEMU bridge plan Q5-1b): the plain staticlib linked with the PIC objects, exporting `atl_engine` and the TLS names. The file the core dlopens (`ATL_ENGINE_SO` in the gates).
@@ -1447,18 +1556,49 @@ impl CpuTier {
     }
 }
 
-/// The tier build `b`'s engine must run: base where QEMU's compiled helper still holds the exit of an aligned 16-byte load ([`ATOM16_EXIT`]), lse2 where the compiler removed it. Read from the object, so not the engine's predicate asked twice.
+/// The tier build `b`'s engine must run: base where QEMU's compiled helper still holds the exit of an aligned 16-byte load ([`ATOM16_EXIT`]), lse2 where the compiler removed it. Read from the object the engine links, so not the engine's predicate asked twice.
+/// The PIC build's objects are LLVM bitcode (`--enable-lto`), so the build's own compiler first lowers this one to ELF: another LLVM major's tools may not read it (riscv64 compiles with a newer clang than the `llvm` row). `-O0`: lowering only, no pass that could drop a reference the bitcode holds.
+/// Not the linked `.so`: there the reference is inlined away and the event's variable stays defined on every tier.
 /// A host whose 16-byte atomics QEMU tests at run time (loongarch64) would keep the exit; none is a host row.
 pub(crate) fn cpu_tier(b: &Build) -> Result<CpuTier> {
     let path = b.build_dir().join(USER_EXEC_O);
-    let data = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-    let file =
-        object::File::parse(&*data).with_context(|| format!("parsing {}", path.display()))?;
-    let names: BTreeSet<&str> = file.symbols().filter_map(|s| s.name().ok()).collect();
+    let dir = b.dir.join("spike");
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let elf = dir.join("cpu-tier.o");
+    let mut cmd = match &b.cross {
+        None => Command::new(&b.cc),
+        Some(c) => {
+            let mut cmd = Command::new(&c.cc);
+            cmd.arg(format!("--target={}", c.clang))
+                .arg(format!("-march={}", c.isa));
+            cmd
+        }
+    };
+    let out = cmd
+        .args(["-O0", "-c", "-x", "ir"])
+        .arg(&path)
+        .arg("-o")
+        .arg(&elf)
+        .output()
+        .with_context(|| format!("lowering {}", path.display()))?;
+    ensure!(
+        out.status.success(),
+        "lowering {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    let data = std::fs::read(&elf).with_context(|| format!("reading {}", elf.display()))?;
+    let file = object::File::parse(&*data).with_context(|| format!("parsing {}", elf.display()))?;
+    tier_of(file.symbols().filter_map(|s| s.name().ok()))
+        .with_context(|| path.display().to_string())
+}
+
+/// [`cpu_tier`] of the helpers' symbol names.
+fn tier_of<'a>(symbols: impl Iterator<Item = &'a str>) -> Result<CpuTier> {
+    let names: BTreeSet<&str> = symbols.collect();
     ensure!(
         names.contains("helper_ld16_mmu"),
-        "{}: no helper_ld16_mmu: not the load/store helpers",
-        path.display()
+        "no helper_ld16_mmu: not the load/store helpers"
     );
     Ok(if names.contains(ATOM16_EXIT) {
         CpuTier::Base
@@ -1631,7 +1771,7 @@ mod tests {
     use std::path::Path;
     use std::process::Command;
 
-    use super::{break_red, killed_at_limit, link_if_changed, profile_gate};
+    use super::{break_red, killed_at_limit, link_if_changed, profile_gate, tier_of};
 
     /// A real link of the engine link's shape: an object, a thin archive, a full archive and a version script, through a driver script. An unchanged second call does not link, an input rewritten with the same bytes neither; each input kind changed links, and so does an interrupted link's leftover.
     #[test]
@@ -1751,6 +1891,20 @@ mod tests {
         assert!(profile_gate(release, "release").is_ok());
         assert!(profile_gate(dev, "release").is_err());
         assert!(profile_gate("warning: x\n", "release").is_err());
+    }
+
+    /// The names the x86_64 (lse2) and riscv64 (base) helpers hold; another file's symbols are no answer.
+    #[test]
+    fn tier_follows_the_16_byte_load_exit() {
+        let lse2 = ["_TRACE_STORE_ATOM16_FALLBACK_DSTATE", "helper_ld16_mmu"];
+        let base = [
+            "_TRACE_LOAD_ATOM16_OR_EXIT_FALLBACK_DSTATE",
+            "helper_ld16_mmu",
+        ];
+        assert_eq!(tier_of(lse2.into_iter()).unwrap().name(), "lse2");
+        assert_eq!(tier_of(base.into_iter()).unwrap().name(), "base");
+        assert!(tier_of(base[..1].iter().copied()).is_err());
+        assert!(tier_of(std::iter::empty()).is_err());
     }
 
     /// Red needs gate (e)'s own FAIL line: a boot crash printing nothing for (e) is not a red (e).

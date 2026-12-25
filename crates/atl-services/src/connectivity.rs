@@ -3,8 +3,10 @@
 //! getSystemService returns null and apps that never null-check it throw (Cut the Rope's ZSystemInfo.isNetworkAvailable from a native call).
 //! The host's default network is the one network agent while it exists. Its netId: NetIdManager.reserveNetId hands out 100, 101, ... (NetIdManager.java:82-89), so a regained network is a new one to the app.
 //! No default route -> no agent: the answers of a device with none (null network, metered, no callback).
-//! Changes: the host's watch (rtnetlink, atl-platform-host) says something changed; the services ask atld for the host's network over the control connection ([`HostNetwork`]). They never read GIO
-//! themselves: inside the sandbox GIO reaches no NetworkManager (DefaultNetwork doc).
+//! Changes: atld watches the host and answers with its network over the control connection ([`HostNetwork`], [`HostNetworkChange`]). The services never read GIO themselves: inside the sandbox GIO
+//! reaches no NetworkManager (DefaultNetwork doc).
+//! Proxy: the desktop's HTTP proxy is the network's own (LinkProperties.getHttpProxy, as a Wi-Fi network's setting), so getProxyForNetwork answers it and getGlobalProxy (a device owner's) is null.
+//! A change of the default network's proxy is ProxyTracker.setDefaultProxy: the sticky PROXY_CHANGE before the callbacks of the same change; the activity manager tells the processes (updateHttpProxy).
 //! Transitions (ConnectivityService, pinned Connectivity module): callbacks AVAILABLE / LOST / CAP_CHANGED / IP_CHANGED, and the sticky CONNECTIVITY_ACTION (sendConnectedBroadcast,
 //! sendLegacyNetworkBroadcast DISCONNECTED) with maxManifestReceiverApiLevel M.
 //! Network callbacks: requestNetwork of type TRACK_DEFAULT (registerDefaultNetworkCallback) and listenForNetwork (registerNetworkCallback) share one registry: each answers its NetworkRequest, hears the
@@ -33,7 +35,7 @@ use atl_parcelables::codecs::android::content::Intent::Intent;
 use atl_parcelables::codecs::android::net::LinkProperties::{RTN_UNICAST, RouteInfo};
 use atl_parcelables::codecs::android::net::NetworkCapabilities::*;
 use atl_parcelables::codecs::android::os::Bundle::Value;
-use atl_platform_host::{Connectivity, DefaultNetwork, NetworkSource, PlatformNetwork};
+use atl_platform_host::{Connectivity, DefaultNetwork, HostProxy};
 use binder::{
     BinderFeatures, DeathRecipient, ExceptionCode, FromIBinder, IBinder, Interface, SpIBinder,
     Status, Strong, ThreadState,
@@ -83,6 +85,11 @@ const CONNECTIVITY_ACTION: &str = "android.net.conn.CONNECTIVITY_CHANGE";
 const EXTRA_NETWORK_INFO: &str = "networkInfo";
 const EXTRA_NETWORK_TYPE: &str = "networkType";
 const EXTRA_NO_CONNECTIVITY: &str = "noConnectivity";
+/// Proxy.PROXY_CHANGE_ACTION and EXTRA_PROXY_INFO (android.net.Proxy).
+pub const PROXY_CHANGE_ACTION: &str = "android.intent.action.PROXY_CHANGE";
+const EXTRA_PROXY_INFO: &str = "android.intent.extra.PROXY_INFO";
+/// Intent.FLAG_RECEIVER_REPLACE_PENDING; its companion FLAG_RECEIVER_REGISTERED_ONLY_BEFORE_BOOT is not modelled (module doc).
+const FLAG_RECEIVER_REPLACE_PENDING: i32 = 0x2000_0000;
 /// ConnectivityService.sendStickyBroadcast: BroadcastOptions.setMaxManifestReceiverApiLevel(Build.VERSION_CODES.M) for CONNECTIVITY_ACTION (ConnectivityService.java:4071-4075).
 pub const CONNECTIVITY_MAX_MANIFEST_API: i32 = 23;
 /// The diagnostics interface name (`atl_diag::answered`).
@@ -92,6 +99,9 @@ const CM: &str = "IConnectivityManager";
 pub type StickyBroadcast = Arc<dyn Fn(&Intent, Option<i32>) + Send + Sync>;
 /// The host's default network as `DefaultNetwork::to_arg` writes it (atld's answer to the control request `Network`); None = no default route.
 pub type HostNetwork = Arc<dyn Fn() -> io::Result<Option<String>> + Send + Sync>;
+/// Blocks until the host's default network is not the given [`HostNetwork`] answer, then returns the new one (control request `NetworkChange`); an error = the run is ending.
+pub type HostNetworkChange =
+    Box<dyn Fn(Option<String>) -> io::Result<Option<String>> + Send + Sync>;
 /// Receives the host's default network's capabilities (None = no default network) at each change and once at start. Called outside the state lock, before the apps' callbacks of
 /// the same change, in the order of the changes (see [`Shared::apply`]): the job scheduler's network input.
 pub type NetworkListener = Arc<dyn Fn(Option<NetworkCapabilities>) + Send + Sync>;
@@ -183,11 +193,39 @@ impl Agent {
                 domains: n.search.clone(),
                 mtu: n.mtu.and_then(|m| i32::try_from(m).ok()).unwrap_or(0),
                 routes,
+                http_proxy: n.proxy.as_ref().map(proxy_info),
                 ..LinkProperties::default()
             },
             metered: n.metered,
         }
     }
+}
+
+/// ProxyInfo.buildDirectProxy of the host's proxy.
+fn proxy_info(p: &HostProxy) -> ProxyInfo {
+    ProxyInfo {
+        host: p.host.clone(),
+        port: p.port.into(),
+        exclusions: p.exclusions.clone(),
+    }
+}
+
+/// ProxyTracker.sendProxyBroadcast's intent; no proxy = `buildDirectProxy("", 0, [])`.
+fn proxy_change(proxy: Option<&ProxyInfo>) -> binder::Result<Intent> {
+    let none = ProxyInfo {
+        host: String::new(),
+        port: 0,
+        exclusions: Vec::new(),
+    };
+    Ok(Intent {
+        action: Some(PROXY_CHANGE_ACTION.to_owned()),
+        flags: FLAG_RECEIVER_REPLACE_PENDING,
+        extras: Some(Bundle::from_entries(vec![(
+            EXTRA_PROXY_INFO.to_owned(),
+            Value::parcelable("android.net.ProxyInfo", proxy.unwrap_or(&none))?,
+        )])),
+        ..Intent::default()
+    })
 }
 
 /// What the transitions read and write under one lock.
@@ -410,14 +448,11 @@ impl Shared {
         (self.listener)(self.agent().map(|a| a.capabilities));
     }
 
-    /// Asks the host for its network now and applies it. A refused or unreadable answer keeps the current agent.
-    fn refresh(&self, host: &HostNetwork) {
-        match host() {
-            Ok(arg) => match arg.as_deref().map(DefaultNetwork::parse_arg).transpose() {
-                Ok(next) => self.apply(next),
-                Err(e) => note(format_args!("host network answer unreadable: {e}")),
-            },
-            Err(e) => note(format_args!("host network request failed: {e}")),
+    /// Applies the host's answer; an unreadable one keeps the current agent.
+    fn take(&self, answer: Option<&str>) {
+        match answer.map(DefaultNetwork::parse_arg).transpose() {
+            Ok(next) => self.apply(next),
+            Err(e) => note(format_args!("host network answer unreadable: {e}")),
         }
     }
 
@@ -443,6 +478,15 @@ impl Shared {
         };
         // the listener before the callbacks: an app that hears this change must find the job scheduler's input already moved
         (self.listener)(new.as_ref().map(|a| a.capabilities.clone()));
+        // makeDefaultNetwork / updateLinkProperties: setDefaultProxy, which stays silent on an unchanged proxy
+        let proxy = |a: &Option<Agent>| a.as_ref().and_then(|a| a.link.http_proxy.clone());
+        let now = proxy(&new);
+        if proxy(&old) != now {
+            match proxy_change(now.as_ref()) {
+                Ok(intent) => (self.sticky)(&intent, None),
+                Err(e) => note(format_args!("PROXY_CHANGE not built: {e}")),
+            }
+        }
         let requests: Vec<(NetworkRequest, SpIBinder)> = locked(&self.requests)
             .iter()
             .map(|r| (r.request.clone(), r.messenger.clone()))
@@ -732,11 +776,17 @@ impl IConnectivityManager for ConnectivityService {
         Ok(self.shared.agent().map(|a| a.link))
     }
 
-    /// getProxyForNetwork: no global proxy, no PAC, no per-network proxy -> null (ProxyTracker.getGlobalProxy null, LinkProperties.getHttpProxy null).
-    fn r#getProxyForNetwork(
-        &self,
-        _network: Option<&Network>,
-    ) -> binder::Result<Option<ProxyInfo>> {
+    /// getProxyForNetwork (ConnectivityService.java:7291): the global proxy (none here), else `network`'s own, the default network's for null; no permission check.
+    fn r#getProxyForNetwork(&self, network: Option<&Network>) -> binder::Result<Option<ProxyInfo>> {
+        let agent = match network {
+            None => self.shared.agent(),
+            some => self.agent_of(some),
+        };
+        Ok(agent.and_then(|a| a.link.http_proxy))
+    }
+
+    /// getGlobalProxy: set by a device owner only (ProxyTracker.mGlobalProxy), so null.
+    fn r#getGlobalProxy(&self) -> binder::Result<Option<ProxyInfo>> {
         Ok(None)
     }
 
@@ -863,13 +913,14 @@ impl IConnectivityManager for ConnectivityService {
     }
 }
 
-/// The service's binder, registered with `addService`, and its watch. The host's network is read at start, after the watch starts (so a change between the two is seen), and again on each watch burst.
-/// `host` asks atld; `sticky` sends the CONNECTIVITY_ACTION broadcasts through the activity manager; `listener` gets the network at each change and once at start (subscribe, then snapshot);
+/// The service's binder, registered with `addService`, and its watch. The host's network is read at start, then followed by one waiting call at a time.
+/// `host` and `change` ask atld; `sticky` sends the CONNECTIVITY_ACTION broadcasts through the activity manager; `listener` gets the network at each change and once at start (subscribe, then snapshot);
 /// `as_wifi`: the device has FEATURE_WIFI (Agent::of). Also returns the agent's view for the wifi service.
 pub fn start(
     permissions: Arc<Permissions>,
     packages: Arc<PackageTable>,
     host: HostNetwork,
+    change: HostNetworkChange,
     sticky: StickyBroadcast,
     listener: NetworkListener,
     as_wifi: bool,
@@ -888,25 +939,26 @@ pub fn start(
         listener,
         as_wifi,
     });
-    let (tx, rx) = std::sync::mpsc::channel();
-    match PlatformNetwork.watch(tx) {
-        Ok(()) => {
-            let (shared, host) = (Arc::clone(&shared), Arc::clone(&host));
-            std::thread::Builder::new()
-                .name("connectivity-watch".into())
-                .spawn(move || {
-                    for () in rx {
-                        shared.refresh(&host);
-                    }
-                })?;
-        }
-        Err(e) => {
-            note(format_args!("host network watch not started: {e}"));
-            atl_diag::answered(CM, "network watch not started");
-        }
-    }
-    shared.refresh(&host);
+    let mut seen = host().unwrap_or_else(|e| {
+        note(format_args!("host network request failed: {e}"));
+        None
+    });
+    shared.take(seen.as_deref());
     shared.publish();
+    let follower = Arc::clone(&shared);
+    std::thread::Builder::new()
+        .name("connectivity-watch".into())
+        .spawn(move || {
+            loop {
+                match change(seen.clone()) {
+                    Ok(next) => {
+                        follower.take(next.as_deref());
+                        seen = next;
+                    }
+                    Err(e) => return note(format_args!("host network watch ends: {e}")),
+                }
+            }
+        })?;
     let view = NetworkView(Arc::clone(&shared));
     Ok((
         BnConnectivityManager::new_binder(
@@ -932,6 +984,7 @@ mod tests {
             mtu: Some(1500),
             metered: false,
             connectivity,
+            proxy: None,
         }
     }
 
@@ -958,6 +1011,38 @@ mod tests {
         assert_eq!(
             ethernet.info.extra_info.as_deref(),
             Some("02:00:00:00:00:01")
+        );
+    }
+
+    /// The host's proxy is the network's: LinkProperties carries it, a proxy change alone is IP_CHANGED (LinkProperties.equals reads mHttpProxy), and none is null.
+    #[test]
+    fn the_host_proxy_is_the_networks_proxy() {
+        let without = Agent::of(&host(Connectivity::Full), 100, false);
+        assert_eq!(without.link.http_proxy, None);
+        let with = Agent::of(
+            &DefaultNetwork {
+                proxy: Some(HostProxy {
+                    host: "127.0.0.1".into(),
+                    port: 3128,
+                    exclusions: vec!["localhost".into()],
+                }),
+                ..host(Connectivity::Full)
+            },
+            100,
+            false,
+        );
+        assert_eq!(
+            with.link.http_proxy,
+            Some(ProxyInfo {
+                host: "127.0.0.1".into(),
+                port: 3128,
+                exclusions: vec!["localhost".into()],
+            })
+        );
+        let internet = want(&[NET_CAPABILITY_INTERNET]);
+        assert_eq!(
+            transition(&internet, Some(&without), Some(&with)),
+            [(CALLBACK_IP_CHANGED, true)]
         );
     }
 

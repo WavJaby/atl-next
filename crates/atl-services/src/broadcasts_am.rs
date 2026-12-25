@@ -1212,6 +1212,10 @@ impl ActivityManager {
         }) {
             log(format_args!("system broadcast {:?}: {e}", intent.action));
         }
+        // BroadcastController.broadcastIntentLockedTraced: UPDATE_HTTP_PROXY_MSG after a PROXY_CHANGE
+        if intent.action.as_deref() == Some(crate::connectivity::PROXY_CHANGE_ACTION) {
+            self.inner.update_http_proxy();
+        }
     }
 
     /// broadcastIntentWithFeature's body for its binder caller `caller` = (pid, uid) whose attached process is `app` = (package, persistent) ([`Inner::caller_app`]): verifyBroadcastLocked's

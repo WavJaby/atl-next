@@ -33,6 +33,12 @@ const ALLOWED: &[(&str, &str, Class, &str)] = &[
         "cutils android_get_control_socket: the zygote's sockets (zygote, usap pool, plan channel) as fd numbers its starter passes, init's convention",
     ),
     (
+        "crates/atl-platform-host-linux/src/proxy.rs",
+        "name",
+        Class::Platform,
+        "https_proxy / http_proxy / no_proxy (curl's names): the session's HTTP proxy where the desktop's setting is off",
+    ),
+    (
         "crates/atl-platform-host-linux/src/timezone.rs",
         "TZ",
         Class::Platform,

@@ -12,8 +12,8 @@ use atl_platform_ui_api::abi::{
 };
 use atl_platform_ui_api::webview::{
     ClaimReply, Cookie, CookiePolicy, InputClaim, LoadError, NavigationReply, NavigationRequest,
-    PopupToken, PromptReply, SIDEBAND_WEB_VIEW, SettingValue, WebEngine, WebEvent, WebSetting,
-    WebView, WebViewError,
+    PopupToken, PromptReply, SIDEBAND_WEB_VIEW, SettingValue, WebEngine, WebEvent, WebProxy,
+    WebSetting, WebView, WebViewError,
 };
 
 static MODULE: OnceLock<Result<&'static WebViewVtable, String>> = OnceLock::new();
@@ -212,6 +212,14 @@ impl WebEngine for PlatformWebEngine {
         let m = module()?;
         // SAFETY: any thread.
         queued_on_display(unsafe { (m.cookies_policy)(policy) })
+    }
+
+    fn set_proxy(proxy: Option<&WebProxy>) -> Result<(), WebViewError> {
+        let m = module()?;
+        let (uri, direct) = proxy.map_or(("", &[][..]), |p| (p.uri.as_str(), p.direct.as_slice()));
+        let direct: Vec<Str> = direct.iter().map(|h| Str::of(h)).collect();
+        // SAFETY: any thread; the module copies the strings before return.
+        queued_on_display(unsafe { (m.proxy_set)(Str::of(uri), direct.as_ptr(), direct.len()) })
     }
 }
 

@@ -30,6 +30,17 @@ pub trait WebEngine {
     ) -> Result<(), WebViewError>;
     /// Which cookies the network side accepts, for every view (the engine has one policy per store).
     fn set_cookie_policy(policy: CookiePolicy) -> Result<(), WebViewError>;
+    /// The HTTP proxy every view's later requests go through; `None` = direct. Never the engine's own idea of the desktop's proxy: the app's process decides it. Any thread, queued as the cookie calls.
+    fn set_proxy(proxy: Option<&WebProxy>) -> Result<(), WebViewError>;
+}
+
+/// An HTTP proxy for the engine ([`WebEngine::set_proxy`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebProxy {
+    /// `http://<host>:<port>`.
+    pub uri: String,
+    /// Hosts reached directly: names (their subdomains too), `*.name`, addresses, `address/bits`.
+    pub direct: Vec<String>,
 }
 
 /// One cookie, RFC 6265 storage model.

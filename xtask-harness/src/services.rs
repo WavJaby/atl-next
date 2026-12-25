@@ -330,7 +330,7 @@ pub fn stage(
             },
         };
         // the services ending their end of the socket is how the loop stops; any other error is theirs to report
-        let result = control::serve_lanes(control_ours, handle, handle, handle);
+        let result = control::serve_lanes(control_ours, handle, handle, handle, handle);
         drop(result);
     };
     std::thread::scope(|scope| -> Result<Vec<String>> {

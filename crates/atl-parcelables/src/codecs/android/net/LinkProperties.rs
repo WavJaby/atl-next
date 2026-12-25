@@ -2,16 +2,18 @@
 //! android.net.LinkProperties (Connectivity framework/src/android/net/LinkProperties.java writeToParcel / CREATOR), field for field, with its parts written in place:
 //! LinkAddress (LinkAddress.java: address bytes, prefix length, flags, scope, deprecation and expiration times), RouteInfo (RouteInfo.java: an IpPrefix by writeParcelable, gateway bytes, interface, type, MTU),
 //! IpPrefix (IpPrefix.java: address bytes, prefix length). An InetAddress is writeAddress's form: the bytes (4 or 16), and for IPv6 a scope flag (+ the scope id).
-//! Not modelled, empty or null only: validated private DNS servers, P-CSCF servers, the DHCP server address, the HTTP proxy, the NAT64 prefix, stacked links, the captive portal URL and data. A scoped IPv6 address is refused.
+//! Not modelled, empty or null only: validated private DNS servers, P-CSCF servers, the DHCP server address, a PAC proxy, the NAT64 prefix, stacked links, the captive portal URL and data. A scoped IPv6 address is refused.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use crate::codecs::android::net::ProxyInfo::ProxyInfo;
 use crate::parcel::*;
 use crate::parts::*;
 
 const LINK_ADDRESS: &str = "android.net.LinkAddress";
 const ROUTE_INFO: &str = "android.net.RouteInfo";
 const IP_PREFIX: &str = "android.net.IpPrefix";
+const PROXY_INFO: &str = "android.net.ProxyInfo";
 
 /// RouteInfo.RTN_UNICAST (RouteInfo.java): a route to a gateway or a directly connected network.
 pub const RTN_UNICAST: i32 = 1;
@@ -49,6 +51,8 @@ pub struct LinkProperties {
     pub mtu: i32,
     pub tcp_buffer_sizes: Option<String>,
     pub routes: Vec<RouteInfo>,
+    /// mHttpProxy.
+    pub http_proxy: Option<ProxyInfo>,
     pub wake_on_lan_supported: bool,
 }
 
@@ -193,8 +197,13 @@ impl Part for LinkProperties {
             w_class(p, Some(ROUTE_INFO))?;
             r.write(p)?;
         }
-        // no HTTP proxy (writeByte 0), no NAT64 prefix, no stacked links (writeList of an empty list)
-        w_i32(p, 0)?;
+        // mHttpProxy: writeByte 1 + writeParcelable, else writeByte 0
+        w_bool(p, self.http_proxy.is_some())?;
+        if let Some(proxy) = &self.http_proxy {
+            w_class(p, Some(PROXY_INFO))?;
+            proxy.write(p)?;
+        }
+        // no NAT64 prefix, no stacked links (writeList of an empty list)
         w_class(p, None)?;
         w_i32(p, 0)?;
         w_bool(p, self.wake_on_lan_supported)?;
@@ -244,9 +253,12 @@ impl Part for LinkProperties {
             )?;
             routes.push(RouteInfo::read(p)?);
         }
-        if r_i32(p)? != 0 {
-            return Err(crate::refuse("android.net.LinkProperties.mHttpProxy"));
-        }
+        let http_proxy = if r_bool(p)? {
+            r_element(p, PROXY_INFO, "android.net.LinkProperties.mHttpProxy")?;
+            Some(ProxyInfo::read(p)?)
+        } else {
+            None
+        };
         if r_str16(p)?.is_some() {
             return Err(crate::refuse("android.net.LinkProperties.mNat64Prefix"));
         }
@@ -268,6 +280,7 @@ impl Part for LinkProperties {
             mtu,
             tcp_buffer_sizes,
             routes,
+            http_proxy,
             wake_on_lan_supported,
         })
     }

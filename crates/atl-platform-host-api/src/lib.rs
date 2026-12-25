@@ -140,6 +140,19 @@ pub struct DefaultNetwork {
     pub connectivity: Connectivity,
     /// Whether the system considers it metered.
     pub metered: bool,
+    /// The desktop's HTTP proxy, which applies to this network; `None` without one.
+    pub proxy: Option<HostProxy>,
+}
+
+/// The desktop's HTTP proxy as Android's ProxyInfo can say it: one host and port for http and https, no credentials.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HostProxy {
+    /// A host name or IPv4 address (ProxyUtils.HOSTNAME_REGEXP admits no IPv6 literal).
+    pub host: String,
+    /// 1..=65535.
+    pub port: u16,
+    /// Hosts reached directly, lower case, in ProxyInfo's exclusion list syntax (`*` matches any text).
+    pub exclusions: Vec<String>,
 }
 
 impl DefaultNetwork {
@@ -154,12 +167,16 @@ impl DefaultNetwork {
     }
 }
 
-/// The host's network state, as a native desktop program sees it. Shaped by its one implementation: the kernel's route tables, the resolver file, GIO's network monitor, rtnetlink's change events.
+/// The host's network state, as a native desktop program sees it. Shaped by its one implementation: the kernel's route tables, the resolver file, GIO's network monitor, rtnetlink's change events, the desktop's proxy setting.
 pub trait NetworkSource: Send + Sync {
     /// The default network now; `None` when the host has no default route (offline).
     fn default_network(&self) -> Result<Option<DefaultNetwork>, NetworkError>;
 
-    /// Reports host network changes on `changed`: one `()` per burst of link, address or route events, and one after events were lost. The caller re-reads [`NetworkSource::default_network`] on each.
+    /// The network of a host without a default route whose HTTP proxy reaches the Internet: proven by a request through the proxy, never assumed from the setting. `None` without a proxy.
+    /// Blocks for the request (bounded); a request that fails is an error. Call it only when [`NetworkSource::default_network`] answered `None`.
+    fn proxy_network(&self) -> Result<Option<DefaultNetwork>, NetworkError>;
+
+    /// Reports host network changes on `changed`: one `()` per burst of link, address or route events or per change of the desktop's proxy setting, and one after events were lost. The caller re-reads [`NetworkSource::default_network`] on each.
     /// Start the watch before the read that seeds the caller's state: a change between the read and the start is missed otherwise. The report ends when the receiver is dropped (noticed at the next event) or the watch fails (one last `()`); a watch that cannot start is an error.
     fn watch(&self, changed: std::sync::mpsc::Sender<()>) -> Result<(), NetworkError>;
 }
@@ -861,6 +878,11 @@ mod tests {
             search: Some("example.net lan".into()),
             connectivity: Connectivity::Portal,
             metered: true,
+            proxy: Some(HostProxy {
+                host: "127.0.0.1".into(),
+                port: 3128,
+                exclusions: vec!["localhost".into(), "*.lan".into()],
+            }),
         };
         let bare = DefaultNetwork {
             interface: "eth0".into(),
@@ -871,6 +893,7 @@ mod tests {
             search: None,
             connectivity: Connectivity::Full,
             metered: false,
+            proxy: None,
         };
         for n in [full, bare] {
             assert_eq!(DefaultNetwork::parse_arg(&n.to_arg()), Ok(n));
