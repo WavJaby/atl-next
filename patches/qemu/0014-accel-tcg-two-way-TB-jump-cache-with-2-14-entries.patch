@@ -1,0 +1,291 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Fri, 25 Dec 2026 14:07:20 +0800
+Subject: [PATCH] accel/tcg: two-way TB jump cache with 2^14 entries
+
+Upstream-Status: Pending
+Patch-Reason: the cache is a structure inside the translator; nothing outside QEMU can change its size or ways
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: GPL-2.0-or-later AND LGPL-2.1-or-later
+ accel/tcg/cpu-exec.c        | 24 +++--------------
+ accel/tcg/cputlb.c          |  4 ++-
+ accel/tcg/tb-hash.h         | 51 ++++++++++++++++++++++++++++++++++---
+ accel/tcg/tb-jmp-cache.h    | 22 ++++++++++++----
+ accel/tcg/tb-maint.c        |  6 +++--
+ accel/tcg/translate-all.c   |  6 +++--
+ target/arm/tcg/helper-a64.c | 27 ++++++++++----------
+ 7 files changed, 93 insertions(+), 47 deletions(-)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 17654db3ee1a8b767bc7ccdda306c86fc2e33a5a..280538898a316109f87efa5b6eba76cc03e6c0cf 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -251,21 +251,12 @@ static TranslationBlock *tb_htable_lookup(CPUState *cpu, TCGTBCPUState s)
+ static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
+ {
+     TranslationBlock *tb;
+-    CPUJumpCache *jc;
+-    uint32_t hash;
+ 
+     /* we should never be trying to look up an INVALID tb */
+     tcg_debug_assert(!(s.cflags & CF_INVALID));
+ 
+-    hash = tb_jmp_cache_hash_func(s.pc);
+-    jc = cpu->tb_jmp_cache;
+-
+-    tb = qatomic_read(&jc->array[hash].tb);
+-    if (likely(tb &&
+-               jc->array[hash].pc == s.pc &&
+-               tb->cs_base == s.cs_base &&
+-               tb->flags == s.flags &&
+-               tb_cflags(tb) == s.cflags)) {
++    tb = tb_jmp_cache_lookup(cpu->tb_jmp_cache, s);
++    if (likely(tb)) {
+         goto hit;
+     }
+ 
+@@ -274,8 +265,7 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
+         return NULL;
+     }
+ 
+-    jc->array[hash].pc = s.pc;
+-    qatomic_set(&jc->array[hash].tb, tb);
++    tb_jmp_cache_insert(cpu->tb_jmp_cache, s.pc, tb);
+ 
+ hit:
+     /*
+@@ -994,9 +984,6 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
+ 
+             tb = tb_lookup(cpu, s);
+             if (tb == NULL) {
+-                CPUJumpCache *jc;
+-                uint32_t h;
+-
+                 mmap_lock();
+                 tb = tb_gen_code(cpu, s);
+                 mmap_unlock();
+@@ -1005,10 +992,7 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
+                  * We add the TB in the virtual pc hash table
+                  * for the fast lookup
+                  */
+-                h = tb_jmp_cache_hash_func(s.pc);
+-                jc = cpu->tb_jmp_cache;
+-                jc->array[h].pc = s.pc;
+-                qatomic_set(&jc->array[h].tb, tb);
++                tb_jmp_cache_insert(cpu->tb_jmp_cache, s.pc, tb);
+             }
+ 
+ #ifndef CONFIG_USER_ONLY
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index d79eae58df8e584f586f62a6b70e4011f55e5243..6d593e8407c0203415640acf6c54099311b16ba0 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -136,7 +136,9 @@ static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
+ 
+     i0 = tb_jmp_cache_hash_page(page_addr);
+     for (i = 0; i < TB_JMP_PAGE_SIZE; i++) {
+-        qatomic_set(&jc->array[i0 + i].tb, NULL);
++        for (int w = 0; w < TB_JMP_CACHE_WAYS; w++) {
++            qatomic_set(&jc->set[i0 + i][w].tb, NULL);
++        }
+     }
+ }
+ 
+diff --git a/accel/tcg/tb-hash.h b/accel/tcg/tb-hash.h
+index f7b159f04cb6800e7e4e0a4fd0531fd56d3ed340..1f4668ac76cc0f0698b2ef5b3ca0224d241e680d 100644
+--- a/accel/tcg/tb-hash.h
++++ b/accel/tcg/tb-hash.h
+@@ -21,6 +21,7 @@
+ #define EXEC_TB_HASH_H
+ 
+ #include "exec/vaddr.h"
++#include "accel/tcg/tb-cpu-state.h"
+ #include "exec/target_page.h"
+ #include "exec/translation-block.h"
+ #include "qemu/xxhash.h"
+@@ -31,10 +32,10 @@
+ /* Only the bottom TB_JMP_PAGE_BITS of the jump cache hash bits vary for
+    addresses on the same page.  The top bits are the same.  This allows
+    TLB invalidation to quickly clear a subset of the hash table.  */
+-#define TB_JMP_PAGE_BITS (TB_JMP_CACHE_BITS / 2)
++#define TB_JMP_PAGE_BITS (TB_JMP_SET_BITS / 2)
+ #define TB_JMP_PAGE_SIZE (1 << TB_JMP_PAGE_BITS)
+ #define TB_JMP_ADDR_MASK (TB_JMP_PAGE_SIZE - 1)
+-#define TB_JMP_PAGE_MASK (TB_JMP_CACHE_SIZE - TB_JMP_PAGE_SIZE)
++#define TB_JMP_PAGE_MASK (TB_JMP_CACHE_SETS - TB_JMP_PAGE_SIZE)
+ 
+ static inline unsigned int tb_jmp_cache_hash_page(vaddr pc)
+ {
+@@ -56,11 +57,55 @@ static inline unsigned int tb_jmp_cache_hash_func(vaddr pc)
+ /* In user-mode we can get better hashing because we do not have a TLB */
+ static inline unsigned int tb_jmp_cache_hash_func(vaddr pc)
+ {
+-    return (pc ^ (pc >> TB_JMP_CACHE_BITS)) & (TB_JMP_CACHE_SIZE - 1);
++    return (pc ^ (pc >> TB_JMP_SET_BITS)) & (TB_JMP_CACHE_SETS - 1);
+ }
+ 
+ #endif /* CONFIG_SOFTMMU */
+ 
++/* @e's TB if it is the one for @s, else NULL. */
++static inline TranslationBlock *
++tb_jmp_cache_match(const CPUJumpCacheEntry *e, TCGTBCPUState s)
++{
++    TranslationBlock *tb = qatomic_read(&e->tb);
++
++    /* An invalidated TB has CF_INVALID, which @s.cflags never has. */
++    if (likely(tb &&
++               e->pc == s.pc &&
++               tb->cs_base == s.cs_base &&
++               tb->flags == s.flags &&
++               tb_cflags(tb) == s.cflags)) {
++        return tb;
++    }
++    return NULL;
++}
++
++/* The TB for @s in the jump cache, or NULL.  Only for the CPU's own thread. */
++static inline TranslationBlock *
++tb_jmp_cache_lookup(const CPUJumpCache *jc, TCGTBCPUState s)
++{
++    const CPUJumpCacheEntry *set = jc->set[tb_jmp_cache_hash_func(s.pc)];
++    TranslationBlock *tb = tb_jmp_cache_match(&set[0], s);
++
++    QEMU_BUILD_BUG_ON(TB_JMP_CACHE_WAYS != 2);
++    if (likely(tb)) {
++        return tb;
++    }
++    return tb_jmp_cache_match(&set[1], s);
++}
++
++/* Replaces the older entry of the set.  Only for the CPU's own thread. */
++static inline void tb_jmp_cache_insert(CPUJumpCache *jc, vaddr pc,
++                                       TranslationBlock *tb)
++{
++    uint32_t h = tb_jmp_cache_hash_func(pc);
++    uint8_t way = jc->next[h];
++    CPUJumpCacheEntry *e = &jc->set[h][way];
++
++    e->pc = pc;
++    qatomic_set(&e->tb, tb);
++    jc->next[h] = way ^ 1;
++}
++
+ static inline
+ uint32_t tb_hash_func(tb_page_addr_t phys_pc, vaddr pc,
+                       uint32_t flags, uint64_t flags2, uint32_t cf_mask)
+diff --git a/accel/tcg/tb-jmp-cache.h b/accel/tcg/tb-jmp-cache.h
+index c3a505e394a9692cf11fef4141352813c2390f84..eb1a65d659e43d9de2a32379e9d4e2e89716cad4 100644
+--- a/accel/tcg/tb-jmp-cache.h
++++ b/accel/tcg/tb-jmp-cache.h
+@@ -12,8 +12,17 @@
+ #include "qemu/rcu.h"
+ #include "exec/cpu-common.h"
+ 
+-#define TB_JMP_CACHE_BITS 12
++/* The number of entries, over all ways. */
++#define TB_JMP_CACHE_BITS 14
+ #define TB_JMP_CACHE_SIZE (1 << TB_JMP_CACHE_BITS)
++#define TB_JMP_CACHE_WAYS 2
++#define TB_JMP_SET_BITS (TB_JMP_CACHE_BITS - 1)
++#define TB_JMP_CACHE_SETS (1 << TB_JMP_SET_BITS)
++
++typedef struct CPUJumpCacheEntry {
++    TranslationBlock *tb;
++    vaddr pc;
++} CPUJumpCacheEntry;
+ 
+ /*
+  * Invalidated in parallel; all accesses to 'tb' must be atomic.
+@@ -21,13 +30,16 @@
+  * no need for qatomic_rcu_read() and pc is always consistent with a
+  * non-NULL value of 'tb'.  Strictly speaking pc is only needed for
+  * CF_PCREL, but it's used always for simplicity.
++ *
++ * A TB never moves from one way to another: a move could pass a parallel
++ * invalidation that has already checked the destination, and the entry
++ * would outlive it.  So a hit writes nothing, and the way to replace is
++ * chosen by 'next', not by the order within the set.
+  */
+ typedef struct CPUJumpCache {
+     struct rcu_head rcu;
+-    struct {
+-        TranslationBlock *tb;
+-        vaddr pc;
+-    } array[TB_JMP_CACHE_SIZE];
++    CPUJumpCacheEntry set[TB_JMP_CACHE_SETS][TB_JMP_CACHE_WAYS];
++    uint8_t next[TB_JMP_CACHE_SETS]; /* way of the next insertion */
+ } CPUJumpCache;
+ 
+ #endif /* ACCEL_TCG_TB_JMP_CACHE_H */
+diff --git a/accel/tcg/tb-maint.c b/accel/tcg/tb-maint.c
+index d3e8c386d834f1945b6155cfb436921bc6b43270..e5477be0ccc67a49c8a9b0d1e93bc4c80355afa7 100644
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -907,8 +907,10 @@ static void tb_jmp_cache_inval_tb(TranslationBlock *tb)
+         CPU_FOREACH(cpu) {
+             CPUJumpCache *jc = cpu->tb_jmp_cache;
+ 
+-            if (qatomic_read(&jc->array[h].tb) == tb) {
+-                qatomic_set(&jc->array[h].tb, NULL);
++            for (int w = 0; w < TB_JMP_CACHE_WAYS; w++) {
++                if (qatomic_read(&jc->set[h][w].tb) == tb) {
++                    qatomic_set(&jc->set[h][w].tb, NULL);
++                }
+             }
+         }
+     }
+diff --git a/accel/tcg/translate-all.c b/accel/tcg/translate-all.c
+index 2918aa890ae5fa80e801b7294320513a98bb90da..cf13557ee73581816704a1450a505075d01cc3a7 100644
+--- a/accel/tcg/translate-all.c
++++ b/accel/tcg/translate-all.c
+@@ -633,7 +633,9 @@ void tcg_flush_jmp_cache(CPUState *cpu)
+         return;
+     }
+ 
+-    for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
+-        qatomic_set(&jc->array[i].tb, NULL);
++    for (int i = 0; i < TB_JMP_CACHE_SETS; i++) {
++        for (int w = 0; w < TB_JMP_CACHE_WAYS; w++) {
++            qatomic_set(&jc->set[i][w].tb, NULL);
++        }
+     }
+ }
+diff --git a/target/arm/tcg/helper-a64.c b/target/arm/tcg/helper-a64.c
+index d26147e9a0a0ed6e4f6b626115fe07b04fcd1e5f..436c85d742b522947741f16063802d6e57514e82 100644
+--- a/target/arm/tcg/helper-a64.c
++++ b/target/arm/tcg/helper-a64.c
+@@ -1792,20 +1792,19 @@ void HELPER(guarded_page_br)(CPUARMState *env, vaddr pc)
+ const void *HELPER(a64_lookup_tb_ptr)(CPUARMState *env)
+ {
+     CPUState *cs = env_cpu(env);
+-    CPUJumpCache *jc = cs->tb_jmp_cache;
+-    CPUARMTBFlags flags = env->hflags;
+-    vaddr pc = env->pc;
+-    uint32_t hash = tb_jmp_cache_hash_func(pc);
+-    TranslationBlock *tb = qatomic_read(&jc->array[hash].tb);
+-
+-    DP_TBFLAG_A64(flags, BTYPE, env->btype);
+-
+-    if (likely(tb &&
+-               jc->array[hash].pc == pc &&
+-               tb->cs_base == flags.flags2 &&
+-               tb->flags == flags.flags &&
+-               tb_cflags(tb) == curr_cflags(cs) &&
+-               QTAILQ_EMPTY(&cs->breakpoints))) {
++    TranslationBlock *tb;
++
++    tb = tb_jmp_cache_lookup(cs->tb_jmp_cache,
++                             (TCGTBCPUState){
++                                 .pc = env->pc,
++                                 .flags = env->hflags.flags,
++                                 .cflags = curr_cflags(cs),
++                                 /* hflags never holds BTYPE: no mask. */
++                                 .cs_base = env->hflags.flags2 |
++                                     ((uint64_t)env->btype <<
++                                      R_TBFLAG_A64_BTYPE_SHIFT),
++                             });
++    if (likely(tb && QTAILQ_EMPTY(&cs->breakpoints))) {
+         return tb->tc.ptr;
+     }
+     return helper_lookup_tb_ptr(env);

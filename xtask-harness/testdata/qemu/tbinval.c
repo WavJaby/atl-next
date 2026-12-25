@@ -416,7 +416,7 @@ static void xpage_signal(void) {
 
 // more targets than the per-thread jump cache has slots, so some share one: each call must reach its own
 static void lookup_pc(void) {
-    enum { FNS = 8192 };
+    enum { FNS = 1 << 15 };
     uint32_t(*code)[2] = map(NULL, FNS * sizeof *code, PROT_READ | PROT_WRITE);
     CHECK(code, "map");
     for (uint32_t i = 0; i < FNS; i++) {
@@ -481,12 +481,121 @@ static void lookup_btype(void) {
     munmap(p, pg);
 }
 
+// ---- the per-thread jump cache (accel/tcg/tb-jmp-cache.h): 2^13 sets of two entries, set = (pc ^ pc >> 13) & 0x1fff ----
+
+#define SET_BITS 13
+#define SET_SPAN (1ul << SET_BITS)
+// keeps the two low bits of pc >> SET_BITS, so every mate is an insn address
+#define MATE_STEP (4 * SET_SPAN)
+
+// the k-th address, k < MATES, in the set of base + 64; base is SET_SPAN-aligned. Each lies on its own page
+enum { MATES = 4 };
+static char *mate(char *base, int k) {
+    char *at = base + k * MATE_STEP;
+    uintptr_t differ = ((uintptr_t)base ^ (uintptr_t)at) >> SET_BITS;
+    return at + (64 ^ (differ & (SET_SPAN - 1)));
+}
+
+static char *map_mates(void) {
+    char *p = map(NULL, (MATES + 1) * MATE_STEP, PROT_READ | PROT_WRITE | PROT_EXEC);
+    return p ? (char *)(((uintptr_t)p + SET_SPAN - 1) & -SET_SPAN) : NULL;
+}
+
+static int64_t now_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000000000ll + t.tv_nsec;
+}
+
+// shortest time of one call when the first n mates are called in turn; -1: a call reached another block
+#define WAYS_RATIO 1.5
+static double turn_ns(char *base, int n) {
+    enum { CALLS = 1200, ROUNDS = 300 };
+    fn_t f[MATES];
+    for (int k = 0; k < n; k++) f[k] = (fn_t)mate(base, k);
+    int64_t best = INT64_MAX;
+    for (int r = 0; r < ROUNDS; r++) {
+        int64_t t = now_ns();
+        for (int i = 0; i < CALLS; i += n) {
+            for (int k = 0; k < n; k++) {
+                if (f[k]() != 100 + k) return -1;
+            }
+        }
+        t = now_ns() - t;
+        if (t < best) best = t;
+    }
+    return (double)best / CALLS;
+}
+
+// two blocks of one set both stay cached: called in turn they cost much less than three, which always miss
+static void lookup_ways(void) {
+    char *base = map_mates();
+    CHECK(base, "map");
+    for (int k = 0; k < MATES; k++) emit_ret_n(mate(base, k), 100 + k);
+    double two = turn_ns(base, 2), three = turn_ns(base, 3);
+    CHECK(two > 0 && three > 0, "a call reached its own block of the set");
+    CHECK(two * WAYS_RATIO < three, "two blocks of a set stay cached");
+}
+
+// two blocks fill a set, then each is rewritten in turn: no call runs the old code, whichever entry holds it
+static void lookup_stale_way(void) {
+    char *base = map_mates();
+    CHECK(base, "map");
+    for (int k = 0; k < 2; k++) emit_ret_n(mate(base, k), 0);
+    for (int i = 1; i < 400; i++) {
+        fn_t f = (fn_t)mate(base, i % 2), other = (fn_t)mate(base, !(i % 2));
+        for (int n = 0; n < 4; n++) {
+            f();
+            other();
+        }
+        emit_ret_n((void *)f, i);
+        CHECK(f() == i, "a rewritten block of a full set ran its new code");
+    }
+}
+
+enum { MANY = 1 << 15 };  // twice the entries of the jump cache
+
+// MANY blocks of 2 to 9 insns, so that they start at every offset a former block had
+static void *many_blocks(void *p) {
+    uint32_t(*code)[9] = p;
+    for (int i = 0; i < MANY; i++) {
+        if (((fn_t)code[i])() != 65535) return p;
+    }
+    return NULL;
+}
+
+// the first thread start drops every block and reuses the memory: an entry left in a jump cache would lead into another block. Must run before any other thread start
+static void lookup_flush(void) {
+    uint32_t(*code)[2] = map(NULL, MANY * sizeof *code, PROT_READ | PROT_WRITE);
+    uint32_t(*fill)[9] = map(NULL, MANY * sizeof *fill, PROT_READ | PROT_WRITE);
+    CHECK(code && fill, "map");
+    for (uint32_t i = 0; i < MANY; i++) {
+        code[i][0] = mov_w0(i);
+        code[i][1] = RET;
+        uint32_t n = i % 8;
+        for (uint32_t k = 0; k < n; k++) fill[i][k] = NOP;
+        fill[i][n] = mov_w0(65535);
+        fill[i][n + 1] = RET;
+    }
+    CHECK(!mprotect(code, MANY * sizeof *code, PROT_READ | PROT_EXEC), "rx");
+    CHECK(!mprotect(fill, MANY * sizeof *fill, PROT_READ | PROT_EXEC), "rx");
+    for (int i = 0; i < MANY; i++) CHECK(((fn_t)code[i])() == i, "first call");
+    pthread_t t;
+    void *bad;
+    CHECK(!pthread_create(&t, NULL, many_blocks, fill), "thread");
+    pthread_join(t, &bad);
+    CHECK(!bad, "the other thread's blocks");
+    for (int i = MANY - 1; i >= 0; i--) CHECK(((fn_t)code[i])() == i, "call after the flush");
+    munmap(code, MANY * sizeof *code);
+    munmap(fill, MANY * sizeof *fill);
+}
+
 struct rewrite {
-    fn_t f, g;
+    fn_t f, g, h;
     volatile uint32_t seq, stop, stale;
 };
 
-// f is looked up anew every round (g takes its slot), then called through the slot: never older code than `seq` said
+// f is looked up anew every round (g and h take the two entries of its set), then called through the jump cache: never older code than `seq` said
 static void *rewrite_reader(void *p) {
     struct rewrite *w = p;
     while (!w->stop) {
@@ -494,26 +603,26 @@ static void *rewrite_reader(void *p) {
         uint32_t s = __atomic_load_n(&w->seq, __ATOMIC_ACQUIRE);
         if ((uint32_t)w->f() < s) w->stale++;
         w->g();
+        w->h();
     }
     return NULL;
 }
 
 // a block invalidated between a thread's lookup and its store into the jump cache must not run from there
 static void lookup_invalidated(void) {
-    char *p = map(NULL, 8 * pg, PROT_READ | PROT_WRITE | PROT_EXEC);
-    CHECK(p, "map");
-    // same slot as p + 64: accel/tcg/tb-hash.h, (pc ^ pc >> 12) & 0xfff; another hash only makes this case weaker
-    char *g = p + 4 * pg + (64 ^ (((uintptr_t)p >> 12 ^ (uintptr_t)(p + 4 * pg) >> 12) & 0xfff));
-    emit_ret_n(p + 64, 0);
-    emit_ret_n(g, 0);
-    struct rewrite w = {.f = (fn_t)(p + 64), .g = (fn_t)g};
+    char *base = map_mates();
+    CHECK(base, "map");
+    // three misses per round over two entries: f gets either one in turn
+    for (int k = 0; k < 3; k++) emit_ret_n(mate(base, k), 0);
+    char *p = mate(base, 0);
+    struct rewrite w = {.f = (fn_t)p, .g = (fn_t)mate(base, 1), .h = (fn_t)mate(base, 2)};
     pthread_t t;
     CHECK(!pthread_create(&t, NULL, rewrite_reader, &w), "thread");
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     for (uint32_t n = 1; n < 65536 && !w.stale; n++) {
-        __atomic_store_n((uint32_t *)(p + 64), mov_w0(n), __ATOMIC_RELEASE);
-        __builtin___clear_cache(p + 64, p + 68);
+        __atomic_store_n((uint32_t *)p, mov_w0(n), __ATOMIC_RELEASE);
+        __builtin___clear_cache(p, p + 4);
         __atomic_store_n(&w.seq, n, __ATOMIC_RELEASE);
         clock_gettime(CLOCK_MONOTONIC, &t1);
         if (t1.tv_sec - t0.tv_sec >= 3) break;
@@ -521,7 +630,7 @@ static void lookup_invalidated(void) {
     w.stop = 1;
     pthread_join(t, NULL);
     CHECK(!w.stale, "no call ran an invalidated block");
-    munmap(p, 8 * pg);
+    munmap(base, MATES * MATE_STEP);
 }
 
 // a race: one round misses a helper that skips the check in 3 of 10 runs, eight in about 1 of 15,000
@@ -541,6 +650,7 @@ static const struct {
     const char *name;
     void (*run)(void);
 } cases[] = {
+    {"lookup-flush", lookup_flush},
     {"exec-removal", exec_removal},
     {"never-exec", never_exec},
     {"same-address", same_address},
@@ -550,12 +660,14 @@ static const struct {
     {"xpage-other-thread", xpage_other_thread},
     {"xpage-signal", xpage_signal},
     {"lookup-pc", lookup_pc},
+    {"lookup-ways", lookup_ways},
+    {"lookup-stale-way", lookup_stale_way},
     {"lookup-fpcr", lookup_fpcr},
     {"lookup-btype", lookup_btype},
     {"lookup-invalidated", lookup_invalidated_rounds},
 };
 
-// no argument: every case, up to the first failure; else the named one alone
+// no argument: every case in order (lookup-flush needs a process that has started no thread yet), up to the first failure; else the named one alone
 int main(int argc, char **argv) {
     pg = sysconf(_SC_PAGESIZE);
     struct sigaction sa;
