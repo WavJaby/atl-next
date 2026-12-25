@@ -837,17 +837,15 @@ impl Words<'_> {
         Ok(Some(text))
     }
 
-    /// TextUtils.writeToParcel (TextUtils.java:805-845): kind 1 + String8 for plain text; kind 0 + String8 + spans + a 0 terminator for Spanned text. Spans are refused, as `r_char_sequence` refuses them.
+    /// CHAR_SEQUENCE_CREATOR over the body's bytes (see `parts::r_char_sequence`): the spans are walked by the shared table, then dropped.
     fn char_sequence(&mut self) -> Result<Option<String>> {
         let kind = self.i32()?;
         let s = self.string8()?;
-        match kind {
-            1 => Ok(s),
-            0 if self.i32()? == 0 => Ok(s),
-            _ => Err(crate::refuse(
-                "android.text.Spanned (with a ParcelableSpan)",
-            )),
+        if s.is_none() || kind == 1 {
+            return Ok(s);
         }
+        skip_spans(self)?;
+        Ok(s)
     }
 
     /// An array's elements of `size` bytes each after its count (-1 = null).
@@ -900,6 +898,37 @@ impl Words<'_> {
     }
 }
 
+/// A body's bytes as [`SpanWire`]. A binder (a flat object) has no bytes here: refused, as `texts` refuses binder bodies.
+impl SpanWire for Words<'_> {
+    fn int32(&mut self) -> Result<i32> {
+        self.i32()
+    }
+    fn float32(&mut self) -> Result<()> {
+        self.skip(4)
+    }
+    fn str16(&mut self) -> Result<bool> {
+        self.string().map(|s| s.is_some())
+    }
+    fn str8(&mut self) -> Result<()> {
+        self.string8().map(drop)
+    }
+    fn str16_array(&mut self) -> Result<()> {
+        for _ in 0..self.count()?.unwrap_or(0) {
+            self.string()?;
+        }
+        Ok(())
+    }
+    fn int_array(&mut self) -> Result<()> {
+        self.skip_array(4)
+    }
+    fn binder(&mut self) -> Result<()> {
+        Err(crate::refuse("android.os.Bundle (binder in a span)"))
+    }
+    fn nested_char_sequence(&mut self) -> Result<()> {
+        self.char_sequence().map(drop)
+    }
+}
+
 crate::codec!(Bundle);
 
 #[cfg(test)]
@@ -920,6 +949,91 @@ mod tests {
 
     /// A Notification.Builder-shaped extras map, written by hand from Parcel.writeValue's forms: a plain CharSequence (kind 1), a boolean, a length-prefixed Parcelable (8 opaque bytes),
     /// a Spanned text without spans (kind 0, terminator 0), a String. Only the two texts and the String come back as text; the walk keeps every key in order.
+    /// writeString16 per Parcel.cpp: UTF-16 unit count, the units, a NUL unit, padded to 4.
+    fn string16(out: &mut Vec<u8>, s: &str) {
+        let units: Vec<u16> = s.encode_utf16().collect();
+        word(out, units.len() as i32);
+        for u in &units {
+            out.extend_from_slice(&u.to_ne_bytes());
+        }
+        out.extend_from_slice(&[0, 0]);
+        out.resize(out.len().next_multiple_of(4), 0);
+    }
+
+    /// A Spanned String8 with `spans` (each its type id and payload bytes; start 0, end `len`, flags 0), then the 0 terminator.
+    fn spanned(text: &str, spans: &[(i32, Vec<u8>)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        word(&mut out, 0);
+        string8(&mut out, text);
+        for (id, payload) in spans {
+            word(&mut out, *id);
+            out.extend_from_slice(payload);
+            word(&mut out, 0);
+            word(&mut out, text.len() as i32);
+            word(&mut out, 0);
+        }
+        word(&mut out, 0);
+        out
+    }
+
+    fn ints(values: &[i32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_ne_bytes()).collect()
+    }
+
+    #[test]
+    fn char_sequence_walks_known_spans_and_stops_behind_them() {
+        // StyleSpan (bold, adjustment 0), ForegroundColorSpan (colour), then a word after the text
+        let mut bytes = spanned(
+            "Title",
+            &[(7, ints(&[1, 0])), (2, ints(&[0xFF0000FFu32 as i32]))],
+        );
+        word(&mut bytes, 0x77);
+        let mut w = Words(&bytes);
+        assert_eq!(w.char_sequence().unwrap().as_deref(), Some("Title"));
+        assert_eq!(w.i32().unwrap(), 0x77);
+        assert!(w.0.is_empty());
+    }
+
+    #[test]
+    fn char_sequence_walks_typeface_and_nested_char_sequence_spans() {
+        // TypefaceSpan (family String16, LeakyTypeface pid + id); AccessibilityReplacementSpan (nested plain CharSequence)
+        let mut typeface = Vec::new();
+        string16(&mut typeface, "serif");
+        typeface.extend(ints(&[4242, 1]));
+        let mut nested = Vec::new();
+        word(&mut nested, 1);
+        string8(&mut nested, "desc");
+        let mut bytes = spanned("T", &[(13, typeface), (29, nested)]);
+        word(&mut bytes, 0x78);
+        let mut w = Words(&bytes);
+        assert_eq!(w.char_sequence().unwrap().as_deref(), Some("T"));
+        assert_eq!(w.i32().unwrap(), 0x78);
+    }
+
+    #[test]
+    fn char_sequence_refuses_unknown_span_id_and_binder_span() {
+        assert!(
+            Words(&spanned("x", &[(99, Vec::new())]))
+                .char_sequence()
+                .is_err()
+        );
+        // EasyEditSpan: a PendingIntent's class name, then its binder (a flat object: no bytes here)
+        let mut pending = Vec::new();
+        string16(&mut pending, "android.app.PendingIntent");
+        assert!(
+            Words(&spanned("x", &[(22, pending)]))
+                .char_sequence()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn span_table_covers_aosp_ids() {
+        assert!((1..=31).all(|id| crate::parts::span_form(id).is_some()));
+        assert!(crate::parts::span_form(0).is_none());
+        assert!(crate::parts::span_form(32).is_none());
+    }
+
     #[test]
     fn texts_walks_past_other_values() {
         let mut body = Vec::new();
