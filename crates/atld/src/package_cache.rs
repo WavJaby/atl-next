@@ -334,7 +334,7 @@ mod tests {
 
     use super::*;
 
-    const DIR_AT: &str = "/data/app/a.b";
+    const DIR_AT: &str = "/packages/a.b";
     const ICONS: Option<&str> = Some("--launcher-icons=256");
 
     /// A data root with one package dir (base.apk, an empty lib/x86_64) and the count of installer runs.
@@ -363,7 +363,7 @@ mod tests {
         }
 
         fn entry(&self) -> PathBuf {
-            self.root.join("package_cache/fp/data@app@a.b")
+            self.root.join("package_cache/fp/packages@a.b")
         }
 
         /// The frames of an installer run: a package, with a launcher activity its label and (asked for) icon.
