@@ -4,7 +4,7 @@
 //! The opening is narrow, in three layers:
 //! - target: every pid a request names (and a requested ptracer) must live in the caller's cgroup leaf. The broker gives each app one leaf its web processes share, so the check holds the tracer and tracee inside one app, never another app (all apps share one host uid and, on the zygote route, one pid namespace), atld or a host process;
 //! - request: only the requests whose meaning does not depend on the tracee's registers. The tracee is a QEMU process whose host registers are not the guest's, so register, single-step, syscall-stop and user-area requests answer EIO; GETSIGINFO is let through (a tracer that forwards signals decides by it; `si_signo` is translated, the rest of the head is one layout on every pair), SETSIGINFO is not (the kernel's answer for an unknown request) instead of host values the guest would misread;
-//! - dumpable: `confine` makes every app non-dumpable, and a non-dumpable tracee refuses any tracer. [`set_ptracer`] makes only the calling process dumpable, only when it names a ptracer in its own app. `PR_SET_PTRACER_ANY` answers EPERM (it would name every process of the uid, i.e. other apps).
+//! - dumpable: `confine` makes every app non-dumpable, and a non-dumpable tracee refuses any tracer. [`set_ptracer`] makes only the calling process dumpable, only when it names a ptracer in its own app. `PR_SET_PTRACER_ANY` names the caller's own process tree, never the uid's other processes (other apps).
 //!
 //! The pass-through is the raw syscall (argument layout of the kernel's, which the guest's `svc` already uses), so `PTRACE_PEEK*` stores through `data` as the kernel does.
 
@@ -129,9 +129,13 @@ pub fn ptrace(cg: &dyn Host, request: u64, pid: u64, addr: u64, data: u64) -> i6
 /// Yama, where the kernel has it, enforces the named tracer itself. Where it has not (EINVAL), ptrace needs only a dumpable tracee, which this call makes, so the call is answered 0.
 pub fn set_ptracer(cg: &dyn Host, arg2: u64) -> i64 {
     let pid = arg2 as u32 as i32;
-    if pid == -1 {
-        return neg(libc::EPERM);
-    }
+    // ANY: the caller itself, i.e. its own process tree (Yama lets a named tracer's descendants attach). On Android an app domain may ptrace only itself (sepolicy `untrusted_app_all self:process ptrace`), so ANY never reaches another app there either.
+    let pid = if pid == -1 {
+        // SAFETY: getpid has no preconditions.
+        unsafe { libc::getpid() }
+    } else {
+        pid
+    };
     if pid != 0 {
         if pid < 0 {
             return neg(libc::EINVAL);
@@ -258,11 +262,54 @@ mod tests {
     }
 
     #[test]
-    fn ptracer_any_and_a_negative_pid_are_refused() {
+    fn a_negative_ptracer_is_refused() {
         let cg = table(&[(0, "0::/app/a")]);
-        assert_eq!(set_ptracer(&cg, u64::MAX), -i64::from(libc::EPERM));
-        assert_eq!(set_ptracer(&cg, 0xffff_ffff), -i64::from(libc::EPERM));
         assert_eq!(set_ptracer(&cg, 0xffff_fffe), -i64::from(libc::EINVAL));
+    }
+
+    /// PR_SET_PTRACER_ANY, then the caller's own forked child attaches to it: 0 on Android (same uid, dumpable tracee, sepolicy's self ptrace). In a forked helper, so the test process is never the tracee; its exit status is the failed step.
+    #[test]
+    fn ptracer_any_lets_the_callers_child_attach() {
+        // SAFETY: fork in a test; the helper runs the steps below and _exits.
+        let helper = unsafe { libc::fork() };
+        if helper == 0 {
+            let step = if set_ptracer(&Plain, u64::MAX) != 0 {
+                1
+            } else {
+                // SAFETY: as above.
+                let child = unsafe { libc::fork() };
+                if child == 0 {
+                    // SAFETY: getppid / waitpid / _exit, no memory but the local status.
+                    unsafe {
+                        let parent = libc::getppid();
+                        let mut st = 0;
+                        if ptrace(&Plain, PTRACE_ATTACH, parent as u64, 0, 0) != 0 {
+                            libc::_exit(2);
+                        }
+                        libc::waitpid(parent, &mut st, libc::__WALL);
+                        libc::_exit(if ptrace(&Plain, PTRACE_DETACH, parent as u64, 0, 0) == 0 {
+                            0
+                        } else {
+                            3
+                        });
+                    }
+                }
+                let mut st = 0;
+                // SAFETY: this helper's own child, a local status.
+                unsafe { libc::waitpid(child, &mut st, 0) };
+                libc::WEXITSTATUS(st)
+            };
+            // SAFETY: ends the helper.
+            unsafe { libc::_exit(step) };
+        }
+        let mut st = 0;
+        // SAFETY: the test's own child, a local status.
+        unsafe { libc::waitpid(helper, &mut st, 0) };
+        assert_eq!(
+            libc::WEXITSTATUS(st),
+            0,
+            "1 set_ptracer, 2 attach, 3 detach"
+        );
     }
 
     /// A forked child of the test is in the test's cgroup: attach, wait for the stop, continue, detach all reach the kernel and work. Skips where the host denies ptrace outright (a container's seccomp).
