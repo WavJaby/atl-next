@@ -71,6 +71,8 @@ pub struct PackageRecord {
     pub authenticators: Vec<crate::installed::Authenticator>,
     /// the MAIN/LAUNCHER candidates' labels (the installer's launcher frames, icons moved to the icon store: launcher_entries.rs)
     pub launcher: Vec<crate::installed::LauncherActivity>,
+    /// who installed it (PackageSetting.installSource), as its settings row holds it
+    pub install_source: crate::install_source::InstallSource,
     pub uid: u32,
     /// The instruction set the process runs (arches.toml row key): primaryCpuAbi's, else the device's first (InstructionSets.getPrimaryInstructionSet); zygote's `--instruction-set`.
     pub instruction_set: String,
@@ -626,12 +628,13 @@ impl PackageTable {
 
 /// Whether caller package `c` may see `p`: AppsFilterBase.shouldFilterApplicationInternal's grants in AOSP's order. A target-SDK below R (FILTER_APPLICATION_QUERY off), QUERY_ALL_PACKAGES, `<queries><package>`,
 /// `<queries>` intents and providers, instrumentation either way (AppsFilterImpl.pkgInstruments), a permission `c` requests that `p` declares (mQueryableViaUsesPermission, AppsFilterImpl.addPackageInternal:618-670).
-/// Not modelled: installer and update-owner (no install source kept), implicit grants, overlays, static libraries, `<library>` providers, protected broadcasts (no list kept).
+/// the installer, initiating package and update owner of `c` (AppsFilterUtils.canQueryAsInstaller, canQueryAsUpdateOwner). Not modelled: implicit grants, overlays, static libraries, `<library>` providers, protected broadcasts (no list kept).
 fn grants(c: &PackageRecord, p: &PackageRecord) -> bool {
     c.app().target_sdk_version < VERSION_CODES_R
         || c.requested_permissions()
             .any(|r| r == permission::QUERY_ALL_PACKAGES)
         || c.queries.packages.iter().any(|n| n == p.name())
+        || installed_by(c, p.name())
         || queries_component(c, p)
         || instruments(c, p)
         || instruments(p, c)
@@ -639,6 +642,13 @@ fn grants(c: &PackageRecord, p: &PackageRecord) -> bool {
             p.permission_decls()
                 .any(|d| d.item.name.as_deref() == Some(r))
         })
+}
+
+/// AppsFilterUtils.canQueryAsInstaller / canQueryAsUpdateOwner: an app sees the package that installed it.
+fn installed_by(c: &PackageRecord, name: &str) -> bool {
+    let s = &c.install_source;
+    let is = |n: &Option<String>| n.as_deref() == Some(name);
+    is(&s.installer) || (!s.initiating_uninstalled && is(&s.initiating)) || is(&s.update_owner)
 }
 
 /// AppsFilterUtils.canQueryViaComponents: a `<queries>` intent matches an intent filter of an exported component of `p` (matchesAnyComponents; IntentFilter.match, no default-category
@@ -1485,6 +1495,7 @@ pub mod fixture {
             properties: Vec::new(),
             authenticators: Vec::new(),
             launcher: Vec::new(),
+            install_source: Default::default(),
             uid: 10_001,
             instruction_set: "x86_64".to_owned(),
         }

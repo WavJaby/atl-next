@@ -313,8 +313,8 @@ public class ParcelTruth {
         networkStats();
         linkProperties();
         wifiInfo();
-        // IPackageManager.getInstallSourceInfo: every name set (String8 update owner included) and a package source; then the services' answer, all null (no installer of record)
-        check("InstallSourceInfo", new android.content.pm.InstallSourceInfo("com.example.init", null, "com.example.orig", "com.example.inst", "com.example.owner", 3),
+        // IPackageManager.getInstallSourceInfo: every name set (String8 update owner included), the initiating package's SigningInfo and a package source; then the services' answer, all null (a file install)
+        check("InstallSourceInfo", new android.content.pm.InstallSourceInfo("com.example.init", signedPackageInfo(new ApplicationInfo(), false).signingInfo, "com.example.orig", "com.example.inst", "com.example.owner", 3),
                 android.content.pm.InstallSourceInfo.CREATOR);
         check("InstallSourceInfo:none", new android.content.pm.InstallSourceInfo(null, null, null, null, null, 0), android.content.pm.InstallSourceInfo.CREATOR);
         // IPackageInstaller.createSession's params (every field off its default and distinct, so a swapped pair shows; no app icon: the codec reads one past and cannot re-encode it) and the

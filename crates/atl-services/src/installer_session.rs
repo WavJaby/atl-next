@@ -33,9 +33,12 @@ use binder::{
 
 use crate::activity::{ActivityManager, log};
 use crate::file_bridge::FileBridge;
-use crate::install::{Failure, Installer};
+use crate::install::{Failure, Installer, Request};
+use crate::install_source::InstallSource;
 use crate::install_status;
-use crate::package_installer::{MODE_INHERIT_EXISTING, Session, Sessions};
+use crate::package_installer::{
+    INSTALL_REQUEST_UPDATE_OWNERSHIP, MODE_INHERIT_EXISTING, Session, Sessions,
+};
 use crate::package_monitor::PackageMonitors;
 
 /// DEFAULT_FILE_ACCESS_MODE: the installer reads the staged files.
@@ -58,6 +61,18 @@ const MAX_SIGNATURE_SIZE: usize = 35 * 1024;
 pub struct FileChecksums {
     checksums: Vec<Checksum>,
     signature: Option<Vec<u8>>,
+}
+
+/// A committed session as its install takes it.
+struct Commit {
+    uid: u32,
+    mode: i32,
+    multi_or_staged: bool,
+    /// the appPackageName the session names
+    package: Option<String>,
+    source: InstallSource,
+    /// INSTALL_REQUEST_UPDATE_OWNERSHIP
+    requests_ownership: bool,
 }
 
 /// What a session's files and commit need of the running services.
@@ -271,7 +286,7 @@ fn status_intent(id: i32, package: Option<String>, result: &Result<String, Failu
 }
 
 impl Sessions {
-    fn engine(&self) -> binder::Result<&SessionEngine> {
+    pub fn engine(&self) -> binder::Result<&SessionEngine> {
         self.engine.get().ok_or_else(|| {
             illegal(
                 ExceptionCode::UNSUPPORTED_OPERATION,
@@ -357,16 +372,18 @@ impl Sessions {
                 "addChecksums not allowed after destruction".into(),
             ));
         };
-        s.initiating
-            .clone()
-            .or_else(|| s.installer.clone())
-            .filter(|p| !p.is_empty())
-            .ok_or_else(|| {
-                illegal(
-                    ExceptionCode::ILLEGAL_STATE,
-                    "Installer package is empty.".into(),
-                )
-            })
+        let source = &s.source;
+        let name = if source.by_adb() {
+            &source.installer
+        } else {
+            &source.initiating
+        };
+        name.clone().filter(|p| !p.is_empty()).ok_or_else(|| {
+            illegal(
+                ExceptionCode::ILLEGAL_STATE,
+                "Installer package is empty.".into(),
+            )
+        })
     }
 
     /// params.dataLoaderParams.getData().
@@ -399,13 +416,19 @@ impl Sessions {
     /// The install thread's work for committed session `id`: install, broadcasts, status, the session's end.
     fn finish(&self, id: i32) {
         let Ok(engine) = self.engine() else { return };
-        let Some((uid, mode, multi_or_staged, expected, receiver, checksums, has_app_metadata)) =
+        let Some((commit, receiver, checksums, has_app_metadata)) =
             self.state().sessions.get(&id).map(|s| {
                 (
-                    s.installer_uid,
-                    s.params.mode,
-                    s.params.is_multi_package || s.params.is_staged,
-                    s.params.app_package_name.clone(),
+                    Commit {
+                        uid: s.installer_uid,
+                        mode: s.params.mode,
+                        multi_or_staged: s.params.is_multi_package || s.params.is_staged,
+                        package: s.params.app_package_name.clone(),
+                        source: s.source.clone(),
+                        requests_ownership: s.params.install_flags
+                            & INSTALL_REQUEST_UPDATE_OWNERSHIP
+                            != 0,
+                    },
                     s.committed.clone(),
                     s.checksums.clone(),
                     s.has_app_metadata,
@@ -415,14 +438,10 @@ impl Sessions {
             return;
         };
         let stage = engine.stage(id);
-        let result = self.install(
-            engine,
-            id,
-            uid,
-            (mode, expected.as_deref()),
-            multi_or_staged,
-            |names| stage_extras(&stage, names, checksums.clone(), has_app_metadata),
-        );
+        let expected = commit.package.clone();
+        let result = self.install(engine, id, commit, |names| {
+            stage_extras(&stage, names, checksums.clone(), has_app_metadata)
+        });
         let result = result.map(|published| {
             engine.activity.package_broadcasts(
                 &published.reports,
@@ -467,13 +486,11 @@ impl Sessions {
         &self,
         engine: &SessionEngine,
         id: i32,
-        uid: u32,
-        (mode, package): (i32, Option<&str>),
-        multi_or_staged: bool,
+        commit: Commit,
         stage_work: impl Fn(&[StagedName]) -> Result<(), Failure>,
     ) -> Result<crate::install::Published, Failure> {
         let failed = |code: &'static str, message: String| Failure { code, message };
-        if !self.permitted(uid, INSTALL_PACKAGES) {
+        if !self.permitted(commit.uid, INSTALL_PACKAGES) {
             atl_diag::refused(
                 "IPackageInstallerSession",
                 "commit needing user confirmation",
@@ -484,7 +501,7 @@ impl Sessions {
                     .into(),
             ));
         }
-        if multi_or_staged {
+        if commit.multi_or_staged {
             atl_diag::refused(
                 "IPackageInstallerSession",
                 "commit of an unmodelled session kind",
@@ -494,8 +511,8 @@ impl Sessions {
                 "multi-package and staged sessions are not modelled".into(),
             ));
         }
-        let inherit = if mode == MODE_INHERIT_EXISTING {
-            let Some(package) = package else {
+        let inherit = if commit.mode == MODE_INHERIT_EXISTING {
+            let Some(package) = commit.package.as_deref() else {
                 return Err(failed(
                     "INSTALL_FAILED_INVALID_APK",
                     "Missing existing base package".into(),
@@ -517,7 +534,11 @@ impl Sessions {
             )),
             Ok(_) => engine.installer.session(
                 u32::try_from(id).unwrap_or_default(),
-                inherit,
+                Request {
+                    inherit,
+                    source: commit.source,
+                    requests_ownership: commit.requests_ownership,
+                },
                 &stage_work,
             ),
             Err(e) => Err(failed("INSTALL_FAILED_INTERNAL_ERROR", e.to_string())),
