@@ -3,7 +3,7 @@
 //! Stage 1, xtask-harness/testdata/window: the PNG shots' pixels are the fixture's quadrants at the opening size and after a `resize` (pixel-exact, judged here). Stage 2, xtask-harness/testdata/widgets: the script's own checkpoints
 //! (`expect-same` before a tap on the Button: nothing else moves the picture; `expect-changed` after it).
 //! `xtask test drive-tap` ([`tap`]) is check's quick form of stage 2, a gates row.
-//! Breaks must turn it red: `--break-blank` blanks every shot (the drive itself must fail), `--break-colour` swaps R and B of the expectation, `--break-input` drops the injected input (stage 2 fails at its `expect-changed`).
+//! Breaks must turn it red: `--break-blank` blanks every shot and `expect-varied` picture (the drive itself must fail), `--break-colour` swaps R and B of the expectation, `--break-input` drops the injected input (stage 2 fails at its `expect-changed`).
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -25,6 +25,9 @@ const BUTTON: (u32, u32) = (60, 73);
 /// The label the click retitles, as a drive region `X Y W H` (`AtlWindow: layout label left=16 top=16 width=1408 height=33`): the tap's lasting change (onButton), judged there, since in touch mode
 /// it is 0.112 % of the content, under CHANGED_FRACTION of the whole.
 const LABEL: &str = "16 16 1408 33";
+/// Bound of the tap gate's first-picture wait: the drive starts at the content-origin line, the frame's paint lands after it (52, 62, 120 ms in the three red runs, 2026-12), and a whole softpipe
+/// first paint under gate load took up to 4.2 s (same logs): one such paint fits.
+const FIRST_PICTURE_MS: u32 = 5000;
 /// How long the picture gets to settle: the button's press ripple is over well within it.
 const SETTLE_MS: u32 = 3000;
 
@@ -159,6 +162,9 @@ pub struct TapArgs {
     /// Native build directory (default: this checkout's build dir, see `cargo xtask out show`).
     #[arg(long)]
     out: Option<PathBuf>,
+    /// Deliberate failure: the first picture is blanked, so the drive must fail at its `expect-varied`.
+    #[arg(long)]
+    break_blank: bool,
     /// Deliberate failure: `run-apk --break-input`, the tap is dropped, so the drive must fail at its `expect-changed`.
     #[arg(long)]
     break_input: bool,
@@ -170,9 +176,7 @@ pub struct TapArgs {
 pub fn tap(root: &Path, args: &TapArgs) -> Result<ExitCode> {
     let out = xtask::out::out_dir(root, args.out.as_deref())?;
     let load_start = load1();
-    let result = timing::phase("drive-tap", || {
-        quick_run(root, &args.host, &out, args.break_input)
-    });
+    let result = timing::phase("drive-tap", || quick_run(root, args, &out));
     eprintln!("drive-tap load1: start {load_start}, end {}", load1());
     eprintln!("{}", timing::report("drive-tap").trim_end());
     let code = tap_verdict(&result?, starvation::live().as_ref())?;
@@ -205,26 +209,27 @@ fn load1() -> String {
         .unwrap_or_else(|| "?".to_owned())
 }
 
-fn quick_run(root: &Path, host: &str, out: &Path, break_input: bool) -> Result<Ran> {
+fn quick_run(root: &Path, args: &TapArgs, out: &Path) -> Result<Ran> {
     let gate = timing::phase("runtime: new", || {
-        Gate::new(root, host, Some(out.to_owned()), None, (false, break_input))
+        let breaks = (args.break_blank, args.break_input);
+        Gate::new(root, &args.host, Some(out.to_owned()), None, breaks)
     })?;
     let widgets = timing::phase("apk: build and sign", || {
         gate.apk(window::WIDGETS_FIXTURE, "apk-widgets")
     })?;
     let gate = timing::phase("stage: configure", || gate.stage(&[&widgets]))?;
-    // `expect-varied` is the blank check at first present; the tap comes SETTLE_MS after it, as in `run`'s tap stage: 300 ms after the very first present failed 3/6 under load (dfs-loopL: tap
+    // `expect-varied` is the blank check at first present (polled: the first frame may not be on the output yet); the tap comes SETTLE_MS after it, as in `run`'s tap stage: 300 ms after the very first present failed 3/6 under load (dfs-loopL: tap
     // delivered, a frame came, no pixel changed). The change itself is polled (`tap_script`).
     timing::phase("drive: run-apk", || {
-        gate.drive(
-            &widgets,
-            "tap.drive",
-            format!(
-                "expect-varied\nwait {SETTLE_MS}\nmark before\n{}",
-                tap_script()
-            ),
-        )
+        gate.drive(&widgets, "tap.drive", quick_script())
     })
+}
+
+fn quick_script() -> String {
+    format!(
+        "expect-varied within {FIRST_PICTURE_MS}\nwait {SETTLE_MS}\nmark before\n{}",
+        tap_script()
+    )
 }
 
 /// The Button's tap and its checkpoint against the mark `before`, polled until the label changed or SETTLE_MS passed (a declared wait: its miss is a Late the starvation judge weighs).
@@ -417,6 +422,19 @@ mod tests {
                     ..
                 }
             ]
+        ));
+    }
+
+    /// The first picture is polled: the drive starts before the first frame is on the output.
+    #[test]
+    fn the_first_picture_is_polled() {
+        let steps = drive::parse(&quick_script()).unwrap().steps;
+        assert!(matches!(
+            steps.first(),
+            Some(drive::Step::ExpectVaried {
+                region: None,
+                within: Some(5000),
+            })
         ));
     }
 
