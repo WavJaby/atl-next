@@ -169,6 +169,13 @@ impl RegisteredAgent {
         }
     }
 
+    /// The dims of this agent's windows of `task` over `bounds` ([`Tasks::dims`]): one shows, the rest are dropped.
+    fn place_dims(&self, tasks: &Tasks<SpIBinder>, task: TaskId, bounds: &Rect) {
+        for (layer_id, amount) in tasks.dims(task, self.process.pid) {
+            self.dim(layer_id, amount, bounds);
+        }
+    }
+
     /// Hands the input channel server end of a window of Task `task` to the agent, which publishes the window's input on it; false, counted, when no agent takes it (the fd then closes and the client reads EOF).
     fn give_input_server(&self, task: TaskId, token: SpIBinder, fd: OwnedFd) -> bool {
         let Some(agent) = self.agent("addToDisplayAsUser") else {
@@ -825,8 +832,11 @@ impl IWindowSession for Session {
             .map(|n| n.layer_id)
             && (placement.dim() > 0.0 || previous.dim() > 0.0)
         {
-            let amount = if visible { placement.dim() } else { 0.0 };
-            self.agent.dim(layer_id, amount, &frames.parent_frame);
+            if placement.dim() == 0.0 {
+                self.agent.dim(layer_id, 0.0, &frames.parent_frame);
+            }
+            self.agent
+                .place_dims(&self.tasks, task, &frames.parent_frame);
         }
         let display = self.tasks.display();
         let size = size_of(&self.tasks, task, "relayout")?;
@@ -1007,12 +1017,18 @@ impl IWindowSession for Session {
             activity::log(format_args!("window {title} removed"));
         }
         // the dim goes with the window (Dimmer drops the dim layer of a window that no longer dims)
-        if self.tasks.placement(token).is_some_and(|p| p.dim() > 0.0) {
+        let dimmed = self.tasks.placement(token).is_some_and(|p| p.dim() > 0.0);
+        if dimmed {
             for layer_id in layers {
                 self.agent.dim(layer_id, 0.0, &rect(0, 0, 0, 0));
             }
         }
-        self.tasks.remove_window(token);
+        let task = self.tasks.remove_window(token);
+        // the window below that dims takes the Task's dim back
+        if dimmed && let Some((task, size)) = task.and_then(|t| Some((t, self.tasks.size(t)?))) {
+            self.agent
+                .place_dims(&self.tasks, task, &rect(0, 0, size.width, size.height));
+        }
         for input in removed {
             self.agent.remove_input(input);
         }
