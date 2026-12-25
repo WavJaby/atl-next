@@ -9,8 +9,9 @@ import (
 
 // Goal atl-compat-config: the compat change lists of the code ATL runs, `<out>/gen/compatconfig/<module>.xml`, one per platform_compat_config module (java/platform_compat_config.go: process-compat-config
 // --device-config over the src jar's *_compat_config.xml, which the ChangeId annotation processor wrote), as a device has them in etc/compatconfig of /system and of each APEX. PlatformCompat's input.
-//   - Built: the modules whose src is on the boot classpath: a boot jar, a static lib of one (framework-wifi-pre-jarjar), or a direct `libs` entry of one (core-all, which core-oj and core-libart are carved from:
-//     what a boot jar links is on the classpath at run time). The others (services, SystemUI, TeleService, Bluetooth's apps, ravenwood) describe code no ATL process loads.
+//   - Built: the modules whose src is a boot jar or a static lib of one, and those an APEX that contributes a boot jar names in `compat_configs` (libcore's, whose src core-all is the source core-oj and core-libart
+//     are carved from; Wi-Fi's, whose src is the boot jar before jarjar). Not an app's (MediaProvider): its changes are read in its own process only, and ATL does not ship it.
+//     The others (services, SystemUI, TeleService, ravenwood) describe code no ATL process loads.
 //   - The merged file with metadata (--merged-config) is a build-side report: not written.
 
 const (
@@ -36,7 +37,7 @@ func (g *Graph) compatConfig() error {
 	if err != nil {
 		return err
 	}
-	onBoot := map[string]bool{}
+	onBoot, declared, apexes := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	var statics func(n *jNode)
 	statics = func(n *jNode) {
 		if onBoot[n.name] {
@@ -55,8 +56,18 @@ func (g *Graph) compatConfig() error {
 			return nil
 		}
 		statics(n)
-		for _, l := range n.props.strs("libs") {
-			onBoot[l] = true
+		if b.apex == platformApex || apexes[b.apex] {
+			continue
+		}
+		apexes[b.apex] = true
+		m := g.lookup(b.apex, Device)
+		if m == nil {
+			g.notFound(b.apex)
+			g.problem("goal %s: APEX %s (of boot jar %s) is not in the tree", compatConfigGoal, b.apex, b)
+			continue
+		}
+		for _, c := range g.resolveDefaults(m, Device, map[string]bool{}).strs("compat_configs") {
+			declared[c] = true
 		}
 	}
 	var names []string
@@ -75,10 +86,15 @@ func (g *Graph) compatConfig() error {
 			continue
 		}
 		lib := src[1:]
-		if m := g.lookupJava(lib, Device); m != nil && g.baseType(m.Type) == "java_sdk_library" {
-			lib += ".impl"
+		if m := g.lookupJava(lib, Device); m != nil {
+			switch g.baseType(m.Type) {
+			case "java_sdk_library":
+				lib += ".impl"
+			case "android_app":
+				continue
+			}
 		}
-		if !onBoot[lib] {
+		if !onBoot[lib] && !declared[name] {
 			continue
 		}
 		n := g.jnode(lib, Device, name)
