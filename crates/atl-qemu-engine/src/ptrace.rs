@@ -312,6 +312,60 @@ mod tests {
         );
     }
 
+    /// After PR_SET_PTRACER_ANY a process outside the caller's tree is still refused: by this module's cgroup check whatever Yama says, and by Yama for a process of the same uid that is no descendant. In a forked helper; its exit status is the failed step.
+    #[test]
+    fn ptracer_any_keeps_other_apps_out() {
+        // Yama's documented scopes (Documentation/admin-guide/LSM/Yama.rst): 1 and above refuse a non-descendant
+        let yama = std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
+            .is_ok_and(|s| s.trim() != "0");
+        // SAFETY: fork in a test; the child only consents and pauses until killed.
+        let app = unsafe { libc::fork() };
+        if app == 0 {
+            // SAFETY: raise / pause / _exit, no memory.
+            unsafe {
+                if set_ptracer(&Plain, u64::MAX) != 0 {
+                    libc::_exit(1);
+                }
+                libc::raise(libc::SIGSTOP);
+                loop {
+                    libc::pause();
+                }
+            }
+        }
+        let mut st = 0;
+        // SAFETY: the test's own child, a local status: returns once it consented and stopped.
+        unsafe { libc::waitpid(app, &mut st, libc::WUNTRACED) };
+        assert!(libc::WIFSTOPPED(st), "consent refused, status {st:#x}");
+        // SAFETY: fork in a test; the sibling only tries to attach and _exits.
+        let other = unsafe { libc::fork() };
+        if other == 0 {
+            let foreign = table(&[(0, "0::/app/b"), (app, "0::/app/a")]);
+            let step =
+                if ptrace(&foreign, PTRACE_ATTACH, app as u64, 0, 0) != -i64::from(libc::EPERM) {
+                    1
+                } else if yama
+                    && ptrace(&Plain, PTRACE_ATTACH, app as u64, 0, 0) != -i64::from(libc::EPERM)
+                {
+                    2
+                } else {
+                    0
+                };
+            // SAFETY: ends the sibling.
+            unsafe { libc::_exit(step) };
+        }
+        // SAFETY: the test's own children, a local status.
+        unsafe {
+            libc::waitpid(other, &mut st, 0);
+            libc::kill(app, libc::SIGKILL);
+            libc::waitpid(app, std::ptr::null_mut(), 0);
+        }
+        assert_eq!(
+            libc::WEXITSTATUS(st),
+            0,
+            "1 another app's cgroup, 2 a non-descendant"
+        );
+    }
+
     /// A forked child of the test is in the test's cgroup: attach, wait for the stop, continue, detach all reach the kernel and work. Skips where the host denies ptrace outright (a container's seccomp).
     #[test]
     fn the_app_tree_attaches_waits_and_continues() {
