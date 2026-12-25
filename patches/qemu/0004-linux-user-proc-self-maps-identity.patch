@@ -4,38 +4,235 @@ Date: Mon, 16 Nov 2026 10:47:24 +0800
 Subject: [PATCH] linux-user: proc/self/maps identity
 
 Under identity mapping (guest_base == 0) guest pointers are host
-pointers and the guest runs in the host process. The faked maps and
-smaps list only QEMU's guest page regions, so a library the host
-dlopened (the GL driver, ANGLE) never appears to the guest. With
-guest_base == 0 the open goes to the kernel, which lists the process's
-real mappings. guest_base != 0 keeps the fakes: there guest addresses
-differ from host ones and the fake is the guest's own view.
+pointers and the guest runs in the host process. The faked maps list
+only QEMU's guest page regions, so a library the host dlopened (the GL
+driver, ANGLE) never appears to the guest. With guest_base == 0 the
+list is the kernel's own, the process's real mappings; the permissions
+of pages the guest mapped are the guest's, as in upstream's fake. The
+host holds guest code without PROT_EXEC and write-protects translated
+pages, and the kernel merges mappings that differ only in that.
+
+The threads' own maps files (/proc/self/task/<tid>/maps) answer the
+same, and fstatfs on a faked file answers procfs. smaps goes to the
+kernel unchanged: its counters cannot be split with its mappings.
+guest_base != 0 keeps upstream's fakes: there guest addresses differ
+from host ones.
 
 Upstream-Status: Inappropriate [identity mapping is ATL-only]
-Patch-Reason: the embedder shares one address space with the host, so QEMU's guest-region view is a partial list of reachable memory; the loader cannot filter what QEMU fakes
+Patch-Reason: the embedder shares one address space with the host, so QEMU's guest-region view is a partial list of reachable memory, and only QEMU's page table holds the permissions the guest asked for
+Signed-off-by: WavJaby <WavJaby@gmail.com>
 ---
 SPDX-License-Identifier: GPL-2.0-or-later
- linux-user/syscall.c | 10 ++++++++++
- 1 file changed, 10 insertions(+)
+ linux-user/syscall.c | 155 ++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 152 insertions(+), 3 deletions(-)
 
 diff --git a/linux-user/syscall.c b/linux-user/syscall.c
-index d2a6cfb4547a4633d1dde7ac15de7e7ba0a101c4..53f01490283e0cc0180a1f4dfa3dd9526852cae0 100644
+index d2a6cfb4547a4633d1dde7ac15de7e7ba0a101c4..bccd582b5c3bef201497fa236f33ed748a48cdec 100644
 --- a/linux-user/syscall.c
 +++ b/linux-user/syscall.c
-@@ -8889,6 +8889,16 @@ static int maybe_do_fake_open(CPUArchState *cpu_env, int dirfd,
+@@ -8635,8 +8635,105 @@ static int open_self_maps_1(CPUArchState *env, int fd, bool smaps)
+     return 0;
+ }
+ 
++struct guest_region {
++    vaddr start, end;
++    int flags;
++};
++
++static int collect_region(void *opaque, vaddr start, vaddr end, int flags)
++{
++    struct guest_region r = { start, end, flags };
++
++    g_array_append_val((GArray *)opaque, r);
++    return 0;
++}
++
++/*
++ * Identity map (guest_base == 0): guest pointers are host pointers, so the
++ * list is the kernel's own, host libraries included.  The permissions of the
++ * pages the guest mapped are the ones the guest asked for: the host holds its
++ * code without PROT_EXEC and write-protects translated pages.  The kernel
++ * merges neighbours that differ only in that, so one of its lines may become
++ * several.
++ */
++static int open_self_maps_identity(int fd)
++{
++    g_autoptr(GArray) regions = g_array_new(false, false,
++                                            sizeof(struct guest_region));
++    g_autofree char *line = NULL;
++    size_t cap = 0;
++    guint i = 0;
++    FILE *in = fopen("/proc/self/maps", "re");
++
++    if (!in) {
++        return -1;
++    }
++
++    mmap_lock();
++    walk_memory_regions(regions, collect_region);
++    while (getline(&line, &cap, in) > 0) {
++        uint64_t start, end, offset;
++        unsigned int major, minor;
++        char host[5];
++        int tail;
++
++        if (sscanf(line, "%" SCNx64 "-%" SCNx64 " %4s %" SCNx64 "%n %x:%x",
++                   &start, &end, host, &offset, &tail, &major, &minor) != 6) {
++            continue;
++        }
++        while (start < end) {
++            uint64_t stop = start;
++            char perms[5] = "";
++
++            /* Extend the fragment while the permissions stay the same. */
++            while (stop < end) {
++                uint64_t next = end;
++                char p[5];
++
++                memcpy(p, host, sizeof(p));
++                while (i < regions->len &&
++                       g_array_index(regions, struct guest_region,
++                                     i).end <= stop) {
++                    i++;
++                }
++                if (i < regions->len) {
++                    struct guest_region *r =
++                        &g_array_index(regions, struct guest_region, i);
++
++                    if (r->start > stop) {
++                        next = MIN(end, r->start);
++                    } else {
++                        next = MIN(end, r->end);
++                        p[0] = r->flags & PAGE_READ ? 'r' : '-';
++                        p[1] = r->flags & PAGE_WRITE_ORG ? 'w' : '-';
++                        p[2] = r->flags & PAGE_EXEC ? 'x' : '-';
++                    }
++                }
++                if (stop != start && strcmp(p, perms)) {
++                    break;
++                }
++                memcpy(perms, p, sizeof(p));
++                stop = next;
++            }
++            dprintf(fd, "%08" PRIx64 "-%08" PRIx64 " %s %08" PRIx64 "%s",
++                    start, stop, perms, offset, line + tail);
++            /* An anonymous mapping (device 0:0) shows offset 0 throughout. */
++            if (major || minor) {
++                offset += stop - start;
++            }
++            start = stop;
++        }
++    }
++    mmap_unlock();
++    fclose(in);
++    return 0;
++}
++
+ static int open_self_maps(CPUArchState *cpu_env, int fd)
+ {
++    if (guest_base == 0) {
++        return open_self_maps_identity(fd);
++    }
+     return open_self_maps_1(cpu_env, fd, false);
+ }
+ 
+@@ -8753,6 +8850,37 @@ static int is_proc_myself(const char *filename, const char *entry)
+     return 0;
+ }
+ 
++/*
++ * The maps file of this process or of one of its threads, by any name.
++ * /proc counts pids in its own namespace, which may not be getpid()'s.
++ */
++static int is_own_maps(const char *filename, const char *entry)
++{
++    char self[32] = "";
++    int end = 0;
++
++    if (is_proc_myself(filename, entry)) {
++        return 1;
++    }
++    if (readlink("/proc/self", self, sizeof(self) - 1) <= 0 ||
++        !g_str_has_prefix(filename, "/proc/")) {
++        return 0;
++    }
++    filename += strlen("/proc/");
++    if (g_str_has_prefix(filename, "self/")) {
++        filename += strlen("self/");
++    } else if (g_str_has_prefix(filename, self) &&
++               filename[strlen(self)] == '/') {
++        filename += strlen(self) + 1;
++    } else {
++        return 0;
++    }
++    if (sscanf(filename, "task/%*u/%n", &end) == 0 && end) {
++        filename += end;
++    }
++    return !strcmp(filename, entry);
++}
++
+ static void excp_dump_file(FILE *logfile, CPUArchState *env,
+                       const char *fmt, int code)
+ {
+@@ -8849,7 +8977,7 @@ static int maybe_do_fake_open(CPUArchState *cpu_env, int dirfd,
+     };
+     const struct fake_open *fake_open;
+     static const struct fake_open fakes[] = {
+-        { "maps", open_self_maps, is_proc_myself },
++        { "maps", open_self_maps, is_own_maps },
+         { "smaps", open_self_smaps, is_proc_myself },
+         { "stat", open_self_stat, is_proc_myself },
+         { "auxv", open_self_auxv, is_proc_myself },
+@@ -8889,6 +9017,13 @@ static int maybe_do_fake_open(CPUArchState *cpu_env, int dirfd,
      }
  
      for (fake_open = fakes; fake_open->filename; fake_open++) {
 +        /*
-+         * Identity map (guest_base == 0): guest pointers are host pointers.
-+         * The kernel's maps and smaps list the host's libraries too; the
-+         * faked ones list only QEMU's guest pages.
++         * Identity map (guest_base == 0): smaps stays the kernel's own file,
++         * whose counters cannot be split with its mappings.
 +         */
-+        if (guest_base == 0 &&
-+            (fake_open->fill == open_self_maps ||
-+             fake_open->fill == open_self_smaps)) {
++        if (guest_base == 0 && fake_open->fill == open_self_smaps) {
 +            continue;
 +        }
          if (fake_open->cmp(pathname, fake_open->filename)) {
              break;
          }
+@@ -8930,6 +9065,20 @@ static int maybe_do_fake_open(CPUArchState *cpu_env, int dirfd,
+     return -2;
+ }
+ 
++/* fstatfs: a file maybe_do_fake_open made stands for one on procfs. */
++static int guest_fstatfs(int fd, struct statfs *st)
++{
++    static const char fake[] = "/memfd:qemu-open";
++    char link[64], name[sizeof(fake)];
++
++    snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
++    if (readlink(link, name, sizeof(name) - 1) == sizeof(name) - 1 &&
++        !memcmp(name, fake, sizeof(name) - 1)) {
++        return statfs("/proc", st);
++    }
++    return fstatfs(fd, st);
++}
++
+ int do_guest_openat(CPUArchState *cpu_env, int dirfd, const char *pathname,
+                     int flags, mode_t mode, bool safe)
+ {
+@@ -11346,7 +11495,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
+ #endif
+ #ifdef TARGET_NR_fstatfs
+     case TARGET_NR_fstatfs:
+-        ret = get_errno(fstatfs(arg1, &stfs));
++        ret = get_errno(guest_fstatfs(arg1, &stfs));
+         goto convert_statfs;
+ #endif
+ #ifdef TARGET_NR_statfs64
+@@ -11383,7 +11532,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
+         }
+         return ret;
+     case TARGET_NR_fstatfs64:
+-        ret = get_errno(fstatfs(arg1, &stfs));
++        ret = get_errno(guest_fstatfs(arg1, &stfs));
+         goto convert_statfs64;
+ #endif
+ #ifdef TARGET_NR_socketcall

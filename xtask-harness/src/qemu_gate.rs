@@ -4,6 +4,7 @@
 //! Hello: `xtask-harness/testdata/qemu/hello.c`, static bionic for the arch, built by the NDK clang; runs under the executable and must print `hello_expected`, which its C source computes. The version check (qemu::execute) runs ahead of it.
 //! tbinval (aarch64): `xtask-harness/testdata/qemu/tbinval.c` against the same executable; translated code must follow mprotect/munmap/remap/rewrites of its pages (chained jumps and the lookup patch rely on it).
 //! madvise (aarch64): `xtask-harness/testdata/qemu/madvise.c` at `-B 0`: advice on a mapping QEMU did not make is accepted (patch `madvise identity`).
+//! procmaps (aarch64): `xtask-harness/testdata/qemu/procmaps.c` at `-B 0`: /proc/self/maps lists guest pages with the permissions the guest asked for, on procfs (patch `proc/self/maps identity`); bionic's `PR_SET_VMA` reaches the kernel (patch `prctl PR_SET_VMA`).
 //! tcg smoke: the `TCG` programs of the arch's `qemu_target`, each by its meson test `<target>-linux-user-<name>` (QEMU's `tests/tcg/<target>/meson.build`), with that test's pass criterion (exit status, plus the `.ref` diff where it has one); a skipped test is a failure.
 //! Output: `<out>/qemu/<target>-linux-user/gate/`, one meson log per tcg program.
 //! Break, by hand and reverted: an arches.toml `qemu_target` naming another target turns this gate red.
@@ -25,6 +26,9 @@ const TBINVAL_OK: &str = "tbinval: ok\n";
 /// madvise on a host mapping under identity mapping.
 const MADVISE_SRC: &str = "xtask-harness/testdata/qemu/madvise.c";
 const MADVISE_OK: &str = "madvise: ok\n";
+/// /proc/self/maps under identity mapping.
+const PROCMAPS_SRC: &str = "xtask-harness/testdata/qemu/procmaps.c";
+const PROCMAPS_OK: &str = "procmaps: ok\n";
 /// Its stdout for `target`: the printf of hello.c (which prints the compiler's arch macro), with sum(1..=100) = 5050 (Gauss's formula, not the program's output).
 fn hello_expected(target: &str) -> String {
     format!("hello from static {target}: sum=5050\n")
@@ -122,9 +126,9 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let gate = b.dir.join("gate");
     std::fs::create_dir_all(&gate).with_context(|| format!("creating {}", gate.display()))?;
     let mut fails = Vec::new();
-    // the version check (qemu::execute), the hello program, tbinval and madvise where the target has them, and each smoke program
+    // the version check (qemu::execute), the hello program, tbinval, madvise and procmaps where the target has them, and each smoke program
     let aarch64 = b.target == "aarch64";
-    let checks = 2 + 2 * usize::from(aarch64) + tcg_set.smoke.len();
+    let checks = 2 + 3 * usize::from(aarch64) + tcg_set.smoke.len();
     if let Err(e) = hello(root, &b, &exe, &gate) {
         fails.push(Failure::step("hello", format!("{e:#}")));
     }
@@ -132,18 +136,15 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         if let Err(e) = tbinval_run(root, &b, &exe, &gate) {
             fails.push(Failure::step("tbinval", format!("{e:#}")));
         }
-        let identity = ["-B", "0"];
-        if let Err(e) = guest_program(
-            root,
-            &b,
-            &exe,
-            &identity,
-            &gate,
-            MADVISE_SRC,
-            "madvise",
-            MADVISE_OK,
-        ) {
-            fails.push(Failure::step("madvise", format!("{e:#}")));
+        // `unimp`: a prctl or syscall QEMU does not know is a line on stderr, which guest_program refuses
+        let identity = ["-B", "0", "-d", "unimp"];
+        for (src, name, want) in [
+            (MADVISE_SRC, "madvise", MADVISE_OK),
+            (PROCMAPS_SRC, "procmaps", PROCMAPS_OK),
+        ] {
+            if let Err(e) = guest_program(root, &b, &exe, &identity, &gate, src, name, want) {
+                fails.push(Failure::step(name, format!("{e:#}")));
+            }
         }
     }
     for name in tcg_set.smoke {
@@ -176,7 +177,7 @@ fn tbinval_run(root: &Path, b: &Build, exe: &Path, gate: &Path) -> Result<()> {
     guest_program(root, b, exe, &[], gate, TBINVAL_SRC, "tbinval", TBINVAL_OK)
 }
 
-/// Builds `src` (a repo fixture) static for the arch's bionic as `gate/<name>` and checks that `exe` with `qemu_args` runs it to exit 0 printing exactly `want`.
+/// Builds `src` (a repo fixture) static for the arch's bionic as `gate/<name>` and checks that `exe` with `qemu_args` runs it to exit 0 printing exactly `want` and nothing on stderr.
 #[allow(
     clippy::too_many_arguments,
     reason = "one fixture's whole description; each caller names its own"
@@ -216,6 +217,8 @@ fn guest_program(
         out.status
     );
     ensure!(got == want, "stdout {got:?}, expected {want:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    ensure!(err.is_empty(), "stderr {err:?}, expected none");
     Ok(())
 }
 
