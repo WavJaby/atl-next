@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The zygote route (prefork plan S3): the zygote in its own sandbox under atl-sandbox ([`zygote_plan`]), and an app process as its fork, specialized in-process (atl-specialize) from the plan built here out of the same view an app gets ([`program_mounts`] once per zygote, [`complete_with`],[`host_root`], [`covered`]).
+//! The zygote route (prefork plan S3): the zygote in its own sandbox under atl-sandbox ([`zygote_plan`]), and an app process as its fork, specialized in-process (atl-specialize) from the plan built here out of the same view an app gets ([`program_view`] once per zygote, [`complete_with`],[`host_root`], [`covered`]).
 //! Wire: the plan and its descriptors on the plan channel, then the arguments on the zygote socket in ZygoteProcess's form (ZygoteProcess.java zygoteSendArgsAndGetResult); the zygote reads one plan per fork, in order, so one request runs at a time.
 //! Each child joins a cgroup leaf of its own ([`AppGroup`]), which its web processes ([`crate::webspawn`]) join too: children share the zygote's pid namespace, so the leaf is what ends an app.
 //! The zygote reaps its children and reports each exit on the exit channel ([`Zygote::recv_exit`]), as AOSP's zygote does to system_server.
@@ -23,8 +23,8 @@ use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use crate::{
     AppGroup, BinderPids, Broker, CONTROL_ENV, HOST_NULL, HWBINDER, Link, Mount, Process, Profile,
     RESOLV_CONF, Right, RootEntry, SOCKET_DIR, SandboxLaunch, Sources, Spawn, app_namespaces,
-    app_seccomp, complete_with, covered, host_env, host_root, innermost_pid, launch_sandbox, other,
-    plan_of, program_host_pid, program_mounts, registration_error, resolver_view, webspawn,
+    app_seccomp, chain_view, complete_with, covered, host_env, host_root, innermost_pid,
+    launch_sandbox, other, plan_of, program_host_pid, program_view, registration_error, webspawn,
 };
 
 /// The empty directory of the zygote's view each child mounts its new root on (its own mount namespace, so all share it).
@@ -95,7 +95,7 @@ impl Zygote {
 struct ChildView {
     program: PathBuf,
     lib_path: Option<(OsString, OsString)>,
-    mounts: Vec<Mount>,
+    shown: (Vec<Mount>, Vec<Link>),
 }
 
 impl ChildView {
@@ -103,7 +103,7 @@ impl ChildView {
         Ok(Self {
             program: program.to_owned(),
             lib_path: env.iter().find(|(k, _)| k == "LD_LIBRARY_PATH").cloned(),
-            mounts: program_mounts(program, env)?,
+            shown: program_view(program, env)?,
         })
     }
 
@@ -111,7 +111,7 @@ impl ChildView {
     fn complete(&self, spawn: &mut Spawn) -> io::Result<()> {
         // the zygote's libraries are mapped already; those a child loads later come from its library path
         spawn.env.extend(self.lib_path.clone());
-        complete_with(spawn, &self.mounts)
+        complete_with(spawn, &self.shown)
     }
 }
 
@@ -300,11 +300,11 @@ type PlanFile = (PathBuf, String);
 /// A [`Plan::links`] entry: the link's path and its target.
 type PlanLink = (PathBuf, PathBuf);
 
-/// INTERNET on the zygote route: the resolver chain of `conf` as it is at this spawn ([`resolver_view`]), its links and its final files as the plan's own files, read now.
+/// INTERNET on the zygote route: the resolver chain of `conf` as it is at this spawn ([`chain_view`]), its links and its final files as the plan's own files, read now.
 /// Not binds: a bind's source is a path of the zygote's view, which holds the chain as it was at the zygote's start, so a chain that moved since (another network) would be missing.
 /// A copy at the start is what an app's file bind gives too when the host replaces the file by rename (systemd-resolved, NetworkManager).
 fn resolver_files(conf: &Path) -> io::Result<(Vec<PlanFile>, Vec<PlanLink>)> {
-    let (mounts, links) = resolver_view(conf)?;
+    let (mounts, links) = chain_view(conf)?;
     let files = mounts
         .into_iter()
         .map(|m| Ok((m.at, fs::read_to_string(&m.host)?)))
@@ -391,7 +391,7 @@ impl Broker {
             stderr: z.stderr,
         };
         let view = ChildView::new(&spawn.program, &spawn.env)?;
-        complete_with(&mut spawn, &view.mounts)?;
+        complete_with(&mut spawn, &view.shown)?;
         let plan = zygote_plan(&spawn, &host_root()?, &self.stage);
         let mut env = spawn.env;
         for (name, fd) in [

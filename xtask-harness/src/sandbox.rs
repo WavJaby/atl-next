@@ -10,6 +10,8 @@
 //! The environment (judge_env): only atl-broker app_env::APP_ENV names, the spawn's own and the binder fd variable (atl-sandbox adds none); the broker's HOME must not arrive.
 //! Wayland (wayland_rows): on the gates' labwc, the probe connects through a per-app security context as atld gives it; no privileged interface offered, a privileged bind fails, ATL's interfaces stay. Deliberate break: mount `nested.socket` instead of the context socket; the row must then fail.
 //! PipeWire (pipewire_rows): on the desktop's PipeWire, through a per-app security context made as atld makes one (atl_platform_host::pipewire_context), at the tier its probe picks; built-in red control: the same probe through the raw socket must fail the same judgement.
+//! CA roots (ca_rows): the same broker and probe in a mount namespace whose `/etc/ssl` and `/var/lib` have openSUSE's layout (the trust dir a link out of `/etc`); the app reads a root through the link and at the store's own path, and nothing beside the store's dir.
+//! Deliberate break: drop `ca_trust::view` from atl-broker `program_view`; the row must then fail.
 //! Deliberate breaks, by hand: restore the writable host root in atl-broker `host_root` (every host dir bound rw); `home-read` must then fail. Drop `env_clear` in atl-broker `launch_sandbox`; the `env:` checks must then fail. The gate writes nothing in $HOME: the one $HOME name it removes is the one a broken sandbox let the probe create.
 
 use std::collections::BTreeMap;
@@ -130,6 +132,13 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     );
     fails.extend(pw_fails);
     lines.extend(pw_lines);
+    let (ca_line, ca_fails) = ca_rows(root, &out, &work)?;
+    println!(
+        "sandbox: ca {}",
+        if ca_fails.is_empty() { "ok" } else { "FAILED" }
+    );
+    fails.extend(ca_fails);
+    lines.push(format!("[ca] {ca_line}"));
     for (tag, run) in runs {
         let p = run?;
         if p.abi.is_none() {
@@ -146,6 +155,146 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         return Ok(ExitCode::FAILURE);
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// What [`ca_run`] needs, given by path: it has no checkout.
+#[derive(clap::Args)]
+pub struct CaArgs {
+    /// Where its logs go.
+    #[arg(long)]
+    work: PathBuf,
+    #[arg(long)]
+    binderd: PathBuf,
+    #[arg(long)]
+    sandbox: PathBuf,
+    #[arg(long)]
+    probe: PathBuf,
+}
+
+/// openSUSE's CA store (its ca-certificates package, etc_ssl.run / certbundle.run): `/etc/ssl/certs` links to the store's `pem`, the path its libgnutls has compiled in.
+const CA_STORE: &str = "/var/lib/ca-certificates";
+/// The reads of the CA row that must succeed: a root through `/etc`'s link, at the store's own path, and by its hash link.
+const CA_SHOWN: &[&str] = &[
+    "/etc/ssl/certs/root.pem",
+    "/var/lib/ca-certificates/pem/root.pem",
+    "/var/lib/ca-certificates/pem/0123abcd.0",
+];
+/// The reads that must not: a file beside the granted dir, and one beside the store.
+const CA_HIDDEN: &[&str] = &[
+    "/var/lib/ca-certificates/beside.pem",
+    "/var/lib/beside/secret",
+];
+
+/// The CA row: [`ca_run`] in a mount namespace with openSUSE's layout, whatever the host's is, so the broker reads it as the host's own. The probe's line and its failures.
+fn ca_rows(root: &Path, out: &Path, work: &Path) -> Result<(String, Vec<String>)> {
+    use crate::tree::{Mount, Stage};
+    let dir = work.join("ca");
+    let _ = fs::remove_dir_all(&dir);
+    let (etc_ssl, var_lib) = (dir.join("etc-ssl"), dir.join("var-lib"));
+    let store = var_lib.join("ca-certificates");
+    for d in [&etc_ssl, &store.join("pem"), &var_lib.join("beside")] {
+        fs::create_dir_all(d)?;
+    }
+    for f in [
+        store.join("pem/root.pem"),
+        store.join("ca-bundle.pem"),
+        store.join("beside.pem"),
+        var_lib.join("beside/secret"),
+    ] {
+        fs::write(f, "a CA root's place\n")?;
+    }
+    for (target, link) in [
+        ("root.pem", store.join("pem/0123abcd.0")),
+        ("../../var/lib/ca-certificates/pem", etc_ssl.join("certs")),
+        (
+            "../../var/lib/ca-certificates/ca-bundle.pem",
+            etc_ssl.join("ca-bundle.pem"),
+        ),
+    ] {
+        std::os::unix::fs::symlink(target, link)?;
+    }
+    let bind = |src: PathBuf, dst: &str| Mount::Bind {
+        src,
+        dst: dst.into(),
+        ro: true,
+    };
+    let stage = Stage {
+        mounts: vec![bind(etc_ssl, "/etc/ssl"), bind(var_lib, "/var/lib")],
+        ..Stage::default()
+    };
+    let built = crate::gate_build::ensure(root, out, &[crate::gate_build::Group::Release])?;
+    let mut cmd = stage.command()?;
+    cmd.arg(std::env::current_exe()?).arg("sandbox-ca-run");
+    for (flag, path) in [
+        ("--work", dir.clone()),
+        ("--binderd", built.bin("atl-binderd")),
+        ("--sandbox", built.bin("atl-sandbox")),
+        ("--probe", built.bin("atl-sandbox-probe")),
+    ] {
+        cmd.arg(flag).arg(path);
+    }
+    let status = cmd.status().context("starting the CA run")?;
+    let line = fs::read_to_string(dir.join(CA_LOG))
+        .unwrap_or_default()
+        .lines()
+        .find(|l| l.starts_with("probe: read "))
+        .unwrap_or("probe: read no line in the probe's log")
+        .to_owned();
+    let mut fails = judge_ca(&line);
+    if !status.success() {
+        fails.push(format!("ca: the run ended {status}"));
+    }
+    Ok((line, fails))
+}
+
+/// The CA run's probe log, in its `--work`.
+const CA_LOG: &str = "probe-ca.log";
+
+/// Inside [`ca_rows`]' namespace: a broker of its own, and the probe as an app process reading [`CA_SHOWN`] and [`CA_HIDDEN`].
+pub fn ca_run(args: &CaArgs) -> Result<ExitCode> {
+    for p in CA_SHOWN.iter().chain(CA_HIDDEN) {
+        fs::read(p)
+            .with_context(|| format!("the namespace lacks {p} below {CA_STORE}'s layout"))?;
+    }
+    let (broker, _binderd) = Broker::start(
+        &args.binderd,
+        &args.sandbox,
+        &args.work.join("stage"),
+        File::create(args.work.join("binderd.log"))?,
+        atl_broker::Landlock::Required,
+    )
+    .context("starting atl-binderd")?;
+    let mut cmd = Command::new(&args.probe);
+    cmd.arg("read").args(CA_SHOWN).args(CA_HIDDEN);
+    let mut spawn = binder::spawn_of(&cmd, APP_UID, atl_sepolicy::domains::UNTRUSTED_APP)?;
+    (spawn.stdout, spawn.stderr) = to_log(File::create(args.work.join(CA_LOG))?)?;
+    let mut p = broker.spawn(spawn).context("starting the CA probe")?;
+    let status = binder::wait_limited("exit-sandbox-ca", &mut p.child, LIMIT)?;
+    Ok(if status.is_some_and(|s| s.success()) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+/// The verdict on the probe's `read` line: every [`CA_SHOWN`] path reads, every [`CA_HIDDEN`] one is not there.
+fn judge_ca(line: &str) -> Vec<String> {
+    let got = |path: &str| {
+        line.split(' ')
+            .find_map(|kv| kv.strip_prefix(path)?.strip_prefix('='))
+            .unwrap_or("missing")
+    };
+    let shown = CA_SHOWN.iter().filter(|p| got(p) != "ok").map(|p| {
+        format!(
+            "ca: {p}={}: a TLS library in the app holds no CA root",
+            got(p)
+        )
+    });
+    let hidden = CA_HIDDEN
+        .iter()
+        .filter(|p| !HOME_REFUSED.iter().any(|e| got(p) == format!("err:{e}")))
+        .map(|p| format!("ca: {p}={}: more than the trust dir is shown", got(p)));
+    shown.chain(hidden).collect()
 }
 
 /// The file the home-read check reads: a regular file directly in `$HOME` (a symlink is skipped: its target is not the home's), world-readable ([`OTHER_READ`]), smallest first (the probe reads it whole).

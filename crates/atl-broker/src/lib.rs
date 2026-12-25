@@ -10,6 +10,7 @@
 
 pub mod adb;
 pub mod app_env;
+pub mod ca_trust;
 mod cgroup;
 pub use atl_specialize::{ChildExit, Landlock};
 pub use cgroup::AppGroup;
@@ -480,7 +481,7 @@ pub fn rights_of<S: AsRef<str>>(permissions: &[S]) -> Vec<Right> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Right {
-    /// AF_INET / AF_INET6 socket creation (the seccomp INTERNET rule, seccomp.rs), and the host's resolver configuration (`resolver_view`).
+    /// AF_INET / AF_INET6 socket creation (the seccomp INTERNET rule, seccomp.rs), and the host's resolver configuration (`chain_view`).
     Net,
     /// The desktop's audio sources through the process's PipeWire security context (atld grants them).
     RecordAudio,
@@ -1538,21 +1539,25 @@ fn installer_refusal(spawn: &Spawn) -> Option<&'static str> {
 /// bionic's sysconf(_SC_NPROCESSORS_CONF/ONLN) reads its `possible` / `online` and answers 1 without them (sysinfo.cpp), so an engine sizing its worker pool by them ran one worker.
 pub const CPU_SYSFS: &str = "/sys/devices/system/cpu";
 
-/// What every sandbox shows beyond its caller's mounts: its program's part ([`program_mounts`]), its own ([`complete_with`]) and, with INTERNET, the host's resolver configuration where /etc links it
-/// out of the shown root ([`resolver_view`]), read at each spawn: the chain moves with the network (the zygote route's copy: zygote.rs `resolver_files`).
+/// What every sandbox shows beyond its caller's mounts: its program's part ([`program_view`]), its own ([`complete_with`]) and, with INTERNET, the host's resolver configuration where /etc links it
+/// out of the shown root ([`chain_view`]), read at each spawn: the chain moves with the network (the zygote route's copy: zygote.rs `resolver_files`).
 fn complete_mounts(spawn: &mut Spawn) -> io::Result<()> {
-    let program = program_mounts(&spawn.program, &spawn.env)?;
+    let program = program_view(&spawn.program, &spawn.env)?;
     complete_with(spawn, &program)?;
     if spawn.has_right(Right::Net) {
-        let (mounts, links) = resolver_view(Path::new(RESOLV_CONF))?;
+        let (mounts, links) = chain_view(Path::new(RESOLV_CONF))?;
         spawn.mounts.extend(mounts);
         spawn.links.extend(links);
     }
     Ok(())
 }
 
-/// What a sandbox shows for its program and environment alone, the same for every process started from them: the libraries its loader finds through RUNPATH, the CPU topology ([`CPU_SYSFS`]), the trees of its LD_LIBRARY_PATH.
-fn program_mounts(program: &Path, env: &[(OsString, OsString)]) -> io::Result<Vec<Mount>> {
+/// What a sandbox shows for its program and environment alone, the same for every process started from them: the libraries its loader finds through RUNPATH, the CPU topology ([`CPU_SYSFS`]), the trees of its LD_LIBRARY_PATH,
+/// and the host's CA roots where `/etc` links them out of the shown root ([`ca_trust::view`]).
+fn program_view(
+    program: &Path,
+    env: &[(OsString, OsString)],
+) -> io::Result<(Vec<Mount>, Vec<Link>)> {
     let mut mounts = runpath_mounts(program)?;
     mounts.push(Mount {
         host: PathBuf::from(CPU_SYSFS),
@@ -1565,13 +1570,16 @@ fn program_mounts(program: &Path, env: &[(OsString, OsString)]) -> io::Result<Ve
             mounts.extend(library_path_mounts(v)?);
         }
     }
-    Ok(mounts)
+    let (ca_mounts, links) = ca_trust::view(ca_trust::LOCATIONS)?;
+    mounts.extend(ca_mounts);
+    Ok((mounts, links))
 }
 
-/// `spawn`'s view over `program` (its [`program_mounts`]): with the sysfs of its DRM nodes.
+/// `spawn`'s view over `program` (its [`program_view`]): with the sysfs of its DRM nodes.
 /// A path the root already shows read-only at the same place, or one already mounted, is dropped.
-fn complete_with(spawn: &mut Spawn, program: &[Mount]) -> io::Result<()> {
-    spawn.mounts.extend_from_slice(program);
+fn complete_with(spawn: &mut Spawn, (mounts, links): &(Vec<Mount>, Vec<Link>)) -> io::Result<()> {
+    spawn.mounts.extend_from_slice(mounts);
+    spawn.links.extend_from_slice(links);
     // the sysfs of its DRM nodes only (drm_sysfs)
     let (sys_mounts, sys_links) = drm_sysfs(&spawn.devices)?;
     spawn.mounts.extend(sys_mounts);
@@ -1590,14 +1598,21 @@ fn complete_with(spawn: &mut Spawn, program: &[Mount]) -> io::Result<()> {
 /// The resolver configuration glibc's stub resolver reads (resolv.h `_PATH_RESCONF`), which the guest's and ART's getaddrinfo reach through the host libc.
 pub const RESOLV_CONF: &str = "/etc/resolv.conf";
 
-/// What makes `path` resolve inside the sandbox as on the host when it is a symlink chain leaving the shown root (systemd-resolved: `-> /run/systemd/resolve/stub-resolv.conf`; WSL: `-> /mnt/wsl/resolv.conf`):
-/// every hop outside [`APP_ROOT_DIRS`] that is a link becomes the same link, the final file a read-only mount at its own path. Each hop's parent is canonicalised, so a linked directory (`/var/run -> /run`) is followed too.
-/// Nothing for a path the root already shows whole, and nothing when the chain dangles on the host or loops (more than 40 hops, the kernel's MAXSYMLINKS): the host has no resolver file then, and neither does the app.
-fn resolver_view(path: &Path) -> io::Result<(Vec<Mount>, Vec<Link>)> {
+/// What makes `path` resolve inside the sandbox as on the host when it is a symlink chain leaving the shown root (systemd-resolved: `-> /run/systemd/resolve/stub-resolv.conf`; WSL: `-> /mnt/wsl/resolv.conf`; openSUSE's CA dir, [`ca_trust`]):
+/// every hop outside [`APP_ROOT_DIRS`] that is a link becomes the same link, the final file or dir a read-only mount at its own path. Each hop's parent is canonicalised, so a linked directory (`/var/run -> /run`) is followed too.
+/// Nothing for a path the root already shows whole, and nothing when the chain dangles on the host or loops (more than 40 hops, the kernel's MAXSYMLINKS): the host has no such file then, and neither does the app.
+fn chain_view(path: &Path) -> io::Result<(Vec<Mount>, Vec<Link>)> {
     let shown = |p: &Path| {
         APP_ROOT_DIRS
             .iter()
             .any(|d| p.starts_with(Path::new("/").join(d)))
+    };
+    // a chain this user may not follow is as good as absent: no host program of theirs reads it either, and it must not stop every spawn
+    let absent = |e: &io::Error| {
+        matches!(
+            e.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+        )
     };
     let mut mounts = Vec::new();
     let mut links = Vec::new();
@@ -1608,12 +1623,12 @@ fn resolver_view(path: &Path) -> io::Result<(Vec<Mount>, Vec<Link>)> {
         };
         let here = match fs::canonicalize(parent) {
             Ok(dir) => dir.join(name),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), Vec::new())),
+            Err(e) if absent(&e) => return Ok((Vec::new(), Vec::new())),
             Err(e) => return Err(e),
         };
         let meta = match fs::symlink_metadata(&here) {
             Ok(m) => m,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), Vec::new())),
+            Err(e) if absent(&e) => return Ok((Vec::new(), Vec::new())),
             Err(e) => return Err(e),
         };
         if !meta.file_type().is_symlink() {
@@ -2022,7 +2037,7 @@ mod tests {
 
     /// A chain leaving the root: each link outside it recreated as written, the file mounted read-only at its own path; a dangling chain and a file the root shows give nothing.
     #[test]
-    fn resolver_view_follows_the_chain() {
+    fn chain_view_follows_the_chain() {
         let name = format!("atl-broker-resolver-view-{}", std::process::id());
         let dir = std::env::temp_dir().join(name);
         let _ = fs::remove_dir_all(&dir);
@@ -2032,7 +2047,7 @@ mod tests {
         std::os::unix::fs::symlink("b", dir.join("a")).expect("link a");
         std::os::unix::fs::symlink("sub/c", dir.join("b")).expect("link b");
         std::os::unix::fs::symlink("gone", dir.join("dangling")).expect("link");
-        let (mounts, links) = resolver_view(&dir.join("a")).expect("view");
+        let (mounts, links) = chain_view(&dir.join("a")).expect("view");
         assert_eq!(
             links,
             [
@@ -2055,11 +2070,11 @@ mod tests {
             }]
         );
         assert_eq!(
-            resolver_view(&dir.join("dangling")).expect("view"),
+            chain_view(&dir.join("dangling")).expect("view"),
             (vec![], vec![])
         );
         assert_eq!(
-            resolver_view(Path::new("/etc/passwd")).expect("view"),
+            chain_view(Path::new("/etc/passwd")).expect("view"),
             (vec![], vec![])
         );
         let _ = fs::remove_dir_all(&dir);
