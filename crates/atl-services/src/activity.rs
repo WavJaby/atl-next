@@ -4885,6 +4885,15 @@ struct ActivityClientController {
 }
 
 impl ActivityClientController {
+    /// `call` (convertToTranslucent / convertFromTranslucent) of the record `token`; false, counted, for none.
+    fn set_occludes_parent(&self, call: &str, token: Option<&SpIBinder>, occludes: bool) -> bool {
+        let (Some(token), Some(inner)) = (token, self.inner.upgrade()) else {
+            atl_diag::answered(ACC, &format!("{call}: no token"));
+            return false;
+        };
+        inner.atm.set_occludes_parent(token, occludes)
+    }
+
     /// The UI agent of the process `task`'s window is in ([`Inner::task_agent`]). Not the binder caller's: onBackPressed is oneway, and a oneway call carries no calling pid.
     fn task_agent(&self, task: TaskId) -> Option<Strong<dyn IUiAgent>> {
         self.inner.upgrade()?.task_agent(task)
@@ -5030,6 +5039,21 @@ impl IActivityClientController for ActivityClientController {
             atl_diag::answered(ACC, "activityStopped: no such activity");
         }
         Ok(())
+    }
+
+    /// ActivityClientController.convertFromTranslucent :853-890: the activity occludes the ones below it again, which stop; whether that changed it, false for an unknown token.
+    fn r#convertFromTranslucent(&self, token: Option<&SpIBinder>) -> binder::Result<bool> {
+        Ok(self.set_occludes_parent("convertFromTranslucent", token, true))
+    }
+
+    /// ActivityClientController.convertToTranslucent :893-926: the activities below become visible, started without a resume. `options` (the returning scene transition of the one below) is unused:
+    /// ATL runs no activity transitions.
+    fn r#convertToTranslucent(
+        &self,
+        token: Option<&SpIBinder>,
+        _options: Option<&Bundle>,
+    ) -> binder::Result<bool> {
+        Ok(self.set_occludes_parent("convertToTranslucent", token, false))
     }
 
     /// ActivityClientController.activityDestroyed (oneway): the destroying record goes; the last one of a Task ends the Task's processes (ActivityRecord.destroyed ->

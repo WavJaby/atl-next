@@ -149,6 +149,8 @@ pub struct Installed {
     pub authenticators: Vec<Authenticator>,
     /// the MAIN/LAUNCHER candidate activities in PackageInfo order, enabled or not
     pub launcher: Vec<LauncherActivity>,
+    /// the activities whose theme leaves the one below them visible (ActivityRecord.mOccludesParent false)
+    pub see_through: Vec<String>,
 }
 
 /// One launcher candidate: what a launcher shows of it.
@@ -343,6 +345,7 @@ pub fn decode(data: &[u8]) -> Result<Installed, DecodeError> {
     let mut authenticators = Vec::new();
     let mut launcher: Vec<(usize, LauncherActivity)> = Vec::new();
     let mut icons = Vec::new();
+    let mut see_through = Vec::new();
     for (frame, f) in frames.iter().enumerate() {
         let parcel = |status| parcel_error(frame, f.kind, status, Vec::new());
         let p = Parcel::unmarshal(f.parcel).map_err(parcel)?;
@@ -448,6 +451,11 @@ pub fn decode(data: &[u8]) -> Result<Installed, DecodeError> {
                     },
                 ));
             }
+            Value::SeeThrough(names) => {
+                for name in names.into_iter().flatten() {
+                    see_through.push((frame, name.ok_or(DecodeError::NullInIntents { frame })?));
+                }
+            }
             Value::Icon(name, png) => {
                 let bad = || DecodeError::BadLauncher {
                     frame,
@@ -503,6 +511,20 @@ pub fn decode(data: &[u8]) -> Result<Installed, DecodeError> {
             }
         })
         .collect::<Result<_, _>>()?;
+    let see_through = see_through
+        .into_iter()
+        .map(|(frame, name)| {
+            if component_names(&package, Kind::ActivityIntents).any(|n| n == name) {
+                Ok(name)
+            } else {
+                Err(DecodeError::UnknownComponent {
+                    frame,
+                    kind: Kind::SeeThroughActivities,
+                    name,
+                })
+            }
+        })
+        .collect::<Result<_, _>>()?;
     for (frame, name, png) in icons {
         let Some((_, activity)) = launcher.iter_mut().find(|(_, a)| a.name == name) else {
             return Err(DecodeError::UnknownComponent {
@@ -534,6 +556,7 @@ pub fn decode(data: &[u8]) -> Result<Installed, DecodeError> {
         })
         .collect::<Result<_, _>>()?;
     Ok(Installed {
+        see_through,
         package,
         intents,
         libraries,
@@ -598,6 +621,7 @@ enum Value {
         Option<Vec<(Option<String>, Option<String>)>>,
     ),
     Icon(Option<String>, Option<Vec<u8>>),
+    SeeThrough(Option<Vec<Option<String>>>),
 }
 
 fn read(p: &Parcel, kind: Kind) -> Result<Value, StatusCode> {
@@ -644,6 +668,8 @@ fn read(p: &Parcel, kind: Kind) -> Result<Value, StatusCode> {
             Value::Launcher(name, enabled, labels)
         }
         Kind::LauncherIcon => Value::Icon(b.read()?, b.read()?),
+        // a count, then writeString each: the layout of writeStringList
+        Kind::SeeThroughActivities => Value::SeeThrough(b.read()?),
         _ => {
             let name: Option<String> = b.read()?;
             let list = r_typed_list(b)?.ok_or(StatusCode::UNEXPECTED_NULL)?;
@@ -714,7 +740,8 @@ pub fn component_names(package: &PackageInfo, kind: Kind) -> Box<dyn Iterator<It
         | Kind::PackageFields
         | Kind::Authenticators
         | Kind::LauncherActivity
-        | Kind::LauncherIcon => Box::new(std::iter::empty()),
+        | Kind::LauncherIcon
+        | Kind::SeeThroughActivities => Box::new(std::iter::empty()),
     }
 }
 
@@ -973,6 +1000,28 @@ mod tests {
         write_frame(&mut out, Kind::Package, package).expect("frame");
         write_frame(&mut out, Kind::PackageFields, &libraries_bytes(&[], &[])).expect("frame");
         out
+    }
+
+    /// The see-through frame names activities of the package; another name is refused, no frame is none.
+    #[test]
+    fn decodes_the_see_through_activities() {
+        let with = |name: &str| {
+            let mut out = Vec::new();
+            write_frame(&mut out, Kind::Package, &package_bytes()).expect("frame");
+            let fields = libraries_bytes(&[], &[]);
+            write_frame(&mut out, Kind::PackageFields, &fields).expect("frame");
+            let mut p = Parcel::new();
+            p.write(&1i32).expect("write");
+            p.write(name).expect("write");
+            let bytes = p.marshal().expect("marshal");
+            write_frame(&mut out, Kind::SeeThroughActivities, &bytes).expect("frame");
+            decode(&out)
+        };
+        assert_eq!(
+            with("com.example.app.Main").expect("decode").see_through,
+            ["com.example.app.Main"]
+        );
+        assert!(with("com.example.app.Gone").is_err());
     }
 
     /// A LauncherActivity frame as the installer writes it (installer_output): name, enabled, then (locale, label) pairs.
