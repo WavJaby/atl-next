@@ -1010,7 +1010,7 @@ mod tests {
         out
     }
 
-    /// A LauncherActivity frame as the installer writes it (installer_output): name, enabled, then (locale, label) pairs.
+    /// A LauncherActivity frame as the installer writes it (installer_output): name, enabled, (locale, label) pairs, no starting window.
     fn launcher_frame(out: &mut Vec<u8>, name: &str, enabled: bool, labels: &[(&str, &str)]) {
         let mut p = Parcel::new();
         p.write(name).expect("name");
@@ -1032,7 +1032,9 @@ mod tests {
             let mut p = Parcel::new();
             p.write("com.example.app.Main").expect("name");
             p.write(&true).expect("enabled");
-            p.write(&0i32).expect("labels");
+            p.write(&1i32).expect("labels");
+            p.write("").expect("default locale");
+            p.write("App").expect("default label");
             p.write(&true).expect("splash presence");
             p.write(&disable_preview).expect("disable preview");
             p.write(&(0xFF20_6090_u32 as i32)).expect("background");
