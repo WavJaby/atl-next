@@ -81,6 +81,7 @@ mod desktop;
 mod host_props;
 mod inherit;
 mod installed_code;
+mod package_cache;
 mod processes;
 use processes::Processes;
 use serde::Deserialize;
@@ -1335,6 +1336,10 @@ struct Installd {
     scan_mounts: Vec<Mount>,
     /// the installed /data packages passed as `--data-package` (installed_code::data_packages): the only `/data/app/<name>` dirs a `Scan` may name
     data_packages: BTreeSet<String>,
+    /// the boot scan's parses of earlier starts
+    cache: package_cache::PackageCache,
+    /// what every installer run reads besides its package ([`package_cache::runtime_inputs`]); None: it could not be read, no parse is cached this start
+    runtime: Option<String>,
     /// staged sessions -> the uid they were staged for, and where
     staged: Mutex<BTreeMap<u32, Staged>>,
     /// scanned package dirs (Android paths) the installer parsed, not yet committed
@@ -1772,6 +1777,7 @@ impl Host {
 
     /// Request `Scan`: runs the installer over package dir `dir` (an Android path) where it lies: a preinstalled dir atl-services-types `system_packages::scan` finds in the root (parse only, no
     /// native-library root), or `/data/app/<name>` of a listed installed package (the boot-scan mode `--installed`, as an unchanged session: the install's ABI, no library copied).
+    /// A package the installer would read as at its last parse is served from the cache ([`package_cache`]), no installer started.
     /// The answer is the installer's end ([`InstallerEnd::scan_reply`]): the frames file, the parse verdict (`Refused`), or an error naming the package.
     fn scan(&self, dir: &str) -> Result<Response> {
         let i = &self.installd;
@@ -1779,13 +1785,15 @@ impl Host {
             .strip_prefix(DATA_APP)
             .and_then(|n| n.strip_prefix('/'))
             .filter(|n| i.data_packages.contains(*n));
-        let (tag, mounts, args): (String, Vec<Mount>, Vec<OsString>) = match data {
+        let (tag, host_dir, mounts, args): (String, PathBuf, Vec<Mount>, Vec<OsString>) = match data
+        {
             Some(name) => {
                 let host_dir = self.root.package(name, atl_data_root::Item::Apk);
                 let lib = Path::new(dir).join(LIB_DIR_NAME);
                 std::fs::create_dir_all(host_dir.join(LIB_DIR_NAME))?;
                 (
                     format!("data-{name}"),
+                    host_dir.clone(),
                     i.mounts
                         .iter()
                         .chain(&i.session_mounts)
@@ -1806,7 +1814,6 @@ impl Host {
                         .collect(),
                     [OsString::from("--installed")]
                         .into_iter()
-                        .chain(self.icon_option(dir, &host_dir, false)?)
                         .chain(i.options.iter().cloned())
                         .chain([OsString::from(dir), lib.into_os_string()])
                         .collect(),
@@ -1823,53 +1830,72 @@ impl Host {
                     })?;
                 (
                     index.to_string(),
+                    self.code_dir(dir),
                     i.mounts.iter().chain(&i.scan_mounts).cloned().collect(),
-                    self.icon_option(dir, &self.code_dir(dir), false)?
-                        .into_iter()
-                        .chain(i.options.iter().cloned())
+                    i.options
+                        .iter()
+                        .cloned()
                         .chain([OsString::from(dir)])
                         .collect(),
                 )
             }
         };
+        let icons = self.icon_option(dir, &host_dir, false)?;
+        let key = i.runtime.as_deref().and_then(|runtime| {
+            let args = args
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            package_cache::Key::of(dir, args, runtime, &host_dir)
+                .inspect_err(|e| log(format_args!("scan {dir}: not cached: {e:#}")))
+                .ok()
+        });
+        let icon_arg = icons.as_ref().map(|o| o.to_string_lossy());
         let frames = self
             .root
             .root
             .join("install")
             .join(format!("scan-{tag}.frames"));
-        let log_path = self.root.log(&format!("installer-scan-{tag}"));
-        let spawn = Spawn {
-            uid: INSTALLER_UID,
-            context_manager: false,
-            binder_pids: BinderPids::Sandbox,
-            context: INSTALLER_CONTEXT.to_owned(),
-            mounts,
-            links: vec![],
-            devices: vec![],
-            property_area: Some(self.root.properties()),
-            rights: None,
-            app_id: None,
-            program: i.installer.clone(),
-            args,
-            env: i.env.clone(),
-            cwd: None,
-            stdin: None,
-            stdout: std::fs::File::create(&frames)?.into(),
-            stderr: std::fs::File::create(&log_path)?.into(),
-        };
-        let start = Instant::now();
-        let mut p = self
-            .broker
-            .spawn_installer(spawn)
-            .with_context(|| format!("starting {}", i.installer.display()))?;
-        let status = p.child.wait()?;
-        let stderr = std::fs::read_to_string(&log_path).unwrap_or_default();
-        let end = InstallerEnd::of(&status, &stderr, &i.installer);
-        if matches!(end, InstallerEnd::Parsed) {
-            log(format_args!(
-                "scan {dir}: installer {} ms",
-                start.elapsed().as_millis()
-            ));
+        let end = i
+            .cache
+            .scan(key.as_ref(), icon_arg.as_deref(), &frames, || {
+                let log_path = self.root.log(&format!("installer-scan-{tag}"));
+                let spawn = Spawn {
+                    uid: INSTALLER_UID,
+                    context_manager: false,
+                    binder_pids: BinderPids::Sandbox,
+                    context: INSTALLER_CONTEXT.to_owned(),
+                    mounts,
+                    links: vec![],
+                    devices: vec![],
+                    property_area: Some(self.root.properties()),
+                    rights: None,
+                    app_id: None,
+                    program: i.installer.clone(),
+                    args: icons.iter().cloned().chain(args).collect(),
+                    env: i.env.clone(),
+                    cwd: None,
+                    stdin: None,
+                    stdout: std::fs::File::create(&frames)?.into(),
+                    stderr: std::fs::File::create(&log_path)?.into(),
+                };
+                let start = Instant::now();
+                let mut p = self
+                    .broker
+                    .spawn_installer(spawn)
+                    .with_context(|| format!("starting {}", i.installer.display()))?;
+                let status = p.child.wait()?;
+                let stderr = std::fs::read_to_string(&log_path).unwrap_or_default();
+                let end = InstallerEnd::of(&status, &stderr, &i.installer);
+                if end == InstallerEnd::Parsed {
+                    log(format_args!(
+                        "scan {dir}: installer {} ms",
+                        start.elapsed().as_millis()
+                    ));
+                }
+                Ok(end)
+            })?;
+        if end == InstallerEnd::Parsed {
             i.scanned
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1941,6 +1967,7 @@ impl Host {
                     code: dir.to_owned(),
                 },
             );
+        i.cache.committed();
         log(format_args!("scanned {package}: uid {uid}, code {dir}"));
         Ok(())
     }
@@ -3378,6 +3405,17 @@ fn run(a: &Args) -> Result<ExitCode> {
         log(format_args!("{}: {m}", host_props::HOST_VENDOR_PROP));
     }
     let mut defaults = property_area(a, &r, &placed, tier, &host_vendor.props)?;
+    // the installer's property area as written: the probes below add to the run's area only
+    let installer_props: Vec<String> = defaults.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    let fingerprint = atl_services_types::partitions_fingerprint::partitions_fingerprint(|key| {
+        Ok::<_, std::convert::Infallible>(
+            defaults
+                .iter()
+                .rev()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone()),
+        )
+    })?;
     let boot = system_layout(a, &r, &placed)?;
     let fonts = font_layout(a, &r)?;
     vintf_layout(a, &r)?;
@@ -3455,6 +3493,7 @@ fn run(a: &Args) -> Result<ExitCode> {
     // /system and /vendor link to (boot jars, framework-res, shared libraries, --file sources)
     let mut shared_ro: Vec<Mount> = atl_broker::library_path_mounts(&a.lib_path)?;
     shared_ro.extend(atl_broker::tree_mounts(&a.art_root)?);
+    let art_and_libraries: Vec<PathBuf> = shared_ro.iter().map(|m| m.host.clone()).collect();
     // by host path, read-only: the system dir's keyboard maps (--keychars, under it)
     let system_dir = r.system();
     let linked: Vec<&Path> = std::iter::once(a.framework_res.as_path())
@@ -4225,6 +4264,40 @@ fn run(a: &Args) -> Result<ExitCode> {
         a.follow_desktop_theme,
         &atl_platform_host::PlatformColorScheme,
     );
+    let installer_env: Vec<(OsString, OsString)> = art_env(&a.art_root, &lib, &a.log_tags)
+        .into_iter()
+        .chain([(PROPERTY_AREA_ENV.into(), PROPERTY_AREA.into())])
+        .collect();
+    let cache = package_cache::PackageCache::open(&r.data_root, &fingerprint);
+    // the installer's whole view but the packages: its environment, the property area, its program with the libraries it finds, the ART root, the jars, framework-res and its overlays
+    let runtime = {
+        let start = Instant::now();
+        let runtime = package_cache::runtime_inputs(
+            installer_env
+                .iter()
+                .map(|(k, v)| format!("{}={}", k.to_string_lossy(), v.to_string_lossy()))
+                .chain(installer_props),
+            [&a.installer, &a.installer_class_path, &a.framework_res]
+                .into_iter()
+                .chain(&a.boot_jars)
+                .chain(&art_and_libraries)
+                .map(|p| (p.clone(), p.clone()))
+                // static overlays of `android` (OverlayConfig, read by the first AssetManager): a system scan's view shows them
+                .chain(
+                    std::iter::once((r.system(), SYSTEM))
+                        .chain(r.package_partitions())
+                        .map(|(host, at)| (Path::new(at).join("overlay"), host.join("overlay")))
+                        .filter(|(_, host)| host.exists()),
+                ),
+        )
+        .inspect_err(|e| log(format_args!("package cache: off: {e:#}")))
+        .ok();
+        log(format_args!(
+            "package cache: runtime read in {} ms",
+            start.elapsed().as_millis()
+        ));
+        runtime
+    };
     let host = Arc::new(Host {
         seapp: load_seapp(&placed)?,
         app_env,
@@ -4275,10 +4348,7 @@ fn run(a: &Args) -> Result<ExitCode> {
             installer: a.installer.clone(),
             options: installer_options(&a.boot_jars, &a.installer_class_path, a.partial_multi_arch),
             // ART's environment with the property area at bionic's default path, where the profile mounts it (as the app profile does)
-            env: art_env(&a.art_root, &lib, &a.log_tags)
-                .into_iter()
-                .chain([(PROPERTY_AREA_ENV.into(), PROPERTY_AREA.into())])
-                .collect(),
+            env: installer_env,
             mounts: {
                 let mut m = tree_mounts(&a.art_root)?;
                 m.extend(
@@ -4307,6 +4377,8 @@ fn run(a: &Args) -> Result<ExitCode> {
                 .chain(partitions_dir.as_deref().map(ro_at_own_path))
                 .collect(),
             data_packages: data_packages.iter().cloned().collect(),
+            cache,
+            runtime,
             staged: Mutex::new(BTreeMap::new()),
             scanned: Mutex::new(BTreeSet::new()),
             committed: Mutex::new(BTreeMap::new()),
@@ -4507,6 +4579,8 @@ fn run(a: &Args) -> Result<ExitCode> {
                 * u32::try_from(a.packages.len() + system_packages::scan(&r.root)?.dirs.len())?,
     )?;
     log(format_args!("services ready"));
+    // the boot scan is over before the services report ready
+    log(format_args!("{}", host.installd.cache.summary()));
 
     if let (Some(class), Some(uid), Some(name)) = (&a.run_class, a.run_uid, &a.run_name) {
         let boot: Vec<String> = host.boot.iter().cloned().chain(run_boot).collect();

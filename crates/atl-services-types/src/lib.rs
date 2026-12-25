@@ -13,6 +13,7 @@ pub mod installer_output;
 pub mod logcat;
 pub mod native_libs;
 pub mod packages;
+pub mod partitions_fingerprint;
 pub mod permission;
 pub mod screen_layout;
 pub mod size_buckets;

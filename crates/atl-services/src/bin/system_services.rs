@@ -418,7 +418,8 @@ fn main() -> Result<()> {
     // one appId pool across the scans and the sessions, system packages first (PMS's boot order), rebuilt from packages.json (Settings.readLPw)
     let mut identity = identity(a.system_dir.as_deref(), &a.data_packages)?;
     // PMS's upgrade check (PackageManagerService.java:2242-2246): the partitions' fingerprint against the stored one; the new value is saved with the boot's publish
-    let fingerprint = package_settings::partitions_fingerprint(system_property)?;
+    let fingerprint =
+        atl_services_types::partitions_fingerprint::partitions_fingerprint(system_property)?;
     let upgraded_from = identity.settings.take_upgrade(&fingerprint);
     if let Some(old) = &upgraded_from {
         writeln!(
