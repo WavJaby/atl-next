@@ -4,6 +4,7 @@
 // qt_routine adds QT_JOIN_OFFSET. Libc calls: the stub libc's intercepted stubs (pthread_*, __system_property_*) and, for the Q7-7 checks, guest bionic code (the setjmp family; sigprocmask through the guest's rt_sigprocmask syscall).
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <pthread.h>
@@ -407,23 +408,45 @@ int main(void) {
     return 0;
 }
 
-// clone(2) without CLONE_VM and with exit signal 0 (no SIGCHLD): a fork whose child only a __WCLONE / __WALL wait sees. The raw syscall: bionic's clone() wants a stack. Failed steps as bits: 1 clone, 2 a plain wait does not answer ECHILD, 3 the __WCLONE wait does not answer the child, 4 its status.
-#define QT_CLONE_EXIT 7
+// The calling process's threads (/proc/self/task entries); only raw syscalls and the stack, a forked child may not allocate.
+static int qt_tasks(void) {
+    char buf[1024] __attribute__((aligned(8)));
+    int n = 0;
+    long got;
+    int fd = open("/proc/self/task", O_RDONLY | O_DIRECTORY);
+    while ((got = syscall(SYS_getdents64, fd, buf, sizeof buf)) > 0) {
+        for (long at = 0; at < got; at += *(unsigned short *)(buf + at + 16)) {
+            n += buf[at + 19] != '.';
+        }
+    }
+    return n;
+}
+
+// clone(2) without CLONE_VM and with exit signal 0 (no SIGCHLD): a fork whose child only a __WCLONE / __WALL wait sees. The raw syscall: bionic's clone() wants a stack. The child's status is its thread count, which must be a fork() child's: what the process rebuilds in a forked child, it rebuilds here too. Failed steps as bits: 1 clone, 2 a plain wait does not answer ECHILD, 3 the __WCLONE wait does not answer the child, 4 its status, 5 the thread count.
 long qt_clone_signal(void) {
     long pid = syscall(SYS_clone, 0L, 0L, 0L, 0L, 0L);
     if (pid == 0) {
-        syscall(SYS_exit, QT_CLONE_EXIT);
+        syscall(SYS_exit_group, qt_tasks());
     }
     if (pid < 0) {
         return 1L << 1;
     }
     long bad = 0;
-    int st = 0;
+    int st = 0, forked = 0;
     if (waitpid((pid_t)pid, &st, 0) != -1 || errno != ECHILD) {
         bad |= 1L << 2;
     }
     if (waitpid((pid_t)pid, &st, __WCLONE) != pid) {
         return bad | 1L << 3;
     }
-    return WIFEXITED(st) && WEXITSTATUS(st) == QT_CLONE_EXIT ? bad : bad | 1L << 4;
+    pid = fork();
+    if (pid == 0) {
+        syscall(SYS_exit_group, qt_tasks());
+    }
+    waitpid((pid_t)pid, &forked, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) == 0) {
+        bad |= 1L << 4;
+    }
+    // both wait statuses above the step bits, for the failure text
+    return st == forked && !bad ? 0 : bad | (long)(st != forked) << 5 | (long)st << 8 | (long)forked << 24;
 }

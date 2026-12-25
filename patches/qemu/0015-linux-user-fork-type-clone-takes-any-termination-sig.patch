@@ -8,22 +8,62 @@ do_fork refused every one but SIGCHLD with EINVAL. Another signal now
 goes to the host kernel, so a plain wait answers ECHILD for the child
 and a __WCLONE wait reaps it, as on Linux.
 
-The raw clone runs no pthread_atfork handlers: the child can inherit a
-host allocator lock another thread held at that instant.
+What the child may rely on. fork_start / fork_end run as for fork(), and
+the raw syscall runs no pthread_atfork handlers, so QEMU's own ones
+(util/rcu.c, on by default) are called around it: the child gets a fresh
+RCU registry, locks and call_rcu thread. Guest code, its translation and
+plain syscalls work in it.
+
+Left out: libc's internal locks. The C library has no public call for
+them; only fork(), always with SIGCHLD, takes them. If another host
+thread holds a heap arena or stdio lock at the instant of the clone, a
+child that allocates from that arena or writes that stream waits for
+ever.
 
 Upstream-Status: Pending
 Patch-Reason: the syscall is answered inside QEMU's do_fork; the embedder's svc hook has no access to its fork_start / fork_end
 Signed-off-by: WavJaby <WavJaby@gmail.com>
 ---
-SPDX-License-Identifier: GPL-2.0-or-later
- linux-user/syscall.c | 21 +++++++++++++++------
- 1 file changed, 15 insertions(+), 6 deletions(-)
+SPDX-License-Identifier: GPL-2.0-or-later AND LGPL-2.1-or-later
+ include/qemu/rcu.h   | 10 ++++++++++
+ linux-user/syscall.c | 32 ++++++++++++++++++++++++++------
+ util/rcu.c           |  8 ++++----
+ 3 files changed, 40 insertions(+), 10 deletions(-)
 
+diff --git a/include/qemu/rcu.h b/include/qemu/rcu.h
+index 020dbe4d8b77126d4a520f5bdced6c885f10c346..73410643646ddc85ddcac70bbf63336e75fafe22 100644
+--- a/include/qemu/rcu.h
++++ b/include/qemu/rcu.h
+@@ -132,6 +132,16 @@ void rcu_unregister_thread(void);
+ void rcu_enable_atfork(void);
+ void rcu_disable_atfork(void);
+ 
++/*
++ * The pthread_atfork handlers of fork() support, for a caller that forks by
++ * the raw syscall, which runs none.
++ */
++#ifdef CONFIG_POSIX
++void rcu_fork_prepare(void);
++void rcu_fork_parent(void);
++void rcu_fork_child(void);
++#endif
++
+ struct rcu_head;
+ typedef void RCUCBFunc(struct rcu_head *head);
+ 
 diff --git a/linux-user/syscall.c b/linux-user/syscall.c
-index 53f01490283e0cc0180a1f4dfa3dd9526852cae0..3bea4ee17aaee7eabccce57ded806807249e3b7c 100644
+index bccd582b5c3bef201497fa236f33ed748a48cdec..d3cf81b0e5bd5ee37bfeefdc06e7299087bd43ed 100644
 --- a/linux-user/syscall.c
 +++ b/linux-user/syscall.c
-@@ -7114,11 +7114,6 @@ static int do_fork(CPUArchState *env, unsigned int flags, abi_ulong newsp,
+@@ -18,6 +18,7 @@
+  */
+ #define _ATFILE_SOURCE
+ #include "qemu/osdep.h"
++#include "qemu/rcu.h"
+ #include "qemu/cutils.h"
+ #include "qemu/path.h"
+ #include "qemu/memfd.h"
+@@ -7114,11 +7115,6 @@ static int do_fork(CPUArchState *env, unsigned int flags, abi_ulong newsp,
              return -TARGET_EINVAL;
          }
  
@@ -35,7 +75,7 @@ index 53f01490283e0cc0180a1f4dfa3dd9526852cae0..3bea4ee17aaee7eabccce57ded806807
  #if !defined(__NR_pidfd_open) || !defined(TARGET_NR_pidfd_open)
          if (flags & CLONE_PIDFD) {
              return -TARGET_EINVAL;
-@@ -7135,7 +7130,21 @@ static int do_fork(CPUArchState *env, unsigned int flags, abi_ulong newsp,
+@@ -7135,7 +7131,31 @@ static int do_fork(CPUArchState *env, unsigned int flags, abi_ulong newsp,
          }
  
          fork_start();
@@ -46,15 +86,65 @@ index 53f01490283e0cc0180a1f4dfa3dd9526852cae0..3bea4ee17aaee7eabccce57ded806807
 +            /*
 +             * Any other termination signal, 0 included: only the kernel can
 +             * set it, and wait4's __WCLONE / __WALL then see the child as the
-+             * guest expects.  Like the guest's own raw clone, this runs no
-+             * pthread_atfork handlers.
++             * guest expects.  QEMU's own fork handlers run here as fork()
++             * runs them.  The C library's locks (heap, stdio) are not taken:
++             * libc offers no call for it, see the commit message.
 +             */
 +            int csignal = flags & CSIGNAL;
 +
++            rcu_fork_prepare();
 +            ret = syscall(__NR_clone,
 +                          csignal ? target_to_host_signal(csignal) : 0,
 +                          0, 0, 0, 0);
++            if (ret == 0) {
++                rcu_fork_child();
++            } else {
++                int e = errno;
++
++                rcu_fork_parent();
++                errno = e;
++            }
 +        }
          if (ret == 0) {
              /* Child Process.  */
              cpu_clone_regs_child(env, newsp, flags);
+diff --git a/util/rcu.c b/util/rcu.c
+index acac9446ea980a9caf980fef38ba058c4dbd0578..28ef34fe68d76bb2b1278a3af167e3d3f5c2552f 100644
+--- a/util/rcu.c
++++ b/util/rcu.c
+@@ -454,7 +454,7 @@ void rcu_disable_atfork(void)
+ }
+ 
+ #ifdef CONFIG_POSIX
+-static void rcu_init_lock(void)
++void rcu_fork_prepare(void)
+ {
+     if (atfork_depth < 1) {
+         return;
+@@ -464,7 +464,7 @@ static void rcu_init_lock(void)
+     qemu_mutex_lock(&rcu_registry_lock);
+ }
+ 
+-static void rcu_init_unlock(void)
++void rcu_fork_parent(void)
+ {
+     if (atfork_depth < 1) {
+         return;
+@@ -474,7 +474,7 @@ static void rcu_init_unlock(void)
+     qemu_mutex_unlock(&rcu_sync_lock);
+ }
+ 
+-static void rcu_init_child(void)
++void rcu_fork_child(void)
+ {
+     if (atfork_depth < 1) {
+         return;
+@@ -489,7 +489,7 @@ static void __attribute__((__constructor__)) rcu_init(void)
+ {
+     smp_mb_global_init();
+ #ifdef CONFIG_POSIX
+-    pthread_atfork(rcu_init_lock, rcu_init_unlock, rcu_init_child);
++    pthread_atfork(rcu_fork_prepare, rcu_fork_parent, rcu_fork_child);
+ #endif
+     rcu_init_complete();
+ }

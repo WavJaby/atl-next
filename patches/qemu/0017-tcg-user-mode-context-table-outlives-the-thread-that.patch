@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Fri, 25 Dec 2026 21:14:03 +0800
+Subject: [PATCH] tcg: user-mode context table outlives the thread that made it
+
+In user mode tcg_ctxs pointed at the thread-local tcg_ctx of the thread
+that ran tcg_init. After fork() from another thread libc recycles that
+thread's stack and TLS in the child: its next new thread (call_rcu)
+overwrites the pointer, and the child's first tb_flush writes through
+NULL in tcg_region_reset_all. The table is now allocated, as in system
+mode.
+
+Upstream-Status: Pending
+Patch-Reason: the embedder starts QEMU on a helper thread, so guest threads fork from other threads; the table is private to tcg.c
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: MIT
+ tcg/tcg.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/tcg/tcg.c b/tcg/tcg.c
+index d19c3fb85734bdbd9fe359e0345ee1cff9fab852..1ebd3ce7e6baff156d815832491f404208eb2a9a 100644
+--- a/tcg/tcg.c
++++ b/tcg/tcg.c
+@@ -1814,7 +1814,12 @@ static void tcg_context_init(unsigned max_threads)
+      * In system-mode we will have at most max_threads TCG threads.
+      */
+ #ifdef CONFIG_USER_ONLY
+-    tcg_ctxs = &tcg_ctx;
++    /*
++     * Not &tcg_ctx: that is this thread's TLS, which a fork() from another
++     * thread hands to the child's next new thread.
++     */
++    tcg_ctxs = g_new(TCGContext *, 1);
++    tcg_ctxs[0] = s;
+     tcg_cur_ctxs = 1;
+     tcg_max_ctxs = 1;
+ #else
