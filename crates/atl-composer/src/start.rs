@@ -291,10 +291,8 @@ fn task_info() -> Result<Option<TaskSpec>, String> {
             return Ok(None);
         }
         let background: i32 = reply.read()?;
-        let icon_background: i32 = reply.read()?;
         Ok(Some(Splash {
             background: background as u32,
-            icon_background: icon_background as u32,
             icon_dp: reply.read()?,
             icon: reply.read()?,
         }))

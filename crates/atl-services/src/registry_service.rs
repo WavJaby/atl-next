@@ -189,7 +189,6 @@ fn dispatch(
         reply.write(&splash.is_some())?;
         if let Some(splash) = splash {
             reply.write(&(splash.background as i32))?;
-            reply.write(&(splash.icon_background as i32))?;
             reply.write(&splash.icon_dp)?;
             reply.write(&splash.icon)?;
         }

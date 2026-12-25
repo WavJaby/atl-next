@@ -18,7 +18,7 @@ pub const SET_BOUNDS: u32 = 2;
 pub const REPORT_MONITOR: u32 = 3;
 /// The transaction a UI-mode app process sends at its compositor's start, before any Java runs: no arguments. Reply: the size its window opens at, width then height (i32, physical pixels), the dpi that size is expressed in (i32, the display's, read with the size), then the package of its Task (String), then the Task's number (i32, tasks.rs TaskId::raw: the window's Task from its birth, named in its SET_BOUNDS and in the UI agent's per-window calls). The Task is its launch's (tasks.rs); the size is that activity's initial bounds (desktop_bounds.rs). The package is the window's app id (atl-composer ui_window). The caller's pid names the process.
 /// A process with no Task (started for a provider, service or receiver) gets 0 x 0, dpi 0, an empty package and Task 0 and opens no window: AOSP shows none for it, and a second toplevel takes the desktop's focus from the app's.
-/// The reply ends with the presence of a [`Splash`] (bool). When present: background ARGB, icon background ARGB and icon size in dp (i32 each), and the optional icon PNG (byte[]).
+/// The reply ends with the presence of a [`Splash`] (bool). When present: background ARGB and icon size in dp (i32 each), and the optional icon PNG (byte[]).
 pub const TASK_INFO: u32 = 4;
 /// The transaction the shell (AID_SHELL 2000) or system (AID_SYSTEM 1000) uid sends to read an app's display: the app's package (String). Reply: the AOSP exception header (ok, or SECURITY for any other caller: AOSP's SecurityException, as captureDisplay needs READ_FRAME_BUFFER, which only those uids hold here), then the compositor binder of the newest UI-mode launch of that package, or null when there is none.
 pub const GET_COMPOSER: u32 = 5;
@@ -47,11 +47,9 @@ pub const OVERLAY_PROPERTY: &str = "ro.atl.overlay";
 pub struct Splash {
     /// The window background.
     pub background: u32,
-    /// The separate background under the icon, or transparent.
-    pub icon_background: u32,
     /// The bounds of the icon in density-independent pixels.
     pub icon_dp: i32,
-    /// The icon's static PNG, absent if it could not be rendered in the installer.
+    /// The icon as a square PNG, its background shape drawn in; absent if it could not be rendered in the installer.
     pub icon: Option<Vec<u8>>,
 }
 

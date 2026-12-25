@@ -2764,7 +2764,8 @@ impl Inner {
             .launcher
             .iter()
             .find(|entry| a.component.item.name.as_deref() == Some(entry.name.as_str()))
-            .and_then(|entry| entry.splash.clone());
+            .and_then(|entry| entry.splash.as_ref())
+            .and_then(|window| window.shown(matches!(root, Root::Started { .. })));
         if let Root::Started { task, .. } = root {
             self.tasks.set_host(*task, host, true, splash);
             return Some(*task);

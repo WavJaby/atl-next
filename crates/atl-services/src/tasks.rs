@@ -1014,7 +1014,6 @@ mod tests {
         let task = t.new_task(7, "com.example.app", None, three_quarters());
         let splash = Arc::new(Splash {
             background: 0xff20_6090,
-            icon_background: 0,
             icon_dp: 160,
             icon: None,
         });

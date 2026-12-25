@@ -51,6 +51,7 @@ pub mod outbox;
 #[cfg(feature = "converter")]
 pub mod service;
 #[cfg(feature = "converter")]
+mod splash;
 pub mod start;
 #[cfg(feature = "converter")]
 pub mod surface_flinger;

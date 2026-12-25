@@ -1172,7 +1172,7 @@ impl Vm {
     }
 
     /// `class.method(args)`: a static method returning an int.
-    pub(crate) fn call_static_int(
+    fn call_static_int(
         &self,
         class: JClass,
         method: JMethod,
@@ -1413,6 +1413,38 @@ impl Vm {
             )
         };
         self.check("GetByteArrayRegion")?;
+        Ok(buf)
+    }
+
+    /// `obj instanceof class`; false for null.
+    pub(crate) fn is_instance(&self, obj: JObject, class: JClass) -> bool {
+        // SAFETY: the main thread's env, a live reference and a live class; JNI answers true for null, which is excluded
+        !obj.is_null() && unsafe { jni_call!(self.env, IsInstanceOf, obj, class) } != 0
+    }
+
+    /// An `int[]` of `items`.
+    pub(crate) fn new_ints(&self, items: &[i32]) -> Result<JObject> {
+        let len = i32::try_from(items.len()).context("int[] length")?;
+        // SAFETY: the main thread's env; the region [0, len) is the new array's and `items` holds `len` ints
+        let array = unsafe {
+            let array = jni_call!(self.env, NewIntArray, len);
+            if !array.is_null() {
+                jni_call!(self.env, SetIntArrayRegion, array, 0, len, items.as_ptr());
+            }
+            array
+        };
+        self.check("new int[]")?;
+        ensure!(!array.is_null(), "NewIntArray: null");
+        Ok(array)
+    }
+
+    /// The elements of an `int[]`.
+    pub(crate) fn ints(&self, array: JObject) -> Result<Vec<i32>> {
+        let len = self.array_len(array)?;
+        let mut buf = vec![0i32; usize::try_from(len).context("int[] length")?];
+        // SAFETY: the main thread's env, a live int[] of `len` elements; `buf` holds as many
+        unsafe { jni_call!(self.env, GetIntArrayRegion, array, 0, len, buf.as_mut_ptr()) };
+        self.check("GetIntArrayRegion")?;
         Ok(buf)
     }
 

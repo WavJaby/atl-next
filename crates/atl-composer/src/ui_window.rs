@@ -13,8 +13,6 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use atl_compositor::scene::{Content, Quad, Scene};
-use atl_libgui_parcel::state::FloatRect;
 use atl_platform_ui::{
     Capture, DisplayInvoker, FrameClock, FrameRequester, InputSource, LooperPoster, PhysSize,
     PlatformUi, PlatformWindow, Ui, UiError, Window, WindowAttributes,
@@ -27,6 +25,7 @@ use crate::frame_rate::{FrameRate, PERIOD_NS, largest_buffer};
 use crate::input::Message;
 use crate::mailbox::Mailbox;
 use crate::overlay::{self, Overlay};
+use crate::splash::StartingWindow;
 use crate::start::Process;
 use crate::task_reports::TaskReports;
 
@@ -48,6 +47,7 @@ struct Session {
 /// What [`open`] keeps of a window on the display thread until [`install`] wires it.
 struct Opened {
     window: Rc<PlatformWindow>,
+    splash: Option<Rc<StartingWindow>>,
     shown: bool,
     opened_at: Instant,
 }
@@ -364,7 +364,6 @@ pub struct OpenWindow {
     ui: Option<Arc<PlatformUi>>,
     /// the launcher's start: the origin of the `splash:` lines' `after=`
     started: Instant,
-    splash: bool,
 }
 
 // The token crosses from atl-ui-start to the display thread, and the window must not: checked at compile time.
@@ -446,32 +445,6 @@ fn after_ms(started: Instant) -> u128 {
     started.elapsed().as_millis()
 }
 
-/// The starting window as a scene: one colour quad over the window's content (`size`), the colour int's alpha as the quad's opacity.
-fn splash_scene(background: u32, size: atl_platform_ui::PhysSize) -> Scene {
-    let [a, r, g, b] = background.to_be_bytes();
-    let unit = |c: u8| f32::from(c) / f32::from(u8::MAX);
-    Scene {
-        frame: 0,
-        layer_stack: 0,
-        quads: vec![Quad {
-            layer_id: SPLASH_LAYER,
-            name: "Splash Screen".to_owned(),
-            content: Content::Color([unit(r), unit(g), unit(b)]),
-            dst: FloatRect {
-                left: 0.0,
-                top: 0.0,
-                right: size.width as f32,
-                bottom: size.height as f32,
-            },
-            clip: None,
-            alpha: unit(a),
-        }],
-    }
-}
-
-/// The splash quad's layer id: below every id the compositor hands out (its ids start at 1), so it names no app layer.
-const SPLASH_LAYER: i32 = 0;
-
 /// How a Task's window comes on screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Showing {
@@ -511,6 +484,17 @@ pub(crate) fn open(
             failed.set();
             Err("ui window: the display thread ended".to_owned())
         }
+    }
+}
+
+/// The starting window at the content's new `size` and the window's scale now, on the display thread.
+fn repaint(window: &PlatformWindow, splash: &StartingWindow, size: PhysSize) {
+    if let Err(e) = window.present(&splash.scene(size, window.scale().get())) {
+        tracing::warn!(
+            "splash: not repainted at {}x{}: {e}",
+            size.width,
+            size.height
+        );
     }
 }
 
@@ -566,21 +550,24 @@ fn open_on_display(
     if shown {
         window.raise();
     }
-    match splash.as_ref() {
+    let splash = splash.map(|s| Rc::new(StartingWindow::from(s)));
+    match &splash {
         Some(splash) => {
-            let background = splash.background;
-            let icon_dp = splash.icon_dp;
-            let icon_bytes = splash.icon.as_ref().map_or(0, Vec::len);
             window
-                .present(&splash_scene(background, attributes.size))
+                .present(&splash.scene(attributes.size, attributes.scale.get()))
                 .map_err(|e| format!("splash present: {e}"))?;
+            // the desktop may grant another size or scale, now or before the compositor exists; `wire` replaces this
+            let (shown, repainted) = (Rc::downgrade(&window), Rc::clone(splash));
+            window.on_resize(move |size| {
+                if let Some(window) = shown.upgrade() {
+                    repaint(&window, &repainted, size);
+                }
+            });
+            let described = splash.describe();
             let done = Arc::clone(&painted);
             window.on_painted(move |_| {
                 if done.set() {
-                    tracing::info!(
-                        "splash: shown after={} background=#{background:08X} icon-dp={icon_dp} icon-bytes={icon_bytes}",
-                        after_ms(started),
-                    );
+                    tracing::info!("splash: shown after={} {described}", after_ms(started),);
                 }
             });
             window.request_frame();
@@ -596,6 +583,7 @@ fn open_on_display(
             task,
             Opened {
                 window,
+                splash,
                 shown,
                 opened_at: Instant::now(),
             },
@@ -605,7 +593,6 @@ fn open_on_display(
         task,
         ui: Some(ui),
         started,
-        splash: splash.is_some(),
     }))
 }
 
@@ -639,9 +626,7 @@ fn install_on_display(
     mailbox: Arc<Mailbox>,
     reports: Arc<TaskReports>,
 ) {
-    let (Some(ui), task, started, splash) =
-        (opened.ui.take(), opened.task, opened.started, opened.splash)
-    else {
+    let (Some(ui), task, started) = (opened.ui.take(), opened.task, opened.started) else {
         return;
     };
     drop(opened);
@@ -666,19 +651,21 @@ fn install_on_display(
             opened_at: opened.opened_at,
         });
     });
-    wire(task, stack, opened.window, splash.then_some(started), shown);
+    let splash = opened.splash.map(|s| (s, started));
+    wire(task, stack, opened.window, splash, shown);
 }
 
-/// Connects the window to Task `task`'s session (its root in layer stack `stack`), once, on the display thread. `splash_started`: the launcher's start when a splash is shown, for the `splash: replaced` line at the app's first present.
+/// Connects the window to Task `task`'s session (its root in layer stack `stack`), once, on the display thread. `splash`: the starting window on show, repainted at a resize until the app's first present, and the launcher's start for that present's `splash: replaced` line.
 /// `raised` false: the window is hidden until the clock's first publish into its mailbox, which raises it (an unrealised window has no frame clock, so only a shown one ticks and takes a scene).
 fn wire(
     task: i32,
     stack: u32,
     window: Rc<PlatformWindow>,
-    splash_started: Option<Instant>,
+    splash: Option<(Rc<StartingWindow>, Instant)>,
     raised: Arc<AtomicBool>,
 ) {
     let mut first_content = None;
+    let splash = Rc::new(RefCell::new(splash));
     SESSIONS.with_borrow_mut(|sessions| {
         let Some(session) = sessions.get_mut(&task) else {
             return;
@@ -692,6 +679,7 @@ fn wire(
             let _ = input.send(Message::Event(task, event));
         });
         let shown = Rc::clone(&window);
+        let replaced = Rc::clone(&splash);
         // the scripted pointer (run-apk --pointer) starts at the first present, as the headless one at its first frame
         let first_frame = session.process.input.clone();
         let mailbox = Arc::clone(&session.mailbox);
@@ -744,7 +732,7 @@ fn wire(
                     paint_overlay(task, &shown);
                 }
                 if first {
-                    if let Some(started) = splash_started {
+                    if let Some((_, started)) = replaced.take() {
                         tracing::info!("splash: replaced after={}", after_ms(started));
                     }
                     let _ = first_frame.send(Message::FirstFrame(task));
@@ -780,6 +768,9 @@ fn wire(
         window.on_resize(move |size| {
             if let Some(w) = measured.upgrade() {
                 sizes.submit_size(size, w.scale());
+                if let Some((splash, _)) = &*splash.borrow() {
+                    repaint(&w, splash, size);
+                }
             }
         });
         // the desktop closing the window is the Shell removing its Task (REMOVE_TASK, task_reports.rs); a held window's Task is gone already, so it closes here

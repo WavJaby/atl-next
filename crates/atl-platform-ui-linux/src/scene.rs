@@ -80,6 +80,27 @@ pub enum Piece {
     },
 }
 
+/// An image quad over `dst`. One the toolkit cannot decode is left out: a splash without its icon still shows the app is starting.
+fn image_node(png: &[u8], dst: &FloatRect) -> Option<gsk::RenderNode> {
+    match gdk::Texture::from_bytes(&gtk4::glib::Bytes::from(png)) {
+        Ok(texture) => Some(
+            gsk::TextureScaleNode::new(
+                &texture,
+                &graphene_rect(dst),
+                gsk::ScalingFilter::Trilinear,
+            )
+            .upcast(),
+        ),
+        Err(e) => {
+            tracing::warn!(
+                "atl-platform-ui: image quad of {} bytes not shown: {e}",
+                png.len()
+            );
+            None
+        }
+    }
+}
+
 /// The node of one quad, `None` when nothing of it shows (empty rectangles, scissored away); a buffer quad's buffer is added to `shown`.
 fn quad_node(
     display: &gdk::Display,
@@ -91,6 +112,7 @@ fn quad_node(
     let b = match &quad.content {
         Content::Buffer(b) => b,
         Content::Sideband(_) => unreachable!("build takes sideband quads apart"),
+        Content::Image(png) => return Ok(image_node(png, &quad.dst)),
         // the layer alpha is the colour's own: no opacity node
         Content::Color([r, g, b]) => {
             let Some(shown) = visible(&quad.dst, quad.clip.as_ref()) else {

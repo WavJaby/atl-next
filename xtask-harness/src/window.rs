@@ -274,9 +274,12 @@ pub struct Args {
     /// web-process-has-loopback-only sub-gates must fail (the gate's deliberate break).
     #[arg(long)]
     break_web_confinement: bool,
-    /// Stage splash only: the fixture requests no preview, so the order and picture sub-gates must fail.
+    /// Stage splash only: the fixture's themes are translucent, so every sub-gate must fail.
     #[arg(long)]
     break_splash: bool,
+    /// Stage splash only: the output's scale.
+    #[arg(long, default_value_t = 1.0)]
+    splash_scale: f64,
     /// A variable in every app process's environment (repeat), atld `--app-env`: test-environment setup, e.g. `GSK_RENDERER=ngl` so GTK renders with GL and Mesa's driver (with libLLVM) sits in the global scope before ART loads. The product reads none of these.
     #[arg(long = "app-env", value_name = "KEY=VALUE")]
     app_env: Vec<String>,
@@ -3036,6 +3039,10 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
                     Stage::Widgets | Stage::Ime | Stage::MouseTouch => &[widgets::OUTPUT],
                     Stage::SurfaceView => &[surface_view::OUTPUT],
                     Stage::Move => &move_output::OUTPUTS,
+                    Stage::Splash => &[Output {
+                        scale: args.splash_scale,
+                        ..gate
+                    }],
                     _ => std::slice::from_ref(&gate),
                 };
                 let n = NestedCompositor::start_with(&work.join("nested"), outputs)?;
@@ -3272,7 +3279,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         args.opener_stays,
     );
     let fixture = if matches!(args.stage, Stage::Splash) && args.break_splash {
-        splash::without_preview(&root.join(fixture), &work)?
+        splash::translucent(&root.join(fixture), &work)?
     } else {
         root.join(fixture)
     };
@@ -3485,7 +3492,7 @@ struct LiveOut {
     idle_seen: Arc<Mutex<idle_inhibit::Seen>>,
     app_ids: Arc<Mutex<AppIdsSeen>>,
     titles: Arc<Mutex<Vec<String>>>,
-    splash_shot: Option<Result<splash::Shot, String>>,
+    splash_shots: Vec<Result<splash::Shot, String>>,
     /// atld ended before the window closed (by itself, or stopped with the app's end).
     ended: Option<std::process::ExitStatus>,
     /// atld ended because the gate stopped it at the window's end.
@@ -3574,6 +3581,7 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
     let probe = proxy.map(|p| {
         let log = run.log(package);
         let services_log = run.log("services");
+        let dying_log = run.log(splash::DYING);
         let seen = Arc::clone(&app_ids);
         let titles_seen = Arc::clone(&titles);
         let relaunch = (run.root.clone(), format!("{package}/{activity}"));
@@ -3664,7 +3672,7 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
             (Stage::Overlay, _, _) => overlay::drive(p, &log),
             (Stage::Title, _, _) => drive_title(p, &log, &titles_seen),
             (Stage::AuxProcess, _, _) => aux_process::drive(p, &log),
-            (Stage::Splash, _, _) => splash::drive(p, &log),
+            (Stage::Splash, _, _) => splash::drive(p, &log, &dying_log, &atld_log),
             (Stage::Opening, _, _) => opening::drive(
                 p,
                 &log,
@@ -3683,9 +3691,8 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
     let window_ms = args.hold.map_or(args.stage.window_ms(), |s| s * 1_000);
     let read = atl_diag::logfiles::read;
     let mut ended = None;
-    // the splash stage's picture, taken by this loop while the starting window shows
-    let mut splash_shot = None;
-    let splash_png = work.join("splash.png");
+    // the splash stage's pictures, taken by this loop when its probe asks for one
+    let mut splash_shots = Vec::new();
     let start_ms = now_ms().saturating_sub(started.elapsed().as_millis() as u64);
     let bounded = args.hold.is_none() && probe_bounds_watch(args.stage);
     // Done carries when this loop first saw the probe finished
@@ -3699,7 +3706,7 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
     let end = loop {
         let app = read(&app_log);
         if matches!(args.stage, Stage::Splash) {
-            splash::take(&mut splash_shot, &app, &app_log, nested, &splash_png);
+            splash::take(&mut splash_shots, &app_log, nested, work);
         }
         if probe_state == ProbeState::Running && probe.as_ref().is_some_and(|h| h.is_finished()) {
             probe_state = ProbeState::Done(now_ms());
@@ -3791,7 +3798,7 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
         idle_seen,
         app_ids,
         titles,
-        splash_shot,
+        splash_shots,
         ended,
         stopped,
         presented: presented.map(|p| p.counts()),
@@ -3878,7 +3885,7 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
         idle_seen,
         app_ids,
         titles,
-        mut splash_shot,
+        splash_shots,
         ended,
         stopped,
         presented,
@@ -4179,7 +4186,12 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
         (Stage::IdleInhibit, Some(_)) => idle_inhibit::checks(&idle_seen),
         (Stage::Overlay, Some(_)) => overlay::checks(&app),
         (Stage::Splash, Some(_)) => {
-            let mut sub = splash::checks(&app, splash_shot.take(), opening_size(display));
+            let mut sub = splash::checks(
+                &app,
+                &read(&run.atld_log()),
+                &splash_shots,
+                args.splash_scale,
+            );
             sub.push((
                 "probe",
                 liveness
@@ -4414,6 +4426,7 @@ fn fixture(stage: Stage, declared: bool, opener_stays: bool) -> &'static str {
         Stage::Landscape => LANDSCAPE_FIXTURE,
         Stage::Move => move_output::FIXTURE,
         Stage::AuxProcess => aux_process::FIXTURE,
+        Stage::Splash => splash::FIXTURE,
         _ => FIXTURE,
     }
 }
@@ -4776,7 +4789,7 @@ pub fn remote(root: &Path, a: &crate::remote::TestArgs) -> Result<ExitCode> {
         idle_seen: Arc::default(),
         app_ids: Arc::default(),
         titles: Arc::default(),
-        splash_shot: None,
+        splash_shots: Vec::new(),
         ended: record.ended.then_some(status),
         stopped: record.stopped.then_some(status),
         presented: record.presented,

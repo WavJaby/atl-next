@@ -165,7 +165,22 @@ pub struct LauncherActivity {
     /// PNG; None when the installer ran without `--launcher-icons`
     pub icon: Option<Vec<u8>>,
     /// The theme's starting window, when eligible.
-    pub splash: Option<Arc<Splash>>,
+    pub splash: Option<StartingWindow>,
+}
+
+/// A launcher activity's starting window, as its theme gives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartingWindow {
+    /// windowDisablePreview: no starting window when an app starts the activity
+    pub disable_preview: bool,
+    pub splash: Arc<Splash>,
+}
+
+impl StartingWindow {
+    /// What a start shows. `by_app`: another app's start; the desktop's launch is Android's Home or SystemUI source, which shows it whatever the theme asks (ActivityRecord#validateStartingWindowTheme).
+    pub fn shown(&self, by_app: bool) -> Option<Arc<Splash>> {
+        (!(by_app && self.disable_preview)).then(|| Arc::clone(&self.splash))
+    }
 }
 
 /// One authenticator: the service that declares it and the description read from its XML.
@@ -449,7 +464,7 @@ pub fn decode(data: &[u8]) -> Result<Installed, DecodeError> {
                         enabled,
                         labels,
                         icon: None,
-                        splash: splash.map(Arc::new),
+                        splash,
                     },
                 ));
             }
@@ -601,7 +616,7 @@ enum Value {
         Option<String>,
         bool,
         Option<Vec<(Option<String>, Option<String>)>>,
-        Option<Splash>,
+        Option<StartingWindow>,
     ),
     Icon(Option<String>, Option<Vec<u8>>),
 }
@@ -648,13 +663,15 @@ fn read(p: &Parcel, kind: Kind) -> Result<Value, StatusCode> {
                 Err(_) => None,
             };
             let splash = if b.read::<bool>()? {
+                let disable_preview = b.read()?;
                 let background: i32 = b.read()?;
-                let icon_background: i32 = b.read()?;
-                Some(Splash {
-                    background: background as u32,
-                    icon_background: icon_background as u32,
-                    icon_dp: b.read()?,
-                    icon: b.read()?,
+                Some(StartingWindow {
+                    disable_preview,
+                    splash: Arc::new(Splash {
+                        background: background as u32,
+                        icon_dp: b.read()?,
+                        icon: b.read()?,
+                    }),
                 })
             } else {
                 None
@@ -1006,6 +1023,41 @@ mod tests {
         }
         p.write(&false).expect("splash presence");
         write_frame(out, Kind::LauncherActivity, &p.marshal().expect("marshal")).expect("frame");
+    }
+
+    /// The frame's starting window: windowDisablePreview is carried, and withholds the splash from an app's start only.
+    #[test]
+    fn a_disabled_preview_counts_for_an_apps_start_only() {
+        for disable_preview in [false, true] {
+            let mut p = Parcel::new();
+            p.write("com.example.app.Main").expect("name");
+            p.write(&true).expect("enabled");
+            p.write(&0i32).expect("labels");
+            p.write(&true).expect("splash presence");
+            p.write(&disable_preview).expect("disable preview");
+            p.write(&(0xFF20_6090_u32 as i32)).expect("background");
+            p.write(&192i32).expect("icon dp");
+            p.write(&Some(vec![1u8, 2, 3])).expect("icon");
+            let mut out = output(&package_bytes());
+            write_frame(
+                &mut out,
+                Kind::LauncherActivity,
+                &p.marshal().expect("marshal"),
+            )
+            .expect("frame");
+            let installed = decode(&out).expect("decode");
+            let window = installed.launcher[0]
+                .splash
+                .as_ref()
+                .expect("starting window");
+            let splash = Splash {
+                background: 0xFF20_6090,
+                icon_dp: 192,
+                icon: Some(vec![1, 2, 3]),
+            };
+            assert_eq!(window.shown(false).as_deref(), Some(&splash));
+            assert_eq!(window.shown(true).is_none(), disable_preview);
+        }
     }
 
     fn icon_frame(out: &mut Vec<u8>, name: &str, png: &[u8]) {

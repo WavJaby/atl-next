@@ -2044,6 +2044,7 @@ fn property_area(
 /// A live app process: the zygote's child and its desktop contexts, held until its exit message ([`Host::app_ended`]).
 struct AppRecord {
     process: AppProcess,
+    package: String,
     _held: Held,
 }
 
@@ -2640,6 +2641,13 @@ impl Host {
         };
         let status = <ExitStatus as std::os::unix::process::ExitStatusExt>::from_raw(wait_status);
         log(format_args!("process {host_pid} ended: {status}"));
+        if !killed && !self.ending.load(Ordering::Acquire) {
+            // names the app: a start that dies before its first frame leaves no window, only this line
+            log(format_args!(
+                "{}: process {host_pid} ended by itself: {status}",
+                app.package
+            ));
+        }
         // who asked: the services' kill (`killed process`) and the run's end (`left at the end`) have their lines; any other signal came from no part of ATL
         if !killed
             && !self.ending.load(Ordering::Acquire)
@@ -2737,6 +2745,7 @@ impl Host {
                 process.host_pid,
                 AppRecord {
                     process,
+                    package: req.package.clone(),
                     _held: held,
                 },
             ))
