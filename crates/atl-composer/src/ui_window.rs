@@ -2,7 +2,7 @@
 //! UI mode's windows (M3 slice 6): one per Task the process shows, each a GTK window on the platform's display thread that shows the compositor's display. The compositor's clock thread publishes each scene into the [`Mailbox`] and
 //! asks for a frame; the window's frame clock takes the latest there and presents it, and its paint reports the buffers it stopped drawing back into the mailbox. Nothing the compositor does waits for this
 //! thread (maintainer D1, 2026-11-08). Its pointer events reach the input thread ([`Message::Event`]).
-//! GTK objects live on the display thread only (the platform module's own thread, started when the toolkit attaches): the launcher's startup attaches the toolkit and [`open`]s the window before ART boots, showing the starting window (`ro.atl.splash`); [`install`] keeps the Task's session in a thread-local map of the display thread and wires the window to the compositor. Both run their work there by `call`, so the caller holds only the Send [`OpenWindow`] token; no other thread touches GTK.
+//! GTK objects live on the display thread only (the platform module's own thread, started when the toolkit attaches): the launcher's startup attaches the toolkit and [`open`]s the window, showing the Task's starting window. [`install`] keeps the Task's session in a thread-local map of the display thread and wires the window to the compositor. Both run their work there by `call`, so the caller holds only the Send [`OpenWindow`] token; no other thread touches GTK.
 //! The window is one Task's toplevel (freeform: the display is the services' answer to the monitor, not this window): one per process that has a Task (none for a provider, service or receiver process), opened at its Task's size and app id (registry TASK_INFO, start.rs) (the app's first traversal waits for a vsync, which this window's frame clock supplies). Its size changes go to the services as the Task's bounds and the monitor it is on as a report (task_reports.rs); the display the services answer (the monitor, or a declared display at the monitor's density) becomes this process's compositor display (Composer::set_display).
 
 use std::cell::RefCell;
@@ -447,8 +447,8 @@ fn after_ms(started: Instant) -> u128 {
 }
 
 /// The starting window as a scene: one colour quad over the window's content (`size`), the colour int's alpha as the quad's opacity.
-fn splash_scene(splash: Splash, size: atl_platform_ui::PhysSize) -> Scene {
-    let [a, r, g, b] = splash.background.to_be_bytes();
+fn splash_scene(background: u32, size: atl_platform_ui::PhysSize) -> Scene {
+    let [a, r, g, b] = background.to_be_bytes();
     let unit = |c: u8| f32::from(c) / f32::from(u8::MAX);
     Scene {
         frame: 0,
@@ -481,8 +481,7 @@ pub enum Showing {
     AtFirstContent,
 }
 
-/// Opens Task `task`'s window on the display thread of `ui` (by `call`, from any app thread), before it is wired to the compositor, and presents the starting window into it. With no `splash` (`ro.atl.splash` unset)
-/// the window opens empty, logged splash: none (no spec) and counted. The window frame clock is not wired to anything until install. showing: shown now, or hidden until its first content.
+/// Opens Task `task`'s window on the display thread of `ui` (by `call`, from any app thread), before it is wired to the compositor, and presents its starting window. With no `splash`, the window opens empty and logs splash: none (no spec). The window frame clock is not wired to anything until install. showing: shown now, or hidden until its first content.
 /// None: the Task has its window already (brought to front if shown), or CLOSE_TASK named it before.
 pub(crate) fn open(
     ui: Arc<PlatformUi>,
@@ -567,18 +566,20 @@ fn open_on_display(
     if shown {
         window.raise();
     }
-    match splash {
+    match splash.as_ref() {
         Some(splash) => {
+            let background = splash.background;
+            let icon_dp = splash.icon_dp;
+            let icon_bytes = splash.icon.as_ref().map_or(0, Vec::len);
             window
-                .present(&splash_scene(splash, attributes.size))
+                .present(&splash_scene(background, attributes.size))
                 .map_err(|e| format!("splash present: {e}"))?;
             let done = Arc::clone(&painted);
             window.on_painted(move |_| {
                 if done.set() {
                     tracing::info!(
-                        "splash: shown after={} background={}",
+                        "splash: shown after={} background=#{background:08X} icon-dp={icon_dp} icon-bytes={icon_bytes}",
                         after_ms(started),
-                        splash.to_arg()
                     );
                 }
             });

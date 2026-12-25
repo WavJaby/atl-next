@@ -52,7 +52,6 @@ mod rgb565;
 mod rotation;
 mod slow_display;
 mod splash;
-pub(crate) use splash::BACKGROUND as SPLASH_BACKGROUND;
 mod surface_view;
 mod suspended;
 mod tasks;
@@ -275,7 +274,7 @@ pub struct Args {
     /// web-process-has-loopback-only sub-gates must fail (the gate's deliberate break).
     #[arg(long)]
     break_web_confinement: bool,
-    /// Stage splash only: `ro.atl.splash` is left unset, so the launcher shows no starting window and the order sub-gate must fail (the gate's deliberate break, environment-side).
+    /// Stage splash only: the fixture requests no preview, so the order and picture sub-gates must fail.
     #[arg(long)]
     break_splash: bool,
     /// A variable in every app process's environment (repeat), atld `--app-env`: test-environment setup, e.g. `GSK_RENDERER=ngl` so GTK renders with GL and Mesa's driver (with libLLVM) sits in the global scope before ART loads. The product reads none of these.
@@ -361,7 +360,7 @@ enum Stage {
     Title,
     /// UI mode, the gtk fixture: the display capture through the harness route (atld `capture`, atl-screencap) is the quadrants at the opening size, and a caller that is not the shell or system is refused with SECURITY (xtask-harness/src/window/capture.rs).
     Capture,
-    /// UI mode with `ro.atl.splash` set: the window shows the starting window before ART boots, and the app's first present replaces it; time-to-splash and time-to-first-app-frame (xtask-harness/src/window/splash.rs).
+    /// The installed fixture's theme appears in its starting window and the app's first present replaces it; time-to-splash and time-to-first-app-frame (xtask-harness/src/window/splash.rs).
     Splash,
     /// UI mode, the gtk fixture, driven through the proxy's idle inhibitor: a labwc idle notification before the window fires (control), and none fires while the window's inhibitor holds (xtask-harness/src/window/idle_inhibit.rs; brief idle-inhibit).
     IdleInhibit,
@@ -3120,11 +3119,6 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         }
         Stage::Resume | Stage::Frames => rt,
     };
-    let rt = if matches!(args.stage, Stage::Splash) {
-        splash::setup(rt, args.break_splash)?
-    } else {
-        rt
-    };
     // the bindings sub-gate reads glibc's records from the app log (test-environment setup: the product reads neither variable)
     let mut env = args.app_env.clone();
     // GTK's dmabuf lines: the import verdict and its tier (dmabuf_check, gdk_dmabuf.rs); only this gate reads them, and on a download tier GDK writes one per frame, so other runs go without
@@ -3277,6 +3271,11 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         args.declare_display.is_some(),
         args.opener_stays,
     );
+    let fixture = if matches!(args.stage, Stage::Splash) && args.break_splash {
+        splash::without_preview(&root.join(fixture), &work)?
+    } else {
+        root.join(fixture)
+    };
     // the GLES2 fixture's library is built for the host arch (the identity guest), as its static gate builds it
     let native = match args.stage {
         Stage::Gles2 => Some(gles2_fixture::apk_libs(
@@ -3288,13 +3287,9 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         )?),
         _ => None,
     };
-    let apk = rt.apk.build(
-        &root.join(fixture),
-        &work.join("apk"),
-        &[],
-        native.as_ref(),
-        None,
-    )?;
+    let apk = rt
+        .apk
+        .build(&fixture, &work.join("apk"), &[], native.as_ref(), None)?;
     let m = manifest::read(&rt.apk.aapt2, &apk)?;
     let activity = m
         .launch_activity()

@@ -1,41 +1,47 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Stage `splash` (splash plan slice 1a): the app's window opens before ART boots and shows the starting window, `ro.atl.splash`'s background, until the app's first present replaces it.
-//! The gate sets the property itself ([`Runtime::with_vendor_property`](crate::atld_run::Runtime::with_vendor_property): test-environment setup until the installer writes it, slice 1b). Sub-gates:
+//! Stage `splash`: the app's window shows the installed fixture's starting-window theme until the app's first present.
 //! `order` -- the launcher logs `splash: shown after=N` (its first paint, ms from the launcher's start) and later `splash: replaced after=M` (the app's first present), N < M, both printed: time-to-splash and time-to-first-app-frame;
 //! `picture` -- the nested compositor's output, taken once `splash: shown` is logged and before `splash: replaced`, holds the window's content area in [`BACKGROUND`].
-//! Break `--break-splash`: the property unset; the launcher must log `splash: none (no spec)` and show none, so `order` fails.
+//! Break `--break-splash`: the fixture's style disables the preview, so the order and picture sub-gates fail.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use anyhow::Result;
-use atl_services_types::compositor_registry::{SPLASH_PROPERTY, Splash};
+use anyhow::{Result, ensure};
 
 use super::{ACK_WAIT, DRAW_LINE, Liveness, Sub};
-use crate::atld_run::Runtime;
 use crate::nested_wayland::NestedCompositor;
 use crate::screencopy::{self, Image};
 use crate::wait::{Miss, Wait, until};
 use crate::wayland_proxy::Proxy;
 
-/// The splash colour (ARGB): opaque, no channel at 0 or 255 and all three different, so neither the fixture's quadrants nor GTK's grey chrome nor an empty (black or transparent) window can match it.
-pub const BACKGROUND: u32 = 0xFF20_6090;
+/// The fixture's windowSplashScreenBackground: distinct from its quadrants, the window chrome and an empty window.
+const BACKGROUND: u32 = 0xFF20_6090;
 const SHOWN: &str = "splash: shown after=";
 const REPLACED: &str = "splash: replaced after=";
-/// The launcher's line when the property is unset (atl-composer ui_window `open`).
+/// The launcher's line when the Task has no splash.
 const NONE: &str = "splash: none (no spec)";
+/// SplashscreenContentDrawer's 160dp bounds, enlarged by 1.2 for the fixture's custom icon without an icon background.
+const CUSTOM_ICON_DP: u64 = 192;
 /// The share of the window's content area the splash colour must cover in the picture: the whole area, less a margin for the corner rounding of the toplevel's frame.
 const COVER: f64 = 0.95;
 
-/// The run's splash property, unless the break leaves it unset.
-pub fn setup(rt: Runtime, break_splash: bool) -> Result<Runtime> {
-    if break_splash {
-        return Ok(rt);
-    }
-    let arg = Splash {
-        background: BACKGROUND,
-    }
-    .to_arg();
-    rt.with_vendor_property(SPLASH_PROPERTY, &arg)
+/// The negative control compiles the same fixture with a theme that disables the starting window.
+pub fn without_preview(source: &Path, work: &Path) -> Result<PathBuf> {
+    let fixture = work.join("no-preview");
+    crate::broadcast::copy_tree(source, &fixture)?;
+    let theme = fixture.join("res/values/splash.xml");
+    let original = std::fs::read_to_string(&theme)?;
+    let end = "</style>";
+    ensure!(
+        original.matches(end).count() == 1,
+        "expected one fixture style"
+    );
+    let disabled = original.replace(
+        end,
+        "<item name=\"android:windowDisablePreview\">true</item></style>",
+    );
+    std::fs::write(theme, disabled)?;
+    Ok(fixture)
 }
 
 /// The probe: keeps the proxy until the fixture drew, so the window lives through the picture.
@@ -133,7 +139,15 @@ pub fn checks(app: &str, shot: Option<Result<Shot, String>>, content: (u32, u32)
             }
         }
     };
-    vec![("order", order), ("picture", picture)]
+    let icon = app.lines().find(|line| line.contains(SHOWN)).and_then(|line| {
+        let dp = after(line, "icon-dp=")?;
+        let bytes = after(line, "icon-bytes=")?;
+        (dp == CUSTOM_ICON_DP && bytes > 0).then_some(bytes)
+    }).map_or_else(
+        || Err(format!("the installed fixture's {CUSTOM_ICON_DP}dp splash icon did not reach the window")),
+        |bytes| Ok(format!("{CUSTOM_ICON_DP}dp icon, {bytes} PNG bytes")),
+    );
+    vec![("order", order), ("picture", picture), ("icon-spec", icon)]
 }
 
 #[cfg(test)]

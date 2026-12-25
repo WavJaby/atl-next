@@ -2600,7 +2600,7 @@ impl Inner {
                 // a running process not attached yet (start_process_locked took the one it started): the new Task is its window
                 let adopted = hostless.filter(|_| running);
                 if let Some(task) = adopted {
-                    self.tasks.set_host(task, pid, false);
+                    self.tasks.set_host(task, pid, false, None);
                 }
                 // a process that is not the Task's host shows the Task as a child toplevel: registered before the record can launch (state -> machine -> tasks), so its first window is admitted
                 let viewer = task.filter(|&t| self.tasks.add_viewer(t, pid));
@@ -2760,12 +2760,18 @@ impl Inner {
         now: u64,
     ) -> Option<TaskId> {
         let (root, a) = root?;
+        let splash = p
+            .launcher
+            .iter()
+            .find(|entry| a.component.item.name.as_deref() == Some(entry.name.as_str()))
+            .and_then(|entry| entry.splash.clone());
         if let Root::Started { task, .. } = root {
-            self.tasks.set_host(*task, host, true);
+            self.tasks.set_host(*task, host, true, splash);
             return Some(*task);
         }
         let size = self.tasks.opening_size(&crate::packages::bounds_input(a));
-        let task = self.tasks.new_task(p.uid, p.name(), host, size);
+        let task = self.tasks.new_task(p.uid, p.name(), None, size);
+        self.tasks.set_host(task, host, true, splash);
         self.task_added_locked(st, task, p.uid, now);
         // the root's record waits in the Task for the process `host` and is launched at its attach (attach_activities), as any activity of a process that is not attached
         self.atm

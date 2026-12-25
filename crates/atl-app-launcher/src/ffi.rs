@@ -1172,7 +1172,7 @@ impl Vm {
     }
 
     /// `class.method(args)`: a static method returning an int.
-    fn call_static_int(
+    pub(crate) fn call_static_int(
         &self,
         class: JClass,
         method: JMethod,

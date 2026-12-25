@@ -13,6 +13,8 @@ use atl_services_types::installer_output::{Kind, write_frame};
 use super::Parsed;
 use crate::ffi::{JClass, JMethod, JObject, JValue, Vm};
 
+mod splash;
+
 const MAIN: &str = "android.intent.action.MAIN";
 const LAUNCHER: &str = "android.intent.category.LAUNCHER";
 /// DisplayMetrics.DENSITY_XXXHIGH: the largest launcher density, so a bitmap icon is scaled down rather than up.
@@ -109,6 +111,7 @@ impl Parsed {
 /// One candidate's ActivityInfo fields; object fields are local references of the caller's frame.
 struct Activity {
     name: JObject,
+    theme: i32,
     enabled: bool,
     non_localized: JObject,
     label_res: i32,
@@ -121,6 +124,7 @@ struct Infos {
     activities: Vec<Activity>,
     app_non_localized: JObject,
     app_label_res: i32,
+    target_sdk: i32,
     /// the base APK and the splits (a density or language split holds icons and labels)
     apks: Vec<JObject>,
 }
@@ -147,6 +151,7 @@ impl Infos {
         let non_localized = vm.field(ai, c"nonLocalizedLabel", c"Ljava/lang/CharSequence;")?;
         let label_res = vm.field(ai, c"labelRes", c"I")?;
         let icon_res = vm.method(ai, c"getIconResource", c"()I", false)?;
+        let theme_res = vm.method(ai, c"getThemeResource", c"()I", false)?;
         let mut activities = Vec::with_capacity(names.len());
         for i in 0..vm.array_len(list)? {
             let info = vm.array_get(list, i)?;
@@ -157,6 +162,7 @@ impl Infos {
             }
             activities.push(Activity {
                 name: java_name,
+                theme: vm.call_int(info, theme_res, &[], "ActivityInfo.getThemeResource")?,
                 enabled: vm.bool_field(info, enabled)?,
                 non_localized: vm.object_field(info, non_localized)?,
                 label_res: vm.int_field(info, label_res)?,
@@ -189,6 +195,7 @@ impl Infos {
                 )?,
             )?,
             app_label_res: vm.int_field(app, vm.field(application, c"labelRes", c"I")?)?,
+            target_sdk: vm.int_field(app, vm.field(application, c"targetSdkVersion", c"I")?)?,
             apks,
         })
     }
@@ -315,10 +322,12 @@ impl Res {
                 Ok(())
             })?;
         }
-        for p in parcels {
+        self.set_locale(vm, NO_LOCALE)?;
+        for (activity, p) in info.activities.iter().zip(parcels) {
+            vm.frame(|| splash::write(vm, self.res, info, activity, &parcel, p))?;
             write_frame(out, Kind::LauncherActivity, &parcel.finish(vm, p)?)?;
         }
-        self.set_locale(vm, NO_LOCALE)
+        Ok(())
     }
 
     /// One LauncherIcon frame per activity (LauncherActivityInfo.getIcon: the icon resource, else the default activity icon).
@@ -506,6 +515,10 @@ fn png(vm: &Vm, res: JObject, icon: i32, px: i32) -> Result<JObject> {
         &[JValue { i: icon }, JValue { i: ICON_DENSITY }],
         "Resources.getDrawableForDensity",
     )?;
+    drawable_png(vm, drawable, px)
+}
+
+fn drawable_png(vm: &Vm, drawable: JObject, px: i32) -> Result<JObject> {
     ensure!(!drawable.is_null(), "no drawable");
     let config = vm.find_class(c"android/graphics/Bitmap$Config")?;
     let value_of = vm.method(

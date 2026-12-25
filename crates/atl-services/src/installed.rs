@@ -3,11 +3,13 @@
 //! All or nothing: a frame defect, a parcel a codec refuses, bytes left after a value, a missing or second PackageInfo or uses-library frame, or an intents frame naming no component of its kind is an error naming it.
 
 use std::fmt;
+use std::sync::Arc;
 
 use atl_parcelables::android::accounts::AuthenticatorDescription;
 use atl_parcelables::android::content::Intent;
 use atl_parcelables::android::content::pm::{PackageInfo, PackageManager_Property};
 use atl_parcelables::parts::{ParsedIntentInfo, Part, r_typed_list};
+use atl_services_types::compositor_registry::Splash;
 use atl_services_types::installer_output::{FrameError, Kind, frames};
 use binder::StatusCode;
 use binder::binder_impl::{Parcel, UnstructuredParcelable};
@@ -162,6 +164,8 @@ pub struct LauncherActivity {
     pub labels: Vec<(String, String)>,
     /// PNG; None when the installer ran without `--launcher-icons`
     pub icon: Option<Vec<u8>>,
+    /// The theme's starting window, when eligible.
+    pub splash: Option<Arc<Splash>>,
 }
 
 /// One authenticator: the service that declares it and the description read from its XML.
@@ -418,7 +422,7 @@ pub fn decode(data: &[u8]) -> Result<Installed, DecodeError> {
                     },
                 ));
             }
-            Value::Launcher(name, enabled, labels) => {
+            Value::Launcher(name, enabled, labels, splash) => {
                 let bad = || DecodeError::BadLauncher {
                     frame,
                     kind: f.kind,
@@ -445,6 +449,7 @@ pub fn decode(data: &[u8]) -> Result<Installed, DecodeError> {
                         enabled,
                         labels,
                         icon: None,
+                        splash: splash.map(Arc::new),
                     },
                 ));
             }
@@ -591,11 +596,12 @@ enum Value {
     Intents(Option<String>, Vec<Option<ParsedIntentInfo>>),
     Fields(Box<Fields>),
     Authenticator(Option<String>, Box<AuthenticatorDescription>),
-    /// class name, enabled, (locale, label) pairs (None: a negative count)
+    /// class name, enabled, (locale, label) pairs (None: a negative count), starting window
     Launcher(
         Option<String>,
         bool,
         Option<Vec<(Option<String>, Option<String>)>>,
+        Option<Splash>,
     ),
     Icon(Option<String>, Option<Vec<u8>>),
 }
@@ -641,7 +647,19 @@ fn read(p: &Parcel, kind: Kind) -> Result<Value, StatusCode> {
                 ),
                 Err(_) => None,
             };
-            Value::Launcher(name, enabled, labels)
+            let splash = if b.read::<bool>()? {
+                let background: i32 = b.read()?;
+                let icon_background: i32 = b.read()?;
+                Some(Splash {
+                    background: background as u32,
+                    icon_background: icon_background as u32,
+                    icon_dp: b.read()?,
+                    icon: b.read()?,
+                })
+            } else {
+                None
+            };
+            Value::Launcher(name, enabled, labels, splash)
         }
         Kind::LauncherIcon => Value::Icon(b.read()?, b.read()?),
         _ => {
@@ -986,6 +1004,7 @@ mod tests {
             p.write(*locale).expect("locale");
             p.write(*label).expect("label");
         }
+        p.write(&false).expect("splash presence");
         write_frame(out, Kind::LauncherActivity, &p.marshal().expect("marshal")).expect("frame");
     }
 
@@ -1013,6 +1032,7 @@ mod tests {
                     ("de".into(), "Anwendung".into())
                 ],
                 icon: None,
+                splash: None,
             }]
         );
         // 5 bytes: the byte array's padding to 4 must be consumed with it

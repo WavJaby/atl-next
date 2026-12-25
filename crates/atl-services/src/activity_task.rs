@@ -1183,7 +1183,7 @@ impl ActivityTasks {
                 // the Task is the target's and is shown by the process of its root activity, as a window of its own; one not running yet is set when it is started (bind_waiting_start)
                 let task = self.tasks.new_task(target_uid, target_package, None, size);
                 if let Some(p) = &proc {
-                    self.tasks.set_host(task, p.pid, false);
+                    self.tasks.set_host(task, p.pid, false, None);
                 }
                 log(format_args!(
                     "activity start makes task {} {}x{}{} for {component:?} opener={} at={}",

@@ -17,7 +17,7 @@ use crate::tasks::{DisplayChange, TaskId, TaskSize, Tasks};
 use crate::ui_agents::{AppProcess, UiAgents};
 use atl_services_types::compositor_registry::{
     DESCRIPTOR, GET_COMPOSER, GET_DISPLAY, KEY_MAP, REGISTER, REMOVE_TASK, REPORT_MONITOR,
-    SET_BOUNDS, TASK_HANDLE, TASK_INFO,
+    SET_BOUNDS, Splash, TASK_HANDLE, TASK_INFO,
 };
 use atl_services_types::display_model::DisplayModel;
 use atl_services_types::permission::{SHELL_UID, SYSTEM_UID};
@@ -31,6 +31,7 @@ pub struct TaskInfo {
     pub size: TaskSize,
     pub dpi: i32,
     pub package: String,
+    pub splash: Option<Arc<Splash>>,
 }
 
 pub trait ICompositorRegistry: Interface {
@@ -168,7 +169,7 @@ fn dispatch(
     }
     if code == TASK_INFO {
         // no Task: 0 x 0, dpi 0, an empty package and Task 0 (compositor_registry.rs TASK_INFO)
-        let (width, height, dpi, package, task) =
+        let (width, height, dpi, package, task, splash) =
             match service.task_info(ThreadState::get_calling_pid())? {
                 Some(info) => (
                     info.size.width,
@@ -176,14 +177,23 @@ fn dispatch(
                     info.dpi,
                     info.package,
                     info.task.raw(),
+                    info.splash,
                 ),
-                None => (0, 0, 0, String::new(), 0),
+                None => (0, 0, 0, String::new(), 0, None),
             };
         reply.write(&width)?;
         reply.write(&height)?;
         reply.write(&dpi)?;
         reply.write(&package)?;
-        return reply.write(&task);
+        reply.write(&task)?;
+        reply.write(&splash.is_some())?;
+        if let Some(splash) = splash {
+            reply.write(&(splash.background as i32))?;
+            reply.write(&(splash.icon_background as i32))?;
+            reply.write(&splash.icon_dp)?;
+            reply.write(&splash.icon)?;
+        }
+        return Ok(());
     }
     if code == GET_DISPLAY {
         return reply.write(&service.display()?.to_arg());
@@ -378,6 +388,7 @@ impl ICompositorRegistry for Registry {
             size,
             dpi,
             package: self.tasks.package(task).ok_or(StatusCode::BAD_VALUE)?,
+            splash: self.tasks.splash(task, caller_pid),
         }))
     }
 

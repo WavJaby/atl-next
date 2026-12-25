@@ -15,6 +15,7 @@
 //!
 //! - [`Kind::LauncherActivity`], one per activity (aliases included, disabled ones too) with a MAIN + LAUNCHER intent filter: writeString of the class name, writeBoolean of the manifest `enabled`, writeInt n, then n times
 //!   writeString of a locale (BCP-47 tag; the first is empty, the default configuration) and writeString of the label under it (ComponentInfo.loadLabel).
+//!   Then writeBoolean for splash presence. When present: writeInt of the background ARGB, icon background ARGB and icon size in dp, then writeByteArray of its static PNG (null if the drawable could not be rendered).
 //! - [`Kind::LauncherIcon`], only with the installer's `--launcher-icons=<px>`, one per LauncherActivity frame: writeString of the class name, writeByteArray of its icon as a `px` x `px` PNG (LauncherActivityInfo.getIcon).
 //!
 //! The frame layer only splits; atl-services decodes the parcels (`installed`).

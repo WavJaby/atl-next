@@ -18,6 +18,7 @@ pub const SET_BOUNDS: u32 = 2;
 pub const REPORT_MONITOR: u32 = 3;
 /// The transaction a UI-mode app process sends at its compositor's start, before any Java runs: no arguments. Reply: the size its window opens at, width then height (i32, physical pixels), the dpi that size is expressed in (i32, the display's, read with the size), then the package of its Task (String), then the Task's number (i32, tasks.rs TaskId::raw: the window's Task from its birth, named in its SET_BOUNDS and in the UI agent's per-window calls). The Task is its launch's (tasks.rs); the size is that activity's initial bounds (desktop_bounds.rs). The package is the window's app id (atl-composer ui_window). The caller's pid names the process.
 /// A process with no Task (started for a provider, service or receiver) gets 0 x 0, dpi 0, an empty package and Task 0 and opens no window: AOSP shows none for it, and a second toplevel takes the desktop's focus from the app's.
+/// The reply ends with the presence of a [`Splash`] (bool). When present: background ARGB, icon background ARGB and icon size in dp (i32 each), and the optional icon PNG (byte[]).
 pub const TASK_INFO: u32 = 4;
 /// The transaction the shell (AID_SHELL 2000) or system (AID_SYSTEM 1000) uid sends to read an app's display: the app's package (String). Reply: the AOSP exception header (ok, or SECURITY for any other caller: AOSP's SecurityException, as captureDisplay needs READ_FRAME_BUFFER, which only those uids hold here), then the compositor binder of the newest UI-mode launch of that package, or null when there is none.
 pub const GET_COMPOSER: u32 = 5;
@@ -38,44 +39,20 @@ pub const POINTER_PROPERTY: &str = "ro.atl.headless.pointer";
 pub const UI_PROPERTY: &str = "ro.atl.ui";
 /// The system property holding the desktop input adaptations ([`DesktopInput::to_arg`]), read by atl-composer's input. Unset: none, exact AOSP input.
 pub const DESKTOP_INPUT_PROPERTY: &str = "ro.atl.desktop-input";
-/// The system property holding the app's starting window ([`Splash::to_arg`]): what its window shows from its opening, before ART boots, until the app's first frame (AOSP's splash screen, StartingSurfaceController). Unset: the window opens empty (atl-composer `ui_window`).
-pub const SPLASH_PROPERTY: &str = "ro.atl.splash";
 /// The system property holding the debug overlay setting ([`OverlayMode`]), read by atl-composer's overlay. Unset: off.
 pub const OVERLAY_PROPERTY: &str = "ro.atl.overlay";
 
-/// The starting window's content, from the launcher activity's theme (`windowSplashScreenBackground`, else `windowBackground`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Content resolved from the launch activity's theme. Both colors are Android color ints (ARGB).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Splash {
-    /// The background, an Android colour int (ARGB).
+    /// The window background.
     pub background: u32,
-}
-
-impl Splash {
-    /// `background=#AARRGGBB`; later keys join it `;`-separated, as [`DesktopInput::to_arg`]'s parts.
-    pub fn to_arg(&self) -> String {
-        format!("background=#{:08X}", self.background)
-    }
-
-    /// [`Splash::to_arg`]'s form: the background required, once, eight hex digits.
-    pub fn parse_arg(s: &str) -> Result<Splash, String> {
-        let bad = || format!("{s}: not background=#AARRGGBB");
-        let mut background = None;
-        for part in s.split(';') {
-            match part.split_once('=') {
-                Some(("background", v)) if background.is_none() => {
-                    let hex = v
-                        .strip_prefix('#')
-                        .filter(|h| h.len() == 8)
-                        .ok_or_else(bad)?;
-                    background = Some(u32::from_str_radix(hex, 16).map_err(|_| bad())?);
-                }
-                _ => return Err(bad()),
-            }
-        }
-        Ok(Splash {
-            background: background.ok_or_else(bad)?,
-        })
-    }
+    /// The separate background under the icon, or transparent.
+    pub icon_background: u32,
+    /// The bounds of the icon in density-independent pixels.
+    pub icon_dp: i32,
+    /// The icon's static PNG, absent if it could not be rendered in the installer.
+    pub icon: Option<Vec<u8>>,
 }
 
 /// Desktop input adaptations: what a desktop lacks that a phone has, emulated with what it has. Each is a switch; off is exact AOSP behaviour.
@@ -360,19 +337,5 @@ mod tests {
         for bad in ["true", "false", "", "ON"] {
             assert!(bad.parse::<OverlayMode>().is_err(), "{bad:?}");
         }
-    }
-
-    /// The colour int's hex digits are its bytes A, R, G, B in order; the form is strict.
-    #[test]
-    fn splash_round_trips() {
-        let s = Splash {
-            background: 0xFF20_4080,
-        };
-        assert_eq!(s.to_arg(), "background=#FF204080");
-        assert_eq!(Splash::parse_arg(&s.to_arg()), Ok(s));
-        assert!(Splash::parse_arg("background=#204080").is_err());
-        assert!(Splash::parse_arg("background=#FF204080;background=#FF204080").is_err());
-        assert!(Splash::parse_arg("icon=x").is_err());
-        assert!(Splash::parse_arg("").is_err());
     }
 }
