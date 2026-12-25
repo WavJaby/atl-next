@@ -234,8 +234,10 @@ fn see_through_check(pictures: &Mutex<capture::Seen>, app: &str) -> Result<Strin
     let want = picture(&l, UNDER_SUB);
     let mut wrong = shot
         .rgba
-        .chunks_exact(4)
-        .zip(want.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(want.as_chunks::<4>().0)
         .enumerate()
         .filter(|(_, (g, w))| g.iter().zip(*w).any(|(g, w)| g.abs_diff(*w) > 1));
     if let Some((i, (got, want))) = wrong.next() {
