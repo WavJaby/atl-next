@@ -152,6 +152,7 @@ impl Stage<'_> {
                     format!("--package={}", req.package),
                 ],
                 target_sdk: req.target_sdk,
+                disabled_compat_changes: req.disabled_compat_changes.clone(),
                 instruction_set: req.instruction_set.clone(),
                 app_data_dir: data,
                 class: req.entry_point.clone(),

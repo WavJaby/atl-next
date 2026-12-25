@@ -195,6 +195,8 @@ pub fn runtime() -> Goals {
         crate::native::SEPOLICY_GOAL,
         // the flag storage every run places in /metadata/aconfig (atld_run `aconfig_storage_rows`)
         crate::native::ACONFIG_STORAGE_GOAL,
+        // the compat change lists every run places in /system/etc/compatconfig (atld_run `compat_config_rows`): the services refuse to start without them
+        crate::native::COMPAT_CONFIG_GOAL,
     ])
     .with(Goals::host(&EXTRACTOR_PLUGINS))
     .with(Goals::host(&PLATFORM_LIBRARIES))
