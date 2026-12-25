@@ -594,6 +594,20 @@ public class ParcelTruth {
         check("SafetyCenterData:default", new android.safetycenter.SafetyCenterData.Builder(unknown).build(), android.safetycenter.SafetyCenterData.CREATOR);
         android.safetycenter.SafetyCenterStatus scanning = new android.safetycenter.SafetyCenterStatus.Builder("Scanning", "summary").setSeverityLevel(android.safetycenter.SafetyCenterStatus.OVERALL_SEVERITY_LEVEL_OK).setRefreshStatus(android.safetycenter.SafetyCenterStatus.REFRESH_STATUS_DATA_FETCH_IN_PROGRESS).build();
         check("SafetyCenterData:status", new android.safetycenter.SafetyCenterData.Builder(scanning).build(), android.safetycenter.SafetyCenterData.CREATOR);
+        // atl-services time_detector.rs and time_zone_detector.rs: neighbouring fields differ, so a swapped pair shows
+        android.os.UserHandle user = android.os.UserHandle.of(10);
+        check("TimeCapabilitiesAndConfig", new android.app.time.TimeCapabilitiesAndConfig(
+                new android.app.time.TimeCapabilities.Builder(user).setConfigureAutoDetectionEnabledCapability(android.app.time.Capabilities.CAPABILITY_NOT_SUPPORTED).setSetManualTimeCapability(android.app.time.Capabilities.CAPABILITY_NOT_ALLOWED).build(),
+                new android.app.time.TimeConfiguration.Builder().setAutoDetectionEnabled(true).build()), android.app.time.TimeCapabilitiesAndConfig.CREATOR);
+        check("TimeZoneCapabilitiesAndConfig", new android.app.time.TimeZoneCapabilitiesAndConfig(
+                new android.app.time.TimeZoneDetectorStatus(android.app.time.DetectorStatusTypes.DETECTOR_STATUS_RUNNING,
+                        new android.app.time.TelephonyTimeZoneAlgorithmStatus(android.app.time.DetectorStatusTypes.DETECTION_ALGORITHM_STATUS_NOT_SUPPORTED),
+                        new android.app.time.LocationTimeZoneAlgorithmStatus(android.app.time.DetectorStatusTypes.DETECTION_ALGORITHM_STATUS_RUNNING,
+                                android.app.time.LocationTimeZoneAlgorithmStatus.PROVIDER_STATUS_NOT_READY, null, android.app.time.LocationTimeZoneAlgorithmStatus.PROVIDER_STATUS_NOT_PRESENT, null)),
+                new android.app.time.TimeZoneCapabilities.Builder(user).setConfigureAutoDetectionEnabledCapability(android.app.time.Capabilities.CAPABILITY_NOT_SUPPORTED).setUseLocationEnabled(true)
+                        .setConfigureGeoDetectionEnabledCapability(android.app.time.Capabilities.CAPABILITY_NOT_APPLICABLE).setSetManualTimeZoneCapability(android.app.time.Capabilities.CAPABILITY_NOT_ALLOWED)
+                        .setConfigureNotificationsEnabledCapability(android.app.time.Capabilities.CAPABILITY_POSSESSED).build(),
+                new android.app.time.TimeZoneConfiguration.Builder().setAutoDetectionEnabled(true).setGeoDetectionEnabled(false).setNotificationsEnabled(true).build()), android.app.time.TimeZoneCapabilitiesAndConfig.CREATOR);
 
         selfTests(config, intent, entries);
         System.out.println("pt summary " + failures + " failed");

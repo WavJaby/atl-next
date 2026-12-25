@@ -30,7 +30,8 @@ import java.util.List;
  * GRANT_RUNTIME_PERMISSIONS, a signature permission defined by package android: self GRANTED. The control, org.atl.signingfixture (testkey, same permission request), is installed
  * beside it: DENIED. "control installed" shows the control is there, so DENIED is not a missing package. Row `privapp` places this package (platform- or testkey-signed) in
  * /product/priv-app and reads its verdict of CHANGE_COMPONENT_ENABLED_STATE (signature|privileged, defined by android), which follows the privapp-permissions allowlist.
- * Row `privapp` also reads netstats: PACKAGE_USAGE_STATS (signature|privileged|appop) follows the same allowlist, its app op left at the default.
+ * Row `privapp` also reads netstats: PACKAGE_USAGE_STATS (signature|privileged|appop) follows the same allowlist, its app op left at the default;
+ * and the time and time zone capabilities: MANAGE_TIME_AND_ZONE_DETECTION (signature|privileged), the same allowlist.
  * Row `user-partition` reads the same verdict from a per-user partition source, plus the system flag and sourceDir (`system`) and a write to the sourceDir (`write`).
  */
 public class Main extends Activity {
@@ -67,8 +68,27 @@ public class Main extends Activity {
         }
         Log.i(TAG, "control " + PERMISSION + " " + verdict(getPackageManager().checkPermission(PERMISSION, CONTROL)));
         netStats();
+        timeDetection("getTimeCapabilitiesAndConfig");
+        timeDetection("getTimeZoneCapabilitiesAndConfig");
         rollback();
         finish(); // Theme.NoDisplay requires it before onResume
+    }
+
+    /** A no-argument TimeManager call (a system API, so by reflection) as a setup wizard makes it: the answer's configuration is read unchecked, so a null answer logs "failed". */
+    private void timeDetection(String method) {
+        try {
+            Object answer = call(getSystemService("time_manager"), method);
+            if (answer == null) {
+                Log.i(TAG, method + " SecurityException");
+                return;
+            }
+            Object configuration = answer.getClass().getMethod("getConfiguration").invoke(answer);
+            // reading one setting unparcels the configuration's Bundle, whose toString then names every setting
+            configuration.getClass().getMethod("isAutoDetectionEnabled").invoke(configuration);
+            Log.i(TAG, method + " " + answer);
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            Log.i(TAG, method + " failed " + e);
+        }
     }
 
     /**

@@ -6,7 +6,7 @@
 //! - its sandbox reads that file (the product partition is bound into every app) and a write there fails EROFS (bound read-only);
 //! - row `platform`: package `android` (framework-res, scanned from /system/framework) is uid 1000, FLAG_SYSTEM, at that path, signed by the platform role (`getPackageInfo("android", GET_SIGNING_CERTIFICATES)` in the fixture).
 //! - row `signature` (`signature_arm`): a platform-signed fixture (java/platform-fixture) holds package android's signature permission GRANT_RUNTIME_PERMISSIONS; a testkey-signed control does not.
-//! - row `privapp` (`privapp_arm`): the same fixture in /product/priv-app holds android's signature|privileged CHANGE_COMPONENT_ENABLED_STATE only by the product privapp allowlist, and with it MANAGE_ROLLBACKS reads the rollback service (no rollbacks, a commit reported unavailable); no row fails the start.
+//! - row `privapp` (`privapp_arm`): the same fixture in /product/priv-app holds android's signature|privileged CHANGE_COMPONENT_ENABLED_STATE only by the product privapp allowlist, and with it MANAGE_ROLLBACKS reads the rollback service (no rollbacks, a commit reported unavailable) and MANAGE_TIME_AND_ZONE_DETECTION the time and time zone capabilities; no row fails the start.
 //! - row `install-session` (`install_session_arm`): a store in /product/priv-app (testdata/session-installer) reads another app's process state, usage history and storage sizes while it is on screen
 //!   (testdata/usage-target), abandons one PackageInstaller session, installs a base + split APK through another, hears
 //!   PACKAGE_ADDED and STATUS_SUCCESS, and the installed app, started as the desktop's launcher does (atld control `start`), runs with its split. Then, with the store on screen, it updates the installed
@@ -1733,6 +1733,33 @@ fn netstats_lines(app: &str, device: &str) -> bool {
     .all(|l| app.contains(&format!("{PLATFORM_MODULE}: {l}")))
 }
 
+/// The fixture's TimeManager answers for a user 0 holder of MANAGE_TIME_AND_ZONE_DETECTION on a device whose clock and zone the host owns, as fragments of each answer's toString: AOSP's ConfigurationInternal
+/// (timedetector, timezonedetector) without automatic detection and with the user not allowed to set either (10 not supported, 20 not allowed), the configurations at their settings' defaults.
+fn time_detection_answered(app: &str) -> bool {
+    let line = |method: &str, fragments: &[&str]| {
+        let start = format!("{PLATFORM_MODULE}: {method} ");
+        app.lines()
+            .any(|l| l.contains(&start) && fragments.iter().all(|f| l.contains(f)))
+    };
+    line(
+        "getTimeCapabilitiesAndConfig",
+        &[
+            "TimeCapabilities{mUserHandle=UserHandle{0}, mConfigureAutoDetectionEnabledCapability=10, mSetManualTimeCapability=20}",
+            "autoDetectionEnabled=true",
+        ],
+    ) && line(
+        "getTimeZoneCapabilitiesAndConfig",
+        &[
+            "TimeZoneDetectorStatus{mDetectorStatus=NOT_SUPPORTED, mTelephonyTimeZoneAlgorithmStatus=TelephonyTimeZoneAlgorithmStatus{mAlgorithmStatus=NOT_SUPPORTED}, ",
+            "LocationTimeZoneAlgorithmStatus{mAlgorithmStatus=NOT_SUPPORTED, mPrimaryProviderStatus=NOT_PRESENT, mPrimaryProviderReportedStatus=null, mSecondaryProviderStatus=NOT_PRESENT, mSecondaryProviderReportedStatus=null}",
+            "mUserHandle=UserHandle{0}, mConfigureAutoDetectionEnabledCapability=10, mUseLocationEnabled=true, mConfigureGeoDetectionEnabledCapability=10, mSetManualTimeZoneCapability=20, mConfigureNotificationsEnabledCapability=10}",
+            "autoDetectionEnabled=true",
+            "geoDetectionEnabled=false",
+            "notificationsEnabled=true",
+        ],
+    )
+}
+
 /// Row `privapp` (system-packages SP5-3): android's signature|privileged CHANGE_COMPONENT_ENABLED_STATE for the fixture in /product/priv-app, by the product privapp allowlist under
 /// ro.control_privapp_permissions=enforce (expected values from AOSP restorePermissionState :2767-2772 and checkPrivilegedPermissionAllowlist :3262-3317): allowed -> GRANTED for the platform-signed
 /// build (signer rule) and the debug-key build (privileged branch only); denied -> DENIED for both (the allowlist gates both); no row -> the services fail to start, naming package and permission.
@@ -1799,6 +1826,10 @@ fn privapp_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
             format!("row privapp: {signer}-signed priv-app reads an empty netstats device summary"),
             !left.exited && netstats_lines(&left.app, "rx=0 tx=0 uid=-1"),
         ));
+        checks.push((
+            format!("row privapp: {signer}-signed priv-app reads the time and time zone capabilities: no detection, not settable"),
+            !left.exited && time_detection_answered(&left.app),
+        ));
         let left = privapp_run(
             root,
             args,
@@ -1823,6 +1854,16 @@ fn privapp_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
         checks.push((
             format!("row privapp: deny-permission, {signer}-signed priv-app is refused the netstats device summary, not its own uid's"),
             !left.exited && netstats_lines(&left.app, "SecurityException"),
+        ));
+        checks.push((
+            format!("row privapp: deny-permission, {signer}-signed priv-app is refused the time and time zone capabilities"),
+            !left.exited
+                && ["getTimeCapabilitiesAndConfig", "getTimeZoneCapabilitiesAndConfig"]
+                    .iter()
+                    .all(|m| {
+                        left.app
+                            .contains(&format!("{PLATFORM_MODULE}: {m} SecurityException"))
+                    }),
         ));
     }
     let left = privapp_run(root, args, work, "none-platform", &platform, None)?;
