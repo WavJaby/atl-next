@@ -9,24 +9,16 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
+use atl_broker::ca_trust::LOCATIONS;
 use md5::{Digest, Md5};
 
-/// The distro bundles, first existing wins: Debian/Ubuntu (and the compat link on Arch, Gentoo), Arch's p11-kit extract, Fedora/RHEL, openSUSE, Alpine.
-pub const BUNDLES: [&str; 5] = [
-    "/etc/ssl/certs/ca-certificates.crt",
-    "/etc/ca-certificates/extracted/tls-ca-bundle.pem",
-    "/etc/pki/tls/certs/ca-bundle.crt",
-    "/etc/ssl/ca-bundle.pem",
-    "/etc/ssl/cert.pem",
-];
-
-/// The first of [`BUNDLES`] that exists.
+/// The first bundle file of [`LOCATIONS`] that exists.
 pub fn distro_bundle() -> Result<PathBuf> {
-    BUNDLES
+    LOCATIONS
         .iter()
         .map(PathBuf::from)
         .find(|p| p.is_file())
-        .with_context(|| format!("no CA bundle at any of {BUNDLES:?}"))
+        .with_context(|| format!("no CA bundle file at any of {LOCATIONS:?}"))
 }
 
 /// One DER certificate of a bundle with its store file name.
