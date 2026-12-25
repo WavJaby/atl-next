@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! java.lang.CharSequence as AIDL passes it (TextUtils.writeToParcel / CHAR_SEQUENCE_CREATOR, android/text/TextUtils.java:805-845): plain text is kind 1 + String8; Spanned text is kind 0 + String8 +
-//! its spans + a 0 terminator. Modelled: plain text, and Spanned text without spans; a span is refused (`r_char_sequence`). The in-app IME sends composing and committed text this way
+//! its spans + a 0 terminator. Modelled: the text; spans are read past and dropped (`r_char_sequence`). The in-app IME sends composing and committed text this way
 //! (IRemoteInputConnection setComposingText / commitText).
 
 use crate::parcel::*;
