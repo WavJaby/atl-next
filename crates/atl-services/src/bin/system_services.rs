@@ -29,6 +29,7 @@ use atl_services::package_state::PackageUserStates;
 use atl_services::packages::{PackageRecord, PackageTable, Packages, Permissions};
 use atl_services::process_control::ControlSocket;
 use atl_services::ui_agents::UiAgents;
+use atl_services_types::compat_config::CompatConfig;
 use atl_services_types::compositor_registry;
 use atl_services_types::default_permissions::DefaultGrants;
 use atl_services_types::display_model::{Declaration, DisplayModel};
@@ -397,6 +398,11 @@ fn main() -> Result<()> {
         Some(root) => SystemConfig::read(root)?,
         None => SystemConfig::default(),
     };
+    // the platform's compat changes: each app process starts with the ones its target SDK disables
+    let compat = match &a.partitions {
+        Some(root) => CompatConfig::read(root)?,
+        None => CompatConfig::default(),
+    };
     // the partitions' default-permissions files (DefaultPermissionGrantPolicy's exceptions), applied to the boot's permission states
     let default_grants = match &a.partitions {
         Some(root) => DefaultGrants::read(root)?,
@@ -512,6 +518,7 @@ fn main() -> Result<()> {
         notices.clone(),
         a.hw_timeouts,
         implicit_broadcasts,
+        compat,
         Arc::clone(&power_save),
     );
     // the desktop's colour scheme while apps run: atld answers each wait at the next change (control `NightChange`, its own lane), and the activity manager tells the apps as the global configuration changes (UiModeManagerService)

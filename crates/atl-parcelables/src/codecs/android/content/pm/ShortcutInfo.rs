@@ -2,7 +2,7 @@
 //! android.content.pm.ShortcutInfo (content/pm/ShortcutInfo.java writeToParcel :2415-2470 / ShortcutInfo(Parcel) :2353-2412): the key fields (user, id, package, activity, flags, icon res id, timestamp,
 //! disabled reason), then an int 0 (key fields only: FLAG_KEY_FIELDS_ONLY) or 1 and the rest: icon, title/text/disabled message (CharSequence + res id each), intents and their persistable extras
 //! (writeParcelableArray), rank, extras, bitmap path, four res names, categories (count + String8s, 0 = null), persons, locus id, icon uri, starting theme, excluded surfaces, capability bindings (writeMap).
-//! Nested forms: writeParcelable = class name (String16) + body, null = a null String16. Not modelled, refused (counted): Spanned text with spans, an Icon with a tint list or of TYPE_DATA, a non-empty
+//! Nested forms: writeParcelable = class name (String16) + body, null = a null String16. Spanned text is read as its text, spans dropped. Not modelled, refused (counted): an Icon with a tint list or of TYPE_DATA, a non-empty
 //! capability-binding map; a bitmap Icon is read past (Bitmap reader) and cannot be written back (ShortcutService clears it on accept, `saveIconAndFixUpShortcutLocked`).
 
 use crate::codecs::android::content::Intent::Intent;

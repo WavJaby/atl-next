@@ -392,6 +392,30 @@ fn aconfig_storage_rows(out: &Path) -> Result<Vec<(PathBuf, String)>> {
     Ok(rows)
 }
 
+/// The compat change lists (converter goal atl-compat-config, `<out>/gen/compatconfig`) where the services' PlatformCompat part reads them. Every [`Runtime`] places them.
+fn compat_config_rows(out: &Path) -> Result<Vec<(PathBuf, String)>> {
+    let built = out.join("gen/compatconfig");
+    let mut rows = std::fs::read_dir(&built)
+        .with_context(|| {
+            format!(
+                "missing input {} (xtask native builds goal atl-compat-config)",
+                built.display()
+            )
+        })?
+        .map(|e| {
+            let name = e?.file_name();
+            let name = name.to_str().context("config file name is not UTF-8")?;
+            Ok((
+                built.join(name),
+                format!("{}/{name}", atl_android_paths::COMPAT_CONFIG),
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(!rows.is_empty(), "no compat config in {}", built.display());
+    rows.sort();
+    Ok(rows)
+}
+
 /// The converter's AOSP SettingsProvider at its Soong install path, as a device's /system always has it: the system scan finds it (priv-app: privileged) and the `settings` authority is served by its
 /// own process, started at the first getContentProvider. Every [`Runtime`] places it (PhoneWindow's constructor reads Settings.Global, so any Activity needs it); not in [`platform_rows`], whose
 /// native-load layout reads no APK.
@@ -1221,6 +1245,7 @@ impl Runtime {
         platform_files.push(webview_provider_row(&out)?);
         platform_files.extend(sepolicy_rows(&out)?);
         platform_files.extend(aconfig_storage_rows(&out)?);
+        platform_files.extend(compat_config_rows(&out)?);
         for (file, _) in atl::KEYBOARD_FILES {
             let path = keychars.join(file);
             ensure!(path.is_file(), "missing input {}", path.display());

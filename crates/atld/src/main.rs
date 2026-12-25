@@ -2722,6 +2722,7 @@ impl Host {
                 Some(&req.package),
             ),
             target_sdk: req.target_sdk,
+            disabled_compat_changes: req.disabled_compat_changes.clone(),
             instruction_set: req.instruction_set.clone(),
             // ART's native bridge gets it as zygote's specialization hands it (patches/aosp/art 0003: its code cache there); ignored when no bridge is loaded
             app_data_dir: app_data_dir(&req.package),

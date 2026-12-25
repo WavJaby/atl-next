@@ -2,6 +2,7 @@
 //! Gate after `xtask native`'s build: no converter-built glibc-side shared library reaches a strong definition of its own through a dynamic relocation.
 //! Such a relocation is resolved by ld.so's scope search, global scope first, so any library already in the global scope that defines the same name takes the reference over (seen: GTK's GL renderer put Mesa's libLLVM in the global scope before ART loaded; libart bound LLVM's `__jit_debug_descriptor` and aborted).
 //! A device cannot hit this: its linker namespaces keep foreign libraries out. Here the converter links glibc-side shared libraries `-Bsymbolic-non-weak` (bp2ninja ninja.go `selfBind`); the gate checks the class on the built files, whatever the host loads.
+//! A strong TLS definition is in the class even when bound: lld < 23 then writes its offset at link time but leaves the module (`DTPMOD64`) to that search, so another library's definition gives this one's offset into the other's TLS block (llvm-project#207881). The definition has to stay unexported (bp2ninja cc.go `rustLocal` for Rust's).
 //! Weak and non-default-visibility definitions are not checked: weak ones are meant to lose to a provided library's strong one (provided_gate.rs), hidden/protected ones already bind locally.
 
 use std::collections::BTreeSet;
@@ -84,7 +85,8 @@ fn self_refs(data: &[u8]) -> Result<Option<Vec<String>>> {
         let SymbolFlags::Elf { st_info, st_other } = sym.flags() else {
             continue;
         };
-        if sym.is_definition()
+        // any symbol type: `is_definition` would drop TLS ones (it takes functions, objects and sized untyped symbols only)
+        if !sym.is_undefined()
             && st_info.st_bind() == elf::STB_GLOBAL
             && st_other.visibility() == elf::STV_DEFAULT
         {
@@ -134,6 +136,35 @@ mod tests {
             Some(vec!["strong_d".to_owned(), "strong_f".to_owned()])
         );
         assert_eq!(bound, Some(Vec::new()));
+    }
+
+    /// A strong TLS variable under the converter's flag: exported -> its module is still looked up by name and reported; hidden -> not. Built with the converter's link driver, whose lld (19) writes that mixed pair; from lld 23 on the exported one is bound too and the first expectation becomes empty.
+    #[test]
+    fn exported_tls_definition_fails_until_hidden() {
+        let dir = std::env::temp_dir().join(format!("selfbind-gate-tls-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let build = |visibility: &str| {
+            let (src, so) = (dir.join("t.c"), dir.join("t.so"));
+            std::fs::write(
+                &src,
+                format!("__attribute__((visibility(\"{visibility}\"))) __thread long tls_d; long *pt(void) {{ return &tls_d; }}\n"),
+            )
+            .unwrap();
+            let status = std::process::Command::new("clang-19")
+                .args(["-fuse-ld=lld", "-fPIC", "-shared", "-O1"])
+                .arg("-Wl,-Bsymbolic-non-weak")
+                .arg(&src)
+                .arg("-o")
+                .arg(&so)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            self_refs(&std::fs::read(&so).unwrap()).unwrap()
+        };
+        let (exported, hidden) = (build("default"), build("hidden"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(exported, Some(vec!["tls_d".to_owned()]));
+        assert_eq!(hidden, Some(Vec::new()));
     }
 
     fn graph(artifacts: &[(&str, &str)]) -> Graph {

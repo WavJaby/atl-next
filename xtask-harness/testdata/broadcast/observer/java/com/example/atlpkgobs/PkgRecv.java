@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package com.example.atlpkgobs;
 
+import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -16,6 +17,13 @@ public class PkgRecv extends BroadcastReceiver {
     @Override
     public void onReceive(Context c, Intent i) {
         Log.i(TAG, row(i));
+        // no mutability flag: PENDING_INTENT_EXPLICIT_MUTABILITY_REQUIRED (@EnabledAfter R) is off for this targetSdk 25 app
+        try {
+            PendingIntent.getBroadcast(c, 0, new Intent(c, PkgRecv.class), 0);
+            Log.i(TAG, "unflagged pending ok");
+        } catch (IllegalArgumentException e) {
+            Log.i(TAG, "unflagged pending refused: " + e.getMessage());
+        }
     }
 
     /**

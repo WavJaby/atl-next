@@ -296,6 +296,9 @@ rule srcjar
 rule logtags
   command = PYTHONDONTWRITEBYTECODE=1 python3 $script -o $out $in
   description = logtags $in
+rule compat_config
+  command = PYTHONDONTWRITEBYTECODE=1 python3 $script --jar $in --device-config $out
+  description = compat config $out
 rule jproto
   command = rm -rf $tmp $tmp.d && mkdir -p $tmp $tmp.d && $cmds && awk 1 $tmp.d/*.d > $out.d && $soongzip -srcjar -write_if_changed -o $out -C $tmp -D $tmp && rm -rf $tmp $tmp.d
   depfile = $out.d

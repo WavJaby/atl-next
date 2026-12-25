@@ -134,6 +134,8 @@ impl Args {
 
 /// The converter goal that writes the shipped containers' aconfig storage, `<out>/gen/aconfig-storage` laid out as /metadata/aconfig (tools/bp2ninja aconfig.go).
 pub const ACONFIG_STORAGE_GOAL: &str = "atl-aconfig-storage";
+/// The converter goal that writes the boot classpath's compat change lists, `<out>/gen/compatconfig/<module>.xml` (tools/bp2ninja compatconfig.go).
+pub const COMPAT_CONFIG_GOAL: &str = "atl-compat-config";
 /// The converter's native bridge goal that generates the guest linker's platform graph with the pinned linkerconfig: `ld.config.<arch>.txt` in the goal's nb module dir (tools/bp2ninja linkerconfig.go).
 pub const LINKERCONFIG_GOAL: &str = "atl-linkerconfig";
 /// A tool flag's value, else the binary of its deps.toml row.

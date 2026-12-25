@@ -49,7 +49,7 @@ const MAX_INTERVAL_MS: i64 = 365 * INTERVAL_DAY_MS;
 /// AlarmManager.java :291 ENABLE_USE_EXACT_ALARM and :301 SCHEDULE_EXACT_ALARM_DENIED_BY_DEFAULT (targetSdk T); :266 REQUIRE_EXACT_ALARM_PERMISSION is targetSdk S (uid_state::SDK_S).
 const SDK_T: i32 = 33;
 /// The targetSdk a package the services do not know reads as: the platform's own (the set path's rule).
-const SDK_CURRENT: i32 = 36;
+pub(crate) const SDK_CURRENT: i32 = 36;
 /// AppOpsManager.OP_SCHEDULE_EXACT_ALARM (app_ops.rs row 107).
 const OP_SCHEDULE_EXACT_ALARM: i32 = 107;
 const USE_EXACT_ALARM: &str = "android.permission.USE_EXACT_ALARM";
