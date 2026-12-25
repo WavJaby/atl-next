@@ -1520,9 +1520,12 @@ impl Runtime {
     /// Also places the QEMU engine of foreign guest ISA `isa` (test images only, [`qemu_engine_files`]): `xtask qemu --pic` of its arch for this run's host (built when stale), the engine `.so` linked from it and the boot executable, kept under `<qemu dir>/app-engine`.
     pub fn with_qemu_engine(mut self, root: &Path, isa: &str) -> Result<Self> {
         let b = crate::qemu::plan_on(root, isa, Some(&self.host), None, true)?;
-        crate::qemu::execute(root, &b)?;
+        crate::qemu::objects(root, &b)?;
         let dir = b.dir.join("app-engine");
         let so = crate::qemu_spike::engine_so_file(root, &b, &dir)?;
+        if let Some(c) = &b.cross {
+            crate::qemu::isa_gate_cross(root, c, &so, "engine-so")?;
+        }
         let boot = crate::qemu::boot_exe(root, &b, &dir)?;
         self.platform_files
             .extend(qemu_engine_files(isa, &so, &boot));

@@ -462,7 +462,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         args.out.as_deref(),
         true,
     )?;
-    qemu::execute(root, &b)?;
+    qemu::objects(root, &b)?;
     if let Some(c) = &b.cross {
         return cross_engine_so(root, &b, c);
     }

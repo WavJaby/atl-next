@@ -68,7 +68,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         }
     }
 
-    qemu::execute(root, &b)?;
+    qemu::objects(root, &b)?;
     let so = qemu_spike::engine_so_file(root, &b, &dir.join("engine"))?;
     let linker = args.nb.join("native_bridge_guest_linker/linker64");
     let vdso = args

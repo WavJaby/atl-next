@@ -150,7 +150,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         return callbacks(root, args);
     }
     let b = qemu::plan(root, &args.arch, args.out.as_deref(), true)?;
-    qemu::execute(root, &b)?;
+    qemu::objects(root, &b)?;
     let dir = b.dir.join("qemu-linker");
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let so = qemu_spike::engine_so_file(root, &b, &dir.join("engine"))?;
@@ -403,7 +403,7 @@ fn probe_env(
         return Ok((dir, None));
     }
     let b = qemu::plan(root, &args.arch, args.out.as_deref(), true)?;
-    qemu::execute(root, &b)?;
+    qemu::objects(root, &b)?;
     let dir = b.dir.join(qemu_sub);
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let so = qemu_spike::engine_so_file(root, &b, &dir.join("engine"))?;

@@ -5,7 +5,9 @@
 //! Build: QEMU's own `configure` (meson underneath) into `<out>/qemu/<target>-linux-user/build`, then ninja for `qemu-<target>` alone.
 //! `--pic`: the same build with `-fPIC` into `<target>-linux-user-pic`, the objects the spike library links (qemu-spike).
 //! Compilers: the `clang` deps row as host compiler (the converter's toolchain, as BoringSSL's recipe); the NDK clang wrapper of the arch's triple as guest compiler for `tests/tcg` (qemu_gate.rs). One build dir serves both gates.
-//! Traps: configure's default download fetches PyPI wheels into `src/qemu/python/wheels` and meson wraps into `src/qemu/subprojects/`, both git-ignored, so the checkout stays clean. `--disable-download` is refused unless `subprojects/keycodemapdb` exists, which the pin does not check out.
+//! Traps: configure's default download fetches PyPI wheels into the source tree's `python/wheels` and meson wraps into its `subprojects/`, both git-ignored: [`sync_tree`] leaves them, and they travel with the build dir. `--disable-download` is refused unless `subprojects/keycodemapdb` exists, which the pin does not check out.
+//! Source tree: QEMU is configured on [`Build::tree`], the pinned checkout's files at one path inside the build dir ([`sync_tree`]), not on the checkout: a task copy's own path is new per branch, so it reconfigured and recompiled everything on each landing.
+//! `native` and the harness link the engine `.so` from the PIC build's objects ([`objects`]); the executable is one more full-LTO link (over a minute, one core), built only for who runs it ([`execute`]).
 //! A changed configuration wipes the build dir (stamp `configure.args`); an interrupted configure leaves no stamp, so the next run starts over.
 
 use std::fs::File;
@@ -37,6 +39,10 @@ const DIR: &str = "qemu";
 const GUEST_LIBS: [&str; 2] = ["libpthread.a", "librt.a"];
 /// Written once configure succeeds: the arguments it ran with. Any other text wipes the build dir.
 const STAMP: &str = "configure.args";
+/// The source tree's dir, beside the targets' dirs ([`Build::tree`]).
+const TREE: &str = "src";
+/// The git tree object [`Build::tree`] holds, written once a sync succeeds.
+const TREE_STAMP: &str = "src.tree";
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -125,6 +131,16 @@ impl Build {
     /// The executable's name: `qemu-aarch64`.
     pub fn exe_name(&self) -> String {
         format!("qemu-{}", self.target)
+    }
+
+    /// The dir all targets of this host share: `<host out>/qemu`.
+    fn shared(&self) -> &Path {
+        self.dir.parent().expect("a target dir lies in <out>/qemu")
+    }
+
+    /// The source tree QEMU is built from: [`Build::src`]'s tracked files ([`sync_tree`]).
+    fn tree(&self) -> PathBuf {
+        self.shared().join(TREE)
     }
 
     /// QEMU's meson build dir.
@@ -309,12 +325,53 @@ fn pinned(root: &Path) -> Result<(PathBuf, String)> {
     Ok((src, version.to_owned()))
 }
 
-/// The stamp text of this configuration. It names the source dir too: build.ninja holds the source paths, so a task copy's build dir must not be reused from `src/qemu`.
+/// Brings [`Build::tree`] to `src`'s HEAD (which `patch::preflight` found clean). git rewrites only files whose content differs, so the others keep their mtimes and ninja recompiles what changed, whatever checkout the last sync read.
+/// The index is refreshed first: a copied build dir has other inodes, and `read-tree --reset` rewrites every entry whose stat differs.
+/// The stamp is removed before the work and written after it, so an interrupted sync runs again.
+fn sync_tree(b: &Build) -> Result<()> {
+    let want = git(Some(&b.src), &["rev-parse", "HEAD^{tree}"])?;
+    let shared = b.shared();
+    std::fs::create_dir_all(shared)?;
+    // gates of one check run come here at once
+    let lock = File::create(shared.join("src.lock"))?;
+    lock.lock().context("locking QEMU's source tree")?;
+    let stamp = shared.join(TREE_STAMP);
+    if std::fs::read_to_string(&stamp).ok().as_deref() == Some(want.as_str()) {
+        return Ok(());
+    }
+    remove_if_present(&stamp)?;
+    let tree = b.tree();
+    std::fs::create_dir_all(&tree)?;
+    let run = |args: &[&str]| {
+        Command::new("git")
+            .arg("-C")
+            .arg(&b.src)
+            .arg("--work-tree")
+            .arg(&tree)
+            .args(args)
+            .env("GIT_INDEX_FILE", shared.join("src.index"))
+            .output()
+            .with_context(|| format!("running git {}", args.join(" ")))
+    };
+    // exits 1 when an entry differs: read-tree settles it
+    run(&["update-index", "-q", "--refresh"])?;
+    let out = run(&["read-tree", "--reset", "-u", &want])?;
+    ensure!(
+        out.status.success(),
+        "QEMU source tree {}: {}",
+        tree.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::write(&stamp, want)?;
+    Ok(())
+}
+
+/// The stamp text of this configuration. It names the source dir too: build.ninja holds the source paths.
 fn stamp_text(b: &Build) -> String {
     format!(
         "{} source={}",
         b.configure_args().join(" "),
-        b.src.display()
+        b.tree().display()
     )
 }
 
@@ -338,13 +395,13 @@ enum Work {
 /// The explain line ninja prints for an always-stale root (ninja `src/graph.cc`, `RecomputeOutputDirty`).
 const ALWAYS_STALE: &str = "of phony edge with no inputs doesn't exist";
 
-/// Classifies `target` in `dir` by `ninja -n -d explain` (stats only). Only root causes count: `<x> is dirty` lines are propagation, every other explain line names a root. A doubtful case is `Real`, so it takes the build grant.
+/// Classifies `targets` in `dir` by `ninja -n -d explain` (stats only). Only root causes count: `<x> is dirty` lines are propagation, every other explain line names a root. A doubtful case is `Real`, so it takes the build grant.
 /// Bound: ninja stops explaining an edge at its first dirty input, so a changed source of an edge downstream of the always-stale one is hidden and that edge runs under `light` at `-j 1` (QEMU: `linux-user/main.c` + the link; 1 job = the 1 slot light holds). Every edge off the version header is seen.
-fn ninja_work(ninja: &str, dir: &Path, target: &str) -> Result<Work> {
+fn ninja_work(ninja: &str, dir: &Path, targets: &[String]) -> Result<Work> {
     let out = Command::new(ninja)
         .args(["-n", "-d", "explain", "-C"])
         .arg(dir)
-        .arg(target)
+        .args(targets)
         .output()
         .context("running ninja -n -d explain")?;
     if !out.status.success() {
@@ -389,7 +446,7 @@ fn configure(b: &Build) -> Result<()> {
         std::fs::write(b.guest_lib().join(lib), "!<arch>\n")?;
     }
     let log = b.dir.join("configure.log");
-    let status = Command::new(b.src.join("configure"))
+    let status = Command::new(b.tree().join("configure"))
         .args(&args)
         .envs(b.cross.iter().flat_map(Cross::env))
         .current_dir(&build)
@@ -415,20 +472,78 @@ fn remove_if_present(path: &Path) -> Result<()> {
     }
 }
 
-/// Builds `target` (incremental) with ninja, `jobs` wide (the grant's CPU slots).
-fn ninja(b: &Build, target: &str, jobs: u32) -> Result<()> {
+/// Builds `targets` (incremental) with ninja, `jobs` wide (the grant's CPU slots).
+fn ninja(b: &Build, targets: &[String], jobs: u32) -> Result<()> {
     let log = b.dir.join("ninja.log");
     let status = Command::new(&b.ninja)
         .arg("-j")
         .arg(jobs.to_string())
         .arg("-C")
         .arg(b.build_dir())
-        .arg(target)
+        .args(targets)
         .stdout(File::create(&log)?)
         .stderr(File::options().append(true).open(&log)?)
         .status()
         .context("running ninja")?;
     ensure!(status.success(), "ninja failed, log {}", log.display());
+    Ok(())
+}
+
+/// What [`bring`] builds.
+#[derive(Clone, Copy)]
+enum Goal<'a> {
+    /// One ninja target.
+    Target(&'a str),
+    /// Every object and archive `qemu-<target>` links, without that link.
+    Objects,
+}
+
+impl Goal<'_> {
+    /// Its ninja targets in `b`'s configured build dir.
+    fn targets(self, b: &Build) -> Result<Vec<String>> {
+        let exe = b.exe_name();
+        match self {
+            Goal::Target(t) => Ok(vec![t.to_owned()]),
+            Goal::Objects => {
+                let out = Command::new(&b.ninja)
+                    .arg("-C")
+                    .arg(b.build_dir())
+                    .args(["-t", "query", &exe])
+                    .output()
+                    .context("running ninja -t query")?;
+                ensure!(out.status.success(), "ninja -t query {exe} failed");
+                let inputs = link_inputs(&String::from_utf8(out.stdout)?);
+                ensure!(!inputs.is_empty(), "ninja -t query {exe}: no inputs");
+                Ok(inputs)
+            }
+        }
+    }
+}
+
+/// The inputs `ninja -t query` lists for one target that this build makes: explicit, implicit (`| `) and order-only (`|| `). Absolute paths are the host's libraries.
+fn link_inputs(query: &str) -> Vec<String> {
+    query
+        .lines()
+        .skip_while(|l| !l.starts_with("  input:"))
+        .skip(1)
+        .take_while(|l| l.starts_with("    "))
+        .map(|l| l.trim_start().trim_start_matches('|').trim_start())
+        .filter(|p| !p.starts_with('/'))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The configured version, `QEMU_VERSION` in config-host.h (what `--version` prints), is the pin's.
+fn check_configured_version(b: &Build) -> Result<()> {
+    let header = b.build_dir().join("config-host.h");
+    let text = std::fs::read_to_string(&header)
+        .with_context(|| format!("reading {}", header.display()))?;
+    let want = format!("#define QEMU_VERSION \"{}\"", b.version);
+    ensure!(
+        text.lines().any(|l| l == want),
+        "{}: no `{want}`",
+        header.display()
+    );
     Ok(())
 }
 
@@ -463,26 +578,31 @@ fn check_version(b: &Build) -> Result<()> {
     Ok(())
 }
 
-/// Configures and builds `target` under one grant when there is work.
+/// Configures and builds `goal` under one grant when there is work.
 /// Freshness is checked first without a grant (`ninja_work`), so an up-to-date engine (every run-apk launch of a built tree) never queues behind other checkouts' heavy builds: nothing to do takes no class; only always-stale edges (the version header, restat stops there) take `light`, which bypasses the queue for one free slot; real work in a configured graph is warm (native-incr), a (re)configure cold (native-full), as native.rs picks its class.
-fn bring(root: &Path, b: &Build, target: &str) -> Result<()> {
+fn bring(root: &Path, b: &Build, goal: Goal) -> Result<()> {
+    sync_tree(b)?;
+    let what = match goal {
+        Goal::Target(t) => t.to_owned(),
+        Goal::Objects => format!("{} objects", b.exe_name()),
+    };
     let ws = Layout::of(root)?.workspace().to_owned();
     let class = if !configured(b) {
         Some(build_pool::Class::NativeFull)
     } else {
-        match ninja_work(&b.ninja, &b.build_dir(), target)? {
+        match ninja_work(&b.ninja, &b.build_dir(), &goal.targets(b)?)? {
             Work::None => None,
             Work::AlwaysStale => Some(build_pool::Class::Light),
             Work::Real => Some(build_pool::Class::NativeIncr),
         }
     };
     match class {
-        None => println!("qemu: {target} up to date: no pool grant"),
+        None => println!("qemu: {what} up to date: no pool grant"),
         Some(class) => {
             let grant = build_pool::acquire(&ws, root, class)?;
-            println!("qemu: {target} pool {} cpu {}", class.name(), grant.cpu);
+            println!("qemu: {what} pool {} cpu {}", class.name(), grant.cpu);
             configure(b)?;
-            ninja(b, target, grant.cpu)?;
+            ninja(b, &goal.targets(b)?, grant.cpu)?;
         }
     }
     Ok(())
@@ -493,7 +613,7 @@ const SOFTFLOAT_TEST: &str = "tests/unit/test-softfloat-hard";
 
 /// Builds [`SOFTFLOAT_TEST`] in `b`'s build dir; [`run_softfloat_test`] runs it. Guest-independent, so one guest's build serves.
 pub fn build_softfloat_test(root: &Path, b: &Build) -> Result<PathBuf> {
-    bring(root, b, SOFTFLOAT_TEST)?;
+    bring(root, b, Goal::Target(SOFTFLOAT_TEST))?;
     Ok(b.build_dir().join(SOFTFLOAT_TEST))
 }
 
@@ -512,9 +632,15 @@ pub fn run_softfloat_test(exe: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Builds `qemu-<target>` ([`bring`]), then checks the version. Returns the executable.
+/// Builds the objects and archives `qemu-<target>` links and checks the configured version: what the engine `.so`, the spike libraries and atl-qemu-engine's build script read. A cross engine's isa gate runs on the `.so` linked from them.
+pub fn objects(root: &Path, b: &Build) -> Result<()> {
+    bring(root, b, Goal::Objects)?;
+    check_configured_version(b)
+}
+
+/// Builds `qemu-<target>` ([`bring`]), then checks the version. Returns the executable. For who runs it; a linker of the PIC objects takes [`objects`].
 pub fn execute(root: &Path, b: &Build) -> Result<PathBuf> {
-    bring(root, b, &b.exe_name())?;
+    bring(root, b, Goal::Target(&b.exe_name()))?;
     match &b.cross {
         None => check_version(b)?,
         Some(c) => isa_gate_cross(root, c, &b.exe(), "qemu")?,
@@ -666,7 +792,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let work = |t: &str| ninja_work("ninja", &tmp, t).unwrap();
+        let work = |t: &str| ninja_work("ninja", &tmp, &[t.to_owned()]).unwrap();
         let build = || {
             let o = Command::new("ninja")
                 .arg("-C")
@@ -712,6 +838,89 @@ mod tests {
         build();
         assert_eq!(mtime(), before, "restat kept bin");
         assert_eq!(work("bin"), Work::AlwaysStale);
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    /// `ninja -t query` of a link edge: its own inputs in every class, no host library, nothing of the outputs section.
+    #[test]
+    fn link_inputs_are_what_the_build_makes() {
+        let query = concat!(
+            "qemu-arm:\n",
+            "  input: c_LINKER\n",
+            "    libuser.a.p/a.c.o\n",
+            "    | /usr/lib/libz.so\n",
+            "    | libqemuutil.a\n",
+            "    || plugins/x.symbols\n",
+            "  outputs:\n",
+            "    all\n",
+        );
+        assert_eq!(
+            link_inputs(query),
+            ["libuser.a.p/a.c.o", "libqemuutil.a", "plugins/x.symbols"]
+        );
+    }
+
+    /// The source tree follows the checkout it is given, another one included: changed files are rewritten, dropped ones go, an unchanged file keeps its mtime (also after the tree was copied: new inodes) and an ignored download stays.
+    #[test]
+    fn source_tree_rewrites_only_what_differs() {
+        let tmp = std::env::temp_dir().join(format!("xtask-qemu-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let checkout = |name: &str, files: &[(&str, &str)]| {
+            let dir = tmp.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            for (f, text) in files {
+                std::fs::write(dir.join(f), text).unwrap();
+            }
+            for args in [
+                &["init", "-q"][..],
+                &["add", "."],
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-qm",
+                    "t",
+                ],
+            ] {
+                git(Some(&dir), args).unwrap();
+            }
+            dir
+        };
+        let mut b = build("aarch64");
+        b.dir = tmp.join("out/qemu/aarch64-linux-user");
+        b.src = checkout("one", &[("same", "s"), ("edited", "1"), ("dropped", "d")]);
+        sync_tree(&b).unwrap();
+        std::fs::write(b.tree().join("download"), "w").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        for f in ["same", "edited"] {
+            let file = File::options().write(true).open(b.tree().join(f)).unwrap();
+            file.set_modified(old).unwrap();
+        }
+        let copy = tmp.join("copy");
+        let status = Command::new("cp")
+            .arg("-a")
+            .arg(tmp.join("out"))
+            .arg(&copy)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        b.dir = copy.join("qemu/aarch64-linux-user");
+        b.src = checkout("two", &[("same", "s"), ("edited", "2")]);
+        sync_tree(&b).unwrap();
+        let mtime = |f: &str| {
+            let meta = std::fs::metadata(b.tree().join(f)).unwrap();
+            meta.modified().unwrap()
+        };
+        assert_eq!(mtime("same"), old);
+        assert!(mtime("edited") > old);
+        assert_eq!(
+            std::fs::read_to_string(b.tree().join("edited")).unwrap(),
+            "2"
+        );
+        assert!(!b.tree().join("dropped").exists());
+        assert!(b.tree().join("download").exists());
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 

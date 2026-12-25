@@ -630,7 +630,7 @@ fn engine_packages(root: &Path, out: &Path) -> Result<Option<String>> {
         .map(|arch| crate::qemu::plan(root, arch, Some(out), true))
         .collect::<Result<Vec<_>>>()?;
     // before this step's grant: execute takes its own
-    let (held, absent) = bring_held(builds, |b| crate::qemu::execute(root, b).map(drop))?;
+    let (held, absent) = bring_held(builds, |b| crate::qemu::objects(root, b))?;
     let skipped: Vec<String> = absent
         .iter()
         .map(|b| {

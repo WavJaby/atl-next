@@ -41,7 +41,7 @@ pub struct Args {
 
 pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let b = qemu::plan(root, &args.arch, args.out.as_deref(), true)?;
-    qemu::execute(root, &b)?;
+    qemu::objects(root, &b)?;
     let dir = b.dir.join("qemu-abi");
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let engine = dir.join("engine");

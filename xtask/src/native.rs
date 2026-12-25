@@ -1083,12 +1083,12 @@ fn required_guests(root: &Path, args: &Args) -> Result<Vec<String>> {
 }
 
 /// The `-fPIC` QEMU build (`xtask qemu --pic`) of each guest [`required_guests`] names, for `--host`: what atl-qemu-engine's features `qemu` / `engine-so` compile against (its build.rs `ATL_QEMU_BUILD`).
-/// In the host run, so a base land publishes holds them and `check`'s engine-packages step compiles the engine in every checkout made from it. Up to date -> no pool grant (qemu::execute). One failure per guest that did not build.
+/// In the host run, so a base land publishes holds them and `check`'s engine-packages step compiles the engine in every checkout made from it. Objects only: the engine `.so` is linked by who installs it (qemu::objects). Up to date -> no pool grant. One failure per guest that did not build.
 fn engine_pic(root: &Path, args: &Args) -> Result<Vec<Failure>> {
     let mut failed = Vec::new();
     for arch in required_guests(root, args)? {
         let built = crate::qemu::plan_on(root, &arch, Some(&args.host), args.out.as_deref(), true)
-            .and_then(|b| crate::qemu::execute(root, &b).map(|_| b.build_dir()));
+            .and_then(|b| crate::qemu::objects(root, &b).map(|()| b.build_dir()));
         match built {
             Ok(dir) => println!("native: engine PIC QEMU {arch} -> {}", dir.display()),
             Err(e) => failed.push(Failure::step(&format!("qemu-pic {arch}"), format!("{e:#}"))),
