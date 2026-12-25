@@ -7,6 +7,7 @@
 //! `resolv` (`ok:<first nameserver, or none>` when RESOLV reads). An outcome is `ok` or `err:<errno>`. Last, `env=<names>`: the names of its whole environment, sorted, comma-joined, no values. Exits 0 once every check ran; the gate judges the outcomes.
 //! Second form `atl-sandbox-probe wayland SOCKET NAME INTERFACE VERSION`: the Wayland interfaces the compositor offers through SOCKET and a bind attempt of one global (fn `wayland`); a raw wire client, so no libwayland in the sandbox's way.
 //! Third form `atl-sandbox-probe pipewire REMOTE SINK SOURCE PULSE`: the PipeWire graph as the app's client sees it through REMOTE, a capture attempt from SOURCE and silence played into SINK (module `pipewire`), and a connect to PULSE (the host's pulse socket path: must not be shown).
+//! Fourth form `atl-sandbox-probe read PATH...`: `probe: read <PATH>=<outcome> ...`, each file read whole.
 //! Built on std and rustix's socket(2) (no unsafe), stays inside the app seccomp filter (the INTERNET rule, the thread priority rule) and the stub's Landlock domain: no probe of its own beyond the file and socket calls.
 #![forbid(unsafe_code)]
 
@@ -226,6 +227,14 @@ fn wayland_session(
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(("read", paths)) = args.split_first().map(|(f, rest)| (f.as_str(), rest)) {
+        let reads: Vec<String> = paths
+            .iter()
+            .map(|p| format!("{p}={}", read(Path::new(p))))
+            .collect();
+        let _ = writeln!(io::stdout(), "probe: read {}", reads.join(" "));
+        return ExitCode::SUCCESS;
+    }
     if args.first().map(String::as_str) == Some("pipewire") {
         let [_, remote, sink, source, pulse] = args.as_slice() else {
             let _ = writeln!(

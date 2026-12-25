@@ -596,7 +596,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(names.len(), 13, "{names:?}");
+        assert_eq!(names.len(), 14, "{names:?}");
         let distinct: std::collections::BTreeSet<&str> = names.iter().map(String::as_str).collect();
         assert_eq!(distinct.len(), names.len(), "{names:?}");
         assert!(names.iter().all(|n| n.starts_with("exit-")), "{names:?}");
