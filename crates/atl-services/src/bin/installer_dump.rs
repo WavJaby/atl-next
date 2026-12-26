@@ -123,7 +123,8 @@ fn lines(installed: &Installed) -> Result<Vec<String>> {
             | Kind::Authenticators
             | Kind::LauncherActivity
             | Kind::LauncherIcon
-            | Kind::SeeThroughActivities => continue,
+            | Kind::SeeThroughActivities
+            | Kind::SigningCapabilities => continue,
         };
         for i in &c.intents {
             let f = i

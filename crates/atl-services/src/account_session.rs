@@ -22,8 +22,9 @@ use atl_services_types::permission;
 use binder::{BinderFeatures, Interface, SpIBinder, Strong, ThreadState};
 
 use crate::activity::{ActivityManager, log};
-use crate::package::{resolve_activity, same_signers};
+use crate::package::resolve_activity;
 use crate::packages::{PackageTable, Packages};
+use crate::signing::AUTH;
 
 /// AccountManager.ERROR_CODE_REMOTE_EXCEPTION (AccountManager.java:178).
 pub(crate) const ERROR_REMOTE_EXCEPTION: i32 = 1;
@@ -327,7 +328,7 @@ impl Session {
 
 /// Session.checkKeyIntent (:5090-5132) with checkKeyIntentParceledCorrectly (:5142-5171): the Bundle to relay, or None to refuse it. No KEY_INTENT (or a null one) passes as it is.
 /// A KEY_INTENT must decode as an Intent, carry no FLAG_GRANT_*_URI_PERMISSION flag, resolve to an activity (resolveActivityAsUser as the system, flags 0, the authenticator's user), have no
-/// `content` scheme, and that activity's package must be signed like the authenticator (hasSignatureCapability: same signers, no lineage, see `same_signers`). The intent is then made
+/// `content` scheme, and that activity's package must be signed like the authenticator (hasSignatureCapability(activity, authenticator, AUTH)). The intent is then made
 /// explicit to the resolved activity and put back. The Bundle's other entries, and the Intent's extras with their binders (an authenticator hands its own response in), pass through as they are.
 /// Not modelled: isExportedSystemActivity (:5173-5182, the framework's own account activities); the empty ClipData AOSP sets (the Intent codec has no clipData).
 fn check_key_intent(packages: &Packages, auth_uid: u32, mut bundle: Bundle) -> Option<Bundle> {
@@ -376,14 +377,7 @@ fn check_key_intent(packages: &Packages, auth_uid: u32, mut bundle: Bundle) -> O
     let Some(target) = packages.by_name(&package) else {
         return key_intent_refused("KEY_INTENT's package is not installed");
     };
-    let signed_like = packages
-        .by_app_id(permission::app_id(auth_uid))
-        .any(|auth| {
-            same_signers(
-                auth.info.signing_info.as_ref(),
-                target.info.signing_info.as_ref(),
-            )
-        });
+    let signed_like = packages.has_signature_capability(target.uid, auth_uid, AUTH);
     if !signed_like {
         // AOSP logs it (:5119-5124)
         log(format_args!(

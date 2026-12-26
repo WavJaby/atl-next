@@ -16,7 +16,7 @@
 //! add / remove (user 0 has none here), restricted-user shared accounts, notifications, token caches, Account.accessId, the purge of grants and visibility on a package removal, validateAccounts when an authenticator goes,
 //! app-op revocation in the permission checks.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -38,8 +38,8 @@ use crate::account_store::{
     VISIBILITY_USER_MANAGED_VISIBLE, VISIBILITY_VISIBLE,
 };
 use crate::activity::{ActivityManager, log};
-use crate::package::same_signers;
 use crate::packages::{PackageTable, Permissions};
+use crate::signing::AUTH;
 
 /// The name the answers are counted under (`atl_diag::answered`, the app gate's SERVICE_CALLS).
 const ACCOUNT_MANAGER: &str = "IAccountManager";
@@ -197,27 +197,27 @@ impl Core {
         permission::app_id(uid) == permission::SYSTEM_UID
     }
 
-    /// checkPackageSignature (:5927-5956) for the app of `uid` against the authenticators of `account_type`.
+    /// checkPackageSignature (:5927-5956) for the app of `uid` against the authenticators of `account_type`: the first one of its uid or with hasSignatureCapability(authenticator, caller, AUTH) decides.
     fn signature(&self, uid: u32, account_type: &str) -> Signature {
         let packages = self.packages.snapshot();
-        let callers: Vec<_> = packages.by_app_id(permission::app_id(uid)).collect();
-        let mut found = Signature::Mismatch;
-        for p in packages.all().iter().filter(|p| {
-            p.authenticators
-                .iter()
-                .any(|a| a.description.r#type.as_deref() == Some(account_type))
-        }) {
-            if p.uid == uid {
-                return Signature::UidMatch;
-            }
-            if callers
-                .iter()
-                .any(|c| same_signers(c.info.signing_info.as_ref(), p.info.signing_info.as_ref()))
-            {
-                found = Signature::Match;
-            }
-        }
-        found
+        packages
+            .all()
+            .iter()
+            .filter(|p| {
+                p.authenticators
+                    .iter()
+                    .any(|a| a.description.r#type.as_deref() == Some(account_type))
+            })
+            .find_map(|p| {
+                if p.uid == uid {
+                    Some(Signature::UidMatch)
+                } else if packages.has_signature_capability(p.uid, uid, AUTH) {
+                    Some(Signature::Match)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(Signature::Mismatch)
     }
 
     /// isAccountManagedByCaller (:5958-5964): an authenticator of this type is in a package signed like the caller's app (getTypesForCaller, isOtherwisePermitted false).
@@ -300,45 +300,59 @@ impl Core {
     /// a pre-O app holding GET_ACCOUNTS, READ_CONTACTS for a contacts authenticator or GET_ACCOUNTS_PRIVILEGED fall back to the legacy visible value (user managed visible by default), everything else to the legacy not-visible value.
     /// Not modelled: a profile or device owner (visible by default).
     fn resolve_visibility(&self, store: &Store, account: &Account, package: &str) -> i32 {
+        self.visibility_and_reason(store, account, package).0
+    }
+
+    /// [`Core::resolve_visibility`] with what decided it, for the log.
+    fn visibility_and_reason(
+        &self,
+        store: &Store,
+        account: &Account,
+        package: &str,
+    ) -> (i32, &'static str) {
         let packages = self.packages.snapshot();
         let Some(target) = packages.by_name(package) else {
-            return VISIBILITY_NOT_VISIBLE;
+            return (VISIBILITY_NOT_VISIBLE, "not installed");
         };
         let uid = target.uid;
         let sdk = target.app().target_sdk_version;
         drop(packages);
         if Core::is_system(uid) {
-            return VISIBILITY_VISIBLE;
+            return (VISIBILITY_VISIBLE, "system");
         }
         let signature = self.signature(uid, &account.r#type);
         if signature == Signature::UidMatch {
-            return VISIBILITY_VISIBLE;
+            return (VISIBILITY_VISIBLE, "uid");
         }
         let stored = Core::stored_visibility(store, account, package);
         if stored != VISIBILITY_UNDEFINED {
-            return stored;
+            return (stored, "stored");
         }
         let privileged = self.permitted_for_package(uid, GET_ACCOUNTS_PRIVILEGED);
         let pre_o = sdk < SDK_O;
-        let (key, default) = if signature != Signature::Mismatch
-            || (pre_o && self.permitted_for_package(uid, GET_ACCOUNTS))
+        let permitted = (pre_o && self.permitted_for_package(uid, GET_ACCOUNTS))
             || (self.permitted_for_package(uid, READ_CONTACTS)
                 && self.type_manages_contacts(&account.r#type))
-            || privileged
-        {
-            (
-                PACKAGE_NAME_KEY_LEGACY_VISIBLE,
-                VISIBILITY_USER_MANAGED_VISIBLE,
-            )
-        } else {
+            || privileged;
+        let reason = match signature {
+            Signature::Mismatch if permitted => "permission",
+            Signature::Mismatch => "none",
+            _ => "signer",
+        };
+        let (key, default) = if reason == "none" {
             (
                 PACKAGE_NAME_KEY_LEGACY_NOT_VISIBLE,
                 VISIBILITY_USER_MANAGED_NOT_VISIBLE,
             )
+        } else {
+            (
+                PACKAGE_NAME_KEY_LEGACY_VISIBLE,
+                VISIBILITY_USER_MANAGED_VISIBLE,
+            )
         };
         match Core::stored_visibility(store, account, key) {
-            VISIBILITY_UNDEFINED => default,
-            value => value,
+            VISIBILITY_UNDEFINED => (default, reason),
+            value => (value, "stored"),
         }
     }
 
@@ -348,7 +362,7 @@ impl Core {
         store: &Store,
         package: &str,
         types: &[String],
-    ) -> Vec<(Account, i32)> {
+    ) -> Vec<(Account, (i32, &'static str))> {
         let rows = store.find_all_de_accounts();
         types
             .iter()
@@ -359,28 +373,39 @@ impl Core {
                     r#type: r.account_type.clone(),
                     access_id: None,
                 };
-                let visibility = self.resolve_visibility(store, &account, package);
+                let visibility = self.visibility_and_reason(store, &account, package);
                 (account, visibility)
             })
             .collect()
     }
 
-    /// filterAccounts (:6300-6325): the visible ones, and the user-managed-not-visible ones when `include_managed_not_visible`.
+    /// filterAccounts (:6300-6325): the visible ones, and the user-managed-not-visible ones when `include_managed_not_visible`. `call` and `uid` are the log's: who asked, how many accounts of
+    /// the types it sees and why, never which.
     fn visible_accounts(
         &self,
+        call: &str,
+        uid: u32,
         package: &str,
         types: &[String],
         include_managed_not_visible: bool,
     ) -> Vec<Account> {
         let store = locked(&self.store);
-        self.accounts_with_visibility(&store, package, types)
+        let all = self.accounts_with_visibility(&store, package, types);
+        let total = all.len();
+        let reasons: BTreeSet<&str> = all.iter().map(|(_, (_, reason))| *reason).collect();
+        let visible: Vec<Account> = all
             .into_iter()
-            .filter(|(_, v)| {
+            .filter(|(_, (v, _))| {
                 is_visible(*v)
                     || (include_managed_not_visible && *v == VISIBILITY_USER_MANAGED_NOT_VISIBLE)
             })
             .map(|(a, _)| a)
-            .collect()
+            .collect();
+        log(format_args!(
+            "account {call}: uid {uid} package {package} types {types:?}: {} of {total} visible {reasons:?}",
+            visible.len()
+        ));
+        visible
     }
 
     /// getAccountsAsUserForPackage (:4616-4668): `package_uid` is the package a framework activity asks for; when the caller is the system or manages the type, the accounts are those of that package.
@@ -411,13 +436,22 @@ impl Core {
         if visible_types.is_empty()
             || account_type.is_some_and(|t| !visible_types.iter().any(|v| v == t))
         {
+            log(format_args!(
+                "account getAccounts: uid {uid} package {package} type {account_type:?}: no authenticator"
+            ));
             return Ok(Vec::new());
         }
         let types = match account_type {
             Some(t) => vec![t.to_owned()],
             None => visible_types,
         };
-        Ok(self.visible_accounts(package, &types, include_managed_not_visible))
+        Ok(self.visible_accounts(
+            "getAccounts",
+            uid,
+            package,
+            &types,
+            include_managed_not_visible,
+        ))
     }
 
     /// The packages listening for `account` (its type or any type) with the visibility they have (getRequestingPackages :1043-1055).
@@ -1167,7 +1201,8 @@ impl IAccountManager for AccountService {
             ));
         } else {
             let store = locked(&self.store);
-            for (account, visibility) in self.accounts_with_visibility(&store, package, &types) {
+            for (account, (visibility, _)) in self.accounts_with_visibility(&store, package, &types)
+            {
                 map.entries
                     .push((MapValue::Account(account), MapValue::Integer(visibility)));
             }
@@ -1340,11 +1375,17 @@ impl IAccountManager for AccountService {
             );
             return Ok(());
         };
+        let features = features.map(<[_]>::to_vec).unwrap_or_default();
         let call = Call::HasFeatures {
             account,
-            features: features.map(<[_]>::to_vec).unwrap_or_default(),
+            features: features.clone(),
         };
-        account_session::start(&self.sessions, target, call, relay_done(response));
+        let uid = ThreadState::get_calling_uid();
+        let done: Done = Box::new(move |reply| {
+            log_features("hasFeatures", Some(uid), &features, &reply);
+            relay(&response, reply);
+        });
+        account_session::start(&self.sessions, target, call, done);
         Ok(())
     }
 
@@ -1363,6 +1404,8 @@ impl IAccountManager for AccountService {
         let account_type = account_type.ok_or_else(|| illegal_argument("accountType is null"))?;
         let accounts = if self.authenticator_types().iter().any(|t| t == account_type) {
             self.visible_accounts(
+                "getAccountsByFeatures",
+                ThreadState::get_calling_uid(),
                 op_package_name.unwrap_or_default(),
                 &[account_type.to_owned()],
                 false,
@@ -1496,14 +1539,17 @@ fn scan_features(
     };
     let target = scan.target.clone();
     let next = sessions.clone();
-    let done: Done = Box::new(move |reply| match reply {
-        Reply::Result(bundle) => {
-            if bundle_flag(&bundle, KEY_BOOLEAN_RESULT) {
-                scan.matched.push(account);
+    let done: Done = Box::new(move |reply| {
+        log_features("getAccountsByFeatures", None, &scan.features, &reply);
+        match reply {
+            Reply::Result(bundle) => {
+                if bundle_flag(&bundle, KEY_BOOLEAN_RESULT) {
+                    scan.matched.push(account);
+                }
+                scan_features(next, response, scan);
             }
-            scan_features(next, response, scan);
+            error => relay(&response, error),
         }
-        error => relay(&response, error),
     });
     account_session::start(&sessions, target, call, done);
 }
@@ -1614,6 +1660,17 @@ fn token_reply(
         save_auth_token(store, &account, token_type, Some(&token));
     }
     Reply::Result(bundle)
+}
+
+/// What an authenticator answered to a hasFeatures session: the feature names and the boolean, not the account. An error is the session's own line.
+fn log_features(call: &str, uid: Option<u32>, features: &[Option<String>], reply: &Reply) {
+    if let Reply::Result(bundle) = reply {
+        let features: Vec<&str> = features.iter().flatten().map(String::as_str).collect();
+        log(format_args!(
+            "account {call}: uid {uid:?} features {features:?}: {}",
+            bundle_flag(bundle, KEY_BOOLEAN_RESULT)
+        ));
+    }
 }
 
 /// A Bool value under `key` (booleanResult).

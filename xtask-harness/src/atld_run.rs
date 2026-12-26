@@ -1056,6 +1056,8 @@ pub struct Signer {
     jar: PathBuf,
     keystore: PathBuf,
     java: PathBuf,
+    /// a rotated key's (previous keystore, lineage file)
+    rotated_from: Option<(PathBuf, PathBuf)>,
 }
 
 /// The converter's jar of `apksigner` with its static libs and resources, under the Java pipeline dir.
@@ -1093,6 +1095,24 @@ fn make_keystore(bin: &Path, keystore: &Path, dname: &str) -> Result<()> {
     Ok(())
 }
 
+/// apksigner's options naming the one key of `keystore`.
+fn ks_args(keystore: &Path) -> Vec<std::ffi::OsString> {
+    let pass = format!("pass:{DEBUG_PASSWORD}");
+    let mut args: Vec<std::ffi::OsString> = vec!["--ks".into(), keystore.into()];
+    args.extend(
+        [
+            "--ks-pass",
+            &pass,
+            "--key-pass",
+            &pass,
+            "--ks-key-alias",
+            DEBUG_ALIAS,
+        ]
+        .map(Into::into),
+    );
+    args
+}
+
 impl Signer {
     /// The built jar (refused when missing: `native --for <gate>` builds it) and the keystore, made once and kept; written to a temporary name, then renamed, so concurrent gates never see half a file.
     fn new(jdk: &Path, java_out: &Path) -> Result<Signer> {
@@ -1105,6 +1125,7 @@ impl Signer {
             jar,
             keystore,
             java: bin.join("java"),
+            rotated_from: None,
         })
     }
 
@@ -1115,6 +1136,26 @@ impl Signer {
             jar: self.jar.clone(),
             keystore: keystore.to_owned(),
             java: self.java.clone(),
+            rotated_from: None,
+        })
+    }
+
+    /// `new` with the lineage this key -> `new` (`apksigner rotate`, written to `lineage`): this key keeps apksigner's default capabilities, AUTH as `auth` says.
+    pub fn rotated_to(&self, new: &Signer, lineage: &Path, auth: bool) -> Result<Signer> {
+        host_art::exec(
+            self.tool()
+                .args(["rotate", "--out"])
+                .arg(lineage)
+                .arg("--old-signer")
+                .args(ks_args(&self.keystore))
+                .args(["--set-auth", if auth { "true" } else { "false" }])
+                .arg("--new-signer")
+                .args(ks_args(&new.keystore)),
+            "apksigner rotate",
+        )?;
+        Ok(Signer {
+            rotated_from: Some((self.keystore.clone(), lineage.to_owned())),
+            ..new.clone()
         })
     }
 
@@ -1127,16 +1168,20 @@ impl Signer {
 
     /// Signs `apk` in place (`apksigner sign`, after zipalign as apksigner requires).
     pub fn sign(&self, apk: &Path) -> Result<()> {
-        let pass = format!("pass:{DEBUG_PASSWORD}");
-        host_art::exec(
-            self.tool()
-                .args(["sign", "--ks"])
-                .arg(&self.keystore)
-                .args(["--ks-pass", &pass, "--key-pass", &pass])
-                .args(["--ks-key-alias", DEBUG_ALIAS])
-                .arg(apk),
-            "apksigner sign",
-        )
+        let mut c = self.tool();
+        c.arg("sign");
+        if let Some((old, lineage)) = &self.rotated_from {
+            // 28 = the first platform with lineages: without it apksigner writes the rotated key for API 33+ only (a v3.1 block)
+            c.args(ks_args(old))
+                .arg("--next-signer")
+                .args(ks_args(&self.keystore))
+                .arg("--lineage")
+                .arg(lineage)
+                .args(["--rotation-min-sdk-version", "28"]);
+        } else {
+            c.args(ks_args(&self.keystore));
+        }
+        host_art::exec(c.arg(apk), "apksigner sign")
     }
 
     /// The SHA-256 of `apk`'s signing certificate as `apksigner verify --print-certs` prints it (`Signer #1 certificate SHA-256 digest: <hex>`): a value from AOSP's tool, not from our code.

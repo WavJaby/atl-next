@@ -8,6 +8,7 @@ use std::sync::Arc;
 use atl_parcelables::android::accounts::AuthenticatorDescription;
 use atl_parcelables::android::content::Intent;
 use atl_parcelables::android::content::pm::{PackageInfo, PackageManager_Property};
+use atl_parcelables::codecs::android::content::pm::PackageInfo::SigningDetails;
 use atl_parcelables::parts::{ParsedIntentInfo, Part, r_typed_list};
 use atl_services_types::compositor_registry::Splash;
 use atl_services_types::installer_output::{FrameError, Kind, frames};
@@ -153,6 +154,8 @@ pub struct Installed {
     pub launcher: Vec<LauncherActivity>,
     /// the activities whose theme leaves the one below them visible (ActivityRecord.mOccludesParent false)
     pub see_through: Vec<String>,
+    /// the capability flags of the PackageInfo's past signing certificates, one each (signing.rs `Lineage`)
+    pub past_capabilities: Vec<i32>,
 }
 
 /// One launcher candidate: what a launcher shows of it.
@@ -265,6 +268,11 @@ pub enum DecodeError {
         kind: Kind,
         name: String,
     },
+    /// the SigningCapabilities flags are not one per past signing certificate: a lineage is never read without its capabilities
+    SigningCapabilities {
+        certificates: usize,
+        flags: usize,
+    },
     /// a launcher frame without a class name, with a negative label count, no default label first or a null locale or label
     BadLauncher {
         frame: usize,
@@ -341,6 +349,13 @@ impl fmt::Display for DecodeError {
                     "installer output: frame {frame}: no {kind:?} component {name}"
                 )
             }
+            DecodeError::SigningCapabilities {
+                certificates,
+                flags,
+            } => write!(
+                f,
+                "installer output: {flags} signing capability flags for {certificates} past certificates"
+            ),
             DecodeError::BadLauncher { frame, kind } => write!(
                 f,
                 "installer output: frame {frame}: {kind:?} with a null or missing value"
@@ -365,6 +380,7 @@ pub fn decode(data: &[u8]) -> Result<Installed, DecodeError> {
     let mut launcher: Vec<(usize, LauncherActivity)> = Vec::new();
     let mut icons = Vec::new();
     let mut see_through = Vec::new();
+    let mut past_capabilities = Vec::new();
     for (frame, f) in frames.iter().enumerate() {
         let parcel = |status| parcel_error(frame, f.kind, status, Vec::new());
         let p = Parcel::unmarshal(f.parcel).map_err(parcel)?;
@@ -476,6 +492,7 @@ pub fn decode(data: &[u8]) -> Result<Installed, DecodeError> {
                     see_through.push((frame, name.ok_or(DecodeError::NullInIntents { frame })?));
                 }
             }
+            Value::Capabilities(flags) => past_capabilities.extend(flags),
             Value::Icon(name, png) => {
                 let bad = || DecodeError::BadLauncher {
                     frame,
@@ -501,6 +518,19 @@ pub fn decode(data: &[u8]) -> Result<Installed, DecodeError> {
         }
     }
     let package = package.ok_or(DecodeError::NoPackage)?;
+    let certificates = match &package.signing_info {
+        Some(SigningDetails::Known {
+            past_signing_certificates: Some(past),
+            ..
+        }) => past.len(),
+        _ => 0,
+    };
+    if certificates != past_capabilities.len() {
+        return Err(DecodeError::SigningCapabilities {
+            certificates,
+            flags: past_capabilities.len(),
+        });
+    }
     let (libraries, native_libraries, force_queryable, queries, protected_broadcasts, properties) =
         fields.ok_or(DecodeError::NoPackageFields)?;
     let intents = intents
@@ -587,6 +617,7 @@ pub fn decode(data: &[u8]) -> Result<Installed, DecodeError> {
         properties,
         authenticators,
         launcher,
+        past_capabilities,
     })
 }
 
@@ -643,6 +674,7 @@ enum Value {
     ),
     Icon(Option<String>, Option<Vec<u8>>),
     SeeThrough(Option<Vec<Option<String>>>),
+    Capabilities(Vec<i32>),
 }
 
 fn read(p: &Parcel, kind: Kind) -> Result<Value, StatusCode> {
@@ -705,6 +737,10 @@ fn read(p: &Parcel, kind: Kind) -> Result<Value, StatusCode> {
         Kind::LauncherIcon => Value::Icon(b.read()?, b.read()?),
         // a count, then writeString each: the layout of writeStringList
         Kind::SeeThroughActivities => Value::SeeThrough(b.read()?),
+        Kind::SigningCapabilities => {
+            let count: i32 = b.read()?;
+            Value::Capabilities((0..count).map(|_| b.read()).collect::<Result<_, _>>()?)
+        }
         _ => {
             let name: Option<String> = b.read()?;
             let list = r_typed_list(b)?.ok_or(StatusCode::UNEXPECTED_NULL)?;
@@ -776,7 +812,8 @@ pub fn component_names(package: &PackageInfo, kind: Kind) -> Box<dyn Iterator<It
         | Kind::Authenticators
         | Kind::LauncherActivity
         | Kind::LauncherIcon
-        | Kind::SeeThroughActivities => Box::new(std::iter::empty()),
+        | Kind::SeeThroughActivities
+        | Kind::SigningCapabilities => Box::new(std::iter::empty()),
     }
 }
 
@@ -954,6 +991,65 @@ mod tests {
             decode(&out).expect("decode").protected_broadcasts,
             ["a.P", "a.Q"]
         );
+    }
+
+    /// A lineage comes with one flags word per past certificate; without its frame, or with another count, the output is refused, never read as "no capability".
+    #[test]
+    fn past_certificates_need_their_capabilities() {
+        use atl_parcelables::codecs::android::content::pm::PackageInfo::Signature;
+        let sig = |b: u8| {
+            Some(Signature {
+                bytes: Some(vec![b]),
+            })
+        };
+        let info = PackageInfo {
+            package_name: Some("com.example.app".into()),
+            application_info: Some(app()),
+            signing_info: Some(SigningDetails::Known {
+                signatures: Some(vec![sig(2)]),
+                scheme_version: 3,
+                public_keys: None,
+                past_signing_certificates: Some(vec![sig(1), sig(2)]),
+            }),
+            ..Default::default()
+        };
+        let mut p = Parcel::new();
+        info.write(&mut p.borrowed()).expect("encode");
+        let package = p.marshal().expect("marshal");
+        let decoded = |flags: Option<&[i32]>| {
+            let mut out = Vec::new();
+            write_frame(&mut out, Kind::Package, &package).expect("frame");
+            write_frame(
+                &mut out,
+                Kind::PackageFields,
+                &fields_bytes(&[], &[], false),
+            )
+            .expect("frame");
+            if let Some(flags) = flags {
+                let mut p = Parcel::new();
+                p.write(&(flags.len() as i32)).expect("count");
+                for f in flags {
+                    p.write(f).expect("flags");
+                }
+                write_frame(
+                    &mut out,
+                    Kind::SigningCapabilities,
+                    &p.marshal().expect("marshal"),
+                )
+                .expect("frame");
+            }
+            decode(&out).map(|i| i.past_capabilities)
+        };
+        assert_eq!(decoded(Some(&[23, 31])).expect("decode"), [23, 31]);
+        for flags in [None, Some(&[23][..])] {
+            assert!(matches!(
+                decoded(flags),
+                Err(DecodeError::SigningCapabilities {
+                    certificates: 2,
+                    ..
+                })
+            ));
+        }
     }
 
     fn libraries_bytes(required: &[&str], optional: &[&str]) -> Vec<u8> {
