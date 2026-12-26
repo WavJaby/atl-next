@@ -1105,6 +1105,7 @@ impl Inner {
         if let Some(old) = set.cancel {
             self.notices.cancel(&component.0, old);
         }
+        self.use_changed();
         atl_diag::answered(AM, "setServiceForeground: foreground (notification posted)");
         // setServiceForegroundInnerLocked :2626: the notification is the foreground one (fixNotification keeps the flag)
         let mut notification = notification.clone();

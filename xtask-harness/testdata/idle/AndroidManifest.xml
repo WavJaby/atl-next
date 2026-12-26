@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- `xtask test dist`: the idle-exit cases' app (dist_run.rs). One launcher activity per thing that does or does not hold a run. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.example.atlidle"
+    android:versionCode="1"
+    android:versionName="1.0">
+
+    <uses-sdk android:targetSdkVersion="36" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+
+    <!-- .Opener reads the launch intent of another package -->
+    <queries>
+        <package android:name="org.fossify.math" />
+    </queries>
+
+    <application android:label="ATL idle">
+        <!-- first: what `atl run <apk>` starts -->
+        <activity android:name=".Window" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <activity android:name=".Fgs" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <activity android:name=".Opener" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <activity android:name=".Crash" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <!-- no such class: a launch that fails -->
+        <activity android:name=".Missing" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <!-- a process of its own: ATL ends the activity's process with its last activity, a foreground service or not (M29) -->
+        <service android:name=".Keep" android:foregroundServiceType="dataSync" android:process=":keep" />
+    </application>
+</manifest>

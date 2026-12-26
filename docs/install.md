@@ -71,12 +71,14 @@ Network: an app that declares the `INTERNET` permission uses the host's network;
 
 | Command | Does |
 |---|---|
-| `atl run app.apk` / `atl run PACKAGE` | Installs or updates the APK and starts it; a package name starts an installed app, and joins ATL if it already runs. ATL ends when the last app ends. |
-| `atl start` | ATL in the background, no window: apps started afterwards join it, and it stays after the last one closes. It stays in the foreground of the terminal it was started from. On a running ATL it only makes that one stay. |
-| `atl status` | Whether ATL runs: its pid, when it ends (`idle-exit`), its app processes. Exit status 3 when it does not. |
+| `atl run app.apk` / `atl run PACKAGE` | Installs or updates the APK and starts it; a package name starts an installed app, and joins ATL if it already runs. ATL ends as soon as nothing is in use (below). |
+| `atl start` | ATL in the background, no window: apps started afterwards join it, and it stays after the last one closes, until nothing was in use for the idle time (2 hours by default). It stays in the foreground of the terminal it was started from. On a running ATL it only changes that one's idle time. |
+| `atl status` | Whether ATL runs: its pid, its idle time (`idle-exit`), its app processes, and what keeps it in use or how long it has left. Exit status 3 when it does not. |
 | `atl stop` | Ends ATL and waits until it is gone. |
 
-`--idle-exit` takes `never` (`atl start`'s default); a time limit is not supported yet. A running ATL holds the data root: installing an APK, the start settings (`--landlock`, `--tilt-keys`, ...) and `atl-launch google-apps` need `atl stop` first. After logging out and in again, `atl stop` before the next start: ATL keeps the old desktop session's display.
+ATL is in use while an app has a window, a foreground service runs, or a package is being installed or instrumented. Background app processes do not count. `atl start --idle-exit 30m` (or `90s`, `2h`, `never`) sets the idle time for that ATL; without it, `[background] idle_exit` in `apps.toml` (`$XDG_CONFIG_HOME/atl/`) does, `2h` when unset. Time the machine is suspended does not count.
+
+A running ATL holds the data root: installing an APK, the start settings (`--landlock`, `--tilt-keys`, ...) and `atl-launch google-apps` need `atl stop` first. After logging out and in again, `atl stop` before the next start: ATL keeps the old desktop session's display.
 
 With the installed apps' launcher entries, ATL adds "ATL (background)" (`atl start`) and "Stop ATL" (`atl stop`); the switch that turns the apps' entries off (`[desktop] entries = false` in `apps.toml`) removes them at the next start.
 

@@ -4,6 +4,7 @@
 //! The app's window maps in a headless compositor of the gate. The run passes when the app reports resume, the services settle and the app presents a frame,
 //! and a second `atl run` of another installed package on that data root joins the running atld.
 //! Then the background commands ([`background`]): `atl start` / `status` / `stop`, and a closed window that leaves atld running.
+//! Then when a run ends by itself ([`idle`]): after its idle time, never while something holds it (testdata/idle), and at once under `atl run`'s policy when the app fails.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -25,6 +26,15 @@ use crate::{session_bus, window};
 const GOES_ON: &str = "the run goes on (--idle-exit never)";
 /// The same under the setting's default.
 const ENDS_LATER: &str = "the run ends in 2h (--idle-exit 2h)";
+
+/// [`idle`]'s app: a launcher activity per thing that holds a run, or does not.
+const IDLE_FIXTURE: &str = "xtask-harness/testdata/idle";
+const IDLE_APP: &str = "com.example.atlidle";
+/// The idle time of [`idle`]'s runs, as `--idle-exit` takes it and as a duration.
+const IDLE_ARG: &str = "10s";
+const IDLE: Duration = Duration::from_secs(10);
+/// How long a held run is watched: past [`IDLE`] twice over, so an end after the idle time cannot be missed.
+const HELD: Duration = Duration::from_secs(25);
 
 /// The row the tree runs: a small app with a Java UI and no audio.
 const APP: &str = "fossify-math";
@@ -84,12 +94,25 @@ pub fn run(root: &Path, built: &Built, break_idle_exit: bool) -> Result<Verdict>
         run.stop(&mut atld)?;
     }
     if verdict.ok {
-        match background(&site, package_of(&run)?, break_idle_exit) {
+        // one proxy for every window from here on: it sends their close
+        let proxy = window::start_proxy(&site.wayland)?;
+        let site = Site {
+            wayland: proxy.listen.clone(),
+            ..site
+        };
+        let package = package_of(&run)?;
+        let ran = background(&site, &proxy, package, break_idle_exit)
+            .context("background")
+            .and_then(|first| {
+                let then = idle(&site, &proxy, root, built, package).context("idle")?;
+                Ok(format!("{first}; {then}"))
+            });
+        match ran {
             Ok(line) => verdict.line = format!("{}; {line}", verdict.line),
             Err(e) => {
                 verdict = Verdict {
                     ok: false,
-                    line: format!("background: {e:#}"),
+                    line: format!("{e:#}"),
                 }
             }
         }
@@ -98,15 +121,8 @@ pub fn run(root: &Path, built: &Built, break_idle_exit: bool) -> Result<Verdict>
 }
 
 /// `atl start` -> `status` idle, `atl run` joins, the window's close leaves atld running, `atl stop` frees the lock with no process left; then `atl run` first and `atl start` after it, with the same close.
-/// The windows go through a Wayland proxy, which sends their close.
-fn background(site: &Site, package: &str, break_idle_exit: bool) -> Result<String> {
-    let proxy = window::start_proxy(&site.wayland)?;
-    let site = Site {
-        atl: site.atl.clone(),
-        data_root: site.data_root.clone(),
-        wayland: proxy.listen.clone(),
-        scratch: site.scratch.clone(),
-    };
+/// `site`'s windows go through `proxy`, which sends their close.
+fn background(site: &Site, proxy: &Proxy, package: &str, break_idle_exit: bool) -> Result<String> {
     site.expect_status(3, "atl: not running")?;
 
     let mut start = site.atl("start");
@@ -117,7 +133,7 @@ fn background(site: &Site, package: &str, break_idle_exit: bool) -> Result<Strin
     let idle = format!("atl: atld pid {pid}, idle-exit never, idle (no app process)");
     site.expect_status(0, &idle)?;
     site.click(package)?;
-    close_stays(&proxy, &run, &mut atld, GOES_ON).context("`atl start`, then `atl run`")?;
+    close_stays(proxy, &run, &mut atld, GOES_ON).context("`atl start`, then `atl run`")?;
     site.expect_status(0, &idle)?;
     site.stop(&mut atld)
         .context("`atl start`, then `atl run`")?;
@@ -132,7 +148,7 @@ fn background(site: &Site, package: &str, break_idle_exit: bool) -> Result<Strin
         let want = format!("atl: atld pid {} runs already: idle-exit 2h", atld.id());
         ensure!(said == want, "`atl start` said `{said}`, want `{want}`");
     }
-    close_stays(&proxy, &run, &mut atld, ENDS_LATER).context("`atl run`, then `atl start`")?;
+    close_stays(proxy, &run, &mut atld, ENDS_LATER).context("`atl run`, then `atl start`")?;
     site.stop(&mut atld)
         .context("`atl run`, then `atl start`")?;
     Ok(format!(
@@ -166,6 +182,142 @@ fn close_stays(proxy: &Proxy, run: &Run, atld: &mut Child, stays: &str) -> Resul
         std::thread::sleep(window::POLL);
     }
     ensure!(atld.try_wait()?.is_none(), "atld ended after `{stays}`");
+    Ok(())
+}
+
+/// Installs testdata/idle, then: `atl start` with a short idle time ends after it; a window, another app's window (`other`, installed before) and a foreground service each hold such a run past it, and the closed window's run then ends; an `atl run` whose app crashes, or has no such class, ends at once.
+fn idle(site: &Site, proxy: &Proxy, root: &Path, built: &Built, other: &str) -> Result<String> {
+    let apk = built.rt.apk.build(
+        &root.join(IDLE_FIXTURE),
+        &site.scratch.join("idle-apk"),
+        &[],
+        None,
+        None,
+    )?;
+    let mut cmd = site.atl_run();
+    cmd.arg(&apk);
+    let (run, mut atld) = site.spawn(&cmd, "idle-install", IDLE_APP)?;
+    site.owns(&run, &mut atld)?;
+    let verdict = shown(&run, &mut atld)?;
+    ensure!(verdict.ok, "installing {IDLE_APP}: {}", verdict.line);
+    site.stop(&mut atld)?;
+
+    let (run, mut atld) = short(site, "idle-alone")?;
+    site.await_status(atld.id(), "idle (no app process), ends in ")?;
+    ends_after_idle(&run, &mut atld, 0).context("`atl start` with no app")?;
+    site.expect_status(3, "atl: not running")?;
+
+    let keep = format!("foreground service {IDLE_APP}/{IDLE_APP}.Keep");
+    let holders = [
+        (".Window", format!("window of {IDLE_APP}")),
+        (".Opener", format!("window of {other}")),
+        (".Fgs", keep),
+    ];
+    for (activity, holder) in holders {
+        let case = || format!("{IDLE_APP}/{activity} under `--idle-exit {IDLE_ARG}`");
+        let (run, mut atld) = short(site, &format!("idle{activity}"))?;
+        site.click(&format!("{IDLE_APP}/{activity}"))
+            .with_context(case)?;
+        let in_use = format!("in use: {holder}");
+        site.await_status(atld.id(), &in_use).with_context(case)?;
+        std::thread::sleep(HELD);
+        ensure!(
+            atld.try_wait()?.is_none(),
+            "{}: atld ended while held{}",
+            case(),
+            tail(&run.atld_log())
+        );
+        site.await_status(atld.id(), &in_use).with_context(case)?;
+        if activity == ".Window" {
+            let from = read(&run.atld_log()).len();
+            proxy.inject_toplevel_close()?;
+            ends_after_idle(&run, &mut atld, from).with_context(case)?;
+            site.expect_status(3, "atl: not running")?;
+        } else {
+            site.stop(&mut atld).with_context(case)?;
+        }
+    }
+
+    for activity in [".Crash", ".Missing"] {
+        let case = || format!("`atl run {IDLE_APP}/{activity}`");
+        let mut cmd = site.atl_run();
+        cmd.arg(format!("{IDLE_APP}/{activity}"));
+        let (run, mut atld) = site.spawn(&cmd, &format!("idle{activity}"), IDLE_APP)?;
+        ended(&run, &mut atld, window::LIMIT).with_context(case)?;
+        let line = "nothing in use: the run ends (--idle-exit 0)";
+        ensure!(
+            read(&run.atld_log()).contains(line),
+            "{}: no `{line}`{}",
+            case(),
+            tail(&run.atld_log())
+        );
+        site.expect_status(3, "atl: not running")?;
+    }
+    Ok(format!(
+        "`--idle-exit {IDLE_ARG}` ended an idle run, was held by a window, another app's window and a foreground service for {HELD:?} each, and ended after the close; a crash and a missing class ended their `atl run`"
+    ))
+}
+
+/// `atl start --idle-exit` [`IDLE_ARG`], once it holds the root.
+fn short(site: &Site, name: &str) -> Result<(Run, Child)> {
+    let mut start = site.atl("start");
+    start.args(["--idle-exit", IDLE_ARG]);
+    let (run, mut atld) = site.spawn(&start, name, IDLE_APP)?;
+    site.owns(&run, &mut atld)?;
+    Ok((run, atld))
+}
+
+/// `atld` ends with status 0 within `limit`.
+fn ended(run: &Run, atld: &mut Child, limit: Duration) -> Result<()> {
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = atld.try_wait()? {
+            break status;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "atld did not end within {limit:?}{}",
+            tail(&run.atld_log())
+        );
+        std::thread::sleep(window::POLL);
+    };
+    ensure!(
+        status.success(),
+        "atld ended {status}{}",
+        tail(&run.atld_log())
+    );
+    Ok(())
+}
+
+/// Nothing is in use from the log's offset `from` on: atld says so, stays for [`IDLE`], then ends.
+fn ends_after_idle(run: &Run, atld: &mut Child, from: usize) -> Result<()> {
+    let line = format!("nothing in use: the run ends in {IDLE_ARG} (--idle-exit {IDLE_ARG})");
+    let deadline = Instant::now() + window::LIMIT;
+    while !read(&run.atld_log())
+        .get(from..)
+        .is_some_and(|t| t.contains(&line))
+    {
+        ensure!(
+            atld.try_wait()?.is_none() && Instant::now() < deadline,
+            "no `{line}`{}",
+            tail(&run.atld_log())
+        );
+        std::thread::sleep(window::POLL);
+    }
+    let said = Instant::now();
+    ended(run, atld, IDLE + window::LIMIT)?;
+    let after = said.elapsed();
+    // the line was read up to a poll late
+    ensure!(
+        after >= IDLE - Duration::from_secs(1),
+        "atld ended {after:.1?} after `{line}`"
+    );
+    let why = format!("run ends: nothing in use (--idle-exit {IDLE_ARG})");
+    ensure!(
+        read(&run.atld_log()).contains(&why),
+        "no `{why}`{}",
+        tail(&run.atld_log())
+    );
     Ok(())
 }
 
@@ -261,6 +413,23 @@ impl Site {
             ensure!(
                 Instant::now() < deadline,
                 "`atl status` said `{said}`, want `{want}`"
+            );
+            std::thread::sleep(window::POLL);
+        }
+    }
+
+    /// Waits (within the window limit) until `atl status` of the atld `pid` under [`IDLE_ARG`] says it has `what`.
+    fn await_status(&self, pid: u32, what: &str) -> Result<()> {
+        let head = format!("atl: atld pid {pid}, idle-exit {IDLE_ARG}, ");
+        let deadline = Instant::now() + window::LIMIT;
+        loop {
+            let said = self.said("status", 0)?;
+            if said.starts_with(&head) && said.contains(what) {
+                return Ok(());
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "`atl status` said `{said}`, want `{head}...{what}`"
             );
             std::thread::sleep(window::POLL);
         }

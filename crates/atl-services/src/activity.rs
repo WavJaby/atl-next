@@ -2294,12 +2294,8 @@ impl Inner {
         if let Some(package) = self.atm.window_package() {
             return Some(format!("window of {package}"));
         }
-        let service = st.processes.iter().find_map(|r| {
-            let ((package, class), _) = st.services.foreground_of_pid(r.pid).into_iter().next()?;
-            Some(format!("foreground service {package}/{class}"))
-        });
-        if service.is_some() {
-            return service;
+        if let Some((package, class)) = st.services.foreground_holder() {
+            return Some(format!("foreground service {package}/{class}"));
         }
         if let Some(package) = st.frozen.keys().next() {
             return Some(format!("installing {package}"));
