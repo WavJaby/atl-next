@@ -49,6 +49,8 @@ break-close-no-hold = []
 atl-aidl = { path = "../atl-aidl" }
 atl-android-paths = { path = "../atl-android-paths" }
 atl-compositor = { path = "../atl-compositor" }
+# the GLES driver's report (overlay.rs): the record and the lookup of the loaded driver
+atl-egl-host = { path = "../atl-egl-host" }
 # the window's app_id: the app's desktop identity (start.rs open_window)
 atl-launch = { path = "../atl-launch" }
 # plain builds' atl_diag (lib.rs); converter builds link the converter's libatl_diag instead

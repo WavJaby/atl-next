@@ -7,6 +7,7 @@
 
 mod external;
 pub mod ffi;
+pub mod report;
 
 pub use external::{ExternalSampler, Sampled};
 

@@ -285,6 +285,7 @@ dependencies = [
  "atl-bridgegen",
  "atl-compositor",
  "atl-diag",
+ "atl-egl-host",
  "atl-gralloc",
  "atl-gralloc-dmabuf",
  "atl-ime",
@@ -347,6 +348,7 @@ dependencies = [
  "anyhow",
  "atl-bridgegen",
  "atl-gralloc",
+ "libc",
  "libloading",
 ]
 

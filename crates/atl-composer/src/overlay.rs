@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The desktop debug overlay (req:92, plan debug-overlay.md S2/S5): fps, render size against the window, the window's scale, the refused frames, and the app's cpu, memory and gpu use, drawn by the window outside the app's surfaces (`Window::set_overlay`).
-//! The rows are a function of the last closed [`Second`] and its age, and of the last [`Usage`]; ui_window.rs owns the window, the time, the refresh and the reads (usage.rs).
+//! The desktop debug overlay (req:92, plan debug-overlay.md S2/S3/S5): fps, render size against the window, the window's scale, the refused frames, the app's cpu, memory and gpu use, and the path the GLES driver renders on, drawn by the window outside the app's surfaces (`Window::set_overlay`).
+//! The rows are a function of the last closed [`Second`] and its age, of the last [`Usage`] and of the driver's last report (atl-egl-host report.rs); ui_window.rs owns the window, the time, the refresh and the reads (usage.rs).
 //! The chord (Right Shift + F12) is recognised here, in the input thread, and swallowed before dispatch.
 
+use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
+use atl_egl_host::report::{self, Destination, DriverReport, Lookup, WindowTier};
+use atl_gralloc::node::is_software_renderer;
 use atl_platform_ui::OverlayRow;
 use atl_services_types::compositor_registry::OverlayMode;
 use atl_services_types::display_model::DENSITY_DEFAULT;
@@ -168,6 +171,62 @@ fn percent_text(p: f64) -> String {
     }
 }
 
+/// No GLES context has been current: the driver not loaded, or loaded and still without one.
+const NONE_YET: &str = "none yet";
+
+/// The GLES path, from the driver's report: the API with whether it renders in software, and `GL_RENDERER`; the device; how frames reach the window; the orientation tier when it is the slower one. A fact the driver has not found yet is said so, never guessed.
+fn gl_rows(gl: &Lookup) -> Vec<OverlayRow> {
+    match gl {
+        Lookup::NotLoaded => vec![row("renderer", NONE_YET.to_owned())],
+        Lookup::Incompatible => vec![row(
+            "renderer",
+            "n/a (the GL driver is from another build)".to_owned(),
+        )],
+        Lookup::Report(r) => driver_rows(r),
+    }
+}
+
+fn driver_rows(r: &DriverReport) -> Vec<OverlayRow> {
+    if r.failed() {
+        return vec![row("renderer", "n/a (no host EGL device)".to_owned())];
+    }
+    let Some(name) = r.renderer() else {
+        return vec![row("renderer", NONE_YET.to_owned())];
+    };
+    let kind = if is_software_renderer(name) {
+        "software"
+    } else {
+        "hardware"
+    };
+    let mut rows = vec![row("renderer", format!("OpenGL ES ({kind}): {name}"))];
+    if let Some(device) = r.device() {
+        rows.push(row("device", device.to_owned()));
+    }
+    let buffer = match r.buffer_tier() {
+        None => "no window buffer yet".to_owned(),
+        Some((Destination::Import, _)) => "GPU import".to_owned(),
+        Some((Destination::Readback, why)) => match r.readback() {
+            None => format!("readback ({why})"),
+            Some(p) => format!(
+                "readback ({why}), read {:.1} ms/frame",
+                p.read_mean_us as f64 / 1e3
+            ),
+        },
+    };
+    rows.push(row("buffer", buffer));
+    if let Some((WindowTier::Blit, why)) = r.window_tier() {
+        rows.push(row("orientation", format!("blit ({why})")));
+    }
+    rows
+}
+
+/// The report of this process's GLES driver, at the path AOSP's libEGL loads it by.
+pub fn gl_driver() -> Lookup {
+    report::read(
+        &PathBuf::from(atl_android_paths::VENDOR_EGL).join(atl_android_paths::GL_DRIVER_EGL),
+    )
+}
+
 /// The frame rows of the last closed window.
 fn frame_rows(closed: &Closed, now: Instant, scale: f64) -> Vec<OverlayRow> {
     let s = closed.second;
@@ -215,13 +274,14 @@ fn row(label: &str, text: String) -> OverlayRow {
     }
 }
 
-/// One window's overlay: its last closed window, the process's usage (usage.rs) with the counters it is measured from, and while visible the refresh thread's sender (dropping it stops that thread).
+/// One window's overlay: its last closed window, the process's usage (usage.rs) with the counters it is measured from, the GL driver's report, and while visible the refresh thread's sender (dropping it stops that thread).
 #[derive(Debug, Default)]
 pub struct Overlay {
     last: Option<Closed>,
     refresh: Option<Sender<()>>,
     counters: Baselines,
     usage: Usage,
+    gl: Lookup,
 }
 
 impl Overlay {
@@ -234,14 +294,15 @@ impl Overlay {
         self.refresh.is_some()
     }
 
-    /// Shows it: `read` takes the baseline reading, `start` makes the refresh thread's sender. A visible overlay is left as it is (no read).
+    /// Shows it: `read` takes the baseline readings, `start` makes the refresh thread's sender. A visible overlay is left as it is (no read).
     pub fn show(
         &mut self,
         start: impl FnOnce() -> Sender<()>,
-        read: impl FnOnce() -> Option<Reading>,
+        read: impl FnOnce() -> (Option<Reading>, Lookup),
     ) {
         if self.refresh.is_none() {
-            self.sample(read().as_ref());
+            let (reading, gl) = read();
+            self.sample(reading.as_ref(), gl);
             self.refresh = Some(start());
         }
     }
@@ -253,15 +314,19 @@ impl Overlay {
         self.usage = Usage::Waiting;
     }
 
-    /// A reading of the process's counters (None: it is gone), measured against the last one.
-    pub fn sample(&mut self, reading: Option<&Reading>) {
+    /// A reading of the process's counters (None: it is gone), measured against the last one, and the driver's report now.
+    pub fn sample(&mut self, reading: Option<&Reading>, gl: Lookup) {
+        self.gl = gl;
         (self.usage, self.counters) = usage::advance(&self.counters, reading);
     }
 
     /// The rows to draw now; None while hidden.
     pub fn rows(&self, now: Instant, scale: f64) -> Option<Vec<OverlayRow>> {
-        self.visible()
-            .then(|| rows_at(self.last.as_ref(), now, scale, &self.usage))
+        self.visible().then(|| {
+            let mut rows = rows_at(self.last.as_ref(), now, scale, &self.usage);
+            rows.extend(gl_rows(&self.gl));
+            rows
+        })
     }
 }
 
@@ -421,7 +486,10 @@ mod tests {
         let now = Instant::now();
         let mut o = Overlay::default();
         assert_eq!(o.rows(now, 1.0), None, "hidden");
-        o.show(|| std::sync::mpsc::channel().0, || None);
+        o.show(
+            || std::sync::mpsc::channel().0,
+            || (None, Lookup::NotLoaded),
+        );
         assert!(o.visible());
         let rows = o.rows(now, 1.0).expect("visible");
         assert_eq!(text(&rows, "fps"), "waiting for frames");
@@ -515,14 +583,14 @@ mod tests {
             || std::sync::mpsc::channel().0,
             || {
                 reads += 1;
-                None
+                (None, Lookup::NotLoaded)
             },
         );
         o.show(
             || std::sync::mpsc::channel().0,
             || {
                 reads += 1;
-                None
+                (None, Lookup::NotLoaded)
             },
         );
         assert_eq!(reads, 1, "a visible overlay is not shown again");
@@ -534,9 +602,98 @@ mod tests {
     #[test]
     fn a_gone_process_replaces_the_usage_values() {
         let mut o = Overlay::default();
-        o.show(|| std::sync::mpsc::channel().0, || None);
-        o.sample(None);
+        o.show(
+            || std::sync::mpsc::channel().0,
+            || (None, Lookup::NotLoaded),
+        );
+        o.sample(None, Lookup::NotLoaded);
         let rows = o.rows(Instant::now(), 1.0).expect("visible");
         assert_eq!(text(&rows, "memory"), GONE);
+    }
+
+    fn driver(set: impl FnOnce(&mut DriverReport)) -> Lookup {
+        let mut r = DriverReport::EMPTY;
+        set(&mut r);
+        Lookup::Report(Box::new(r))
+    }
+
+    /// The rows as `label: text`.
+    fn lines(gl: &Lookup) -> Vec<String> {
+        gl_rows(gl)
+            .iter()
+            .map(|r| format!("{}: {}", r.label, r.text))
+            .collect()
+    }
+
+    /// Nothing drawn yet reads `none yet`, the driver loaded or not; no host EGL device says so.
+    #[test]
+    fn gl_rows_before_a_context() {
+        assert_eq!(lines(&Lookup::NotLoaded), ["renderer: none yet"]);
+        assert_eq!(
+            lines(&driver(|r| r.set_device("/dev/dri/renderD128"))),
+            ["renderer: none yet"]
+        );
+        assert_eq!(
+            lines(&driver(DriverReport::set_failed)),
+            ["renderer: n/a (no host EGL device)"]
+        );
+    }
+
+    /// The fast path: no orientation row, no read cost.
+    #[test]
+    fn gl_rows_of_the_fast_path() {
+        let gl = driver(|r| {
+            r.set_device("/dev/dri/renderD128");
+            r.set_window_tier(WindowTier::FlipY, "GL_MESA_framebuffer_flip_y");
+            r.set_renderer("D3D12 (NVIDIA GeForce GTX 1080 Ti)");
+            r.set_buffer_tier(Destination::Import, "imports");
+        });
+        assert_eq!(
+            lines(&gl),
+            [
+                "renderer: OpenGL ES (hardware): D3D12 (NVIDIA GeForce GTX 1080 Ti)",
+                "device: /dev/dri/renderD128",
+                "buffer: GPU import",
+            ]
+        );
+    }
+
+    /// Software renderer, readback with its reason and cost (2500 us = 2.5 ms), the slower orientation tier.
+    #[test]
+    fn gl_rows_of_the_slow_paths() {
+        let gl = driver(|r| {
+            r.set_device("software");
+            r.set_window_tier(WindowTier::Blit, "host lacks X");
+            r.set_renderer("llvmpipe (LLVM 19.1.7, 256 bits)");
+            r.set_buffer_tier(Destination::Readback, "cannot import");
+            r.set_readback(report::ReadbackPeriod {
+                total: 9,
+                frames: 4,
+                read_mean_us: 2500,
+                ..Default::default()
+            });
+        });
+        assert_eq!(
+            lines(&gl),
+            [
+                "renderer: OpenGL ES (software): llvmpipe (LLVM 19.1.7, 256 bits)",
+                "device: software",
+                "buffer: readback (cannot import), read 2.5 ms/frame",
+                "orientation: blit (host lacks X)",
+            ]
+        );
+    }
+
+    /// The overlay draws the GLES rows after the usage rows.
+    #[test]
+    fn gl_rows_follow_the_usage_rows() {
+        let mut o = Overlay::default();
+        o.show(
+            || std::sync::mpsc::channel().0,
+            || (None, Lookup::NotLoaded),
+        );
+        let rows = o.rows(Instant::now(), 1.0).expect("visible");
+        let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(labels, ["fps", "cpu", "memory", "gpu", "renderer"]);
     }
 }
