@@ -12,5 +12,6 @@ static void line(const char *text) {
 
 int main(int argc, char **argv) {
   wl_run(argc > 1 ? (unsigned)strtoul(argv[1], NULL, 10) : WL_FRAMES, argc > 2 ? argv[2] : NULL, line);
+  line("workloads done");
   return 0;
 }
