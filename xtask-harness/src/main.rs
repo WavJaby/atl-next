@@ -81,6 +81,7 @@ mod sepolicy;
 mod services;
 mod session_bus;
 mod signing;
+mod signing_lineage;
 mod sles_bridge;
 mod starvation;
 mod system_scan;
@@ -325,6 +326,8 @@ enum Test {
     ///
     /// Control every run: the two roles' certificates differ. `--break swap-role` expects the swapped roles and must fail. Needs `native --for signing`.
     Signing(signing::Args),
+    /// Account access between packages whose signing keys rotated (xtask-harness/testdata/signing-lineage): four signers, each an authenticator and a client of the others; a withdrawn capability and an unrelated key stay refused.
+    SigningLineage(signing_lineage::Args),
     /// AOSP's GL fronts (USE_SLOW_BINDING) dispatch each thread's GL calls through its own hooks table, libEGL -> libGLESv2, via atl-bionic's `__get_tls()`; prints the per-call cost.
     ///
     /// Control every run: a libGLESv2 with its own atl-bionic copy (dlmopen) must fail. Needs libEGL + libGLESv2 in --out; no driver.
@@ -469,6 +472,9 @@ fn main() -> Result<ExitCode> {
         Command::Test {
             test: Test::Signing(args),
         } => signing::run(&root, &args),
+        Command::Test {
+            test: Test::SigningLineage(args),
+        } => signing_lineage::run(&root, &args),
         Command::Test {
             test: Test::Parcel(args),
         } => parcel::run(&root, &args),
@@ -737,6 +743,7 @@ fn verdict_name(command: &Command) -> Option<&'static str> {
             Test::Zygote(_) => "zygote",
             Test::Installer(_) => "installer",
             Test::Signing(_) => "signing",
+            Test::SigningLineage(_) => "signing-lineage",
             Test::Parcel(_) => "parcel",
             Test::Provider(_) => "provider",
             Test::AppData(_) => "app-data",
