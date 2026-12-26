@@ -333,7 +333,7 @@ const NULL_SERVICES: &str = "adb advanced_protection ambient_context app_functio
 /// sync: Main.sync, ContentResolver.requestSync(account, authority, extras) and requestSync(SyncRequest): the services parse the SyncRequest (BAD_VALUE without its codec) and hand both to the SyncManager they lack ([`SYNC_HANDOVER`]).
 /// appwidget: Main.appWidgets with no widget host (appwidget.rs): no provider listed or bound, ids handed to a host, another package's provider refused.
 /// wifi: Main.wifi, WifiManager as an app without location access reads it ([`wifi_want`]; `absent` in the switch-off run).
-const SERVICE_LINES: [(&str, &str, Option<&str>); 51] = [
+const SERVICE_LINES: [(&str, &str, Option<&str>); 53] = [
     (
         "appwidget",
         "AtlTest: appwidget: ",
@@ -439,6 +439,14 @@ const SERVICE_LINES: [(&str, &str, Option<&str>); 51] = [
         "credential",
         "AtlTest: credential: ",
         Some("enabled=false get=android.credentials.GetCredentialException.TYPE_NO_CREDENTIAL"),
+    ),
+    ("content", "AtlTest: synckept: ", Some(SYNC_DEFAULTS)),
+    (
+        "content",
+        "AtlTest: syncset: ",
+        Some(
+            "types=org.atl.fixture.account,false,false,false,false syncable=1 auto=true master=false unheard=0 pendingheard=0 active=false pending=false",
+        ),
     ),
     (
         "account",
@@ -695,7 +703,15 @@ const GRANTED_ONLY_CALLS: [&str; 2] = [
     "INotificationManager.notification.posted",
     "INotificationManager.cancelNotificationWithTag (cancelled)",
 ];
-/// The `unimplemented` counter of ContentService's hand-over of a validated sync request to the SyncManager (content.rs): Main.sync makes two, so a count of at least two shows both reached it
+/// Main.syncKept on a new root, AOSP's defaults: 0 without an adapter for the authority and account type (SyncManager.computeSyncable), -1 with one no one has set (AuthorityInfo.NOT_INITIALIZED), not automatic,
+/// master on (config_syncstorageengine_masterSyncAutomatically).
+const SYNC_DEFAULTS: &str = "none=0,0 syncable=-1 auto=false master=true";
+/// The same line in the restart runs: run C reads what the first run set (Main.syncSet) and then removes the account; run D reads the account's records gone (removeStaleAccounts) and the user's master switch kept.
+const SYNC_KEPT_LINE: &str = "AtlTest: synckept: none=0,0 syncable=1 auto=true master=false";
+const SYNC_DROPPED_LINE: &str = "AtlTest: synckept: none=0,0 syncable=-1 auto=false master=false";
+/// The sync requests one app run hands over: Main.sync's two, then setIsSyncable(1) and setSyncAutomatically(true) of Main.syncSet (the master switch goes off: none).
+const SYNC_REQUESTS: u64 = 4;
+/// The `unimplemented` counter of ContentService's hand-over of a validated sync request to the SyncManager (content.rs): a count of at least [`SYNC_REQUESTS`] shows all reached it
 /// (an undecodable SyncRequest counts BAD_VALUE and a method the service lacks counts UNKNOWN_TRANSACTION, and both read back as no error).
 const SYNC_HANDOVER: &str = "IContentService.scheduleSync (no SyncManager)";
 /// Calls a [`SERVICE_LINES`] row makes that the app cannot see refused (a method a service lacks reads back as no error and zeros), so the services' own `answered` count must show each:
@@ -3867,12 +3883,20 @@ fn account_restarts(
         rt,
         &restored,
         &[
+            (restored.log(app), SYNC_KEPT_LINE),
             (restored.log(app), ACCOUNT_RESTORED_LINE),
             (restored.log(app), ACCOUNT_ASYNC_LINE),
         ],
     )?;
     let gone = run("acc-gone", app);
-    ok &= account_run(rt, &gone, &[(gone.log(app), ACCOUNT_GONE_LINE)])?;
+    ok &= account_run(
+        rt,
+        &gone,
+        &[
+            (gone.log(app), SYNC_DROPPED_LINE),
+            (gone.log(app), ACCOUNT_GONE_LINE),
+        ],
+    )?;
     rt.set_data_root(None);
     Ok(ok)
 }
@@ -3900,7 +3924,11 @@ fn account_run(rt: &mut Runtime, run: &Run, rows: &[(PathBuf, &str)]) -> Result<
             let text = read(file);
             let seen: Vec<&str> = text
                 .lines()
-                .filter(|l| l.contains("AtlAccountClient") || l.contains("AtlTest: account"))
+                .filter(|l| {
+                    l.contains("AtlAccountClient")
+                        || l.contains("AtlTest: account")
+                        || l.contains("AtlTest: sync")
+                })
                 .collect();
             println!(
                 "---- {}: account lines seen (none = no file)\n{}",
@@ -5423,12 +5451,11 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
                 whys.push(format!("{service}: the services did not answer {key}"));
             }
         }
-        if !served
-            .iter()
-            .any(|c| c.outcome == "unimplemented" && c.api == SYNC_HANDOVER && c.count >= 2)
-        {
+        if !served.iter().any(|c| {
+            c.outcome == "unimplemented" && c.api == SYNC_HANDOVER && c.count >= SYNC_REQUESTS
+        }) {
             whys.push(format!(
-                "content: the services did not take two sync requests to the SyncManager hand-over ({SYNC_HANDOVER})"
+                "content: the services did not take {SYNC_REQUESTS} sync requests to the SyncManager hand-over ({SYNC_HANDOVER})"
             ));
         }
         if let Some(calls) = desktop {

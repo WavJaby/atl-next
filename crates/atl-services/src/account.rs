@@ -104,11 +104,19 @@ struct Core {
     /// shared with the sessions' done callbacks (a token cached when an authenticator answers)
     store: Arc<Mutex<Store>>,
     sessions: Arc<Sessions>,
+    changed: Mutex<Vec<Arc<Changed>>>,
     /// false: the test-only break `--no-account-add`, every add answers false and stores nothing
     adds: bool,
     /// true: the test-only break `--invalidate-owner-check`, invalidateAuthToken refuses a caller that does not manage the type (the check AOSP does not have)
     invalidate_owner_check: bool,
 }
+
+/// The account state the other services ask (AccountManagerInternal, AccountManager from system_server) and the `account` binder's: [`Accounts::binder`].
+#[derive(Clone)]
+pub struct Accounts(Arc<Core>);
+
+/// Told after the account list may have changed: what LOGIN_ACCOUNTS_CHANGED tells a system_server receiver. Called without the store's lock.
+type Changed = Box<dyn Fn() + Send + Sync>;
 
 /// The binder object; its state is [`Core`], which the sessions' callbacks hold too.
 struct AccountService(Arc<Core>);
@@ -502,6 +510,10 @@ impl Core {
             ..Intent::default()
         };
         self.activity.broadcast_registered(&login, None);
+        let changed: Vec<Arc<Changed>> = locked(&self.changed).clone();
+        for told in changed {
+            told();
+        }
     }
 
     /// sendNotificationAccountUpdated (:1010-1019): every listening package that does not see the account as not visible.
@@ -710,17 +722,13 @@ impl Core {
         }
     }
 
-    /// permissionIsGranted (:5838-5875): the system, an authenticator signed like the caller, or a grant the user gave the caller's uid for the token type. Not modelled: the privileged-app check.
-    fn permission_granted(&self, uid: u32, account: &Account, token_type: &str) -> bool {
+    /// permissionIsGranted (:5838-5875): the system, an authenticator signed like the caller, or a grant the user gave the caller's uid for the token type (None: any). Not modelled: the privileged-app check.
+    fn permission_granted(&self, uid: u32, account: &Account, token_type: Option<&str>) -> bool {
         if Core::is_system(uid) || self.managed(uid, &account.r#type) {
             return true;
         }
-        locked(&self.store).matching_grants_count(
-            uid,
-            Some(token_type),
-            &account.name,
-            &account.r#type,
-        ) > 0
+        locked(&self.store).matching_grants_count(uid, token_type, &account.name, &account.r#type)
+            > 0
     }
 
     /// The authenticator of `account_type` a session binds: its package and service class, with its description (installed.rs `Authenticator`).
@@ -1267,7 +1275,7 @@ impl IAccountManager for AccountService {
             return Ok(());
         };
         let custom = description.custom_tokens;
-        let granted = custom || self.permission_granted(uid, &account, &token_type);
+        let granted = custom || self.permission_granted(uid, &account, Some(&token_type));
         if !custom && granted {
             let cached =
                 locked(&self.store).auth_token(&account.name, &account.r#type, &token_type);
@@ -1682,30 +1690,73 @@ fn bundle_flag(bundle: &Bundle, key: &str) -> bool {
     })
 }
 
-/// The `account` binder, for `addService`. `system_dir` is the services state dir the databases lie below (None: the accounts stand in memory only); `activity` sends the change broadcasts.
-pub fn new_binder(
+impl Accounts {
+    /// AccountManagerInternal.hasAccountAccess(account, uid) (AccountManagerService.java:4271-4292), for the uid's package with the oldest target SDK: any token grant, or a visibility the user or the authenticator gave.
+    pub fn has_access(&self, account: &Account, uid: u32) -> bool {
+        let packages = self.0.packages.snapshot();
+        let Some(package) = packages
+            .by_app_id(permission::app_id(uid))
+            .min_by_key(|p| p.app().target_sdk_version)
+        else {
+            return false;
+        };
+        self.0.permission_granted(uid, account, None)
+            || is_visible(self.0.resolve_visibility(
+                &locked(&self.0.store),
+                account,
+                package.name(),
+            ))
+    }
+
+    /// Every account of the user (AccountManager.getAccountsAsUser as the system).
+    pub fn all(&self) -> Vec<Account> {
+        locked(&self.0.store)
+            .find_all_de_accounts()
+            .into_iter()
+            .map(|r| Account {
+                name: r.name,
+                r#type: r.account_type,
+                access_id: None,
+            })
+            .collect()
+    }
+
+    /// `told` runs after each LOGIN_ACCOUNTS_CHANGED.
+    pub fn on_changed(&self, told: impl Fn() + Send + Sync + 'static) {
+        locked(&self.0.changed).push(Arc::new(Box::new(told)));
+    }
+
+    /// The `account` binder, for `addService`.
+    pub fn binder(&self) -> SpIBinder {
+        BnAccountManager::new_binder(
+            AccountService(Arc::clone(&self.0)),
+            BinderFeatures::default(),
+        )
+        .as_binder()
+    }
+}
+
+/// The accounts. `system_dir` is the services state dir the databases lie below (None: the accounts stand in memory only); `activity` sends the change broadcasts.
+pub fn new(
     packages: Arc<PackageTable>,
     permissions: Arc<Permissions>,
     activity: ActivityManager,
     system_dir: Option<PathBuf>,
     adds: bool,
     invalidate_owner_check: bool,
-) -> SpIBinder {
+) -> Accounts {
     let sessions = Sessions::new(activity.clone(), packages.clone());
-    BnAccountManager::new_binder(
-        AccountService(Arc::new(Core {
-            packages,
-            permissions,
-            activity,
-            listeners: Mutex::new(HashMap::new()),
-            store: Arc::new(Mutex::new(Store::open(system_dir.as_deref(), USER))),
-            sessions,
-            adds,
-            invalidate_owner_check,
-        })),
-        BinderFeatures::default(),
-    )
-    .as_binder()
+    Accounts(Arc::new(Core {
+        packages,
+        permissions,
+        activity,
+        listeners: Mutex::new(HashMap::new()),
+        store: Arc::new(Mutex::new(Store::open(system_dir.as_deref(), USER))),
+        sessions,
+        adds,
+        invalidate_owner_check,
+        changed: Mutex::new(Vec::new()),
+    }))
 }
 
 #[cfg(test)]

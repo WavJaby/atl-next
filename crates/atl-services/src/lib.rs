@@ -203,6 +203,7 @@ pub mod status_bar;
 pub mod storage;
 #[cfg(feature = "converter")]
 pub mod storage_stats;
+pub mod sync_settings;
 #[cfg(feature = "converter")]
 pub mod system_config;
 #[cfg(feature = "converter")]

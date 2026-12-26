@@ -324,6 +324,8 @@ public class ParcelTruth {
                 android.content.pm.PackageInstaller.SessionParams.CREATOR);
         check("SessionInfo", sessionInfo(), android.content.pm.PackageInstaller.SessionInfo.CREATOR);
         check("ParceledListSlice:sessions", new ParceledListSlice<>(Arrays.asList(sessionInfo(), sessionInfo())), ParceledListSlice.CREATOR);
+        // IContentService.getSyncAdapterTypes' element: the four flags alternate, so a swapped neighbour shows
+        check("SyncAdapterType", new android.content.SyncAdapterType("org.atl.fixture.sync", "org.atl.fixture.account", true, false, true, false, "atl.SETTINGS", "com.example.app"), android.content.SyncAdapterType.CREATOR);
         // IContentService.sync / syncAsUser's SyncRequest (ContentResolver.requestSync): a one-off for an account and authority with custom extras and the config flags, and a periodic one (flex and run times)
         Bundle syncExtras = new Bundle();
         syncExtras.putString("atl.sync", "fixture");

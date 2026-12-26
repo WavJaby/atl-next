@@ -1303,7 +1303,9 @@ public class Main extends Activity {
         Log.i("AtlTest", "thermal: " + thermal());
         Log.i("AtlTest", "battery: " + battery());
         Log.i("AtlTest", "netstats: " + netstats());
+        Log.i("AtlTest", "synckept: " + syncKept());
         Log.i("AtlTest", "account: " + accounts());
+        Log.i("AtlTest", "syncset: " + syncSet());
         Log.i("AtlTest", "authtypes: " + authTypes());
         Log.i("AtlTest", "deviceidle: " + deviceIdle());
         Log.i("AtlTest", "location: " + location());
@@ -1648,6 +1650,64 @@ public class Main extends Activity {
             done.await(CALLBACK_WAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
             cm.unregisterNetworkCallback(cb);
             return line + " callback=" + got.get() + listen(cm);
+        } catch (Throwable t) {
+            return "threw " + t;
+        }
+    }
+
+    /**
+     * The sync settings before this run touches them: AOSP's defaults on a new root, the last run's values on a kept one (app.rs SYNC_KEPT rows). "none": the adapter's authority with an account type it does not sync, then an
+     * authority without an adapter.
+     */
+    private String syncKept() {
+        try {
+            android.accounts.Account account = new android.accounts.Account(ACCOUNT_NAME, AUTH_TYPE);
+            android.accounts.Account other = new android.accounts.Account(Auth.FEATURE_ACCOUNT, TOKENS_TYPE);
+            return "none=" + android.content.ContentResolver.getIsSyncable(other, SYNC_AUTHORITY)
+                    + "," + android.content.ContentResolver.getIsSyncable(account, "org.atl.fixture.none")
+                    + " syncable=" + android.content.ContentResolver.getIsSyncable(account, SYNC_AUTHORITY)
+                    + " auto=" + android.content.ContentResolver.getSyncAutomatically(account, SYNC_AUTHORITY)
+                    + " master=" + android.content.ContentResolver.getMasterSyncAutomatically();
+        } catch (Throwable t) {
+            return "threw " + t;
+        }
+    }
+
+    /**
+     * The sync settings of an account that exists ("no account" after accounts() removed it): the adapter's row in getSyncAdapterTypes (user visible, uploads, always syncable, parallel), then syncable, automatic and master set
+     * and read back, how often a SETTINGS listener and a PENDING one heard of the three changes, and that nothing is active or pending.
+     */
+    private String syncSet() {
+        try {
+            android.accounts.Account account = new android.accounts.Account(ACCOUNT_NAME, AUTH_TYPE);
+            if (!java.util.Arrays.asList(android.accounts.AccountManager.get(this).getAccountsByType(AUTH_TYPE)).contains(account)) {
+                return "no account";
+            }
+            String types = "none";
+            for (android.content.SyncAdapterType t : android.content.ContentResolver.getSyncAdapterTypes()) {
+                if (SYNC_AUTHORITY.equals(t.authority)) {
+                    types = t.accountType + "," + t.isUserVisible() + "," + t.supportsUploading() + "," + t.isAlwaysSyncable() + "," + t.allowParallelSyncs();
+                }
+            }
+            java.util.concurrent.CountDownLatch changes = new java.util.concurrent.CountDownLatch(3);
+            java.util.concurrent.atomic.AtomicInteger pending = new java.util.concurrent.atomic.AtomicInteger();
+            Object settings = android.content.ContentResolver.addStatusChangeListener(
+                    android.content.ContentResolver.SYNC_OBSERVER_TYPE_SETTINGS, which -> changes.countDown());
+            Object other = android.content.ContentResolver.addStatusChangeListener(
+                    android.content.ContentResolver.SYNC_OBSERVER_TYPE_PENDING, which -> pending.incrementAndGet());
+            android.content.ContentResolver.setIsSyncable(account, SYNC_AUTHORITY, 1);
+            android.content.ContentResolver.setSyncAutomatically(account, SYNC_AUTHORITY, true);
+            // the other value than now: an unchanged one tells no one
+            android.content.ContentResolver.setMasterSyncAutomatically(!android.content.ContentResolver.getMasterSyncAutomatically());
+            changes.await(CALLBACK_WAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
+            android.content.ContentResolver.removeStatusChangeListener(settings);
+            android.content.ContentResolver.removeStatusChangeListener(other);
+            return "types=" + types + " syncable=" + android.content.ContentResolver.getIsSyncable(account, SYNC_AUTHORITY)
+                    + " auto=" + android.content.ContentResolver.getSyncAutomatically(account, SYNC_AUTHORITY)
+                    + " master=" + android.content.ContentResolver.getMasterSyncAutomatically()
+                    + " unheard=" + changes.getCount() + " pendingheard=" + pending.get()
+                    + " active=" + android.content.ContentResolver.isSyncActive(account, SYNC_AUTHORITY)
+                    + " pending=" + android.content.ContentResolver.isSyncPending(account, SYNC_AUTHORITY);
         } catch (Throwable t) {
             return "threw " + t;
         }

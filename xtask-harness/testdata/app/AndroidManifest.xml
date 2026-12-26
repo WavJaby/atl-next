@@ -25,6 +25,11 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
 
+    <!-- the sync settings lines (app.rs SYNC rows): ContentService's checks -->
+    <uses-permission android:name="android.permission.READ_SYNC_SETTINGS" />
+    <uses-permission android:name="android.permission.WRITE_SYNC_SETTINGS" />
+    <uses-permission android:name="android.permission.READ_SYNC_STATS" />
+
     <!-- the account rows: setAccountVisibility / addAccountExplicitly with a visibility map name these packages, and AccountManagerService.canCallerAccessPackage (targetSdk 34+) only lets an app name a package it can see -->
     <queries>
         <package android:name="com.example.atlclient" />
@@ -130,6 +135,7 @@
             </intent-filter>
             <meta-data android:name="android.content.SyncAdapter" android:resource="@xml/syncadapter" />
         </service>
+        <provider android:name=".AtlSyncProvider" android:authorities="org.atl.fixture.sync" android:exported="false" />
         <service android:name=".Auth$Malformed" android:exported="false">
             <intent-filter>
                 <action android:name="android.accounts.AccountAuthenticator" />

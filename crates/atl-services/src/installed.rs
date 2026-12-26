@@ -6,8 +6,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use atl_parcelables::android::accounts::AuthenticatorDescription;
-use atl_parcelables::android::content::Intent;
 use atl_parcelables::android::content::pm::{PackageInfo, PackageManager_Property};
+use atl_parcelables::android::content::{Intent, SyncAdapterType};
 use atl_parcelables::codecs::android::content::pm::PackageInfo::SigningDetails;
 use atl_parcelables::parts::{ParsedIntentInfo, Part, r_typed_list};
 use atl_services_types::compositor_registry::Splash;
@@ -150,6 +150,8 @@ pub struct Installed {
     pub properties: Vec<Declared>,
     /// the `<account-authenticator>`s the installer read, in service order (AccountAuthenticatorCache)
     pub authenticators: Vec<Authenticator>,
+    /// the `<sync-adapter>`s the installer read, in service order (SyncAdaptersCache)
+    pub sync_adapters: Vec<SyncAdapter>,
     /// the MAIN/LAUNCHER candidate activities in PackageInfo order, enabled or not
     pub launcher: Vec<LauncherActivity>,
     /// the activities whose theme leaves the one below them visible (ActivityRecord.mOccludesParent false)
@@ -193,6 +195,13 @@ impl StartingWindow {
 pub struct Authenticator {
     pub service: String,
     pub description: AuthenticatorDescription,
+}
+
+/// One sync adapter: the service that declares it and what its XML says.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SyncAdapter {
+    pub service: String,
+    pub adapter: SyncAdapterType,
 }
 
 /// PackageManager.TYPE_ACTIVITY .. TYPE_APPLICATION (PackageManager.java:854-862): where a `<property>` is declared, queryProperty's `componentType`.
@@ -377,6 +386,7 @@ pub fn decode(data: &[u8]) -> Result<Installed, DecodeError> {
     let mut fields = None;
     let mut intents = Vec::new();
     let mut authenticators = Vec::new();
+    let mut sync_adapters = Vec::new();
     let mut launcher: Vec<(usize, LauncherActivity)> = Vec::new();
     let mut icons = Vec::new();
     let mut see_through = Vec::new();
@@ -455,6 +465,10 @@ pub fn decode(data: &[u8]) -> Result<Installed, DecodeError> {
                         description: *description,
                     },
                 ));
+            }
+            Value::SyncAdapter(service, adapter) => {
+                let service = service.ok_or(DecodeError::NullInIntents { frame })?;
+                sync_adapters.push((frame, SyncAdapter { service, adapter }));
             }
             Value::Launcher(name, enabled, labels, splash) => {
                 let bad = || DecodeError::BadLauncher {
@@ -561,6 +575,20 @@ pub fn decode(data: &[u8]) -> Result<Installed, DecodeError> {
             }
         })
         .collect::<Result<_, _>>()?;
+    let sync_adapters = sync_adapters
+        .into_iter()
+        .map(|(frame, a)| {
+            if component_names(&package, Kind::ServiceIntents).any(|n| n == a.service) {
+                Ok(a)
+            } else {
+                Err(DecodeError::UnknownComponent {
+                    frame,
+                    kind: Kind::SyncAdapters,
+                    name: a.service,
+                })
+            }
+        })
+        .collect::<Result<_, _>>()?;
     let see_through = see_through
         .into_iter()
         .map(|(frame, name)| {
@@ -616,6 +644,7 @@ pub fn decode(data: &[u8]) -> Result<Installed, DecodeError> {
         protected_broadcasts,
         properties,
         authenticators,
+        sync_adapters,
         launcher,
         past_capabilities,
     })
@@ -665,6 +694,7 @@ enum Value {
     Intents(Option<String>, Vec<Option<ParsedIntentInfo>>),
     Fields(Box<Fields>),
     Authenticator(Option<String>, Box<AuthenticatorDescription>),
+    SyncAdapter(Option<String>, SyncAdapterType),
     /// class name, enabled, (locale, label) pairs (None: a negative count), starting window
     Launcher(
         Option<String>,
@@ -704,6 +734,11 @@ fn read(p: &Parcel, kind: Kind) -> Result<Value, StatusCode> {
         Kind::Authenticators => {
             let service: Option<String> = b.read()?;
             Value::Authenticator(service, Box::new(AuthenticatorDescription::read(b)?))
+        }
+        // the same shape, SyncAdapterType.writeToParcel
+        Kind::SyncAdapters => {
+            let service: Option<String> = b.read()?;
+            Value::SyncAdapter(service, SyncAdapterType::read(b)?)
         }
         Kind::LauncherActivity => {
             let name = b.read()?;
@@ -810,6 +845,7 @@ pub fn component_names(package: &PackageInfo, kind: Kind) -> Box<dyn Iterator<It
         Kind::Package
         | Kind::PackageFields
         | Kind::Authenticators
+        | Kind::SyncAdapters
         | Kind::LauncherActivity
         | Kind::LauncherIcon
         | Kind::SeeThroughActivities

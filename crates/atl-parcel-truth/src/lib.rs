@@ -46,7 +46,8 @@ use atl_parcelables::android::content::pm::{
 };
 use atl_parcelables::android::content::res::{CompatibilityInfo, Configuration};
 use atl_parcelables::android::content::{
-    AttributionSource, ComponentName, Intent, IntentFilter, IntentSender, SyncRequest,
+    AttributionSource, ComponentName, Intent, IntentFilter, IntentSender, SyncAdapterType,
+    SyncRequest,
 };
 use atl_parcelables::android::graphics::drawable::Icon;
 use atl_parcelables::android::graphics::{Point, Rect, Region};
@@ -485,6 +486,7 @@ fn round_trip(class: &str, input: &[u8], mode: i32) -> Result<Vec<u8>, String> {
         "android.content.pm.PackageInstaller$SessionInfo" => {
             round_trip_as::<PackageInstaller_SessionInfo>(input, mode)
         }
+        "android.content.SyncAdapterType" => round_trip_as::<SyncAdapterType>(input, mode),
         "android.content.SyncRequest" => round_trip_as::<SyncRequest>(input, mode),
         "android.content.pm.PackageManager$Property" => {
             round_trip_as::<PackageManager_Property>(input, mode)
