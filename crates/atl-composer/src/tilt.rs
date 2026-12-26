@@ -83,6 +83,11 @@ impl Tilt {
         self.was_focused |= focused;
     }
 
+    /// The angle now, degrees; positive: the left edge down.
+    pub fn angle_deg(&self) -> f32 {
+        self.theta_deg
+    }
+
     /// The angle the held keys aim at: one direction's keys -> +-max, none or both -> level.
     fn target(&self) -> f32 {
         let sum: f32 = self.held.iter().filter_map(|k| direction(*k)).sum();
@@ -152,6 +157,11 @@ impl SharedTilt {
 
     fn lock(&self) -> MutexGuard<'_, Tilt> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// [`Tilt::angle_deg`] now.
+    pub fn angle_deg(&self) -> f32 {
+        self.lock().angle_deg()
     }
 
     /// Runs `f` on the tilt; wakes the injector only when it turned from idle to due (an active injector re-reads the state at its next step).

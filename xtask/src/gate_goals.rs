@@ -353,6 +353,8 @@ pub const GATES: &[(&str, GoalsOf)] = &[
     ("shader-cache", runtime_gralloc),
     // its Activity has a window view
     ("translation-cost", runtime_gralloc),
+    // no window; a `--fixture-arch` caller's guest is its own graph (build_state `foreign_out`)
+    ("foreign-lib", runtime),
     // the WebView's activity renders through hwui
     ("host-proxy", runtime_gralloc),
     ("composer", runtime_gralloc),

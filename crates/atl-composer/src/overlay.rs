@@ -1,20 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The desktop debug overlay (req:92, plan debug-overlay.md S2/S3/S5): fps, render size against the window, the window's scale, the refused frames, the app's cpu, memory and gpu use, and the path the GLES driver renders on, drawn by the window outside the app's surfaces (`Window::set_overlay`).
-//! The rows are a function of the last closed [`Second`] and its age, of the last [`Usage`] and of the driver's last report (atl-egl-host report.rs); ui_window.rs owns the window, the time, the refresh and the reads (usage.rs).
+//! The desktop debug overlay (req:92, plan debug-overlay.md S2 to S5): fps, render size against the window, the window's scale, the refused frames, the app's cpu, memory and gpu use, the path the GLES driver renders on, and the sensors in use, drawn by the window outside the app's surfaces (`Window::set_overlay`).
+//! The rows are a function of the last closed [`Second`] and its age, of the last [`Usage`], of the driver's last report (atl-egl-host report.rs) and of the services' last sensor answer and its age; ui_window.rs owns the window, the time, the refresh and the reads (usage.rs).
 //! The chord (Right Shift + F12) is recognised here, in the input thread, and swallowed before dispatch.
 
 use std::path::PathBuf;
-use std::sync::OnceLock;
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use atl_egl_host::report::{self, Destination, DriverReport, Lookup, WindowTier};
 use atl_gralloc::node::is_software_renderer;
 use atl_platform_ui::OverlayRow;
-use atl_services_types::compositor_registry::OverlayMode;
+use atl_services_types::compositor_registry::{AccelerometerSource, OverlayMode, SensorStatus};
 use atl_services_types::display_model::DENSITY_DEFAULT;
 
 use crate::frame_rate::{PERIOD_NS, Second};
+use crate::tilt::SharedTilt;
 use crate::usage::{self, Baselines, Gpu, Rate, Reading, Usage};
 
 /// The chord's key: F12 (`KEY_F12`, input-event-codes.h). With the modifier its press, repeats and release are swallowed; without it F12 is the app's (capture.rs's foreign probe presses it).
@@ -227,6 +228,74 @@ pub fn gl_driver() -> Lookup {
     )
 }
 
+/// What the services last answered about their sensors (SENSOR_STATUS), or why they did not, with this process's tilt angle then; `since`: that answer's time, the show's before the first.
+#[derive(Debug, Default)]
+struct Sensors {
+    answer: Option<Result<Vec<SensorStatus>, String>>,
+    tilt_deg: Option<f32>,
+    since: Option<Instant>,
+}
+
+/// One row per sensor some app has enabled (all apps of the session together), else one row saying why there is none. An answer two windows old is none: a call to the services has no timeout.
+fn sensor_rows(sensors: &Sensors, now: Instant) -> Vec<OverlayRow> {
+    let note = |text: String| vec![row("sensors", text)];
+    if sensors
+        .since
+        .is_some_and(|at| now.saturating_duration_since(at) >= window_length(IDLE_WINDOWS))
+    {
+        return note("n/a (no answer from the services)".to_owned());
+    }
+    let listed = match &sensors.answer {
+        None => return note(WAITING.to_owned()),
+        Some(Err(why)) => return note(format!("n/a ({why})")),
+        Some(Ok(listed)) => listed,
+    };
+    if listed.is_empty() {
+        return note("none on this machine".to_owned());
+    }
+    let used: Vec<&SensorStatus> = listed.iter().filter(|s| s.clients > 0).collect();
+    if used.is_empty() {
+        return note("none in use".to_owned());
+    }
+    used.iter()
+        .map(|s| {
+            let mut text = sensor_text(s, sensors.tilt_deg);
+            // the rows share their label: several are told apart by name
+            if used.len() > 1 {
+                text = format!("{text} [{}]", s.name);
+            }
+            row("accelerometer", text)
+        })
+        .collect()
+}
+
+/// `<source>, <delivered>/s (asked <rate>/s)`: the source's fresh samples, so a tilt held level delivers 0.
+fn sensor_text(s: &SensorStatus, tilt_deg: Option<f32>) -> String {
+    let source = match s.source {
+        AccelerometerSource::Keys => match tilt_deg.map(f32::round) {
+            None => "tilt keys".to_owned(),
+            Some(a) if a > 0.0 => format!("tilt keys {a:.0} deg left"),
+            Some(a) if a < 0.0 => format!("tilt keys {:.0} deg right", -a),
+            Some(_) => "tilt keys 0 deg".to_owned(),
+        },
+        AccelerometerSource::Real | AccelerometerSource::None => match &s.tier {
+            Some(tier) => format!("real ({tier})"),
+            None => "real".to_owned(),
+        },
+    };
+    let rate = s
+        .rate_per_s
+        .map_or_else(|| WAITING.to_owned(), |r| format!("{r}/s"));
+    match s.asked_period_ns.filter(|p| *p > 0) {
+        None => format!("{source}, {rate}"),
+        Some(period) => {
+            let asked = 1e9 / period as f64;
+            let digits = usize::from(asked < 1.0);
+            format!("{source}, {rate} (asked {asked:.digits$}/s)")
+        }
+    }
+}
+
 /// The frame rows of the last closed window.
 fn frame_rows(closed: &Closed, now: Instant, scale: f64) -> Vec<OverlayRow> {
     let s = closed.second;
@@ -274,7 +343,7 @@ fn row(label: &str, text: String) -> OverlayRow {
     }
 }
 
-/// One window's overlay: its last closed window, the process's usage (usage.rs) with the counters it is measured from, the GL driver's report, and while visible the refresh thread's sender (dropping it stops that thread).
+/// One window's overlay: its last closed window, the process's usage (usage.rs) with the counters it is measured from, the GL driver's report, the services' sensor answer, and while visible the refresh thread's sender (dropping it stops that thread).
 #[derive(Debug, Default)]
 pub struct Overlay {
     last: Option<Closed>,
@@ -282,9 +351,24 @@ pub struct Overlay {
     counters: Baselines,
     usage: Usage,
     gl: Lookup,
+    sensors: Sensors,
 }
 
 impl Overlay {
+    /// The services' answer, got at `at`.
+    pub fn record_sensors(
+        &mut self,
+        answer: Result<Vec<SensorStatus>, String>,
+        tilt_deg: Option<f32>,
+        at: Instant,
+    ) {
+        self.sensors = Sensors {
+            answer: Some(answer),
+            tilt_deg,
+            since: Some(at),
+        };
+    }
+
     /// A window closed at `at`.
     pub fn record(&mut self, second: Second, at: Instant) {
         self.last = Some(Closed { second, at });
@@ -303,6 +387,7 @@ impl Overlay {
         if self.refresh.is_none() {
             let (reading, gl) = read();
             self.sample(reading.as_ref(), gl);
+            self.sensors.since = Some(Instant::now());
             self.refresh = Some(start());
         }
     }
@@ -312,6 +397,7 @@ impl Overlay {
         self.refresh = None;
         self.counters.clear();
         self.usage = Usage::Waiting;
+        self.sensors = Sensors::default();
     }
 
     /// A reading of the process's counters (None: it is gone), measured against the last one, and the driver's report now.
@@ -325,6 +411,7 @@ impl Overlay {
         self.visible().then(|| {
             let mut rows = rows_at(self.last.as_ref(), now, scale, &self.usage);
             rows.extend(gl_rows(&self.gl));
+            rows.extend(sensor_rows(&self.sensors, now));
             rows
         })
     }
@@ -333,9 +420,20 @@ impl Overlay {
 /// The app's setting (`ro.atl.overlay`), read once at the compositor's start (start.rs `prepare_start`).
 static MODE: OnceLock<OverlayMode> = OnceLock::new();
 
-/// Sets the setting for this process; the first call wins.
-pub fn init(mode: OverlayMode) {
+/// The process's key tilt, for the angle in the accelerometer's row; unset: no key tilt here.
+static TILT: OnceLock<Arc<SharedTilt>> = OnceLock::new();
+
+/// Sets the setting and the key tilt for this process; the first call wins.
+pub fn init(mode: OverlayMode, tilt: Option<Arc<SharedTilt>>) {
     let _ = MODE.set(mode);
+    if let Some(tilt) = tilt {
+        let _ = TILT.set(tilt);
+    }
+}
+
+/// The key tilt's angle now, degrees.
+pub fn tilt_deg() -> Option<f32> {
+    TILT.get().map(|t| t.angle_deg())
 }
 
 /// The setting: `on` shows each new window's overlay at its start.
@@ -694,6 +792,102 @@ mod tests {
         );
         let rows = o.rows(Instant::now(), 1.0).expect("visible");
         let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
-        assert_eq!(labels, ["fps", "cpu", "memory", "gpu", "renderer"]);
+        assert_eq!(
+            labels,
+            ["fps", "cpu", "memory", "gpu", "renderer", "sensors"]
+        );
+    }
+
+    fn sensor(source: AccelerometerSource, clients: u32) -> SensorStatus {
+        let real = source == AccelerometerSource::Real;
+        SensorStatus {
+            name: "accel".to_owned(),
+            source,
+            tier: (real && clients > 0).then(|| "buffered".to_owned()),
+            rate_per_s: (clients > 0).then_some(10),
+            asked_period_ns: (clients > 0).then_some(100_000_000),
+            clients,
+        }
+    }
+
+    /// The sensor rows from hand-set answers: 100 ms asked is 10/s; positive tilt is the left edge down.
+    #[test]
+    fn sensor_rows_show_the_sensors_in_use() {
+        use AccelerometerSource::{Keys, Real};
+        let at = Instant::now();
+        let after = |ms| at + Duration::from_millis(ms);
+        let shown = |listed: Vec<SensorStatus>, tilt| {
+            let s = Sensors {
+                answer: Some(Ok(listed)),
+                tilt_deg: tilt,
+                since: Some(at),
+            };
+            let rows = sensor_rows(&s, after(1000));
+            rows.iter()
+                .map(|r| format!("{}: {}", r.label, r.text))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shown(Vec::new(), None), ["sensors: none on this machine"]);
+        assert_eq!(shown(vec![sensor(Real, 0)], None), ["sensors: none in use"]);
+        assert_eq!(
+            shown(vec![sensor(Real, 1)], Some(12.0)),
+            ["accelerometer: real (buffered), 10/s (asked 10/s)"]
+        );
+        for (tilt, source) in [
+            (Some(29.6), "tilt keys 30 deg left"),
+            (Some(-30.0), "tilt keys 30 deg right"),
+            (Some(0.0), "tilt keys 0 deg"),
+            (None, "tilt keys"),
+        ] {
+            assert_eq!(
+                shown(vec![sensor(Keys, 2)], tilt),
+                [format!("accelerometer: {source}, 10/s (asked 10/s)")]
+            );
+        }
+        // enabled, its first rate window still open; asked every 2 s
+        let slow = SensorStatus {
+            rate_per_s: None,
+            asked_period_ns: Some(2_000_000_000),
+            ..sensor(Real, 1)
+        };
+        assert_eq!(
+            shown(vec![slow, sensor(Real, 1)], None),
+            [
+                "accelerometer: real (buffered), waiting for a sample (asked 0.5/s) [accel]",
+                "accelerometer: real (buffered), 10/s (asked 10/s) [accel]",
+            ]
+        );
+    }
+
+    /// No answer yet, a failed one, and one two windows old: each says so, the other rows stay.
+    #[test]
+    fn sensor_rows_say_why_there_is_no_answer() {
+        let at = Instant::now();
+        let mut o = Overlay::default();
+        o.show(
+            || std::sync::mpsc::channel().0,
+            || (None, Lookup::NotLoaded),
+        );
+        let sensors = |o: &Overlay, now| {
+            let rows = o.rows(now, 1.0).expect("visible");
+            assert_eq!(text(&rows, "cpu"), "n/a (process gone)");
+            text(&rows, "sensors")
+        };
+        assert_eq!(sensors(&o, Instant::now()), "waiting for a sample");
+        assert_eq!(
+            sensors(&o, Instant::now() + Duration::from_secs(2)),
+            "n/a (no answer from the services)"
+        );
+        o.record_sensors(Err("sensor status: DeadObject".to_owned()), None, at);
+        assert_eq!(sensors(&o, at), "n/a (sensor status: DeadObject)");
+        o.record_sensors(Ok(Vec::new()), None, at);
+        assert_eq!(
+            sensors(&o, at + Duration::from_millis(1999)),
+            "none on this machine"
+        );
+        assert_eq!(
+            sensors(&o, at + Duration::from_millis(2000)),
+            "n/a (no answer from the services)"
+        );
     }
 }

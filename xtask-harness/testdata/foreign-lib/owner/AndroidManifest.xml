@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- `xtask test foreign-lib`: a package whose code and library another app loads into its own process. Placed as a system app. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.example.atlforeignowner"
+    android:versionCode="1"
+    android:versionName="1.0">
+
+    <uses-sdk android:targetSdkVersion="36" />
+
+    <application android:label="ATL foreign owner" />
+</manifest>

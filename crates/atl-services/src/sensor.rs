@@ -27,6 +27,7 @@ use atl_platform_host::{
 };
 
 use crate::focus::FocusedProcess;
+use atl_services_types::compositor_registry::{AccelerometerSource, SensorStatus};
 use atl_services_wire::sensor::{EVENT_SIZE, TYPE_ACCELEROMETER, encode_event, layout};
 
 /// The interface name counters use.
@@ -432,6 +433,16 @@ struct Active {
     /// connection id -> (period ns, channel)
     subscribers: BTreeMap<u64, (i64, Weak<Channel>)>,
     stop: Arc<AtomicBool>,
+    /// The poll thread's open stream: its tier (host devices only) and its [`RateMeter`]'s last window.
+    tier: Option<Tier>,
+    rate: Option<u64>,
+}
+
+impl Active {
+    /// The period the source runs at: the shortest a subscriber asked.
+    fn period_ns(&self) -> Option<i64> {
+        self.subscribers.values().map(|(p, _)| *p).min()
+    }
 }
 
 struct State {
@@ -622,6 +633,8 @@ impl SensorHub {
         let a = st.active.entry(handle).or_insert_with(|| Active {
             subscribers: BTreeMap::new(),
             stop: Arc::new(AtomicBool::new(false)),
+            tier: None,
+            rate: None,
         });
         a.subscribers
             .insert(connection, (period, Arc::downgrade(channel)));
@@ -717,6 +730,35 @@ impl SensorHub {
             .collect()
     }
 
+    /// Every listed sensor as the debug overlay shows it (SENSOR_STATUS), for all connections together.
+    pub fn status(&self) -> Vec<SensorStatus> {
+        let st = self.lock();
+        self.sensors
+            .iter()
+            .map(|s| {
+                let a = st.active.get(&s.handle);
+                SensorStatus {
+                    name: s.name.clone(),
+                    source: match s.source {
+                        Source::Platform(_) => AccelerometerSource::Real,
+                        Source::Injected => AccelerometerSource::Keys,
+                    },
+                    tier: a.and_then(|a| a.tier).map(|t| t.to_string()),
+                    rate_per_s: a.and_then(|a| a.rate),
+                    asked_period_ns: a.and_then(Active::period_ns),
+                    clients: a.map_or(0, |a| a.subscribers.len() as u32),
+                }
+            })
+            .collect()
+    }
+
+    /// Keeps what the poll thread of `handle` knows of its stream for [`SensorHub::status`].
+    fn measured(&self, handle: i32, tier: Option<Tier>, rate: Option<u64>) {
+        if let Some(a) = self.lock().active.get_mut(&handle) {
+            (a.tier, a.rate) = (tier, rate);
+        }
+    }
+
     /// The poll loop of one enabled sensor: one `next` per period, each sample to every subscriber. A silent source repeats the last sample with a fresh stamp, so the events keep the asked rate (Android's accelerometer reports continuously).
     /// The stream opens on the first pass and is reopened after a failure; the loop paces itself to the shortest asked period.
     fn poll(&self, s: SensorInfo, stop: Arc<AtomicBool>) {
@@ -733,12 +775,7 @@ impl SensorHub {
                 let Some(a) = st.active.get(&s.handle) else {
                     break;
                 };
-                let period = a
-                    .subscribers
-                    .values()
-                    .map(|(p, _)| *p)
-                    .min()
-                    .unwrap_or(s.min_delay_ns());
+                let period = a.period_ns().unwrap_or(s.min_delay_ns());
                 let ch = a
                     .subscribers
                     .iter()
@@ -758,12 +795,14 @@ impl SensorHub {
                 };
                 match opened {
                     Ok(st) => {
-                        if matches!(s.source, Source::Platform(_)) {
+                        let platform = matches!(s.source, Source::Platform(_));
+                        if platform {
                             atl_diag::answered(
                                 INTERFACE,
                                 &format!("accelerometer tier: {}", st.tier()),
                             );
                         }
+                        self.measured(s.handle, platform.then(|| st.tier()), None);
                         stream = Some(st);
                         ts_seen = 0;
                         meter = RateMeter::new(Instant::now());
@@ -781,6 +820,8 @@ impl SensorHub {
                 ts_seen = st.ts_fallbacks();
                 if let Some(rate) = meter.tick(Instant::now(), matches!(outcome, Some(Ok(Some(_)))))
                 {
+                    let platform = matches!(s.source, Source::Platform(_));
+                    self.measured(s.handle, platform.then(|| st.tier()), Some(rate));
                     // a key per distinct rate and tier: the diag prints its first hit and each power of two, so a steady rate is one line
                     atl_diag::answered(
                         INTERFACE,
@@ -797,6 +838,7 @@ impl SensorHub {
                 Some(Err(e)) => {
                     atl_diag::answered(INTERFACE, &format!("source read failed: {e}"));
                     stream = None;
+                    self.measured(s.handle, None, None);
                     None
                 }
                 None => None,

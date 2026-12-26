@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use atl_services_types::compositor_registry::{
     DESCRIPTOR, DESKTOP_INPUT_PROPERTY, DesktopInput, GET_DISPLAY, KEY_MAP, OVERLAY_PROPERTY,
-    OverlayMode, POINTER_PROPERTY, REGISTER, SERVICE, SURFACE_FLINGER, SURFACE_FLINGER_AIDL,
-    Splash, TASK_HANDLE, TASK_INFO,
+    OverlayMode, POINTER_PROPERTY, REGISTER, SENSOR_STATUS, SERVICE, SURFACE_FLINGER,
+    SURFACE_FLINGER_AIDL, SensorStatus, Splash, TASK_HANDLE, TASK_INFO, decode_sensor_status,
 };
 use atl_services_types::display_model::{DENSITY_DEFAULT, DisplayModel};
 use binder::binder_impl::{Binder, BorrowedParcel, IBinderInternal, TransactionCode};
@@ -93,6 +93,18 @@ fn display() -> Result<DisplayModel, String> {
         return Ok(DisplayModel::default());
     }
     DisplayModel::parse_arg(&arg)
+}
+
+/// The SENSOR_STATUS transaction: the sensor service's sensors now (compositor_registry.rs), for the debug overlay.
+pub(crate) fn sensor_status() -> Result<Vec<SensorStatus>, String> {
+    let proxy = registry()?;
+    let binder = proxy.as_binder();
+    let data = binder.prepare_transact().map_err(|e| e.to_string())?;
+    let reply = binder
+        .submit_transact(SENSOR_STATUS, data, 0)
+        .map_err(|e| format!("sensor status: {e}"))?;
+    let arg: String = reply.read().map_err(|e| format!("sensor status: {e}"))?;
+    decode_sensor_status(&arg)
 }
 
 /// The Task a window opens for: what TASK_INFO answers for the launch Task, with the starting window to show.
@@ -511,10 +523,10 @@ fn prepare_start(host: Arc<dyn VmHost>) -> Result<StartParts, String> {
         Some(arg) => arg.parse::<OverlayMode>()?,
         None => OverlayMode::default(),
     };
-    crate::overlay::init(overlay);
     let tilt = desktop_input
         .tilt
         .map(|config| Arc::new(crate::tilt::SharedTilt::new(config)));
+    crate::overlay::init(overlay, tilt.clone());
     let input_tx = input::spawn(
         script,
         wake_enabled,
