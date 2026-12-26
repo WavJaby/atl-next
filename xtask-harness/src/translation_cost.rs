@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test translation-cost`: what translation costs, by kind of work. One C source of CPU workloads (xtask-harness/testdata/translation-cost/src/workloads.c), built by one NDK clang with one set of flags for two sides:
 //! - translated: an arm64 library in an APK, run by ATL's QEMU engine;
-//! - native: a static program of the host's own ABI, started directly. ATL loads no app library of a riscv64 host's own ISA (arches.toml `identity`), so the program stands in for one: same source, compiler, flags and libc, no ATL around it.
+//! - native: a dynamic glibc program of the host's own ISA, started directly (it loads the host's EGL and GLES). ATL loads no app library of a riscv64 host's own ISA (arches.toml `identity`), so the program stands in for one: same source, compiler and flags, no ATL around it; its libc is the host's glibc, the app's is bionic.
 //!
-//! GL workloads (src/gl.c, raylib's rlgl) time the whole path: app code, GL crossing, driver. Same library and flags in the app (rendering offscreen, then showing it in its window) and in a second native program, a dynamic glibc one (gl_main.c) that loads the host's EGL and GLES, offscreen only.
+//! GL workloads (src/gl.c, raylib's rlgl) time the whole path: app code, GL crossing, driver. The app renders offscreen and then shows the frame in its window; the program renders offscreen only.
 //!
 //! The gate runs both sides on this machine and compares results only: every workload prints one line and its checksum must be equal on both sides; a GL workload's offscreen pixels too, exactly, which holds because both sides must name the same GL driver. Times are printed, never judged.
 //! `--break-result` builds the arm64 side with one CPU result and one GL colour changed: the gate must fail.
 //!
-//! The speed run is for a board, on demand: `--pack DIR` builds two APKs (arm64 with NEON, arm64 without any 4-float vectors) and the two host programs; each prints its lines where it runs; `--table LOG..` reads them and prints the tables.
+//! The speed run is for a board, on demand: `--pack DIR` builds two APKs (arm64 with NEON, arm64 without any 4-float vectors) and the host program; each prints its lines where it runs; `--table LOG..` reads them and prints the tables.
 //! The one difference the flags cannot remove: arm64 has NEON, rv64gc has no vector unit. The scalar APK tells that effect from translation.
 
 use std::collections::BTreeMap;
@@ -313,24 +313,6 @@ fn target(root: &Path, arch: &str) -> Result<(NdkTarget, u32)> {
     Ok((NdkTarget::new(root, &ndk, arch, api)?, api))
 }
 
-/// The native side: a static program for `arch` (an arches.toml key) at `bin`.
-fn program(root: &Path, arch: &str, frames: u32, bin: &Path) -> Result<String> {
-    let (t, _) = target(root, arch)?;
-    let src = root.join(FIXTURE).join("src");
-    host_art::exec(
-        t.cmd("clang")
-            .arg("-static")
-            .args(CFLAGS)
-            .arg(format!("-DWL_FRAMES={frames}"))
-            .args([src.join("workloads.c"), src.join("main.c")])
-            .arg("-o")
-            .arg(bin)
-            .arg("-latomic"),
-        "NDK clang translation-cost program",
-    )?;
-    Ok(t.abi)
-}
-
 /// `-isystem` for the GL workloads' headers (third-party code: its warnings are not ours).
 fn gl_includes(root: &Path) -> Result<Vec<std::ffi::OsString>> {
     let layout = Layout::of(root)?;
@@ -340,8 +322,8 @@ fn gl_includes(root: &Path) -> Result<Vec<std::ffi::OsString>> {
         .collect())
 }
 
-/// The GL workloads' native side: a dynamic glibc program for `arch` at `bin` (the host's EGL and GLES are glibc libraries: a static bionic program cannot load them). Same compiler and flags as [`program`].
-fn gl_program(root: &Path, arch: &str, frames: u32, bin: &Path) -> Result<()> {
+/// The native side: a program for `arch` (an arches.toml key) at `bin`, the NDK's clang and [`CFLAGS`] against the arch's glibc (its sysroot row when cross). Not a static bionic one: it could not load the host's EGL and GLES, and the NDK's riscv64 libc.a needs vector and Zb instructions that rv64gc boards lack. Answers the ABI name of the APKs' side.
+fn program(root: &Path, arch: &str, frames: u32, bin: &Path) -> Result<String> {
     let (t, _) = target(root, arch)?;
     let arches = arches::load(root)?;
     let (build, _) = arches::build_machine(root, &arches)?;
@@ -366,14 +348,15 @@ fn gl_program(root: &Path, arch: &str, frames: u32, bin: &Path) -> Result<()> {
             .args([
                 src.join("workloads.c"),
                 src.join("gl.c"),
-                src.join("gl_main.c"),
+                src.join("main.c"),
             ])
             .arg("-o")
             .arg(bin)
             // the .so by name: the NDK's own Android libatomic.a would win `-latomic`
             .args(["-lm", "-ldl", "-lpthread", "-l:libatomic.so.1"]),
-        "NDK clang translation-cost GL program",
-    )
+        "NDK clang translation-cost program",
+    )?;
+    Ok(t.abi)
 }
 
 /// Runs `bin` with `env` and answers its output.
@@ -386,7 +369,7 @@ fn output(bin: &Path, env: &[(&str, &str)]) -> Result<String> {
     Ok(String::from_utf8(done.stdout)?)
 }
 
-/// The GL program's output on the app's driver `wanted`: as this process's environment picks it, else with a render path's variables (atl-broker's table: atld gives apps those where its probe finds that GPU).
+/// The program's output on the app's GL driver `wanted`: as this process's environment picks it, else with a render path's variables (atl-broker's table: atld gives apps those where its probe finds that GPU).
 fn output_on(bin: &Path, wanted: Option<&str>) -> Result<String> {
     let mut text = output(bin, &[])?;
     for path in atl_broker::gpu::render_paths() {
@@ -503,9 +486,6 @@ fn pack(root: &Path, args: &Args, build: &str, arch: &str, dir: &Path) -> Result
         bin.display(),
         args.frames
     );
-    let gl = dir.join("native-gl");
-    gl_program(root, arch, args.frames, &gl)?;
-    println!("translation-cost: {}", gl.display());
     Ok(ExitCode::SUCCESS)
 }
 
@@ -529,9 +509,6 @@ fn gate(root: &Path, args: &Args, host: &str, arch: &str) -> Result<ExitCode> {
 
     let bin = work.join("native");
     let abi = program(root, arch, args.frames, &bin)?;
-    let mut native = output(&bin, &[])?;
-    let gl = work.join("native-gl");
-    gl_program(root, arch, args.frames, &gl)?;
 
     let broken: &[&str] = if args.break_result {
         &["-DWL_BREAK"]
@@ -569,7 +546,7 @@ fn gate(root: &Path, args: &Args, host: &str, arch: &str) -> Result<ExitCode> {
     if args.verbose {
         println!("---- app log\n{app}");
     }
-    native += &output_on(&gl, renderer(&app))?;
+    let native = output_on(&bin, renderer(&app))?;
     let drivers = (renderer(&native), renderer(&app));
     let (native, translated) = (lines(&native)?, lines(&app)?);
     let mut checks = judge(&native, &translated, &abi, &guest_abi);

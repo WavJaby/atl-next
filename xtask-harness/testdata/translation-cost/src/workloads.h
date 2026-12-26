@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// CPU workloads of `xtask test translation-cost`: one source for the arm64 app library (translated by ATL) and the plain host program (native).
+// CPU workloads of `xtask test translation-cost`: one source for the arm64 app library (translated by ATL) and the host program (native).
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
