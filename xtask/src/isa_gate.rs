@@ -4,6 +4,7 @@
 //! Machine: every ELF in a product dir (device/, host/, the provided set's crates/, upstream/, cinstall/, and obj/device, obj/host) is RISC-V; every ELF in a build dir (build/, build-provided/, obj/build) is the build machine's, which is this binary's own e_machine (the machine that runs the build). Every ELF is 64-bit. Other dirs (cargo/, bp2ninja/) mix machines and are counted, not read.
 //! NEEDED: every DT_NEEDED of a current product output (graph.json device/ and host/) resolves to a product, a provided library (the host out dir's provided.json + srcs.json providers, passed in by native.rs; a foreign guest graph has none of its own) or a sysroot library (cross::sysroot_lib_dirs); a name only a build-side library has fails.
 //! It reads what the object declares, not what its code executes: `Tag_RISCV_arch` is the assembler's -march, so a TU built with a wider -march fails even if it never runs the extension.
+//! An ART oat file (the boot image's, written by dex2oat, no assembler) carries no attributes: its claim is the features bitmap of its own oat header (`oat_claim`).
 //! Run-time tiers (isa-tiers.toml, isa_tiers.rs): an object named by a row may claim the row's extension and must claim it; a product of the row's module may claim it; nothing else may.
 //! Not checked: static archives (object is built without its `archive` feature, so their members are not read), GLIBCXX_/CXXABI_/GCC_ needs, GTK (no riscv64 output links it yet). GLIBC_PRIVATE is the loader's own interface, not a number: skipped.
 //! Guest (`guest_check`, a foreign native-bridge graph, native.rs `guest_abi_gate`): every ELF under `nb/<arch>` and `upstream/llvm-project/<arch>` has the guest row's class and e_machine; arm outputs also EABI5 with no `Tag_ABI_VFP_args` (the softfp armeabi-v7a ABI).
@@ -578,7 +579,8 @@ fn side_of(rel: &Path) -> Option<Side> {
             ..,
         ] => Some(Side::Product),
         ["build" | "build-provided", _, ..] => Some(Side::Build),
-        ["obj", "device" | "host", _, ..] => Some(Side::Product),
+        // boot-image: host_art.rs `boot_image`, written by the host's own dex2oat
+        ["obj", "device" | "host", _, ..] | ["boot-image", _, _, ..] => Some(Side::Product),
         ["obj", "build", _, ..] => Some(Side::Build),
         // cargo target dirs (packages.rs TARGET_DIR, `xtask cross`'s `cargo`): a cross build puts the target's units under `<triple>/` (a Rust triple has dashes) and the build machine's
         // (build scripts, proc macros) under the profile dir. The gate reads only cross hosts' out dirs, so the profile dir never holds products here.
@@ -690,7 +692,45 @@ fn riscv64_elf(data: &[u8]) -> Result<Option<ElfFile64<'_, Endianness>>> {
     Ok((f.elf_header().e_machine(f.endian()) == elf::EM_RISCV).then_some(f))
 }
 
-/// `Tag_RISCV_arch` of `f`: the ISA string it claims; None when it carries no RISC-V attributes.
+/// ART's oat header (art/runtime/oat/oat.h `OatHeader`), at the start of an oat file's `.rodata`: magic, version, checksum, then `instruction_set_` and `instruction_set_features_bitmap_`, u32 each.
+const OAT_MAGIC: &[u8] = b"oat\n";
+const OAT_ISA_AT: usize = 12;
+const OAT_FEATURES_AT: usize = 16;
+/// `InstructionSet::kRiscv64` (art/libartbase/arch/instruction_set.h).
+const OAT_RISCV64: u32 = 4;
+/// The bitmap's bits from 0 up (instruction_set_features_riscv64.h `kExtGeneric`..`kExtZbs`), as the extensions each stands for.
+const OAT_FEATURES: [&str; 6] = ["i_m_a_f_d_zicsr_zifencei", "c", "v", "zba", "zbb", "zbs"];
+
+/// The ISA string an ART oat file claims: what dex2oat's code generator was allowed to emit (`--instruction-set-features`). None for a file that is no oat file; a header this gate cannot read fails.
+fn oat_claim<'data>(f: &ElfFile64<'data, Endianness>, data: &'data [u8]) -> Result<Option<String>> {
+    let endian = f.endian();
+    let sections = f.elf_section_table();
+    let Some((_, rodata)) = sections.section_by_name(endian, b".rodata") else {
+        return Ok(None);
+    };
+    let header = rodata.data(endian, data)?;
+    if !header.starts_with(OAT_MAGIC) {
+        return Ok(None);
+    }
+    let word = |at: usize| -> Result<u32> {
+        let bytes = header.get(at..at + 4).context("a truncated oat header")?;
+        Ok(u32::from_le_bytes(bytes.try_into()?))
+    };
+    let (isa, bits) = (word(OAT_ISA_AT)?, word(OAT_FEATURES_AT)?);
+    ensure!(
+        isa == OAT_RISCV64 && bits & 1 == 1 && bits >> OAT_FEATURES.len() == 0,
+        "oat header: instruction set {isa}, features {bits:#x}: not a riscv64 header as oat.h lays it out"
+    );
+    let named: Vec<&str> = OAT_FEATURES
+        .iter()
+        .enumerate()
+        .filter(|(bit, _)| bits >> bit & 1 == 1)
+        .map(|(_, ext)| *ext)
+        .collect();
+    Ok(Some(format!("rv64{}", named.join("_"))))
+}
+
+/// The ISA string `f` claims: its `Tag_RISCV_arch`, or an oat file's features ([`oat_claim`]); None when it carries neither.
 fn isa_claim<'data>(f: &ElfFile64<'data, Endianness>, data: &'data [u8]) -> Result<Option<String>> {
     let endian = f.endian();
     for section in f.elf_section_table().iter() {
@@ -725,7 +765,7 @@ fn isa_claim<'data>(f: &ElfFile64<'data, Endianness>, data: &'data [u8]) -> Resu
             }
         }
     }
-    Ok(None)
+    oat_claim(f, data)
 }
 
 /// What a guest arch's ELF outputs must claim: e_machine, and for arm the armeabi-v7a ABI.
@@ -1103,6 +1143,7 @@ mod tests {
             "obj/host/libx/a.o",
             "cargo-converter/riscv64gc-unknown-linux-gnu/release/atl-system-services",
             "cargo/riscv64gc-unknown-linux-gnu/release/atld",
+            "boot-image/riscv64/boot.oat",
         ] {
             assert_eq!(side(p), Some(Side::Product), "{p}");
         }
@@ -1378,6 +1419,54 @@ mod tests {
             soname: Some("libx.so"),
             need: None,
         })
+    }
+
+    /// An oat file whose header names instruction set `isa` and `features`; first words = the rv64gc boot.oat of 2026-12-26 (`oat\n`, version 259, checksum).
+    fn oat(isa: u32, features: u32) -> Vec<u8> {
+        let mut data = b"oat\n259\0\x92\x29\xf2\x2d".to_vec();
+        data.extend(isa.to_le_bytes());
+        data.extend(features.to_le_bytes());
+        fixture::elf64(
+            elf::EM_RISCV.0,
+            &[fixture::Sec {
+                name: ".rodata",
+                ty: elf::SHT_PROGBITS.0,
+                link: "",
+                info: 0,
+                entsize: 0,
+                data,
+            }],
+        )
+    }
+
+    /// An oat file is judged by its header's features. 0x03 and 0x1b are the bitmaps dex2oat wrote for `rv64gc` and `rv64gc_zba_zbb`.
+    #[test]
+    fn oat_files_are_held_to_the_rows_isa_by_their_header() {
+        let judge = |row: &str, data: &[u8]| {
+            check_tree_file(
+                "boot.oat",
+                "boot.oat",
+                data,
+                &host_at(row),
+                &Default::default(),
+            )
+        };
+        for (row, features) in [
+            ("rv64gc", 0x03),
+            ("rv64gc_zba_zbb", 0x1b),
+            ("rv64gc_zba_zbb", 0x03),
+        ] {
+            let file = judge(row, &oat(4, features)).unwrap().expect("riscv64");
+            assert_eq!(file.violations, Vec::<String>::new(), "{row} {features:#x}");
+        }
+        let wide = judge("rv64gc", &oat(4, 0x1b)).unwrap().expect("riscv64");
+        assert_eq!(wide.violations.len(), 2, "{:?}", wide.violations);
+        assert!(wide.violations[0].contains("extension `zba`"));
+        assert!(wide.violations[1].contains("extension `zbb`"));
+        // another instruction set, no base bit, a bit oat.h does not name
+        for (isa, features) in [(6, 0x03), (4, 0x02), (4, 0x43)] {
+            assert!(judge("rv64gc", &oat(isa, features)).is_err());
+        }
     }
 
     /// An install tree's files held to the row: a claim inside the row passes, one outside is named, the tier module's product may claim its extension, a file of another machine is no riscv64 ELF.
