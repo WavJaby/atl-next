@@ -4,7 +4,7 @@
 //! with ZygoteInit.main as the bottom frame, the package's uid, and the pid the zygote replied. Measured: spawn_app -> onCreate and spawn_app's own time, the zygote booted before.
 //! The package is code-less: its Application (testdata/zygote/java/ZygoteBind.java) is on the boot class path. This run is headless: no display property, so no window.
 //! Then [`kill_ends_the_app_cgroup`]: the kill ends the app's whole cgroup leaf, and the zygote reports the death on its exit channel.
-//! Stage `startup-order` runs it again in UI mode (`ro.atl.ui`, `ro.atl.splash`) on a nested compositor, where the fork opens the app's window itself: [`startup_order`].
+//! Stage `startup-order` runs it again in UI mode on a nested compositor, where the fork opens the app's window with the installed theme's splash: [`startup_order`].
 //! Break (`--break window`): the property area has no `ro.atl.ui`; `startup-order` must fail.
 //! Logs: `<out>/zygote/broker/`, `<out>/zygote/broker-ui/` (binderd, servicemanager, services, zygote, app; `nested/` labwc).
 
@@ -20,7 +20,7 @@ use anyhow::{Context, Result, ensure};
 use atl_broker::control::{self, Request, Response, StartRequest};
 use atl_broker::{AppProcess, AppSpawn, Broker, Mount, Zygote, ZygoteSpawn};
 use atl_property_service::LinearTier;
-use atl_services_types::compositor_registry::{SPLASH_PROPERTY, Splash, UI_PROPERTY};
+use atl_services_types::compositor_registry::UI_PROPERTY;
 use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
 
 use crate::host_art::{HostArt, JavaFixture};
@@ -67,9 +67,10 @@ impl Mode {
     }
 }
 
+/// The activity has an opaque theme: one without a theme gets no starting window (ActivityRecord#validateStartingWindowTheme), which `startup-order` needs.
 fn manifest() -> String {
     format!(
-        "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" package=\"{APP}\" android:versionCode=\"1\">\n  <uses-sdk android:minSdkVersion=\"34\" android:targetSdkVersion=\"34\"/>\n  <application android:hasCode=\"false\" android:name=\"{APPLICATION}\">\n    <activity android:name=\"{APP}.Main\" android:exported=\"true\">\n      <intent-filter>\n        <action android:name=\"android.intent.action.MAIN\"/>\n        <category android:name=\"android.intent.category.LAUNCHER\"/>\n      </intent-filter>\n    </activity>\n  </application>\n</manifest>\n"
+        "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" package=\"{APP}\" android:versionCode=\"1\">\n  <uses-sdk android:minSdkVersion=\"34\" android:targetSdkVersion=\"34\"/>\n  <application android:hasCode=\"false\" android:name=\"{APPLICATION}\">\n    <activity android:name=\"{APP}.Main\" android:exported=\"true\" android:theme=\"@android:style/Theme.DeviceDefault\">\n      <intent-filter>\n        <action android:name=\"android.intent.action.MAIN\"/>\n        <category android:name=\"android.intent.category.LAUNCHER\"/>\n      </intent-filter>\n    </activity>\n  </application>\n</manifest>\n"
     )
 }
 
@@ -152,6 +153,7 @@ impl Stage<'_> {
                     format!("--package={}", req.package),
                 ],
                 target_sdk: req.target_sdk,
+                disabled_compat_changes: req.disabled_compat_changes.clone(),
                 instruction_set: req.instruction_set.clone(),
                 app_data_dir: data,
                 class: req.entry_point.clone(),
@@ -362,7 +364,7 @@ fn startup_order(
     Ok(shown)
 }
 
-/// The UI run's property area: the defaults, the UI mode and the starting window.
+/// The UI run's property area: the defaults and the UI mode.
 fn ui_area(host: &HostArt, file: &Path, broken: bool) -> Result<()> {
     let text = std::fs::read_to_string(&host.build_prop)
         .with_context(|| format!("reading {}", host.build_prop.display()))?;
@@ -374,10 +376,6 @@ fn ui_area(host: &HostArt, file: &Path, broken: bool) -> Result<()> {
     if !broken {
         props.push((UI_PROPERTY.to_owned(), "gtk".to_owned()));
     }
-    let splash = Splash {
-        background: window::SPLASH_BACKGROUND,
-    };
-    props.push((SPLASH_PROPERTY.to_owned(), splash.to_arg()));
     std::fs::write(file, atl_property_service::area(&props)?)
         .with_context(|| format!("writing {}", file.display()))
 }

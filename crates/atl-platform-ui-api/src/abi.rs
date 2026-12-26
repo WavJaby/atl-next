@@ -820,18 +820,22 @@ pub const QUAD_COLOR: u32 = 0;
 pub const QUAD_BUFFER: u32 = 1;
 /// [`QuadView::kind`] of a [`Content::Sideband`] quad.
 pub const QUAD_SIDEBAND: u32 = 2;
+/// [`QuadView::kind`] of a [`Content::Image`] quad.
+pub const QUAD_IMAGE: u32 = 3;
 
 /// One [`Quad`].
 #[repr(C)]
 pub struct QuadView {
     layer_id: i32,
     name: Str,
-    /// [`QUAD_COLOR`], [`QUAD_BUFFER`] or [`QUAD_SIDEBAND`]: which of `color`, `buffer`, `sideband` holds the content.
+    /// [`QUAD_COLOR`], [`QUAD_BUFFER`], [`QUAD_SIDEBAND`] or [`QUAD_IMAGE`]: which of `color`, `buffer`, `sideband`, `image` holds the content.
     kind: u32,
     color: [f32; 3],
     buffer: BufferView,
     sideband: *const i32,
     sideband_len: usize,
+    image: *const u8,
+    image_len: usize,
     dst: RectView,
     has_clip: bool,
     clip: RectView,
@@ -874,6 +878,7 @@ impl SceneView {
             };
             let (kind, color, buffer, sideband) = match &q.content {
                 Content::Color(rgb) => (QUAD_COLOR, *rgb, no_buffer, &[][..]),
+                Content::Image(_) => (QUAD_IMAGE, [0.0; 3], no_buffer, &[][..]),
                 Content::Sideband(ints) => (QUAD_SIDEBAND, [0.0; 3], no_buffer, &ints[..]),
                 Content::Buffer(b) => {
                     fd_store.extend(b.buffer.fds.iter().map(|f| f.raw()));
@@ -901,6 +906,10 @@ impl SceneView {
                     )
                 }
             };
+            let image: &[u8] = match &q.content {
+                Content::Image(png) => png,
+                _ => &[],
+            };
             quads.push(QuadView {
                 layer_id: q.layer_id,
                 name: Str::of(&q.name),
@@ -909,6 +918,8 @@ impl SceneView {
                 buffer,
                 sideband: sideband.as_ptr(),
                 sideband_len: sideband.len(),
+                image: image.as_ptr(),
+                image_len: image.len(),
                 dst: RectView::of(&q.dst),
                 has_clip: q.clip.is_some(),
                 clip: q.clip.as_ref().map_or(zero, RectView::of),
@@ -939,7 +950,12 @@ impl SceneView {
                     layer_id: q.layer_id,
                     // SAFETY: the caller's contract.
                     name: unsafe { q.name.get() }.into_owned(),
-                    content: if q.kind == QUAD_SIDEBAND {
+                    content: if q.kind == QUAD_IMAGE {
+                        // SAFETY: the caller's contract: the bytes belong to the live scene (a non-null pointer, also for none).
+                        Content::Image(Arc::from(unsafe {
+                            std::slice::from_raw_parts(q.image, q.image_len)
+                        }))
+                    } else if q.kind == QUAD_SIDEBAND {
                         // SAFETY: the caller's contract: the ints belong to the live scene (a non-null pointer, also for none).
                         Content::Sideband(
                             unsafe { std::slice::from_raw_parts(q.sideband, q.sideband_len) }

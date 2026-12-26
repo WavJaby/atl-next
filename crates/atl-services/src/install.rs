@@ -20,10 +20,11 @@ use atl_services_types::system_packages;
 
 use crate::activity::log;
 use crate::app_id::AppIds;
+use crate::install_source::InstallSource;
 use crate::install_status;
 use crate::installed::{Installed as Decoded, UsesLibrary, VERSION_CODES_R};
 use crate::launcher_entries;
-use crate::package::same_signers;
+use crate::package::{same_signers, stored_signing};
 use crate::package_settings::{Entry, PackageSettings};
 use crate::package_state::PackageUserStates;
 use crate::packages::{
@@ -94,6 +95,16 @@ impl Identity {
             .map(|e| e.app_id)
     }
 
+    /// The stored source of `name`'s code at `code_path`: the installed row's, or the hidden system copy's.
+    fn install_source(&self, name: &str, code_path: &str) -> InstallSource {
+        [&self.settings.packages, &self.settings.updated]
+            .into_iter()
+            .filter_map(|rows| rows.get(name))
+            .find(|e| e.code_path == code_path)
+            .map(|e| e.install_source.clone())
+            .unwrap_or_default()
+    }
+
     /// The stored row of `record` installed at `code_path` with `version` (Settings.writeLPr's per-package fields).
     fn entry(record: &PackageRecord, code_path: &str, version: i64) -> Entry {
         let app = record.app();
@@ -104,6 +115,7 @@ impl Identity {
             flags: i64::from(app.flags),
             private_flags: i64::from(app.private_flags),
             signers: crate::package::signer_digests(record.info.signing_info.as_ref()),
+            install_source: record.install_source.clone(),
         }
     }
 
@@ -140,6 +152,26 @@ pub enum Origin {
     Boot,
     /// a session on running services
     Session,
+}
+
+/// What a session asks of its install beside its files (InstallingSession's params).
+pub struct Request<'a> {
+    /// the installed package a MODE_INHERIT_EXISTING session completes its files from
+    pub inherit: Option<&'a str>,
+    pub source: InstallSource,
+    /// INSTALL_REQUEST_UPDATE_OWNERSHIP
+    pub requests_ownership: bool,
+}
+
+impl Request<'_> {
+    /// A file or command-line install.
+    pub fn adb() -> Self {
+        Request {
+            inherit: None,
+            source: InstallSource::adb(),
+            requests_ownership: false,
+        }
+    }
 }
 
 /// One accepted install: code committed, not yet published.
@@ -207,7 +239,7 @@ impl Installer {
                 &mut identity,
                 session,
                 Origin::Boot,
-                None,
+                Request::adb(),
                 &batch,
                 &no_stage_work,
             ) {
@@ -230,21 +262,45 @@ impl Installer {
 
     /// One session of the running services (installPackagesTraced on PMS's install thread): installed and published, or nothing changed.
     /// `stage` runs on the parsed files' commit names before the commit (validateApkInstallLocked's stage work); a refusal drops the session.
-    /// `inherit`: the installed package a MODE_INHERIT_EXISTING session keeps the files of (its `appPackageName`): the session's files are completed with them before the parse.
+    /// `request.inherit`: the installed package a MODE_INHERIT_EXISTING session keeps the files of (its `appPackageName`): the session's files are completed with them before the parse.
     pub fn session(
         &self,
         session: u32,
-        inherit: Option<&str>,
+        request: Request<'_>,
         stage: StageWork<'_>,
     ) -> Result<Published, Failure> {
         let mut identity = self.identity.lock().unwrap_or_else(|e| e.into_inner());
         let accepted =
-            self.install_one(&mut identity, session, Origin::Session, inherit, &[], stage)?;
+            self.install_one(&mut identity, session, Origin::Session, request, &[], stage)?;
         let published = self.publish(&mut identity, vec![accepted]);
         for r in &published.reports {
             self.launcher_changed(&r.package);
         }
         Ok(published)
+    }
+
+    /// PackageManagerService.setInstallerPackageName's commit: `installer` becomes `target`'s installer of record, saved, once `allowed` passes on the packages under the install lock.
+    pub fn set_installer<E>(
+        &self,
+        target: &str,
+        installer: Option<&str>,
+        allowed: impl FnOnce(&Packages) -> Result<bool, E>,
+    ) -> Result<(), E> {
+        let mut identity = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+        let packages = self.table.snapshot();
+        if !allowed(&packages)? {
+            return Ok(());
+        }
+        let Some(mut record) = packages.by_name(target).cloned() else {
+            return Ok(());
+        };
+        record.install_source.installer = installer.map(str::to_owned);
+        if let Some(row) = identity.settings.packages.get_mut(target) {
+            row.install_source = record.install_source.clone();
+        }
+        self.table.publish(packages.with_records(vec![record]));
+        identity.save();
+        Ok(())
     }
 
     /// `package`'s launcher entries changed (a publish, PACKAGE_CHANGED): atld gets its list as it is now.
@@ -280,10 +336,15 @@ impl Installer {
         identity: &mut Identity,
         session: u32,
         origin: Origin,
-        inherit: Option<&str>,
+        request: Request<'_>,
         pending: &[Installed],
         stage: StageWork<'_>,
     ) -> Result<Installed, Failure> {
+        let Request {
+            inherit,
+            source,
+            requests_ownership,
+        } = request;
         if let Some(package) = inherit {
             // validateApkInstallLocked: "Missing existing base package" is the first refusal of a partial install
             if self.table.snapshot().by_name(package).is_none() {
@@ -342,6 +403,17 @@ impl Installer {
         let code_dir = format!("{DATA_APP}/{name}");
         let mut record = parsed.record(uid, &code_dir, true, flags, &self.config);
         launcher_entries::store_icons(self.config.icon_dir.as_deref(), &name, &mut record.launcher);
+        let installed = self.table.snapshot();
+        let signing = source
+            .initiating
+            .as_deref()
+            .and_then(|p| installed.by_name(p))
+            .and_then(|p| stored_signing(p.info.signing_info.as_ref()));
+        record.install_source = source.committed(
+            installed.by_name(&name).map(|p| &p.install_source),
+            requests_ownership,
+            signing,
+        );
         Ok(Installed {
             record,
             reported: Reported {
@@ -929,6 +1001,7 @@ pub fn scan(
         let name = parsed.name.clone();
         let mut record = parsed.record(uid, &dir, uniform, (flags, private_flags), c);
         launcher_entries::store_icons(c.icon_dir.as_deref(), &name, &mut record.launcher);
+        record.install_source = identity.install_source(&name, &dir);
         if !uniform
             && system_copy_decision(identity, control, &record, &dir, version, &mut removed)?
         {
@@ -962,6 +1035,20 @@ pub fn scan(
             identity.settings.packages.insert(name, row);
         }
         records.push(record);
+    }
+    // a stored package no scan found is uninstalled: it installs nothing any more
+    let gone: Vec<String> = identity
+        .settings
+        .packages
+        .keys()
+        .filter(|n| !records.iter().any(|r| r.name() == n.as_str()))
+        .cloned()
+        .collect();
+    for name in &gone {
+        identity.settings.package_gone(name);
+        for r in &mut records {
+            r.install_source.package_gone(name);
+        }
     }
     for r in &records {
         if let Some(message) = native_unmet(
@@ -1165,6 +1252,7 @@ impl Parsed {
             properties: installed.properties,
             authenticators: installed.authenticators,
             launcher: installed.launcher,
+            install_source: InstallSource::default(),
             uid,
             instruction_set: isa,
         }
@@ -1610,6 +1698,7 @@ mod tests {
                 flags: 0,
                 private_flags: 0,
                 signers: Vec::new(),
+                install_source: InstallSource::default(),
             },
         );
     }
@@ -1753,7 +1842,14 @@ mod tests {
             Arc::new(CountingStops(Arc::clone(&freezes))),
         );
         let result = installer
-            .install_one(&mut identity, 0, Origin::Session, None, &[], &no_stage_work)
+            .install_one(
+                &mut identity,
+                0,
+                Origin::Session,
+                super::Request::adb(),
+                &[],
+                &no_stage_work,
+            )
             .map(|i| i.reported);
         drop(installer);
         drop(control);
@@ -1786,7 +1882,14 @@ mod tests {
         let installer = installer_over(&control, &table, &state);
         let mut identity = Identity::fresh();
         let err = installer
-            .install_one(&mut identity, 0, Origin::Session, None, &[], &no_stage_work)
+            .install_one(
+                &mut identity,
+                0,
+                Origin::Session,
+                super::Request::adb(),
+                &[],
+                &no_stage_work,
+            )
             .err()
             .expect("an empty output is refused");
         assert_eq!(err.code, "INSTALL_FAILED_INVALID_APK");
@@ -2086,6 +2189,120 @@ mod tests {
         ))
     }
 
+    /// A store's session install, its own update, another store's update, then a file install: each commit's source is on the published record and in the saved row; setInstallerPackageName changes both.
+    #[test]
+    fn a_commit_records_and_saves_its_install_source() {
+        let tmp = std::env::temp_dir().join(format!("atl-install-source-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).expect("tmp");
+        let f0 = tmp.join("0.frames");
+        frames_file_with(
+            &f0,
+            "com.app",
+            1,
+            &format!("{DATA_APP}/vmdl0.tmp"),
+            30,
+            Some(b"a"),
+            &[],
+        );
+        let f0 = f0.to_string_lossy().into_owned();
+        let state = Arc::new(PackageUserStates::default());
+        let store = |name: &str, cert: &[u8]| {
+            let mut r = installed_record(name, name, 1, 30, Some(cert), 0);
+            r.uid = 10_050;
+            r
+        };
+        let table = Arc::new(PackageTable::new(
+            Packages::new(
+                vec![store("com.s1", b"1"), store("com.s2", b"2")],
+                BTreeMap::new(),
+            )
+            .with_user_state_arc(Arc::clone(&state)),
+        ));
+        let (control, server) = fake_atld(move |r| match r {
+            Request::Install { .. } => Response::Staged { frames: f0.clone() },
+            Request::Commit { .. } => Response::Committed,
+            other => Response::Error {
+                message: format!("unexpected {other:?}"),
+            },
+        });
+        let file = tmp.join(crate::package_settings::FILE);
+        let mut identity = Identity::fresh();
+        identity.file = Some(file.clone());
+        let installer = Installer::new(
+            Arc::clone(&control),
+            test_config(),
+            identity,
+            Arc::clone(&table),
+            Arc::new(Permissions::new(&table.snapshot())),
+            Arc::clone(&state),
+            Arc::new(NoStops),
+        );
+        let saved = || {
+            let source = PackageSettings::load(&file, &["com.app".to_owned()]).packages["com.app"]
+                .install_source
+                .clone();
+            let packages = table.snapshot();
+            assert_eq!(
+                packages.by_name("com.app").expect("app").install_source,
+                source
+            );
+            source
+        };
+        let by = |name: &str| super::Request {
+            inherit: None,
+            source: InstallSource {
+                initiating: Some(name.to_owned()),
+                installer: Some(name.to_owned()),
+                update_owner: Some(name.to_owned()),
+                package_source: 2,
+                ..InstallSource::default()
+            },
+            requests_ownership: true,
+        };
+        let install = |request| {
+            installer
+                .session(0, request, &no_stage_work)
+                .map(|_| ())
+                .expect("installed");
+            saved()
+        };
+        let cert = |s: &InstallSource| {
+            s.initiating_signing
+                .as_ref()
+                .and_then(|s| s.certificates.clone())
+        };
+        // the stores' one-byte certificates b"1", b"2" in hex
+        let first = install(by("com.s1"));
+        assert_eq!(first.installer.as_deref(), Some("com.s1"));
+        assert_eq!(first.update_owner.as_deref(), Some("com.s1"));
+        assert_eq!(cert(&first), Some(vec!["31".to_owned()]));
+        assert_eq!(install(by("com.s1")), first);
+        let other = install(by("com.s2"));
+        assert_eq!(other.installer.as_deref(), Some("com.s2"));
+        assert_eq!(other.initiating.as_deref(), Some("com.s2"));
+        assert_eq!(other.update_owner, None);
+        assert_eq!(cert(&other), Some(vec!["32".to_owned()]));
+        assert_eq!(install(super::Request::adb()), InstallSource::adb());
+        installer
+            .set_installer("com.app", Some("com.s1"), |_| Ok::<_, ()>(false))
+            .expect("ignored");
+        assert_eq!(saved(), InstallSource::adb());
+        installer
+            .set_installer("com.app", Some("com.s1"), |_| Ok::<_, ()>(true))
+            .expect("set");
+        assert_eq!(
+            saved(),
+            InstallSource {
+                installer: Some("com.s1".to_owned()),
+                ..InstallSource::adb()
+            }
+        );
+        drop(installer);
+        drop(control);
+        server.join().expect("server");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     /// Boot's two sessions: nothing is published between them (the table, read at the second session's install request, holds none) and one publish follows both; ids in session order.
     #[test]
     fn boot_publishes_once_after_every_session() {
@@ -2190,11 +2407,25 @@ mod tests {
         let mut identity = Identity::fresh();
         assert!(
             installer
-                .install_one(&mut identity, 0, Origin::Session, None, &[], &no_stage_work)
+                .install_one(
+                    &mut identity,
+                    0,
+                    Origin::Session,
+                    super::Request::adb(),
+                    &[],
+                    &no_stage_work
+                )
                 .is_err()
         );
         let second = installer
-            .install_one(&mut identity, 1, Origin::Session, None, &[], &no_stage_work)
+            .install_one(
+                &mut identity,
+                1,
+                Origin::Session,
+                super::Request::adb(),
+                &[],
+                &no_stage_work,
+            )
             .expect("the second session installs");
         assert_eq!(second.reported.uid, 10_001);
         drop(installer);
@@ -2253,7 +2484,14 @@ mod tests {
         let mut identity = Identity::fresh();
         stored(&mut identity, "com.example.app", 10_001, 1);
         let accepted = installer
-            .install_one(&mut identity, 0, Origin::Session, None, &[], &no_stage_work)
+            .install_one(
+                &mut identity,
+                0,
+                Origin::Session,
+                super::Request::adb(),
+                &[],
+                &no_stage_work,
+            )
             .expect("the update is accepted");
         let reports = installer.publish(&mut identity, vec![accepted]).reports;
         drop(installer);
@@ -2300,7 +2538,14 @@ mod tests {
         let installer = installer_over(&control, &table, &state);
         let mut identity = Identity::fresh();
         let accepted = installer
-            .install_one(&mut identity, 0, Origin::Session, None, &[], &no_stage_work)
+            .install_one(
+                &mut identity,
+                0,
+                Origin::Session,
+                super::Request::adb(),
+                &[],
+                &no_stage_work,
+            )
             .expect("the install is accepted");
         let reports = installer.publish(&mut identity, vec![accepted]).reports;
         drop(installer);

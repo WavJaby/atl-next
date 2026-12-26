@@ -90,6 +90,8 @@ pub enum Content {
     Color([f32; 3]),
     /// The layer's sideband stream (`eSidebandStreamChanged`, a native handle's ints): content another engine supplies out of band, which only the platform layer resolves (SurfaceFlinger hands it to the HWC as Composition::SIDEBAND).
     Sideband(Vec<i32>),
+    /// An encoded PNG stretched over the quad's `dst`: the starting window's icon. The compositor makes none; the platform's toolkit decodes it.
+    Image(Arc<[u8]>),
 }
 
 /// One layer's content, placed on the screen.
@@ -114,7 +116,7 @@ impl Quad {
     pub fn buffer(&self) -> Option<&BufferContent> {
         match &self.content {
             Content::Buffer(b) => Some(b),
-            Content::Color(_) | Content::Sideband(_) => None,
+            Content::Color(_) | Content::Sideband(_) | Content::Image(_) => None,
         }
     }
 }

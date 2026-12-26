@@ -60,6 +60,13 @@ public class Recv extends BroadcastReceiver {
         } catch (SecurityException e) {
             Log.i(TAG, "sticky denied: " + e.getMessage());
         }
+        // no mutability flag: refused for this targetSdk 36 app (the observer, targetSdk 25, may)
+        try {
+            PendingIntent.getBroadcast(c, 0, new Intent(c, Recv.class), 0);
+            Log.i(TAG, "unflagged pending ok");
+        } catch (IllegalArgumentException e) {
+            Log.i(TAG, "unflagged pending refused: " + e.getMessage());
+        }
         c.sendBroadcast(new Intent("com.example.atlbcast.PING"));
         Log.i(TAG, "foreign ping sent");
         // the sender keeps its process (and the not-exported receiver) until this arrives

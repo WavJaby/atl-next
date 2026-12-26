@@ -482,6 +482,12 @@ func run(tree, out string, cfg Config, tools Tools, js javaSetup, omit map[strin
 			g.aconfigStorage()
 			continue
 		}
+		if goal == compatConfigGoal && g.java != nil {
+			if err := g.compatConfig(); err != nil {
+				return err
+			}
+			continue
+		}
 		if goal == bootJniGoal {
 			libs, err := g.bootJniLibs()
 			if err != nil {

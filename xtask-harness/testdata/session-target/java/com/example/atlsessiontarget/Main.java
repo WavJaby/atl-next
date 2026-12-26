@@ -4,6 +4,7 @@ package com.example.atlsessiontarget;
 import android.app.Activity;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
+import android.content.pm.InstallSourceInfo;
 import android.os.Bundle;
 import android.util.Log;
 
@@ -51,6 +52,15 @@ public class Main extends Activity {
         // what the installer's session added beside the APKs (a SHA-256 digests file is 4 + 4 + 32 bytes)
         Log.i("AtlSessionTarget", "digests=" + new File(code, "base.digests").length() + "," + new File(code, "split_extra.digests").length()
                 + " metadata=" + new File(code, "app.metadata").isFile());
+        // who installed it, as a store's app asks at its start; the manifest has no <queries>: an app sees its installer
+        try {
+            InstallSourceInfo source = getPackageManager().getInstallSourceInfo(getPackageName());
+            Log.i("AtlSessionTarget", "installer=" + getPackageManager().getInstallerPackageName(getPackageName())
+                    + " installing=" + source.getInstallingPackageName() + " initiating=" + source.getInitiatingPackageName()
+                    + " signers=" + source.getInitiatingPackageSigningInfo().getApkContentsSigners().length);
+        } catch (Exception e) {
+            Log.e("AtlSessionTarget", "install source failed", e);
+        }
         // the store's updates run with it on screen; `am start` cannot start a second activity of a running app
         startActivity(new Intent().setClassName("com.example.atlsessioninstaller", "com.example.atlsessioninstaller.Update")
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! packages.xml's role (AOSP Settings.writeLPr: `<version>` Settings.java:2838, `<shared-user>` :2875, `<updated-package>` :3166): per package name its appId, code path, longVersionCode, flags,
 //! private flags, signer digests; per shared user name its appId. One file, `system/packages.json` in the data root (the services' `--system-dir`), version 1, written through [`state_file::save`] after every publish.
-//! `updated`: the hidden copy of an updated system package (SP4-2). `fingerprint`: `<version fingerprint>`, the partitions' fingerprint ([`partitions_fingerprint`]) of the run that wrote the file.
+//! `updated`: the hidden copy of an updated system package (SP4-2). `fingerprint`: `<version fingerprint>`, the partitions' fingerprint ([`atl_services_types::partitions_fingerprint`]) of the run that wrote the file.
 //! Load drops a /data entry atld no longer lists (its base APK is gone: PMS forgets such a package): its appId is then not registered ([`crate::app_id::AppIds::from_settings`]).
 
 use std::collections::BTreeMap;
@@ -9,6 +9,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::install_source::InstallSource;
 use crate::state_file;
 
 /// The file's name in the services' state dir.
@@ -27,6 +28,9 @@ pub struct Entry {
     pub private_flags: i64,
     /// Lowercase hex SHA-256 of each current signer cert (packages.xml `<sigs>`; [`crate::package::signer_digests`]).
     pub signers: Vec<String>,
+    /// Who installed it (Settings.writePackageLPr :3265-3344); absent = InstallSource.EMPTY, as in a file from before the field.
+    #[serde(default, skip_serializing_if = "InstallSource::is_empty")]
+    pub install_source: InstallSource,
 }
 
 /// The stored identity of every package and shared user; `BTreeMap` keeps the file's order stable.
@@ -37,38 +41,10 @@ pub struct PackageSettings {
     /// `<updated-package>` (Settings.java:3166): the hidden system copy of each updated system package (code path, version, signers). An update installed over it is `packages`' entry.
     #[serde(default)]
     pub updated: BTreeMap<String, Entry>,
-    /// `<version fingerprint>` (Settings.java VersionInfo.fingerprint): [`partitions_fingerprint`] when the file was written. None (a file from before it) reads as current, as AOSP's
+    /// `<version fingerprint>` (Settings.java VersionInfo.fingerprint): [`atl_services_types::partitions_fingerprint`] when the file was written. None (a file from before it) reads as current, as AOSP's
     /// readLPw forceCurrent()s a missing internal version (Settings.java:3548).
     #[serde(default)]
     pub fingerprint: Option<String>,
-}
-
-/// PackagePartitions SYSTEM_PARTITIONS' names, in its order: each contributes `ro.<name>.build.fingerprint` to [`partitions_fingerprint`].
-pub const SYSTEM_PARTITIONS: [&str; 6] =
-    ["system", "vendor", "odm", "oem", "product", "system_ext"];
-
-/// PackagePartitions.FINGERPRINT: SystemProperties.digestOf over `ro.<partition>.build.fingerprint` of each system partition + `ro.build.fingerprint`, keys sorted, each fed as
-/// `key=value\n`, an unset property as empty (`get` -> None). Lowercase hex SHA-256, where AOSP's is SHA-1: the digest is never app-visible, only compared with the stored one.
-/// A failed read fails it: a guessed value would read as an upgrade.
-pub fn partitions_fingerprint<E>(
-    get: impl Fn(&str) -> Result<Option<String>, E>,
-) -> Result<String, E> {
-    use sha2::{Digest, Sha256};
-    let mut keys: Vec<String> = SYSTEM_PARTITIONS
-        .iter()
-        .map(|p| format!("ro.{p}.build.fingerprint"))
-        .collect();
-    keys.push("ro.build.fingerprint".to_owned());
-    keys.sort();
-    let mut digest = Sha256::new();
-    for key in &keys {
-        digest.update(format!("{key}={}\n", get(key)?.unwrap_or_default()));
-    }
-    Ok(digest
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
 }
 
 impl PackageSettings {
@@ -85,13 +61,30 @@ impl PackageSettings {
     /// /data entry not among them is dropped. atld lists them: the services' sandbox does not see `apps/`.
     pub fn load(file: &Path, data: &[String]) -> Self {
         let mut s: Self = state_file::load(file, VERSION, DIAG).unwrap_or_default();
-        s.packages.retain(
-            |name, e| match e.code_path.strip_prefix(atl_android_paths::DATA_APP) {
+        let mut gone = Vec::new();
+        s.packages.retain(|name, e| {
+            let kept = match e.code_path.strip_prefix(atl_android_paths::DATA_APP) {
                 Some(rest) if rest.starts_with('/') => data.contains(name),
                 _ => true,
-            },
-        );
+            };
+            if !kept {
+                gone.push(name.clone());
+            }
+            kept
+        });
+        // the hidden system copy of a dropped update stands again (install::scan): that package is still installed
+        gone.retain(|n| !s.updated.contains_key(n));
+        for name in &gone {
+            s.package_gone(name);
+        }
         s
+    }
+
+    /// Settings.removeInstallerPackageStatus: `name` is uninstalled, so no package keeps it as its installer.
+    pub fn package_gone(&mut self, name: &str) {
+        for e in self.packages.values_mut().chain(self.updated.values_mut()) {
+            e.install_source.package_gone(name);
+        }
     }
 
     pub fn save(&self, file: &Path) -> std::io::Result<()> {
@@ -160,6 +153,7 @@ mod tests {
             flags: 1,
             private_flags: 0,
             signers: vec!["00ff".to_owned()],
+            install_source: InstallSource::default(),
         }
     }
 
@@ -190,6 +184,58 @@ mod tests {
             PackageSettings::default()
         );
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A restart keeps a store's install source; once the store's code is gone the source names it as the uninstalled initiator only.
+    #[test]
+    fn install_source_survives_a_restart_and_its_installer() {
+        let d = scratch("source");
+        let store = Some("com.store".to_owned());
+        let source = InstallSource {
+            initiating: store.clone(),
+            initiating_signing: Some(crate::install_source::Signing {
+                certificates: Some(vec!["0aff".to_owned()]),
+                scheme_version: 3,
+                public_keys: Some(vec![None, Some(vec![1, -2])]),
+                past_certificates: None,
+            }),
+            originating: Some("com.sys".to_owned()),
+            installer: store,
+            package_source: 2,
+            ..InstallSource::default()
+        };
+        let mut s = PackageSettings::default();
+        let mut app = entry(10_002, &format!("{DATA_APP}/com.app"));
+        app.install_source = source.clone();
+        s.packages.insert("com.app".into(), app);
+        s.packages.insert(
+            "com.store".into(),
+            entry(10_001, &format!("{DATA_APP}/com.store")),
+        );
+        let file = d.join(FILE);
+        s.save(&file).expect("save");
+        let both = ["com.app".to_owned(), "com.store".to_owned()];
+        let back = PackageSettings::load(&file, &both);
+        assert_eq!(back.packages["com.app"].install_source, source);
+        let back = PackageSettings::load(&file, &both[..1]);
+        assert_eq!(
+            back.packages["com.app"].install_source,
+            InstallSource {
+                installer: None,
+                initiating_uninstalled: true,
+                ..source
+            }
+        );
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A row written before the field: no installer is claimed.
+    #[test]
+    fn a_row_without_a_source_is_empty() {
+        let row = r#"{"app_id":10001,"code_path":"/data/app/a","long_version_code":1,"flags":0,"private_flags":0,"signers":[]}"#;
+        let e: Entry = serde_json::from_str(row).expect("row");
+        assert!(e.install_source.is_empty());
+        assert_eq!(serde_json::to_string(&e).expect("json"), row);
     }
 
     /// The /data entry whose base APK is gone is dropped (its id is then free); the system entry stays.
@@ -232,28 +278,6 @@ mod tests {
         std::fs::write(&file, r#"{"version":1,"packages":{},"shared_users":{}}"#).expect("plant");
         assert_eq!(PackageSettings::load(&file, &[]).fingerprint, None);
         std::fs::remove_dir_all(&d).ok();
-    }
-
-    /// `printf 'ro.build.fingerprint=f\nro.odm.build.fingerprint=\nro.oem.build.fingerprint=\nro.product.build.fingerprint=\nro.system.build.fingerprint=\nro.system_ext.build.fingerprint=\nro.vendor.build.fingerprint=\n' | sha256sum`
-    const EXPECTED_FP: &str = "eff65661fb306d615cb67f7bd813c844d9c91c9856b7634b4e559b6e0731d5e4";
-
-    /// Expected: SHA-256 of the sorted `key=value\n` lines, computed independently (EXPECTED_FP), here with only ro.build.fingerprint set.
-    #[test]
-    fn partitions_fingerprint_digests_sorted_keys() {
-        let got = partitions_fingerprint(|k| {
-            Ok::<_, ()>((k == "ro.build.fingerprint").then(|| "f".to_owned()))
-        });
-        assert_eq!(got.as_deref(), Ok(EXPECTED_FP));
-        // any partition's value moves it
-        assert_ne!(
-            partitions_fingerprint(|k| Ok::<_, ()>(Some(k.to_owned()))).as_deref(),
-            Ok(EXPECTED_FP)
-        );
-        // a failed read is no fingerprint
-        assert_eq!(
-            partitions_fingerprint(|_| Err::<Option<String>, _>(7)),
-            Err(7)
-        );
     }
 
     /// No keystore database: no key was ever made, so no floor (a fresh root has none either).

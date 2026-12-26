@@ -49,6 +49,7 @@ use atl_parcelables::parts::{
     ActivityConfigurationChangeItem, ActivityRelaunchItem, ActivityWindowInfo,
     ConfigurationChangeItem, LaunchActivityItem, ResumeActivityItem,
 };
+use atl_services_types::compat_config::CompatConfig;
 use atl_services_types::hw_timeouts::{
     HwTimeouts, KILL_TASK_PROCESSES_TIMEOUT, PROC_START_TIMEOUT_BASE_MS,
 };
@@ -117,10 +118,10 @@ const PROCESS_STATE_TOP: i32 = 2;
 const PROCESS_STATE_UNKNOWN: i32 = -1;
 /// Build.UNKNOWN: the serial apps targeting P+ get (ActivityManagerService attachApplicationLocked buildSerial).
 const BUILD_UNKNOWN: &str = "unknown";
-/// bindApplication's disabledCompatChanges (AppCompatCallbacks.install in handleBindApplication): Toast.CHANGE_TEXT_TOASTS_IN_THE_SYSTEM (Toast.java:124, 147798919). Enabled (AOSP's default for targetSdk > Q), a text toast goes to enqueueTextToast and SystemUI's ToastUI draws it.
+/// The changes ATL holds disabled for every app beside the config's ([`Inner::disabled_compat_changes`]): Toast.CHANGE_TEXT_TOASTS_IN_THE_SYSTEM (Toast.java:124, 147798919). Enabled (AOSP's default for targetSdk > Q), a text toast goes to enqueueTextToast and SystemUI's ToastUI draws it.
 /// There is no SystemUI here, so every app takes AOSP's own disabled-change path (maintainer 2026-11-05, kept 2026-11-06): Toast.makeText builds the view (Toast.java:523, ToastPresenter.getTextToastView); Toast.show's else branch (:199-215) sends enqueueToast with the app's TN;
 /// notification.rs answers TN.show(windowToken), and TN.handleShow (:758-792) adds the TYPE_TOAST window through ToastPresenter.show in the app. App-visible difference: Toast.getView() is non-null for text toasts. Delete this when a system UI renders enqueueTextToast.
-const DISABLED_COMPAT_CHANGES: [i64; 1] = [147_798_919];
+const COMPAT_CHANGES_OFF: [i64; 1] = [147_798_919];
 /// Intent.FLAG_RECEIVER_BOOT_UPGRADE (Intent.java:7647): refused in a broadcast from an app.
 const FLAG_RECEIVER_BOOT_UPGRADE: i32 = 0x0200_0000;
 /// ActivityManager.BROADCAST_SUCCESS (ActivityManager.java:639).
@@ -572,6 +573,8 @@ struct ProcessRecord {
     start_seq: i64,
     /// the binderd tag [`ProcessControl::start`] returned: the calling pid of this process's transactions
     pid: i32,
+    /// ProcessRecord.getDisabledCompatChanges: fixed at the start, handed to the zygote and to bindApplication
+    disabled_compat_changes: Vec<i64>,
     attach: Attach,
     /// started for the package's launcher: its record waits in the launch Task, made at the process start (Tasks::hosted_by), and is launched at the attach
     /// (ActivityTaskSupervisor.realStartActivityLocked, activity_task.rs)
@@ -979,6 +982,8 @@ struct Inner {
     kill_armed: Mutex<std::collections::BTreeSet<TaskId>>,
     /// the sysconfig allow list (SystemConfig.getAllowImplicitBroadcasts, system_config.rs): send_broadcast_locked adds INCLUDE_BACKGROUND to an intent of one of these actions
     implicit_broadcasts: std::collections::BTreeSet<String>,
+    /// PlatformCompat's changes (compat_config.rs)
+    compat: CompatConfig,
     /// SystemConfig.getAllowInPowerSave (system_config.rs): package names; their system packages' appIds are AMS's mDeviceIdleAllowlist ([`Inner::on_device_idle_allowlist`])
     power_save: Arc<crate::device_idle::PowerSaveAllowlist>,
     /// the activity service's delayed messages (am_handler.rs): removeTask's kill, the uid settle sweep, an empty headless process's grace
@@ -1190,6 +1195,7 @@ impl ActivityManager {
         notices: Arc<dyn crate::notification::ForegroundNotices>,
         hw: HwTimeouts,
         implicit_broadcasts: std::collections::BTreeSet<String>,
+        compat: CompatConfig,
         power_save: Arc<crate::device_idle::PowerSaveAllowlist>,
     ) -> Self {
         let buckets = Arc::new(ReportedBuckets::default());
@@ -1233,6 +1239,7 @@ impl ActivityManager {
                     stopping: AtomicBool::new(false),
                     kill_armed: Mutex::default(),
                     implicit_broadcasts,
+                    compat,
                     power_save,
                     handler: {
                         let inner = inner.clone();
@@ -2429,6 +2436,7 @@ impl Inner {
         let attached_at_ms = attached.attached_at_ms;
         let process_name = record.process_name.clone();
         let package_name = record.package.clone();
+        let disabled_compat_changes = record.disabled_compat_changes.clone();
         // the launch goes into the launch Task: the oldest the process shows
         let launch_task = record
             .launch_activity
@@ -2512,7 +2520,7 @@ impl Inner {
             Some(BUILD_UNKNOWN),
             None,
             None,
-            Some(&DISABLED_COMPAT_CHANGES),
+            Some(&disabled_compat_changes),
             Some(&[]),
             None,
             app_memory.as_ref(),
@@ -2600,7 +2608,7 @@ impl Inner {
                 // a running process not attached yet (start_process_locked took the one it started): the new Task is its window
                 let adopted = hostless.filter(|_| running);
                 if let Some(task) = adopted {
-                    self.tasks.set_host(task, pid, false);
+                    self.tasks.set_host(task, pid, false, None);
                 }
                 // a process that is not the Task's host shows the Task as a child toplevel: registered before the record can launch (state -> machine -> tasks), so its first window is admitted
                 let viewer = task.filter(|&t| self.tasks.add_viewer(t, pid));
@@ -2760,12 +2768,19 @@ impl Inner {
         now: u64,
     ) -> Option<TaskId> {
         let (root, a) = root?;
+        let splash = p
+            .launcher
+            .iter()
+            .find(|entry| a.component.item.name.as_deref() == Some(entry.name.as_str()))
+            .and_then(|entry| entry.splash.as_ref())
+            .and_then(|window| window.shown(matches!(root, Root::Started { .. })));
         if let Root::Started { task, .. } = root {
-            self.tasks.set_host(*task, host, true);
+            self.tasks.set_host(*task, host, true, splash);
             return Some(*task);
         }
         let size = self.tasks.opening_size(&crate::packages::bounds_input(a));
-        let task = self.tasks.new_task(p.uid, p.name(), host, size);
+        let task = self.tasks.new_task(p.uid, p.name(), None, size);
+        self.tasks.set_host(task, host, true, splash);
         self.task_added_locked(st, task, p.uid, now);
         // the root's record waits in the Task for the process `host` and is launched at its attach (attach_activities), as any activity of a process that is not attached
         self.atm
@@ -2929,11 +2944,13 @@ impl Inner {
         }
         // the root's fixed orientation turns the display before the process starts (AOSP fixed-rotation launch), so the process binds in the turned configuration
         self.launch_turn(declared, now);
+        let disabled_compat_changes = self.disabled_compat_changes(p.app().target_sdk_version);
         let started = self.control.start(&StartRequest {
             uid: p.uid,
             process_name: process_name.to_owned(),
             package: p.name().to_owned(),
             target_sdk: p.app().target_sdk_version,
+            disabled_compat_changes: disabled_compat_changes.clone(),
             privileged: packages.uid_privileged(p.uid),
             entry_point: ACTIVITY_THREAD.to_owned(),
             args: vec![format!("{PROC_START_SEQ_IDENT}{start_seq}")],
@@ -2950,6 +2967,7 @@ impl Inner {
             uid: p.uid,
             start_seq,
             pid,
+            disabled_compat_changes,
             attach: Attach::None,
             launch_activity,
             instr,
@@ -2965,6 +2983,19 @@ impl Inner {
             now + self.hw.scale(PROC_START_TIMEOUT_BASE_MS),
         );
         Ok(())
+    }
+
+    /// The compat changes an app of `target_sdk` runs with disabled (ProcessList.startProcessLocked: PlatformCompat.getDisabledChanges), [`COMPAT_CHANGES_OFF`] included; AppCompatCallbacks sorts them.
+    fn disabled_compat_changes(&self, target_sdk: i32) -> Vec<i64> {
+        let mut ids = self.compat.disabled(target_sdk, crate::alarm::SDK_CURRENT);
+        ids.extend(
+            COMPAT_CHANGES_OFF
+                .iter()
+                .filter(|id| !ids.contains(id))
+                .copied()
+                .collect::<Vec<_>>(),
+        );
+        ids
     }
 
     /// ContentProviderHelper.getContentProviderImpl for a caller with an app thread, user 0: the provider of `authority` (PMS resolveContentProvider over the installed packages), its
@@ -5299,6 +5330,7 @@ mod tests {
             Arc::new(crate::notification::NoForegroundNotices),
             HwTimeouts::default(),
             std::collections::BTreeSet::new(),
+            CompatConfig::default(),
             power_save,
         )
     }
@@ -5357,6 +5389,7 @@ mod tests {
             uid: 10_001,
             start_seq,
             pid,
+            disabled_compat_changes: vec![],
             attach: Attach::None,
             launch_activity: false,
             instr: None,
@@ -5392,6 +5425,7 @@ mod tests {
             uid: 10_001,
             start_seq: 1,
             pid,
+            disabled_compat_changes: vec![],
             attach: Attach::None,
             launch_activity: false,
             instr: None,
@@ -5690,6 +5724,7 @@ mod tests {
     struct RecordingProcesses {
         starts: Mutex<Vec<String>>,
         target_sdks: Mutex<Vec<i32>>,
+        disabled: Mutex<Vec<Vec<i64>>>,
         kills: Mutex<Vec<i32>>,
     }
 
@@ -5699,6 +5734,10 @@ mod tests {
                 .lock()
                 .expect("target_sdks")
                 .push(request.target_sdk);
+            self.disabled
+                .lock()
+                .expect("disabled")
+                .push(request.disabled_compat_changes.clone());
             let mut starts = self.starts.lock().expect("starts");
             starts.push(request.process_name.clone());
             // any pid: the n-th start gets n
@@ -5834,6 +5873,7 @@ mod tests {
             uid: BIND_UID,
             start_seq: BIND_START_SEQ,
             pid: BIND_PID,
+            disabled_compat_changes: vec![],
             attach: Attach::None,
             launch_activity: false,
             instr: None,
@@ -6189,6 +6229,7 @@ mod tests {
             Arc::new(crate::notification::NoForegroundNotices),
             HwTimeouts::default(),
             std::collections::BTreeSet::new(),
+            CompatConfig::default(),
             Arc::new(crate::device_idle::PowerSaveAllowlist::default()),
         )
     }
@@ -6352,6 +6393,7 @@ mod tests {
             Arc::new(crate::notification::NoForegroundNotices),
             HwTimeouts::default(),
             std::collections::BTreeSet::new(),
+            CompatConfig::default(),
             Arc::new(crate::device_idle::PowerSaveAllowlist::default()),
         );
         let receiver = |pkg: &str, uid: u32| crate::broadcast_dispatch::Receiver {
@@ -6824,6 +6866,11 @@ mod tests {
             *control.target_sdks.lock().expect("target_sdks"),
             [UPDATED_TARGET_SDK]
         );
+        // the empty config of this test disables nothing, so the start carries only the changes ATL holds off (Toast.CHANGE_TEXT_TOASTS_IN_THE_SYSTEM)
+        assert_eq!(
+            *control.disabled.lock().expect("disabled"),
+            [vec![147_798_919_i64]]
+        );
     }
 
     /// A start whose caller holds a record from before a publish takes the published process name: start_process_locked's default comes from the record it reads under the lock.
@@ -6951,6 +6998,7 @@ mod tests {
             uid: PROVIDER_UID,
             start_seq: 1,
             pid: 77,
+            disabled_compat_changes: vec![],
             attach: Attach::None,
             launch_activity: false,
             instr: None,
@@ -7245,6 +7293,7 @@ mod tests {
             uid,
             start_seq: i64::from(pid),
             pid,
+            disabled_compat_changes: vec![],
             attach: Attach::Bound(Attached {
                 thread,
                 program_pid: Some(pid),

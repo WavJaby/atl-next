@@ -6,12 +6,13 @@
 
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::desktop_bounds::{ActivityInput, Rect, initial_bounds};
 use crate::display_rotation;
 use crate::night::Night;
 use crate::window_order::{self, Touchable};
+use atl_services_types::compositor_registry::Splash;
 use atl_services_types::display_model::{DENSITY_DEFAULT, Declaration, DisplayModel, ROTATION_0};
 
 /// A Task's identity, assigned by the services (positive). The wire carries it as an i32: compositor_registry SET_BOUNDS and the IUiAgent TASK transaction.
@@ -68,6 +69,8 @@ struct TaskRecord<C> {
     top_orientation: Option<i32>,
     /// the host's window opens at its process's start, as the starting window; fixed when the Task is made (ActivityRecord.addStartingWindow:2280 adds none while `!okToDisplay()`)
     starting_window: bool,
+    /// The splash supplied when the host starts for this Task.
+    splash: Option<Arc<Splash>>,
 }
 
 /// What a window's frame and surface position are computed from (WindowState.mAttrs + mRequestedWidth/Height): set at addToDisplay, replaced by each relayout, read again by `resized`.
@@ -384,6 +387,7 @@ impl<C: Clone + PartialEq> Tasks<C> {
                 config_seq: 0,
                 top_orientation: None,
                 starting_window,
+                splash: None,
             },
         );
         id
@@ -395,11 +399,22 @@ impl<C: Clone + PartialEq> Tasks<C> {
     }
 
     /// The process `pid` shows `task`, a start's new Task. `at_start`: it was just started for it, so it may open the window as its starting window; a running process gets OPEN_TASK.
-    pub fn set_host(&self, task: TaskId, pid: i32, at_start: bool) {
+    pub fn set_host(&self, task: TaskId, pid: i32, at_start: bool, splash: Option<Arc<Splash>>) {
         if let Some(t) = self.lock().tasks.get_mut(&task) {
             t.host = Some(pid);
             t.starting_window &= at_start;
+            t.splash = if t.starting_window { splash } else { None };
         }
+    }
+
+    /// The launch's splash, while this caller still hosts the Task.
+    pub fn splash(&self, task: TaskId, pid: i32) -> Option<Arc<Splash>> {
+        self.lock()
+            .tasks
+            .get(&task)
+            .filter(|t| t.host == Some(pid))?
+            .splash
+            .clone()
     }
 
     /// The host of `task` died and the Task stays: it is shown by no process until the next [`Tasks::set_host`], which may open its window anew (its handle and starting window reset).
@@ -410,6 +425,7 @@ impl<C: Clone + PartialEq> Tasks<C> {
             t.host = None;
             t.handle = None;
             t.starting_window = starting_window;
+            t.splash = None;
         }
     }
 
@@ -989,6 +1005,27 @@ mod tests {
         let launched = t.new_task(7, "com.example.app", HOST + 1, three_quarters());
         assert_eq!(t.starting_window_task(HOST + 1), Some(launched));
         assert_eq!(t.host(boot), Some(HOST));
+    }
+
+    #[test]
+    fn only_the_starting_host_receives_the_splash() {
+        let t = tasks();
+        t.enable_display();
+        let task = t.new_task(7, "com.example.app", None, three_quarters());
+        let splash = Arc::new(Splash {
+            background: 0xff20_6090,
+            icon_dp: 160,
+            icon: None,
+        });
+        t.set_host(task, HOST, true, Some(Arc::clone(&splash)));
+        assert_eq!(t.splash(task, HOST).as_deref(), Some(splash.as_ref()));
+        assert_eq!(t.splash(task, HOST + 1), None);
+
+        t.unhost(task);
+        assert_eq!(t.splash(task, HOST), None);
+        t.set_host(task, HOST + 1, false, Some(splash));
+        assert_eq!(t.starting_window_task(HOST + 1), None);
+        assert_eq!(t.splash(task, HOST + 1), None);
     }
 
     /// A process shows its Tasks oldest first; a removed Task leaves the lookups, its tokens and its followers, and the others stay.

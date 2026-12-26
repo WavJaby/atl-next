@@ -221,21 +221,216 @@ pub fn r_opt_bool(p: &In<'_>) -> Result<Option<bool>> {
     }
 }
 
-/// TextUtils.writeToParcel / CHAR_SEQUENCE_CREATOR (android/text/TextUtils.java) of plain text: 1, then the String8. Read also takes kind 0 (Spanned: String8, then per ParcelableSpan its type id, payload, where; id 0 ends) when it carries no span -- an EditText's
-/// text, whose selection / watcher spans are not ParcelableSpan -- as its text; a span's payload layout depends on its type, so a Spanned with any span is refused.
+/// TextUtils.writeToParcel / CHAR_SEQUENCE_CREATOR (android/text/TextUtils.java) of plain text: 1, then the String8. Writes plain text only.
 pub fn w_char_sequence(p: &mut In<'_>, v: &Option<String>) -> Result<()> {
     w_i32(p, 1)?;
     w_str8(p, v)
 }
+
+/// CHAR_SEQUENCE_CREATOR (TextUtils.java:864-1017): kind, String8; a null string is null; kind 1 is plain text; any other kind is
+/// Spanned: spans follow (see [`skip_spans`]). The text is returned, the spans are read past and dropped: callers take text.
 pub fn r_char_sequence(p: &In<'_>) -> Result<Option<String>> {
     let kind = r_i32(p)?;
     let s = r_str8(p)?;
-    match kind {
-        1 => Ok(s),
-        0 if r_i32(p)? == 0 => Ok(s),
-        _ => Err(crate::refuse(
-            "android.text.Spanned (with a ParcelableSpan)",
-        )),
+    if s.is_none() || kind == 1 {
+        return Ok(s);
+    }
+    skip_spans(&mut ParcelWire(p))?;
+    Ok(s)
+}
+
+/// One field of a ParcelableSpan payload: the writeToParcelInternal (or the Parcel constructor) of the span type, read in order.
+#[derive(Clone, Copy)]
+pub enum Field {
+    /// int, boolean, byte.
+    I32,
+    /// float.
+    F32,
+    /// Parcel.writeString (String16).
+    Str16,
+    /// Parcel.writeString8.
+    Str8,
+    /// Parcel.writeStringArray: count (-1 null), then String16 each.
+    StrArray16,
+    /// Parcel.writeIntArray: count (-1 null), then the ints.
+    IntArray,
+    /// Parcel.writeStrongBinder: a flat object (no bytes in a Bundle body).
+    Binder,
+    /// Parcel.writeCharSequence = TextUtils.writeToParcel: a nested CharSequence.
+    CharSeq,
+    /// Parcel.writeParcelable: class name String16 (-1 null), then the fields when non-null.
+    Parcelable(&'static [Field]),
+    /// int presence (0 absent, else present), then the fields.
+    Optional(&'static [Field]),
+    /// LeakyTypefaceStorage.writeTypefaceToParcel: pid, typeface id. Read back as null in another process.
+    Typeface,
+    /// ColorStateList.writeToParcel: state count, a state's int array per state, then the colour int array.
+    ColorStateList,
+    /// A form not modelled: refused with the given name.
+    Refused(&'static str),
+}
+
+/// Wire form of a ParcelableSpan payload by span type id (TextUtils.java:734-798 ids; the rows are each span's writeToParcelInternal
+/// and its Parcel constructor, AOSP frameworks/base/core/java/android/text/style/*.java unless named). `None`: an id AOSP does not know
+/// (TextUtils.java:1010 "bogus span encoding", a RuntimeException that is not defused). Shared by both CharSequence readers.
+pub fn span_form(id: i32) -> Option<&'static [Field]> {
+    use Field::*;
+    Some(match id {
+        1 => &[Str16],               // AlignmentSpan.Standard: Layout.Alignment name
+        2 => &[I32],                 // ForegroundColorSpan: colour
+        3 | 4 => &[F32],             // RelativeSizeSpan, ScaleXSpan: proportion
+        5 | 6 | 14 | 15 | 31 => &[], // Strikethrough, Underline, Superscript, Subscript, NoWritingTools
+        7 => &[I32, I32],            // StyleSpan: style, font weight adjustment
+        8 => &[I32, I32, I32, I32],  // BulletSpan: gap width, wantColor, colour, bullet radius
+        9 => &[I32, I32, I32],       // QuoteSpan: colour, stripe width, gap width
+        10 => &[I32, I32],           // LeadingMarginSpan.Standard: first, rest
+        11 => &[Str16],              // URLSpan: url
+        12 => &[I32],                // BackgroundColorSpan: colour
+        13 => &[Str16, Typeface],    // TypefaceSpan: family, typeface
+        16 => &[I32, I32],           // AbsoluteSizeSpan: size, dip
+        17 => &[
+            // TextAppearanceSpan(Parcel): family, style, size, colour, link colour, typeface,
+            Str16,
+            I32,
+            I32,
+            Optional(&[ColorStateList]),
+            Optional(&[ColorStateList]),
+            Typeface,
+            I32,
+            Parcelable(&[Str8]),
+            F32,
+            F32,
+            F32,
+            I32, // font weight, locales (LocaleList: String8), shadow radius, dx, dy, colour,
+            I32,
+            I32,
+            I32,
+            F32,
+            Str16,
+            Str16, // elegant height (has, value), letter spacing (has, value), feature / variation settings
+        ],
+        18 => &[Str16, Str16], // Annotation: key, value
+        19 => &[
+            // SuggestionSpan: suggestions, flags, locale for compat, language tag, hash,
+            StrArray16, I32, Str16, Str16,
+            I32, // then easy / misspelled / auto-correction / grammar-error underline colour + thickness
+            I32, F32, I32, F32, I32, F32, I32, F32,
+        ],
+        20 => &[I32],                        // SpellCheckSpan: in progress
+        21 => &[I32],                        // SuggestionRangeSpan: background colour
+        22 => &[Parcelable(&[Binder]), I32], // EasyEditSpan: PendingIntent (writeParcelable), delete enabled (writeByte)
+        23 => &[Str8],                       // LocaleSpan: LocaleList (writeString8)
+        24 => &[Str16, Refused("android.os.PersistableBundle (TtsSpan)")], // TtsSpan: type, args (PersistableBundle, not walked)
+        25 => &[I32],        // AccessibilityClickableSpan: original clickable span id
+        26 => &[Str16, I32], // AccessibilityURLSpan: URLSpan url, then its AccessibilityClickableSpan id
+        27 => &[I32],        // LineBackgroundSpan.Standard: colour
+        28 => &[I32],        // LineHeightSpan.Standard: height
+        29 => &[CharSeq], // AccessibilityReplacementSpan: content description (writeCharSequence)
+        30 => &[Parcelable(&[I32, I32, I32])], // LineBreakConfigSpan: LineBreakConfig (style, word style, hyphenation)
+        _ => return None,
+    })
+}
+
+/// The reads a span payload needs, from a Parcel or from a Bundle body's bytes (the same [`span_form`] table drives both).
+pub trait SpanWire {
+    fn int32(&mut self) -> Result<i32>;
+    fn float32(&mut self) -> Result<()>;
+    /// Returns whether the string is non-null.
+    fn str16(&mut self) -> Result<bool>;
+    fn str8(&mut self) -> Result<()>;
+    fn str16_array(&mut self) -> Result<()>;
+    fn int_array(&mut self) -> Result<()>;
+    fn binder(&mut self) -> Result<()>;
+    fn nested_char_sequence(&mut self) -> Result<()>;
+}
+
+/// The span loop of CHAR_SEQUENCE_CREATOR after the string (TextUtils.java:878-1000): per span its type id (0 ends), its payload,
+/// then start, end, flags (readSpan, :1212). An unknown id is refused as AOSP refuses it.
+pub fn skip_spans<W: SpanWire>(w: &mut W) -> Result<()> {
+    loop {
+        let id = w.int32()?;
+        if id == 0 {
+            return Ok(());
+        }
+        let form = span_form(id)
+            .ok_or_else(|| crate::refuse("android.text.TextUtils (bogus span encoding)"))?;
+        walk(w, form)?;
+        for _ in 0..3 {
+            w.int32()?;
+        }
+    }
+}
+
+fn walk<W: SpanWire>(w: &mut W, form: &[Field]) -> Result<()> {
+    for f in form {
+        match *f {
+            Field::I32 => {
+                w.int32()?;
+            }
+            Field::F32 => w.float32()?,
+            Field::Str16 => {
+                w.str16()?;
+            }
+            Field::Str8 => w.str8()?,
+            Field::StrArray16 => w.str16_array()?,
+            Field::IntArray => w.int_array()?,
+            Field::Binder => w.binder()?,
+            Field::CharSeq => w.nested_char_sequence()?,
+            Field::Parcelable(inner) => {
+                if w.str16()? {
+                    walk(w, inner)?;
+                }
+            }
+            Field::Optional(inner) => {
+                if w.int32()? != 0 {
+                    walk(w, inner)?;
+                }
+            }
+            Field::Typeface => {
+                w.int32()?;
+                w.int32()?;
+            }
+            Field::ColorStateList => {
+                let n = usize::try_from(w.int32()?)
+                    .map_err(|_| crate::refuse("android.content.res.ColorStateList (count)"))?;
+                for _ in 0..n {
+                    w.int_array()?;
+                }
+                w.int_array()?;
+            }
+            Field::Refused(what) => return Err(crate::refuse(what)),
+        }
+    }
+    Ok(())
+}
+
+/// A Parcel's reads for [`SpanWire`].
+struct ParcelWire<'a, 'b>(&'a In<'b>);
+
+impl SpanWire for ParcelWire<'_, '_> {
+    fn int32(&mut self) -> Result<i32> {
+        r_i32(self.0)
+    }
+    fn float32(&mut self) -> Result<()> {
+        r_f32(self.0).map(drop)
+    }
+    fn str16(&mut self) -> Result<bool> {
+        r_str16(self.0).map(|s| s.is_some())
+    }
+    fn str8(&mut self) -> Result<()> {
+        r_str8(self.0).map(drop)
+    }
+    fn str16_array(&mut self) -> Result<()> {
+        r_str16_array(self.0).map(drop)
+    }
+    fn int_array(&mut self) -> Result<()> {
+        r_i32_array(self.0).map(drop)
+    }
+    fn binder(&mut self) -> Result<()> {
+        r_binder(self.0).map(drop)
+    }
+    fn nested_char_sequence(&mut self) -> Result<()> {
+        r_char_sequence(self.0).map(drop)
     }
 }
 

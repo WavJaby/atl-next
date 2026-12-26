@@ -73,5 +73,9 @@ atl-bridgegen = { path = "../atl-bridgegen" }
 # the interposer's export argument for the executables
 atl-sigaction-hook = { path = "../atl-sigaction-hook" }
 
+[dev-dependencies]
+# the framework's theme sources (splash rules' test)
+atl-bridgegen = { path = "../atl-bridgegen" }
+
 [lints]
 workspace = true

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"debug/elf"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -104,6 +105,55 @@ func TestRustCrateFlags(t *testing.T) {
 	// the genrule runs the binary rustc writes
 	if s := g.genFiles[filepath.Join(out, "gen/device/bridge_h/genrule.sh")]; !strings.Contains(s, "\n"+filepath.Join(out, "host/tool/tool")+" --header > ") {
 		t.Errorf("genrule script %q", s)
+	}
+}
+
+// A Rust staticlib linked with the converter's own flags for a shared library without a version script: the library exports the crate's C function and nothing else of Rust, so none of std's TLS. An empty rustLocal fails here.
+func TestSharedLibraryExportsOnlyCNamesOfItsRust(t *testing.T) {
+	for _, tool := range []string{"rustc", "clang++-19"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skip("no " + tool)
+		}
+	}
+	g, _ := rustGraph(t)
+	n := g.nodes[key{"libuser", Device, Shared}]
+	dir := t.TempDir()
+	src, lib, so, script := filepath.Join(dir, "f.rs"), filepath.Join(dir, "libf.a"), filepath.Join(dir, "libf.so"), filepath.Join(dir, "f.map")
+	for path, body := range map[string]string{
+		src:    "#[no_mangle] pub extern \"C\" fn c_name() -> bool { std::thread::current().id() == std::thread::current().id() }\n",
+		script: g.genFiles[n.versionScript],
+	} {
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if out, err := exec.Command("rustc", append(g.rustSideFlags(Device), "--crate-type=staticlib", "-o", lib, src)...).CombinedOutput(); err != nil {
+		t.Fatalf("rustc: %v: %s", err, out)
+	}
+	args := []string{"-fuse-ld=lld"}
+	for _, f := range g.linkFlags(n) {
+		args = append(args, strings.Replace(f, n.versionScript, script, 1))
+	}
+	if out, err := exec.Command("clang++-19", append(args, "-Wl,--whole-archive", lib, "-Wl,--no-whole-archive", "-o", so)...).CombinedOutput(); err != nil {
+		t.Fatalf("link: %v: %s", err, out)
+	}
+	f, err := elf.Open(so)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	syms, err := f.DynamicSymbols()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var exported []string
+	for _, s := range syms {
+		if s.Section != elf.SHN_UNDEF {
+			exported = append(exported, s.Name)
+		}
+	}
+	if !slices.Equal(exported, []string{"c_name"}) {
+		t.Errorf("%d exported symbols, want only c_name: %q", len(exported), exported[:min(5, len(exported))])
 	}
 }
 

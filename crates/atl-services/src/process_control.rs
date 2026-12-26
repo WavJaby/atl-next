@@ -344,6 +344,7 @@ mod tests {
             process_name: "p".into(),
             package: "p".into(),
             target_sdk: 36,
+            disabled_compat_changes: vec![],
             privileged: false,
             entry_point: "android.app.ActivityThread".into(),
             args: vec!["seq=3".into()],
