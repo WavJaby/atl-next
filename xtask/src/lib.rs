@@ -97,6 +97,7 @@ pub mod tree;
 pub mod triage;
 pub mod unit_use;
 pub mod upstream;
+pub mod user_qemu;
 pub mod verdict;
 pub mod workspace;
 pub mod ws_config;

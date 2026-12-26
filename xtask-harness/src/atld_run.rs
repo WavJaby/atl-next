@@ -1186,10 +1186,8 @@ impl Runtime {
                 verbose,
             )
         })?;
-        // atld's zygote boots from the boot image at <art>/framework/<isa> (atld start_zygote); dex2oat runs on the build machine only, so a cross host's zygote boots without one
-        if xtask::native::cross_host_of(root, &out)?.is_none() {
-            art.use_boot_image(root, &out, host)?;
-        }
+        // atld's zygote boots from the boot image at <art>/framework/<isa> (atld start_zygote)
+        art.use_boot_image(root, &out, host)?;
         let servicemanager = out.join("device/servicemanager/servicemanager");
         ensure!(
             servicemanager.is_file(),
@@ -2068,6 +2066,13 @@ fn clear_previous_roots<'a>(dirs: impl IntoIterator<Item = &'a PathBuf>) -> Resu
     Ok(())
 }
 
+/// The line ART logs when it boots without the image at its default location (image_space.cc BootImageLoader, LOG(ERROR)): missing, unreadable or refused, it goes on imageless and the start is only slower.
+fn image_refused(zygote_log: &str) -> Option<&str> {
+    zygote_log
+        .lines()
+        .find(|l| l.contains("Could not create image space with image file"))
+}
+
 /// A gate's throwaway data root: `<root>.data` beside the run's root (atld refuses a data root inside the root), removed with the root at each start. Keeps gates hermetic: atld's default is the user's own.
 pub fn fresh_data_root(root: &Path) -> PathBuf {
     let mut name = root.file_name().unwrap_or_default().to_os_string();
@@ -2507,6 +2512,10 @@ impl Runtime {
         let died = system_deaths(&log);
         if !died.is_empty() {
             bail!("{}", died.join("; "));
+        }
+        let zygote = std::fs::read_to_string(run.log("zygote")).unwrap_or_default();
+        if let Some(line) = image_refused(&zygote) {
+            bail!("the zygote booted without the boot image: {line}");
         }
         Ok(())
     }
@@ -3102,6 +3111,18 @@ mod tests {
             ["system process keystore2 died during the run: exit status: 137"]
         );
         assert!(system_deaths("atld: stopped keystore2\n").is_empty());
+    }
+
+    /// The refusal line, as k3's zygote.log had it on 2026-12-26 without an image (paths shortened); a zygote with its image logs none.
+    #[test]
+    fn image_refused_from_zygote_log() {
+        let refused = "12-26 10:23:00.406     2     2 E atl-app-launcher: image_space.cc:3366 Could not create image space with image file '/a/framework/boot.art'. Attempting to fall back to imageless running. Error was: x";
+        let ready = "12-26 10:23:01.000     2     2 I Zygote: Accepting command socket connections";
+        assert_eq!(
+            image_refused(&format!("{refused}\n{ready}\n")),
+            Some(refused)
+        );
+        assert_eq!(image_refused(ready), None);
     }
 
     /// The command's PULSE_SERVER per state: Command::get_envs lists an explicit set as Some(value) and an untouched (inherited) variable not at all. Absent is set, never removed: removed

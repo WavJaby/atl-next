@@ -24,12 +24,12 @@ use std::process::{Command, ExitCode, Output};
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::ndk::NdkTarget;
+use xtask::user_qemu;
+
 use crate::{arches, cross, deps, qemu, qemu_spike, verdict};
 
 const CMD: &str = "rv-qemu";
 const FIXTURES: &str = "xtask-harness/testdata/rv-qemu";
-/// The deps.toml row of the user-mode emulator.
-const QEMU_ROW: &str = "qemu-user";
 /// QEMU `-cpu` strings of the V tier: RVA23U64, the profile of the RVA23 cores ATL may meet (SiFive P800 series "fully compliant with RVA23", 2x128b VLEN, sifive.com/cores/performance-p870 read 2026-11-19; AOSP riscv64 devices),
 /// at VLEN 128 (RVA23's minimum, Zvl128b, and the P800 series' width) and 256 (a wider core, so code that reads vlenb sees a second value).
 const V_MODELS: [&str; 2] = ["rva23u64,vlen=128", "rva23u64,vlen=256"];
@@ -93,7 +93,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     };
     let closure = arches::isa_closure(isa)?;
     let out = crate::build_state::gate_out(root, args.out.as_deref(), &args.host, CMD)?;
-    let qemu = deps::binary(root, QEMU_ROW)?;
+    let qemu = deps::binary(root, user_qemu::QEMU_ROW)?;
     let sysroot = deps::sysroot_root(root, sysroot)?;
     let [lib, multiarch] = cross::sysroot_lib_dirs(&sysroot, clang);
     let tc = Toolchain {
@@ -162,7 +162,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
 
     let baseline_cpu = match args.r#break.as_deref() {
         Some("baseline") => "rv64".to_owned(),
-        _ => baseline_cpu(&closure),
+        _ => user_qemu::baseline_cpu(&closure),
     };
     let mut models = vec![Model {
         label: format!("baseline {isa}"),
@@ -237,19 +237,6 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     } else {
         ExitCode::FAILURE
     })
-}
-
-/// QEMU's bare `rv64i` with each extension of the row's closure switched on: `rv64gc_zba_zbb` -> `rv64i,a=true,c=true,d=true,...,zbb=true`. The implied ones (zmmul, zca, ...) are named too, so QEMU's own implication rules cannot differ from the row's.
-pub(crate) fn baseline_cpu(closure: &BTreeSet<String>) -> String {
-    std::iter::once("rv64i".to_owned())
-        .chain(
-            closure
-                .iter()
-                .filter(|e| e.as_str() != "i")
-                .map(|e| format!("{e}=true")),
-        )
-        .collect::<Vec<_>>()
-        .join(",")
 }
 
 /// What the probe fixture printed.
@@ -744,15 +731,6 @@ mod tests {
     }
 
     const ISA: &str = "rv64gc_zba_zbb";
-
-    /// The baseline names every closure member QEMU must switch on, nothing else. Expected list = isa_closure's doc example for this row, minus the base `i`.
-    #[test]
-    fn baseline_switches_on_the_rows_closure() {
-        assert_eq!(
-            baseline_cpu(&arches::isa_closure(ISA).unwrap()),
-            "rv64i,a=true,c=true,d=true,f=true,m=true,zaamo=true,zalrsc=true,zba=true,zbb=true,zca=true,zcd=true,zicsr=true,zifencei=true,zmmul=true"
-        );
-    }
 
     /// Lines as the fixture printed them under QEMU 10.0.13 on 2026-11-19 (baseline, QEMU's `rv64`, rva23u64 vlen=128).
     #[test]

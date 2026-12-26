@@ -274,6 +274,8 @@ pub enum Break {
     DropLibunwind,
     /// Drops atld from the bundle: the prerequisite check names it as not delivered (`push --apply`), and a run without it stops at the executable check.
     DropAtld,
+    /// Drops the boot image: the target's zygote boots without it, which must fail the run ([`crate::atld_run::Runtime::check_end`]).
+    DropBootImage,
     /// The run trusts the target's compositor with client dmabufs, its probe's refusal ignored ([`dmabuf_probe_sh`]): on a compositor that imports none, the app's first GTK frame ends it (Gdk Error 71) and the gate is red, not undecided.
     TrustDmabuf,
 }
@@ -2486,6 +2488,14 @@ impl Bundle {
             let atld =
                 program_entry(&map, ATLD).context("break drop-atld: no atld in the bundle")?;
             map.remove(&atld);
+        }
+        if brk == Some(Break::DropBootImage) {
+            let before = map.len();
+            map.retain(|path, _| !path.contains("-art/framework/"));
+            ensure!(
+                map.len() < before,
+                "break drop-boot-image: no boot image in the bundle"
+            );
         }
         Ok(Bundle {
             gate: gate.to_owned(),

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test rv-art --host <riscv64 host>`: the host build's ART (libart, atl-app-launcher) under qemu-user in this build machine, once per CPU model. The CPU-only proof that the build's isa is all ART needs: hand-written asm (nterp, entrypoints) and the JIT's emitted code.
 //!
-//! Models: `baseline` = the host row's isa as QEMU `rv64i` + exactly its extensions (rv_qemu.rs `baseline_cpu`); `--model` adds QEMU `-cpu` strings.
-//! Checks, each per model (ART with no boot image, no binder: host_art.rs `art_command` with qemu in front):
+//! Models: `baseline` = the host row's isa as QEMU `rv64i` + exactly its extensions (xtask user_qemu.rs `baseline_cpu`); `--model` adds QEMU `-cpu` strings.
+//! Checks, each per model (ART from the host's boot image, no binder: host_art.rs `art_command` with qemu in front):
 //! 1. hello: `RvArt hello` prints its line (runtime start, class init interpreted, libcore natives).
+//!    boot image: `RvArt image` finds boot.oat mapped, so ART accepted the image the host's dex2oat wrote under qemu (host_art.rs `boot_image`); without it ART only logs and runs imageless. Red: `--break no-image`.
 //! 2. nterp: `RvArt loop` with `-Xusejit:false` prints the sum this file recomputes ([`expected_sum`]), and QEMU translated guest code inside libart's `ExecuteNterpImpl..EndExecuteNterpImpl` (`-d in_asm -dfilter`; libart's load address from a `-strace` run, every run under `setarch -R`: with host ASLR qemu-user's guest mmaps move between runs; each filtered run straces too and must see the same address).
 //!    Control: `-Xint` (interpret-only: ART's switch interpreter, nterp.cc `CanRuntimeUseNterp`) translates no block there, so the probe responds to nterp use.
 //! 3. jit: `RvArt loop` with `-Xusejit:true -verbose:jit` prints the same sum, and ART logged an Optimized compile of `RvArt.hot` (`Compiling method ... kind=Optimized`, `Compilation of ... took`, `JIT added (kind=Optimized)`) and no `Failed to compile`. The baseline code's hotness counter requests that compile: hot() makes a call CHA cannot resolve (RvArt.java `OPS`). A JIT that emits an extension the model lacks ends in SIGILL.
@@ -20,7 +21,9 @@ use anyhow::{Context, Result, ensure};
 use object::{Object, ObjectSymbol};
 
 use crate::host_art::{ArtRun, HostArt, JavaFixture, NO_BINDER};
-use crate::{arches, cross, deps, rv_qemu, verdict};
+use xtask::user_qemu::UserQemu;
+
+use crate::{arches, verdict};
 
 const CMD: &str = "rv-art";
 const FIXTURE: &str = "xtask-harness/testdata/rv-art/java";
@@ -39,9 +42,8 @@ const _: () = assert!(REPS > OPTIMIZE_CALLS);
 /// RvArt.java `Xor.apply` / `Add.apply` constants (even / odd i).
 const XOR_K: i64 = 0x5bd1_e995;
 const ADD_K: i64 = 0x27d4_eb2d;
-/// The deps.toml row of the user-mode emulator.
-const QEMU_ROW: &str = "qemu-user";
-const SETARCH_ROW: &str = "setarch";
+/// The staged ART root, under the build dir.
+const STAGE: &str = "rv-art-art";
 /// nterp's code range in libart (nterp.cc `ExecuteNterpImpl` / `EndExecuteNterpImpl`).
 const NTERP_START: &str = "ExecuteNterpImpl";
 const NTERP_END: &str = "EndExecuteNterpImpl";
@@ -57,6 +59,9 @@ pub struct Args {
     /// The build-machine build holding the Java tools and boot jars (default: this checkout's build dir).
     #[arg(long)]
     java_out: Option<PathBuf>,
+    /// Deliberate break that must turn the gate red: `no-image` runs without the generated boot image.
+    #[arg(long, value_parser = ["no-image"])]
+    r#break: Option<String>,
     /// QEMU `-cpu` strings run besides the derived baseline.
     #[arg(long = "model")]
     models: Vec<String>,
@@ -69,12 +74,7 @@ pub struct Args {
 struct Runner<'a> {
     art: &'a HostArt,
     fixture: &'a JavaFixture,
-    /// `setarch` (deps row): qemu runs with ADDR_NO_RANDOMIZE, else host ASLR moves the guest's mmaps between runs
-    setarch: String,
-    qemu: String,
-    cpu: String,
-    /// QEMU's `-L`: where the guest's /lib/ld-linux-riscv64-lp64d.so.1 and glibc's absolute loads resolve.
-    prefix: PathBuf,
+    qemu: UserQemu,
     lib_path: String,
     work: PathBuf,
 }
@@ -82,23 +82,14 @@ struct Runner<'a> {
 impl Runner<'_> {
     /// `RvArt <mode>` under the model with VM options `vm`; `qemu` = extra QEMU options before the guest program.
     fn run(&self, qemu: &[String], vm: &[&str], mode: &[&str]) -> Result<ArtRun> {
-        let mut own: Vec<String> = vec![
-            std::env::consts::ARCH.to_owned(),
-            "-R".to_owned(),
-            self.qemu.clone(),
-            "-cpu".to_owned(),
-            self.cpu.clone(),
-            "-L".to_owned(),
-            self.prefix.display().to_string(),
-        ];
-        own.extend(qemu.iter().cloned());
+        let mut own = self.qemu.words(qemu);
         own.push(self.art.launcher.display().to_string());
         own.extend(NO_BINDER.iter().map(|s| s.to_string()));
         let own: Vec<&str> = own.iter().map(String::as_str).collect();
         let fx = self.fixture;
         let mut cmd: Command = self.art.art_command(
-            Path::new(&self.setarch),
-            &own,
+            Path::new(own[0]),
+            &own[1..],
             &fx.work.join("data"),
             (&fx.area.0, &fx.area.1),
         );
@@ -163,34 +154,32 @@ impl Runner<'_> {
 pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let arches_table = arches::load(root)?;
     let row = arches::host(&arches_table, &args.host)?;
-    let host = &row.host;
-    let (Some(isa), Some(clang), Some(sysroot)) = (&host.isa, &host.clang, &host.sysroot) else {
-        anyhow::bail!("{}: not a cross host (isa, clang, sysroot)", args.host);
-    };
+    let emulator = UserQemu::of(root, &row)?;
+    let isa = row.host.isa.as_deref().context("a cross host has an isa")?;
     let out = crate::build_state::gate_out(root, args.out.as_deref(), &args.host, CMD)?;
     let java_out = crate::out::out_dir(root, args.java_out.as_deref())?;
     let property_service = crate::host_art::build_property_service(root, &java_out.join("cargo"))?;
-    let art = HostArt::new(
+    let mut art = HostArt::new(
         root,
         &args.host,
         Some(&java_out),
         &out,
-        "rv-art-art",
+        STAGE,
         &property_service,
         args.verbose,
     )?;
+    // every check runs as the zygote does: from the host's own boot image
+    art.use_boot_image(root, &out, &args.host)?;
+    if args.r#break.is_some() {
+        std::fs::remove_dir_all(out.join(STAGE).join("framework"))?;
+    }
     let work = out.join(CMD);
     let fixture = art.compile(&root.join(FIXTURE), &work)?;
-    let sysroot = deps::sysroot_root(root, sysroot)?;
-    let [lib, multiarch] = cross::sysroot_lib_dirs(&sysroot, clang);
-    let lib_path = format!("{}:{}", art.lib_path.display(), multiarch.display());
+    let lib_path = emulator.lib_path(&art.lib_path);
     let nterp = nterp_range(&out.join("device/libart/libart.so"))?;
     let expected = format!("rv-art sum {}", expected_sum());
 
-    let mut models = vec![(
-        format!("baseline {isa}"),
-        rv_qemu::baseline_cpu(&arches::isa_closure(isa)?),
-    )];
+    let mut models = vec![(format!("baseline {isa}"), emulator.cpu.clone())];
     models.extend(args.models.iter().map(|m| (m.clone(), m.clone())));
     let mut fails = Vec::new();
     for (label, cpu) in &models {
@@ -198,10 +187,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         let run = Runner {
             art: &art,
             fixture: &fixture,
-            setarch: deps::binary(root, SETARCH_ROW)?,
-            qemu: deps::binary(root, QEMU_ROW)?,
-            cpu: cpu.clone(),
-            prefix: lib.parent().context("sysroot lib dir")?.to_owned(),
+            qemu: emulator.with_cpu(cpu),
             lib_path: lib_path.clone(),
             work: work.clone(),
         };
@@ -215,6 +201,8 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         };
         let hello = run.run(&[], &[], &["hello"])?;
         check("hello", printed(&hello, "rv-art hello"));
+        let image = run.run(&[], &[], &["image"])?;
+        check("boot image", printed(&image, "rv-art image true"));
         let loop_args = ["loop", &REPS.to_string()].map(str::to_owned);
         let loop_args: Vec<&str> = loop_args.iter().map(String::as_str).collect();
         match run.libart_base()? {

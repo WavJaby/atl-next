@@ -38,7 +38,22 @@ public class RvArt {
         return s ^ t;
     }
 
-    public static void main(String[] args) {
+    /** Whether ART runs from a boot image: its boot.oat is mapped (the .art is decompressed into anonymous memory). */
+    private static boolean bootImageMapped() throws java.io.IOException {
+        try (java.io.BufferedReader maps =
+                new java.io.BufferedReader(new java.io.FileReader("/proc/self/maps"))) {
+            for (String line; (line = maps.readLine()) != null; ) {
+                if (line.endsWith("/boot.oat")) return true;
+            }
+        }
+        return false;
+    }
+
+    public static void main(String[] args) throws java.io.IOException {
+        if (args[0].equals("image")) {
+            System.out.println("rv-art image " + bootImageMapped());
+            return;
+        }
         if (args[0].equals("hello")) {
             System.out.println("rv-art hello");
             return;

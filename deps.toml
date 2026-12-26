@@ -427,14 +427,14 @@ min_reason = "observed 2026-11-07; older is untested"
 scope = ["build"]
 used_by = ["xtask:native", "upstream:qemu"]
 
-# `xtask test rv-qemu`: a riscv64 host's outputs under user-mode QEMU, per CPU model (the bare `rv64i` with the host row's extensions, `rva23u64` with `vlen=`)
+# user_qemu.rs: a riscv64 host's own programs on the build machine. Its dex2oat writes its boot image (host_art.rs, every run-apk / dist / remote run for that host); `xtask test rv-qemu` and `rv-art` run its outputs per CPU model (the bare `rv64i` with the host row's extensions, `rva23u64` with `vlen=`)
 [qemu-user]
 debian = "qemu-user"
 binary = "qemu-riscv64"
 min = "10.0.13"
 min_reason = "observed 2026-11-19 (Debian 13); rva23u64 and the vlen property used by rv_qemu.rs exist there, older is untested"
-scope = ["test"]
-used_by = ["xtask:test"]
+scope = ["build", "test"]
+used_by = ["xtask:test", "xtask:run-apk"]
 
 [python3-venv]
 debian = "python3-venv"
@@ -702,15 +702,15 @@ min_reason = "observed 2026-11-07; older is untested"
 scope = ["test"]
 used_by = ["xtask:test"]
 
-# rv_art.rs: `setarch -R` runs qemu-user without address randomization, so two runs map libart at one address (its nterp range from a -strace run filters the next run's -d log)
+# user_qemu.rs: `setarch -R` runs qemu-user without address randomization, so two runs map alike (rv_art.rs: libart's nterp range from a -strace run filters the next run's -d log)
 [setarch]
 debian = "util-linux"
 arch = "util-linux"
 binary = "setarch"
 min = "2.41.5"
 min_reason = "observed 2026-11-28; older is untested"
-scope = ["test"]
-used_by = ["xtask:test"]
+scope = ["build", "test"]
+used_by = ["xtask:test", "xtask:run-apk"]
 
 [unshare]
 debian = "util-linux"

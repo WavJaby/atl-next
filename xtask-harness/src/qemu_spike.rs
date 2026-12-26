@@ -27,7 +27,7 @@ use crate::sources;
 use crate::test_apks::sha256_hex;
 use crate::unit_use::{self, Echo, Units};
 use crate::verdict::{Failure, Verdict};
-use crate::{arches, build_state, cross, deps, rv_qemu};
+use crate::{arches, build_state, cross, deps};
 
 mod arm;
 
@@ -1159,7 +1159,7 @@ fn refused_gates(root: &Path, b: &Build, c: &qemu::Cross, so: &Path, out: &Path)
         }
         let [lib, multiarch] = cross::sysroot_lib_dirs(&c.sysroot, &c.clang);
         let qemu = deps::binary(root, "qemu-user")?;
-        let cpu = rv_qemu::baseline_cpu(&arches::isa_closure(&c.isa)?);
+        let cpu = xtask::user_qemu::baseline_cpu(&arches::isa_closure(&c.isa)?);
         let sysroot = lib.parent().context("sysroot lib dir")?;
         let command = |so: &Path| {
             let env = |k: &str, v: &Path| format!("{k}={}", v.display());
