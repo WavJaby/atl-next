@@ -68,10 +68,12 @@ thread_local! {
     static STACK: Cell<AtlStack> = const { Cell::new(AtlStack { size: 0, guard: 0, base: 0, len: 0 }) };
     /// Guest calls running on this thread ([`call_on`], nested through traps).
     static DEPTH: Cell<u32> = const { Cell::new(0) };
+    /// The answer of the outermost guest call, set when [nd_call] ends it and taken by [call_on].
+    static ENDED: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
-/// From inside a trap callback in the thread's outermost guest call (DEPTH 1; a deeper end would skip host frames between the calls): the trap's return ends the guest call it interrupted, its answer becoming that call's (`atl_engine.end_call`).
-fn end_call() -> Result<(), String> {
+/// From inside a trap callback in the thread's outermost guest call (DEPTH 1; a deeper end would skip host frames between the calls): the trap's return ends the guest call it interrupted, whose answer becomes `value` (`atl_engine.end_call`). Carried beside the trap's own answer, which is shaped by the host function's prototype (`void pthread_exit`).
+fn end_call(value: u64) -> Result<(), String> {
     let depth = DEPTH.with(Cell::get);
     if depth != 1 {
         return Err(format!(
@@ -85,7 +87,10 @@ fn end_call() -> Result<(), String> {
         .unwrap_or_else(|| unsupported("engine table has no end_call"));
     // SAFETY: the handle is the one create returned.
     match unsafe { end(e.handle) } {
-        0 => Ok(()),
+        0 => {
+            ENDED.with(|v| v.set(Some(value)));
+            Ok(())
+        }
         rc => Err(format!("end_call: {}", errno_text(rc))),
     }
 }
@@ -326,6 +331,9 @@ fn call_on(tp: &mut u64, f: u64, lanes: &mut AtlLanes) {
     DEPTH.with(|d| d.set(d.get() + 1));
     // SAFETY: handle and cpu are the engine's; cpu was attached on this thread (CPU is set only by attach_current); tp and lanes are writable and live for the call.
     unsafe { ex(e.handle, cpu, tp, f, lanes) };
+    if let Some(v) = ENDED.with(Cell::take) {
+        lanes.ret[0] = v;
+    }
     DEPTH.with(|d| d.set(d.get() - 1));
 }
 
@@ -543,9 +551,9 @@ impl super::Engine for Qemu {
         detach_current();
     }
 
-    /// Arms [`end_call`] and answers `value`, which the trap's return puts in x0.
-    unsafe fn end_call(&self, _cpu: &mut HostThread, value: usize) -> Result<usize, String> {
-        end_call().map(|()| value)
+    /// Arms [`end_call`]: the host function's return ends the call.
+    unsafe fn end_call(&self, _cpu: &mut HostThread, value: usize) -> Result<(), String> {
+        end_call(value as u64)
     }
 
     unsafe fn call(

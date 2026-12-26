@@ -198,6 +198,22 @@ long qt_guard_seen(void) {
     return (long)qt_run_guard;
 }
 
+// The stack size a fresh attr answers (check g). -1: a call failed, -2: a stack base, -3: pthread_attr_getstacksize disagrees with pthread_attr_getstack.
+long qt_fresh_attr(void) {
+    pthread_attr_t a;
+    void *base = 0;
+    size_t size = 0;
+    size_t alone = 0;
+    if (pthread_attr_init(&a) != 0 || pthread_attr_getstack(&a, &base, &size) != 0 || pthread_attr_getstacksize(&a, &alone) != 0) {
+        return -1;
+    }
+    (void)pthread_attr_destroy(&a);
+    if (base != 0) {
+        return -2;
+    }
+    return alone == size ? (long)size : -3;
+}
+
 // fillers that reached the barrier in qt_stack_fill
 static long qt_arrived;
 // each filler's reported stack, by slot (0 or 1)

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Host sides of the guest libc's pthread stubs (NBS `stubs_x86_64.cpp`): guest threads are glibc threads, as NBS makes them host threads.
-//! Pass-through to glibc where the ABI is the same (build.rs `HOST_SYMBOLS`, the `Host::Glibc` rows of the binding table): `pthread_key_t` (int), `pthread_attr_t` (56 bytes, only ever filled and read by glibc, since every `pthread_attr_*` is a glibc row too) -- sizes gated below against the generated bionic layout.
+//! Pass-through to glibc where the ABI is the same (build.rs `HOST_SYMBOLS`, the `Host::Glibc` rows of the binding table): `pthread_key_t` (int), `pthread_getspecific` and `pthread_setspecific` rest on it -- its size gated below. A guest `pthread_attr_t` is bionic's record on every guest: bionic's own `pthread_attr_*` stay in the guest (NBS patches 0012, 0016), read and written here by the generated view ([`AttrView`]).
 //! A `pthread_t` is the guest's own handle, the thread's bionic record (thread.rs `THREADS`): every row taking one maps it to glibc's (`pthread_join`, `pthread_detach`, `pthread_gettid_np`, `pthread_getattr_np`, [`BY_HANDLE`]); `pthread_self` and `pthread_equal` are guest bionic and agree with `pthread_create`'s answer.
 //! Own host sides (`Shim` rows) where the guest hands host code a guest function: `pthread_create` (start routine on the new thread's guest thread pointer, after attach on a guest stack of the attr's size) and `pthread_key_create` (destructor run by thread.rs `detach`); and `pthread_getattr_np`, whose answer is the guest stack (thread.rs `stack_of`), not glibc's view of the host thread. And `pthread_exit`, which runs bionic's exit steps and ends the start routine's guest call (`Engine::end_call`); `__cxa_thread_atexit_impl` (the thread's guest exit list).
 
@@ -11,18 +11,11 @@ use super::record::HostThread;
 use super::thread::layout::{identity, qemu, qemu_arm};
 use super::{StackReq, call_guest, thread};
 
-// the pass-through set's types: bionic guest view == glibc host view, for both engines' guests
+// the pass-through set's types
 const _: () = {
-    assert!(identity::pthread_attr_t::SIZE == size_of::<libc::pthread_attr_t>());
-    assert!(identity::pthread_attr_t::ALIGN == align_of::<libc::pthread_attr_t>());
-    assert!(qemu::pthread_attr_t::SIZE == size_of::<libc::pthread_attr_t>());
-    assert!(qemu::pthread_attr_t::ALIGN == align_of::<libc::pthread_attr_t>());
-    // the arm guest's bionic attr: six 4-byte words (`arm_attr_field`, `pthread_getattr_np`)
-    assert!(qemu_arm::pthread_attr_t::SIZE == 6 * 4);
     assert!(size_of::<libc::pthread_t>() == size_of::<std::ffi::c_long>());
     assert!(size_of::<libc::pthread_key_t>() == size_of::<std::ffi::c_int>());
 };
-
 struct Start {
     routine: usize,
     arg: usize,
@@ -31,114 +24,157 @@ struct Start {
     record: usize,
 }
 
-/// The arm guest keeps bionic's own `pthread_attr_*` (NBS patch 0012: glibc's 56-byte attr does not fit bionic arm's 24), so its attr is bionic's record, read and written here by the generated arm view; an LP64 guest's attr is glibc's (gated above).
-fn bionic_attr() -> bool {
-    matches!(super::active(), super::Active::Qemu(super::qemu::Arch::Arm))
+/// Bionic's `pthread_attr_t` in one guest's view (pthread_types.h): `uint32_t flags; void* stack_base; size_t stack_size; size_t guard_size; int32_t sched_policy; int32_t sched_priority;`, and the values pthread_internal.h gives a fresh one.
+struct AttrView {
+    flags: usize,
+    stack_base: usize,
+    stack_size: usize,
+    guard_size: usize,
+    sched_policy: usize,
+    sched_priority: usize,
+    /// `PTHREAD_STACK_SIZE_DEFAULT`
+    default_stack: usize,
 }
 
-/// A `u32` field of the arm guest's bionic attr: `size_t` and `uint32_t flags` are both 4 bytes there (pthread_types.h ILP32: `uint32_t flags; void* stack_base; size_t stack_size; size_t guard_size; int32_t sched_policy; int32_t sched_priority;`).
+/// The process guest's [`AttrView`].
+fn attr_view() -> AttrView {
+    macro_rules! of {
+        ($m:ident) => {{
+            use $m::pthread_attr_t as a;
+            AttrView {
+                flags: a::flags,
+                stack_base: a::stack_base,
+                stack_size: a::stack_size,
+                guard_size: a::guard_size,
+                sched_policy: a::sched_policy,
+                sched_priority: a::sched_priority,
+                default_stack: $m::PTHREAD_STACK_SIZE_DEFAULT as usize,
+            }
+        }};
+    }
+    match super::active() {
+        #[cfg(atl_nb_identity)]
+        super::Active::Identity => of!(identity),
+        super::Active::Qemu(super::qemu::Arch::Aarch64) => of!(qemu),
+        super::Active::Qemu(super::qemu::Arch::Arm) => of!(qemu_arm),
+    }
+}
+
+// pthread_internal.h's flag bits, one value in every view
+const DETACHED: u32 = qemu::PTHREAD_ATTR_FLAG_DETACHED as u32;
+const INHERIT: u32 = qemu::PTHREAD_ATTR_FLAG_INHERIT as u32;
+const EXPLICIT: u32 = qemu::PTHREAD_ATTR_FLAG_EXPLICIT as u32;
+
+/// What a guest `pthread_create` attr asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AttrReq {
+    stack: StackReq,
+    joinable: bool,
+    /// the policy and priority to set on the new thread; None: inherited from its creator
+    sched: Option<(i32, i32)>,
+}
+
+/// Reads the guest attr `attr`; null = bionic's defaults. A caller-supplied stack (`pthread_attr_setstack`) is sized like any other: guest code runs on the engine's stack, never on the caller's memory.
+/// The scheduling follows bionic's `__init_thread`: EXPLICIT sets the attr's, INHERIT the creator's, neither (the default) the attr's when it is not SCHED_NORMAL.
 ///
 /// # Safety
-/// `attr` is a guest bionic arm `pthread_attr_t`.
-unsafe fn arm_attr_field(attr: *const libc::pthread_attr_t, off: usize) -> u32 {
-    // SAFETY: caller contract; `off` is a field of the generated arm view.
-    unsafe { attr.cast::<u8>().add(off).cast::<u32>().read_unaligned() }
+/// `attr` is null or the guest's initialised `pthread_attr_t`.
+unsafe fn attr_req(attr: *const u8) -> AttrReq {
+    let view = attr_view();
+    if attr.is_null() {
+        return AttrReq {
+            stack: StackReq {
+                size: view.default_stack,
+                guard: 0,
+            },
+            joinable: true,
+            sched: None,
+        };
+    }
+    // SAFETY: caller contract; the offsets are the guest view's.
+    let (flags, size, guard, policy, priority) = unsafe {
+        (
+            attr.add(view.flags).cast::<u32>().read_unaligned(),
+            thread::read_word(attr.add(view.stack_size)),
+            thread::read_word(attr.add(view.guard_size)),
+            attr.add(view.sched_policy).cast::<i32>().read_unaligned(),
+            attr.add(view.sched_priority).cast::<i32>().read_unaligned(),
+        )
+    };
+    let set = flags & EXPLICIT != 0 || (flags & INHERIT == 0 && policy != libc::SCHED_OTHER);
+    // deliberate break (`--features break-qt_attr_size`): the attr's size never reaches attach (qemu-thread gate `g`)
+    let size = if cfg!(atl_nb_qt_attr_size) { 0 } else { size };
+    AttrReq {
+        stack: StackReq { size, guard },
+        joinable: flags & DETACHED == 0,
+        sched: set.then_some((policy, priority)),
+    }
 }
 
-/// The guest stack `attr` asks for: its stack and guard size (glibc getters for an LP64 guest's glibc attr, the arm view's fields for the arm guest's bionic one); null = the engine's default. A caller-supplied stack (`pthread_attr_setstack`) is sized like any other: guest code runs on the engine's stack, never on the caller's memory.
-fn stack_req(attr: *const libc::pthread_attr_t) -> StackReq {
-    if attr.is_null() {
-        return StackReq::default();
+/// Creates the glibc thread of a guest `pthread_create`: `run(start)` with `req`'s join state and scheduling. Its own stack is glibc's default; the guest stack is attach's business.
+fn create_host(req: AttrReq, start: *mut Start) -> Result<libc::pthread_t, i32> {
+    let ok = |rc: i32| if rc == 0 { Ok(()) } else { Err(rc) };
+    let mut attr = std::mem::MaybeUninit::<libc::pthread_attr_t>::uninit();
+    let at = attr.as_mut_ptr();
+    let mut glibc: libc::pthread_t = 0;
+    // SAFETY: a local attr, initialised first and destroyed last; `start` is the caller's until `run` takes it.
+    unsafe {
+        ok(libc::pthread_attr_init(at))?;
+        let made = (|| {
+            if !req.joinable {
+                ok(libc::pthread_attr_setdetachstate(
+                    at,
+                    libc::PTHREAD_CREATE_DETACHED,
+                ))?;
+            }
+            if let Some((policy, sched_priority)) = req.sched {
+                ok(libc::pthread_attr_setinheritsched(
+                    at,
+                    libc::PTHREAD_EXPLICIT_SCHED,
+                ))?;
+                ok(libc::pthread_attr_setschedpolicy(at, policy))?;
+                ok(libc::pthread_attr_setschedparam(
+                    at,
+                    &libc::sched_param { sched_priority },
+                ))?;
+            }
+            ok(libc::pthread_create(&mut glibc, at, run, start.cast()))
+        })();
+        libc::pthread_attr_destroy(at);
+        made.map(|()| glibc)
     }
-    let (mut size, mut guard) = (0usize, 0usize);
-    if bionic_attr() {
-        // SAFETY: the arm guest's initialised bionic attr.
-        unsafe {
-            size = arm_attr_field(attr, qemu_arm::pthread_attr_t::stack_size) as usize;
-            guard = arm_attr_field(attr, qemu_arm::pthread_attr_t::guard_size) as usize;
-        }
-    } else {
-        // SAFETY: the guest's initialised attr, glibc layout (gated above); out parameters are locals.
-        unsafe {
-            libc::pthread_attr_getstacksize(attr, &mut size);
-            libc::pthread_attr_getguardsize(attr, &mut guard);
-        }
-    }
-    // deliberate break (`--features break-qt_attr_size`): the attr's size never reaches attach (qemu-thread gate `g`)
-    if cfg!(atl_nb_qt_attr_size) {
-        size = 0;
-    }
-    StackReq { size, guard }
 }
 
 unsafe extern "C" {
     /// glibc's (POSIX); the libc crate binds only the setter.
     fn pthread_attr_getdetachstate(attr: *const libc::pthread_attr_t, state: *mut i32) -> i32;
 }
-
-/// Whether `attr` (null: default) leaves the thread joinable.
-fn joinable(attr: *const libc::pthread_attr_t) -> bool {
-    if attr.is_null() {
-        return true;
-    }
-    if bionic_attr() {
-        // SAFETY: the arm guest's initialised bionic attr.
-        let flags = unsafe { arm_attr_field(attr, qemu_arm::pthread_attr_t::flags) };
-        return flags & qemu_arm::PTHREAD_ATTR_FLAG_DETACHED as u32 == 0;
-    }
-    let mut state = libc::PTHREAD_CREATE_JOINABLE;
-    // SAFETY: the guest's initialised attr, glibc layout (gated above).
-    unsafe { pthread_attr_getdetachstate(attr, &mut state) };
-    state == libc::PTHREAD_CREATE_JOINABLE
-}
-
-/// `int pthread_create(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*)`: a glibc thread whose start routine is the guest's, run after the thread attaches on a guest stack sized by `attr` (the glibc host thread gets `attr` too).
+/// `int pthread_create(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*)`: a glibc thread whose start routine is the guest's, run after the thread attaches on a guest stack sized by `attr` ([`attr_req`], [`create_host`]).
 /// `*thread` is the new thread's bionic record (thread.rs `prepare`), the value its guest `pthread_self` answers, never glibc's handle: every `pthread_t` row maps it back (thread.rs `glibc_of`). Returns once the thread has written its tid, as bionic's `CLONE_PARENT_SETTID` has it at return.
 pub(super) extern "C" fn pthread_create(
     thread: *mut libc::pthread_t,
-    attr: *const libc::pthread_attr_t,
+    attr: *const u8,
     routine: usize,
     arg: usize,
 ) -> i32 {
-    let stack = stack_req(attr);
-    let joinable = joinable(attr);
-    let record = thread::prepare(joinable);
+    // SAFETY: pthread_create's contract: null or an initialised attr.
+    let req = unsafe { attr_req(attr) };
+    let record = thread::prepare(req.joinable);
     let start = Box::into_raw(Box::new(Start {
         routine,
         arg,
-        stack,
+        stack: req.stack,
         record,
     }));
-    let mut glibc: libc::pthread_t = 0;
-    // the arm guest's bionic attr is not glibc's: the host thread gets a glibc attr of its detach state (its stack size is the guest stack's business, `stack`)
-    let mut host_attr = std::mem::MaybeUninit::<libc::pthread_attr_t>::uninit();
-    let host_attr: *const libc::pthread_attr_t = if bionic_attr() && !attr.is_null() {
-        // SAFETY: a local attr, initialised before use and destroyed below.
-        unsafe {
-            libc::pthread_attr_init(host_attr.as_mut_ptr());
-            if !joinable {
-                libc::pthread_attr_setdetachstate(
-                    host_attr.as_mut_ptr(),
-                    libc::PTHREAD_CREATE_DETACHED,
-                );
-            }
+    let glibc = match create_host(req, start) {
+        Ok(glibc) => glibc,
+        Err(rc) => {
+            // SAFETY: not handed to a thread.
+            drop(unsafe { Box::from_raw(start) });
+            thread::started(record, 0);
+            return rc;
         }
-        host_attr.as_ptr()
-    } else {
-        attr
     };
-    // SAFETY: `host_attr` is the guest's glibc attr (gated above) or the local one; `start` is ours until `run` takes it.
-    let rc = unsafe { libc::pthread_create(&mut glibc, host_attr, run, start.cast()) };
-    if host_attr != attr {
-        // SAFETY: the local attr initialised above.
-        unsafe { libc::pthread_attr_destroy(host_attr.cast_mut()) };
-    }
-    if rc != 0 {
-        // SAFETY: not handed to a thread.
-        drop(unsafe { Box::from_raw(start) });
-        thread::started(record, 0);
-        return rc;
-    }
     thread::started(record, glibc);
     while thread::tid_of(record).is_some_and(|t| t == 0) {
         std::thread::yield_now();
@@ -195,25 +231,25 @@ thread_local! {
     static ROUTINE: Cell<bool> = const { Cell::new(false) };
 }
 
-/// `void pthread_exit(void*)`: ends the start routine's guest call at once with `value` as its result (`Engine::end_call`; QEMU answers it in x0, hence the return), so [`run`] returns it to glibc, whose join reports it; the host thread then exits as after a plain return.
+/// `void pthread_exit(void*)`: ends the start routine's guest call at once with `value` as its result (`Engine::end_call`), so [`run`] returns it to glibc, whose join reports it; the host thread then exits as after a plain return.
 /// bionic's order (pthread_exit.cpp): `__cxa_thread_finalize`, cleanup handlers, `pthread_key_clean_all`, then the stack goes. Here the first two run in [`exit_work`] before the call ends, nested in the guest's pthread_exit so the frames holding the handlers are live (after the call ends the next guest call starts at the stack top and overwrites them); key destructors and the stack follow at the host thread's exit (thread.rs `detach`).
 /// Only from the routine's own guest call on a [`run`] thread (the engine refuses a nested one: it would skip host frames between the calls); a host thread that merely attached has no routine to end. Both abort, named.
-pub(super) extern "C" fn pthread_exit(value: usize) -> usize {
+pub(super) extern "C" fn pthread_exit(value: usize) {
     if !ROUTINE.with(Cell::get) {
         super::unsupported("guest pthread_exit outside a guest thread's start routine");
     }
     // deliberate break (`--features break-qt_exit_resume`): the call is not ended, so the guest resumes after its noreturn pthread_exit (qemu-thread gate `x`)
     if cfg!(atl_nb_qt_exit_resume) {
-        return value;
+        return;
     }
     let ht = thread::attach_current();
     // SAFETY: this thread's record (a run thread attached before its routine), called from the guest's pthread_exit crossing; nothing here needs a drop.
-    match unsafe {
+    let ended = unsafe {
         exit_work(&mut *ht);
         super::active().end_call(&mut *ht, value)
-    } {
-        Ok(v) => v,
-        Err(e) => super::unsupported(&format!("guest pthread_exit: {e}")),
+    };
+    if let Err(e) = ended {
+        super::unsupported(&format!("guest pthread_exit: {e}"));
     }
 }
 
@@ -326,62 +362,36 @@ fn is_detached(handle: usize) -> bool {
     }
 }
 
-/// `int pthread_getattr_np(pthread_t, pthread_attr_t*)`: `attr` initialised and set to the stack the thread's guest code runs on (bionic's contract: sp inside `[base, base + size)`, guard size below), and to the thread's join state ([`is_detached`]), for either handle the guest holds (its `pthread_self` record or its `pthread_create` out-handle; thread.rs `stack_of`). ESRCH for a handle of no attached thread. Other attr fields stay glibc's defaults.
-pub(super) extern "C" fn pthread_getattr_np(
-    thread: libc::pthread_t,
-    attr: *mut libc::pthread_attr_t,
-) -> i32 {
+/// `int pthread_getattr_np(pthread_t, pthread_attr_t*)`: `attr` initialised and set to the stack the thread's guest code runs on (bionic's contract: sp inside `[base, base + size)`, guard size below), and to the thread's join state ([`is_detached`]), for either handle the guest holds (its `pthread_self` record or its `pthread_create` out-handle; thread.rs `stack_of`), SCHED_NORMAL (0) at priority 0. ESRCH for a handle of no attached thread.
+pub(super) extern "C" fn pthread_getattr_np(thread: libc::pthread_t, attr: *mut u8) -> i32 {
     let Some(s) = thread::stack_of(thread as usize) else {
         return libc::ESRCH;
     };
-    let detached = is_detached(thread as usize);
-    if bionic_attr() {
-        use qemu_arm::pthread_attr_t as a;
-        // bionic's pthread_getattr_np copies the thread's attr: its join state, SCHED_NORMAL (0) at priority 0, the stack and guard; every field a 4-byte word (`arm_attr_field`)
-        let flags = if detached {
-            qemu_arm::PTHREAD_ATTR_FLAG_DETACHED as usize
-        } else {
-            0
-        };
-        let fields = [
-            (a::flags, flags),
-            (a::stack_base, s.base),
-            (a::stack_size, s.len),
-            (a::guard_size, s.guard),
-            (a::sched_policy, 0),
-            (a::sched_priority, 0),
-        ];
-        for (off, v) in fields {
-            // SAFETY: the arm guest's bionic attr (24 bytes, offsets from its generated view); guest stack addresses and sizes fit 32 bits (`Active::reserve`).
-            unsafe {
-                attr.cast::<u8>()
-                    .add(off)
-                    .cast::<u32>()
-                    .write_unaligned(v as u32)
-            };
-        }
-        return 0;
-    }
-    // SAFETY: the guest's attr, glibc layout (gated above); glibc initialises it first.
+    let flags = if is_detached(thread as usize) {
+        DETACHED
+    } else {
+        0
+    };
+    let view = attr_view();
+    // SAFETY: the guest's attr, its own bionic record: offsets from its generated view, `size_t` and pointers one guest word (guest stack addresses and sizes fit one: `Active::reserve`).
     unsafe {
-        let rc = libc::pthread_attr_init(attr);
-        if rc != 0 {
-            return rc;
+        for (off, v) in [
+            (view.flags, flags),
+            (view.sched_policy, 0),
+            (view.sched_priority, 0),
+        ] {
+            attr.add(off).cast::<u32>().write_unaligned(v);
         }
-        let rc = libc::pthread_attr_setstack(attr, s.base as *mut c_void, s.len);
-        if rc != 0 {
-            return rc;
+        for (off, v) in [
+            (view.stack_base, s.base),
+            (view.stack_size, s.len),
+            (view.guard_size, s.guard),
+        ] {
+            thread::write_word(attr.add(off), v);
         }
-        if detached {
-            let rc = libc::pthread_attr_setdetachstate(attr, libc::PTHREAD_CREATE_DETACHED);
-            if rc != 0 {
-                return rc;
-            }
-        }
-        libc::pthread_attr_setguardsize(attr, s.guard)
     }
+    0
 }
-
 /// `int pthread_join(pthread_t, void**)`: glibc's join of the handle's thread, then its record goes (thread.rs `joined`). ESRCH for a handle of no guest thread.
 pub(super) extern "C" fn pthread_join(handle: usize, value: *mut *mut c_void) -> i32 {
     let Some(glibc) = thread::glibc_of(handle) else {

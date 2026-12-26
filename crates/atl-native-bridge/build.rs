@@ -34,7 +34,7 @@ fn on_panic(field: &str, ret: &Ty) -> Result<String> {
 /// What a guest thread is made of, relative to the AOSP tree: the thread record (`pthread_internal_t`) and its per-thread libc state (`bionic_tls`) -- the engine builds one per guest thread, as the NBS linker's `__libc_init_main_thread_early` reuses `__native_bridge_get_host_pthread()`'s answer as both -- and the static-TLS description the linker hands the host (`__native_bridge_config_static_tls`).
 const THREAD_HEADERS: &[&str] = &[
     "bionic/libc/bionic/pthread_internal.h",
-    // pthread_attr_t: LP64 guests' intercepted pthread API hands it to glibc unconverted (engine/intercepts.rs size gate); the arm guest's is read by this view
+    // pthread_attr_t: the guest's bionic record, read and written by this view (engine/intercepts.rs `AttrView`)
     "bionic/libc/include/bits/pthread_types.h",
     // __pthread_cleanup_t: thread.rs `detach` walks the record's cleanup_stack (bionic pthread_exit's cleanup step)
     "bionic/libc/include/pthread.h",
@@ -84,8 +84,11 @@ fn bionic_thread(
             "TLS_SLOT_NATIVE_BRIDGE_GUEST_STATE",
             "MIN_TLS_SLOT",
             "MAX_TLS_SLOT",
-            // engine/intercepts.rs: the arm guest's own bionic attr (NBS patch 0012), its detach bit
+            // engine/intercepts.rs: the guest's bionic attr, its flag bits and default stack size
             "PTHREAD_ATTR_FLAG_DETACHED",
+            "PTHREAD_ATTR_FLAG_INHERIT",
+            "PTHREAD_ATTR_FLAG_EXPLICIT",
+            "PTHREAD_STACK_SIZE_DEFAULT",
             // engine/netdb.rs: the flags bionic's getaddrinfo accepts (AI_MASK) and getnameinfo's, and every error code
             "AI_MASK",
             "AI_PASSIVE",
@@ -341,7 +344,7 @@ impl HostLib {
 }
 
 /// The one table of guest libc stubs bound to a host library's own symbol: per host library, (stub name, host symbol) rows that bind straight through, no shell ([`SHIMS`] are the stubs that need one). A stub and its symbol are separate names: NBS names the allocator entries `native_bridge_<fn>`, and a provider symbol differs from the stub's where the host namesake means something else.
-/// The glibc rows are the stubs glibc's `libc.so.6` serves with the same ABI. The pthread rows rest on intercepts.rs's size gates (`pthread_key_t` int, `pthread_attr_t` only ever filled and read by glibc since every `pthread_attr_*` is here); none takes a `pthread_t`, which is the guest's own handle ([`SHIMS`]); the rest are the C contract (memory, allocation, time), identical in bionic and glibc on LP64.
+/// The glibc rows are the stubs glibc's `libc.so.6` serves with the same ABI. The pthread rows rest on intercepts.rs's size gate (`pthread_key_t` int); none takes a `pthread_t`, which is the guest's own handle ([`SHIMS`]); the rest are the C contract (memory, allocation, time), identical in bionic and glibc on LP64.
 const HOST_SYMBOLS: &[(HostLib, &[(&str, &str)])] = &[
     (
         HostLib::Glibc,
@@ -363,30 +366,6 @@ const HOST_SYMBOLS: &[(HostLib, &[(&str, &str)])] = &[
             ("clock_getres", "clock_getres"),
             ("gettimeofday", "gettimeofday"),
             ("time", "time"),
-            ("pthread_attr_destroy", "pthread_attr_destroy"),
-            ("pthread_attr_getdetachstate", "pthread_attr_getdetachstate"),
-            ("pthread_attr_getguardsize", "pthread_attr_getguardsize"),
-            (
-                "pthread_attr_getinheritsched",
-                "pthread_attr_getinheritsched",
-            ),
-            ("pthread_attr_getschedparam", "pthread_attr_getschedparam"),
-            ("pthread_attr_getschedpolicy", "pthread_attr_getschedpolicy"),
-            ("pthread_attr_getscope", "pthread_attr_getscope"),
-            ("pthread_attr_getstack", "pthread_attr_getstack"),
-            ("pthread_attr_getstacksize", "pthread_attr_getstacksize"),
-            ("pthread_attr_init", "pthread_attr_init"),
-            ("pthread_attr_setdetachstate", "pthread_attr_setdetachstate"),
-            ("pthread_attr_setguardsize", "pthread_attr_setguardsize"),
-            (
-                "pthread_attr_setinheritsched",
-                "pthread_attr_setinheritsched",
-            ),
-            ("pthread_attr_setschedparam", "pthread_attr_setschedparam"),
-            ("pthread_attr_setschedpolicy", "pthread_attr_setschedpolicy"),
-            ("pthread_attr_setscope", "pthread_attr_setscope"),
-            ("pthread_attr_setstack", "pthread_attr_setstack"),
-            ("pthread_attr_setstacksize", "pthread_attr_setstacksize"),
             ("pthread_getspecific", "pthread_getspecific"),
             ("pthread_setspecific", "pthread_setspecific"),
             // NBS patch 0009 stubs it on both lists. bionic's h_errno is *__get_h_errno(), the guest's own resolver slot, which the gethostby* shims never set; glibc's location is the one slot both sides use (the guest dereferences it, as it does the netdb lists)
@@ -1256,7 +1235,7 @@ const ILP32_EXPECTED: &[(&str, usize, &str)] = &[
 /// Macros read from both prototype views: equal values = an equal data model, where the identity rule holds; else the ILP32 classifier decides every row.
 const DATA_MODEL: &[&str] = &["__SIZEOF_POINTER__", "__SIZEOF_LONG__"];
 
-/// The libc rows: per NBS libc stub, its entry -- [`SHIMS`] (+ [`SIGNAL_SHIMS`] for the x86_64 list), [`HOST_SYMBOLS`], else a named trap. A name in those lists that the stub list lacks fails the build (a stale row), on the LP64 lists (an ILP32 list lacks the allocator and `pthread_attr_*` rows: NBS patch 0012 leaves them to the guest's bionic).
+/// The libc rows: per NBS libc stub, its entry -- [`SHIMS`] (+ [`SIGNAL_SHIMS`] for the x86_64 list), [`HOST_SYMBOLS`], else a named trap. A name in those lists that the stub list lacks fails the build (a stale row), on the LP64 lists (an ILP32 list lacks the allocator rows: NBS patch 0012 leaves them to the guest's bionic).
 /// LP64 rows cross with their bionic prototype's lanes ([`lp64_sig`]), so a narrow argument or result is held as the reading side expects (dispatch.rs `convert`). `ilp32`: the guest's and the host's bionic prototypes ([`libc_prototypes`]) classify each row ([`ilp32_libc_entry`]), and a bound row carries the guest view's lanes.
 fn libc_entries(
     names: &[String],

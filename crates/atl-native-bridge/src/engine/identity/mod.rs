@@ -598,7 +598,7 @@ impl super::Engine for Identity {
     fn detach(&self) {}
 
     /// `atl_nb_end_call`: back to the innermost `atl_nb_call_guest`'s frame. Outermost only: exactly one shadow frame open, the up crossing that reached this host function (a down crossing or a nested guest call opens another).
-    unsafe fn end_call(&self, cpu: &mut HostThread, value: usize) -> Result<usize, String> {
+    unsafe fn end_call(&self, cpu: &mut HostThread, value: usize) -> Result<(), String> {
         let frames = (cpu.shadow_sp as usize - cpu.shadow.as_ptr() as usize)
             / (FRAME_WORDS * size_of::<usize>());
         if frames != 1 || cpu.exit_sp == 0 {
