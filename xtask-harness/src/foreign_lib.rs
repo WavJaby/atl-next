@@ -185,7 +185,6 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         shell: None,
         log_tags: "*:d".into(),
     };
-    let row = format!("{GATE} {isa}");
     let began = Instant::now();
     let mut atld = rt.start_atld(&run)?;
     let log = run.log(CALLER);
@@ -209,20 +208,20 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         println!("---- caller log\n{text}");
     }
     for l in text.lines().filter(|l| l.contains("AtlForeignLib: ")) {
-        println!("{row}: {}", l.trim_end());
+        println!("{GATE}: {isa}: {}", l.trim_end());
     }
     let checks = judge(&text, &t.abi, &at);
     let checks: Vec<(&str, bool)> = checks.iter().map(|(w, ok)| (w.as_str(), *ok)).collect();
     let mut whys = match &outcome {
-        Err(late @ Miss::Late { .. }) => stopped_at(&row, &checks, late),
-        _ => judge_checks(&row, &checks),
+        Err(late @ Miss::Late { .. }) => stopped_at(GATE, &checks, late),
+        _ => judge_checks(GATE, &checks),
     };
     if let Err(gone @ Miss::Exited { .. }) = &outcome {
         whys.push(gone.text());
     }
     if whys.is_empty() {
         println!(
-            "{row}: pass ({} checks in {:.1?})",
+            "{GATE}: pass ({} checks, {isa} caller, in {:.1?})",
             checks.len(),
             began.elapsed()
         );
@@ -232,7 +231,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     // the starvation rule (starvation.rs): a late done line the host starved; a run whose atld exited is never excused
     if let Err(late @ Miss::Late { .. }) = &outcome
         && let Some(code) =
-            crate::starvation::judge_row(&row, std::slice::from_ref(late), &services, &atld_text)
+            crate::starvation::judge_row(GATE, std::slice::from_ref(late), &services, &atld_text)
     {
         return Ok(code);
     }
@@ -247,7 +246,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             lines[lines.len().saturating_sub(TAIL)..].join("\n")
         );
     }
-    println!("{}", crate::verdict::gate(&row, &whys));
+    println!("{}", crate::verdict::gate(GATE, &whys));
     Ok(ExitCode::FAILURE)
 }
 
