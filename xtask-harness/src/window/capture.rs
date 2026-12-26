@@ -8,9 +8,9 @@
 //! (c) the probe sends `xdg_toplevel.close`: the services must receive the composer's REMOVE_TASK for the fixture's Task (`close`), and must have refused and counted the fixture's own REMOVE_TASK
 //! naming a Task its uid does not own (`foreign`, Main.java `removeForeignTask`): the ownership refusal is the row's break, built into the run. Then AOSP's removeTask: the fixture runs
 //! onPause, onStop, onDestroy in that order (`destroy`), and the services kill its process once it reported the destroy, not by the 1000 ms timeout, and every pid they killed is gone (`ended`).
-//! (d) `timeout`, without `--exit-with-last-app` only (that run ends at the close): the probe starts the fixture again (control `start`), F11 arms a delayed onDestroy (Main.java), and the second close must end the process
+//! (d) `timeout`, with `--idle-exit never` only (that run ends at the close): the probe starts the fixture again (control `start`), F11 arms a delayed onDestroy (Main.java), and the second close must end the process
 //! by the services' timer (`no destroy within`) before that destroy. The delay must outlast the timer's printed duration (the product's KILL_TASK_PROCESSES_TIMEOUT, activity.rs).
-//! Last, `atld-end`: with `--exit-with-last-app` atld ends the run with status 0 and every process it ran is gone; without, the run goes on until the harness's stop ([`atld_end_judged`]).
+//! Last, `atld-end`: with `--idle-exit 0` atld ends the run with status 0 and every process it ran is gone; without, the run goes on until the harness's stop ([`atld_end_judged`]).
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -51,7 +51,7 @@ const TIMED_OUT: &str = ": no destroy within ";
 const GONE_WAIT: Duration = Duration::from_secs(5);
 /// atld's line when the services' `LastAppEnded` ends the run (atld main.rs `last_app_ended`), and when it does not because the adaptation is off.
 const RUN_ENDS: &str = "the run ends";
-const RUN_GOES_ON: &str = "the run goes on (--exit-with-last-app false)";
+const RUN_GOES_ON: &str = "the run goes on (--idle-exit never)";
 const LAST_APP: &str = "last app ended (";
 /// The reply hook's count of a refused REMOVE_TASK, and the cause naming the fixture's foreign Task (Main.java FOREIGN_TASK = i32::MAX).
 const FOREIGN_REFUSAL: &str = "status:PERMISSION_DENIED ICompositorRegistry.REMOVE_TASK";
@@ -126,7 +126,7 @@ pub(super) struct Probe {
     pub seen: Arc<Mutex<Seen>>,
     /// The component atld starts again for sub-gate (d): `<package>/<activity>`, as the ime stage's relaunch.
     pub component: String,
-    /// Sub-gate (d) runs: false with `--exit-with-last-app`, where atld ends the run at the first close.
+    /// Sub-gate (d) runs: false with `--idle-exit 0`, where atld ends the run at the first close.
     pub timeout_close: bool,
     /// `--starve-close`: from the first close until its sub-gates read the logs, one burner on the gate's last CPU, the gate's tree pinned to it ([`Starved`]).
     pub starve_close: bool,
@@ -803,7 +803,7 @@ fn wait_line_after(path: &Path, at: usize, needle: &str, within: Duration) -> bo
 }
 
 /// Every live process under `atld` (its /proc ppid chain reaches it).
-fn descendants(atld: u32) -> Vec<u32> {
+pub(crate) fn descendants(atld: u32) -> Vec<u32> {
     std::fs::read_dir("/proc")
         .into_iter()
         .flatten()
@@ -883,14 +883,14 @@ fn pin_tree(atld: u32, cpus: &[u32]) -> Result<usize, String> {
     Ok(pinned)
 }
 
-/// atld logged that the last app's end ends the run (`--exit-with-last-app` on).
+/// atld logged that the last app's end ends the run (`--idle-exit 0`).
 pub(super) fn ended_with_last_app(atld_log: &str) -> bool {
     atld_log
         .lines()
         .any(|l| l.contains(LAST_APP) && l.trim_end().ends_with(RUN_ENDS))
 }
 
-/// Sub-gate (c) atld-end: with `expect_end` (atld `--exit-with-last-app true`) the close's end of the last app ended the run: atld logged it, exited 0 by itself (`ended`), and none of the
+/// Sub-gate (c) atld-end: with `expect_end` (atld `--idle-exit 0`) the close's end of the last app ended the run: atld logged it, exited 0 by itself (`ended`), and none of the
 /// processes it ran before the close is left. Without it atld logged that the run goes on and was still running for the harness's `stop` (`ended` None): today's rule.
 /// Timed: only the survivors' failure keeps the `atld-gone` wait's budget; every other failure is judged.
 pub(super) fn atld_end_timed(
@@ -1309,8 +1309,7 @@ mod tests {
         assert!(atld_end_judged(&gone, ends, None, true).is_err());
         assert!(atld_end_judged(&gone, "", exit(0), true).is_err());
         assert!(atld_end_judged(&Mutex::new(Seen::default()), ends, exit(0), true).is_err());
-        let goes_on =
-            "atld: last app ended (pid 77): the run goes on (--exit-with-last-app false)\n";
+        let goes_on = "atld: last app ended (pid 77): the run goes on (--idle-exit never)\n";
         assert!(atld_end_judged(&gone, goes_on, None, false).is_ok());
         assert!(atld_end_judged(&gone, goes_on, exit(0), false).is_err());
         // the break: atld ran with the adaptation off while the check expects the end

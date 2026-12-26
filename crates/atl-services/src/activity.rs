@@ -3388,7 +3388,7 @@ impl Inner {
         };
         self.deliver(fx);
         if let Some(finished) = last_app {
-            // read by the harness's run-apk verdict (`finished` / `live`); the host decides whether the run ends (atld --exit-with-last-app)
+            // read by the harness's run-apk verdict (`finished` / `live`); the host decides whether the run ends (atld --idle-exit)
             log(format_args!(
                 "last app process ended: pid {pid} {} at={}",
                 if finished { "finished" } else { "live" },

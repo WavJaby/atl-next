@@ -487,3 +487,43 @@ fn retain_removes_the_roots_stale_packages_only() {
     assert_eq!(files(&home.join("applications")), ["atl.foreign.desktop"]);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// ATL's own entries: `atl start` / `atl stop` on the root, no package (so `retain` keeps them), removed by the switch; another root's files are left.
+#[test]
+fn atl_own_entries() {
+    let home = scratch("own");
+    let writer = FdoLauncherEntries::new(home.clone());
+    let root = Path::new(ROOT);
+    let atl = Path::new("/opt/atl/bin/atl");
+    let path = |id: &str| home.join(format!("applications/{id}.desktop"));
+    let read = |id: &str| std::fs::read_to_string(path(id)).unwrap();
+    assert!(writer.publish_atl(root, atl, true).unwrap());
+    assert_eq!(
+        read("atl.start"),
+        "[Desktop Entry]\nType=Application\nVersion=1.4\nName=ATL (background)\n\
+         Exec=/opt/atl/bin/atl start --data-root /home/u/.local/share/atl\nTryExec=/opt/atl/bin/atl\n\
+         Icon=system-run\nStartupNotify=false\nX-ATL-DataRoot=/home/u/.local/share/atl\n"
+    );
+    let stop = read("atl.stop");
+    for line in [
+        "Name=Stop ATL\n",
+        "Exec=/opt/atl/bin/atl stop --data-root /home/u/.local/share/atl\n",
+    ] {
+        assert!(stop.contains(line), "{stop}");
+    }
+    assert!(
+        !writer.publish_atl(root, atl, true).unwrap(),
+        "nothing differed"
+    );
+    assert!(writer.retain(root, &[]).unwrap().is_empty());
+    assert!(path("atl.start").is_file() && path("atl.stop").is_file());
+
+    let other = Path::new("/srv/other");
+    assert!(!writer.publish_atl(other, atl, true).unwrap());
+    assert!(!writer.publish_atl(other, atl, false).unwrap());
+    assert!(read("atl.start").contains(ROOT));
+
+    assert!(writer.publish_atl(root, atl, false).unwrap());
+    assert!(!path("atl.start").exists() && !path("atl.stop").exists());
+    std::fs::remove_dir_all(home).unwrap();
+}

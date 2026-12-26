@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context as _, Result, anyhow, bail};
+use atl_egl_host::report::{Destination, WindowTier};
 use atl_egl_host::{Device, Display, Host};
 use atl_gralloc::format::{self, RGB_565, RGBA_8888, RGBX_8888};
 use atl_gralloc::handle::DeviceNumber;
@@ -18,6 +19,7 @@ use atl_gralloc::node::{self, NodeSource};
 use crate::abi::egl as e;
 use crate::abi::gles as g;
 use crate::readback_stats::ReadbackStats;
+use crate::report;
 use crate::surface::WindowSurface;
 
 /// Declares a table of host entries typed by the generated header aliases, resolved through the host's eglGetProcAddress at load.
@@ -120,33 +122,30 @@ pub enum Orientation {
 }
 
 impl Orientation {
-    /// The tier for a host whose GL extension string is `ext`: `FlipY` when it lists [`FLIP_Y`] and its entry resolves, else `Blit`.
+    fn tier(self) -> WindowTier {
+        match self {
+            Self::FlipY(_) => WindowTier::FlipY,
+            Self::Blit => WindowTier::Blit,
+        }
+    }
+
+    /// The tier, and why, for a host whose GL extension string is `ext`: `FlipY` when it lists [`FLIP_Y`] and its entry resolves, else `Blit`.
     /// cfg `atl_egl_tier_blit` (build.rs `TIERS`, feature `tier-blit`) reads the extension as absent, so a gate runs the baseline on a flip-y host through this same probe.
     fn probe(host: &Host, ext: &str) -> (Self, &'static str) {
         if cfg!(atl_egl_tier_blit) {
-            return (Self::Blit, "blit (build feature tier-blit)");
+            return (Self::Blit, "build feature tier-blit");
         }
         if !ext.split_whitespace().any(|x| x == FLIP_Y) {
-            return (Self::Blit, "blit (host lacks GL_MESA_framebuffer_flip_y)");
+            return (Self::Blit, "host lacks GL_MESA_framebuffer_flip_y");
         }
         let p = host.proc_address(c"glFramebufferParameteriMESA");
         if p.is_null() {
-            return (Self::Blit, "blit (glFramebufferParameteriMESA unresolved)");
+            return (Self::Blit, "glFramebufferParameteriMESA unresolved");
         }
         // SAFETY: the host's non-null address for this registry name, whose signature is the AOSP header's (the alias).
         let f = unsafe { std::mem::transmute::<*const c_void, g::glFramebufferParameteriMESA>(p) };
-        (Self::FlipY(f), "flip_y (GL_MESA_framebuffer_flip_y)")
+        (Self::FlipY(f), "GL_MESA_framebuffer_flip_y")
     }
-}
-
-/// How a finished frame reaches the window buffer; orthogonal to [`Orientation`], which says how framebuffer 0 holds it top-down.
-/// One concept, two capability tiers, chosen once per process by `surface.rs` `probe_destination` on the first window buffer (can this device render into gralloc's buffer?), never by device or driver name.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Destination {
-    /// Baseline, the reference: the buffer's dma-buf is imported as an EGLImage and rendered (FlipY) or blitted (Blit) into on the device.
-    Import,
-    /// The device cannot render into the allocator's buffers (no dma-buf import, or no complete FBO on it): framebuffer 0 is private GPU storage and swap reads the frame back into the buffer's own CPU mapping (`glReadPixels`, synchronous, so no fence follows).
-    Readback,
 }
 
 /// Host display extensions passed on: what holds unchanged for the driver's own objects too (images, syncs, contexts, surfaceless).
@@ -196,8 +195,6 @@ pub struct Driver {
     pub surfaces: Mutex<HashMap<usize, Arc<Mutex<WindowSurface>>>>,
     /// Contexts already made current once: EGL sets viewport and scissor to the surface only the first time.
     pub seen_contexts: Mutex<HashSet<usize>>,
-    /// The device rendered on: its render node / DRM file, or `software`.
-    device: String,
     /// The st_rdev every imported buffer must carry: gralloc's node, whose EGL device this is (on the software fallback of the trial tier: the allocation-only node, vgem, the software device maps its buffers).
     pub buffer_device: DeviceNumber,
     renderer_logged: AtomicBool,
@@ -216,6 +213,7 @@ pub fn get() -> Option<&'static Driver> {
         .get_or_init(|| match Driver::load() {
             Ok(d) => Some(d),
             Err(err) => {
+                report::update(|r| r.set_failed());
                 // the process's stderr is its log (atl-broker); without this line every egl* call would just fail
                 #[allow(clippy::print_stderr, reason = "one line, once per process")]
                 {
@@ -231,7 +229,7 @@ impl Driver {
     fn load() -> Result<Self> {
         let host = Host::load()?;
         let (display, device, buffer_device) = choose_display(&host)?;
-        let (orientation, tier) = {
+        let (orientation, why) = {
             // GL extensions need a current context: a throwaway one, released before any app context exists (the driver loads on the first eglGetDisplay)
             let ctx = display.create_context()?;
             let gl = ctx.make_current()?;
@@ -242,7 +240,11 @@ impl Driver {
             reason = "one line, once per process: which tier ran"
         )]
         {
-            eprintln!("libEGL_atl: window tier {tier}");
+            let now = report::update(|r| {
+                r.set_device(&device);
+                r.set_window_tier(orientation.tier(), why);
+            });
+            eprintln!("libEGL_atl: {}", now.window_tier_line().expect("just set"));
         }
         let egl = HostEgl::resolve(&host)?;
         let gl = HostGl::resolve(&host)?;
@@ -265,7 +267,6 @@ impl Driver {
             extensions: CString::new(ext.join(" "))?,
             surfaces: Mutex::new(HashMap::new()),
             seen_contexts: Mutex::new(HashSet::new()),
-            device,
             buffer_device,
             renderer_logged: AtomicBool::new(false),
         })
@@ -284,9 +285,10 @@ impl Driver {
             // SAFETY: GL returns a static NUL-terminated string for GL_RENDERER.
             unsafe { CStr::from_ptr(p.cast()) }.to_string_lossy()
         };
+        let now = report::update(|r| r.set_renderer(&renderer));
         #[allow(clippy::print_stderr, reason = "one line, once per process")]
-        {
-            eprintln!("libEGL_atl: device {} GL_RENDERER {renderer}", self.device);
+        if let Some(line) = now.renderer_line() {
+            eprintln!("libEGL_atl: {line}");
         }
     }
 
