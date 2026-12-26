@@ -36,6 +36,7 @@ mod drive_gate;
 mod egl_bridge;
 mod egl_driver;
 mod es1_angle;
+mod foreign_lib;
 mod gate_build;
 mod gdk_dmabuf;
 mod gl_dispatch;
@@ -332,6 +333,8 @@ enum Test {
     ///
     /// Runs on the software driver (`--app-env GALLIUM_DRIVER=llvmpipe`): WSL's d3d12 stores next to nothing. `--break-empty-cache` must turn it red.
     ShaderCache(shader_cache::Args),
+    /// An app loads another package's native library into its own process (xtask-harness/testdata/foreign-lib): through `createPackageContext` with its code and through each kind of class loader of its own, by zip path and extracted; the caller's ABI is the host's, or `--fixture-arch`'s, translated. A compressed entry stays refused by name.
+    ForeignLib(foreign_lib::Args),
     /// Account access between packages whose signing keys rotated (xtask-harness/testdata/signing-lineage): four signers, each an authenticator and a client of the others; a withdrawn capability and an unrelated key stay refused.
     SigningLineage(signing_lineage::Args),
     /// AOSP's GL fronts (USE_SLOW_BINDING) dispatch each thread's GL calls through its own hooks table, libEGL -> libGLESv2, via atl-bionic's `__get_tls()`; prints the per-call cost.
@@ -481,6 +484,9 @@ fn main() -> Result<ExitCode> {
         Command::Test {
             test: Test::ShaderCache(args),
         } => shader_cache::run(&root, &args),
+        Command::Test {
+            test: Test::ForeignLib(args),
+        } => foreign_lib::run(&root, &args),
         Command::Test {
             test: Test::SigningLineage(args),
         } => signing_lineage::run(&root, &args),
@@ -753,6 +759,7 @@ fn verdict_name(command: &Command) -> Option<&'static str> {
             Test::Installer(_) => "installer",
             Test::Signing(_) => "signing",
             Test::ShaderCache(_) => "shader-cache",
+            Test::ForeignLib(_) => "foreign-lib",
             Test::SigningLineage(_) => "signing-lineage",
             Test::Parcel(_) => "parcel",
             Test::Provider(_) => "provider",

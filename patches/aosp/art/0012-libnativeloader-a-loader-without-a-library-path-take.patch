@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Sat, 26 Dec 2026 20:37:31 +0800
+Subject: [PATCH] libnativeloader: a loader without a library path takes the
+ app's ABI
+
+A class loader with no library path and no parent namespace got a host
+namespace whatever the app's ABI, and every loader below it inherited
+that choice, so a library in a path that names the bridged ABI went to
+the host's dlopen.
+
+Upstream-Status: Pending
+Patch-Reason: ATL runs all app code through the native bridge; the choice is made here from an empty path, before any bridge callback, and no launcher or environment input reaches it
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: Apache-2.0
+ libnativeloader/native_loader_namespace.cpp | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/libnativeloader/native_loader_namespace.cpp b/libnativeloader/native_loader_namespace.cpp
+index 98236064d06717440284e5af246451c4587bf8c6..5b76ae34c14afc0ca9104e74d46b45f5094f5f97 100644
+--- a/libnativeloader/native_loader_namespace.cpp
++++ b/libnativeloader/native_loader_namespace.cpp
+@@ -97,6 +97,9 @@ Result<NativeLoaderNamespace> NativeLoaderNamespace::Create(
+     is_bridged = parent->IsBridged();
+   } else if (!search_paths.empty()) {
+     is_bridged = NativeBridgeIsPathSupported(search_paths.c_str());
++  } else {
++    // No path names an ABI: the app's own, the bridge's in a process that has one.
++    is_bridged = NativeBridgeInitialized();
+   }
+ 
+   // Fall back to the system namespace if no parent is set.
