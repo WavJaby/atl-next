@@ -45,6 +45,7 @@ cargo xtask run-apk path/to/app.apk --host x86_64 --hold 600
 - `--hold <seconds>`: how long the run may last. The run ends earlier when you close the app's window.
 
 > **Your app data is deleted between runs by default.** Every run installs the app into a fresh, empty data root. To keep progress across launches, add `--user-data`: the run uses your own data root (`$XDG_DATA_HOME/atl`, else `~/.local/share/atl`), as an installed release would.
+> GPU shaders the driver compiled for an app stay in `$XDG_CACHE_HOME/atl` (else `~/.cache/atl`) with that data root, and inside the data root with any other; deleting them only makes the next start slower.
 
 > Not yet: split APKs given as files. A path names one APK; apps delivered as a base plus splits run only through a `test-apks.toml` row that lists every split.
 

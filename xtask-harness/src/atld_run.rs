@@ -2135,7 +2135,7 @@ pub fn package_data_dirs(data_root: &Path, package: &str) -> [PathBuf; 3] {
     .map(|item| atl_data_root::package_dir(data_root, package, item))
 }
 
-/// `pm clear` of `package` on the persistent `data_root` (run-apk `--clear-data`): its user and device-protected data dirs and its external dirs ([`package_data_dirs`]).
+/// `pm clear` of `package` on the persistent `data_root` (run-apk `--clear-data`): its user and device-protected data dirs and its external dirs ([`package_data_dirs`]), and its host libraries' cache home (atl_data_root::xdg_cache_dir), which on a device lies in those dirs.
 /// Its code and every other package's state stay; the next launch makes the dirs again. Missing dirs are fine. Its component enabled state (atl_services::package_state) stays too: clearApplicationUserData
 /// resets it only for a manifest `resetEnabledSettingsOnAppDataCleared="true"` (PackageManagerService.java:4836-4839, :3515-3519), which ATL does not read: such an app keeps its overrides here.
 /// A name that is no package name, or a dir not strictly below `data_root`, is refused before anything is removed.
@@ -2156,6 +2156,10 @@ pub fn clear_package_data(data_root: &Path, package: &str) -> Result<()> {
         if dir.exists() {
             xtask::out::remove_tree(&dir)?;
         }
+    }
+    let cache = atl_data_root::xdg_cache_dir(&atl_data_root::cache_root(data_root), package);
+    if cache.exists() {
+        xtask::out::remove_tree(&cache)?;
     }
     // ShortcutService.handlePackageDataCleared drops the package's shortcuts: its file in the services' state dir (atl_data_root::system_dir, atl_services::shortcut::package_file)
     let shortcuts = atl_data_root::system_dir(data_root)
@@ -3213,6 +3217,8 @@ mod tests {
             "apps/a/apk/base.apk",
             "apps/b/data/files/keep.txt",
             "system/package-state.json",
+            "cache/apps/a/xdg-cache/x",
+            "cache/apps/b/xdg-cache/keep",
         ];
         for f in made {
             let p = device.join(f);
@@ -3220,13 +3226,19 @@ mod tests {
             std::fs::write(&p, b"x").unwrap();
         }
         clear_package_data(&device, "a").unwrap();
-        for gone in ["apps/a/data", "apps/a/data_de", "apps/a/external"] {
+        for gone in [
+            "apps/a/data",
+            "apps/a/data_de",
+            "apps/a/external",
+            "cache/apps/a/xdg-cache",
+        ] {
             assert!(!device.join(gone).exists(), "{gone} should be cleared");
         }
         for kept in [
             "apps/a/apk/base.apk",
             "apps/b/data/files/keep.txt",
             "system/package-state.json",
+            "cache/apps/b/xdg-cache/keep",
         ] {
             assert!(device.join(kept).is_file(), "{kept} should stay");
         }

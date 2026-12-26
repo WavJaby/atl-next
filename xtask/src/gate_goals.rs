@@ -349,6 +349,8 @@ pub const GATES: &[(&str, GoalsOf)] = &[
     }),
     ("billing", runtime),
     ("signing-lineage", runtime),
+    // its fixture draws with GLES
+    ("shader-cache", runtime_gralloc),
     // the WebView's activity renders through hwui
     ("host-proxy", runtime_gralloc),
     ("composer", runtime_gralloc),

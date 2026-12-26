@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Where ATL keeps a user's persistent state, as a native Linux program does: the XDG Base Directory spec's data home (`$XDG_DATA_HOME`, else `$HOME/.local/share`), under `atl/`.
+//! What can be made again goes to its cache home (`$XDG_CACHE_HOME`, else `$HOME/.cache`), under `atl/` too.
 //! The spec ignores a relative `XDG_DATA_HOME` ("all paths ... must be absolute"), so a relative or empty value falls back to `HOME`; a relative or empty `HOME` gives no dir.
 
 use std::ffi::OsString;
@@ -13,6 +14,18 @@ pub fn user_data_root() -> Option<PathBuf> {
 /// The XDG data home (`$XDG_DATA_HOME`, else `$HOME/.local/share`): where the desktop looks for `applications/` and `icons/`.
 pub fn user_data_home() -> Option<PathBuf> {
     data_home_in(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
+}
+
+/// ATL's cache dir (`<cache home>/atl`; cache home = `$XDG_CACHE_HOME`, else `$HOME/.cache`), same absolute-path rule: deleting it loses only time.
+pub fn user_cache_root() -> Option<PathBuf> {
+    cache_root_in(std::env::var_os("XDG_CACHE_HOME"), std::env::var_os("HOME"))
+}
+
+/// [`user_cache_root`] for the values `xdg_cache_home` and `home`.
+fn cache_root_in(xdg_cache_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+    let absolute = |v: Option<OsString>| v.map(PathBuf::from).filter(|p| p.is_absolute());
+    let cache = absolute(xdg_cache_home).or_else(|| absolute(home).map(|h| h.join(".cache")))?;
+    Some(cache.join("atl"))
 }
 
 /// ATL's config dir (`<config home>/atl`; config home = `$XDG_CONFIG_HOME`, else `$HOME/.config`), same absolute-path rule.
@@ -48,6 +61,22 @@ mod tests {
             root(None, Some("/home/u")),
             Some(PathBuf::from("/home/u/.local/share/atl"))
         );
+    }
+
+    /// XDG spec: an absolute XDG_CACHE_HOME wins; a relative one is ignored; else $HOME/.cache; neither: none.
+    #[test]
+    fn cache_home_then_home() {
+        let root = |xdg: Option<&str>, home: Option<&str>| {
+            cache_root_in(xdg.map(OsString::from), home.map(OsString::from))
+        };
+        let want = |p: &str| Some(PathBuf::from(p));
+        assert_eq!(root(Some("/x/c"), Some("/home/u")), want("/x/c/atl"));
+        assert_eq!(
+            root(Some("rel"), Some("/home/u")),
+            want("/home/u/.cache/atl")
+        );
+        assert_eq!(root(None, Some("/home/u")), want("/home/u/.cache/atl"));
+        assert_eq!(root(None, None), None);
     }
 
     /// Relative or empty values are not dirs per the spec: fall back, or none.

@@ -27,7 +27,7 @@ pub mod wayland_context;
 pub use alarm_timer::HostAlarmTimers;
 pub use bit_tube::HostBitTube;
 pub use color_scheme::PortalColorScheme;
-pub use data_dir::{user_config_dir, user_data_home, user_data_root};
+pub use data_dir::{user_cache_root, user_config_dir, user_data_home, user_data_root};
 pub use device_name::device_name;
 pub use fonts::FcFonts;
 pub use iio::IioSensors;

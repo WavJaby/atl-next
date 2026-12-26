@@ -80,6 +80,7 @@ mod sensors;
 mod sepolicy;
 mod services;
 mod session_bus;
+mod shader_cache;
 mod signing;
 mod signing_lineage;
 mod sles_bridge;
@@ -326,6 +327,10 @@ enum Test {
     ///
     /// Control every run: the two roles' certificates differ. `--break swap-role` expects the swapped roles and must fail. Needs `native --for signing`.
     Signing(signing::Args),
+    /// Mesa's disk cache in app processes (xtask-harness/testdata/shader-cache): two packages link one GLES program, two starts on one data root; the second start loads it from the package's own cache, neither package sees the other's.
+    ///
+    /// Runs on the software driver (`--app-env GALLIUM_DRIVER=llvmpipe`): WSL's d3d12 stores next to nothing. `--break-empty-cache` must turn it red.
+    ShaderCache(shader_cache::Args),
     /// Account access between packages whose signing keys rotated (xtask-harness/testdata/signing-lineage): four signers, each an authenticator and a client of the others; a withdrawn capability and an unrelated key stay refused.
     SigningLineage(signing_lineage::Args),
     /// AOSP's GL fronts (USE_SLOW_BINDING) dispatch each thread's GL calls through its own hooks table, libEGL -> libGLESv2, via atl-bionic's `__get_tls()`; prints the per-call cost.
@@ -472,6 +477,9 @@ fn main() -> Result<ExitCode> {
         Command::Test {
             test: Test::Signing(args),
         } => signing::run(&root, &args),
+        Command::Test {
+            test: Test::ShaderCache(args),
+        } => shader_cache::run(&root, &args),
         Command::Test {
             test: Test::SigningLineage(args),
         } => signing_lineage::run(&root, &args),
@@ -743,6 +751,7 @@ fn verdict_name(command: &Command) -> Option<&'static str> {
             Test::Zygote(_) => "zygote",
             Test::Installer(_) => "installer",
             Test::Signing(_) => "signing",
+            Test::ShaderCache(_) => "shader-cache",
             Test::SigningLineage(_) => "signing-lineage",
             Test::Parcel(_) => "parcel",
             Test::Provider(_) => "provider",

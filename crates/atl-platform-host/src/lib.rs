@@ -49,6 +49,9 @@ pub use atl_platform_host_linux::time_zone;
 /// The desktop's UI language as one BCP-47 tag, from the process's locale variables (`LC_ALL`, `LC_MESSAGES`, `LANG`); `None` for C/POSIX, none set, or a malformed name.
 #[cfg(target_os = "linux")]
 pub use atl_platform_host_linux::ui_locale;
+/// ATL's per-user dir for what it can make again (Linux: `$XDG_CACHE_HOME/atl`, else `~/.cache/atl`); `None` where the OS names no such dir.
+#[cfg(target_os = "linux")]
+pub use atl_platform_host_linux::user_cache_root;
 /// ATL's per-user config dir (Linux: `$XDG_CONFIG_HOME/atl`, else `~/.config/atl`); `None` where the OS names no such dir.
 #[cfg(target_os = "linux")]
 pub use atl_platform_host_linux::user_config_dir;

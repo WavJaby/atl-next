@@ -14,6 +14,8 @@
 //! - `.format`: the layout version ([`stamp`]); an unstamped root is format 1.
 //! - `.lock`: held by the one atld using the root ([`lock`]), its pid inside.
 //! - `run/`: `atl run`'s own; `run/root` is the runtime root of the product's atld, its control socket inside ([`holder`]).
+//!
+//! Beside it, the cache root ([`cache_root`], `$XDG_CACHE_HOME/atl` for the user's data root): `apps/<package>/xdg-cache`, the package's host libraries' cache home ([`xdg_cache_dir`]). Deleting it loses only time.
 
 pub mod holder;
 
@@ -69,6 +71,32 @@ impl Item {
 /// `apps/<package>/<item>` under `data_root`.
 pub fn package_dir(data_root: &Path, package: &str, item: Item) -> PathBuf {
     data_root.join("apps").join(package).join(item.name())
+}
+
+/// The root of what can be made again, for `data_root`: the user's data root has the desktop's cache dir (`$XDG_CACHE_HOME/atl`); any other root keeps its own inside it (`cache/`), so a test's or a second root neither reads nor leaves anything in the user's.
+pub fn cache_root(data_root: &Path) -> PathBuf {
+    let user = atl_platform_host::user_data_root();
+    cache_root_in(
+        data_root,
+        user.as_deref(),
+        atl_platform_host::user_cache_root(),
+    )
+}
+
+fn cache_root_in(
+    data_root: &Path,
+    user_data: Option<&Path>,
+    user_cache: Option<PathBuf>,
+) -> PathBuf {
+    user_cache
+        .filter(|_| user_data == Some(data_root))
+        .unwrap_or_else(|| data_root.join("cache"))
+}
+
+/// `apps/<package>/xdg-cache` under `cache_root`: the cache home of the host libraries in `package`'s processes (Mesa's shader cache), bound at `atl_android_paths::DATA_XDG_CACHE`.
+/// One per package and in no other package's view: the package can write it, and its driver runs what it reads there.
+pub fn xdg_cache_dir(cache_root: &Path, package: &str) -> PathBuf {
+    cache_root.join("apps").join(package).join("xdg-cache")
 }
 
 /// The tree not yet split per package: `device/data`, Android's /data minus the packages' dirs.
@@ -301,6 +329,23 @@ mod tests {
 
     fn read(root: &Path, rel: &str) -> Option<String> {
         std::fs::read_to_string(root.join(rel)).ok()
+    }
+
+    /// Only the user's own data root uses the desktop's cache dir; another root, or a desktop that names none, keeps the cache inside the root.
+    #[test]
+    fn cache_root_follows_the_data_root() {
+        let user = Path::new("/home/u/.local/share/atl");
+        let cache = || Some(PathBuf::from("/home/u/.cache/atl"));
+        let root = |r: &str, c| cache_root_in(Path::new(r), Some(user), c);
+        assert_eq!(
+            xdg_cache_dir(&root("/home/u/.local/share/atl", cache()), "p.q"),
+            Path::new("/home/u/.cache/atl/apps/p.q/xdg-cache")
+        );
+        assert_eq!(root("/t/root", cache()), Path::new("/t/root/cache"));
+        assert_eq!(
+            root("/home/u/.local/share/atl", None),
+            Path::new("/home/u/.local/share/atl/cache")
+        );
     }
 
     /// The old tree as app-data-xdg left it: each item moves to its apps/ name, content intact; staging is not a package and stays.

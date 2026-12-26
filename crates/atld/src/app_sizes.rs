@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! installd's size measure for StorageStatsService (InstalldNativeService getAppSize / getUserSize, manual mode: no quota) over `apps/<package>/`, and the data root filesystem's size.
+//! The package's XDG cache home (atl_data_root::xdg_cache_dir) counts as cache, as the driver's blob cache in an app's own cache dir does on a device.
 //! ATL has no per-package profile or dalvik-cache dirs outside the code dir, so those of installd's terms are empty; shared storage outside the package dirs is the user's own files, not counted.
 
 use std::fs::Metadata;
@@ -9,7 +10,7 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use atl_android_paths::valid_package_name;
 use atl_broker::control::{AppSizes, SizedPackage};
-use atl_data_root::{Item, package_dir};
+use atl_data_root::{Item, package_dir, xdg_cache_dir};
 
 /// st_blocks' unit.
 const BLOCK: u64 = 512;
@@ -24,7 +25,11 @@ pub fn disk_space(data_root: &Path) -> Result<(u64, u64)> {
     ))
 }
 
-pub fn app_size(data_root: &Path, packages: &[SizedPackage]) -> Result<AppSizes> {
+pub fn app_size(
+    data_root: &Path,
+    cache_root: &Path,
+    packages: &[SizedPackage],
+) -> Result<AppSizes> {
     let mut sizes = AppSizes::default();
     for p in packages {
         ensure!(
@@ -32,13 +37,13 @@ pub fn app_size(data_root: &Path, packages: &[SizedPackage]) -> Result<AppSizes>
             "{:?}: not a package name",
             p.package
         );
-        measure(data_root, &p.package, p.code, &mut sizes);
+        measure(data_root, cache_root, &p.package, p.code, &mut sizes);
     }
     Ok(sizes)
 }
 
 /// Every package dir of the data root.
-pub fn user_size(data_root: &Path) -> Result<AppSizes> {
+pub fn user_size(data_root: &Path, cache_root: &Path) -> Result<AppSizes> {
     let apps = data_root.join("apps");
     let mut sizes = AppSizes::default();
     let entries = match std::fs::read_dir(&apps) {
@@ -49,13 +54,13 @@ pub fn user_size(data_root: &Path) -> Result<AppSizes> {
     for entry in entries {
         let name = entry?.file_name();
         if let Some(package) = name.to_str().filter(|n| valid_package_name(n)) {
-            measure(data_root, package, true, &mut sizes);
+            measure(data_root, cache_root, package, true, &mut sizes);
         }
     }
     Ok(sizes)
 }
 
-fn measure(data_root: &Path, package: &str, code: bool, sizes: &mut AppSizes) {
+fn measure(data_root: &Path, cache_root: &Path, package: &str, code: bool, sizes: &mut AppSizes) {
     let dir = |item| package_dir(data_root, package, item);
     if code {
         let apk = dir(Item::Apk);
@@ -67,6 +72,9 @@ fn measure(data_root: &Path, package: &str, code: bool, sizes: &mut AppSizes) {
     for item in [Item::Data, Item::DataDe] {
         collect(&dir(item), &mut sizes.data, &mut sizes.cache);
     }
+    let xdg_cache = tree_size(&xdg_cache_dir(cache_root, package));
+    sizes.data += xdg_cache;
+    sizes.cache += xdg_cache;
     let external = dir(Item::External);
     sizes.obb += tree_size(&external.join("obb"));
     collect(
@@ -203,6 +211,11 @@ mod tests {
         plant(&app, "data_de/x", 1);
         plant(&app, "external/data/cache/c", 30_000);
         plant(&app, "external/obb/o", 40_000);
+        plant(
+            &r,
+            "cache/apps/p.q/xdg-cache/mesa_shader_cache_db/part0",
+            50_000,
+        );
         plant(&r, "outside/big", 1 << 20);
         // neither link is followed; the data dir's own `lib` link is not counted at all
         std::os::unix::fs::symlink(r.join("outside/big"), app.join("data/files/escape")).unwrap();
@@ -211,6 +224,7 @@ mod tests {
         let sized = |code| {
             app_size(
                 &r,
+                &r.join("cache"),
                 &[SizedPackage {
                     package: "p.q".into(),
                     code,
@@ -218,6 +232,14 @@ mod tests {
             )
             .unwrap()
         };
+        let xdg_cache = allocated(
+            &r.join("cache/apps/p.q"),
+            &[
+                "xdg-cache",
+                "xdg-cache/mesa_shader_cache_db",
+                "xdg-cache/mesa_shader_cache_db/part0",
+            ],
+        );
         let s = sized(true);
         assert_eq!(
             s.code,
@@ -250,7 +272,7 @@ mod tests {
                     "data_de",
                     "data_de/x"
                 ]
-            )
+            ) + xdg_cache
         );
         assert_eq!(
             s.cache,
@@ -262,7 +284,7 @@ mod tests {
                     "data/code_cache",
                     "data/code_cache/oat"
                 ]
-            )
+            ) + xdg_cache
         );
         assert_eq!(s.obb, allocated(&app, &["external/obb", "external/obb/o"]));
         assert_eq!(
@@ -286,7 +308,7 @@ mod tests {
             (0, 0, 0, 0)
         );
         assert_eq!(system.data, s.data);
-        assert_eq!(user_size(&r).unwrap(), s);
+        assert_eq!(user_size(&r, &r.join("cache")).unwrap(), s);
         std::fs::remove_dir_all(&r).unwrap();
     }
 
@@ -296,6 +318,13 @@ mod tests {
             package: "../p.q".into(),
             code: true,
         };
-        assert!(app_size(Path::new("/nonexistent"), &[bad]).is_err());
+        assert!(
+            app_size(
+                Path::new("/nonexistent"),
+                Path::new("/nonexistent/cache"),
+                &[bad]
+            )
+            .is_err()
+        );
     }
 }

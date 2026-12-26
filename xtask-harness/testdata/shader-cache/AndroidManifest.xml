@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- `xtask test shader-cache`: one fixture built as two packages (shader_cache.rs replaces the package name here): `one` draws with GLES, then starts `two`, which draws the same program. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.example.atlshadercache"
+    android:versionCode="1"
+    android:versionName="1.0">
+
+    <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="36" />
+
+    <queries>
+        <package android:name="com.example.atlshadercache.two" />
+    </queries>
+
+    <application android:label="ATL shader cache">
+        <!-- no window: the only GL of the process is the fixture's own pbuffer, so every cache line in its log is about its program -->
+        <activity android:name="com.example.atlshadercache.Main" android:exported="true"
+            android:hardwareAccelerated="false"
+            android:theme="@android:style/Theme.NoDisplay">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

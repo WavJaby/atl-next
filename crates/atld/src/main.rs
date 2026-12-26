@@ -39,9 +39,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use atl_android_paths::valid_package_name;
 use atl_android_paths::{
-    DATA, DATA_APP, DATA_USER, DATA_USER_DE, KEYSTORE_DB, METADATA, PROC_CPUINFO, PRODUCT,
-    PROPERTY_AREA, PROPERTY_AREA_ENV, SDCARD, SHARED_STORAGE, SYSTEM, SYSTEM_EXT, SYSTEM_FONTS,
-    SYSTEM_FRAMEWORK, VENDOR,
+    DATA, DATA_APP, DATA_USER, DATA_USER_DE, DATA_XDG_CACHE, KEYSTORE_DB, METADATA, PROC_CPUINFO,
+    PRODUCT, PROPERTY_AREA, PROPERTY_AREA_ENV, SDCARD, SHARED_STORAGE, SYSTEM, SYSTEM_EXT,
+    SYSTEM_FONTS, SYSTEM_FRAMEWORK, VENDOR,
 };
 use atl_broker::control::{self, Request, Response, StagedName, StartRequest};
 use atl_broker::installer_end::{self, InstallerEnd};
@@ -893,6 +893,8 @@ fn kernel_line(line: &str) -> String {
 struct Root {
     root: PathBuf,
     data_root: PathBuf,
+    /// What can be made again, beside `data_root` ([`atl_data_root::cache_root`]).
+    cache_root: PathBuf,
 }
 
 impl Root {
@@ -2596,6 +2598,19 @@ impl Host {
             .collect()
     }
 
+    /// The package's own XDG cache home ([`atl_data_root::xdg_cache_dir`]) at the path its host libraries derive with no variable set, so the app's environment stays a device's: Mesa's shader cache first of all.
+    /// Never another package's: a driver runs the code it finds there. Made here, not at install: the user may delete the cache root at any time. AOSP keeps the driver's blob cache in the app's device-protected
+    /// `cache` dir (ActivityThread -> HardwareRenderer.setupDiskCache): it outlives an update and goes with the app's cache and data; Mesa's keys hold the driver's build id, so an old entry is never a wrong one.
+    fn xdg_cache(&self, package: &str) -> Result<Mount> {
+        let host = atl_data_root::xdg_cache_dir(&self.root.cache_root, package);
+        std::fs::create_dir_all(&host).with_context(|| format!("creating {}", host.display()))?;
+        Ok(Mount {
+            host,
+            at: DATA_XDG_CACHE.into(),
+            writable: true,
+        })
+    }
+
     /// A package's own external dirs (`apps/<package>/external/{data,obb}`), bound at Android/{data,obb}/<package> under the shared storage root, with /sdcard linked to that root: no permission needed,
     /// never the root itself (plan Storage/SAF).
     fn external_storage(&self, package: &str) -> ([Mount; 2], Link) {
@@ -2715,6 +2730,7 @@ impl Host {
         mounts.extend(cpuinfo_mount(&self.cpuinfo, Some(&req.instruction_set)));
         mounts.extend(external);
         mounts.extend(self.package_mounts(&req.package, system));
+        mounts.push(self.xdg_cache(&req.package)?);
         // /data/system is the system uid's (init.rc `mkdir /data/system 0775 system system`): a process of that uid (SettingsProvider, shared user android.uid.system) writes its state
         // there (Environment.getUserSystemDirectory: /data/system/users/<user>); no other uid sees it. The zygote's view has it ([`start_zygote`]).
         if atl_services_types::permission::app_id(req.uid) == AID_SYSTEM {
@@ -3236,11 +3252,12 @@ fn answerer(host: Arc<Host>) -> impl FnMut(Request) -> Response + Send + 'static
             },
             Request::DiskSpace => app_sizes::disk_space(&host.root.data_root)
                 .map(|(total, free)| Response::DiskSpace { total, free }),
-            Request::AppSize { packages } => app_sizes::app_size(&host.root.data_root, &packages)
-                .map(|sizes| Response::Sizes { sizes }),
-            Request::UserSize => {
-                app_sizes::user_size(&host.root.data_root).map(|sizes| Response::Sizes { sizes })
+            Request::AppSize { packages } => {
+                app_sizes::app_size(&host.root.data_root, &host.root.cache_root, &packages)
+                    .map(|sizes| Response::Sizes { sizes })
             }
+            Request::UserSize => app_sizes::user_size(&host.root.data_root, &host.root.cache_root)
+                .map(|sizes| Response::Sizes { sizes }),
         };
         outcome.unwrap_or_else(|e| {
             log(format_args!("control request failed: {e:#}"));
@@ -3387,7 +3404,12 @@ fn run(a: &Args) -> Result<ExitCode> {
     if a.root.exists() {
         std::fs::remove_dir_all(&a.root)?;
     }
-    let r = Root { root, data_root };
+    let cache_root = atl_data_root::cache_root(&data_root);
+    let r = Root {
+        root,
+        data_root,
+        cache_root,
+    };
     // the per-user partition sources (`<data root>/partitions/{product,system_ext}`) join the `--file` rows: every reader takes this one list, and their dir is bound read-only once
     let mut placed = a.files.clone();
     placed.extend(atl_data_root::partitions(&r.data_root)?);
@@ -4218,15 +4240,16 @@ fn run(a: &Args) -> Result<ExitCode> {
     let mut view = app_view(&r, &fonts, &shared_ro, &desktop_ro);
     // the empty VK_DRIVER_FILES dir of a run whose GPU has no Vulkan driver
     view.extend(vk_mounts);
-    // the host sources of the per-app binds, at their own paths in the zygote's view: the packages' dirs (writable), /data/system, the guest cpuinfo files, the sockets an app sees at the desktop's socket paths
+    // the host sources of the per-app binds, at their own paths in the zygote's view: the packages' dirs and cache dirs (writable), /data/system, the guest cpuinfo files, the sockets an app sees at the desktop's socket paths
     let packages_dir = r.data_root.join("apps");
     // read before the services start: their sessions add packages only after the boot scan
     let data_packages = installed_code::data_packages(&r.data_root);
     let data_system = r.data().join("system");
-    for d in [&packages_dir, &data_system] {
+    let caches_dir = r.cache_root.join("apps");
+    for d in [&packages_dir, &caches_dir, &data_system] {
         std::fs::create_dir_all(d)?;
     }
-    let mut sources: Vec<Mount> = [packages_dir, data_system]
+    let mut sources: Vec<Mount> = [packages_dir, caches_dir, data_system]
         .into_iter()
         .map(|d| Mount {
             host: d.clone(),
@@ -4391,6 +4414,7 @@ fn run(a: &Args) -> Result<ExitCode> {
         root: Root {
             root: r.root.clone(),
             data_root: r.data_root.clone(),
+            cache_root: r.cache_root.clone(),
         },
     });
     // the control server answers from the moment the services exist: a start request may come with their first breath (--launch)
