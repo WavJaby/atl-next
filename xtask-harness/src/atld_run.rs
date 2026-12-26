@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use atl::Input;
+use atl_data_root::holder::CONTROL_SOCKET;
 use atl_layout::Layout;
 use atl_property_service::abilist;
 use atl_services_types::compositor_registry::TiltKeys;
@@ -392,6 +393,30 @@ fn aconfig_storage_rows(out: &Path) -> Result<Vec<(PathBuf, String)>> {
     Ok(rows)
 }
 
+/// The compat change lists (converter goal atl-compat-config, `<out>/gen/compatconfig`) where the services' PlatformCompat part reads them. Every [`Runtime`] places them.
+fn compat_config_rows(out: &Path) -> Result<Vec<(PathBuf, String)>> {
+    let built = out.join("gen/compatconfig");
+    let mut rows = std::fs::read_dir(&built)
+        .with_context(|| {
+            format!(
+                "missing input {} (xtask native builds goal atl-compat-config)",
+                built.display()
+            )
+        })?
+        .map(|e| {
+            let name = e?.file_name();
+            let name = name.to_str().context("config file name is not UTF-8")?;
+            Ok((
+                built.join(name),
+                format!("{}/{name}", atl_android_paths::COMPAT_CONFIG),
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(!rows.is_empty(), "no compat config in {}", built.display());
+    rows.sort();
+    Ok(rows)
+}
+
 /// The converter's AOSP SettingsProvider at its Soong install path, as a device's /system always has it: the system scan finds it (priv-app: privileged) and the `settings` authority is served by its
 /// own process, started at the first getContentProvider. Every [`Runtime`] places it (PhoneWindow's constructor reads Settings.Global, so any Activity needs it); not in [`platform_rows`], whose
 /// native-load layout reads no APK.
@@ -759,7 +784,7 @@ impl Run {
         self.root.join("log").join(format!("{name}.log"))
     }
 
-    /// One command on atld's control socket (atld main.rs serve_run_control: `stop`, `start <package>/<class>`); its reply line.
+    /// One command on atld's control socket (atld main.rs serve_run_control: `stop`, `start <package>[/<class>]`); its reply line.
     pub fn control(&self, command: &str) -> Result<String> {
         control_at(&self.root, command)
     }
@@ -844,8 +869,6 @@ fn stat_comm_ppid(stat: &str) -> Option<(&str, u32)> {
     Some((comm, ppid))
 }
 
-/// atld main.rs CONTROL_SOCKET, below the root.
-const CONTROL_SOCKET: &str = "control.sock";
 /// How long a control command may take: `start` waits for atl-am's startActivity round trip.
 const CONTROL_REPLY: Duration = Duration::from_secs(30);
 /// How long atld may take to exit after `stop`: it kills the sandboxes and waits for the services and servicemanager.
@@ -1221,6 +1244,7 @@ impl Runtime {
         platform_files.push(webview_provider_row(&out)?);
         platform_files.extend(sepolicy_rows(&out)?);
         platform_files.extend(aconfig_storage_rows(&out)?);
+        platform_files.extend(compat_config_rows(&out)?);
         for (file, _) in atl::KEYBOARD_FILES {
             let path = keychars.join(file);
             ensure!(path.is_file(), "missing input {}", path.display());
@@ -1578,32 +1602,6 @@ impl Runtime {
         let at = format!("/{SETTINGS_PROVIDER}");
         self.platform_files.retain(|(_, a)| *a != at);
         self
-    }
-
-    /// Adds `name=value` to the /vendor/build.prop the run places (the GL driver's, so call it after [`Runtime::with_gl_driver`]; else one of its own), so every process's area holds it: a gate's test input
-    /// for a property no product writer sets yet (the splash stage's `ro.atl.splash`). The file is a copy under `<out>`, named by this process, so concurrent gates do not share it.
-    pub fn with_vendor_property(mut self, name: &str, value: &str) -> Result<Self> {
-        let at = atl_android_paths::VENDOR_BUILD_PROP;
-        let slot = self
-            .gl_driver
-            .iter_mut()
-            .chain(self.fixture_files.iter_mut())
-            .find(|(_, a)| a == at);
-        let mut text = match &slot {
-            Some((host, _)) => std::fs::read_to_string(host)
-                .with_context(|| format!("reading {}", host.display()))?,
-            None => String::new(),
-        };
-        text += &format!("{name}={value}\n");
-        let file = self
-            .out
-            .join(format!("vendor-build.{}.prop", std::process::id()));
-        std::fs::write(&file, text).with_context(|| format!("writing {}", file.display()))?;
-        match slot {
-            Some((host, _)) => *host = file,
-            None => self.fixture_files.push((file, at.to_owned())),
-        }
-        Ok(self)
     }
 
     /// Red control: `host` as the image's service access table instead of the build's (keystore gate `--break-allow-all`).

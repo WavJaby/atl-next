@@ -887,10 +887,20 @@ func (g *Graph) treeNode(ref string, side Side, want Kind, from string) *Node {
 	return n
 }
 
-// versionScript: the file a shared library's or binary's link takes as -Wl,--version-script (cc/linker.go linkerFlags: version_script, after target / arch blocks; a path or a `:genrule` output), "" = none.
+// rustLocal: the version script of a glibc-side shared library whose module names none: Rust-mangled names (v0: `_R` + a path) and std's unwinder hook stay out of its dynamic symbols, whichever archive brings them (the generated staticlib, a provided crate's), so it exports of its Rust what a cdylib would, the C names.
+// Not in Soong: on a device linker namespaces decide who sees whom, glibc has one scope. Exported, every such library offers its own copy of std, and lld < 23 makes that wrong, not just surplus: for a TLS symbol selfBind binds (std's thread id) it writes the offset at link time and leaves the module to a lookup by name, so one library writes at its offset in another's TLS block (llvm-project#207881; xtask's selfbind gate).
+// Not --exclude-libs: it hides the C names too (libapexsupport's AApexInfo_*). Patterns only: --no-undefined-version refuses an exact name the library lacks.
+const rustLocal = "{ local: _R[CMXYNIB]*; rust_eh_*; };\n"
+
+// versionScript: the file a shared library's or binary's link takes as -Wl,--version-script (cc/linker.go linkerFlags: version_script, after target / arch blocks; a path or a `:genrule` output), a glibc-side shared library without one rustLocal, "" = none.
 // Not on archives: Soong reads it in the linker, which a static library has none of. Vendor / product variants, the only other source of one, are never built here.
 func (g *Graph) versionScript(n *Node) string {
 	v := n.props.str("version_script")
+	if v == "" && n.kind == Shared && n.side.glibc() {
+		path := filepath.Join(g.out, "gen", "rust-local.map")
+		g.genFile(path, rustLocal)
+		return path
+	}
 	if v == "" || n.kind != Shared && n.kind != Binary {
 		return ""
 	}

@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use atl_services_types::compositor_registry::{
     DESCRIPTOR, DESKTOP_INPUT_PROPERTY, DesktopInput, GET_DISPLAY, KEY_MAP, OVERLAY_PROPERTY,
-    OverlayMode, POINTER_PROPERTY, REGISTER, SERVICE, SPLASH_PROPERTY, SURFACE_FLINGER,
-    SURFACE_FLINGER_AIDL, Splash, TASK_HANDLE, TASK_INFO,
+    OverlayMode, POINTER_PROPERTY, REGISTER, SERVICE, SURFACE_FLINGER, SURFACE_FLINGER_AIDL,
+    Splash, TASK_HANDLE, TASK_INFO,
 };
 use atl_services_types::display_model::{DENSITY_DEFAULT, DisplayModel};
 use binder::binder_impl::{Binder, BorrowedParcel, IBinderInternal, TransactionCode};
@@ -268,7 +268,7 @@ pub(crate) fn window_scale(dpi: i32) -> Option<Scale> {
     Scale::new(f64::from(dpi) / f64::from(DENSITY_DEFAULT))
 }
 
-/// The TASK_INFO transaction: the size this process's window opens at, its scale, its Task's package and number, from the services (compositor_registry.rs), no splash; None for a process with no Task (empty package). With a Task the size and the number must be positive.
+/// The TASK_INFO transaction: the size this process's window opens at, its scale, its Task's package, number and splash. None for a process with no Task (empty package). With a Task the size and the number must be positive.
 fn task_info() -> Result<Option<TaskSpec>, String> {
     let proxy = registry()?;
     let binder = proxy.as_binder();
@@ -286,6 +286,18 @@ fn task_info() -> Result<Option<TaskSpec>, String> {
     if package.is_empty() {
         return Ok(None);
     }
+    let splash = (|| -> Result<_, StatusCode> {
+        if !reply.read::<bool>()? {
+            return Ok(None);
+        }
+        let background: i32 = reply.read()?;
+        Ok(Some(Splash {
+            background: background as u32,
+            icon_dp: reply.read()?,
+            icon: reply.read()?,
+        }))
+    })()
+    .map_err(|e| format!("task info splash: {e}"))?;
     let side = |v: i32| u32::try_from(v).ok().filter(|v| *v > 0);
     match (side(width), side(height), window_scale(dpi)) {
         (Some(width), Some(height), Some(scale)) if task > 0 => Ok(Some(TaskSpec {
@@ -293,7 +305,7 @@ fn task_info() -> Result<Option<TaskSpec>, String> {
             size: PhysSize { width, height },
             scale,
             package,
-            splash: None,
+            splash,
             parent: None,
             showing: ui_window::Showing::AtOpen,
         })),
@@ -341,7 +353,7 @@ pub fn open_window(
     let spec = task_info()?;
     let (liveness, buffer_device) = prepare_ui()?;
     let painted = Arc::new(crate::ui_window::PaintedFlag::new());
-    let Some(mut spec) = spec else {
+    let Some(spec) = spec else {
         // no Task at the start (a callee of another package, a provider's process): UI mode waits for its first OPEN_TASK, the toolkit attaches then. The Looper and liveness poster are ready now, before Java
         painted.set();
         return Ok(Some(UiStart {
@@ -352,9 +364,6 @@ pub fn open_window(
             painted,
         }));
     };
-    spec.splash = optional_property(SPLASH_PROPERTY)?
-        .map(|arg| Splash::parse_arg(&arg))
-        .transpose()?;
     let thread_painted = Arc::clone(&painted);
     let (parts, receive_parts) = mpsc::channel();
     std::thread::Builder::new()

@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod app_ops;
+pub mod compat_config;
 pub mod compositor_registry;
 pub mod default_permissions;
 pub mod display_model;
@@ -12,6 +13,7 @@ pub mod installer_output;
 pub mod logcat;
 pub mod native_libs;
 pub mod packages;
+pub mod partitions_fingerprint;
 pub mod permission;
 pub mod screen_layout;
 pub mod size_buckets;

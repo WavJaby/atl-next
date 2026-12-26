@@ -129,6 +129,7 @@ pub struct AppSpawn {
     /// atl-app-launcher's options for an app process ([`Request::launch`]).
     pub launch: Vec<String>,
     pub target_sdk: i32,
+    pub disabled_compat_changes: Vec<i64>,
     pub instruction_set: String,
     pub app_data_dir: String,
     /// The entry point and its arguments.
@@ -516,8 +517,17 @@ impl Broker {
             format!("--nice-name={}", app.nice_name),
             format!("--instruction-set={}", app.instruction_set),
             format!("--app-data-dir={}", app.app_data_dir),
-            app.class,
         ];
+        // startViaZygote (ZygoteProcess.java) omits an empty list
+        if !app.disabled_compat_changes.is_empty() {
+            let ids: Vec<String> = app
+                .disabled_compat_changes
+                .iter()
+                .map(i64::to_string)
+                .collect();
+            args.push(format!("--disabled-compat-changes={}", ids.join(",")));
+        }
+        args.push(app.class);
         args.extend(app.args);
         // checked before the plan is sent: a plan with no request would be the next request's
         let command = command(&args)?;

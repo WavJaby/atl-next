@@ -273,6 +273,9 @@ cc_library_static { name: "libsk", srcs: ["font.c"], system_shared_libs: [] }
 		if err := os.WriteFile(filepath.Join(g.out, "build.ninja"), []byte(ninja), 0o644); err != nil {
 			t.Fatal(err)
 		}
+		if err := g.writeGenFiles(); err != nil {
+			t.Fatal(err)
+		}
 		out, err := exec.Command("ninja", "-C", g.out).CombinedOutput()
 		if (err == nil) != c.links {
 			t.Errorf("version script %v, device link flags %v: linked = %v, want %v\n%s", c.script, c.deviceLink, err == nil, c.links, out)

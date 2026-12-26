@@ -52,6 +52,8 @@ pub struct StartRequest {
     pub package: String,
     /// The app's target SDK (zygote's `--target-sdk-version`).
     pub target_sdk: i32,
+    /// The compat changes the app runs without (zygote's `--disabled-compat-changes`).
+    pub disabled_compat_changes: Vec<i64>,
     /// A privileged app, its shared user's other members included (SELinuxMMAC.getSeInfo's `:privapp`): selects its SELinux domain.
     pub privileged: bool,
     /// The class run as `main` (zygote's `entryPoint`: android.app.ActivityThread).
@@ -674,6 +676,7 @@ mod tests {
             process_name: "com.example".into(),
             package: "com.example".into(),
             target_sdk: 36,
+            disabled_compat_changes: vec![],
             privileged: false,
             entry_point: "android.app.ActivityThread".into(),
             args: vec!["seq=1".into()],

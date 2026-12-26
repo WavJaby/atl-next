@@ -12,7 +12,7 @@
 //! 5. the zygote (AOSP init's `zygote` service: ZygoteInit with BOOTCLASSPATH from the environment, so ART boots from the boot image where `<ANDROID_ROOT>/framework/<isa>` holds one), then atl-system-services as uid 1000 with the packages and,
 //!    as its stdin, the process-control connection (atl_broker::control): it starts app processes (ActivityManager's ProcessList) as forks of the zygote and kills them, here. atld waits for its `services: ready`.
 //! 6. `--run-class`: a command as uid `--run-uid` (the shell), `am instrument` for example; its exit ends the run.
-//! 7. the control socket `<root>/control.sock` (serve_run_control): `stop` ends the run, `start <package>/<class>` is `am start`. An app process ending does not end the run: the services see its death.
+//! 7. the control socket `<root>/control.sock` (serve_run_control): `stop` ends the run, `start <package>[/<class>]` is a launcher's tap. An app process ending does not end the run: the services see its death.
 //!    Bound before any child starts, answered from here on: a connect never races a child's output, an early command waits.
 //!    Except with `--exit-with-last-app` (default with `--ui`): the services' `LastAppEnded` after the last app's window closed or it finished / exited 0 ends it ([`Host::last_app_ended`]).
 //!
@@ -49,6 +49,7 @@ use atl_broker::{
     AppProcess, AppSpawn, BinderPids, Broker, INSTALLER_UID, Link, Mount, Process, Right, Spawn,
     Zygote, ZygoteSpawn, gpu, to_log, tree_mounts,
 };
+use atl_data_root::holder::{CONTROL_SOCKET, ENDING, INSTALL_READY, READY, STOP_GRACE_MS};
 use atl_gralloc::node::{self, AllocatorTier, NodeSource, UDMABUF_DEVICE};
 use atl_gralloc::vintf;
 use atl_platform_host::pipewire_context;
@@ -81,6 +82,7 @@ mod desktop;
 mod host_props;
 mod inherit;
 mod installed_code;
+mod package_cache;
 mod processes;
 use processes::Processes;
 use serde::Deserialize;
@@ -197,7 +199,7 @@ struct Args {
     /// liblog's ANDROID_LOG_TAGS for every app process.
     #[arg(long, default_value = "*:i")]
     log_tags: OsString,
-    /// A package whose launcher activity the services start once they are up.
+    /// A package whose launcher activity (`<package>/<class>`: that one of its launcher activities) the services start once they are up.
     #[arg(long)]
     launch: Option<String>,
     /// The monitor the services start on (`WxH@hz,dpi,rotation`, atl_services_types::display_model), forwarded to atl-system-services; omitted, the desktop's first monitor (atl-platform-host,
@@ -430,19 +432,8 @@ fn load_seapp(files: &[(PathBuf, PathBuf)]) -> Result<atl_sepolicy::Seapp> {
     Ok(atl_sepolicy::Seapp::parse(&text)?)
 }
 
-/// The run's control socket, below the root (serve_run_control).
-const CONTROL_SOCKET: &str = "control.sock";
 /// How often the run checks that the services still run while it waits for its end: a dead services process is noticed within this.
 const SERVICES_POLL: Duration = Duration::from_millis(200);
-/// How long the services may take to register: servicemanager's start, then two addService round trips (well under a second measured by `xtask test binder`; libbinder waits 1 s
-/// per retry while the context manager is missing); 20 s for a loaded machine.
-const READY: Duration = Duration::from_secs(20);
-/// What each install session adds to the services' start (they install before registering): the installer measured 0.8-5.1 s cold (inst-m3/m5) plus staging copies of up to ~600 MB (an asset-pack split)
-/// at a slow disk's ~10 MB/s; a loaded machine's margin.
-const INSTALL_READY: Duration = Duration::from_secs(120);
-/// [`Args::stop_grace_ms`]'s default. A stop writes one line per counter key (tens) and exits: milliseconds; 2 s is a loaded machine's margin. The system processes stop in parallel, then the installer lane (one grace at most), then binderd,
-/// so a stop takes at most 3 graces: 6 s, inside `xtask remote run-apk`'s KILL_GRACE (10 s after the limit's TERM) and the harness's STOP_WAIT (10 s after `stop`).
-const STOP_GRACE_MS: u64 = 2_000;
 /// What atl-system-services prints once registered.
 const READY_LINE: &str = "services: ready";
 /// What atl-gralloc-allocator prints once registered: `gralloc: ready (<DRM node>)`.
@@ -1335,6 +1326,10 @@ struct Installd {
     scan_mounts: Vec<Mount>,
     /// the installed /data packages passed as `--data-package` (installed_code::data_packages): the only `/data/app/<name>` dirs a `Scan` may name
     data_packages: BTreeSet<String>,
+    /// the boot scan's parses of earlier starts
+    cache: package_cache::PackageCache,
+    /// what every installer run reads besides its package ([`package_cache::runtime_inputs`]); None: it could not be read, no parse is cached this start
+    runtime: Option<String>,
     /// staged sessions -> the uid they were staged for, and where
     staged: Mutex<BTreeMap<u32, Staged>>,
     /// scanned package dirs (Android paths) the installer parsed, not yet committed
@@ -1772,6 +1767,7 @@ impl Host {
 
     /// Request `Scan`: runs the installer over package dir `dir` (an Android path) where it lies: a preinstalled dir atl-services-types `system_packages::scan` finds in the root (parse only, no
     /// native-library root), or `/data/app/<name>` of a listed installed package (the boot-scan mode `--installed`, as an unchanged session: the install's ABI, no library copied).
+    /// A package the installer would read as at its last parse is served from the cache ([`package_cache`]), no installer started.
     /// The answer is the installer's end ([`InstallerEnd::scan_reply`]): the frames file, the parse verdict (`Refused`), or an error naming the package.
     fn scan(&self, dir: &str) -> Result<Response> {
         let i = &self.installd;
@@ -1779,13 +1775,15 @@ impl Host {
             .strip_prefix(DATA_APP)
             .and_then(|n| n.strip_prefix('/'))
             .filter(|n| i.data_packages.contains(*n));
-        let (tag, mounts, args): (String, Vec<Mount>, Vec<OsString>) = match data {
+        let (tag, host_dir, mounts, args): (String, PathBuf, Vec<Mount>, Vec<OsString>) = match data
+        {
             Some(name) => {
                 let host_dir = self.root.package(name, atl_data_root::Item::Apk);
                 let lib = Path::new(dir).join(LIB_DIR_NAME);
                 std::fs::create_dir_all(host_dir.join(LIB_DIR_NAME))?;
                 (
                     format!("data-{name}"),
+                    host_dir.clone(),
                     i.mounts
                         .iter()
                         .chain(&i.session_mounts)
@@ -1806,7 +1804,6 @@ impl Host {
                         .collect(),
                     [OsString::from("--installed")]
                         .into_iter()
-                        .chain(self.icon_option(dir, &host_dir, false)?)
                         .chain(i.options.iter().cloned())
                         .chain([OsString::from(dir), lib.into_os_string()])
                         .collect(),
@@ -1823,53 +1820,72 @@ impl Host {
                     })?;
                 (
                     index.to_string(),
+                    self.code_dir(dir),
                     i.mounts.iter().chain(&i.scan_mounts).cloned().collect(),
-                    self.icon_option(dir, &self.code_dir(dir), false)?
-                        .into_iter()
-                        .chain(i.options.iter().cloned())
+                    i.options
+                        .iter()
+                        .cloned()
                         .chain([OsString::from(dir)])
                         .collect(),
                 )
             }
         };
+        let icons = self.icon_option(dir, &host_dir, false)?;
+        let key = i.runtime.as_deref().and_then(|runtime| {
+            let args = args
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            package_cache::Key::of(dir, args, runtime, &host_dir)
+                .inspect_err(|e| log(format_args!("scan {dir}: not cached: {e:#}")))
+                .ok()
+        });
+        let icon_arg = icons.as_ref().map(|o| o.to_string_lossy());
         let frames = self
             .root
             .root
             .join("install")
             .join(format!("scan-{tag}.frames"));
-        let log_path = self.root.log(&format!("installer-scan-{tag}"));
-        let spawn = Spawn {
-            uid: INSTALLER_UID,
-            context_manager: false,
-            binder_pids: BinderPids::Sandbox,
-            context: INSTALLER_CONTEXT.to_owned(),
-            mounts,
-            links: vec![],
-            devices: vec![],
-            property_area: Some(self.root.properties()),
-            rights: None,
-            app_id: None,
-            program: i.installer.clone(),
-            args,
-            env: i.env.clone(),
-            cwd: None,
-            stdin: None,
-            stdout: std::fs::File::create(&frames)?.into(),
-            stderr: std::fs::File::create(&log_path)?.into(),
-        };
-        let start = Instant::now();
-        let mut p = self
-            .broker
-            .spawn_installer(spawn)
-            .with_context(|| format!("starting {}", i.installer.display()))?;
-        let status = p.child.wait()?;
-        let stderr = std::fs::read_to_string(&log_path).unwrap_or_default();
-        let end = InstallerEnd::of(&status, &stderr, &i.installer);
-        if matches!(end, InstallerEnd::Parsed) {
-            log(format_args!(
-                "scan {dir}: installer {} ms",
-                start.elapsed().as_millis()
-            ));
+        let end = i
+            .cache
+            .scan(key.as_ref(), icon_arg.as_deref(), &frames, || {
+                let log_path = self.root.log(&format!("installer-scan-{tag}"));
+                let spawn = Spawn {
+                    uid: INSTALLER_UID,
+                    context_manager: false,
+                    binder_pids: BinderPids::Sandbox,
+                    context: INSTALLER_CONTEXT.to_owned(),
+                    mounts,
+                    links: vec![],
+                    devices: vec![],
+                    property_area: Some(self.root.properties()),
+                    rights: None,
+                    app_id: None,
+                    program: i.installer.clone(),
+                    args: icons.iter().cloned().chain(args).collect(),
+                    env: i.env.clone(),
+                    cwd: None,
+                    stdin: None,
+                    stdout: std::fs::File::create(&frames)?.into(),
+                    stderr: std::fs::File::create(&log_path)?.into(),
+                };
+                let start = Instant::now();
+                let mut p = self
+                    .broker
+                    .spawn_installer(spawn)
+                    .with_context(|| format!("starting {}", i.installer.display()))?;
+                let status = p.child.wait()?;
+                let stderr = std::fs::read_to_string(&log_path).unwrap_or_default();
+                let end = InstallerEnd::of(&status, &stderr, &i.installer);
+                if end == InstallerEnd::Parsed {
+                    log(format_args!(
+                        "scan {dir}: installer {} ms",
+                        start.elapsed().as_millis()
+                    ));
+                }
+                Ok(end)
+            })?;
+        if end == InstallerEnd::Parsed {
             i.scanned
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1941,6 +1957,7 @@ impl Host {
                     code: dir.to_owned(),
                 },
             );
+        i.cache.committed();
         log(format_args!("scanned {package}: uid {uid}, code {dir}"));
         Ok(())
     }
@@ -2044,6 +2061,7 @@ fn property_area(
 /// A live app process: the zygote's child and its desktop contexts, held until its exit message ([`Host::app_ended`]).
 struct AppRecord {
     process: AppProcess,
+    package: String,
     _held: Held,
 }
 
@@ -2640,6 +2658,13 @@ impl Host {
         };
         let status = <ExitStatus as std::os::unix::process::ExitStatusExt>::from_raw(wait_status);
         log(format_args!("process {host_pid} ended: {status}"));
+        if !killed && !self.ending.load(Ordering::Acquire) {
+            // names the app: a start that dies before its first frame leaves no window, only this line
+            log(format_args!(
+                "{}: process {host_pid} ended by itself: {status}",
+                app.package
+            ));
+        }
         // who asked: the services' kill (`killed process`) and the run's end (`left at the end`) have their lines; any other signal came from no part of ATL
         if !killed
             && !self.ending.load(Ordering::Acquire)
@@ -2714,6 +2739,7 @@ impl Host {
                 Some(&req.package),
             ),
             target_sdk: req.target_sdk,
+            disabled_compat_changes: req.disabled_compat_changes.clone(),
             instruction_set: req.instruction_set.clone(),
             // ART's native bridge gets it as zygote's specialization hands it (patches/aosp/art 0003: its code cache there); ignored when no bridge is loaded
             app_data_dir: app_data_dir(&req.package),
@@ -2737,6 +2763,7 @@ impl Host {
                 process.host_pid,
                 AppRecord {
                     process,
+                    package: req.package.clone(),
                     _held: held,
                 },
             ))
@@ -2858,7 +2885,7 @@ impl Host {
 const REAP_WAIT: Duration = Duration::from_secs(2);
 
 impl Host {
-    /// The control command `start <package>/<class>`: atl-am as the shell uid (AID_SHELL), a startActivity with no caller app; waits for it. Its reply line, `ok <am line>` or `error <why>`.
+    /// The control command `start <package>[/<class>]`: atl-am as the shell uid (AID_SHELL), a startActivity with no caller app; waits for it. Its reply line, `ok <am line>` or `error <why>`.
     fn am_start(&self, component: &str) -> String {
         let Some(am) = &self.am else {
             return "error atld has no --am".to_owned();
@@ -2963,8 +2990,20 @@ impl Host {
     }
 }
 
+/// `start`'s reply: [`ENDING`] once the run's end has begun, also when it began under the start and failed it (its services went away): the client then waits for the root and starts an atld of its own.
+fn start_reply(ending: impl Fn() -> bool, start: impl FnOnce() -> String) -> String {
+    if ending() {
+        return ENDING.to_owned();
+    }
+    let reply = start();
+    if reply.starts_with("error") && ending() {
+        return ENDING.to_owned();
+    }
+    reply
+}
+
 /// The run's control socket, `<root>/control.sock` (maintainer decision 2026-11-06: the run ends on an explicit stop, not with an app): one command line per connection, one reply line.
-/// `stop` ends the run (reply `ok`); `start <package>/<class>` starts an activity as `am start` does ([`Host::am_start`]); `capture <package> <out>` writes the package's window picture to `out` ([`Host::capture`]). Anything else: `error unknown command`.
+/// `stop` ends the run (reply `ok`); `start <package>[/<class>]` starts an activity as `am start` does ([`Host::am_start`]; [`ENDING`] once the run's end has begun); `capture <package> <out>` writes the package's window picture to `out` ([`Host::capture`]). Anything else: `error unknown command`.
 fn serve_run_control(host: Arc<Host>, listener: UnixListener) {
     for conn in listener.incoming() {
         let Ok(mut conn) = conn else { continue };
@@ -2980,7 +3019,10 @@ fn serve_run_control(host: Arc<Host>, listener: UnixListener) {
                 "ok".to_owned()
             }
             ("start", component) if !component.is_empty() => {
-                let reply = host.am_start(component);
+                let reply = start_reply(
+                    || host.ending.load(Ordering::Acquire),
+                    || host.am_start(component),
+                );
                 log(format_args!("control: start {component}: {reply}"));
                 reply
             }
@@ -3368,6 +3410,17 @@ fn run(a: &Args) -> Result<ExitCode> {
         log(format_args!("{}: {m}", host_props::HOST_VENDOR_PROP));
     }
     let mut defaults = property_area(a, &r, &placed, tier, &host_vendor.props)?;
+    // the installer's property area as written: the probes below add to the run's area only
+    let installer_props: Vec<String> = defaults.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    let fingerprint = atl_services_types::partitions_fingerprint::partitions_fingerprint(|key| {
+        Ok::<_, std::convert::Infallible>(
+            defaults
+                .iter()
+                .rev()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone()),
+        )
+    })?;
     let boot = system_layout(a, &r, &placed)?;
     let fonts = font_layout(a, &r)?;
     vintf_layout(a, &r)?;
@@ -3445,6 +3498,7 @@ fn run(a: &Args) -> Result<ExitCode> {
     // /system and /vendor link to (boot jars, framework-res, shared libraries, --file sources)
     let mut shared_ro: Vec<Mount> = atl_broker::library_path_mounts(&a.lib_path)?;
     shared_ro.extend(atl_broker::tree_mounts(&a.art_root)?);
+    let art_and_libraries: Vec<PathBuf> = shared_ro.iter().map(|m| m.host.clone()).collect();
     // by host path, read-only: the system dir's keyboard maps (--keychars, under it)
     let system_dir = r.system();
     let linked: Vec<&Path> = std::iter::once(a.framework_res.as_path())
@@ -4215,6 +4269,40 @@ fn run(a: &Args) -> Result<ExitCode> {
         a.follow_desktop_theme,
         &atl_platform_host::PlatformColorScheme,
     );
+    let installer_env: Vec<(OsString, OsString)> = art_env(&a.art_root, &lib, &a.log_tags)
+        .into_iter()
+        .chain([(PROPERTY_AREA_ENV.into(), PROPERTY_AREA.into())])
+        .collect();
+    let cache = package_cache::PackageCache::open(&r.data_root, &fingerprint);
+    // the installer's whole view but the packages: its environment, the property area, its program with the libraries it finds, the ART root, the jars, framework-res and its overlays
+    let runtime = {
+        let start = Instant::now();
+        let runtime = package_cache::runtime_inputs(
+            installer_env
+                .iter()
+                .map(|(k, v)| format!("{}={}", k.to_string_lossy(), v.to_string_lossy()))
+                .chain(installer_props),
+            [&a.installer, &a.installer_class_path, &a.framework_res]
+                .into_iter()
+                .chain(&a.boot_jars)
+                .chain(&art_and_libraries)
+                .map(|p| (p.clone(), p.clone()))
+                // static overlays of `android` (OverlayConfig, read by the first AssetManager): a system scan's view shows them
+                .chain(
+                    std::iter::once((r.system(), SYSTEM))
+                        .chain(r.package_partitions())
+                        .map(|(host, at)| (Path::new(at).join("overlay"), host.join("overlay")))
+                        .filter(|(_, host)| host.exists()),
+                ),
+        )
+        .inspect_err(|e| log(format_args!("package cache: off: {e:#}")))
+        .ok();
+        log(format_args!(
+            "package cache: runtime read in {} ms",
+            start.elapsed().as_millis()
+        ));
+        runtime
+    };
     let host = Arc::new(Host {
         seapp: load_seapp(&placed)?,
         app_env,
@@ -4265,10 +4353,7 @@ fn run(a: &Args) -> Result<ExitCode> {
             installer: a.installer.clone(),
             options: installer_options(&a.boot_jars, &a.installer_class_path, a.partial_multi_arch),
             // ART's environment with the property area at bionic's default path, where the profile mounts it (as the app profile does)
-            env: art_env(&a.art_root, &lib, &a.log_tags)
-                .into_iter()
-                .chain([(PROPERTY_AREA_ENV.into(), PROPERTY_AREA.into())])
-                .collect(),
+            env: installer_env,
             mounts: {
                 let mut m = tree_mounts(&a.art_root)?;
                 m.extend(
@@ -4297,6 +4382,8 @@ fn run(a: &Args) -> Result<ExitCode> {
                 .chain(partitions_dir.as_deref().map(ro_at_own_path))
                 .collect(),
             data_packages: data_packages.iter().cloned().collect(),
+            cache,
+            runtime,
             staged: Mutex::new(BTreeMap::new()),
             scanned: Mutex::new(BTreeSet::new()),
             committed: Mutex::new(BTreeMap::new()),
@@ -4497,6 +4584,8 @@ fn run(a: &Args) -> Result<ExitCode> {
                 * u32::try_from(a.packages.len() + system_packages::scan(&r.root)?.dirs.len())?,
     )?;
     log(format_args!("services ready"));
+    // the boot scan is over before the services report ready
+    log(format_args!("{}", host.installd.cache.summary()));
 
     if let (Some(class), Some(uid), Some(name)) = (&a.run_class, a.run_uid, &a.run_name) {
         let boot: Vec<String> = host.boot.iter().cloned().chain(run_boot).collect();
@@ -5184,6 +5273,26 @@ mod tests {
         );
         assert_eq!(cpuinfo_mount(&cpuinfo, Some("x86_64")), None);
         assert_eq!(cpuinfo_mount(&cpuinfo, None), None);
+    }
+
+    /// `start` answers `ending`, and starts nothing, once the end has begun; a start the end overtook too; a refusal of a run that goes on, and a start that made it, keep their own reply.
+    #[test]
+    fn a_start_on_an_ending_run_answers_ending() {
+        let ran = std::cell::Cell::new(false);
+        let start = |reply: &'static str| {
+            let ran = &ran;
+            move || {
+                ran.set(true);
+                reply.to_owned()
+            }
+        };
+        assert_eq!(start_reply(|| true, start("ok")), "ending");
+        assert!(!ran.get());
+        assert_eq!(start_reply(|| ran.get(), start("error atl-am")), "ending");
+        assert!(ran.get());
+        assert_eq!(start_reply(|| false, start("error atl-am")), "error atl-am");
+        ran.set(false);
+        assert_eq!(start_reply(|| ran.get(), start("ok am")), "ok am");
     }
 
     /// The last-app rule: a death once the run's end has begun is atld's own teardown (`kill_apps`), not the last app's outcome; with `stop` it logged `not a normal end` after `control: stop`.

@@ -37,6 +37,7 @@ pub mod display_rotation;
 pub mod ducking;
 pub mod focus;
 pub mod ime_bind;
+pub mod install_source;
 pub mod memory_levels;
 pub mod night;
 pub mod observer_rules;

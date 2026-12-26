@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.view.inputmethod.EditorInfo (view/inputmethod/EditorInfo.java writeToParcel:1349-1384 / CREATOR:1389-1425): the focused editor's attributes, which
 //! IInputMethodManager.startInputOrWindowGainedFocusAsync carries on every window focus gain (InputMethodManager.startInputInner). Every field is modelled; text fields are plain
-//! CharSequences (Spanned text is refused by `r_char_sequence`). Nested forms: autofillId is writeParcelable (class name String16, -1 for null, then AutofillId.writeToParcel:300-311),
+//! CharSequences (Spanned text is read as its text: `r_char_sequence` drops the spans). Nested forms: autofillId is writeParcelable (class name String16, -1 for null, then AutofillId.writeToParcel:300-311),
 //! hintLocales LocaleList.writeToParcel (one String8 language-tag list; null is written as the empty list, so a read empty list stays ""), targetInputMethodUser UserHandle.writeToParcel
 //! (the user id, USER_NULL for null). The stylus-handwriting boolean exists only when READ_ONLY flag android.view.inputmethod.editorinfo_handwriting_enabled is true.
 

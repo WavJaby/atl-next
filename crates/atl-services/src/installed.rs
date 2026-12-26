@@ -3,11 +3,13 @@
 //! All or nothing: a frame defect, a parcel a codec refuses, bytes left after a value, a missing or second PackageInfo or uses-library frame, or an intents frame naming no component of its kind is an error naming it.
 
 use std::fmt;
+use std::sync::Arc;
 
 use atl_parcelables::android::accounts::AuthenticatorDescription;
 use atl_parcelables::android::content::Intent;
 use atl_parcelables::android::content::pm::{PackageInfo, PackageManager_Property};
 use atl_parcelables::parts::{ParsedIntentInfo, Part, r_typed_list};
+use atl_services_types::compositor_registry::Splash;
 use atl_services_types::installer_output::{FrameError, Kind, frames};
 use binder::StatusCode;
 use binder::binder_impl::{Parcel, UnstructuredParcelable};
@@ -164,6 +166,23 @@ pub struct LauncherActivity {
     pub labels: Vec<(String, String)>,
     /// PNG; None when the installer ran without `--launcher-icons`
     pub icon: Option<Vec<u8>>,
+    /// The theme's starting window, when eligible.
+    pub splash: Option<StartingWindow>,
+}
+
+/// A launcher activity's starting window, as its theme gives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartingWindow {
+    /// windowDisablePreview: no starting window when an app starts the activity
+    pub disable_preview: bool,
+    pub splash: Arc<Splash>,
+}
+
+impl StartingWindow {
+    /// What a start shows. `by_app`: another app's start; the desktop's launch is Android's Home or SystemUI source, which shows it whatever the theme asks (ActivityRecord#validateStartingWindowTheme).
+    pub fn shown(&self, by_app: bool) -> Option<Arc<Splash>> {
+        (!(by_app && self.disable_preview)).then(|| Arc::clone(&self.splash))
+    }
 }
 
 /// One authenticator: the service that declares it and the description read from its XML.
@@ -421,7 +440,7 @@ pub fn decode(data: &[u8]) -> Result<Installed, DecodeError> {
                     },
                 ));
             }
-            Value::Launcher(name, enabled, labels) => {
+            Value::Launcher(name, enabled, labels, splash) => {
                 let bad = || DecodeError::BadLauncher {
                     frame,
                     kind: f.kind,
@@ -448,6 +467,7 @@ pub fn decode(data: &[u8]) -> Result<Installed, DecodeError> {
                         enabled,
                         labels,
                         icon: None,
+                        splash,
                     },
                 ));
             }
@@ -614,11 +634,12 @@ enum Value {
     Intents(Option<String>, Vec<Option<ParsedIntentInfo>>),
     Fields(Box<Fields>),
     Authenticator(Option<String>, Box<AuthenticatorDescription>),
-    /// class name, enabled, (locale, label) pairs (None: a negative count)
+    /// class name, enabled, (locale, label) pairs (None: a negative count), starting window
     Launcher(
         Option<String>,
         bool,
         Option<Vec<(Option<String>, Option<String>)>>,
+        Option<StartingWindow>,
     ),
     Icon(Option<String>, Option<Vec<u8>>),
     SeeThrough(Option<Vec<Option<String>>>),
@@ -665,7 +686,21 @@ fn read(p: &Parcel, kind: Kind) -> Result<Value, StatusCode> {
                 ),
                 Err(_) => None,
             };
-            Value::Launcher(name, enabled, labels)
+            let splash = if b.read::<bool>()? {
+                let disable_preview = b.read()?;
+                let background: i32 = b.read()?;
+                Some(StartingWindow {
+                    disable_preview,
+                    splash: Arc::new(Splash {
+                        background: background as u32,
+                        icon_dp: b.read()?,
+                        icon: b.read()?,
+                    }),
+                })
+            } else {
+                None
+            };
+            Value::Launcher(name, enabled, labels, splash)
         }
         Kind::LauncherIcon => Value::Icon(b.read()?, b.read()?),
         // a count, then writeString each: the layout of writeStringList
@@ -1024,7 +1059,7 @@ mod tests {
         assert!(with("com.example.app.Gone").is_err());
     }
 
-    /// A LauncherActivity frame as the installer writes it (installer_output): name, enabled, then (locale, label) pairs.
+    /// A LauncherActivity frame as the installer writes it (installer_output): name, enabled, (locale, label) pairs, no starting window.
     fn launcher_frame(out: &mut Vec<u8>, name: &str, enabled: bool, labels: &[(&str, &str)]) {
         let mut p = Parcel::new();
         p.write(name).expect("name");
@@ -1035,7 +1070,45 @@ mod tests {
             p.write(*locale).expect("locale");
             p.write(*label).expect("label");
         }
+        p.write(&false).expect("splash presence");
         write_frame(out, Kind::LauncherActivity, &p.marshal().expect("marshal")).expect("frame");
+    }
+
+    /// The frame's starting window: windowDisablePreview is carried, and withholds the splash from an app's start only.
+    #[test]
+    fn a_disabled_preview_counts_for_an_apps_start_only() {
+        for disable_preview in [false, true] {
+            let mut p = Parcel::new();
+            p.write("com.example.app.Main").expect("name");
+            p.write(&true).expect("enabled");
+            p.write(&1i32).expect("labels");
+            p.write("").expect("default locale");
+            p.write("App").expect("default label");
+            p.write(&true).expect("splash presence");
+            p.write(&disable_preview).expect("disable preview");
+            p.write(&(0xFF20_6090_u32 as i32)).expect("background");
+            p.write(&192i32).expect("icon dp");
+            p.write(&Some(vec![1u8, 2, 3])).expect("icon");
+            let mut out = output(&package_bytes());
+            write_frame(
+                &mut out,
+                Kind::LauncherActivity,
+                &p.marshal().expect("marshal"),
+            )
+            .expect("frame");
+            let installed = decode(&out).expect("decode");
+            let window = installed.launcher[0]
+                .splash
+                .as_ref()
+                .expect("starting window");
+            let splash = Splash {
+                background: 0xFF20_6090,
+                icon_dp: 192,
+                icon: Some(vec![1, 2, 3]),
+            };
+            assert_eq!(window.shown(false).as_deref(), Some(&splash));
+            assert_eq!(window.shown(true).is_none(), disable_preview);
+        }
     }
 
     fn icon_frame(out: &mut Vec<u8>, name: &str, png: &[u8]) {
@@ -1062,6 +1135,7 @@ mod tests {
                     ("de".into(), "Anwendung".into())
                 ],
                 icon: None,
+                splash: None,
             }]
         );
         // 5 bytes: the byte array's padding to 4 must be consumed with it

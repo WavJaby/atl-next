@@ -29,6 +29,7 @@ use atl_services::package_state::PackageUserStates;
 use atl_services::packages::{PackageRecord, PackageTable, Packages, Permissions};
 use atl_services::process_control::ControlSocket;
 use atl_services::ui_agents::UiAgents;
+use atl_services_types::compat_config::CompatConfig;
 use atl_services_types::compositor_registry;
 use atl_services_types::default_permissions::DefaultGrants;
 use atl_services_types::display_model::{Declaration, DisplayModel};
@@ -59,7 +60,7 @@ struct Args {
     /// Omitted: that state is kept in memory only and starts empty.
     #[arg(long)]
     system_dir: Option<PathBuf>,
-    /// A package whose launcher activity starts once the services are up (the stand-in for a home screen tap at boot; later starts come as startActivity with no caller app, `atl-am`).
+    /// A package whose launcher activity (`<package>/<class>`: that one of its launcher activities) starts once the services are up (the stand-in for a home screen tap at boot; later starts come as startActivity with no caller app, `atl-am`).
     #[arg(long)]
     launch: Option<String>,
     /// The monitor the services start on (`WxH@hz,dpi,rotation`, display_model.rs), until a window reports its own. Omitted: the model's default.
@@ -397,6 +398,11 @@ fn main() -> Result<()> {
         Some(root) => SystemConfig::read(root)?,
         None => SystemConfig::default(),
     };
+    // the platform's compat changes: each app process starts with the ones its target SDK disables
+    let compat = match &a.partitions {
+        Some(root) => CompatConfig::read(root)?,
+        None => CompatConfig::default(),
+    };
     // the partitions' default-permissions files (DefaultPermissionGrantPolicy's exceptions), applied to the boot's permission states
     let default_grants = match &a.partitions {
         Some(root) => DefaultGrants::read(root)?,
@@ -412,7 +418,8 @@ fn main() -> Result<()> {
     // one appId pool across the scans and the sessions, system packages first (PMS's boot order), rebuilt from packages.json (Settings.readLPw)
     let mut identity = identity(a.system_dir.as_deref(), &a.data_packages)?;
     // PMS's upgrade check (PackageManagerService.java:2242-2246): the partitions' fingerprint against the stored one; the new value is saved with the boot's publish
-    let fingerprint = package_settings::partitions_fingerprint(system_property)?;
+    let fingerprint =
+        atl_services_types::partitions_fingerprint::partitions_fingerprint(system_property)?;
     let upgraded_from = identity.settings.take_upgrade(&fingerprint);
     if let Some(old) = &upgraded_from {
         writeln!(
@@ -512,6 +519,7 @@ fn main() -> Result<()> {
         notices.clone(),
         a.hw_timeouts,
         implicit_broadcasts,
+        compat,
         Arc::clone(&power_save),
     );
     // the desktop's colour scheme while apps run: atld answers each wait at the next change (control `NightChange`, its own lane), and the activity manager tells the apps as the global configuration changes (UiModeManagerService)
@@ -578,7 +586,11 @@ fn main() -> Result<()> {
             a.autostart.len()
         )?;
     }
-    if let Some(package) = &a.launch
+    let launch = a.launch.as_deref().map(|l| match l.split_once('/') {
+        Some((package, class)) => (package, Some(class)),
+        None => (l, None),
+    });
+    if let Some((package, _)) = launch
         && table.snapshot().by_name(package).is_none()
     {
         bail!("--launch {package}: not an installed package");
@@ -1288,9 +1300,9 @@ fn main() -> Result<()> {
     // the start-time broadcasts: the install's package broadcasts, then the boot ones (UserController's order); processes are ready here, so no before-boot flag
     activity.package_broadcasts(&installed.reports, &installed.audience, &package_monitors);
     activity.boot_completed();
-    if let Some(package) = &a.launch {
+    if let Some((package, class)) = launch {
         activity
-            .start_launcher(package)
+            .start_launcher(package, class)
             .map_err(anyhow::Error::msg)?;
     }
     ProcessState::join_thread_pool();

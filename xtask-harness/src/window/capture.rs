@@ -71,7 +71,7 @@ const KEY_F11: u32 = 87;
 const ARMED_LINE: &str = "destroy delay armed";
 const DELAYED_LINE: &str = "onDestroy delayed ms=";
 /// The composer's line when it brought a Task's open window to front (atl-composer ui_window.rs `raise_existing`), after `atl-composer: ui: task <n>`.
-const TO_FRONT_LINE: &str = " to front";
+pub(crate) const TO_FRONT_LINE: &str = " to front";
 /// How long the relaunched fixture may take to draw: a cold start under load (ime.rs `RELAUNCH_WAIT`: 8 s on a loaded host, 2026-11-21).
 const DRAW_AFTER_START_WAIT: Duration = Duration::from_secs(20);
 /// How long the close waits for the services' line: one GTK dispatch plus one binder transaction; generous for a loaded host.

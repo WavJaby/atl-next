@@ -13,6 +13,8 @@ use atl_services_types::installer_output::{Kind, write_frame};
 use super::Parsed;
 use crate::ffi::{JClass, JMethod, JObject, JValue, Vm};
 
+mod splash;
+
 const MAIN: &str = "android.intent.action.MAIN";
 const LAUNCHER: &str = "android.intent.category.LAUNCHER";
 /// DisplayMetrics.DENSITY_XXXHIGH: the largest launcher density, so a bitmap icon is scaled down rather than up.
@@ -109,6 +111,7 @@ impl Parsed {
 /// One candidate's ActivityInfo fields; object fields are local references of the caller's frame.
 struct Activity {
     name: JObject,
+    theme: i32,
     enabled: bool,
     non_localized: JObject,
     label_res: i32,
@@ -174,6 +177,7 @@ impl Infos {
         let non_localized = vm.field(ai, c"nonLocalizedLabel", c"Ljava/lang/CharSequence;")?;
         let label_res = vm.field(ai, c"labelRes", c"I")?;
         let icon_res = vm.method(ai, c"getIconResource", c"()I", false)?;
+        let theme_res = vm.method(ai, c"getThemeResource", c"()I", false)?;
         let mut activities = Vec::with_capacity(names.len());
         for i in 0..vm.array_len(list)? {
             let info = vm.array_get(list, i)?;
@@ -184,6 +188,7 @@ impl Infos {
             }
             activities.push(Activity {
                 name: java_name,
+                theme: vm.call_int(info, theme_res, &[], "ActivityInfo.getThemeResource")?,
                 enabled: vm.bool_field(info, enabled)?,
                 non_localized: vm.object_field(info, non_localized)?,
                 label_res: vm.int_field(info, label_res)?,
@@ -327,10 +332,12 @@ impl Res {
                 Ok(())
             })?;
         }
-        for p in parcels {
+        self.set_locale(vm, NO_LOCALE)?;
+        for (activity, p) in info.activities.iter().zip(parcels) {
+            vm.frame(|| splash::write(vm, self.res, activity, &parcel, p))?;
             write_frame(out, Kind::LauncherActivity, &parcel.finish(vm, p)?)?;
         }
-        self.set_locale(vm, NO_LOCALE)
+        Ok(())
     }
 
     /// One LauncherIcon frame per activity (LauncherActivityInfo.getIcon: the icon resource, else the default activity icon).
@@ -503,8 +510,15 @@ impl ParcelWriter {
     }
 }
 
-/// `res.getDrawableForDensity(icon, 640)` on an ARGB_8888 Bitmap, `compress(PNG)`: the Java `byte[]`. An AdaptiveIconDrawable applies `config_icon_mask` in `draw`.
+/// The PNG of icon resource `icon` at `px` x `px`: the Java `byte[]`. An AdaptiveIconDrawable applies `config_icon_mask` in `draw`.
 fn png(vm: &Vm, res: JObject, icon: i32, px: i32) -> Result<JObject> {
+    let raster = Raster::new(vm, px, px)?;
+    raster.draw(icon_drawable(vm, res, icon)?, [0, 0, px, px])?;
+    raster.png()
+}
+
+/// `res.getDrawableForDensity(icon, 640)`.
+fn icon_drawable(vm: &Vm, res: JObject, icon: i32) -> Result<JObject> {
     let resources = vm.find_class(c"android/content/res/Resources")?;
     let get = vm.method(
         resources,
@@ -519,92 +533,142 @@ fn png(vm: &Vm, res: JObject, icon: i32, px: i32) -> Result<JObject> {
         "Resources.getDrawableForDensity",
     )?;
     ensure!(!drawable.is_null(), "no drawable");
-    let config = vm.find_class(c"android/graphics/Bitmap$Config")?;
-    let value_of = vm.method(
-        config,
-        c"valueOf",
-        c"(Ljava/lang/String;)Landroid/graphics/Bitmap$Config;",
-        true,
-    )?;
-    let argb = vm.new_string("ARGB_8888")?;
-    let config = vm.call_static_object(
-        config,
-        value_of,
-        &[JValue { l: argb }],
-        "Bitmap.Config.valueOf",
-    )?;
-    let bitmap_class = vm.find_class(c"android/graphics/Bitmap")?;
-    let create = vm.method(
-        bitmap_class,
-        c"createBitmap",
-        c"(IILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;",
-        true,
-    )?;
-    let bitmap = vm.call_static_object(
-        bitmap_class,
-        create,
-        &[JValue { i: px }, JValue { i: px }, JValue { l: config }],
-        "Bitmap.createBitmap",
-    )?;
-    let canvas_class = vm.find_class(c"android/graphics/Canvas")?;
-    let init = vm.method(
-        canvas_class,
-        c"<init>",
-        c"(Landroid/graphics/Bitmap;)V",
-        false,
-    )?;
-    let canvas = vm.new_object(canvas_class, init, &[JValue { l: bitmap }], "new Canvas")?;
-    let drawable_class = vm.find_class(c"android/graphics/drawable/Drawable")?;
-    let bounds = vm.method(drawable_class, c"setBounds", c"(IIII)V", false)?;
-    vm.call_void_with(
-        drawable,
-        bounds,
-        &[
-            JValue { i: 0 },
-            JValue { i: 0 },
-            JValue { i: px },
-            JValue { i: px },
-        ],
-        "Drawable.setBounds",
-    )?;
-    let draw = vm.method(
-        drawable_class,
-        c"draw",
-        c"(Landroid/graphics/Canvas;)V",
-        false,
-    )?;
-    vm.call_void_with(drawable, draw, &[JValue { l: canvas }], "Drawable.draw")?;
-    let format = vm.find_class(c"android/graphics/Bitmap$CompressFormat")?;
-    let value_of = vm.method(
-        format,
-        c"valueOf",
-        c"(Ljava/lang/String;)Landroid/graphics/Bitmap$CompressFormat;",
-        true,
-    )?;
-    let png = vm.new_string("PNG")?;
-    let format = vm.call_static_object(
-        format,
-        value_of,
-        &[JValue { l: png }],
-        "CompressFormat.valueOf",
-    )?;
-    let stream = vm.find_class(c"java/io/ByteArrayOutputStream")?;
-    let init = vm.method(stream, c"<init>", c"()V", false)?;
-    let bytes = vm.new_object(stream, init, &[], "new ByteArrayOutputStream")?;
-    let compress = vm.method(
-        bitmap_class,
-        c"compress",
-        c"(Landroid/graphics/Bitmap$CompressFormat;ILjava/io/OutputStream;)Z",
-        false,
-    )?;
-    // quality is ignored by PNG (lossless)
-    let ok = vm.call_bool_with(
-        bitmap,
-        compress,
-        &[JValue { l: format }, JValue { i: 100 }, JValue { l: bytes }],
-        "Bitmap.compress",
-    )?;
-    ensure!(ok, "Bitmap.compress(PNG) returned false");
-    let to_array = vm.method(stream, c"toByteArray", c"()[B", false)?;
-    vm.call_object(bytes, to_array, &[], "toByteArray")
+    Ok(drawable)
+}
+
+/// An ARGB_8888 Bitmap and the Canvas on it.
+struct Raster<'a> {
+    vm: &'a Vm,
+    bitmap: JObject,
+    canvas: JObject,
+    width: i32,
+    height: i32,
+}
+
+impl<'a> Raster<'a> {
+    fn new(vm: &'a Vm, width: i32, height: i32) -> Result<Self> {
+        let config = vm.find_class(c"android/graphics/Bitmap$Config")?;
+        let value_of = vm.method(
+            config,
+            c"valueOf",
+            c"(Ljava/lang/String;)Landroid/graphics/Bitmap$Config;",
+            true,
+        )?;
+        let argb = vm.new_string("ARGB_8888")?;
+        let config = vm.call_static_object(
+            config,
+            value_of,
+            &[JValue { l: argb }],
+            "Bitmap.Config.valueOf",
+        )?;
+        let bitmap_class = vm.find_class(c"android/graphics/Bitmap")?;
+        let create = vm.method(
+            bitmap_class,
+            c"createBitmap",
+            c"(IILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;",
+            true,
+        )?;
+        let bitmap = vm.call_static_object(
+            bitmap_class,
+            create,
+            &[
+                JValue { i: width },
+                JValue { i: height },
+                JValue { l: config },
+            ],
+            "Bitmap.createBitmap",
+        )?;
+        let canvas_class = vm.find_class(c"android/graphics/Canvas")?;
+        let init = vm.method(
+            canvas_class,
+            c"<init>",
+            c"(Landroid/graphics/Bitmap;)V",
+            false,
+        )?;
+        let canvas = vm.new_object(canvas_class, init, &[JValue { l: bitmap }], "new Canvas")?;
+        Ok(Raster {
+            vm,
+            bitmap,
+            canvas,
+            width,
+            height,
+        })
+    }
+
+    /// `drawable.setBounds(left, top, right, bottom)`.
+    fn set_bounds(&self, drawable: JObject, bounds: [i32; 4]) -> Result<()> {
+        let class = self.vm.find_class(c"android/graphics/drawable/Drawable")?;
+        let set = self.vm.method(class, c"setBounds", c"(IIII)V", false)?;
+        self.vm.call_void_with(
+            drawable,
+            set,
+            &bounds.map(|i| JValue { i }),
+            "Drawable.setBounds",
+        )
+    }
+
+    fn draw(&self, drawable: JObject, bounds: [i32; 4]) -> Result<()> {
+        self.set_bounds(drawable, bounds)?;
+        let class = self.vm.find_class(c"android/graphics/drawable/Drawable")?;
+        let draw = self
+            .vm
+            .method(class, c"draw", c"(Landroid/graphics/Canvas;)V", false)?;
+        self.vm.call_void_with(
+            drawable,
+            draw,
+            &[JValue { l: self.canvas }],
+            "Drawable.draw",
+        )
+    }
+
+    /// The pixels, row by row, as colour ints (straight alpha).
+    fn pixels(&self) -> Result<Vec<i32>> {
+        let (vm, w, h) = (self.vm, self.width, self.height);
+        let class = vm.find_class(c"android/graphics/Bitmap")?;
+        let get = vm.method(class, c"getPixels", c"([IIIIIII)V", false)?;
+        let array = vm.new_ints(&vec![0; usize::try_from(w * h)?])?;
+        let ints = [0, w, 0, 0, w, h].map(|i| JValue { i });
+        let args: Vec<JValue> = std::iter::once(JValue { l: array }).chain(ints).collect();
+        vm.call_void_with(self.bitmap, get, &args, "Bitmap.getPixels")?;
+        vm.ints(array)
+    }
+
+    /// `compress(PNG)`: the Java `byte[]`.
+    fn png(&self) -> Result<JObject> {
+        let (vm, bitmap) = (self.vm, self.bitmap);
+        let bitmap_class = vm.find_class(c"android/graphics/Bitmap")?;
+        let format = vm.find_class(c"android/graphics/Bitmap$CompressFormat")?;
+        let value_of = vm.method(
+            format,
+            c"valueOf",
+            c"(Ljava/lang/String;)Landroid/graphics/Bitmap$CompressFormat;",
+            true,
+        )?;
+        let png = vm.new_string("PNG")?;
+        let format = vm.call_static_object(
+            format,
+            value_of,
+            &[JValue { l: png }],
+            "CompressFormat.valueOf",
+        )?;
+        let stream = vm.find_class(c"java/io/ByteArrayOutputStream")?;
+        let init = vm.method(stream, c"<init>", c"()V", false)?;
+        let bytes = vm.new_object(stream, init, &[], "new ByteArrayOutputStream")?;
+        let compress = vm.method(
+            bitmap_class,
+            c"compress",
+            c"(Landroid/graphics/Bitmap$CompressFormat;ILjava/io/OutputStream;)Z",
+            false,
+        )?;
+        // quality is ignored by PNG (lossless)
+        let ok = vm.call_bool_with(
+            bitmap,
+            compress,
+            &[JValue { l: format }, JValue { i: 100 }, JValue { l: bytes }],
+            "Bitmap.compress",
+        )?;
+        ensure!(ok, "Bitmap.compress(PNG) returned false");
+        let to_array = vm.method(stream, c"toByteArray", c"()[B", false)?;
+        vm.call_object(bytes, to_array, &[], "toByteArray")
+    }
 }

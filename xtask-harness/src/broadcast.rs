@@ -664,6 +664,11 @@ const ABORT_RESULT_KIND: &str = "AtlBcast: abort resultTo ";
 const ALARM_START_KIND: &str = "AtlBcast: control start ";
 /// Main.java: `exact pending set ok` or `exact pending denied: ..`.
 const EXACT_KIND: &str = "AtlBcast: exact pending ";
+/// PkgRecv.java (observer) and Recv.java: `unflagged pending ok` or `unflagged pending refused: ..`.
+const UNFLAGGED_PENDING_KIND: &str = "AtlBcast: unflagged pending ";
+const UNFLAGGED_PENDING_OK: &str = "AtlBcast: unflagged pending ok";
+/// PendingIntent.checkPendingIntent's message (PendingIntent.java), package first.
+const UNFLAGGED_PENDING_REFUSED: &str = "AtlBcast: unflagged pending refused: com.example.atlbcastrecv: Targeting S+ (version 31 and above) requires that one of FLAG_IMMUTABLE or FLAG_MUTABLE be specified";
 const CAN_SCHEDULE_KIND: &str = "AtlBcast: can schedule exact=";
 /// Main.java: `prioritized set ok`, `prioritized denied: ..` or `prioritized error ..`.
 const PRIORITIZED_KIND: &str = "AtlBcast: prioritized ";
@@ -868,6 +873,11 @@ fn run_checks<'a>(
         .clean(fresh_sender.len() <= 1 && fresh_recv.len() <= 1)
         .clean(fresh_sender.iter().chain(&fresh_recv).all(fresh_row))
         .clean(!matches!((fresh_sender.first(), recv_uid), (Some(a), Some(b)) if a.uid == b)),
+        // both sides of one target-SDK-gated compat change (PlatformCompat.getDisabledChanges per app)
+        Check::new("a PendingIntent without a mutability flag is allowed for the targetSdk 25 app")
+            .line(r1, obs1, UNFLAGGED_PENDING_KIND, UNFLAGGED_PENDING_OK),
+        Check::new("a PendingIntent without a mutability flag is refused for the targetSdk 36 app")
+            .line(r1, r, UNFLAGGED_PENDING_KIND, UNFLAGGED_PENDING_REFUSED),
         Check::new(
             "fresh install: the restricted receiver got no package broadcast (its own ADDED is skipped as its package's own; the others are restricted for a target-36 receiver)",
         )

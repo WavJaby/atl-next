@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- `xtask test window` stage splash. Main holds its first frame back so its starting window can be looked at and resized, then starts Dying in a process and a Task of its own, which ends before it draws. Dying is a launcher entry too: only those carry a starting window. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.example.atlsplash"
+    android:versionCode="1"
+    android:versionName="1.0">
+
+    <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="36" />
+
+    <application android:label="ATL splash test">
+        <activity android:name=".Main" android:exported="true" android:configChanges="orientation|screenLayout|screenSize|smallestScreenSize" android:hardwareAccelerated="false"
+            android:theme="@style/Splash">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <activity android:name=".Dying" android:exported="true" android:process=":dying" android:taskAffinity="com.example.atlsplash.dying"
+            android:theme="@style/Dying">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

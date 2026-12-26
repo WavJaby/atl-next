@@ -29,6 +29,10 @@
 //! run 3 gives B then A: the same uids. Uids are read from atld's log (`installed|scanned <pkg>: uid N`), never predicted. Lock row: a second atld on R while run 2 holds it exits non-zero
 //! naming the holder's pid. `--break-no-store` removes R's `system/packages.json` after run 1: run 2's uids must differ.
 //!
+//! The rescan arm ([`rescan`], installer-scan S3): three starts on one data root, the fixture in /product (the root's `partitions/`) and the other package's code in /data/app, one staged runtime (staging copies files anew, which the cache takes for a changed runtime). Start 1 parses every package. Start 2
+//! finds nothing changed: no installer starts, and the package table is start 1's. Start 3 has neither package's dir: both are gone, whatever the package cache holds. `--break-no-package-cache`
+//! removes the cache before start 2: its installer check must fail.
+//!
 //! The updated-system row (SP4-2, [`updated_system`]): five runs on one data root, the system copy v1 (or v9 in run 5) placed by `--file`; the update checks are the module
 //! doc of [`updated_system`]. Versions are the fixture's manifest with its versionCode rewritten in scratch; v3 is signed by another key.
 //! Rows `store-lost` ([`store_lost`]: the update's store row lost) and `preinstalled` ([`preinstalled`]: a system copy arriving over a /data install; mismatch / newer / older) and `parse-fail` ([`parse_fail`]: a corrupt /data and system copy) use the same versions.
@@ -75,6 +79,12 @@ pub struct Args {
     /// Leave the stored fingerprint unchanged before the upgrade row's third run (deliberate break): no upgrade, so its upgrade and code cache checks must fail.
     #[arg(long)]
     break_no_clear: bool,
+    /// Remove the package cache before the rescan arm's second start (deliberate break): every package is parsed again, so its no-installer check must fail.
+    #[arg(long)]
+    break_no_package_cache: bool,
+    /// Run the rescan arm alone: its two scan times are the package cache's measurement.
+    #[arg(long)]
+    only_rescan: bool,
     /// List the import row's stand-in ABI among the device's (deliberate break): its check that a package built for none of them is refused must fail.
     #[arg(long)]
     break_import_abi: bool,
@@ -174,6 +184,9 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             .build(&root.join(FIXTURE), &work.join("app"), &[], None, None)?;
         (work, apk)
     };
+    if args.only_rescan {
+        return rescan(root, args, &work, &apk);
+    }
     // the launch row's copy also carries a library of another ABI than the host's (a name only: nothing loads it)
     let foreign = {
         let rt = fixture_runtime(root, args)?;
@@ -204,6 +217,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         persistent_system(root, args, &work, &apk)?,
         persistent_data(root, args, &work, &apk)?,
         identity(root, args, &work, &apk)?,
+        rescan(root, args, &work, &apk)?,
         updated_system(root, args, &work)?,
         upgrade(root, args, &work, &apk)?,
     ];
@@ -319,7 +333,7 @@ fn upgrade(root: &Path, args: &Args, work: &Path, apk: &Path) -> Result<ExitCode
     ];
     let kept = app.join("data/files/sp4-4-marker");
     let first = identity_run(
-        rt()?,
+        &rt()?,
         &dir,
         "run1",
         vec![Package::base(apk.to_path_buf())],
@@ -329,7 +343,7 @@ fn upgrade(root: &Path, args: &Args, work: &Path, apk: &Path) -> Result<ExitCode
         std::fs::create_dir_all(f.parent().expect("marker dir"))?;
         std::fs::write(f, b"sp4-4")?;
     }
-    let second = identity_run(rt()?, &dir, "run2", vec![], || true)?;
+    let second = identity_run(&rt()?, &dir, "run2", vec![], || true)?;
     let after_run2 = caches.iter().chain([&kept]).all(|f| f.exists());
     if !args.break_no_clear {
         let file = data.join("system").join("packages.json");
@@ -342,7 +356,7 @@ fn upgrade(root: &Path, args: &Args, work: &Path, apk: &Path) -> Result<ExitCode
         json["fingerprint"] = "a fingerprint of another build".into();
         std::fs::write(&file, serde_json::to_vec_pretty(&json)?)?;
     }
-    let third = identity_run(rt()?, &dir, "run3", vec![], || true)?;
+    let third = identity_run(&rt()?, &dir, "run3", vec![], || true)?;
     let runs = [&first, &second, &third];
     let (f1, f3) = (&first.fence, &third.fence);
     let checks = [
@@ -410,7 +424,7 @@ impl IdRun {
 
 /// One identity run on data root `data`: starts atld with `packages`, waits for `services: ready`; `during` runs while it is up. The uids of both packages and of `android`, then atld stopped.
 fn identity_run(
-    rt: Runtime,
+    rt: &Runtime,
     work: &Path,
     name: &str,
     packages: Vec<Package>,
@@ -479,13 +493,13 @@ fn identity(root: &Path, args: &Args, work: &Path, apk: &Path) -> Result<ExitCod
     let a = || Package::base(apk.to_path_buf());
     let b = || Package::base(other.clone());
     let rt = || -> Result<Runtime> { Ok(fixture_runtime(root, args)?.with_data_root(&data)) };
-    let first = identity_run(rt()?, &dir, "run1", vec![a(), b()], || true)?;
+    let first = identity_run(&rt()?, &dir, "run1", vec![a(), b()], || true)?;
     if args.break_no_store {
         std::fs::remove_file(data.join("system").join("packages.json"))?;
     }
     // while run 2 holds R: a second atld on R must exit non-zero naming the holder's pid (the pid atld wrote into R/.lock)
     let mut lock_why = String::new();
-    let second = identity_run(rt()?, &dir, "run2", vec![], || {
+    let second = identity_run(&rt()?, &dir, "run2", vec![], || {
         let holder = std::fs::read_to_string(data.join(".lock")).unwrap_or_default();
         let probe = launch_free(&dir, "lock-probe", vec![]);
         let refused = match rt().and_then(|r| r.start_atld(&probe)) {
@@ -521,7 +535,7 @@ fn identity(root: &Path, args: &Args, work: &Path, apk: &Path) -> Result<ExitCod
         }
         refused && named
     })?;
-    let third = identity_run(rt()?, &dir, "run3", vec![b(), a()], || true)?;
+    let third = identity_run(&rt()?, &dir, "run3", vec![b(), a()], || true)?;
     println!(
         "system-scan: identity uids run1 {:?} run2 {:?} run3 {:?}; android {:?}",
         (first.a, first.b),
@@ -560,6 +574,88 @@ fn identity(root: &Path, args: &Args, work: &Path, apk: &Path) -> Result<ExitCod
 }
 
 /// Copies the tree `from` to `to` (a fixture version is made from the fixture in scratch, never in the repo).
+/// One rescan start: its identity-run record, the installer runs its boot scan made (one log each) and the package settings it left.
+struct Rescan {
+    run: IdRun,
+    installers: usize,
+    settings: String,
+}
+
+/// The rescan arm (module doc).
+fn rescan(root: &Path, args: &Args, work: &Path, apk: &Path) -> Result<ExitCode> {
+    let other = fixture_runtime(root, args)?.apk.build(
+        &root.join(OTHER_FIXTURE),
+        &work.join("rescan-other"),
+        &[],
+        None,
+        None,
+    )?;
+    let dir = work.join("rescan");
+    let at = system_path();
+    let at = at.trim_start_matches('/');
+    let data = partition_data(&dir, "persistent", &[(apk, at)])?;
+    let rt = fixture_runtime(root, args)?.with_data_root(&data);
+    let start = |name: &str| -> Result<Rescan> {
+        let run = identity_run(&rt, &dir, name, vec![], || true)?;
+        let mut installers = 0;
+        for e in std::fs::read_dir(dir.join(name).join("root").join("log"))? {
+            installers += usize::from(
+                e?.file_name()
+                    .to_string_lossy()
+                    .starts_with("installer-scan-"),
+            );
+        }
+        let line = run.atld.lines().find(|l| l.contains("package scan: "));
+        println!(
+            "system-scan rescan {name}: {installers} installer runs; {}",
+            line.unwrap_or("no package scan line")
+        );
+        let settings =
+            std::fs::read_to_string(atl_data_root::system_dir(&data).join("packages.json"))?;
+        Ok(Rescan {
+            run,
+            installers,
+            settings,
+        })
+    };
+    let code = atl_data_root::package_dir(&data, OTHER_PACKAGE, atl_data_root::Item::Apk);
+    std::fs::create_dir_all(&code)?;
+    std::fs::copy(&other, code.join("base.apk"))?;
+    let first = start("first")?;
+    if args.break_no_package_cache {
+        std::fs::remove_dir_all(atl_data_root::package_cache_dir(&data))?;
+    }
+    let second = start("second")?;
+    std::fs::remove_dir_all(&code)?;
+    std::fs::remove_file(atl_data_root::partitions_dir(&data).join(at))?;
+    let gone = start("gone")?;
+    let named = |r: &Rescan, p: &str| r.settings.contains(&format!("\"{p}\""));
+    let checks = [
+        both("the first start parses both packages", &first.run).clean(first.installers > 1),
+        Check::new("a start over unchanged packages runs no installer")
+            .need(&[&second.run.fence], second.run.fence.done.is_ok())
+            .clean(second.installers == 0),
+        keeps(
+            "that start has the package table of the start before it",
+            &first.run,
+            &second.run,
+        )
+        .clean(second.settings == first.settings),
+        Check::new("a package whose dir is gone is gone, nothing else is")
+            .uid(&gone.run.fence, gone.run.android)
+            .same(gone.run.android, first.run.android)
+            .clean(gone.run.a.is_none() && gone.run.b.is_none())
+            .clean(!named(&gone, OTHER_PACKAGE) && named(&gone, PLATFORM_PACKAGE)),
+    ];
+    let runs = [&first, &second, &gone];
+    Ok(judge_read(
+        "rescan",
+        &checks,
+        &dir,
+        &runs.map(|r| r.run.logs()),
+    ))
+}
+
 fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     std::fs::create_dir_all(to)?;
     for e in std::fs::read_dir(from)? {
@@ -1664,6 +1760,11 @@ fn install_session_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode
             "AtlSessionTarget: digests=40,40 metadata=true",
         ),
         (
+            "the installed app reads the store as its installer",
+            &target,
+            "AtlSessionTarget: installer=com.example.atlsessioninstaller installing=com.example.atlsessioninstaller initiating=com.example.atlsessioninstaller signers=1",
+        ),
+        (
             "update of an installed app",
             &store,
             "AtlSession: update target status=0",
@@ -2246,7 +2347,7 @@ fn import_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
         removed && !good.join("partitions").exists(),
     ));
     let after = identity_run(
-        fixture_runtime(root, args)?.with_data_root(&good),
+        &fixture_runtime(root, args)?.with_data_root(&good),
         &dir,
         "import-removed",
         vec![],
@@ -2300,7 +2401,7 @@ fn import_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
     std::fs::copy(&mg_apk, &mg_apk_copy)?;
     let mg_data = fresh_data_dir(&dir, "microg")?;
     let mg = identity_run(
-        fixture_runtime(root, args)?.with_data_root(&mg_data),
+        &fixture_runtime(root, args)?.with_data_root(&mg_data),
         &dir,
         "import-microg",
         vec![Package::base(mg_apk)],
@@ -2322,7 +2423,7 @@ fn import_arm(root: &Path, args: &Args, work: &Path) -> Result<ExitCode> {
 
     let locked_data = fresh_data_dir(&dir, "locked")?;
     let locked = identity_run(
-        fixture_runtime(root, args)?.with_data_root(&locked_data),
+        &fixture_runtime(root, args)?.with_data_root(&locked_data),
         &dir,
         "import-locked",
         vec![],

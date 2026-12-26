@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `atl run <package | file.apk [splits...]>`: the launch of an install root's atld.
+//! `atl run <package[/class] | file.apk [splits...]>`: the launch of an install root's atld, where none holds the data root yet ([`crate::attach`]).
 //! The runtime root and the package file live in `<data root>/run/`: the data root's lock admits one atld, so the dir is never shared.
 
 use std::io::Read;
@@ -17,8 +17,11 @@ use crate::tree::Tree;
 /// What `atl run` was asked to start.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Target {
-    /// An installed package (the data root already holds it).
-    Package(String),
+    /// An installed package (the data root already holds it): its launcher activity, or the one `class` names (fully qualified; the entry of an app's second or later launcher activity).
+    Package {
+        package: String,
+        class: Option<String>,
+    },
     /// An APK (base first, then its splits): installed or updated at start, then launched.
     Apk {
         files: Vec<PathBuf>,
@@ -27,7 +30,7 @@ pub enum Target {
 }
 
 impl Target {
-    /// `what` is a package name, or the base APK; `splits` follow a base APK only.
+    /// `what` is a package name, `<package>/<class>` (a class starting with `.` is relative to the package, as ComponentName.unflattenFromString reads it), or the base APK; `splits` follow a base APK only.
     pub fn parse(what: &str, splits: &[PathBuf]) -> Result<Target> {
         let path = Path::new(what);
         if what.ends_with(".apk") || path.is_file() {
@@ -38,23 +41,46 @@ impl Target {
             }
             return Ok(Target::Apk { files, package });
         }
+        let (package, class) = match what.split_once('/') {
+            Some((package, class)) => (package, Some(class)),
+            None => (what, None),
+        };
         ensure!(
-            atl_android_paths::valid_package_name(what),
-            "`{what}` is neither a package name nor an APK file"
+            atl_android_paths::valid_package_name(package) && class.is_none_or(valid_class),
+            "`{what}` is neither a package name, a <package>/<class> nor an APK file"
         );
         ensure!(
             splits.is_empty(),
             "split APKs follow a base APK, not a package name"
         );
-        Ok(Target::Package(what.to_owned()))
+        Ok(Target::Package {
+            package: package.to_owned(),
+            class: class.map(|c| match c.strip_prefix('.') {
+                Some(rest) => format!("{package}.{rest}"),
+                None => c.to_owned(),
+            }),
+        })
     }
 
-    pub fn package(&self) -> &str {
+    /// What is launched, as atld's `--launch` and its control command `start` take it: `<package>` or `<package>/<class>`.
+    pub fn launch(&self) -> String {
         match self {
-            Target::Package(p) => p,
-            Target::Apk { package, .. } => package,
+            Target::Package {
+                package,
+                class: Some(class),
+            } => format!("{package}/{class}"),
+            Target::Package { package, .. } | Target::Apk { package, .. } => package.clone(),
         }
     }
+}
+
+/// A class name as one word of the control line: dotted names, none empty but the first (`.Main`), no space, control character or `/`. Whether the package has it is the services' answer.
+fn valid_class(class: &str) -> bool {
+    let names = class.strip_prefix('.').unwrap_or(class);
+    names.split('.').all(|n| !n.is_empty())
+        && !names
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '/')
 }
 
 /// The package name of an APK: its AndroidManifest.xml's `<manifest package>`.
@@ -92,14 +118,16 @@ pub fn plan(
 ) -> Result<(PathBuf, Vec<std::ffi::OsString>)> {
     let tree = Tree::at_root(install)?;
     atl_data_root::stamp(data_root)?;
-    let run_dir = data_root.join("run");
-    std::fs::create_dir_all(&run_dir).with_context(|| format!("creating {}", run_dir.display()))?;
-    let mut session = Session::product(run_dir.join("root"), data_root.to_path_buf());
+    let run_root = atl_data_root::run_root(data_root);
+    // beside the runtime root, which atld wipes
+    let run_dir = run_root.parent().unwrap_or(data_root);
+    std::fs::create_dir_all(run_dir).with_context(|| format!("creating {}", run_dir.display()))?;
+    let mut session = Session::product(run_root.clone(), data_root.to_path_buf());
     session.desktop_home = desktop_home;
     session.landlock = landlock;
     session.tilt_keys = tilt_keys;
     session.debug_overlay = debug_overlay;
-    session.launch = Some(target.package().to_owned());
+    session.launch = Some(target.launch());
     if let Target::Apk { files, .. } = target {
         let file = run_dir.join("package-0.json");
         let source = PackageSource {

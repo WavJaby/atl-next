@@ -164,8 +164,8 @@ pub(crate) enum Back {
 }
 
 /// Intent.ACTION_MAIN / CATEGORY_LAUNCHER: how the launcher starts an app.
-pub(crate) const ACTION_MAIN: &str = "android.intent.action.MAIN";
-pub(crate) const CATEGORY_LAUNCHER: &str = "android.intent.category.LAUNCHER";
+pub const ACTION_MAIN: &str = "android.intent.action.MAIN";
+pub const CATEGORY_LAUNCHER: &str = "android.intent.category.LAUNCHER";
 /// Intent.CATEGORY_INFO: a package's front door when it is not a launcher entry ([`launch_intent`]).
 const CATEGORY_INFO: &str = "android.intent.category.INFO";
 /// Intent.CATEGORY_HOME: the boot's start of the home activity (ActivityTaskManagerService.getHomeIntent).
@@ -1190,7 +1190,7 @@ impl ActivityTasks {
                 // the Task is the target's and is shown by the process of its root activity, as a window of its own; one not running yet is set when it is started (bind_waiting_start)
                 let task = self.tasks.new_task(target_uid, target_package, None, size);
                 if let Some(p) = &proc {
-                    self.tasks.set_host(task, p.pid, false);
+                    self.tasks.set_host(task, p.pid, false, None);
                 }
                 log(format_args!(
                     "activity start makes task {} {}x{}{} for {component:?} opener={} at={}",

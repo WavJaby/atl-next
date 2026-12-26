@@ -38,7 +38,7 @@ use crate::wait::{Miss, Seen, Wait, settle, until, within};
 use crate::wayland_proxy::{Event as ProxyEvent, PointerAction, Proxy};
 
 mod aux_process;
-mod capture;
+pub(crate) mod capture;
 mod dialog;
 mod gles1;
 mod gles2;
@@ -52,7 +52,6 @@ mod rgb565;
 mod rotation;
 mod slow_display;
 mod splash;
-pub(crate) use splash::BACKGROUND as SPLASH_BACKGROUND;
 mod surface_view;
 mod suspended;
 mod tasks;
@@ -275,9 +274,12 @@ pub struct Args {
     /// web-process-has-loopback-only sub-gates must fail (the gate's deliberate break).
     #[arg(long)]
     break_web_confinement: bool,
-    /// Stage splash only: `ro.atl.splash` is left unset, so the launcher shows no starting window and the order sub-gate must fail (the gate's deliberate break, environment-side).
+    /// Stage splash only: the fixture's themes are translucent, so every sub-gate must fail.
     #[arg(long)]
     break_splash: bool,
+    /// Stage splash only: the output's scale.
+    #[arg(long, default_value_t = 1.0)]
+    splash_scale: f64,
     /// A variable in every app process's environment (repeat), atld `--app-env`: test-environment setup, e.g. `GSK_RENDERER=ngl` so GTK renders with GL and Mesa's driver (with libLLVM) sits in the global scope before ART loads. The product reads none of these.
     #[arg(long = "app-env", value_name = "KEY=VALUE")]
     app_env: Vec<String>,
@@ -361,7 +363,7 @@ enum Stage {
     Title,
     /// UI mode, the gtk fixture: the display capture through the harness route (atld `capture`, atl-screencap) is the quadrants at the opening size, and a caller that is not the shell or system is refused with SECURITY (xtask-harness/src/window/capture.rs).
     Capture,
-    /// UI mode with `ro.atl.splash` set: the window shows the starting window before ART boots, and the app's first present replaces it; time-to-splash and time-to-first-app-frame (xtask-harness/src/window/splash.rs).
+    /// The installed fixture's theme appears in its starting window and the app's first present replaces it; time-to-splash and time-to-first-app-frame (xtask-harness/src/window/splash.rs).
     Splash,
     /// UI mode, the gtk fixture, driven through the proxy's idle inhibitor: a labwc idle notification before the window fires (control), and none fires while the window's inhibitor holds (xtask-harness/src/window/idle_inhibit.rs; brief idle-inhibit).
     IdleInhibit,
@@ -3037,6 +3039,10 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
                     Stage::Widgets | Stage::Ime | Stage::MouseTouch => &[widgets::OUTPUT],
                     Stage::SurfaceView => &[surface_view::OUTPUT],
                     Stage::Move => &move_output::OUTPUTS,
+                    Stage::Splash => &[Output {
+                        scale: args.splash_scale,
+                        ..gate
+                    }],
                     _ => std::slice::from_ref(&gate),
                 };
                 let n = NestedCompositor::start_with(&work.join("nested"), outputs)?;
@@ -3119,11 +3125,6 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             }
         }
         Stage::Resume | Stage::Frames => rt,
-    };
-    let rt = if matches!(args.stage, Stage::Splash) {
-        splash::setup(rt, args.break_splash)?
-    } else {
-        rt
     };
     // the bindings sub-gate reads glibc's records from the app log (test-environment setup: the product reads neither variable)
     let mut env = args.app_env.clone();
@@ -3277,6 +3278,11 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         args.declare_display.is_some(),
         args.opener_stays,
     );
+    let fixture = if matches!(args.stage, Stage::Splash) && args.break_splash {
+        splash::translucent(&root.join(fixture), &work)?
+    } else {
+        root.join(fixture)
+    };
     // the GLES2 fixture's library is built for the host arch (the identity guest), as its static gate builds it
     let native = match args.stage {
         Stage::Gles2 => Some(gles2_fixture::apk_libs(
@@ -3288,13 +3294,9 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         )?),
         _ => None,
     };
-    let apk = rt.apk.build(
-        &root.join(fixture),
-        &work.join("apk"),
-        &[],
-        native.as_ref(),
-        None,
-    )?;
+    let apk = rt
+        .apk
+        .build(&fixture, &work.join("apk"), &[], native.as_ref(), None)?;
     let m = manifest::read(&rt.apk.aapt2, &apk)?;
     let activity = m
         .launch_activity()
@@ -3490,7 +3492,7 @@ struct LiveOut {
     idle_seen: Arc<Mutex<idle_inhibit::Seen>>,
     app_ids: Arc<Mutex<AppIdsSeen>>,
     titles: Arc<Mutex<Vec<String>>>,
-    splash_shot: Option<Result<splash::Shot, String>>,
+    splash_shots: Vec<Result<splash::Shot, String>>,
     /// atld ended before the window closed (by itself, or stopped with the app's end).
     ended: Option<std::process::ExitStatus>,
     /// atld ended because the gate stopped it at the window's end.
@@ -3579,6 +3581,7 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
     let probe = proxy.map(|p| {
         let log = run.log(package);
         let services_log = run.log("services");
+        let dying_log = run.log(splash::DYING);
         let seen = Arc::clone(&app_ids);
         let titles_seen = Arc::clone(&titles);
         let relaunch = (run.root.clone(), format!("{package}/{activity}"));
@@ -3669,7 +3672,7 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
             (Stage::Overlay, _, _) => overlay::drive(p, &log),
             (Stage::Title, _, _) => drive_title(p, &log, &titles_seen),
             (Stage::AuxProcess, _, _) => aux_process::drive(p, &log),
-            (Stage::Splash, _, _) => splash::drive(p, &log),
+            (Stage::Splash, _, _) => splash::drive(p, &log, &dying_log, &atld_log),
             (Stage::Opening, _, _) => opening::drive(
                 p,
                 &log,
@@ -3688,9 +3691,8 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
     let window_ms = args.hold.map_or(args.stage.window_ms(), |s| s * 1_000);
     let read = atl_diag::logfiles::read;
     let mut ended = None;
-    // the splash stage's picture, taken by this loop while the starting window shows
-    let mut splash_shot = None;
-    let splash_png = work.join("splash.png");
+    // the splash stage's pictures, taken by this loop when its probe asks for one
+    let mut splash_shots = Vec::new();
     let start_ms = now_ms().saturating_sub(started.elapsed().as_millis() as u64);
     let bounded = args.hold.is_none() && probe_bounds_watch(args.stage);
     // Done carries when this loop first saw the probe finished
@@ -3704,7 +3706,7 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
     let end = loop {
         let app = read(&app_log);
         if matches!(args.stage, Stage::Splash) {
-            splash::take(&mut splash_shot, &app, &app_log, nested, &splash_png);
+            splash::take(&mut splash_shots, &app_log, nested, work);
         }
         if probe_state == ProbeState::Running && probe.as_ref().is_some_and(|h| h.is_finished()) {
             probe_state = ProbeState::Done(now_ms());
@@ -3796,7 +3798,7 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
         idle_seen,
         app_ids,
         titles,
-        splash_shot,
+        splash_shots,
         ended,
         stopped,
         presented: presented.map(|p| p.counts()),
@@ -3883,7 +3885,7 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
         idle_seen,
         app_ids,
         titles,
-        mut splash_shot,
+        splash_shots,
         ended,
         stopped,
         presented,
@@ -4184,7 +4186,12 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
         (Stage::IdleInhibit, Some(_)) => idle_inhibit::checks(&idle_seen),
         (Stage::Overlay, Some(_)) => overlay::checks(&app),
         (Stage::Splash, Some(_)) => {
-            let mut sub = splash::checks(&app, splash_shot.take(), opening_size(display));
+            let mut sub = splash::checks(
+                &app,
+                &read(&run.atld_log()),
+                &splash_shots,
+                args.splash_scale,
+            );
             sub.push((
                 "probe",
                 liveness
@@ -4419,6 +4426,7 @@ fn fixture(stage: Stage, declared: bool, opener_stays: bool) -> &'static str {
         Stage::Landscape => LANDSCAPE_FIXTURE,
         Stage::Move => move_output::FIXTURE,
         Stage::AuxProcess => aux_process::FIXTURE,
+        Stage::Splash => splash::FIXTURE,
         _ => FIXTURE,
     }
 }
@@ -4781,7 +4789,7 @@ pub fn remote(root: &Path, a: &crate::remote::TestArgs) -> Result<ExitCode> {
         idle_seen: Arc::default(),
         app_ids: Arc::default(),
         titles: Arc::default(),
-        splash_shot: None,
+        splash_shots: Vec::new(),
         ended: record.ended.then_some(status),
         stopped: record.stopped.then_some(status),
         presented: record.presented,
