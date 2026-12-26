@@ -170,7 +170,7 @@ pub enum Request {
     },
     /// The death of app process `pid` left no activity in any Task, and the process had a Task (a launched app; system packages' processes have none). `finished`: it held no activity
     /// that was not finishing (its Task was removed or it finished its last activity); false: it died with a live one (a crash, or its own exit). The host decides whether the run ends
-    /// (atld `--exit-with-last-app`). Answered [`Response::Noted`].
+    /// (atld `--idle-exit`). Answered [`Response::Noted`].
     LastAppEnded {
         pid: i32,
         finished: bool,

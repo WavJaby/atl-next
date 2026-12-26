@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 # Running apps (from source; no package yet)
 
-ATL-next has no package, install tree, `atl` command or desktop entry yet. The one way to run an app today is to build from source and start it with the developer harness, `cargo xtask run-apk`. This guide covers that path and lists, at the end, what a normal install would need that does not exist yet.
+ATL-next has no package yet. You build from source, then run apps with the developer harness, `cargo xtask run-apk`, or from an install tree with the `atl` command ([below](#the-atl-command)). This guide covers both and lists, at the end, what a normal install would need that does not exist yet.
 
 > Not yet: a package (`.deb`, Arch, Flatpak) or any install without building from source.
 
@@ -65,6 +65,21 @@ Network: an app that declares the `INTERNET` permission uses the host's network;
 
 `cargo xtask run-apk --help` lists every option.
 
+## The `atl` command
+
+`cargo xtask dist --host x86_64` writes an install tree with `bin/atl` (`cargo xtask dist --help` lists what to build first). Apps live in one data root, `$XDG_DATA_HOME/atl` by default (`--data-root DIR` picks another, for every command below).
+
+| Command | Does |
+|---|---|
+| `atl run app.apk` / `atl run PACKAGE` | Installs or updates the APK and starts it; a package name starts an installed app, and joins ATL if it already runs. ATL ends when the last app ends. |
+| `atl start` | ATL in the background, no window: apps started afterwards join it, and it stays after the last one closes. It stays in the foreground of the terminal it was started from. On a running ATL it only makes that one stay. |
+| `atl status` | Whether ATL runs: its pid, when it ends (`idle-exit`), its app processes. Exit status 3 when it does not. |
+| `atl stop` | Ends ATL and waits until it is gone. |
+
+`--idle-exit` takes `never` (`atl start`'s default); a time limit is not supported yet. A running ATL holds the data root: installing an APK, the start settings (`--landlock`, `--tilt-keys`, ...) and `atl-launch google-apps` need `atl stop` first. After logging out and in again, `atl stop` before the next start: ATL keeps the old desktop session's display.
+
+With the installed apps' launcher entries, ATL adds "ATL (background)" (`atl start`) and "Stop ATL" (`atl stop`); the switch that turns the apps' entries off (`[desktop] entries = false` in `apps.toml`) removes them at the next start.
+
 ## Host setup by hand
 
 Most desktops need nothing beyond the build packages. The rows below need action on some hosts. Each feature that can run at a lower level prints a `tier` line in the logs; the lower tier still works, at the cost named.
@@ -104,8 +119,8 @@ Works without setup: the d3d12 GPU path (`/dev/dxg`) and the lower tiers of ever
 
 ## Known gaps
 
-- No package or install tree: every user builds from about 25 GB of sources.
-- No `atl` launcher, desktop entry or systemd user unit; the `atl-launch` tool (GPU choice, `.desktop` writer) exists but nothing installs or calls it.
+- No package: every user builds from about 25 GB of sources.
+- No systemd user unit: a background ATL started from its desktop entry has no terminal, and its log goes where the desktop sends it.
 - At run time the C++ runtime libraries (libc++, libc++abi, libunwind 19) come from the build machine's packages.
 - No glibc floor for x86_64 builds: binaries need at least the build machine's glibc (2.41 on Debian 13), so build on the machine that runs them.
 - Ubuntu 24.04 and later: AppArmor blocks `atl-sandbox`'s user namespaces until set up as root (above); its PipeWire 1.0 has no security context, so the microphone is not isolated per app.

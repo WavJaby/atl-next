@@ -142,10 +142,11 @@ pub fn lock(data_root: &Path) -> Result<Flock> {
     else {
         let holder = std::fs::read_to_string(&path).unwrap_or_default();
         anyhow::bail!(
-            "data root {}: in use by atld pid {} ({} is locked)",
+            "data root {}: in use by atld pid {} ({} is locked); {} ends it",
             data_root.display(),
             holder.trim(),
-            path.display()
+            path.display(),
+            holder::stop_command(data_root)
         );
     };
     let file = lock.file();

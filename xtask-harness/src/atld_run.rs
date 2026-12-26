@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use atl::Input;
 use atl_data_root::holder::CONTROL_SOCKET;
+use atl_data_root::holder::IdleExit;
 use atl_layout::Layout;
 use atl_property_service::abilist;
 use atl_services_types::compositor_registry::TiltKeys;
@@ -688,8 +689,8 @@ pub struct Runtime {
     esc_back: bool,
     /// atld `--follow-desktop-theme`: the night bits follow the desktop's colour scheme. Off unless a run asks, as `mouse_touch`: a gate asserts AOSP's default, UI_MODE_NIGHT_NO.
     follow_desktop_theme: bool,
-    /// atld `--exit-with-last-app`: the run ends with the last app. Off unless a run asks: a gate ends its run itself (`stop`), and an app's death mid-gate is an event, not the end.
-    exit_with_last_app: bool,
+    /// atld `--idle-exit`. `never` unless a run asks: a gate ends its run itself (`stop`), and an app's death mid-gate is an event, not the end.
+    idle_exit: IdleExit,
     /// Sensors gate kernel fakes: atld runs in a private user + mount namespace (`unshare -Urm`) that shows these as the fixed paths the product reads.
     fake_devices: Option<FakeDevices>,
     /// An offline run ([`Runtime::offline`]): atld in a user + network namespace of its own, loopback only.
@@ -1400,7 +1401,7 @@ impl Runtime {
             mouse_touch: false,
             esc_back: false,
             follow_desktop_theme: false,
-            exit_with_last_app: false,
+            idle_exit: IdleExit::Never,
             fake_devices: None,
             offline: false,
             routed: false,
@@ -2047,9 +2048,9 @@ impl Runtime {
         self
     }
 
-    /// atld `--exit-with-last-app true`: the run ends once the last app ended (atld's default with `--ui`; a run without this keeps atld until `stop`).
-    pub fn with_exit_with_last_app(mut self) -> Self {
-        self.exit_with_last_app = true;
+    /// atld `--idle-exit value`: `0` ends the run once the last app ended (atld's default with `--ui`; a run without this keeps atld until `stop`).
+    pub fn with_idle_exit(mut self, value: IdleExit) -> Self {
+        self.idle_exit = value;
         self
     }
 
@@ -2670,7 +2671,7 @@ impl Runtime {
         session.mouse_touch = self.mouse_touch;
         session.esc_back = self.esc_back;
         session.follow_desktop_theme = self.follow_desktop_theme;
-        session.exit_with_last_app = self.exit_with_last_app;
+        session.idle_exit = self.idle_exit;
         session.network_as_wifi = self.network_as_wifi;
         session.tilt_keys = self.tilt_keys;
         session.flatpak_spawn = self.webspawn;
