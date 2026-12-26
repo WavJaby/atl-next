@@ -317,6 +317,13 @@ git = "https://boringssl.googlesource.com/boringssl"
 tag = "0.20261020.0"
 commit = "d3bf4795ad5b79d646cddf2fec687da5b9b502db"
 
+# raylib: rlgl (the GL layer: buffers, batching, shaders, GLES 2/3) and raymath of the translation-cost GL workloads (xtask test translation-cost); a test fixture only, never shipped.
+[raylib]
+git = "https://github.com/raysan5/raylib.git"
+tag = "6.2"
+commit = "02566453880e06bec97f5b8160fa6fe1e98397ca"
+sparse = ["src"]
+
 # LLVM runtimes (libc++, libc++abi, libunwind, compiler-rt builtins) for the bionic targets. android-16 build/soong
 # cc/config/global.go ClangDefaultVersion = clang-r547379; prebuilts/clang/host/linux-x86 @android-16.0.0_r1
 # clang-r547379/clang_source_info.md: base llvm/llvm-project f142f8afe21b + toolchain/llvm_android patches. AOSP
