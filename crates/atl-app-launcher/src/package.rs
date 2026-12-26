@@ -11,6 +11,7 @@ use atl_services_types::installer_output::{Kind, write_frame};
 use crate::ffi::{JObject, JValue, Vm};
 
 mod launcher;
+mod style;
 
 /// PackageParser2's install flags (InstallPackageHelper.java:1502-1505): PARSE_CHATTY (1 << 31) | PARSE_ENFORCE_CODE (1 << 6) (ParsingPackageUtils.java:243, :252); not on external storage.
 /// PARSE_ENFORCE_CODE is read by ScanPackageUtils.assertCodePolicy (InstallPackageHelper.java:4626), services.jar, not by the parser.

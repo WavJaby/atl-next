@@ -569,7 +569,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
 mod tests {
     use super::*;
 
-    /// Each `wait_limited` call site names its own wait (`wait: exit-<site>`), so one site's samples never mix with another's. Scans the call sites of the modules that use it: 14, all literal and distinct.
+    /// Each `wait_limited` call site names its own wait (`wait: exit-<site>`), so one site's samples never mix with another's. Scans the call sites of the modules that use it: 15, all literal and distinct.
     #[test]
     fn every_wait_limited_call_site_names_its_own_wait() {
         let needle = concat!("wait_", "limited(");
@@ -596,7 +596,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(names.len(), 14, "{names:?}");
+        assert_eq!(names.len(), 15, "{names:?}");
         let distinct: std::collections::BTreeSet<&str> = names.iter().map(String::as_str).collect();
         assert_eq!(distinct.len(), names.len(), "{names:?}");
         assert!(names.iter().all(|n| n.starts_with("exit-")), "{names:?}");

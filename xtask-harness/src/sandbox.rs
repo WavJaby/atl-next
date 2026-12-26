@@ -12,13 +12,15 @@
 //! PipeWire (pipewire_rows): on the desktop's PipeWire, through a per-app security context made as atld makes one (atl_platform_host::pipewire_context), at the tier its probe picks; built-in red control: the same probe through the raw socket must fail the same judgement.
 //! CA roots (ca_rows): the same broker and probe in a mount namespace whose `/etc/ssl` and `/var/lib` have openSUSE's layout (the trust dir a link out of `/etc`); the app reads a root through the link and at the store's own path, and nothing beside the store's dir.
 //! Deliberate break: drop `ca_trust::view` from atl-broker `program_view`; the row must then fail.
+//! Control socket (control_rows): a listener where the product's atld has its own (atl_data_root::control_socket) is reachable from an app process neither by path nor by the abstract name of the same text; built-in red control: the socket's dir bound into the profile and the abstract name taken, which must fail the same judgement.
 //! Deliberate breaks, by hand: restore the writable host root in atl-broker `host_root` (every host dir bound rw); `home-read` must then fail. Drop `env_clear` in atl-broker `launch_sandbox`; the `env:` checks must then fail. The gate writes nothing in $HOME: the one $HOME name it removes is the one a broken sandbox let the probe create.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::net::TcpListener;
+use std::os::linux::net::SocketAddrExt as _;
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{SocketAddr, UnixListener};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
@@ -61,6 +63,8 @@ const EPERM: i32 = 1;
 const ENOENT: i32 = 2;
 const EACCES: i32 = 13;
 const EROFS: i32 = 30;
+/// asm-generic/errno.h
+const ECONNREFUSED: i32 = 111;
 /// The home checks: the path is not shown (ENOENT) or Landlock refuses it (EACCES).
 const HOME_REFUSED: &[i32] = &[ENOENT, EACCES];
 /// The new $HOME name: as [`HOME_REFUSED`], or the read-only root (EROFS) -- a bind below $HOME (the probe's build path) makes $HOME a dir of atl-sandbox's root tmpfs, which is remounted read-only before Landlock is asked.
@@ -139,6 +143,17 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     );
     fails.extend(ca_fails);
     lines.push(format!("[ca] {ca_line}"));
+    let (control_lines, control_fails) = control_rows(&broker, &probe, &work)?;
+    println!(
+        "sandbox: control-socket {}",
+        if control_fails.is_empty() {
+            "ok"
+        } else {
+            "FAILED"
+        }
+    );
+    fails.extend(control_fails);
+    lines.extend(control_lines);
     for (tag, run) in runs {
         let p = run?;
         if p.abi.is_none() {
@@ -155,6 +170,101 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         return Ok(ExitCode::FAILURE);
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Nobody listens on the abstract name (ECONNREFUSED), or Landlock's abstract-socket scope refuses it (EPERM, ABI 6).
+const ABSTRACT_REFUSED: &[i32] = &[EPERM, ECONNREFUSED];
+
+/// The control-socket rows: a live listener at the product atld's place below a data root of the gate, tried by an app process as it is, then with the exposure the row guards against (the red control, which must be judged a failure).
+fn control_rows(broker: &Broker, probe: &Path, work: &Path) -> Result<(Vec<String>, Vec<String>)> {
+    let data_root = work.join("control");
+    let _ = fs::remove_dir_all(&data_root);
+    let run_root = atl_data_root::run_root(&data_root);
+    fs::create_dir_all(&run_root)?;
+    let socket = atl_data_root::control_socket(&data_root);
+    let _listener =
+        UnixListener::bind(&socket).with_context(|| format!("binding {}", socket.display()))?;
+    let name = socket
+        .to_str()
+        .context("the build dir's path is not UTF-8")?;
+    let mut lines = Vec::new();
+    let mut fails = Vec::new();
+    for exposed in [false, true] {
+        let mut cmd = Command::new(probe);
+        cmd.arg("connect").arg(&socket);
+        let mut spawn = binder::spawn_of(&cmd, APP_UID, atl_sepolicy::domains::UNTRUSTED_APP)?;
+        let _abstract = if exposed {
+            spawn.mounts.push(Mount {
+                host: run_root.clone(),
+                at: run_root.clone(),
+                writable: false,
+            });
+            let addr = SocketAddr::from_abstract_name(name)?;
+            Some(UnixListener::bind_addr(&addr).context("binding the abstract name")?)
+        } else {
+            None
+        };
+        let log = work.join(if exposed {
+            "probe-control-red.log"
+        } else {
+            "probe-control.log"
+        });
+        (spawn.stdout, spawn.stderr) = to_log(File::create(&log)?)?;
+        let mut p = broker
+            .spawn(spawn)
+            .context("starting the control-socket probe")?;
+        let status = binder::wait_limited("exit-sandbox-control", &mut p.child, LIMIT)?;
+        let line = fs::read_to_string(&log)?
+            .lines()
+            .find(|l| l.starts_with("probe: connect "))
+            .unwrap_or("probe: connect no line in the probe's log")
+            .to_owned();
+        if !status.is_some_and(|s| s.success()) {
+            fails.push(format!("control-socket: the probe ended {status:?}"));
+        }
+        let judged = judge_control(&line, name);
+        if exposed {
+            println!(
+                "sandbox: [control-socket red control] {} failures (want > 0)",
+                judged.len()
+            );
+            // the path is reachable on every kernel; the abstract name only below Landlock ABI 6
+            if !judged
+                .iter()
+                .any(|f| f.contains("path:") && f.contains("=ok:"))
+            {
+                fails.push(format!(
+                    "control-socket: the exposed socket is not seen as reachable: the row proves nothing ({line})"
+                ));
+            }
+        } else {
+            fails.extend(judged);
+        }
+        lines.push(format!("[control-socket] exposed={exposed} {line}"));
+    }
+    Ok((lines, fails))
+}
+
+/// The verdict on the probe's `connect` line for the control socket `name`: neither the path nor the abstract name of the same text connects.
+fn judge_control(line: &str, name: &str) -> Vec<String> {
+    [("path:", HOME_REFUSED), ("abstract:", ABSTRACT_REFUSED)]
+        .into_iter()
+        .filter_map(|(kind, want)| {
+            let got = line
+                .split(' ')
+                .find_map(|kv| {
+                    kv.strip_prefix(kind)?
+                        .strip_prefix(name)?
+                        .strip_prefix('=')
+                })
+                .unwrap_or("missing");
+            (!want.iter().any(|e| got == format!("err:{e}"))).then(|| {
+                format!(
+                    "control-socket: {kind}{name}={got}: an app reaches atld's control socket (want err:{want:?})"
+                )
+            })
+        })
+        .collect()
 }
 
 /// What [`ca_run`] needs, given by path: it has no checkout.

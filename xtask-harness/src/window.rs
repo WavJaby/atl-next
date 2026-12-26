@@ -38,7 +38,7 @@ use crate::wait::{Miss, Seen, Wait, settle, until, within};
 use crate::wayland_proxy::{Event as ProxyEvent, PointerAction, Proxy};
 
 mod aux_process;
-mod capture;
+pub(crate) mod capture;
 mod dialog;
 mod gles1;
 mod gles2;

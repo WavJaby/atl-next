@@ -7,7 +7,8 @@
 //!   the inset ring transparent (software draw clears it, ViewRootImpl.drawSoftware);
 //! - dim: every pixel below the dialog times (1 - dimAmount): a black colour layer at alpha dimAmount over the Task, just below the dialog (Dimmer.java:169-173, DimmerAnimationHelper.java:257, :286-293).
 //!
-//! Sub-gates ([`checks`]): shown (the dialog drew), readback (the last settled readback is that picture), pong, controls (no dim / surface origin without the insets / popup below the anchor each give
+//! Sub-gates ([`checks`]): shown (the dialog drew), see-through (the picture while Sub, a floating activity, is on top: Main's windows stay below it, dimmed once, by the Task's topmost dimming window:
+//! Task.mDimmer holds one dim, Dimmer.java adjustAppearance, the last window of prepareSurfaces' bottom -> top walk wins), readback (the last settled readback is that picture), pong, controls (no dim / surface origin without the insets / popup below the anchor each give
 //! another picture, so each would fail the readback), touch (real wl_pointer drags on the off-origin dialog, before and after a resize with it open, reach it in its own coordinates: InputDispatcher's
 //! per-window transform, raw coordinates staying the Task's; `--break-input-frames` must fail it). The readback is the picture at the resized size.
 //! The resize is live, not a relaunch: Main declares `configChanges` for it (testdata/dialog AndroidManifest.xml).
@@ -48,14 +49,19 @@ const POPUP: [u8; 4] = [0x80, 0x40, 0x00, 0xff];
 const DIALOG: [u8; 4] = [0xc0, 0x80, 0x20, 0xff];
 const DIALOG_SIZE: (u32, u32) = (240, 120);
 const INSET: u32 = 16;
+/// Sub.java's colour and size: it floats, centred.
+const SUB: [u8; 4] = [0x40, 0x80, 0x40, 0xff];
+const SUB_SIZE: (u32, u32) = (120, 60);
 const POPUP_SIZE: (u32, u32) = (160, 80);
-/// Main.java DIM = 0.5: each channel under the dim is halved. Main.java keeps every dimmed channel even and at most 0x80, so the halving is exact whether the compositor's alpha is 0.5
+/// Main.java DIM = 0.5 (Sub dims at it too): each channel under the dim is halved. Main.java keeps every dimmed channel even and at most 0x80, so the halving is exact whether the compositor's alpha is 0.5
 /// or the 8-bit 128/255 (0x80 * (1 - 128/255) = 63.75 rounds to 64).
 const DIM_DIVISOR: u8 = 2;
 /// The fixture's line per touch on the dialog.
 const TOUCH: &str = "AtlWindow: dialog touch ";
 /// The back case's lines: Sub.java's onResume / onDestroy, Main.java's onDestroy and its callback's consumed Back (MARKER is Main's onResume).
 const SUB_RESUMED: &str = "AtlWindow: sub onResume reached";
+/// Sub.java's first draw.
+const SUB_DRAWN: &str = "AtlWindow: sub drawn";
 const SUB_DESTROYED: &str = "AtlWindow: sub onDestroy reached";
 const DESTROYED: &str = "AtlWindow: onDestroy reached";
 const CONSUMED: &str = "AtlWindow: back consumed";
@@ -148,13 +154,18 @@ struct Rules {
     surface_insets: bool,
     /// the popup flips above the anchor (off: opens below it, as with a display frame larger than the Task)
     popup_inside: bool,
+    /// Sub is on top: the Task's one dim is below its window, so Main's dialog is dimmed too
+    sub: bool,
 }
 
 const ALL: Rules = Rules {
     dim: true,
     surface_insets: true,
     popup_inside: true,
+    sub: false,
 };
+/// While Sub floats over Main.
+const UNDER_SUB: Rules = Rules { sub: true, ..ALL };
 
 /// The picture of `l` under `rules`, RGBA rows of the window's width, top first.
 fn picture(l: &Layout, rules: Rules) -> Vec<u8> {
@@ -172,11 +183,26 @@ fn picture(l: &Layout, rules: Rules) -> Vec<u8> {
     );
     let shift = if rules.surface_insets { 0 } else { INSET };
     let content = Rect::sized(frame.left + shift, frame.top + shift, DIALOG_SIZE);
+    let sub = Rect::sized(
+        (l.width - SUB_SIZE.0) / 2,
+        (l.height - SUB_SIZE.1) / 2,
+        SUB_SIZE,
+    );
+    let halved = |c: [u8; 4]| {
+        [
+            c[0] / DIM_DIVISOR,
+            c[1] / DIM_DIVISOR,
+            c[2] / DIM_DIVISOR,
+            c[3],
+        ]
+    };
     let mut out = Vec::with_capacity((l.width * l.height * 4) as usize);
     for y in 0..l.height {
         for x in 0..l.width {
-            let px = if content.contains(x, y) {
-                DIALOG
+            let px = if rules.sub && sub.contains(x, y) {
+                SUB
+            } else if content.contains(x, y) {
+                if rules.sub { halved(DIALOG) } else { DIALOG }
             } else {
                 let below = if popup.contains(x, y) {
                     POPUP
@@ -185,21 +211,46 @@ fn picture(l: &Layout, rules: Rules) -> Vec<u8> {
                 } else {
                     WINDOW
                 };
-                if rules.dim {
-                    [
-                        below[0] / DIM_DIVISOR,
-                        below[1] / DIM_DIVISOR,
-                        below[2] / DIM_DIVISOR,
-                        below[3],
-                    ]
-                } else {
-                    below
-                }
+                if rules.dim { halved(below) } else { below }
             };
             out.extend_from_slice(&px);
         }
     }
     out
+}
+
+/// The picture drive takes while Sub floats over Main against [`picture`] at Sub's first draw's layout. Judged by pixel, not digest: the verdict names the first wrong one, and one step of rounding is
+/// allowed (the dimmed dialog's channels go over 0x80, see [`DIM_DIVISOR`]).
+fn see_through_check(pictures: &Mutex<capture::Seen>, app: &str) -> Result<String, String> {
+    let drawn = app.find(SUB_DRAWN).ok_or("Sub never drew")?;
+    let l = layout(&app[..drawn])?;
+    let shot = capture::picture(pictures, 0)?;
+    if shot.size != (l.width, l.height) {
+        return Err(format!(
+            "the picture is {:?}, the window {}x{}",
+            shot.size, l.width, l.height
+        ));
+    }
+    let want = picture(&l, UNDER_SUB);
+    let mut wrong = shot
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(want.as_chunks::<4>().0)
+        .enumerate()
+        .filter(|(_, (g, w))| g.iter().zip(*w).any(|(g, w)| g.abs_diff(*w) > 1));
+    if let Some((i, (got, want))) = wrong.next() {
+        let (x, y) = (i as u32 % l.width, i as u32 / l.width);
+        return Err(format!(
+            "pixel {x},{y} beside or in Sub is {got:02x?}, want {want:02x?} ({} wrong pixels): Main is not below Sub, dimmed once",
+            wrong.count() + 1
+        ));
+    }
+    Ok(format!(
+        "Main's window {:02x?} stays below Sub, dimmed",
+        &want[..4]
+    ))
 }
 
 /// The picture drive takes before Main's Back, its size and digest against [`picture`]. The back-close case closes Main last, so the picture comes before its onDestroy.
@@ -210,7 +261,7 @@ fn readback_check(
 ) -> Result<String, String> {
     no_relaunch(services)?;
     let l = layout(app)?;
-    let shot = capture::picture(pictures, 0)?;
+    let shot = capture::picture(pictures, 1)?;
     let size = format!("{}x{}", shot.size.0, shot.size.1);
     let want_size = format!("{}x{}", l.width, l.height);
     if size != want_size {
@@ -361,6 +412,7 @@ pub fn checks(
                 layout(app)
                     .map(|l| format!("window {}x{}, anchor {:?}", l.width, l.height, l.anchor)),
             ),
+            ("see-through", see_through_check(pictures, app)),
             ("readback", readback_check(pictures, app, services)),
             ("touch", touch_check(app, services)),
             ("relayoutAsync", super::relayout_async_check(services)),
@@ -520,7 +572,12 @@ fn back(proxy: &Proxy, x: f64, y: f64) -> Result<(), String> {
 /// The back case, first step: Main started Sub after the dialog's first draw; Sub's unhandled Back pops to Main, which resumes and stays.
 /// The dialog is touch-modal, so no touch reaches the anchor (a click there lands in the dialog); the Back is a mouse button, which goes to the focused window.
 /// Waits only; [`back_check`] judges the lines, so a break fails there, not here.
-fn sub_back(proxy: &Proxy, app_log: &Path, absent: &mut Vec<Budget>) -> Result<(), String> {
+fn sub_back(
+    proxy: &Proxy,
+    app_log: &Path,
+    probe: &capture::Probe,
+    absent: &mut Vec<Budget>,
+) -> Result<(), String> {
     // not probe stops: back_check judges the lines
     if let Ok(seen) = within(&Wait::log(
         "sub-resumed",
@@ -531,6 +588,16 @@ fn sub_back(proxy: &Proxy, app_log: &Path, absent: &mut Vec<Budget>) -> Result<(
     )) {
         seen_at(seen, absent);
     }
+    // the picture with Sub on top, before its Back; a missing draw is see_through_check's verdict
+    let _ = within(&Wait::log(
+        "sub-drawn",
+        "Sub never drew",
+        BACK_WAIT,
+        app_log,
+        &|t: &str| t.contains(SUB_DRAWN),
+    ));
+    std::thread::sleep(RESIZE_SETTLE);
+    probe.record_settled();
     let (x, y) = anchor_centre(app_log)?;
     back(proxy, x, y)?;
     if let Ok(seen) = within(&Wait::log(
@@ -594,7 +661,7 @@ pub fn drive(proxy: Proxy, app_log: &Path, probe: &capture::Probe) -> Result<Liv
     // the back case's anchor (anchor_centre) reads the content origin: the window is presented first
     await_presented(app_log)?;
     let mut absent = Vec::new();
-    sub_back(&proxy, app_log, &mut absent)?;
+    sub_back(&proxy, app_log, probe, &mut absent)?;
     std::thread::sleep(RESIZE_SETTLE);
     proxy.inject_ping(1).map_err(|e| e.to_string())?;
     let answered = seen_at(
@@ -663,6 +730,12 @@ mod tests {
         assert_eq!(at(&p, 200, 251), [0x10, 0x20, 0x30, 0xff]);
         assert_eq!(at(&p, 40, 252), [0x30, 0x30, 0x10, 0xff]);
         assert!(controls(LINE).is_ok());
+        // Sub at (400-120)/2, (300-60)/2 = 140,120..260,180, undimmed; the dialog around it is dimmed too, everything once
+        let p = picture(&l, UNDER_SUB);
+        assert_eq!(at(&p, 140, 120), SUB);
+        assert_eq!(at(&p, 259, 179), SUB);
+        assert_eq!(at(&p, 139, 120), [0x60, 0x40, 0x10, 0xff]);
+        assert_eq!(at(&p, 0, 0), [0x10, 0x20, 0x30, 0xff]);
     }
 
     /// The fixture's lines in the back case: Main resumes when Sub's Back pops it, before Sub's onDestroy (AOSP resumes the activity below first); Main's callback consumes its first Back.

@@ -150,6 +150,8 @@ impl<K: Clone + PartialEq> Tracker<K> {
                 s.shown = true;
                 left.push(s.event(ACTIVITY_PAUSED, time));
             }
+            // visible again without a resume: no event of its own, its next stop has one
+            s.shown |= r.phase == Phase::Started;
             if r.phase == Phase::Stopped && s.shown {
                 s.shown = false;
                 left.push(s.event(ACTIVITY_STOPPED, time));

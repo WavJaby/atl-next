@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! atl-am: `am start` reduced to the binder call, as the shell uid with no caller app: IActivityTaskManager.startActivity(caller null, "com.android.shell", intent), what
-//! ActivityManagerShellCommand.runStartActivity ends in. `start <package>/<class>` is `am start -n`: that component with FLAG_ACTIVITY_NEW_TASK. `start <package>` is a launcher's "open":
+//! ActivityManagerShellCommand.runStartActivity ends in. `start <package>/<class>` is `am start <component>` (Intent.parseCommandArgs with a component argument): MAIN + LAUNCHER on it, a launcher's tap on that activity, with FLAG_ACTIVITY_NEW_TASK. `start <package>` is a launcher's "open":
 //! the package's getLaunchIntentForPackage (atl_services::activity_task::launch_intent). atld spawns it for its control command `start` (a home screen tap later in the run).
 //! Prints `am: start <component> -> <START code>`; exit 0 = a success code (>= 0, ActivityManager.START_SUCCESS and the delivered/to-front codes).
 
@@ -16,7 +16,7 @@ use atl_aidl::aidl::android::content::pm::IPackageManager::IPackageManager;
 use atl_parcelables::android::content::{ComponentName, Intent};
 use atl_parcelables::codecs::android::content::pm::ResolveInfo::{ResolveInfo, Resolved};
 use atl_services::activity_start::NEW_TASK;
-use atl_services::activity_task::launch_intent;
+use atl_services::activity_task::{ACTION_MAIN, CATEGORY_LAUNCHER, launch_intent};
 use binder::{ProcessState, Strong};
 
 /// The calling package the shell's starts carry (ActivityManagerShellCommand: SHELL_PACKAGE_NAME).
@@ -63,7 +63,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// `am start -n`: the component with FLAG_ACTIVITY_NEW_TASK.
+/// `am start <component>`: MAIN + LAUNCHER on the component, FLAG_ACTIVITY_NEW_TASK. The action and category matter: a Task whose root a launcher's tap started comes to front only for the same intent, another adds a record.
 fn explicit(package: &str, class: &str) -> Intent {
     // a class starting with `.` is relative to the package, as ComponentName.unflattenFromString reads it
     let class = match class.strip_prefix('.') {
@@ -71,6 +71,8 @@ fn explicit(package: &str, class: &str) -> Intent {
         None => class.to_owned(),
     };
     Intent {
+        action: Some(ACTION_MAIN.into()),
+        categories: vec![Some(CATEGORY_LAUNCHER.into())],
         component: Some(ComponentName {
             package: package.to_owned(),
             class,

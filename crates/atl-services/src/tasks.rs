@@ -140,6 +140,8 @@ pub struct Shown<C> {
     pub input: Option<C>,
     pub layer: Option<i32>,
     pub flags: i32,
+    /// [`Placement::dim`]
+    pub dim: f32,
     pub frame: [i32; 4],
     pub visible: bool,
     /// [`Touchable::rects`]
@@ -821,8 +823,8 @@ impl<C: Clone + PartialEq> Tasks<C> {
         }
     }
 
-    /// Forgets the window whose client is `client` (removeWindow).
-    pub fn remove_window(&self, client: &C) {
+    /// Forgets the window whose client is `client` (removeWindow); its Task.
+    pub fn remove_window(&self, client: &C) -> Option<TaskId> {
         let task = {
             let mut st = self.lock();
             let task = st
@@ -836,6 +838,7 @@ impl<C: Clone + PartialEq> Tasks<C> {
         if let Some(task) = task {
             self.publish(task);
         }
+        task
     }
 
     /// The process `pid`'s window lists go to `sink` from now on, at every change of a window or of the activities' order.
@@ -894,6 +897,21 @@ impl<C: Clone + PartialEq> Tasks<C> {
         }
     }
 
+    /// The dim of each dimming window of `task` the process `pid` added, by layer. The Task has one dim (Task.mDimmer), below its topmost visible dimming window (Dimmer.obtainDimState: the last window
+    /// of prepareSurfaces' bottom -> top walk takes it): that window's amount, 0 for the others. Per process: another's windows are in another toplevel.
+    pub fn dims(&self, task: TaskId, pid: i32) -> Vec<(i32, f32)> {
+        let mut taken = false;
+        let shown = self.shown(task, pid);
+        let dimming = shown.iter().rev().filter(|w| w.dim > 0.0);
+        dimming
+            .filter_map(|w| {
+                let amount = if w.visible && !taken { w.dim } else { 0.0 };
+                taken |= w.visible;
+                Some((w.layer?, amount))
+            })
+            .collect()
+    }
+
     /// The windows of `task` the process `pid` added, bottom to top. Ordered over all of the Task's windows: a parent may be another process's.
     pub fn shown(&self, task: TaskId, pid: i32) -> Vec<Shown<C>> {
         let st = self.lock();
@@ -911,6 +929,7 @@ impl<C: Clone + PartialEq> Tasks<C> {
                 input: w.input.clone(),
                 layer: w.shown.layer,
                 flags: w.placement.flags,
+                dim: w.placement.dim(),
                 frame: w.shown.frame,
                 visible: w.shown.visible,
                 touchable: w.shown.touchable.rects(w.shown.frame, w.placement.flags),
@@ -1513,6 +1532,35 @@ mod tests {
                 vec![(Some(21), true)],
             ]
         );
+    }
+
+    /// Task.mDimmer: the topmost visible dimming window has the Task's one dim; once it hides or goes, the one below takes it.
+    #[test]
+    fn a_task_has_one_dim_below_its_topmost_dimming_window() {
+        let t = tasks();
+        let task = t.new_task(1000, "p", 40, three_quarters());
+        t.bind_token(1, task);
+        t.bind_token(2, task);
+        let dimming = |amount| Placement {
+            r#type: 1,
+            flags: FLAG_DIM_BEHIND,
+            dim_amount: amount,
+            ..Placement::default()
+        };
+        t.add_window(task, 10, None, 40, dimming(0.5), 1);
+        t.add_window(task, 20, None, 40, dimming(0.25), 2);
+        for (window, layer) in [(10, 100), (20, 200)] {
+            t.update_window(&window, |w| {
+                w.visible = true;
+                w.layer = Some(layer);
+            });
+        }
+        assert_eq!(t.dims(task, 40), [(200, 0.25), (100, 0.0)]);
+        assert_eq!(t.dims(task, 41), [], "another process's toplevel");
+        t.update_window(&20, |w| w.visible = false);
+        assert_eq!(t.dims(task, 40), [(200, 0.0), (100, 0.5)]);
+        assert_eq!(t.remove_window(&20), Some(task));
+        assert_eq!(t.dims(task, 40), [(100, 0.5)]);
     }
 
     #[test]

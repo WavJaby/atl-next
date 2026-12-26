@@ -391,7 +391,33 @@ fn atl_run_plans_the_product_launch() {
         .unwrap_err()
     );
     assert!(err.contains("format 2"), "{err}");
-    assert!(run::Target::parse("not a package", &[]).is_err());
+    // the entry of a second launcher activity names it: the class reaches atld with the package
+    let second = run::Target::parse("org.example.app/.Second", &[]).unwrap();
+    let (_, argv) = run::plan(
+        &root,
+        &scratch("run-data-class"),
+        None,
+        &second,
+        Landlock::Required,
+        TiltKeys::Auto,
+        OverlayMode::Off,
+    )
+    .unwrap();
+    assert_eq!(
+        values(&strings(argv), "--launch"),
+        ["org.example.app/org.example.app.Second"]
+    );
+    for bad in [
+        "not a package",
+        "org.example.app/",
+        "org.example.app/.",
+        "org.example.app/a b",
+        "org.example.app/a..b",
+        "org.example.app/a/b",
+        "org.example.app/a\nstop",
+    ] {
+        assert!(run::Target::parse(bad, &[]).is_err(), "{bad}");
+    }
     std::fs::remove_dir_all(&root).unwrap();
     std::fs::remove_dir_all(&data).unwrap();
 }

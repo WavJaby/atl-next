@@ -122,6 +122,7 @@ fn run(argv: Vec<OsString>) -> Result<()> {
             secondary_lib_dir: natives.secondary_lib_dir.as_deref(),
         },
     )?;
+    parsed.see_through_frame(&vm, &mut frames)?;
     let launcher_start = Instant::now();
     let icons_ms = parsed
         .launcher_frames(&vm, launcher_icons, &mut frames)?

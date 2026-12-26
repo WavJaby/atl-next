@@ -12,7 +12,7 @@
 //! 5. the zygote (AOSP init's `zygote` service: ZygoteInit with BOOTCLASSPATH from the environment, so ART boots from the boot image where `<ANDROID_ROOT>/framework/<isa>` holds one), then atl-system-services as uid 1000 with the packages and,
 //!    as its stdin, the process-control connection (atl_broker::control): it starts app processes (ActivityManager's ProcessList) as forks of the zygote and kills them, here. atld waits for its `services: ready`.
 //! 6. `--run-class`: a command as uid `--run-uid` (the shell), `am instrument` for example; its exit ends the run.
-//! 7. the control socket `<root>/control.sock` (serve_run_control): `stop` ends the run, `start <package>/<class>` is `am start`. An app process ending does not end the run: the services see its death.
+//! 7. the control socket `<root>/control.sock` (serve_run_control): `stop` ends the run, `start <package>[/<class>]` is a launcher's tap. An app process ending does not end the run: the services see its death.
 //!    Bound before any child starts, answered from here on: a connect never races a child's output, an early command waits.
 //!    Except with `--exit-with-last-app` (default with `--ui`): the services' `LastAppEnded` after the last app's window closed or it finished / exited 0 ends it ([`Host::last_app_ended`]).
 //!
@@ -49,6 +49,7 @@ use atl_broker::{
     AppProcess, AppSpawn, BinderPids, Broker, INSTALLER_UID, Link, Mount, Process, Right, Spawn,
     Zygote, ZygoteSpawn, gpu, to_log, tree_mounts,
 };
+use atl_data_root::holder::{CONTROL_SOCKET, ENDING, INSTALL_READY, READY, STOP_GRACE_MS};
 use atl_gralloc::node::{self, AllocatorTier, NodeSource, UDMABUF_DEVICE};
 use atl_gralloc::vintf;
 use atl_platform_host::pipewire_context;
@@ -198,7 +199,7 @@ struct Args {
     /// liblog's ANDROID_LOG_TAGS for every app process.
     #[arg(long, default_value = "*:i")]
     log_tags: OsString,
-    /// A package whose launcher activity the services start once they are up.
+    /// A package whose launcher activity (`<package>/<class>`: that one of its launcher activities) the services start once they are up.
     #[arg(long)]
     launch: Option<String>,
     /// The monitor the services start on (`WxH@hz,dpi,rotation`, atl_services_types::display_model), forwarded to atl-system-services; omitted, the desktop's first monitor (atl-platform-host,
@@ -431,19 +432,8 @@ fn load_seapp(files: &[(PathBuf, PathBuf)]) -> Result<atl_sepolicy::Seapp> {
     Ok(atl_sepolicy::Seapp::parse(&text)?)
 }
 
-/// The run's control socket, below the root (serve_run_control).
-const CONTROL_SOCKET: &str = "control.sock";
 /// How often the run checks that the services still run while it waits for its end: a dead services process is noticed within this.
 const SERVICES_POLL: Duration = Duration::from_millis(200);
-/// How long the services may take to register: servicemanager's start, then two addService round trips (well under a second measured by `xtask test binder`; libbinder waits 1 s
-/// per retry while the context manager is missing); 20 s for a loaded machine.
-const READY: Duration = Duration::from_secs(20);
-/// What each install session adds to the services' start (they install before registering): the installer measured 0.8-5.1 s cold (inst-m3/m5) plus staging copies of up to ~600 MB (an asset-pack split)
-/// at a slow disk's ~10 MB/s; a loaded machine's margin.
-const INSTALL_READY: Duration = Duration::from_secs(120);
-/// [`Args::stop_grace_ms`]'s default. A stop writes one line per counter key (tens) and exits: milliseconds; 2 s is a loaded machine's margin. The system processes stop in parallel, then the installer lane (one grace at most), then binderd,
-/// so a stop takes at most 3 graces: 6 s, inside `xtask remote run-apk`'s KILL_GRACE (10 s after the limit's TERM) and the harness's STOP_WAIT (10 s after `stop`).
-const STOP_GRACE_MS: u64 = 2_000;
 /// What atl-system-services prints once registered.
 const READY_LINE: &str = "services: ready";
 /// What atl-gralloc-allocator prints once registered: `gralloc: ready (<DRM node>)`.
@@ -2895,7 +2885,7 @@ impl Host {
 const REAP_WAIT: Duration = Duration::from_secs(2);
 
 impl Host {
-    /// The control command `start <package>/<class>`: atl-am as the shell uid (AID_SHELL), a startActivity with no caller app; waits for it. Its reply line, `ok <am line>` or `error <why>`.
+    /// The control command `start <package>[/<class>]`: atl-am as the shell uid (AID_SHELL), a startActivity with no caller app; waits for it. Its reply line, `ok <am line>` or `error <why>`.
     fn am_start(&self, component: &str) -> String {
         let Some(am) = &self.am else {
             return "error atld has no --am".to_owned();
@@ -3000,8 +2990,20 @@ impl Host {
     }
 }
 
+/// `start`'s reply: [`ENDING`] once the run's end has begun, also when it began under the start and failed it (its services went away): the client then waits for the root and starts an atld of its own.
+fn start_reply(ending: impl Fn() -> bool, start: impl FnOnce() -> String) -> String {
+    if ending() {
+        return ENDING.to_owned();
+    }
+    let reply = start();
+    if reply.starts_with("error") && ending() {
+        return ENDING.to_owned();
+    }
+    reply
+}
+
 /// The run's control socket, `<root>/control.sock` (maintainer decision 2026-11-06: the run ends on an explicit stop, not with an app): one command line per connection, one reply line.
-/// `stop` ends the run (reply `ok`); `start <package>/<class>` starts an activity as `am start` does ([`Host::am_start`]); `capture <package> <out>` writes the package's window picture to `out` ([`Host::capture`]). Anything else: `error unknown command`.
+/// `stop` ends the run (reply `ok`); `start <package>[/<class>]` starts an activity as `am start` does ([`Host::am_start`]; [`ENDING`] once the run's end has begun); `capture <package> <out>` writes the package's window picture to `out` ([`Host::capture`]). Anything else: `error unknown command`.
 fn serve_run_control(host: Arc<Host>, listener: UnixListener) {
     for conn in listener.incoming() {
         let Ok(mut conn) = conn else { continue };
@@ -3017,7 +3019,10 @@ fn serve_run_control(host: Arc<Host>, listener: UnixListener) {
                 "ok".to_owned()
             }
             ("start", component) if !component.is_empty() => {
-                let reply = host.am_start(component);
+                let reply = start_reply(
+                    || host.ending.load(Ordering::Acquire),
+                    || host.am_start(component),
+                );
                 log(format_args!("control: start {component}: {reply}"));
                 reply
             }
@@ -5268,6 +5273,26 @@ mod tests {
         );
         assert_eq!(cpuinfo_mount(&cpuinfo, Some("x86_64")), None);
         assert_eq!(cpuinfo_mount(&cpuinfo, None), None);
+    }
+
+    /// `start` answers `ending`, and starts nothing, once the end has begun; a start the end overtook too; a refusal of a run that goes on, and a start that made it, keep their own reply.
+    #[test]
+    fn a_start_on_an_ending_run_answers_ending() {
+        let ran = std::cell::Cell::new(false);
+        let start = |reply: &'static str| {
+            let ran = &ran;
+            move || {
+                ran.set(true);
+                reply.to_owned()
+            }
+        };
+        assert_eq!(start_reply(|| true, start("ok")), "ending");
+        assert!(!ran.get());
+        assert_eq!(start_reply(|| ran.get(), start("error atl-am")), "ending");
+        assert!(ran.get());
+        assert_eq!(start_reply(|| false, start("error atl-am")), "error atl-am");
+        ran.set(false);
+        assert_eq!(start_reply(|| ran.get(), start("ok am")), "ok am");
     }
 
     /// The last-app rule: a death once the run's end has begun is atld's own teardown (`kill_apps`), not the last app's outcome; with `stop` it logged `not a normal end` after `control: stop`.

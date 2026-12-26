@@ -7,6 +7,7 @@ import android.content.Intent;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -15,7 +16,7 @@ import java.util.Map;
  * Intent launch-flag scenarios (app.rs FLAG_LINES), run one after another from Main after the permission callback. Each starts A from Main; every fixture activity runs its scenario's steps at
  * its first resume. The last step (or any start that throws) begins the unwind: from then on each fixture activity finishes in onResume, so the stack empties back to Main. When the last live
  * instance is destroyed the scenario logs "flags-<name>: <instances>", each instance as Id[events] in creation order (A1 = first A). Events: c create (c<X: getCallingActivity is X), r onResume,
- * n onNewIntent, s<request>:<code>:<from> onActivityResult (from = the instance that set the result), x the step's start threw, d onDestroy. Only per-instance order is logged: the order between
+ * t onStop and S onRestart (only in the scenarios with holds, the see-through ones), n onNewIntent, s<request>:<code>:<from> onActivityResult (from = the instance that set the result), x the step's start threw, d onDestroy. Only per-instance order is logged: the order between
  * instances depends on when the services get each ack.
  */
 public final class Flags {
@@ -44,12 +45,54 @@ public final class Flags {
         return new Step(who, start, flags, -1, false, true);
     }
 
+    /**
+     * What the top does once the unwind began: waits until instance `who` has logged `event` `count` times, at most `ms`, then converts itself (`convert` TRUE: see-through, FALSE: opaque) and
+     * goes on with the next hold, or finishes (null). An event that must not come is a hold that runs out.
+     */
+    private static final class Hold {
+        final String who;
+        final String event;
+        final int count;
+        final long ms;
+        final Boolean convert;
+
+        Hold(String who, String event, int count, long ms, Boolean convert) {
+            this.who = who;
+            this.event = event;
+            this.count = count;
+            this.ms = ms;
+            this.convert = convert;
+        }
+
+        boolean met() {
+            StringBuilder events = EVENTS.get(who);
+            int n = 0;
+            if (events != null) {
+                for (String e : events.toString().split(",")) {
+                    n += e.equals(event) ? 1 : 0;
+                }
+            }
+            return n >= count;
+        }
+    }
+
+    /** An absent stop: one would come within milliseconds of the top's resume. */
+    private static final long ABSENT_MS = 2000;
+    /** A stop or restart that must come; only a failing run waits this long. */
+    private static final long PRESENT_MS = 10000;
+
     private static final class Scenario {
         final String name;
+        final Hold[] holds;
         final Step[] steps;
 
         Scenario(String name, Step... steps) {
+            this(name, new Hold[0], steps);
+        }
+
+        Scenario(String name, Hold[] holds, Step... steps) {
             this.name = name;
+            this.holds = holds;
             this.steps = steps;
         }
     }
@@ -67,6 +110,11 @@ public final class Flags {
         new Scenario("forward-result", new Step("A1", B.class, 0, 3, false, false),
                 new Step("B1", C.class, Intent.FLAG_ACTIVITY_FORWARD_RESULT, -1, true, true)),
         new Scenario("refused-new-document", last("A1", B.class, NEW_DOCUMENT)),
+        new Scenario("see-through", new Hold[] {new Hold("A1", "t", 1, ABSENT_MS, null)}, last("A1", T.class, 0)),
+        new Scenario("see-through-covered", new Hold[] {new Hold("A1", "t", 1, PRESENT_MS, null)},
+                new Step("A1", T.class, 0, -1, false, false), last("T1", B.class, 0)),
+        new Scenario("convert", new Hold[] {new Hold("A1", "t", 1, PRESENT_MS, true), new Hold("A1", "S", 1, PRESENT_MS, false),
+                new Hold("A1", "t", 2, PRESENT_MS, null)}, last("A1", B.class, 0)),
     };
 
     private static Activity main;
@@ -76,6 +124,8 @@ public final class Flags {
     /** Live no-history instances, and the top that waits for them to be finished at their stop before it unwinds. */
     private static int noHistoryLive;
     private static Activity parked;
+    /** The scenario's next hold. */
+    private static int hold;
     private static final Map<String, Integer> COUNTS = new LinkedHashMap<>();
     private static final Map<String, StringBuilder> EVENTS = new LinkedHashMap<>();
 
@@ -92,6 +142,7 @@ public final class Flags {
             return;
         }
         unwinding = false;
+        hold = 0;
         COUNTS.clear();
         EVENTS.clear();
         main.startActivity(new Intent(main, A.class));
@@ -144,7 +195,7 @@ public final class Flags {
                 return;
             }
             if (unwinding) {
-                finish();
+                hold();
                 return;
             }
             if (resumedOnce) {
@@ -155,6 +206,48 @@ public final class Flags {
                 if (step.who.equals(id)) {
                     run(step);
                 }
+            }
+        }
+
+        /** Runs the scenario's remaining holds, then finishes. */
+        private void hold() {
+            final Hold[] holds = SCENARIOS[index].holds;
+            if (hold == holds.length) {
+                finish();
+                return;
+            }
+            final Hold h = holds[hold];
+            final long end = SystemClock.uptimeMillis() + h.ms;
+            final Handler handler = new Handler(Looper.getMainLooper());
+            handler.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (!h.met() && SystemClock.uptimeMillis() < end) {
+                        handler.postDelayed(this, 20);
+                        return;
+                    }
+                    hold++;
+                    if (h.convert != null) {
+                        setTranslucent(h.convert);
+                    }
+                    hold();
+                }
+            });
+        }
+
+        @Override
+        protected void onStop() {
+            super.onStop();
+            if (SCENARIOS[index].holds.length > 0) {
+                record(id, "t");
+            }
+        }
+
+        @Override
+        protected void onRestart() {
+            super.onRestart();
+            if (SCENARIOS[index].holds.length > 0) {
+                record(id, "S");
             }
         }
 
@@ -226,4 +319,7 @@ public final class Flags {
     public static class B extends Base {}
 
     public static class C extends Base {}
+
+    /** See-through (Theme.Translucent in the manifest): the activity below it stays visible. */
+    public static class T extends Base {}
 }

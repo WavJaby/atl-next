@@ -17,6 +17,8 @@
 //!   writeString of a locale (BCP-47 tag; the first is empty, the default configuration) and writeString of the label under it (ComponentInfo.loadLabel).
 //!   Then writeBoolean for a starting window (false: the theme excludes one). When present: writeBoolean of the theme's windowDisablePreview, writeInt of the background ARGB and of the icon size in dp, then writeByteArray of the icon's PNG (null if it could not be drawn).
 //! - [`Kind::LauncherIcon`], only with the installer's `--launcher-icons=<px>`, one per LauncherActivity frame: writeString of the class name, writeByteArray of its icon as a `px` x `px` PNG (LauncherActivityInfo.getIcon).
+//! - [`Kind::SeeThroughActivities`], at most once: writeInt n, then n times writeString: the classes (aliases included) whose theme does not occlude the activity below (translucent or floating, and
+//!   not showing the wallpaper: ActivityRecord.java:1901-1904). Absent: every activity occludes.
 //! - [`Kind::SigningCapabilities`], once: writeInt n, then n times writeInt of Signature.getFlags (SigningDetails.CertCapabilities), one per past signing certificate of the package, oldest first; n = 0 without a
 //!   key rotation. Signature.writeToParcel writes the certificate alone, so the PackageInfo (which apps read too) cannot carry them.
 //!
@@ -37,11 +39,12 @@ pub enum Kind {
     Authenticators = 7,
     LauncherActivity = 8,
     LauncherIcon = 9,
+    SeeThroughActivities = 10,
     SigningCapabilities = 11,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 10] = [
+    pub const ALL: [Kind; 11] = [
         Kind::Package,
         Kind::ActivityIntents,
         Kind::ReceiverIntents,
@@ -51,6 +54,7 @@ impl Kind {
         Kind::Authenticators,
         Kind::LauncherActivity,
         Kind::LauncherIcon,
+        Kind::SeeThroughActivities,
         Kind::SigningCapabilities,
     ];
 
@@ -211,11 +215,11 @@ mod tests {
     #[test]
     fn unknown_kind_is_refused_by_name() {
         let mut data = two_frames();
-        // 10: the first kind past LauncherIcon (9)
-        data[0..4].copy_from_slice(&10u32.to_le_bytes());
+        // 12: the first kind past SigningCapabilities (11)
+        data[0..4].copy_from_slice(&12u32.to_le_bytes());
         assert_eq!(
             frames(&data),
-            Err(FrameError::UnknownKind { at: 0, kind: 10 })
+            Err(FrameError::UnknownKind { at: 0, kind: 12 })
         );
     }
 }

@@ -4,6 +4,7 @@
 //! The harness (`xtask-harness` atld_run.rs) calls [`atld_argv`] on a tree of the build dir and appends only its test knobs; `cargo xtask dist` writes an install root from the same table. No second closure of atld's inputs exists.
 
 pub mod argv;
+pub mod attach;
 pub mod manifest;
 pub mod run;
 pub mod table;

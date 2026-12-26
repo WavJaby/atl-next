@@ -24,6 +24,8 @@ pub enum Phase {
     Paused,
     Stopping,
     Stopped,
+    /// Restarted below the top without a resume: visible again under an activity that does not occlude it (ActivityRecord.makeActiveIfNeeded, ActivityRecord.java:6049-6060: STARTED, StartActivityItem).
+    Started,
 }
 
 /// One lifecycle item the app must run, in order. Each maps to one servertransaction item (the caller builds it).
@@ -35,7 +37,7 @@ pub enum Step<L, I, R> {
     NewIntent { intents: Vec<I>, resume: bool },
     /// ActivityResultItem: the results of activities that finished for this one, in order. Sent before the NewIntent and Resume of the same resume (TaskFragment.java:1665-1668).
     Result(Vec<R>),
-    /// StartActivityItem: a stopped activity comes back to the top.
+    /// StartActivityItem: a stopped activity is visible again; a Resume follows when it is the top.
     Start,
     /// ResumeActivityItem.
     Resume,
@@ -57,6 +59,8 @@ pub struct Command<K, O, L, I, R> {
 
 /// A decision's commands, in decision order; the records of one Task, bottom -> top.
 type Commands<K, O, L, I, R> = Vec<Command<K, O, L, I, R>>;
+/// Whether [`Machine::set_occludes_parent`] changed the record, and its commands.
+type Converted<K, O, L, I, R> = (bool, Commands<K, O, L, I, R>);
 type Records<K, O, L, I, R> = Vec<Record<K, O, L, I, R>>;
 
 /// The result a record owes its caller: ActivityRecord.resultTo, resultWho and requestCode. Held from the start until the record finishes (`finish`), or answered as cancelled when the start does not happen (`deliver`).
@@ -88,6 +92,22 @@ struct Record<K, O, L, I, R> {
     results: Vec<R>,
     /// ActivityRecord.isNoHistory (intent FLAG_ACTIVITY_NO_HISTORY or manifest noHistory): finished instead of stopped (ActivityRecord.stopIfPossible, ActivityRecord.java:6324).
     no_history: bool,
+    /// ActivityRecord.mOccludesParent: false (a see-through or floating theme, or converted at runtime) leaves the records below it visible ([`visible`]).
+    occludes_parent: bool,
+}
+
+/// Which `records` (bottom -> top) are visible (EnsureActivitiesVisibleHelper.java:140-217): from the top down until the first one that occludes its parent; none in a hidden Task.
+/// A finishing record is not visible and occludes nothing (ActivityRecord.occludesParent :3022-3032).
+fn visible<K, O, L, I, R>(records: &[Record<K, O, L, I, R>], hidden: bool) -> Vec<bool> {
+    let mut occluded = hidden;
+    let mut out = vec![false; records.len()];
+    for (r, v) in records.iter().zip(&mut out).rev() {
+        if !r.finishing {
+            *v = !occluded;
+            occluded |= r.occludes_parent;
+        }
+    }
+    out
 }
 
 /// The result a record answers when the services finish it, not the app: RESULT_CANCELED with no data (ActivityRecord.finishIfPossible(reason) -> finishActivityResults).
@@ -103,6 +123,8 @@ pub struct Push<K> {
     pub user_leaving: bool,
     /// The record's process has not attached: it is pushed [`Phase::Waiting`] (the Task's resumed top still pauses, the record is launched by [`Machine::attach`]).
     pub waiting: bool,
+    /// The initial ActivityRecord.mOccludesParent, from the activity's theme.
+    pub occludes_parent: bool,
 }
 
 impl<K> Default for Push<K> {
@@ -112,6 +134,7 @@ impl<K> Default for Push<K> {
             no_history: false,
             user_leaving: true,
             waiting: false,
+            occludes_parent: true,
         }
     }
 }
@@ -200,6 +223,7 @@ impl<K: Clone + PartialEq, O: SameProcess, L, I, R: Cancelled<K>> Machine<K, O, 
             pending: Vec::new(),
             results: Vec::new(),
             no_history: push.no_history,
+            occludes_parent: push.occludes_parent,
         });
         self.user_leaving = push.user_leaving;
         let out = self.advance(task);
@@ -355,6 +379,19 @@ impl<K: Clone + PartialEq, O: SameProcess, L, I, R: Cancelled<K>> Machine<K, O, 
         };
         out.extend(self.advance(task));
         Some(out)
+    }
+
+    /// Activity.convertToTranslucent (`occludes` false) / convertFromTranslucent (true): whether that changed the record (ActivityRecord.setOccludesParent, ActivityRecord.java:3034-3053), and what the
+    /// records below it do for it. None when the token names no record.
+    pub fn set_occludes_parent(
+        &mut self,
+        token: &K,
+        occludes: bool,
+    ) -> Option<Converted<K, O, L, I, R>> {
+        let (task, record) = self.find_mut(token)?;
+        let changed = record.occludes_parent != occludes;
+        record.occludes_parent = occludes;
+        Some((changed, self.advance(task)))
     }
 
     pub fn phase(&self, token: &K) -> Option<Phase> {
@@ -582,7 +619,8 @@ impl<K: Clone + PartialEq, O: SameProcess, L, I, R: Cancelled<K>> Machine<K, O, 
                 | Phase::Resuming
                 | Phase::Resumed
                 | Phase::Pausing
-                | Phase::Paused => Activity::Visible,
+                | Phase::Paused
+                | Phase::Started => Activity::Visible,
             })
             .min()
     }
@@ -643,7 +681,7 @@ impl<K: Clone + PartialEq, O: SameProcess, L, I, R: Cancelled<K>> Machine<K, O, 
     }
 
     /// The window of `task` is shown or hidden. Hidden: its records pause and stop, the top included, and none is resumed until shown (each step waits for its ack).
-    /// Shown: the top restarts from Stopped or Paused, as any record does. The commands come back in decision order; a Task with no records only changes its flag.
+    /// Shown: the top restarts from Stopped or Paused, as any record does, and the records visible below it start. The commands come back in decision order; a Task with no records only changes its flag.
     pub fn set_visible(&mut self, task: TaskId, visible: bool) -> Vec<Command<K, O, L, I, R>> {
         if visible {
             self.hidden.remove(&task);
@@ -675,7 +713,7 @@ impl<K: Clone + PartialEq, O: SameProcess, L, I, R: Cancelled<K>> Machine<K, O, 
         })
     }
 
-    /// The rules, applied to one task in order. D = the top record that is not finishing: the one to resume, unless the Task is hidden.
+    /// The rules, applied to one task in order. D = the top record that is not finishing: the one to resume, unless the Task is hidden. The records below it follow [`visible`].
     fn advance(&mut self, task: TaskId) -> Vec<Command<K, O, L, I, R>> {
         let mut out = Vec::new();
         let hidden = !self.is_visible(task);
@@ -692,6 +730,7 @@ impl<K: Clone + PartialEq, O: SameProcess, L, I, R: Cancelled<K>> Machine<K, O, 
             return out;
         };
         let top = records.iter().rposition(|r| !r.finishing);
+        let visible = visible(records, hidden);
         // (1) every record other than D that is Resumed or Resuming is paused first; a hidden Task pauses D too
         for (i, r) in records.iter_mut().enumerate() {
             if (Some(i) != top || hidden) && matches!(r.phase, Phase::Resumed | Phase::Resuming) {
@@ -714,7 +753,8 @@ impl<K: Clone + PartialEq, O: SameProcess, L, I, R: Cancelled<K>> Machine<K, O, 
                 .chain(&pausing_elsewhere)
                 .any(|o| o.same_process(&records[i].owner))
         });
-        let pausing = process_pausing || records.iter().any(|r| r.phase == Phase::Pausing);
+        let task_pausing = records.iter().any(|r| r.phase == Phase::Pausing);
+        let pausing = process_pausing || task_pausing;
         // (2) a hidden Task's created D is launched stopped: Launch, then Stop, so it never resumes unseen (its stop ack comes back as any other).
         if let Some(i) =
             top.filter(|&i| hidden && !process_pausing && records[i].phase == Phase::Created)
@@ -746,7 +786,7 @@ impl<K: Clone + PartialEq, O: SameProcess, L, I, R: Cancelled<K>> Machine<K, O, 
                     ])
                 }
                 Phase::Stopped => Some(vec![Step::Start, Step::Resume]),
-                Phase::Paused => Some(vec![Step::Resume]),
+                Phase::Paused | Phase::Started => Some(vec![Step::Resume]),
                 _ => None,
             };
             if let Some(mut steps) = steps {
@@ -770,7 +810,35 @@ impl<K: Clone + PartialEq, O: SameProcess, L, I, R: Cancelled<K>> Machine<K, O, 
                 out.push(r.command(steps));
             }
         }
-        // (3) paused records other than D are stopped once D is Resumed, or once no D is left; a hidden Task stops every paused record, D included
+        // (2'') a visible record below D starts without a resume; one never launched is launched paused (makeVisibleAndRestartIfNeeded -> startSpecificActivity andResume false, then the
+        // PauseActivityItem of ActivityTaskSupervisor.realStartActivityLocked). After D, as ensureActivitiesVisible runs after the top's resume; held by a pause as D is.
+        for (i, r) in records.iter_mut().enumerate() {
+            if task_pausing || !visible[i] || Some(i) == top {
+                continue;
+            }
+            match r.phase {
+                Phase::Stopped => {
+                    r.phase = Phase::Started;
+                    out.push(r.command(vec![Step::Start]));
+                }
+                Phase::Created if !pausing_elsewhere.iter().any(|o| o.same_process(&r.owner)) => {
+                    let launch = r
+                        .launch
+                        .take()
+                        .expect("a Created record holds its launch payload");
+                    self.launches += 1;
+                    r.started = self.launches;
+                    r.phase = Phase::Pausing;
+                    let pause = Step::Pause {
+                        finished: false,
+                        user_leaving: false,
+                    };
+                    out.push(r.command(vec![Step::Launch(launch), pause]));
+                }
+                _ => {}
+            }
+        }
+        // (3) records no longer visible (covered, finishing, or the Task hidden, D included) are stopped once D is Resumed, once no D is left, or at once in a hidden Task
         let ready = hidden
             || match top {
                 None => true,
@@ -780,7 +848,7 @@ impl<K: Clone + PartialEq, O: SameProcess, L, I, R: Cancelled<K>> Machine<K, O, 
         let mut owed = Vec::new();
         if ready {
             for (i, r) in records.iter_mut().enumerate() {
-                if (Some(i) != top || hidden) && r.phase == Phase::Paused {
+                if !visible[i] && matches!(r.phase, Phase::Paused | Phase::Started) {
                     if r.no_history && !r.finishing {
                         r.finishing = true;
                         r.results.clear();
@@ -931,8 +999,7 @@ mod tests {
         let no_history = Push {
             owed: Some(owed(MAIN, 3)),
             no_history: true,
-            user_leaving: true,
-            waiting: false,
+            ..Push::default()
         };
         m.push_with(t, SPLASH, APP, "splash", no_history);
         m.paused(&MAIN);
@@ -1871,5 +1938,206 @@ mod tests {
         m.drop_owned(|o| *o == APP);
         assert!(!m.is_empty());
         assert!(m.holds_live(|o| *o == "other"));
+    }
+
+    /// A push of an activity whose theme does not occlude its parent.
+    fn see_through() -> Push<u32> {
+        Push {
+            occludes_parent: false,
+            ..Push::default()
+        }
+    }
+
+    /// MAIN with the see-through SPLASH resumed on top of it, every ack in.
+    fn main_under_see_through(t: TaskId) -> Machine {
+        let mut m = Machine::new();
+        m.push(t, MAIN, APP, "main");
+        m.resumed(&MAIN);
+        m.push_with(t, SPLASH, APP, "splash", see_through());
+        m.paused(&MAIN);
+        assert_eq!(
+            sent(&m.resumed(&SPLASH)),
+            vec![],
+            "MAIN is visible: no stop"
+        );
+        m
+    }
+
+    /// EnsureActivitiesVisibleHelper: the record below a see-through top stays paused, and resumes without a start when the top finishes.
+    #[test]
+    fn a_record_under_a_see_through_top_stays_paused_and_resumes() {
+        let mut m = main_under_see_through(task(1));
+        assert_eq!(m.phase(&MAIN), Some(Phase::Paused));
+        let cmds = m.finish(&SPLASH, |_| "unused").expect("known token");
+        assert_eq!(sent(&cmds), vec![(SPLASH, vec![pause(true, false)])]);
+        assert_eq!(sent(&m.paused(&SPLASH)), vec![(MAIN, vec![Step::Resume])]);
+        assert_eq!(sent(&m.resumed(&MAIN)), vec![(SPLASH, vec![Step::Stop])]);
+    }
+
+    /// Two see-through records leave everything below visible; an opaque one on top stops all, and its finish resumes the top and starts the visible ones below it without a resume.
+    #[test]
+    fn an_opaque_top_stops_a_see_through_stack_and_its_finish_shows_it() {
+        const SECOND: u32 = 4;
+        let t = task(1);
+        let mut m = main_under_see_through(t);
+        m.push_with(t, SECOND, APP, "second", see_through());
+        m.paused(&SPLASH);
+        assert_eq!(sent(&m.resumed(&SECOND)), vec![]);
+        m.push(t, OTHER, APP, "other");
+        m.paused(&SECOND);
+        assert_eq!(
+            sent(&m.resumed(&OTHER)),
+            [MAIN, SPLASH, SECOND]
+                .map(|k| (k, vec![Step::Stop]))
+                .to_vec()
+        );
+        for k in [MAIN, SPLASH, SECOND] {
+            m.stopped(&k);
+        }
+        m.finish(&OTHER, |_| "unused");
+        assert_eq!(
+            sent(&m.paused(&OTHER)),
+            vec![
+                (SECOND, vec![Step::Start, Step::Resume]),
+                (MAIN, vec![Step::Start]),
+                (SPLASH, vec![Step::Start]),
+            ]
+        );
+        assert_eq!(m.phase(&MAIN), Some(Phase::Started));
+        m.resumed(&SECOND);
+        assert!(m.visibility(|o| *o == APP) == Some(Activity::Visible));
+        // SPLASH becomes the top: resumed from Started, with the intent it could not take before, no second start
+        assert_eq!(
+            sent(&m.new_intent(&SPLASH, "again", true).expect("known")),
+            vec![]
+        );
+        m.finish(&SECOND, |_| "unused");
+        assert_eq!(
+            sent(&m.paused(&SECOND)),
+            vec![(SPLASH, vec![new_intent(false), Step::Resume])]
+        );
+    }
+
+    /// A hidden Task shows nothing: every record stops; shown again, the top resumes and the record below it starts.
+    #[test]
+    fn hiding_and_showing_a_task_stops_and_starts_the_visible_record_below() {
+        let t = task(1);
+        let mut m = main_under_see_through(t);
+        assert_eq!(
+            sent(&m.set_visible(t, false)),
+            vec![(SPLASH, vec![pause(false, true)]), (MAIN, vec![Step::Stop])]
+        );
+        assert_eq!(sent(&m.paused(&SPLASH)), vec![(SPLASH, vec![Step::Stop])]);
+        m.stopped(&MAIN);
+        m.stopped(&SPLASH);
+        assert_eq!(
+            sent(&m.set_visible(t, true)),
+            vec![
+                (SPLASH, vec![Step::Start, Step::Resume]),
+                (MAIN, vec![Step::Start])
+            ]
+        );
+        // hidden again from Started: it stops without a pause
+        m.resumed(&SPLASH);
+        assert!(sent(&m.set_visible(t, false)).contains(&(MAIN, vec![Step::Stop])));
+    }
+
+    /// stopIfPossible :6324-6331: a no-history record is finished at its stop, so not while a see-through top leaves it visible.
+    #[test]
+    fn a_no_history_record_lives_while_it_is_visible() {
+        let t = task(1);
+        let mut m = Machine::new();
+        let no_history = Push {
+            no_history: true,
+            ..Push::default()
+        };
+        m.push_with(t, MAIN, APP, "main", no_history);
+        m.resumed(&MAIN);
+        m.push_with(t, SPLASH, APP, "splash", see_through());
+        m.paused(&MAIN);
+        m.resumed(&SPLASH);
+        assert_eq!(m.is_finishing(&MAIN), Some(false));
+        m.push(t, OTHER, APP, "other");
+        m.paused(&SPLASH);
+        m.resumed(&OTHER);
+        assert_eq!(m.is_finishing(&MAIN), Some(true));
+    }
+
+    /// A see-through trampoline that finishes before its resume ack: the caller only pauses and resumes.
+    #[test]
+    fn a_see_through_activity_that_finishes_at_once_never_stops_its_caller() {
+        let t = task(1);
+        let mut m = Machine::new();
+        m.push(t, MAIN, APP, "main");
+        m.resumed(&MAIN);
+        m.push_with(t, SPLASH, APP, "splash", see_through());
+        m.paused(&MAIN);
+        m.finish(&SPLASH, |_| "unused");
+        assert_eq!(sent(&m.resumed(&SPLASH)), vec![]);
+        assert_eq!(sent(&m.paused(&SPLASH)), vec![(MAIN, vec![Step::Resume])]);
+    }
+
+    /// A result to the caller that stayed paused below waits for its resume and goes before it.
+    #[test]
+    fn a_result_to_a_visible_paused_caller_rides_its_resume() {
+        let t = task(1);
+        let mut m = Machine::new();
+        m.push(t, MAIN, APP, "main");
+        m.resumed(&MAIN);
+        let push = Push {
+            occludes_parent: false,
+            ..owing(owed(MAIN, 7))
+        };
+        m.push_with(t, SPLASH, APP, "splash", push);
+        m.paused(&MAIN);
+        m.resumed(&SPLASH);
+        let cmds = m.finish(&SPLASH, |_| "paid").expect("known token");
+        assert_eq!(sent(&cmds), vec![(SPLASH, vec![pause(true, false)])]);
+        assert_eq!(
+            sent(&m.paused(&SPLASH)),
+            vec![(MAIN, vec![Step::Result(vec!["paid"]), Step::Resume])]
+        );
+    }
+
+    /// setOccludesParent :3034-3053: convertToTranslucent starts the stopped record below, convertFromTranslucent stops it; each answers whether it changed anything.
+    #[test]
+    fn converting_the_top_starts_and_stops_the_record_below() {
+        let t = task(1);
+        let mut m = Machine::new();
+        m.push(t, MAIN, APP, "main");
+        m.resumed(&MAIN);
+        m.push(t, OTHER, APP, "other");
+        m.paused(&MAIN);
+        m.resumed(&OTHER);
+        m.stopped(&MAIN);
+        let (changed, cmds) = m.set_occludes_parent(&OTHER, false).expect("known token");
+        assert!(changed);
+        assert_eq!(sent(&cmds), vec![(MAIN, vec![Step::Start])]);
+        let (changed, cmds) = m.set_occludes_parent(&OTHER, false).expect("known token");
+        assert!(!changed && cmds.is_empty());
+        let (changed, cmds) = m.set_occludes_parent(&OTHER, true).expect("known token");
+        assert!(changed);
+        assert_eq!(sent(&cmds), vec![(MAIN, vec![Step::Stop])]);
+        assert!(m.set_occludes_parent(&UNKNOWN, true).is_none());
+    }
+
+    /// A record never launched that a see-through top leaves visible is launched paused, after the top (realStartActivityLocked with andResume false).
+    #[test]
+    fn an_unlaunched_record_under_a_see_through_top_is_launched_paused() {
+        let t = task(1);
+        let mut m = Machine::new();
+        m.push(t, SPLASH, APP, "splash");
+        m.resumed(&SPLASH);
+        m.push(t, MAIN, APP, "main");
+        m.push_with(t, OTHER, APP, "other", see_through());
+        assert_eq!(
+            sent(&m.paused(&SPLASH)),
+            vec![
+                (OTHER, vec![Step::Launch("other"), Step::Resume]),
+                (MAIN, vec![Step::Launch("main"), pause(false, false)]),
+            ]
+        );
+        assert_eq!(sent(&m.paused(&MAIN)), vec![]);
+        assert_eq!(m.phase(&MAIN), Some(Phase::Paused));
     }
 }

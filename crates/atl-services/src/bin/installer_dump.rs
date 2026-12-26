@@ -123,6 +123,7 @@ fn lines(installed: &Installed) -> Result<Vec<String>> {
             | Kind::Authenticators
             | Kind::LauncherActivity
             | Kind::LauncherIcon
+            | Kind::SeeThroughActivities
             | Kind::SigningCapabilities => continue,
         };
         for i in &c.intents {
@@ -139,6 +140,9 @@ fn lines(installed: &Installed) -> Result<Vec<String>> {
                 join(f.data_types.as_ref())
             ));
         }
+    }
+    for name in &installed.see_through {
+        out.push(format!("see-through {name}"));
     }
     for l in &installed.libraries {
         out.push(format!("uses-library {} required={}", l.name, l.required));

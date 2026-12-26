@@ -8,6 +8,7 @@
 //! Second form `atl-sandbox-probe wayland SOCKET NAME INTERFACE VERSION`: the Wayland interfaces the compositor offers through SOCKET and a bind attempt of one global (fn `wayland`); a raw wire client, so no libwayland in the sandbox's way.
 //! Third form `atl-sandbox-probe pipewire REMOTE SINK SOURCE PULSE`: the PipeWire graph as the app's client sees it through REMOTE, a capture attempt from SOURCE and silence played into SINK (module `pipewire`), and a connect to PULSE (the host's pulse socket path: must not be shown).
 //! Fourth form `atl-sandbox-probe read PATH...`: `probe: read <PATH>=<outcome> ...`, each file read whole.
+//! Fifth form `atl-sandbox-probe connect PATH...`: `probe: connect path:<PATH>=<outcome> abstract:<PATH>=<outcome> ...`, a unix connect to each path, and to the abstract name of the same text.
 //! Built on std and rustix's socket(2) (no unsafe), stays inside the app seccomp filter (the INTERNET rule, the thread priority rule) and the stub's Landlock domain: no probe of its own beyond the file and socket calls.
 #![forbid(unsafe_code)]
 
@@ -17,7 +18,8 @@ use rustix::net::{AddressFamily, SocketType};
 use std::fs;
 use std::io::{self, Write};
 use std::net::TcpStream;
-use std::os::unix::net::UnixStream;
+use std::os::linux::net::SocketAddrExt as _;
+use std::os::unix::net::{SocketAddr, UnixStream};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -43,6 +45,14 @@ fn write(p: &Path) -> String {
 
 fn connect(p: &Path) -> String {
     outcome(UnixStream::connect(p).map(drop))
+}
+
+fn connect_abstract(name: &str) -> String {
+    outcome(
+        SocketAddr::from_abstract_name(name)
+            .and_then(|a| UnixStream::connect_addr(&a))
+            .map(drop),
+    )
 }
 
 /// A TCP connect to the gate's loopback listener: `ok`, or the errno of its socket's creation (EPERM without the INTERNET right: the seccomp rule refuses AF_INET before any address exists).
@@ -233,6 +243,20 @@ fn main() -> ExitCode {
             .map(|p| format!("{p}={}", read(Path::new(p))))
             .collect();
         let _ = writeln!(io::stdout(), "probe: read {}", reads.join(" "));
+        return ExitCode::SUCCESS;
+    }
+    if let Some(("connect", paths)) = args.split_first().map(|(f, rest)| (f.as_str(), rest)) {
+        let tried: Vec<String> = paths
+            .iter()
+            .map(|p| {
+                format!(
+                    "path:{p}={} abstract:{p}={}",
+                    connect(Path::new(p)),
+                    connect_abstract(p)
+                )
+            })
+            .collect();
+        let _ = writeln!(io::stdout(), "probe: connect {}", tried.join(" "));
         return ExitCode::SUCCESS;
     }
     if args.first().map(String::as_str) == Some("pipewire") {

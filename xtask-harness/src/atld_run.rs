@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use atl::Input;
+use atl_data_root::holder::CONTROL_SOCKET;
 use atl_layout::Layout;
 use atl_property_service::abilist;
 use atl_services_types::compositor_registry::TiltKeys;
@@ -783,7 +784,7 @@ impl Run {
         self.root.join("log").join(format!("{name}.log"))
     }
 
-    /// One command on atld's control socket (atld main.rs serve_run_control: `stop`, `start <package>/<class>`); its reply line.
+    /// One command on atld's control socket (atld main.rs serve_run_control: `stop`, `start <package>[/<class>]`); its reply line.
     pub fn control(&self, command: &str) -> Result<String> {
         control_at(&self.root, command)
     }
@@ -868,8 +869,6 @@ fn stat_comm_ppid(stat: &str) -> Option<(&str, u32)> {
     Some((comm, ppid))
 }
 
-/// atld main.rs CONTROL_SOCKET, below the root.
-const CONTROL_SOCKET: &str = "control.sock";
 /// How long a control command may take: `start` waits for atl-am's startActivity round trip.
 const CONTROL_REPLY: Duration = Duration::from_secs(30);
 /// How long atld may take to exit after `stop`: it kills the sandboxes and waits for the services and servicemanager.
