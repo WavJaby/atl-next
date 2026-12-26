@@ -246,7 +246,59 @@ impl Parsed {
         }
         vm.frame(|| self.authenticators(vm, &mut out))?;
         vm.frame(|| self.package_fields(vm, &mut out))?;
+        vm.frame(|| self.signing_capabilities(vm, &mut out))?;
         Ok(out)
+    }
+
+    /// The signing-capabilities frame: Signature.getFlags of each past signing certificate, which no Signature parcel carries.
+    fn signing_capabilities(&self, vm: &Vm, out: &mut Vec<u8>) -> Result<()> {
+        let android_package = vm.find_class(c"com/android/server/pm/pkg/AndroidPackage")?;
+        let details_class = vm.find_class(c"android/content/pm/SigningDetails")?;
+        let signature = vm.find_class(c"android/content/pm/Signature")?;
+        let parcel_class = vm.find_class(c"android/os/Parcel")?;
+        let get_details = vm.method(
+            android_package,
+            c"getSigningDetails",
+            c"()Landroid/content/pm/SigningDetails;",
+            false,
+        )?;
+        let get_past = vm.method(
+            details_class,
+            c"getPastSigningCertificates",
+            c"()[Landroid/content/pm/Signature;",
+            false,
+        )?;
+        let get_flags = vm.method(signature, c"getFlags", c"()I", false)?;
+        let write_int = vm.method(parcel_class, c"writeInt", c"(I)V", false)?;
+        let details = vm.call_object(
+            self.pkg,
+            get_details,
+            &[],
+            "AndroidPackage.getSigningDetails",
+        )?;
+        let past = vm.call_object(
+            details,
+            get_past,
+            &[],
+            "SigningDetails.getPastSigningCertificates",
+        )?;
+        let count = if past.is_null() {
+            0
+        } else {
+            vm.array_len(past)?
+        };
+        let mut ints = vec![count];
+        for i in 0..count {
+            let past = vm.array_get(past, i)?;
+            ints.push(vm.call_int(past, get_flags, &[], "Signature.getFlags")?);
+        }
+        let bytes = marshal(vm, |parcel| {
+            for i in ints {
+                vm.call_void_with(parcel, write_int, &[JValue { i }], "Parcel.writeInt")?;
+            }
+            Ok(())
+        })?;
+        Ok(write_frame(out, Kind::SigningCapabilities, &bytes)?)
     }
 
     /// The package-fields frame (installer_output documents it): the `<uses-library>` and `<uses-native-library>` lists (required, then optional each), isForceQueryable, the `<queries>` packages, providers and intents, then the `<protected-broadcast>`s.

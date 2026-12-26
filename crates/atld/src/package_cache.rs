@@ -134,9 +134,14 @@ impl Key {
     }
 }
 
+/// The frames an entry holds: raised when the installer writes a new kind or another layout, so an older entry is never read as a package that lacks the fact.
+const FORMAT: u32 = 1;
+
 /// An entry's first line, JSON; the frames follow it.
 #[derive(Serialize, Deserialize)]
 struct Header {
+    /// [`FORMAT`] of the atld that wrote the entry; a header without one does not decode, so its package is parsed again.
+    format: u32,
     key: Key,
     /// The `--launcher-icons` argument the frames were drawn with: drawing is asked for per start (the desktop lacks the icons), not a property of the parse.
     icons: Option<String>,
@@ -287,6 +292,11 @@ impl PackageCache {
             serde_json::from_slice(&bytes[..end]).context("damaged entry: header")?;
         let body = &bytes[end + 1..];
         ensure!(
+            header.format == FORMAT,
+            "entry of format {}, not {FORMAT}",
+            header.format
+        );
+        ensure!(
             hex(Sha256::digest(body)) == header.sha256,
             "damaged entry: frames"
         );
@@ -314,6 +324,7 @@ impl PackageCache {
     fn store(&self, key: &Key, icons: Option<&str>, out: &Path) -> Result<()> {
         let body = std::fs::read(out).with_context(|| format!("reading {}", out.display()))?;
         let mut bytes = serde_json::to_vec(&Header {
+            format: FORMAT,
             key: key.clone(),
             icons: icons.map(str::to_owned),
             sha256: hex(Sha256::digest(&body)),
@@ -492,6 +503,20 @@ mod tests {
         assert!(!f.start_as("fp2", &f.key(), None).0);
         assert!(!f.root.join("package_cache/fp").exists());
         assert!(f.start_as("fp2", &f.key(), None).0);
+    }
+
+    /// An entry from before the format field, or of another format, is parsed again: its frames may lack a kind this build decides by.
+    #[test]
+    fn an_entry_of_another_format_is_parsed() {
+        let f = Fixture::new("format");
+        f.start(None);
+        let whole = String::from_utf8(std::fs::read(f.entry()).unwrap()).unwrap();
+        assert!(whole.starts_with("{\"format\":1,"));
+        for old in ["{", "{\"format\":0,"] {
+            std::fs::write(f.entry(), whole.replacen("{\"format\":1,", old, 1)).unwrap();
+            assert_eq!(f.start(None), (false, f.frames(false)), "{old}");
+            assert!(f.start(None).0, "{old}: stored again");
+        }
     }
 
     #[test]

@@ -122,7 +122,8 @@ fn lines(installed: &Installed) -> Result<Vec<String>> {
             | Kind::PackageFields
             | Kind::Authenticators
             | Kind::LauncherActivity
-            | Kind::LauncherIcon => continue,
+            | Kind::LauncherIcon
+            | Kind::SigningCapabilities => continue,
         };
         for i in &c.intents {
             let f = i

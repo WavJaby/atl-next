@@ -24,7 +24,7 @@ use crate::install_source::InstallSource;
 use crate::install_status;
 use crate::installed::{Installed as Decoded, UsesLibrary, VERSION_CODES_R};
 use crate::launcher_entries;
-use crate::package::{same_signers, stored_signing};
+use crate::package::stored_signing;
 use crate::package_settings::{Entry, PackageSettings};
 use crate::package_state::PackageUserStates;
 use crate::packages::{
@@ -32,6 +32,7 @@ use crate::packages::{
     PackageTable, Packages, Permissions,
 };
 use crate::process_control::{ControlSocket, ScanReply};
+use crate::signing::Lineage;
 
 /// The diag interface the install's counts go under (PackageManagerService's binder name).
 const DIAG: &str = "IPackageManager";
@@ -115,6 +116,7 @@ impl Identity {
             flags: i64::from(app.flags),
             private_flags: i64::from(app.private_flags),
             signers: crate::package::signer_digests(record.info.signing_info.as_ref()),
+            past_signers: crate::package::past_signer_digests(record),
             install_source: record.install_source.clone(),
         }
     }
@@ -572,17 +574,18 @@ impl Installer {
                 ),
             ));
         }
-        // Gap (PM 2026-11-26): a rotated key is refused; AOSP takes it by its signing lineage (SigningDetails.checkCapability :625), not modelled. Counted under UPDATE_INCOMPATIBLE.
-        if !same_signers(
-            old.info.signing_info.as_ref(),
+        let registry = self.table.snapshot();
+        let new = Lineage::of(
             parsed.info.signing_info.as_ref(),
-        ) {
+            &parsed.installed.past_capabilities,
+        );
+        let hidden = registry.disabled_system().get(&name);
+        if !signers_allow_update(&new, old, hidden) {
             return Err(refusal_text(
                 UPDATE_INCOMPATIBLE,
                 format!("Existing package {name} signatures do not match newer version; ignoring!"),
             ));
         }
-        let registry = self.table.snapshot();
         if let Some(message) = native_unmet(
             &name,
             now,
@@ -1076,6 +1079,18 @@ pub fn scan(
     Ok(records)
 }
 
+/// PackageManagerServiceUtils.verifySignatures :529-546: `new` may replace the installed code, and the hidden system copy too if there is one (matchSignatureInSystem :505-520): the installed update may have
+/// rotated from the copy's key, so a match with one says nothing about the other.
+fn signers_allow_update(
+    new: &Lineage,
+    installed: &PackageRecord,
+    hidden: Option<&PackageRecord>,
+) -> bool {
+    std::iter::once(installed)
+        .chain(hidden)
+        .all(|p| new.may_replace(&p.lineage()))
+}
+
 /// A system copy, not an update of one (FLAG_UPDATED_SYSTEM_APP clear): what an installed update hides.
 pub(crate) fn is_system_copy(flags: i32) -> bool {
     flags & FLAG_SYSTEM != 0 && flags & FLAG_UPDATED_SYSTEM_APP == 0
@@ -1131,8 +1146,9 @@ fn system_copy_decision(
     else {
         return Ok(false);
     };
-    let mismatch =
-        stored.signers != crate::package::signer_digests(record.info.signing_info.as_ref());
+    // the update rule again (scanPackageForInitLI :4413-4419), over digests: the row keeps no certificate
+    let copy = Identity::entry(record, dir, version);
+    let mismatch = !copy.lineage().may_replace(&stored.lineage());
     if !mismatch && version <= stored.long_version_code {
         log(format_args!(
             "System package disabled; name: {name}; old: {} @ {}; new: {dir} @ {version}",
@@ -1252,6 +1268,7 @@ impl Parsed {
             properties: installed.properties,
             authenticators: installed.authenticators,
             launcher: installed.launcher,
+            past_capabilities: installed.past_capabilities,
             install_source: InstallSource::default(),
             uid,
             instruction_set: isa,
@@ -1698,6 +1715,7 @@ mod tests {
                 flags: 0,
                 private_flags: 0,
                 signers: Vec::new(),
+                past_signers: Vec::new(),
                 install_source: InstallSource::default(),
             },
         );
@@ -2179,6 +2197,68 @@ mod tests {
                 "installed {installed:?}, update {new:?}"
             );
             assert_eq!(out.requests, ["Install", "Abandon"]);
+        }
+    }
+
+    /// `r` signed by the last of `certs`, the others its past certificates with their flags.
+    fn rotated(mut r: PackageRecord, certs: &[(&[u8], i32)]) -> PackageRecord {
+        use atl_parcelables::codecs::android::content::pm::PackageInfo::{
+            Signature, SigningDetails,
+        };
+        let sig = |c: &[u8]| {
+            Some(Signature {
+                bytes: Some(c.to_vec()),
+            })
+        };
+        r.info.signing_info = Some(SigningDetails::Known {
+            signatures: Some(certs.last().map(|(c, _)| sig(c)).into_iter().collect()),
+            scheme_version: 3,
+            public_keys: None,
+            past_signing_certificates: Some(certs.iter().map(|(c, _)| sig(c)).collect()),
+        });
+        r.past_capabilities = certs.iter().map(|(_, f)| *f).collect();
+        r
+    }
+
+    /// The installed code rotated a -> b and allows ROLLBACK (8) to a: an update signed by a alone passes, without that flag it is refused.
+    #[test]
+    fn an_update_by_a_past_key_needs_the_rollback_capability() {
+        for (flags, passes) in [(8, true), (1 | 2 | 4 | 16, false)] {
+            let record = installed_record("roll", "com.example.app", 2, 35, None, 0);
+            let record = rotated(record, &[(b"cert-a", flags), (b"cert-b", 0)]);
+            let new = Some(&b"cert-a"[..]);
+            let out = session_over("roll", Some((record, 2)), "com.example.app", 3, 35, new);
+            assert_eq!(out.result.is_ok(), passes, "flags {flags}");
+        }
+    }
+
+    /// The hidden system copy is by a, the installed update rotated a -> b: an update by b alone (no lineage) matches the update, not the copy, and is refused; one with the lineage passes both.
+    #[test]
+    fn an_update_must_match_the_hidden_system_copy_too() {
+        let record = |cert| installed_record("hidden", "com.example.app", 2, 35, cert, 0);
+        let copy = record(Some(&b"cert-a"[..]));
+        let b = record(Some(&b"cert-b"[..]));
+        // 1 = INSTALLED_DATA
+        let a_b = rotated(record(None), &[(b"cert-a", 1), (b"cert-b", 0)]);
+        assert!(signers_allow_update(&b.lineage(), &a_b, None));
+        assert!(!signers_allow_update(&b.lineage(), &a_b, Some(&copy)));
+        assert!(signers_allow_update(&a_b.lineage(), &a_b, Some(&copy)));
+    }
+
+    /// A stored row keeps the lineage: a system copy by the old key is the update rule's match through the row's flags only.
+    #[test]
+    fn a_stored_row_compares_by_lineage() {
+        let entry =
+            |r: &PackageRecord| Identity::entry(r, &format!("{DATA_APP}/com.example.app"), 2);
+        let record = |cert| installed_record("row", "com.example.app", 2, 35, cert, 0);
+        let copy = entry(&record(Some(&b"cert-a"[..])));
+        for (flags, matches) in [(8, true), (1, false)] {
+            let data = entry(&rotated(
+                record(None),
+                &[(b"cert-a", flags), (b"cert-b", 0)],
+            ));
+            assert_eq!(data.past_signers.len(), 2);
+            assert_eq!(copy.lineage().may_replace(&data.lineage()), matches);
         }
     }
 

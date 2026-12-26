@@ -1922,19 +1922,30 @@ fn parceled_signing(s: &Signing) -> Option<SigningDetails> {
     })
 }
 
-/// Lowercase hex SHA-256 of each current signer cert of `d`, in signer order (the set [`same_signers`] compares); empty when unsigned or UNKNOWN.
+/// Lowercase hex SHA-256 of each current signer cert of `d`, in signer order; empty when unsigned or UNKNOWN.
 pub fn signer_digests(d: Option<&SigningDetails>) -> Vec<String> {
-    use sha2::{Digest, Sha256};
     d.and_then(signers)
         .unwrap_or_default()
         .into_iter()
         .filter_map(|s| s.bytes.as_deref())
-        .map(|cert| {
-            Sha256::digest(cert)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect()
-        })
+        .map(certificate_digest)
+        .collect()
+}
+
+/// `p`'s past signing certificates as [`signer_digests`] writes one, each with its capability flags, oldest first.
+pub fn past_signer_digests(p: &PackageRecord) -> Vec<(String, i32)> {
+    p.lineage()
+        .past()
+        .iter()
+        .map(|(cert, flags)| (certificate_digest(cert), *flags))
+        .collect()
+}
+
+fn certificate_digest(cert: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(cert)
+        .iter()
+        .map(|b| format!("{b:02x}"))
         .collect()
 }
 
@@ -1945,17 +1956,6 @@ fn signers(d: &SigningDetails) -> Option<Vec<&Signature>> {
         SigningDetails::Known { signatures, .. } => {
             signatures.as_ref().map(|s| s.iter().flatten().collect())
         }
-    }
-}
-
-/// Whether an update signed as `new` may replace the installed package signed as `old`: both known, equal as sets (compareSignatureArrays). Unknown or missing signing on
-/// either side refuses. A rotated key is refused too: the lineage's capability flags are not decoded (AOSP checkCapability), so no lineage is trusted here.
-pub fn same_signers(old: Option<&SigningDetails>, new: Option<&SigningDetails>) -> bool {
-    match (old, new) {
-        (Some(old), Some(new)) => {
-            compare_signature_arrays(signers(old), signers(new)) == SIGNATURE_MATCH
-        }
-        _ => false,
     }
 }
 

@@ -195,6 +195,7 @@ mod tests {
                 flags: 0,
                 private_flags: 0,
                 signers: Vec::new(),
+                past_signers: Vec::new(),
                 install_source: Default::default(),
             },
         );

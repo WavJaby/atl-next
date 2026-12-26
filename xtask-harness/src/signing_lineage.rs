@@ -61,6 +61,9 @@ const SEES: [(&str, &str); 4] = [
     ),
 ];
 
+/// The services' line of `old` asking for `rotated`'s type: who asked, how many it sees and why.
+const LOGGED: &str = "package com.example.atllineage.old types [\"com.example.atllineage.rotated\"]: 1 of 1 visible {\"signer\"}";
+
 fn package(name: &str) -> String {
     format!("{BASE}.{name}")
 }
@@ -167,21 +170,24 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     if args.verbose {
         println!("---- app logs\n{}", logs.join("\n"));
     }
-    let checks: Vec<(&str, bool)> = SEES
-        .iter()
+    let rows = SEES
+        .into_iter()
         .zip(&logs)
-        .map(|((_, want), log)| (*want, log.contains(want)))
+        .chain([(("services", LOGGED), &services)]);
+    let checks: Vec<(&str, bool)> = rows
+        .clone()
+        .map(|((_, want), log)| (want, log.contains(want)))
         .collect();
     let mut whys = match &outcome {
         Err(late @ Miss::Late { .. }) => stopped_at("signing-lineage", &checks, late),
         _ => checks
             .iter()
-            .zip(SEES)
+            .zip(rows.clone())
             .filter(|((_, ok), _)| !ok)
-            .map(|((want, _), (name, _))| format!("{name}: no line {want:?}"))
+            .map(|((want, _), ((name, _), _))| format!("{name}: no line {want:?}"))
             .collect(),
     };
-    for ((want, ok), ((name, _), log)) in checks.iter().zip(SEES.iter().zip(&logs)) {
+    for ((want, ok), ((name, _), log)) in checks.iter().zip(rows) {
         println!(
             "signing-lineage: {} {name}: want {want}",
             if *ok { "pass" } else { "FAIL" }

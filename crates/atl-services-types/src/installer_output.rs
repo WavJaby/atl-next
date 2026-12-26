@@ -17,6 +17,8 @@
 //!   writeString of a locale (BCP-47 tag; the first is empty, the default configuration) and writeString of the label under it (ComponentInfo.loadLabel).
 //!   Then writeBoolean for a starting window (false: the theme excludes one). When present: writeBoolean of the theme's windowDisablePreview, writeInt of the background ARGB and of the icon size in dp, then writeByteArray of the icon's PNG (null if it could not be drawn).
 //! - [`Kind::LauncherIcon`], only with the installer's `--launcher-icons=<px>`, one per LauncherActivity frame: writeString of the class name, writeByteArray of its icon as a `px` x `px` PNG (LauncherActivityInfo.getIcon).
+//! - [`Kind::SigningCapabilities`], once: writeInt n, then n times writeInt of Signature.getFlags (SigningDetails.CertCapabilities), one per past signing certificate of the package, oldest first; n = 0 without a
+//!   key rotation. Signature.writeToParcel writes the certificate alone, so the PackageInfo (which apps read too) cannot carry them.
 //!
 //! The frame layer only splits; atl-services decodes the parcels (`installed`).
 
@@ -35,10 +37,11 @@ pub enum Kind {
     Authenticators = 7,
     LauncherActivity = 8,
     LauncherIcon = 9,
+    SigningCapabilities = 11,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 9] = [
+    pub const ALL: [Kind; 10] = [
         Kind::Package,
         Kind::ActivityIntents,
         Kind::ReceiverIntents,
@@ -48,6 +51,7 @@ impl Kind {
         Kind::Authenticators,
         Kind::LauncherActivity,
         Kind::LauncherIcon,
+        Kind::SigningCapabilities,
     ];
 
     fn from_u32(v: u32) -> Option<Kind> {

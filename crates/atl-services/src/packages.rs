@@ -23,8 +23,8 @@ use crate::activity_start::Declared;
 use crate::broadcast;
 use crate::desktop_bounds::{ActivityInput, ActivityOrientation};
 use crate::installed::{ComponentIntents, Queries, UsesLibrary};
-use crate::package::{same_signers, signer_digests};
 use crate::package_state::{PackageUserStates, is_enabled};
+use crate::signing::{Lineage, PERMISSION};
 
 /// PackageManager.GET_META_DATA (PackageManager.java).
 pub const GET_META_DATA: i64 = 0x80;
@@ -71,6 +71,8 @@ pub struct PackageRecord {
     pub authenticators: Vec<crate::installed::Authenticator>,
     /// the MAIN/LAUNCHER candidates' labels (the installer's launcher frames, icons moved to the icon store: launcher_entries.rs)
     pub launcher: Vec<crate::installed::LauncherActivity>,
+    /// the capability flags of its past signing certificates ([`PackageRecord::lineage`])
+    pub past_capabilities: Vec<i32>,
     /// who installed it (PackageSetting.installSource), as its settings row holds it
     pub install_source: crate::install_source::InstallSource,
     pub uid: u32,
@@ -94,6 +96,11 @@ impl PackageRecord {
             .application_info
             .as_ref()
             .unwrap_or_else(|| NONE.get_or_init(ApplicationInfo::default))
+    }
+
+    /// The package's signers as the signature decisions read them.
+    pub fn lineage(&self) -> Lineage<'_> {
+        Lineage::of(self.info.signing_info.as_ref(), &self.past_capabilities)
     }
 
     /// ApplicationInfo.processName: generate fills it (`<application android:process>`, else the package name).
@@ -267,6 +274,20 @@ impl Packages {
             disabled_system: self.disabled_system.clone(),
             user: Arc::clone(&self.user),
         }
+    }
+
+    /// PackageManagerInternal.hasSignatureCapability(server uid, client uid, capability), by the uids' SigningDetails.
+    pub fn has_signature_capability(&self, server: u32, client: u32, capability: i32) -> bool {
+        self.uid_lineage(server)
+            .has_signature_capability(&self.uid_lineage(client), capability)
+    }
+
+    /// ComputerEngine.getSigningDetails(uid) (:2986): the package's, or its shared user's merged ones; no package = UNKNOWN.
+    fn uid_lineage(&self, uid: u32) -> Lineage<'_> {
+        self.by_app_id(permission::app_id(uid))
+            .map(PackageRecord::lineage)
+            .reduce(Lineage::merge_restricted)
+            .unwrap_or_default()
     }
 
     /// User 0's package state (IPackageManager's component-state calls read and change it).
@@ -686,7 +707,8 @@ fn exported(p: &PackageRecord, kind: Kind, name: &str) -> bool {
         | Kind::PackageFields
         | Kind::Authenticators
         | Kind::LauncherActivity
-        | Kind::LauncherIcon => false,
+        | Kind::LauncherIcon
+        | Kind::SigningCapabilities => false,
     }
 }
 
@@ -750,17 +772,13 @@ impl Requesting<'_> {
 }
 
 impl permission::Requester for Requesting<'_> {
-    /// Signed like `definer`'s package or like `android`'s (shouldGrantPermissionBySignature :3359-3384). Equal signer sets only: lineage capabilities (rotated keys,
-    /// CertCapabilities.PERMISSION) are not modelled, so a rotated package gets no grant here.
+    /// shouldGrantPermissionBySignature (PermissionManagerServiceImpl :3359-3384, AppIdPermissionPolicy.kt :1310-1343): a signer in common with the definer, which still grants it PERMISSION, or signed
+    /// like `android` ([`Lineage::is_platform_signed`]).
     fn signed_like(&self, definer: &str) -> bool {
-        [definer, permission::PLATFORM_PACKAGE].iter().any(|name| {
-            self.packages.by_name(name).is_some_and(|d| {
-                same_signers(
-                    d.info.signing_info.as_ref(),
-                    self.p.info.signing_info.as_ref(),
-                )
-            })
-        })
+        let own = self.p.lineage();
+        let by_name = |name| self.packages.by_name(name).map(PackageRecord::lineage);
+        by_name(definer).is_some_and(|d| d.has_common_signer_with_capability(&own, PERMISSION))
+            || by_name(permission::PLATFORM_PACKAGE).is_some_and(|a| own.is_platform_signed(&a))
     }
 
     /// shouldGrantPermissionByProtectionFlags :3393-3415: a system privileged package; an update only when its hidden system copy is privileged and requests `permission` (the copy's
@@ -1155,7 +1173,7 @@ impl Permissions {
 }
 
 /// DefaultPermissionGrantPolicy.grantDefaultPermissionExceptions (:1456-1492) over the boot's `states`: for each exception whose package is installed, matches its `cert` (isSystemOrCertificateMatchingPackage:
-/// no cert = a system app, `platform` = signed like `android`, else a signer certificate with that SHA-256) and supports runtime permissions (targetSdk > LOLLIPOP_MR1), each row naming a dangerous
+/// no cert = a system app, `platform` = isPlatformSigned, else hasSigningCertificate: the signer or a past one has that SHA-256) and supports runtime permissions (targetSdk > LOLLIPOP_MR1), each row naming a dangerous
 /// permission the package requests is granted as `permission::grant_by_default` says. A row for a permission that is not dangerous, undefined or not requested changes nothing.
 fn grant_exceptions(
     packages: &Packages,
@@ -1171,13 +1189,8 @@ fn grant_exceptions(
             Cert::System => p.app().flags & FLAG_SYSTEM != 0,
             Cert::Platform => packages
                 .by_name(permission::PLATFORM_PACKAGE)
-                .is_some_and(|d| {
-                    same_signers(d.info.signing_info.as_ref(), p.info.signing_info.as_ref())
-                }),
-            Cert::Digest(digest) => {
-                let want: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-                !digest.is_empty() && signer_digests(p.info.signing_info.as_ref()).contains(&want)
-            }
+                .is_some_and(|d| p.lineage().is_platform_signed(&d.lineage())),
+            Cert::Digest(digest) => p.lineage().has_sha256_certificate(digest),
         };
         if !matches || p.app().target_sdk_version < permission::TARGET_SDK_RUNTIME_PERMISSIONS {
             continue;
@@ -1495,6 +1508,7 @@ pub mod fixture {
             properties: Vec::new(),
             authenticators: Vec::new(),
             launcher: Vec::new(),
+            past_capabilities: Vec::new(),
             install_source: Default::default(),
             uid: 10_001,
             instruction_set: "x86_64".to_owned(),
@@ -1903,6 +1917,51 @@ mod tests {
         assert!(view(&p, 10_003, SIG).0);
         assert!(!view(&p, 10_004, GRANT).0);
         assert!(!view(&p, 10_004, SIG).0);
+    }
+
+    /// `r` signed by `key`, rotated from `past` with `flags`.
+    fn rotated(r: PackageRecord, past: u8, flags: i32, key: u8) -> PackageRecord {
+        let mut r = signed(r, key);
+        if let Some(SigningDetails::Known {
+            past_signing_certificates,
+            ..
+        }) = &mut r.info.signing_info
+        {
+            *past_signing_certificates = Some(
+                [past, key]
+                    .map(|k| {
+                        Some(Signature {
+                            bytes: Some(vec![k]),
+                        })
+                    })
+                    .to_vec(),
+            );
+        }
+        r.past_capabilities = vec![flags, 0];
+        r
+    }
+
+    /// Signature permissions across a rotation (AppIdPermissionPolicy.kt :1310-1343): the definer rotated 2 -> 3 and an app keeps key 2: granted only with PERMISSION (4), AUTH (16) is not it.
+    /// An app that rotated 2 -> 4 from a definer still on 2 is granted, whatever its flags; key 5 never.
+    #[test]
+    fn signature_permission_follows_the_definers_lineage() {
+        const SIG: &str = "org.def.SIG";
+        let granted = |definer: fn(PackageRecord) -> PackageRecord| {
+            let p = Permissions::new(&Packages::new(
+                vec![
+                    signed(framework_record(), 1),
+                    definer(pkg("org.def", 10_001, 30, false, &[(SIG, 2)], &[])),
+                    signed(pkg("org.old", 10_002, 30, false, &[], &[SIG]), 2),
+                    rotated(pkg("org.new", 10_003, 30, false, &[], &[SIG]), 2, 0, 4),
+                    signed(pkg("org.other", 10_004, 30, false, &[], &[SIG]), 5),
+                ],
+                BTreeMap::new(),
+            ));
+            [10_002, 10_003, 10_004].map(|uid| view(&p, uid, SIG).0)
+        };
+        assert_eq!(granted(|r| signed(r, 2)), [true, true, false]);
+        assert_eq!(granted(|r| rotated(r, 2, 4, 3)), [true, true, false]);
+        assert_eq!(granted(|r| rotated(r, 2, 16, 3)), [false, false, false]);
     }
 
     /// (granted, flags, runtime_grant) of `name` for `uid` as the services read it; no state reads as (false, 0, None).
