@@ -15,6 +15,8 @@
 #define NOINLINE __attribute__((noinline))
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
+// Sizes: one frame of all workloads spends its translated time about as Temple Run's main thread does (translated code / block finding / soft-float / rest = 37 / 28 / 12 / 23 % there).
+
 // Untimed frames before the timed ones: the translator's first pass over the code.
 #define WL_WARM 8
 
@@ -130,7 +132,7 @@ typedef struct {
 _Static_assert(sizeof(quat_key) == 0x58 && sizeof(vec_key) == 0x44, "Unity's key strides");
 
 #define BONES 64
-#define RIGS 6
+#define RIGS 12
 #define KEYS 24
 
 static quat_key quat_keys[BONES][KEYS];
@@ -327,7 +329,7 @@ static uint32_t cull_sum(uint32_t h) { return mix(mix(h, world, sizeof world), v
 // ---- calls: many small functions, direct, through pointers, and their returns
 
 #define OBJECTS 512
-#define CALL_ROUNDS 6
+#define CALL_ROUNDS 288
 
 typedef struct object object;
 typedef uint32_t (*method)(object *self, uint32_t arg);
