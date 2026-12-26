@@ -90,6 +90,7 @@ mod system_scan;
 mod test_binary;
 mod test_fonts;
 mod toplevels;
+mod translation_cost;
 mod tree_gate;
 mod ui_module;
 mod vk_driver;
@@ -332,6 +333,10 @@ enum Test {
     ///
     /// Runs on the software driver (`--app-env GALLIUM_DRIVER=llvmpipe`): WSL's d3d12 stores next to nothing. `--break-empty-cache` must turn it red.
     ShaderCache(shader_cache::Args),
+    /// What translation costs, by kind of work (xtask-harness/testdata/translation-cost): one C source of CPU workloads (animation curves, skinning, matrices and culling, small calls, jobs over a lock-free stack) as an arm64 app library under ATL and as a plain program of the host.
+    ///
+    /// The gate compares results only: every workload's checksum equal on both sides. `--break-result` must turn it red. A speed run is for a board: `--pack DIR` builds the APKs and the host program, `--table LOG..` makes the table from what they printed.
+    TranslationCost(translation_cost::Args),
     /// Account access between packages whose signing keys rotated (xtask-harness/testdata/signing-lineage): four signers, each an authenticator and a client of the others; a withdrawn capability and an unrelated key stay refused.
     SigningLineage(signing_lineage::Args),
     /// AOSP's GL fronts (USE_SLOW_BINDING) dispatch each thread's GL calls through its own hooks table, libEGL -> libGLESv2, via atl-bionic's `__get_tls()`; prints the per-call cost.
@@ -481,6 +486,9 @@ fn main() -> Result<ExitCode> {
         Command::Test {
             test: Test::ShaderCache(args),
         } => shader_cache::run(&root, &args),
+        Command::Test {
+            test: Test::TranslationCost(args),
+        } => translation_cost::run(&root, &args),
         Command::Test {
             test: Test::SigningLineage(args),
         } => signing_lineage::run(&root, &args),
@@ -753,6 +761,7 @@ fn verdict_name(command: &Command) -> Option<&'static str> {
             Test::Installer(_) => "installer",
             Test::Signing(_) => "signing",
             Test::ShaderCache(_) => "shader-cache",
+            Test::TranslationCost(_) => "translation-cost",
             Test::SigningLineage(_) => "signing-lineage",
             Test::Parcel(_) => "parcel",
             Test::Provider(_) => "provider",
