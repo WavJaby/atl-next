@@ -167,6 +167,7 @@ pub const ROWS: &[Row] = &[
     Row::new(&["billing"], true, true),
     Row::new(&["signing-lineage"], true, true),
     Row::new(&["shader-cache"], true, true),
+    Row::new(&["foreign-lib"], true, true),
     // atld on a host with only `lo` and a proxy: its own namespace and its own proxy process
     Row::new(&["host-proxy"], true, true),
     Row::new(&["keystore"], true, true),
