@@ -9,7 +9,9 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::Path;
+use std::time::Duration;
 
+use atl_data_root::holder::IdleExit;
 use serde::{Deserialize, Serialize};
 
 /// switcheroo-control's CLI. `launch [--gpu N] CMD...` runs CMD with the env switcheroo publishes for GPU N, default the first non-default GPU [recall: switcherooctl(1); source fetch was blocked].
@@ -83,6 +85,53 @@ pub struct Settings {
     pub desktop: DesktopSettings,
     #[serde(default)]
     pub apps: BTreeMap<String, AppSettings>,
+    #[serde(default, skip_serializing_if = "BackgroundSettings::is_default")]
+    pub background: BackgroundSettings,
+}
+
+/// `[background]`: ATL started with no app (`atl start`).
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundSettings {
+    /// How long it stays with nothing in use: `30m`, `2h`, or `never`. Default 2 h (desktop adaptation: mail arrives for a while, a forgotten ATL does not stay).
+    #[serde(
+        default = "idle_exit_default",
+        serialize_with = "write_idle_exit",
+        deserialize_with = "read_idle_exit"
+    )]
+    pub idle_exit: IdleExit,
+}
+
+impl BackgroundSettings {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl Default for BackgroundSettings {
+    fn default() -> Self {
+        Self {
+            idle_exit: idle_exit_default(),
+        }
+    }
+}
+
+fn idle_exit_default() -> IdleExit {
+    IdleExit::After(Duration::from_secs(2 * 60 * 60))
+}
+
+fn write_idle_exit<S: serde::Serializer>(v: &IdleExit, s: S) -> Result<S::Ok, S::Error> {
+    s.collect_str(v)
+}
+
+fn read_idle_exit<'de, D: serde::Deserializer<'de>>(d: D) -> Result<IdleExit, D::Error> {
+    use serde::de::Error;
+    let text = String::deserialize(d)?;
+    match text.parse().map_err(D::Error::custom)? {
+        IdleExit::Now => Err(D::Error::custom(format!(
+            "idle_exit `{text}` would end ATL at once"
+        ))),
+        v => Ok(v),
+    }
 }
 
 /// `[desktop]`: ATL's launcher entries as a whole.
@@ -249,6 +298,36 @@ mod tests {
             Gpu::Default
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_background_idle_exit_defaults_to_two_hours_and_is_never_zero() {
+        let read = |text: &str| toml::from_str::<Settings>(text).map(|s| s.background.idle_exit);
+        let hours = |n: u64| IdleExit::After(Duration::from_secs(n * 3600));
+        assert_eq!(read("").unwrap(), hours(2));
+        assert_eq!(read("[background]\n").unwrap(), hours(2));
+        assert_eq!(
+            read("[background]\nidle_exit = \"3h\"\n").unwrap(),
+            hours(3)
+        );
+        assert_eq!(
+            read("[background]\nidle_exit = \"never\"\n").unwrap(),
+            IdleExit::Never
+        );
+        for bad in ["\"0\"", "\"0m\"", "\"2\"", "2"] {
+            assert!(
+                read(&format!("[background]\nidle_exit = {bad}\n")).is_err(),
+                "{bad}"
+            );
+        }
+        let mut s = Settings::default();
+        assert!(!toml::to_string(&s).unwrap().contains("background"));
+        s.background.idle_exit = IdleExit::Never;
+        assert!(
+            toml::to_string(&s)
+                .unwrap()
+                .contains("idle_exit = \"never\"")
+        );
     }
 
     #[test]

@@ -342,7 +342,7 @@ fn atl_run_plans_the_product_launch() {
         &root,
         &data,
         &run::StartSettings::default(),
-        run::Launch::Background(atl_data_root::holder::IdleExit::Never),
+        run::Launch::Background(Some(atl_data_root::holder::IdleExit::Never)),
     )
     .unwrap();
     let argv = strings(argv);

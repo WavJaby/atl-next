@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, ensure};
 use atl::attach::{Attach, Status, Waits, attach, set_idle_exit, status, stop};
 use atl::run::{Launch, StartSettings, Target, install_root, plan};
-use atl_data_root::holder::IdleExit;
+use atl_data_root::holder::{IdleExit, IdleExitArg};
 use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
 
@@ -40,9 +40,10 @@ enum Command {
     Start {
         #[arg(long)]
         data_root: Option<PathBuf>,
-        /// When ATL ends by itself: `never` (until `atl stop`). A duration is not supported yet; `0` would end it at once.
-        #[arg(long, value_name = "never", default_value_t = IdleExit::Never)]
-        idle_exit: IdleExit,
+        /// How long ATL stays with nothing in use (no window, foreground service or install): `30m`, `2h`, or `never` (until `atl stop`); `0` would end it at once.
+        /// Without it: `[background] idle_exit` in `apps.toml`, default 2h.
+        #[arg(long, value_name = "DURATION|never")]
+        idle_exit: Option<IdleExit>,
         #[command(flatten)]
         settings: StartSettings,
     },
@@ -105,15 +106,13 @@ fn main() -> Result<ExitCode> {
             settings,
         } => {
             ensure!(
-                idle_exit != IdleExit::Now,
-                "`atl start --idle-exit {idle_exit}` would end ATL at once"
+                idle_exit != Some(IdleExit::Now),
+                "`atl start --idle-exit 0` would end ATL at once"
             );
             let data_root = atl_data_root::resolve(data_root.as_deref())?;
-            if let Some(pid) = set_idle_exit(&data_root, idle_exit, &given, Waits::ATLD)? {
-                writeln!(
-                    out,
-                    "atl: atld pid {pid} runs already: idle-exit {idle_exit}"
-                )?;
+            let value = idle_exit.map_or(IdleExitArg::Setting, IdleExitArg::Value);
+            if let Some((pid, now)) = set_idle_exit(&data_root, value, &given, Waits::ATLD)? {
+                writeln!(out, "atl: atld pid {pid} runs already: idle-exit {now}")?;
                 return Ok(ExitCode::SUCCESS);
             }
             launch(&data_root, &settings, Launch::Background(idle_exit))
@@ -277,7 +276,7 @@ mod tests {
         assert!(overlay(&["--debug-overlay", "org.example.app"]).is_err());
     }
 
-    /// `atl start`: `never` by default and by name; `0` parses (the command refuses it); a duration is refused by name. `stop` and `status` take `--data-root` alone.
+    /// `atl start`: no value by default (the user's setting); a duration, `never`, and `0` (which the command refuses) parse. `stop` and `status` take `--data-root` alone.
     #[test]
     fn start_stop_status_parse() {
         let idle = |args: &[&str]| {
@@ -287,16 +286,24 @@ mod tests {
             };
             Ok::<_, clap::Error>(idle_exit)
         };
-        assert_eq!(idle(&[]).unwrap(), IdleExit::Never);
-        assert_eq!(idle(&["--idle-exit", "never"]).unwrap(), IdleExit::Never);
-        assert_eq!(idle(&["--idle-exit", "0"]).unwrap(), IdleExit::Now);
-        for (bad, why) in [
-            ("2h", "`2h`: a duration is not supported yet"),
-            ("600", "`600`: a duration is not supported yet"),
-            ("always", "`always`: expected `0` or `never`"),
+        let secs = |n| Some(IdleExit::After(std::time::Duration::from_secs(n)));
+        assert_eq!(idle(&[]).unwrap(), None);
+        for (value, want) in [
+            ("never", Some(IdleExit::Never)),
+            ("0", Some(IdleExit::Now)),
+            ("0s", Some(IdleExit::Now)),
+            ("90s", secs(90)),
+            ("30m", secs(1800)),
+            ("2h", secs(7200)),
         ] {
+            assert_eq!(idle(&["--idle-exit", value]).unwrap(), want, "{value}");
+        }
+        for bad in ["600", "always", "+5s", "1.5h", "h", "setting"] {
             let e = idle(&["--idle-exit", bad]).unwrap_err().to_string();
-            assert!(e.contains(why), "{bad}: {e}");
+            assert!(
+                e.contains("expected `0`, `never` or a duration"),
+                "{bad}: {e}"
+            );
         }
         assert!(idle(&["org.example.app"]).is_err());
         for command in ["stop", "status"] {

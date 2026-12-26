@@ -1308,6 +1308,8 @@ fn main() -> Result<()> {
             .start_launcher(package, class)
             .map_err(anyhow::Error::msg)?;
     }
+    // after `--launch`: the host counts its boot as in use until this first report
+    activity.open_use_report();
     ProcessState::join_thread_pool();
     Ok(())
 }

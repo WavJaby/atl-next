@@ -14,8 +14,8 @@
 //! 6. `--run-class`: a command as uid `--run-uid` (the shell), `am instrument` for example; its exit ends the run.
 //! 7. the control socket `<root>/control.sock` (serve_run_control): `stop` ends the run, `start <package>[/<class>]` is a launcher's tap. An app process ending does not end the run: the services see its death.
 //!    Bound before any child starts, answered from here on: a connect never races a child's output, an early command waits.
-//!    Control `idle-exit <value>` changes `--idle-exit` of this run, `status` answers `ok <idle-exit> <live app processes>`.
-//!    With `--idle-exit 0` (default with `--ui`): the services' `LastAppEnded` after the last app's window closed or it finished / exited 0 ends it ([`Host::last_app_ended`]).
+//!    Control `idle-exit <value>` changes `--idle-exit` of this run, `status` answers `ok <idle-exit> <live app processes> <use>` ([`Host::status`]).
+//!    `--idle-exit` (default `0` with `--ui`): the run ends once nothing was in use (the services' `Use`, a request in flight) for that long ([`exit`]).
 //!
 //! 8. the end (`stop`, the last app's end, the command's exit, SIGINT/SIGTERM): app processes SIGKILLed; the services, gralloc, servicemanager and step 4's daemons SIGTERMed (then SIGKILLed after `--stop-grace-ms`); binderd by its admin
 //!    connection; then the ranked summary of every process's `diag:` lines on stderr (`atld: summary ...`, print_summary).
@@ -51,7 +51,7 @@ use atl_broker::{
     Zygote, ZygoteSpawn, gpu, to_log, tree_mounts,
 };
 use atl_data_root::holder::{
-    CONTROL_SOCKET, ENDING, INSTALL_READY, IdleExit, READY, STOP_GRACE_MS,
+    CONTROL_SOCKET, ENDING, INSTALL_READY, IdleExit, IdleExitArg, READY, STOP_GRACE_MS,
 };
 use atl_gralloc::node::{self, AllocatorTier, NodeSource, UDMABUF_DEVICE};
 use atl_gralloc::vintf;
@@ -82,6 +82,8 @@ mod applog;
 mod cacerts;
 mod code_swap;
 mod desktop;
+mod exit;
+use exit::{IdleClock, Usage};
 mod host_props;
 mod inherit;
 mod installed_code;
@@ -324,11 +326,11 @@ struct Args {
     /// On by default; `--network-as-wifi false` is exact AOSP for a device without Wi-Fi: no feature, no `wifi` service, the host's network as Ethernet.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     network_as_wifi: bool,
-    /// Desktop adaptation: when the run ends by itself. `0`: (status 0) once the last app process ends after its window was closed or it finished its last activity, or exited 0 by itself (the services'
-    /// control `LastAppEnded`), so nothing stays running after the window is gone. `never`: only on `stop`, the `--run-class` command's exit or the services' exit, as AOSP's system_server outlives its apps.
-    /// Default: `0` with `--ui`, `never` headless. Control `idle-exit <value>` changes it while the run goes on.
-    #[arg(long, value_name = "0|never")]
-    idle_exit: Option<IdleExit>,
+    /// Desktop adaptation: when the run ends by itself (status 0). `0`: as soon as nothing is in use (no window, foreground service, install or instrumentation run, no control request in flight);
+    /// `<duration>` (`90s`, `30m`, `2h`): once nothing was in use for that long; `never`: only on `stop`, the `--run-class` command's exit or the services' exit, as AOSP's system_server outlives its apps;
+    /// `setting`: the user's `[background] idle_exit` in `apps.toml`. Default: `0` with `--ui`, `never` headless. Control `idle-exit <value>` changes it while the run goes on.
+    #[arg(long, value_name = "0|DURATION|never|setting")]
+    idle_exit: Option<IdleExitArg>,
     /// Desktop adaptation (the services' headless end rule, plan "Linux conventions"): a process nothing holds (no window, service, receiver, provider) ends this many ms after its last
     /// holding change, once its uid is idle. Default 60000 = AOSP's BACKGROUND_SETTLE_TIME (ActivityManagerConstants.java:253), so a cold start lives one settle period. Passed to the services.
     #[arg(long, default_value_t = 60_000)]
@@ -2217,13 +2219,11 @@ struct Host {
     break_mix: bool,
     /// the live app processes: the zygote's children the services started and may kill, by host pid (binderd tags them with it)
     processes: Processes<AppRecord>,
-    /// each reaped process's exit status, by host pid: a `LastAppEnded` of a live app ends the run only when its process exited 0
-    exits: Mutex<BTreeMap<i32, ExitStatus>>,
-    /// `--idle-exit`, resolved; control `idle-exit` replaces it. Held while a last app's end is judged, so a new value either counts for it or finds the run ending
-    idle_exit: Mutex<IdleExit>,
+    /// `--idle-exit`, resolved (control `idle-exit` replaces it), and since when nothing is in use. `ending` is set under its lock when the clock ends the run, so a request either restarts it or finds the run ending
+    clock: Mutex<IdleClock>,
     /// why the run ends: the `--run-class` command's exit or an explicit stop
     done: Sender<End>,
-    /// set once the run's `End` is taken (main, before `kill_apps`): from then an app's death is atld's own teardown, not a last-app judgement ([`last_app_rule`])
+    /// set once the run's end has begun: from then an app's death is atld's own teardown, and a `start` is answered [`ENDING`]
     ending: AtomicBool,
     /// the desktop's dark/light preference the services follow while apps run (`--follow-desktop-theme` and a portal that watches); None = the lane answers an error
     night: Option<Arc<DesktopNight>>,
@@ -2316,8 +2316,8 @@ enum End {
     Stop,
     /// the services exited: nothing can run any more
     Services(ExitStatus),
-    /// the last app ended (`--idle-exit 0`): a normal end, as `stop`
-    LastApp,
+    /// nothing was in use for `--idle-exit`: a normal end, as `stop`
+    Idle(IdleExit),
     /// atld got SIGINT or SIGTERM (its number): the run stops as after `stop`
     Signal(i32),
     /// the zygote exited: no app process can start, and the ones there were its children (AOSP: system_server restarts with the zygote)
@@ -2331,36 +2331,10 @@ impl End {
             Self::Command(s) => format!("the command exited ({s})"),
             Self::Stop => "control `stop`".to_owned(),
             Self::Services(s) => format!("the services exited ({s})"),
-            Self::LastApp => "the last app ended (--idle-exit 0)".to_owned(),
+            Self::Idle(policy) => format!("nothing in use (--idle-exit {policy})"),
             Self::Signal(n) => format!("signal {n}"),
             Self::Zygote => "the zygote exited".to_owned(),
         }
-    }
-}
-
-/// How a `LastAppEnded` is judged ([`Host::last_app_ended`]); the first rule that holds decides.
-#[derive(Debug, PartialEq, Eq)]
-enum LastAppRule {
-    /// atld's end has begun: its own `kill_apps` killed the app. The run is ending already, so no judgement and no line
-    Teardown,
-    /// `--idle-exit never`: the run goes on
-    Off,
-    /// the app finished (window closed, or its last activity finished): the run ends
-    Finished,
-    /// the app died with a live activity: its exit status decides (exit 0: the run ends)
-    ExitStatus,
-}
-
-/// The rule for one `LastAppEnded`; `ending` is [`Host::ending`], read on the control thread.
-fn last_app_rule(ending: bool, idle_exit: IdleExit, finished: bool) -> LastAppRule {
-    if ending {
-        LastAppRule::Teardown
-    } else if idle_exit == IdleExit::Never {
-        LastAppRule::Off
-    } else if finished {
-        LastAppRule::Finished
-    } else {
-        LastAppRule::ExitStatus
     }
 }
 
@@ -2695,10 +2669,6 @@ impl Host {
         if let Err(e) = app.process.group.end() {
             log(format_args!("process {host_pid}: its cgroup leaf: {e}"));
         }
-        self.exits
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(host_pid, status);
     }
 
     /// The services' start request: ProcessList.startProcessLocked's Process.start, as a fork of the zygote.
@@ -2836,100 +2806,103 @@ impl Host {
         Ok(rustix::event::poll(&mut fds, Some(&rustix::event::Timespec::default()))? != 0)
     }
 
-    /// The services' `LastAppEnded`: with `--idle-exit 0` the run ends when the app finished (window closed, or its last activity finished), or when it died with a live activity
-    /// and its process exited 0 (its own exit; a crash or a signal is not a normal end, and the run goes on as without the setting). The status is waited for off the control thread.
-    /// Once the run's end has begun it does nothing ([`last_app_rule`]): atld's own `kill_apps` killed the app.
-    fn last_app_ended(self: &Arc<Self>, pid: i32, finished: bool) {
-        let idle_exit = *self.idle_exit.lock().unwrap_or_else(|e| e.into_inner());
-        match last_app_rule(self.ending.load(Ordering::Acquire), idle_exit, finished) {
-            LastAppRule::Teardown => return,
-            LastAppRule::Off => {
-                log(format_args!(
-                    "last app ended (pid {pid}): the run goes on (--idle-exit never)"
-                ));
-                return;
-            }
-            LastAppRule::Finished => {
-                self.end_with_last_app(format_args!("last app ended (pid {pid}, finished)"));
-                return;
-            }
-            LastAppRule::ExitStatus => {}
-        }
-        let host = Arc::clone(self);
-        let spawned = std::thread::Builder::new()
-            .name(format!("last-app-{pid}"))
-            .spawn(move || {
-                let deadline = Instant::now() + REAP_WAIT;
-                let status = loop {
-                    let seen = host
-                        .exits
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get(&pid)
-                        .cloned();
-                    if seen.is_some() || Instant::now() >= deadline {
-                        break seen;
-                    }
-                    std::thread::sleep(STOP_POLL);
-                };
-                match status {
-                    Some(s) if s.success() => {
-                        host.end_with_last_app(format_args!(
-                            "last app ended (pid {pid}, exited 0)"
-                        ));
-                    }
-                    Some(s) => log(format_args!(
-                        "last app ended (pid {pid}, {s}): not a normal end, the run goes on"
-                    )),
-                    None => log(format_args!(
-                        "last app ended (pid {pid}): no exit status within {REAP_WAIT:?}, the run goes on"
-                    )),
-                }
-            });
-        if let Err(e) = spawned {
-            log(format_args!("last app ended (pid {pid}): no thread: {e}"));
-        }
+    fn clock(&self) -> std::sync::MutexGuard<'_, IdleClock> {
+        self.clock.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Ends the run for the last app's end `what`, unless a control `idle-exit` came first.
-    fn end_with_last_app(&self, what: std::fmt::Arguments<'_>) {
-        let idle_exit = self.idle_exit.lock().unwrap_or_else(|e| e.into_inner());
-        if *idle_exit == IdleExit::Never {
-            log(format_args!("{what}: the run goes on (--idle-exit never)"));
+    /// The services' `Use`: what is in use now, logged when it changes (the harness reads the `nothing in use` line).
+    fn used(&self, holder: Option<String>) {
+        if self.ending.load(Ordering::Acquire) {
+            // atld's own teardown ends what was in use
             return;
         }
-        // from here the run is ending: a later `idle-exit` or `start` must not be told it stays
-        self.ending.store(true, Ordering::Release);
-        log(format_args!("{what}: the run ends"));
-        let _ = self.done.send(End::LastApp);
-    }
-
-    /// Control `idle-exit <value>`: the new value, or [`ENDING`] once the run's end has begun.
-    fn set_idle_exit(&self, value: &str) -> String {
-        let value = match value.parse::<IdleExit>() {
-            Ok(v) => v,
-            Err(e) => return format!("error idle-exit {e}"),
-        };
-        let mut idle_exit = self.idle_exit.lock().unwrap_or_else(|e| e.into_inner());
-        if self.ending.load(Ordering::Acquire) {
-            return ENDING.to_owned();
+        let mut clock = self.clock();
+        match &holder {
+            Some(h) => log(format_args!("in use: {h}")),
+            None => log(format_args!("{}", idle_line(clock.policy()))),
         }
-        *idle_exit = value;
-        "ok".to_owned()
+        clock.used(holder, Instant::now());
     }
 
-    /// Control `status`: `ok <idle-exit> <app processes alive, a killed one not counted>`.
+    /// The main loop's question: the policy when the run ends now. From a Some on, the run is ending.
+    fn idle_end(&self) -> Option<IdleExit> {
+        let clock = self.clock();
+        clock.due(Instant::now()).then(|| {
+            // under the clock lock: a later `idle-exit` or `start` must not be told it stays
+            self.ending.store(true, Ordering::Release);
+            clock.policy()
+        })
+    }
+
+    /// Runs `answer` as a request in flight: in use until it returns. [`ENDING`] once the run's end has begun.
+    fn request(&self, answer: impl FnOnce() -> String) -> String {
+        {
+            let mut clock = self.clock();
+            if self.ending.load(Ordering::Acquire) {
+                return ENDING.to_owned();
+            }
+            clock.begin_request(Instant::now());
+        }
+        let reply = answer();
+        self.clock().end_request(Instant::now());
+        reply
+    }
+
+    /// Control `idle-exit <value>`: `ok <the value now in force>`.
+    fn set_idle_exit(&self, value: &str) -> String {
+        match value
+            .parse::<IdleExitArg>()
+            .map_err(anyhow::Error::msg)
+            .and_then(resolve_idle_exit)
+        {
+            Ok(value) => {
+                self.clock().set_policy(value);
+                format!("ok {value}")
+            }
+            Err(e) => format!("error idle-exit {e:#}"),
+        }
+    }
+
+    /// Control `status`: `ok <idle-exit> <app processes alive, a killed one not counted>`, then `in-use <holder>`, or `idle` with the seconds left when the run ends by itself.
     fn status(&self) -> String {
         let mut apps = 0;
         self.processes
             .each(|_, killed, _| apps += usize::from(!killed));
-        let idle_exit = *self.idle_exit.lock().unwrap_or_else(|e| e.into_inner());
-        format!("ok {idle_exit} {apps}")
+        let clock = self.clock();
+        let usage = match clock.usage(Instant::now()) {
+            Usage::InUse(holder) => format!("in-use {holder}"),
+            Usage::Idle(None) => "idle".to_owned(),
+            // the second begun counts: `ends in 0s` is never told of a run that goes on
+            Usage::Idle(Some(left)) => {
+                format!(
+                    "idle {}",
+                    left.as_secs() + u64::from(left.subsec_nanos() > 0)
+                )
+            }
+        };
+        format!("ok {} {apps} {usage}", clock.policy())
     }
 }
 
-/// How long a death may take to be reaped: a `LastAppEnded` waits this long for the process's exit status (the services see the death when its binder fd closes, at its exit;
-/// the launcher reports the status a moment later), and `Commit` for the processes of an updated package ([`Processes::wait_gone`]). 2 s is a loaded machine's margin.
+/// The policy `value` stands for: `setting` reads the user's `apps.toml`.
+fn resolve_idle_exit(value: IdleExitArg) -> Result<IdleExit> {
+    match value {
+        IdleExitArg::Value(v) => Ok(v),
+        IdleExitArg::Setting => desktop::idle_exit_setting(),
+    }
+}
+
+/// What atld logs when nothing is in use any more.
+fn idle_line(policy: IdleExit) -> String {
+    let what = match policy {
+        IdleExit::Now => "ends".to_owned(),
+        IdleExit::After(_) => format!("ends in {policy}"),
+        IdleExit::Never => "goes on".to_owned(),
+    };
+    format!("nothing in use: the run {what} (--idle-exit {policy})")
+}
+
+/// How long `Commit` waits for the processes of an updated package to be reaped ([`Processes::wait_gone`]; the launcher reports a death a moment after it). 2 s is a loaded machine's margin.
 const REAP_WAIT: Duration = Duration::from_secs(2);
 
 impl Host {
@@ -3067,15 +3040,17 @@ fn serve_run_control(host: Arc<Host>, listener: UnixListener) {
                 "ok".to_owned()
             }
             ("start", component) if !component.is_empty() => {
-                let reply = start_reply(
-                    || host.ending.load(Ordering::Acquire),
-                    || host.am_start(component),
-                );
+                let reply = host.request(|| {
+                    start_reply(
+                        || host.ending.load(Ordering::Acquire),
+                        || host.am_start(component),
+                    )
+                });
                 log(format_args!("control: start {component}: {reply}"));
                 reply
             }
             ("idle-exit", value) if !value.is_empty() => {
-                let reply = host.set_idle_exit(value);
+                let reply = host.request(|| host.set_idle_exit(value));
                 log(format_args!("control: idle-exit {value}: {reply}"));
                 reply
             }
@@ -3255,8 +3230,8 @@ fn answerer(host: Arc<Host>) -> impl FnMut(Request) -> Response + Send + 'static
                 Ok(())
             }
             .map(|()| Response::Noted),
-            Request::LastAppEnded { pid, finished } => {
-                host.last_app_ended(pid, finished);
+            Request::Use { holder } => {
+                host.used(holder);
                 Ok(Response::Noted)
             }
             Request::Network => Ok(Response::Network {
@@ -4383,12 +4358,13 @@ fn run(a: &Args) -> Result<ExitCode> {
         no_media_player_service: a.no_media_player_service,
         break_mix: a.break_mix,
         processes: Processes::default(),
-        exits: Mutex::new(BTreeMap::new()),
-        idle_exit: Mutex::new(a.idle_exit.unwrap_or(if a.ui.is_some() {
-            IdleExit::Now
-        } else {
-            IdleExit::Never
-        })),
+        clock: Mutex::new(IdleClock::new(resolve_idle_exit(a.idle_exit.unwrap_or(
+            IdleExitArg::Value(if a.ui.is_some() {
+                IdleExit::Now
+            } else {
+                IdleExit::Never
+            }),
+        ))?)),
         done: done_tx,
         ending: AtomicBool::new(false),
         night,
@@ -4690,11 +4666,14 @@ fn run(a: &Args) -> Result<ExitCode> {
                     system_processes(&mut sm, gralloc.as_mut(), &mut daemons),
                     &mut died,
                 )?;
+                if let Some(policy) = host.idle_end() {
+                    break End::Idle(policy);
+                }
             }
             Err(RecvTimeoutError::Disconnected) => bail!("the run's end channel closed"),
         }
     };
-    // the run's end has begun: from here an app's death is the teardown's (kill_apps below), not a last-app judgement ([`last_app_rule`])
+    // the run's end has begun: from here an app's death is the teardown's (kill_apps below)
     host.ending.store(true, Ordering::Release);
     // the services' night and network waits hold a control lane each: end them, else the teardown waits the whole grace for the connection
     if let Some(night) = &host.night {
@@ -4713,7 +4692,7 @@ fn run(a: &Args) -> Result<ExitCode> {
             log(format_args!("command ended: {status}"));
             status.code()
         }
-        End::Stop | End::LastApp => Some(0),
+        End::Stop | End::Idle(_) => Some(0),
         End::Services(status) => {
             log(format_args!("services ended: {status}"));
             None
@@ -5366,28 +5345,6 @@ mod tests {
         assert_eq!(start_reply(|| false, start("error atl-am")), "error atl-am");
         ran.set(false);
         assert_eq!(start_reply(|| ran.get(), start("ok am")), "ok am");
-    }
-
-    /// The last-app rule: a death once the run's end has begun is atld's own teardown (`kill_apps`), not the last app's outcome; with `stop` it logged `not a normal end` after `control: stop`.
-    /// Before the end the rule is as before: a finished app ends the run, `--idle-exit never` lets it go on, a live app's death waits for its exit status.
-    /// Rows: (ending, idle-exit, finished) -> rule, from that spec, not from the code.
-    #[test]
-    fn last_app_death_during_teardown_is_not_judged() {
-        let rows = [
-            ((true, IdleExit::Now, false), LastAppRule::Teardown),
-            ((true, IdleExit::Now, true), LastAppRule::Teardown),
-            ((true, IdleExit::Never, false), LastAppRule::Teardown),
-            ((false, IdleExit::Now, false), LastAppRule::ExitStatus),
-            ((false, IdleExit::Now, true), LastAppRule::Finished),
-            ((false, IdleExit::Never, false), LastAppRule::Off),
-        ];
-        for ((ending, idle_exit, finished), want) in rows {
-            assert_eq!(
-                last_app_rule(ending, idle_exit, finished),
-                want,
-                "ending {ending}, idle-exit {idle_exit}, finished {finished}"
-            );
-        }
     }
 
     /// `extra` after every argument atld requires.

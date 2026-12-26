@@ -23,6 +23,8 @@ use crate::{session_bus, window};
 
 /// atld's line for a last app's end under `--idle-exit never`.
 const GOES_ON: &str = "the run goes on (--idle-exit never)";
+/// The same under the setting's default.
+const ENDS_LATER: &str = "the run ends in 2h (--idle-exit 2h)";
 
 /// The row the tree runs: a small app with a Java UI and no audio.
 const APP: &str = "fossify-math";
@@ -107,13 +109,15 @@ fn background(site: &Site, package: &str, break_idle_exit: bool) -> Result<Strin
     };
     site.expect_status(3, "atl: not running")?;
 
-    let (run, mut atld) = site.spawn(&site.atl("start"), "background", package)?;
+    let mut start = site.atl("start");
+    start.args(["--idle-exit", "never"]);
+    let (run, mut atld) = site.spawn(&start, "background", package)?;
     site.owns(&run, &mut atld)?;
     let pid = atld.id();
     let idle = format!("atl: atld pid {pid}, idle-exit never, idle (no app process)");
     site.expect_status(0, &idle)?;
     site.click(package)?;
-    close_stays(&proxy, &run, &mut atld).context("`atl start`, then `atl run`")?;
+    close_stays(&proxy, &run, &mut atld, GOES_ON).context("`atl start`, then `atl run`")?;
     site.expect_status(0, &idle)?;
     site.stop(&mut atld)
         .context("`atl start`, then `atl run`")?;
@@ -124,10 +128,11 @@ fn background(site: &Site, package: &str, break_idle_exit: bool) -> Result<Strin
     site.owns(&run, &mut atld)?;
     if !break_idle_exit {
         let said = site.said("start", 0)?;
-        let want = format!("atl: atld pid {} runs already: idle-exit never", atld.id());
+        // no value and no `apps.toml`: the setting's default
+        let want = format!("atl: atld pid {} runs already: idle-exit 2h", atld.id());
         ensure!(said == want, "`atl start` said `{said}`, want `{want}`");
     }
-    close_stays(&proxy, &run, &mut atld).context("`atl run`, then `atl start`")?;
+    close_stays(&proxy, &run, &mut atld, ENDS_LATER).context("`atl run`, then `atl start`")?;
     site.stop(&mut atld)
         .context("`atl run`, then `atl start`")?;
     Ok(format!(
@@ -135,13 +140,18 @@ fn background(site: &Site, package: &str, break_idle_exit: bool) -> Result<Strin
     ))
 }
 
-/// Once the package is shown, closes its window: the last app ends and atld stays.
-fn close_stays(proxy: &Proxy, run: &Run, atld: &mut Child) -> Result<()> {
+/// Once the package is shown, closes its window: nothing is in use and atld stays, saying `stays`.
+fn close_stays(proxy: &Proxy, run: &Run, atld: &mut Child, stays: &str) -> Result<()> {
     let verdict = shown(run, atld)?;
     ensure!(verdict.ok, "{}", verdict.line);
+    // only what follows the close: a bare `atl start` says the same at its boot
+    let before = read(&run.atld_log()).len();
     proxy.inject_toplevel_close()?;
     let deadline = Instant::now() + window::LIMIT;
-    while !read(&run.atld_log()).contains(GOES_ON) {
+    while !read(&run.atld_log())
+        .get(before..)
+        .is_some_and(|after| after.contains(stays))
+    {
         if let Some(status) = atld.try_wait()? {
             bail!(
                 "atld ended after the window's close ({status}){}",
@@ -150,12 +160,12 @@ fn close_stays(proxy: &Proxy, run: &Run, atld: &mut Child) -> Result<()> {
         }
         ensure!(
             Instant::now() < deadline,
-            "no `{GOES_ON}` after the window's close{}",
+            "no `{stays}` after the window's close{}",
             tail(&run.atld_log())
         );
         std::thread::sleep(window::POLL);
     }
-    ensure!(atld.try_wait()?.is_none(), "atld ended after `{GOES_ON}`");
+    ensure!(atld.try_wait()?.is_none(), "atld ended after `{stays}`");
     Ok(())
 }
 
@@ -180,6 +190,8 @@ impl Site {
             .arg("--data-root")
             .arg(&self.data_root)
             .env("XDG_DATA_HOME", self.scratch.join("xdg-data"))
+            // the user's own `apps.toml` is not the gate's
+            .env("XDG_CONFIG_HOME", self.scratch.join("xdg-config"))
             .env("WAYLAND_DISPLAY", &self.wayland)
             .env(
                 "DBUS_SESSION_BUS_ADDRESS",

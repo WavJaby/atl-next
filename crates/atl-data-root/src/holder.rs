@@ -14,21 +14,35 @@ pub const CONTROL_SOCKET: &str = "control.sock";
 /// The control socket's answer to `start` once the run's end has begun: the root is about to be free, so the client waits for the lock and starts an atld of its own. A word, not an `error <why>`: a refusal is final, this is not.
 pub const ENDING: &str = "ending";
 
-/// When atld ends by itself (atld `--idle-exit`, control `idle-exit <value>`).
+/// When atld ends by itself (atld `--idle-exit`, control `idle-exit <value>`): how long it stays with nothing in use (a window, a foreground service, an install, an instrumentation run).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IdleExit {
-    /// `0`: with the last app
+    /// `0`: as soon as nothing is in use
     Now,
+    /// `90s`, `30m`, `2h`: once nothing was in use for this long; never zero
+    After(Duration),
     /// `never`: only on `stop`, as AOSP's system_server outlives its apps
     Never,
 }
 
+/// The units a duration is written in, largest first: seconds, suffix.
+const UNITS: [(u64, char); 3] = [(3600, 'h'), (60, 'm'), (1, 's')];
+
 impl std::fmt::Display for IdleExit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Now => "0",
-            Self::Never => "never",
-        })
+        match self {
+            Self::Now => f.write_str("0"),
+            Self::Never => f.write_str("never"),
+            // the largest unit that holds it whole: `parse` reads it back
+            Self::After(d) => {
+                let secs = d.as_secs();
+                let (size, unit) = UNITS
+                    .into_iter()
+                    .find(|(size, _)| secs % size == 0)
+                    .unwrap_or((1, 's'));
+                write!(f, "{}{unit}", secs / size)
+            }
+        }
     }
 }
 
@@ -37,12 +51,49 @@ impl std::str::FromStr for IdleExit {
 
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
         match s {
-            "0" => Ok(Self::Now),
-            "never" => Ok(Self::Never),
-            _ if s.starts_with(|c: char| c.is_ascii_digit()) => Err(format!(
-                "`{s}`: a duration is not supported yet; use `0` or `never`"
+            "0" => return Ok(Self::Now),
+            "never" => return Ok(Self::Never),
+            _ => {}
+        }
+        let secs = UNITS.into_iter().find_map(|(size, unit)| {
+            let number = s.strip_suffix(unit)?;
+            // digits only: `u64::from_str` would take a sign
+            let digits = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
+            digits.then(|| number.parse::<u64>().ok()?.checked_mul(size))?
+        });
+        match secs {
+            Some(0) => Ok(Self::Now),
+            Some(secs) => Ok(Self::After(Duration::from_secs(secs))),
+            None => Err(format!(
+                "`{s}`: expected `0`, `never` or a duration such as `90s`, `30m`, `2h`"
             )),
-            _ => Err(format!("`{s}`: expected `0` or `never`")),
+        }
+    }
+}
+
+/// atld's `--idle-exit` value as a client sends it: a policy, or the user's setting, which atld reads (`apps.toml` `[background] idle_exit`; `atl start` without the option).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdleExitArg {
+    Setting,
+    Value(IdleExit),
+}
+
+impl std::fmt::Display for IdleExitArg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Setting => f.write_str("setting"),
+            Self::Value(v) => v.fmt(f),
+        }
+    }
+}
+
+impl std::str::FromStr for IdleExitArg {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "setting" => Ok(Self::Setting),
+            _ => s.parse().map(Self::Value),
         }
     }
 }

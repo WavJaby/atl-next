@@ -5,7 +5,7 @@
 //! activity.rs keeps the processes and forwards the client controller's acks here. Converter-gated: it speaks binder.
 
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use atl_aidl::aidl::android::app::IActivityClientController::IActivityClientController;
@@ -464,6 +464,8 @@ pub struct ActivityTasks {
     held: Mutex<Option<String>>,
     /// The test-only `--no-intent-sender-start`: startActivityIntentSender answers START_SUCCESS and starts nothing (the deliberate break of the app gate's intent-sender row)
     drop_intent_sender: AtomicBool,
+    /// told of every machine change, under the machine lock: what is in use may differ ([`Self::on_change`])
+    changed: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl ActivityTasks {
@@ -486,7 +488,21 @@ impl ActivityTasks {
             usage: Arc::new(UsageLog::new(usage_log::wall_ms())),
             held: Mutex::new(None),
             drop_intent_sender: AtomicBool::new(false),
+            changed: OnceLock::new(),
         }
+    }
+
+    /// Sets the one listener of machine changes; it must take no lock the machine lock is taken under.
+    pub(crate) fn on_change(&self, changed: impl Fn() + Send + Sync + 'static) {
+        let _ = self.changed.set(Box::new(changed));
+    }
+
+    /// The package of a record in some Task, None with no record at all: a window, open or on its way.
+    pub(crate) fn window_package(&self) -> Option<String> {
+        let m = self.machine();
+        m.stack()
+            .next()
+            .map(|(_, _, owner, _)| owner.package.clone())
     }
 
     /// Test only (`--no-intent-sender-start`): every startActivityIntentSender is dropped, answered as started.
@@ -528,6 +544,9 @@ impl ActivityTasks {
     /// Called under the machine lock, before the commands are sent, so the line precedes the acks it can cause. Every machine change comes through here, so the usage events are told here too.
     fn note_settle(&self, m: &Lifecycle) {
         self.note_usage(m);
+        if let Some(changed) = self.changed.get() {
+            changed();
+        }
         let now = m.settled();
         if self.settled.swap(now, Ordering::Relaxed) != now {
             let state = if now { "settled" } else { "unsettled" };
@@ -1924,6 +1943,7 @@ impl ActivityTaskService {
         if let Some(waiting) = started.waiting {
             self.am.bind_waiting_start(waiting);
         }
+        self.am.report_use();
         Ok(started.code)
     }
 

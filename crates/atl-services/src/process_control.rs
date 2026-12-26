@@ -18,8 +18,8 @@ pub trait ProcessControl: Send + Sync {
     fn kill(&self, pid: i32) -> io::Result<()>;
     /// The pid a process this control started has in its own sandbox: what it reads as Process.myPid().
     fn program_pid(&self, pid: i32) -> io::Result<i32>;
-    /// The death of `pid` ended the last app (control `LastAppEnded`); the host decides whether the run ends.
-    fn last_app_ended(&self, pid: i32, finished: bool) -> io::Result<()>;
+    /// What is in use now (control `Use`); the host's idle clock follows it.
+    fn in_use(&self, holder: Option<&str>) -> io::Result<()>;
 }
 
 /// The data root as StorageStatsService asks it: the services are sandboxed without `apps/`, so atld measures (installd's role).
@@ -296,13 +296,12 @@ impl ProcessControl for ControlSocket {
         }
     }
 
-    fn last_app_ended(&self, pid: i32, finished: bool) -> io::Result<()> {
-        match self.call(&Request::LastAppEnded { pid, finished })? {
+    fn in_use(&self, holder: Option<&str>) -> io::Result<()> {
+        let holder = holder.map(str::to_owned);
+        match self.call(&Request::Use { holder })? {
             Response::Noted => Ok(()),
             Response::Error { message } => Err(io::Error::other(message)),
-            other => Err(io::Error::other(format!(
-                "last app ended answered {other:?}"
-            ))),
+            other => Err(io::Error::other(format!("use answered {other:?}"))),
         }
     }
 }
