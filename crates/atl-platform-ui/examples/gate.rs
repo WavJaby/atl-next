@@ -28,15 +28,15 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use atl_compositor::scene::{BufferContent, Content, Quad, Scene, SceneBuffer, SceneFd};
 use atl_gralloc::descriptor::Checked;
-use atl_gralloc::format::{self, DRM_FORMAT_MOD_LINEAR, RGBA_8888};
+use atl_gralloc::format::{self, DRM_FORMAT_MOD_LINEAR, RGB_565, RGBA_8888};
 use atl_gralloc::handle::Params;
 use atl_gralloc_dmabuf::{Mapping, SYNC_WRITE, begin_cpu_access, end_cpu_access};
 use atl_gralloc_service::backend::Backend;
 use atl_libgui_parcel::state::FloatRect;
 use atl_platform_ui::{
-    ContentHints, ContentPurpose, FrameClock, LooperPoster, OverlayRow, PhysRect, PhysSize,
-    PlatformInvoker, PlatformUi, PlatformWindow, PresentError, PresentTiming, Scale, Surrounding,
-    TextInput, TextInputEvent, Ui, Window, WindowAttributes,
+    ContentHints, ContentPurpose, FrameClock, Imports, LooperPoster, OverlayRow, PhysRect,
+    PhysSize, PlatformInvoker, PlatformUi, PlatformWindow, PresentError, PresentTiming, Scale,
+    Surrounding, TextInput, TextInputEvent, Ui, Window, WindowAttributes,
 };
 
 /// What `ime-focus` declares the field to be; the harness checks the input method sees it (as text-input v3 `content_type`).
@@ -141,8 +141,14 @@ fn backend() -> Result<&'static Backend> {
 }
 
 /// A gralloc dma-buf holding `width` x `height` pixels of `frame`'s pattern: allocated `STRIDE_PAD_PIXELS` wider than shown, so every row has padding of 0xEE after it, and described by handle ints as the allocator writes them. The fd must outlive the present call.
-fn pattern_buffer(width: u32, height: u32, frame: u32) -> Result<([OwnedFd; 2], Arc<SceneBuffer>)> {
-    let info = format::lookup(RGBA_8888).context("RGBA_8888 row")?;
+fn pattern_buffer(
+    pixel_format: i32,
+    width: u32,
+    height: u32,
+    frame: u32,
+) -> Result<([OwnedFd; 2], Arc<SceneBuffer>)> {
+    let info = format::lookup(pixel_format).context("pixel format row")?;
+    let bpp = info.bytes_per_pixel as usize;
     let checked = Checked {
         name: "gate".to_owned(),
         width: width + STRIDE_PAD_PIXELS,
@@ -156,8 +162,8 @@ fn pattern_buffer(width: u32, height: u32, frame: u32) -> Result<([OwnedFd; 2], 
     let mut bytes = vec![PAD_BYTE; pitch * height as usize];
     for y in 0..height {
         for x in 0..width {
-            let at = y as usize * pitch + x as usize * 4;
-            bytes[at..at + 4].copy_from_slice(&pattern(x, y, frame));
+            let at = y as usize * pitch + x as usize * bpp;
+            bytes[at..at + bpp].copy_from_slice(&pattern(x, y, frame)[..bpp]);
         }
     }
     let map = Mapping::new(d.fd.as_fd(), bytes.len())?;
@@ -170,7 +176,7 @@ fn pattern_buffer(width: u32, height: u32, frame: u32) -> Result<([OwnedFd; 2], 
     let params = Params {
         width,
         height,
-        pixel_format: RGBA_8888,
+        pixel_format,
         fourcc: info.fourcc,
         pitch: d.pitch,
         size: d.size,
@@ -182,8 +188,8 @@ fn pattern_buffer(width: u32, height: u32, frame: u32) -> Result<([OwnedFd; 2], 
     let buffer = SceneBuffer {
         width: width as i32,
         height: height as i32,
-        stride: (d.pitch / 4) as i32,
-        format: RGBA_8888,
+        stride: (d.pitch as usize / bpp) as i32,
+        format: pixel_format,
         usage: 0,
         id: u64::from(frame),
         fds: vec![
@@ -253,7 +259,7 @@ fn scene_of(quads: Vec<Quad>) -> Scene {
 
 /// The frame series' scene: one full-window quad; odd frames are flagged opaque (the `X8` texture path), even ones not.
 fn frame_scene(width: u32, height: u32, frame: u32) -> Result<([OwnedFd; 2], Scene)> {
-    let (fd, buffer) = pattern_buffer(width, height, frame)?;
+    let (fd, buffer) = pattern_buffer(RGBA_8888, width, height, frame)?;
     let mut q = quad(
         0,
         buffer,
@@ -275,7 +281,7 @@ fn frame_scene(width: u32, height: u32, frame: u32) -> Result<([OwnedFd; 2], Sce
 fn composite_scene(width: u32, height: u32) -> Result<(Vec<OwnedFd>, Scene)> {
     let mut fds = Vec::new();
     let mut buffer = |w, h, f| -> Result<Arc<SceneBuffer>> {
-        let (fd, b) = pattern_buffer(w, h, f)?;
+        let (fd, b) = pattern_buffer(RGBA_8888, w, h, f)?;
         fds.extend(fd);
         Ok(b)
     };
@@ -551,6 +557,46 @@ fn overlay_on(invoker: &PlatformInvoker) -> Result<()> {
     emit(format_args!(
         "OVERLAY capture_equal={equal} size={}x{}",
         after.size.width, after.size.height
+    ));
+    Ok(())
+}
+
+/// Side of the import probe's buffer, physical pixels.
+const IMPORT_SIDE: u32 = 64;
+
+/// One buffer of `pixel_format` over the window's top-left corner, `frame` its id (unused by the other stages, so no texture is reused).
+fn import_scene(pixel_format: i32, frame: u32) -> Result<([OwnedFd; 2], Scene)> {
+    let (fd, buffer) = pattern_buffer(pixel_format, IMPORT_SIDE, IMPORT_SIDE, frame)?;
+    let side = IMPORT_SIDE as f32;
+    let q = quad(
+        0,
+        buffer,
+        rect(0.0, 0.0, side, side),
+        rect(0.0, 0.0, side, side),
+    );
+    Ok((fd, scene_of(vec![q])))
+}
+
+/// Presents the probe scene and emits the tier counts of the painted frame: `IMPORTS dmabuf= gl= memory=`, one per buffer the frame drew.
+fn import_probe(invoker: &PlatformInvoker, pixel_format: i32, frame: u32) -> Result<()> {
+    let (fd, scene) = import_scene(pixel_format, frame)?;
+    let (painted_tx, painted_rx) = std::sync::mpsc::sync_channel::<Option<Imports>>(1);
+    on_display(invoker, move |window| {
+        window.on_painted(move |p| {
+            let _ = painted_tx.try_send(p.imports);
+        });
+        window.present(&scene)?;
+        Ok(())
+    })?;
+    let imports = painted_rx
+        .recv_timeout(OVERLAY_WAIT)
+        .context("the import test scene was not painted")?
+        .context("the painted frame drew no buffer")?;
+    // the probe's buffer is kept until its frame is painted: the window reads it at the paint
+    drop(fd);
+    emit(format_args!(
+        "IMPORTS dmabuf={} gl={} memory={}",
+        imports.dmabuf, imports.gl, imports.memory
     ));
     Ok(())
 }
@@ -916,6 +962,8 @@ fn main() -> Result<()> {
             }
             ["overlay-base"] => overlay_base(&invoker)?,
             ["overlay-on"] => overlay_on(&invoker)?,
+            ["imports-rgba"] => import_probe(&invoker, RGBA_8888, 300)?,
+            ["imports-rgb565"] => import_probe(&invoker, RGB_565, 301)?,
             ["quit"] => break,
             other => emit(format_args!("UNKNOWN-COMMAND {other:?}")),
         }
