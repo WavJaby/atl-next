@@ -31,8 +31,8 @@ pub struct HostAbi {
     pub int_lanes: usize,
     /// a float or double past the fp argument registers takes a free integer register before the stack (RISC-V psABI: "passed according to the integer calling convention")
     pub fp_to_int: bool,
-    /// an integer result narrower than 64 bits is widened by its type to 32 bits, then sign-extended to 64 (RISC-V psABI); AAPCS64 leaves those bits unspecified, so the answer is extended
-    pub extend_int_ret: bool,
+    /// an integer of 32 bits or less, argument or result, is widened by its type to 32 bits, then sign-extended to 64 (RISC-V psABI); false: zeros above the 32
+    pub sign_extend_word: bool,
     /// a float result is NaN-boxed (upper 32 bits all ones; RISC-V F/D: a non-boxed value reads as the canonical NaN); AArch64 writes s0 with zero upper bits
     pub nan_box_f32: bool,
 }
@@ -65,7 +65,7 @@ pub fn abi_rust(b: &DownBackend) -> String {
          pub const SHELL_SLOT_AT: usize = {SHELL_SLOT_AT};\n\
          pub const HOST_INT_LANES: usize = {};\n\
          pub const HOST_FP_TO_INT: bool = {};\n\
-         pub const HOST_EXTEND_INT_RET: bool = {};\n\
+         pub const HOST_SIGN_EXTEND_WORD: bool = {};\n\
          pub const HOST_NAN_BOX_F32: bool = {};\n\
          pub const HOST_STACK_WORDS: usize = {HOST_STACK_WORDS};\n\
          pub const LANES_REGS_AT: usize = 0;\n\
@@ -73,7 +73,7 @@ pub fn abi_rust(b: &DownBackend) -> String {
          pub const LANES_STACK_AT: usize = {STACK_AT};\n\
          pub const LANES_RET_AT: usize = {RET_AT};\n\
          pub const LANES_SIZE: usize = {LANES};\n",
-        a.int_lanes, a.fp_to_int, a.extend_int_ret, a.nan_box_f32
+        a.int_lanes, a.fp_to_int, a.sign_extend_word, a.nan_box_f32
     )
 }
 

@@ -1092,7 +1092,7 @@ fn libc_interface(
     atl_bridgegen::interface(name, label, &src, views).context("libc prototypes")
 }
 
-/// The LP64 libc rows' prototypes in the host view over [`LP64_LIBC_HEADERS`], read for their `...` check only ([`lp64_tail`]). Own unit and header set: [`libc_prototypes`] is the ILP32 classifier's, and growing it would bind rows the ILP32 tables trap today.
+/// The LP64 libc rows' prototypes in the host view over [`LP64_LIBC_HEADERS`], read for their `...` check ([`lp64_tail`]) and their lanes ([`lp64_sig`]). Own unit and header set: [`libc_prototypes`] is the ILP32 classifier's, and growing it would bind rows the ILP32 tables trap today.
 fn lp64_libc_protos(
     up: &Upstreams,
     host: &buildscript::ArchRow,
@@ -1257,7 +1257,7 @@ const ILP32_EXPECTED: &[(&str, usize, &str)] = &[
 const DATA_MODEL: &[&str] = &["__SIZEOF_POINTER__", "__SIZEOF_LONG__"];
 
 /// The libc rows: per NBS libc stub, its entry -- [`SHIMS`] (+ [`SIGNAL_SHIMS`] for the x86_64 list), [`HOST_SYMBOLS`], else a named trap. A name in those lists that the stub list lacks fails the build (a stale row), on the LP64 lists (an ILP32 list lacks the allocator and `pthread_attr_*` rows: NBS patch 0012 leaves them to the guest's bionic).
-/// LP64 rows cross with `Sig::INT` (no prototype; LP64 bionic and every host side agree). `ilp32`: the guest's and the host's bionic prototypes ([`libc_prototypes`]) classify each row ([`ilp32_libc_entry`]), and a bound row carries the guest view's lanes.
+/// LP64 rows cross with their bionic prototype's lanes ([`lp64_sig`]), so a narrow argument or result is held as the reading side expects (dispatch.rs `convert`). `ilp32`: the guest's and the host's bionic prototypes ([`libc_prototypes`]) classify each row ([`ilp32_libc_entry`]), and a bound row carries the guest view's lanes.
 fn libc_entries(
     names: &[String],
     qemu: bool,
@@ -1267,14 +1267,17 @@ fn libc_entries(
 ) -> Result<Vec<String>> {
     let lp64 = libc_lp64_entries(names, qemu, ilp32.is_none(), lp64_protos)?;
     match ilp32 {
-        None => Ok(names
-            .iter()
-            .zip(lp64)
-            .map(|(name, e)| match e {
-                Ok(e) => e.replace("{sig}", "Sig::INT"),
-                Err(why) => trap(name, why),
-            })
-            .collect()),
+        None => {
+            let protos = lp64_protos.context("an LP64 table without its libc prototypes")?;
+            names
+                .iter()
+                .zip(lp64)
+                .map(|(name, e)| match e {
+                    Ok(e) => Ok(e.replace("{sig}", &lp64_sig(name, protos)?)),
+                    Err(why) => Ok(trap(name, why)),
+                })
+                .collect()
+        }
         Some((protos, rows)) => {
             // stale-row check of ILP32_SHIMS: each name is a shim of the lists and binds on this table (a name that left SHIMS and came back must be reviewed again for the guest's layout)
             for n in ILP32_SHIMS {
@@ -1387,6 +1390,26 @@ fn libc_lp64_entries(
         out.push(e);
     }
     Ok(out)
+}
+
+/// The `Sig` literal of a bound LP64 libc row, from its prototype in `protos`. A prototype without lanes, or one the lane image cannot carry, is a build error: no such row is bound today.
+fn lp64_sig(name: &str, protos: &atl_bridgegen::ir::Interface) -> Result<String> {
+    let host = protos.arches.get("host").context("no host view")?;
+    let sig = host
+        .functions
+        .get(libc_prototype_name(name))
+        .with_context(|| format!("libc.so: {name} is bound without a prototype"))?;
+    let lanes = || -> Result<String> {
+        let params = atl_bridgegen::ilp32::param_classes(sig, host)?;
+        if let Some(why) = atl_bridgegen::jni::lane_refusal(&params) {
+            anyhow::bail!(why);
+        }
+        Ok(sig_literal(
+            atl_bridgegen::jni::result_class(&sig.ret)?,
+            &params,
+        ))
+    };
+    lanes().with_context(|| format!("libc.so: the lanes of {name}"))
 }
 
 /// A bound LP64 libc row's `...` check: `Some(reason)` when its prototype in `protos` is variadic. A bound row that no LP64 header declares is a build error: its tail would be unknown.
@@ -2504,83 +2527,95 @@ fn bindings_table(
                 entries.push((name.clone(), trap(why)));
                 continue;
             }
-            let entry =
-                if ilp32.is_some() && !equal_model && ILP32_PROXY_SHIMS.contains(&name.as_str()) {
-                    if let Some(last) = ilp32_rows.last_mut() {
-                        last.3 = "shim";
+            let entry = if ilp32.is_some()
+                && !equal_model
+                && ILP32_PROXY_SHIMS.contains(&name.as_str())
+            {
+                if let Some(last) = ilp32_rows.last_mut() {
+                    last.3 = "shim";
+                }
+                ilp32_shims_bound.push(name.as_str());
+                // a shim converts its records with the generated converters (engine/window.rs `C_ANativeWindow_Buffer`)
+                for k in &ilp32.map_or(&[][..], |r| &r.kinds[..]).to_vec() {
+                    if let atl_bridgegen::ilp32::Kind::Record(r) = k {
+                        convs.entry(r.clone()).or_insert_with(|| {
+                            atl_bridgegen::ilp32::converters(r, &views)
+                                .map_err(|e| format!("{e:#}"))
+                        });
                     }
-                    ilp32_shims_bound.push(name.as_str());
-                    // a shim converts its records with the generated converters (engine/window.rs `C_ANativeWindow_Buffer`)
-                    for k in &ilp32.map_or(&[][..], |r| &r.kinds[..]).to_vec() {
-                        if let atl_bridgegen::ilp32::Kind::Record(r) = k {
-                            convs.entry(r.clone()).or_insert_with(|| {
-                                atl_bridgegen::ilp32::converters(r, &views)
-                                    .map_err(|e| format!("{e:#}"))
-                            });
+                }
+                let sig = &guest_view.functions[name.as_str()];
+                let ret = atl_bridgegen::jni::result_class(&sig.ret)?;
+                let params = atl_bridgegen::jni::param_classes(sig)?;
+                format!("Entry::Shim({})", sig_literal(ret, &params))
+            } else if let Some(row) = ilp32.filter(|r| !r.carried()) {
+                let sig = &guest_view.functions[name.as_str()];
+                match ilp32_maps(name, sig, row, &route, qemu, &views, &mut convs) {
+                    Ok((maps, ret, fp, lanes)) => {
+                        if let Some(last) = ilp32_rows.last_mut() {
+                            last.3 = "converted";
                         }
+                        mapped_rows.push(((*soname).to_owned(), name.clone(), maps, ret, fp));
+                        format!("Entry::Mapped({}, {lanes})", mapped_rows.len() - 1)
                     }
-                    let sig = &guest_view.functions[name.as_str()];
-                    let ret = atl_bridgegen::jni::result_class(&sig.ret)?;
-                    let params = atl_bridgegen::jni::param_classes(sig)?;
-                    format!("Entry::Shim({})", sig_literal(ret, &params))
-                } else if let Some(row) = ilp32.filter(|r| !r.carried()) {
-                    let sig = &guest_view.functions[name.as_str()];
-                    match ilp32_maps(name, sig, row, &route, qemu, &views, &mut convs) {
-                        Ok((maps, ret, fp, lanes)) => {
-                            if let Some(last) = ilp32_rows.last_mut() {
-                                last.3 = "converted";
-                            }
-                            mapped_rows.push(((*soname).to_owned(), name.clone(), maps, ret, fp));
-                            format!("Entry::Mapped({}, {lanes})", mapped_rows.len() - 1)
-                        }
-                        Err(why) => trap(why),
+                    Err(why) => trap(why),
+                }
+            } else if let Route::Mapped(maps) = route {
+                let sig = &guest_view.functions[name.as_str()];
+                let ret = atl_bridgegen::jni::result_class(&sig.ret)?;
+                ensure!(
+                    !ret.is_fp(),
+                    "{name}: a lane-mapped row with an fp result (its host side answers in the integer register)"
+                );
+                let lanes = sig_literal(ret, &atl_bridgegen::jni::param_classes(sig)?);
+                mapped_rows.push((
+                    (*soname).to_owned(),
+                    name.clone(),
+                    maps,
+                    RetMap::Plain,
+                    false,
+                ));
+                format!("Entry::Mapped({}, {lanes})", mapped_rows.len() - 1)
+            } else if let Route::Pending(why) = route {
+                trap(why)
+            } else {
+                match (guest_view.functions.get(name), host_ir.functions.get(name)) {
+                    (Some(sig), Some(_)) if PROXY_SHIMS.contains(&name.as_str()) => format!(
+                        "Entry::Shim({})",
+                        sig_literal(
+                            atl_bridgegen::jni::result_class(&sig.ret)?,
+                            &atl_bridgegen::jni::param_classes(sig)?
+                        )
+                    ),
+                    (Some(_), Some(_)) if ANNOTATED.contains(&name.as_str()) => {
+                        trap("pending: annotated, GS2.2")
                     }
-                } else if let Route::Mapped(maps) = route {
-                    mapped_rows.push((
-                        (*soname).to_owned(),
-                        name.clone(),
-                        maps,
-                        RetMap::Plain,
-                        false,
-                    ));
-                    format!("Entry::Mapped({}, Sig::INT)", mapped_rows.len() - 1)
-                } else if let Route::Pending(why) = route {
-                    trap(why)
-                } else {
-                    match (guest_view.functions.get(name), host_ir.functions.get(name)) {
-                        (Some(_), Some(_)) if PROXY_SHIMS.contains(&name.as_str()) => {
-                            "Entry::Shim(Sig::INT)".to_owned()
-                        }
-                        (Some(_), Some(_)) if ANNOTATED.contains(&name.as_str()) => {
-                            trap("pending: annotated, GS2.2")
-                        }
-                        // fn-return rows that are not shims (PROXY_SHIMS, eglGetProcAddress): a host function pointer must never reach the guest as a result
-                        (Some(sig), Some(_)) if is_fn_ptr(&sig.ret) => {
-                            trap("pending: fn-return, GS2.2")
-                        }
-                        (Some(sig), Some(_)) => {
-                            // a record by value (NDK imagedecoder.h `ARect AImageDecoderFrameInfo_getFrameRect`) has no lane class: trapped by name, both engines (the identity table's Generic rows carry a class too)
-                            match (
-                                atl_bridgegen::jni::result_class(&sig.ret),
-                                atl_bridgegen::jni::param_classes(sig),
-                            ) {
-                                (Ok(ret), Ok(params)) => {
-                                    // QEMU crosses by the lane image (dispatch.rs `call_host`): a prototype it cannot carry traps by name here, at bind time (R-1, Q7-4); identity passes the call through natively
-                                    match atl_bridgegen::jni::lane_refusal(&params).filter(|_| qemu)
-                                    {
-                                        Some(why) => trap(why),
-                                        None => format!(
-                                            "Entry::Generic(Host::System, {name:?}, {})",
-                                            sig_literal(ret, &params)
-                                        ),
-                                    }
+                    // fn-return rows that are not shims (PROXY_SHIMS, eglGetProcAddress): a host function pointer must never reach the guest as a result
+                    (Some(sig), Some(_)) if is_fn_ptr(&sig.ret) => {
+                        trap("pending: fn-return, GS2.2")
+                    }
+                    (Some(sig), Some(_)) => {
+                        // a record by value (NDK imagedecoder.h `ARect AImageDecoderFrameInfo_getFrameRect`) has no lane class: trapped by name, both engines (the identity table's Generic rows carry a class too)
+                        match (
+                            atl_bridgegen::jni::result_class(&sig.ret),
+                            atl_bridgegen::jni::param_classes(sig),
+                        ) {
+                            (Ok(ret), Ok(params)) => {
+                                // QEMU crosses by the lane image (dispatch.rs `call_host`): a prototype it cannot carry traps by name here, at bind time (R-1, Q7-4); identity passes the call through natively
+                                match atl_bridgegen::jni::lane_refusal(&params).filter(|_| qemu) {
+                                    Some(why) => trap(why),
+                                    None => format!(
+                                        "Entry::Generic(Host::System, {name:?}, {})",
+                                        sig_literal(ret, &params)
+                                    ),
                                 }
-                                _ => trap("pending: a record by value has no lane class"),
                             }
+                            _ => trap("pending: a record by value has no lane class"),
                         }
-                        _ => trap(missing_prototype(soname)),
                     }
-                };
+                    _ => trap(missing_prototype(soname)),
+                }
+            };
             let prototyped =
                 guest_view.functions.contains_key(name) && host_ir.functions.contains_key(name);
             ensure!(

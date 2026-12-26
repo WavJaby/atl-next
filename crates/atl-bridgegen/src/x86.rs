@@ -240,7 +240,7 @@ pub const DOWN: DownBackend = DownBackend {
     abi: HostAbi {
         int_lanes: 6,
         fp_to_int: false,
-        extend_int_ret: false,
+        sign_extend_word: false,
         nan_box_f32: false,
     },
     entries_asm: down_entries_asm,
