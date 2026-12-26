@@ -856,10 +856,10 @@ fn boot_image(
     }
     // dex2oat's own code: the binary is a thin main, the compiler and the object layouts the image freezes are in libart.so and the libraries beside it
     let code = crate::provided_gate::needed(&dex2oat)?;
+    // the build's files, not the stage's links to them: every gate's stage shares one image
     let code: Vec<PathBuf> = code
         .iter()
-        .map(|n| lib.join(n))
-        .filter(|l| l.is_file())
+        .filter_map(|n| lib.join(n).canonicalize().ok())
         .collect();
     // staleness key: the arguments, then path, size, mtime of dex2oat, its libraries and every jar
     let mut stamp = format!("{:?}\n", cmd.get_args().collect::<Vec<_>>());
