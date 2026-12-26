@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The desktop debug overlay (req:92, plan debug-overlay.md S2): fps, render size against the window, the window's scale and the refused frames, drawn by the window outside the app's surfaces (`Window::set_overlay`).
-//! The rows are a function of the last closed [`Second`] and its age; ui_window.rs owns the window, the time and the refresh.
+//! The desktop debug overlay (req:92, plan debug-overlay.md S2/S5): fps, render size against the window, the window's scale, the refused frames, and the app's cpu, memory and gpu use, drawn by the window outside the app's surfaces (`Window::set_overlay`).
+//! The rows are a function of the last closed [`Second`] and its age, and of the last [`Usage`]; ui_window.rs owns the window, the time, the refresh and the reads (usage.rs).
 //! The chord (Right Shift + F12) is recognised here, in the input thread, and swallowed before dispatch.
 
 use std::sync::OnceLock;
@@ -12,6 +12,7 @@ use atl_services_types::compositor_registry::OverlayMode;
 use atl_services_types::display_model::DENSITY_DEFAULT;
 
 use crate::frame_rate::{PERIOD_NS, Second};
+use crate::usage::{self, Baselines, Gpu, Rate, Reading, Usage};
 
 /// The chord's key: F12 (`KEY_F12`, input-event-codes.h). With the modifier its press, repeats and release are swallowed; without it F12 is the app's (capture.rs's foreign probe presses it).
 /// MangoHud's default toggle is Shift_R+F12 [recall], so the keys a Linux player knows (manager D1, 2026-12-20).
@@ -89,12 +90,86 @@ pub struct Closed {
     pub at: Instant,
 }
 
-/// The rows at `now` for a window of content scale `scale`, from the last closed window (None: none closed yet).
+/// The rows at `now` for a window of content scale `scale`, from the last closed window (None: none closed yet) and the last usage reading.
 /// The scale is dpi / DENSITY_DEFAULT (start.rs `window_scale`), so the dpi row is the scale back in dpi.
-pub fn rows_at(last: Option<&Closed>, now: Instant, scale: f64) -> Vec<OverlayRow> {
-    let Some(closed) = last else {
-        return vec![row("fps", "waiting for frames".to_owned())];
+pub fn rows_at(last: Option<&Closed>, now: Instant, scale: f64, usage: &Usage) -> Vec<OverlayRow> {
+    let mut rows = match last {
+        None => vec![row("fps", "waiting for frames".to_owned())],
+        Some(closed) => frame_rows(closed, now, scale),
     };
+    rows.extend(usage_rows(usage));
+    rows
+}
+
+const WAITING: &str = "waiting for a sample";
+const GONE: &str = "n/a (process gone)";
+const REFUSED: &str = "n/a (counter went back)";
+
+/// The usage rows (usage.rs): cpu, memory, gpu. A `n/a` names its reason; a GPU engine that did not move is left out, and nothing moved reads `idle`.
+fn usage_rows(usage: &Usage) -> Vec<OverlayRow> {
+    let (cpu, memory, gpu) = match usage {
+        Usage::Waiting => (WAITING.to_owned(), WAITING.to_owned(), WAITING.to_owned()),
+        Usage::Gone => (GONE.to_owned(), GONE.to_owned(), GONE.to_owned()),
+        Usage::Read {
+            cpu,
+            rss_bytes,
+            gpu,
+        } => (
+            cpu_text(*cpu),
+            format!("{} MiB RSS", rss_bytes >> 20),
+            gpu_text(gpu),
+        ),
+    };
+    vec![row("cpu", cpu), row("memory", memory), row("gpu", gpu)]
+}
+
+fn cpu_text(rate: Rate) -> String {
+    match rate {
+        Rate::Pct(p) => format!("{p:.0}% of one core"),
+        Rate::Waiting => WAITING.to_owned(),
+        Rate::Refused => REFUSED.to_owned(),
+    }
+}
+
+fn gpu_text(gpu: &Gpu) -> String {
+    match gpu {
+        Gpu::NoFd => "n/a (no DRM fdinfo in this process)".to_owned(),
+        Gpu::NoEngines => "n/a (no drm-engine keys with a client id)".to_owned(),
+        Gpu::Engines(engines) => {
+            let mut parts = Vec::new();
+            let mut waiting = false;
+            for e in engines {
+                match e.rate {
+                    Rate::Pct(p) if p > 0.0 => {
+                        parts.push(format!("{} {} on {}", e.engine, percent_text(p), e.device));
+                    }
+                    Rate::Pct(_) => {}
+                    Rate::Refused => parts.push(format!("{} {REFUSED} on {}", e.engine, e.device)),
+                    Rate::Waiting => waiting = true,
+                }
+            }
+            if !parts.is_empty() {
+                parts.join(", ")
+            } else if waiting {
+                WAITING.to_owned()
+            } else {
+                "idle".to_owned()
+            }
+        }
+    }
+}
+
+/// A moved percentage: below 0.5 reads `<1%`, not `0%`.
+fn percent_text(p: f64) -> String {
+    if p < 0.5 {
+        "<1%".to_owned()
+    } else {
+        format!("{p:.0}%")
+    }
+}
+
+/// The frame rows of the last closed window.
+fn frame_rows(closed: &Closed, now: Instant, scale: f64) -> Vec<OverlayRow> {
     let s = closed.second;
     let idle = now.saturating_duration_since(closed.at) >= window_length(IDLE_WINDOWS);
     let fps = if idle {
@@ -140,11 +215,13 @@ fn row(label: &str, text: String) -> OverlayRow {
     }
 }
 
-/// One window's overlay: its last closed window, and while visible the refresh thread's sender (dropping it stops that thread).
+/// One window's overlay: its last closed window, the process's usage (usage.rs) with the counters it is measured from, and while visible the refresh thread's sender (dropping it stops that thread).
 #[derive(Debug, Default)]
 pub struct Overlay {
     last: Option<Closed>,
     refresh: Option<Sender<()>>,
+    counters: Baselines,
+    usage: Usage,
 }
 
 impl Overlay {
@@ -157,21 +234,34 @@ impl Overlay {
         self.refresh.is_some()
     }
 
-    /// Shows it: `start` makes the refresh thread's sender. A visible overlay is left as it is.
-    pub fn show(&mut self, start: impl FnOnce() -> Sender<()>) {
+    /// Shows it: `read` takes the baseline reading, `start` makes the refresh thread's sender. A visible overlay is left as it is (no read).
+    pub fn show(
+        &mut self,
+        start: impl FnOnce() -> Sender<()>,
+        read: impl FnOnce() -> Option<Reading>,
+    ) {
         if self.refresh.is_none() {
+            self.sample(read().as_ref());
             self.refresh = Some(start());
         }
     }
 
+    /// Hiding drops the refresh thread and the counters: a shown-again overlay starts from a new baseline.
     pub fn hide(&mut self) {
         self.refresh = None;
+        self.counters.clear();
+        self.usage = Usage::Waiting;
+    }
+
+    /// A reading of the process's counters (None: it is gone), measured against the last one.
+    pub fn sample(&mut self, reading: Option<&Reading>) {
+        (self.usage, self.counters) = usage::advance(&self.counters, reading);
     }
 
     /// The rows to draw now; None while hidden.
     pub fn rows(&self, now: Instant, scale: f64) -> Option<Vec<OverlayRow>> {
         self.visible()
-            .then(|| rows_at(self.last.as_ref(), now, scale))
+            .then(|| rows_at(self.last.as_ref(), now, scale, &self.usage))
     }
 }
 
@@ -284,7 +374,12 @@ mod tests {
             second: second(30, 31, (447, 745), (480, 800), 500 * MS),
             at,
         };
-        let rows = rows_at(Some(&closed), at + Duration::from_millis(100), 1.0);
+        let rows = rows_at(
+            Some(&closed),
+            at + Duration::from_millis(100),
+            1.0,
+            &Usage::Waiting,
+        );
         assert_eq!(text(&rows, "fps"), "60 fps");
         assert_eq!(text(&rows, "refused"), "1 of 31");
         // 480 / 447 = 1.0738: two decimals
@@ -301,9 +396,19 @@ mod tests {
             second: second(60, 60, (1280, 720), (1280, 720), PERIOD_NS),
             at,
         };
-        let young = rows_at(Some(&closed), at + Duration::from_millis(1900), 2.0);
+        let young = rows_at(
+            Some(&closed),
+            at + Duration::from_millis(1900),
+            2.0,
+            &Usage::Waiting,
+        );
         assert_eq!(text(&young, "fps"), "60 fps");
-        let old = rows_at(Some(&closed), at + Duration::from_millis(2000), 2.0);
+        let old = rows_at(
+            Some(&closed),
+            at + Duration::from_millis(2000),
+            2.0,
+            &Usage::Waiting,
+        );
         assert_eq!(text(&old, "fps"), "idle");
         assert_eq!(text(&old, "render"), "1280x720 -> window 1280x720 (1.00x)");
         assert_eq!(text(&old, "scale"), "2.00x");
@@ -316,7 +421,7 @@ mod tests {
         let now = Instant::now();
         let mut o = Overlay::default();
         assert_eq!(o.rows(now, 1.0), None, "hidden");
-        o.show(|| std::sync::mpsc::channel().0);
+        o.show(|| std::sync::mpsc::channel().0, || None);
         assert!(o.visible());
         let rows = o.rows(now, 1.0).expect("visible");
         assert_eq!(text(&rows, "fps"), "waiting for frames");
@@ -324,5 +429,114 @@ mod tests {
         assert_eq!(text(&o.rows(now, 1.0).expect("visible"), "fps"), "60 fps");
         o.hide();
         assert_eq!(o.rows(now, 1.0), None, "hidden again");
+    }
+
+    fn usage_read(cpu: Rate, gpu: Gpu) -> Usage {
+        Usage::Read {
+            cpu,
+            rss_bytes: 412 * (1 << 20) + 300_000,
+            gpu,
+        }
+    }
+
+    fn engine(name: &str, rate: Rate) -> usage::EngineRate {
+        usage::EngineRate {
+            device: "0000:03:00.0".to_owned(),
+            engine: name.to_owned(),
+            rate,
+        }
+    }
+
+    /// The three usage rows from hand-set values: 50% of a core, 412 MiB (300 kB over, not counted), gfx 25% on the device; compute 0% is left out.
+    #[test]
+    fn usage_rows_show_cpu_memory_and_moved_engines() {
+        let gpu = Gpu::Engines(vec![
+            engine("gfx", Rate::Pct(25.0)),
+            engine("compute", Rate::Pct(0.0)),
+        ]);
+        let rows = usage_rows(&usage_read(Rate::Pct(50.0), gpu));
+        assert_eq!(text(&rows, "cpu"), "50% of one core");
+        assert_eq!(text(&rows, "memory"), "412 MiB RSS");
+        assert_eq!(text(&rows, "gpu"), "gfx 25% on 0000:03:00.0");
+    }
+
+    /// Without DRM usage keys the GPU row is `n/a` with the reason, never 0%.
+    #[test]
+    fn gpu_row_is_na_without_drm_keys() {
+        let rows = usage_rows(&usage_read(Rate::Pct(0.0), Gpu::NoFd));
+        let gpu = text(&rows, "gpu");
+        assert_eq!(gpu, "n/a (no DRM fdinfo in this process)");
+        assert!(!gpu.contains("0%"), "{gpu}");
+        let rows = usage_rows(&usage_read(Rate::Pct(0.0), Gpu::NoEngines));
+        assert!(text(&rows, "gpu").starts_with("n/a ("), "{rows:?}");
+    }
+
+    /// Engines that did not move read `idle`; a client still waiting reads `waiting`; a refused counter reads `n/a`, never 0%.
+    #[test]
+    fn idle_waiting_and_refused_gpu_rows() {
+        let idle = usage_rows(&usage_read(
+            Rate::Pct(0.0),
+            Gpu::Engines(vec![engine("gfx", Rate::Pct(0.0))]),
+        ));
+        assert_eq!(text(&idle, "gpu"), "idle");
+        let waiting = usage_rows(&usage_read(
+            Rate::Pct(0.0),
+            Gpu::Engines(vec![engine("gfx", Rate::Waiting)]),
+        ));
+        assert_eq!(text(&waiting, "gpu"), WAITING);
+        let refused = usage_rows(&usage_read(
+            Rate::Refused,
+            Gpu::Engines(vec![engine("gfx", Rate::Refused)]),
+        ));
+        assert_eq!(text(&refused, "cpu"), REFUSED);
+        assert_eq!(
+            text(&refused, "gpu"),
+            format!("gfx {REFUSED} on 0000:03:00.0")
+        );
+    }
+
+    /// Before a second reading the rows say so; a gone process says so, with the reason.
+    #[test]
+    fn waiting_and_gone_usage_rows() {
+        let waiting = usage_rows(&Usage::Waiting);
+        assert_eq!(text(&waiting, "cpu"), WAITING);
+        assert_eq!(text(&waiting, "memory"), WAITING);
+        let gone = usage_rows(&Usage::Gone);
+        assert_eq!(text(&gone, "cpu"), GONE);
+        assert_eq!(text(&gone, "gpu"), GONE);
+    }
+
+    /// A reading is taken once per show (the baseline) and never while visible; hidden: no rows, no thread.
+    #[test]
+    fn show_reads_once_then_only_on_samples() {
+        let mut o = Overlay::default();
+        let mut reads = 0;
+        o.show(
+            || std::sync::mpsc::channel().0,
+            || {
+                reads += 1;
+                None
+            },
+        );
+        o.show(
+            || std::sync::mpsc::channel().0,
+            || {
+                reads += 1;
+                None
+            },
+        );
+        assert_eq!(reads, 1, "a visible overlay is not shown again");
+        o.hide();
+        assert_eq!(o.rows(Instant::now(), 1.0), None);
+    }
+
+    /// The gone process clears the usage rows to `n/a`, not the old values.
+    #[test]
+    fn a_gone_process_replaces_the_usage_values() {
+        let mut o = Overlay::default();
+        o.show(|| std::sync::mpsc::channel().0, || None);
+        o.sample(None);
+        let rows = o.rows(Instant::now(), 1.0).expect("visible");
+        assert_eq!(text(&rows, "memory"), GONE);
     }
 }
