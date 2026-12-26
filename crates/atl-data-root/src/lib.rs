@@ -8,6 +8,7 @@
 //! - `system/`: the services' own state, no Android path (atl-services `--system-dir`): `shortcut_service/`, user 0's shortcuts (atl_services::shortcut); `package-state.json`, user 0's component enabled settings (atl_services::package_state);
 //!   `system_ce/0/accounts_ce.db` and `system_de/0/accounts_de.db`, the account service's AccountsDb databases at AOSP's relative paths (atl_services::account_store);
 //!   `packages.json`, every package's appId, code path, version and flags and the shared users' appIds (atl_services::package_settings, packages.xml's role).
+//! - `package_cache/<partitions fingerprint>/`: atld's package parses (AOSP's /data/system/package_cache). In no process's view, `system/` and `device/data/system` being writable in some: an entry decides a package's signers and uid.
 //! - `partitions/{product,system_ext}/`: the per-user partition sources (plan U1a, D-G3 a): every file below them is placed at the same path in the runtime root's /product or /system_ext at start ([`partitions`]).
 //!   Nothing else is a source: a file under another name, a link or a special file refuses the start. Read-only in every process that sees a partition.
 //! - `.format`: the layout version ([`stamp`]); an unstamped root is format 1.
@@ -157,6 +158,11 @@ pub fn stamp(data_root: &Path) -> Result<()> {
 /// `system`: the services' state dir (`--system-dir`), seen by no app.
 pub fn system_dir(data_root: &Path) -> PathBuf {
     data_root.join("system")
+}
+
+/// `package_cache`: atld's alone; no spawn may mount it or a parent of it.
+pub fn package_cache_dir(data_root: &Path) -> PathBuf {
+    data_root.join("package_cache")
 }
 
 /// `partitions`: the per-user partition sources, `<data_root>/partitions/{product,system_ext}/`.
