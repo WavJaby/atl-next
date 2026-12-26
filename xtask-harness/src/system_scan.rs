@@ -225,7 +225,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
 }
 
 /// Combines the arms' codes: any FAILURE is red; else an undecided arm (neither pass nor fail) outranks pass and yields to fail, so a starved arm is never dropped.
-pub(crate) fn worst(codes: &[ExitCode]) -> ExitCode {
+fn worst(codes: &[ExitCode]) -> ExitCode {
     if codes.contains(&ExitCode::FAILURE) {
         return ExitCode::FAILURE;
     }

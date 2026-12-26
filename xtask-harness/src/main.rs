@@ -333,7 +333,7 @@ enum Test {
     ///
     /// Runs on the software driver (`--app-env GALLIUM_DRIVER=llvmpipe`): WSL's d3d12 stores next to nothing. `--break-empty-cache` must turn it red.
     ShaderCache(shader_cache::Args),
-    /// An app loads another package's native library into its own process (xtask-harness/testdata/foreign-lib): through `createPackageContext` with its code and through each kind of class loader of its own, by zip path and extracted; one run per caller ABI (the host's, then each 64-bit guest). A compressed entry stays refused by name.
+    /// An app loads another package's native library into its own process (xtask-harness/testdata/foreign-lib): through `createPackageContext` with its code and through each kind of class loader of its own, by zip path and extracted; the caller's ABI is the host's, or `--fixture-arch`'s, translated. A compressed entry stays refused by name.
     ForeignLib(foreign_lib::Args),
     /// Account access between packages whose signing keys rotated (xtask-harness/testdata/signing-lineage): four signers, each an authenticator and a client of the others; a withdrawn capability and an unrelated key stay refused.
     SigningLineage(signing_lineage::Args),

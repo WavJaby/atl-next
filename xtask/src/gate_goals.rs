@@ -351,7 +351,7 @@ pub const GATES: &[(&str, GoalsOf)] = &[
     ("signing-lineage", runtime),
     // its fixture draws with GLES
     ("shader-cache", runtime_gralloc),
-    // no window; the foreign caller's guest is its own graph (build_state `foreign_out`)
+    // no window; a `--fixture-arch` caller's guest is its own graph (build_state `foreign_out`)
     ("foreign-lib", runtime),
     // the WebView's activity renders through hwui
     ("host-proxy", runtime_gralloc),

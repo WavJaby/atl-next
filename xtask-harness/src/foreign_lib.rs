@@ -8,14 +8,14 @@
 //! AOSP decides a load by the loader's namespace (libnativeloader): the search path's ABI, else the parent loader's namespace. A loader that names no library path (`bare`) has a namespace of the app's own ABI, which reaches /data only:
 //! its load from the owner's APK is refused by the linker, naming the namespace, and a loader below it that names a path still loads.
 //!
-//! One run per caller ABI: the host's own (an identity host) and each 64-bit guest the host translates. The caller and the owner carry that ABI only.
+//! The caller and the owner carry one ABI: the host's own, or `--fixture-arch`'s, translated (by hand, as `test app`'s: check's rows build no engine).
 //! A compressed entry (the owner's library, deflated by the caller into a zip of its own) stays refused, by name.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use atl_layout::Layout;
 
 use crate::atld_run::{NativeLibs, Package, Run, Runtime};
@@ -37,7 +37,7 @@ pub struct Args {
     /// NDK root (default: <workspace>/tools/[`crate::ndk::NDK_DIR`]).
     #[arg(long)]
     ndk: Option<PathBuf>,
-    /// Run this caller ISA alone (an arches.toml row; default: the host's where it has an identity engine, then each 64-bit guest of its `native_bridge`).
+    /// The caller's ISA (an arches.toml row; default: the host's, which needs an identity engine).
     #[arg(long)]
     fixture_arch: Option<String>,
     /// Print the caller's whole log.
@@ -48,7 +48,6 @@ pub struct Args {
 const GATE: &str = "foreign-lib";
 const FIXTURE: &str = "xtask-harness/testdata/foreign-lib";
 const CALLER: &str = "com.example.atlforeigncaller";
-const OWNER: &str = "com.example.atlforeignowner";
 const MODULE: &str = "AtlForeignOwner";
 /// The library of loader kind `bare`: the one the caller looks up and deflates.
 const LIB: &str = "libatlforeign-bare.so";
@@ -71,24 +70,6 @@ const KINDS: [&str; 6] = [
 ];
 /// The other libraries: the package context's loader, and the loader without a library path.
 const OTHERS: [&str; 2] = ["context", "bare"];
-
-/// The caller ISAs of a host: its own where the identity engine runs it, then its 64-bit guests.
-fn isas(root: &Path, host: &str) -> Result<Vec<String>> {
-    let rows = arches::load(root)?;
-    let row = arches::find_host(&rows, host)
-        .with_context(|| format!("--host {host}: no arches.toml row with [host]"))?;
-    let own = arches::identity(root, host)?.then(|| row.arch_name.to_owned());
-    let guests = rows
-        .get(row.arch_name)
-        .and_then(|a| a.host.as_ref())
-        .map(|h| h.native_bridge.clone())
-        .unwrap_or_default();
-    Ok(own
-        .into_iter()
-        .chain(guests)
-        .filter(|isa| rows.get(isa).is_some_and(|a| a.pointer_bits == 64))
-        .collect())
-}
 
 /// The text after `AtlForeignLib: <what>` on its log line.
 fn answer<'a>(log: &'a str, what: &str) -> Option<&'a str> {
@@ -135,8 +116,14 @@ fn judge(log: &str, abi: &str, apk: &str) -> Vec<(String, bool)> {
     rows
 }
 
-/// One caller ISA's run.
-fn arm(root: &Path, args: &Args, isa: &str) -> Result<ExitCode> {
+pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
+    let _ = Layout::of(root)?;
+    let isa = args.fixture_arch.as_deref().unwrap_or(&args.host);
+    ensure!(
+        isa != args.host || arches::identity(root, &args.host)?,
+        "--host {}: no identity engine (arches.toml), so the caller needs a foreign --fixture-arch",
+        args.host
+    );
     let rt = Runtime::new(
         root,
         GATE,
@@ -264,31 +251,14 @@ fn arm(root: &Path, args: &Args, isa: &str) -> Result<ExitCode> {
     Ok(ExitCode::FAILURE)
 }
 
-pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
-    let _ = Layout::of(root)?;
-    let isas = match &args.fixture_arch {
-        Some(isa) => vec![isa.clone()],
-        None => isas(root, &args.host)?,
-    };
-    ensure!(
-        !isas.is_empty(),
-        "--host {}: runs no 64-bit guest",
-        args.host
-    );
-    let codes = isas
-        .iter()
-        .map(|isa| arm(root, args, isa))
-        .collect::<Result<Vec<_>>>()?;
-    Ok(crate::system_scan::worst(&codes))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const APK: &str = "/product/priv-app/AtlForeignOwner/AtlForeignOwner.apk";
+    /// The owner's path stands in as `APK`: any path serves the parser.
+    const APK: &str = "owner.apk";
     /// The caller's lines of a good arm64 run.
-    const GOOD: &str = r#"library /product/priv-app/AtlForeignOwner/AtlForeignOwner.apk!/lib/arm64-v8a/libatlforeign-bare.so
+    const GOOD: &str = r#"library owner.apk!/lib/arm64-v8a/libatlforeign-bare.so
 stored context: value 4711
 stored path: value 4711
 stored dex: value 4711
