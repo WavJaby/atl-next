@@ -11,7 +11,7 @@ Fossify Calculator running on ATL.
 
 ## Status
 
-Early and developer-only: there is no installable package yet. Not yet: an install tree, an `atl` launcher, a desktop entry, a compatibility table.
+Early and developer-only: there is no installable package yet, but an install tree built from source has an `atl` command and writes desktop entries ([docs/install.md](docs/install.md)). Not yet: a compatibility table.
 
 Apps run today through the developer path (`cargo xtask run-apk`). Open-source apps with pinned test rows: Fossify Math and Fossify Notes (F-Droid builds, [`test-apks.toml`](test-apks.toml)).
 

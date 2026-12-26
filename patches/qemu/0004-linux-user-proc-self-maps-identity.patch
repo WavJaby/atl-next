@@ -13,21 +13,29 @@ host holds guest code without PROT_EXEC and write-protects translated
 pages, and the kernel merges mappings that differ only in that.
 
 The threads' own maps files (/proc/self/task/<tid>/maps) answer the
-same, and fstatfs on a faked file answers procfs. smaps goes to the
-kernel unchanged: its counters cannot be split with its mappings.
-guest_base != 0 keeps upstream's fakes: there guest addresses differ
-from host ones.
+same. smaps goes to the kernel unchanged: its counters cannot be split
+with its mappings. guest_base != 0 keeps upstream's fakes: there guest
+addresses differ from host ones.
+
+A faked file, any of them, is a memfd, and the stat family showed the
+memfd: its size, mode, links, inode and device, where procfs answers
+size 0 and mode 0444. The memfd is now named after the /proc file it
+stands for, and fstat, fstatat, statx, fstatfs and readlink of the
+descriptor answer for that file, asked from the kernel. The name goes
+with the open file, so dup, fork and a reused number need no
+bookkeeping. Once the process or thread the file belongs to is gone,
+the stat calls fail as a lookup of its path does.
 
 Upstream-Status: Inappropriate [identity mapping is ATL-only]
-Patch-Reason: the embedder shares one address space with the host, so QEMU's guest-region view is a partial list of reachable memory, and only QEMU's page table holds the permissions the guest asked for
+Patch-Reason: the embedder shares one address space with the host, so QEMU's guest-region view is a partial list of reachable memory, and only QEMU's page table holds the permissions the guest asked for; only QEMU knows which descriptors are its stand-ins
 Signed-off-by: WavJaby <WavJaby@gmail.com>
 ---
 SPDX-License-Identifier: GPL-2.0-or-later
- linux-user/syscall.c | 155 ++++++++++++++++++++++++++++++++++++++++++-
- 1 file changed, 152 insertions(+), 3 deletions(-)
+ linux-user/syscall.c | 279 +++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 267 insertions(+), 12 deletions(-)
 
 diff --git a/linux-user/syscall.c b/linux-user/syscall.c
-index d2a6cfb4547a4633d1dde7ac15de7e7ba0a101c4..bccd582b5c3bef201497fa236f33ed748a48cdec 100644
+index d2a6cfb4547a4633d1dde7ac15de7e7ba0a101c4..96aace77a413e567cb95ca6a5d8fed21bee48346 100644
 --- a/linux-user/syscall.c
 +++ b/linux-user/syscall.c
 @@ -8635,8 +8635,105 @@ static int open_self_maps_1(CPUArchState *env, int fd, bool smaps)
@@ -174,7 +182,21 @@ index d2a6cfb4547a4633d1dde7ac15de7e7ba0a101c4..bccd582b5c3bef201497fa236f33ed74
  static void excp_dump_file(FILE *logfile, CPUArchState *env,
                        const char *fmt, int code)
  {
-@@ -8849,7 +8977,7 @@ static int maybe_do_fake_open(CPUArchState *cpu_env, int dirfd,
+@@ -8836,6 +8964,13 @@ static int open_net_route(CPUArchState *cpu_env, int fd)
+ }
+ #endif
+ 
++/*
++ * A file maybe_do_fake_open makes is named after the /proc file it stands
++ * for.  The name belongs to the open file: every descriptor of it has it (dup,
++ * fork, SCM_RIGHTS), and a number reused for another file does not.
++ */
++#define FAKE_FILE "qemu-open:"
++
+ static int maybe_do_fake_open(CPUArchState *cpu_env, int dirfd,
+                               const char *fname, int flags, mode_t mode,
+                               int openat2_resolve, bool safe)
+@@ -8849,7 +8984,7 @@ static int maybe_do_fake_open(CPUArchState *cpu_env, int dirfd,
      };
      const struct fake_open *fake_open;
      static const struct fake_open fakes[] = {
@@ -183,7 +205,7 @@ index d2a6cfb4547a4633d1dde7ac15de7e7ba0a101c4..bccd582b5c3bef201497fa236f33ed74
          { "smaps", open_self_smaps, is_proc_myself },
          { "stat", open_self_stat, is_proc_myself },
          { "auxv", open_self_auxv, is_proc_myself },
-@@ -8889,6 +9017,13 @@ static int maybe_do_fake_open(CPUArchState *cpu_env, int dirfd,
+@@ -8889,17 +9024,25 @@ static int maybe_do_fake_open(CPUArchState *cpu_env, int dirfd,
      }
  
      for (fake_open = fakes; fake_open->filename; fake_open++) {
@@ -197,28 +219,157 @@ index d2a6cfb4547a4633d1dde7ac15de7e7ba0a101c4..bccd582b5c3bef201497fa236f33ed74
          if (fake_open->cmp(pathname, fake_open->filename)) {
              break;
          }
-@@ -8930,6 +9065,20 @@ static int maybe_do_fake_open(CPUArchState *cpu_env, int dirfd,
+     }
+ 
+     if (fake_open->filename) {
++        g_autofree char *name = g_strconcat(FAKE_FILE, pathname, NULL);
+         const char *tmpdir;
+         char filename[PATH_MAX];
+         int fd, r;
+ 
+-        fd = memfd_create("qemu-open", 0);
++        fd = memfd_create(name, 0);
+         if (fd < 0) {
+             if (errno != ENOSYS) {
+                 return fd;
+@@ -8930,6 +9073,118 @@ static int maybe_do_fake_open(CPUArchState *cpu_env, int dirfd,
      return -2;
  }
  
-+/* fstatfs: a file maybe_do_fake_open made stands for one on procfs. */
-+static int guest_fstatfs(int fd, struct statfs *st)
++#define FAKE_LINK "/memfd:" FAKE_FILE
++
++/*
++ * The /proc file that the descriptor link @link (/proc/self/fd/N) stands for;
++ * NULL when it does not lead to a file maybe_do_fake_open made.
++ */
++static char *fake_link_target(int dirfd, const char *link)
 +{
-+    static const char fake[] = "/memfd:qemu-open";
-+    char link[64], name[sizeof(fake)];
++    char name[PATH_MAX];
++    ssize_t len = readlinkat(dirfd, link, name, sizeof(name) - 1);
++
++    if (len < 0) {
++        return NULL;
++    }
++    name[len] = '\0';
++    if (!g_str_has_prefix(name, FAKE_LINK "/proc/")) {
++        return NULL;
++    }
++    if (g_str_has_suffix(name, " (deleted)")) {
++        name[len - strlen(" (deleted)")] = '\0';
++    }
++    return g_strdup(name + strlen(FAKE_LINK));
++}
++
++static char *fake_fd_target(int fd)
++{
++    char link[64];
 +
 +    snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
-+    if (readlink(link, name, sizeof(name) - 1) == sizeof(name) - 1 &&
-+        !memcmp(name, fake, sizeof(name) - 1)) {
-+        return statfs("/proc", st);
++    return fake_link_target(AT_FDCWD, link);
++}
++
++/*
++ * The same for the file a stat call answered for: @pathname, or @dirfd itself
++ * when that is empty.  A fake has no links, so other files cost nothing.
++ */
++static char *fake_stat_target(int dirfd, const char *pathname, uint32_t nlink)
++{
++    if (nlink) {
++        return NULL;
 +    }
-+    return fstatfs(fd, st);
++    return pathname && *pathname ? fake_link_target(dirfd, pathname)
++                                 : fake_fd_target(dirfd);
++}
++
++/* The attributes of a fake are those of the /proc file, from the kernel. */
++static int guest_fstat(int fd, struct stat *st)
++{
++    g_autofree char *target = NULL;
++    int ret = fstat(fd, st);
++
++    if (!ret) {
++        target = fake_stat_target(fd, NULL, st->st_nlink);
++    }
++    return target ? stat(target, st) : ret;
++}
++
++#if defined(TARGET_NR_stat) || defined(TARGET_NR_stat64) || \
++    defined(TARGET_NR_fstatat64) || defined(TARGET_NR_newfstatat)
++static int guest_fstatat(int dirfd, const char *pathname, struct stat *st,
++                         int flags)
++{
++    g_autofree char *target = NULL;
++    int ret = fstatat(dirfd, path(pathname), st, flags);
++
++    if (!ret) {
++        target = fake_stat_target(dirfd, pathname, st->st_nlink);
++    }
++    return target ? stat(target, st) : ret;
++}
++#endif
++
++#if defined(TARGET_NR_statx) && defined(__NR_statx)
++static int guest_statx(int dirfd, const char *pathname, int flags,
++                       unsigned int mask, struct target_statx *stx)
++{
++    g_autofree char *target = NULL;
++    int ret = sys_statx(dirfd, pathname, flags, mask, stx);
++
++    if (!ret) {
++        target = fake_stat_target(dirfd, pathname, stx->stx_nlink);
++    }
++    return target ? sys_statx(AT_FDCWD, target, flags & ~AT_EMPTY_PATH, mask,
++                              stx)
++                  : ret;
++}
++#endif
++
++static int guest_fstatfs(int fd, struct statfs *st)
++{
++    g_autofree char *target = fake_fd_target(fd);
++
++    return target ? statfs(target, st) : fstatfs(fd, st);
++}
++
++/* readlink of a fake's descriptor link names the /proc file. */
++static ssize_t guest_readlinkat(int dirfd, const char *pathname, char *buf,
++                                size_t bufsiz)
++{
++    ssize_t ret = readlinkat(dirfd, path(pathname), buf, bufsiz);
++
++    if (ret > 0 && !memcmp(buf, FAKE_LINK, MIN(ret, strlen(FAKE_LINK)))) {
++        g_autofree char *target = fake_link_target(dirfd, path(pathname));
++
++        if (target) {
++            ret = MIN(strlen(target), bufsiz);
++            memcpy(buf, target, ret);
++        }
++    }
++    return ret;
 +}
 +
  int do_guest_openat(CPUArchState *cpu_env, int dirfd, const char *pathname,
                      int flags, mode_t mode, bool safe)
  {
-@@ -11346,7 +11495,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
+@@ -9025,7 +9280,7 @@ ssize_t do_guest_readlink(const char *pathname, char *buf, size_t bufsiz)
+         /* We cannot NUL terminate the string. */
+         memcpy(buf, real_exec_path, ret);
+     } else {
+-        ret = readlink(path(pathname), buf, bufsiz);
++        ret = guest_readlinkat(AT_FDCWD, pathname, buf, bufsiz);
+     }
+ 
+     return ret;
+@@ -11149,7 +11404,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
+                 /* We cannot NUL terminate the string. */
+                 memcpy(p2, real_exec_path, ret);
+             } else {
+-                ret = get_errno(readlinkat(arg1, path(p), p2, arg4));
++                ret = get_errno(guest_readlinkat(arg1, p, p2, arg4));
+             }
+             unlock_user(p2, arg3, ret);
+             unlock_user(p, arg2, 0);
+@@ -11346,7 +11601,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
  #endif
  #ifdef TARGET_NR_fstatfs
      case TARGET_NR_fstatfs:
@@ -227,7 +378,7 @@ index d2a6cfb4547a4633d1dde7ac15de7e7ba0a101c4..bccd582b5c3bef201497fa236f33ed74
          goto convert_statfs;
  #endif
  #ifdef TARGET_NR_statfs64
-@@ -11383,7 +11532,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
+@@ -11383,7 +11638,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
          }
          return ret;
      case TARGET_NR_fstatfs64:
@@ -236,3 +387,57 @@ index d2a6cfb4547a4633d1dde7ac15de7e7ba0a101c4..bccd582b5c3bef201497fa236f33ed74
          goto convert_statfs64;
  #endif
  #ifdef TARGET_NR_socketcall
+@@ -11569,7 +11824,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
+         if (!(p = lock_user_string(arg1))) {
+             return -TARGET_EFAULT;
+         }
+-        ret = get_errno(stat(path(p), &st));
++        ret = get_errno(guest_fstatat(AT_FDCWD, p, &st, 0));
+         unlock_user(p, arg1, 0);
+         goto do_stat;
+ #endif
+@@ -11585,7 +11840,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
+ #ifdef TARGET_NR_fstat
+     case TARGET_NR_fstat:
+         {
+-            ret = get_errno(fstat(arg1, &st));
++            ret = get_errno(guest_fstat(arg1, &st));
+ #if defined(TARGET_NR_stat) || defined(TARGET_NR_lstat)
+         do_stat:
+ #endif
+@@ -12473,7 +12728,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
+         if (!(p = lock_user_string(arg1))) {
+             return -TARGET_EFAULT;
+         }
+-        ret = get_errno(stat(path(p), &st));
++        ret = get_errno(guest_fstatat(AT_FDCWD, p, &st, 0));
+         unlock_user(p, arg1, 0);
+         if (!is_error(ret))
+             ret = host_to_target_stat64(cpu_env, arg2, &st);
+@@ -12492,7 +12747,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
+ #endif
+ #ifdef TARGET_NR_fstat64
+     case TARGET_NR_fstat64:
+-        ret = get_errno(fstat(arg1, &st));
++        ret = get_errno(guest_fstat(arg1, &st));
+         if (!is_error(ret))
+             ret = host_to_target_stat64(cpu_env, arg2, &st);
+         return ret;
+@@ -12507,7 +12762,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
+         if (!(p = lock_user_string(arg2))) {
+             return -TARGET_EFAULT;
+         }
+-        ret = get_errno(fstatat(arg1, path(p), &st, arg4));
++        ret = get_errno(guest_fstatat(arg1, p, &st, arg4));
+         unlock_user(p, arg2, 0);
+         if (!is_error(ret))
+             ret = host_to_target_stat64(cpu_env, arg3, &st);
+@@ -12536,7 +12791,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
+                 struct target_statx host_stx;
+                 int mask = arg4;
+ 
+-                ret = get_errno(sys_statx(dirfd, p, flags, mask, &host_stx));
++                ret = get_errno(guest_statx(dirfd, p, flags, mask, &host_stx));
+                 if (!is_error(ret)) {
+                     if (host_to_target_statx(&host_stx, arg5) != 0) {
+                         unlock_user(p, arg2, 0);

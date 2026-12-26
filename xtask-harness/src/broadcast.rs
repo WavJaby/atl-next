@@ -485,7 +485,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     };
     let start3 = Instant::now();
     let mut atld3 = kept_runtime(&[])?
-        .with_exit_with_last_app()
+        .with_idle_exit(atl_data_root::holder::IdleExit::Now)
         .start_atld(&run3)?;
     let downgrade = until_child(
         &Wait::exit(

@@ -128,6 +128,10 @@ pub trait LauncherEntries: Send + Sync {
     /// Removes `package`'s entries, icons and record (entry before icon).
     fn remove(&self, root: &Path, package: &str) -> Result<(), LauncherError>;
 
+    /// ATL's own two entries for `root`, "ATL (background)" (`<atl> start`) and "Stop ATL" (`<atl> stop`): written when `enabled`, else this root's removed.
+    /// Another root's or a foreign file keeps its place, as with app entries. True: a file was written or removed.
+    fn publish_atl(&self, root: &Path, atl: &Path, enabled: bool) -> Result<bool, LauncherError>;
+
     /// Removes every entry, icon and record of `root` whose package is not in `packages`; the removed package names.
     fn retain(&self, root: &Path, packages: &[String]) -> Result<Vec<String>, LauncherError>;
 }

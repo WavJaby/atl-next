@@ -1267,6 +1267,7 @@ impl Parsed {
             },
             properties: installed.properties,
             authenticators: installed.authenticators,
+            sync_adapters: installed.sync_adapters,
             launcher: installed.launcher,
             see_through: installed.see_through,
             past_capabilities: installed.past_capabilities,

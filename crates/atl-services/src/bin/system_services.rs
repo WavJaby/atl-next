@@ -697,10 +697,24 @@ fn main() -> Result<()> {
         ),
     )
     .context("addService input_method")?;
+    let accounts = atl_services::account::new(
+        Arc::clone(&table),
+        Arc::clone(&permissions),
+        activity.clone(),
+        a.system_dir.clone(),
+        !a.no_account_add,
+        a.invalidate_owner_check,
+    );
     if !a.omit_service.iter().any(|s| s == CONTENT) {
         binder::add_service(
             CONTENT,
-            atl_services::content::new_binder(Arc::clone(&permissions)),
+            atl_services::content::new_binder(
+                Arc::clone(&table),
+                Arc::clone(&permissions),
+                activity.clone(),
+                accounts.clone(),
+                a.system_dir.as_deref(),
+            ),
         )
         .context("addService content")?;
     }
@@ -900,18 +914,7 @@ fn main() -> Result<()> {
     }
     // Context.ACCOUNT_SERVICE / Context.DEVICE_IDLE_CONTROLLER: published on every device (SystemServer.java:1619, DeviceIdleController.java:2696)
     if !a.omit_service.iter().any(|s| s == ACCOUNT) {
-        binder::add_service(
-            ACCOUNT,
-            atl_services::account::new_binder(
-                Arc::clone(&table),
-                Arc::clone(&permissions),
-                activity.clone(),
-                a.system_dir.clone(),
-                !a.no_account_add,
-                a.invalidate_owner_check,
-            ),
-        )
-        .context("addService account")?;
+        binder::add_service(ACCOUNT, accounts.binder()).context("addService account")?;
     }
     if !a.omit_service.iter().any(|s| s == DEVICE_IDLE) {
         binder::add_service(

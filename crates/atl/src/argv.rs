@@ -4,6 +4,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use atl_data_root::holder::IdleExit;
 use atl_services_types::compositor_registry::{OverlayMode, TiltKeys};
 use atl_specialize::Landlock;
 
@@ -13,10 +14,10 @@ use crate::tree::{Error, Tree};
 /// What one launch chooses beyond the tree: the product flags of atld, in the order [`atld_argv`] emits them.
 #[derive(Clone, Debug)]
 pub struct Session {
-    /// The desktop adaptations (CLAUDE.md behaviour decision 2): the left mouse button as one finger, Esc as Back, the run ends with its last app, the host network as Wi-Fi, dark mode following the desktop, held keys tilting the device (`auto`: only a host without an accelerometer).
+    /// The desktop adaptations (CLAUDE.md behaviour decision 2): the left mouse button as one finger, Esc as Back, ATL ends with its last app (`--idle-exit`, the one that `atl start` turns off), the host network as Wi-Fi, dark mode following the desktop, held keys tilting the device (`auto`: only a host without an accelerometer).
     pub mouse_touch: bool,
     pub esc_back: bool,
-    pub exit_with_last_app: bool,
+    pub idle_exit: IdleExit,
     pub network_as_wifi: bool,
     pub follow_desktop_theme: bool,
     pub tilt_keys: TiltKeys,
@@ -59,7 +60,7 @@ impl Session {
         Session {
             mouse_touch: true,
             esc_back: true,
-            exit_with_last_app: true,
+            idle_exit: IdleExit::Now,
             network_as_wifi: true,
             follow_desktop_theme: true,
             tilt_keys: TiltKeys::Auto,
@@ -101,8 +102,8 @@ pub fn atld_argv(tree: &Tree, session: &Session) -> Result<Vec<OsString>, Error>
         os(flag(session.mouse_touch)),
         os("--esc-back"),
         os(flag(session.esc_back)),
-        os("--exit-with-last-app"),
-        os(flag(session.exit_with_last_app)),
+        os("--idle-exit"),
+        os(&session.idle_exit.to_string()),
         os("--network-as-wifi"),
         os(flag(session.network_as_wifi)),
         os("--follow-desktop-theme"),

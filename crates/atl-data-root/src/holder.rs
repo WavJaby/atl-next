@@ -14,6 +14,44 @@ pub const CONTROL_SOCKET: &str = "control.sock";
 /// The control socket's answer to `start` once the run's end has begun: the root is about to be free, so the client waits for the lock and starts an atld of its own. A word, not an `error <why>`: a refusal is final, this is not.
 pub const ENDING: &str = "ending";
 
+/// When atld ends by itself (atld `--idle-exit`, control `idle-exit <value>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdleExit {
+    /// `0`: with the last app
+    Now,
+    /// `never`: only on `stop`, as AOSP's system_server outlives its apps
+    Never,
+}
+
+impl std::fmt::Display for IdleExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Now => "0",
+            Self::Never => "never",
+        })
+    }
+}
+
+impl std::str::FromStr for IdleExit {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "0" => Ok(Self::Now),
+            "never" => Ok(Self::Never),
+            _ if s.starts_with(|c: char| c.is_ascii_digit()) => Err(format!(
+                "`{s}`: a duration is not supported yet; use `0` or `never`"
+            )),
+            _ => Err(format!("`{s}`: expected `0` or `never`")),
+        }
+    }
+}
+
+/// The command that ends the atld holding `data_root`, as a refusal names it.
+pub fn stop_command(data_root: &Path) -> String {
+    format!("`atl stop --data-root {}`", data_root.display())
+}
+
 /// atld's `--stop-grace-ms` default. A stop writes one line per counter key (tens) and exits: milliseconds; 2 s is a loaded machine's margin.
 pub const STOP_GRACE_MS: u64 = 2_000;
 /// How long the services may take to register: servicemanager's start, then two addService round trips (well under a second measured by `xtask test binder`; libbinder waits 1 s

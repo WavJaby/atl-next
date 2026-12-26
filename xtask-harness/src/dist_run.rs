@@ -3,12 +3,13 @@
 //! The copy proves the tree relocatable (no run reads the build dir through the manifest's files); the data root is `out_run::fresh_root`'s (a clean install, never kept).
 //! The app's window maps in a headless compositor of the gate. The run passes when the app reports resume, the services settle and the app presents a frame,
 //! and a second `atl run` of another installed package on that data root joins the running atld.
+//! Then the background commands ([`background`]): `atl start` / `status` / `stop`, and a closed window that leaves atld running.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use atl_data_root::holder::ENDING;
 use atl_diag::logfiles::read;
 
@@ -16,8 +17,12 @@ use crate::atld_run::{Run, last_resumed, settled};
 use crate::dist::Built;
 use crate::nested_wayland::{NestedCompositor, dying_with_parent};
 use crate::run_apk::presented_after;
+use crate::wayland_proxy::Proxy;
 use crate::window::capture::TO_FRONT_LINE;
 use crate::{session_bus, window};
+
+/// atld's line for a last app's end under `--idle-exit never`.
+const GOES_ON: &str = "the run goes on (--idle-exit never)";
 
 /// The row the tree runs: a small app with a Java UI and no audio.
 const APP: &str = "fossify-math";
@@ -33,7 +38,8 @@ pub struct Verdict {
 }
 
 /// Copies the tree of `built` to `<run dir>/dist-extract` and runs it from there on one data root: [`OTHER`] first, only to have it installed, then [`APP`], which [`joined`] adds the other one to.
-pub fn run(root: &Path, built: &Built) -> Result<Verdict> {
+/// `break_idle_exit` (`test dist --break idle-exit`): the running atld is never told `never`, so the window's close ends it and the gate goes red.
+pub fn run(root: &Path, built: &Built, break_idle_exit: bool) -> Result<Verdict> {
     let (data_root, _held) = xtask::out_run::fresh_root(root, "dist-fossify-math")?;
     let run_dir = data_root.parent().context("the data root has no parent")?;
     let extract = run_dir.join("dist-extract");
@@ -75,7 +81,82 @@ pub fn run(root: &Path, built: &Built) -> Result<Verdict> {
     if atld.try_wait()?.is_none() {
         run.stop(&mut atld)?;
     }
+    if verdict.ok {
+        match background(&site, package_of(&run)?, break_idle_exit) {
+            Ok(line) => verdict.line = format!("{}; {line}", verdict.line),
+            Err(e) => {
+                verdict = Verdict {
+                    ok: false,
+                    line: format!("background: {e:#}"),
+                }
+            }
+        }
+    }
     Ok(verdict)
+}
+
+/// `atl start` -> `status` idle, `atl run` joins, the window's close leaves atld running, `atl stop` frees the lock with no process left; then `atl run` first and `atl start` after it, with the same close.
+/// The windows go through a Wayland proxy, which sends their close.
+fn background(site: &Site, package: &str, break_idle_exit: bool) -> Result<String> {
+    let proxy = window::start_proxy(&site.wayland)?;
+    let site = Site {
+        atl: site.atl.clone(),
+        data_root: site.data_root.clone(),
+        wayland: proxy.listen.clone(),
+        scratch: site.scratch.clone(),
+    };
+    site.expect_status(3, "atl: not running")?;
+
+    let (run, mut atld) = site.spawn(&site.atl("start"), "background", package)?;
+    site.owns(&run, &mut atld)?;
+    let pid = atld.id();
+    let idle = format!("atl: atld pid {pid}, idle-exit never, idle (no app process)");
+    site.expect_status(0, &idle)?;
+    site.click(package)?;
+    close_stays(&proxy, &run, &mut atld).context("`atl start`, then `atl run`")?;
+    site.expect_status(0, &idle)?;
+    site.stop(&mut atld)
+        .context("`atl start`, then `atl run`")?;
+
+    let mut cmd = site.atl_run();
+    cmd.arg(package);
+    let (run, mut atld) = site.spawn(&cmd, "background-run", package)?;
+    site.owns(&run, &mut atld)?;
+    if !break_idle_exit {
+        let said = site.said("start", 0)?;
+        let want = format!("atl: atld pid {} runs already: idle-exit never", atld.id());
+        ensure!(said == want, "`atl start` said `{said}`, want `{want}`");
+    }
+    close_stays(&proxy, &run, &mut atld).context("`atl run`, then `atl start`")?;
+    site.stop(&mut atld)
+        .context("`atl run`, then `atl start`")?;
+    Ok(format!(
+        "`atl start` atld {pid} idle, joined, outlived its window and stopped; `atl run` then `atl start` stayed too"
+    ))
+}
+
+/// Once the package is shown, closes its window: the last app ends and atld stays.
+fn close_stays(proxy: &Proxy, run: &Run, atld: &mut Child) -> Result<()> {
+    let verdict = shown(run, atld)?;
+    ensure!(verdict.ok, "{}", verdict.line);
+    proxy.inject_toplevel_close()?;
+    let deadline = Instant::now() + window::LIMIT;
+    while !read(&run.atld_log()).contains(GOES_ON) {
+        if let Some(status) = atld.try_wait()? {
+            bail!(
+                "atld ended after the window's close ({status}){}",
+                tail(&run.atld_log())
+            );
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "no `{GOES_ON}` after the window's close{}",
+            tail(&run.atld_log())
+        );
+        std::thread::sleep(window::POLL);
+    }
+    ensure!(atld.try_wait()?.is_none(), "atld ended after `{GOES_ON}`");
+    Ok(())
 }
 
 /// The copied tree's `atl` and what its runs share.
@@ -87,10 +168,15 @@ struct Site {
 }
 
 impl Site {
-    /// `atl run --data-root R`. The desktop's data home is the gate's in every run, also one that names no `--desktop-home`.
+    /// `atl run --data-root R`.
     fn atl_run(&self) -> Command {
+        self.atl("run")
+    }
+
+    /// `atl <command> --data-root R`. The desktop's data home is the gate's in every run, also one that names no `--desktop-home`.
+    fn atl(&self, command: &str) -> Command {
         let mut cmd = Command::new(&self.atl);
-        cmd.arg("run")
+        cmd.arg(command)
             .arg("--data-root")
             .arg(&self.data_root)
             .env("XDG_DATA_HOME", self.scratch.join("xdg-data"))
@@ -135,6 +221,85 @@ impl Site {
             .spawn()
             .with_context(|| format!("starting {}", self.atl.display()))?;
         Ok((run, atld))
+    }
+
+    /// `atl <command>` to its end, which must exit `code`: its output line.
+    fn said(&self, command: &str, code: i32) -> Result<String> {
+        let out = dying_with_parent(&self.atl(command), "KILL")
+            .stdin(Stdio::null())
+            .output()
+            .with_context(|| format!("running atl {command}"))?;
+        ensure!(
+            out.status.code() == Some(code),
+            "`atl {command}` ended {}, want {code}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+
+    /// `atl status` says `want` (at once, or within the window limit: a killed process is reaped a moment later) and exits `code`.
+    fn expect_status(&self, code: i32, want: &str) -> Result<()> {
+        let deadline = Instant::now() + window::LIMIT;
+        loop {
+            let said = self.said("status", code)?;
+            if said == want {
+                return Ok(());
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "`atl status` said `{said}`, want `{want}`"
+            );
+            std::thread::sleep(window::POLL);
+        }
+    }
+
+    /// Waits until `atld` holds the data root and takes control connections.
+    fn owns(&self, run: &Run, atld: &mut Child) -> Result<()> {
+        let pid = atld.id().to_string();
+        let deadline = Instant::now() + window::LIMIT;
+        while atl_data_root::holder::holder(&self.data_root)?.as_deref() != Some(pid.as_str())
+            || !run.control_accepts()
+        {
+            ensure!(
+                atld.try_wait()?.is_none(),
+                "atld ended before it held the root{}",
+                tail(&run.atld_log())
+            );
+            ensure!(Instant::now() < deadline, "atld did not take the root");
+            std::thread::sleep(window::POLL);
+        }
+        Ok(())
+    }
+
+    /// `atl stop`: `atld` ends with status 0, the lock is free, no process it ran is left.
+    fn stop(&self, atld: &mut Child) -> Result<()> {
+        let ran = window::capture::descendants(atld.id());
+        ensure!(!ran.is_empty(), "no process under atld before `atl stop`");
+        let said = self.said("stop", 0)?;
+        let want = format!("atl: stopped atld pid {}", atld.id());
+        ensure!(said == want, "`atl stop` said `{said}`, want `{want}`");
+        ensure!(
+            atl_data_root::holder::holder(&self.data_root)?.is_none(),
+            "the data root is still locked after `atl stop`"
+        );
+        let status = atld.wait()?;
+        ensure!(status.success(), "atld ended {status}");
+        let deadline = Instant::now() + window::LIMIT;
+        let left = || {
+            ran.iter()
+                .filter(|pid| Path::new(&format!("/proc/{pid}")).exists())
+                .collect::<Vec<_>>()
+        };
+        while !left().is_empty() {
+            ensure!(
+                Instant::now() < deadline,
+                "processes left after `atl stop`: {:?}",
+                left()
+            );
+            std::thread::sleep(window::POLL);
+        }
+        self.expect_status(3, "atl: not running")
     }
 
     /// A menu entry's click while an atld holds the root: `atl run --data-root R <target>` to its end. Its output line and how long it took.

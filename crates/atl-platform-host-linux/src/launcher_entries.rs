@@ -259,6 +259,34 @@ fn desktop_entry(
     Ok(out)
 }
 
+/// ATL's own entries: (file id, name, the client's command, a theme icon of the Icon Naming Spec). No app id can collide: a package name has at least two parts (`atl.<a>.<b>`).
+const ATL_ENTRIES: [(&str, &str, &str, &str); 2] = [
+    ("atl.start", "ATL (background)", "start", "system-run"),
+    ("atl.stop", "Stop ATL", "stop", "process-stop"),
+];
+
+/// The entry's text of one of [`ATL_ENTRIES`]. No `X-ATL-Package`, so [`LauncherEntries::retain`] leaves it alone; no window follows, so no startup notification.
+fn atl_entry(name: &str, command: &str, icon: &str, atl: &Path, root: &Path) -> Result<String> {
+    let atl = utf8_path(atl)?;
+    let root_text = utf8_path(root)?;
+    let exec = [atl, command, "--data-root", root_text]
+        .iter()
+        .map(|a| exec_arg(a))
+        .collect::<Result<Vec<_>>>()?
+        .join(" ");
+    let mut out = String::from("[Desktop Entry]\nType=Application\nVersion=1.4\n");
+    out += &format!("Name={}\n", string_value("Name", name)?);
+    out += &format!("Exec={}\n", string_value("Exec", &exec)?);
+    out += &format!("TryExec={}\n", string_value("TryExec", atl)?);
+    out += &format!("Icon={icon}\n");
+    out += "StartupNotify=false\n";
+    out += &format!(
+        "X-ATL-DataRoot={}\n",
+        string_value("X-ATL-DataRoot", root_text)?
+    );
+    Ok(out)
+}
+
 /// Spec "Possible value types", string: `\s \n \t \r \\` escapes; other control characters are not representable.
 fn string_value(field: &'static str, value: &str) -> Result<String> {
     let mut out = String::with_capacity(value.len());
@@ -437,6 +465,21 @@ impl FdoLauncherEntries {
         Ok(changed)
     }
 
+    fn publish_atl_inner(&self, root: &Path, atl: &Path, enabled: bool) -> Result<bool> {
+        let mut changed = false;
+        for (id, name, command, icon) in ATL_ENTRIES {
+            changed |= if !enabled {
+                self.remove_entry(id, root)?
+            } else if self.owned(id, root)? == Some(false) {
+                false
+            } else {
+                let text = atl_entry(name, command, icon, atl, root)?;
+                write_atomic(&self.entry_path(id), text.as_bytes())?
+            };
+        }
+        Ok(changed)
+    }
+
     fn publish_inner(&self, root: &Path, app: &LauncherApp, prefs: LauncherPrefs) -> Result<bool> {
         check_name(&app.package)?;
         check_name(&app.app_id)?;
@@ -569,6 +612,15 @@ impl LauncherEntries for FdoLauncherEntries {
     fn remove(&self, root: &Path, package: &str) -> std::result::Result<(), LauncherError> {
         self.remove_inner(root, package)?;
         Ok(())
+    }
+
+    fn publish_atl(
+        &self,
+        root: &Path,
+        atl: &Path,
+        enabled: bool,
+    ) -> std::result::Result<bool, LauncherError> {
+        Ok(self.publish_atl_inner(root, atl, enabled)?)
     }
 
     fn retain(

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `atl run <package[/class] | file.apk [splits...]>`: the launch of an install root's atld, where none holds the data root yet ([`crate::attach`]).
+//! `atl run <package[/class] | file.apk [splits...]>` and `atl start`: the launch of an install root's atld, where none holds the data root yet ([`crate::attach`]).
 //! The runtime root and the package file live in `<data root>/run/`: the data root's lock admits one atld, so the dir is never shared.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
+use atl_data_root::holder::IdleExit;
 use atl_services_types::compositor_registry::{OverlayMode, TiltKeys};
 use atl_specialize::Landlock;
 use serde::Serialize;
@@ -106,15 +107,53 @@ struct PackageFile {
     path: PathBuf,
 }
 
-/// atld's program and arguments for `target` on the install root `install` with `data_root`, the desktop home `desktop_home` (`atl run --desktop-home`), the Landlock layer `landlock` (`atl run --landlock`), the key tilt `tilt_keys` (`atl run --tilt-keys`) and the debug overlay's start state `debug_overlay` (`atl run --debug-overlay`): stamps the data root, writes the package file, composes the command.
+/// What one of the client's commands has atld do at its start.
+#[derive(Clone, Copy, Debug)]
+pub enum Launch<'a> {
+    /// `atl run`: the target starts, and atld ends with the last app.
+    Run(&'a Target),
+    /// `atl start`: nothing is launched; atld ends by the value.
+    Background(IdleExit),
+}
+
+/// The options that are atld's own, fixed at its start: the same ones for `atl run` and `atl start`, and a running atld cannot take them.
+#[derive(Clone, Debug, clap::Args)]
+pub struct StartSettings {
+    /// Where the installed apps' launcher entries and icons go, in place of the desktop's data home (`$XDG_DATA_HOME`, else `~/.local/share`); `none`: no entries are written.
+    #[arg(long, value_name = "DIR|none")]
+    pub desktop_home: Option<std::ffi::OsString>,
+    /// The sandboxes' Landlock layer (file-access confinement; namespaces and seccomp are on in every mode): `required` fails a start on a kernel without Landlock;
+    /// `when-available` (desktop adaptation for kernels built without it or with it off at boot) enforces it where the kernel has it and otherwise starts without it.
+    #[arg(long, default_value = "required")]
+    pub landlock: Landlock,
+    /// Desktop adaptation: held Left / Right (or A / D) tilt the device for accelerometer games, injected as accelerometer data. `auto` (default): the host's real accelerometer when it has one, the key tilt only on a host without;
+    /// `on`: the key tilt always, replacing a real accelerometer; `off`: exact AOSP, no emulation, the real accelerometers as the host lists them. The value is required (`--tilt-keys on`); the old `true` / `false` are refused.
+    #[arg(long, value_name = "auto|on|off", default_value_t = TiltKeys::Auto)]
+    pub tilt_keys: TiltKeys,
+    /// Desktop adaptation: a floating debug overlay (fps, render size, the window's scale) drawn by the desktop window outside the app's surfaces; the app does not see it.
+    /// `on` shows it from the start; `off` (default) starts hidden. Right Shift + F12 toggles it in either case; F12 is swallowed by the desktop, so the app never gets it. The value is required (`--debug-overlay on`).
+    #[arg(long, value_name = "off|on", default_value_t = OverlayMode::Off)]
+    pub debug_overlay: OverlayMode,
+}
+
+impl Default for StartSettings {
+    /// The command line's defaults.
+    fn default() -> Self {
+        Self {
+            desktop_home: None,
+            landlock: Landlock::Required,
+            tilt_keys: TiltKeys::Auto,
+            debug_overlay: OverlayMode::Off,
+        }
+    }
+}
+
+/// atld's program and arguments for `launch` on the install root `install` with `data_root` and `settings`: stamps the data root, writes the package file, composes the command.
 pub fn plan(
     install: &Path,
     data_root: &Path,
-    desktop_home: Option<std::ffi::OsString>,
-    target: &Target,
-    landlock: Landlock,
-    tilt_keys: TiltKeys,
-    debug_overlay: OverlayMode,
+    settings: &StartSettings,
+    launch: Launch<'_>,
 ) -> Result<(PathBuf, Vec<std::ffi::OsString>)> {
     let tree = Tree::at_root(install)?;
     atl_data_root::stamp(data_root)?;
@@ -123,12 +162,21 @@ pub fn plan(
     let run_dir = run_root.parent().unwrap_or(data_root);
     std::fs::create_dir_all(run_dir).with_context(|| format!("creating {}", run_dir.display()))?;
     let mut session = Session::product(run_root.clone(), data_root.to_path_buf());
-    session.desktop_home = desktop_home;
-    session.landlock = landlock;
-    session.tilt_keys = tilt_keys;
-    session.debug_overlay = debug_overlay;
-    session.launch = Some(target.launch());
-    if let Target::Apk { files, .. } = target {
+    session.desktop_home = settings.desktop_home.clone();
+    session.landlock = settings.landlock;
+    session.tilt_keys = settings.tilt_keys;
+    session.debug_overlay = settings.debug_overlay;
+    let target = match launch {
+        Launch::Run(target) => {
+            session.launch = Some(target.launch());
+            Some(target)
+        }
+        Launch::Background(idle_exit) => {
+            session.idle_exit = idle_exit;
+            None
+        }
+    };
+    if let Some(Target::Apk { files, .. }) = target {
         let file = run_dir.join("package-0.json");
         let source = PackageSource {
             files: files
