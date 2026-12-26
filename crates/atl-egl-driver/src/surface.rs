@@ -7,7 +7,7 @@
 //! - `Blit` tier: framebuffer 0 is a per-context back FBO (colour + depth/stencil, rendering bottom-up as GL does); swap blits it into the buffer's colour-only FBO with y inverted. Cost: one full-surface copy per frame + one colour renderbuffer per context.
 //!
 //! Damage rects the fronts convert assuming top-down buffers are then right as they are.
-//! Destination (driver.rs `Destination`), probed once per process on the first buffer: `Import` renders/blits into the imported buffer as above; `Readback` keeps framebuffer 0 as the private back FBO on either orientation and swap copies the frame into the buffer's CPU mapping with `glReadPixels`.
+//! Destination (atl-egl-host report.rs `Destination`), probed once per process on the first buffer: `Import` renders/blits into the imported buffer as above; `Readback` keeps framebuffer 0 as the private back FBO on either orientation and swap copies the frame into the buffer's CPU mapping with `glReadPixels`.
 //! - Readback + FlipY: the back FBO renders top-down (flip-y); a second FBO on the same colour renderbuffer without flip-y is read, so the rows come out top-down.
 //! - Readback + Blit: the back FBO renders bottom-up; swap blits it y-inverted into a staging renderbuffer, which is read.
 
@@ -26,8 +26,10 @@ use rustix::event::{PollFd, PollFlags, poll};
 use crate::abi::egl as e;
 use crate::abi::gles as g;
 use crate::abi::window as w;
-use crate::driver::{Destination, Driver, Orientation};
+use crate::driver::{Driver, Orientation};
+use crate::report;
 use crate::window::{Buffer, Window};
+use atl_egl_host::report::Destination;
 
 /// A host image the surface owns.
 struct OwnedImage(Image<'static>);
@@ -359,13 +361,14 @@ impl WindowSurface {
         })?;
         let t3 = Instant::now();
         // one line at the first frame, then one per second of readback (readback_stats.rs); the window gate lets GDK's mmap download through only next to it (gdk_dmabuf.rs)
-        let line = d.readback_stats.lock().expect("readback stats lock").frame(
+        let due = d.readback_stats.lock().expect("readback stats lock").frame(
             t3,
             t2 - t1,
             (t1 - t0) + (t3 - t2),
         );
-        if let Some(line) = line {
-            log(&line);
+        if let Some(period) = due {
+            report::update(|r| r.set_readback(period));
+            log(&period.to_string());
         }
         Ok(())
     }
@@ -504,9 +507,6 @@ fn connect(_: &Window) -> Result<bool, EglError> {
     log("window connect: skipped (break no_window_connect)");
     Ok(false)
 }
-
-/// The readback counter's log text after `libEGL_atl: ` (count follows).
-pub const READBACK_FRAMES_LINE: &str = "readback_frames=";
 
 /// One stderr line per window event (the app's log), so a run shows which path ran; plus the readback counter at powers of two.
 #[allow(
@@ -783,11 +783,8 @@ fn probe_destination(
             },
         }
     };
-    let name = match dest {
-        Destination::Import => "import",
-        Destination::Readback => "readback",
-    };
-    log(&format!("buffer tier {name} ({why})"));
+    let now = report::update(|r| r.set_buffer_tier(dest, &why));
+    log(&now.buffer_tier_line().expect("just set"));
     (dest, image)
 }
 

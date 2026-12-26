@@ -37,5 +37,6 @@ mod es1_ext;
 mod exports;
 mod fbo0;
 mod readback_stats;
+mod report;
 mod surface;
 mod window;
