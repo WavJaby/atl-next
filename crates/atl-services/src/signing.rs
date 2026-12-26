@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+//! Derived from the Android Open Source Project: frameworks/base/core/java/android/content/pm/SigningDetails.java, frameworks/base/services/core/java/com/android/server/pm/PackageManagerService.java, frameworks/base/services/core/java/com/android/server/pm/InstallPackageHelper.java, frameworks/base/services/core/java/com/android/server/pm/PackageManagerServiceUtils.java, frameworks/base/services/core/java/com/android/server/pm/ReconcilePackageUtils.java
+//!
 //! The relations between two packages' signers, translated from AOSP frameworks/base core/java/android/content/pm/SigningDetails.java and
 //! PackageManagerService.hasSignatureCapability. Every signature decision with key rotation goes through here; each caller names AOSP's own capability.
 //! Two certificates are equal when their bytes are (Signature.equals); a past certificate's flags never take part in that.
